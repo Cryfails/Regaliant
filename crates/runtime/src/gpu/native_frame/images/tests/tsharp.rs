@@ -690,10 +690,10 @@ fn r5_resource_level_zero_is_counted_by_name_and_refuses_nothing() {
 /// sampled view and for a storage view, never given a stand-in format.
 #[test]
 fn r5_a_format_id_without_a_vulkan_format_is_refused_by_name_for_sampled_and_storage_views() {
-    // The ids the rows name (102 ids; the storage rows add the sRGB and block formats, which refuse at the device: `image_create_failed`).
-    const NAMED: [u32; 102] = [
-        0, 3, 4, 9, 10, 16, 17, 25, 26, 30, 31, 32, 33, 34, 35, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 51, 52, 53, 55, 58, 59, 67, 68, 72, 73, 74, 131, 134, 135,
-        136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 265, 266,
+    // The ids the rows name (97 ids, the five of the native map `vkformat` (51, 55, 134, 135, 136) aside; the storage rows add the sRGB and block formats, which refuse at the device: `image_create_failed`).
+    const NAMED: [u32; 97] = [
+        0, 3, 4, 9, 10, 16, 17, 25, 26, 30, 31, 32, 33, 34, 35, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 52, 53, 58, 59, 67, 68, 72, 73, 74, 131,
+        137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 265, 266,
         267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292,
     ];
     let undefined = (78..=127).chain([155]).chain(183..=264).chain(293..=511);
@@ -706,7 +706,16 @@ fn r5_a_format_id_without_a_vulkan_format_is_refused_by_name_for_sampled_and_sto
         let store = ImageUses { store: true, forms: envelope::F_STORE, ..Default::default() };
         assert_eq!(texture_spec_view(&w, false, store, true).unwrap_err(), name::TEXTURE_FORMAT, "storage, format {id}");
     }
-    assert_eq!(n, 102 + 352);
+    assert_eq!(n, 97 + 352);
+    // The five the native map has (`vkformat`: 2_10_10_10 SNORM and SINT, 1_5_5_5, 5_5_5_1, 4_4_4_4) are still refused, by their own name, on a device that
+    // reports none of their formats; a device that offers them maps them (`the_new_texture_formats_decode_and_clear_in_the_formats_own_order`).
+    super::super::tsharp::vkformat::made_up_device(Some((true, std::collections::HashMap::new())));
+    for id in [51u32, 55, 134, 135, 136] {
+        let store = ImageUses { store: true, forms: envelope::F_STORE, ..Default::default() };
+        assert_eq!(texture_spec(&with_format(id)).unwrap_err(), name::TEXTURE_FORMAT_NOT_OFFERED, "sampled, format {id}");
+        assert_eq!(texture_spec_view(&with_format(id), false, store, true).unwrap_err(), name::TEXTURE_FORMAT_NOT_OFFERED, "storage, format {id}");
+    }
+    super::super::tsharp::vkformat::made_up_device(None);
     // Must change nothing: the formats the game uses still map (the title's T#s of `TITLE_ASSETS` decode to their Vulkan formats).
     assert_eq!(texture_spec(&with_format(56)).unwrap().format, vk::Format::R8G8B8A8_UNORM);
     assert!(texture_spec(&with_format(169)).is_ok());

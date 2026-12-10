@@ -3,6 +3,9 @@ use super::*;
 // The row pitch of a linear (SW_MODE 0) 2D T# (a file beside this one; declared here so no other file takes a `mod` line).
 #[path = "linearpitch.rs"]
 mod linearpitch;
+// The native map from a T# format to a Vulkan format, for the colour layouts the old table has none for (same reason).
+#[path = "vkformat.rs"]
+pub(super) mod vkformat;
 
 /// The bits of each T# word the decode does not read, with the field's name. This is not the R-RES table of the pass
 /// close: w2 bit 31 (resource level) and
@@ -147,6 +150,9 @@ pub enum Dim {
 pub struct TextureSpec {
     pub t: Tsharp,
     pub format: vk::Format,
+    /// Where the T#'s stored channels sit in `format`'s components (`vkformat::NativeFormat::chan`): the identity for every format the old
+    /// table maps. `swizzle` already goes through it.
+    pub chan: [u8; 4],
     pub dim: Dim,
     /// The resource's mip count and layer count (the image's).
     pub levels: u32,
@@ -305,7 +311,7 @@ fn component(sel: u16) -> Option<vk::ComponentSwizzle> {
 pub fn view_format_is_srgb(t: &[u32; 8]) -> bool {
     use vk::Format as F;
     matches!(
-        old::vk_format(Tsharp::decode(t).format),
+        vkformat::kind_format(Tsharp::decode(t).format),
         Some(F::R8_SRGB | F::R8G8_SRGB | F::R8G8B8A8_SRGB | F::B8G8R8A8_SRGB | F::BC1_RGB_SRGB_BLOCK | F::BC1_RGBA_SRGB_BLOCK | F::BC2_SRGB_BLOCK | F::BC3_SRGB_BLOCK | F::BC7_SRGB_BLOCK)
     )
 }
@@ -319,7 +325,7 @@ pub const BORDER_INT: u16 = 0x1000;
 
 /// Whether the T#'s format makes a Vulkan view of an integer format (UINT or SINT).
 pub fn view_format_is_int(t: &[u32; 8]) -> bool {
-    old::vk_format(Tsharp::decode(t).format).is_some_and(is_int)
+    vkformat::kind_format(Tsharp::decode(t).format).is_some_and(is_int)
 }
 
 /// The border colour mapping a sampler needs when the S# `s` is used with the image whose T# is `t`: None when the sampler object of the S#
@@ -339,7 +345,8 @@ pub fn view_format_is_int(t: &[u32; 8]) -> bool {
 pub fn border_map(s: &[u32; 4], t: &[u32; 8]) -> Option<(u16, bool)> {
     const IDENTITY_DST_SEL: u16 = 0xfac;
     let ty = s[3] >> 30;
-    let dst = (t[3] & 0xfff) as u16;
+    // The view's own components (a format whose Vulkan components run in another order than the T#'s channels: `vkformat`).
+    let dst = if ty == 1 { vkformat::view_dst_sel(&Tsharp::decode(t)) } else { (t[3] & 0xfff) as u16 };
     let int = ty != 3 && uses_border(s) && view_format_is_int(t);
     let swizzle = ty == 1 && dst != IDENTITY_DST_SEL && !crate::gpu::vk::border_color_swizzle_from_image();
     match (swizzle, int) {
@@ -459,11 +466,13 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
             return Err(name::TEXTURE_3D_MIPS);
         }
     }
-    let format = old::vk_format(t.format).filter(|f| old::texel_bytes(*f) != 0).ok_or(name::TEXTURE_FORMAT)?;
+    // The format the T# names, by the old table or the native map (`vkformat`: the device offers it, else a named refusal).
+    let native = vkformat::resolve(t.format)?;
+    let format = Some(native.format).filter(|f| old::texel_bytes(*f) != 0).ok_or(name::TEXTURE_FORMAT)?;
     if dim == Dim::D3 && super::detile::format_elem(t.format).is_ok_and(|(_, block)| block) {
         return Err(name::TEXTURE_3D_MIPS);
     }
-    let swizzle = swizzle_of(t.dst_sel).ok_or(name::TEXTURE_DST_SEL)?;
+    let swizzle = vkformat::in_components(swizzle_of(t.dst_sel).ok_or(name::TEXTURE_DST_SEL)?, native.chan);
     // The resource's mip count (T# MAX_MIP) when it is set, else the view's last level.
     let longest = t.width.max(t.height);
     let levels = if all_levels { 32 - longest.leading_zeros() } else if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
@@ -490,7 +499,7 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
     let linear_pitch = linearpitch::linear_pitch(&t)?;
     let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: if dim == Dim::D3 { depth } else { layers }, linear_pitch };
     let layout = if dim == Dim::D3 { NativeLayout::for_game_3d(&desc) } else { NativeLayout::for_game(&desc) };
-    Ok(TextureSpec { t, format, dim, levels, layers, depth, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
+    Ok(TextureSpec { t, format, chan: native.chan, dim, levels, layers, depth, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
 }
 
 /// The guest memory a T# covers (every slice of its mip chain), or the name of why its extent is not known (the T#

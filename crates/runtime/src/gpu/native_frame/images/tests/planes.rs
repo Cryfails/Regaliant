@@ -185,24 +185,34 @@ fn a_dcc_texture_is_cleared_by_the_code_in_its_own_format() {
     assert!(!dcc_texture_clear(56, 0xC0).2.iter().any(|l| l.contains("writer_unproven")));
 }
 
-/// A mixed code (0x40, 0x80) reads the alpha channel as the last one only when the T# says the surface's swap is not reversed (word 6 bit 22,
-/// RDNA2 ISA Table 45 "Alpha is on MSB"). A reversed one has no clear by that guess: the named refusal, the fill pending. The codes that name no
-/// alpha (0xC0, 0x00) do not depend on the bit (must change nothing).
+/// A mixed code (0x40, 0x80) finds its alpha channel from the T# bit "Alpha is on MSB" (word 6 bit 22, RDNA2 ISA Table 45) and the layout
+/// (Mesa `gfx8_get_dcc_clear_parameters`: the most significant stored channel when the swap is not reversed, else channel 0). A reversed
+/// swap (bit clear) is a proven position, counted by `texture_dcc_clear_reversed_swap`; a layout with one narrow channel whose bit says
+/// the alpha is elsewhere names no channel and is refused by `texture_dcc_alpha_layout_unproven`. The codes that name no alpha (0xC0,
+/// 0x00) do not depend on the bit (must change nothing).
 #[test]
-fn a_dcc_texture_with_a_reversed_swap_is_refused_by_name_and_proven_when_not() {
-    // 56 RGBA8 UNORM, 54 RGB10A2 UINT, 71 RGBA16 float, 14 RG8 UNORM (two channels: the second is the alpha), 60 RGBA8 UINT.
+fn a_dcc_texture_with_a_reversed_swap_has_its_alpha_on_channel_zero() {
+    unsafe {
+        // 56 RGBA8 UNORM, 71 RGBA16 float, 14 RG8 UNORM (two channels), 60 RGBA8 UINT: bit clear, alpha is stored channel 0.
+        assert_eq!(dcc_texture_fill(56, 0, |lo, size| (lo, lo + size), 0x40, false).0 .0.unwrap().float32, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(dcc_texture_fill(56, 0, |lo, size| (lo, lo + size), 0x80, false).0 .0.unwrap().float32, [0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(dcc_texture_fill(71, 0, |lo, size| (lo, lo + size), 0x40, false).0 .0.unwrap().float32, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(dcc_texture_fill(14, 0, |lo, size| (lo, lo + size), 0x40, false).0 .0.unwrap().float32, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(dcc_texture_fill(60, 0, |lo, size| (lo, lo + size), 0x80, false).0 .0.unwrap().uint32, [0, 255, 255, 255]);
+        // The same textures with the bit set (not reversed): the last channel, as before (must change nothing).
+        assert_eq!(dcc_texture_clear(56, 0x40).0.unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(dcc_texture_clear(14, 0x40).0.unwrap().float32, [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(dcc_texture_clear(60, 0x80).0.unwrap().uint32, [255, 255, 255, 0]);
+    }
+    // 2_10_10_10 UINT (54): its narrow channel is the top one, so a reversed swap (alpha on channel 0, a 10 bit colour channel) has no clear.
+    for code in [0x40u8, 0x80] {
+        let (v, held, lines) = dcc_texture_fill(54, 0, |lo, size| (lo, lo + size), code, false).0;
+        assert!(v.is_none() && held, "code {code:#x}");
+        assert!(lines.iter().any(|l| l.contains(metaclear::name::TEXTURE_DCC_ALPHA_LAYOUT_UNPROVEN)), "{lines:?}");
+    }
+    assert_eq!(metaclear::name::TEXTURE_DCC_ALPHA_LAYOUT_UNPROVEN, "texture_dcc_alpha_layout_unproven");
+    // 0xC0 and 0x00 name no alpha: the bit changes nothing.
     for f in [56u32, 54, 71, 14, 60] {
-        for code in [0x40u8, 0x80] {
-            let (v, held, lines) = dcc_texture_fill(f, 0, |lo, size| (lo, lo + size), code, false).0;
-            assert!(v.is_none() && held, "format {f} code {code:#x}: reversed swap, nothing cleared and the fill pending");
-            assert!(lines.iter().any(|l| l.contains(metaclear::name::TEXTURE_DCC_ALPHA_SWAP_UNPROVEN)), "{lines:?}");
-            assert_eq!(metaclear::name::TEXTURE_DCC_ALPHA_SWAP_UNPROVEN, "texture_dcc_alpha_swap_unproven");
-            // The same surface with the bit set: the proven position, the clear is made and the fill taken.
-            let (v, held, lines) = dcc_texture_fill(f, DCC_ALPHA_ON_MSB, |lo, size| (lo, lo + size), code, false).0;
-            assert!(v.is_some() && !held, "format {f} code {code:#x}");
-            assert!(!lines.iter().any(|l| l.contains(metaclear::name::TEXTURE_DCC_ALPHA_SWAP_UNPROVEN)), "{lines:?}");
-        }
-        // 0xC0 and 0x00 name no alpha: the bit changes nothing.
         for code in [0xC0u8, 0x00] {
             let (a, ha, _) = dcc_texture_fill(f, 0, |lo, size| (lo, lo + size), code, false).0;
             let (b, hb, _) = dcc_texture_fill(f, DCC_ALPHA_ON_MSB, |lo, size| (lo, lo + size), code, false).0;
@@ -215,6 +225,82 @@ fn a_dcc_texture_with_a_reversed_swap_is_refused_by_name_and_proven_when_not() {
         let (v, held, lines) = dcc_texture_fill(20, bit, |lo, size| (lo, lo + size), 0x40, false).0;
         assert!(v.is_none() && held);
         assert!(lines.iter().any(|l| l.contains(metaclear::name::TEXTURE_DCC_ALPHA_UNPROVEN)), "{lines:?}");
+    }
+    // The census counts the reversed clears apart: one reversed mixed clear is one in each of the two rows; a bit-set clear only in the first.
+    let count = |extra: u32, code: u8| {
+        let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+        let (width, height) = (3840u32 - 1, 2160u32 - 1);
+        let on = DCC_ENABLE | DCC_PIPE_ALIGNED | extra;
+        let words = [0x0010_0000, (56u32 << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (27 << 20) | (9 << 28), 0, 0, on | (0x80 << 24), 0x0010_ea7f];
+        let s = texture_spec(&words).unwrap();
+        let (lo, size) = texture_dcc_meta(&s).unwrap();
+        census_counts_on();
+        let mut im = NativeImages::new();
+        im.meta.add(lo, lo + size, u32::from_ne_bytes([code; 4]));
+        assert!(im.texture_dcc_clear(&s).is_some());
+        let row = |n: &str| im.census_names().into_iter().find(|(m, _)| *m == n).unwrap().1;
+        (row(name::TEXTURE_DCC_CLEAR_VIEW_FORMAT), row(name::TEXTURE_DCC_CLEAR_REVERSED_SWAP), im.fill_lines.clone())
+    };
+    let (view, rev, lines) = count(0, 0x40);
+    assert_eq!((view, rev), (1, 1));
+    assert!(lines.iter().any(|l| l.contains(name::TEXTURE_DCC_CLEAR_REVERSED_SWAP)), "{lines:?}");
+    assert_eq!((count(DCC_ALPHA_ON_MSB, 0x40).0, count(DCC_ALPHA_ON_MSB, 0x40).1), (1, 0));
+    assert_eq!(count(0, 0xC0).1, 0, "0xC0 names no alpha: not a reversed read");
+    assert_eq!(name::TEXTURE_DCC_CLEAR_REVERSED_SWAP, "texture_dcc_clear_reversed_swap");
+}
+
+/// The T# formats the old table has no Vulkan format for are mapped by the native path when the device offers them (`vkformat`), and a DCC
+/// texture of one is cleared in the Vulkan format's own component order: 4_4_4_4 as A4B4G4R4 (identity) or, on a device without it, as
+/// R4G4B4A4 (reversed); 5_5_5_1 as R5G5B5A1 (reversed); 1_5_5_5 as A1B5G5R5 (identity) or A1R5G5B5; 2_10_10_10 SNORM and SINT as the A2B10G10R10 forms.
+#[test]
+fn the_new_texture_formats_decode_and_clear_in_the_formats_own_order() {
+    use crate::gpu::native_frame::images::tsharp::vkformat::made_up_device;
+    use vk::Format as F;
+    let ff = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR | vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
+    let t = |fmt: u32| texture_spec(&with(1, (fmt << 20) | (3 << 30)));
+    unsafe {
+        // The unlimited device: every candidate offered, the best taken.
+        made_up_device(None);
+        let s = t(135).unwrap();
+        assert_eq!((s.format, s.chan), (F::R5G5B5A1_UNORM_PACK16, [3, 2, 1, 0]));
+        // dst_sel XYZW (stored x y z w) reads components A B G R of the format.
+        assert_eq!((s.swizzle.r, s.swizzle.g, s.swizzle.b, s.swizzle.a), (vk::ComponentSwizzle::A, vk::ComponentSwizzle::B, vk::ComponentSwizzle::G, vk::ComponentSwizzle::R));
+        let s = t(136).unwrap();
+        assert_eq!((s.format, s.chan, s.swizzle.r), (F::A4B4G4R4_UNORM_PACK16, [0, 1, 2, 3], vk::ComponentSwizzle::R));
+        assert_eq!(t(134).unwrap().format, F::A1B5G5R5_UNORM_PACK16_KHR);
+        assert_eq!(t(51).unwrap().format, F::A2B10G10R10_SNORM_PACK32);
+        assert_eq!(t(55).unwrap().format, F::A2B10G10R10_SINT_PACK32);
+        // 10_10_10_2 has no Vulkan format whatever the device offers.
+        for id in [44u32, 45, 48, 49] {
+            assert_eq!(t(id).err(), Some(name::TEXTURE_FORMAT), "id {id}");
+        }
+        // A DCC clear of each: stored order from the rule, component order from the format. 4_4_4_4 with the bit set: alpha is stored channel 3.
+        assert_eq!(dcc_texture_clear(136, 0x40).0.unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+        // 5_5_5_1 (narrow channel 0), bit clear: alpha 1 is stored channel 0, which is the A component of R5G5B5A1.
+        assert_eq!(dcc_texture_fill(135, 0, |lo, size| (lo, lo + size), 0x40, false).0 .0.unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(dcc_texture_fill(135, 0, |lo, size| (lo, lo + size), 0x80, false).0 .0.unwrap().float32, [1.0, 1.0, 1.0, 0.0]);
+        // 5_5_5_1 with the bit set, or 1_5_5_5 with it clear: the layout and the bit disagree, no value.
+        assert!(dcc_texture_clear(135, 0x40).0.is_none());
+        assert!(dcc_texture_fill(134, 0, |lo, size| (lo, lo + size), 0x40, false).0 .0.is_none());
+        assert_eq!(dcc_texture_clear(134, 0x40).0.unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+        // SINT: the signed maximum of 10 bits and 1 for the 2 bit alpha channel's 1.
+        assert_eq!(dcc_texture_clear(55, 0xC0).0.unwrap().int32, [511, 511, 511, 1]);
+
+        // A device that offers only the reversed 4444: the stored alpha (channel 3, the top nibble) is the R component of that format.
+        made_up_device(Some((true, [(F::R4G4B4A4_UNORM_PACK16, ff)].into_iter().collect())));
+        let s = t(136).unwrap();
+        assert_eq!((s.format, s.chan, s.swizzle.r, s.swizzle.a), (F::R4G4B4A4_UNORM_PACK16, [3, 2, 1, 0], vk::ComponentSwizzle::A, vk::ComponentSwizzle::R));
+        assert_eq!(dcc_texture_clear(136, 0x40).0.unwrap().float32, [1.0, 0.0, 0.0, 0.0]);
+        // The others are not offered by that device: the named fallback, never a near format.
+        for id in [51u32, 55, 134, 135] {
+            assert_eq!(t(id).err(), Some(name::TEXTURE_FORMAT_NOT_OFFERED), "id {id}");
+        }
+        // Must change nothing: a format the old table maps asks nothing of the device and keeps the identity order.
+        made_up_device(Some((false, std::collections::HashMap::new())));
+        let s = t(56).unwrap();
+        assert_eq!((s.format, s.chan), (F::R8G8B8A8_UNORM, [0, 1, 2, 3]));
+        assert_eq!(t(50).unwrap().format, F::A2B10G10R10_UNORM_PACK32);
+        made_up_device(None);
     }
 }
 

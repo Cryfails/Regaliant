@@ -37,11 +37,16 @@ pub mod name {
     pub const DCC_CODE_UNKNOWN: &str = "target_dcc_code_unknown";
     /// A "1" code whose alpha is not proven to be channel 3 of a standard swap.
     pub const DCC_ALPHA_UNPROVEN: &str = "target_dcc_alpha_unproven";
-    /// A texture's DCC code 0x40 or 0x80 (colour and alpha differ) on a T# format with no alpha channel the code can name: the
-    /// codes are made for a surface with an alpha channel on the most significant side (Mesa `gfx8_get_dcc_clear_parameters`:
-    /// three channels have no alpha, one channel is colour and alpha at once, so no clear makes a mixed code there), or on 5_5_5_1
-    /// (its one-bit channel is the least significant one, so its last channel is not the alpha an alpha-on-MSB surface has).
+    /// A texture's DCC code 0x40 or 0x80 (colour and alpha differ) on a T# format with no alpha channel the code can name: Mesa
+    /// `gfx8_get_dcc_clear_parameters` (`si_clear.c`) gives a three channel format no alpha (`alpha_channel = -1`, the alpha value
+    /// follows the colour value) and a one channel format one channel that is colour and alpha at once, so no clear makes a mixed code
+    /// on either.
     pub const TEXTURE_DCC_ALPHA_UNPROVEN: &str = "texture_dcc_alpha_unproven";
+    /// A texture's DCC code 0x40 or 0x80 on a layout that has one channel narrower than the others (2_10_10_10, 10_10_10_2, 1_5_5_5,
+    /// 5_5_5_1: Mesa `ac_get_cb_format` names these by `HAS_SIZE`, and the narrow channel is their alpha) when the T# bit "Alpha is on
+    /// MSB" puts the alpha on another channel (`si_clear.c`: the most significant stored channel when the bit is set, else channel 0).
+    /// The two disagree, so no source says which channel the code means.
+    pub const TEXTURE_DCC_ALPHA_LAYOUT_UNPROVEN: &str = "texture_dcc_alpha_layout_unproven";
     /// A texture's nonzero DCC clear code on a T# format no colour target writes: its layout is no `ColorFormat` value of the
     /// register database (a block-compressed layout, 32_32_32, 4_4, 1 and every other layout that is no `ColorFormat` value) or its number kind is a
     /// scaled one (USCALED, SSCALED). No surface of that format was cleared through DCC, so the code has no value there. Only
@@ -51,10 +56,6 @@ pub mod name {
     /// A texture's nonzero DCC clear code on a layout a colour target writes (it is a `ColorFormat` value) whose channels have no
     /// "1" a code can name: 5_9_9_9 (one shared exponent) and the depth and stencil packings 8_24, 24_8 and X24_8_32.
     pub const TEXTURE_DCC_VALUE_UNPROVEN: &str = "texture_dcc_clear_value_unproven";
-    /// A texture's DCC code 0x40 or 0x80 (colour and alpha differ) whose T# says the surface's component swap is reversed (word 6
-    /// bit 22, "Alpha is on MSB", is clear: RDNA2 ISA Table 45): where the alpha channel sits under a reversed swap is not defined by
-    /// the text, so the code has no clear (never one with the alpha on the last channel by guess).
-    pub const TEXTURE_DCC_ALPHA_SWAP_UNPROVEN: &str = "texture_dcc_alpha_swap_unproven";
     /// A texture's DCC code 0x20: the colour is in the writing target's `CB_COLORn_CLEAR_WORD`, which a T# cannot read. AMD's
     /// drivers run a fast-clear eliminate first (Mesa `si_clear.c`: `eliminate_needed` with `GFX8_DCC_CLEAR_REG`), so a texture
     /// that meets this code is invalid input.
@@ -372,12 +373,47 @@ fn view_num(n: rdna::format::Num) -> Option<Num> {
     })
 }
 
+/// The stored channel (index into `rdna::format::Format::bits`: 0 is the least significant bits) that is the one narrower channel of a
+/// four channel layout, if there is exactly one: 2_10_10_10 (3), 10_10_10_2 (0), 1_5_5_5 (3), 5_5_5_1 (0). A layout whose channels all
+/// have one width (8_8_8_8, 16_16_16_16, 4_4_4_4, 32_32_32_32) has none.
+fn narrow_channel(bits: [u32; 4], n: usize) -> Option<usize> {
+    if n != 4 {
+        return None;
+    }
+    let min = *bits.iter().min()?;
+    let mut at = (0..4).filter(|&i| bits[i] == min);
+    let first = at.next()?;
+    (at.next().is_none() && bits.iter().filter(|&&b| b != min).count() == 3).then_some(first)
+}
+
+/// The stored channel a mixed DCC code (0x40, 0x80) calls alpha, for a layout of `n` channels (2 or 4) and the T#'s "Alpha is on MSB" bit.
+///
+/// Mesa `si_clear.c` `gfx8_get_dcc_clear_parameters` (AMD, `alpha_channel`, a stored channel index): three channels have none
+/// (`-1`), otherwise "if alpha is on the MSB: `nr_channels - 1`, otherwise `0`". The bit is `ac_alpha_is_on_msb` (`ac_formats.c`:
+/// false exactly when the format's component swap is SWAP_STD_REV or SWAP_ALT_REV, the reversed ones; `ac_translate_colorswap`),
+/// which the driver puts in T# word 6 bit 22 (RDNA2 ISA Table 45: "Set to 1 if the surface's component swap is not reversed (DCC)").
+/// DST_SEL is the sampling view's mapping only: the DCC code names a stored channel, so the position needs neither the ledger nor the
+/// target (the texture is the first user of the image) nor DST_SEL. The layout is the cross check: a layout with one narrow channel
+/// (`narrow_channel`; `ac_get_cb_format` maps `HAS_SIZE(2, 10, 10, 10)` to COLOR_10_10_10_2 and `HAS_SIZE(10, 10, 10, 2)` to
+/// COLOR_2_10_10_10, the 1 and 5 bit forms likewise) has its alpha there, so a bit that puts the alpha on any other channel names
+/// no channel (`texture_dcc_alpha_layout_unproven`). Cost: a few comparisons once per texture made.
+fn mixed_alpha_channel(bits: [u32; 4], n: usize, alpha_on_msb: bool) -> Result<usize, &'static str> {
+    if n != 2 && n != 4 {
+        return Err(name::TEXTURE_DCC_ALPHA_UNPROVEN);
+    }
+    let alpha = if alpha_on_msb { n - 1 } else { 0 };
+    match narrow_channel(bits, n) {
+        Some(narrow) if narrow != alpha => Err(name::TEXTURE_DCC_ALPHA_LAYOUT_UNPROVEN),
+        _ => Ok(alpha),
+    }
+}
+
 /// The clear a DCC code asks for on a texture whose T# names the gfx10 FORMAT `format`, with no writing target to say its
 /// format or registers (the texture is the first user of the image: a proven fill of its metadata made the clear). `alpha_on_msb`
-/// is the T#'s own word 6 bit 22 (RDNA2 ISA Table 45, "Alpha is on MSB": "Set to 1 if the surface's component swap is not
-/// reversed (DCC)"; the driver sets it for every DCC T#: Mesa `ac_descriptors.c`, `S_00A018_ALPHA_IS_ON_MSB`). The channels come
-/// from the engine's own T# format table (`rdna::format::gfx10`: widths from the least significant bits up, and the number
-/// kind), so every format the T# can name is judged by one rule, not by a hand-picked list.
+/// is the T#'s own word 6 bit 22 (see `mixed_alpha_channel`). The channels come from the engine's own T# format table
+/// (`rdna::format::gfx10`: widths from the least significant bits up, and the number kind), so every format the T# can name is
+/// judged by one rule, not by a hand-picked list. The value is in STORED channel order (index 0 is the least significant channel):
+/// a caller whose Vulkan format holds the channels in another order permutes it (`vkformat::NativeFormat::chan`).
 ///
 /// "1" is the format's own one, read through the T#'s number kind: 1.0 for a normalized, float or sRGB channel, the maximum for an
 /// unsigned and the maximum of size minus one bits for a signed integer channel (Mesa `si_clear.c`,
@@ -391,14 +427,12 @@ fn view_num(n: rdna::format::Num) -> Option<Num> {
 /// * `texture_dcc_clear_value_unproven`: a layout a target writes but whose channels have no "1" a code names (`NO_ONE_LAYOUTS`).
 /// * `texture_dcc_register_clear_unread`: code 0x20, the colour is in the writing target's `CB_COLORn_CLEAR_WORD`, which a T# cannot read.
 /// * `texture_dcc_alpha_unproven`: a mixed code (0x40, 0x80) on a format with one channel (colour and alpha are the one channel) or
-///   three (no alpha), or on 5_5_5_1 (its one-bit channel is the least significant one, which is not the alpha-on-MSB layout).
-/// * `texture_dcc_alpha_swap_unproven`: a mixed code on a format with a possible alpha when the T# says the surface's component
-///   swap is reversed (`alpha_on_msb` clear): the alpha channel's position under a reversed swap is not defined by the ISA text,
-///   so no clear is made rather than one with the alpha on the wrong channel.
+///   three (no alpha).
+/// * `texture_dcc_alpha_layout_unproven`: a mixed code on a layout with one narrow channel when the bit puts the alpha elsewhere.
 ///
-/// Mixed codes name the alpha channel as Mesa's writer does: the last channel of a format with two or four channels
-/// (`alpha_channel = nr_channels - 1` when alpha is on the most significant side, which `alpha_on_msb` states). All ones (0xC0) names
-/// no channel and is independent of the swap. Code 0x00 is zero in every format (the same value `dcc_clear` gives a target).
+/// A mixed code names its alpha channel by `mixed_alpha_channel`: the most significant stored channel when the swap is not reversed,
+/// channel 0 when it is. All ones (0xC0) names no channel and is independent of the swap. Code 0x00 is zero in every format (the
+/// same value `dcc_clear` gives a target).
 /// Cost: none per frame; one table lookup and a few comparisons once when the image is made.
 pub fn dcc_clear_view(code: DccCode, format: u16, alpha_on_msb: bool) -> Result<vk::ClearColorValue, &'static str> {
     let info = rdna::format::gfx10(format);
@@ -424,13 +458,7 @@ pub fn dcc_clear_view(code: DccCode, format: u16, alpha_on_msb: bool) -> Result<
     let one: [bool; 4] = match code {
         DccCode::C1111 => [true; 4],
         _ => {
-            if (n != 2 && n != 4) || layout == "5_5_5_1" {
-                return Err(name::TEXTURE_DCC_ALPHA_UNPROVEN);
-            }
-            if !alpha_on_msb {
-                return Err(name::TEXTURE_DCC_ALPHA_SWAP_UNPROVEN);
-            }
-            let alpha = n - 1;
+            let alpha = mixed_alpha_channel(bits, n, alpha_on_msb)?;
             let mixed = code == DccCode::C0001;
             std::array::from_fn(|i| if i == alpha { mixed } else { !mixed })
         }
@@ -440,6 +468,17 @@ pub fn dcc_clear_view(code: DccCode, format: u16, alpha_on_msb: bool) -> Result<
         Num::Uint => vk::ClearColorValue { uint32: std::array::from_fn(|i| if i < n && one[i] { if bits[i] >= 32 { u32::MAX } else { (1u32 << bits[i]) - 1 } } else { 0 }) },
         Num::Sint => vk::ClearColorValue { int32: std::array::from_fn(|i| if i < n && one[i] { if bits[i] >= 32 { i32::MAX } else { (1i32 << (bits[i] - 1)) - 1 } } else { 0 }) },
     })
+}
+
+/// A clear value in stored channel order, in the component order of the Vulkan format that holds the channels: `chan[i]` is the Vulkan
+/// component (0 R, 1 G, 2 B, 3 A) of stored channel `i`. The four lanes are moved as 32 bit words, so every number kind keeps its bits.
+pub fn clear_in_components(v: vk::ClearColorValue, chan: [u8; 4]) -> vk::ClearColorValue {
+    let stored = unsafe { v.uint32 };
+    let mut out = [0u32; 4];
+    for i in 0..4 {
+        out[chan[i] as usize & 3] = stored[i];
+    }
+    vk::ClearColorValue { uint32: out }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -755,7 +794,7 @@ mod tests {
     fn every_t_sharp_format_is_judged_by_one_rule() {
         use rdna::format::{gfx10, Num as N};
         let ones = [DccCode::C0001, DccCode::C1110, DccCode::C1111];
-        let (mut valued, mut layouts) = (0, std::collections::BTreeSet::new());
+        let (mut valued, mut layouts, mut mixed) = (0, std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
         for fid in 0u16..256 {
             let Some(f) = gfx10(fid) else {
                 // No such format: a nonzero code has no value (the zero code is zero in any bytes).
@@ -768,39 +807,55 @@ mod tests {
             let scaled = matches!(f.num, N::Uscaled | N::Sscaled);
             let writable = !f.block && COLOR_LAYOUTS.contains(&layout);
             for c in ones {
-                let got = dcc_clear_view(c, fid, true);
-                if !writable || scaled {
-                    assert_eq!(got.err(), Some(name::TEXTURE_DCC_FORMAT_UNPROVEN), "{} {c:?}", f.name);
-                } else if NO_ONE_LAYOUTS.contains(&layout) {
-                    assert_eq!(got.err(), Some(name::TEXTURE_DCC_VALUE_UNPROVEN), "{} {c:?}", f.name);
-                } else if c != DccCode::C1111 && (f.components() != 2 && f.components() != 4 || layout == "5_5_5_1") {
-                    assert_eq!(got.err(), Some(name::TEXTURE_DCC_ALPHA_UNPROVEN), "{} {c:?}", f.name);
-                } else {
-                    let v = got.unwrap_or_else(|e| panic!("{} {c:?}: {e}", f.name));
-                    // Read back the channels by number kind: a channel is the format's one or zero.
+                for bit in [true, false] {
+                    let got = dcc_clear_view(c, fid, bit);
+                    // The alpha channel a mixed code means, from the source table written out by layout (not by the rule's own helper): Mesa
+                    // `ac_get_cb_format` (`HAS_SIZE`) names the narrow layouts; `gfx8_get_dcc_clear_parameters` puts the alpha on the most
+                    // significant stored channel when the swap is not reversed, else channel 0.
                     let n = f.components();
-                    for i in 0..4 {
-                        let want_one = i < n && match c { DccCode::C1111 => true, DccCode::C0001 => i == n - 1, _ => i != n - 1 };
-                        let w = u32::from(f.bits[i]);
-                        unsafe {
-                            match f.num {
-                                N::Uint => assert_eq!(v.uint32[i], if want_one { if w >= 32 { u32::MAX } else { (1 << w) - 1 } } else { 0 }, "{} ch{i}", f.name),
-                                N::Sint => assert_eq!(v.int32[i], if want_one { if w >= 32 { i32::MAX } else { (1 << (w - 1)) - 1 } } else { 0 }, "{} ch{i}", f.name),
-                                _ => assert_eq!(v.float32[i], if want_one { 1.0 } else { 0.0 }, "{} ch{i}", f.name),
+                    let alpha: Result<usize, &str> = match layout {
+                        "2_10_10_10" | "1_5_5_5" => if bit { Ok(3) } else { Err(name::TEXTURE_DCC_ALPHA_LAYOUT_UNPROVEN) },
+                        "10_10_10_2" | "5_5_5_1" => if bit { Err(name::TEXTURE_DCC_ALPHA_LAYOUT_UNPROVEN) } else { Ok(0) },
+                        _ => Ok(if bit { n.max(1) - 1 } else { 0 }),
+                    };
+                    if !writable || scaled {
+                        assert_eq!(got.err(), Some(name::TEXTURE_DCC_FORMAT_UNPROVEN), "{} {c:?}", f.name);
+                    } else if NO_ONE_LAYOUTS.contains(&layout) {
+                        assert_eq!(got.err(), Some(name::TEXTURE_DCC_VALUE_UNPROVEN), "{} {c:?}", f.name);
+                    } else if c != DccCode::C1111 && n != 2 && n != 4 {
+                        assert_eq!(got.err(), Some(name::TEXTURE_DCC_ALPHA_UNPROVEN), "{} {c:?}", f.name);
+                    } else if c != DccCode::C1111 && alpha.is_err() {
+                        assert_eq!(got.err(), alpha.err(), "{} {c:?} bit {bit}", f.name);
+                    } else {
+                        let v = got.unwrap_or_else(|e| panic!("{} {c:?} bit {bit}: {e}", f.name));
+                        // Read back the channels by number kind: a channel is the format's one or zero.
+                        let a = alpha.unwrap_or(0);
+                        for i in 0..4 {
+                            let want_one = i < n && match c { DccCode::C1111 => true, DccCode::C0001 => i == a, _ => i != a };
+                            let w = u32::from(f.bits[i]);
+                            unsafe {
+                                match f.num {
+                                    N::Uint => assert_eq!(v.uint32[i], if want_one { if w >= 32 { u32::MAX } else { (1 << w) - 1 } } else { 0 }, "{} ch{i}", f.name),
+                                    N::Sint => assert_eq!(v.int32[i], if want_one { if w >= 32 { i32::MAX } else { (1 << (w - 1)) - 1 } } else { 0 }, "{} ch{i}", f.name),
+                                    _ => assert_eq!(v.float32[i], if want_one { 1.0 } else { 0.0 }, "{} ch{i}", f.name),
+                                }
                             }
                         }
+                        valued += 1;
+                        layouts.insert(layout);
+                        if c != DccCode::C1111 {
+                            mixed.insert((layout, bit));
+                        }
                     }
-                    valued += 1;
-                    layouts.insert(layout);
-                }
-                // The reversed swap: a mixed code with a possible alpha is refused by name; 0xC0 does not depend on the swap.
-                let rev = dcc_clear_view(c, fid, false);
-                if got.is_ok() && c != DccCode::C1111 {
-                    assert_eq!(rev.err(), Some(name::TEXTURE_DCC_ALPHA_SWAP_UNPROVEN), "{} {c:?}", f.name);
-                } else {
-                    assert_eq!(rev.err(), got.err(), "{} {c:?}", f.name);
                 }
             }
+        }
+        // Both alpha positions are reached for every layout that can have one, and the four narrow layouts have exactly their own.
+        for l in ["8_8", "16_16", "32_32", "8_8_8_8", "16_16_16_16", "32_32_32_32", "4_4_4_4"] {
+            assert!(mixed.contains(&(l, true)) && mixed.contains(&(l, false)), "layout {l}");
+        }
+        for (l, bit) in [("2_10_10_10", true), ("1_5_5_5", true), ("10_10_10_2", false), ("5_5_5_1", false)] {
+            assert!(mixed.contains(&(l, bit)) && !mixed.contains(&(l, !bit)), "layout {l}");
         }
         // Every colour layout the register database names that has a one is reached: 4444, 5551 (1_5_5_5), 565, the X-variants of
         // 2_10_10_10 and 10_10_10_2, and every 8, 16 and 32 bit form of one to four channels the T# table has.
@@ -819,6 +874,66 @@ mod tests {
                 let z = dcc_clear_view(DccCode::C0000, fid, sw).unwrap();
                 unsafe { if int { assert_eq!(z.uint32, [0; 4]) } else { assert_eq!(z.float32, [0.0; 4]) } }
             }
+        }
+    }
+
+    /// The alpha channel of a mixed code by layout and swap bit (Mesa `gfx8_get_dcc_clear_parameters`, `ac_alpha_is_on_msb`, `ac_get_cb_format`):
+    /// the narrow channel of the four layouts that have one, whichever stored end it is on, and for a layout of equal channels the
+    /// most significant one when the bit is set and channel 0 when it is clear. 10_10_10_2 and 2_10_10_10 both have a case.
+    #[test]
+    fn the_mixed_codes_alpha_is_the_layouts_narrow_channel_or_the_swap_bits_end() {
+        let f = |c, id, bit| dcc_clear_view(c, id, bit);
+        unsafe {
+            // 2_10_10_10 (ids 50 UNORM, 54 UINT): alpha is the 2 bit channel on top (stored channel 3), bit set.
+            assert_eq!(f(DccCode::C0001, 50, true).unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+            assert_eq!(f(DccCode::C1110, 54, true).unwrap().uint32, [1023, 1023, 1023, 0]);
+            assert_eq!(f(DccCode::C0001, 54, true).unwrap().uint32, [0, 0, 0, 3]);
+            // 10_10_10_2 (44 UNORM, 48 UINT): the 2 bit channel is the least significant (stored channel 0), the swap is reversed.
+            assert_eq!(f(DccCode::C0001, 44, false).unwrap().float32, [1.0, 0.0, 0.0, 0.0]);
+            assert_eq!(f(DccCode::C0001, 48, false).unwrap().uint32, [3, 0, 0, 0]);
+            assert_eq!(f(DccCode::C1110, 48, false).unwrap().uint32, [0, 1023, 1023, 1023]);
+            // 1_5_5_5 (134, alpha on top) and 5_5_5_1 (135, alpha at the bottom).
+            assert_eq!(f(DccCode::C0001, 134, true).unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+            assert_eq!(f(DccCode::C0001, 135, false).unwrap().float32, [1.0, 0.0, 0.0, 0.0]);
+            // 4_4_4_4 (136), 8_8_8_8 (56) and 8_8 (14) have equal channels: the bit decides the end.
+            for id in [136u16, 56] {
+                assert_eq!(f(DccCode::C0001, id, true).unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+                assert_eq!(f(DccCode::C0001, id, false).unwrap().float32, [1.0, 0.0, 0.0, 0.0]);
+                assert_eq!(f(DccCode::C1110, id, false).unwrap().float32, [0.0, 1.0, 1.0, 1.0]);
+            }
+            assert_eq!(f(DccCode::C0001, 14, false).unwrap().float32, [1.0, 0.0, 0.0, 0.0]);
+            assert_eq!(f(DccCode::C0001, 14, true).unwrap().float32, [0.0, 1.0, 0.0, 0.0]);
+            assert_eq!(f(DccCode::C1110, 69, false).unwrap().uint32, [0, 0xFFFF, 0xFFFF, 0xFFFF]);
+        }
+        // A bit that puts the alpha on a channel the layout says is colour names no channel: refused by its own name, never a value.
+        for (id, bit) in [(50u16, false), (54, false), (134, false), (44, true), (48, true), (135, true)] {
+            for c in [DccCode::C0001, DccCode::C1110] {
+                assert_eq!(f(c, id, bit).err(), Some(name::TEXTURE_DCC_ALPHA_LAYOUT_UNPROVEN), "id {id} bit {bit}");
+            }
+            // 0xC0 and 0x00 name no channel: the bit changes nothing (must change nothing).
+            assert!(f(DccCode::C1111, id, bit).is_ok() && f(DccCode::C0000, id, bit).is_ok(), "id {id}");
+        }
+        // One and three channel formats keep their refusal for either bit.
+        for bit in [true, false] {
+            for id in [20u16, 1, 36, 133] {
+                assert_eq!(f(DccCode::C0001, id, bit).err(), Some(name::TEXTURE_DCC_ALPHA_UNPROVEN), "id {id}");
+            }
+        }
+    }
+
+    /// The clear value is in stored channel order; a Vulkan format that holds the channels in another order takes it through `chan`
+    /// (stored channel i goes to component chan[i]). The identity changes nothing; every number kind keeps its bits.
+    #[test]
+    fn a_clear_value_follows_the_vulkan_formats_component_order() {
+        unsafe {
+            let v = vk::ClearColorValue { float32: [1.0, 0.0, 0.5, 0.25] };
+            assert_eq!(clear_in_components(v, [0, 1, 2, 3]).float32, [1.0, 0.0, 0.5, 0.25]);
+            assert_eq!(clear_in_components(v, [3, 2, 1, 0]).float32, [0.25, 0.5, 0.0, 1.0]);
+            assert_eq!(clear_in_components(v, [2, 1, 0, 3]).float32, [0.5, 0.0, 1.0, 0.25]);
+            let u = vk::ClearColorValue { uint32: [3, 0, 0, 0] };
+            assert_eq!(clear_in_components(u, [3, 2, 1, 0]).uint32, [0, 0, 0, 3]);
+            let i = vk::ClearColorValue { int32: [-1, 2, 3, i32::MIN] };
+            assert_eq!(clear_in_components(i, [3, 2, 1, 0]).int32, [i32::MIN, 3, 2, -1]);
         }
     }
 

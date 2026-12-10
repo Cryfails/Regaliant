@@ -790,13 +790,18 @@ impl NativeImages {
                     if code == metaclear::DccCode::C0000 {
                         self.fill_line(format!("{head} cleared to zero"));
                     } else {
-                        // The code's "1" is read in the T#'s own format (`metaclear::dcc_clear_view`): counted for the census only.
+                        // The code's "1" is read in the T#'s own format (`metaclear::dcc_clear_view`): counted for the census only. A mixed code
+                        // whose swap bit is clear took its alpha from stored channel 0 (`metaclear::mixed_alpha_channel`): counted apart.
+                        let reversed = t.raw[6] & DCC_ALPHA_ON_MSB == 0 && !matches!(code, metaclear::DccCode::C1111);
                         if self.counts.on() {
                             self.dcc_view_clears += 1;
+                            self.dcc_reversed_clears += u64::from(reversed);
                         }
-                        self.fill_line(format!("{head} cleared to code {:#04x} in the T# format ({})", f.word & 0xFF, name::TEXTURE_DCC_CLEAR_VIEW_FORMAT));
+                        let how = if reversed { format!("{}; {}: alpha on channel 0 of a reversed swap", name::TEXTURE_DCC_CLEAR_VIEW_FORMAT, name::TEXTURE_DCC_CLEAR_REVERSED_SWAP) } else { name::TEXTURE_DCC_CLEAR_VIEW_FORMAT.to_string() };
+                        self.fill_line(format!("{head} cleared to code {:#04x} in the T# format ({how})", f.word & 0xFF));
                     }
-                    Some(value)
+                    // The value is in the T#'s stored channel order; the image's Vulkan format may hold the channels in another (`vkformat`).
+                    Some(if s.chan == vkformat::IDENTITY_CHAN { value } else { metaclear::clear_in_components(value, s.chan) })
                 }
                 Err(why) => {
                     self.fill_line(format!("{head} not cleared ({why})"));

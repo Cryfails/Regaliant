@@ -110,6 +110,10 @@ pub mod name {
     pub const TEXTURE_3D_MIPS: &str = "texture_3d_mips_unmodeled";
     /// The T# format has no Vulkan format here.
     pub const TEXTURE_FORMAT: &str = "texture_format_unmapped";
+    /// The T# format has a Vulkan format (`images/vkformat.rs`) but the device reports none of its candidates with the features a sampled
+    /// texture needs (sampled, transfer source and destination, linear filtering for a non-integer one): the named fallback of a
+    /// format the device does not offer. The T# is a hole; no near format is made.
+    pub const TEXTURE_FORMAT_NOT_OFFERED: &str = "texture_format_not_offered";
     /// A swizzle selector the view cannot express (not 0, 1, 4 to 7).
     pub const TEXTURE_DST_SEL: &str = "texture_dst_sel_unmapped";
     /// The base or last level is outside the resource's mip chain, or the chain is longer than the size allows.
@@ -209,6 +213,9 @@ pub mod name {
     /// code is read in. The code 0x20 (the colour is in the writing target's clear registers, which a T# cannot read) is
     /// `metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD`.
     pub const TEXTURE_DCC_CLEAR_VIEW_FORMAT: &str = "texture_dcc_clear_view_format";
+    /// Census count, never a refusal (`cgimgdcctex3`): the part of `TEXTURE_DCC_CLEAR_VIEW_FORMAT` whose mixed code (0x40, 0x80) was read with the
+    /// T#'s "Alpha is on MSB" bit clear (a reversed component swap), where the alpha is stored channel 0 (`metaclear::dcc_clear_view`).
+    pub const TEXTURE_DCC_CLEAR_REVERSED_SWAP: &str = "texture_dcc_clear_reversed_swap";
     /// The save holds texels read back from the old core's GPU image at this base, and they are not native's own image spec
     /// (format, size, layers, levels): the save's refusal of the GPU-written contents stands.
     pub const GPU_IMAGE_SAVED_SPEC_DIFFERS: &str = "gpu_image_saved_spec_differs";
@@ -613,6 +620,8 @@ pub struct NativeImages {
     float_left: BTreeSet<u64>,
     /// The frame's census count of the DCC textures cleared by a nonzero code in the T#'s own format (`name::TEXTURE_DCC_CLEAR_VIEW_FORMAT`): counted only when the census tool asked.
     dcc_view_clears: u64,
+    /// The part of `dcc_view_clears` whose mixed code was read with the swap bit clear (`name::TEXTURE_DCC_CLEAR_REVERSED_SWAP`).
+    dcc_reversed_clears: u64,
     /// The frame's DCC textures whose metadata a fill covers in part only (`name::TEXTURE_DCC_FILL_PARTIAL`), by the first byte of the metadata range:
     /// the census count is the number of ranges, so a texture met by several draws counts once. Kept only when the census tool asked.
     dcc_partial: BTreeSet<u64>,
@@ -899,7 +908,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), dcc_view_clears: 0, dcc_partial: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
     }
 
 
@@ -1457,6 +1466,7 @@ impl ImageStore for NativeImages {
             (name::NOTED_T_USES, self.rl_uses[1].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.float_left.len() as u64),
             (name::TEXTURE_DCC_CLEAR_VIEW_FORMAT, self.dcc_view_clears),
+            (name::TEXTURE_DCC_CLEAR_REVERSED_SWAP, self.dcc_reversed_clears),
             (name::TEXTURE_DCC_FILL_PARTIAL, self.dcc_partial.len() as u64),
         ]
     }
@@ -1827,6 +1837,7 @@ impl ImageStore for NativeImages {
         self.counts.new_frame();
         self.rl_uses = Default::default();
         self.dcc_view_clears = 0;
+        self.dcc_reversed_clears = 0;
         self.dcc_partial.clear();
         self.rl_cmds.get_mut().clear();
         self.float_left.clear();

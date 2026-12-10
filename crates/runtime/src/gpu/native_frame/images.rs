@@ -775,6 +775,9 @@ struct Plan {
     stencil_hole: bool,
     /// The guest base of the stencil plane when `stencil_hole` is set (the base the saved stencil texels lie at), else 0.
     stencil_base: u64,
+    /// A depth target's stencil plane in the game's memory: its guest base and DB_STENCIL_INFO swizzle mode (one byte a texel, `levels` 1, `layers` as the image's), set
+    /// whether or not its contents are a hole. The sparse path (`sparse::attempt`) follows the plane's own residency; None where the target names no plane of its own.
+    stencil_plane: Option<(u64, u32)>,
     /// A texture T#'s view interval: only those levels are read and uploaded. None: every level.
     view: Option<ViewFill>,
     /// The DCC start hole was not set because the saved texels of the old core's image fit this plan whole (a colour

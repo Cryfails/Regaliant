@@ -23,6 +23,12 @@
 //!   block edge. The tiles of a level are in row-major order (`NativeLayout::offset`: `block_base`). Any other combination keeps the level as
 //!   its unit.
 //!
+//! Other aspects (piece prtb8ds): `vkGetImageSparseMemoryRequirements` has one entry for each aspect the device separates. The first entry's units are the
+//! above. A depth image's stencil plane lies in memory of its own (one byte a texel): under an entry of its own it has units of its own over its own layout
+//! (`Part::Stencil`, `Part::StencilTail`, [`units_of_planes`]); under one shared depth and stencil entry a block holds both aspects, so a part is resident
+//! only when both planes' bytes are. The metadata aspect has no guest bytes: "All metadata is reported in the mip tail region of the metadata aspect" and
+//! "All metadata must be bound prior to device use of the sparse image", so its parts ([`meta_parts`]) are resident from the image's creation.
+//!
 //! Per-frame cost: none (a creation-time walk, once per image: one binary search over the spans for a layer, and for a layer the spans cut, one
 //! per unit of it). Draws and dispatches never run this.
 
@@ -118,13 +124,17 @@ fn state_of(spans: &[(u64, u64)], at: u64, ranges: &[(u64, u64)]) -> Option<Resi
 ///
 /// Cost: one binary search over `spans` for each layer; a layer wholly mapped or wholly unmapped needs no more; a cut layer one per unit.
 pub fn units_of(layout: &NativeLayout, base: u64, layers: u32, levels: u32, spans: &[(u64, u64)], fs: &FormatSparse) -> Result<Vec<(Part, Residency)>, &'static str> {
+    units_of_with(layout, base, layers, levels, spans, fs, block_mode(layout, fs))
+}
+
+/// [`units_of`] with the unit kind given: `blocks` true forms a unit per 64 KiB block of a level ([`block_mode`]), false makes every level one unit.
+pub fn units_of_with(layout: &NativeLayout, base: u64, layers: u32, levels: u32, spans: &[(u64, u64)], fs: &FormatSparse, blocks: bool) -> Result<Vec<(Part, Residency)>, &'static str> {
     let mut out: Vec<(Part, Residency)> = Vec::new();
     if layers == 0 || levels == 0 {
         return Ok(out);
     }
     let tf = tail_first(fs, levels);
     let tail = if tf < levels { Some(tail_ranges(layout, tf, levels).ok_or(name::PRT_BIND_GRANULARITY)?) } else { None };
-    let blocks = block_mode(layout, fs);
     let mut tails: Vec<Residency> = Vec::new();
     for layer in 0..layers {
         let at = base + layer as u64 * layout.slice_size;
@@ -204,14 +214,18 @@ pub fn guest_extent(layout: &NativeLayout, base: u64, levels: u32, fs: &FormatSp
             let at = base + u64::from(t.layer) * layout.slice_size;
             Some((at + ranges.first()?.0, at + ranges.last()?.1))
         }
+        // The stencil aspect's parts lie in the stencil plane's own layout (`ImagePlanes::extent`); the metadata aspect has no guest bytes at all.
+        Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_) => None,
     }
 }
 
 /// The levels the part `part` holds, as `(first, last)`: a level for a unit, the levels from the tail's first for a tail.
 pub fn part_levels(fs: &FormatSparse, levels: u32, part: Part) -> (u32, u32) {
     match part {
-        Part::Unit(u) => (u.level, u.level),
-        Part::Tail(_) => (tail_first(fs, levels), levels.saturating_sub(1)),
+        Part::Unit(u) | Part::Stencil(u) => (u.level, u.level),
+        Part::Tail(_) | Part::StencilTail(_) => (tail_first(fs, levels), levels.saturating_sub(1)),
+        // The metadata aspect holds no level of the image.
+        Part::Meta(_) => (0, 0),
     }
 }
 
@@ -240,6 +254,8 @@ impl LevelMask {
                         bits[at(u.layer, u.level)] = true;
                     }
                 }
+                // The other aspects' parts hold no level of the colour or depth upload.
+                Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_) => {}
                 Part::Tail(t) => {
                     let from = if fs.single_miptail() { 0 } else { t.layer };
                     let to = if fs.single_miptail() { layers } else { (t.layer + 1).min(layers) };
@@ -288,6 +304,10 @@ pub enum Place {
     Blocks { mip_level: u32, array_layer: u32, offset: [u32; 2], extent: [u32; 2], bytes: u64 },
     /// The mip tail (`VkSparseImageOpaqueMemoryBind`): `resource_offset` (`FormatSparse::tail_offset_of`) and `bytes` (`imageMipTailSize`).
     Opaque { resource_offset: u64, bytes: u64 },
+    /// The metadata aspect's mip tail region: an opaque bind with `VK_SPARSE_MEMORY_BIND_METADATA_BIT` ("the application must use the
+    /// VK_SPARSE_MEMORY_BIND_METADATA_BIT in the VkSparseMemoryBind::flags field when binding memory" for the metadata aspect), at the metadata
+    /// entry's `imageMipTailOffset` and `imageMipTailSize`.
+    Meta { resource_offset: u64, bytes: u64 },
 }
 
 /// Where `part` goes, for `fs`, `geom` (the layout's levels), `block_bytes` (the sparse block size in bytes) and `compressed` (the layout's elements are
@@ -296,6 +316,8 @@ pub fn place_of(part: Part, fs: &FormatSparse, geom: &[LevelGeom], block_bytes: 
     let tex = if compressed { 4u32 } else { 1u32 };
     match part {
         Part::Tail(t) => Some(Place::Opaque { resource_offset: fs.tail_offset_of(t.layer)?, bytes: fs.tail_size }),
+        // Another aspect's parts are placed by `place_of_in`.
+        Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_) => None,
         Part::Unit(u) => {
             let g = geom.get(u.level as usize)?;
             let (gx, gy) = (fs.granularity[0].max(1), fs.granularity[1].max(1));
@@ -318,11 +340,131 @@ pub fn place_of(part: Part, fs: &FormatSparse, geom: &[LevelGeom], block_bytes: 
     }
 }
 
+/// The geometry of the stencil aspect's own entry (a device that reports depth and stencil as two entries): its requirements and the stencil plane's levels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaneGeom {
+    /// `VkImageAspectFlags` raw bits of the entry's `aspectMask` (STENCIL).
+    pub aspect: u32,
+    pub fs: FormatSparse,
+    /// The stencil plane's levels (`LevelGeom::of` its layout): one byte a texel, never block compressed.
+    pub levels: Vec<LevelGeom>,
+    /// The stencil plane's 64 KiB tiles are this entry's blocks (`block_mode` of the stencil layout).
+    pub block_mode: bool,
+}
+
+/// What an image's requirements hold besides its first entry: the stencil aspect's own entry and the metadata aspect's mip tail. Both None for the
+/// image of one entry (a colour or a depth-only image, or depth and stencil under one shared entry).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Aspects {
+    pub stencil: Option<PlaneGeom>,
+    /// The metadata entry (`VK_IMAGE_ASPECT_METADATA_BIT`): its tail is the metadata, all of it ("All metadata is reported in the mip tail region of the metadata aspect").
+    pub meta: Option<FormatSparse>,
+}
+
+/// [`place_of`] for every kind of part: the first entry's parts as `place_of`, the stencil entry's parts by its own requirements and levels (a block is
+/// one byte a texel, never `compressed`), the metadata region as an opaque range of its own entry. None for a part the image does not have (no stencil
+/// entry, no metadata), outside the image, or whose tail offset overflows.
+pub fn place_of_in(part: Part, fs: &FormatSparse, geom: &[LevelGeom], block_bytes: u64, compressed: bool, block_mode: bool, extra: &Aspects) -> Option<Place> {
+    match part {
+        Part::Unit(_) | Part::Tail(_) => place_of(part, fs, geom, block_bytes, compressed, block_mode),
+        Part::Stencil(u) => {
+            let s = extra.stencil.as_ref()?;
+            place_of(Part::Unit(u), &s.fs, &s.levels, block_bytes, false, s.block_mode)
+        }
+        Part::StencilTail(t) => {
+            let s = extra.stencil.as_ref()?;
+            place_of(Part::Tail(t), &s.fs, &s.levels, block_bytes, false, s.block_mode)
+        }
+        Part::Meta(t) => {
+            let m = extra.meta.as_ref()?;
+            Some(Place::Meta { resource_offset: m.tail_offset_of(t.layer)?, bytes: m.tail_size })
+        }
+    }
+}
+
+/// The stencil plane's guest side for the units of a depth and stencil image: where its bytes lie and what the device reports for them.
+#[derive(Clone, Copy)]
+pub struct StencilIn<'a> {
+    /// The stencil plane's layout (one byte a texel, `levels` 1) and guest base.
+    pub layout: &'a NativeLayout,
+    pub base: u64,
+    /// The stencil aspect's own entry; None when the device reports depth and stencil as one shared entry (one block holds both aspects).
+    pub split: Option<&'a FormatSparse>,
+}
+
+/// The parts of the metadata aspect: one region with SINGLE_MIPTAIL (`layer` 0), else one per array layer (`imageMipTailStride`). Never part of the game's map:
+/// "All metadata must be bound prior to device use of the sparse image", so each is resident from the image's creation to its release.
+pub fn meta_parts(meta: &FormatSparse, layers: u32) -> Vec<Part> {
+    if meta.tail_size == 0 {
+        return Vec::new();
+    }
+    if meta.single_miptail() {
+        return vec![Part::Meta(Tail { layer: 0 })];
+    }
+    (0..layers).map(|layer| Part::Meta(Tail { layer })).collect()
+}
+
+/// [`units_of`] for an image whose requirements have more than one entry. The first entry's units are `units_of` over the image's layout. The stencil
+/// aspect, when the image has a stencil plane:
+/// - Under its own entry (`split`): its units are `units_of` over the stencil plane's layout (`Part::Stencil`, `Part::StencilTail`).
+/// - Under one shared entry: a block holds both aspects, so a part is resident only when its bytes in both planes are, and non-resident only when they
+///   are in both; the stencil plane is read by level (`units_of_with` without blocks) and a part whose two planes differ is `prt_bind_granularity`
+///   (the entry's `aspectMask` names both aspects, so one bind of a block gives memory to both and cannot give it to one only).
+///
+/// The metadata aspect, when `meta` is given: its parts, resident ([`meta_parts`]). `spans` holds the non-resident spans of every plane, sorted and disjoint
+/// (the planes are disjoint memory). Cost: `units_of` once per plane, one linear merge for a shared entry.
+pub fn units_of_planes(
+    layout: &NativeLayout,
+    base: u64,
+    layers: u32,
+    levels: u32,
+    spans: &[(u64, u64)],
+    fs: &FormatSparse,
+    stencil: Option<StencilIn<'_>>,
+    meta: Option<&FormatSparse>,
+) -> Result<Vec<(Part, Residency)>, &'static str> {
+    let mut out = units_of(layout, base, layers, levels, spans, fs)?;
+    if let Some(s) = stencil {
+        match s.split {
+            Some(sfs) => {
+                for (p, r) in units_of(s.layout, s.base, layers, levels, spans, sfs)? {
+                    out.push((
+                        match p {
+                            Part::Unit(u) => Part::Stencil(u),
+                            Part::Tail(t) => Part::StencilTail(t),
+                            other => other,
+                        },
+                        r,
+                    ));
+                }
+            }
+            None => {
+                let st = units_of_with(s.layout, s.base, layers, levels, spans, fs, false)?;
+                for (p, r) in &out {
+                    // The stencil plane's state of the same level of the same layer (or the same tail).
+                    let key = match p {
+                        Part::Unit(u) => Part::Unit(Unit { block: None, ..*u }),
+                        other => *other,
+                    };
+                    match st.iter().find(|(q, _)| *q == key) {
+                        Some((_, sr)) if sr == r => {}
+                        _ => return Err(name::PRT_BIND_GRANULARITY),
+                    }
+                }
+            }
+        }
+    }
+    if let Some(m) = meta {
+        out.extend(meta_parts(m, layers).into_iter().map(|p| (p, Residency::Resident)));
+    }
+    Ok(out)
+}
+
 impl Place {
     /// The memory the bind takes.
     pub fn bytes(&self) -> u64 {
         match self {
-            Place::Blocks { bytes, .. } | Place::Opaque { bytes, .. } => *bytes,
+            Place::Blocks { bytes, .. } | Place::Opaque { bytes, .. } | Place::Meta { bytes, .. } => *bytes,
         }
     }
 }
@@ -378,6 +520,7 @@ mod tests {
             let layer = match p {
                 Part::Unit(x) => x.layer,
                 Part::Tail(t) => t.layer,
+                other => panic!("{other:?}"),
             };
             assert_eq!(*r == Residency::Resident, layer < 24, "{p:?}");
         }
@@ -399,6 +542,7 @@ mod tests {
             .map(|x| match x.0 {
                 Part::Unit(v) => v.layer,
                 Part::Tail(t) => t.layer,
+                other => panic!("{other:?}"),
             })
             .collect();
         assert_eq!(non, (134..256).filter(|x| !(136..138).contains(x)).collect());
@@ -579,5 +723,153 @@ mod tests {
         assert_eq!(tail_first(&fs([64, 64], NONE, 3, 0x1_0000, 0), 11), 3);
         assert_eq!(tail_first(&fs([64, 64], NONE, 3, 0, 0), 11), 11, "a tail of no bytes is no tail");
         assert_eq!(tail_first(&fs([64, 64], NONE, 11, 0x1_0000, 0), 11), 11);
+    }
+}
+
+/// The stencil and metadata aspects of an image's units (piece prtb8ds): a depth plane with its stencil plane in memory of its own, under one shared entry or
+/// two, and the metadata aspect's tail.
+#[cfg(test)]
+mod aspect_tests {
+    use super::*;
+    use crate::gpu::native_frame::detile::{NativeLayout, Pipes, SurfaceDesc};
+    use ash::vk;
+
+    const D32: u16 = 22;
+    const S8: u16 = 1;
+    const NONE: vk::SparseImageFormatFlags = vk::SparseImageFormatFlags::empty();
+    const BASE: u64 = 0x10_8a50_0000;
+    /// The stencil plane's guest base: memory of its own, far from the depth plane.
+    const SBASE: u64 = 0x11_0000_0000;
+    const LAYERS: u32 = 4;
+
+    fn layout(sw: u32, format: u16, side: u32) -> NativeLayout {
+        NativeLayout::new_evidence(&SurfaceDesc { sw_mode: sw, format, width: side, height: side, levels: 1, slices: LAYERS, linear_pitch: None }, Pipes::NonRbPlus { pipes_log2: 4 }).expect("layout")
+    }
+    fn fs(g: u32, flags: vk::SparseImageFormatFlags, tail: u64, offset: u64) -> FormatSparse {
+        FormatSparse { granularity: [g, g, 1], flags, first_tail_lod: 1, tail_size: tail, tail_offset: offset, tail_stride: 0x2_0000 }
+    }
+    /// 512 x 512 depth (D32, mode 24: 16 blocks of 128 x 128 a layer) and its stencil plane (mode 24, one byte a texel: 4 blocks of 256 x 256 a layer).
+    fn planes() -> (NativeLayout, NativeLayout) {
+        let (d, s) = (layout(24, D32, 512), layout(24, S8, 512));
+        assert_eq!((d.slice_size, s.slice_size, d.block_w, s.block_w), (0x10_0000, 0x4_0000, 128, 256));
+        (d, s)
+    }
+    fn span_of(base: u64, slice: u64, layer: u32) -> (u64, u64) {
+        (base + u64::from(layer) * slice, base + u64::from(layer + 1) * slice)
+    }
+    fn count(u: &[(Part, Residency)], r: Residency, f: impl Fn(&Part) -> bool) -> usize {
+        u.iter().filter(|x| x.1 == r && f(&x.0)).count()
+    }
+
+    #[test]
+    fn a_stencil_entry_of_its_own_has_its_own_units_from_the_stencil_plane() {
+        let (d, s) = planes();
+        let (fd, fsn) = (fs(128, NONE, 0, 0), fs(256, NONE, 0, 0));
+        assert!(block_mode(&d, &fd) && block_mode(&s, &fsn));
+        let st = StencilIn { layout: &s, base: SBASE, split: Some(&fsn) };
+        // Only the stencil plane's layer 2 is unmapped: the depth units are all resident, the stencil's four blocks of layer 2 are not.
+        let u = units_of_planes(&d, BASE, LAYERS, 1, &[span_of(SBASE, s.slice_size, 2)], &fd, Some(st), None).unwrap();
+        assert_eq!(count(&u, Residency::Resident, |p| matches!(p, Part::Unit(_))), 16 * 4);
+        assert_eq!(count(&u, Residency::NonResident, |p| matches!(p, Part::Unit(_))), 0);
+        assert_eq!(count(&u, Residency::NonResident, |p| matches!(p, Part::Stencil(v) if v.layer == 2 && v.block.is_some())), 4);
+        assert_eq!(count(&u, Residency::Resident, |p| matches!(p, Part::Stencil(_))), 4 * 3);
+        assert_eq!(u.len(), 16 * 4 + 4 * 4);
+        // Only the depth plane's layer 0 is unmapped: the stencil units are all resident.
+        let u = units_of_planes(&d, BASE, LAYERS, 1, &[span_of(BASE, d.slice_size, 0)], &fd, Some(st), None).unwrap();
+        assert_eq!(count(&u, Residency::NonResident, |p| matches!(p, Part::Unit(v) if v.layer == 0)), 16);
+        assert_eq!(count(&u, Residency::NonResident, |p| matches!(p, Part::Stencil(_))), 0);
+        // Both planes' spans in one sorted list (the feed's query): each plane reads its own.
+        let both = [span_of(BASE, d.slice_size, 1), span_of(SBASE, s.slice_size, 3)];
+        let u = units_of_planes(&d, BASE, LAYERS, 1, &both, &fd, Some(st), None).unwrap();
+        assert_eq!(count(&u, Residency::NonResident, |p| matches!(p, Part::Unit(v) if v.layer == 1)), 16);
+        assert_eq!(count(&u, Residency::NonResident, |p| matches!(p, Part::Stencil(v) if v.layer == 3)), 4);
+        assert_eq!(count(&u, Residency::NonResident, |_| true), 20);
+        // A map edge inside a stencil block is the dense route, named.
+        let cut = SBASE + 0x8000;
+        assert_eq!(units_of_planes(&d, BASE, LAYERS, 1, &[(cut, cut + 0x1000)], &fd, Some(st), None), Err("prt_bind_granularity"));
+    }
+
+    #[test]
+    fn a_stencil_tail_is_its_own_part_with_its_own_residency() {
+        let (d, s) = planes();
+        // The stencil entry's tail starts at level 0 (all of the plane), the depth entry has none.
+        let fsn = FormatSparse { first_tail_lod: 0, ..fs(256, NONE, 0x1_0000, 0x30_0000) };
+        let fd = fs(128, NONE, 0, 0);
+        let st = StencilIn { layout: &s, base: SBASE, split: Some(&fsn) };
+        let u = units_of_planes(&d, BASE, LAYERS, 1, &[span_of(SBASE, s.slice_size, 1)], &fd, Some(st), None).unwrap();
+        assert_eq!(count(&u, Residency::NonResident, |p| matches!(p, Part::StencilTail(t) if t.layer == 1)), 1);
+        assert_eq!(count(&u, Residency::Resident, |p| matches!(p, Part::StencilTail(_))), 3);
+        assert_eq!(count(&u, Residency::Resident, |p| matches!(p, Part::Tail(_))), 0, "the depth entry has no tail here");
+    }
+
+    #[test]
+    fn a_shared_depth_and_stencil_entry_is_resident_only_when_both_planes_are() {
+        let (d, s) = planes();
+        let f = fs(128, NONE, 0, 0);
+        let st = StencilIn { layout: &s, base: SBASE, split: None };
+        // Both planes mapped: exactly the depth plane's units, no part of a stencil entry.
+        let all = units_of_planes(&d, BASE, LAYERS, 1, &[], &f, Some(st), None).unwrap();
+        assert_eq!(all, units_of(&d, BASE, LAYERS, 1, &[], &f).unwrap());
+        assert!(all.iter().all(|x| x.1 == Residency::Resident && matches!(x.0, Part::Unit(_))));
+        // Both planes' layer 1 unmapped: the unit of every block of layer 1 is non-resident.
+        let both = [span_of(BASE, d.slice_size, 1), span_of(SBASE, s.slice_size, 1)];
+        let u = units_of_planes(&d, BASE, LAYERS, 1, &both, &f, Some(st), None).unwrap();
+        assert_eq!(count(&u, Residency::NonResident, |p| matches!(p, Part::Unit(v) if v.layer == 1)), 16);
+        assert_eq!(count(&u, Residency::NonResident, |_| true), 16);
+        // One plane unmapped and not the other: one block cannot give memory to one aspect and not the other.
+        assert_eq!(units_of_planes(&d, BASE, LAYERS, 1, &[span_of(SBASE, s.slice_size, 1)], &f, Some(st), None), Err("prt_bind_granularity"));
+        assert_eq!(units_of_planes(&d, BASE, LAYERS, 1, &[span_of(BASE, d.slice_size, 1)], &f, Some(st), None), Err("prt_bind_granularity"));
+        // A map edge inside the stencil level.
+        let cut = SBASE + 0x8000;
+        assert_eq!(units_of_planes(&d, BASE, LAYERS, 1, &[(cut, cut + 0x1000)], &f, Some(st), None), Err("prt_bind_granularity"));
+    }
+
+    #[test]
+    fn a_metadata_aspect_is_resident_from_the_start_whatever_the_map_says() {
+        let (d, _) = planes();
+        let f = fs(128, NONE, 0, 0);
+        let single = fs(64, vk::SparseImageFormatFlags::SINGLE_MIPTAIL, 0x4_0000, 0x80_0000);
+        let per_layer = fs(64, NONE, 0x4_0000, 0x80_0000);
+        for spans in [vec![], vec![span_of(BASE, d.slice_size, 0)], vec![(BASE, BASE + LAYERS as u64 * d.slice_size)]] {
+            let u = units_of_planes(&d, BASE, LAYERS, 1, &spans, &f, None, Some(&single)).unwrap();
+            assert_eq!(count(&u, Residency::Resident, |p| matches!(p, Part::Meta(Tail { layer: 0 }))), 1, "one region with SINGLE_MIPTAIL {spans:?}");
+            assert_eq!(count(&u, Residency::NonResident, |p| matches!(p, Part::Meta(_))), 0);
+            assert_eq!(u.iter().filter(|x| matches!(x.0, Part::Meta(_))).count(), 1);
+            let u = units_of_planes(&d, BASE, LAYERS, 1, &spans, &f, None, Some(&per_layer)).unwrap();
+            assert_eq!(count(&u, Residency::Resident, |p| matches!(p, Part::Meta(_))), LAYERS as usize, "a region a layer without it");
+        }
+        assert_eq!(meta_parts(&fs(64, NONE, 0, 0x80_0000), 4), Vec::<Part>::new(), "no bytes, nothing to bind");
+        // Nothing asked of the other aspects: the units are `units_of`'s (must change nothing).
+        let plain = units_of_planes(&d, BASE, LAYERS, 1, &[span_of(BASE, d.slice_size, 2)], &f, None, None).unwrap();
+        assert_eq!(plain, units_of(&d, BASE, LAYERS, 1, &[span_of(BASE, d.slice_size, 2)], &f).unwrap());
+    }
+
+    #[test]
+    fn the_places_of_the_stencil_and_metadata_parts_follow_their_own_entries() {
+        let (d, s) = planes();
+        let (fd, fsn) = (fs(128, NONE, 0, 0), FormatSparse { first_tail_lod: 0, ..fs(256, NONE, 0x1_0000, 0x30_0000) });
+        let meta = fs(64, vk::SparseImageFormatFlags::SINGLE_MIPTAIL, 0x4_0000, 0x80_0000);
+        let extra = Aspects { stencil: Some(PlaneGeom { aspect: vk::ImageAspectFlags::STENCIL.as_raw(), fs: FormatSparse { first_tail_lod: 1, ..fsn }, levels: LevelGeom::of(&s), block_mode: true }), meta: Some(meta) };
+        let geom = LevelGeom::of(&d);
+        let at = |p| place_of_in(p, &fd, &geom, 0x1_0000, false, true, &extra);
+        // The first entry's parts are `place_of`'s.
+        let u = Part::Unit(Unit { layer: 1, level: 0, block: Some((1, 2)) });
+        assert_eq!(at(u), place_of(u, &fd, &geom, 0x1_0000, false, true));
+        assert_eq!(at(u), Some(Place::Blocks { mip_level: 0, array_layer: 1, offset: [128, 256], extent: [128, 128], bytes: 0x1_0000 }));
+        // A stencil block is 256 x 256 texels of the stencil plane, whatever the depth block is.
+        let su = Part::Stencil(Unit { layer: 1, level: 0, block: Some((1, 1)) });
+        assert_eq!(at(su), Some(Place::Blocks { mip_level: 0, array_layer: 1, offset: [256, 256], extent: [256, 256], bytes: 0x1_0000 }));
+        // The stencil entry's tail and the metadata region are opaque ranges of their own entries (the metadata one with its own place kind).
+        let ext = |p| place_of_in(p, &fd, &geom, 0x1_0000, false, true, &Aspects { stencil: Some(PlaneGeom { fs: fsn, ..extra.stencil.clone().unwrap() }), meta: Some(meta) });
+        assert_eq!(ext(Part::StencilTail(Tail { layer: 2 })), Some(Place::Opaque { resource_offset: 0x30_0000 + 2 * 0x2_0000, bytes: 0x1_0000 }));
+        assert_eq!(at(Part::Meta(Tail { layer: 0 })), Some(Place::Meta { resource_offset: 0x80_0000, bytes: 0x4_0000 }));
+        assert_eq!(at(Part::Meta(Tail { layer: 0 })).map(|p| p.bytes()), Some(0x4_0000));
+        // An image without a stencil entry or a metadata aspect has no such part; the first entry's parts do not read the other entries (must change nothing).
+        let none = Aspects::default();
+        assert_eq!(place_of_in(su, &fd, &geom, 0x1_0000, false, true, &none), None);
+        assert_eq!(place_of_in(Part::StencilTail(Tail { layer: 0 }), &fd, &geom, 0x1_0000, false, true, &none), None);
+        assert_eq!(place_of_in(Part::Meta(Tail { layer: 0 }), &fd, &geom, 0x1_0000, false, true, &none), None);
+        assert_eq!(place_of_in(u, &fd, &geom, 0x1_0000, false, true, &none), place_of(u, &fd, &geom, 0x1_0000, false, true));
+        assert_eq!(place_of(su, &fd, &geom, 0x1_0000, false, true), None, "place_of is the first entry's only");
     }
 }

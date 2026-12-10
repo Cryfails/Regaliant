@@ -291,6 +291,7 @@ impl NativeImages {
                 start_hole: None,
                 stencil_hole: false,
                 stencil_base: 0,
+                stencil_plane: None,
                 view: None,
                 dcc_saved: false,
                 dcc_clear: Some(zero),
@@ -320,6 +321,7 @@ impl NativeImages {
             start_hole: None,
             stencil_hole: false,
             stencil_base: 0,
+            stencil_plane: None,
             view: view_fill(s),
             dcc_saved: false,
             dcc_clear: Some(zero),
@@ -499,6 +501,7 @@ impl NativeImages {
             // A new layer's stencil was not cleared by the fill: it stays a named hole.
             stencil_hole: old.stencil_hole || old.stencil_fill.is_some(),
             stencil_base: 0,
+            stencil_plane: None,
             view: None,
             dcc_saved,
             dcc_clear: None,

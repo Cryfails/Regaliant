@@ -16,8 +16,11 @@
 //!
 //! One `apply` is one change set of one image; every change set of a game submission joins one `vkQueueBindSparse` batch in the spine.
 //!
-//! Scope: an image of one aspect (a colour format or a depth-only format). An image with several aspects (depth and stencil) keeps a bind list per aspect
-//! and is not handled here: its creator sends it to the dense route.
+//! Aspects (Vulkan, `vkGetImageSparseMemoryRequirements`: one entry per aspect the implementation separates): the first entry's parts bind with that entry's
+//! `aspectMask` (`ImageGeom::aspect`: colour, depth, or depth and stencil together under one shared entry); a stencil entry of its own binds its blocks with
+//! its own `aspectMask` and its tail as its own opaque range (`Part::Stencil`, `Part::StencilTail`); the metadata aspect's tail is an opaque range with
+//! `VK_SPARSE_MEMORY_BIND_METADATA_BIT` (`Part::Meta`): "All metadata must be bound prior to device use of the sparse image", so the creation's change set
+//! binds it with the rest and only the image's release unbinds it.
 //!
 //! Per-frame cost: none unless the game maps or unmaps inside a sparse image's span. A change set costs one walk of its units, one pool allocation per
 //! unit that becomes resident, and one `vkQueueBindSparse` for the whole gap. No CPU wait, no readback.
@@ -53,6 +56,8 @@ pub struct ImageGeom {
     pub compressed: bool,
     /// The layout's 64 KiB tiles are the device's blocks (`units::block_mode`): a block unit exists.
     pub block_mode: bool,
+    /// The image's other requirements entries: the stencil aspect's own entry and the metadata aspect's tail (`units::Aspects`; both None for the image of one entry).
+    pub extra: units::Aspects,
 }
 
 /// One bind region of a unit: the texel offset and extent of a sparse block (the edge block is cut at the level's size).
@@ -81,18 +86,33 @@ impl ImageGeom {
     /// image, a tail that is not a whole number of blocks, a block shape of zero).
     fn shape(&self, part: Part) -> Result<Shape, &'static str> {
         let bad = Err(name::PRT_BIND_GRANULARITY);
-        let g = self.fs.granularity;
-        if g.contains(&0) || self.block_bytes == 0 {
+        if self.block_bytes == 0 {
             return bad;
         }
-        let Some(place) = units::place_of(part, &self.fs, &self.levels, self.block_bytes, self.compressed, self.block_mode) else { return bad };
+        // The entry the part belongs to: its requirements, and whether its elements are 4x4 blocks.
+        let (fs, compressed) = match part {
+            Part::Unit(_) | Part::Tail(_) => (&self.fs, self.compressed),
+            Part::Stencil(_) | Part::StencilTail(_) => match &self.extra.stencil {
+                Some(s) => (&s.fs, false),
+                None => return bad,
+            },
+            Part::Meta(_) => match &self.extra.meta {
+                Some(m) => (m, false),
+                None => return bad,
+            },
+        };
+        let g = fs.granularity;
+        if g.contains(&0) {
+            return bad;
+        }
+        let Some(place) = units::place_of_in(part, &self.fs, &self.levels, self.block_bytes, self.compressed, self.block_mode, &self.extra) else { return bad };
         match (part, place) {
-            (Part::Unit(Unit { layer, level, .. }), Place::Blocks { offset, extent, .. }) => {
-                if layer >= self.array_layers || level >= self.mip_levels || level >= self.fs.first_tail_lod {
+            (Part::Unit(Unit { layer, level, .. }) | Part::Stencil(Unit { layer, level, .. }), Place::Blocks { offset, extent, .. }) => {
+                if layer >= self.array_layers || level >= self.mip_levels || level >= fs.first_tail_lod {
                     return bad;
                 }
                 // The block's size in texels: `imageGranularity` counts elements.
-                let tex = if self.compressed { 4 } else { 1 };
+                let tex = if compressed { 4 } else { 1 };
                 let (bw, bh) = (g[0].saturating_mul(tex), g[1].saturating_mul(tex));
                 let mut regions = Vec::new();
                 let (mut y, mut x);
@@ -107,9 +127,9 @@ impl ImageGeom {
                 }
                 Ok(Shape::Blocks { level, layer, regions })
             }
-            (Part::Tail(Tail { layer }), Place::Opaque { resource_offset, bytes }) => {
+            (Part::Tail(Tail { layer }) | Part::StencilTail(Tail { layer }) | Part::Meta(Tail { layer }), Place::Opaque { resource_offset, bytes } | Place::Meta { resource_offset, bytes }) => {
                 // With SINGLE_MIPTAIL there is one tail (layer 0); without it every layer has its own.
-                if (self.fs.single_miptail() && layer != 0) || layer >= self.array_layers {
+                if (fs.single_miptail() && layer != 0) || layer >= self.array_layers {
                     return bad;
                 }
                 if bytes == 0 || bytes % self.block_bytes != 0 {
@@ -118,6 +138,14 @@ impl ImageGeom {
                 Ok(Shape::Opaque { offset: resource_offset, size: bytes })
             }
             _ => bad,
+        }
+    }
+
+    /// The `aspectMask` the blocks of `part` are bound with: its entry's own.
+    fn aspect_of(&self, part: Part) -> u32 {
+        match part {
+            Part::Stencil(_) => self.extra.stencil.as_ref().map_or(self.aspect, |s| s.aspect),
+            _ => self.aspect,
         }
     }
 }
@@ -274,10 +302,10 @@ impl<S: BindSink> Binder<S> {
             match shape {
                 Shape::Blocks { level, layer, regions } => {
                     for (i, (offset, extent)) in regions.into_iter().enumerate() {
-                        op.blocks.push(BlockBind { aspect: img.geom.aspect, level, layer, offset, extent, memory: mem(i as u64) });
+                        op.blocks.push(BlockBind { aspect: img.geom.aspect_of(part), level, layer, offset, extent, memory: mem(i as u64) });
                     }
                 }
-                Shape::Opaque { offset, size } => op.opaque.push(OpaqueBind { resource_offset: offset, size, memory: at.map(|a| ChunkRef { chunk: a.chunk, offset: a.offset }) }),
+                Shape::Opaque { offset, size } => op.opaque.push(OpaqueBind { resource_offset: offset, size, memory: at.map(|a| ChunkRef { chunk: a.chunk, offset: a.offset }), metadata: matches!(part, Part::Meta(_)) }),
             }
             change.push((part, at.map(|a| (a, bytes)), held));
         }
@@ -446,6 +474,7 @@ mod tests {
             memory_type: 1,
             compressed: false,
             block_mode: true,
+            extra: units::Aspects::default(),
         }
     }
     const IMG: u64 = 0x77;
@@ -513,7 +542,7 @@ mod tests {
         let mems: Vec<u64> = op.blocks.iter().map(|b| b.memory.unwrap().offset).collect();
         assert_eq!(mems, vec![0, PAGE, 2 * PAGE, 3 * PAGE]);
         assert!(op.blocks.iter().all(|e| e.memory.unwrap().chunk == 0 && e.level == 1 && e.layer == 1 && e.aspect == ASPECT));
-        assert_eq!(op.opaque[0], OpaqueBind { resource_offset: 0x100_0000 + 0x2_0000, size: 0x1_0000, memory: Some(ChunkRef { chunk: 0, offset: 4 * PAGE }) });
+        assert_eq!(op.opaque[0], OpaqueBind { resource_offset: 0x100_0000 + 0x2_0000, size: 0x1_0000, memory: Some(ChunkRef { chunk: 0, offset: 4 * PAGE }), metadata: false });
         assert_eq!(b.resident(image()).len(), 2);
     }
 

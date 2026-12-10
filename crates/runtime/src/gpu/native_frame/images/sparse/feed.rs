@@ -70,6 +70,11 @@ pub trait UnitMap {
     fn units(&self, nonres: &[(u64, u64)]) -> Result<Vec<(Part, Residency)>, &'static str>;
     /// The guest bytes of a unit, as one contiguous [start, end) (a level of a layer, a block of one, or a layer's mip tail); None for a part that has none.
     fn extent(&self, part: Part) -> Option<(u64, u64)>;
+    /// The guest bytes of the same part in a second plane, for a part that holds two aspects (a depth and stencil image under one shared entry: the
+    /// stencil plane's bytes of the unit). None for every other part.
+    fn second_extent(&self, _part: Part) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// The engine's page pool, as the feed asks it for the pages of a unit that became resident (prtb3bind owns the chunks).
@@ -106,6 +111,8 @@ struct FeedImage {
     image: vk::Image,
     base: u64,
     end: u64,
+    /// Every guest range the image's parts lie in, sorted: the first plane's `base..end` and, for a depth and stencil image, the stencil plane's.
+    planes: Vec<(u64, u64)>,
     map: Box<dyn UnitMap + Send>,
     state: BTreeMap<Part, Residency>,
 }
@@ -188,6 +195,8 @@ pub struct Feed {
     dense: BTreeMap<u64, u32>,
     /// By guest base and id (aliased images may share a base).
     images: BTreeMap<(u64, SparseId), FeedImage>,
+    /// The second plane of an image (its stencil plane): its guest base and id, to the plane's end and the key of the image in `images`.
+    planes: BTreeMap<(u64, SparseId), (u64, (u64, SparseId))>,
     /// The longest guest span of any image: a range meets only images that start within it below the range.
     max_len: u64,
     notes: FeedNotes,
@@ -204,7 +213,7 @@ impl Default for Feed {
 
 impl Feed {
     pub fn new() -> Feed {
-        Feed { gate: Arc::new(FeedGate { seen: AtomicU64::new(0), images: AtomicUsize::new(0) }), dense: BTreeMap::new(), images: BTreeMap::new(), max_len: 0, notes: FeedNotes::default(), epoch: 0, replay_done: None }
+        Feed { gate: Arc::new(FeedGate { seen: AtomicU64::new(0), images: AtomicUsize::new(0) }), dense: BTreeMap::new(), images: BTreeMap::new(), planes: BTreeMap::new(), max_len: 0, notes: FeedNotes::default(), epoch: 0, replay_done: None }
     }
 
     /// The lock-free side the submission path checks first.
@@ -220,11 +229,27 @@ impl Feed {
     /// `gen_before_query` is `log.generation()` read BEFORE the creation asked for the non-resident spans: a change after it is applied by the
     /// next poll (a change the query already saw gives no diff).
     pub fn register(&mut self, id: SparseId, image: vk::Image, base: u64, end: u64, map: Box<dyn UnitMap + Send>, state: Vec<(Part, Residency)>, gen_before_query: u64) {
+        self.register_planes(id, image, &[(base, end)], map, state, gen_before_query);
+    }
+
+    /// [`Feed::register`] for an image whose parts lie in more than one guest range (a depth image and its stencil plane, which the game keeps in memory of its
+    /// own): `planes[0]` is the image's own span (its key), the rest are met by their own ranges and bring the same image to the query. The planes are disjoint
+    /// (the image's creation names an image whose planes overlap by `prt_bind_granularity`), so the non-resident spans of all of them, sorted, are one list
+    /// for the image's [`UnitMap::units`].
+    pub fn register_planes(&mut self, id: SparseId, image: vk::Image, planes: &[(u64, u64)], map: Box<dyn UnitMap + Send>, state: Vec<(Part, Residency)>, gen_before_query: u64) {
         if (self.images.is_empty() && self.dense.is_empty()) || gen_before_query < self.gate.seen.load(Ordering::Relaxed) {
             self.gate.seen.store(gen_before_query, Ordering::Relaxed);
         }
+        let (base, end) = planes[0];
+        let key = (base, id);
+        for &(b, e) in &planes[1..] {
+            self.max_len = self.max_len.max(e.saturating_sub(b));
+            self.planes.insert((b, id), (e, key));
+        }
         self.max_len = self.max_len.max(end.saturating_sub(base));
-        self.images.insert((base, id), FeedImage { id, image, base, end, map, state: state.into_iter().collect() });
+        let mut sorted = planes.to_vec();
+        sorted.sort_unstable();
+        self.images.insert(key, FeedImage { id, image, base, end, planes: sorted, map, state: state.into_iter().collect() });
         self.epoch += 1;
         self.store_count();
     }
@@ -258,7 +283,8 @@ impl Feed {
     /// Stops following an image (it was destroyed or reshaped).
     pub fn unregister(&mut self, id: SparseId) {
         self.images.retain(|_, i| i.id != id);
-        self.max_len = self.images.values().map(|i| i.end.saturating_sub(i.base)).max().unwrap_or(0);
+        self.planes.retain(|k, _| k.1 != id);
+        self.max_len = self.images.values().flat_map(|i| i.planes.iter()).map(|p| p.1.saturating_sub(p.0)).max().unwrap_or(0);
         self.epoch += 1;
         self.store_count();
     }
@@ -276,6 +302,11 @@ impl Feed {
                 self.images.range(from..(hi, SparseId(0))).filter(move |(_, i)| i.end > lo && i.base < hi).map(|(&k, _)| k)
             })
             .collect();
+        // The images whose second plane (a stencil plane) a range meets.
+        for &(lo, hi) in ranges {
+            let from = (lo.saturating_sub(self.max_len), SparseId(0));
+            keys.extend(self.planes.range(from..(hi, SparseId(0))).filter(|(k, v)| v.0 > lo && k.0 < hi).map(|(_, v)| v.1));
+        }
         keys.sort_unstable();
         keys.dedup();
         keys
@@ -340,10 +371,9 @@ impl Feed {
         for k in self.meeting(&ranges) {
             let img = &self.images[&k];
             for &part in img.state.keys() {
-                let Some((s, e)) = img.map.extent(part) else { continue };
                 // (`ranges` is sorted and disjoint: the first range that ends after the unit's start is the only one that can meet it.)
-                let at = ranges.partition_point(|r| r.1 <= s);
-                if ranges.get(at).is_some_and(|r| r.0 < e) {
+                let meets = |(s, e): (u64, u64)| ranges.get(ranges.partition_point(|r| r.1 <= s)).is_some_and(|r| r.0 < e);
+                if img.map.extent(part).is_some_and(meets) || img.map.second_extent(part).is_some_and(meets) {
                     counted += 1;
                 }
             }
@@ -356,7 +386,10 @@ impl Feed {
 /// Asks one image for its units again and queues the binds the difference needs: unbinds first, then binds, each in unit order. None: nothing changed
 /// (or nothing could be bound: the refusals are in `out`).
 fn requery(img: &mut FeedImage, nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, io: &mut dyn Binder, out: &mut FeedOut) -> Option<ImageChange> {
-    let spans = nonres(GuestRange { base: img.base, len: img.end - img.base });
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    for &(b, e) in &img.planes {
+        spans.extend(nonres(GuestRange { base: b, len: e - b }));
+    }
     let units = match img.map.units(&spans) {
         Ok(u) => u,
         Err(n) => {

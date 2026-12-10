@@ -265,6 +265,7 @@ impl NativeImages {
                 start_hole: None,
                 stencil_hole: false,
                 stencil_base: 0,
+                stencil_plane: None,
                 view: None,
                 dcc_saved: false,
                 dcc_clear: None,

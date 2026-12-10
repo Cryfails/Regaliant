@@ -136,11 +136,20 @@ pub struct Tail {
     pub layer: u32,
 }
 
-/// A unit of either kind, as a bind names it.
+/// A unit of either kind, as a bind names it. `Unit` and `Tail` are the image's first requirements entry (`offer::AspectSparse::primary`: the colour, or the
+/// depth, or the depth and stencil together when the device reports one shared entry). The other three exist only for an image whose requirements have more
+/// entries (`vkGetImageSparseMemoryRequirements` "one entry per aspect"): `Stencil` and `StencilTail` the stencil aspect's own entry (a device that splits depth
+/// from stencil), `Meta` the metadata aspect's mip tail region (bound with `VK_SPARSE_MEMORY_BIND_METADATA_BIT`, never from the game's map).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Part {
     Unit(Unit),
     Tail(Tail),
+    /// A unit of the stencil aspect's own entry.
+    Stencil(Unit),
+    /// The mip tail of the stencil aspect's own entry.
+    StencilTail(Tail),
+    /// The metadata aspect's mip tail region (`layer` 0 with SINGLE_MIPTAIL, else one per array layer).
+    Meta(Tail),
 }
 
 /// Whether a unit holds memory, by the game's own map state of its guest bytes.

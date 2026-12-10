@@ -476,6 +476,7 @@ impl NativeImages {
                 start_hole: (t.compressed && !dcc_saved).then_some(if depth { name::TARGET_HTILE } else { name::TARGET_DCC }),
                 stencil_hole: depth && t.stencil && plane_fill.is_none(),
                 stencil_base: if depth && t.stencil && plane_fill.is_none() { t.stencil_base } else { 0 },
+                stencil_plane: if depth && t.stencil && layers == t.layers && t.stencil_base != 0 && t.stencil_base != t.base { Some((t.stencil_base, t.stencil_sw_mode)) } else { None },
                 view: None,
                 dcc_saved,
                 dcc_clear: None,

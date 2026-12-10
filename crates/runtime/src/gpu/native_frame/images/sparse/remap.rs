@@ -59,6 +59,9 @@ impl NativeImages {
             for p in &ch.mapped {
                 let (a, b) = units::part_levels(&fs, levels, *p);
                 let layers_of: Vec<u32> = match p {
+                    // The stencil aspect's units and the metadata have no texels to read from the arena (the engine reads no guest stencil plane: it is a
+                    // named hole of the depth image, `target_stencil`; the metadata is the implementation's): a part that became resident takes no upload.
+                    Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_) => continue,
                     Part::Unit(u) => vec![u.layer],
                     // One tail for every layer (SINGLE_MIPTAIL): the levels of every layer's tail became resident.
                     Part::Tail(_) if fs.single_miptail() => (0..layers).collect(),

@@ -69,7 +69,6 @@ pub mod refusal {
     pub const LOGIC_OP_SLOTS: &str = "logic_op_slots_differ";
     pub const LOGIC_OP_BLEND: &str = "logic_op_with_blend";
     pub const LOGIC_OP_FLOAT: &str = "logic_op_float_target";
-    pub const BLEND_INTEGER: &str = "blend_integer_target";
     /// A blend factor reads the second colour output (SRC1: the game's blend state with a second source, which the hardware takes
     /// from the pixel stage's export 1 for target 0). Vulkan expresses it only as output Index 1 at the Location of attachment 0
     /// (interfaces.adoc, Fragment Output Interface: "Outputs identified with an Index of one are directed to the second input of the
@@ -792,26 +791,6 @@ pub fn logic_op(rop3: u32) -> Result<Option<vk::LogicOp>, &'static str> {
 pub fn takes_logic_op(format: vk::Format) -> bool {
     let n = format!("{format:?}");
     !(n.contains("FLOAT") || n.contains("SRGB"))
-}
-
-/// Whether a colour format is an integer one (`UINT` or `SINT`): blending is not defined for it.
-pub fn is_integer(format: vk::Format) -> bool {
-    let n = format!("{format:?}");
-    n.contains("UINT") || n.contains("SINT")
-}
-
-/// Whether a blend that is enabled on an integer colour attachment can be drawn as no blend: `written` is false (the slot's
-/// write mask is empty: the attachment is not changed whatever the equation says), or the equation passes the source through,
-/// whichever way the hardware evaluates a blend on integers (`color` and `alpha`: source factor, destination factor,
-/// operation): ADD of the source times ONE and the destination times ZERO is the source for each of the channels.
-///
-/// The Vulkan specification says "Blending is only defined for floating-point, UNORM, SNORM, and sRGB formats" (fragops, Blending),
-/// so Vulkan has no state for any other blend on an integer attachment, and no cited source says what the console's blender does
-/// with one (radeonsi's `si_is_format_supported` leaves pure integer formats out of PIPE_BIND_BLENDABLE and says no more). Any other
-/// equation stays refused (`blend_integer_target`).
-pub fn integer_blend(written: bool, color: (vk::BlendFactor, vk::BlendFactor, vk::BlendOp), alpha: (vk::BlendFactor, vk::BlendFactor, vk::BlendOp)) -> bool {
-    let identity = |(src, dst, op): (vk::BlendFactor, vk::BlendFactor, vk::BlendOp)| src == vk::BlendFactor::ONE && dst == vk::BlendFactor::ZERO && op == vk::BlendOp::ADD;
-    !written || (identity(color) && identity(alpha))
 }
 
 /// Whether a blend factor reads the second fragment output (dual-source blending): the translator exports one colour
@@ -1742,19 +1721,6 @@ mod tests {
     }
 
     #[test]
-    fn a_blend_on_an_integer_target_is_a_pass_through_or_unwritten_or_refused() {
-        use vk::{BlendFactor as F, BlendOp as O};
-        let pass = (F::ONE, F::ZERO, O::ADD);
-        let over = (F::SRC_ALPHA, F::ONE_MINUS_SRC_ALPHA, O::ADD);
-        assert!(integer_blend(true, pass, pass));
-        assert!(!integer_blend(true, over, pass));
-        assert!(!integer_blend(true, pass, over));
-        assert!(!integer_blend(true, (F::ONE, F::ONE, O::ADD), pass));
-        assert!(!integer_blend(true, (F::ONE, F::ZERO, O::MAX), pass));
-        assert!(integer_blend(false, over, over), "nothing is written: the blend cannot show");
-    }
-
-    #[test]
     fn ones_is_a_replace_of_all_ones_through_the_one_reference() {
         // TESTVAL 5, OPVAL 9, mask 0xFF, write mask 0x3C.
         let refm = (9 << 24) | (0x3C << 16) | (0xFF << 8) | 5;
@@ -2049,7 +2015,6 @@ mod tests {
         }
         assert!(takes_logic_op(vk::Format::R8G8B8A8_UNORM) && takes_logic_op(vk::Format::R32_UINT));
         assert!(!takes_logic_op(vk::Format::R16G16B16A16_SFLOAT) && !takes_logic_op(vk::Format::R8G8B8A8_SRGB) && !takes_logic_op(vk::Format::B10G11R11_UFLOAT_PACK32));
-        assert!(is_integer(vk::Format::R32_UINT) && is_integer(vk::Format::R8_SINT) && !is_integer(vk::Format::R8_UNORM));
         assert!(dual_source(vk::BlendFactor::SRC1_ALPHA) && !dual_source(vk::BlendFactor::SRC_ALPHA));
     }
 

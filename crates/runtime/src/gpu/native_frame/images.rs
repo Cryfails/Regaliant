@@ -377,6 +377,7 @@ pub mod name {
 /// and then its queries count nothing.
 pub fn census_counts_on() {
     guestsync::ask_for_counts();
+    super::targetstate::ask_for_counts();
 }
 
 /// The hole a save hole kind (meta.txt) becomes: the GPU-written contents are `read_before_write`, the others
@@ -1651,7 +1652,7 @@ impl ImageStore for NativeImages {
         if !self.counts.on() {
             return Vec::new();
         }
-        vec![
+        let mut rows = vec![
             (name::NOTED_T_RESOURCE_LEVEL_0, self.rl_uses[0].get()),
             (name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS, self.rl_cmds.borrow().len() as u64),
             (name::NOTED_T_USES, self.rl_uses[1].get()),
@@ -1667,7 +1668,10 @@ impl ImageStore for NativeImages {
             (name::TEXTURE_LINEAR_BC_PITCH_TEXELS, self.bc_pitch_texels.borrow().len() as u64),
             (name::TEXEL_SCALED_STORE_CVT_RULE, self.counts.scaled_modules()),
             (name::TEXTURE_IS_TARGET_PREDRAW_COPY, self.stand.predraw),
-        ]
+        ];
+        // The target state rules' rows (`targetstate`): the draws recorded since the last frame's census.
+        rows.extend(super::targetstate::take_counts());
+        rows
     }
 
     fn note_arena_runs(&mut self, n: u32) {

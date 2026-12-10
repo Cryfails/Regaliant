@@ -605,9 +605,29 @@ pub struct StagePair {
     /// The pixel stage's presence word (`rdna::translate::semantic::presence`): bit `i` is set when the vertex stage writes the
     /// semantic of pixel input `i`. The draw writes it at the pixel stage's `StageIo::presence_at`.
     pub presence: u32,
+    /// The code hash of a pixel stage the draw never invokes (`targetstate::ps_depth_only`: PS_INVOKE_DISABLE with a depth or stencil plane
+    /// bound) and so does not bind: `pixel` is None for it, and every decision made from the pair is the vertex-only draw's. The shared
+    /// store still holds the program as the game made it with its pixel stage (`GraphicsKey::pixel`), so the lookup asks by this hash and
+    /// the draw binds no fragment shader object. None for every other draw.
+    pub pixel_off: Option<u64>,
 }
 
 impl StagePair {
+    /// Drops the pixel stage of a draw that never invokes it (`targetstate::ps_depth_only`), keeping its code hash for the store's key.
+    /// A draw with no pixel stage, or whose registers invoke it, is left as it was: one register read in the ordinary draw.
+    pub(super) fn drop_uninvoked_pixel(&mut self, regs: &Regs) {
+        if super::targetstate::ps_depth_only(regs) {
+            if let Some(p) = self.pixel.take() {
+                self.pixel_off = Some(p.code_hash);
+            }
+        }
+    }
+
+    /// The fragment shader object the draw binds: the stored program's, unless the draw never invokes its pixel stage.
+    pub(super) fn bound_pixel(&self, program: &GraphicsProgram) -> Option<vk::ShaderEXT> {
+        self.pixel.as_ref().and(program.pixel)
+    }
+
     /// Whether a draw of these stages may write a buffer (a stage stores to a resource).
     pub fn writes_any(&self) -> bool {
         self.vertex.writes_any() || self.pixel.as_ref().is_some_and(StageIo::writes_any)
@@ -1552,6 +1572,9 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
         depth_bounds_test: bounds_on,
         depth_bounds,
     };
+    // PS_INVOKE_DISABLE (DB_RENDER_CONTROL bit 13) with no depth or stencil plane bound: the pixel stage is never invoked, so nothing is
+    // written: `rasterizerDiscardEnable` (`targetstate`; `targets::decode` refused the word with a plane bound). Census `ps_invoke_disabled`.
+    let discard = discard || super::targetstate::ps_invoke_disabled(regs);
     let emission = RasterEmission {
         discard,
         polygon,
@@ -1581,15 +1604,15 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
         let mut blend = state.colors[i];
         blend.write_mask = vk::ColorComponentFlags::from_raw(u32::from(sel.mask(i)));
         if enable {
-            let e = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED)?;
-            if ds::is_integer(slot.format) {
-                // Blending is not defined for an integer attachment (`drawstate::integer_blend`): a slot that is not written, or
-                // whose equation passes the source through, is a slot without blending; any other equation is refused.
-                if !ds::integer_blend(sel.mask(i) != 0, (e.src_color, e.dst_color, e.color_op), (e.src_alpha, e.dst_alpha, e.alpha_op)) {
-                    return Err(ds::refusal::BLEND_INTEGER);
-                }
-            } else {
-                // A factor that reads the second source (`SRC1_*`) is served by the program's dual-source form (`form_need`).
+            // A slot whose CB_COLORn_INFO.BLEND_BYPASS is set, or whose number type is UINT or SINT (AMD drivers always bypass there: Mesa
+            // `ac_descriptors.c` "set blend bypass according to docs if SINT/UINT"), writes the source. Vulkan, Fragment Operations: "Blending
+            // is only defined for floating-point, UNORM, SNORM, and sRGB formats", so the slot is drawn with `blendEnable` false
+            // (`targetstate`; census `blend_bypass_writes_source`). Any other slot takes the equation (a factor that reads the second
+            // source is served by the program's dual-source form, `form_need`).
+            // The equation (its factors, SRC1_* among them) is read only for a slot that blends: a bypassed slot never picks the dual-source
+            // form (`form_need` reads `blend.enable`) and is never refused for an equation it does not use.
+            if !super::targetstate::slot_bypasses_blend(ctx(regs, 0x28C70 + 0x3C * i as u32)) {
+                let e = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED)?;
                 blend.enable = true;
                 blend.color = (e.src_color, e.dst_color, e.color_op);
                 blend.alpha = (e.src_alpha, e.dst_alpha, e.alpha_op);
@@ -3649,6 +3672,8 @@ impl DrawLane {
             let _ = cx.images.take_stand_ins();
         }
         global_extent_stand_in(&mut made, cx, run_all);
+        // PS_INVOKE_DISABLE with a plane bound: the pixel stage never runs, the draw is decided as one with no pixel stage (`targetstate`).
+        made.drop_uninvoked_pixel(regs);
         let pair: &StagePair = prepared.insert(made);
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
@@ -3764,7 +3789,7 @@ impl DrawLane {
             None => None,
         };
         let rt = if instance_slot.is_some() { pair.key_rt_indirect } else { pair.key_rt };
-        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot, key: shared, rt };
+        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash).or(pair.pixel_off), instance_slot, key: shared, rt };
         cx.unrun.note_program(|| format!("vs={:x} ps={} key={}", key.vertex, key.pixel.map_or("-".to_string(), |p| format!("{p:x}")), key.key.map_or("-".to_string(), |k| format!("{k:x}"))));
         let program = cx.shaders.graphics(&key)?;
         let (tgt, facts) = targets::decode(regs, sel)?;
@@ -3786,6 +3811,8 @@ impl DrawLane {
                 // The same for a queue that has had no CLEAR_STATE: the register held its queue-start default (Mesa's value, else AMD's reset value),
                 // counted as `register_queue_start_default:<NAME>` (one bool test when the queue has cleared its state).
                 notes.extend(super::regs::regvalid::queue_start_reliance(regs, c.opcode));
+                // The census rows of the target state rules (`targetstate`): one relaxed load a draw unless the census tool asked.
+                super::targetstate::note_draw(regs, &tgt, sel);
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
                 if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);
@@ -3889,7 +3916,9 @@ impl DrawLane {
         }
         // The class of each exported slot against the bound target's (a store record made from a saved frame knows it).
         let bound: [Option<vk::Format>; 8] = std::array::from_fn(|i| tgt.colors[i].map(|c| c.format));
-        crate::gpu::native_pass::direct::store_client::check_mrt_classes(&program.mrt, &bound).map_err(|r| r.name())?;
+        if pair.pixel_off.is_none() {
+            crate::gpu::native_pass::direct::store_client::check_mrt_classes(&program.mrt, &bound).map_err(|r| r.name())?;
+        }
         // Untyped colour outputs (`MRT_SPLIT`): the attachment of each is mapped to the Location of its target's class.
         let locations = match (pair.pixel.as_ref(), program.form.as_ref()) {
             // A second form maps the attachments by its own outputs.
@@ -3903,20 +3932,20 @@ impl DrawLane {
             }
             _ => None,
         };
-        let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: program.pixel.unwrap_or_default() };
+        let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: pair.bound_pixel(program).unwrap_or_default() };
         // The modules whose f32 denormals the device decides (`float_denorm32_device_choice`), by handle: counted once a frame by the census tool.
         // Where the device offers the modes no flag is set and this is two bool tests.
         if program.denorm32_left[0] {
             cx.images.note_float_module(ash::vk::Handle::as_raw(program.vertex));
         }
-        if let (true, Some(px)) = (program.denorm32_left[1], program.pixel) {
+        if let (true, Some(px)) = (program.denorm32_left[1], pair.bound_pixel(program)) {
             cx.images.note_float_module(ash::vk::Handle::as_raw(px));
         }
         state.validate(caps, shaders)?;
         if let Some(back) = &back {
             back.validate(caps, shaders)?;
         }
-        if program.pixel.is_some() != pair.pixel.is_some() {
+        if program.pixel.is_some() != (pair.pixel.is_some() || pair.pixel_off.is_some()) {
             return Err(refusal::STORE_BINDINGS_DIFFER);
         }
         // One more job for an indirect draw: the args job that copies its records into the engine's indirect ring.
@@ -4726,7 +4755,7 @@ impl DrawLane {
         self.dev.set_state(cb, old, &state);
         self.last = Some((cb, state));
         let split = back.is_some();
-        self.dev.bind_shaders(cb, program.vertex, program.pixel);
+        self.dev.bind_shaders(cb, program.vertex, pair.bound_pixel(program));
         // The vertex input: the vertex stage's attribute loads (`vtxin`), set when it or its buffers differ from what the command
         // buffer holds (a command buffer's first draw has the empty input `set_state` gave it).
         {

@@ -36,17 +36,20 @@ pub mod refusal {
     /// A draw with no attachment whose render area (the game's scissors) is larger than the device's maxFramebufferWidth or
     /// maxFramebufferHeight (VUID-VkRenderingInfo-renderArea-07815 and -07816).
     pub const ATTACHLESS_AREA_OVER_DEVICE: &str = "attachless_area_over_device";
-    /// A draw with no attachment has DB_RENDER_CONTROL bits outside 4 to 6 set (a depth or stencil clear, a copy, DECOMPRESS_ENABLE): the
-    /// registers act on a depth or stencil surface, and what they do with none bound is not proven, so the draw is not run as a plain one.
+    /// A draw with no attachment, with a depth or stencil plane bound in DB_Z_INFO or DB_STENCIL_INFO, has DB_RENDER_CONTROL bits outside
+    /// 4 to 6 and 13 set (a depth or stencil clear, a copy, DECOMPRESS_ENABLE): the registers act on that plane, which no
+    /// native draw clears or copies; or any draw with no attachment has a bit above 13 set (no field of the register database). With no
+    /// plane bound, bits 12:0 act on no surface and PS_INVOKE_DISABLE is a rasterizer discard; with one bound it is a depth and stencil
+    /// only draw (`targetstate`).
     pub const ATTACHLESS_DB_RENDER_CONTROL: &str = "attachless_db_render_control";
     /// The pixel stage exports the stencil test or op value (DB_SHADER_CONTROL bits 1 and 2), stencil is tested, and the stencil
     /// test or an operation reads a reference value (not both faces ALWAYS with every operation KEEP).
     pub const STENCIL_EXPORT_UNSUPPORTED: &str = "stencil_export_unsupported";
     /// A render target larger than 16384 or of no size.
     pub const TARGET_SIZE: &str = "target_size";
-    /// DB_RENDER_CONTROL (0x28000) has a bit outside 4 to 6 and 12 set on a draw that has an attachment (a copy, COPY_CENTROID,
-    /// COPY_SAMPLE, PS_INVOKE_DISABLE, or a clear with no depth or stencil plane bound): `ATTACHLESS_DB_RENDER_CONTROL`'s rule for a
-    /// draw that has one.
+    /// DB_RENDER_CONTROL (0x28000) has a bit outside 4 to 6, 12 and 13 set on a draw that has an attachment and a depth or stencil plane bound
+    /// (a copy, COPY_CENTROID, COPY_SAMPLE), or a bit above 13 set: `ATTACHLESS_DB_RENDER_CONTROL`'s rule for a draw
+    /// that has one. With no plane bound the bits 12:0 are inert and PS_INVOKE_DISABLE is a rasterizer discard (`targetstate`).
     pub const DB_RENDER_CONTROL_UNSUPPORTED: &str = "db_render_control_unsupported";
     /// DB_DEPTH_CONTROL ENABLE_COLOR_WRITES_ON_DEPTH_FAIL (bit 30) or DISABLE_COLOR_WRITES_ON_DEPTH_PASS (bit 31) with a colour
     /// slot written and a depth or stencil test that can fail: Vulkan writes colour only for a fragment that passed every test.
@@ -81,8 +84,6 @@ pub mod refusal {
     pub const POPS_UNSUPPORTED: &str = "pops_unsupported";
     /// DB_SHADER_CONTROL.PRE_SHADER_DEPTH_COVERAGE_ENABLE (bit 23).
     pub const POST_DEPTH_COVERAGE_UNSUPPORTED: &str = "post_depth_coverage_unsupported";
-    /// CB_COLORn_INFO.SIMPLE_FLOAT (bit 17) on a written slot: a colour-block mode the register database names and no text defines, no Vulkan form.
-    pub const TARGET_SIMPLE_FLOAT_UNMODELED: &str = "target_simple_float_unmodeled";
     /// CB_COLORn_INFO.BLEND_OPT_DONT_RD_DST (22:20) or BLEND_OPT_DISCARD_PIXEL (25:23) with a value of 2 to 7 on a written slot: the
     /// `BlendOpt` enum (`FORCE_OPT_ENABLE_IF_SRC_A_0` ...) forces the destination read or the pixel to be skipped for a source value; 0
     /// (AUTO) and 1 (FORCE_OPT_DISABLE, the plain path) are the admitted values.
@@ -107,8 +108,6 @@ pub mod refusal {
     /// CB_COLORn_INFO.ROUND_MODE (bit 18) is not the AMD driver rule for the slot's format (0 for UNORM, SNORM and SRGB, 1 otherwise): the
     /// draw is made with the card's own per-format conversion. A named hole, not a refusal.
     pub const ROUND_MODE_OFF: &str = "round_mode_off_format_rule";
-    /// CB_COLORn_INFO.BLEND_BYPASS (bit 16) on a written slot whose blend is enabled (CB_BLENDn_CONTROL.ENABLE, bit 30).
-    pub const TARGET_BLEND_BYPASS_WITH_BLEND: &str = "target_blend_bypass_with_blend";
     /// DB_RENDER_OVERRIDE.FORCE_COLOR_KILL (bit 10) or DB_RENDER_OVERRIDE2.DISABLE_COLOR_ON_VALIDATION (bit 7) with a colour slot written.
     pub const TARGET_COLOR_KILL_UNMODELED: &str = "target_color_kill_unmodeled";
     /// DB_SHADER_CONTROL.EXEC_ON_HIER_FAIL (bit 9) or EXEC_IF_OVERLAPPED (bit 17), or DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER (bit 6): the
@@ -291,11 +290,9 @@ fn slot_fields(regs: &Regs, n: u32, log2: u32) -> Result<(), &'static str> {
     }
     // The fields below name no Vulkan state and no source defines them on a written slot (rows of round R6b, `FIELDS`). Per written slot
     // a dozen word reads and compares, all at state decode.
-    // CB_COLORn_INFO (Mesa `gfx103.json`): SIMPLE_FLOAT bit 17, BLEND_OPT_DONT_RD_DST 22:20 and BLEND_OPT_DISCARD_PIXEL 25:23 (enum BlendOpt:
+    // CB_COLORn_INFO (Mesa `gfx103.json`): BLEND_OPT_DONT_RD_DST 22:20 and BLEND_OPT_DISCARD_PIXEL 25:23 (enum BlendOpt:
     // 0 FORCE_OPT_AUTO, 1 FORCE_OPT_DISABLE, 2 to 7 FORCE_OPT_ENABLE_IF_SRC_*), DCC_ENABLE 28, NBC_TILING 31.
-    if info & (1 << 17) != 0 {
-        return Err(refusal::TARGET_SIMPLE_FLOAT_UNMODELED);
-    }
+    // SIMPLE_FLOAT (bit 17) 0 and 1 are both taken, and BLEND_BYPASS (bit 16) is the draw's blend rule for the slot: `targetstate`.
     if (info >> 20) & 7 >= 2 || (info >> 23) & 7 >= 2 {
         return Err(refusal::TARGET_BLEND_OPT_FORCED);
     }
@@ -305,11 +302,6 @@ fn slot_fields(regs: &Regs, n: u32, log2: u32) -> Result<(), &'static str> {
     // DCC_ENABLE with a lossy precision: CB_COLORn_DCC_CONTROL LOSSY_RGB_PRECISION bits 13:10, LOSSY_ALPHA_PRECISION bits 17:14.
     if info & (1 << 28) != 0 && ctx(regs, 0x28C78 + 0x3C * n) & (0xFF << 10) != 0 {
         return Err(refusal::TARGET_DCC_LOSSY_UNMODELED);
-    }
-    // BLEND_BYPASS (bit 16) beside an enabled blend (CB_BLENDn_CONTROL.ENABLE, bit 30): with the blend off the bypass of the blender
-    // is the state the slot is already in.
-    if info & (1 << 16) != 0 && ctx(regs, 0x28780 + 4 * n) & (1 << 30) != 0 {
-        return Err(refusal::TARGET_BLEND_BYPASS_WITH_BLEND);
     }
     // CB_COLORn_PITCH.TILE_MAX bits 10:0 and CB_COLORn_SLICE.TILE_MAX bits 21:0.
     if ctx(regs, 0x28C64 + 0x3C * n) & 0x7FF != 0 || ctx(regs, 0x28C68 + 0x3C * n) & 0x3F_FFFF != 0 {
@@ -656,6 +648,14 @@ pub fn conversion_holes(regs: &Regs, t: &Targets, out: &mut Vec<&'static str>) {
     }
 }
 
+/// DB_RENDER_CONTROL on a draw: `allowed` are the bits a draw with a plane bound passes (a clear of a bound plane is refused before this).
+/// With a plane bound a bit outside `allowed` refuses by `name`; with none bound bits 12:0 act on no surface and PS_INVOKE_DISABLE is a
+/// rasterizer discard (`targetstate`), so only a bit above the register's named 13 refuses. Pure; two compares.
+fn db_control(db: u32, plane_bound: bool, allowed: u32, name: &'static str) -> Result<(), &'static str> {
+    let refused = if plane_bound { db & !allowed } else { db & !super::targetstate::DB_NAMED_BITS };
+    if refused != 0 { Err(name) } else { Ok(()) }
+}
+
 /// The attachments of a draw and its depth and stencil decision. Errors are hole names. A draw with no colour slot and no depth or
 /// stencil plane to test or write is no refusal: it renders with no attachment (`Targets::attachless`).
 pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, DsFacts), &'static str> {
@@ -672,22 +672,21 @@ pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, 
             if w == 0 || h == 0 || w > 16384 || h > 16384 {
                 return Err(refusal::TARGET_SIZE);
             }
-            // DB_RENDER_CONTROL on a draw that has an attachment: bits 4 to 6 (see below) and DECOMPRESS_ENABLE (bit 12) pass; a clear
-            // of a bound plane was refused by name above (`DEPTH_CLEAR_UNSUPPORTED`). DECOMPRESS_ENABLE is an in-place decompress of the
-            // depth surface's HTILE (radeonsi `si_blit_decompress_zs_planes_in_place`, RADV `radv_expand_depth_stencil`, cited at
-            // `draw::inert`): a native depth image has no HTILE, so on a draw that has an attachment it has nothing to apply and the
-            // word is read as it was. The copies (2, 3, 7, 11:8) and PS_INVOKE_DISABLE (13) have no such source and refuse.
-            if ctx(regs, 0x28000) & !0x1070 != 0 {
-                return Err(refusal::DB_RENDER_CONTROL_UNSUPPORTED);
-            }
+            // DB_RENDER_CONTROL on a draw that has an attachment. With a depth or stencil plane bound: bits 4 to 6 (see below) and
+            // DECOMPRESS_ENABLE (bit 12) pass; a clear of a bound plane was refused by name above (`DEPTH_CLEAR_UNSUPPORTED`).
+            // DECOMPRESS_ENABLE is an in-place decompress of the depth surface's HTILE (radeonsi `si_blit_decompress_zs_planes_in_place`,
+            // RADV `radv_expand_depth_stencil`, cited at `draw::inert`): a native depth image has no HTILE, so on a draw that has an
+            // attachment it has nothing to apply and the word is read as it was. The copies (2, 3, 7, 11:8) and PS_INVOKE_DISABLE (13)
+            // have no such source and refuse. With no plane bound every bit of 12:0 acts on no surface and PS_INVOKE_DISABLE is a
+            // rasterizer discard (`targetstate`); a bit above 13 has no field and refuses.
+            db_control(ctx(regs, 0x28000), super::targetstate::plane_bound(regs), 0x1070 | super::targetstate::PS_INVOKE_DISABLE, refusal::DB_RENDER_CONTROL_UNSUPPORTED)?;
         }
         // (An instance with no attachment has the rasterizer's sample count: `raster.samples`.)
         None => {
-            // DB_RENDER_CONTROL (0x28000): only bits 4 to 6 (RESUMMARIZE_ENABLE, STENCIL_COMPRESS_DISABLE, DEPTH_COMPRESS_DISABLE) are
-            // left out of the clears, copies and DECOMPRESS_ENABLE (the set `inert_regs` calls effects, AMD field names, gc_10_1_0_sh_mask.h).
-            if ctx(regs, 0x28000) & !0x70 != 0 {
-                return Err(refusal::ATTACHLESS_DB_RENDER_CONTROL);
-            }
+            // DB_RENDER_CONTROL (0x28000) with a plane bound: only bits 4 to 6 (RESUMMARIZE_ENABLE, STENCIL_COMPRESS_DISABLE,
+            // DEPTH_COMPRESS_DISABLE) are left out of the clears, copies and DECOMPRESS_ENABLE (the set `inert_regs` calls effects, AMD
+            // field names, gc_10_1_0_sh_mask.h). With no plane bound `targetstate`'s rule.
+            db_control(ctx(regs, 0x28000), super::targetstate::plane_bound(regs), 0x70 | super::targetstate::PS_INVOKE_DISABLE, refusal::ATTACHLESS_DB_RENDER_CONTROL)?;
             t.attachless = Some(attachless_area(regs));
         }
     }
@@ -902,7 +901,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0009", reg: "DB_RENDER_CONTROL", name: "COPY_CENTROID", addr: 0x28000, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
     Field { id: "ctx-0010", reg: "DB_RENDER_CONTROL", name: "COPY_SAMPLE", addr: 0x28000, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
     Field { id: "ctx-0011", reg: "DB_RENDER_CONTROL", name: "DECOMPRESS_ENABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::ATTACHLESS_DB_RENDER_CONTROL) },
-    Field { id: "ctx-0012", reg: "DB_RENDER_CONTROL", name: "PS_INVOKE_DISABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 13, hi: 13, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0012", reg: "DB_RENDER_CONTROL", name: "PS_INVOKE_DISABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 13, hi: 13, disp: Disp::Applied("draw.rs state_of_faces (no plane bound: rasterizerDiscardEnable) and StagePair::drop_uninvoked_pixel (a plane bound: no fragment shader object, depth and stencil only); targetstate::ps_invoke_disabled, ps_depth_only") },
     Field { id: "ctx-0013", reg: "DB_COUNT_CONTROL", name: "ZPASS_INCREMENT_DISABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::Occlusion) },
     Field { id: "ctx-0014", reg: "DB_COUNT_CONTROL", name: "PERFECT_ZPASS_COUNTS", addr: 0x28004, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::Occlusion) },
     Field { id: "ctx-0015", reg: "DB_COUNT_CONTROL", name: "DISABLE_CONSERVATIVE_ZPASS_COUNTS", addr: 0x28004, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Inert(Why::Occlusion) },
@@ -1145,8 +1144,8 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-1007", reg: "CB_COLORn_INFO", name: "FAST_CLEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 13, hi: 13, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
     Field { id: "ctx-1008", reg: "CB_COLORn_INFO", name: "COMPRESSION", addr: 0x28C70, count: 8, stride: 0x3C, lo: 14, hi: 14, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
     Field { id: "ctx-1009", reg: "CB_COLORn_INFO", name: "BLEND_CLAMP", addr: 0x28C70, count: 8, stride: 0x3C, lo: 15, hi: 15, disp: Disp::Applied("targets.rs conversion_holes (named holes blend_clamp_off_vulkan_clamps and blend_clamp_on_vulkan_does_not_clamp; the draw is made)") },
-    Field { id: "ctx-1010", reg: "CB_COLORn_INFO", name: "BLEND_BYPASS", addr: 0x28C70, count: 8, stride: 0x3C, lo: 16, hi: 16, disp: Disp::Refused(refusal::TARGET_BLEND_BYPASS_WITH_BLEND) },
-    Field { id: "ctx-1011", reg: "CB_COLORn_INFO", name: "SIMPLE_FLOAT", addr: 0x28C70, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Refused(refusal::TARGET_SIMPLE_FLOAT_UNMODELED) },
+    Field { id: "ctx-1010", reg: "CB_COLORn_INFO", name: "BLEND_BYPASS", addr: 0x28C70, count: 8, stride: 0x3C, lo: 16, hi: 16, disp: Disp::Applied("draw.rs state_of_faces (the slot is drawn with blend off; targetstate::slot_bypasses_blend, census blend_bypass_writes_source)") },
+    Field { id: "ctx-1011", reg: "CB_COLORn_INFO", name: "SIMPLE_FLOAT", addr: 0x28C70, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Applied("targetstate::rows_of (both values taken, no Vulkan word; census target_simple_float:<v>)") },
     Field { id: "ctx-1012", reg: "CB_COLORn_INFO", name: "ROUND_MODE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Applied("targets.rs conversion_holes (named hole round_mode_off_format_rule; the draw is made)") },
     Field { id: "ctx-1013", reg: "CB_COLORn_INFO", name: "CMASK_IS_LINEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-1014", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DONT_RD_DST", addr: 0x28C70, count: 8, stride: 0x3C, lo: 20, hi: 22, disp: Disp::Refused(refusal::TARGET_BLEND_OPT_FORCED) },
@@ -1304,7 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn a_draw_with_no_attachment_and_db_render_control_effect_bits_refuses_by_name() {
+    fn a_draw_with_no_attachment_and_db_render_control_effect_bits_is_inert_unless_a_plane_is_bound() {
         let mut r = Regs::new();
         screen_scissor(&mut r, 3840, 2160);
         // Bits 4 to 6 only (the title's resummarize word 0x10 among them) leave it a plain draw.
@@ -1312,15 +1311,23 @@ mod tests {
             set(&mut r, 0x28000, word);
             assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok(), "DB_RENDER_CONTROL {word:#x}");
         }
-        // A clear, a copy, a centroid or sample copy, DECOMPRESS_ENABLE: refused by name with no plane bound.
+        // A clear, a copy, a centroid or sample copy, DECOMPRESS_ENABLE with no plane bound: they act on no surface (`targetstate`).
         for bit in [0x1u32, 0x2, 0x4, 0x8, 0x80, 0x100, 0x1000] {
             set(&mut r, 0x28000, 0x10 | bit);
-            assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::ATTACHLESS_DB_RENDER_CONTROL), "DB_RENDER_CONTROL {:#x}", 0x10 | bit);
+            assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok(), "DB_RENDER_CONTROL {:#x}", 0x10 | bit);
         }
-        // Must change nothing for a draw with an attachment: the word is read as it was (a written colour slot).
-        color0(&mut r);
+        // With a plane bound the same words refuse by name (the clears by the attachless row; the plane is not tested or written).
+        set(&mut r, 0x28040, 1);
+        for bit in [0x1u32, 0x2, 0x4, 0x8, 0x80, 0x100, 0x1000] {
+            set(&mut r, 0x28000, 0x10 | bit);
+            // A depth clear of the bound depth plane is named for the plane; the others by the attachless row.
+            let want = if bit == 1 { refusal::DEPTH_CLEAR_UNSUPPORTED } else { refusal::ATTACHLESS_DB_RENDER_CONTROL };
+            assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(want), "DB_RENDER_CONTROL {:#x}", 0x10 | bit);
+        }
+        // Must change nothing for a draw with an attachment and a plane bound: the word is read as it was.
+        let mut r = all_targets();
         set(&mut r, 0x28000, 0x1000);
-        assert!(decode(&r, sel(&r)).is_ok());
+        assert!(decode(&r, all_sel(&r)).is_ok());
     }
 
     #[test]
@@ -1706,7 +1713,7 @@ mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_))), count(|d| matches!(d, Disp::Unsourced(_)))),
-            (10, 92, 189, 2)
+            (13, 89, 189, 2)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -1745,11 +1752,10 @@ mod tests {
             };
             for k in 0..f.count {
                 let mut r = all_targets();
-                // The rows that act only beside another bit: lossy DCC with DCC_ENABLE, BLEND_BYPASS with the slot's blend on, the disable bit
+                // The rows that act only beside another bit: lossy DCC with DCC_ENABLE, the disable bit
                 // with the alpha to mask enable, the SRESULTS enables with a plane bound (all_targets has one).
                 match f.id {
                     "ctx-1036" | "ctx-1037" => or_bits(&mut r, 0x28C70 + 0x3C * k, (1 << 28)),
-                    "ctx-1010" => set(&mut r, 0x28780 + 4 * k, 1 << 30),
                     "ctx-0505" => set(&mut r, 0x28B70, 1),
                     _ => {}
                 }
@@ -1766,13 +1772,16 @@ mod tests {
 
     #[test]
     fn the_rows_with_a_format_pair_or_a_consumed_stencil_refuse_by_name() {
-        // ctx-0011 DECOMPRESS_ENABLE: refused with no attachment (`ATTACHLESS_DB_RENDER_CONTROL`), read as it was with one.
+        // ctx-0011 DECOMPRESS_ENABLE: refused with no attachment and a plane bound (`ATTACHLESS_DB_RENDER_CONTROL`), read as it was with an
+        // attachment, and inert with no plane bound (`targetstate`).
         let mut r = all_targets();
         set(&mut r, 0x28000, 1 << 12);
         assert!(decode(&r, all_sel(&r)).is_ok());
         let mut r = Regs::new();
         set(&mut r, 0x28034, (64 << 16) | 64);
         set(&mut r, 0x28000, 1 << 12);
+        assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
+        set(&mut r, 0x28040, 1);
         assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::ATTACHLESS_DB_RENDER_CONTROL));
         // ctx-0094 DB_Z_INFO.FORMAT Z_24 (2): not admitted. Z_INVALID (0) with no stencil: no depth plane. Z_16 and Z_32_FLOAT: admitted.
         let mut r = all_targets();
@@ -1962,14 +1971,13 @@ mod tests {
     /// The rows that refuse only beside another bit, and the slot or plane they look at.
     #[test]
     fn the_r6b_gates_act_beside_their_condition_and_only_on_what_the_draw_uses() {
-        // BLEND_BYPASS (INFO bit 16) with the blend off is the state the slot is in: admitted. With CB_BLENDn_CONTROL.ENABLE it refuses.
+        // BLEND_BYPASS (INFO bit 16) with the blend off is the state the slot is in: admitted. With CB_BLENDn_CONTROL.ENABLE it is admitted
+        // too: the slot is drawn with blend off (`targetstate`, `draw::state_of`).
         let mut r = all_targets();
         or_bits(&mut r, 0x28C70, (1 << 16));
         assert!(decode(&r, all_sel(&r)).is_ok());
         set(&mut r, 0x28780, 1 << 30);
-        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_BLEND_BYPASS_WITH_BLEND));
-        // A slot the draw does not write is not read.
-        assert!(decode(&r, ColorSelect::of(&r, 0xFE)).is_ok());
+        assert!(decode(&r, all_sel(&r)).is_ok());
         // ALPHA_TO_MASK_DISABLE (DB_SHADER_CONTROL bit 11) with the alpha to mask enable clear: admitted; with it set: refused.
         let mut r = all_targets();
         set(&mut r, 0x2880C, 1 << 11);

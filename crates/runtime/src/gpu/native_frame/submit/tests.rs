@@ -1208,7 +1208,7 @@ fn write_label(addr: u64, value: u32) -> Vec<u32> {
 }
 
 fn release(addr: u64, data: u64, data_sel: u32, int_sel: u32, ctx: u32) -> Vec<u32> {
-    pkt(op::RELEASE_MEM, &[0, (data_sel << 29) | (int_sel << 24), lo(addr), hi(addr), lo(data), hi(data), ctx])
+    pkt(op::RELEASE_MEM, &[0x28 | (5 << 8), (data_sel << 29) | (int_sel << 24), lo(addr), hi(addr), lo(data), hi(data), ctx])
 }
 
 fn cat(parts: &[Vec<u32>]) -> Vec<u32> {
@@ -1624,4 +1624,122 @@ fn submit_consumer_waits_for_its_own_write_deferred_behind_a_pending_label() {
     c.submit(&cat(&[release(A, 1, 1, 0, 0), write_label(X, 9), dispatch_cmd()]));
     assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
     assert_eq!(c.reader.counts.dispatches, 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Coverage round R12: flip readiness, COPY_DATA and DMA_DATA timing, GPU clock stamps (made-up packet and submission orders; a live boot proves them)
+// ---------------------------------------------------------------------------------------------
+
+fn flip_packet() -> Vec<u32> {
+    private(pop::FLIP, &[1, 0, 0, 0, 0])
+}
+
+/// Row fix-42 (flip readiness): a FLIP behind work of its queue that is not done is queued at the port and committed (shown, reported to the title)
+/// only when that work is done; the tickets commit in flip order.
+#[test]
+fn r12_a_flip_behind_pending_work_is_committed_only_when_that_work_is_done() {
+    let rig = Rig::new();
+    rig.host.set_reserve_flips(true);
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&cat(&[release(A, 5, 1, 1, 2), flip_packet(), release(B, 6, 1, 1, 3), flip_packet()]));
+    assert!(w.reader.stops.is_empty(), "{:?}", w.reader.stops);
+    assert_eq!(*rig.host.reserved.lock(), vec![1, 2], "both flips are queued at the port at once");
+    assert!(rig.host.committed.lock().is_empty(), "no batch is done: neither flip is shown");
+    assert_eq!(rig.host.flip_log.lock().len(), 2);
+    // The first batch done: the first flip is shown, the second is not.
+    rig.fake.complete(0, 1);
+    rig.step();
+    assert_eq!(*rig.host.committed.lock(), vec![1]);
+    rig.finish_all();
+    rig.finish_all();
+    assert_eq!(*rig.host.committed.lock(), vec![1, 2]);
+    assert_eq!(rig.host.get(A), 5);
+}
+
+/// Row fix-42, the case that must change nothing: a FLIP with no work of its queue pending is queued ready at once, as before (no ticket, no effect).
+#[test]
+fn r12_a_flip_with_nothing_pending_is_ready_at_once() {
+    let rig = Rig::new();
+    rig.host.set_reserve_flips(true);
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&flip_packet());
+    assert!(rig.host.reserved.lock().is_empty());
+    assert!(rig.host.committed.lock().is_empty());
+    assert_eq!(rig.host.flip_log.lock().len(), 1);
+}
+
+/// Row fix-58 (the two clocks), in the one place the engine ties them: the game-visible flip (status, buffer busy) commits at the completion of the
+/// batch the flip's own picture copy rides in (`before_flip`'s ticket is recorded in that batch), so the present and the title see the flip together.
+/// A full flip queue still drains: the reader flushes before it blocks, and the commit of earlier flips frees the slots.
+#[test]
+fn r12_a_full_flip_queue_blocks_the_reader_until_the_batches_commit() {
+    let rig = Rig::new();
+    rig.host.set_reserve_flips(true);
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    rig.host.set_wait_budget(Duration::from_secs(20));
+    rig.host.fail_flips(&[crate::gpu::native_frame::effects::ERR_FLIP_QUEUE_FULL]);
+    let _pump = Pump::start(&rig);
+    w.submit(&cat(&[release(A, 5, 1, 0, 0), flip_packet()]));
+    assert!(w.reader.stops.is_empty(), "{:?}", w.reader.stops);
+    assert_eq!(w.reader.counts.flips, 1);
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::FLIP_QUEUE_FULL_TIMEOUT), 0);
+    drop(_pump);
+    rig.finish_all();
+    assert_eq!(*rig.host.committed.lock(), vec![1]);
+}
+
+/// Row fix-26 (COPY_DATA timing): a COPY_DATA word to an address an earlier RELEASE_MEM label of the queue has not written yet lands behind that
+/// label, not ahead of it: the later write is the final one.
+#[test]
+fn r12_a_copy_data_word_lands_behind_the_pending_label_of_its_address() {
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&cat(&[release(A, 5, 1, 0, 0), pkt(op::COPY_DATA, &[5 | (5 << 8), 7, 0, lo(A), hi(A)])]));
+    assert!(w.reader.stops.is_empty(), "{:?}", w.reader.stops);
+    assert_eq!(rig.host.get(A), 0, "neither the label nor the copied word has published");
+    rig.finish_all();
+    rig.finish_all();
+    assert_eq!(rig.host.get(A), 7, "the copy comes after the label in the stream, so it is the last write");
+    // With nothing pending the word is written at once (as before).
+    let rig = Rig::new();
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&pkt(op::COPY_DATA, &[5 | (5 << 8), 9, 0, lo(B), hi(B)]));
+    assert_eq!(rig.host.get(B), 9);
+}
+
+/// Row fix-26 (DMA_DATA timing): a DMA fill over an address a pending label will write waits for that label to publish and then writes: final value
+/// is the fill's, and a fill nothing pending overlaps does not wait.
+#[test]
+fn r12_a_dma_fill_over_a_pending_label_is_written_after_it() {
+    let rig = Rig::new();
+    let _pump = Pump::start(&rig);
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&cat(&[release(A, 5, 1, 0, 0), pkt(op::DMA_DATA, &[2 << 29, 7, 0, lo(A), hi(A), 4]), pkt(op::DMA_DATA, &[2 << 29, 8, 0, lo(B), hi(B), 4])]));
+    assert!(w.reader.stops.is_empty(), "{:?}", w.reader.stops);
+    drop(_pump);
+    rig.finish_all();
+    assert_eq!(rig.host.get(A), 7);
+    assert_eq!(rig.host.get(B), 8);
+}
+
+/// Row fix-23 (GPU clock stamps): RELEASE_MEM data_sel 3 and COPY_DATA source 9 write the host's one counter at the batch's completion, not when the
+/// packet is read: nothing is in memory before the batch is done, and a later batch's stamp is not less than an earlier one's.
+#[test]
+fn r12_a_clock_stamp_is_written_at_completion_and_never_goes_backwards() {
+    let rig = Rig::new();
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&cat(&[release(A, 0, 3, 0, 0), release(B, 0, 3, 0, 0)]));
+    assert_eq!((rig.host.rd64(A), rig.host.rd64(B)), (0, 0), "no stamp before its batch is done");
+    rig.finish_all();
+    rig.finish_all();
+    let (a, b) = (rig.host.rd64(A), rig.host.rd64(B));
+    assert!(a != 0 && b >= a, "{a} {b}");
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::GPU_CLOCK_UNIT_UNPROVEN), 2, "each stamp names that its unit is unproven");
+    // The system clock counter (data_sel 4) writes nothing and is named.
+    let rig = Rig::new();
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&release(A, 0, 4, 0, 0));
+    rig.finish_all();
+    assert_eq!(rig.host.rd64(A), 0);
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::RELEASE_MEM_SYSTEM_CLOCK), 1);
 }

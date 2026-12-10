@@ -126,6 +126,7 @@ pub(super) unsafe fn output_status(h: i32, st: *mut u8, range: u32) -> i32 {
 /// dcc clear at 0x28, dcc control at 0x30; everything else zero.
 pub(super) unsafe fn set_buffer_attribute(attr: *mut u8, pixel_format: u64, tiling: u32, width: u32, height: u32, option: u64, dcc_control: u32, dcc_clear: u64) {
     if attr.is_null() {
+        names::count_arg(ArgCase::SetAttrNull);
         return;
     }
     unsafe {
@@ -168,7 +169,7 @@ pub(super) unsafe fn register_buffers(h: i32, set: i32, start: i32, bufs: *const
     if bufs.is_null() || attr.is_null() {
         return names::refuse(ArgCase::RegisterNullBuffers, ERR_INVALID_ADDRESS);
     }
-    if !(0..16).contains(&set) || start < 0 || num <= 0 || start + num > 16 {
+    if !(0..16).contains(&set) || start < 0 || num <= 0 || start.saturating_add(num) > 16 {
         return names::refuse(ArgCase::RegisterIndexRange, ERR_INVALID_INDEX);
     }
     let a = unsafe { read_attr(attr) };
@@ -270,7 +271,7 @@ pub(super) fn wait_vblank(h: i32) -> i32 {
     }
     let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_FLIP, || "wait vblank".into(), 0);
     let mut g = PORT.lock();
-    let Some(start) = g.as_ref().map(|p| p.vblanks) else { return names::refuse(ArgCase::HandleWaitVblank, ERR_INVALID_HANDLE) };
+    let Some(start) = g.as_ref().map(|p| p.vblanks) else { return names::refuse(ArgCase::WaitVblankNoPort, ERR_INVALID_HANDLE) };
     while g.as_ref().is_some_and(|p| p.vblanks == start) {
         VBLANK_CV.wait_for(&mut g, Duration::from_millis(50));
     }

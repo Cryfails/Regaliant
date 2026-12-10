@@ -1304,8 +1304,8 @@ pub trait CsGpu {
         let _ = buffer;
         Err(refusal::BUFFER_UNRESOLVED)
     }
-    /// The device address of the zero page (4 KiB of zeros: what an access outside a range reads), made and zeroed in `cb` at
-    /// the first call.
+    /// The device address of the zero page (4 KiB of zeros: what an access outside a range reads), made at the first call and zeroed in a
+    /// submission of its own that has finished when this returns (`cb` takes no part: it may never be submitted).
     fn zero_page(&mut self, cb: vk::CommandBuffer) -> Result<u64, &'static str> {
         let _ = cb;
         Err(refusal::BUFFER_UNRESOLVED)
@@ -3572,6 +3572,37 @@ impl Drop for VkGpu {
     }
 }
 
+/// Zeroes the zero page (`ZERO_PAGE_BYTES` of `buffer`) in a submission of its own and waits for it, once, when the page is made. A page whose
+/// fill sat in the first command buffer that asked for it would stay unfilled if that buffer were never submitted (a recorder torn down, a frame
+/// given up) and would not be ordered before a batch of another queue that reads it first. Here the page is complete before any command buffer
+/// can name its address, so every later read, on any queue, finds zeros (Vulkan, `vkCmdFillBuffer`: a transfer write; the barrier makes it
+/// visible to every later read, synchronization2 `VkMemoryBarrier2` TRANSFER_WRITE to MEMORY_READ, and the fence wait orders the submissions that
+/// follow). Cost: once per `VkGpu`, one small submission and a wait; nothing per frame, per dispatch or per submission after it.
+fn fill_zero_once(buffer: vk::Buffer) -> Result<(), String> {
+    let c = crate::gpu::vk::ctx();
+    unsafe {
+        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None).map_err(|e| e.to_string())?;
+        let done = (|| -> Result<(), String> {
+            let cb = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| e.to_string())?[0];
+            c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
+            let mb = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ)];
+            c.device.cmd_fill_buffer(cb, buffer, 0, ZERO_PAGE_BYTES, 0);
+            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
+            c.device.end_command_buffer(cb).map_err(|e| e.to_string())?;
+            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
+            let waited = c.submit(cb, &[], &[], fence).and_then(|()| c.device.wait_for_fences(&[fence], true, 120_000_000_000).map_err(|e| e.to_string()));
+            c.device.destroy_fence(fence, None);
+            waited
+        })();
+        c.device.destroy_command_pool(pool, None);
+        done
+    }
+}
+
 impl CsGpu for VkGpu {
     fn max_group_count(&self) -> [u32; 3] {
         crate::gpu::vk::ctx().limits.max_compute_work_group_count
@@ -3748,27 +3779,20 @@ impl CsGpu for VkGpu {
     }
 
     fn zero_page(&mut self, cb: vk::CommandBuffer) -> Result<u64, &'static str> {
+        // (The caller's command buffer takes no part: it may never be submitted, or be submitted after another queue's batch that reads.)
+        let _ = cb;
         if let Some((_, _, a)) = self.zero {
             return Ok(a);
         }
         let c = crate::gpu::vk::ctx();
         let (b, m, a) = c.device_buffer_addressed(ZERO_PAGE_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|_| refusal::BUFFER_UNRESOLVED)?;
-        if a == 0 {
+        let filled = a != 0 && fill_zero_once(b).is_ok();
+        if !filled {
             unsafe {
                 c.device.destroy_buffer(b, None);
                 c.device.free_memory(m, None);
             }
             return Err(refusal::BUFFER_UNRESOLVED);
-        }
-        // Zeroed in the stream, visible to every later read (the dispatch reads it through its address).
-        let mb = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::MEMORY_READ)];
-        unsafe {
-            c.device.cmd_fill_buffer(cb, b, 0, ZERO_PAGE_BYTES, 0);
-            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
         }
         self.zero = Some((b, m, a));
         Ok(a)

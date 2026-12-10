@@ -34,6 +34,7 @@
 mod alias;
 mod cover;
 mod create;
+mod dccflag;
 mod envelope;
 mod guestsync;
 mod ledger;
@@ -1186,7 +1187,9 @@ impl ImageStore for NativeImages {
     }
 
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
-        // Cells a buffer write left the arena newer bytes of are served before the use (outside any rendering instance).
+        // The T#'s compression flag is set before the first check of the use (`dccflag.rs`), then the cells a buffer write left the arena
+        // newer bytes of are served before it (outside any rendering instance).
+        self.note_texture_compression(tsharp);
         self.refill_for_texture(io, tsharp, write, uses)?;
         let s = self.texture_surface(io, tsharp, write, uses)?;
         self.note_compression(s.base, tsharp[6] & DCC_ENABLE != 0);

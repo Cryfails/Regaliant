@@ -209,7 +209,8 @@ impl NativeImages {
         if !arena.gpu_written_none_newer(lr, stamp) && arena.gpu_written_newer_pieces(lr, stamp).is_none() {
             return Verdict::Refuse(name::IMAGE_TWO_HOMES);
         }
-        if e.metadata {
+        // One compressed-surface rule (`dccflag.rs`): a surface whose start was proven or saved but whose use said compression is on is compressed too.
+        if e.compressed() {
             return Verdict::Refuse(name::IMAGE_GUEST_BYTES_COMPRESSED);
         }
         if e.made == Made::Depth || e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
@@ -861,6 +862,66 @@ mod tests {
         let (mut s, a, ss) = store(|e| e.created_holes = true);
         s.ledger.record_levels(BASE, 0, 1, (0, 2));
         assert!(matches!(verdicts(&s, &a, ss)[0], Verdict::Refuse(_)));
+        done(s);
+    }
+
+    /// The compression flag a use set (`Entry::dcc`) is compressed like the frame-start hole (`Entry::metadata`), whatever the start was
+    /// (proven or saved: `metadata` false): every layer is refused `image_guest_bytes_compressed`, the sync of the range too, and nothing
+    /// is recorded. A plain surface (neither) is given as before.
+    #[test]
+    fn a_surface_with_the_compression_flag_and_a_proven_start_is_refused_like_one_with_metadata() {
+        let (s, a, ss) = store(|e| {
+            e.dcc = true;
+            e.saved_gpu = true;
+        });
+        assert!(!s.surfaces[&BASE].metadata);
+        a.w.add(BASE, BASE + 2 * ss);
+        // The arena's writes are newer: the arena's bytes are the memory's, whatever the flag says.
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena; 2]);
+        done(s);
+        // The image holds the newest bytes (a command wrote them): the flag refuses, as `metadata` does.
+        let (mut s, a, ss) = store(|e| e.dcc = true);
+        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_BYTES_COMPRESSED); 2]);
+        let all = GuestRange { base: BASE, len: 2 * ss };
+        assert_eq!(s.guest_sync_refusal_of(&a, all), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
+        let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
+        assert_eq!(s.sync_to_arena_of(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, all), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+        assert!(rec.0.is_empty(), "nothing is recorded for a refused sync: {:?}", rec.0);
+        done(s);
+        // Both set: the same refusal. Neither set (must change nothing): the layers are the image's, as before.
+        let (mut s, a, ss) = store(|e| {
+            e.dcc = true;
+            e.metadata = true;
+        });
+        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_BYTES_COMPRESSED); 2]);
+        done(s);
+        let (mut s, a, ss) = store(|_| {});
+        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
+        assert_eq!(s.guest_sync_refusal_of(&a, GuestRange { base: BASE, len: 2 * ss }), None);
+        done(s);
+    }
+
+    /// A T# that says `Compression Enable` marks the surface at its base before the use's first check; one without the bit, one of another
+    /// base, and a later use without the bit change nothing (the flag lasts the surface's life).
+    #[test]
+    fn a_texture_use_that_says_compression_is_on_marks_the_surface_it_names_first() {
+        let tsharp = |base: u64, dcc: bool| {
+            let mut w = [0u32; 8];
+            w[0] = (base >> 8) as u32;
+            w[6] = if dcc { DCC_ENABLE } else { 0 };
+            w
+        };
+        let (mut s, _, _) = store(|_| {});
+        s.note_texture_compression(&tsharp(BASE, false));
+        s.note_texture_compression(&tsharp(BASE + 0x1000_0000, true));
+        assert!(!s.surfaces[&BASE].dcc && !s.surfaces[&BASE].compressed(), "no bit, or another surface: nothing is marked");
+        s.note_texture_compression(&tsharp(BASE, true));
+        assert!(s.surfaces[&BASE].dcc && !s.surfaces[&BASE].metadata && s.surfaces[&BASE].compressed());
+        s.note_texture_compression(&tsharp(BASE, false));
+        assert!(s.surfaces[&BASE].dcc);
         done(s);
     }
 

@@ -7,6 +7,7 @@
 //! All images stay in VK_IMAGE_LAYOUT_GENERAL; work is ordered by the
 //! executor's global memory barriers.
 
+use crate::gpu::vk::FreeTracked as _;
 use super::desc::Tsharp;
 use super::tiling;
 use super::vk::ctx;
@@ -507,7 +508,7 @@ struct Tls {
     gpu_base: HashMap<u64, bool>,
     depth_feed: HashMap<u64, bool>,
     views: HashMap<[u32; 8], ViewMemo>,
-    samplers: HashMap<([u32; 4], bool, u8), vk::Sampler>,
+    samplers: HashMap<([u32; 4], bool, u32), vk::Sampler>,
 }
 
 /// The PC settings' texture filtering: 0 the title's own, otherwise the anisotropy (8, 16) its
@@ -654,10 +655,41 @@ pub fn tsharp_diff_line() -> String {
     format!("    T#s new to a thread's view memo (`DS_TSHARP_DIFF`): {}, {} of them another T# at a base seen before; differing dwords 0-7: {:?}; bits that differed: [{}]\n", v[0], v[1], &v[2..], x.join(" "))
 }
 
+/// The part of a sampler's key the PC settings decide: the texture filtering's anisotropy and the
+/// surfaces' extra level-of-detail bias below the title's render size (`upscale::mip_bias`, 1/16
+/// steps) above it.
+fn sampler_key_extra() -> u32 {
+    let aniso = ANISO.load(std::sync::atomic::Ordering::Relaxed) as u32;
+    let bias16 = super::upscale::mip_bias16();
+    aniso | ((bias16 as u32 & 0xff) << 8)
+}
+
+/// The title's own biases on its surface textures' samplers, counted over the first 512 made and
+/// logged once (diagnosis: whether its samplers already sharpen for its own TAA's upscale).
+fn note_title_bias(bias: f32) {
+    static SEEN: parking_lot::Mutex<(u32, Vec<(i32, u32)>)> = parking_lot::Mutex::new((0, Vec::new()));
+    let mut g = SEEN.lock();
+    if g.0 >= 512 {
+        return;
+    }
+    g.0 += 1;
+    let q = (bias * 16.0).round() as i32;
+    match g.1.iter_mut().find(|(v, _)| *v == q) {
+        Some((_, n)) => *n += 1,
+        None => g.1.push((q, 1)),
+    }
+    if g.0 == 512 {
+        let mut v = g.1.clone();
+        v.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        let list: Vec<String> = v.iter().take(8).map(|(b, n)| format!("{:+.2} x{n}", *b as f32 / 16.0)).collect();
+        crate::info!("samplers: the title's own biases on its first 512 surface samplers: {}", list.join(", "));
+    }
+}
+
 /// `Images::sampler` from this thread's memo.
 pub fn sampler_hit(s: [u32; 4], compare: bool) -> Option<vk::Sampler> {
-    let aniso = ANISO.load(std::sync::atomic::Ordering::Relaxed);
-    tls(|m| m.samplers.get(&(s, compare, aniso)).copied())
+    let extra = sampler_key_extra();
+    tls(|m| m.samplers.get(&(s, compare, extra)).copied())
 }
 
 /// `Images::resolved_key` from this thread's memo (None: not memoized).
@@ -1494,7 +1526,7 @@ fn free_left_targets(frame: u64) {
 /// its next use as an upload.
 const PROMOTE_MAX: u64 = 128 << 20;
 
-/// On a card with less than `SMALL_CARD` of video memory (`vk::card_size`), an image of
+/// On a card with less than `SMALL_CARD` of room for the game (`vk::card_room`), an image of
 /// `BIG_IMAGE` bytes or more is made in system memory from the start (render targets, grown depth
 /// images, storage images and textures; `create_in`): the shadow atlas's depth (320 MiB), the
 /// lighting volumes (~280 MiB), texture arrays (342 and 86 MiB) and the title's 3840x2160 RGBA16F
@@ -1518,13 +1550,100 @@ fn big_on_small_card(key: &ImageKey) -> bool {
     if !super::vk::system_fallback() {
         return false;
     }
-    let card = super::vk::card_size();
+    // (The room the process has, not the heap's size alone: a 6 GB card's heap is past the line,
+    // its room is not; issue #27.)
+    let card = super::vk::card_room();
     let line = if card < TINY_CARD { BIG_IMAGE_TINY } else if card < SMALL_CARD { BIG_IMAGE } else { return false };
     // (Block-compressed formats: `texel_bytes` is a 4x4 block's; until the pre-release review of
     // 2026-11-22 afternoon a texel was counted as a block, every BC texture 16 times its size.)
     let (w, h) = if is_compressed(key.format) { (key.width.div_ceil(4), key.height.div_ceil(4)) } else { (key.width, key.height) };
     w as u64 * h as u64 * key.layers.max(1) as u64 * texel_bytes(key.format).max(1) as u64 >= line
 }
+/// Textures made without their top level's memory (issue #27: a 6 GB laptop card in a 16 GB PC
+/// could hold the 1-1 walk's textures in neither heap at 1080p, and floors and stairs went
+/// black). On a small card (`SMALL_CARD`) whose device makes sparse images (`vk::sparse_images`)
+/// a block-compressed 2D texture of `TOP_OUT_MIN` texels or more a side is a sparse image with
+/// no memory under its top level: its sampled views start at the second level (a least level of
+/// detail of 1), its uploads leave the top level out (`choose_2d`), and its size, levels and
+/// coordinates stay the title's (size queries, texel fetches and every level's place). It takes
+/// about a quarter of its memory; it is drawn at half its resolution where its top level would
+/// show. One the GPU is to write is made again whole (`image_for`, `take_block_copies`).
+/// `DS_TOP_OUT=0` never, `1` on any card (a test).
+static TOP_OUT: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
+/// Keys made again whole after the GPU wrote them: never made without their top level again.
+static KEEP_WHOLE: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
+/// [made so, bytes of memory they took, bytes they left out, made again whole, made whole for a
+/// format or bind that would not do].
+pub static TOP_OUT_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+const TOP_OUT_MIN: u32 = 512;
+
+thread_local! {
+    /// This thread makes a texture's memory (`create_texture`), not a render target's.
+    static TEXTURE_ALLOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `TEXTURE_ALLOC` set while it lives.
+struct TextureAlloc(bool);
+
+impl TextureAlloc {
+    fn new() -> Self {
+        TextureAlloc(TEXTURE_ALLOC.with(|t| t.replace(true)))
+    }
+}
+
+impl Drop for TextureAlloc {
+    fn drop(&mut self) {
+        TEXTURE_ALLOC.with(|t| t.set(self.0));
+    }
+}
+
+/// Whether memory past this process's budget goes to system memory for the image being made
+/// (`slab::own`): a texture's always, a render target's only on a small card (`SMALL_CARD`). On a
+/// larger card a render target, drawn and read every frame, keeps video memory past the budget as
+/// in 0.1.9 rather than slowing every frame from system memory for its lifetime (the review of
+/// 2026-12-02); textures there have their own fallbacks and the mirror its imports.
+pub fn past_budget_to_system() -> bool {
+    TEXTURE_ALLOC.with(|t| t.get()) || super::vk::card_room() < SMALL_CARD
+}
+
+/// Whether the cached image of `key` was made without its top level (`TOP_OUT`).
+pub fn top_out(key: &ImageKey) -> bool {
+    TOP_OUT.lock().as_ref().is_some_and(|s| s.contains(key))
+}
+
+fn set_top_out(key: ImageKey, on: bool) {
+    let mut g = TOP_OUT.lock();
+    if on {
+        g.get_or_insert_with(Default::default).insert(key);
+    } else if let Some(s) = g.as_mut() {
+        s.remove(&key);
+    }
+}
+
+/// Whether a texture of `key` is to be made without its top level (`TOP_OUT`).
+fn top_out_wanted(key: &ImageKey) -> bool {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("DS_TOP_OUT").ok().as_deref().map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    });
+    if mode == Some(false) || !super::vk::sparse_images() || !super::vk::system_fallback() {
+        return false;
+    }
+    if mode != Some(true) && super::vk::card_room() >= SMALL_CARD {
+        return false;
+    }
+    is_compressed(key.format) && !key.ty3d && key.levels >= 2 && key.width.max(key.height) >= TOP_OUT_MIN && !KEEP_WHOLE.lock().as_ref().is_some_and(|s| s.contains(key))
+}
+
+/// The status line's part (`pressure_line`): textures made without their top level.
+pub fn top_out_line() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = |i: usize| TOP_OUT_STATS[i].load(Relaxed);
+    (s(0) > 0 || s(4) > 0).then(|| format!("textures without their top level {} ({} MiB, {} MiB left out), made again whole {}, made whole instead {}", s(0), s(1) >> 20, s(2) >> 20, s(3), s(4)))
+}
+
 /// A texture used within this many flips stays where it is (`promote`).
 const PROMOTE_AGE: u64 = 2;
 /// This process over its eviction mark (`tune vram_high` percent of its budget) at the last
@@ -1576,15 +1695,24 @@ pub fn note_pressure() {
 /// MiB (`maybe_evict`'s readings, every `EVICT_CHECK_MS`; the preparation's health line).
 pub static VRAM_PEAK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Buffer bindings: [served by the guest memory's import under front end 2 (the mirror missed or
+/// was not asked), read as zeros after every fallback] (`exec`; issue #27).
+pub static BINDINGS_FALLBACK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// The status line of video-memory pressure (`PRESSURE_SPELLS`).
 pub fn pressure_line() -> String {
     let n = PRESSURE_SPELLS.load(std::sync::atomic::Ordering::Relaxed);
+    // (Textures without their top level, `TOP_OUT`: on a small card whatever the pressure.)
+    let top = top_out_line().map(|l| format!("    {l}
+")).unwrap_or_default();
     if n == 0 {
-        return String::new();
+        return top;
     }
-    format!(
-        "    video memory under pressure {n} times (spells of 10 s or more: textures alone could not bring this process under its mark, or an allocation failed; the mirror's cold pages given back sooner); in all {} mirror placements bound as zeros, {} images not made\n",
+    top + &format!(
+        "    video memory under pressure {n} times (spells of 10 s or more: textures alone could not bring this process under its mark, or an allocation failed; the mirror's cold pages given back sooner); in all {} mirror placements without the mirror (then a fallback: {} bindings through the guest memory's import, {} read as zeros after every fallback), {} images not made\n",
         ZERO_PLACEMENTS.load(std::sync::atomic::Ordering::Relaxed),
+        BINDINGS_FALLBACK[0].load(std::sync::atomic::Ordering::Relaxed),
+        BINDINGS_FALLBACK[1].load(std::sync::atomic::Ordering::Relaxed),
         IMAGE_FAILS.load(std::sync::atomic::Ordering::Relaxed)
     )
 }
@@ -1607,7 +1735,7 @@ pub fn over_budget_line(used: u64, budget: u64) -> String {
         _ => None,
     };
     format!(
-        "video memory over this process's budget: {} of {} MiB at flip {}: images {} MiB, the mirror {} MiB, batch slots {} MiB, the rest {} MiB; device allocations failed {}, refused with no driver call {}",
+        "video memory over this process's budget: {} of {} MiB at flip {}: images {} MiB, the mirror {} MiB, batch slots {} MiB, the rest {} MiB; device allocations failed {}, refused with no driver call {}; {}",
         used >> 20,
         budget >> 20,
         super::FRAMES.load(std::sync::atomic::Ordering::Relaxed),
@@ -1617,6 +1745,7 @@ pub fn over_budget_line(used: u64, budget: u64) -> String {
         mib(rest),
         super::vk::GATE_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
         super::vk::GATE_STATS[0].load(std::sync::atomic::Ordering::Relaxed),
+        super::vk::mem_owners_line(),
     )
 }
 
@@ -1977,7 +2106,7 @@ fn staging_free(buf: vk::Buffer, mem: vk::DeviceMemory) {
     unsafe {
         c.device.destroy_buffer(buf, None);
         c.device.unmap_memory(mem);
-        c.device.free_memory(mem, None);
+        c.device.free_tracked(mem, None);
     }
 }
 
@@ -2330,7 +2459,7 @@ pub struct Images {
     /// Images whose fast-clear metadata was written: (metadata address, its
     /// first word when the writer's value is known: `note_meta_fill`).
     pending_clears: HashMap<ImageKey, PendingClear>,
-    samplers: HashMap<([u32; 4], bool, u8), vk::Sampler>,
+    samplers: HashMap<([u32; 4], bool, u32), vk::Sampler>,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -2907,7 +3036,12 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
         let (s, n) = range(mip, layer);
         super::cp::valid(t.base + s, n) && crate::mem::os_readable(t.base + s, n)
     };
+    // (A texture without its top level (`TOP_OUT`): that level is never uploaded.)
+    let no_top = top_out(&key);
     let candidate = |mip: usize, layer: u32| -> bool {
+        if no_top && mip == 0 {
+            return false;
+        }
         if !precise {
             return true;
         }
@@ -3679,7 +3813,171 @@ impl Images {
     /// the GPU writes such an image, which then never leaves its memory (the review of
     /// 2026-11-22 morning).
     fn create_texture(&mut self, key: ImageKey, storage: bool) -> Result<(vk::Image, super::slab::Mem, u64), String> {
-        self.create_in(key, big_on_small_card(&key) || (!storage && (under_pressure() || OVER_HIGH.load(std::sync::atomic::Ordering::Relaxed))))
+        let _texture = TextureAlloc::new();
+        let pressure = !storage && (under_pressure() || OVER_HIGH.load(std::sync::atomic::Ordering::Relaxed));
+        // Without its top level on a small card (`TOP_OUT`); whole when that cannot be made.
+        if !storage && top_out_wanted(&key) {
+            match self.create_top_out(key, pressure) {
+                Ok(Some(r)) => {
+                    set_top_out(key, true);
+                    return Ok(r);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    TOP_OUT_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.report(format!("a texture without its top level not made ({e}): made whole"));
+                }
+            }
+        }
+        set_top_out(key, false);
+        self.create_in(key, big_on_small_card(&key) || pressure)
+    }
+
+    /// A texture of `key` made without its top level's memory (`TOP_OUT`): a sparse image whose
+    /// levels from the second on (whole regions per layer, then the mip tail) are bound to one
+    /// allocation of their own, video memory or system memory as a texture's would be (`pressure`,
+    /// the line of big images on what they take); bound on the main queue and waited for. None
+    /// when the format takes no sparse images or every level sits in the mip tail (nothing to
+    /// leave out).
+    fn create_top_out(&mut self, key: ImageKey, pressure: bool) -> Result<Option<(vk::Image, super::slab::Mem, u64)>, String> {
+        let c = ctx();
+        let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED;
+        unsafe {
+            let sp = c.instance.get_physical_device_sparse_image_format_properties(c.pdev, key.format, vk::ImageType::TYPE_2D, vk::SampleCountFlags::TYPE_1, usage, vk::ImageTiling::OPTIMAL);
+            if !sp.iter().any(|p| p.aspect_mask.contains(vk::ImageAspectFlags::COLOR)) {
+                return Ok(None);
+            }
+            let mut flags = vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY | vk::ImageCreateFlags::MUTABLE_FORMAT;
+            if key.cube && key.layers % 6 == 0 {
+                flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+            }
+            let layers = key.layers.max(1);
+            let fams = [c.queue_family, c.compute.as_ref().map_or(c.queue_family, |q| q.family)];
+            let ci = vk::ImageCreateInfo::default()
+                .flags(flags)
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(key.format)
+                .extent(vk::Extent3D { width: key.width, height: key.height, depth: 1 })
+                .mip_levels(key.levels)
+                .array_layers(layers)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            let ci = if c.compute.is_some() { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&fams) } else { ci };
+            let image = c.device.create_image(&ci, None).map_err(|e| format!("vkCreateImage (sparse) {key:?}: {e}"))?;
+            let req = c.device.get_image_memory_requirements(image);
+            let sreq = c.device.get_image_sparse_memory_requirements(image);
+            let Some(r) = sreq.iter().find(|r| r.format_properties.aspect_mask.contains(vk::ImageAspectFlags::COLOR)) else {
+                c.device.destroy_image(image, None);
+                return Ok(None);
+            };
+            let tail_first = r.image_mip_tail_first_lod.min(key.levels);
+            if tail_first == 0 || req.alignment == 0 {
+                c.device.destroy_image(image, None);
+                return Ok(None);
+            }
+            let (g, block) = (r.format_properties.image_granularity, req.alignment);
+            // The second level up to the mip tail, whole per layer, then the tail(s).
+            let mut binds: Vec<vk::SparseImageMemoryBind> = Vec::new();
+            let mut at = 0u64;
+            for layer in 0..layers {
+                for level in 1..tail_first {
+                    let (w, h) = ((key.width >> level).max(1), (key.height >> level).max(1));
+                    let blocks = w.div_ceil(g.width.max(1)) as u64 * h.div_ceil(g.height.max(1)) as u64;
+                    binds.push(vk::SparseImageMemoryBind {
+                        subresource: vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: level, array_layer: layer },
+                        offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                        extent: vk::Extent3D { width: w, height: h, depth: 1 },
+                        memory: vk::DeviceMemory::null(),
+                        memory_offset: at,
+                        flags: vk::SparseMemoryBindFlags::empty(),
+                    });
+                    at += blocks * block;
+                }
+            }
+            let mut tails: Vec<vk::SparseMemoryBind> = Vec::new();
+            if tail_first < key.levels && r.image_mip_tail_size > 0 {
+                let n = if r.format_properties.flags.contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL) { 1 } else { layers };
+                for l in 0..n {
+                    tails.push(vk::SparseMemoryBind { resource_offset: r.image_mip_tail_offset + l as u64 * r.image_mip_tail_stride, size: r.image_mip_tail_size, memory: vk::DeviceMemory::null(), memory_offset: at, flags: vk::SparseMemoryBindFlags::empty() });
+                    at += r.image_mip_tail_size.next_multiple_of(block);
+                }
+            }
+            if at == 0 || at >= req.size {
+                c.device.destroy_image(image, None);
+                return Ok(None);
+            }
+            let big = at >= if super::vk::card_room() < TINY_CARD { BIG_IMAGE_TINY } else { BIG_IMAGE };
+            let mreq = vk::MemoryRequirements { size: at, alignment: block, memory_type_bits: req.memory_type_bits };
+            let mem = match super::slab::alloc(mreq, true, true, pressure || big, false) {
+                Ok(m) => m,
+                Err(e) => {
+                    c.device.destroy_image(image, None);
+                    return Err(e);
+                }
+            };
+            for b in binds.iter_mut() {
+                b.memory = mem.memory;
+                b.memory_offset += mem.offset;
+            }
+            for t in tails.iter_mut() {
+                t.memory = mem.memory;
+                t.memory_offset += mem.offset;
+            }
+            let ib = [vk::SparseImageMemoryBindInfo::default().image(image).binds(&binds)];
+            let ob = [vk::SparseImageOpaqueMemoryBindInfo::default().image(image).binds(&tails)];
+            let mut info = vk::BindSparseInfo::default();
+            if !binds.is_empty() {
+                info = info.image_binds(&ib);
+            }
+            if !tails.is_empty() {
+                info = info.image_opaque_binds(&ob);
+            }
+            let fence = match c.device.create_fence(&vk::FenceCreateInfo::default(), None) {
+                Ok(f) => f,
+                Err(e) => {
+                    c.device.destroy_image(image, None);
+                    super::slab::free(mem);
+                    return Err(format!("vkCreateFence: {e}"));
+                }
+            };
+            let t_bind = std::time::Instant::now();
+            // (Its own fence waited for without a limit, as the mirror's binds are: a bind that went
+            // through is done before the image or its memory could be freed; a refused one did
+            // nothing. No device-wide idle wait while other threads submit, the review of
+            // 2026-12-02.)
+            let bound = {
+                let q = c.queue.lock();
+                c.device.queue_bind_sparse(*q, &[info], fence)
+            }
+            .map_err(|e| format!("vkQueueBindSparse: {e}"))
+            .and_then(|_| c.device.wait_for_fences(&[fence], true, u64::MAX).map_err(|e| format!("its fence: {e}")));
+            c.device.destroy_fence(fence, None);
+            if let Err(e) = bound {
+                c.device.destroy_image(image, None);
+                super::slab::free(mem);
+                return Err(e);
+            }
+            use std::sync::atomic::Ordering::Relaxed;
+            if TOP_OUT_STATS[0].fetch_add(1, Relaxed) == 0 {
+                crate::info!(
+                    "images: this card's room ({} MiB) is small: block-compressed textures of {TOP_OUT_MIN} texels or more a side are made without their top level, drawn from their second (issue #27; the first: {}x{}x{} {:?}, {} of {} KiB)",
+                    super::vk::card_room() >> 20,
+                    key.width,
+                    key.height,
+                    layers,
+                    key.format,
+                    at >> 10,
+                    req.size >> 10
+                );
+            }
+            TOP_OUT_STATS[1].fetch_add(at, Relaxed);
+            TOP_OUT_STATS[2].fetch_add(req.size - at, Relaxed);
+            // (The bind waits behind the queue's earlier work: its time in the hitch lines.)
+            super::hitch::note_since(super::hitch::Kind::Upload, t_bind, || format!("sparse bind of a texture without its top level {}x{} ({} KiB)", key.width, key.height, at >> 10));
+            Ok(Some((image, mem, at)))
+        }
     }
 
     fn create_in(&mut self, key: ImageKey, system_first: bool) -> Result<(vk::Image, super::slab::Mem, u64), String> {
@@ -3991,7 +4289,7 @@ impl Images {
             unsafe {
                 c.device.destroy_buffer(buf, None);
                 c.device.unmap_memory(mem);
-                c.device.free_memory(mem, None);
+                c.device.free_tracked(mem, None);
             }
             if !stats {
                 out.push(format!("{base:#x} {}x{}x{} {:?}: dumped", k.width, k.height, k.layers, k.format));
@@ -4300,7 +4598,7 @@ impl Images {
             }
             unsafe {
                 ctx().device.destroy_buffer(b.0, None);
-                ctx().device.free_memory(b.1, None);
+                ctx().device.free_tracked(b.1, None);
             }
         }
     }
@@ -4572,7 +4870,7 @@ impl Images {
             unsafe {
                 c.device.destroy_buffer(rbuf, None);
                 c.device.unmap_memory(rmem);
-                c.device.free_memory(rmem, None);
+                c.device.free_tracked(rmem, None);
             }
         }
         GPU_DETILE[0].fetch_add(1, Relaxed);
@@ -4925,7 +5223,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         self.uploads += 1;
         Ok((t.base, size))
@@ -5136,7 +5434,7 @@ impl Images {
                 unsafe {
                     c.device.destroy_buffer(rbuf, None);
                     c.device.unmap_memory(rmem);
-                    c.device.free_memory(rmem, None);
+                    c.device.free_tracked(rmem, None);
                 }
             }
             GPU_DETILE[0].fetch_add(1, Relaxed);
@@ -5349,6 +5647,10 @@ impl Images {
 
     pub fn take_block_copies(&mut self, keys: &[ImageKey]) -> Vec<BlockCopy> {
         let out = self.block_copies(keys);
+        // (GPU work writes a texture without its top level (`TOP_OUT`) there: these copies go to
+        // the image as it is, the levels it holds; it is made again whole at its next use, whose
+        // block copies then write that level too.)
+        let whole: Vec<ImageKey> = out.iter().filter(|c| c.mips.contains(&0) && top_out(&c.key)).map(|c| c.key).collect();
         for c in &out {
             let parts = Self::block_copy_parts(c, self.map.get(&c.key).and_then(|i| i.layout));
             if let Some(i) = self.map.get_mut(&c.key) {
@@ -5360,6 +5662,9 @@ impl Images {
                     }
                 }
             }
+        }
+        for k in &whole {
+            self.make_whole(k);
         }
         out
     }
@@ -5934,6 +6239,11 @@ impl Images {
     /// compatible size, or a texture uploaded from guest memory.
     fn image_for(&mut self, t: &Tsharp, frame: u64, storage: bool) -> Result<ImageKey, String> {
         let key = Self::key_of(t).ok_or_else(|| format!("image format {} unsupported", t.format))?;
+        // A texture without its top level (`TOP_OUT`) that the GPU is to write: made again whole
+        // below (its top level then uploaded too).
+        if storage && top_out(&key) {
+            self.make_whole(&key);
+        }
         let timed = || holds_on().then(std::time::Instant::now);
         if let Some((k, how)) = self.lookup(&key, storage) {
             if how == "exact" && !self.map[&k].gpu_written {
@@ -6314,6 +6624,18 @@ impl Images {
         EVICTED[0].fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
         EVICTED[1].fetch_add(freed, std::sync::atomic::Ordering::Relaxed);
         (out, freed, self.map.len())
+    }
+
+    /// A texture without its top level (`TOP_OUT`) dropped from the cache, to be made again whole
+    /// at its next lookup (`KEEP_WHOLE`): the GPU is to write it.
+    fn make_whole(&mut self, k: &ImageKey) {
+        set_top_out(*k, false);
+        KEEP_WHOLE.lock().get_or_insert_with(Default::default).insert(*k);
+        if let Some((e, _, _)) = self.drop_image(k) {
+            super::exec::bury_images(vec![e]);
+            TOP_OUT_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::info!("images: {:#x} {}x{} {:?} made again whole: the GPU writes it (issue #27's textures without their top level)", k.base, k.width, k.height, k.format);
+        }
     }
 
     /// Removes an image from the cache and every index naming it: (the
@@ -6987,7 +7309,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         let mut items = Vec::new();
         let mut empty = 0u32;
@@ -7025,7 +7347,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(hb, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         Some(raw)
     }
@@ -7062,7 +7384,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         Some(raw)
     }
@@ -7131,7 +7453,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         let mut out = Vec::with_capacity(picks.len());
         for (k, _, _, _, bw, bh, off, (tb, ch, kind), layer) in picks {
@@ -7225,7 +7547,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         Ok(out)
     }
@@ -7262,7 +7584,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         Ok(out)
     }
@@ -7465,7 +7787,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         // Its base mip differs from the guest data: every mip's share.
         if per_mip {
@@ -7518,7 +7840,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, vlay.size(1) as usize) };
         let mut lin = Vec::new();
@@ -7585,7 +7907,7 @@ impl Images {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.unmap_memory(mem);
-            c.device.free_memory(mem, None);
+            c.device.free_tracked(mem, None);
         }
         Some((differ, total))
     }
@@ -7974,7 +8296,14 @@ impl Images {
                 }
             }
         }
-        let key = self.image_for(t, frame, storage)?;
+        let mut key = self.image_for(t, frame, storage)?;
+        // (A view of the top level alone of a texture made without it (`TOP_OUT`): made whole and
+        // looked up again, as that level holds no memory and a least level of detail past a
+        // view's last level is not allowed; the review of 2026-12-02.)
+        if !storage && t.base_level == 0 && t.last_level == 0 && top_out(&key) {
+            self.make_whole(&key);
+            key = self.image_for(t, frame, storage)?;
+        }
         let req = vk_format(t.format).unwrap();
         let depth = is_depth(key.format);
         let stencil = depth && req == vk::Format::R8_UINT;
@@ -8064,6 +8393,10 @@ impl Images {
             });
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED });
         let ci = ci.push_next(&mut usage);
+        // (A texture without its top level, `TOP_OUT`: sampled from the second level on, its
+        // sizes and coordinates the title's.)
+        let mut least = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(1.0);
+        let ci = if !storage && base_level == 0 && levels.saturating_sub(base_level) >= 2 && top_out(&img.key) { ci.push_next(&mut least) } else { ci };
         let v = unsafe { ctx().device.create_image_view(&ci, None) }.map_err(|e| format!("image view {vkey:?}: {e}"))?;
         img.views.insert(vkey, v);
         Ok((v, img.image, img.used))
@@ -8072,8 +8405,12 @@ impl Images {
     /// Sampler of an S#; `compare`: used by depth-compare instructions (the
     /// S# compare function applies only to those).
     pub fn sampler(&mut self, s: [u32; 4], compare_use: bool) -> Result<vk::Sampler, String> {
-        let aniso_pc = ANISO.load(std::sync::atomic::Ordering::Relaxed);
-        let key = (s, compare_use, aniso_pc);
+        // The PC filtering and the surfaces' extra level-of-detail bias below the title's own
+        // render size (`sampler_key_extra`), read once: the key and the sampler agree.
+        let extra = sampler_key_extra();
+        let aniso_pc = (extra & 0xff) as u8;
+        let bias16 = ((extra >> 8) & 0xff) as u8 as i8 as i32;
+        let key = (s, compare_use, extra);
         if let Some(&v) = self.samplers.get(&key) {
             tls(|m| {
                 m.samplers.insert(key, v);
@@ -8105,7 +8442,14 @@ impl Images {
         let max_lod = b(s[1], 12, 12) as f32 / 256.0;
         // The PC texture filtering (`ANISO`): anisotropic at that level for the title's
         // mipmapped, linearly filtered samplers that do not compare (its surface textures).
-        let raise = aniso_pc > 1 && !compare_use && mip == 2 && b(s[2], 22, 2) >= 1 && b(s[2], 20, 2) >= 1;
+        let surface = !compare_use && mip == 2 && b(s[2], 22, 2) >= 1 && b(s[2], 20, 2) >= 1;
+        let raise = aniso_pc > 1 && surface;
+        // (While an upscaler fills in from below its output the same surface textures keep the
+        // output's detail: the upscalers' guidance, a negative bias of log2 of the ratio.)
+        if surface {
+            note_title_bias(lod_bias);
+        }
+        let lod_bias = lod_bias + if surface { bias16 as f32 / 16.0 } else { 0.0 };
         let ci = vk::SamplerCreateInfo::default()
             .mag_filter(filt(b(s[2], 20, 2)))
             .min_filter(filt(b(s[2], 22, 2)))

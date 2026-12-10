@@ -418,6 +418,9 @@ fn vblank_thread() {
         }
         if let Some(n) = flipped {
             crate::gpu::timeline::flipped(n as u64);
+            // (The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26:
+            // outside the display's lock, which the completion thread needs.)
+            crate::gpu::upscale::free_retired();
         }
         if let Some(b) = show {
             let (n, attr) = PORT.lock().as_ref().map(|p| (p.count, p.sets.get(b.set as usize).copied().flatten())).unwrap_or((0, None));
@@ -800,7 +803,7 @@ fn present_buffer(b: &DisplayBuffer, tag: u64) {
             // HDR display buffers: the format's color space bits (0x0704: PQ-encoded BT.2020, what
             // the title registers while the output is reported as HDR; SDR has none).
             let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
-            crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Image { image, format, layout: ash::vk::ImageLayout::GENERAL, width, height, hdr });
+            crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Image { image, format, layout: ash::vk::ImageLayout::GENERAL, width, height, hdr, buffer: b.addr });
             return;
         }
     }

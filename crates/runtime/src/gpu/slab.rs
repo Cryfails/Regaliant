@@ -12,6 +12,7 @@
 //! GB), video memory that eviction exists to give back. Smaller cards without a limit keep an
 //! allocation per image, as before.
 
+use crate::gpu::vk::FreeTracked as _;
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::{Condvar, Mutex};
@@ -191,7 +192,9 @@ pub fn block_of(m: &Mem) -> Option<(vk::DeviceMemory, u64, u32)> {
 
 fn allocate(ty: u32, size: u64, export: bool) -> Result<vk::DeviceMemory, vk::Result> {
     // (The refusal window after a failure and `DS_SIM_VRAM_MIB`: `Ctx::refuse_alloc`.)
-    if ctx().refuse_alloc(ty, size) {
+    // (And past this process's budget, `Ctx::past_budget`: the images then go to system memory
+    // rather than overcommitting the card; issue #27.)
+    if ctx().refuse_alloc(ty, size) || ctx().past_budget(ty, size) {
         return Err(super::vk::SIM_OOM);
     }
     let mut ex = vk::ExportMemoryAllocateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
@@ -199,8 +202,9 @@ fn allocate(ty: u32, size: u64, export: bool) -> Result<vk::DeviceMemory, vk::Re
     let ai = if export { ai.push_next(&mut ex) } else { ai };
     let t0 = std::time::Instant::now();
     let r = unsafe { ctx().device.allocate_memory(&ai, None) };
-    if r.is_err() {
-        ctx().note_alloc_fail(ty, size);
+    match r {
+        Ok(m) => super::vk::track_mem(m, Some("image slabs"), std::panic::Location::caller(), size, ctx().is_local(ty)),
+        Err(_) => ctx().note_alloc_fail(ty, size),
     }
     super::vk::note_alloc("an image slab", size, t0);
     r
@@ -211,6 +215,12 @@ fn allocate(ty: u32, size: u64, export: bool) -> Result<vk::DeviceMemory, vk::Re
 fn own(req: vk::MemoryRequirements, export: bool) -> Result<Mem, String> {
     let t0 = std::time::Instant::now();
     let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+    // (Past this process's budget: system memory at once, `Ctx::past_budget`; issue #27.)
+    if let Some(ty) = ty {
+        if ctx().past_budget(ty, req.size) && super::images::past_budget_to_system() {
+            return system(req, export).ok_or_else(|| format!("vkAllocateMemory({}): {} (refused: past this process's video memory budget)", req.size, super::vk::SIM_OOM));
+        }
+    }
     let r = match ty {
         Some(ty) if export => allocate(ty, req.size, true).map_err(|e| {
             ctx().note_alloc_fail(ty, req.size);
@@ -388,7 +398,7 @@ fn helper() {
 /// Frees an image's memory (its batches are done).
 pub fn free(m: Mem) {
     if m.slab == SYS {
-        unsafe { ctx().device.free_memory(m.memory, None) };
+        unsafe { ctx().device.free_tracked(m.memory, None) };
         super::vk::SYSTEM_STATS[0].fetch_sub(m.size, Relaxed);
         super::vk::SYSTEM_COUNT.fetch_sub(1, Relaxed);
         if m.export {
@@ -397,7 +407,7 @@ pub fn free(m: Mem) {
         return;
     }
     if m.slab == OWN {
-        unsafe { ctx().device.free_memory(m.memory, None) };
+        unsafe { ctx().device.free_tracked(m.memory, None) };
         STATS[2].fetch_sub(1, Relaxed);
         STATS[3].fetch_sub(m.size, Relaxed);
         if m.export {
@@ -420,7 +430,7 @@ pub fn free(m: Mem) {
         return;
     }
     drop(g);
-    unsafe { ctx().device.free_memory(s.memory, None) };
+    unsafe { ctx().device.free_tracked(s.memory, None) };
     STATS[8].fetch_add(1, Relaxed);
     if exporting() {
         FREED.lock().push(ash::vk::Handle::as_raw(s.memory));

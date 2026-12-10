@@ -17,7 +17,9 @@ use super::issue::sched::{Consumers, Item, QueueWork, SavedRegistry, Shared, Wor
 use super::issue::seam::{ImageStore, Io, Surface};
 use super::issue::barrier::VkRecorder;
 use super::reader::Reader;
-use super::regs::{Regs, Space};
+use super::regs::regdisp::{CLEAR_STATE_VALUES_UNSOURCED, class_of_addr, name_of};
+use super::regs::{CTX_BASE, CTX_DWORDS, Regs, Space, context_defaults};
+use std::collections::BTreeMap;
 use super::{name, Counts};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use parking_lot::Mutex;
@@ -136,14 +138,17 @@ fn walk_stream(tag: &str, stream: &[u32]) -> Option<Vec<Told>> {
 /// 31:29 of the second dword: 1 low 32 bits of the data, 2 the 64-bit data, 3 and 4 a timestamp), `PM4_ME_COPY_DATA` (src_sel bits 3:0: 5
 /// immediate; dst_sel bits 11:8: 5 memory; count_sel bit 16 the 64-bit width) and `PM4_ME_DMA_DATA` (src_sel bits 30:29: 0 memory, 2 the
 /// immediate data; the byte count in the last dword): every form that puts bytes in guest memory reaches the image store as one
-/// `memory_written` of exactly the bytes written, in stream order; a register write, a read and a refused write tell it nothing.
+/// `memory_written` of exactly the bytes written, in stream order; a register write, a read and a refused write tell it nothing. A RELEASE_MEM
+/// timestamp (data_sel 3, `ME_RELEASE_MEM_data_sel_enum` send_gpu_clock_counter) is not such a write since `gamestamp`: its value is the
+/// device's own clock, booked as a stamp effect and written when the batch completes, or, with no measured device (this walk), named
+/// `gpu_stamp_not_measured` and not written at all (never a made-up value), so the image store is told nothing for it.
 #[test]
 fn cp_write_voids_fill_proof_through_queue_host() {
     let a = BASE + 0x1000; // WRITE_DATA, one dword
     let b = BASE + 0x2000; // WRITE_DATA, three dwords, address incrementing: one run
     let c = BASE + 0x3000; // RELEASE_MEM 64-bit data
     let d = BASE + 0x3010; // RELEASE_MEM 32-bit data
-    let e = BASE + 0x3020; // RELEASE_MEM timestamp
+    let e = BASE + 0x3020; // RELEASE_MEM timestamp (data_sel 3): measured by the device, never written by the walk
     let f = BASE + 0x4000; // DMA_DATA fill, 32 bytes
     let g = BASE + 0x6000; // DMA_DATA copy destination, 16 bytes
     let h = BASE + 0x7000; // COPY_DATA immediate, 32-bit
@@ -174,7 +179,6 @@ fn cp_write_voids_fill_proof_through_queue_host() {
             Told::Written(b, 12),
             Told::Written(c, 8),
             Told::Written(d, 4),
-            Told::Written(e, 8),
             Told::Written(f, 32),
             Told::Written(g, 16),
             Told::Written(h, 4),
@@ -192,11 +196,12 @@ fn cp_write_voids_fill_proof_through_queue_host() {
     assert_eq!(walk_stream("cp4far", &far), Some(vec![Told::Written(outside, 4)]));
 
     // Must change nothing: a register write by WRITE_DATA (dst_sel 0), a context register write, a COPY_DATA that only reads memory
-    // into a register, a DMA_DATA of no bytes and a wait: none of them writes guest memory, so the image store is told nothing.
+    // into a register, a DMA_DATA of no bytes, a GPU timestamp with no measuring device and a wait: none of them writes guest memory, so the image store is told nothing.
     let quiet = cat(&[
         pkt(op::WRITE_DATA, &[0, 0x1000, 0, 7]),
         release_at(0, c, 2), // an event_index the engine does not carry out writes nothing
         release_at(7, d, 1),
+        release(e, 3), // a timestamp the walk cannot measure is named, not written
         pkt(op::SET_CONTEXT_REG, &[5, 0x999]),
         pkt(op::COPY_DATA, &[2, lo(src), hi(src), 0x2000, 0]),
         pkt(op::DMA_DATA, &[2 << 29, 0xAB, 0, lo(f), hi(f), 0]),
@@ -291,38 +296,39 @@ impl Rig {
 #[test]
 fn context_state_op_3_pushes_then_clears_and_pop_restores() {
     let set = |i: u32, v: u32| pkt(op::SET_CONTEXT_REG, &[i, v]);
+    let reg_b = plain_ctx_reg();
     let mut rig = Rig::new();
-    rig.run(&cat(&[set(5, 0x111), set(6, 0x222), pkt(op::SET_SH_REG, &[9, 0x77])]));
+    rig.run(&cat(&[set(5, 0x111), set(reg_b, 0x222), pkt(op::SET_SH_REG, &[9, 0x77])]));
     let before = rig.reader.state();
-    assert_eq!((rig.ctx(5), rig.ctx(6), rig.depth()), (0x111, 0x222, 0));
+    assert_eq!((rig.ctx(5), rig.ctx(reg_b), rig.depth()), (0x111, 0x222, 0));
 
     // Operation 3.
     rig.run(&private(pop::CONTEXT_STATE, &[3]));
     let after = rig.reader.state();
     assert_eq!(after.stack, vec![before.ctx.clone()], "what was pushed is the context as it stood, one deep");
-    assert_eq!((rig.ctx(5), rig.ctx(6)), (0, 0), "the registers the packet set are cleared");
+    assert_eq!((rig.ctx(5), rig.ctx(reg_b)), (0, 0), "the registers the packet set are cleared");
     assert_eq!(after.sh, before.sh, "the SH registers are not part of the pushed state and are not cleared");
     assert_eq!(after.uc, before.uc);
     // It is operation 1 then operation 0: another reader that runs them as two packets ends in the same state.
     let mut two = Rig::new();
-    two.run(&cat(&[set(5, 0x111), set(6, 0x222), pkt(op::SET_SH_REG, &[9, 0x77])]));
+    two.run(&cat(&[set(5, 0x111), set(reg_b, 0x222), pkt(op::SET_SH_REG, &[9, 0x77])]));
     two.run(&cat(&[private(pop::CONTEXT_STATE, &[1]), private(pop::CONTEXT_STATE, &[0])]));
     let want = two.reader.state();
     assert_eq!((after.ctx.clone(), after.stack.clone(), after.sh.clone(), after.uc.clone()), (want.ctx, want.stack, want.sh, want.uc));
     // A pop gives the pushed registers back.
     rig.run(&private(pop::CONTEXT_STATE, &[2]));
-    assert_eq!((rig.ctx(5), rig.ctx(6), rig.depth()), (0x111, 0x222, 0));
+    assert_eq!((rig.ctx(5), rig.ctx(reg_b), rig.depth()), (0x111, 0x222, 0));
     assert_eq!(rig.reader.state().ctx, before.ctx);
-    assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
+    assert_eq!(census(&rig), clear_census(1), "the one clear is named by its own census and nothing else");
 
     // Two deep: each push keeps the registers of its own moment, and the pops come back in the reverse order.
     rig.run(&cat(&[private(pop::CONTEXT_STATE, &[3]), set(5, 0x333), private(pop::CONTEXT_STATE, &[3]), set(5, 0x444)]));
-    assert_eq!((rig.ctx(5), rig.ctx(6), rig.depth()), (0x444, 0, 2));
+    assert_eq!((rig.ctx(5), rig.ctx(reg_b), rig.depth()), (0x444, 0, 2));
     rig.run(&private(pop::CONTEXT_STATE, &[2]));
-    assert_eq!((rig.ctx(5), rig.ctx(6), rig.depth()), (0x333, 0, 1), "the second push held 0x333, with the register 6 the first clear left");
+    assert_eq!((rig.ctx(5), rig.ctx(reg_b), rig.depth()), (0x333, 0, 1), "the second push held 0x333, with the second register the first clear left");
     rig.run(&private(pop::CONTEXT_STATE, &[2]));
-    assert_eq!((rig.ctx(5), rig.ctx(6), rig.depth()), (0x111, 0x222, 0));
-    assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
+    assert_eq!((rig.ctx(5), rig.ctx(reg_b), rig.depth()), (0x111, 0x222, 0));
+    assert_eq!(census(&rig), clear_census(3), "three clears in all, named by their own census and nothing else");
     rig.run(&private(pop::CONTEXT_STATE, &[2]));
     assert_eq!(rig.skip(name::CONTEXT_POP_EMPTY), 1, "a pop with nothing pushed is named");
     assert_eq!((rig.ctx(5), rig.depth()), (0x111, 0), "and changes nothing");
@@ -333,7 +339,44 @@ fn context_state_op_3_pushes_then_clears_and_pop_restores() {
     assert_eq!(rig.skip(name::CONTEXT_OP_UNKNOWN), 1);
     let now = rig.reader.state();
     assert_eq!((now.ctx, now.stack, now.sh), (held.ctx, held.stack, held.sh));
+
+    // Must be named: a register write the table refuses is named by its address and keeps the value written; the clear does not hide it.
+    let mut one = Rig::new();
+    one.run(&set(UNLISTED_REG, 0x5));
+    assert_eq!(one.ctx(UNLISTED_REG), 5);
+    assert_eq!(census(&one), BTreeMap::from([("reg_unlisted_0x28018".to_string(), 1)]));
 }
+
+/// The register census one context clear adds (`regs::regdisp`, ctx-1070): the Agc default table is not a primary source, so the clear
+/// is named once (`clear_state_values_unsourced`), and each default the table refuses is named by its address, once per clear. The
+/// names come from the engine's own default table and classes, not from a list here.
+fn clear_census(clears: u64) -> BTreeMap<String, u64> {
+    let mut want = BTreeMap::new();
+    want.insert(CLEAR_STATE_VALUES_UNSOURCED.to_string(), clears);
+    for &(i, _) in context_defaults().iter().filter(|d| (d.0 as usize) < CTX_DWORDS) {
+        if let Some(c) = class_of_addr(CTX_BASE + 4 * i) {
+            *want.entry(name_of(c, CTX_BASE + 4 * i).to_string()).or_insert(0) += clears;
+        }
+    }
+    want
+}
+
+/// A context register the census does not name a write to and the clear leaves at zero (it has no row in the Agc default table), found by the
+/// engine's own tables: the lowest index past the first 0x20 that is neither a refused class nor a default. (Index 0x10, for one, clears to
+/// 0x8000_0200.)
+fn plain_ctx_reg() -> u32 {
+    let defaults: std::collections::HashSet<u32> = context_defaults().iter().map(|d| d.0).collect();
+    (0x20..CTX_DWORDS as u32).find(|&i| !defaults.contains(&i) && class_of_addr(CTX_BASE + 4 * i).is_none()).expect("a plain context register")
+}
+
+fn census(rig: &Rig) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    rig.reader.skips.add_into(&mut out);
+    out
+}
+
+/// An unlisted context register (`reg_unlisted_0x28018`: a write to it is named).
+const UNLISTED_REG: u32 = 6;
 
 impl Rig {
     fn skip(&self, n: &str) -> u64 {

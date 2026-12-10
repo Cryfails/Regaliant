@@ -34,10 +34,20 @@ pub fn push_layout(total: u32) -> bool {
     total <= PUSH_DESCRIPTORS_GUARANTEED
 }
 
+/// The engine's own switch: descriptors may be pushed (`VK_KHR_push_descriptor`). One value for the draw's options and the compute
+/// store; off, every program takes an ordinary set layout.
+pub(crate) const PUSH_SWITCH: bool = true;
+
+/// The layout choice of one program: the switch and the one rule. The graphics store (`stagedecode::push_fits`) and the compute
+/// store (`direct::store::compute::lower_with`) both ask it, so a total has one answer in both and on every device.
+pub fn push_choice(switch: bool, total: u32) -> bool {
+    switch && push_layout(total)
+}
+
 /// What one descriptor pool holds: `POOL_SETS` sets, each of up to the per-type counts below (a pair of stages has an
 /// image table each, a per-mip storage image is 16 storage images; a program has a handful of buffers).
-const POOL_SETS: u32 = 64;
-const POOL_PER_SET: [(vk::DescriptorType, u32); 5] = [
+pub(crate) const POOL_SETS: u32 = 64;
+pub(crate) const POOL_PER_SET: [(vk::DescriptorType, u32); 5] = [
     (vk::DescriptorType::SAMPLED_IMAGE, 4 * rdna::translate::IMAGE_TABLE_LEN),
     (vk::DescriptorType::STORAGE_IMAGE, 4 * rdna::translate::MIP_VIEWS),
     (vk::DescriptorType::STORAGE_BUFFER, 64),
@@ -164,3 +174,7 @@ impl Drop for SetPool {
 #[cfg(test)]
 #[path = "setpool_tests.rs"]
 mod setpool_tests;
+
+#[cfg(test)]
+#[path = "setpool_push_tests.rs"]
+mod setpool_push_tests;

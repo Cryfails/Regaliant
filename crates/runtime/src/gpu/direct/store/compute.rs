@@ -638,7 +638,7 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     // device may report (VK_KHR_push_descriptor: the limit's minimum is 32), so one stored program serves every device;
     // a program with more (an image table is 64 sampled images, a per-mip storage image 16 views) takes an ordinary
     // descriptor set, which the dispatch allocates and writes (`VkGpu::dispatch`).
-    let push = crate::gpu::native_frame::setpool::push_layout(super::layout::descriptor_total(&translated.out, spec.bindless));
+    let push = crate::gpu::native_frame::setpool::push_choice(crate::gpu::native_frame::setpool::PUSH_SWITCH, super::layout::descriptor_total(&translated.out, spec.bindless));
     let (flags, sgpr_pc, bindings) = super::layout::compute_layout(&translated, push);
     let watchdog = translated.out.bindings.iter().find(|b| b.kind == BindingKind::Watchdog).map(|b| b.binding);
     // The recipe describes the game's inputs: the watchdog's slot is left out of the layout it is checked against.

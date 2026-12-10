@@ -76,6 +76,8 @@ pub(super) struct Refill {
     index: Index,
     /// This frame's counts: cells marked, cells refilled, bytes refilled (the regions' bytes), layers synced first.
     pub(super) counts: [u64; 4],
+    /// The image uses a group's resolve asked for while the draw lane watches (`ImageStore::refill_watch_begin`); None: not watching.
+    watch: Option<Vec<RefillUse>>,
 }
 
 impl Refill {
@@ -88,11 +90,12 @@ impl Refill {
         self.stale.get(&base)
     }
 
-    /// A new frame: the cells marked are of the frame that ended (the next save says what memory holds at its start,
-    /// `Entry::stale`), the counts start again.
+    /// A new frame: the counts start again. The marks stay: the arena holds the bytes of a write until a cell is refilled, wholly cleared,
+    /// or its image replaced or destroyed (`NativeImages::refill_prune`), whichever frame reads it next. (A frame that has changed the
+    /// memory under an image makes the image stale and the store makes it again from the arena, which drops its marks.)
     pub(super) fn new_frame(&mut self) {
-        self.stale.clear();
         self.counts = [0; 4];
+        self.watch = None;
     }
 
     /// The frame's census line, for the census tool.
@@ -239,6 +242,34 @@ impl NativeImages {
     /// The whole image at `base` was cleared: nothing is owed it.
     pub(super) fn refill_dropped(&mut self, base: u64) {
         self.refill.stale.remove(&base);
+    }
+
+    /// The frame's start: a record of an image the store no longer holds is dropped (the image was replaced by one made again from the
+    /// arena, which holds the write, or retired and destroyed), and a record of an image grown since is moved to the grown image (its
+    /// old layers were carried over). A parked image keeps its record (it comes back as it was). Cost: one pass over the records, none
+    /// while nothing is marked.
+    pub(super) fn refill_prune(&mut self) {
+        if self.refill.stale.is_empty() {
+            return;
+        }
+        let grown = self.grown;
+        let (surfaces, parked) = (&self.surfaces, &self.parked);
+        self.refill.stale.retain(|base, rec| match surfaces.get(base) {
+            Some(e) => {
+                let raw = e.image.as_raw();
+                if rec.image == raw {
+                    rec.grown = grown;
+                    true
+                } else if rec.grown == grown {
+                    false
+                } else {
+                    rec.image = raw;
+                    rec.grown = grown;
+                    true
+                }
+            }
+            None => parked.get(base).is_some_and(|list| list.iter().any(|p| p.e.image.as_raw() == rec.image)),
+        });
     }
 
     /// Whether a record of `base` is still of the image the store holds there. An image made again since the marks (retired, replaced,
@@ -454,19 +485,81 @@ impl NativeImages {
         Ok(())
     }
 
+    /// The view of an image a texture or storage use reads or writes: (base, levels, layers). None: the T# does not decode, a stencil plane
+    /// (`image_plane_buffer_write` names it) or no cell can be asked of it; those are left to the resolver.
+    fn refill_texture_view(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Option<(u64, (u32, u32), (u32, u32))> {
+        let uses = if write { ImageUses { store: true, ..uses } } else { uses };
+        let s = texture_spec_view(tsharp, self.lax_unread, uses, write).ok()?;
+        if self.stencil_of.contains_key(&s.t.base) {
+            return None;
+        }
+        let last = if write { s.base_level } else { s.base_level.saturating_add(s.view_levels.max(1) - 1) };
+        Some((s.t.base, (s.base_level, last), (s.base_layer, s.view_layers.max(1))))
+    }
+
     /// The T# of a texture or storage use, before the surface is resolved: the cells of the view the arena holds newer bytes of are
     /// served first (a store through the view writes some texels of a cell, so a cell owed bytes is served before it too). A T# the
     /// decode refuses, a stencil plane (`image_plane_buffer_write` names it) and a base no image is held at are left to the resolver.
+    /// The use is noted for the draw lane's group while it watches (`ImageStore::refill_watch_begin`).
     pub(super) fn refill_for_texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<(), &'static str> {
+        if let Some(w) = self.refill.watch.as_mut() {
+            w.push(RefillUse::Texture { tsharp: *tsharp, write, uses });
+        }
         if self.refill.is_idle() {
             return Ok(());
         }
-        let uses = if write { ImageUses { store: true, ..uses } } else { uses };
-        let Ok(s) = texture_spec_view(tsharp, self.lax_unread, uses, write) else { return Ok(()) };
-        if self.stencil_of.contains_key(&s.t.base) {
-            return Ok(());
+        let Some((base, levels, layers)) = self.refill_texture_view(tsharp, write, uses) else { return Ok(()) };
+        self.refill_view(io, base, levels, layers)
+    }
+
+    /// The target bound at `base` over `layers` (first slice, count) is used: noted for the draw lane's group while it watches, and its
+    /// cells served first (`refill_view`).
+    pub(super) fn refill_for_target(&mut self, io: &mut Io<'_>, base: u64, layers: (u32, u32)) -> Result<(), &'static str> {
+        if let Some(w) = self.refill.watch.as_mut() {
+            w.push(RefillUse::Target { base, layers });
         }
-        let last = if write { s.base_level } else { s.base_level.saturating_add(s.view_levels.max(1) - 1) };
-        self.refill_view(io, s.t.base, (s.base_level, last), (s.base_layer, s.view_layers.max(1)))
+        self.refill_view(io, base, (0, 0), layers)
+    }
+
+    /// Whether the cells of the view `levels`, `layers` of the image at `base` are owed (a pure test of what `refill_plan` would
+    /// serve: a marked cell of the view, whatever route or refusal serving it meets). Cost: one lookup.
+    fn refill_view_owed(&self, base: u64, levels: (u32, u32), layers: (u32, u32)) -> bool {
+        let (Some(rec), Some(e)) = (self.refill.stale.get(&base), self.surfaces.get(&base)) else { return false };
+        // A record of another image than the one held is dropped where it is next met (`refill_current`); it owes nothing to this one,
+        // unless the image grew since (its old layers were carried over).
+        if rec.image != e.image.as_raw() && rec.grown == self.grown {
+            return false;
+        }
+        if rec.all {
+            return true;
+        }
+        let (layer_count, level_count) = (if e.volume { 1 } else { e.layers.max(1) }, e.levels.max(1));
+        let (l_lo, l_hi) = (levels.0.min(level_count - 1), levels.1.min(level_count - 1).max(levels.0.min(level_count - 1)));
+        let (y_lo, y_hi) = (layers.0.min(layer_count - 1), layers.0.saturating_add(layers.1.max(1)).min(layer_count));
+        (y_lo..y_hi).any(|y| (l_lo..=l_hi).any(|l| rec.cells.contains(&(l, y))))
+    }
+}
+
+impl NativeImages {
+    /// See [`ImageStore::refill_watch_begin`].
+    pub(super) fn refill_watch_begin(&mut self) {
+        self.refill.watch = Some(Vec::new());
+    }
+
+    /// See [`ImageStore::refill_watch_end`].
+    pub(super) fn refill_watch_end(&mut self) -> Vec<RefillUse> {
+        self.refill.watch.take().unwrap_or_default()
+    }
+
+    /// See [`ImageStore::refill_owed`]. Cost: one emptiness test while nothing is marked; else, per use of the group, one T# decode and one
+    /// lookup of the image's record.
+    pub(super) fn refill_owed(&self, uses: &[RefillUse]) -> bool {
+        if self.refill.is_idle() {
+            return false;
+        }
+        uses.iter().any(|u| match *u {
+            RefillUse::Texture { tsharp, write, uses } => self.refill_texture_view(&tsharp, write, uses).is_some_and(|(base, levels, layers)| self.refill_view_owed(base, levels, layers)),
+            RefillUse::Target { base, layers } => self.refill_view_owed(base, (0, 0), layers),
+        })
     }
 }

@@ -57,7 +57,7 @@ use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, Area, BufRef, CompareFacts, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, Surface, Unrun, Use, hole};
+use super::issue::seam::{Arena, Area, BufRef, CompareFacts, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, RefillUse, Surface, Unrun, Use, hole};
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
@@ -1086,7 +1086,7 @@ impl ImageStore for NativeImages {
         let (slice, count) = (t.slice, t.slice_count.max(1));
         let s = self.target(io, t, Made::Color, meta, None)?;
         // A draw writes some texels of a cell: a cell the arena holds newer bytes of is served before it.
-        self.refill_view(io, s.base, (0, 0), (slice, count))?;
+        self.refill_for_target(io, s.base, (slice, count))?;
         Ok(s)
     }
 
@@ -1105,8 +1105,20 @@ impl ImageStore for NativeImages {
         let stencil = if t.stencil && t.stencil_base != 0 { stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base).ok() } else { None };
         let (slice, count) = (t.slice, t.slice_count.max(1));
         let s = self.target(io, t, Made::Depth, meta, stencil)?;
-        self.refill_view(io, s.base, (0, 0), (slice, count))?;
+        self.refill_for_target(io, s.base, (slice, count))?;
         Ok(s)
+    }
+
+    fn refill_watch_begin(&mut self) {
+        NativeImages::refill_watch_begin(self)
+    }
+
+    fn refill_watch_end(&mut self) -> Vec<RefillUse> {
+        NativeImages::refill_watch_end(self)
+    }
+
+    fn refill_owed(&self, uses: &[RefillUse]) -> bool {
+        NativeImages::refill_owed(self, uses)
     }
 
     fn depth_planned(&self, regs: &Regs) -> bool {
@@ -1522,6 +1534,7 @@ impl ImageStore for NativeImages {
         self.touches = [0; 3];
         self.touches_native = [0; 3];
         self.refill.new_frame();
+        self.refill_prune();
         // The uploads of the frame that ended completed with its final submit.
         self.release_staging();
         self.stand_begin_frame();

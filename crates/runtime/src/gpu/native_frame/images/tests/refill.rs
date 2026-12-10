@@ -338,9 +338,11 @@ fn a_write_over_memory_no_image_holds_and_a_read_of_an_unwritten_cell_record_not
     write(&mut s, &a, lo, hi);
     assert_eq!(marked(&s, BASE), vec![(0, 0)]);
     assert!(plan(&s, &a, BASE, (1, 2), (0, 2), TransferCaps::default()).unwrap().is_none());
-    // The frame's end forgets the marks (the next save says what memory holds).
+    // A new frame resets the counts and keeps the marks: the arena still holds the write (`a_mark_of_frame_n_is_owed_in_frame_n_plus_2`).
     s.refill.new_frame();
-    assert!(s.refill.is_idle());
+    s.refill_prune();
+    assert!(!s.refill.is_idle() && s.refill.counts == [0; 4]);
+    assert_eq!(marked(&s, BASE), vec![(0, 0)]);
     done(s);
 }
 
@@ -591,4 +593,148 @@ fn a_refilled_cell_equals_the_detiled_arena_bytes_on_the_device() {
         }
     }
     assert!(compared > 100_000, "compared {compared}");
+}
+
+/// One frame's start as the store does it for the marks.
+fn next_frame(s: &mut NativeImages) {
+    s.refill.new_frame();
+    s.refill_prune();
+}
+
+#[test]
+fn a_mark_of_frame_n_is_owed_in_frame_n_plus_2() {
+    let (mut s, a) = rgba(BASE);
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    write(&mut s, &a, lo, hi);
+    assert_eq!(s.refill.counts[0], 1);
+    // Two frames pass with no read of the cell: the mark and the count of the frame it was made in behave as before.
+    next_frame(&mut s);
+    next_frame(&mut s);
+    assert_eq!(s.refill.counts, [0; 4], "the counts are the frame's own");
+    assert_eq!(marked(&s, BASE), vec![(1, 0)], "the debt outlives the frame it was made in");
+    // The read of frame N + 2 owes exactly that cell, from the same bytes.
+    let p = plan(&s, &a, BASE, (0, 2), (0, 2), TransferCaps::default()).unwrap().expect("a plan");
+    assert_eq!(p.cells, vec![owed::Cell { level: 1, layer: 0, window: (lo - BASE, hi - BASE), route: owed::Route::Device }]);
+    // A cell written whole by a clear since is not owed; a write after a frame is marked on top of the old mark.
+    let (lo2, hi2) = span(&s, BASE, 2, 1);
+    write(&mut s, &a, lo2, hi2);
+    assert_eq!(marked(&s, BASE), vec![(1, 0), (2, 1)]);
+    s.refill_cleared(BASE, 1, 1, (0, 1));
+    next_frame(&mut s);
+    assert_eq!(marked(&s, BASE), vec![(2, 1)]);
+    done(s);
+}
+
+#[test]
+fn a_replaced_or_destroyed_image_drops_its_marks_at_the_frame_start_and_a_grown_or_parked_one_keeps_them() {
+    let (mut s, a) = rgba(BASE);
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    // Replaced: made again from the arena (another image, no growth since) holds the write already.
+    s.surfaces.get_mut(&BASE).unwrap().image = vk::Image::from_raw(5);
+    write(&mut s, &a, lo, hi);
+    s.surfaces.get_mut(&BASE).unwrap().image = vk::Image::from_raw(6);
+    next_frame(&mut s);
+    assert!(s.refill.is_idle(), "a replaced image holds the arena's bytes");
+    // Destroyed: the image left the store (retired) with cells owed it.
+    s.surfaces.get_mut(&BASE).unwrap().image = vk::Image::from_raw(7);
+    write(&mut s, &a, lo, hi);
+    let gone = s.surf_remove(&BASE).unwrap();
+    next_frame(&mut s);
+    assert!(s.refill.is_idle(), "an image no longer held owes nothing");
+    s.surf_insert(BASE, gone);
+    // Grown: the new image carries the old layers, the debt follows it (and stays through the frames after).
+    write(&mut s, &a, lo, hi);
+    s.grown += 1;
+    s.surfaces.get_mut(&BASE).unwrap().image = vk::Image::from_raw(8);
+    next_frame(&mut s);
+    next_frame(&mut s);
+    assert_eq!(marked(&s, BASE), vec![(1, 0)]);
+    // Parked (another shape took the base for a while): the debt waits for its image.
+    let parked = s.surf_remove(&BASE).unwrap();
+    s.parked.entry(BASE).or_default().push(Parked { e: parked, rows: Rows::default(), shadowed: false });
+    next_frame(&mut s);
+    assert_eq!(marked(&s, BASE), vec![(1, 0)]);
+    // Unrelated growth elsewhere between two frames does not turn a later replacement into a growth.
+    let back = s.parked.get_mut(&BASE).unwrap().pop().unwrap().e;
+    s.surf_insert(BASE, back);
+    next_frame(&mut s);
+    s.grown += 1;
+    s.surfaces.get_mut(&BASE).unwrap().image = vk::Image::from_raw(9);
+    next_frame(&mut s);
+    assert_eq!(marked(&s, BASE), vec![(1, 0)], "growth was counted: the old layers were carried");
+    s.surfaces.get_mut(&BASE).unwrap().image = vk::Image::from_raw(10);
+    next_frame(&mut s);
+    assert!(s.refill.is_idle(), "no growth since the last frame: it was made again from the arena");
+    s.parked.clear();
+    done(s);
+}
+
+/// A T# of the store's surface at `BASE`: RGBA8, 256x256, three levels, view `base..=last`, `layers` layers (1: type 2D).
+fn t_of(base_level: u32, last_level: u32, layers: u32) -> [u32; 8] {
+    let mut w = view_tsharp(3, base_level, last_level, layers);
+    w[0] = (BASE >> 8) as u32;
+    w
+}
+
+fn texture_use(tsharp: [u32; 8], write: bool) -> [RefillUse; 1] {
+    [RefillUse::Texture { tsharp, write, uses: S }]
+}
+
+#[test]
+fn a_use_owes_a_refill_only_where_a_cell_of_its_own_view_is_marked() {
+    let (mut s, a) = rgba(BASE);
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    // Nothing marked: no use owes anything, whatever it asks (one emptiness test).
+    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE, layers: (0, 2) }]));
+    assert!(!s.refill_owed(&texture_use(t_of(0, 2, 2), false)));
+    write(&mut s, &a, lo, hi);
+    assert_eq!(marked(&s, BASE), vec![(1, 0)]);
+    // A texture view that holds level 1 of layer 0 owes the cell; one of other levels or of only the other layer does not.
+    assert!(s.refill_owed(&texture_use(t_of(1, 1, 2), false)));
+    assert!(s.refill_owed(&texture_use(t_of(0, 2, 1), false)));
+    assert!(!s.refill_owed(&texture_use(t_of(0, 0, 2), false)), "level 0 only");
+    assert!(!s.refill_owed(&texture_use(t_of(2, 2, 2), false)), "level 2 only");
+    // A store through a view writes its first level: a view that only reaches the cell with a later level owes nothing for the store.
+    assert!(!s.refill_owed(&texture_use(t_of(0, 2, 2), true)));
+    assert!(s.refill_owed(&texture_use(t_of(1, 2, 2), true)));
+    // A target is level 0 of its slices: the cell at level 1 is not its own; a write over level 0 of layer 1 is.
+    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE, layers: (0, 2) }]));
+    let (lo0, hi0) = span(&s, BASE, 0, 1);
+    write(&mut s, &a, lo0, hi0);
+    assert!(s.refill_owed(&[RefillUse::Target { base: BASE, layers: (1, 1) }]));
+    assert!(s.refill_owed(&[RefillUse::Target { base: BASE, layers: (0, 2) }]));
+    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE, layers: (0, 1) }]), "layer 0 level 0 is not marked");
+    // Another image's use owes nothing, and a use whose T# does not decode is left to the resolver.
+    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE + 0x1000_0000, layers: (0, 2) }]));
+    assert!(!s.refill_owed(&texture_use([0; 8], false)));
+    // A mark whose image was replaced owes nothing to the image held.
+    s.surfaces.get_mut(&BASE).unwrap().image = vk::Image::from_raw(4);
+    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE, layers: (0, 2) }]));
+    done(s);
+}
+
+#[test]
+fn the_watch_keeps_the_uses_of_one_resolve_and_stops_when_asked() {
+    let (mut s, a) = rgba(BASE);
+    let mut sink = Sink;
+    let mut rec = NoteRecorder::default();
+    // Not watching: nothing is kept.
+    s.refill_for_target(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2)).unwrap();
+    assert!(s.refill_watch_end().is_empty());
+    // Watching: the targets and a texture the resolve served are kept, in order, once each use is asked; the list ends with the call.
+    s.refill_watch_begin();
+    s.refill_for_target(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2)).unwrap();
+    let words = [BASE as u32, 0, 0, 0, 0, 0, 0, 0];
+    s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &words, true, ImageUses::default()).unwrap();
+    let got = s.refill_watch_end();
+    assert_eq!(got, vec![RefillUse::Target { base: BASE, layers: (0, 2) }, RefillUse::Texture { tsharp: words, write: true, uses: ImageUses::default() }]);
+    s.refill_for_target(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2)).unwrap();
+    assert!(s.refill_watch_end().is_empty());
+    // A new frame stops a watch left on by a refused resolve.
+    s.refill_watch_begin();
+    next_frame(&mut s);
+    s.refill_for_target(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2)).unwrap();
+    assert!(s.refill_watch_end().is_empty());
+    assert!(rec.0.is_empty(), "nothing is owed, nothing is recorded: {:?}", rec.0);
+    done(s);
 }

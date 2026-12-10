@@ -5,8 +5,8 @@
 //! refused by name; memory is unchanged until the batch is done. Must change nothing: the same bytes land at once with no recorded work.
 
 use super::dma_stream::{
-    DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE, DMA_DATA_OVERLAP_UNMODELLED, DMA_DATA_SAS_WITH_SRC_SEL_DATA, DMA_DATA_SAS_WITH_SRC_SEL_SRC_ADDR_USING_L2,
-    DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED, DMA_DATA_SRC_SEL_UNDEFINED, plan_copy, refuse_form,
+    DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE, DMA_DATA_OVERLAP_UNMODELLED, DMA_DATA_SAS_WITH_SRC_SEL_DATA, DMA_DATA_SAS_WITH_SRC_SEL_GDS,
+    DMA_DATA_SAS_WITH_SRC_SEL_L2, DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED, DMA_DATA_SRC_SEL_UNDEFINED, plan_copy, refuse_form,
 };
 use super::{Host, LabelBook, LiveCp, SparseHost, StreamWords};
 use crate::gpu::GFX;
@@ -443,10 +443,11 @@ fn dma_gds_source_is_named_and_writes_nothing_with_or_without_recorded_work() {
         assert!(h.cp.ops().is_empty(), "{mode:?}");
         h.finish();
         assert!(h.untouched(), "{mode:?}");
-        // PAL `src_sel__me_dma_data__gds` with `sas` set is still the GDS: the register file's value is not written (the lrlvcp gate's fault).
+        // PAL `src_sel__me_dma_data__gds` with `sas` set: the merged rule names it `dma_data_src_sel_sas_unmodelled:1` and writes nothing (the
+        // register file's value is not written: the lrlvcp gate's fault).
         let mut h = H::new(mode);
         h.submit(&cat_all(&[set_reg(), dma(1, 0, REF_REG as u64, DST, 16, true, false, true, false)]));
-        assert_eq!(h.reader.skips.count(name::DMA_DATA_SRC_REGISTER_OR_GDS), 1, "{mode:?} sas");
+        assert_eq!(h.named(), BTreeMap::from([(DMA_DATA_SAS_WITH_SRC_SEL_GDS.to_string(), 1u64)]), "{mode:?} sas");
         assert!(h.cp.ops().is_empty(), "{mode:?} sas");
         h.finish();
         assert!(h.untouched(), "{mode:?} sas");
@@ -581,6 +582,13 @@ enum Want {
 
 /// What the PAL header (`ME_DMA_DATA_{src_sel,dst_sel,sas,das}_enum`) and the packet walk say for a 16 byte packet with neither increment flag.
 fn want(src_sel: u32, dst_sel: u32, sas: bool, das: bool) -> Want {
+    // The walk's own guard (`Reader::dma_data_source_defined`, the merged rule) runs before every other check: `sas` with gds or l2 is named
+    // `dma_data_src_sel_sas_unmodelled:<src_sel>`, whatever the destination says.
+    match (src_sel, sas) {
+        (1, true) => return Want::Named(DMA_DATA_SAS_WITH_SRC_SEL_GDS),
+        (3, true) => return Want::Named(DMA_DATA_SAS_WITH_SRC_SEL_L2),
+        _ => {}
+    }
     if dst_sel == 1 || das {
         return Want::Named(name::DMA_DATA_DST_REGISTER_OR_GDS);
     }
@@ -593,7 +601,7 @@ fn want(src_sel: u32, dst_sel: u32, sas: bool, das: bool) -> Want {
         (1, _) => Want::Named(name::DMA_DATA_SRC_REGISTER_OR_GDS),
         (2, false) => Want::Fill(IMMEDIATE),
         (2, true) => Want::Named(DMA_DATA_SAS_WITH_SRC_SEL_DATA),
-        (3, true) => Want::Named(DMA_DATA_SAS_WITH_SRC_SEL_SRC_ADDR_USING_L2),
+        (1, true) | (3, true) => unreachable!("named above"),
         _ => unreachable!(),
     }
 }
@@ -655,7 +663,9 @@ fn dma_src_sel_gds_refuses_by_name_with_and_without_sas_and_never_writes_the_reg
         for (saic, daic) in [(false, false), (true, false), (false, true), (true, true)] {
             for bytes in [4u32, 16] {
                 let (rec, plain) = both(&[set_reg(), dma(1, 0, REF_REG as u64, DST, bytes, sas, false, saic, daic)]);
-                check(&plain, &Want::Named(name::DMA_DATA_SRC_REGISTER_OR_GDS), "plain");
+                let named = if sas { DMA_DATA_SAS_WITH_SRC_SEL_GDS } else { name::DMA_DATA_SRC_REGISTER_OR_GDS };
+                check(&plain, &Want::Named(named), "plain");
+                assert_eq!(rec.named(), plain.named(), "sas {sas} saic {saic} daic {daic} bytes {bytes}");
                 assert!(rec.cp.ops().is_empty());
                 rec.finish();
                 assert!(rec.untouched(), "sas {sas} saic {saic} daic {daic} bytes {bytes}");
@@ -663,7 +673,10 @@ fn dma_src_sel_gds_refuses_by_name_with_and_without_sas_and_never_writes_the_reg
         }
     }
     // The pure decision: a value no source defines (the field is two bits, a wider value cannot come from a packet) is named too.
-    assert_eq!(refuse_form(1, true, 16, true, false), Some(name::DMA_DATA_SRC_REGISTER_OR_GDS));
+    assert_eq!(refuse_form(1, false, 16, true, false), Some(name::DMA_DATA_SRC_REGISTER_OR_GDS));
+    assert_eq!(refuse_form(1, true, 16, true, false), Some(DMA_DATA_SAS_WITH_SRC_SEL_GDS));
+    assert_eq!(refuse_form(3, true, 16, false, false), Some(DMA_DATA_SAS_WITH_SRC_SEL_L2));
+    assert_eq!(refuse_form(2, true, 16, false, false), Some(DMA_DATA_SAS_WITH_SRC_SEL_DATA));
     assert_eq!(refuse_form(4, false, 16, false, false), Some(DMA_DATA_SRC_SEL_UNDEFINED));
     assert_eq!(refuse_form(7, true, 0, true, true), Some(DMA_DATA_SRC_SEL_UNDEFINED));
 }

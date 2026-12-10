@@ -159,6 +159,7 @@ fn stage_record(stage: &Stage, program_lo: u32, header_of: HeaderRecords) -> Res
 }
 
 /// SPI_PS_IN_CONTROL and SPI_PS_INPUT_CNTL_0 (context register dword indices from 0x28000).
+use crate::gpu::native_frame::stagedecode::{PS_INPUT_CNTL_NO_EFFECT, PS_IN_CONTROL_NO_EFFECT};
 const SPI_PS_IN_CONTROL: u32 = 0x1b6;
 const SPI_PS_INPUT_CNTL_0: u32 = 0x191;
 
@@ -184,7 +185,8 @@ fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Re
         (Some(word), None) => word,
         _ => return Err("pixel_header"),
     };
-    if (header_word ^ declared) & !0x3f != 0 {
+    // LATE_PC_DEALLOC only paces the wave's parameter-cache release (native_frame::stagedecode, `Rule::Counted`): a record does not depend on it.
+    if (header_word ^ declared) & !0x3f & !PS_IN_CONTROL_NO_EFFECT != 0 {
         return Err("ps_in_control_differs");
     }
     let count = declared & 0x3f;
@@ -193,9 +195,10 @@ fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Re
     }
     let mut added = Vec::new();
     for index in 0..count {
-        let reg = ctx(SPI_PS_INPUT_CNTL_0 + index);
+        // The bits the decode takes without reading (ROTATE_PC_PTR and the second-attribute block) are not part of a record.
+        let reg = ctx(SPI_PS_INPUT_CNTL_0 + index) & !PS_INPUT_CNTL_NO_EFFECT;
         match value(SPI_PS_INPUT_CNTL_0 + index) {
-            (Some(registered), None) if registered == reg => {}
+            (Some(registered), None) if registered & !PS_INPUT_CNTL_NO_EFFECT == reg => {}
             (Some(_), _) => return Err("ps_input_control_differs"),
             (None, _) => {
                 if reg & !0x73f != 0 {
@@ -212,7 +215,7 @@ fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Re
     header[0x1b] = (cx + n) as u8;
     // The interpolant count the draw ran with.
     if let Some(slot) = (0..cx).map(|i| 0x1e + 8 * i).find(|&at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) == SPI_PS_IN_CONTROL) {
-        header[slot + 4..slot + 8].copy_from_slice(&declared.to_le_bytes());
+        header[slot + 4..slot + 8].copy_from_slice(&(declared & !PS_IN_CONTROL_NO_EFFECT | header_word & PS_IN_CONTROL_NO_EFFECT).to_le_bytes());
     }
     Ok(n)
 }
@@ -481,7 +484,7 @@ pub(crate) fn pair_id(prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32)
 mod tests {
     use super::*;
     use super::super::tests::{Temp, sample};
-    use super::super::super::store_id::recorded_ps_input_controls;
+    use super::super::super::store_id::{recorded_ps_input_controls, recorded_ps_input_raw_controls};
 
     /// A pixel header: the 0x1e prefix, then context pairs (SPI_PS_IN_CONTROL = `control`, DB_SHADER_CONTROL).
     fn pixel_stage(control: u32, extra: &[(u32, u32)]) -> StageRecord {
@@ -590,11 +593,31 @@ mod tests {
         let mut ps = pixel_stage(1, &[]);
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1 | 1 << 15)])), Err("ps_in_control_differs"));
         let mut ps = pixel_stage(1, &[]);
-        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 20)])), Err("ps_input_control_bits"));
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 19)])), Err("ps_input_control_bits"), "FP16_INTERP_MODE has no form");
+        let mut ps = pixel_stage(1, &[]);
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 25)])), Err("ps_input_control_bits"), "ATTR1_VALID has no form");
         let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3)])), Err("ps_input_control_differs"));
         let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 2)])), Ok(0));
+    }
+
+    #[test]
+    fn the_bits_the_decode_takes_without_reading_are_not_part_of_a_record() {
+        // ROTATE_PC_PTR, the second-attribute block and LATE_PC_DEALLOC (stagedecode `Rule::Counted`): the draw's registers carry them, the record
+        // does not, and a header pair that differs only in them is the same pair. Where it must change nothing: FP16 and ATTR1_VALID still refuse.
+        let noise = PS_INPUT_CNTL_NO_EFFECT;
+        let mut ps = pixel_stage(1, &[]);
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1 | PS_IN_CONTROL_NO_EFFECT), (SPI_PS_INPUT_CNTL_0, 3 | 1 << 10 | noise)])), Ok(1));
+        let mut clean = pixel_stage(1, &[]);
+        assert_eq!(controls_from_registers(&mut clean, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3 | 1 << 10)])), Ok(1));
+        assert_eq!(recorded_ps_input_raw_controls(&ps.header), recorded_ps_input_raw_controls(&clean.header), "the pair holds no no-effect bit");
+        let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 2 | noise)])), Ok(0));
+        let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2 | noise)]);
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 2)])), Ok(0));
+        let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3 | noise)])), Err("ps_input_control_differs"));
     }
 
     #[test]

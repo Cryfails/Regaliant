@@ -16,12 +16,14 @@
 //!   it runs a draw packet, or a stage's configuration that no source defines: the saves never write it (it is 0 in every draw of
 //!   every save), no cited source gives a nonzero value a meaning the engine can draw, so a nonzero value refuses by name
 //!   (`vgt_state_unproven:<register>`). Zero is not "proved harmless" here: it is the value every saved draw carries.
+//! * **Any, counted** (`ANY_COUNTED`): the legacy grouper and enhancement registers and the registers the command processor writes itself
+//!   (cgshdwavefields, owner G391): every value is accepted and nothing is read; the replay census names the nonzero ones.
 //! * **Any**: the field sizes or paces the hardware stage (an item size, a group size, a wave-launch limit, a parameter-cache
 //!   allocation, the deallocation distance, the tessellation distribution of a stage the gate keeps off): it has no Vulkan
 //!   counterpart and cannot change the pixels, so every value is accepted and nothing is read.
 //!
-//! Cost per draw: one compare of `VGT_SHADER_STAGES_EN` against a mask, one compare of the primitive class, and 55 context and 4
-//! uconfig register loads each ANDed with a mask and ORed into one accumulator (one load, one AND and one OR each, all from the
+//! Cost per draw: one compare of `VGT_SHADER_STAGES_EN` against a mask, one compare of the primitive class, and 34 context and 4
+//! uconfig register loads (21 fewer than before the counted registers left the Zero table) each ANDed with a mask and ORed into one accumulator (one load, one AND and one OR each, all from the
 //! register file already in cache: an estimate from the count, well under a microsecond a draw; not measured; no allocation, no
 //! GPU work). The name of the failing register is looked up only on a refusal.
 
@@ -121,6 +123,12 @@ fn zero_name(regs: &Regs) -> &'static str {
         .map_or("vgt_state_unproven", |r| r.2)
 }
 
+/// The `ANY_COUNTED` registers of the draw's registers that hold a nonzero value the draw takes without reading it, by name (the replay
+/// census's rows `reg_field_no_effect:<name>`). Census only: a draw never calls it, so it costs the frame nothing.
+pub(in crate::gpu::native_frame) fn no_effect_nonzero(regs: &Regs) -> Vec<&'static str> {
+    ANY_COUNTED.iter().filter(|&&(a, m, _)| ctx(regs, a) & m != 0).map(|e| e.2).collect()
+}
+
 /// VGT_DRAW_INITIATOR as a draw packet carries it (Mesa `gfx103.json`: SOURCE_SELECT bits 1:0 {0 DI_SRC_SEL_DMA, 1
 /// DI_SRC_SEL_IMMEDIATE, 2 DI_SRC_SEL_AUTO_INDEX, 3 DI_SRC_SEL_RESERVED}, MAJOR_MODE bits 3:2 {0 DI_MAJOR_MODE_0, 1
 /// DI_MAJOR_MODE_1}, SPRITE_EN_R6XX bit 4, NOT_EOP bit 5, USE_OPAQUE bit 6, REG_RT_INDEX bits 31:29; PAL
@@ -161,33 +169,13 @@ fn initiator_name(v: u32, source: u32) -> &'static str {
 const ZERO_CTX: &[(u32, u32, &str)] = &[
     (0x28400, 0xFFFFFFFF, "vgt_state_unproven:VGT_MAX_VTX_INDX"),
     (0x28404, 0xFFFFFFFF, "vgt_state_unproven:VGT_MIN_VTX_INDX"),
-    (0x287E4, 0x0000FFFF, "vgt_state_unproven:VGT_DMA_BASE_HI"),
-    (0x287E8, 0xFFFFFFFF, "vgt_state_unproven:VGT_DMA_BASE"),
-    (0x287F0, 0xE000007F, "vgt_state_unproven:VGT_DRAW_INITIATOR"),
-    (0x287F4, 0xFFFFFFFF, "vgt_state_unproven:VGT_IMMED_DATA"),
-    (0x287F8, 0x0FFFFFFF, "vgt_state_unproven:VGT_EVENT_ADDRESS_REG"),
-    (0x28A10, 0x00000007, "vgt_state_unproven:VGT_OUTPUT_PATH_CNTL"),
     (0x28A14, 0x00000003, "vgt_state_unproven:VGT_HOS_CNTL"),
     (0x28A18, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_MAX_TESS_LEVEL"),
     (0x28A1C, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_MIN_TESS_LEVEL"),
-    (0x28A24, 0x0007C01F, "vgt_state_unproven:VGT_GROUP_PRIM_TYPE"),
-    (0x28A28, 0x0000000F, "vgt_state_unproven:VGT_GROUP_FIRST_DECR"),
-    (0x28A2C, 0x0000000F, "vgt_state_unproven:VGT_GROUP_DECR"),
-    (0x28A30, 0x00FFFF0F, "vgt_state_unproven:VGT_GROUP_VECT_CNTL"),
-    (0x28A34, 0x00FFFF0F, "vgt_state_unproven:VGT_GROUP_VECT_CNTL"),
-    (0x28A38, 0xFFFFFFFF, "vgt_state_unproven:VGT_GROUP_VECT_FMT_CNTL"),
-    (0x28A3C, 0xFFFFFFFF, "vgt_state_unproven:VGT_GROUP_VECT_FMT_CNTL"),
     (0x28A40, 0x007FFFFF, "vgt_state_unproven:VGT_GS_MODE"),
-    (0x28A50, 0xFFFFFFFF, "vgt_state_unproven:VGT_ENHANCE"),
     (0x28A6C, 0x8FFF3F00, "vgt_state_unproven:VGT_GS_OUT_PRIM_TYPE"),
-    (0x28A70, 0xFFFFFFFF, "vgt_state_unproven:IA_ENHANCE"),
-    (0x28A74, 0xFFFFFFFF, "vgt_state_unproven:VGT_DMA_SIZE"),
-    (0x28A78, 0xFFFFFFFF, "vgt_state_unproven:VGT_DMA_MAX_SIZE"),
-    (0x28A7C, 0x00007FFF, "vgt_state_unproven:VGT_DMA_INDEX_TYPE"),
     (0x28A84, 0x00000007, "vgt_state_unproven:VGT_PRIMITIVEID_EN"),
-    (0x28A88, 0xFFFFFFFF, "vgt_state_unproven:VGT_DMA_NUM_INSTANCES"),
     (0x28A8C, 0xFFFFFFFF, "vgt_state_unproven:VGT_PRIMITIVEID_RESET"),
-    (0x28A90, 0x0FFFFC3F, "vgt_state_unproven:VGT_EVENT_INITIATOR"),
     (0x28A94, 0x00000002, "vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN"),
     (0x28A98, 0x0000005A, "vgt_state_unproven:VGT_DRAW_PAYLOAD_CNTL"),
     (0x28AA0, 0xFFFFFFFF, "vgt_state_unproven:VGT_INSTANCE_STEP_RATE"),
@@ -213,7 +201,35 @@ const ZERO_CTX: &[(u32, u32, &str)] = &[
     (0x28B74, 0xFFFFFFFF, "vgt_state_unproven:VGT_DISPATCH_DRAW_INDEX"),
     (0x28B90, 0x800001FD, "vgt_state_unproven:VGT_GS_INSTANCE_CNT"),
     (0x28B98, 0x0000FFFF, "vgt_state_unproven:VGT_STRMOUT_BUFFER_CONFIG"),
-    (0x28B9C, 0x0FFFFC3F, "vgt_state_unproven:VGT_DMA_EVENT_INITIATOR"),
+];
+/// The registers a draw takes without reading them, counted by the replay census (`no_effect_nonzero`, rows `reg_field_no_effect:<name>`): the
+/// legacy grouper and enhancement registers (`VGT_GROUP_*`, `VGT_ENHANCE`, `IA_ENHANCE`, `VGT_OUTPUT_PATH_CNTL`), which Vulkan has no state for
+/// and PAL never takes from the API's draw state (module doc; RDNA2 ISA 3.12 lists no wave state they set), and the registers the command
+/// processor itself writes while it runs a draw packet (`VGT_DRAW_INITIATOR`, `VGT_DMA_*`, `VGT_EVENT_*`, `VGT_DMA_EVENT_INITIATOR`,
+/// `VGT_IMMED_DATA`: the packet carries the same values, `initiator` checks the packet's own dword and `draw.rs` reads every count and index
+/// from the packet), so a value in the register file is not an input of the draw. (byte address, the field bits, census name.)
+const ANY_COUNTED: &[(u32, u32, &str)] = &[
+    (0x287E4, 0x0000FFFF, "VGT_DMA_BASE_HI"),
+    (0x287E8, 0xFFFFFFFF, "VGT_DMA_BASE"),
+    (0x287F0, 0xE000007F, "VGT_DRAW_INITIATOR"),
+    (0x287F4, 0xFFFFFFFF, "VGT_IMMED_DATA"),
+    (0x287F8, 0x0FFFFFFF, "VGT_EVENT_ADDRESS_REG"),
+    (0x28A10, 0x00000007, "VGT_OUTPUT_PATH_CNTL"),
+    (0x28A24, 0x0007C01F, "VGT_GROUP_PRIM_TYPE"),
+    (0x28A28, 0x0000000F, "VGT_GROUP_FIRST_DECR"),
+    (0x28A2C, 0x0000000F, "VGT_GROUP_DECR"),
+    (0x28A30, 0x00FFFF0F, "VGT_GROUP_VECT_0_CNTL"),
+    (0x28A34, 0x00FFFF0F, "VGT_GROUP_VECT_1_CNTL"),
+    (0x28A38, 0xFFFFFFFF, "VGT_GROUP_VECT_0_FMT_CNTL"),
+    (0x28A3C, 0xFFFFFFFF, "VGT_GROUP_VECT_1_FMT_CNTL"),
+    (0x28A50, 0xFFFFFFFF, "VGT_ENHANCE"),
+    (0x28A70, 0xFFFFFFFF, "IA_ENHANCE"),
+    (0x28A74, 0xFFFFFFFF, "VGT_DMA_SIZE"),
+    (0x28A78, 0xFFFFFFFF, "VGT_DMA_MAX_SIZE"),
+    (0x28A7C, 0x00007FFF, "VGT_DMA_INDEX_TYPE"),
+    (0x28A88, 0xFFFFFFFF, "VGT_DMA_NUM_INSTANCES"),
+    (0x28A90, 0x0FFFFC3F, "VGT_EVENT_INITIATOR"),
+    (0x28B9C, 0x0FFFFC3F, "VGT_DMA_EVENT_INITIATOR"),
 ];
 /// The uconfig registers of the same kind (`GE_INDX_OFFSET`, `GE_MULTI_PRIM_IB_RESET_EN`, `GE_STEREO_CNTL`, `GE_USER_VGPR_EN`).
 /// `GE_INDX_OFFSET` (0x30928, row L1-agc-0491): Mesa `gfx10.json` lists the register (`register_mappings`, mm 0x30928) with no
@@ -401,6 +417,62 @@ mod tests {
     }
 
     #[test]
+    fn the_counted_any_registers_take_every_value_are_named_when_nonzero_and_count_nothing_in_the_saves() {
+        // Rows ctx-458 to 467, 655, 660 to 679, 728, 738 to 749, 754, 756 to 758, 874.. 880 (cgshdwavefields): the legacy grouper and enhancement
+        // registers and the registers the command processor writes itself take every value, so a draw is not refused for them, and each is
+        // named by the census when it holds a nonzero value. Where it must change nothing: the registers of the saves count nothing.
+        assert_eq!(no_effect_nonzero(&saved()), Vec::<&str>::new());
+        assert_eq!(ANY_COUNTED.len(), 21);
+        for &(a, m, name) in ANY_COUNTED {
+            assert!(!ZERO_CTX.iter().any(|e| e.0 == a), "{name}: no longer a Zero register");
+            assert_ne!(m, 0);
+            for v in [1u32 << m.trailing_zeros(), m, m & 0x5555_5555, m & 0xAAAA_AAAA, 1 << (31 - m.leading_zeros())] {
+                let mut r = saved();
+                set(&mut r, a, v);
+                assert_eq!(gate(&r), Ok(()), "{name} = {v:#x}");
+                assert_eq!(no_effect_nonzero(&r), vec![name], "{name} = {v:#x}");
+            }
+        }
+        // All of them at once, all bits (reserved bits outside the fields too): still drawn, every name counted once.
+        let mut all = saved();
+        for &(a, _, _) in ANY_COUNTED {
+            set(&mut all, a, u32::MAX);
+        }
+        assert_eq!(gate(&all), Ok(()));
+        assert_eq!(no_effect_nonzero(&all).len(), ANY_COUNTED.len());
+    }
+
+    #[test]
+    fn the_registers_the_round_leaves_refused_still_refuse_by_their_names_beside_the_counted_ones() {
+        // Stream-out, tessellation, GS, stereo, user VGPRs, primitive id and the index clamp keep their names, with the counted registers all set.
+        let mut base = saved();
+        for &(a, _, _) in ANY_COUNTED {
+            set(&mut base, a, u32::MAX);
+        }
+        assert_eq!(gate(&base), Ok(()));
+        for (a, name) in [
+            (0x28AD0, "vgt_state_unproven:VGT_STRMOUT_BUFFER_SIZE"),
+            (0x28B98, "vgt_state_unproven:VGT_STRMOUT_BUFFER_CONFIG"),
+            (0x28A14, "vgt_state_unproven:VGT_HOS_CNTL"),
+            (0x28B6C, "vgt_state_unproven:VGT_TF_PARAM"),
+            (0x28A40, "vgt_state_unproven:VGT_GS_MODE"),
+            (0x28A84, "vgt_state_unproven:VGT_PRIMITIVEID_EN"),
+            (0x28400, "vgt_state_unproven:VGT_MAX_VTX_INDX"),
+            (0x28404, "vgt_state_unproven:VGT_MIN_VTX_INDX"),
+            (0x28AA0, "vgt_state_unproven:VGT_INSTANCE_STEP_RATE"),
+        ] {
+            let mut r = base.clone();
+            set(&mut r, a, 1);
+            assert_eq!(gate(&r), Err(name), "{a:#x}");
+        }
+        for (a, name) in [(0x3097C, "vgt_state_unproven:GE_STEREO_CNTL"), (0x30988, "vgt_state_unproven:GE_USER_VGPR_EN")] {
+            let mut r = base.clone();
+            r.set(Space::Uc, (a - 0x30000) / 4, 1);
+            assert_eq!(gate(&r), Err(name), "{a:#x}");
+        }
+    }
+
+    #[test]
     fn the_zero_tables_hold_only_registers_the_saves_never_write() {
         // No register of the zero tables is one the saved draws write: its saved value is 0 (checked by `saved` passing), and no two
         // tables name one register twice.
@@ -499,41 +571,41 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("ctx-235", Space::Ctx, 0x28400, 1, 0x0, 0, 31, Class::Zero),
     ("ctx-236", Space::Ctx, 0x28404, 1, 0x0, 0, 31, Class::Zero),
     ("ctx-237", Space::Ctx, 0x28408, 1, 0x0, 0, 31, Class::Acts),
-    ("ctx-458", Space::Ctx, 0x287E4, 1, 0x0, 0, 15, Class::Zero),
-    ("ctx-459", Space::Ctx, 0x287E8, 1, 0x0, 0, 31, Class::Zero),
-    ("ctx-460", Space::Ctx, 0x287F0, 1, 0x0, 0, 1, Class::Zero),
-    ("ctx-461", Space::Ctx, 0x287F0, 1, 0x0, 2, 3, Class::Zero),
-    ("ctx-462", Space::Ctx, 0x287F0, 1, 0x0, 4, 4, Class::Zero),
-    ("ctx-463", Space::Ctx, 0x287F0, 1, 0x0, 5, 5, Class::Zero),
-    ("ctx-464", Space::Ctx, 0x287F0, 1, 0x0, 6, 6, Class::Zero),
-    ("ctx-465", Space::Ctx, 0x287F0, 1, 0x0, 29, 31, Class::Zero),
-    ("ctx-466", Space::Ctx, 0x287F4, 1, 0x0, 0, 31, Class::Zero),
-    ("ctx-467", Space::Ctx, 0x287F8, 1, 0x0, 0, 27, Class::Zero),
-    ("ctx-655", Space::Ctx, 0x28A10, 1, 0x0, 0, 2, Class::Zero),
+    ("ctx-458", Space::Ctx, 0x287E4, 1, 0x0, 0, 15, Class::Any),
+    ("ctx-459", Space::Ctx, 0x287E8, 1, 0x0, 0, 31, Class::Any),
+    ("ctx-460", Space::Ctx, 0x287F0, 1, 0x0, 0, 1, Class::Any),
+    ("ctx-461", Space::Ctx, 0x287F0, 1, 0x0, 2, 3, Class::Any),
+    ("ctx-462", Space::Ctx, 0x287F0, 1, 0x0, 4, 4, Class::Any),
+    ("ctx-463", Space::Ctx, 0x287F0, 1, 0x0, 5, 5, Class::Any),
+    ("ctx-464", Space::Ctx, 0x287F0, 1, 0x0, 6, 6, Class::Any),
+    ("ctx-465", Space::Ctx, 0x287F0, 1, 0x0, 29, 31, Class::Any),
+    ("ctx-466", Space::Ctx, 0x287F4, 1, 0x0, 0, 31, Class::Any),
+    ("ctx-467", Space::Ctx, 0x287F8, 1, 0x0, 0, 27, Class::Any),
+    ("ctx-655", Space::Ctx, 0x28A10, 1, 0x0, 0, 2, Class::Any),
     ("ctx-656", Space::Ctx, 0x28A14, 1, 0x0, 0, 1, Class::Zero),
     ("ctx-657", Space::Ctx, 0x28A18, 1, 0x0, 0, 31, Class::Zero),
     ("ctx-658", Space::Ctx, 0x28A1C, 1, 0x0, 0, 31, Class::Zero),
     ("ctx-659", Space::Ctx, 0x28A20, 1, 0x0, 0, 7, Class::Any),
-    ("ctx-660", Space::Ctx, 0x28A24, 1, 0x0, 0, 4, Class::Zero),
-    ("ctx-661", Space::Ctx, 0x28A24, 1, 0x0, 14, 14, Class::Zero),
-    ("ctx-662", Space::Ctx, 0x28A24, 1, 0x0, 15, 15, Class::Zero),
-    ("ctx-663", Space::Ctx, 0x28A24, 1, 0x0, 16, 18, Class::Zero),
-    ("ctx-664", Space::Ctx, 0x28A28, 1, 0x0, 0, 3, Class::Zero),
-    ("ctx-665", Space::Ctx, 0x28A2C, 1, 0x0, 0, 3, Class::Zero),
-    ("ctx-666", Space::Ctx, 0x28A30, 2, 0x4, 0, 0, Class::Zero),
-    ("ctx-667", Space::Ctx, 0x28A30, 2, 0x4, 1, 1, Class::Zero),
-    ("ctx-668", Space::Ctx, 0x28A30, 2, 0x4, 2, 2, Class::Zero),
-    ("ctx-669", Space::Ctx, 0x28A30, 2, 0x4, 3, 3, Class::Zero),
-    ("ctx-670", Space::Ctx, 0x28A30, 2, 0x4, 8, 15, Class::Zero),
-    ("ctx-671", Space::Ctx, 0x28A30, 2, 0x4, 16, 23, Class::Zero),
-    ("ctx-672", Space::Ctx, 0x28A38, 2, 0x4, 0, 3, Class::Zero),
-    ("ctx-673", Space::Ctx, 0x28A38, 2, 0x4, 4, 7, Class::Zero),
-    ("ctx-674", Space::Ctx, 0x28A38, 2, 0x4, 8, 11, Class::Zero),
-    ("ctx-675", Space::Ctx, 0x28A38, 2, 0x4, 12, 15, Class::Zero),
-    ("ctx-676", Space::Ctx, 0x28A38, 2, 0x4, 16, 19, Class::Zero),
-    ("ctx-677", Space::Ctx, 0x28A38, 2, 0x4, 20, 23, Class::Zero),
-    ("ctx-678", Space::Ctx, 0x28A38, 2, 0x4, 24, 27, Class::Zero),
-    ("ctx-679", Space::Ctx, 0x28A38, 2, 0x4, 28, 31, Class::Zero),
+    ("ctx-660", Space::Ctx, 0x28A24, 1, 0x0, 0, 4, Class::Any),
+    ("ctx-661", Space::Ctx, 0x28A24, 1, 0x0, 14, 14, Class::Any),
+    ("ctx-662", Space::Ctx, 0x28A24, 1, 0x0, 15, 15, Class::Any),
+    ("ctx-663", Space::Ctx, 0x28A24, 1, 0x0, 16, 18, Class::Any),
+    ("ctx-664", Space::Ctx, 0x28A28, 1, 0x0, 0, 3, Class::Any),
+    ("ctx-665", Space::Ctx, 0x28A2C, 1, 0x0, 0, 3, Class::Any),
+    ("ctx-666", Space::Ctx, 0x28A30, 2, 0x4, 0, 0, Class::Any),
+    ("ctx-667", Space::Ctx, 0x28A30, 2, 0x4, 1, 1, Class::Any),
+    ("ctx-668", Space::Ctx, 0x28A30, 2, 0x4, 2, 2, Class::Any),
+    ("ctx-669", Space::Ctx, 0x28A30, 2, 0x4, 3, 3, Class::Any),
+    ("ctx-670", Space::Ctx, 0x28A30, 2, 0x4, 8, 15, Class::Any),
+    ("ctx-671", Space::Ctx, 0x28A30, 2, 0x4, 16, 23, Class::Any),
+    ("ctx-672", Space::Ctx, 0x28A38, 2, 0x4, 0, 3, Class::Any),
+    ("ctx-673", Space::Ctx, 0x28A38, 2, 0x4, 4, 7, Class::Any),
+    ("ctx-674", Space::Ctx, 0x28A38, 2, 0x4, 8, 11, Class::Any),
+    ("ctx-675", Space::Ctx, 0x28A38, 2, 0x4, 12, 15, Class::Any),
+    ("ctx-676", Space::Ctx, 0x28A38, 2, 0x4, 16, 19, Class::Any),
+    ("ctx-677", Space::Ctx, 0x28A38, 2, 0x4, 20, 23, Class::Any),
+    ("ctx-678", Space::Ctx, 0x28A38, 2, 0x4, 24, 27, Class::Any),
+    ("ctx-679", Space::Ctx, 0x28A38, 2, 0x4, 28, 31, Class::Any),
     ("ctx-680", Space::Ctx, 0x28A40, 1, 0x0, 0, 2, Class::Zero),
     ("ctx-681", Space::Ctx, 0x28A40, 1, 0x0, 3, 3, Class::Zero),
     ("ctx-682", Space::Ctx, 0x28A40, 1, 0x0, 4, 5, Class::Zero),
@@ -549,31 +621,31 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("ctx-692", Space::Ctx, 0x28A40, 1, 0x0, 19, 19, Class::Zero),
     ("ctx-693", Space::Ctx, 0x28A40, 1, 0x0, 20, 20, Class::Zero),
     ("ctx-694", Space::Ctx, 0x28A40, 1, 0x0, 21, 22, Class::Zero),
-    ("ctx-728", Space::Ctx, 0x28A50, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-728", Space::Ctx, 0x28A50, 1, 0x0, 0, 31, Class::Any),
     ("ctx-729", Space::Ctx, 0x28A54, 1, 0x0, 0, 10, Class::Any),
     ("ctx-730", Space::Ctx, 0x28A58, 1, 0x0, 0, 10, Class::Any),
     ("ctx-731", Space::Ctx, 0x28A5C, 1, 0x0, 0, 3, Class::Any),
     ("ctx-732", Space::Ctx, 0x28A60, 3, 0x4, 0, 14, Class::Any),
-    ("ctx-738", Space::Ctx, 0x28A70, 1, 0x0, 0, 31, Class::Zero),
-    ("ctx-739", Space::Ctx, 0x28A74, 1, 0x0, 0, 31, Class::Zero),
-    ("ctx-740", Space::Ctx, 0x28A78, 1, 0x0, 0, 31, Class::Zero),
-    ("ctx-741", Space::Ctx, 0x28A7C, 1, 0x0, 0, 1, Class::Zero),
-    ("ctx-742", Space::Ctx, 0x28A7C, 1, 0x0, 2, 3, Class::Zero),
-    ("ctx-743", Space::Ctx, 0x28A7C, 1, 0x0, 4, 5, Class::Zero),
-    ("ctx-744", Space::Ctx, 0x28A7C, 1, 0x0, 6, 7, Class::Zero),
-    ("ctx-745", Space::Ctx, 0x28A7C, 1, 0x0, 8, 8, Class::Zero),
-    ("ctx-746", Space::Ctx, 0x28A7C, 1, 0x0, 9, 9, Class::Zero),
-    ("ctx-747", Space::Ctx, 0x28A7C, 1, 0x0, 10, 10, Class::Zero),
-    ("ctx-748", Space::Ctx, 0x28A7C, 1, 0x0, 11, 13, Class::Zero),
-    ("ctx-749", Space::Ctx, 0x28A7C, 1, 0x0, 14, 14, Class::Zero),
+    ("ctx-738", Space::Ctx, 0x28A70, 1, 0x0, 0, 31, Class::Any),
+    ("ctx-739", Space::Ctx, 0x28A74, 1, 0x0, 0, 31, Class::Any),
+    ("ctx-740", Space::Ctx, 0x28A78, 1, 0x0, 0, 31, Class::Any),
+    ("ctx-741", Space::Ctx, 0x28A7C, 1, 0x0, 0, 1, Class::Any),
+    ("ctx-742", Space::Ctx, 0x28A7C, 1, 0x0, 2, 3, Class::Any),
+    ("ctx-743", Space::Ctx, 0x28A7C, 1, 0x0, 4, 5, Class::Any),
+    ("ctx-744", Space::Ctx, 0x28A7C, 1, 0x0, 6, 7, Class::Any),
+    ("ctx-745", Space::Ctx, 0x28A7C, 1, 0x0, 8, 8, Class::Any),
+    ("ctx-746", Space::Ctx, 0x28A7C, 1, 0x0, 9, 9, Class::Any),
+    ("ctx-747", Space::Ctx, 0x28A7C, 1, 0x0, 10, 10, Class::Any),
+    ("ctx-748", Space::Ctx, 0x28A7C, 1, 0x0, 11, 13, Class::Any),
+    ("ctx-749", Space::Ctx, 0x28A7C, 1, 0x0, 14, 14, Class::Any),
     ("ctx-751", Space::Ctx, 0x28A84, 1, 0x0, 0, 0, Class::Zero),
     ("ctx-752", Space::Ctx, 0x28A84, 1, 0x0, 1, 1, Class::Zero),
     ("ctx-753", Space::Ctx, 0x28A84, 1, 0x0, 2, 2, Class::Zero),
-    ("ctx-754", Space::Ctx, 0x28A88, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-754", Space::Ctx, 0x28A88, 1, 0x0, 0, 31, Class::Any),
     ("ctx-755", Space::Ctx, 0x28A8C, 1, 0x0, 0, 31, Class::Zero),
-    ("ctx-756", Space::Ctx, 0x28A90, 1, 0x0, 0, 5, Class::Zero),
-    ("ctx-757", Space::Ctx, 0x28A90, 1, 0x0, 10, 26, Class::Zero),
-    ("ctx-758", Space::Ctx, 0x28A90, 1, 0x0, 27, 27, Class::Zero),
+    ("ctx-756", Space::Ctx, 0x28A90, 1, 0x0, 0, 5, Class::Any),
+    ("ctx-757", Space::Ctx, 0x28A90, 1, 0x0, 10, 26, Class::Any),
+    ("ctx-758", Space::Ctx, 0x28A90, 1, 0x0, 27, 27, Class::Any),
     ("ctx-760", Space::Ctx, 0x28A94, 1, 0x0, 1, 1, Class::Zero),
     ("ctx-761", Space::Ctx, 0x28A98, 1, 0x0, 1, 1, Class::Zero),
     ("ctx-762", Space::Ctx, 0x28A98, 1, 0x0, 3, 3, Class::Zero),
@@ -617,9 +689,9 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("ctx-875", Space::Ctx, 0x28B98, 1, 0x0, 4, 7, Class::Zero),
     ("ctx-876", Space::Ctx, 0x28B98, 1, 0x0, 8, 11, Class::Zero),
     ("ctx-877", Space::Ctx, 0x28B98, 1, 0x0, 12, 15, Class::Zero),
-    ("ctx-878", Space::Ctx, 0x28B9C, 1, 0x0, 0, 5, Class::Zero),
-    ("ctx-879", Space::Ctx, 0x28B9C, 1, 0x0, 10, 26, Class::Zero),
-    ("ctx-880", Space::Ctx, 0x28B9C, 1, 0x0, 27, 27, Class::Zero),
+    ("ctx-878", Space::Ctx, 0x28B9C, 1, 0x0, 0, 5, Class::Any),
+    ("ctx-879", Space::Ctx, 0x28B9C, 1, 0x0, 10, 26, Class::Any),
+    ("ctx-880", Space::Ctx, 0x28B9C, 1, 0x0, 27, 27, Class::Any),
     ("ctx-993", Space::Ctx, 0x28C58, 1, 0x0, 0, 7, Class::Any),
     ("ctx-994", Space::Ctx, 0x28C5C, 1, 0x0, 0, 6, Class::Any),
     ("L1-agc-0491", Space::Uc, 0x30928, 1, 0x0, 0, 31, Class::Zero),

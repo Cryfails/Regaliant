@@ -134,6 +134,16 @@ pub enum FieldRule {
     /// No value of the field can reach the result of a dispatch that runs (the `why` gives the source and the code that proves it);
     /// the field is never read.
     NoEffect,
+    /// A field whose only job is to size, place, pace or trace waves (a launch limit, a priority, a trace enable, a request-control
+    /// weight, a scratch-ring size that only `SCRATCH_EN` reads): RDNA2 ISA 3.12 Initial Wave State lists none of them, so no result of
+    /// a dispatch that runs depends on it. Every value is taken and the field is never read (the same as `NoEffect`), and the replay
+    /// census counts the dispatches that carry a nonzero value, per field (`reg_field_no_effect:<name>`, `wave_only_nonzero`): a
+    /// value the game sends is named, not silently dropped. No work per dispatch: the field leaves the zero-mask of `checks`.
+    WaveOnly,
+    /// RSRC2 EXCP_EN and EXCP_EN_MSB: the exception enables have no effect while COMPUTE_PGM_RSRC2.TRAP_PRESENT is 0 (RDNA2 ISA 3.10:
+    /// with no trap handler present no trap or exception is taken, and every trap instruction is a nop). With TRAP_PRESENT set a nonzero
+    /// value is refused `cs_reg_field_undefined` as before (a taken trap has no form here). Counted like `WaveOnly` while it passes.
+    NoEffectWithoutTrap,
     /// Not closed: the value is not checked and no rule claims it (the `why` says what the rule needs).
     Open,
 }
@@ -168,6 +178,9 @@ impl Field {
 }
 
 const SRC_NAME: &str = "Mesa src/amd/registers/gfx103.json and Linux gc_10_3_0_sh_mask.h name the field and give it no meaning; the RDNA2 ISA and the PAL PM4 headers do not mention it";
+const SRC_WAVES: &str = "RDNA2 ISA 3.12 Initial Wave State (3.12.1 Table 6, 3.12.2 Compute Shader SGPR order, the three VGPRs) lists the complete state a launched compute wave starts with and none of this field is in it; the field only sizes, places, paces or traces waves (a launch limit, a priority, a request-control weight, a trace enable), so no result of a dispatch that runs reads it; Mesa src/amd/registers/gfx103.json and Linux gc_10_3_0_sh_mask.h name the field and give it no other meaning; the same fields of the pixel and NGG stages are already `Rule::Any` (stagedecode.rs src::SIZING)";
+const SRC_SCRATCH_SIZE: &str = "RDNA2 ISA 3.12.2 Compute Shader: the scratch offset SGPR is built only with COMPUTE_PGM_RSRC2.scratch_en, and sh-0234 keeps SCRATCH_EN at 0 (`FieldRule::Unmodeled(0)`), so the scratch ring's size and base (TMPRING_SIZE, DISPATCH_SCRATCH_BASE_HI) are read by no wave of a dispatch that runs; ISA 3.12 lists no other use";
+const SRC_EXCP: &str = "RDNA2 ISA 3.12.1 Table 6 (EXCP_EN initialised from the stage's RSRC2 excp_en) and 3.5 Table 4 (EXCP_EN: 'Enabled means if the exception occurs and TRAP_EN==1, a trap is taken'), 3.10 (STATUS.TRAP_EN: 'When one [a trap handler] is not present, traps are not taken ... If trap_en == 0, all traps and exceptions are ignored, and s_trap is converted by hardware to NOP'); COMPUTE_PGM_RSRC2.TRAP_PRESENT (bit 6, rdna translate RSRC2_TRAP_PRESENT; Mesa radv_postprocess_config sets it when a trap handler shader exists) is the trap handler's presence, so with it clear no value of EXCP_EN is observable; with it set a nonzero EXCP_EN can take a trap, which nothing here models, and stays refused";
 const SRC_MODE: &str = "RDNA2 ISA 3.5 Table 4 (MODE register: FP_ROUND, FP_DENORM, DX10_CLAMP, IEEE, FP16_OVFL) and 3.12.1 Table 6 (round and denorm modes, dx10_clamp initialised from the stage RSRC1); Mesa gfx103.json for the fields' bits; the translation is made from the program's own header RSRC1 (translate/floatmode.rs, Spec::float_mode), so the dispatch's fields must equal the program's (Program rule)";
 const SRC_TUNNEL: &str = "COMPUTE_DISPATCH_TUNNEL (SH 0x27D, byte 0xB9F4: OFF_DELAY bits 9:0, IMMEDIATE bit 10; Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h give the bits) is command state (Mesa ac_shadowed_regs.c Gfx10CsShShadowRange holds 0xB9F4) that tunnels a queue's dispatch waves ahead of the other queues, a scheduling control for the order the card runs waves of different queues in. The engine orders work across queues only by the game's own sync packets (a release, a wait, an event), and Vulkan gives no other cross-queue order; the PC way to say how urgent a queue is is the queue priority given at queue creation (VkDeviceQueueCreateInfo.pQueuePriorities), never a value per dispatch. So no value of either field reaches what a dispatch computes or writes, and the console's own default (0x4FF: OFF_DELAY 0xFF, IMMEDIATE 1, hle/libs/agc_defaults.rs, register type 0xBE7DCD73) is in force on every queue the game never wrote it on";
 const SRC_GDS: &str = "RDNA2 ISA: GDS is reached only by DS instructions with the GDS bit, DS_GWS_* and DS_ORDERED_COUNT; the store refuses every program that has one (direct/store/compute.rs binding_refusal: BindingKind::Gds is `compute_binding_unsupported:gds`, translate/mod.rs layout_fixed_unsupported:gds), so no dispatch that runs reads a GDS register";
@@ -182,18 +195,18 @@ macro_rules! fld {
 /// registers (0x31028..0x31080). The fields of the same registers other rounds close (RSRC2 LDS_SIZE, TGID_*_EN, TG_SIZE_EN,
 /// TRAP_PRESENT, the program address) are not here.
 pub const FIELDS: &[Field] = &[
-    fld!("sh-0211", "COMPUTE_PIPELINESTAT_ENABLE.PIPELINESTAT_ENABLE", Sh, 0x20A, 0, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0212", "COMPUTE_PERFCOUNT_ENABLE.PERFCOUNT_ENABLE", Sh, 0x20B, 0, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0216", "COMPUTE_DISPATCH_PKT_ADDR_HI.DATA", Sh, 0x20F, 0, 8, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0218", "COMPUTE_DISPATCH_SCRATCH_BASE_HI.DATA", Sh, 0x211, 0, 8, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0211", "COMPUTE_PIPELINESTAT_ENABLE.PIPELINESTAT_ENABLE", Sh, 0x20A, 0, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0212", "COMPUTE_PERFCOUNT_ENABLE.PERFCOUNT_ENABLE", Sh, 0x20B, 0, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0216", "COMPUTE_DISPATCH_PKT_ADDR_HI.DATA", Sh, 0x20F, 0, 8, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0218", "COMPUTE_DISPATCH_SCRATCH_BASE_HI.DATA", Sh, 0x211, 0, 8, FieldRule::WaveOnly, SRC_SCRATCH_SIZE),
     fld!("sh-0229", "COMPUTE_PGM_RSRC1.VGPRS", Sh, 0x212, 0, 6, FieldRule::VgprAlloc, "LLVM AMDGPUUsage compute_pgm_rsrc1 GRANULATED_WORKITEM_VGPR_COUNT (GFX10-GFX12: max(0, ceil(vgprs_used / 4) - 1) wave64, / 8 wave32, vgprs_used the highest VGPR named plus one) and RDNA2 ISA 3.6.1 (a source VGPR out of the allocation reads VGPR0, a destination is dropped: the translation of an M0-relative access checks the index against the program's own allocation, Spec::vgprs), LLVM AMDGPUBaseInfo.cpp getVGPREncodingGranule (4 wave64, 8 wave32) and getVGPRAllocGranule with hasGFX10_3Insts (8 wave64, 16 wave32; RDNA2 ISA 3.6.4): the allocation is (VGPRS + 1) encoding granules rounded up to the allocation granule (rdna::vgprs::Allocation::of_field), and the program fits when its highest VGPR is inside it"),
     fld!("sh-0228", "COMPUTE_PGM_RSRC1.SGPRS", Sh, 0x212, 6, 4, FieldRule::NoEffect, "RDNA2 ISA 3.6.2: every wavefront is allocated a fixed number of SGPRs (106 + VCC + 16 trap temporaries) and SGPRs cannot be out of range (3.6.1), so the field sizes nothing a program can observe"),
-    fld!("sh-0226", "COMPUTE_PGM_RSRC1.PRIORITY", Sh, 0x212, 10, 2, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0226", "COMPUTE_PGM_RSRC1.PRIORITY", Sh, 0x212, 10, 2, FieldRule::WaveOnly, SRC_WAVES),
     fld!("sh-0221", "COMPUTE_PGM_RSRC1.FLOAT_MODE", Sh, 0x212, 12, 8, FieldRule::Program, SRC_MODE),
     fld!("sh-0227", "COMPUTE_PGM_RSRC1.PRIV", Sh, 0x212, 20, 1, FieldRule::Undefined, SRC_NAME),
     fld!("sh-0220", "COMPUTE_PGM_RSRC1.DX10_CLAMP", Sh, 0x212, 21, 1, FieldRule::Program, SRC_MODE),
     fld!("sh-0224", "COMPUTE_PGM_RSRC1.IEEE_MODE", Sh, 0x212, 23, 1, FieldRule::Program, SRC_MODE),
-    fld!("sh-0219", "COMPUTE_PGM_RSRC1.BULKY", Sh, 0x212, 24, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0219", "COMPUTE_PGM_RSRC1.BULKY", Sh, 0x212, 24, 1, FieldRule::WaveOnly, SRC_WAVES),
     fld!("sh-0222", "COMPUTE_PGM_RSRC1.FP16_OVFL", Sh, 0x212, 26, 1, FieldRule::Program, SRC_MODE),
     fld!("sh-0230", "COMPUTE_PGM_RSRC1.WGP_MODE", Sh, 0x212, 29, 1, FieldRule::Unmodeled(0), "RDNA2 ISA 10.3 (LDS modes and allocation: CU vs WGP mode: the waves of a workgroup may span both CUs of a WGP and the LDS is allocated by mode); nothing here models the WGP mode"),
     fld!("sh-0225", "COMPUTE_PGM_RSRC1.MEM_ORDERED", Sh, 0x212, 30, 1, FieldRule::Unmodeled(1), SRC_NAME),
@@ -201,47 +214,47 @@ pub const FIELDS: &[Field] = &[
     fld!("sh-0234", "COMPUTE_PGM_RSRC2.SCRATCH_EN", Sh, 0x213, 0, 1, FieldRule::Unmodeled(0), "RDNA2 ISA 3.12.2 (CS SGPR order: the scratch offset follows the thread group SGPRs when COMPUTE_PGM_RSRC2.scratch_en is set); no scratch offset SGPR is built"),
     fld!("sh-0241", "COMPUTE_PGM_RSRC2.USER_SGPR", Sh, 0x213, 1, 5, FieldRule::Acted, "read at compute.rs `ComputeConsumer::run` and `SeamCompute::run` (the user-data count, over 16 refused user_sgpr_over_16); the word must equal the program object's RSRC2"),
     fld!("sh-0239", "COMPUTE_PGM_RSRC2.TIDIG_COMP_CNT", Sh, 0x213, 11, 2, FieldRule::AtMost(2), "RDNA2 ISA 3.12.2: compute shaders have up to 3 VGPRs initialised, and the LLVM AMDGPUUsage table of `ENABLE_VGPR_WORKITEM_ID` defines 0 (X), 1 (X, Y), 2 (X, Y, Z) (rdna/src/lanes.rs:44); 3 names no axes and is refused"),
-    fld!("sh-0232", "COMPUTE_PGM_RSRC2.EXCP_EN_MSB", Sh, 0x213, 13, 2, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0231", "COMPUTE_PGM_RSRC2.EXCP_EN", Sh, 0x213, 24, 7, FieldRule::Undefined, "RDNA2 ISA 3.5 Table 4 (EXCP_EN: enable mask for exceptions; a trap is taken only if TRAP_EN is set); the dispatch has no trap handler, and no value other than 0 is proven to leave the results alone"),
-    fld!("sh-0242", "COMPUTE_VMID.DATA", Sh, 0x214, 0, 4, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0248", "COMPUTE_RESOURCE_LIMITS.WAVES_PER_SH", Sh, 0x215, 0, 10, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0247", "COMPUTE_RESOURCE_LIMITS.TG_PER_CU", Sh, 0x215, 12, 4, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0245", "COMPUTE_RESOURCE_LIMITS.LOCK_THRESHOLD", Sh, 0x215, 16, 6, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0246", "COMPUTE_RESOURCE_LIMITS.SIMD_DEST_CNTL", Sh, 0x215, 22, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0244", "COMPUTE_RESOURCE_LIMITS.FORCE_SIMD_DIST", Sh, 0x215, 23, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0243", "COMPUTE_RESOURCE_LIMITS.CU_GROUP_COUNT", Sh, 0x215, 24, 3, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0251", "COMPUTE_TMPRING_SIZE.WAVES", Sh, 0x218, 0, 12, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0252", "COMPUTE_TMPRING_SIZE.WAVESIZE", Sh, 0x218, 12, 13, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0258", "COMPUTE_THREAD_TRACE_ENABLE.THREAD_TRACE_ENABLE", Sh, 0x21E, 0, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0262", "COMPUTE_MISC_RESERVED.SEND_SEID", Sh, 0x21F, 0, 2, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0259", "COMPUTE_MISC_RESERVED.RESERVED2", Sh, 0x21F, 2, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0260", "COMPUTE_MISC_RESERVED.RESERVED3", Sh, 0x21F, 3, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0261", "COMPUTE_MISC_RESERVED.RESERVED4", Sh, 0x21F, 4, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0263", "COMPUTE_MISC_RESERVED.WAVE_ID_BASE", Sh, 0x21F, 5, 12, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0274", "COMPUTE_REQ_CTRL.SOFT_GROUPING_EN", Sh, 0x222, 0, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0271", "COMPUTE_REQ_CTRL.NUMBER_OF_REQUESTS_PER_CU", Sh, 0x222, 1, 4, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0273", "COMPUTE_REQ_CTRL.SOFT_GROUPING_ALLOCATION_TIMEOUT", Sh, 0x222, 5, 4, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0269", "COMPUTE_REQ_CTRL.HARD_LOCK_HYSTERESIS", Sh, 0x222, 9, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0270", "COMPUTE_REQ_CTRL.HARD_LOCK_LOW_THRESHOLD", Sh, 0x222, 10, 5, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0272", "COMPUTE_REQ_CTRL.PRODUCER_REQUEST_LOCKOUT", Sh, 0x222, 15, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0268", "COMPUTE_REQ_CTRL.GLOBAL_SCANNING_EN", Sh, 0x222, 16, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0266", "COMPUTE_REQ_CTRL.ALLOCATION_RATE_THROTTLING_THRESHOLD", Sh, 0x222, 17, 3, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0267", "COMPUTE_REQ_CTRL.DEDICATED_PREALLOCATION_BUFFER_LIMIT", Sh, 0x222, 20, 7, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0275", "COMPUTE_USER_ACCUM_0.CONTRIBUTION", Sh, 0x224, 0, 7, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0275", "COMPUTE_USER_ACCUM_1.CONTRIBUTION", Sh, 0x225, 0, 7, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0275", "COMPUTE_USER_ACCUM_2.CONTRIBUTION", Sh, 0x226, 0, 7, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0275", "COMPUTE_USER_ACCUM_3.CONTRIBUTION", Sh, 0x227, 0, 7, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0232", "COMPUTE_PGM_RSRC2.EXCP_EN_MSB", Sh, 0x213, 13, 2, FieldRule::NoEffectWithoutTrap, SRC_EXCP),
+    fld!("sh-0231", "COMPUTE_PGM_RSRC2.EXCP_EN", Sh, 0x213, 24, 7, FieldRule::NoEffectWithoutTrap, SRC_EXCP),
+    fld!("sh-0242", "COMPUTE_VMID.DATA", Sh, 0x214, 0, 4, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0248", "COMPUTE_RESOURCE_LIMITS.WAVES_PER_SH", Sh, 0x215, 0, 10, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0247", "COMPUTE_RESOURCE_LIMITS.TG_PER_CU", Sh, 0x215, 12, 4, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0245", "COMPUTE_RESOURCE_LIMITS.LOCK_THRESHOLD", Sh, 0x215, 16, 6, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0246", "COMPUTE_RESOURCE_LIMITS.SIMD_DEST_CNTL", Sh, 0x215, 22, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0244", "COMPUTE_RESOURCE_LIMITS.FORCE_SIMD_DIST", Sh, 0x215, 23, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0243", "COMPUTE_RESOURCE_LIMITS.CU_GROUP_COUNT", Sh, 0x215, 24, 3, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0251", "COMPUTE_TMPRING_SIZE.WAVES", Sh, 0x218, 0, 12, FieldRule::WaveOnly, SRC_SCRATCH_SIZE),
+    fld!("sh-0252", "COMPUTE_TMPRING_SIZE.WAVESIZE", Sh, 0x218, 12, 13, FieldRule::WaveOnly, SRC_SCRATCH_SIZE),
+    fld!("sh-0258", "COMPUTE_THREAD_TRACE_ENABLE.THREAD_TRACE_ENABLE", Sh, 0x21E, 0, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0262", "COMPUTE_MISC_RESERVED.SEND_SEID", Sh, 0x21F, 0, 2, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0259", "COMPUTE_MISC_RESERVED.RESERVED2", Sh, 0x21F, 2, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0260", "COMPUTE_MISC_RESERVED.RESERVED3", Sh, 0x21F, 3, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0261", "COMPUTE_MISC_RESERVED.RESERVED4", Sh, 0x21F, 4, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0263", "COMPUTE_MISC_RESERVED.WAVE_ID_BASE", Sh, 0x21F, 5, 12, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0274", "COMPUTE_REQ_CTRL.SOFT_GROUPING_EN", Sh, 0x222, 0, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0271", "COMPUTE_REQ_CTRL.NUMBER_OF_REQUESTS_PER_CU", Sh, 0x222, 1, 4, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0273", "COMPUTE_REQ_CTRL.SOFT_GROUPING_ALLOCATION_TIMEOUT", Sh, 0x222, 5, 4, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0269", "COMPUTE_REQ_CTRL.HARD_LOCK_HYSTERESIS", Sh, 0x222, 9, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0270", "COMPUTE_REQ_CTRL.HARD_LOCK_LOW_THRESHOLD", Sh, 0x222, 10, 5, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0272", "COMPUTE_REQ_CTRL.PRODUCER_REQUEST_LOCKOUT", Sh, 0x222, 15, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0268", "COMPUTE_REQ_CTRL.GLOBAL_SCANNING_EN", Sh, 0x222, 16, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0266", "COMPUTE_REQ_CTRL.ALLOCATION_RATE_THROTTLING_THRESHOLD", Sh, 0x222, 17, 3, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0267", "COMPUTE_REQ_CTRL.DEDICATED_PREALLOCATION_BUFFER_LIMIT", Sh, 0x222, 20, 7, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0275", "COMPUTE_USER_ACCUM_0.CONTRIBUTION", Sh, 0x224, 0, 7, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0275", "COMPUTE_USER_ACCUM_1.CONTRIBUTION", Sh, 0x225, 0, 7, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0275", "COMPUTE_USER_ACCUM_2.CONTRIBUTION", Sh, 0x226, 0, 7, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0275", "COMPUTE_USER_ACCUM_3.CONTRIBUTION", Sh, 0x227, 0, 7, FieldRule::WaveOnly, SRC_WAVES),
     fld!("sh-0276", "COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT", Sh, 0x228, 0, 4, FieldRule::Undefined, "RDNA2 ISA 3.6.4 (wave64 waves may be allocated wave-shared VGPRs in blocks of 16 dwords); nothing here models shared VGPRs, so only 0 passes"),
-    fld!("sh-0277", "COMPUTE_DDID_INDEX.INDEX", Sh, 0x229, 0, 11, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0281", "COMPUTE_RELAUNCH.PAYLOAD", Sh, 0x22B, 0, 30, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0279", "COMPUTE_RELAUNCH.IS_EVENT", Sh, 0x22B, 30, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0280", "COMPUTE_RELAUNCH.IS_STATE", Sh, 0x22B, 31, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0283", "COMPUTE_WAVE_RESTORE_ADDR_HI.ADDR", Sh, 0x22D, 0, 16, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0286", "COMPUTE_RELAUNCH2.PAYLOAD", Sh, 0x22E, 0, 30, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0284", "COMPUTE_RELAUNCH2.IS_EVENT", Sh, 0x22E, 30, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0285", "COMPUTE_RELAUNCH2.IS_STATE", Sh, 0x22E, 31, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0289", "COMPUTE_DISPATCH_TUNNEL.OFF_DELAY", Sh, 0x27D, 0, 10, FieldRule::NoEffect, SRC_TUNNEL),
-    fld!("sh-0288", "COMPUTE_DISPATCH_TUNNEL.IMMEDIATE", Sh, 0x27D, 10, 1, FieldRule::NoEffect, SRC_TUNNEL),
+    fld!("sh-0277", "COMPUTE_DDID_INDEX.INDEX", Sh, 0x229, 0, 11, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0281", "COMPUTE_RELAUNCH.PAYLOAD", Sh, 0x22B, 0, 30, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0279", "COMPUTE_RELAUNCH.IS_EVENT", Sh, 0x22B, 30, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0280", "COMPUTE_RELAUNCH.IS_STATE", Sh, 0x22B, 31, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0283", "COMPUTE_WAVE_RESTORE_ADDR_HI.ADDR", Sh, 0x22D, 0, 16, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0286", "COMPUTE_RELAUNCH2.PAYLOAD", Sh, 0x22E, 0, 30, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0284", "COMPUTE_RELAUNCH2.IS_EVENT", Sh, 0x22E, 30, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0285", "COMPUTE_RELAUNCH2.IS_STATE", Sh, 0x22E, 31, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0289", "COMPUTE_DISPATCH_TUNNEL.OFF_DELAY", Sh, 0x27D, 0, 10, FieldRule::WaveOnly, SRC_TUNNEL),
+    fld!("sh-0288", "COMPUTE_DISPATCH_TUNNEL.IMMEDIATE", Sh, 0x27D, 10, 1, FieldRule::WaveOnly, SRC_TUNNEL),
     // The GDS registers (UCONFIG space, byte addresses 0x31028..0x31080): never read by a dispatch that runs.
     fld!("sh-0718", "GDS_ATOM_CNTL.AINC", Uc, 0x40A, 0, 6, FieldRule::NoEffect, SRC_GDS),
     fld!("sh-0720", "GDS_ATOM_CNTL.UNUSED1", Uc, 0x40A, 6, 2, FieldRule::NoEffect, SRC_GDS),
@@ -298,13 +311,15 @@ struct Checks {
     program_mask: u32,
     /// COMPUTE_PGM_RSRC1.VGPRS: the field's mask (`FieldRule::VgprAlloc`).
     vgpr_mask: u32,
+    /// The bits of COMPUTE_PGM_RSRC2 that must be zero while TRAP_PRESENT is set (`FieldRule::NoEffectWithoutTrap`).
+    trap_mask: u32,
 }
 
 fn checks() -> &'static Checks {
     static CHECKS: std::sync::OnceLock<Checks> = std::sync::OnceLock::new();
     CHECKS.get_or_init(|| {
         let mut zero: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut c = Checks { zero: Vec::new(), exact: Vec::new(), at_most: Vec::new(), program_mask: 0, vgpr_mask: 0 };
+        let mut c = Checks { zero: Vec::new(), exact: Vec::new(), at_most: Vec::new(), program_mask: 0, vgpr_mask: 0, trap_mask: 0 };
         for f in FIELDS.iter().filter(|f| f.space == Space::Sh) {
             match f.rule {
                 FieldRule::Undefined => *zero.entry(f.index).or_insert(0) |= f.mask(),
@@ -318,7 +333,11 @@ fn checks() -> &'static Checks {
                     assert_eq!((f.index, f.lo), (REG_RSRC1, 0), "the allocation is RSRC1[5:0]");
                     c.vgpr_mask |= f.mask();
                 }
-                FieldRule::Acted | FieldRule::NoEffect | FieldRule::Open => {}
+                FieldRule::NoEffectWithoutTrap => {
+                    assert_eq!(f.index, REG_RSRC2, "the exception enables are COMPUTE_PGM_RSRC2 fields");
+                    c.trap_mask |= f.mask();
+                }
+                FieldRule::Acted | FieldRule::NoEffect | FieldRule::WaveOnly | FieldRule::Open => {}
             }
         }
         c.zero = zero.into_iter().collect();
@@ -329,7 +348,8 @@ fn checks() -> &'static Checks {
 /// The first field of the compute registers in force that holds a value its rule refuses: the refusal name and the register's byte
 /// address (the detail). `prog` is the bound program's record (its header's RSRC1 and its VGPR extent), `wave64` the dispatch's wave
 /// size. Cost per dispatch: one read, one mask and one or per register of the rules (about 25 registers, no allocation, no branch until
-/// the end), plus for RSRC1 one xor against the program's own value and one multiply-compare for the VGPR allocation; the field lookup
+/// the end; the wave-sizing fields left the zero-mask, so the registers only they used are no longer read: fewer loads than before), plus
+/// one and, one shift and one subtract for the exception enables, plus for RSRC1 one xor against the program's own value and one multiply-compare for the VGPR allocation; the field lookup
 /// that names the offender runs only for a refused dispatch.
 pub fn registers_refusal(regs: &Regs, prog: &CsProgram, wave64: bool) -> Option<(&'static str, u32)> {
     let c = checks();
@@ -345,6 +365,9 @@ pub fn registers_refusal(regs: &Regs, prog: &CsProgram, wave64: bool) -> Option<
         bad |= u32::from(((regs.get(Space::Sh, i) >> lo) & mask) > max);
     }
     bad |= (rsrc1 ^ prog.rsrc1) & c.program_mask;
+    // EXCP_EN counts only with a trap handler present (RSRC2 TRAP_PRESENT set): the all-ones mask of the bit, no branch.
+    let rsrc2 = regs.get(Space::Sh, REG_RSRC2);
+    bad |= rsrc2 & c.trap_mask & 0u32.wrapping_sub(u32::from(rsrc2 & rdna::translate::RSRC2_TRAP_PRESENT != 0));
     if bad == 0 {
         return vgpr_refusal(rsrc1 & c.vgpr_mask, prog, wave64);
     }
@@ -354,11 +377,29 @@ pub fn registers_refusal(regs: &Regs, prog: &CsProgram, wave64: bool) -> Option<
         match f.rule {
             FieldRule::Undefined if field != 0 => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
             FieldRule::AtMost(m) if field > m => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
+            FieldRule::NoEffectWithoutTrap if field != 0 && regs.get(Space::Sh, REG_RSRC2) & rdna::translate::RSRC2_TRAP_PRESENT != 0 => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
             FieldRule::Unmodeled(want) if field != want => Some((refusal::REG_FIELD_UNMODELED, f.address())),
             FieldRule::Program if (rsrc1 ^ prog.rsrc1) & f.mask() != 0 => Some((refusal::FLOAT_MODE_DIFFERS, f.address())),
             _ => None,
         }
     })
+}
+
+/// The fields of the compute registers in force that carry a value the dispatch takes without reading it: a nonzero `WaveOnly` field,
+/// and a nonzero `NoEffectWithoutTrap` field while TRAP_PRESENT is clear (the replay census's rows `reg_field_no_effect:<name>`).
+/// Census only: never called by a dispatch, so it costs the frame nothing.
+pub fn wave_only_nonzero(regs: &Regs) -> Vec<&'static str> {
+    let traps = regs.get(Space::Sh, REG_RSRC2) & rdna::translate::RSRC2_TRAP_PRESENT != 0;
+    FIELDS
+        .iter()
+        .filter(|f| f.space == Space::Sh && (regs.get(Space::Sh, f.index) & f.mask()) != 0)
+        .filter(|f| match f.rule {
+            FieldRule::WaveOnly => true,
+            FieldRule::NoEffectWithoutTrap => !traps,
+            _ => false,
+        })
+        .map(|f| f.name)
+        .collect()
 }
 
 /// The VGPR allocation rule (`FieldRule::VgprAlloc`): the allocation is `rdna::vgprs::Allocation::of_field`, the `(VGPRS + 1)` encoding

@@ -438,6 +438,7 @@ mod tests {
 
     #[test]
     fn no_armed_window_is_fill_writes_unread() {
+        let _body = crate::mem::test_state::MEM_BODY.lock();
         // A unit test has no key-map window: nothing is confirmed, so nothing is read.
         assert_eq!(fill_writes_live(&DrawKey::default(), &[(0, 16)]), Err("fill_writes_unread"));
     }

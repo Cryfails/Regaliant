@@ -207,6 +207,11 @@ pub fn shader_picture(frame_h: u32, hdr: bool) -> Option<Arc<Picture>> {
 fn rates(now: u64) -> Option<(f64, f64, f64)> {
     // (Copied: the flip thread takes this lock at every flip, the sorting is done outside it.)
     let q: Vec<u64> = FLIPS.lock().iter().copied().collect();
+    rates_of(&q, now)
+}
+
+/// `rates` over the flips `q` (the copy `rates` takes): a test passes its own queue, so no other test's flip reaches it.
+fn rates_of(q: &[u64], now: u64) -> Option<(f64, f64, f64)> {
     if q.len() < 3 {
         return None;
     }
@@ -537,22 +542,29 @@ mod tests {
 
     #[test]
     fn lows_take_the_slowest_frames() {
-        // 1000 flips 16.667 ms apart, one of them 100 ms late.
-        let mut q = FLIPS.lock();
-        q.clear();
+        // 1000 flips 16.667 ms apart, one of them 100 ms late (a queue of its own: `FLIPS` is process-wide).
+        let mut q = Vec::new();
         let mut t = 0u64;
         for i in 0..1000 {
             t += if i == 500 { 100_000 } else { 16_667 };
-            q.push_back(t);
+            q.push(t);
         }
-        drop(q);
-        let (fps, low1, low01) = rates(t).unwrap();
+        let (fps, low1, low01) = rates_of(&q, t).unwrap();
         assert!((fps - 60.0).abs() < 0.1, "{fps}");
         // 0.1% of 999 intervals: the slowest one (10 fps); 1%: the slowest ten.
         assert!((low01 - 10.0).abs() < 0.01, "{low01}");
         let want = 10.0 * 1e6 / (100_000.0 + 9.0 * 16_667.0);
         assert!((low1 - want).abs() < 0.01, "{low1} {want}");
-        FLIPS.lock().clear();
+        // Fewer than three flips: no rates.
+        assert_eq!(rates_of(&q[..2], t), None);
+    }
+
+    #[test]
+    fn rates_over_the_shared_queue_is_rates_of_its_copy() {
+        // `rates` is `rates_of` over the copy it takes: with the overlay off no test writes `FLIPS`, so an empty queue has none.
+        if MODE.load(Relaxed) == 0 {
+            assert_eq!(rates(1_000_000), rates_of(&FLIPS.lock().iter().copied().collect::<Vec<_>>(), 1_000_000));
+        }
     }
 
     #[test]

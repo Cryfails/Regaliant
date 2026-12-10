@@ -1571,6 +1571,7 @@ mod tests {
 
     #[test]
     fn registered_input_controls_are_compared_strictly_with_the_semantic_ones() {
+        let _whole = crate::mem::test_state::whole();
         use rdna::translate::PsInput;
         // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
         let mut capture = captured_ps(vec![0xc8160302, 0xf8001801, 5, 0xbf810000], 0, 4, false, 0);

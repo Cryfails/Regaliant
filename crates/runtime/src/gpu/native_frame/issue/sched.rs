@@ -26,7 +26,7 @@ use crate::gpu::native_frame::census::instance_slot_with;
 use crate::gpu::native_frame::draw::{instance_of_header, refusal};
 use crate::gpu::native_frame::stagedecode::{StageObject, StageObjects};
 use parking_lot::{Condvar, Mutex, RwLock};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -744,6 +744,10 @@ pub struct SavedRegistry {
     /// Content hashes of programs the store holds with no shader object (eboot-resident): a program no header names
     /// is accepted if its code hashes to one of them.
     headerless: Vec<u64>,
+    /// Every (header address, code address) this frame's lookups identified through a header laid out after the code
+    /// (`header_after`), never one `find_headerless` accepted: what the game's own registrations of the frame's programs were made from
+    /// (`found`). Sorted and without repeats by its type.
+    found: Mutex<BTreeSet<(u64, u64)>>,
 }
 
 /// The program size a registration holds: 1 byte to 1 MiB less one, as the game's registry keeps it (`agc::shader_code_size`
@@ -828,7 +832,7 @@ struct Header {
 
 impl SavedRegistry {
     pub fn new(host: Arc<FileHost>, table: Arc<LiveTable>) -> SavedRegistry {
-        SavedRegistry { host, table: RwLock::new(table), cache: Mutex::new(HashMap::new()), stages: Mutex::new(HashMap::new()), next: AtomicU64::new(1), headerless: Vec::new() }
+        SavedRegistry { host, table: RwLock::new(table), cache: Mutex::new(HashMap::new()), stages: Mutex::new(HashMap::new()), next: AtomicU64::new(1), headerless: Vec::new(), found: Mutex::new(BTreeSet::new()) }
     }
 
     /// A registry that is not on a frame yet (`begin_frame` puts it on one), with the store's headerless compute programs.
@@ -846,6 +850,19 @@ impl SavedRegistry {
         *self.table.write() = table;
         self.cache.lock().clear();
         self.stages.lock().clear();
+        self.found.lock().clear();
+    }
+
+    /// The (header address, code address) of every program this frame's lookups identified through a header, in address order
+    /// without repeats: what the live replay registers again with the game's own registration call (`agc::register_saved_shader`).
+    /// A program with no header (the eboot's own, accepted by `find_headerless`) is never listed. Cost: one set insert per code
+    /// address and frame (a lookup's cache miss); nothing when the lookup was cached.
+    pub fn found(&self) -> Vec<(u64, u64)> {
+        self.found.lock().iter().copied().collect()
+    }
+
+    fn note_found(&self, header: u64, code: u64) {
+        self.found.lock().insert((header, code));
     }
 
     fn with_view<R>(&self, f: impl FnOnce(&View<'_>) -> R) -> R {
@@ -909,6 +926,7 @@ impl SavedRegistry {
         self.with_view(|v| {
             let Some(hd) = Self::header_after(v, code) else { return Lookup::Absent };
             let h = hd.at;
+            self.note_found(h, code);
             let unread = Lookup::Refused(refusal::SHADER_HEADER_UNREAD);
             let Some(kind) = hd.kind else { return unread };
             // A stage of a kind the game registers no program for (`program_register`): named, never a silent absent.
@@ -951,6 +969,7 @@ impl SavedRegistry {
             let absent = Staged { object: StageObject::Absent, lookup: Lookup::Absent };
             let Some(hd) = Self::header_after(v, code) else { return absent };
             let h = hd.at;
+            self.note_found(h, code);
             let hole = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Absent };
             // A hole in the registration itself: the draw is refused by the name and so is the program's lookup.
             let refused = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Refused(name) };
@@ -1569,4 +1588,77 @@ mod tests {
         assert_eq!(reg.object(OB), StageObject::Absent);
         assert_eq!(DrawPrograms(reg.clone()).lookup(OB), Lookup::Absent);
     }
+    // ---- the (header, code) pairs a frame's lookups identified through a header (`found`)
+
+    /// A frame of three programs: compute A (code at +0, header +0x100) and B (code +0x400, header +0x500), a graphics vertex stage C
+    /// (code +0x800, header +0x900), and a headerless program E (an s_endpgm at +0x2000, no header after it), with a registry that
+    /// accepts E's content hash as a store's headerless compute program.
+    fn found_rig(tag: &str) -> (Arc<FileHost>, Arc<SavedRegistry>) {
+        use crate::gpu::native_frame::file_host::testsave::{Deflate, TestFrame, display, temp_dir, write};
+        let mut mem = vec![0u8; 0x1_0000];
+        put_header(&mut mem, OB, OB + 0x100, 0, OB, 0x100, OB + 0x160, 0, 0);
+        put_header(&mut mem, OB, OB + 0x500, 0, OB + 0x400, 0x100, OB + 0x560, 0, 0);
+        put_header(&mut mem, OB, OB + 0x900, 2, OB + 0x800, 0x100, OB + 0x960, 0, 0);
+        mem[0x2000..0x2004].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+        let dir = temp_dir(tag);
+        write(&dir, "found", &[TestFrame { flip: 1, display: display(), trace: Vec::new(), blocks: vec![(OB, mem)] }], Deflate::Zlib);
+        let save = Arc::new(crate::gpu::native_frame::file_host::Save::open(&dir).unwrap());
+        let host = Arc::new(FileHost::new(save, 0).unwrap());
+        let words: Vec<u32> = (0..128u64).map(|i| host.rd32(OB + 0x2000 + 4 * i)).collect();
+        let n = crate::gpu::native_frame::compute::program_extent(&words).expect("the program decodes");
+        assert_eq!(n, 1, "an s_endpgm alone");
+        let headerless = vec![crate::gpu::native_frame::compute::content_hash(&words[..n])];
+        let registry = Arc::new(SavedRegistry::unframed(host.clone(), headerless));
+        let mut live = super::super::arena::RangeSet::default();
+        live.add(OB, OB + 0x1_0000);
+        registry.begin_frame(Arc::new(LiveTable::new(Arc::new(super::super::arena::RunTable::new(vec![(OB, 0x1_0000)])), live)));
+        (host, registry)
+    }
+
+    #[test]
+    fn the_registry_lists_every_program_a_header_identified_and_not_the_headerless_one() {
+        let (host, reg) = found_rig("regfound");
+        assert_eq!(reg.found(), Vec::<(u64, u64)>::new(), "nothing is looked up yet");
+        // Two headered compute programs, asked in the reverse of address order: both are listed, by address.
+        assert!(matches!(reg.lookup(OB + 0x400), Lookup::Registered { size: 0x100, .. }));
+        assert!(matches!(reg.lookup(OB), Lookup::Registered { size: 0x100, .. }));
+        assert_eq!(reg.found(), vec![(OB + 0x100, OB), (OB + 0x500, OB + 0x400)]);
+        // The headerless program is accepted by its content hash (a registration of the lookup) and is not listed.
+        assert!(matches!(reg.lookup(OB + 0x2000), Lookup::Registered { size: 4, .. }));
+        // A program no header follows and the store does not hold, and an address in no listed block: absent, not listed.
+        assert_eq!(reg.lookup(OB + 0x3000), Lookup::Absent);
+        assert_eq!(reg.lookup(OB + 0x10_0000), Lookup::Absent);
+        assert_eq!(reg.found(), vec![(OB + 0x100, OB), (OB + 0x500, OB + 0x400)]);
+        // A graphics stage found through the draw path is listed too, and asking again (cached, or by the other path) adds no repeat.
+        assert!(matches!(reg.object(OB + 0x800), StageObject::Found { .. }));
+        assert!(matches!(DrawPrograms(reg.clone()).lookup(OB + 0x800), Lookup::Registered { .. }));
+        assert_eq!(reg.lookup(OB + 0x800), Lookup::Refused(refusal::SHADER_STAGE_NOT_COMPUTE));
+        assert_eq!(reg.found(), vec![(OB + 0x100, OB), (OB + 0x500, OB + 0x400), (OB + 0x900, OB + 0x800)]);
+        assert!(host.holes().is_empty());
+        // The next frame forgets the finds with the rest of what it found.
+        reg.begin_frame(Arc::new(LiveTable::default()));
+        assert_eq!(reg.found(), Vec::<(u64, u64)>::new());
+    }
+
+    #[test]
+    fn a_header_found_but_refused_is_listed_so_the_registration_names_the_refusal() {
+        // Must change nothing: the lookups answer as the tests above assert (the same refusals and holes); the listing only adds the
+        // headers they identified: a stage the game registers no program for, headers whose words are not in the blocks, one naming
+        // another program. A search that finds no header lists nothing.
+        let (host, reg, _) = object_rig("regfoundrefused");
+        for kind_at in 0..NO_PROGRAM_REGISTER.len() as u64 {
+            let code = OB + 0x1000 + 0x400 * kind_at;
+            assert_eq!(DrawPrograms(reg.clone()).lookup(code), Lookup::Refused(refusal::SHADER_STAGE_WITHOUT_PROGRAM_REGISTER));
+        }
+        assert_eq!(reg.object(OB + 0x800), StageObject::Hole(refusal::SHADER_HEADER_UNREAD));
+        assert_eq!(reg.object(OB + 0xC00), StageObject::Hole(refusal::SHADER_HEADER_PROGRAM_DIFFERS));
+        assert_eq!(reg.object(OB + 0xB00), StageObject::Absent);
+        assert_eq!(reg.object(OB + 0x4_0000), StageObject::Absent);
+        let mut want: Vec<(u64, u64)> = (0..NO_PROGRAM_REGISTER.len() as u64).map(|i| (OB + 0x1100 + 0x400 * i, OB + 0x1000 + 0x400 * i)).collect();
+        want.extend([(OB + 0x900, OB + 0x800), (OB + 0xD00, OB + 0xC00)]);
+        want.sort();
+        assert_eq!(reg.found(), want);
+        assert!(host.holes().is_empty());
+    }
+
 }

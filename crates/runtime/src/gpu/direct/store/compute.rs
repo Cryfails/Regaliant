@@ -2335,9 +2335,11 @@ mod tests {
     fn a_translator_warning_a_missing_spec_and_a_block_that_is_not_the_sgpr_block_each_refuse_by_their_own_name() {
         use crate::gpu::lane_probe::asm;
         // proof-0136: s_getreg_b32 reads a hardware register the translation does not model and warns ("returns 0"); a compute
-        // translation with a warning is refused by name, and the same program without that instruction lowers.
+        // translation with a warning is refused by name, and the same program without that instruction lowers. The register is
+        // STATUS (hwRegId 2, RDNA 2 ISA 5.8 Table 16; SIMM16 = {size-1, offset, id} = 2 for the whole register), which the
+        // translation does not model: MODE (id 1) is modelled when the dispatch has a float mode (mode_getreg) and so no longer warns.
         let with = |code: &[u32]| ComputeCapture::new(header(&regs(rsrc2(2, 0), [64, 1, 1])), code, 0).unwrap();
-        let mut warns = asm::sopk("s_getreg_b32", 0, 1);
+        let mut warns = asm::sopk("s_getreg_b32", 0, 2);
         warns.push(END);
         let refused = lower(&with(&warns), true, None).err().expect("a warning refuses");
         assert_eq!(refused.name, refusal::TRANSLATOR_WARNING);

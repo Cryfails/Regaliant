@@ -11,6 +11,42 @@ pub(super) struct Rect {
     pub size: [u32; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReadbackRegion {
+    pub rect: Rect,
+    pub first_plane: u32,
+    pub planes: u32,
+}
+
+impl ReadbackRegion {
+    pub fn split(self, block: Block) -> Option<[Self; 2]> {
+        let mut first = self;
+        let mut second = self;
+        if self.planes > 1 {
+            first.planes /= 2;
+            second.first_plane += first.planes;
+            second.planes -= first.planes;
+        } else {
+            // Vulkan Copies, VUID-vkCmdCopyBufferToImage-dstImage-00207/00208:
+            // the new interior edge must fall on a texel-block boundary.
+            let [w, h] = self.rect.size;
+            let cuts = [
+                w.div_ceil(block.width) / 2 * block.width,
+                h.div_ceil(block.height) / 2 * block.height,
+            ];
+            let axis = usize::from(cuts[1] > cuts[0]);
+            let cut = cuts[axis];
+            if cut == 0 {
+                return None;
+            }
+            first.rect.size[axis] = cut;
+            second.rect.origin[axis] += cut;
+            second.rect.size[axis] -= cut;
+        }
+        Some([first, second])
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
     pub buffer: u64,

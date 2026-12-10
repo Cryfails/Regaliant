@@ -13,10 +13,13 @@ use crate::gpu::vk::ctx;
 use ash::vk;
 use std::collections::BTreeMap;
 
-pub(super) fn limits(format: vk::Format) -> (Limits, Option<String>) {
+pub(super) fn limits(format: vk::Format) -> (Limits, u64, Option<String>) {
     let c = ctx();
-    let mut maintenance = vk::PhysicalDeviceMaintenance4Properties::default();
-    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut maintenance);
+    let mut buffers = vk::PhysicalDeviceMaintenance4Properties::default();
+    let mut allocations = vk::PhysicalDeviceMaintenance3Properties::default();
+    let mut props = vk::PhysicalDeviceProperties2::default()
+        .push_next(&mut allocations)
+        .push_next(&mut buffers);
     unsafe {
         c.instance
             .get_physical_device_properties2(c.pdev, &mut props)
@@ -30,12 +33,13 @@ pub(super) fn limits(format: vk::Format) -> (Limits, Option<String>) {
     };
     (
         Limits {
-            buffer: maintenance.max_buffer_size,
+            buffer: buffers.max_buffer_size,
             storage: c.limits.max_storage_buffer_range,
             dimension: c.limits.max_image_dimension2_d,
             groups: c.limits.max_compute_work_group_count,
             reference,
         },
+        allocations.max_memory_allocation_size,
         issue,
     )
 }
@@ -101,6 +105,51 @@ pub(super) struct Decoded {
     pub reference_issue: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Allocation {
+    Native,
+    Reference,
+    Staging,
+}
+
+impl Allocation {
+    pub fn limit_reason(self) -> &'static str {
+        match self {
+            Self::Native => "prt_picture_native_readback_allocation_limit",
+            Self::Reference => "prt_picture_saved_readback_allocation_limit",
+            Self::Staging => "prt_picture_saved_staging_allocation_limit",
+        }
+    }
+
+    fn usage(self) -> vk::BufferUsageFlags {
+        match self {
+            Self::Native | Self::Reference => vk::BufferUsageFlags::STORAGE_BUFFER,
+            Self::Staging => vk::BufferUsageFlags::TRANSFER_SRC,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum ReadError {
+    AllocationLimit(Allocation),
+    Failed(String),
+}
+
+impl ReadError {
+    pub fn reason(self) -> String {
+        match self {
+            Self::AllocationLimit(role) => role.limit_reason().into(),
+            Self::Failed(reason) => reason,
+        }
+    }
+}
+
+impl From<String> for ReadError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
 impl Decoder {
     /// A pair of texel regions, ready for host access after one fence. A view
     /// of a 3D image keeps all its slices. Array views begin at the first layer.
@@ -113,26 +162,42 @@ impl Decoder {
         planes: u32,
         first_sample: u32,
         reference: Option<&[u8]>,
-    ) -> Result<Decoded, String> {
+        max_allocation: u64,
+    ) -> Result<Decoded, ReadError> {
         let [w, h] = rect.size;
         let [x, y] = rect.origin;
         let count = if source.samples > 1 { 1 } else { planes };
         let device = &ctx().device;
-        let native_view = View::new(source, count)?;
         let pixel_bytes = u64::from(w) * u64::from(h) * u64::from(planes) * PIXEL_BYTES;
         if pixel_bytes == 0 || pixel_bytes > u64::from(ctx().limits.max_storage_buffer_range) {
-            return Err("prt_picture_storage_range_unserved".into());
+            return Err(ReadError::Failed(
+                "prt_picture_storage_range_unserved".into(),
+            ));
         }
-        let native_bytes = Buffer::new(pixel_bytes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        // Check the actual buffers before binding memory or recording any
+        // commands. A rejected region can be retried with smaller buffers.
+        let native = Buffer::prepare(pixel_bytes, Allocation::Native, max_allocation)?;
+        let saved = reference.map(|raw| -> Result<_, ReadError> {
+            let upload = Buffer::prepare(raw.len() as u64, Allocation::Staging, max_allocation)?;
+            let output = Buffer::prepare(pixel_bytes, Allocation::Reference, max_allocation)?;
+            Ok((raw, upload, output))
+        });
+        if let Some(Err(ReadError::AllocationLimit(role))) = &saved {
+            return Err(ReadError::AllocationLimit(*role));
+        }
+        let native_bytes = native.allocate()?;
+        let native_view = View::new(source, count)?;
         let shape = source.shape();
         self.ensure_pipeline(format.kind, shape)?;
         let pool = Sets::new()?;
-        let prepare = |decoder: &mut Self, raw: &[u8]| -> Result<_, String> {
+        let prepare = |decoder: &mut Self,
+                       (raw, upload, output): (&[u8], PendingBuffer, PendingBuffer)|
+         -> Result<_, ReadError> {
+            let buffer = output.allocate()?;
             decoder.ensure_pipeline(format.kind, Shape::Array)?;
             let pipeline = &decoder.pipelines[&(format.kind, Shape::Array)];
-            let image = Reference::new(format.reference, [w, h, planes], raw)?;
+            let image = Reference::new(format.reference, [w, h, planes], raw, upload.allocate()?)?;
             let view = View::new(image.source(), planes)?;
-            let buffer = Buffer::new(pixel_bytes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
             let set = pool.bind(
                 pipeline,
                 &view,
@@ -141,14 +206,16 @@ impl Decoder {
             )?;
             Ok((view, image, buffer, set))
         };
-        let (reference, reference_issue) = match reference.map(|raw| prepare(self, raw)) {
-            Some(Ok(objects)) => (Some(objects), None),
-            Some(Err(reason)) => (
-                None,
-                Some(format!("prt_picture_saved_decode_unavailable:{reason}")),
-            ),
-            None => (None, None),
-        };
+        let (reference, reference_issue) =
+            match saved.map(|saved| saved.and_then(|saved| prepare(self, saved))) {
+                Some(Ok(objects)) => (Some(objects), None),
+                Some(Err(e @ ReadError::AllocationLimit(_))) => return Err(e),
+                Some(Err(ReadError::Failed(reason))) => (
+                    None,
+                    Some(format!("prt_picture_saved_decode_unavailable:{reason}")),
+                ),
+                None => (None, None),
+            };
         let native_pipeline = &self.pipelines[&(format.kind, shape)];
         let native_layout = layout_of(Use::Read, source.aspects);
         let native_set = pool.bind(native_pipeline, &native_view, native_layout, &native_bytes)?;
@@ -188,7 +255,7 @@ impl Decoder {
             // A fence timeout does not grant permission to destroy the objects in
             // the submission. Use the same idle path as the replay recorder's drop.
             ctx().wait_idle();
-            return Err(reason.into());
+            return Err(ReadError::Failed(reason.into()));
         }
         Ok(Decoded {
             native: native_bytes.pixels(),
@@ -215,14 +282,41 @@ struct Buffer {
     bytes: u64,
 }
 
+struct PendingBuffer {
+    buffer: Buffer,
+    allocation_size: u64,
+    ty: u32,
+}
+
 impl Buffer {
-    fn new(bytes: u64, usage: vk::BufferUsageFlags) -> Result<Self, String> {
-        let (handle, memory, ptr) = ctx().host_buffer(bytes, usage)?;
-        Ok(Self {
+    fn prepare(
+        bytes: u64,
+        role: Allocation,
+        max_allocation: u64,
+    ) -> Result<PendingBuffer, ReadError> {
+        let c = ctx();
+        let device = &c.device;
+        let info = vk::BufferCreateInfo::default()
+            .size(bytes)
+            .usage(role.usage());
+        let handle = unsafe {
+            device
+                .create_buffer(&info, None)
+                .map_err(vk_lost("vkCreateBuffer"))
+        }
+        .map_err(|e| format!("prt_picture_vulkan: vkCreateBuffer: {e:?}"))?;
+        let buffer = Self {
             handle,
-            memory,
-            ptr,
+            memory: vk::DeviceMemory::null(),
+            ptr: std::ptr::null_mut(),
             bytes,
+        };
+        let req = unsafe { device.get_buffer_memory_requirements(handle) };
+        let ty = allocation_type(&c.mem_props, req, role, max_allocation)?;
+        Ok(PendingBuffer {
+            buffer,
+            allocation_size: req.size,
+            ty,
         })
     }
 
@@ -234,11 +328,98 @@ impl Buffer {
     }
 }
 
+impl PendingBuffer {
+    fn allocate(self) -> Result<Buffer, String> {
+        let Self {
+            mut buffer,
+            allocation_size,
+            ty,
+        } = self;
+        let device = &ctx().device;
+        let handle = buffer.handle;
+        // Vulkan, vkBindBufferMemory: a buffer that requires dedicated memory
+        // must be named in VkMemoryDedicatedAllocateInfo. These are single-buffer
+        // allocations bound at offset zero.
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(handle);
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(allocation_size)
+            .memory_type_index(ty)
+            .push_next(&mut dedicated);
+        unsafe {
+            buffer.memory = device
+                .allocate_memory(&info, None)
+                .map_err(vk_lost("vkAllocateMemory"))
+                .map_err(|e| {
+                    format!("prt_picture_vulkan: vkAllocateMemory({allocation_size}): {e:?}")
+                })?;
+            device
+                .bind_buffer_memory(handle, buffer.memory, 0)
+                .map_err(vk_lost("vkBindBufferMemory"))
+                .map_err(|e| format!("prt_picture_vulkan: vkBindBufferMemory: {e:?}"))?;
+            buffer.ptr = device
+                .map_memory(buffer.memory, 0, buffer.bytes, vk::MemoryMapFlags::empty())
+                .map_err(vk_lost("vkMapMemory"))
+                .map_err(|e| format!("prt_picture_vulkan: vkMapMemory: {e:?}"))?
+                .cast();
+        }
+        Ok(buffer)
+    }
+}
+
+fn allocation_type(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    req: vk::MemoryRequirements,
+    role: Allocation,
+    max_allocation: u64,
+) -> Result<u32, ReadError> {
+    // Vulkan, VkMemoryRequirements: size is "the size, in bytes, of the memory
+    // allocation required for the resource." VkPhysicalDeviceMaintenance3Properties
+    // defines a maximum for a single allocation "even if there is more space
+    // available in the heap."
+    if req.size > max_allocation {
+        return Err(ReadError::AllocationLimit(role));
+    }
+    let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let mut compatible = (0..memory.memory_type_count).filter(|&i| {
+        let flags = memory.memory_types[i as usize].property_flags;
+        req.memory_type_bits & (1 << i) != 0
+            && flags.contains(coherent)
+            // vkAllocateMemory VUID-deviceCoherentMemory-02790: the device
+            // does not enable this optional memory feature.
+            && !flags.contains(vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD)
+    });
+    // vkAllocateMemory VUID-pAllocateInfo-01713: allocationSize must be at
+    // most memoryHeaps[memoryTypes[memoryTypeIndex].heapIndex].size.
+    if let Some(ty) = compatible
+        .clone()
+        .filter(|&i| {
+            let ty = memory.memory_types[i as usize];
+            req.size <= memory.memory_heaps[ty.heap_index as usize].size
+        })
+        .min_by_key(|&i| {
+            !memory.memory_types[i as usize]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_CACHED)
+        })
+    {
+        return Ok(ty);
+    }
+    if compatible.next().is_some() {
+        Err(ReadError::AllocationLimit(role))
+    } else {
+        Err(ReadError::Failed(
+            "prt_picture_host_coherent_memory_unavailable".into(),
+        ))
+    }
+}
+
 impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe {
             let device = &ctx().device;
-            device.unmap_memory(self.memory);
+            if !self.ptr.is_null() {
+                device.unmap_memory(self.memory);
+            }
             device.destroy_buffer(self.handle, None);
             device.free_memory(self.memory, None);
         }
@@ -296,11 +477,13 @@ struct Reference {
 }
 
 impl Reference {
-    fn new(format: vk::Format, size: [u32; 3], raw: &[u8]) -> Result<Self, String> {
+    fn new(format: vk::Format, size: [u32; 3], raw: &[u8], buffer: Buffer) -> Result<Self, String> {
         let [w, h, count] = size;
         let c = ctx();
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let buffer = Buffer::new(raw.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        if raw.len() as u64 != buffer.bytes {
+            return Err("prt_picture_saved_staging_size_mismatch".into());
+        }
         unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), buffer.ptr, raw.len()) };
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
@@ -746,9 +929,185 @@ fn shader(kind: SampleKind, shape: Shape) -> Result<Vec<u32>, rspirv::dr::Error>
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        Block,
+        region::{Plan, ReadbackRegion},
+    };
     use super::*;
     use crate::gpu::native_frame::issue::arena::Written;
     use std::sync::Arc;
+
+    fn upload_reference(
+        format: vk::Format,
+        size: [u32; 3],
+        raw: &[u8],
+        max_allocation: u64,
+    ) -> Reference {
+        let staging = Buffer::prepare(raw.len() as u64, Allocation::Staging, max_allocation)
+            .unwrap()
+            .allocate()
+            .unwrap();
+        Reference::new(format, size, raw, staging).unwrap()
+    }
+
+    #[test]
+    fn reported_allocation_and_staging_heap_limits_split_without_losing_texels_or_planes() {
+        let full = [19, 17];
+        let block = Block {
+            width: 4,
+            height: 4,
+            bytes: 16,
+        };
+        let generous = 1 << 20;
+        let limits = Limits {
+            buffer: generous,
+            storage: generous as u32,
+            dimension: 128,
+            groups: [128; 3],
+            reference: None,
+        };
+        let plan = Plan::new(full, block, limits).unwrap();
+        let rects = plan.regions().collect::<Vec<_>>();
+        assert_eq!(
+            rects,
+            [Rect {
+                origin: [0, 0],
+                size: full
+            }]
+        );
+        assert_eq!(plan.plane_batches(3, 1).collect::<Vec<_>>(), [(0, 3)]);
+        let original = ReadbackRegion {
+            rect: rects[0],
+            first_plane: 0,
+            planes: 3,
+        };
+        let coherent =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let mut memory = vk::PhysicalDeviceMemoryProperties::default();
+        memory.memory_type_count = 2;
+        memory.memory_heap_count = 2;
+        memory.memory_types[0] = vk::MemoryType::default().property_flags(coherent);
+        memory.memory_types[1] = vk::MemoryType::default()
+            .property_flags(coherent)
+            .heap_index(1);
+        memory.memory_heaps[0].size = generous;
+
+        for (cap, staging_heap, first_limit) in [
+            (generous, generous, None),
+            (5200, generous, Some(Allocation::Native)),
+            (512, generous, Some(Allocation::Native)),
+            (generous, 256, Some(Allocation::Staging)),
+        ] {
+            memory.memory_heaps[1].size = staging_heap;
+            let mut pending = vec![original];
+            let mut accepted = Vec::new();
+            let mut observed_limit = None;
+            let mut seen = [[[0; 19]; 17]; 3];
+            while let Some(region) = pending.pop() {
+                let [w, h] = region.rect.size;
+                let [x, y] = region.rect.origin;
+                let pixels = u64::from(w * h * region.planes) * PIXEL_BYTES;
+                assert!(pixels <= limits.buffer && pixels <= u64::from(limits.storage));
+                let packed = block.area_bytes(w, h).unwrap() * u64::from(region.planes);
+                let check = [
+                    (Allocation::Native, pixels, 1),
+                    (Allocation::Reference, pixels, 1),
+                    (Allocation::Staging, packed, 2),
+                ]
+                .into_iter()
+                .try_for_each(|(role, bytes, bits)| {
+                    let req = vk::MemoryRequirements::default()
+                        .size(bytes.next_multiple_of(256))
+                        .alignment(256)
+                        .memory_type_bits(bits);
+                    allocation_type(&memory, req, role, cap).map(|_| ())
+                });
+                if let Err(ReadError::AllocationLimit(role)) = check {
+                    observed_limit.get_or_insert(role);
+                    let [first, second] = region.split(block).unwrap();
+                    pending.extend([second, first]);
+                    continue;
+                }
+                check.unwrap();
+                assert_eq!((x % 4, y % 4), (0, 0));
+                assert!(w % 4 == 0 || x + w == full[0]);
+                assert!(h % 4 == 0 || y + h == full[1]);
+                for plane in &mut seen[region.first_plane as usize..][..region.planes as usize] {
+                    for row in &mut plane[y as usize..(y + h) as usize] {
+                        for texel in &mut row[x as usize..(x + w) as usize] {
+                            *texel += 1;
+                        }
+                    }
+                }
+                accepted.push(region);
+            }
+            assert_eq!(observed_limit, first_limit);
+            assert_eq!(seen, [[[1; 19]; 17]; 3]);
+            if first_limit.is_none() {
+                assert_eq!(accepted, [original]);
+            } else {
+                assert!(accepted.iter().any(|region| region.rect != original.rect));
+                assert!(
+                    accepted
+                        .iter()
+                        .all(|region| region.planes < original.planes)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn padded_requirement_uses_only_compatible_heaps_and_names_the_minimum_failure() {
+        let coherent =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let mut memory = vk::PhysicalDeviceMemoryProperties::default();
+        memory.memory_type_count = 2;
+        memory.memory_heap_count = 2;
+        memory.memory_types[0] = vk::MemoryType::default()
+            .property_flags(coherent | vk::MemoryPropertyFlags::HOST_CACHED);
+        memory.memory_types[1] = vk::MemoryType::default()
+            .property_flags(coherent)
+            .heap_index(1);
+        memory.memory_heaps[0].size = 128;
+        memory.memory_heaps[1].size = 256;
+        let req = vk::MemoryRequirements::default()
+            .size(256)
+            .memory_type_bits(3);
+        assert_eq!(
+            allocation_type(&memory, req, Allocation::Native, 256).unwrap(),
+            1
+        );
+        let limited = req.memory_type_bits(1);
+        for role in [
+            Allocation::Native,
+            Allocation::Reference,
+            Allocation::Staging,
+        ] {
+            let heap_error = allocation_type(&memory, limited, role, 256).unwrap_err();
+            let cap_error = allocation_type(&memory, req, role, 255).unwrap_err();
+            for error in [heap_error, cap_error] {
+                assert!(matches!(error, ReadError::AllocationLimit(found) if found == role));
+                assert_eq!(error.reason(), role.limit_reason());
+            }
+        }
+        let smallest = ReadbackRegion {
+            rect: Rect {
+                origin: [0, 0],
+                size: [4, 3],
+            },
+            first_plane: 0,
+            planes: 1,
+        };
+        assert!(
+            smallest
+                .split(Block {
+                    width: 4,
+                    height: 4,
+                    bytes: 16
+                })
+                .is_none()
+        );
+    }
 
     #[test]
     fn decode_bc1_opaque_transparent_and_resident_control_on_device() {
@@ -767,11 +1126,12 @@ mod tests {
         let size = [4, 4, 2];
         let native = [red, opaque_black].concat();
         let old = [red, transparent_black].concat();
-        if let Err(e) = reference_offer(format.reference) {
+        let (_, max_allocation, issue) = limits(format.reference);
+        if let Some(e) = issue {
             eprintln!("PRT picture BC1 decode device unavailable: {e}");
             return;
         }
-        let source = Reference::new(format.reference, size, &native).unwrap();
+        let source = upload_reference(format.reference, size, &native, max_allocation);
         let mut rec = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
         rec.image_use(source.image, vk::ImageAspectFlags::COLOR, Use::TransferDst);
         let copy = [vk::BufferImageCopy::default()
@@ -806,6 +1166,7 @@ mod tests {
                 2,
                 0,
                 Some(&old),
+                max_allocation,
             )
             .unwrap();
         assert_eq!(decoded.reference_issue, None);
@@ -841,7 +1202,9 @@ mod tests {
                 }
             }
         }
-        let source = Reference::new(fmt, [w, h, 2], &raw).unwrap();
+        let (device_limits, max_allocation, issue) = limits(fmt);
+        assert_eq!(issue, None);
+        let source = upload_reference(fmt, [w, h, 2], &raw, max_allocation);
         let mut rec = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
         rec.image_use(source.image, color, Use::TransferDst);
         let region = vk::BufferImageCopy::default()
@@ -865,8 +1228,6 @@ mod tests {
             );
         }
 
-        let (device_limits, issue) = limits(fmt);
-        assert_eq!(issue, None);
         let small = Limits {
             buffer: 16 * 6 * 4,
             storage: 16 * 6 * 4,
@@ -894,7 +1255,16 @@ mod tests {
                     ..source.source()
                 };
                 let pixels = decoder
-                    .read(&mut rec, src, format, rect, planes, 0, Some(&saved))
+                    .read(
+                        &mut rec,
+                        src,
+                        format,
+                        rect,
+                        planes,
+                        0,
+                        Some(&saved),
+                        max_allocation,
+                    )
                     .unwrap();
                 assert_eq!(pixels.reference_issue, None);
                 assert_eq!(pixels.reference.as_ref().unwrap(), &pixels.native);
@@ -1004,6 +1374,7 @@ mod tests {
         let Ok(offer) = offer else { return };
         let mut decoder = Decoder::default();
         let fmt = Format::of(format, aspect).unwrap();
+        let (_, max_allocation, _) = limits(format);
         for samples in [2, 4, 8, 16, 32, 64] {
             let flag = vk::SampleCountFlags::from_raw(samples);
             if !offer.sample_counts.contains(flag) || offer.max_array_layers < 2 {
@@ -1072,6 +1443,7 @@ mod tests {
                         samples,
                         0,
                         None,
+                        max_allocation,
                     )
                     .unwrap();
                 assert_eq!(

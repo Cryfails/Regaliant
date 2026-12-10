@@ -25,7 +25,7 @@ mod label;
 mod region;
 mod saved;
 
-use region::{Plan, Rect};
+use region::{Plan, ReadbackRegion, Rect};
 
 #[derive(Default)]
 pub(super) struct Reads {
@@ -714,7 +714,7 @@ fn render(
     let c = crate::gpu::vk::ctx();
     let route = readback_route(&facts.residency, facts.route, c.sparse)?;
     let mut old = saved::Reference::new(save, frame, key, facts, format);
-    let (limits, reference_issue) = gpu::limits(format.reference);
+    let (limits, max_allocation, reference_issue) = gpu::limits(format.reference);
     let mut regions_file =
         String::from("# Coordinates in texels, exclusive end. Whole slices use x=0 y=0.\n");
     let mut levels_file = String::from(
@@ -751,25 +751,41 @@ fn render(
             unserved.insert(reason.clone());
         }
         let location = if facts.volume { "z" } else { "layer" };
-        for rect in plan.regions() {
+        let mut planned = plan.regions().flat_map(|rect| {
+            plan.plane_batches(slices, facts.samples)
+                .map(move |(first_plane, planes)| ReadbackRegion {
+                    rect,
+                    first_plane,
+                    planes,
+                })
+        });
+        let mut pending = Vec::new();
+        while let Some(region) = pending.pop().or_else(|| planned.next()) {
+            let ReadbackRegion {
+                rect,
+                first_plane,
+                planes,
+            } = region;
             let [left, top] = rect.origin;
             let [rw, rh] = rect.size;
             let plane_pixels = rw as usize * rh as usize;
-            for (first_plane, planes) in plan.plane_batches(slices, facts.samples) {
-                let mut reference = old.read(mip, first_plane, planes, full, rect);
-                missing_bytes |= reference.missing();
-                let source = gpu::Source {
-                    image: vk::Image::from_raw(key.image),
-                    format: facts.format,
-                    aspects: facts.aspects,
-                    aspect,
-                    volume: facts.volume,
-                    mip,
-                    first: first_plane / facts.samples,
-                    samples: facts.samples,
-                };
-                let raw = reference.bytes().filter(|_| reference_issue.is_none());
-                let decoded = decoder.read(
+            let mut reference = old.read(mip, first_plane, planes, full, rect);
+            if let Some(issue) = reference.issue.take() {
+                unserved.insert(issue);
+            }
+            let source = gpu::Source {
+                image: vk::Image::from_raw(key.image),
+                format: facts.format,
+                aspects: facts.aspects,
+                aspect,
+                volume: facts.volume,
+                mip,
+                first: first_plane / facts.samples,
+                samples: facts.samples,
+            };
+            let raw = reference.bytes().filter(|_| reference_issue.is_none());
+            let mut read = |raw| {
+                decoder.read(
                     rec,
                     source,
                     format,
@@ -777,82 +793,98 @@ fn render(
                     planes,
                     first_plane % facts.samples,
                     raw,
-                )?;
-                if let Some(reason) = decoded.reference_issue {
-                    missing_bytes = true;
-                    unserved.insert(reason);
+                    max_allocation,
+                )
+            };
+            let decoded = match read(raw) {
+                Ok(decoded) => decoded,
+                Err(gpu::ReadError::AllocationLimit(role)) => {
+                    if let Some([first, second]) = region.split(block) {
+                        pending.extend([second, first]);
+                        continue;
+                    }
+                    if role == gpu::Allocation::Native {
+                        return Err(role.limit_reason().into());
+                    }
+                    let mut decoded = read(None).map_err(gpu::ReadError::reason)?;
+                    decoded.reference_issue = Some(format!(
+                        "prt_picture_saved_decode_unavailable:{}",
+                        role.limit_reason()
+                    ));
+                    decoded
                 }
-                for slot in 0..planes {
-                    let plane = first_plane + slot;
-                    let (slice, sample) = (plane / facts.samples, plane % facts.samples);
-                    let lo = slot as usize * plane_pixels;
-                    let native = &decoded.native[lo..lo + plane_pixels];
-                    let old_pixels = decoded
-                        .reference
-                        .as_ref()
-                        .map(|old| &old[lo..lo + plane_pixels]);
-                    let index = |x: u32, y: u32| y as usize * rw as usize + x as usize;
-                    let get_old = |x: u32, y: u32| {
-                        old_pixels
-                            .filter(|_| reference.known(slot, x, y))
-                            .map(|v| v[index(x, y)])
-                    };
-                    let mask =
-                        SliceMask::of(facts, key.base, block, mip, slice, sample, full, rect);
-                    let uniform = mask.partial.is_empty();
-                    let mut region_counts = Counts::default();
-                    for y in 0..rh {
-                        let mut x = 0;
-                        while x < rw {
-                            let state = mask.at(x / block.width, y / block.height);
-                            let start = x;
-                            let mut counts = Counts::default();
-                            while x < rw && mask.at(x / block.width, y / block.height) == state {
-                                let pixel = native[index(x, y)];
-                                let old = if state == State::Unmapped {
-                                    get_old(x, y)
-                                } else {
-                                    None
-                                };
-                                if uniform {
-                                    region_counts.add(state, pixel, old, timing);
-                                } else {
-                                    counts.add(state, pixel, old, timing);
-                                }
-                                totals.add(state, pixel, old, timing);
-                                x += 1;
+                Err(error) => return Err(error.reason()),
+            };
+            missing_bytes |= reference.missing();
+            if let Some(reason) = decoded.reference_issue {
+                missing_bytes = true;
+                unserved.insert(reason);
+            }
+            for slot in 0..planes {
+                let plane = first_plane + slot;
+                let (slice, sample) = (plane / facts.samples, plane % facts.samples);
+                let lo = slot as usize * plane_pixels;
+                let native = &decoded.native[lo..lo + plane_pixels];
+                let old_pixels = decoded
+                    .reference
+                    .as_ref()
+                    .map(|old| &old[lo..lo + plane_pixels]);
+                let index = |x: u32, y: u32| y as usize * rw as usize + x as usize;
+                let get_old = |x: u32, y: u32| {
+                    old_pixels
+                        .filter(|_| reference.known(slot, x, y))
+                        .map(|v| v[index(x, y)])
+                };
+                let mask = SliceMask::of(facts, key.base, block, mip, slice, sample, full, rect);
+                let uniform = mask.partial.is_empty();
+                let mut region_counts = Counts::default();
+                for y in 0..rh {
+                    let mut x = 0;
+                    while x < rw {
+                        let state = mask.at(x / block.width, y / block.height);
+                        let start = x;
+                        let mut counts = Counts::default();
+                        while x < rw && mask.at(x / block.width, y / block.height) == state {
+                            let pixel = native[index(x, y)];
+                            let old = if state == State::Unmapped {
+                                get_old(x, y)
+                            } else {
+                                None
+                            };
+                            if uniform {
+                                region_counts.add(state, pixel, old, timing);
+                            } else {
+                                counts.add(state, pixel, old, timing);
                             }
-                            if !uniform {
-                                let (gx, gy) = (left + start, top + y);
-                                let _ = writeln!(
-                                    regions_file,
-                                    "mip={mip} {location}={slice} sample={sample} x={gx} y={gy} width={} height=1 {} {}",
-                                    x - start,
-                                    state.name(),
-                                    counts.text()
-                                );
-                            }
+                            totals.add(state, pixel, old, timing);
+                            x += 1;
+                        }
+                        if !uniform {
+                            let (gx, gy) = (left + start, top + y);
+                            let _ = writeln!(
+                                regions_file,
+                                "mip={mip} {location}={slice} sample={sample} x={gx} y={gy} width={} height=1 {} {}",
+                                x - start,
+                                state.name(),
+                                counts.text()
+                            );
                         }
                     }
-                    if uniform {
-                        let _ = writeln!(
-                            regions_file,
-                            "mip={mip} {location}={slice} sample={sample} x={left} y={top} width={rw} height={rh} {} {}",
-                            mask.whole.name(),
-                            region_counts.text()
-                        );
-                    }
-                    native_sheet.fill_region(plane, full, rect, |x, y| {
-                        preview(native[index(x, y)], format)
-                    });
-                    old_sheet.fill_region(plane, full, rect, |x, y| {
-                        get_old(x, y)
-                            .map_or_else(|| missing(left + x, top + y), |p| preview(p, format))
-                    });
                 }
-                if let Some(issue) = reference.issue.take() {
-                    unserved.insert(issue);
+                if uniform {
+                    let _ = writeln!(
+                        regions_file,
+                        "mip={mip} {location}={slice} sample={sample} x={left} y={top} width={rw} height={rh} {} {}",
+                        mask.whole.name(),
+                        region_counts.text()
+                    );
                 }
+                native_sheet.fill_region(plane, full, rect, |x, y| {
+                    preview(native[index(x, y)], format)
+                });
+                old_sheet.fill_region(plane, full, rect, |x, y| {
+                    get_old(x, y).map_or_else(|| missing(left + x, top + y), |p| preview(p, format))
+                });
             }
         }
         let notes = label::ReferenceNotes {

@@ -37,6 +37,17 @@ pub mod name {
     pub const DCC_CODE_UNKNOWN: &str = "target_dcc_code_unknown";
     /// A "1" code whose alpha is not proven to be channel 3 of a standard swap.
     pub const DCC_ALPHA_UNPROVEN: &str = "target_dcc_alpha_unproven";
+    /// A texture's DCC code 0x40 or 0x80 (colour and alpha differ) on a T# format with no alpha channel the code can name: the
+    /// codes are made for a surface with an alpha channel on the most significant side (Mesa `gfx8_get_dcc_clear_parameters`:
+    /// three channels have no alpha, one channel is colour and alpha at once, so no clear makes a mixed code there).
+    pub const TEXTURE_DCC_ALPHA_UNPROVEN: &str = "texture_dcc_alpha_unproven";
+    /// A texture's DCC clear code on a T# format outside the colour formats a target can write (a block-compressed format, or
+    /// a shared-exponent one): no surface of that format was cleared through DCC, so the code has no value there.
+    pub const TEXTURE_DCC_FORMAT_UNPROVEN: &str = "texture_dcc_clear_format_unproven";
+    /// A texture's DCC code 0x20: the colour is in the writing target's `CB_COLORn_CLEAR_WORD`, which a T# cannot read. AMD's
+    /// drivers run a fast-clear eliminate first (Mesa `si_clear.c`: `eliminate_needed` with `GFX8_DCC_CLEAR_REG`), so a texture
+    /// that meets this code is invalid input.
+    pub const TEXTURE_DCC_REGISTER_CLEAR_UNREAD: &str = "texture_dcc_register_clear_unread";
     /// A clear value that does not survive the Vulkan conversion bit for bit (a NaN, or a value the format cannot hold).
     pub const CLEAR_INEXACT: &str = "target_clear_inexact";
     /// A register clear (0x20) of a format or swap whose word packing is not proven.
@@ -318,6 +329,89 @@ pub fn dcc_clear(code: DccCode, format: vk::Format, comp_swap: u32, words: Optio
     }
 }
 
+/// The channels of a colour format a T# names, in the order the Vulkan format names them (R, G, B, A): the number kind, the bits
+/// of each channel and the channel count. Only the colour formats a target can write have DCC (a block-compressed format and the
+/// shared-exponent one are not in the table).
+fn view_channels(format: vk::Format) -> Option<(Num, [u32; 4], usize)> {
+    use vk::Format as F;
+    if let Some((num, w)) = rgba(format) {
+        return Some((num, [w; 4], 4));
+    }
+    Some(match format {
+        F::R8_UNORM => (Num::Unorm, [8, 0, 0, 0], 1),
+        F::R8_SNORM => (Num::Snorm, [8, 0, 0, 0], 1),
+        F::R8_UINT => (Num::Uint, [8, 0, 0, 0], 1),
+        F::R8_SINT => (Num::Sint, [8, 0, 0, 0], 1),
+        F::R8_SRGB => (Num::Srgb, [8, 0, 0, 0], 1),
+        F::R16_UNORM => (Num::Unorm, [16, 0, 0, 0], 1),
+        F::R16_SNORM => (Num::Snorm, [16, 0, 0, 0], 1),
+        F::R16_UINT => (Num::Uint, [16, 0, 0, 0], 1),
+        F::R16_SINT => (Num::Sint, [16, 0, 0, 0], 1),
+        F::R16_SFLOAT => (Num::Float, [16, 0, 0, 0], 1),
+        F::R32_UINT => (Num::Uint, [32, 0, 0, 0], 1),
+        F::R32_SINT => (Num::Sint, [32, 0, 0, 0], 1),
+        F::R32_SFLOAT => (Num::Float, [32, 0, 0, 0], 1),
+        F::R8G8_UNORM => (Num::Unorm, [8, 8, 0, 0], 2),
+        F::R8G8_SNORM => (Num::Snorm, [8, 8, 0, 0], 2),
+        F::R8G8_UINT => (Num::Uint, [8, 8, 0, 0], 2),
+        F::R8G8_SINT => (Num::Sint, [8, 8, 0, 0], 2),
+        F::R8G8_SRGB => (Num::Srgb, [8, 8, 0, 0], 2),
+        F::R16G16_UNORM => (Num::Unorm, [16, 16, 0, 0], 2),
+        F::R16G16_SNORM => (Num::Snorm, [16, 16, 0, 0], 2),
+        F::R16G16_UINT => (Num::Uint, [16, 16, 0, 0], 2),
+        F::R16G16_SINT => (Num::Sint, [16, 16, 0, 0], 2),
+        F::R16G16_SFLOAT => (Num::Float, [16, 16, 0, 0], 2),
+        F::R32G32_UINT => (Num::Uint, [32, 32, 0, 0], 2),
+        F::R32G32_SINT => (Num::Sint, [32, 32, 0, 0], 2),
+        F::R32G32_SFLOAT => (Num::Float, [32, 32, 0, 0], 2),
+        F::B10G11R11_UFLOAT_PACK32 => (Num::Float, [11, 11, 10, 0], 3),
+        F::B5G6R5_UNORM_PACK16 => (Num::Unorm, [5, 6, 5, 0], 3),
+        F::A2B10G10R10_UNORM_PACK32 => (Num::Unorm, [10, 10, 10, 2], 4),
+        F::A2B10G10R10_UINT_PACK32 => (Num::Uint, [10, 10, 10, 2], 4),
+        _ => return None,
+    })
+}
+
+/// The clear a DCC code asks for on a texture whose T# names `format`, with no writing target to say its format or registers
+/// (the texture is the first user of the image: a proven fill of its metadata made the clear). "1" is the format's own one,
+/// read through the T#'s format and number kind: 1.0 for a normalized or float channel, the maximum for an unsigned integer
+/// channel, the maximum of size minus one bits for a signed one (Mesa `si_clear.c`, `gfx8_get_dcc_clear_parameters`: the
+/// codes are chosen only when each channel's clear is 0 or exactly that one). From Raven2 on the code alone carries the value
+/// (`si_clear.c`, `gfx8_get_dcc_clear_parameters`: only chips predating Raven2 need the codes to match the clear registers), so no register is read.
+///
+/// Mixed codes name the alpha channel as Mesa's writer does: the last channel of a format with two or four channels
+/// (`alpha_channel = nr_channels - 1` when alpha is on the most significant side, which every swap but the two reversed ones
+/// has, and a T# carries none: it names the format whose channel order is the memory's). A format with one channel (colour and
+/// alpha are the same channel) or three (no alpha) is made by no clear with a mixed code and stays refused. Code 0x20 stays
+/// refused: a texture cannot read `CB_COLORn_CLEAR_WORD` (AMD drivers eliminate that clear first, `eliminate_needed`). Code
+/// 0x00 is zero in every format (the same value `dcc_clear` gives a target).
+/// Cost: none per frame; a few comparisons once when the image is made.
+pub fn dcc_clear_view(code: DccCode, format: vk::Format) -> Result<vk::ClearColorValue, &'static str> {
+    if code == DccCode::C0000 {
+        return dcc_clear(code, format, 0, None);
+    }
+    if code == DccCode::Register {
+        return Err(name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD);
+    }
+    let (num, bits, n) = view_channels(format).ok_or(name::TEXTURE_DCC_FORMAT_UNPROVEN)?;
+    let one: [bool; 4] = match code {
+        DccCode::C1111 => [true; 4],
+        _ => {
+            if n != 2 && n != 4 {
+                return Err(name::TEXTURE_DCC_ALPHA_UNPROVEN);
+            }
+            let alpha = n - 1;
+            let mixed = code == DccCode::C0001;
+            std::array::from_fn(|i| if i == alpha { mixed } else { !mixed })
+        }
+    };
+    Ok(match num {
+        Num::Unorm | Num::Snorm | Num::Float | Num::Srgb => vk::ClearColorValue { float32: std::array::from_fn(|i| if i < n && one[i] { 1.0 } else { 0.0 }) },
+        Num::Uint => vk::ClearColorValue { uint32: std::array::from_fn(|i| if i < n && one[i] { if bits[i] >= 32 { u32::MAX } else { (1u32 << bits[i]) - 1 } } else { 0 }) },
+        Num::Sint => vk::ClearColorValue { int32: std::array::from_fn(|i| if i < n && one[i] { if bits[i] >= 32 { i32::MAX } else { (1i32 << (bits[i] - 1)) - 1 } } else { 0 }) },
+    })
+}
+
 // ---------------------------------------------------------------------------------------------
 // HTILE clear word
 // ---------------------------------------------------------------------------------------------
@@ -551,6 +645,71 @@ mod tests {
         assert_eq!(dcc_clear(DccCode::C1110, F::R8G8B8A8_UNORM, 1, None).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
         assert_eq!(dcc_clear(DccCode::C0001, F::R8G8_UNORM, 0, None).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
         assert_eq!(dcc_clear(DccCode::C1110, F::A2B10G10R10_UNORM_PACK32, 0, None).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
+    }
+
+    /// A texture is the first user of the image: its T#'s format reads the code. Every code, every number kind, every width.
+    #[test]
+    fn a_textures_codes_are_read_in_the_t_sharps_own_format() {
+        use vk::Format as F;
+        let v = |c, f| dcc_clear_view(c, f).unwrap();
+        unsafe {
+            // 0xC0: every channel the format's one. UNORM, SNORM, SRGB and float: 1.0.
+            assert_eq!(v(DccCode::C1111, F::R8G8B8A8_UNORM).float32, [1.0; 4]);
+            assert_eq!(v(DccCode::C1111, F::R8G8B8A8_SNORM).float32, [1.0; 4]);
+            assert_eq!(v(DccCode::C1111, F::R8G8B8A8_SRGB).float32, [1.0; 4]);
+            assert_eq!(v(DccCode::C1111, F::R16G16B16A16_SFLOAT).float32, [1.0; 4]);
+            assert_eq!(v(DccCode::C1111, F::R32_SFLOAT).float32, [1.0, 0.0, 0.0, 0.0]);
+            assert_eq!(v(DccCode::C1111, F::R16_UNORM).float32, [1.0, 0.0, 0.0, 0.0]);
+            // Unsigned integers: the maximum of the width, at every width.
+            assert_eq!(v(DccCode::C1111, F::R32_UINT).uint32, [0xFFFF_FFFF, 0, 0, 0]);
+            assert_eq!(v(DccCode::C1111, F::R16_UINT).uint32, [0xFFFF, 0, 0, 0]);
+            assert_eq!(v(DccCode::C1111, F::R8_UINT).uint32, [0xFF, 0, 0, 0]);
+            assert_eq!(v(DccCode::C1111, F::R32G32_UINT).uint32, [u32::MAX, u32::MAX, 0, 0]);
+            assert_eq!(v(DccCode::C1111, F::R32G32B32A32_UINT).uint32, [u32::MAX; 4]);
+            // Signed integers: the maximum of size minus one bits.
+            assert_eq!(v(DccCode::C1111, F::R16_SINT).int32, [0x7FFF, 0, 0, 0]);
+            assert_eq!(v(DccCode::C1111, F::R8_SINT).int32, [0x7F, 0, 0, 0]);
+            assert_eq!(v(DccCode::C1111, F::R32_SINT).int32, [i32::MAX, 0, 0, 0]);
+            assert_eq!(v(DccCode::C1111, F::R16G16B16A16_SINT).int32, [0x7FFF; 4]);
+            // Packed formats: each channel its own width.
+            assert_eq!(v(DccCode::C1111, F::A2B10G10R10_UINT_PACK32).uint32, [1023, 1023, 1023, 3]);
+            assert_eq!(v(DccCode::C1111, F::A2B10G10R10_UNORM_PACK32).float32, [1.0; 4]);
+            assert_eq!(v(DccCode::C1111, F::B10G11R11_UFLOAT_PACK32).float32, [1.0, 1.0, 1.0, 0.0]);
+            assert_eq!(v(DccCode::C1111, F::B5G6R5_UNORM_PACK16).float32, [1.0, 1.0, 1.0, 0.0]);
+            // 0x40: colour 0, alpha 1; 0x80: colour 1, alpha 0 (alpha is the last channel of a format of two or four channels).
+            assert_eq!(v(DccCode::C0001, F::R8G8B8A8_UNORM).float32, [0.0, 0.0, 0.0, 1.0]);
+            assert_eq!(v(DccCode::C1110, F::R8G8B8A8_UNORM).float32, [1.0, 1.0, 1.0, 0.0]);
+            assert_eq!(v(DccCode::C0001, F::R8G8B8A8_UINT).uint32, [0, 0, 0, 255]);
+            assert_eq!(v(DccCode::C1110, F::R32G32B32A32_UINT).uint32, [u32::MAX, u32::MAX, u32::MAX, 0]);
+            assert_eq!(v(DccCode::C0001, F::R16G16B16A16_SINT).int32, [0, 0, 0, 0x7FFF]);
+            assert_eq!(v(DccCode::C1110, F::R16G16B16A16_SFLOAT).float32, [1.0, 1.0, 1.0, 0.0]);
+            assert_eq!(v(DccCode::C0001, F::A2B10G10R10_UINT_PACK32).uint32, [0, 0, 0, 3]);
+            assert_eq!(v(DccCode::C1110, F::A2B10G10R10_UINT_PACK32).uint32, [1023, 1023, 1023, 0]);
+            assert_eq!(v(DccCode::C0001, F::R8G8_UNORM).float32, [0.0, 1.0, 0.0, 0.0]);
+            assert_eq!(v(DccCode::C1110, F::R16G16_SINT).int32, [0x7FFF, 0, 0, 0]);
+            assert_eq!(v(DccCode::C0001, F::R32G32_UINT).uint32, [0, u32::MAX, 0, 0]);
+            // 0x00: zero in every format (the target's value, unchanged), in the number kind of the format.
+            assert_eq!(v(DccCode::C0000, F::R32_UINT).uint32, [0; 4]);
+            assert_eq!(v(DccCode::C0000, F::R8G8B8A8_UNORM).float32, [0.0; 4]);
+            assert_eq!(v(DccCode::C0000, F::BC7_UNORM_BLOCK).float32, [0.0; 4]);
+        }
+        // A format of one channel (colour and alpha are one) or three (no alpha) has no mixed code.
+        for f in [F::R32_UINT, F::R8_UNORM, F::R16_SFLOAT, F::B10G11R11_UFLOAT_PACK32, F::B5G6R5_UNORM_PACK16] {
+            assert_eq!(dcc_clear_view(DccCode::C0001, f).err(), Some(name::TEXTURE_DCC_ALPHA_UNPROVEN), "{f:?}");
+            assert_eq!(dcc_clear_view(DccCode::C1110, f).err(), Some(name::TEXTURE_DCC_ALPHA_UNPROVEN), "{f:?}");
+        }
+        // 0x20: the colour is in a register a T# cannot read, for every format.
+        for f in [F::R8G8B8A8_UNORM, F::R32_UINT, F::R16G16B16A16_SFLOAT, F::R8_SINT] {
+            assert_eq!(dcc_clear_view(DccCode::Register, f).err(), Some(name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD), "{f:?}");
+        }
+        // A format no target writes has no DCC value for a nonzero code.
+        for f in [F::BC7_UNORM_BLOCK, F::E5B9G9R9_UFLOAT_PACK32, F::D32_SFLOAT] {
+            assert_eq!(dcc_clear_view(DccCode::C1111, f).err(), Some(name::TEXTURE_DCC_FORMAT_UNPROVEN), "{f:?}");
+        }
+        // Must change nothing: the target's own rule (the writer's swap and registers) is the same as before.
+        assert_eq!(dcc_clear(DccCode::C1111, F::R32_UINT, 0, None).err(), Some(name::DCC_ALPHA_UNPROVEN));
+        assert_eq!(dcc_clear(DccCode::C1110, F::R8G8B8A8_UNORM, 1, None).err(), Some(name::DCC_ALPHA_UNPROVEN));
+        assert_eq!(dcc_clear(DccCode::Register, F::R8G8B8A8_UNORM, 0, None).err(), Some(name::CLEAR_WORD_UNPROVEN));
     }
 
     #[test]

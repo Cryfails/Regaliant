@@ -741,11 +741,12 @@ impl NativeImages {
 
     /// A texture whose T# has `Compression Enable` and whose metadata a proven fill of the frame cleared whole: the value the
     /// image holds. The fill is the dispatch the dataflow proved (`fillproof.rs`) writing one word over the T#'s own metadata
-    /// range, exactly its extent (`texture_dcc_meta`); the word is a DCC clear code (`metaclear::dcc_code`). Only code 0x00 is
-    /// taken: every bit zero is a zero in every format, so it does not depend on which format the surface was written in
-    /// (the T# names the view's format; "1" and the register colour are the surface's format and the CB registers, which
-    /// no T# carries). A fill that does not match stays pending for a target that binds it, and the texture keeps
-    /// `texture_dcc`, the frame's text naming why. Cost: once per DCC texture made, a few comparisons and one clear.
+    /// range, exactly its extent (`texture_dcc_meta`); the word is a DCC clear code (`metaclear::dcc_code`). Codes 0x00, 0x40,
+    /// 0x80 and 0xC0 are taken, in the T#'s own format and number kind (`metaclear::dcc_clear_view`; the texture is the first
+    /// user of the image, so no writing target names another format); code 0x20 (the colour is in the writing target's clear
+    /// registers, which a T# cannot read) stays refused as `texture_dcc_register_clear_unread`. A fill that does not match, or
+    /// a code with no value in the T#'s format, stays pending for a target that binds it, and the texture keeps `texture_dcc`,
+    /// the frame's text naming why. Cost: once per DCC texture made, a few comparisons and one clear; nothing per draw.
     pub(super) fn texture_dcc_clear(&mut self, s: &TextureSpec) -> Option<vk::ClearColorValue> {
         let t = &s.t;
         let (lo, size) = match texture_dcc_meta(s) {
@@ -772,16 +773,25 @@ impl NativeImages {
         };
         let head = format!("meta fill #{} dcc {lo:#x}+{size:#x} word {:#010x}: texture {:#x} {:?}", f.index, f.word, t.base, s.format);
         match metaclear::dcc_code(f.word) {
-            Ok(metaclear::DccCode::C0000) => {
-                self.meta.take(lo, hi);
-                let value = metaclear::dcc_clear(metaclear::DccCode::C0000, s.format, 0, None).ok()?;
-                self.fill_line(format!("{head} cleared to zero"));
-                Some(value)
-            }
-            Ok(_) => {
-                self.fill_line(format!("{head} not cleared ({}: a nonzero clear code means the writing target's format and registers, which a T# does not carry)", name::TEXTURE_DCC_WRITER));
-                None
-            }
+            Ok(code) => match metaclear::dcc_clear_view(code, s.format) {
+                Ok(value) => {
+                    self.meta.take(lo, hi);
+                    if code == metaclear::DccCode::C0000 {
+                        self.fill_line(format!("{head} cleared to zero"));
+                    } else {
+                        // The code's "1" is read in the T#'s own format (`metaclear::dcc_clear_view`): counted for the census only.
+                        if self.counts.on() {
+                            self.dcc_view_clears += 1;
+                        }
+                        self.fill_line(format!("{head} cleared to code {:#04x} in the T# format ({})", f.word & 0xFF, name::TEXTURE_DCC_CLEAR_VIEW_FORMAT));
+                    }
+                    Some(value)
+                }
+                Err(why) => {
+                    self.fill_line(format!("{head} not cleared ({why})"));
+                    None
+                }
+            },
             Err(why) => {
                 self.fill_line(format!("{head} not cleared ({why})"));
                 None

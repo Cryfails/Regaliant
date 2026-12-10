@@ -197,12 +197,13 @@ pub mod name {
     /// extent of a recorded fill (the extent is addrlib's for the allocation the T# describes: `texture_dcc_meta`). The
     /// frame's text says which.
     pub const TEXTURE_DCC_CLEAR: &str = "texture_dcc_clear_unproven";
-    /// A DCC texture whose metadata a proven fill holds with a clear code that means a colour in the format of the surface
-    /// that was written (0x40, 0x80, 0xC0: "one" is the format's own one, so it depends on the writer's number type; 0x20: the
-    /// colour is in the writing target's CB_COLORn_CLEAR_WORD registers). The texture is the first user of the image: no
-    /// target of this frame wrote it, so neither the writer's format nor its registers are proven. A target that binds the
-    /// image takes the same fill (`meta_clear`) with the CB format and registers.
-    pub const TEXTURE_DCC_WRITER: &str = "texture_dcc_writer_unproven";
+    /// Census count, never a refusal (G391, `cgimgdcctex`): a DCC texture whose metadata a proven fill holds with the clear code 0x40,
+    /// 0x80 or 0xC0 was cleared to the value that code means in the T#'s own format and number kind (`metaclear::dcc_clear_view`:
+    /// "1" is 1.0 for a normalized or float channel, the maximum for an unsigned and the maximum of size minus one bits for a
+    /// signed integer channel). The texture is the first user of the image: no target wrote it, so the T#'s format is the one the
+    /// code is read in. The code 0x20 (the colour is in the writing target's clear registers, which a T# cannot read) is
+    /// `metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD`.
+    pub const TEXTURE_DCC_CLEAR_VIEW_FORMAT: &str = "texture_dcc_clear_view_format";
     /// The save holds texels read back from the old core's GPU image at this base, and they are not native's own image spec
     /// (format, size, layers, levels): the save's refusal of the GPU-written contents stands.
     pub const GPU_IMAGE_SAVED_SPEC_DIFFERS: &str = "gpu_image_saved_spec_differs";
@@ -605,6 +606,8 @@ pub struct NativeImages {
     /// The shader objects (by handle) the frame's draws and dispatches ran whose f32 denormals the device decides (`ImageStore::note_float_module`):
     /// the census row `float_denorm32_device_choice`. Kept only when the census tool asked.
     float_left: BTreeSet<u64>,
+    /// The frame's census count of the DCC textures cleared by a nonzero code in the T#'s own format (`name::TEXTURE_DCC_CLEAR_VIEW_FORMAT`): counted only when the census tool asked.
+    dcc_view_clears: u64,
     /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
     /// Pushed by a reader that is kept, read by `early_readers_named` when an image is made over a save-named GPU base. No lock: one queue
     /// thread uses the store at a time.
@@ -888,7 +891,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), dcc_view_clears: 0, syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
     }
 
 
@@ -1445,6 +1448,7 @@ impl ImageStore for NativeImages {
             (name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS, self.rl_cmds.borrow().len() as u64),
             (name::NOTED_T_USES, self.rl_uses[1].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.float_left.len() as u64),
+            (name::TEXTURE_DCC_CLEAR_VIEW_FORMAT, self.dcc_view_clears),
         ]
     }
 
@@ -1813,6 +1817,7 @@ impl ImageStore for NativeImages {
         self.readers.get_mut().clear();
         self.counts.new_frame();
         self.rl_uses = Default::default();
+        self.dcc_view_clears = 0;
         self.rl_cmds.get_mut().clear();
         self.float_left.clear();
         self.frame_no += 1;

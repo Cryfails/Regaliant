@@ -104,6 +104,71 @@ fn a_fill_over_a_dcc_textures_metadata_comes_after_the_saved_image() {
     assert!(!im.dcc_meta_touched(&texture_spec(&plain).unwrap()));
 }
 
+/// A DCC texture of T# format number `format` (64KB_R_X, 3840x2160, one level), the metadata extent its own, and a fill of exactly that extent
+/// holding the code byte `code` in every byte: what `texture_dcc_clear` gives for it, and whether the fill is still held afterwards.
+fn dcc_texture_clear(format: u32, code: u8) -> (Option<vk::ClearColorValue>, bool, Vec<String>) {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let (width, height) = (3840u32 - 1, 2160u32 - 1);
+    let on = DCC_ENABLE | DCC_PIPE_ALIGNED;
+    let words = [0x0010_0000, (format << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (27 << 20) | (9 << 28), 0, 0, on | (0x80 << 24), 0x0010_ea7f];
+    let s = texture_spec(&words).unwrap();
+    let (lo, size) = texture_dcc_meta(&s).unwrap();
+    let mut im = NativeImages::new();
+    im.meta.add(lo, lo + size, u32::from_ne_bytes([code; 4]));
+    let got = im.texture_dcc_clear(&s);
+    let held = !matches!(im.meta.find(lo, lo + size), metaclear::Found::None);
+    (got, held, im.fill_lines.clone())
+}
+
+/// A DCC texture whose metadata a proven fill holds with the code 0x40, 0x80 or 0xC0 is cleared to the code's value in the T#'s own format and number
+/// kind (G391: a texture is the first user, no writing target names another format). Each field of a code and each number kind has a case, and the
+/// codes that keep their refusal keep it and leave the fill pending (the same as before for the bytes that are no code).
+#[test]
+fn a_dcc_texture_is_cleared_by_the_code_in_its_own_format() {
+    // T# format numbers: 56 RGBA8 UNORM, 20 R32 UINT, 12 R16 SINT, 14 RG8 UNORM, 54 RGB10A2 UINT, 71 RGBA16 float, 36 11_11_10 float, 1 R8 UNORM.
+    unsafe {
+        // 0xC0: RGBA8 UNORM 1.0, R32_UINT the maximum, R16_SINT the signed maximum.
+        let (v, held, lines) = dcc_texture_clear(56, 0xC0);
+        assert_eq!(v.unwrap().float32, [1.0; 4]);
+        assert!(!held, "the clear took the fill");
+        assert!(lines.iter().any(|l| l.contains(name::TEXTURE_DCC_CLEAR_VIEW_FORMAT)), "{lines:?}");
+        assert_eq!(dcc_texture_clear(20, 0xC0).0.unwrap().uint32[0], 0xFFFF_FFFF);
+        assert_eq!(dcc_texture_clear(12, 0xC0).0.unwrap().int32[0], 0x7FFF);
+        assert_eq!(dcc_texture_clear(54, 0xC0).0.unwrap().uint32, [1023, 1023, 1023, 3]);
+        assert_eq!(dcc_texture_clear(71, 0xC0).0.unwrap().float32, [1.0; 4]);
+        assert_eq!(dcc_texture_clear(36, 0xC0).0.unwrap().float32, [1.0, 1.0, 1.0, 0.0]);
+        // 0x40: alpha 1, colour 0. 0x80: colour 1, alpha 0.
+        assert_eq!(dcc_texture_clear(56, 0x40).0.unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(dcc_texture_clear(56, 0x80).0.unwrap().float32, [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(dcc_texture_clear(54, 0x40).0.unwrap().uint32, [0, 0, 0, 3]);
+        assert_eq!(dcc_texture_clear(14, 0x40).0.unwrap().float32, [0.0, 1.0, 0.0, 0.0]);
+        // 0x00 is the zero it always was (must change nothing), in the format's number kind.
+        let (v, held, lines) = dcc_texture_clear(56, 0x00);
+        assert_eq!(v.unwrap().float32, [0.0; 4]);
+        assert!(!held);
+        assert!(lines.iter().any(|l| l.contains("cleared to zero")), "{lines:?}");
+        assert_eq!(dcc_texture_clear(20, 0x00).0.unwrap().uint32, [0; 4]);
+    }
+    // 0x20 stays refused, by its new name, and the fill is left pending for a target that binds the image.
+    let (v, held, lines) = dcc_texture_clear(56, 0x20);
+    assert!(v.is_none() && held);
+    assert!(lines.iter().any(|l| l.contains(metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD)), "{lines:?}");
+    // A mixed code on a format with one channel or three has no alpha to name: refused, fill pending.
+    for f in [20, 1, 36] {
+        let (v, held, lines) = dcc_texture_clear(f, 0x40);
+        assert!(v.is_none() && held, "format {f}");
+        assert!(lines.iter().any(|l| l.contains(metaclear::name::TEXTURE_DCC_ALPHA_UNPROVEN)), "{lines:?}");
+    }
+    // Bytes that are no code keep the refusals they had (must change nothing).
+    for (b, why) in [(0x10u8, metaclear::name::DCC_COMP_TO_SINGLE), (0xFF, metaclear::name::DCC_UNCOMPRESSED), (0x22, metaclear::name::DCC_CODE_UNKNOWN)] {
+        let (v, held, lines) = dcc_texture_clear(56, b);
+        assert!(v.is_none() && held, "byte {b:#x}");
+        assert!(lines.iter().any(|l| l.contains(why)), "{lines:?}");
+    }
+    // The old name is gone: nothing of the frame's text names a writer's format.
+    assert!(!dcc_texture_clear(56, 0xC0).2.iter().any(|l| l.contains("writer_unproven")));
+}
+
 #[test]
 fn a_whole_image_metadata_clear_drops_the_carried_name() {
     let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

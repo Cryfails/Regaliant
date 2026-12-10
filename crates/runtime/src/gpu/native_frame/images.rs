@@ -134,6 +134,11 @@ pub mod name {
     pub const TARGET_VIEW: &str = "target_view_unmodeled";
     /// The Vulkan device refused the image, its memory or its views.
     pub const IMAGE_CREATE: &str = "image_create_failed";
+    /// The image's extent or layer count is above the device's `maxImageDimension2D`/`3D`/`Cube` or `maxImageArrayLayers` (read
+    /// from the device's report before the image is asked for, `offer::Offer::image_extent_fits`).
+    pub const IMAGE_OVER_LIMIT: &str = "image_over_limit";
+    /// The format's optimal tiling features do not hold a usage the image is made for (`offer::Offer::image_usage_refusal`).
+    pub const IMAGE_FORMAT_USAGE: &str = "image_format_usage_not_offered";
     /// More distinct sampler states than the device's `maxSamplerAllocationCount` (never a near sampler in their place).
     pub const SAMPLER_ALLOCATION_LIMIT: &str = "sampler_allocation_limit";
     /// A cube T# (or a CUBE view of a square array) asks for an image the device does not support as cube compatible for the

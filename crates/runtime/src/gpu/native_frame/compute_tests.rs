@@ -3,6 +3,9 @@
 //! streams, mock registry, store, memory, completion, resolver and recorder.
 
 use super::compute::*;
+
+/// Research: which dispatches of a saved frame bind a counted T# and by what forms (an ignored test, not part of any frame).
+mod lodscan;
 use super::effects::{LabelBook, SparseHost};
 use super::reader::Reader;
 use super::regs::{Regs, Space};
@@ -333,6 +336,7 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
             sgpr_pc: false,
             bindless: false,
             addresses: false,
+            lod_stats: false,
             local_size: LOCAL,
         },
         bindings,
@@ -1043,6 +1047,7 @@ mod seam_consumer {
     use super::*;
     use ash::vk::{self, Handle};
     use rdna::translate::{ImageDim, NumClass, ResSpec};
+    use crate::gpu::native_frame::lodfeed::name as refusal_name;
 
     // The zero page of the address-mode reads: its place in the recorded stream (lane ex1fixedbufte).
     mod fixedbuf_order;
@@ -1215,6 +1220,11 @@ mod seam_consumer {
         resolved: Vec<Vec<crate::gpu::native_frame::resolve::Job>>,
         /// The next free byte of the fake indirect ring.
         args_at: u64,
+        /// The LOD feedback's device side as the fake gives it (`CsGpu::lod_feed`: the buffer's address, whether the device offers it), where a
+        /// dispatch stands to the LOD_STATS packet (`lod_point`), and the taints of the interval a dispatch was told (`lod_note`).
+        lod_feed: (u64, bool),
+        lod_point: Option<(usize, u64)>,
+        lod_notes: Vec<(&'static str, Option<(usize, u64)>)>,
     }
 
     impl GpuLog {
@@ -1238,6 +1248,15 @@ mod seam_consumer {
         }
         fn max_range(&self) -> u64 {
             1 << 28
+        }
+        fn lod_point(&self) -> Option<(usize, u64)> {
+            self.0.lock().lod_point
+        }
+        fn lod_feed(&self) -> (u64, bool) {
+            self.0.lock().lod_feed
+        }
+        fn lod_note(&self, why: &'static str, at: Option<(usize, u64)>) {
+            self.0.lock().lod_notes.push((why, at));
         }
         fn upload(&mut self, _cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
             let mut g = self.0.lock();
@@ -1988,6 +2007,135 @@ mod seam_consumer {
         // (the fake gives the slot of the binding asked for: the stored binding it is asked in is the translation's own)
         assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done);
         assert_eq!(t.gpu.lock().requests[0].0, array + 3);
+    }
+
+
+    /// image_sample_<form> v[4:7], v[0:1], s[0:7], s[8:11] dmask 0xf dim 2D; buffer_store_dwordx4 v[4:7], v0, s[12:15] idxen; s_endpgm.
+    fn sample_program(form: &str) -> Vec<u32> {
+        use rdna::tables::{MIMG, MUBUF};
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        vec![
+            (0x3C << 26) | (op(MIMG, form) << 18) | (0xF << 8) | (1 << 3),
+            4 << 8 | 2 << 21,
+            (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+            4 << 8 | 3 << 16 | 0x80 << 24,
+            0xBF81_0000,
+        ]
+    }
+
+    /// The dispatch of `sample_program(form)` through a bindless rig whose stored program has the LOD feedback (`lod_stats`) or not, and the
+    /// bound T# (`w5`, `w6`: its counter enable and bank). Returns the rig after one dispatch on `queue`, its verdict, and the plan.
+    fn lod_dispatch(form: &str, lod_stats: bool, w5: u32, w6: u32, queue: u32, feed: (u64, bool)) -> (Rig, Verdict, rdna::analysis::Plan) {
+        let words = sample_program(form);
+        let p = hash_of(&words);
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 16, 0, false);
+        use rdna::analysis::ResKind;
+        assert_eq!(plan.resources.iter().map(|r| r.kind).collect::<Vec<_>>(), vec![ResKind::Image, ResKind::Sampler, ResKind::Buffer]);
+        let array = rdna::translate::bindless_sampled_binding(0, NumClass::Float);
+        let rsrc2 = (16 << 1) | (1 << 7);
+        let res = vec![slot(0, array, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 0, ResSpec::Sampler), slot(2, 2, raw_buffer())];
+        let bindings = vec![
+            CsBinding { res: 0, kind: BindKind::Image, writes: false },
+            CsBinding { res: 1, kind: BindKind::Sampler, writes: false },
+            buffer(2, true),
+        ];
+        let mut t = bindless_rig(&words, p, rsrc2, bindings, res, 3);
+        t.store.0.get_mut(&p).unwrap().object.lod_stats = lod_stats;
+        {
+            let mut g = t.gpu.lock();
+            g.lod_feed = feed;
+            g.lod_point = Some((7, 11));
+        }
+        let mut r = regs_for(MEM + 0x800, 0);
+        r.set(Space::Sh, REG_RSRC2, rsrc2);
+        // The T# (2D, 6 levels, the counter enable and bank asked for), an S#, the V# of the written buffer.
+        let tsharp = [0x1000u32, 0, 0, 9 << 28 | 5 << 16, 0, w5, w6, 0];
+        let sampler = [0x0000_0001u32, 0, 0, 0];
+        for (i, w) in tsharp.iter().chain(sampler.iter()).chain(vsharp(BUFFER, 256).iter()).enumerate() {
+            r.set(Space::Sh, REG_USER_DATA + i as u32, *w);
+        }
+        let v = t.dispatch_at(&At { queue, ..at() }, &direct_packet([2, 1, 1], 0), p, &r);
+        (t, v, plan)
+    }
+
+    const FEED: u64 = 0x9_0000_1000;
+
+    #[test]
+    fn a_dispatch_of_a_program_with_the_feedback_gets_the_buffer_s_address_and_the_info_word_of_its_counted_t_sharp() {
+        let counted = 1 << 25;
+        for form in ["image_sample_l", "image_sample_lz"] {
+            // The graphics queue, the device offers it: the address after the fixed layout's own dwords, the info word in the image's info block, no taint.
+            for bank in [0u32, 1, 9, 128, 255] {
+                let (t, v, plan) = lod_dispatch(form, true, counted, bank, crate::gpu::GFX, (FEED, true));
+                assert_eq!(v, Verdict::Done, "{form}: {:?}", t.holes.0);
+                let g = t.gpu.lock();
+                let b = &g.blocks[0];
+                let (feed_at, info_at) = (rdna::translate::lod_feed_offset(&plan) as usize, rdna::translate::res_info_offset(&plan) as usize);
+                assert_eq!(b.len(), (rdna::translate::sgpr_data_dwords_bindless(&plan) as usize + 2).next_multiple_of(4), "{form}: two dwords more for the address");
+                assert_eq!((b[feed_at], b[feed_at + 1]), (FEED as u32, (FEED >> 32) as u32), "{form}");
+                assert_eq!(b[info_at], rdna::translate::lodfeed::info_word(bank, 0, 6, 0), "{form} bank {bank}");
+                assert!(g.lod_notes.is_empty(), "{form}: {:?}", g.lod_notes);
+            }
+            // The T# does not count: the address is there (the shader looks at the T#'s word), the image's info word is 0, nothing is named.
+            let (t, v, plan) = lod_dispatch(form, true, 0, 5, crate::gpu::GFX, (FEED, true));
+            assert_eq!(v, Verdict::Done);
+            let g = t.gpu.lock();
+            let b = &g.blocks[0];
+            assert_eq!(b[rdna::translate::lod_feed_offset(&plan) as usize], FEED as u32);
+            assert_eq!(b[rdna::translate::res_info_offset(&plan) as usize], 0);
+            assert!(g.lod_notes.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_counted_dispatch_of_another_queue_is_named_and_one_without_the_buffer_or_the_device_s_offer_counts_nothing() {
+        let counted = 1 << 25;
+        // A queue that is not the graphics queue: counted, and named for the packet by the dispatch's own point.
+        let (t, v, plan) = lod_dispatch("image_sample_lz", true, counted, 3, 0x50, (FEED, true));
+        assert_eq!(v, Verdict::Done);
+        {
+            let g = t.gpu.lock();
+            assert_eq!(g.lod_notes, vec![(refusal_name::OTHER_QUEUE, Some((7, 11)))]);
+            assert_eq!(g.blocks[0][rdna::translate::res_info_offset(&plan) as usize], rdna::translate::lodfeed::info_word(3, 0, 6, 0));
+        }
+        // The engine made no feedback buffer: the shader finds no address and counts nothing; the interval is named.
+        let (t, v, plan) = lod_dispatch("image_sample_lz", true, counted, 3, crate::gpu::GFX, (0, true));
+        assert_eq!(v, Verdict::Done);
+        {
+            let g = t.gpu.lock();
+            assert_eq!(g.lod_notes, vec![(refusal_name::UNAVAILABLE, Some((7, 11)))]);
+            assert_eq!(g.blocks[0][rdna::translate::lod_feed_offset(&plan) as usize], 0);
+            assert_eq!(g.blocks[0][rdna::translate::res_info_offset(&plan) as usize], 0);
+        }
+        // A store of a device that offered it, run on one that does not: named by what the device lacks, no address, no info.
+        let (t, v, plan) = lod_dispatch("image_sample_lz", true, counted, 3, crate::gpu::GFX, (FEED, false));
+        assert_eq!(v, Verdict::Done);
+        {
+            let g = t.gpu.lock();
+            assert_eq!(g.lod_notes, vec![(refusal_name::SUBGROUP_NOT_OFFERED, Some((7, 11)))]);
+            assert_eq!(g.blocks[0][rdna::translate::lod_feed_offset(&plan) as usize], 0);
+        }
+    }
+
+    /// Must change nothing: a program stored without the feedback has the block it always had, no address and no info word, and each counted T#
+    /// it binds is named as before; one that binds no counted T# is not named at all.
+    #[test]
+    fn a_program_stored_without_the_feedback_is_the_dispatch_it_was() {
+        let counted = 1 << 25;
+        for queue in [crate::gpu::GFX, 0x50] {
+            let (t, v, plan) = lod_dispatch("image_sample_lz", false, counted, 3, queue, (FEED, true));
+            assert_eq!(v, Verdict::Done);
+            let g = t.gpu.lock();
+            let b = &g.blocks[0];
+            assert_eq!(b.len(), (rdna::translate::sgpr_data_dwords_bindless(&plan) as usize).next_multiple_of(4));
+            assert_eq!(b[rdna::translate::res_info_offset(&plan) as usize], 0);
+            assert_eq!(g.lod_notes, vec![(refusal_name::FORM_NOT_FIXED, Some((7, 11)))]);
+            drop(g);
+            let (t, v, _) = lod_dispatch("image_sample_lz", false, 0, 3, queue, (FEED, true));
+            assert_eq!(v, Verdict::Done);
+            assert!(t.gpu.lock().lod_notes.is_empty());
+        }
     }
 
     /// s_and_b32 s2, s2, 3; s_lshl_b32 s2, s2, 5; s_load_dwordx8 s[8:15], s[0:1], s2; s_waitcnt; image_load v[4:7], v[0:2], s[8:15]; buffer_store_dwordx4 v[4:7], v0, s[4:7].

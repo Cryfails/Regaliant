@@ -56,6 +56,18 @@ pub(crate) const MAX_WORKGROUP: u64 = 1024;
 /// (`translate/mem.rs`); native refuses instead.
 pub(crate) const MAX_LDS_DWORDS: u32 = 12_288;
 
+/// The refusal of a workgroup of `local` invocations and `lds_dwords` of workgroup memory the device's limits do not hold
+/// (`offer::Offer::workgroup_fits`, under the engine's own ceilings `MAX_WORKGROUP` and `MAX_LDS_DWORDS`). Without a device offer
+/// (a unit test that builds no device) the engine's ceilings are all there is.
+pub(crate) fn device_workgroup_fits(local: [u32; 3], lds_dwords: u32) -> Result<(), Refusal> {
+    let Some(offer) = crate::gpu::offer::current() else { return Ok(()) };
+    match offer.workgroup_fits(local, MAX_WORKGROUP, u64::from(lds_dwords) * 4, u64::from(MAX_LDS_DWORDS) * 4) {
+        Ok(()) => Ok(()),
+        Err(name) if name == refusal::LDS_OVER_LIMIT => Err(Refusal::with(name, format!("{lds_dwords} dwords, the device's limit"))),
+        Err(name) => Err(Refusal::with(name, format!("{}x{}x{}, the device's limit", local[0], local[1], local[2]))),
+    }
+}
+
 /// A refusal: a short stable name (counted), and the detail that is not part of the count.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Refusal {
@@ -111,6 +123,9 @@ pub(crate) mod refusal {
     pub const CROSS_LANE_UNPROVEN: &str = "cross_lane_unproven";
     /// The dispatch's resources are not the ones the program's own analysis lists (their kinds or count differ).
     pub const RESOURCE_PLAN_DIFFERS: &str = "resource_plan_differs";
+    /// A subgroup operation after a divergence in a program, on a device that does not offer maximal reconvergence
+    /// (`offer_modes::reconvergence_refusal`).
+    pub const RECONVERGENCE_NOT_OFFERED: &str = crate::gpu::offer_modes::REFUSAL_RECONVERGENCE;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -310,8 +325,8 @@ impl ComputeRegs {
 /// from the object's own header and the dispatch's wave bit, structured control flow with dominator
 /// nesting, one variable per register, lane guards, per-mip storage views, known-active lanes, hardware
 /// bounds for scalar loads, the portable lane model (no per-lane, lockstep-off, subgroup-wave or
-/// subgroup-append mode: those come from the old runtime's per-program lists, `shaders::apply_modes`,
-/// and rely on how a driver treats lanes that are off), no LOD statistics, no mirror marks, no batching,
+/// subgroup-append mode: `shaders::apply_modes` takes none of them on any device, they rely on how a
+/// driver treats lanes that are off), no LOD statistics here (`lower_with` adds the fixed layout's feedback where the code and the device have it), no mirror marks, no batching,
 /// no device addresses, and the uniform SGPR block (`sgpr_ubo` 1, no push constant). The set is the
 /// default the old store's compute specs carry (`K` lines), minus the diagnosis modes and the mirror.
 pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSpec>) -> Spec {
@@ -362,6 +377,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         clip_planes: false,
         out_semantics: Vec::new(),
         lane_identity: true,
+        stencil_dropped: false,
         lane_pad: false,
         vertex_input_limit: None,
         float_mode: Some(regs.float_mode()),
@@ -557,6 +573,14 @@ pub(crate) fn lower_in(capture: &ComputeCapture, wave64: bool, resources: Option
 /// through device addresses the dispatch writes into its SGPR block (or a resolver kernel does, for a V# a shader wrote), so
 /// no descriptor of the program's own set is a buffer. `check_lanes`: the cross-lane check (`lanes::scan`) runs.
 pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool, addresses: bool, check_lanes: bool) -> Result<Lowered, Refusal> {
+    lower_offered(capture, wave64, resources, bindless, addresses, check_lanes, &crate::gpu::offer_modes::current().lod_offer())
+}
+
+/// `lower_with` for a device that offers the LOD feedback as `offer` says (`lodfeed::stage_wants`: reported features only, never a card or a driver;
+/// `lower_with` takes it from the engine's modes, `offer_modes::Modes::lod_offer`, which are in the store's key, and never asks the process's device
+/// itself: a store tool run without Vulkan lowers with the modes it was given, a made-up report's). A program with an explicit-LOD sample is translated with the feedback only where the device offers it
+/// to a compute stage.
+pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool, addresses: bool, check_lanes: bool, offer: &rdna::translate::lodfeed::LodOffer) -> Result<Lowered, Refusal> {
     if addresses && !bindless {
         return Err(Refusal::new(refusal::BINDING_UNSUPPORTED));
     }
@@ -578,6 +602,9 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     if regs.lds_dwords() > MAX_LDS_DWORDS {
         return Err(Refusal::with(refusal::LDS_OVER_LIMIT, regs.lds_dwords().to_string()));
     }
+    // The device's own limits besides the engine's (`Offer::workgroup_fits`: maxComputeWorkGroupInvocations, maxComputeWorkGroupSize,
+    // maxComputeSharedMemorySize); once per program at the build.
+    device_workgroup_fits(local, regs.lds_dwords())?;
     let insts = rdna::decode_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
     let lanes = if check_lanes { super::lanes::scan(&insts, wave64, threads, u64::from(regs.lds_dwords()) * 4) } else { Default::default() };
     if let Some(form) = lanes.refused {
@@ -607,6 +634,9 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     spec.bindless = bindless;
     // The fixed layout has no storage buffer descriptor: a program with a buffer or a global base reads it by address.
     spec.addresses = addresses || (bindless && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)));
+    // The LOD feedback of the fixed layout (`lodfeed`): a program with an explicit-LOD sample, on a device that offers it to a compute stage, is
+    // translated with it, as a draw's stage is (`stagedecode::one_form_recorded_spec`). Nothing changes for any other program or device.
+    spec.lod_stats = crate::gpu::native_frame::lodfeed::stage_wants(offer, bindless, &insts, Stage::Compute);
     let mut translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
         .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
     // A group that is not a whole number of 32-lane subgroups, whose program uses subgroup operations or lane reads, runs padded to whole
@@ -653,7 +683,17 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
             _ => None,
         },
     }).collect();
+    // A subgroup operation after a divergence needs maximal reconvergence: a device that does not offer it refuses the program by name
+    // (no device, as in a unit test: nothing is refused).
+    if let Some(name) = crate::gpu::offer_modes::reconvergence_refusal(&translated.out.spirv) {
+        return Err(Refusal::new(name));
+    }
     let spirv = spirv_code::module_code_for_objects(&translated.out.spirv).into_owned();
+    // A module that declares what the device does not offer (`Offer::module_missing`: capabilities against features, subgroup
+    // operations and stages against the device's subgroup properties) is refused by name here, before any shader object.
+    if let Some(missing) = crate::gpu::offer::current().and_then(|o| o.module_missing(&spirv)) {
+        return Err(Refusal::with(missing.name, missing.what));
+    }
     let record = StageRecord {
         header: capture.header.clone(),
         code: capture.code.clone(),
@@ -2085,7 +2125,7 @@ mod tests {
         assert_eq!(store.compute(&id).err(), Some(lookup::STORE_NOT_READY));
         let object = ComputeObject {
             shader: ash::vk::ShaderEXT::null(), set_layout: ash::vk::DescriptorSetLayout::null(),
-            pipeline_layout: ash::vk::PipelineLayout::null(), push: true, sgpr_pc: false, bindless: false, addresses: false, local_size: [1, 1, 1],
+            pipeline_layout: ash::vk::PipelineLayout::null(), push: true, sgpr_pc: false, bindless: false, addresses: false, lod_stats: false, local_size: [1, 1, 1],
         };
         index.set_object(lowered.program.id(), object);
         let store: &dyn Seam = &index;
@@ -2435,6 +2475,137 @@ mod tests {
         // Lowered again from its record, it is the same program.
         let again = lower_in(&cap, true, Some(&spec.resources), true).ok().unwrap();
         assert_eq!(again.program, l.program);
+    }
+
+    /// image_sample_<form> v[4:7], v[0:1], s[0:7], s[8:11] dmask 0xf dim 2D; buffer_store_dwordx4 v[4:7], v0, s[12:15] idxen; s_endpgm. Sixteen user SGPRs.
+    fn sample_code(form: &str) -> Vec<u32> {
+        use rdna::tables::{MIMG, MUBUF};
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        vec![
+            (0x3C << 26) | (op(MIMG, form) << 18) | (0xF << 8) | (1 << 3),
+            4 << 8 | 2 << 21,
+            (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+            4 << 8 | 3 << 16 | 0x80 << 24,
+            0xBF81_0000,
+        ]
+    }
+
+    /// A made-up device report decides whether a program is stored with the LOD feedback: the explicit-LOD forms (`l`, `lz`), in the fixed layout,
+    /// where the device offers it to a compute stage, and every other form that has an estimate rule; a program with no such form, another layout or a
+    /// device without the offer is the translation it always was.
+    #[test]
+    fn a_compute_program_is_stored_with_the_lod_feedback_only_where_the_form_the_layout_and_the_device_agree() {
+        use rdna::translate::lodfeed::LodOffer;
+        let all = LodOffer { subgroup_ops: true, subgroup_stages: [true; 3], stores: [true; 3], addresses: true };
+        let specs = [ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, ResSpec::Sampler, buffer(0, 0)];
+        let lowered = |form: &str, bindless: bool, offer: &LodOffer| {
+            let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code(form), 0x12).unwrap();
+            lower_offered(&cap, true, Some(&specs), bindless, false, true, offer).ok().unwrap_or_else(|| panic!("{form} lowers"))
+        };
+        let counted = |l: &Lowered| l.program.cs.key_spec().unwrap().lod_stats;
+        for form in ["image_sample_l", "image_sample_lz"] {
+            let on = lowered(form, true, &all);
+            let off = lowered(form, true, &LodOffer::default());
+            assert!(counted(&on) && !counted(&off), "{form}");
+            assert_ne!(on.spirv, off.spirv, "{form}: the feedback is in the module");
+            assert_ne!(on.program.id(), off.program.id(), "{form}: another translation is another program");
+            // The record round trips with the flag, and lowered again from it is the same program (the store's own check).
+            let spec = on.program.cs.key_spec().unwrap();
+            recipe::validate(&on.recipe, &spec, &on.program.cs, &on.program.recipe_bindings()).unwrap();
+            assert_eq!(ComputeProgram::decode(&on.program.encode().unwrap()).unwrap(), on.program);
+            let again = lower_offered(&ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code(form), 0x12).unwrap(), true, Some(&spec.resources), true, spec.addresses, true, &all).ok().unwrap();
+            assert_eq!(again.program, on.program, "{form}");
+            // The plain layout (a descriptor set of its own) has the old core's binding, never the feedback.
+            if let Ok(plain) = lower_offered(&ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code(form), 0x12).unwrap(), true, Some(&specs), false, false, true, &all) {
+                assert!(!plain.program.cs.key_spec().unwrap().lod_stats, "{form}");
+            }
+            // A device that does not offer it to a compute stage (made-up reports): the same program as with no offer at all.
+            let mut no_stage = all;
+            no_stage.subgroup_stages[2] = false;
+            let mut no_ops = all;
+            no_ops.subgroup_ops = false;
+            let mut no_addresses = all;
+            no_addresses.addresses = false;
+            for lacking in [no_stage, no_ops, no_addresses] {
+                let l = lowered(form, true, &lacking);
+                assert!(!counted(&l), "{form}: {lacking:?}");
+                assert_eq!(l.program, off.program, "{form}: {lacking:?}");
+            }
+        }
+        // The other forms with a rule (an estimate, labelled in the census) are stored with the feedback where the device offers it and are the
+        // translation they always were where it does not.
+        for form in ["image_sample", "image_sample_b", "image_sample_c_l", "image_gather4", "image_load"] {
+            let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code(form), 0x12).unwrap();
+            let (a, b) = (lower_offered(&cap, true, Some(&specs), true, false, true, &all), lower_offered(&cap, true, Some(&specs), true, false, true, &LodOffer::default()));
+            match (a, b) {
+                (Ok(a), Ok(b)) => {
+                    assert!(counted(&a) && !counted(&b), "{form}");
+                    assert_ne!(a.program.id(), b.program.id(), "{form}");
+                }
+                (Err(a), Err(b)) => assert_eq!((a.name, a.detail), (b.name, b.detail), "{form}"),
+                _ => panic!("{form}: the offer changed whether it lowers"),
+            }
+        }
+        // image_get_lod fetches no texel: nothing to count, the same program on every device.
+        {
+            let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code("image_get_lod"), 0x12).unwrap();
+            if let (Ok(a), Ok(b)) = (lower_offered(&cap, true, Some(&specs), true, false, true, &all), lower_offered(&cap, true, Some(&specs), true, false, true, &LodOffer::default())) {
+                assert!(!counted(&a));
+                assert_eq!(a.program, b.program);
+            }
+        }
+    }
+
+    /// Row fl3lodcs2: two made-up device reports (one offers the feedback to a compute stage, one does not) give two modes digests and the matching
+    /// code, through the offer the modes hold; a default report (nothing offered) keeps the translation and the digest it always had.
+    #[test]
+    fn the_lod_offer_of_the_modes_decides_the_stored_code_and_the_key_follows_it() {
+        use crate::gpu::offer::{Offer, Report};
+        use crate::gpu::offer_modes::modes;
+        use crate::gpu::spirv_code::FloatFacts;
+        let specs = [ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, ResSpec::Sampler, buffer(0, 0)];
+        let on = modes(&Offer::from_report(Report::everything()), &FloatFacts::NONE);
+        let off = modes(&Offer::from_report(Report::nothing()), &FloatFacts::NONE);
+        assert_ne!(on.digest(), off.digest(), "another offer is another store key");
+        for form in ["image_sample_l", "image_sample_lz"] {
+            let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code(form), 0x12).unwrap();
+            let a = lower_offered(&cap, true, Some(&specs), true, false, true, &on.lod_offer()).ok().unwrap();
+            let b = lower_offered(&cap, true, Some(&specs), true, false, true, &off.lod_offer()).ok().unwrap();
+            assert!(a.program.cs.key_spec().unwrap().lod_stats, "{form}: the device offers it");
+            assert!(!b.program.cs.key_spec().unwrap().lod_stats, "{form}: the device does not");
+            assert_ne!(a.spirv, b.spirv, "{form}");
+            // The default (no offer): the program the lowering made before the offer was a mode.
+            let plain = lower_offered(&cap, true, Some(&specs), true, false, true, &rdna::translate::lodfeed::LodOffer::default()).ok().unwrap();
+            assert_eq!(b.program, plain.program, "{form}: must change nothing");
+            assert_eq!(b.spirv, plain.spirv, "{form}");
+        }
+        // Every stage kind other than compute is no offer to a compute stage.
+        for lod in [[true, true, false], [true, false, false], [false, true, false]] {
+            let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code("image_sample_l"), 0x12).unwrap();
+            let m = crate::gpu::offer_modes::Modes { lod, ..on };
+            let l = lower_offered(&cap, true, Some(&specs), true, false, true, &m.lod_offer()).ok().unwrap();
+            assert!(!l.program.cs.key_spec().unwrap().lod_stats, "{lod:?}");
+        }
+        // Without a device, `lower_with` takes the modes of no device (nothing offered): the translation of a device without the offer.
+        let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code("image_sample_l"), 0x12).unwrap();
+        if !crate::gpu::offer_modes::known() {
+            let w = lower_with(&cap, true, Some(&specs), true, false, true).ok().unwrap();
+            assert!(!w.program.cs.key_spec().unwrap().lod_stats);
+        }
+    }
+
+    /// Row fl3lodcs2: no call of the lowering asks the process's device (Vulkan context, device report) for the offer: it comes from the modes.
+    #[test]
+    fn the_compute_lowering_reads_the_lod_offer_from_the_modes_and_never_the_process_device() {
+        let code: String = include_str!("compute.rs").split("
+mod tests {").next().unwrap()
+            .lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("
+");
+        for needle in [["of_", "device"], ["device_", "offer"], ["try_", "ctx"], ["device_", "report"], ["Device", "Facts"]] {
+            let n = needle.concat();
+            assert!(!code.contains(&n), "the store's compute lowering uses {n}");
+        }
+        assert!(code.contains("offer_modes::current().lod_offer()"), "lower_with takes the offer from the modes");
     }
 
     /// Rows proof-0133, proof-0135 and proof-0136: each refusal is raised for its own cause.

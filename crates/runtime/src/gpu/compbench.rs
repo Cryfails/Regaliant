@@ -107,7 +107,6 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
     let mut var_equal = [0u64; 5];
     for (h, code, specs) in super::precompile::learned_compute() {
         let Ok(insts) = rdna::decode_program(&code) else { continue };
-        super::shaders::note_program(&code, &insts, h);
         let is_engine = engine.contains_key(&h);
         engine_learned += is_engine as u64;
         for spec in &specs {
@@ -366,7 +365,7 @@ const FINGERPRINT_SAMPLE: u64 = 127;
 /// written 3D images as 2D, `shaders::guess_d3_variant`, 2026-11-13; 8: compute images bound
 /// 2D or as 2D arrays keyed by their instructions' dimension, `shaders::d2_resources`, and every
 /// combination of up to three compared images' depth views, 2026-11-15; 9: programs noted in
-/// the special-mode lists before their guess, `shaders::note_program`, 2026-11-15 night).
+/// the special-mode lists before their guess, 2026-11-15 night; the lists are gone, the translation is one on every device).
 pub(crate) const PREPARATION_RULES: u32 = 9;
 
 /// The translation fingerprint of the prepared shaders: a sample of the game's compute
@@ -398,11 +397,9 @@ pub fn translation_fingerprint(src: &dsconfig::zar::Source) -> Result<String, St
         .collect();
     items.sort_unstable();
     let fp = items.iter().fold(0xcbf2_9ce4_8422_2325u64, |a, &(h, s)| ((a ^ h).wrapping_mul(0x100_0000_01b3) ^ s).wrapping_mul(0x100_0000_01b3));
-    // (Modules declaring maximal reconvergence, `vk::max_reconvergence`, are other code: a store
-    // prepared without it is prepared again. Devices without it keep their fingerprints.)
-    let fp = if super::vk::max_reconvergence() { (fp ^ 0x4d52_4331).wrapping_mul(0x100_0000_01b3) } else { fp };
-    // (So are modules declaring NaN, infinity and signed-zero preservation, `vk::nan_preserve`.)
-    let fp = if super::vk::nan_preserve() { (fp ^ 0x4e50_5631 ^ super::vk::nan_preserve_widths() as u64).wrapping_mul(0x100_0000_01b3) } else { fp };
+    // (The modes the modules are declared with, `offer_modes::Modes`, make other code: a store prepared under other modes is prepared again.)
+    let digest = super::offer_modes::current().digest();
+    let fp = digest.bytes().fold(fp ^ 0x4d52_4331, |a, b| (a ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
     Ok(format!("{fp:016x}-{}-r{PREPARATION_RULES}", items.len()))
 }
 
@@ -433,15 +430,16 @@ fn shader_bundle_files(src: &dsconfig::zar::Source) -> Vec<(String, dsconfig::za
 }
 
 /// `translation_fingerprint` through its cache (`<dir>/fingerprint.txt`): the fingerprint last
-/// computed and what it holds for, this program's `build`, the card and driver, the preparation's
+/// computed and what it holds for, this program's `build`, the device's cache ids, the preparation's
 /// rules and the shader bundles' names, sizes and write times. Computing it reads every bundle
 /// (12,860 files, 265 MiB) to sample one program in 509, which a slow drive, a virus scanner or a
 /// cold file cache can stretch past the check's 60 s watch, leaving the store untrusted at every
 /// launcher start (the review of 2026-11-21 night); listing the files takes a fraction of that.
 pub fn translation_fingerprint_cached(src: &dsconfig::zar::Source, dir: Option<&std::path::Path>, build: &str) -> Result<String, String> {
     super::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
-    let c = super::vk::ctx();
-    let driver = unsafe { c.instance.get_physical_device_properties(c.pdev) }.driver_version;
+    // (What the cached fingerprint holds for on the device side: its pipeline cache and shader binary ids, `Offer::cache_identity`,
+    // not its name or driver version.)
+    let ident = crate::gpu::offer::current().map_or_else(|| "no device offer".to_string(), |o| o.cache_identity());
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut mix = |b: &[u8]| {
         for &x in b {
@@ -455,11 +453,8 @@ pub fn translation_fingerprint_cached(src: &dsconfig::zar::Source, dir: Option<&
         let t = e.modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         mix(&t.to_le_bytes());
     }
-    // (Maximal reconvergence changes the fingerprint, `translation_fingerprint`: a key of its own
-    // when it is on, the keys without it as they were.)
-    let mr = if super::vk::max_reconvergence() { " mr" } else { "" };
-    let np = if super::vk::nan_preserve() { " np" } else { "" };
-    let key = format!("{build} {} {driver} r{PREPARATION_RULES} {h:016x}{mr}{np}", c.device_name);
+    // (The declared modes change the fingerprint, `translation_fingerprint`: their digest is in the key.)
+    let key = format!("{build} {ident} r{PREPARATION_RULES} {h:016x} modes {}", super::offer_modes::current().digest());
     let file = dir.map(|d| d.join("fingerprint.txt"));
     if let Some(t) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
         let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
@@ -515,8 +510,6 @@ fn bundle_compute_sampled(src: &dsconfig::zar::Source, sample: u64) -> Vec<(u64,
                 continue;
             };
             let Ok(insts) = rdna::decode_program(&p.code) else { continue };
-            // (Its special translation modes noted first, as the title's load would.)
-            super::shaders::note_program(&p.code, &insts, p.hash);
             let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
             let plan = rdna::analysis::analyze_opts(&insts, user_sgprs, 0, false);
             let spec = super::shaders::guess_compute_spec(0, &insts, &plan, p.hash, rsrc2, local);
@@ -1086,7 +1079,7 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
             // (Its translation modes as this device takes them now: a key spec kept under other
             // modes, as 0.1.0's on a card that now runs the portable translation, would make a
             // pipeline no dispatch looks up.)
-            super::shaders::apply_modes(&mut spec, h);
+            super::shaders::apply_modes(&mut spec);
             if !have.contains(&(h, spec_hash(&spec))) {
                 let n = code.len();
                 extra.push((h, code, spec, n));

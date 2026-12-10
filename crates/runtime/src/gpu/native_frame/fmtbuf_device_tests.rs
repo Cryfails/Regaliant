@@ -202,6 +202,7 @@ fn base_spec(vertex: bool, resources: Vec<ResSpec>) -> Spec {
         out_semantics: Vec::new(),
         lane_identity: false,
         lane_pad: false,
+        stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,

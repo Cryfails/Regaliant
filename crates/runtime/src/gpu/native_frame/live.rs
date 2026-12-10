@@ -630,6 +630,17 @@ pub trait CmdOps: Send + Sync {
     fn update_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, data: &[u8]);
     fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, src_offset: u64, dst_offset: u64, size: u64);
     fn fill_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, size: u64, value: u32);
+    /// Whether the LOD_STATS packet's kernel can run on this device (`lodfeed::ready`: the feedback buffer and the pipeline exist). Asked
+    /// before anything is recorded. By default there is no device behind the recorder: [`lodfeed::name::UNAVAILABLE`].
+    fn lod_ready(&self) -> Result<(), &'static str> {
+        Err(super::lodfeed::name::UNAVAILABLE)
+    }
+    /// Records the LOD_STATS packet's kernel into `cb` (`lodfeed::record`). The device work goes through the recorder's ops, like every
+    /// other command of the batch, so a recorder over a fake device (the tests) never hands its made-up command buffer to the process's
+    /// real device. Cost: the same as `lodfeed::record` (two barriers, a bind, push constants and a 1x1x1 dispatch per packet).
+    fn lod_record(&self, _cb: vk::CommandBuffer, _dst: &BufRef, _plan: &super::lodfeed::PacketPlan, _ring: u64, _detail: u32) -> Result<(), &'static str> {
+        Err(super::lodfeed::name::UNAVAILABLE)
+    }
 }
 
 /// The images in `steps` are now in the layout each step ends in: told to the bindless key table (`layout_ok` of their entries), as
@@ -644,6 +655,14 @@ fn note_steps(steps: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
 pub struct VkOps;
 
 impl CmdOps for VkOps {
+    fn lod_ready(&self) -> Result<(), &'static str> {
+        super::lodfeed::ready()
+    }
+
+    fn lod_record(&self, cb: vk::CommandBuffer, dst: &BufRef, plan: &super::lodfeed::PacketPlan, ring: u64, detail: u32) -> Result<(), &'static str> {
+        super::lodfeed::record(cb, dst, plan, ring, detail)
+    }
+
     fn gpu_stamp(&self, slot: usize, cb: vk::CommandBuffer, end: bool, value: u64) {
         super::gputime::stamp(slot, cb, end, value);
     }
@@ -884,10 +903,10 @@ impl SpineRecorder {
         if dst.offset % 4 != 0 || dst.len != rdna::translate::lodfeed::GAME_BYTES {
             return Err(CP_UNALIGNED);
         }
-        super::lodfeed::ready()?;
+        self.ops.lod_ready()?;
         let cb = self.order_cp()?;
         self.use_buffer(dst, Use::Write, true, crate::heapprobe::KIND_FILL);
-        super::lodfeed::record(cb, &dst, plan, ring, self.slot as u32)
+        self.ops.lod_record(cb, &dst, plan, ring, self.slot as u32)
     }
 
     /// A consumer call (a command the reader hands the engine) begins: the uses the lists hold are a command's that never took its command
@@ -1280,6 +1299,12 @@ impl LiveGpu {
 impl CsGpu for LiveGpu {
     fn storage_align(&self) -> u64 {
         self.inner.storage_align()
+    }
+
+    /// The queue and the batch this dispatch completes at: a LOD_STATS packet of that queue takes what the dispatch notes in its own stream
+    /// order; a packet of another queue takes it only once the batch is done (`lodfeed::Interval::take_for`). Two loads.
+    fn lod_point(&self) -> Option<(usize, u64)> {
+        Some((self.slot, self.spine.open_value(self.slot)))
     }
 
     fn max_range(&self) -> u64 {
@@ -2696,9 +2721,40 @@ impl super::lodfeed::LodSink for LiveQueue {
     /// The packet is a point in this queue's stream: the kernel that writes the game's entries and resets the feedback buffer is recorded here,
     /// behind the draws and dispatches that counted before it. An interval with a taint writes nothing (reset only) and the packet is skipped
     /// by the taint's name, the range of the game's buffer on the book as not written (a read of it stops, as a read of a refused writer's).
+    ///
+    /// A packet that is refused (a queue that is not the graphics queue, words no source gives a meaning, no kernel) books the part of the
+    /// game's buffer the packet named as not written (a read of it stops by the refusal's name) and notes `lod_stats_after_refused_packet`
+    /// into the interval: the feedback buffer was not reset, so the next packet's counts span both. Per packet (about one a frame): one
+    /// decode, at most 32 interval entries compared, one `done_value` load for each entry of another queue.
     fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
-        let Some(plan) = super::lodfeed::plan_process_packet(addr, size, flags)? else { return Ok(()) };
+        use super::lodfeed as lod;
+        if addr == 0 {
+            return Ok(());
+        }
+        // The part of the game's buffer the packet named (a refused packet writes none of it).
+        let named = GuestRange { base: addr, len: u64::from(size).min(rdna::translate::lodfeed::GAME_BYTES) };
+        let refused = |why: &'static str| {
+            if named.len != 0 {
+                self.unrecorded(named, why);
+            }
+            Err(why)
+        };
+        // PAL defines GET_LOD_STATS in the ME (graphics engine) packet header only; the MEC (compute) header has no such packet.
+        if !self.gfx {
+            lod::taint(lod::packet_name::AFTER_REFUSED);
+            return refused(lod::packet_name::NOT_GRAPHICS_QUEUE);
+        }
+        let plan = match lod::plan_process_packet(addr, size, flags, self.slot, &|q| self.spine.done_value(q)) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return Ok(()),
+            Err(why) => return refused(why),
+        };
         let d = GuestRange { base: addr, len: rdna::translate::lodfeed::GAME_BYTES };
+        // A report that keeps the counters, over an interval that is tainted: nothing to write and nothing to reset. The game's range stays as it
+        // was and is on the books as not written, by the taint's name (the interval keeps the taint, `Interval::peek_for`).
+        if !plan.runs() {
+            return Err(self.unrecorded(d, plan.taints.first().copied().unwrap_or(lod::name::FLAGS)));
+        }
         let ring = self.shared.rings.get().map_or(0, |r| r.current().addr);
         let done = (|| {
             let b = self.locate(d)?;
@@ -2712,7 +2768,10 @@ impl super::lodfeed::LodSink for LiveQueue {
                     None => Ok(()),
                 }
             }
-            Err(n) => Err(self.unrecorded(d, n)),
+            Err(n) => {
+                lod::packet_refused();
+                Err(self.unrecorded(d, n))
+            }
         }
     }
 }
@@ -3748,6 +3807,9 @@ mod tests {
         /// The game's memory the device writes into (the window is imported in place), and how many submits it has run.
         mem: Mutex<Option<Arc<SparseHost>>>,
         ran: std::sync::atomic::AtomicUsize,
+        /// Whether the made-up device has the LOD feedback buffer and kernel (`CmdOps::lod_ready`): no test touches the process's real
+        /// device, whatever other tests of the process have started.
+        lod_feed: AtomicBool,
     }
 
     impl Backend for Fake {
@@ -3867,6 +3929,17 @@ mod tests {
         }
         fn fill_buffer(&self, cb: vk::CommandBuffer, _b: vk::Buffer, offset: u64, size: u64, v: u32) {
             self.0.lock().push((cb.as_raw(), format!("fill {offset:#x} {size} {v:#x}")));
+        }
+        fn lod_ready(&self) -> Result<(), &'static str> {
+            if self.1.lod_feed.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(super::super::lodfeed::name::UNAVAILABLE)
+            }
+        }
+        fn lod_record(&self, cb: vk::CommandBuffer, _dst: &BufRef, plan: &super::super::lodfeed::PacketPlan, _ring: u64, _detail: u32) -> Result<(), &'static str> {
+            self.0.lock().push((cb.as_raw(), format!("lod_stats write={}", plan.write)));
+            Ok(())
         }
     }
 
@@ -4166,24 +4239,61 @@ mod tests {
     // ---- the LOD_STATS packet (`lodfeed`): decided by its words, recorded only where the engine has its feedback buffer ----
 
     #[test]
-    fn live_lod_stats_packet_is_named_when_it_cannot_be_done_and_the_range_stays_unwritten() {
-        use super::super::lodfeed::{LodSink, name as lname};
+    fn live_lod_stats_packet_is_named_when_it_cannot_be_done_and_the_range_it_named_stays_unwritten() {
+        use super::super::lodfeed::{LodSink, name as lname, packet_name as pname};
         let r = Rig::new(true);
         let a = BASE + 0x1000;
-        // Words the source gives no meaning: named, nothing recorded and nothing on the books.
-        assert_eq!(r.queue.lod_stats(a, 0x1000, 0), Err(lname::FLAGS));
-        assert_eq!(r.queue.lod_stats(a + 4, 0x1000, 0x80000), Err(lname::BUFFER_UNALIGNED));
-        assert_eq!(r.queue.lod_stats(a, 0x100, 0x80000), Err(lname::BUFFER_TOO_SMALL));
+        // Words the source gives no meaning: named, nothing recorded, and the part of the game's buffer the packet named is on the books as
+        // not written (a read of it stops by name), up to the 0x840 bytes of entries.
+        assert_eq!(r.queue.lod_stats(a, 0x1000, 1), Err(lname::FLAGS), "a reserved bit has no meaning in any source");
+        assert!(r.queue.shared.words.covers(a + 0x40, 8) && r.queue.shared.words.covers(a + 0x838, 8));
+        assert_eq!(r.queue.lod_stats(a + 0x4004, 0x1000, 0x80000), Err(lname::BUFFER_UNALIGNED));
+        assert!(r.queue.shared.words.covers(a + 0x4004 + 0x40, 8));
+        // Too small: only the size it declared.
+        assert_eq!(r.queue.lod_stats(a + 0x8000, 0x100, 0x80000), Err(lname::BUFFER_TOO_SMALL));
+        assert!(r.queue.shared.words.covers(a + 0x8000 + 0xF8, 8));
+        assert!(!r.queue.shared.words.covers(a + 0x8000 + 0x100, 8));
+        // Size 0: nothing to book.
+        assert_eq!(r.queue.lod_stats(a + 0xC000, 0, 0x80000), Err(lname::BUFFER_TOO_SMALL));
+        assert!(!r.queue.shared.words.covers(a + 0xC000, 8));
+        // Must change nothing: no buffer names nothing and books nothing.
         assert_eq!(r.queue.lod_stats(0, 0x1000, 0), Ok(()));
-        assert!(!r.queue.shared.words.covers(a, 0x840));
+        assert!(!r.queue.shared.words.covers(0, 8));
         assert!(!r.queue.recording(), "no kernel was recorded");
+        // A queue that is not the graphics queue gets no answer (PAL has the packet in the ME header only), whatever the words say.
+        let other = LiveQueue {
+            shared: r.queue.shared.clone(),
+            spine: r.queue.spine.clone(),
+            slot: r.queue.slot,
+            gfx: false,
+            rec: r.queue.rec.clone(),
+            holes: r.queue.holes.clone(),
+            draw: r.queue.draw.clone(),
+            present: Mutex::new(super::super::livepresent::Presenter::new(Box::new(super::super::livepresent::VkPresentOps))),
+        };
+        let b = BASE + 0x20000;
+        assert_eq!(other.lod_stats(b, 0x1000, 0x80000), Err(pname::NOT_GRAPHICS_QUEUE));
+        assert!(r.queue.shared.words.covers(b + 0x40, 8));
+        assert_eq!(other.lod_stats(0, 0, 0), Ok(()));
+        assert!(!r.queue.recording());
         // A handled packet where the engine has no feedback buffer (no device here): named, and the game's range is on the books as not
-        // written, so a read of it is refused by name (never a zero).
-        if super::super::lodfeed::ready().is_err() {
-            assert_eq!(r.queue.lod_stats(a, 0x1000, 0x80000), Err(lname::UNAVAILABLE));
-            assert!(r.queue.shared.words.covers(a + 0x40, 8));
-            assert!(!r.queue.recording(), "nothing was recorded for it either");
+        // written, so a read of it is refused by name (never a zero). With a device the kernel is recorded for it.
+        let c = a + 0x6000;
+        r.fake.lod_feed.store(false, Ordering::SeqCst);
+        assert_eq!(r.queue.lod_stats(c, 0x1000, 0x80000), Err(lname::UNAVAILABLE));
+        assert!(r.queue.shared.words.covers(c + 0x40, 8));
+        assert!(!r.queue.recording(), "nothing was recorded for it either");
+        // With the feedback buffer and kernel (the made-up device has them): the kernel is in the stream, on the command buffer of the batch,
+        // and the packet's own range is the part the kernel writes (no refusal names it, so it is not on the books as unwritten).
+        r.fake.lod_feed.store(true, Ordering::SeqCst);
+        let d = a + 0x10000;
+        match r.queue.lod_stats(d, 0x1000, 0x80000) {
+            Ok(()) => {}
+            // (The process's interval is shared by the tests of the process, so the answer is Ok or a name of the lod_stats family.)
+            Err(why) => assert!(why.starts_with("lod_stats_"), "{why}"),
         }
+        assert!(r.queue.recording(), "the kernel is in the stream");
+        assert_eq!(r.log.lock().iter().filter(|(_, o)| o.starts_with("lod_stats")).count(), 1, "one kernel for the one packet");
     }
 
     // ---- P1..P7: seven recorded operations, in order, ahead of the label that follows them ----

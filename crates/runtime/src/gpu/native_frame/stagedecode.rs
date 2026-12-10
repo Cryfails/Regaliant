@@ -732,8 +732,6 @@ pub struct DeviceFacts {
     pub robust2_null: bool,
     pub subgroup_partitioned: bool,
     pub max_push: u32,
-    /// What the device offers the LOD feedback of the fixed layout, by stage kind (`lodfeed::offer`: reported features only).
-    pub lod: rdna::translate::lodfeed::LodOffer,
 }
 
 impl DeviceFacts {
@@ -748,7 +746,6 @@ impl DeviceFacts {
                 robust2_null: c.robust2_null,
                 subgroup_partitioned: crate::gpu::vk::subgroup_partitioned(),
                 max_push: c.max_push,
-                lod: super::lodfeed::device_offer(),
             },
             None => DeviceFacts::default(),
         }
@@ -1393,6 +1390,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         out_semantics: Vec::new(),
         lane_identity: false,
         lane_pad: false,
+        stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
@@ -1571,6 +1569,12 @@ pub fn take_type_dim() -> Vec<String> {
     v.into_iter().map(|(k, n)| format!("{k} n={n}")).collect()
 }
 
+/// The spec the plain decode translates under: the plain form has the old core's LOD binding where `lod_stats` is set, and the feedback of the
+/// fixed layout is the stored translation's (`lodfeed`), so the plain translation here is made without it. The spec as given is kept for the key.
+pub(super) fn plain_spec(spec: &Spec) -> Spec {
+    if spec.lod_stats { Spec { lod_stats: false, lod_lean: false, ..spec.clone() } } else { spec.clone() }
+}
+
 /// Whether the stage's translation in the store has the refusal ring the slice check writes to (`translate::slice_ring`): the stage
 /// is of the fixed layout (the spec says so, or this process reads and builds a store of bindless programs, whose records are all of
 /// it: `tool::set_bindless_records`, decided by the store's folder name) and is not batched. One relaxed atomic load.
@@ -1648,10 +1652,19 @@ pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, transl
     Ok(())
 }
 
+/// Whether a stage is translated with the LOD feedback (`Spec::lod_stats`) under these modes: the stored form is the fixed layout, the code
+/// has a sampling form the feedback counts, and the modes' offer (`Modes::lod_offer`, from the device's report and in the store key) offers
+/// the stage kind. The one decision of the draw stages' decode (`stage_pre`, with the modes of the device) and of the store tool
+/// (`one_form_recorded_spec`, with the modes it is given), so a program's key and its live module agree on every device. Never asks the
+/// process's Vulkan context. A few bool tests and a scan of the stage's instructions, once per stage decode.
+pub(crate) fn lod_stats_under(modes: &crate::gpu::offer_modes::Modes, fixed_form: bool, code: &[rdna::Inst], stage: translate::Stage) -> bool {
+    super::lodfeed::stage_wants(&modes.lod_offer(), fixed_form, code, stage)
+}
+
 /// The one form of a recorded stage's spec (the store tool's canonical program, `store::tool::canonical_program`): what `stage` gives a
 /// bound stage under the one form, made from the stage's code alone (the plan and the sampling instructions give the image facts,
 /// as `NativeStages::plan` does). The vertex stage writes its clip distances; the images are as `one_form_images` has them.
-pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool) -> Result<(), String> {
+pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool, modes: &crate::gpu::offer_modes::Modes) -> Result<(), String> {
     let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
     let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false);
     if !plan.errors.is_empty() {
@@ -1685,8 +1698,8 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     }
     spec.addresses = addressable(&plan);
     let ring = store_ring(spec);
-    // The LOD feedback: as the decode of a draw's stage gives it (`stage_pre`), from the same device offer.
-    (spec.lod_stats, spec.lod_lean) = (super::lodfeed::stage_wants(&DeviceFacts::of_device().lod, ring, &insts, spec.stage), false);
+    // The LOD feedback: as the decode of a draw's stage gives it (`stage_pre`), from the offer of the same modes (`lod_stats_under`).
+    (spec.lod_stats, spec.lod_lean) = (lod_stats_under(modes, ring, &insts, spec.stage), false);
     one_form_images(&mut spec.resources, &images, compared, ring).map_err(str::to_string)
 }
 
@@ -1877,6 +1890,11 @@ impl NativeStages {
     /// The pixel stage's spec from the registers. A pixel input or an MRT the registers give in a form the cited
     /// sources do not define is refused.
     fn pixel_spec(&self, regs: &Regs) -> Result<Spec, Refuse> {
+        self.pixel_spec_with(regs, crate::gpu::offer_modes::current())
+    }
+
+    /// `pixel_spec` under the modes of a device (the device's: `offer_modes::current`; a test's: a made-up report's).
+    pub(crate) fn pixel_spec_with(&self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes) -> Result<Spec, Refuse> {
         let ctx = |a: u32| targets::ctx(regs, a);
         let rsrc2 = sh(regs, PS_RSRC2);
         let in_control = ctx(SPI_PS_IN_CONTROL);
@@ -1931,6 +1949,10 @@ impl NativeStages {
         }
         spec.early_tests = ctx(DB_SHADER_CONTROL) & (1 << 12) != 0;
         spec.early_ok = early_ok(&ctx);
+        // The stencil export (DB_SHADER_CONTROL bits 1 and 2) is kept or dropped by what the device offers, never by the draw's state: one module per
+        // program on a device, and the store build (`store::tool::canonical_program`) makes the same decision from the program's own header.
+        // A draw that consumes the exported reference runs or is refused by name in `targets::decode` (`stencil_export_unsupported`, `stencil_export_replace_opval`).
+        spec.stencil_dropped = modes.drops_stencil_export(ctx(DB_SHADER_CONTROL));
         Ok(spec)
     }
 
@@ -1958,8 +1980,9 @@ impl NativeStages {
             _ => one_form_mrt(&mut spec.mrt, &code.insts),
         }
         let ring = store_ring(&spec);
-        // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the device that offers it (the store tool's spec says the same).
-        spec.lod_stats = super::lodfeed::stage_wants(&self.device.lod, ring, &code.insts, spec.stage);
+        // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the offer of the engine's modes (the store tool's spec
+        // says the same: one function, `lod_stats_under`).
+        spec.lod_stats = lod_stats_under(crate::gpu::offer_modes::current(), ring, &code.insts, spec.stage);
         one_form_images(&mut spec.resources, &planned.images, planned.compared, ring).map_err(failed)?;
         Ok(Pre { code, planned, spec, facts })
     }
@@ -2212,7 +2235,7 @@ impl NativeStages {
         }
         // The decode is the plain form, which has the old core's LOD binding where `lod_stats` is set: the feedback of the fixed layout is the
         // stored translation's (`lodfeed`), so the plain translation here is made without it. The spec as given is kept for the key.
-        let plain = if spec.lod_stats { Spec { lod_stats: false, lod_lean: false, ..spec.clone() } } else { spec.clone() };
+        let plain = plain_spec(&spec);
         let out = translate::translate(&code.insts, plan, &plain).map_err(|e| {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
@@ -2229,6 +2252,14 @@ impl NativeStages {
             }
             failed("translate_failed")
         })?;
+        // The module's declarations against what the device offers (`Offer::module_missing`): a stage that needs a capability, a
+        // subgroup operation or a subgroup stage the device does not offer is refused by that name. Once per translation.
+        if let Some(refused) = crate::gpu::offer::current().and_then(|o| offer_refusal(o, &out.spirv)) {
+            return Err(refused);
+        }
+        if let Some(name) = crate::gpu::offer::current().and_then(|o| o.stage_stores_refusal(spec.stage == StageKind::Vertex, spec.stage == StageKind::Fragment, plan.resources.iter().any(|r| r.written))) {
+            return Err(failed(name));
+        }
         let plan_key = code.hash ^ u64::from(spec.user_sgprs) << 48 ^ u64::from(spec.user_base) << 56;
         let made = Arc::new(translated(&code.insts, out, plan, plan_key, spec_hash, spec));
         self.translations.entry((code.hash, spec_hash)).or_default().push(made.clone());
@@ -2512,6 +2543,25 @@ fn sh(regs: &Regs, i: u32) -> u32 {
     regs.sh.get(i as usize).copied().unwrap_or(0)
 }
 
+/// The stage refusal of a module the device does not offer something for (`Offer::module_missing`): `stage_prepare_failed` with the
+/// stable name and, for a capability or subgroup operation, what is missing: `capability_not_offered(StencilExportEXT)`.
+fn offer_refusal(offer: &crate::gpu::offer::Offer, spirv: &[u32]) -> Option<Refuse> {
+    offer.module_missing(spirv).map(|m| failed(missing_detail(&m)))
+}
+
+/// `name(what)` of a `Missing` as a static string: one string for each distinct pair (the capabilities and subgroup operations of
+/// `offer.rs`'s tables, a few dozen at most), made on the first refusal of it and kept.
+fn missing_detail(m: &crate::gpu::offer::Missing) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<(&'static str, &'static str, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, _, text)) = names.iter().find(|(n, w, _)| *n == m.name && *w == m.what) {
+        return text;
+    }
+    let text: &'static str = Box::leak(format!("{}({})", m.name, m.what).into_boxed_str());
+    names.push((m.name, m.what, text));
+    text
+}
+
 /// Whether the draw's state lets the depth and stencil tests run before a pixel program that writes no memory
 /// (`Spec::early_ok`): it exports no depth, stencil or coverage (`DB_SHADER_CONTROL` bits 0 to 2 and 7 to 8), and it
 /// cannot kill (`KILL_ENABLE` clear, no `ALPHA_TO_MASK_ENABLE`) or the draw writes neither depth nor stencil.
@@ -2531,6 +2581,42 @@ const _: NumClass = NumClass::Float;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plain decode makes the stage without the LOD feedback, which is the stored fixed layout's: a spec with `lod_stats` set is translated
+    /// by the decode without it, so the old core's `LodStats` binding (`draw.rs` names it unsupported) is never reached from the native path;
+    /// a spec without it is unchanged.
+    #[test]
+    fn the_plain_decode_has_no_lod_binding() {
+        use translate::BindingKind;
+        // `image_sample v[4:7], v[0:1], s[0:7], s[8:11] dmask 0xf dim 2D; s_endpgm`: counted by the old core's form, not by the plain decode.
+        let op = rdna::tables::MIMG.iter().find(|(_, x)| x.split('/').next() == Some("image_sample")).unwrap().0 as u32;
+        let code = rdna::decode_program(&[(0x3C << 26) | (op << 18) | (0xF << 8) | (1 << 3), 4 << 8 | 2 << 21, 0xBF81_0000]).unwrap();
+        let plan = rdna::analysis::analyze(&code, 24, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let mut spec = common_spec_of(&DeviceFacts::default(), StageKind::Fragment);
+        spec.user_sgprs = 24;
+        spec.resources = plan
+            .resources
+            .iter()
+            .map(|r| match r.kind {
+                rdna::analysis::ResKind::Image => translate::ResSpec::Image { dim: translate::ImageDim::D2, class: translate::NumClass::Float, depth: false },
+                rdna::analysis::ResKind::Sampler => translate::ResSpec::Sampler,
+                _ => translate::ResSpec::Buffer { format: 0, dst_sel: 0 },
+            })
+            .collect();
+        assert_eq!(plain_spec(&spec), spec, "no feedback asked: the spec is as it was");
+        let has = |s: &Spec| translate::translate(&code, &plan, s).map(|o| o.bindings.iter().any(|b| matches!(b.kind, BindingKind::LodStats)));
+        assert_eq!(has(&spec), Ok(false));
+        let mut counted = spec.clone();
+        counted.lod_stats = true;
+        counted.lod_lean = true;
+        let plain = plain_spec(&counted);
+        assert!(!plain.lod_stats && !plain.lod_lean);
+        assert_eq!(plain, spec, "nothing else of the spec changes");
+        assert_eq!(has(&plain), Ok(false));
+        // (The spec as given, with the feedback, is the old core's form: it has the binding, which is why the decode never translates it.)
+        assert_eq!(has(&counted), Ok(true));
+    }
 
     /// The rings a draw binds an arena run for are those of the stored translation (`store_form_bindless`): the fixed layout, which the decode
     /// never says itself (`Spec::bindless` false), and never a batched stage. A global pointer needs the ring when the analysis proves no
@@ -2674,10 +2760,102 @@ mod tests {
         spec.marks_part = true;
         spec.marks_held = true;
         assert!(spec.has_marks());
-        one_form_recorded_spec(&[0xbf81_0000], &mut spec, true).unwrap();
+        one_form_recorded_spec(&[0xbf81_0000], &mut spec, true, &crate::gpu::offer_modes::Modes::NONE).unwrap();
         assert!(!spec.has_marks());
         // And the bindless refusal that followed from them is gone: a spec as clear_marks leaves it has none.
         assert!(!common_spec_of(&DeviceFacts::default(), StageKind::Fragment).has_marks());
+    }
+
+    /// Instructions of a program that samples with an explicit-LOD form (`image_sample_l`, `image_sample_lz`) and stores the result: a form the
+    /// LOD feedback counts in every stage kind.
+    fn lod_sampling_insts(form: &str) -> Vec<rdna::Inst> {
+        let op = rdna::tables::MIMG.iter().find(|(_, n)| n.split('/').next() == Some(form)).unwrap().0 as u32;
+        rdna::decode_program(&[(0x3C << 26) | (op << 18) | (0xF << 8) | (1 << 3), 4 << 8 | 2 << 21, 0xBF81_0000]).unwrap()
+    }
+
+    /// The modes of a made-up device report, a made-up change of it applied first.
+    fn modes_of(change: &dyn Fn(&mut crate::gpu::offer::Report)) -> crate::gpu::offer_modes::Modes {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report = Report::everything();
+        change(&mut report);
+        crate::gpu::offer_modes::modes(&Offer::from_report(report), &crate::gpu::spirv_code::FloatFacts::NONE)
+    }
+
+    /// Row fl3lodcs3 (the draw stages' LOD feedback): a stage is translated with the feedback only where the modes' offer, which is made from a
+    /// device report, offers its stage kind, in the fixed layout, for code with a handled sampling form. Two made-up reports (everything, nothing)
+    /// and each fact the offer rests on taken away from the first give the matching answer for every stage kind; the modes of no device (the default,
+    /// what a test process without a device holds) keep the translation the stage always had (feedback off); another form, a stage that does not
+    /// sample and a stage not of the fixed layout never get it, on any report.
+    #[test]
+    fn the_draw_stages_lod_feedback_follows_the_offer_of_the_modes_alone() {
+        use crate::gpu::offer::Report;
+        use ash::vk::{ShaderStageFlags as S, SubgroupFeatureFlags as F};
+        let kinds = [StageKind::Vertex, StageKind::Fragment, StageKind::Compute];
+        let all = modes_of(&|_| {});
+        let none = modes_of(&|r| *r = Report::nothing());
+        for form in ["image_sample_l", "image_sample_lz"] {
+            let code = lod_sampling_insts(form);
+            for kind in kinds {
+                assert!(lod_stats_under(&all, true, &code, kind), "{form} {kind:?}: offered");
+                assert!(!lod_stats_under(&none, true, &code, kind), "{form} {kind:?}: not offered");
+                assert!(!lod_stats_under(&crate::gpu::offer_modes::Modes::NONE, true, &code, kind), "{form} {kind:?}: no device");
+                assert!(!lod_stats_under(&all, false, &code, kind), "{form} {kind:?}: not the fixed layout");
+                assert!(!lod_stats_under(&all, true, &rdna::decode_program(&[0xBF81_0000]).unwrap(), kind), "{form} {kind:?}: no sample");
+            }
+        }
+        // Each fact the offer rests on, taken away from the report that offers everything, takes the stage kinds it decides and no other.
+        let take = |f: &dyn Fn(&mut Report)| {
+            let m = modes_of(f);
+            let code = lod_sampling_insts("image_sample_l");
+            kinds.map(|k| lod_stats_under(&m, true, &code, k))
+        };
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !F::BALLOT), [false; 3]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !F::ARITHMETIC), [false; 3]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !F::BASIC), [false; 3]);
+        assert_eq!(take(&|r| r.features.shader_int64 = false), [false; 3]);
+        assert_eq!(take(&|r| r.features.buffer_device_address = false), [false; 3]);
+        assert_eq!(take(&|r| r.features.vertex_pipeline_stores_and_atomics = false), [false, true, true]);
+        assert_eq!(take(&|r| r.features.fragment_stores_and_atomics = false), [true, false, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !S::VERTEX), [false, true, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !S::FRAGMENT), [true, false, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !S::COMPUTE), [true, true, false]);
+        assert_eq!(take(&|_| {}), [true; 3]);
+        // The decision is the one of the offer the modes hold: for every offer of the three stage kinds the answer is that bit.
+        let code = lod_sampling_insts("image_sample_lz");
+        for bits in 0..8u32 {
+            let lod = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+            let m = crate::gpu::offer_modes::Modes { lod, ..all };
+            assert_eq!(kinds.map(|k| lod_stats_under(&m, true, &code, k)), lod, "{bits}");
+        }
+        // Every sample form the feedback has a rule for (`lodfeed::lod_use`: a gradient, a compare, a gather) is translated with it where the offer
+        // is made; a form that reads no texel (`image_get_lod`) is no feedback on any report.
+        for form in ["image_sample_d", "image_sample_c", "image_gather4"] {
+            let counted = lod_sampling_insts(form);
+            assert!(lod_stats_under(&all, true, &counted, StageKind::Fragment), "{form}");
+            assert!(!lod_stats_under(&none, true, &counted, StageKind::Fragment), "{form}: not offered");
+        }
+        let reads_no_texel = lod_sampling_insts("image_get_lod");
+        for kind in kinds {
+            assert!(!lod_stats_under(&all, true, &reads_no_texel, kind), "image_get_lod {kind:?}");
+        }
+    }
+
+    /// Row fl3lodcs3 (the store tool and the stage decode agree): `DeviceFacts` carries no LOD offer, and no LOD decision of the decode reads the
+    /// process's device (its Vulkan context, a device report, `DeviceFacts::of_device`): the stage decode takes the offer from
+    /// `offer_modes::current()` and the store tool from the modes it is given, both through `lod_stats_under`.
+    #[test]
+    fn no_lod_decision_of_the_stage_decode_reads_the_process_device() {
+        let production = include_str!("stagedecode.rs").split("mod tests {").next().unwrap().to_string();
+        let code: String = production.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        for needle in [["device", ".lod"], ["of_device()", ".lod"], ["lod: super::lodfeed", "::device_offer"], ["device_", "report"]] {
+            let n = needle.concat();
+            assert!(!code.contains(&n), "the stage decode uses {n}");
+        }
+        assert_eq!(code.matches("lod_stats_under(").count(), 3, "the definition and the two calls (stage decode, one form of a recorded spec)");
+        assert!(code.contains("lod_stats_under(crate::gpu::offer_modes::current(), ring, &code.insts, spec.stage)"), "the stage decode");
+        assert!(code.contains("lod_stats_under(modes, ring, &insts, spec.stage)"), "the store tool's form");
+        let facts = code.split("pub struct DeviceFacts {").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(!facts.contains("lod"), "DeviceFacts has no LOD offer: {facts}");
     }
 
     #[test]
@@ -3220,12 +3398,220 @@ mod tests {
         regs.sh[compute::REG_RSRC2 as usize] = 17 << 1;
         assert_eq!(lane.dispatch_stage(&regs, &mem).err().map(|e| e.detail), Some("dispatch_user_sgprs"));
     }
+
+    /// The registers of a draw's stencil state: DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCIL_INFO and DB_DEPTH_VIEW.
+    fn stencil_regs(shader_control: u32, depth_control: u32, stencil_control: u32, stencil_info: u32, depth_view: u32) -> Regs {
+        // The values every saved command stream sends for the stage interface (the raster state and stage tables' `Only` values), then the
+        // registers the decision under test reads.
+        let mut regs = iface_baseline();
+        for (a, v) in [(0x2880C, shader_control), (0x28800, depth_control), (0x2842C, stencil_control), (0x28044, stencil_info), (0x28008, depth_view)] {
+            regs.ctx[((a - 0x28000) / 4) as usize] = v;
+        }
+        regs
+    }
+
+    /// The modes of a made-up device report that does or does not offer VK_EXT_shader_stencil_export (the rest as the report gives it).
+    fn modes_offering(stencil_export: bool) -> crate::gpu::offer_modes::Modes {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report = Report::everything();
+        if !stencil_export {
+            report.extensions.remove("VK_EXT_shader_stencil_export");
+        }
+        let float = crate::gpu::spirv_code::FloatFacts::NONE;
+        crate::gpu::offer_modes::modes(&Offer::from_report(report), &float)
+    }
+
+    /// The draw states the old rule tried: stencil test off, no plane, a compare that reads the reference, ALWAYS with every operation KEEP,
+    /// with an operation REPLACE (either face), and a read-only stencil view.
+    fn stencil_states() -> Vec<(u32, u32, u32, u32)> {
+        const PLANE: u32 = 1;
+        const ENABLE: u32 = 1;
+        const ALWAYS: u32 = ENABLE | 1 << 7 | 7 << 8 | 7 << 20;
+        const EQUAL: u32 = ENABLE | 1 << 7 | 2 << 8 | 7 << 20;
+        const REPLACE_TEST: u32 = 3 << 4;
+        const STENCIL_READ_ONLY: u32 = 1 << 25;
+        vec![
+            (0, 0, PLANE, 0),
+            (2 | 4, 0x321, PLANE, 0),
+            (EQUAL, 0, 0, 0),
+            (EQUAL, 0, PLANE, 0),
+            (ENABLE, 0, PLANE, 0),
+            (ALWAYS, 0, PLANE, 0),
+            (ALWAYS, REPLACE_TEST, PLANE, 0),
+            (ALWAYS, REPLACE_TEST << 12, PLANE, 0),
+            (ENABLE | 7 << 8 | 7 << 20, 0, PLANE, 0),
+            (ALWAYS, REPLACE_TEST, PLANE, STENCIL_READ_ONLY),
+            (EQUAL, REPLACE_TEST, PLANE, STENCIL_READ_ONLY),
+        ]
+    }
+
+    /// The stencil export is kept or dropped by the device's offer alone: where the registers say the program exports a stencil value
+    /// (bit 1, bit 2 or both of DB_SHADER_CONTROL) the spec drops it on a device that does not offer it and keeps it on one that does, in
+    /// every draw state alike (the state that used to decide it no longer does); a program with no export has the same spec, words and
+    /// hash on both devices and in every state. Every value of the two bits and of the bits around them.
+    #[test]
+    fn the_stencil_export_is_kept_or_dropped_by_the_device_offer_not_the_draw() {
+        let stages = NativeStages::with_device(false, DeviceFacts::default());
+        let (offered, withheld) = (modes_offering(true), modes_offering(false));
+        let hash = |s: &Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        for dsc in [2u32, 4, 6, 2 | 1, 4 | 1 << 6, 6 | 1 | 1 << 6 | 1 << 12, 2 | 1 << 12, 6 | 1 << 12] {
+            let mut first: Option<(Spec, Spec)> = None;
+            for (dctl, sctl, info, view) in stencil_states() {
+                let regs = stencil_regs(dsc, dctl, sctl, info, view);
+                let (kept, dropped) = (stages.pixel_spec_with(&regs, &offered).unwrap(), stages.pixel_spec_with(&regs, &withheld).unwrap());
+                assert!(!kept.stencil_dropped && dropped.stencil_dropped, "dsc {dsc:#x} dctl {dctl:#x} sctl {sctl:#x} info {info} view {view:#x}");
+                // Only the bit differs, so the words and the hash differ on the device that drops it, and the early-test fields are the registers'.
+                let (mut a, b) = (kept.clone(), dropped.clone());
+                a.stencil_dropped = true;
+                assert_eq!(a, b);
+                assert_ne!((kept.to_words(), hash(&kept)), (dropped.to_words(), hash(&dropped)));
+                assert_eq!(kept.early_tests, dsc & (1 << 12) != 0);
+                assert_eq!(dropped.early_tests, kept.early_tests);
+                // One spec per device whatever the draw states.
+                match &first {
+                    None => first = Some((kept, dropped)),
+                    Some((k, d)) => assert_eq!((&kept.to_words(), &dropped.to_words()), (&k.to_words(), &d.to_words()), "dsc {dsc:#x}: the draw state changed the spec"),
+                }
+            }
+        }
+        // No stencil export in the registers (bits 1 and 2 clear: nothing, depth only, mask and kill bits): the same spec on both devices
+        // and in every state, with the words and hash it always had.
+        for dsc in [0u32, 1, 1 << 6, 1 << 7 | 1 << 8, 1 << 12, 0x10, 0x50, 0x810, 0x1410, 0x2_0600] {
+            let mut first: Option<Spec> = None;
+            for (dctl, sctl, info, view) in stencil_states() {
+                let regs = stencil_regs(dsc, dctl, sctl, info, view);
+                let (mut kept, mut dropped) = (stages.pixel_spec_with(&regs, &offered).unwrap(), stages.pixel_spec_with(&regs, &withheld).unwrap());
+                assert!(!kept.stencil_dropped && !dropped.stencil_dropped, "dsc {dsc:#x}");
+                // (`early_ok` is the draw's own state: whether it writes depth or stencil. It is what it was and is not the decision under test.)
+                (kept.early_ok, dropped.early_ok) = (false, false);
+                assert_eq!((&kept, kept.to_words(), hash(&kept)), (&dropped, dropped.to_words(), hash(&dropped)));
+                match &first {
+                    None => first = Some(kept),
+                    Some(k) => assert_eq!((&kept, kept.to_words(), hash(&kept)), (k, k.to_words(), hash(k)), "dsc {dsc:#x}"),
+                }
+            }
+        }
+        // No device (the modes of no device): nothing is dropped, the program is translated as it writes it.
+        let none = stages.pixel_spec_with(&stencil_regs(6, 0, 0, 1, 0), &crate::gpu::offer_modes::Modes::NONE).unwrap();
+        assert!(!none.stencil_dropped);
+    }
+
+    /// The module form per device, from the live decode: a program with a Z export of depth, stencil and mask has the export in its module
+    /// on a made-up device that offers VK_EXT_shader_stencil_export and none on one that does not, the same module for every draw state;
+    /// the device that does not offer it never refuses the module for the capability (it declares none), and the module with the export is
+    /// the one it refuses by name; a program with no stencil export is the same module on both devices. (The draw that consumes the exported
+    /// reference is refused by `targets::decode`, tested there.)
+    #[test]
+    fn a_program_has_one_module_per_device() {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report_without = Report::everything();
+        report_without.extensions.remove("VK_EXT_shader_stencil_export");
+        let (offer_without, offer_with) = (Offer::from_report(report_without), Offer::from_report(Report::everything()));
+        let (offered, withheld) = (modes_offering(true), modes_offering(false));
+        let stages = NativeStages::with_device(false, DeviceFacts::default());
+        let module = |words: &[u32], regs: &Regs, modes: &crate::gpu::offer_modes::Modes| {
+            let code = rdna::decode_program(words).unwrap();
+            let plan = rdna::analysis::analyze(&code, 0, 0);
+            let spec = stages.pixel_spec_with(regs, modes).unwrap();
+            translate::translate(&code, &plan, &spec).unwrap().spirv
+        };
+        // A pixel program: one Z export of depth, stencil and mask (`export done vm target 8 en 0x7`), then s_endpgm.
+        let z_export = [0xF800_0000 | (8 << 4) | 0x7 | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        const PLANE: u32 = 1;
+        let mut forms: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
+        for (dctl, sctl, info, view) in stencil_states() {
+            let regs = stencil_regs(6, dctl, sctl, info, view);
+            let (kept, dropped) = (module(&z_export, &regs, &offered), module(&z_export, &regs, &withheld));
+            assert_ne!(kept, dropped);
+            // The device that offers the extension takes the module with the export; the one that does not takes the other: no refusal either way.
+            assert_eq!(offer_refusal(&offer_with, &kept), None);
+            assert_eq!(offer_refusal(&offer_without, &dropped), None);
+            // The module with the export is the one a device without the extension would refuse by name (so it is never made for it).
+            let refused = offer_refusal(&offer_without, &kept).expect("refused");
+            assert_eq!((refused.name, refused.detail, refused.addr), (refusal::STAGE_PREPARE_FAILED, "capability_not_offered(StencilExportEXT)", None));
+            forms.push((kept, dropped));
+        }
+        assert!(forms.windows(2).all(|w| w[0] == w[1]), "one module form per device, whatever the draw state");
+        // A program with no stencil export (depth and mask only): the same module on both devices and in every state.
+        let depth_mask = [0xF800_0000 | (8 << 4) | 0x5 | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let plain = module(&depth_mask, &stencil_regs(0, 0, 0, PLANE, 0), &offered);
+        for (dctl, sctl, info, view) in stencil_states() {
+            let regs = stencil_regs(0, dctl, sctl, info, view);
+            assert!(module(&depth_mask, &regs, &offered) == plain && module(&depth_mask, &regs, &withheld) == plain);
+        }
+        assert_eq!(offer_refusal(&offer_without, &plain), None);
+        // A module with no capability the device lacks is not refused, and the name text is one string for each pair.
+        let missing = crate::gpu::offer::Missing { name: crate::gpu::offer::Missing::CAPABILITY, what: "StencilExportEXT" };
+        assert!(std::ptr::eq(missing_detail(&missing), missing_detail(&missing)));
+        let sub = crate::gpu::offer::Missing { name: crate::gpu::offer::Missing::SUBGROUP_OPERATION, what: "GroupNonUniformBallot" };
+        assert_eq!(missing_detail(&sub), "subgroup_operation_not_offered(GroupNonUniformBallot)");
+    }
+
+    /// The test value export alone (DB_SHADER_CONTROL bit 1) in both Z export formats (plain with depth, stencil and mask; compressed with
+    /// stencil and mask): on a made-up device that offers VK_EXT_shader_stencil_export the module writes `FragStencilRefEXT` and the device takes
+    /// it, on one that does not the module has none; the op value export (bit 2) alone or with bit 1 gives the same spec words and module
+    /// (one module per program, the key changes only with the module), and a program with no Z export is the same module on both.
+    #[test]
+    fn the_test_value_export_alone_writes_the_stencil_reference_in_both_export_formats() {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report_without = Report::everything();
+        report_without.extensions.remove("VK_EXT_shader_stencil_export");
+        let (offer_without, offer_with) = (Offer::from_report(report_without), Offer::from_report(Report::everything()));
+        let (offered, withheld) = (modes_offering(true), modes_offering(false));
+        let stages = NativeStages::with_device(false, DeviceFacts::default());
+        // OpDecorate (71) BuiltIn (11) FragStencilRefEXT (5014).
+        let writes_ref = |spirv: &[u32]| {
+            let mut i = 5;
+            let mut found = false;
+            while i < spirv.len() {
+                let (n, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xFFFF);
+                found |= op == 71 && n >= 4 && spirv[i + 2] == 11 && spirv[i + 3] == 5014;
+                i += n.max(1);
+            }
+            found
+        };
+        let build = |words: &[u32], regs: &Regs, modes: &crate::gpu::offer_modes::Modes| {
+            let code = rdna::decode_program(words).unwrap();
+            let plan = rdna::analysis::analyze(&code, 0, 0);
+            let mut spec = stages.pixel_spec_with(regs, modes).unwrap();
+            // (`early_ok` is the draw's own state, whether it writes depth or stencil: not the decision under test.)
+            spec.early_ok = false;
+            (translate::translate(&code, &plan, &spec).unwrap().spirv, spec.to_words())
+        };
+        let plain = [0xF800_0000 | (8 << 4) | 0x7 | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let compressed = [0xF800_0000 | (8 << 4) | 0xF | (1 << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        for (name, words) in [("plain", &plain[..]), ("compressed", &compressed[..])] {
+            let (test_only, test_only_key) = build(words, &stencil_regs(2, 1 | 2 << 8, 0, 1, 0), &offered);
+            assert!(writes_ref(&test_only), "{name}: the module writes FragStencilRefEXT");
+            assert_eq!(offer_refusal(&offer_with, &test_only), None, "{name}");
+            // The device without the extension would refuse that module by name; its own module has no export and is not refused.
+            assert!(offer_refusal(&offer_without, &test_only).is_some(), "{name}");
+            let (dropped, dropped_key) = build(words, &stencil_regs(2, 1 | 2 << 8, 0, 1, 0), &withheld);
+            assert!(!writes_ref(&dropped) && offer_refusal(&offer_without, &dropped).is_none(), "{name}");
+            assert_ne!(test_only_key, dropped_key);
+            // The module and the key are the program's: the same with the op value bit alone or with it, in every state of the draw.
+            for dsc in [2u32, 4, 6] {
+                for (dctl, sctl, info, view) in stencil_states() {
+                    let regs = stencil_regs(dsc, dctl, sctl, info, view);
+                    let (m, k) = build(words, &regs, &offered);
+                    assert!(writes_ref(&m), "{name} dsc {dsc:#x}");
+                    assert_eq!((&m, &k), (&test_only, &test_only_key), "{name} dsc {dsc:#x}");
+                    let (d, _) = build(words, &regs, &withheld);
+                    assert!(!writes_ref(&d), "{name} dsc {dsc:#x}");
+                }
+            }
+        }
+    }
 }
 
 /// The registers of a draw that sends the values every saved command stream sends for the stage interface: each `Only` field at its
 /// first value, every `Any` and `Gated` field zero, no pixel interpolants.
 #[cfg(test)]
-fn iface_baseline() -> Regs {
+pub(crate) fn iface_baseline() -> Regs {
     let mut regs = Regs::new();
     for f in FIELDS {
         if let Rule::Only(v) = f.rule {

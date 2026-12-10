@@ -1627,6 +1627,10 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
                     return Err(ds::refusal::BLEND_INTEGER);
                 }
             } else {
+                // Only a format whose features say it can blend (the device's report, not the format's class alone).
+                if !ds::blendable(slot.format) {
+                    return Err(ds::refusal::BLEND_FORMAT);
+                }
                 // A factor that reads the second source (`SRC1_*`) is served by the program's dual-source form (`form_need`).
                 blend.enable = true;
                 blend.color = (e.src_color, e.dst_color, e.color_op);
@@ -5259,7 +5263,7 @@ fn put_image_class(io: &StageIo, res: usize, raw: &[u32; 8], data: &mut [u32]) -
 /// The LOD feedback's info word of a bound T# (`lodfeed::tsharp_info`): written at `at` when the T# counts, and the taint (if any) noted for the interval
 /// the next LOD_STATS packet reports. A T# that does not count (word 5 bit 25, LOD_HDW_CNT_EN) costs one bit test.
 fn put_lod_info(io: &StageIo, res: usize, raw: &[u32; 8], at: usize, data: &mut [u32], stage: super::lodfeed::StageLod) -> Result<(), &'static str> {
-    if (raw[5] >> 25) & 1 == 0 {
+    if super::images::lod_counter(raw).is_none() {
         return Ok(());
     }
     let t = Tsharp::decode(raw);
@@ -5267,6 +5271,10 @@ fn put_lod_info(io: &StageIo, res: usize, raw: &[u32; 8], at: usize, data: &mut 
     let (info, why) = super::lodfeed::tsharp_info(&t, &form, stage);
     if let Some(why) = why {
         super::lodfeed::taint(why);
+    }
+    if stage == super::lodfeed::StageLod::On {
+        // The estimates this counted T# brings (`lod_stats_estimate:<form>`).
+        super::lodfeed::estimate(super::lodfeed::tsharp_labels(&t, &form));
     }
     *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = info;
     Ok(())
@@ -5297,6 +5305,7 @@ fn put_lod_stage(io: &StageIo, kind: tr::Stage, bindless: bool, data: &mut Vec<u
             }
             if let (Some(w), Some(dst)) = (lod::sampler_words(words), data.get_mut(io.res_info + tr::RES_INFO_DWORDS as usize * res..io.res_info + tr::RES_INFO_DWORDS as usize * res + 4)) {
                 dst.copy_from_slice(&w);
+                lod::estimate(lod::sampler_labels(&w));
             }
         }
     }
@@ -5304,7 +5313,7 @@ fn put_lod_stage(io: &StageIo, kind: tr::Stage, bindless: bool, data: &mut Vec<u
     for g in &io.gpu_res {
         let form = io.lod_forms.get(g.res).copied().unwrap_or_default();
         match g.kind {
-            resolve::Kind::Image if form.handled || form.refused.is_some() => lod::taint(if io.lod_on { lod::name::TSHARP_GPU_RESOLVED } else if offered { lod::name::FORM_NOT_FIXED } else { lod::name::SUBGROUP_NOT_OFFERED }),
+            resolve::Kind::Image if form.handled || form.labels != 0 => lod::taint(if io.lod_on { lod::name::TSHARP_GPU_RESOLVED } else if offered { lod::name::FORM_NOT_FIXED } else { lod::name::SUBGROUP_NOT_OFFERED }),
             resolve::Kind::Sampler if form.chain && io.lod_on => lod::taint(lod::name::SSHARP_GPU_RESOLVED),
             _ => {}
         }

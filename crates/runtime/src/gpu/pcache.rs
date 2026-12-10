@@ -1263,14 +1263,14 @@ fn discard_refused(p: &Path) {
     }
 }
 
-/// The code fingerprint of a pipeline made from translations: `fingerprint` of its parts, and
-/// whether its modules declare maximal reconvergence (`exec::module_code`, `vk::max_reconvergence`:
-/// binaries made without the declaration are not taken for modules with it, nor the other way).
+/// The code fingerprint of a pipeline made from translations: `fingerprint` of its parts and the digest of the modes its modules are
+/// declared with (`offer_modes::Modes`: maximal reconvergence, the float controls; `spirv_code::module_modes`): binaries made under other
+/// modes are not taken for modules declared with these.
+
 pub fn translated_fingerprint(parts: &[&[u32]]) -> u64 {
     let h = fingerprint(parts);
-    let h = if super::vk::max_reconvergence() { fingerprint(&[&[h as u32, (h >> 32) as u32], &[0x4d52_4331]]) } else { h };
-    // (`vk::nan_preserve`: modules declaring it are other code.)
-    if super::vk::nan_preserve() { fingerprint(&[&[h as u32, (h >> 32) as u32], &[0x4e50_5631, super::vk::nan_preserve_widths()]]) } else { h }
+    let d = super::offer_modes::current().digest_bits();
+    fingerprint(&[&[h as u32, (h >> 32) as u32], &[0x4d52_4331, d as u32, (d >> 32) as u32]])
 }
 
 /// A pipeline's code fingerprint (`create_with`): its stages' SPIR-V words
@@ -1555,11 +1555,13 @@ fn sim_refuse() -> bool {
     *ON.get_or_init(|| std::env::var("DS_SIM_PB_REFUSE").ok().as_deref() == Some("1"))
 }
 
-/// This device's name and pipeline cache id (`vk::init`): the store's binary mode is theirs.
+/// This device's shader binary id and pipeline cache id (`vk::init`; `offer::Offer::cache_identity`: the device's
+/// shaderBinaryUUID or "none", and its pipelineCacheUUID, the ids Vulkan gives a stored binary or cache data to be valid for): the
+/// store's binary mode is theirs, not the device's name or driver version.
 static IDENTITY: OnceLock<(String, String)> = OnceLock::new();
 
-pub fn set_identity(device: &str, cache_id: &str) {
-    let _ = IDENTITY.set((device.to_string(), cache_id.to_string()));
+pub fn set_identity(binary_id: &str, cache_id: &str) {
+    let _ = IDENTITY.set((binary_id.to_string(), cache_id.to_string()));
 }
 
 /// The store's pipeline-binary mode (`binaries-mode.txt` in the store, 2026-11-20): `binaries =
@@ -1571,11 +1573,12 @@ fn mode_file() -> Option<PathBuf> {
     DIR.get().map(|d| d.join("binaries-mode.txt"))
 }
 
-/// Why the store's binaries are off for this device and cache id (None: they are not).
-pub fn binaries_off_for(device: &str, cache_id: &str) -> Option<String> {
+/// Why the store's binaries are off for this shader binary id and cache id (None: they are not). A mode file an older build wrote
+/// (it named the device, not its ids) is not matched: the binaries are tried again, and turned off again by the same count.
+pub fn binaries_off_for(binary_id: &str, cache_id: &str) -> Option<String> {
     let t = std::fs::read_to_string(mode_file()?).ok()?;
     let get = |k: &str| t.lines().find_map(|l| l.split_once('=').filter(|(a, _)| a.trim() == k).map(|(_, b)| b.trim().to_string()));
-    (get("binaries").as_deref() == Some("off") && get("device").as_deref() == Some(device) && get("cache_id").as_deref() == Some(cache_id)).then(|| get("why").unwrap_or_default())
+    (get("binaries").as_deref() == Some("off") && get("shader_binary_uuid").as_deref() == Some(binary_id) && get("cache_id").as_deref() == Some(cache_id)).then(|| get("why").unwrap_or_default())
 }
 
 /// Writes the mode file: binaries off for this device and cache id, and why.
@@ -1584,7 +1587,7 @@ pub fn turn_binaries_off(why: &str) -> bool {
         return false;
     }
     let (Some(p), Some((dev, id))) = (mode_file(), IDENTITY.get()) else { return false };
-    let t = format!("# The pipeline store keeps cache data, not binaries, for this graphics card and driver (written by the game)\nbinaries = off\ndevice = {dev}\ncache_id = {id}\nwhy = {why}\n");
+    let t = format!("# The pipeline store keeps cache data, not binaries, for this device's shader binary and pipeline cache ids (written by the game)\nbinaries = off\nshader_binary_uuid = {dev}\ncache_id = {id}\nwhy = {why}\n");
     std::fs::write(p, t).is_ok()
 }
 

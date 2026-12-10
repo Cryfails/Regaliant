@@ -61,6 +61,7 @@ fn count(spirv: &[u32], opcode: u32) -> usize {
 }
 
 const OP_U_LESS_THAN: u32 = 176;
+const OP_SELECT: u32 = 169;
 
 #[test]
 fn a_partial_group_with_a_subgroup_operation_says_it_needs_the_padding_and_a_padded_one_is_proven() {
@@ -170,4 +171,60 @@ fn a_lane_read_of_an_absent_lane_is_masked_and_only_there() {
     let a = make(&inline, &spec([48, 1, 1], true, true));
     let b = make(&inline, &spec([64, 1, 1], true, true));
     assert_eq!(count(&a.spirv, OP_U_LESS_THAN), count(&b.spirv, OP_U_LESS_THAN) + 1, "only the entry EXEC compare");
+}
+
+/// The 32-bit constants of the module (OpConstant of a 32-bit integer or float: the words after the result id).
+fn u32_constants(spirv: &[u32]) -> Vec<u32> {
+    let (mut i, mut v) = (5, Vec::new());
+    while i < spirv.len() {
+        let wc = ((spirv[i] >> 16) as usize).max(1);
+        if spirv[i] & 0xFFFF == 43 && wc == 4 {
+            v.push(spirv[i + 3]);
+        }
+        i += wc;
+    }
+    v
+}
+
+/// `v_cmp_lt_f32 vcc, v0, v1; v_mov_b32 v0, vcc_lo; s_endpgm`: a lane mask read as a value, so the program runs in wave-mask mode.
+fn mask_value_words() -> Vec<u32> {
+    use crate::tables::*;
+    let find = |table: &[(u16, &str)], name: &str| table.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap().0 as u32;
+    vec![(0x3E << 25) | (find(VOPC, "v_cmp_lt_f32") << 17) | (1 << 9) | 256, (0x3F << 25) | (find(VOP1, "v_mov_b32") << 9) | 106, (0x17F << 23) | (1 << 16)]
+}
+
+/// The comment in `mem.rs` (the padded group's entry EXEC) says that in wave-mask mode the entry masks are the valid masks already, so a
+/// padded group needs no entry EXEC select there. Checked, for a partial group of a program that runs in wave-mask mode (a lane mask read
+/// as a value): with the flag on or off the entry EXEC is the mask of the group's own threads (ISA 3.12.1 Table 6: EXEC is the work-item
+/// valid mask: one bit per thread, low word up to 32, high word of wave64 past 32), the padded module has the declared local size of one
+/// row of whole subgroups, and it has no per-lane compare of the thread index against the thread count and no select of an entry EXEC
+/// bit beyond the unpadded module's (the one `mem::stage_inputs` adds outside wave-mask mode is skipped there).
+#[test]
+fn in_wave_mask_mode_the_entry_exec_masks_are_the_valid_masks_with_or_without_the_padding() {
+    for (threads, wave64) in [(1u32, false), (20, false), (31, false), (2, true), (33, true), (40, true), (63, true)] {
+        let local = [threads, 1, 1];
+        let off = make(&mask_value_words(), &spec(local, wave64, false));
+        let on = make(&mask_value_words(), &spec(local, wave64, true));
+        assert!(off.wave_masks && on.wave_masks, "{threads} wave64 {wave64}: wave-mask mode");
+        let rows = threads.next_multiple_of(32);
+        assert_eq!(local_size(&off.spirv), vec![threads, 1, 1]);
+        assert_eq!(local_size(&on.spirv), vec![rows, 1, 1]);
+        assert_eq!(on.group_padded_lanes, rows - threads);
+        for opcode in [OP_U_LESS_THAN, OP_SELECT] {
+            assert_eq!(count(&off.spirv, opcode), count(&on.spirv, opcode), "{threads} wave64 {wave64}: opcode {opcode}");
+        }
+        let lo = if threads >= 32 { u32::MAX } else { (1u32 << threads) - 1 };
+        let hi = if !wave64 || threads <= 32 { 0 } else { (1u32 << (threads - 32)) - 1 };
+        for m in [&off, &on] {
+            let k = u32_constants(&m.spirv);
+            assert!(k.contains(&lo) && k.contains(&hi), "{threads} wave64 {wave64}: {lo:#x} {hi:#x} in {k:x?}");
+        }
+    }
+    // Must change nothing: a group of whole subgroups (a full row) in wave-mask mode is the same module with the flag on.
+    for (threads, wave64) in [(32u32, false), (64, true)] {
+        let off = make(&mask_value_words(), &spec([threads, 1, 1], wave64, false));
+        let on = make(&mask_value_words(), &spec([threads, 1, 1], wave64, true));
+        assert!(off.wave_masks);
+        assert_eq!(off.spirv, on.spirv);
+    }
 }

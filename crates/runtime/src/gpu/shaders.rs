@@ -524,8 +524,6 @@ fn program_checked(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> {
     let last = insts.last().ok_or("empty program")?;
     let words = (last.pc / 4 + last.len as u32) as usize;
     let hash = hash_words(&code[..words.min(code.len())]);
-    note_per_lane(addr, &code[..words.min(code.len())], hash);
-    note_append(addr, &insts, hash);
     let insts = Arc::new(insts);
     map.insert(addr, Program { words, hash, insts: insts.clone() });
     Ok((insts, hash))
@@ -2675,7 +2673,7 @@ fn prepare_compute_r2<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepa
 
 /// The specialization of compute program `addr` (code hash `code_hash`)
 /// for its registers, before its resources (`prepare` adds them).
-fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64) -> Spec {
+fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, _code_hash: u64) -> Spec {
     let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
     let (ps_inputs, resources) = spec_vecs();
     let mut spec = Spec {
@@ -2725,6 +2723,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         out_semantics: Vec::new(),
         lane_identity: false,
         lane_pad: false,
+        stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
@@ -2740,7 +2739,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         pt_linear: false,
         outlier: None,
     };
-    apply_modes(&mut spec, code_hash);
+    apply_modes(&mut spec);
     // LOD statistics in rotation (`tune lod_cs` >= 2): a dispatch measures
     // only when prepared within `with_lod_stats` (`lodstats::rotate`);
     // batched dispatches keep them (their textures are not all known to the
@@ -2762,249 +2761,18 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
     spec
 }
 
-/// Compute programs translated per lane (`Spec::per_lane`), by FNV-1a of
-/// their words up to the first s_endpgm, each checked by reading its code:
-/// its cross-lane operations only scalarize per-lane work (FINDINGS.md
-/// 2026-10-13: their translations then take 128 registers instead of 168
-/// and run 35-40% faster); and whether its EXEC branches are decided per
-/// subgroup (`Spec::lane_votes`).
-const PER_LANE_PROGRAMS: &[(u64, &str, bool)] = &[
-    // Tiled lighting passes (~40k workgroups of one wave64): per-cluster
-    // light masks OR-reduced across the wave (DPP, v_permlanex16,
-    // v_readlane of lanes 31 and 63) and walked with s_ff1; light data read
-    // with scalar loads, per-lane tests inside.
-    (0xb65e_e39a_31c6_fa92, "tiled pass cs 0x10088ab600", false),
-    (0xbf04_60d4_7979_f8d3, "tiled pass cs 0x10088b8200", false),
-    // The froxel fog (the same light-mask walks, two waterfall loops, LDS
-    // slots per lane): per lane in half the time. Its light-mask unions
-    // enable all lanes and read the ones EXEC had masked off as zero; with
-    // EXEC branches decided per invocation such lanes had left the region
-    // and the reads found no value: a haze band along the right screen edge
-    // (the volume is 214 froxels wide in 27 groups of 8; lanes past it read
-    // no depth). Its EXEC branches are decided per 32-lane subgroup
-    // (`Spec::lane_votes`; the tiled passes' would cost them ~20%).
-    (0xcb83_739f_ea04_1817, "froxel fog cs 0x100892b200", true),
-    // Two more passes of the tiled kind in the deferred lighting batch (cs
-    // 0x1008a08e00, 0x1008a0f200 at InsideL Village and the swamp, lockstep
-    // until 2026-11-12 night): two cluster masks each OR-reduced across the
-    // wave (DPP rows, v_permlanex16, v_readlane of lanes 31 and 63) and
-    // walked with s_ff1, no LDS; their two first-lane reads take uniform
-    // values (an SGPR's reciprocal, a load at a fixed index). Per lane: the
-    // swamp x1.011, GPU busy 12.7 -> 11.7 ms a frame (FINDINGS.md).
-    (0x61c6_38df_4c69_edb5, "tiled pass cs 0x1008a08e00", false),
-    (0xa91a_ab21_188b_3a2a, "tiled pass cs 0x1008a0f200", false),
-];
-
-
-/// Compute programs translated without lockstep mode (`Spec::lockstep_off`),
-/// by FNV-1a of their words up to the first s_endpgm (as PER_LANE_PROGRAMS),
-/// each checked by reading its code (its divergent cross-lane reads are
-/// waterfall loops and OR-reduced light masks, its DPP within quads and
-/// rows, no LDS) and by shots of one view against lockstep (FINDINGS.md
-/// 2026-11-03 early morning).
-const NO_LOCKSTEP_PROGRAMS: &[(u64, &str)] = &[
-    // The GI probe update (from giupda; one 8x8 workgroup per probe tile):
-    // screen-space differences by DPP (quad_perm, row_ror), a waterfall
-    // loop of v_readfirstlane, the light-mask walk of the tiled passes.
-    // 881 -> 408-448 us a frame at 1-1's vista, on a compute queue beside
-    // the graphics work: frames level on the RTX 4090 (in-run A/B).
-    (0x7761_ec89_6045_ec47, "GI probe update cs 0x1008a05b00"),
-];
-
-/// Compute programs translated as subgroup waves (`Spec::sg_waves`), by
-/// FNV-1a of their words up to the first s_endpgm (as PER_LANE_PROGRAMS),
-/// each checked by reading its code: a wave of 32 lanes gives what one of
-/// 64 gives (its lane-0 elections, appends and reductions per wave, no lane
-/// index as data, no LDS), and by the interpreter check (`emucheck`).
-const SG_WAVE_PROGRAMS: &[(u64, &str)] = &[
-    // The GI sweep (giubertree_sweep; one wave64 per group, 64 entries):
-    // per-entry tests and loads, two OR reductions and an add reduction
-    // (DPP rows, v_permlanex16 and v_readlane of lanes 31 and 63), an
-    // append (a ballot tested by halves, v_bcnt, lane 0 elected by its
-    // compare's bit 0 and its result read from lane 0, v_mbcnt ranks), lane
-    // 0's atomic subtract of the overflow's sum. Its arrival spikes about
-    // halve (wave-mask mode ~6.3 ms an arrival; FINDINGS.md 2026-11-04
-    // morning, later).
-    (0xb406_602d_7ad8_fe58, "GI sweep cs 0x10089f3f00"),
-    // The GI reinsert (one wave64 per group of 64 entries): per-entry tests
-    // and loads, two appends of that form (halves tested by scalar
-    // compares, lane 0's atomic add or subtract of the count, its result
-    // read from lane 0, v_mbcnt ranks), per-lane atomic ands.
-    (0x7f89_1d6a_4856_4598, "GI reinsert cs 0x10089f4d00"),
-];
-
-/// A compute program's translation modes as this device takes them (`plain_modes`): per lane
-/// (with its lane votes), without lockstep, as subgroup waves, with per-subgroup appends. Also for
-/// the specs earlier sessions kept (`precompile::exact_work`): a preparation on a device whose modes
-/// changed then makes the variants its dispatches look up (the review of 2026-11-23 night).
-pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
+/// A compute program's translation modes on every device: the portable lane model, decided by the program's code alone (the
+/// translator's own rules). None per lane, none with lane votes, none without lockstep, none as subgroup waves, none with
+/// per-subgroup appends: those modes read lanes a subgroup has masked off and rely on its lanes coming back together, which no device
+/// report can promise (Vulkan leaves both to the driver), and no list of programs (by hash) or card decides them any more. Also for the
+/// specs earlier sessions kept (`precompile::exact_work`): a spec stored under other modes is made the portable one here, so the
+/// pipeline it names is the one a dispatch looks up.
+pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec) {
     spec.per_lane = false;
     spec.lane_votes = false;
-    if super::tune::per_lane() != 0 && per_lane_program(code_hash) && !plain_modes() {
-        let votes = lane_votes_program(code_hash);
-        spec.per_lane = super::tune::per_lane() == 1 || !votes;
-        spec.lane_votes = spec.per_lane && votes;
-    }
-    spec.lockstep_off = no_lockstep_program(code_hash) && !plain_modes();
-    spec.sg_waves = sg_wave_program(code_hash) && !plain_modes();
-    spec.sg_appends = append_program(code_hash) && !plain_modes();
-}
-
-/// Whether every compute program runs in the mode the translator picks from its code alone, the
-/// portable one: none translated per lane, without lockstep, as subgroup waves or with
-/// per-subgroup appends (the lists above and `append_program`). Those modes rely on how a subgroup
-/// treats lanes that are off (reads of them, votes) and on its lanes coming back together, which
-/// Vulkan leaves to the driver; they were checked on NVIDIA's RTX 40 series only. On an RTX 5090
-/// and an RTX 5080 players saw the tunnel at the game's start drawn black, the deferred lighting
-/// and the froxel fog (both in these modes) the likely part (issue #4, 2026-11-23): on a design
-/// they were not checked on (`vk::subgroup_modes_checked`: the RTX 50 series, AMD, Intel) the
-/// portable mode is the default since then. `DS_PLAIN_MODES=1` / `0` forces it on or off (an
-/// A/B: the stored specs are keyed with the modes, so their programs then compile at their first
-/// dispatch).
-fn plain_modes() -> bool {
-    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let forced = *FORCED.get_or_init(|| match std::env::var("DS_PLAIN_MODES").ok().as_deref() {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    });
-    forced.unwrap_or_else(|| !super::vk::subgroup_modes_checked())
-}
-
-/// Program hashes found in SG_WAVE_PROGRAMS.
-static SG_WAVE_HASHES: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
-
-fn sg_wave_program(code_hash: u64) -> bool {
-    code_hash != 0 && SG_WAVE_HASHES.iter().any(|h| h.load(std::sync::atomic::Ordering::Relaxed) == code_hash)
-}
-
-/// Program hashes found in NO_LOCKSTEP_PROGRAMS.
-static NO_LOCKSTEP_HASHES: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
-
-fn no_lockstep_program(code_hash: u64) -> bool {
-    code_hash != 0 && NO_LOCKSTEP_HASHES.iter().any(|h| h.load(std::sync::atomic::Ordering::Relaxed) == code_hash)
-}
-
-/// Program hashes (`hash_words`) found in PER_LANE_PROGRAMS (read without a
-/// lock by every compute preparation).
-static PER_LANE_HASHES: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
-
-fn per_lane_program(code_hash: u64) -> bool {
-    code_hash != 0 && PER_LANE_HASHES.iter().any(|h| h.load(std::sync::atomic::Ordering::Relaxed) == code_hash)
-}
-
-/// Program hashes of PER_LANE_PROGRAMS entries with subgroup-decided EXEC
-/// branches.
-static LANE_VOTE_HASHES: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
-
-fn lane_votes_program(code_hash: u64) -> bool {
-    code_hash != 0 && LANE_VOTE_HASHES.iter().any(|h| h.load(std::sync::atomic::Ordering::Relaxed) == code_hash)
-}
-
-/// FNV-1a of a program's bytes up to and including its first s_endpgm.
-fn program_id(words: &[u32]) -> u64 {
-    let n = words.iter().position(|&w| w == 0xBF81_0000).map_or(words.len(), |i| i + 1);
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &w in &words[..n] {
-        for b in w.to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    h
-}
-
-/// Hashes of programs with a wave-aggregated append (`translate::has_append`,
-/// noted at decode): their specs ask for appends done per subgroup
-/// (`Spec::sg_appends`; FINDINGS.md 2026-11-03 afternoon), which the
-/// translator takes when all of the program's are of that form. Other
-/// programs' specs and keys stay as they were.
-static APPEND_HASHES: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
-
-fn append_program(code_hash: u64) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    code_hash != 0 && sg_appends_wanted() && APPEND_HASHES.iter().take_while(|h| h.load(Relaxed) != 0).any(|h| h.load(Relaxed) == code_hash)
-}
-
-/// `DS_SG_APPENDS=0` (diagnosis, boot; a spec field, so translations are
-/// keyed apart): wave-aggregated appends translated in wave-mask mode as
-/// before 2026-11-03 (the mirror audit's lasting pages by store path).
-fn sg_appends_wanted() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !*OFF.get_or_init(|| std::env::var("DS_SG_APPENDS").ok().as_deref() == Some("0"))
-}
-
-fn note_append(addr: u64, insts: &[rdna::Inst], hash: u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if hash == 0 || append_program(hash) || !rdna::translate::has_append(insts) {
-        return;
-    }
-    for slot in &APPEND_HASHES {
-        match slot.compare_exchange(0, hash, Relaxed, Relaxed) {
-            Ok(_) => {
-                crate::info!("shader {addr:#x}: a wave-aggregated append (done per subgroup where the translator can)");
-                return;
-            }
-            Err(h) if h == hash => return,
-            Err(_) => {}
-        }
-    }
-}
-
-/// A program known by its code alone (the preparation's shader files, the learned store's kept
-/// code): noted in the program lists as the title's own loads note theirs (`program_checked`),
-/// so the specs made for it (per lane, subgroup waves, without lockstep, appends) are the ones
-/// its dispatches key. Until 2026-11-15 night the preparation's guesses for those programs (the
-/// fog scatter per lane, the GI reinsert as subgroup waves: the largest, 1-5 s compiles) never
-/// matched a dispatch.
-pub(crate) fn note_program(code: &[u32], insts: &[rdna::Inst], hash: u64) {
-    note_per_lane(0, code, hash);
-    note_append(0, insts, hash);
-}
-
-/// Notes a decoded program found in PER_LANE_PROGRAMS, NO_LOCKSTEP_PROGRAMS
-/// or SG_WAVE_PROGRAMS (by its hash).
-fn note_per_lane(addr: u64, words: &[u32], hash: u64) {
-    let id = program_id(words);
-    if let Some(&(_, what)) = SG_WAVE_PROGRAMS.iter().find(|p| p.0 == id) {
-        if !sg_wave_program(hash) {
-            for slot in &SG_WAVE_HASHES {
-                if slot.compare_exchange(0, hash, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
-                    crate::info!("shader {addr:#x}: translated as subgroup waves ({what})");
-                    break;
-                }
-            }
-        }
-    }
-    if let Some(&(_, what)) = NO_LOCKSTEP_PROGRAMS.iter().find(|p| p.0 == id) {
-        if !no_lockstep_program(hash) {
-            for slot in &NO_LOCKSTEP_HASHES {
-                if slot.compare_exchange(0, hash, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
-                    crate::info!("shader {addr:#x}: translated without lockstep ({what})");
-                    break;
-                }
-            }
-        }
-    }
-    let Some(&(_, what, votes)) = PER_LANE_PROGRAMS.iter().find(|p| p.0 == id) else { return };
-    if per_lane_program(hash) {
-        return;
-    }
-    // (The vote list first: a preparation that finds the program per lane
-    // finds its votes too.)
-    if votes {
-        for slot in &LANE_VOTE_HASHES {
-            if slot.compare_exchange(0, hash, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
-                break;
-            }
-        }
-    }
-    for slot in &PER_LANE_HASHES {
-        if slot.compare_exchange(0, hash, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
-            crate::info!("shader {addr:#x}: translated per lane ({what}{})", if votes { "; EXEC branches per subgroup" } else { "" });
-            return;
-        }
-    }
+    spec.lockstep_off = false;
+    spec.sg_waves = false;
+    spec.sg_appends = false;
 }
 
 /// User-data dword count of a graphics stage: RSRC2 USER_SGPR[5:1] and USER_SGPR_MSB[27].
@@ -3391,6 +3159,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         out_semantics: Vec::new(),
         lane_identity: false,
         lane_pad: false,
+        stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
@@ -3872,6 +3641,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst]) -> Spec {
         out_semantics: Vec::new(),
         lane_identity: false,
         lane_pad: false,
+        stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
@@ -4961,6 +4731,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         out_semantics: Vec::new(),
         lane_identity: false,
         lane_pad: false,
+        stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
@@ -5031,6 +4802,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         out_semantics: Vec::new(),
         lane_identity: false,
         lane_pad: false,
+        stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
@@ -5071,7 +4843,7 @@ pub(crate) fn dispatch_variants(spec: Spec) -> Vec<Spec> {
     }
 }
 
-pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3], wave64: bool, resources: Vec<ResSpec>, batched: bool) -> Spec {
+pub(crate) fn compute_spec(addr: u64, _code_hash: u64, rsrc2: u32, local: [u32; 3], wave64: bool, resources: Vec<ResSpec>, batched: bool) -> Spec {
     let mut spec = Spec {
         stage: Stage::Compute,
         user_sgprs: ((rsrc2 >> 1) & 0x1F).min(16) as u16,
@@ -5119,6 +4891,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         out_semantics: Vec::new(),
         lane_identity: false,
         lane_pad: false,
+        stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
@@ -5134,7 +4907,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         pt_linear: false,
         outlier: None,
     };
-    apply_modes(&mut spec, code_hash);
+    apply_modes(&mut spec);
     spec
 }
 /// R2 (`tune r2`): what `prepare` looks up per plan (its analysis, the

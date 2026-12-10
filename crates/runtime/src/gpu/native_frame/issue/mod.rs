@@ -16,6 +16,8 @@ pub mod barrier;
 pub mod gputime;
 pub mod report;
 pub mod sched;
+#[cfg(test)]
+mod sched_tests;
 pub mod seam;
 pub mod taint;
 
@@ -154,14 +156,19 @@ fn final_copy(w: &mut World, d: Display) -> Result<(Vec<u8>, bool), String> {
     };
     let bytes = 4 * d.width as u64 * d.height as u64;
     if let Some(s) = w.images.written(d.address) {
-        let layout = DisplayLayout::of(s.format);
+        // The same decision as the live present's (`offscreen::display_for`): the word decoded by field, the image's layout the word's.
         let fits = (s.extent.width, s.extent.height, s.extent.depth) == (d.width, d.height, 1);
-        if let (Some(l), true, true) = (layout, fits, offscreen::transfer_proven(d.format)) {
+        let layout = offscreen::display_for(d.format, s.format, &offscreen::PICTURE_SPACES);
+        if let (Ok(l), true) = (layout, fits) {
             let raw = w.rec.read_image(s.image, s.aspect, s.extent, bytes).map_err(|e| format!("display read back: {e}"))?;
             return Ok((offscreen::display_rgba8(l, &raw, d.width, d.height), true));
         }
-        // A surface written, but its format or size is not the display's, or the format word does not prove the transfer.
-        named(w, hole::DISPLAY_TRANSFER);
+        // A surface written, but its size is not the display's (the hole `display_transfer`), or a field of the format word is not defined
+        // for it or its image is not of the word's layout (the hole `display_transfer:<field>`).
+        match layout {
+            Err(f) => named(w, f.name()),
+            Ok(_) => named(w, hole::DISPLAY_TRANSFER),
+        }
     } else {
         // Nothing in the frame wrote the display buffer: its contents are not known to native.
         named(w, hole::READ_BEFORE_WRITE);

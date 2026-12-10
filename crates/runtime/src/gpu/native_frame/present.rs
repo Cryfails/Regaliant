@@ -56,12 +56,106 @@ pub(crate) struct Flip {
     pub width: u32,
     pub height: u32,
     pub format: u32,
+    /// The native image the live engine copied the display buffer into at this flip (`livepresent`), if it did.
+    pub ticket: Option<super::livepresent::Ticket>,
 }
 
 impl Flip {
     /// A display surface the clear can be sized to.
     pub(crate) fn sized(&self) -> bool {
-        (1..=MAX_SIDE).contains(&self.width) && (1..=MAX_SIDE).contains(&self.height)
+        self.refusal().is_none()
+    }
+
+    /// Why the worker shows nothing for this flip, by name; None: it has a display size it can show.
+    ///  - `Blank`: the port named no display buffer (no address, no size): the title's index -1 (`sceVideoOutSubmitFlip` of buffer -1, FACTS
+    ///    item 1: the game's helper at eboot+0x90a730 submits it with mode 1 and arg 0, then waits on `sceVideoOutIsFlipPending` and the
+    ///    vblank; its code does not itself say what the screen shows for it). With no proof that -1 means black, no black frame is made:
+    ///    nothing is presented, so the presentation engine keeps the last presented image (Vulkan, `vkQueuePresentKHR`: only an image
+    ///    queued for presentation is shown).
+    ///  - `Unsized`: a buffer with no width or no height.
+    ///  - `Oversized`: a side beyond `MAX_SIDE`.
+    pub(crate) fn refusal(&self) -> Option<Lost> {
+        if self.address == 0 && self.width == 0 && self.height == 0 {
+            Some(Lost::Blank)
+        } else if self.width == 0 || self.height == 0 {
+            Some(Lost::Unsized)
+        } else if self.width > MAX_SIDE || self.height > MAX_SIDE {
+            Some(Lost::Oversized)
+        } else {
+            None
+        }
+    }
+}
+
+/// A flip the display does not show, by name. Each has one cumulative counter (one relaxed add where the loss is known) and one token in
+/// the `NFRAME LIVE` row (`livepresent::row`). `Replaced`: a newer flip took its place in the latest-wins mailbox before the worker took it
+/// (a PC engine never lets the display stall the game's GPU reader).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lost {
+    Replaced,
+    Blank,
+    Unsized,
+    Oversized,
+}
+
+impl Lost {
+    pub(crate) const ALL: [Lost; 4] = [Lost::Replaced, Lost::Blank, Lost::Unsized, Lost::Oversized];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Lost::Replaced => super::livepresent::name::PRESENT_FLIP_REPLACED,
+            Lost::Blank => super::livepresent::name::PRESENT_FLIP_BLANK,
+            Lost::Unsized => super::livepresent::name::PRESENT_FLIP_UNSIZED,
+            Lost::Oversized => super::livepresent::name::PRESENT_FLIP_OVERSIZED,
+        }
+    }
+}
+
+static LOST: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// The kinds of lost flip the worker has already said so in the log for (one line each).
+static LOST_WARNED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Counts one flip lost to `kind`: one relaxed add.
+pub(crate) fn note_lost(kind: Lost) {
+    LOST[kind as usize].fetch_add(1, Relaxed);
+}
+
+/// The cumulative lost-flip counts, in `Lost::ALL` order.
+pub(crate) fn lost_counts() -> [u64; 4] {
+    std::array::from_fn(|i| LOST[i].load(Relaxed))
+}
+
+/// The row tokens of the lost-flip counts (names and order are append-only: lane T's scorer reads the names).
+pub(crate) fn lost_tokens(counts: [u64; 4]) -> String {
+    Lost::ALL.iter().zip(counts).map(|(k, n)| format!("{}={n}", k.name())).collect::<Vec<_>>().join(" ")
+}
+
+/// The worker's first look at a flip it took: a flip it cannot show (`Flip::refusal`) is counted dropped, named (`note_lost`) and logged once
+/// per kind. True: nothing is presented for it, the last picture stays. A flip with a showable size costs two compares and changes nothing.
+pub(crate) fn refuse_unshowable(flip: &Flip) -> bool {
+    match flip.refusal() {
+        Some(kind) => {
+            note_dropped();
+            note_lost(kind);
+            warn_lost_once(kind, flip);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Says once per kind (log) that the worker shows nothing for a flip of that kind.
+pub(crate) fn warn_lost_once(kind: Lost, flip: &Flip) {
+    let bit = 1u8 << kind as u8;
+    if LOST_WARNED.fetch_or(bit, Relaxed) & bit == 0 {
+        crate::warn!(
+            "native frame: flip {} is {}: display buffer {:#x} {}x{}; nothing is presented for it (the last picture stays)",
+            flip.ordinal,
+            kind.name(),
+            flip.address,
+            flip.width,
+            flip.height
+        );
     }
 }
 
@@ -101,7 +195,9 @@ impl Mailbox {
             if s.closed {
                 return None;
             }
+            let idle = std::time::Instant::now();
             self.cv.wait(&mut s);
+            super::flipstats::blocked_since(super::flipstats::SITE_PRESENT_MAILBOX_IDLE, idle);
         }
     }
 
@@ -331,11 +427,16 @@ impl PresentSink {
 
 impl FlipSink for PresentSink {
     fn flip(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32) {
+        self.flip_with(ordinal, address, width, height, format, None);
+    }
+
+    fn flip_with(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32, ticket: Option<super::livepresent::Ticket>) {
         note_flip();
-        let flip = Flip { ordinal, address, width, height, format };
+        let flip = Flip { ordinal, address, width, height, format, ticket };
         note_display_size(&flip);
         if self.mailbox.post(flip) {
             note_dropped();
+            note_lost(Lost::Replaced);
         }
     }
 }
@@ -348,7 +449,7 @@ mod tests {
     use super::*;
 
     // The window state is process-wide: tests that use it take this lock.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn colour_schedule_advances_and_repeats() {
@@ -480,7 +581,7 @@ mod tests {
     #[test]
     fn mailbox_is_latest_wins_and_closes_after_draining() {
         let mb = Mailbox::new();
-        let f = |n| Flip { ordinal: n, address: 0, width: 4, height: 4, format: 0 };
+        let f = |n| Flip { ordinal: n, address: 0, width: 4, height: 4, format: 0, ticket: None };
         assert!(!mb.post(f(1)));
         assert!(mb.post(f(2)));
         mb.close();
@@ -490,7 +591,7 @@ mod tests {
 
     #[test]
     fn display_size_limits() {
-        let f = |w, h| Flip { ordinal: 0, address: 0, width: w, height: h, format: 0 };
+        let f = |w, h| Flip { ordinal: 0, address: 0, width: w, height: h, format: 0, ticket: None };
         assert!(f(1920, 1080).sized());
         assert!(f(3840, 2160).sized());
         assert!(!f(0, 1080).sized());
@@ -552,4 +653,88 @@ mod tests {
         DISPLAY_SIZE.store(0, Relaxed);
         assert_eq!(area((3840, 2160)), None);
     }
+
+    fn at(address: u64, w: u32, h: u32) -> Flip {
+        Flip { ordinal: 7, address, width: w, height: h, format: 0, ticket: None }
+    }
+
+    #[test]
+    fn row_format_names_and_order_of_the_lost_flip_tokens() {
+        // The names and their order are append-only (lane T's scorer reads them): replaced, blank, unsized, oversized.
+        assert_eq!(
+            lost_tokens([1, 2, 3, 4]),
+            "present_flip_replaced=1 present_flip_blank=2 present_flip_unsized=3 present_flip_oversized=4"
+        );
+        assert_eq!(lost_tokens([0; 4]), "present_flip_replaced=0 present_flip_blank=0 present_flip_unsized=0 present_flip_oversized=0");
+        assert_eq!(Lost::ALL.map(|k| k as usize), [0, 1, 2, 3], "the counter index is the token order");
+        // The `NFRAME PRESENT` window row keeps its own names and order.
+        assert!(format_row(&Window::default()).starts_with("NFRAME PRESENT flips_seen=0 presented=0 dropped=0 acquire_us_p50=0"));
+    }
+
+    #[test]
+    fn a_replaced_flip_is_named_present_flip_replaced() {
+        let _g = SERIAL.lock();
+        let before = lost_counts();
+        let mb = std::sync::Arc::new(Mailbox::new());
+        let sink = PresentSink::new(mb.clone());
+        sink.flip(1, 0x1000, 8, 8, 0);
+        // Nothing replaced yet: the first flip fills an empty mailbox.
+        assert_eq!(lost_counts(), before);
+        sink.flip(2, 0x1000, 8, 8, 0);
+        sink.flip(3, 0x1000, 8, 8, 0);
+        let after = lost_counts();
+        assert_eq!(after[Lost::Replaced as usize] - before[Lost::Replaced as usize], 2, "flips 1 and 2 were replaced");
+        assert_eq!(after[1..], before[1..], "the other names did not move");
+        assert_eq!(mb.take().map(|f| f.ordinal), Some(3), "the latest flip wins");
+        // A flip the worker took before the next arrived is not replaced.
+        sink.flip(4, 0x1000, 8, 8, 0);
+        assert_eq!(lost_counts()[0] - before[0], 2);
+    }
+
+    #[test]
+    fn a_blank_flip_and_a_zero_size_flip_are_named_not_silent() {
+        let _g = SERIAL.lock();
+        let (d0, l0) = (DROPPED_TOTAL.load(Relaxed), lost_counts());
+        // Index -1: the port names no display buffer.
+        assert_eq!(at(0, 0, 0).refusal(), Some(Lost::Blank));
+        assert!(refuse_unshowable(&at(0, 0, 0)));
+        // A buffer with no width, no height, or neither (an address, but no size).
+        for (w, h) in [(0, 1080), (1920, 0), (0, 0)] {
+            assert_eq!(at(0x1000, w, h).refusal(), Some(Lost::Unsized), "{w}x{h}");
+            assert!(refuse_unshowable(&at(0x1000, w, h)));
+        }
+        assert_eq!(at(0, 0, 1080).refusal(), Some(Lost::Unsized), "no address but a height is not the blank flip");
+        let l1 = lost_counts();
+        assert_eq!(l1[Lost::Blank as usize] - l0[Lost::Blank as usize], 1);
+        assert_eq!(l1[Lost::Unsized as usize] - l0[Lost::Unsized as usize], 3);
+        assert_eq!((l1[Lost::Replaced as usize], l1[Lost::Oversized as usize]), (l0[Lost::Replaced as usize], l0[Lost::Oversized as usize]));
+        assert_eq!(DROPPED_TOTAL.load(Relaxed) - d0, 4, "each is also counted dropped, as before");
+        // Must change nothing: a showable flip is not refused, counted or logged.
+        assert!(!refuse_unshowable(&at(0x1000, 1920, 1080)));
+        assert!(!refuse_unshowable(&at(0, 1920, 1080)), "an address of 0 with a size is a sized flip");
+        assert_eq!(lost_counts(), l1);
+        assert_eq!(DROPPED_TOTAL.load(Relaxed) - d0, 4);
+    }
+
+    #[test]
+    fn a_flip_beyond_max_side_is_named_oversized() {
+        let _g = SERIAL.lock();
+        let l0 = lost_counts();
+        for (w, h) in [(MAX_SIDE + 1, 8), (8, MAX_SIDE + 1), (u32::MAX, u32::MAX), (MAX_SIDE + 1, MAX_SIDE + 1)] {
+            assert_eq!(at(0x1000, w, h).refusal(), Some(Lost::Oversized), "{w}x{h}");
+            assert!(refuse_unshowable(&at(0x1000, w, h)));
+        }
+        let l1 = lost_counts();
+        assert_eq!(l1[Lost::Oversized as usize] - l0[Lost::Oversized as usize], 4);
+        // The largest side taken, and the smallest, are shown.
+        for (w, h) in [(MAX_SIDE, MAX_SIDE), (1, 1), (MAX_SIDE, 1)] {
+            assert_eq!(at(0x1000, w, h).refusal(), None, "{w}x{h}");
+            assert!(at(0x1000, w, h).sized());
+        }
+        assert_eq!(lost_counts()[Lost::Oversized as usize], l1[Lost::Oversized as usize]);
+    }
 }
+
+#[cfg(test)]
+#[path = "present_tests.rs"]
+mod receipt_tests;

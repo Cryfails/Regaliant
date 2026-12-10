@@ -6,6 +6,8 @@
 //! what the packet walk needs: the write and read paths, the clear-state values and the context
 //! save and restore of the private context-state packet.
 
+pub mod regdisp;
+
 pub const CTX_BASE: u32 = 0x28000;
 pub const SH_BASE: u32 = 0xB000;
 pub const UC_BASE: u32 = 0x30000;
@@ -29,6 +31,8 @@ pub struct Regs {
     pub ctx: Vec<u32>,
     pub sh: Vec<u32>,
     pub uc: Vec<u32>,
+    /// Writes to registers the disposition table names, not yet folded into the reader's skips (`regdisp::fold`).
+    pub pending: regdisp::Pending,
     /// Test builds only (cmdscan's clear-state reliance count): per context register, what its value came from. 0 the clear-state
     /// default (`clear_context` ran and nothing wrote the register since), 1 written (SET, pair table, register-form write), 2 not
     /// known (the register file was seeded or never cleared in this run). Not in the shipping binary.
@@ -72,6 +76,7 @@ impl Regs {
             ctx: vec![0; CTX_DWORDS],
             sh: vec![0; SH_DWORDS],
             uc: vec![0; UC_DWORDS],
+            pending: regdisp::Pending::default(),
             #[cfg(test)]
             wstat: vec![2; CTX_DWORDS],
         }
@@ -96,6 +101,9 @@ impl Regs {
         match v.get_mut(index as usize) {
             Some(slot) => {
                 *slot = value;
+                if regdisp::attn(space, index) {
+                    self.pending.note(space, index);
+                }
                 #[cfg(test)]
                 self.mark_written(space, index);
                 true

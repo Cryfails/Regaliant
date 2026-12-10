@@ -33,9 +33,22 @@ struct FakeDev {
     joins: Rc<Cell<bool>>,
     /// The device's maxFramebufferWidth and maxFramebufferHeight.
     max_fb: Rc<Cell<u32>>,
+    /// `DrawDevice::rendering_open`: whether the instance the device began is still open (a live engine ends one from outside the lane).
+    open: Rc<Cell<bool>>,
+    /// What `DrawDevice::draw_start` answers.
+    start: Rc<Cell<Option<&'static str>>>,
 }
 
 impl DrawDevice for FakeDev {
+    fn rendering_open(&self, _cb: vk::CommandBuffer) -> bool {
+        self.open.get()
+    }
+    fn draw_start(&mut self) -> Result<(), &'static str> {
+        match self.start.get() {
+            Some(n) => Err(n),
+            None => Ok(()),
+        }
+    }
     fn null_descriptors(&self) -> bool {
         true
     }
@@ -185,7 +198,13 @@ impl Stages for FakeStages {
 /// A recorder whose command buffer the test can change, noting every use.
 struct Rec {
     cb: Rc<RefCell<u64>>,
+    /// `Recorder::recording`: another number each time a batch's command buffer is begun again.
+    recording: Rc<Cell<u64>>,
+    /// The next this many image uses close the batch (another command buffer, another recording), as another queue's image wait does.
+    splits: Rc<Cell<u32>>,
     log: Log,
+    /// The uses declared since the last `cmd()`: a split carries them into the new batch (as `SpineRecorder::carry` does).
+    pending: Vec<String>,
     /// What `would_barrier` answers.
     barrier: Rc<Cell<bool>>,
     /// What a read back returns (the bytes from its start; the rest 0); None: the read back fails.
@@ -194,16 +213,34 @@ struct Rec {
 
 impl Recorder for Rec {
     fn cmd(&mut self) -> vk::CommandBuffer {
+        self.pending.clear();
         vk::CommandBuffer::from_raw(*self.cb.borrow())
     }
     fn buffer_use(&mut self, b: BufRef, u: Use) {
-        self.log.borrow_mut().push(format!("use buffer {:#x}+{:#x} {u:?}", b.offset, b.len));
+        let line = format!("use buffer {:#x}+{:#x} {u:?}", b.offset, b.len);
+        self.log.borrow_mut().push(line.clone());
+        self.pending.push(line);
     }
     fn would_barrier(&self, _b: BufRef, _u: Use) -> bool {
         self.barrier.get()
     }
+    fn recording(&self) -> u64 {
+        self.recording.get()
+    }
     fn image_use(&mut self, image: vk::Image, _aspect: vk::ImageAspectFlags, u: Use) {
-        self.log.borrow_mut().push(format!("use image {} {u:?}", image.as_raw()));
+        if self.splits.get() > 0 {
+            self.splits.set(self.splits.get() - 1);
+            *self.cb.borrow_mut() += 10;
+            self.recording.set(self.recording.get() + 1);
+            self.log.borrow_mut().push("batch closed".into());
+            // (The recorder declares the command's earlier uses again in the new batch, before this one.)
+            for l in self.pending.clone() {
+                self.log.borrow_mut().push(l);
+            }
+        }
+        let line = format!("use image {} {u:?}", image.as_raw());
+        self.log.borrow_mut().push(line.clone());
+        self.pending.push(line);
     }
     fn cp_write(&mut self, _dst: BufRef, _words: &[u32]) -> Result<(), &'static str> {
         Ok(())
@@ -371,7 +408,7 @@ impl seam::ImageStore for Imgs {
     }
     fn start_holes(&self, base: u64) -> Vec<Hole> {
         let area = Some(Area { surface: base, x: 0, y: 0, w: 3840, h: 2160 });
-        self.start.iter().filter(|(b, _)| *b == base).map(|(b, n)| Hole { name: n.to_string(), addr: *b, at: None, area, detail: None }).collect()
+        self.start.iter().filter(|(b, _)| *b == base).map(|(b, n)| Hole { name: n.to_string(), addr: *b, at: None, area, detail: None, span: None }).collect()
     }
 }
 
@@ -471,6 +508,10 @@ struct Rig {
     joins: Rc<Cell<bool>>,
     /// What `DrawDevice::max_framebuffer` answers (both limits).
     max_fb: Rc<Cell<u32>>,
+    /// `DrawDevice::rendering_open`, `DrawDevice::draw_start`, and the recorder's batch splits (`Rec::splits`).
+    open: Rc<Cell<bool>>,
+    start: Rc<Cell<Option<&'static str>>>,
+    splits: Rc<Cell<u32>>,
     /// INDEX_BASE, INDEX_BUFFER_SIZE and the SET_BASE of draw arguments, as the reader holds them.
     index_base: u64,
     index_count: u32,
@@ -494,14 +535,15 @@ fn rig() -> Rig {
     let count_feature = Rc::new(Cell::new(true));
     let joins = Rc::new(Cell::new(false));
     let max_fb = Rc::new(Cell::new(16384u32));
+    let (open, start, splits) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(None)), Rc::new(Cell::new(0u32)));
     Rig {
-        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), joins: joins.clone(), max_fb: max_fb.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
+        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
         log: log.clone(),
         uploads,
         script,
         cb: cb.clone(),
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
-        rec: Rec { cb, log: log.clone(), barrier: barrier.clone(), readback: None },
+        rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
         imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), start: Vec::new(), unproven: Vec::new() },
         store: Store(Ok(program(vec![], true))),
@@ -513,6 +555,9 @@ fn rig() -> Rig {
         count_feature,
         joins,
         max_fb,
+        open,
+        start,
+        splits,
         index_base: 0,
         index_count: 0,
         draw_indirect_base: 0,
@@ -569,8 +614,8 @@ fn set(r: &mut Regs, a: u32, v: u32) {
 fn regs_with(base: u64) -> Regs {
     let mut r = Regs::new();
     r.set(Space::Uc, 0x242, 4);
-    // PA_CL_VTE_CNTL: the viewport transform on.
-    set(&mut r, 0x28818, 0x3F);
+    // PA_CL_VTE_CNTL: the viewport transform on (bits 0-5) and VTX_W0_FMT (bit 10), which the raster state table holds at 1.
+    set(&mut r, 0x28818, 0x43F);
     for (a, v) in [(0x2843C, 1920.0f32), (0x28440, 1920.0), (0x28444, 1080.0), (0x28448, 1080.0), (0x2844C, 1.0), (0x28450, 0.0)] {
         set(&mut r, a, v.to_bits());
     }
@@ -593,6 +638,12 @@ fn regs_with(base: u64) -> Regs {
     // stage) and VGT_GS_OUT_PRIM_TYPE TRISTRIP for the triangle list: the form `vgt::gate` draws.
     set(&mut r, 0x28B54, 0x0200_2000);
     set(&mut r, 0x28A6C, 2);
+    // The raster state table (`drawstate::raster_registers`): PA_SU_VTX_CNTL.PIX_CENTER (bit 0) held at 1 and the four guard band
+    // factors at 1.0 (the factors that keep the viewport's whole extent).
+    set(&mut r, 0x28BE4, 1);
+    for a in [0x28BE8, 0x28BEC, 0x28BF0, 0x28BF4] {
+        set(&mut r, a, 1f32.to_bits());
+    }
     r
 }
 
@@ -653,6 +704,9 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         mrt_count: 0,
         fmt: Default::default(),
         cover: Default::default(),
+        lod_on: false,
+        lod_forms: std::sync::Arc::from([]),
+        lod_info_at: 0,
     }
 }
 
@@ -864,6 +918,66 @@ fn a_draw_with_other_targets_ends_the_instance_and_begins_another() {
     let end0 = log.iter().position(|l| l.starts_with("end")).unwrap();
     let begin1 = log.iter().rposition(|l| l.starts_with("begin")).unwrap();
     assert!(end0 < begin1);
+}
+
+#[test]
+fn a_batch_that_closes_while_the_uses_are_declared_has_the_draw_recorded_in_the_new_one() {
+    // F1 of the live plan: an image use that waits on another queue closes the batch; the draw must be recorded into the batch that is open
+    // after the uses, not into the (ended) one it took first.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.splits.set(1);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!(count(&log, "batch closed"), 1, "{log:#?}");
+    // (The first use is the one that waited: nothing was declared before it, so there is nothing to carry.)
+    assert_eq!(log.iter().filter(|l| l.starts_with("use image")).count(), 2, "{log:#?}");
+    let closed = log.iter().position(|l| l == "batch closed").unwrap();
+    let begin = log.iter().position(|l| l.starts_with("begin")).unwrap();
+    assert!(closed < begin, "the instance begins after the close: {log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("begin cb11 ")), "the rendering instance is in the new command buffer: {log:#?}");
+    assert!(!log.iter().any(|l| l.starts_with("state cb1 ") || l.starts_with("draw cb1 ") || l.starts_with("end cb1 ")), "nothing is recorded into the old one: {log:#?}");
+}
+
+#[test]
+fn a_batch_that_closes_again_carries_the_uses_again_and_the_draw_is_recorded_in_the_last_batch() {
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    // Two image uses (the texture and the colour target), both wait: the batch closes at each, the second carries the first.
+    r.splits.set(2);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!(count(&log, "batch closed"), 2, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("use image")).count(), 3, "the texture is declared again with the second close: {log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("begin cb21 ")), "the instance is in the last batch: {log:#?}");
+    assert!(!log.iter().any(|l| l.starts_with("draw cb1 ") || l.starts_with("draw cb11 ")), "{log:#?}");
+}
+
+#[test]
+fn a_rendering_instance_ended_from_outside_the_lane_is_not_joined() {
+    // F2: a CP operation, a barrier or a batch end ended the instance (`DrawDevice::rendering_open`): the next draw begins another, it is
+    // not recorded into the dead one.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let regs = regs_with(0x10d0980000);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.open.set(false);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!(count(&log, "begin"), 2, "{log:#?}");
+}
+
+#[test]
+fn a_device_that_cannot_start_a_draw_refuses_it_by_name_before_anything_is_recorded() {
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.start.set(Some("draw_ring_full"));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip("draw_ring_full"));
+    let log = r.take();
+    assert!(!log.iter().any(|l| l.starts_with("begin") || l.starts_with("draw") || l.starts_with("use ")), "{log:#?}");
 }
 
 #[test]
@@ -1825,7 +1939,7 @@ fn a_depth_only_draw_has_no_colour_attachment_and_no_pixel_stage() {
     set(&mut regs, 0x28068, (0x1102590000u64 >> 40) as u32);
     set(&mut regs, 0x28050, (0x1102590000u64 >> 8) as u32);
     set(&mut regs, 0x28070, (0x1102590000u64 >> 40) as u32);
-    set(&mut regs, 0x28818, 0x3F);
+    set(&mut regs, 0x28818, 0x43F);
     for (a, v) in [(0x2843C, 512.0f32), (0x28440, 512.0), (0x28444, 256.0), (0x28448, 256.0)] {
         set(&mut regs, a, v.to_bits());
     }
@@ -3753,6 +3867,9 @@ fn an_unchecked_v_sharps_vertex_binding_is_its_arena_run() {
     }
     assert_eq!(bound(&stage(0, None)), Ok(vec![(vk::Buffer::null(), 256, 32)]));
 }
+
+#[path = "../readinplace_draw_tests.rs"]
+mod readinplace_draw_tests;
 
 /// Vertex pulling (`vtxin`): a vertex fetch the vertex input unit cannot serve is not refused when the raw route has the V#'s layout: the
 /// resource is a raw buffer by device address (`VertexInput::raw`, the layout and the byte-position info block), its Locations are

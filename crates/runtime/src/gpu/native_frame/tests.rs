@@ -9,6 +9,8 @@ use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
+mod agc_packets;
+
 const BASE: u64 = 0x4_0000_0000;
 
 fn pkt(opcode: u32, payload: &[u32]) -> Vec<u32> {
@@ -44,7 +46,7 @@ fn write_label(addr: u64, value: u32) -> Vec<u32> {
 }
 
 fn release(addr: u64, data: u64, data_sel: u32, int_sel: u32, ctx: u32) -> Vec<u32> {
-    pkt(op::RELEASE_MEM, &[0, (data_sel << 29) | (int_sel << 24), lo(addr), hi(addr), lo(data), hi(data), ctx])
+    pkt(op::RELEASE_MEM, &[0x28 | (5 << 8), (data_sel << 29) | (int_sel << 24), lo(addr), hi(addr), lo(data), hi(data), ctx])
 }
 
 fn cat(parts: &[Vec<u32>]) -> Vec<u32> {
@@ -55,6 +57,9 @@ struct Rig {
     host: Arc<SparseHost>,
     reader: Reader,
     next: u64,
+    /// The register census lines (round R13, `regs::regdisp`: `reg_unlisted_0x0B008` ...) of the registers these streams write by the way. `run` moves them
+    /// here, out of `reader.skips`, so the tests of the packets keep asserting their own names; the R13 tests below read them.
+    registers: Skips,
 }
 
 impl Rig {
@@ -65,7 +70,7 @@ impl Rig {
     fn named(name: &str, queue: u32) -> Rig {
         let host = Arc::new(SparseHost::new());
         let reader = Reader::new(name, queue, queue != crate::gpu::GFX, host.clone(), Arc::new(LabelBook::default()));
-        Rig { host, reader, next: BASE }
+        Rig { host, reader, next: BASE, registers: Skips::default() }
     }
 
     /// Places a buffer in memory (page aligned) and returns its address.
@@ -79,6 +84,15 @@ impl Rig {
     fn run(&mut self, words: &[u32]) {
         let at = self.place(words);
         self.reader.run(at, words.len() as u32);
+        self.move_register_names();
+    }
+
+    fn move_register_names(&mut self) {
+        let keys: Vec<_> = self.reader.skips.map.keys().filter(|(n, _)| super::regs::regdisp::is_census_name(n)).copied().collect();
+        for k in keys {
+            let c = self.reader.skips.map.remove(&k).unwrap_or(0);
+            *self.registers.map.entry(k).or_insert(0) += c;
+        }
     }
 
     fn counts(&self) -> Counts {
@@ -219,7 +233,8 @@ fn native_frame_every_opcode_class_is_counted() {
     assert_eq!(c.flips, 1);
     assert_eq!(rig.host.flips.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(c.packets, stream_packets(&stream));
-    assert!(rig.reader.skips.is_empty(), "nothing refused: {:?}", rig.reader.skips);
+    // The private multi-instanced draw, which no consumer draws (`draw_multi_instanced_unmodelled`), and the one GPU clock stamp (`gpu_clock_unit_unproven`).
+    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_unmodelled".to_string(), 1), ("gpu_clock_unit_unproven".to_string(), 1)]);
     // Effects: the registers, the labels, the copy and the fill.
     assert_eq!(rig.reader.reg(Space::Ctx, 0x10), 0xAAAA);
     assert_eq!(rig.reader.reg(Space::Ctx, 0x11), 0xBBBB);
@@ -569,13 +584,39 @@ fn native_frame_display_buffer_wait_ends_when_the_buffer_is_free() {
     assert_eq!(rig.skip(name::DISPLAY_BUFFER_WAIT_TIMEOUT), 1);
 }
 
+/// The LOD_STATS packet of a reader with a feedback sink (`lodfeed::LodSink`, a live engine's queue) goes to the sink with its words; what the
+/// sink refuses is the reader's skip by the sink's name; no buffer goes nowhere; a reader without a sink keeps `lod_stats_not_written`.
+#[test]
+fn the_lod_stats_packet_goes_to_the_feedback_sink() {
+    use super::lodfeed::LodSink;
+    use std::sync::Mutex;
+    struct Sink(Mutex<Vec<(u64, u32, u32)>>, Mutex<Result<(), &'static str>>);
+    impl LodSink for Sink {
+        fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
+            self.0.lock().unwrap().push((addr, size, flags));
+            *self.1.lock().unwrap()
+        }
+    }
+    let sink = Arc::new(Sink(Mutex::new(Vec::new()), Mutex::new(Ok(()))));
+    let mut rig = Rig::new();
+    rig.reader.lod = Some(sink.clone());
+    rig.run(&cat(&[private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0x80000]), private(pop::LOD_STATS, &[0, 0, 0x1000, 0x80000])]));
+    assert_eq!(*sink.0.lock().unwrap(), vec![(BASE, 0x1000, 0x80000)]);
+    assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 0);
+    *sink.1.lock().unwrap() = Err("lod_stats_flags_unproven");
+    rig.run(&private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0]));
+    assert_eq!(rig.skip("lod_stats_flags_unproven"), 1);
+    assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 0);
+    assert_eq!(sink.0.lock().unwrap().len(), 2);
+}
+
 #[test]
 fn native_frame_refusals_of_the_memory_packets_are_named() {
     let mut rig = Rig::new();
     let stream = cat(&[
         pkt(op::WRITE_DATA, &[7 << 8, 0x1000, 0, 1]),
         pkt(op::COPY_DATA, &[3 | (5 << 8), 0, 0, lo(BASE), hi(BASE)]),
-        pkt(op::COPY_DATA, &[0 | (3 << 8), 0, 0, lo(BASE), hi(BASE)]),
+        pkt(op::COPY_DATA, &[0 | (3 << 8), 0x2_8000, 0, lo(BASE), hi(BASE)]),
         release(BASE + 0x100, 0, 7, 0, 0),
         private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0]),
         private(99, &[]),
@@ -661,7 +702,7 @@ fn a_pipeline_statistics_event_is_named_and_its_neighbours_are_not() {
     rig.run(&pkt(op::EVENT_WRITE, &[0x1E | 2 << 8, lo(BASE + 0x8_0000), hi(BASE + 0x8_0000)]));
     assert_eq!(named_skips(&rig), vec![("pipeline_stat_event_unmodelled".to_string(), 1)]);
     let mut other = Rig::new();
-    other.run(&cat(&[pkt(op::EVENT_WRITE, &[0x1D | 2 << 8]), pkt(op::EVENT_WRITE, &[0x1F | 2 << 8])]));
+    other.run(&cat(&[pkt(op::EVENT_WRITE, &[0x1D]), pkt(op::EVENT_WRITE, &[0x1F | 4 << 8])]));
     assert!(other.reader.skips.is_empty(), "{:?}", other.reader.skips);
 }
 
@@ -728,7 +769,7 @@ fn every_event_type_that_carries_an_address_is_checked_by_one_rule() {
     }
     // The type either side of the streamout types is not named.
     let mut near = Rig::new();
-    near.run(&cat(&[pkt(op::EVENT_WRITE, &[0x00 | 3 << 8]), pkt(op::EVENT_WRITE, &[0x04 | 3 << 8]), pkt(op::EVENT_WRITE, &[0x1F | 3 << 8]), pkt(op::EVENT_WRITE, &[0x21 | 3 << 8])]));
+    near.run(&cat(&[pkt(op::EVENT_WRITE, &[0x00]), pkt(op::EVENT_WRITE, &[0x04 | 4 << 8]), pkt(op::EVENT_WRITE, &[0x1F]), pkt(op::EVENT_WRITE, &[0x21 | 4 << 8])]));
     assert!(near.reader.skips.is_empty(), "{:?}", near.reader.skips);
 }
 
@@ -987,6 +1028,28 @@ fn native_frame_replay_of_a_trace_file_named_in_the_environment() {
         println!("{row}");
     }
     assert!(report.stops.is_empty(), "the trace holds a stop: {:?}", report.stops);
+}
+
+#[test]
+fn live_frame_asks_for_the_shader_object_device_on_its_own() {
+    use super::live_device_wanted_by as wanted;
+    // DS_NATIVE_FRAME=1 with DS_NATIVE_STORE: the device gets the shader-object features, and the old native_pass level (DS_NATIVE_PASS=0,
+    // no startup store, no old route) takes no part in it.
+    assert!(wanted(Some("1"), Some("store")));
+    assert!(crate::gpu::vk::direct_boot(false, wanted(Some("1"), Some("store")), false));
+    // Must change nothing: with DS_NATIVE_FRAME unset (or not 1) the decision is the old one, whatever DS_NATIVE_STORE says.
+    for frame in [None, Some(""), Some("0"), Some("true"), Some("2")] {
+        for store in [None, Some(""), Some("  "), Some("store")] {
+            assert!(!wanted(frame, store), "{frame:?} {store:?}");
+        }
+    }
+    // The selected frame without live consumers asked for leaves the device as it was.
+    assert!(!wanted(Some("1"), None) && !wanted(Some("1"), Some("")) && !wanted(Some("1"), Some("  ")));
+    // The decision itself: each route on its own, none by default.
+    for (tool, live, old) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true), (true, true, true)] {
+        assert_eq!(crate::gpu::vk::direct_boot(tool, live, old), tool || live || old);
+    }
+    assert!(!crate::gpu::vk::direct_boot(false, wanted(None, Some("store")), false));
 }
 
 #[test]
@@ -1269,4 +1332,886 @@ fn native_frame_agc_driver_submit_callers_skip_the_old_preparation_in_a_native_b
     }
     let selected_one = &one[one.find("native_frame::selected()").unwrap()..one.find("let entry;").unwrap()];
     assert!(selected_one.contains("return;") && !selected_one.contains("take_attempt"));
+}
+
+/// The text of `src` without comment lines.
+fn code_only(src: &str) -> Vec<&str> {
+    src.lines().filter(|l| !l.trim_start().starts_with("//")).collect()
+}
+
+#[test]
+fn native_boot_gates_stay_down_by_name() {
+    use super::boot::{down_by, Old};
+    // The decision is the one switch: on in a native boot for every machine, off everywhere else (nothing changes then).
+    for what in Old::ALL {
+        assert!(down_by(true, what), "{what:?}");
+        assert!(!down_by(false, what), "{what:?}");
+    }
+    // Each gate has its own named log line (`native_boot: ...`), and a bit of its own for the once-only log.
+    let mut seen = std::collections::HashSet::new();
+    for what in Old::ALL {
+        assert!(what.line().starts_with("native_boot: "), "{what:?}");
+        assert!(seen.insert(what.line()), "{what:?} shares a line");
+    }
+    // This test process never selected the native reader: a gate stays up and logs nothing.
+    if std::env::var_os("DS_NATIVE_FRAME").is_none() {
+        for what in Old::ALL {
+            assert!(!super::boot::down(what));
+        }
+    }
+}
+
+#[test]
+fn native_boot_reaches_no_old_machinery() {
+    // Every start site of the old core's start-up machinery sits behind its `native_frame::boot` gate, so a native boot
+    // (DS_NATIVE_FRAME=1) never opens the old pipeline cache, runs the startup preload, or starts the resident mirror or front end 2.
+    const GATE: &str = "native_frame::boot::down(";
+    // The sites by file: nothing else in the crate may call them.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut calls: Vec<(String, usize, String)> = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let name = p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+                // (Test files and the module that holds these names in its docs and strings are not start sites.)
+                if name.ends_with("tests.rs") || name.contains("_tests.rs") || name.starts_with("gpu/native_frame/boot.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                for (i, l) in code_only(&text).iter().enumerate() {
+                    for site in ["fe2::init()", "resident::init()", "preload::run()", "pcache::set_dir(", "pcache::set_identity("] {
+                        if l.contains(site) {
+                            calls.push((name.clone(), i, site.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut names: Vec<String> = calls.iter().map(|(f, _, s)| format!("{f} {s}")).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        names,
+        [
+            "gpu/exec.rs fe2::init()",
+            "gpu/exec.rs resident::init()",
+            "gpu/vk/mod.rs pcache::set_identity(",
+            "main.rs pcache::set_dir(",
+            "main.rs preload::run()",
+        ],
+        "a start site was added or moved: gate it by `native_frame::boot` and list it here"
+    );
+    // main.rs: the pipeline store opens only inside `if !down(PipelineCache) {`; the preload runs only after its reason says no
+    // (`skip_reason` names the native boot first).
+    let main = code_only(include_str!("../../main.rs"));
+    let gate = main.iter().position(|l| l.contains(GATE) && l.contains("Old::PipelineCache")).expect("main.rs lost the pipeline cache gate");
+    assert!(main[gate].trim_start().starts_with("if !"), "{}", main[gate]);
+    let close = gate + main[gate..].iter().position(|l| *l == "    }").expect("gate block end");
+    for (f, i, s) in &calls {
+        if f == "main.rs" && s == "pcache::set_dir(" {
+            assert!(*i > gate && *i < close, "main.rs line {i}: pcache::set_dir outside the native boot gate");
+        }
+    }
+    let pre = code_only(include_str!("../preload.rs"));
+    let at = pre.iter().position(|l| l.contains("pub fn skip_reason(")).unwrap();
+    assert!(pre[at + 1].contains(GATE) && pre[at + 1].contains("Old::StartupPreload"), "{}", pre[at + 1]);
+    assert!(pre[at + 2].contains("native boot"), "the reason must say native boot: {}", pre[at + 2]);
+    let run = main.iter().position(|l| l.contains("preload::run()")).unwrap();
+    assert!(main[run - 2].contains("preload::skip_reason(") && main[run - 1].contains("Some(why)"), "preload::run is not behind skip_reason");
+    // vk::init: the old store's identity, binaries mode and pipeline binaries are skipped in a native boot.
+    let vk = code_only(include_str!("../vk/mod.rs"));
+    let nb = vk.iter().position(|l| l.contains("let native_boot =")).expect("vk lost the native boot flag");
+    assert!(vk[nb].contains(GATE) && vk[nb].contains("Old::PipelineCache"), "{}", vk[nb]);
+    let off = vk.iter().position(|l| l.contains("let store_off = if tool || native_boot {")).expect("store_off ignores the native boot");
+    assert!(off > nb && vk[off + 1].trim() == "None", "{}", vk[off + 1]);
+    let ident = vk.iter().position(|l| l.contains("pcache::set_identity(")).unwrap();
+    assert!(ident > off && vk[ident - 1].trim() == "} else {", "set_identity is not in the else branch");
+    let pb = vk.iter().position(|l| l.contains("let want_pbins =")).unwrap();
+    assert!(vk[pb].contains("!native_boot"), "{}", vk[pb]);
+    // exec::enabled: resident (and its self-tests) and front end 2 start only when their gate is up.
+    let exec = code_only(include_str!("../exec.rs"));
+    let en = exec.iter().position(|l| l.contains("pub fn enabled() -> bool {")).unwrap();
+    let body = &exec[en..en + 60];
+    let at = |s: &str| body.iter().position(|l| l.contains(s)).unwrap_or_else(|| panic!("exec::enabled lost {s}"));
+    let (r_down, f_down) = (at("let resident_down ="), at("let fe2_down ="));
+    assert!(body[r_down].contains("Old::Resident") && body[f_down].contains("Old::FrontEnd2"));
+    for (start, flag) in [("resident::init()", "if !resident_down {"), ("resident::section_test_maybe()", "if !resident_down {"), ("resident::mixed_test_maybe()", "if !resident_down {"), ("resident::protect_test_maybe()", "if !resident_down {"), ("fe2::init()", "if !fe2_down {")] {
+        let s = at(start);
+        let guard = body[..s].iter().rposition(|l| l.trim_start().starts_with("if ")).expect("an `if` before the start");
+        assert_eq!(body[guard].trim(), flag, "{start} is not behind {flag}");
+        assert!(guard > r_down.max(f_down), "{start}: its gate flag is taken after it");
+    }
+    // The old pipeline precompile threads: neither entry point queues a program or starts a worker in a native boot.
+    let pc = code_only(include_str!("../precompile.rs"));
+    for sig in ["pub fn created(addr: u64", "pub fn created_graphics(addr: u64"] {
+        let at = pc.iter().position(|l| l.contains(sig)).unwrap_or_else(|| panic!("precompile lost {sig}"));
+        assert!(pc[at + 1].contains(GATE) && pc[at + 1].contains("Old::Precompile"), "{sig}: {}", pc[at + 1]);
+    }
+    // The readback hooks (cullread) do not ask the old executor's table in a native boot.
+    let cull = code_only(include_str!("../../cullread.rs"));
+    let lw = cull.iter().position(|l| l.contains("fn live_wait(")).unwrap();
+    assert!(cull[lw..lw + 16].iter().any(|l| l.contains("None if crate::gpu::native_frame::selected()")), "live_wait does not stand in for the old table");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Coverage round R12: command-stream packets, events, waits and flips (every test below names the rows it exercises)
+// ---------------------------------------------------------------------------------------------
+
+/// The opcodes of the never-seen rows pm4-8 to pm4-154 (PAL `gfx9_plus_merged_pm4_it_opcodes.h` and Mesa `sid.h` name them; the reader carries none out).
+const R12_UNKNOWN_OPS: [u32; 111] = [0x17, 0x19, 0x1D, 0x1E, 0x1F, 0x21, 0x23, 0x2E, 0x32, 0x33, 0x34, 0x36, 0x39, 0x3A, 0x3B, 0x3D, 0x41, 0x43, 0x44, 0x45, 0x47, 0x48, 0x4A, 0x4C, 0x4D, 0x4E, 0x4F, 0x51, 0x52, 0x53, 0x54, 0x55, 0x57, 0x5A, 0x5B, 0x5C, 0x5D, 0x5F, 0x60, 0x61, 0x62, 0x64, 0x6B, 0x6C, 0x6D, 0x6E, 0x71, 0x72, 0x73, 0x74, 0x75, 0x78, 0x7C, 0x7D, 0x7E, 0x80, 0x81, 0x83, 0x84, 0x85, 0x86, 0x88, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90, 0x91, 0x92, 0x94, 0x95, 0x98, 0x99, 0x9A, 0x9C, 0x9D, 0x9E, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xB1, 0xB2, 0xB3, 0xB4, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBD, 0xBE, 0xD0, 0xD1, 0xEF, 0xF0, 0xFE, 0xFF];
+
+fn with_header_bits(mut v: Vec<u32>, bits: u32) -> Vec<u32> {
+    v[0] |= bits;
+    v
+}
+
+/// Rows pm4-8 .. pm4-154 (the opcodes without a rule): each is skipped by name with its own opcode, the walk goes on at the next packet, no register,
+/// count or memory changes; and a stream without such an opcode names nothing (the must-change-nothing case).
+#[test]
+fn r12_every_opcode_without_a_rule_is_refused_by_name_with_its_opcode_and_changes_nothing() {
+    for &opcode in &R12_UNKNOWN_OPS {
+        let mut rig = Rig::new();
+        let before = rig.reader.state();
+        rig.run(&cat(&[pkt(opcode, &[0xDEAD_BEEF, 1, 2]), pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1])]));
+        let want = format!("unknown_op_{opcode:#04x}");
+        assert_eq!(named_skips(&rig), vec![(want, 1)], "{opcode:#x}");
+        assert!(rig.reader.stops.is_empty(), "{opcode:#x}");
+        let c = rig.counts();
+        assert_eq!((c.packets, c.dispatches, c.draws, c.events), (2, 1, 0, 0), "{opcode:#x}");
+        assert!(rig.reader.state() == before, "{opcode:#x}: no base or state changed");
+        assert_eq!(rig.reader.reg(Space::Ctx, 0), 0);
+    }
+    // Must change nothing: the packets the reader has a rule for name nothing.
+    let mut rig = Rig::new();
+    rig.run(&cat(&[pkt(op::SET_CONTEXT_REG, &[0x10, 1]), pkt(op::EVENT_WRITE, &[0x14]), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]));
+    assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
+}
+
+/// Rows pm4-162 (header shaderType) and pm4-163 (header resetFilterCam): PAL's header bits 1 and 2. The reader reads shaderType only in SET_BASE
+/// (where PAL and the title's library define it); a packet of any other kind with either bit set (or both) gives the same registers, memory,
+/// counts and names as without.
+#[test]
+fn r12_the_header_bits_shader_type_and_reset_filter_cam_change_nothing_outside_set_base() {
+    let at = BASE + 0x8_0000;
+    let stream = |bits: u32| {
+        cat(&[
+            with_header_bits(pkt(op::SET_CONTEXT_REG, &[0x10, 0xAAAA, 0xBBBB]), bits),
+            with_header_bits(pkt(op::SET_SH_REG, &[0x20, 0xCCCC]), bits),
+            with_header_bits(pkt(op::SET_UCONFIG_REG, &[0x30, 0xDDDD]), bits),
+            with_header_bits(pkt(op::WRITE_DATA, &[5 << 8, lo(at), hi(at), 7]), bits),
+            with_header_bits(release(at + 8, 9, 1, 1, 3), bits),
+            with_header_bits(pkt(op::EVENT_WRITE, &[0x14]), bits),
+            with_header_bits(pkt(op::DRAW_INDEX_AUTO, &[3, 0]), bits),
+        ])
+    };
+    let mut plain = Rig::new();
+    plain.run(&stream(0));
+    for bits in [2u32, 4, 6] {
+        let mut rig = Rig::new();
+        rig.run(&stream(bits));
+        for (space, i) in [(Space::Ctx, 0x10), (Space::Ctx, 0x11), (Space::Sh, 0x20), (Space::Uc, 0x30)] {
+            assert_eq!(rig.reader.reg(space, i), plain.reader.reg(space, i), "bits {bits}");
+        }
+        assert_eq!((rig.host.get(at), rig.host.get(at + 8)), (7, 9));
+        assert_eq!(rig.counts().draws, plain.counts().draws);
+        assert_eq!(named_skips(&rig), named_skips(&plain), "bits {bits}");
+    }
+}
+
+/// Rows pm4-164, pm4-167 .. pm4-171 (SET_BASE base_index 0 and 3 to 15, and index 2 of the graphics type): every base_index of the 4-bit field in
+/// both shader types: only (1, either) and (2, compute) set a base; every other pair is named `set_base_unknown` and makes both bases unknown.
+#[test]
+fn r12_every_set_base_index_in_both_shader_types_is_a_base_or_named() {
+    let a = BASE + 0x1000;
+    for index in 0u32..16 {
+        for compute in [false, true] {
+            let mut rig = Rig::new();
+            let words = pkt(op::SET_BASE, &[index, lo(a), hi(a)]);
+            rig.run(&if compute { with_header_bits(words, 2) } else { words });
+            let defined = index == 1 || (index == 2 && compute);
+            assert_eq!(rig.skip(name::SET_BASE_UNKNOWN), if defined { 0 } else { 1 }, "index {index} compute {compute}");
+            assert_eq!(rig.reader.bases_unknown == 3, !defined, "index {index} compute {compute}");
+        }
+    }
+}
+
+/// Rows pm4-173 .. pm4-176 (CLEAR_STATE.cmd): PAL `PFP_CLEAR_STATE_cmd_enum` 0 clear_state, 1 push_state, 2 pop_state, 3 push_clear_state; a value above 3
+/// is named with its value and does nothing. (The values cleared to by cmd 0 and 3 are ctx-1070, round R13's question.)
+#[test]
+fn r12_clear_state_decodes_all_four_cmds_and_names_a_value_above_them() {
+    let clear = |cmd: u32| pkt(op::CLEAR_STATE, &[cmd]);
+    let set = |v: u32| pkt(op::SET_CONTEXT_REG, &[0x10, v]);
+    // The value a clear leaves in the register is the file's reset value (round R13 owns those); here only that it is not the value set.
+    let cleared = {
+        let mut rig = Rig::new();
+        rig.run(&clear(0));
+        rig.reader.reg(Space::Ctx, 0x10)
+    };
+    assert_ne!(cleared, 5);
+    // 1 push, change, 2 pop: the pushed value is back.
+    let mut rig = Rig::new();
+    rig.run(&cat(&[set(5), clear(1), set(9), clear(2)]));
+    assert_eq!(rig.reader.reg(Space::Ctx, 0x10), 5);
+    assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
+    // 3 push then clear: the value is cleared, a pop brings it back.
+    let mut rig = Rig::new();
+    rig.run(&cat(&[set(5), clear(3)]));
+    assert_eq!(rig.reader.reg(Space::Ctx, 0x10), cleared);
+    rig.run(&clear(2));
+    assert_eq!(rig.reader.reg(Space::Ctx, 0x10), 5);
+    // 0 clears and pushes nothing: a pop after it has nothing to pop.
+    let mut rig = Rig::new();
+    rig.run(&cat(&[set(5), clear(0), clear(2)]));
+    assert_eq!(rig.reader.reg(Space::Ctx, 0x10), cleared);
+    assert_eq!(rig.skip(name::CONTEXT_POP_EMPTY), 1);
+    // The reserved bits above the field are not the command; a value above 3 is named and changes nothing.
+    for cmd in 4u32..16 {
+        let mut rig = Rig::new();
+        rig.run(&cat(&[set(5), clear(cmd)]));
+        assert_eq!(rig.reader.reg(Space::Ctx, 0x10), 5, "cmd {cmd}");
+        assert_eq!(named_skips(&rig), vec![(format!("clear_state_cmd_unknown:{cmd}"), 1)]);
+    }
+    let mut rig = Rig::new();
+    rig.run(&cat(&[set(5), clear(0xFFFF_FFF0)]));
+    assert_eq!(rig.reader.reg(Space::Ctx, 0x10), cleared, "bits 31:4 are reserved: the command is 0");
+}
+
+/// Rows pm4-197 .. pm4-200 (INDIRECT_BUFFER fields): size 19:0, chain 20, pre_ena 21, vmid 27:24, cache_policy 29:28, pre_resume 30 (PAL).
+/// pre_ena and every cache_policy are followed as plain; a nonzero vmid or pre_resume is named and the buffer is not followed.
+#[test]
+fn r12_indirect_buffer_fields_are_followed_or_named() {
+    let child = |rig: &mut Rig| rig.place(&pkt(op::DRAW_INDEX_AUTO, &[3, 0]));
+    let run = |control: u32| {
+        let mut rig = Rig::new();
+        let c = child(&mut rig);
+        rig.run(&pkt(op::INDIRECT_BUFFER, &[lo(c), hi(c), control | 2]));
+        rig
+    };
+    for control in [0u32, 1 << 21, 1 << 23, 1 << 28, 2 << 28, 3 << 28, (1 << 21) | (3 << 28)] {
+        let rig = run(control);
+        assert_eq!(rig.counts().draws, 1, "control {control:#x}");
+        assert!(rig.reader.skips.is_empty(), "control {control:#x}");
+    }
+    for vmid in 1u32..16 {
+        let rig = run(vmid << 24);
+        assert_eq!(rig.counts().draws, 0, "vmid {vmid}");
+        assert_eq!(named_skips(&rig), vec![("indirect_buffer_field_unmodelled:1".to_string(), 1)]);
+    }
+    let rig = run(1 << 30);
+    assert_eq!(rig.counts().draws, 0);
+    assert_eq!(named_skips(&rig), vec![("indirect_buffer_field_unmodelled:2".to_string(), 1)]);
+}
+
+/// Rows pm4-299 .. pm4-362, pm4-363, pm4-367, pm4-365, pm4-366, pm4-368, pm4-369 (EVENT_WRITE): every event type 0 to 63 with index 0 and 4 (PAL
+/// `ME_EVENT_WRITE_event_index_enum`: no address word is defined for them) writes no memory and names nothing but the types the reader already names
+/// (the occlusion, pipeline statistics and streamout statistics events); every other index is named `event_index_unmodelled` unless it is the one
+/// the event type's own address form uses.
+#[test]
+fn r12_every_event_type_with_index_0_or_4_writes_nothing_and_every_other_index_is_named() {
+    let at = BASE + 0x8_0000;
+    let typed = |e: u32| matches!(e, 0x01..=0x03 | 0x15 | 0x1E | 0x20 | 0x38..=0x3A);
+    for event in 0u32..64 {
+        for index in [0u32, 4] {
+            let mut rig = Rig::new();
+            rig.run(&pkt(op::EVENT_WRITE, &[event | index << 8]));
+            assert_eq!(rig.host.get(at), 0);
+            assert_eq!(rig.counts().events, 1, "{event:#x}");
+            assert_eq!(rig.skip(name::EVENT_INDEX_UNMODELLED), 0, "{event:#x}/{index}");
+            assert_eq!(rig.reader.skips.is_empty(), !typed(event), "{event:#x}/{index}: only the typed events are named");
+        }
+        for index in [1u32, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+            let mut rig = Rig::new();
+            rig.run(&pkt(op::EVENT_WRITE, &[event | index << 8, lo(at), hi(at)]));
+            let own_form = matches!((event, index), (0x15 | 0x39, 1) | (0x1E, 2) | (0x01..=0x03 | 0x20, 3));
+            let want = if typed(event) || own_form { 0 } else { 1 };
+            assert_eq!(rig.skip(name::EVENT_INDEX_UNMODELLED), want, "{event:#x}/{index}");
+            assert_eq!(rig.host.get(at), 0, "an event writes nothing to memory");
+        }
+    }
+    let mut rig = Rig::new();
+    rig.run(&pkt(op::EVENT_WRITE, &[0x04 | 5 << 8]));
+    assert_eq!(named_skips(&rig), vec![("event_index_unmodelled:5".to_string(), 1)]);
+}
+
+/// Rows pm4-178 .. pm4-183 (ACQUIRE_MEM): PAL's coher_cntl, coher_size, coher_base, poll_interval, gcr_cntl and engine_sel are cache actions and
+/// polling; every bit of every dword gives the same state as the all-zero packet: no register, no memory, no name, one event counted.
+#[test]
+fn r12_acquire_mem_every_bit_of_every_field_changes_nothing() {
+    let zero = [0u32; 7];
+    let mut base = Rig::new();
+    base.run(&pkt(op::ACQUIRE_MEM, &zero));
+    for dw in 0..7 {
+        for bit in 0..32 {
+            let mut w = zero;
+            w[dw] = 1 << bit;
+            let mut rig = Rig::new();
+            rig.run(&pkt(op::ACQUIRE_MEM, &w));
+            assert!(rig.reader.skips.is_empty(), "dw {dw} bit {bit}");
+            assert_eq!((rig.counts().events, rig.counts().packets), (base.counts().events, base.counts().packets), "dw {dw} bit {bit}");
+            assert!(rig.reader.state() == base.reader.state(), "dw {dw} bit {bit}");
+        }
+    }
+}
+
+/// Rows pm4-202 .. pm4-215 and fix-21 (WRITE_DATA): dst_sel 0 register, 1, 2, 5 memory, the other values named; wr_confirm, every cache_policy and
+/// engine_sel 0 and 1 do not change the words written; engine_sel 2 and 3 are named and write nothing; a register outside the windows is named.
+#[test]
+fn r12_write_data_selectors_and_hints() {
+    let at = BASE + 0x8_0000;
+    let write = |c: u32| {
+        let mut rig = Rig::new();
+        rig.run(&pkt(op::WRITE_DATA, &[c, lo(at), hi(at), 0x1234]));
+        rig
+    };
+    for dst in 0u32..16 {
+        let rig = write(dst << 8);
+        let memory = matches!(dst, 1 | 2 | 5);
+        assert_eq!(rig.host.get(at) == 0x1234, memory, "dst {dst}");
+        if dst == 0 {
+            // The address is a register address: BASE + 0x8_0000 is outside the three windows.
+            assert_eq!(named_skips(&rig), vec![("reg_beyond_file:2".to_string(), 1)]);
+        } else if !memory {
+            assert_eq!(named_skips(&rig), vec![(format!("write_data_dst_{dst}"), 1)], "dst {dst}");
+        } else {
+            assert!(rig.reader.skips.is_empty());
+        }
+    }
+    for hint in [0u32, 1 << 20, 1 << 25, 2 << 25, 3 << 25, (1 << 20) | (3 << 25)] {
+        for engine in [0u32, 1] {
+            let rig = write((5 << 8) | hint | (engine << 30));
+            assert_eq!(rig.host.get(at), 0x1234, "hint {hint:#x} engine {engine}");
+            assert!(rig.reader.skips.is_empty());
+        }
+    }
+    for engine in [2u32, 3] {
+        let rig = write((5 << 8) | (engine << 30));
+        assert_eq!(rig.host.get(at), 0);
+        assert_eq!(named_skips(&rig), vec![("cp_engine_sel_undefined:0x37".to_string(), 1)]);
+    }
+    // A register inside a window is written.
+    let mut rig = Rig::new();
+    rig.run(&pkt(op::WRITE_DATA, &[0, 0xB000 + 4 * 3, 0, 0x55]));
+    assert_eq!(rig.reader.reg(Space::Sh, 3), 0x55);
+    assert!(rig.reader.skips.is_empty());
+}
+
+/// Rows pm4-220 .. pm4-245 and the register rows: COPY_DATA src_sel 0 to 15 and dst_sel 0 to 15, the hints and engine_sel, pq_exe_status.
+#[test]
+fn r12_copy_data_selectors_and_hints() {
+    let (src, dst) = (BASE + 0x9_0000, BASE + 0x9_1000);
+    let copy = |c: u32, rig: &mut Rig| {
+        rig.host.put(src, &[0x77, 0x88]);
+        rig.run(&pkt(op::COPY_DATA, &[c, lo(src), hi(src), lo(dst), hi(dst)]));
+    };
+    for s in 0u32..16 {
+        let mut rig = Rig::new();
+        copy(s | (5 << 8), &mut rig);
+        let ok = matches!(s, 1 | 2 | 5 | 9);
+        if s == 0 {
+            // src is a register address: outside the windows here.
+            assert_eq!(named_skips(&rig), vec![("reg_beyond_file:3".to_string(), 1)]);
+            assert_eq!(rig.host.get(dst), 0);
+        } else if ok {
+            // Source 9 (the GPU clock count) is written and named for its unit; the others name nothing.
+            assert_eq!(named_skips(&rig), if s == 9 { vec![("gpu_clock_unit_unproven".to_string(), 1)] } else { vec![] }, "src {s}");
+            assert_ne!(rig.host.get(dst), 0, "src {s}");
+        } else {
+            assert_eq!(named_skips(&rig), vec![(format!("copy_data_src_{s}"), 1)], "src {s}");
+            assert_eq!(rig.host.get(dst), 0, "src {s}: nothing is written for a value no source defines");
+        }
+    }
+    for d in 0u32..16 {
+        let mut rig = Rig::new();
+        copy(5 | (d << 8), &mut rig);
+        let memory = matches!(d, 1 | 2 | 5);
+        assert_eq!(rig.host.get(dst) != 0, memory, "dst {d}");
+        if d == 0 {
+            // The destination is a register address, outside the three windows here.
+            assert_eq!(named_skips(&rig), vec![("reg_beyond_file:2".to_string(), 1)]);
+        } else if !memory {
+            assert_eq!(named_skips(&rig), vec![(format!("copy_data_dst_{d}"), 1)], "dst {d}");
+        }
+    }
+    for hint in [0u32, 1 << 20, 1 << 13, 3 << 13, 3 << 25, (1 << 20) | (2 << 13) | (1 << 25)] {
+        for engine in [0u32, 1] {
+            let mut rig = Rig::new();
+            copy(5 | (5 << 8) | hint | (engine << 30), &mut rig);
+            assert_ne!(rig.host.get(dst), 0, "hint {hint:#x}");
+            assert!(rig.reader.skips.is_empty());
+        }
+    }
+    for engine in [2u32, 3] {
+        let mut rig = Rig::new();
+        copy(5 | (5 << 8) | (engine << 30), &mut rig);
+        assert_eq!(named_skips(&rig), vec![("cp_engine_sel_undefined:0x40".to_string(), 1)]);
+        assert_eq!(rig.host.get(dst), 0);
+    }
+    let mut rig = Rig::new();
+    copy(5 | (5 << 8) | (1 << 29), &mut rig);
+    assert_eq!(named_skips(&rig), vec![("copy_data_pq_exe_status_unmodelled".to_string(), 1)]);
+    // A register in a window is copied; the occlusion counters (rows sh-0699 .. sh-0707, HI and LOW) are named and not read.
+    let mut rig = Rig::new();
+    rig.run(&pkt(op::SET_SH_REG, &[2, 0xFACE]));
+    rig.run(&pkt(op::COPY_DATA, &[(5 << 8), 0xB000 + 8, 0, lo(dst), hi(dst)]));
+    assert_eq!(rig.host.get(dst), 0xFACE);
+    assert!(rig.reader.skips.is_empty());
+    for counter in [0x30F00u32, 0x30F04, 0x30F0C, 0x30F14, 0x30F1C, 0x30FF8, 0x30FFC] {
+        let mut rig = Rig::new();
+        rig.run(&cat(&[pkt(op::SET_UCONFIG_REG, &[(counter - 0x30000) / 4, 0x1234]), pkt(op::COPY_DATA, &[(5 << 8), counter, 0, lo(dst), hi(dst)])]));
+        assert_eq!(rig.host.get(dst), 0, "{counter:#x}");
+        assert_eq!(named_skips(&rig), vec![("occlusion_counter_not_measured".to_string(), 1)], "{counter:#x}");
+        // The neighbours are ordinary registers.
+        let mut other = Rig::new();
+        other.run(&cat(&[pkt(op::SET_UCONFIG_REG, &[(0x30F20 - 0x30000) / 4, 0x1234]), pkt(op::COPY_DATA, &[(5 << 8), 0x30F20, 0, lo(dst), hi(dst)])]));
+        assert_eq!(other.host.get(dst), 0x1234);
+    }
+}
+
+/// Rows pm4-247 .. pm4-260 (DMA_DATA): dst_sel 2 (dst_nowhere) writes nothing, the indirect bits and a GDS source are named, the hints are no change.
+#[test]
+fn r12_dma_data_selectors_and_hints() {
+    let (src, dst) = (BASE + 0x9_0000, BASE + 0x9_1000);
+    let run = |c1: u32, c6: u32| {
+        let mut rig = Rig::new();
+        rig.host.put(src, &[0x11, 0x22, 0x33, 0x44]);
+        rig.run(&pkt(op::DMA_DATA, &[c1, lo(src), hi(src), lo(dst), hi(dst), c6]));
+        rig
+    };
+    // dst_sel 0 and 3 are memory; 2 goes nowhere; 1 is GDS (named).
+    for (dst_sel, wrote) in [(0u32, true), (3, true), (2, false)] {
+        let rig = run(dst_sel << 20, 16);
+        assert_eq!(rig.host.get(dst) == 0x11, wrote, "dst_sel {dst_sel}");
+        assert!(rig.reader.skips.is_empty());
+    }
+    assert_eq!(named_skips(&run(1 << 20, 16)), vec![("dma_data_dst_register_or_gds".to_string(), 1)]);
+    // The hints: cache policies, cp_sync, engine_sel, raw_wait, dis_wc.
+    for (c1, c6) in [(1u32, 16u32), (3 << 13, 16), (3 << 25, 16), (1 << 31, 16), (0, 16 | 1 << 30), (0, 16 | 1 << 31)] {
+        let rig = run(c1, c6);
+        assert_eq!(rig.host.get(dst + 12), 0x44, "{c1:#x} {c6:#x}");
+        assert!(rig.reader.skips.is_empty(), "{c1:#x} {c6:#x}");
+    }
+    for c1 in [2u32, 4, 6] {
+        let rig = run(c1, 16);
+        assert_eq!(rig.host.get(dst), 0);
+        assert_eq!(named_skips(&rig), vec![("dma_data_indirect_unmodelled".to_string(), 1)]);
+    }
+    // A GDS source (src_sel 1) is named and writes nothing.
+    let rig = run(1 << 29, 16);
+    assert_eq!(rig.host.get(dst), 0);
+    assert_eq!(named_skips(&rig), vec![("dma_data_src_register_or_gds".to_string(), 1)]);
+    // A register source (sas): a counter register is named and not read; a register in a window is copied.
+    let rig = run(0, 16 | 1 << 26);
+    assert_eq!(rig.host.get(dst), 0, "{:?}", named_skips(&rig));
+    let mut rig = Rig::new();
+    rig.run(&cat(&[pkt(op::SET_UCONFIG_REG, &[0xC1, 9]), pkt(op::DMA_DATA, &[0, 0x30F04, 0, lo(dst), hi(dst), 4 | 1 << 26])]));
+    assert_eq!(rig.host.get(dst), 0);
+    assert_eq!(rig.skip(name::OCCLUSION_COUNTER_NOT_MEASURED), 1);
+}
+
+/// Rows pm4-265 .. pm4-277 and fix-24 (RELEASE_MEM): data_sel 0 to 7, int_sel 0 to 7, dst_sel 0 to 3.
+#[test]
+fn r12_release_mem_selectors() {
+    let at = BASE + 0x8_0000;
+    let run = |data_sel: u32, int_sel: u32, dst_sel: u32| {
+        let mut rig = Rig::new();
+        rig.run(&pkt(op::RELEASE_MEM, &[0x28 | (5 << 8), (data_sel << 29) | (int_sel << 24) | (dst_sel << 16), lo(at), hi(at), 0xCAFE, 0, 9]));
+        rig
+    };
+    for data_sel in 0u32..8 {
+        let rig = run(data_sel, 0, 1);
+        let wrote = rig.host.rd64(at) != 0;
+        assert_eq!(wrote, matches!(data_sel, 1..=3), "data_sel {data_sel}");
+        match data_sel {
+            3 => assert_eq!(named_skips(&rig), vec![("gpu_clock_unit_unproven".to_string(), 1)]),
+            4 => assert_eq!(named_skips(&rig), vec![("release_mem_system_clock_unproven".to_string(), 1)]),
+            5..=7 => assert_eq!(named_skips(&rig), vec![("release_mem_gds_data".to_string(), 1)], "data_sel {data_sel}"),
+            _ => assert!(rig.reader.skips.is_empty()),
+        }
+    }
+    // The clock written for data_sel 3 is the host's one counter.
+    let rig = run(3, 0, 0);
+    assert_eq!(rig.host.rd64(at), 1);
+    for int_sel in 0u32..8 {
+        let rig = run(1, int_sel, 0);
+        let sent = rig.host.eops.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(sent, matches!(int_sel, 1 | 2 | 4) as u64, "int_sel {int_sel}");
+        assert_eq!(rig.host.get(at), 0xCAFE, "the data write does not depend on int_sel");
+        if matches!(int_sel, 5..=7) {
+            assert_eq!(named_skips(&rig), vec![(format!("release_mem_int_sel_unmodelled:{int_sel}"), 1)]);
+        } else {
+            assert!(rig.reader.skips.is_empty(), "int_sel {int_sel}");
+        }
+    }
+    for dst_sel in 0u32..4 {
+        let rig = run(1, 0, dst_sel);
+        assert_eq!(rig.host.get(at) == 0xCAFE, dst_sel < 2, "dst_sel {dst_sel}");
+        if dst_sel >= 2 {
+            assert_eq!(named_skips(&rig), vec![(format!("release_mem_dst_sel_unmodelled:{dst_sel}"), 1)]);
+        }
+    }
+    // Cache hints and the cache actions of dword 1 and the gcr bits of the later dwords change nothing (rows pm4-275 .. 277).
+    let mut hint = Rig::new();
+    hint.run(&pkt(op::RELEASE_MEM, &[(5 << 8) | 0x28 | (3 << 25), (1 << 29) | (1 << 24) | (1 << 16), lo(at), hi(at), 0xCAFE, 0, 9]));
+    assert_eq!(hint.host.get(at), 0xCAFE);
+    assert!(hint.reader.skips.is_empty(), "{:?}", hint.reader.skips);
+}
+
+/// Rows pm4-286, pm4-291, pm4-292, pm4-289, pm4-296, pm4-297 and fix-33, fix-34 (WAIT_REG_MEM): function 7 is refused at once (no wait budget is
+/// spent), the cache hint and poll interval do not change a wait, register-space waits read the register file, the counter registers are named.
+#[test]
+fn r12_wait_reg_mem_function_hints_and_register_space() {
+    let at = BASE + 0x8_0000;
+    let wait = |ctl: u32, poll: u32| {
+        let mut rig = Rig::new();
+        rig.host.set_wait_budget(std::time::Duration::from_millis(3000));
+        rig.host.put(at, &[5]);
+        let started = std::time::Instant::now();
+        rig.run(&pkt(op::WAIT_REG_MEM, &[ctl, lo(at), hi(at), 5, 0xFFFF_FFFF, poll]));
+        (rig, started.elapsed())
+    };
+    let (rig, took) = wait((1 << 4) | 7, 10);
+    assert_eq!(named_skips(&rig), vec![("wait_function_undefined".to_string(), 1)]);
+    assert!(took < std::time::Duration::from_millis(1000), "no wait budget is spent on function 7: {took:?}");
+    for func in 0u32..7 {
+        let (rig, _) = wait((1 << 4) | func, 10);
+        // Function 0 always, 3 equal, 2 less or equal, 5 greater or equal pass on the word 5 == 5; the others would wait their budget.
+        if matches!(func, 0 | 2 | 3 | 5) {
+            assert!(rig.reader.skips.is_empty(), "func {func}");
+        }
+    }
+    for hint in [0u32, 1 << 25, 2 << 25, 3 << 25] {
+        for poll in [0u32, 10, 400, 0xFFFF] {
+            let (rig, _) = wait((1 << 4) | 3 | hint, poll);
+            assert!(rig.reader.skips.is_empty(), "hint {hint:#x} poll {poll}");
+        }
+    }
+    // Register space: equal passes, not equal is named; an address outside the windows and the counters are named.
+    let mut rig = Rig::new();
+    rig.run(&cat(&[pkt(op::SET_SH_REG, &[1, 7]), pkt(op::WAIT_REG_MEM, &[3, 0xB004, 0, 7, 0xFFFF_FFFF, 10])]));
+    assert!(rig.reader.skips.is_empty());
+    rig.run(&pkt(op::WAIT_REG_MEM, &[3, 0xB004, 0, 8, 0xFFFF_FFFF, 10]));
+    assert_eq!(rig.skip(name::WAIT_REG_UNMATCHED), 1);
+    rig.run(&pkt(op::WAIT_REG_MEM, &[3, 0x1234, 0, 8, 0xFFFF_FFFF, 10]));
+    assert_eq!(rig.skip(name::REG_BEYOND_FILE), 1);
+    rig.run(&pkt(op::WAIT_REG_MEM, &[3, 0x30FFC, 0, 0, 0xFFFF_FFFF, 10]));
+    assert_eq!(rig.skip(name::OCCLUSION_COUNTER_NOT_MEASURED), 1);
+    // Operation 1 and 2, memory space 2, engine 2 are named and not carried out (rows pm4-291, 292, 289, 296).
+    for (ctl, n) in [((1 << 4) | 3 | (1 << 6), "wait_op_write_reg"), ((1 << 4) | 3 | (2 << 6), "wait_op_cond"), (2 << 4 | 3, "wait_space_unknown"), ((1 << 4) | 3 | (2 << 8), "wait_engine_unknown")] {
+        let (rig, _) = wait(ctl, 10);
+        assert_eq!(named_skips(&rig), vec![(n.to_string(), 1)], "{ctl:#x}");
+    }
+}
+
+/// Row pm4-370 (SET_*_REG): a register index past the file is named once for the packet and the writes inside the file are still done.
+#[test]
+fn r12_a_set_register_packet_past_the_file_is_named_and_its_inside_part_is_written() {
+    let mut rig = Rig::new();
+    let last = crate::gpu::native_frame::regs::SH_DWORDS as u32 - 1;
+    rig.run(&pkt(op::SET_SH_REG, &[last, 5, 6]));
+    assert_eq!(rig.reader.reg(Space::Sh, last), 5);
+    assert_eq!(named_skips(&rig), vec![("reg_beyond_file:1".to_string(), 1)]);
+    let mut inside = Rig::new();
+    inside.run(&cat(&[pkt(op::SET_SH_REG, &[last, 5]), pkt(op::SET_CONTEXT_REG, &[0x10, 1, 2, 3])]));
+    assert!(inside.reader.skips.is_empty());
+}
+
+/// Rows pm4-413 / fix-65 (the private multi-instanced draw): counted as a draw and named, handed to no consumer.
+#[test]
+fn r12_the_private_multi_instanced_draw_is_counted_and_named() {
+    let mut rig = Rig::new();
+    rig.run(&private(pop::DRAW_INDEX_MULTI_INSTANCED, &[4, 0, 0, 0, 0, 2]));
+    assert_eq!((rig.counts().draws, rig.counts().draw_multi_instanced), (1, 1));
+    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_unmodelled".to_string(), 1)]);
+}
+
+/// Rows desc-63, desc-67, pm4-414 (LOD statistics): the private op names the unwritten counters when it has an address and only then.
+#[test]
+fn r12_the_lod_statistics_packet_names_the_counters_it_does_not_write() {
+    let mut rig = Rig::new();
+    rig.run(&private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0]));
+    assert_eq!(named_skips(&rig), vec![("lod_stats_not_written".to_string(), 1)]);
+    let mut none = Rig::new();
+    none.run(&private(pop::LOD_STATS, &[0, 0, 0x1000, 0]));
+    assert!(none.reader.skips.is_empty());
+}
+
+/// Row pm4-275 (RELEASE_MEM event_index): 5 end_of_pipe and 6 shader_done are carried out whatever the event type (the flush kinds seen in the saves
+/// 0x14, 0x28, 0x2B, 0x2D, and every other 6-bit type); any other index is named and the packet is not carried out.
+#[test]
+fn r12_release_mem_event_type_and_index() {
+    let at = BASE + 0x8_0000;
+    let run = |first: u32| {
+        let mut rig = Rig::new();
+        rig.run(&pkt(op::RELEASE_MEM, &[first, 1 << 29, lo(at), hi(at), 0xCAFE, 0, 9]));
+        rig
+    };
+    for event in 0u32..64 {
+        for index in [5u32, 6] {
+            let rig = run(event | index << 8);
+            assert_eq!(rig.host.get(at), 0xCAFE, "{event:#x}/{index}");
+            assert!(rig.reader.skips.is_empty(), "{event:#x}/{index}");
+        }
+    }
+    for index in [0u32, 1, 2, 3, 4, 7, 8, 15] {
+        let rig = run(0x28 | index << 8);
+        assert_eq!(rig.host.get(at), 0, "index {index}");
+        assert_eq!(named_skips(&rig), vec![(format!("release_mem_event_index_unmodelled:{index}"), 1)]);
+    }
+}
+
+/// Row pm4-177 (CONTEXT_CONTROL): all zero does nothing and names nothing; every load or shadow enable bit of either dword is named once.
+#[test]
+fn r12_context_control_names_every_enable_bit_and_a_zero_packet_nothing() {
+    let mut zero = Rig::new();
+    zero.run(&pkt(op::CONTEXT_CONTROL, &[0, 0]));
+    assert!(zero.reader.skips.is_empty());
+    for dw in 0..2 {
+        for bit in 0..32 {
+            let mut w = [0u32; 2];
+            w[dw] = 1 << bit;
+            let mut rig = Rig::new();
+            rig.run(&pkt(op::CONTEXT_CONTROL, &w));
+            assert_eq!(named_skips(&rig), vec![("context_control_bits_unmodelled".to_string(), 1)], "dw {dw} bit {bit}");
+        }
+    }
+}
+
+/// Row pm4-195 (COND_EXEC cache_policy): every value of the hint leaves the skip decision to the word at the address.
+#[test]
+fn r12_cond_exec_cache_policy_does_not_change_the_decision() {
+    let word = BASE + 0x8_0000;
+    for hint in 0u32..4 {
+        for value in [0u32, 1] {
+            let mut rig = Rig::new();
+            rig.host.put(word, &[value]);
+            rig.run(&cat(&[pkt(op::COND_EXEC, &[lo(word), hi(word), hint << 25, 3]), pkt(op::DRAW_INDEX_AUTO, &[3, 0]), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]));
+            assert_eq!(rig.counts().draws, if value == 0 { 1 } else { 2 }, "hint {hint} value {value}");
+            assert!(rig.reader.skips.is_empty());
+        }
+    }
+}
+
+/// Rows pm4-371 and pm4-372 (the index field of SET_UCONFIG_REG_INDEX and the index and vmid_shift of SET_SH_REG and SET_SH_REG_INDEX): index 0 and 2
+/// write the register, index 3 of the UCONFIG form also sets the instance count as NUM_INSTANCES does, every other value is named and writes nothing.
+#[test]
+fn r12_the_index_fields_of_the_register_packets() {
+    for index in 0u32..16 {
+        let mut rig = Rig::new();
+        rig.run(&pkt(op::SET_UCONFIG_REG_INDEX, &[0x30 | index << 28, 7]));
+        match index {
+            0 | 2 | 3 => {
+                assert_eq!(rig.reader.reg(Space::Uc, 0x30), 7, "index {index}");
+                assert!(rig.reader.skips.is_empty());
+                assert_eq!(rig.reader.state().num_instances, if index == 3 { 7 } else { 1 });
+            }
+            _ => {
+                assert_eq!(rig.reader.reg(Space::Uc, 0x30), 0, "index {index}");
+                assert_eq!(named_skips(&rig), vec![(format!("reg_index_unmodelled:{index}"), 1)]);
+            }
+        }
+    }
+    // SET_SH_REG and SET_SH_REG_INDEX: vmid_shift 27:23 and index 31:28 must be zero.
+    for opcode in [op::SET_SH_REG, op::SET_SH_REG_INDEX] {
+        let mut ok = Rig::new();
+        ok.run(&pkt(opcode, &[0x20, 5]));
+        assert_eq!(ok.reader.reg(Space::Sh, 0x20), 5);
+        assert!(ok.reader.skips.is_empty());
+        for field in [1u32 << 23, 1 << 27, 1 << 28, 3 << 28, 1 << 31] {
+            let mut rig = Rig::new();
+            rig.run(&pkt(opcode, &[0x20 | field, 5]));
+            assert_eq!(rig.reader.reg(Space::Sh, 0x20), 0, "{opcode:#x} {field:#x}");
+            assert_eq!(rig.skip(name::REG_INDEX_UNMODELLED), 1);
+        }
+    }
+}
+
+/// Rows fix-8, fix-9, fix-10, fix-34 (the walk's reads of the CPU's memory): a REWIND whose valid bit never comes ends the walk by name when the wait
+/// budget is spent (here zero), one already valid goes on; a COND_EXEC, a private BRANCH and a WAIT_REG_MEM on an address that is not mapped are named
+/// and the walk goes on without skipping or jumping; with the address mapped the same packets name nothing.
+#[test]
+fn r12_the_walks_reads_of_unmapped_memory_and_a_rewind_that_never_turns_valid_are_named() {
+    let mut rig = Rig::new();
+    rig.run(&cat(&[pkt(op::REWIND, &[0]), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]));
+    assert_eq!(rig.reader.stops, vec![name::STOP_REWIND_NEVER_VALID]);
+    assert_eq!(rig.counts().draws, 0, "the walk ends at the rewind");
+    let mut ok = Rig::new();
+    ok.run(&cat(&[pkt(op::REWIND, &[1 << 31]), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]));
+    assert!(ok.reader.stops.is_empty() && ok.reader.skips.is_empty());
+    assert_eq!(ok.counts().draws, 1);
+
+    let nowhere = BASE + 0x40_0000;
+    let mut rig = Rig::new();
+    rig.host.set_limits(u64::MAX, nowhere);
+    rig.run(&cat(&[
+        pkt(op::COND_EXEC, &[lo(nowhere), hi(nowhere), 0, 3]),
+        pkt(op::DRAW_INDEX_AUTO, &[3, 0]),
+        private(pop::BRANCH, &[0, lo(nowhere), hi(nowhere), !0, !0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        wait_eq(nowhere, 1),
+        pkt(op::DRAW_INDEX_AUTO, &[3, 0]),
+    ]));
+    assert_eq!(rig.counts().draws, 2, "nothing is skipped after the unreadable COND_EXEC");
+    assert_eq!(rig.skip(name::COND_EXEC_UNREADABLE), 1);
+    assert_eq!(rig.skip(name::BRANCH_CONDITION_UNREADABLE), 1);
+    assert_eq!(rig.skip(name::WAIT_LABEL_UNREADABLE), 1);
+    assert!(rig.reader.stops.is_empty(), "{:?}", rig.reader.stops);
+
+    let word = BASE + 0x8_0000;
+    let mut rig = Rig::new();
+    rig.host.put(word, &[1, 0]);
+    rig.run(&cat(&[
+        pkt(op::COND_EXEC, &[lo(word), hi(word), 0, 3]),
+        pkt(op::DRAW_INDEX_AUTO, &[3, 0]),
+        private(pop::BRANCH, &[0, lo(word), hi(word), !0, !0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        wait_eq(word, 1),
+    ]));
+    assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
+    assert_eq!(rig.counts().draws, 1);
+}
+
+/// Rows pm4-375 and pm4-376 (the three LOAD packets: layout, index and data_format): the library form (three payload dwords, direct address) loads its
+/// pairs into the space of its opcode; PAL's four-dword layout (any data_format) and an address word with a nonzero index are named by their payload
+/// length or index and load nothing; the must-change-nothing case is the same three packets in the library form with the same words as before.
+#[test]
+fn r12_the_load_packets_load_the_library_form_and_name_every_other_layout() {
+    let table = BASE + 0xA_0000;
+    for (opcode, space) in [(op::LOAD_CONTEXT_REG_INDEX, Space::Ctx), (op::LOAD_SH_REG_INDEX, Space::Sh), (op::LOAD_UCONFIG_REG, Space::Uc)] {
+        let load = |words: &[u32]| {
+            let mut rig = Rig::new();
+            rig.host.put(table, &[5, 0x111, 6, 0x222]);
+            rig.run(&pkt(opcode, words));
+            rig
+        };
+        let ok = load(&[lo(table), hi(table), 2]);
+        assert_eq!((ok.reader.reg(space, 5), ok.reader.reg(space, 6)), (0x111, 0x222));
+        assert!(ok.reader.skips.is_empty(), "{:?}", ok.reader.skips);
+        // PAL's layout: four payload dwords with data_format 0 (offset_and_size) and 1 (offset_and_data) in dword 3 bit 31.
+        for format in [0u32, 1] {
+            let rig = load(&[lo(table), hi(table), (format << 31) | 5, 2]);
+            assert_eq!(rig.reader.reg(space, 5), 0);
+            assert_eq!(named_skips(&rig), vec![("load_packet_layout_unmodelled:4".to_string(), 1)]);
+        }
+        for payload in [1usize, 2, 5] {
+            let mut words = vec![lo(table), hi(table), 2, 0, 0];
+            words.truncate(payload);
+            let rig = load(&words);
+            assert_eq!(rig.reader.reg(space, 5), 0, "payload {payload}");
+            assert_eq!(named_skips(&rig), vec![(format!("load_packet_layout_unmodelled:{payload}"), 1)]);
+        }
+        // The PAL index bits (1:0 of dword 1): 1 offset, 2 indirect_addr, 3 undefined: named, nothing loaded.
+        for index in 1u32..4 {
+            let rig = load(&[lo(table) | index, hi(table), 2]);
+            assert_eq!(rig.reader.reg(space, 5), 0, "index {index}");
+            assert_eq!(named_skips(&rig), vec![(format!("load_packet_index_unmodelled:{index}"), 1)]);
+        }
+    }
+}
+
+/// Row fix-40 (the flip queue stays full): once the wait budget is spent the flip is dropped and named, nothing is shown, the walk goes on; a queue that
+/// drains inside the budget names nothing (`native_frame_a_full_flip_queue_waits_then_refuses_by_name`).
+#[test]
+fn r12_a_flip_queue_that_stays_full_is_refused_by_name_when_the_budget_is_spent() {
+    let mut rig = Rig::new();
+    rig.host.set_wait_budget(std::time::Duration::from_millis(20));
+    rig.host.fail_flips(&vec![super::effects::ERR_FLIP_QUEUE_FULL; 500_000]);
+    rig.run(&cat(&[private(pop::FLIP, &[1, 0, 0, 0, 0]), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]));
+    assert_eq!(named_skips(&rig), vec![("flip_queue_full_timeout".to_string(), 1)]);
+    assert_eq!(rig.host.flips.load(std::sync::atomic::Ordering::Relaxed), 0, "no flip was queued");
+    assert_eq!(rig.counts().draws, 1, "the walk goes on");
+}
+
+/// Round R13 (the register disposition table), through the reader: the registers a walk writes that the table names are counted in `reader.skips` once the
+/// command buffer is done (`Reader::run` folds them), by the SET_*_REG forms, the LOAD_*_REG pair tables and the register-form WRITE_DATA alike, with the
+/// address in the name; a write to an applied register names nothing. (These tests call `reader.run` themselves: `Rig::run` moves these lines aside.)
+#[test]
+fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
+    let table = BASE + 0xA_0000;
+    let mut rig = Rig::new();
+    rig.host.put(table, &[0xDB, 7, 0x10, 9, 0x2000, 1]);
+    let stream = cat(&[
+        pkt(op::SET_CONTEXT_REG, &[0xDB, 5]), // CONTEXT_RESERVED_REG0: reg_reserved
+        pkt(op::SET_CONTEXT_REG, &[0x10, 1]), // applied: nothing
+        pkt(op::SET_UCONFIG_REG, &[0x24A, 0]), // GE_INDX_OFFSET: reg_value_unsourced
+        pkt(op::SET_SH_REG, &[6, 0x55]),      // SPI_SHADER_PGM_CHKSUM_PS: no effect, nothing
+        pkt(op::LOAD_CONTEXT_REG_INDEX, &[lo(table), hi(table), 3]), // 0xDB again, 0x10, and an index past the file
+        pkt(op::WRITE_DATA, &[0, 0xB000, 0, 3]),                     // SH dword 0 by address: reg_unlisted
+    ]);
+    let at = rig.place(&stream);
+    rig.reader.run(at, stream.len() as u32);
+    let mut got = std::collections::BTreeMap::new();
+    rig.reader.skips.add_into(&mut got);
+    let want: std::collections::BTreeMap<String, u64> = [
+        ("reg_reserved_0x2836C", 2),
+        ("reg_value_unsourced_0x30928", 1),
+        ("reg_unlisted_0x0B000", 1),
+        ("reg_beyond_file:4", 1),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    assert_eq!(got, want);
+    assert!(rig.reader.regs.pending.is_empty(), "the fold empties the pending list");
+    // Every value is kept.
+    assert_eq!(rig.reader.reg(Space::Ctx, 0xDB), 7);
+    assert_eq!(rig.reader.reg(Space::Sh, 0), 3);
+    // `Rig::run` keeps these lines aside and leaves `reader.skips` to the packets' own names.
+    let mut aside = Rig::new();
+    aside.run(&pkt(op::SET_CONTEXT_REG, &[0xDB, 5]));
+    assert!(aside.reader.skips.is_empty());
+    assert_eq!(super::regs::regdisp::count(&aside.registers, super::regs::regdisp::Class::Reserved), 1);
+}
+
+/// CLEAR_STATE and the private CONTEXT_STATE with op 0 or 3 load the Agc default table, which came from a public research table: each is named once and
+/// names the refused registers among the defaults; a push and a pop name nothing (the values come back as they were).
+#[test]
+fn r13_a_clear_names_the_unsourced_clear_state_values_and_a_push_or_pop_does_not() {
+    use super::regs::regdisp::{CLEAR_STATE_VALUES_UNSOURCED as CLEARED, Class, class_of_addr, count};
+    // The refused registers among the nonzero defaults, by class (the context file's reset values: `regs::context_defaults`).
+    let mut want = std::collections::HashMap::new();
+    for &(i, _) in super::regs::context_defaults() {
+        if let Some(c) = class_of_addr(CTX_BASE + 4 * i) {
+            *want.entry(c).or_insert(0u64) += 1;
+        }
+    }
+    assert!(want.get(&Class::Reserved) >= Some(&1) && want.get(&Class::Unlisted) >= Some(&2), "{want:?}");
+    for words in [pkt(op::CLEAR_STATE, &[0]), pkt(op::CLEAR_STATE, &[3]), private(pop::CONTEXT_STATE, &[0]), private(pop::CONTEXT_STATE, &[3])] {
+        let mut rig = Rig::new();
+        let at = rig.place(&words);
+        rig.reader.run(at, words.len() as u32);
+        assert_eq!(rig.reader.skips.count(CLEARED), 1);
+        for c in Class::IN_FILE {
+            assert_eq!(count(&rig.reader.skips, c), want.get(&c).copied().unwrap_or(0), "{c:?}");
+        }
+    }
+    for words in [pkt(op::CLEAR_STATE, &[1]), pkt(op::CLEAR_STATE, &[2]), private(pop::CONTEXT_STATE, &[1])] {
+        let mut rig = Rig::new();
+        let at = rig.place(&words);
+        rig.reader.run(at, words.len() as u32);
+        assert_eq!(rig.reader.skips.count(CLEARED), 0);
+        assert_eq!(count(&rig.reader.skips, Class::Reserved) + count(&rig.reader.skips, Class::Unlisted), 0);
+    }
+}
+
+/// A saved frame's seed: the registers it holds that the table names are named once, when the reader is seeded and the first buffer is done.
+#[test]
+fn r13_a_seeded_reader_names_the_nonzero_refused_registers_it_starts_with() {
+    let mut rig = Rig::new();
+    let mut seed = rig.reader.state();
+    seed.ctx[0xDB] = 0x2000;
+    seed.ctx[0xEB] = 0xFF00_FF00;
+    seed.sh[0x10C] = 9; // gated: not named
+    seed.uc[0x2D3] = 1;
+    rig.reader.seed(&seed);
+    rig.run(&pkt(op::NOP, &[0]));
+    let mut got = std::collections::BTreeMap::new();
+    rig.registers.add_into(&mut got);
+    let want: std::collections::BTreeMap<String, u64> = [("reg_reserved_0x2836C", 1), ("reg_unlisted_0x283AC", 1), ("reg_unlisted_0x30B4C", 1)]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    assert_eq!(got, want);
 }

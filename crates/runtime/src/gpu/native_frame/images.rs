@@ -35,9 +35,14 @@ mod alias;
 mod cover;
 mod create;
 mod envelope;
+mod evict;
+pub use evict::evict_counts;
 mod guestsync;
 mod ledger;
+mod memplace;
+pub(crate) use memplace::SharedPlacer;
 mod planes;
+mod samplercap;
 mod sheet;
 mod standin;
 mod target_spec;
@@ -46,7 +51,7 @@ mod upload;
 
 use super::dccextent;
 // The moved items name native_frame's modules as `super::x`; the children reach the same modules through these.
-use super::{bindless, compute, detile, file_host, gpudetile, issue, memstat, savefmt};
+use super::{bindless, compute, detile, file_host, gpudetile, imagelife, issue, memstat, savefmt};
 
 use alias::{AliasHoles, CreatedHoles, Extent, Reach};
 use cover::Cover;
@@ -56,7 +61,7 @@ use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, Area, BufRef, CompareFacts, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, Surface, Unrun, Use, hole};
+use super::issue::seam::{Arena, Area, BufRef, CompareFacts, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, Span, Surface, Unrun, Use, hole};
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
@@ -308,6 +313,7 @@ pub fn hole_name_of_save_kind(kind: &str) -> String {
 
 
 
+
 // ---------------------------------------------------------------------------------------------
 // Upload planning (pure)
 // ---------------------------------------------------------------------------------------------
@@ -373,6 +379,7 @@ enum Purpose {
     Color,
     Depth,
 }
+
 
 
 
@@ -517,6 +524,23 @@ pub struct NativeImages {
     frame_no: u64,
     /// Surfaces a later frame replaced: kept until the store goes (the recorder still knows their handles' layouts).
     graveyard: Vec<Entry>,
+    /// A live engine's retired surfaces (`bury`), each with when it was retired (a `Flight` tick, else the reap count) and whether a wait
+    /// for an in-flight call was counted for it; freed by `reap_retired`.
+    doomed: Vec<(Entry, u64, bool)>,
+    /// A live engine's in-flight calls (`ImageStore::set_live_flight`): a retired image waits for every call that began before it.
+    flight: Option<Arc<super::lockstat::Flight>>,
+    /// A live engine's images across queues (`ImageStore::set_live_life`): an image a reshape replaces is buried there (every later use of it
+    /// is refused by name, `surface_used_after_reshape`) and freed by the epoch rule.
+    life: Option<Arc<super::imagelife::ImageLife>>,
+    /// Retired surfaces are freed (a live engine) instead of kept until the store goes.
+    live_retire: bool,
+    /// How many times `reap_retired` has run (a live engine's flips).
+    reaps: u64,
+    /// Where the images' device memory is (`memplace`): blocks with free lists, dedicated allocations where the device asks. The
+    /// one placer of the process, shared with the worker's and the picture's images (the allocation count is the device's).
+    placer: SharedPlacer,
+    /// The memory budget rule's and the reaper's state (`images/evict.rs`).
+    evict: evict::State,
     /// The guest base of each depth image's stencil plane, to the depth image's base.
     stencil_of: HashMap<u64, u64>,
     /// This frame's first touches of surfaces of earlier frames: kept, kept named, replaced; and of those, by whether
@@ -576,6 +600,35 @@ pub struct NativeImages {
     /// What the device offers the transfers between images (`TransferCaps`); None: asked of the device at the first decision. Set by tests
     /// with a made-up device report.
     transfer_caps: Option<TransferCaps>,
+}
+
+/// Surfaces a live engine retired, freed, and holds waiting for their queues (the `NFRAME LIVE` row).
+static BURIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Surfaces and parked images retired because the game gave their memory back.
+static DECOMMIT_RETIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn decommit_retired() -> u64 {
+    DECOMMIT_RETIRED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether guest [start, end) meets a range of `gone` (sorted by start, no two overlapping): one binary search.
+fn meets_sorted(gone: &[(u64, u64)], start: u64, end: u64) -> bool {
+    let i = gone.partition_point(|&(_, e)| e <= start);
+    gone.get(i).is_some_and(|&(s, _)| s < end)
+}
+
+/// (surfaces retired, images freed, retired images still waiting) of a live engine since the process began.
+pub fn retire_counts() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (BURIED.load(Relaxed), FREED.load(Relaxed), WAITING.load(Relaxed))
+}
+
+/// A surface retired at reap `at` may be freed from reap `at + 2` on, once the queues are done with it.
+fn retired_long_enough(at: u64, now: u64) -> bool {
+    at.saturating_add(2) <= now
 }
 
 impl Default for NativeImages {
@@ -819,7 +872,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), float_left: BTreeSet::new(), readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3], transfer_caps: None }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None }
     }
 
 
@@ -836,6 +889,94 @@ impl NativeImages {
 
 
 
+
+    /// A surface leaves the store for good (replaced, grown, its plane taken). A replay keeps it in the graveyard until the store goes
+    /// (the recorder still knows its handles' layouts). A live engine (`ImageStore::set_live_retire`) takes its views' table slots (and
+    /// keys) out (a slot is handed out again only after the last frame that used it is finished, `bindless::Slots`) and frees the
+    /// image in `reap` once every queue has finished its last use.
+    fn bury(&mut self, e: Entry) {
+        let bytes = u64::from(e.width) * u64::from(e.height) * u64::from(e.layers) * u64::from(old::texel_bytes(e.format));
+        super::memstat::made(super::memstat::Kind::Retired, bytes);
+        if self.live_retire {
+            if let Some(mut table) = super::bindless::existing() {
+                for v in e.views.values() {
+                    table.release_view(*v);
+                }
+            }
+            // The image is replaced: a use of it from now on is refused by name (`imagelife::Refuse::Buried`).
+            if let Some(l) = &self.life {
+                l.bury(e.image);
+            }
+            BURIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Retired at the tick of the newest call to begin (`Flight`): freed once no call that began at or before it is still running.
+            let at = self.flight.as_ref().map_or(self.reaps, |f| f.now());
+            self.doomed.push((e, at, false));
+        } else {
+            self.graveyard.push(e);
+        }
+    }
+
+    /// The game gave back guest `gone` (sorted, joined): the memory of every surface that meets it, and of every parked image, is no
+    /// longer the surface's, so each is retired (`bury`). A native engine's resource goes with the memory it was made over. One
+    /// binary search per held surface per flip that had a decommit; nothing otherwise.
+    fn retire_gone(&mut self, gone: &[(u64, u64)]) {
+        let meets = |r: Option<(u64, u64)>| r.is_some_and(|(b, l)| meets_sorted(gone, b, b.saturating_add(l)));
+        let bases: Vec<u64> = self.surfaces.iter().filter(|(_, e)| meets(e.range) || meets(e.stencil)).map(|(b, _)| *b).collect();
+        let mut n = bases.len() as u64;
+        for b in bases {
+            self.retire(b);
+        }
+        let parked_bases: Vec<u64> = self.parked.iter().filter(|(_, v)| v.iter().any(|p| meets(p.e.range) || meets(p.e.stencil))).map(|(b, _)| *b).collect();
+        for b in parked_bases {
+            let Some(list) = self.parked.remove(&b) else { continue };
+            let (go, keep): (Vec<Parked>, Vec<Parked>) = list.into_iter().partition(|p| meets(p.e.range) || meets(p.e.stencil));
+            if !keep.is_empty() {
+                self.parked.insert(b, keep);
+            }
+            n += go.len() as u64;
+            for p in go {
+                self.bury(p.e);
+            }
+        }
+        DECOMMIT_RETIRED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The retired images the device is finished with, for the reaper to free (`evict.rs`: the frees run on its thread, not here). One
+    /// pass over the retired list, which is short (images retired and not yet free); no device call. The recorder's gate forgets each
+    /// image here, before it can leave this store's books.
+    fn reap_retired(&mut self, gate: &dyn super::issue::seam::RetireGate) -> Vec<Entry> {
+        let mut ready = Vec::new();
+        self.reaps += 1;
+        let now = self.reaps;
+        let mut i = 0;
+        while i < self.doomed.len() {
+            // With the engine's in-flight record (`Flight`) the grace is exact: no call that began before the image was retired is still
+            // running (it may have taken the image from the store and not yet entered it in its batch, `imagelife`). Without one (a
+            // test store) two reaps of grace.
+            let past = match &self.flight {
+                Some(f) => {
+                    let clear = f.clear(self.doomed[i].1);
+                    if !clear && !self.doomed[i].2 && gate.passed(self.doomed[i].0.image) {
+                        self.doomed[i].2 = true;
+                        super::lockstat::EBR_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    clear
+                }
+                None => retired_long_enough(self.doomed[i].1, now),
+            };
+            if past && gate.passed(self.doomed[i].0.image) {
+                let (e, _, _) = self.doomed.swap_remove(i);
+                gate.forget(e.image);
+                FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                ready.push(e);
+            } else {
+                i += 1;
+            }
+        }
+        ready
+    }
 
 
 
@@ -893,13 +1034,6 @@ impl NativeImages {
         Ok(buffer)
     }
 
-    /// A surface taken out of the store: kept until the store goes (the recorder still knows its handles).
-    fn bury(&mut self, e: Entry) {
-        let bytes = u64::from(e.width) * u64::from(e.height) * u64::from(e.layers) * u64::from(old::texel_bytes(e.format));
-        super::memstat::made(super::memstat::Kind::Retired, bytes);
-        self.graveyard.push(e);
-    }
-
     /// The image behind a guest base (read back, copies).
     pub fn image_at(&self, base: u64) -> Option<(vk::Image, vk::Format, vk::ImageAspectFlags)> {
         self.surfaces.get(&base).map(|e| (e.image, e.format, e.aspect))
@@ -919,7 +1053,7 @@ impl NativeImages {
                 v.push(format!("{c}: {what}"));
             }
         }
-        e.pending.iter().map(|n| Hole { name: n.clone(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: None }).collect()
+        e.pending.iter().map(|n| Hole { name: n.clone(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: None, span: None }).collect()
     }
 
     /// Guest bases of every surface made so far, in address order.
@@ -1013,15 +1147,6 @@ impl ImageStore for NativeImages {
         std::mem::take(&mut self.stand.notes)
     }
 
-    fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
-        if !self.stand.on {
-            return Err("sampler_unresolved");
-        }
-        let smp = self.sampler_cmp(ssharp, true)?;
-        self.stand_note("compare_sampler_bound", 0, "compare_sampler");
-        Ok(smp)
-    }
-
     fn texture_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         self.copy_for_target_read(io, tsharp, uses)
     }
@@ -1039,6 +1164,7 @@ impl ImageStore for NativeImages {
         // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
         // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
         let image = self.canon(s.base);
+        self.stamp_use(image);
         if self.ledger.log_on && !write {
             let cmd = self.ledger.cmd;
             self.ledger.reads.entry(cmd).or_default().insert(image);
@@ -1047,7 +1173,7 @@ impl ImageStore for NativeImages {
             if let Some(e) = self.surfaces.get_mut(&image).filter(|e| e.made == Made::Texture) {
                 if let Some(i) = e.pending.iter().position(|n| n == name::CARRY_INCOMPLETE) {
                     let name = e.pending.remove(i);
-                    io.holes.hole(Hole { name, addr: image, at: None, area: Some(Area { surface: image, x: 0, y: 0, w: e.width, h: e.height }), detail: None });
+                    io.holes.hole(Hole { name, addr: image, at: None, area: Some(Area { surface: image, x: 0, y: 0, w: e.width, h: e.height }), detail: None, span: None });
                 }
             }
         }
@@ -1065,7 +1191,7 @@ impl ImageStore for NativeImages {
                 names.extend(plane_holes(&e.pending, stencil).filter(|n| n.as_str() != hole::READ_BEFORE_WRITE).cloned());
             }
             for n in names {
-                io.holes.hole(Hole { name: n, addr: s.base, at: None, area: Some(Area { surface: s.base, x: 0, y: 0, w, h }), detail: None });
+                io.holes.hole(Hole { name: n, addr: s.base, at: None, area: Some(Area { surface: s.base, x: 0, y: 0, w, h }), detail: None, span: None });
             }
         }
         Ok(s)
@@ -1485,6 +1611,49 @@ impl ImageStore for NativeImages {
         self.surfaces.get(&base).and_then(|e| e.last)
     }
 
+    fn held_ranges(&self) -> Vec<(u64, u64)> {
+        self.surfaces.values().filter_map(|e| e.range).collect()
+    }
+
+    fn set_live_retire(&mut self) {
+        self.live_retire = true;
+    }
+
+    fn set_live_flight(&mut self, flight: Arc<super::lockstat::Flight>) {
+        self.flight = Some(flight);
+    }
+
+    fn live_caller(&mut self, slot: usize) {
+        self.ledger.slot = slot;
+    }
+
+    fn set_live_life(&mut self, life: Arc<super::imagelife::ImageLife>) {
+        self.life = Some(life);
+    }
+
+    fn track_writers(&mut self) {
+        self.ledger.track = true;
+    }
+
+    fn take_attempted(&mut self, slot: usize, attempted: &mut Vec<Span>, written: &mut Vec<Span>) {
+        attempted.clear();
+        written.clear();
+        if let Some(list) = self.ledger.fresh.get_mut(slot) {
+            attempted.append(list);
+        }
+        if let Some(list) = self.ledger.wrote.get_mut(slot) {
+            written.append(list);
+        }
+    }
+
+    fn reap(&mut self, gate: &dyn super::issue::seam::RetireGate) {
+        self.reap_evict(gate);
+    }
+
+    fn retire_ranges(&mut self, gone: &[(u64, u64)]) {
+        self.retire_gone(gone);
+    }
+
     fn written_bases(&self) -> BTreeSet<u64> {
         self.session_written.clone()
     }
@@ -1595,20 +1764,25 @@ impl ImageStore for NativeImages {
 
 impl Drop for NativeImages {
     fn drop(&mut self) {
-        if self.scratch.is_none() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() {
+        self.stop_reaper();
+        if self.scratch.is_none() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() && self.placer.is_empty() {
             return;
         }
         let c = ctx();
         unsafe {
             c.wait_idle();
             let sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
-            for e in self.graveyard.drain(..).chain(self.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.surfaces.drain().map(|(_, e)| e)) {
+            for e in self.graveyard.drain(..).chain(self.doomed.drain(..).map(|d| d.0)).chain(self.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.surfaces.drain().map(|(_, e)| e)) {
                 for v in e.views.values() {
                     c.device.destroy_image_view(*v, None);
                 }
                 c.device.destroy_image(e.image, None);
-                c.device.free_memory(e.memory, None);
+                // An image the placer placed gives its range back (its block is freed below); any other has memory of its own.
+                if !self.placer.release_on(c, e.image) {
+                    c.device.free_memory(e.memory, None);
+                }
             }
+            self.placer.free_idle_on(c);
             self.samplers.clear();
             for (_, s) in self.sampler_states.drain() {
                 c.device.destroy_sampler(s, None);
@@ -1626,3 +1800,23 @@ impl Drop for NativeImages {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod extent_memo_tests {
+    use super::*;
+
+    /// The memo answers what the layout answers, for a description it has seen and one it has not, and a refusal by its name.
+    #[test]
+    fn extent_bytes_is_the_layouts_slice_size_times_the_slices_whether_or_not_it_was_asked_before() {
+        let d = SurfaceDesc { sw_mode: 27, format: layout_format(4), width: 1920, height: 1080, levels: 1, slices: 1, linear_pitch: None };
+        let want = NativeLayout::for_game(&d).map(|l| l.slice_size).map_err(|r| r.name());
+        assert_eq!(extent_bytes(&d), want);
+        assert_eq!(extent_bytes(&d), want, "asked again");
+        let three = SurfaceDesc { slices: 3, ..d };
+        assert_eq!(extent_bytes(&three), want.map(|s| s * 3));
+        let bad = SurfaceDesc { sw_mode: 31, ..d };
+        let refused = NativeLayout::for_game(&bad).map(|l| l.slice_size).map_err(|r| r.name());
+        assert_eq!(extent_bytes(&bad), refused);
+        assert_eq!(extent_bytes(&bad), refused, "a refusal is kept by its name");
+    }
+}

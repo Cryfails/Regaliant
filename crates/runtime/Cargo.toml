@@ -23,6 +23,9 @@ loop-watchdog = ["rdna/loop-watchdog"]
 # program that exports slots 0 and 1 without drawing with it (the device must accept it). Proves the form path on the real objects of a save,
 # which has no draw that needs one. Default builds have none of this code.
 form-probe = []
+# Research builds only (round 5, live host): `native_frame::live5time` times the live consumers per command off the game, on a saved
+# frame (`DS_LIVE5_TIME=1` with `--native-replay`). Default builds have none of this code.
+live5-timing = []
 
 [dependencies]
 sce-elf = { path = "../sce-elf" }

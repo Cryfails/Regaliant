@@ -157,6 +157,20 @@ pub trait Host: Send + Sync {
     fn non_resident(&self, _r: super::compute::GuestRange) -> bool {
         false
     }
+
+    // What the engine's own work wrote (a no-game run's carry between saved frames). The running game ignores all of it (the defaults
+    // are empty, `LiveHost` keeps them): one empty call per noted range. A no-game run's host (`lr::host::ReplayHost`) keeps the ranges
+    // only while a later frame follows, to name the pages the player must not write.
+    /// The engine tells the game side a guest range `[start, end)` its recorded work writes or was booked to write (a refused or skipped
+    /// command's would-write range, an image's memory). Used only to name pages: no value enters through it.
+    fn device_wrote(&self, _start: u64, _end: u64) {}
+    /// The engine raised a write of unknown extent (a command that may have written anywhere): every page may have been written.
+    fn device_wrote_unknown(&self) {}
+    /// Whether this host keeps what `device_wrote` tells it right now. The engine resolves a recorded surface write to its guest range
+    /// only when this is true (one image-store take per command that wrote a surface), so the game's own host (false) pays one call.
+    fn device_writes_wanted(&self) -> bool {
+        false
+    }
 }
 
 /// What `LiveCp::stream_words` put in the stream.
@@ -381,6 +395,9 @@ pub struct SparseHost {
     reserve_flips: std::sync::atomic::AtomicBool,
     pub reserved: Mutex<Vec<u64>>,
     pub committed: Mutex<Vec<u64>>,
+    /// Tests of what the engine tells the game side (`Host::device_wrote`): None (the default) wants and keeps nothing, as `LiveHost` does;
+    /// Some keeps every told range, in order, and counts the writes of unknown extent.
+    told: Mutex<Option<(Vec<(u64, u64)>, u32)>>,
 }
 
 impl Default for SparseHost {
@@ -401,11 +418,22 @@ impl Default for SparseHost {
             reserve_flips: std::sync::atomic::AtomicBool::new(false),
             reserved: Mutex::new(Vec::new()),
             committed: Mutex::new(Vec::new()),
+            told: Mutex::new(None),
         }
     }
 }
 
 impl SparseHost {
+    /// Keeps (true) or drops and stops wanting (false) what the engine tells the host its work wrote (tests).
+    pub fn keep_told(&self, on: bool) {
+        *self.told.lock() = on.then(|| (Vec::new(), 0));
+    }
+
+    /// The ranges and the count of unknown writes told since the last take (tests); emptied.
+    pub fn take_told(&self) -> (Vec<(u64, u64)>, u32) {
+        self.told.lock().as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
     /// The word at `a` holds a value from before a CPU write of the frame (tests): waits do not pass on it until a write.
     pub fn mark_stale(&self, a: u64) {
         self.stale.lock().push(a & !3);
@@ -463,6 +491,22 @@ impl SparseHost {
 }
 
 impl Host for SparseHost {
+    fn device_wrote(&self, start: u64, end: u64) {
+        if let Some((v, _)) = self.told.lock().as_mut() {
+            v.push((start, end));
+        }
+    }
+
+    fn device_wrote_unknown(&self) {
+        if let Some((_, n)) = self.told.lock().as_mut() {
+            *n += 1;
+        }
+    }
+
+    fn device_writes_wanted(&self) -> bool {
+        self.told.lock().is_some()
+    }
+
     fn valid(&self, a: u64, len: u64) -> bool {
         a.checked_add(len).is_some_and(|e| e <= self.valid_end.load(Ordering::Relaxed))
     }

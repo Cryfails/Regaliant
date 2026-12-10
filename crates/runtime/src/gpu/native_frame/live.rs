@@ -391,7 +391,14 @@ impl LiveArena {
             crate::heapprobe::gpu_write(r.base, r.base.saturating_add(r.len), slot, kind, value);
             self.mem.lock().note_gpu(r, slot, value);
             self.note_native(r.base, r.base.saturating_add(r.len));
+            // (The game side learns the range, to name pages: an empty call for the game's host.)
+            self.host.device_wrote(r.base, r.base.saturating_add(r.len));
         }
+    }
+
+    /// Recorded work or a booked command may have written guest memory anywhere (the game side names every page it could hold).
+    pub fn device_wrote_unknown(&self) {
+        self.host.device_wrote_unknown();
     }
 
     /// (Pending GPU writes, unpublished CP words), after dropping what the queues have finished.
@@ -403,8 +410,22 @@ impl LiveArena {
         // (`DS_HEAP_PROBE`: a relaxed flag read when off.)
         crate::heapprobe::cp_words(words, slot, batch);
         self.mem.lock().note_cp(words, slot, batch);
+        // (Words that touch are one range for the game side: one call, empty for the game's host.)
+        let mut run: Option<(u64, u64)> = None;
         for &(addr, _) in words {
             self.note_native(addr & !3, (addr & !3) + 4);
+            let (s, e) = (addr & !3, (addr & !3) + 4);
+            match run {
+                Some((rs, re)) if s <= re && s >= rs => run = Some((rs, re.max(e))),
+                Some((rs, re)) => {
+                    self.host.device_wrote(rs, re);
+                    run = Some((s, e));
+                }
+                None => run = Some((s, e)),
+            }
+        }
+        if let Some((rs, re)) = run {
+            self.host.device_wrote(rs, re);
         }
     }
 
@@ -995,6 +1016,8 @@ impl Recorder for SpineRecorder {
         self.arena.life().note_unbounded_write(self.slot, self.spine.open_value(self.slot));
         self.hazards.note_image(Use::Write);
         self.unbounded_owed = true;
+        // (A write through a descriptor a shader wrote may reach any image's memory: the game side names every page it could hold.)
+        self.arena.device_wrote_unknown();
     }
 
     fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str> {
@@ -1904,6 +1927,7 @@ impl LiveShared {
     #[allow(clippy::too_many_arguments)]
     fn book_command(&self, attempts: &[Span], written: &[Span], delta: &Unrun, slot: usize, spine: &Spine, at: Option<&At>, program: u64, first: Option<First>, fallback: &'static str, skipped: bool) {
         let refused = skipped || first.is_some();
+        self.tell_host(written, delta);
         // A reader's input is looked up on the word book before this call's own notes go on it (`publish`): the call may write what it
         // read, and its own note must not be named as the writer of its input. (Leaf lock, one read.)
         let reader = refused && first.is_some_and(|f| is_reader(f.name));
@@ -1918,6 +1942,39 @@ impl LiveShared {
             }
         }
         self.book_ring(fed, mem, t, attempts, slot, at, program, first, fallback, refused);
+    }
+
+    /// Tells the game side what the call wrote or was booked to write: the ranges and images its skipped commands would have written, a write
+    /// of unknown extent (an unknown writer, or a command that ran and wrote memory the CPU cannot bound), and the guest memory of each surface
+    /// it recorded a write into (a surface no store holds any more is a write of unknown extent). Only when the host keeps them
+    /// (`Host::device_writes_wanted`: one call otherwise, no lock and no allocation).
+    fn tell_host(&self, written: &[Span], delta: &Unrun) {
+        let host = &self.arena.host;
+        if !host.device_writes_wanted() {
+            return;
+        }
+        if delta.ranges.len() > 0 {
+            for (s, e) in delta.ranges.ranges() {
+                host.device_wrote(s, e);
+            }
+        }
+        if delta.images.len() > 0 {
+            for (s, e) in delta.images.ranges() {
+                host.device_wrote(s, e);
+            }
+        }
+        if delta.unknown > 0 || delta.ranged > 0 {
+            host.device_wrote_unknown();
+        }
+        if !written.is_empty() {
+            let held = self.lock_images().0.held_ranges();
+            for w in written {
+                match held.iter().find(|&&(s, len)| s <= w.base && w.base - s < len) {
+                    Some(&(s, len)) => host.device_wrote(s, s.saturating_add(len)),
+                    None => host.device_wrote_unknown(),
+                }
+            }
+        }
     }
 
     /// The booking of `book_command` once the call's notes are published (`mem`: the record sequence the word book named as the writer of
@@ -3496,6 +3553,15 @@ static GLOBAL: OnceLock<Result<Arc<Global>, String>> = OnceLock::new();
 /// Whether a live engine is asked for (`DS_NATIVE_STORE` set): the game's CPU hooks that read GPU output follow its rule.
 pub fn requested() -> bool {
     env_store().is_some()
+}
+
+/// The guest memory `(start, bytes)` of every surface the installed image store holds (one take of the store's lock; a no-game player's
+/// carry between frames counts the CPU writes under them). Empty when no engine is installed.
+pub fn held_ranges() -> Vec<(u64, u64)> {
+    match GLOBAL.get() {
+        Some(Ok(g)) => g.shared.lock_images().0.held_ranges(),
+        _ => Vec::new(),
+    }
 }
 
 /// Whether the live engine is installed (the hooks have a rule to follow).
@@ -5669,5 +5735,108 @@ mod tests {
         let line = stop_line(0x909970, BASE + 0x1000, 0x1008, &w, &r.queue.shared.ring.lock(), 12);
         assert!(line.contains("root q4294967295 #16516 program none desc_gpu_resolver_no_ring (after 0 steps) cause target_msaa_extent chain "), "{line}");
         assert!(!line.contains("root unknown"), "{line}");
+    }
+
+    // ---- what the engine tells the game side (piece rcarry)
+
+    /// An image store that holds the given guest ranges `(start, bytes)`; its other answers are `NoImages`'.
+    struct HeldImages(Vec<(u64, u64)>);
+
+    impl ImageStore for HeldImages {
+        fn texture(&mut self, _io: &mut Io<'_>, _t: &[u32; 8], _w: bool) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn color_target(&mut self, _io: &mut Io<'_>, _r: &Regs, _s: u32) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn depth_target(&mut self, _io: &mut Io<'_>, _r: &Regs) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn sampler(&mut self, _s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+            Err("sampler_unresolved")
+        }
+        fn written(&self, _base: u64) -> Option<Surface> {
+            None
+        }
+        fn held_ranges(&self) -> Vec<(u64, u64)> {
+            self.0.clone()
+        }
+    }
+
+    /// Recorded writes reach the host as ranges: a surface-less buffer write as its range, CP words as the runs they make (words that touch are one
+    /// range, any order), a write through a descriptor no command named as a write of unknown extent. Must change nothing: with a host that wants
+    /// nothing (the game's, a plain one) the same calls tell it nothing and the arena answers as before.
+    #[test]
+    fn live_recorded_writes_are_told_to_the_host_as_ranges_and_unknown_writes() {
+        let r = Rig::new(true);
+        // The host wants nothing (the default): nothing is kept.
+        r.arena.note_gpu_write(&r.buf(BASE + 0x1000, 0x40), r.slot, 1, 0);
+        r.arena.note_cp_words(&[(BASE + 0x1100, 1)], r.slot, 1);
+        let (slot2, mut rec2) = second_queue(&r);
+        rec2.write_unbounded(true);
+        assert_eq!(r.host.take_told(), (Vec::new(), 0));
+        assert!(Arena::gpu_written(&*r.arena, GuestRange { base: BASE + 0x1000, len: 4 }), "the arena's own answers are as before");
+        // The host keeps what it is told.
+        r.host.keep_told(true);
+        r.arena.note_gpu_write(&r.buf(BASE + 0x2000, 0x40), r.slot, 2, 0);
+        assert_eq!(r.host.take_told(), (vec![(BASE + 0x2000, BASE + 0x2040)], 0));
+        r.arena.note_cp_words(&[(BASE + 0x3001, 1), (BASE + 0x3004, 2), (BASE + 0x3008, 3), (BASE + 0x3100, 4), (BASE + 0x30fc, 5)], r.slot, 3);
+        assert_eq!(r.host.take_told(), (vec![(BASE + 0x3000, BASE + 0x300c), (BASE + 0x3100, BASE + 0x3104), (BASE + 0x30fc, BASE + 0x3100)], 0));
+        r.arena.note_cp_words(&[], r.slot, 4);
+        assert_eq!(r.host.take_told(), (Vec::new(), 0), "no word, no call");
+        rec2.write_unbounded(true);
+        assert_eq!(r.host.take_told(), (Vec::new(), 1));
+        let _ = slot2;
+    }
+
+    /// What a booked command tells the host: the ranges and images a skipped command would have written, one unknown write for an unknown writer or a
+    /// command that wrote memory the CPU cannot bound, and the guest memory of each surface it recorded work into (a surface no store holds is a
+    /// write of unknown extent). A host that wants nothing is told nothing, and no store lock is taken for it.
+    #[test]
+    fn live_a_booked_command_tells_the_host_its_ranges_images_unknown_writes_and_surfaces() {
+        let r = Rig::with_images(true, Box::new(HeldImages(vec![(BASE + 0x8000, 0x3000)])));
+        let sh = r.queue.shared.clone();
+        let mut delta = Unrun { cmd: 3, ..Unrun::default() };
+        delta.note(GuestRange { base: BASE + 0x2000, len: 0x40 });
+        delta.note(GuestRange { base: BASE + 0x2040, len: 0x40 });
+        delta.note_image(GuestRange { base: BASE + 0x6000, len: 0x1000 });
+        let (inside, edge, outside) = (Span::whole(BASE + 0x9000), Span::whole(BASE + 0xa000 + 0xfff), Span::whole(BASE + 0xb000));
+        // A host that wants nothing: nothing, even with the store locked (no lock is taken).
+        {
+            let _held = sh.images.lock();
+            sh.book_command(&[], &[inside, outside], &delta, r.slot, &r.spine, None, 0, None, "x", true);
+        }
+        assert_eq!(r.host.take_told(), (Vec::new(), 0));
+        // A host that keeps: ranges, images, then the surfaces in order: held (its whole range), held at its last byte, not held (unknown).
+        r.host.keep_told(true);
+        sh.tell_host(&[inside, edge, outside], &delta);
+        assert_eq!(
+            r.host.take_told(),
+            (vec![(BASE + 0x2000, BASE + 0x2080), (BASE + 0x6000, BASE + 0x7000), (BASE + 0x8000, BASE + 0xb000), (BASE + 0x8000, BASE + 0xb000)], 1),
+            "the two buffer ranges are one; the surface past the held range is an unknown write"
+        );
+        // An unknown writer on the book, and a command that ran and wrote memory the CPU cannot bound.
+        let mut u = Unrun { cmd: 4, ..Unrun::default() };
+        u.raise("some_cause");
+        sh.tell_host(&[], &u);
+        assert_eq!(r.host.take_told(), (Vec::new(), 1));
+        let mut b = Unrun { cmd: 5, ..Unrun::default() };
+        b.device_ranged("a_store_through_a_written_descriptor");
+        sh.tell_host(&[], &b);
+        assert_eq!(r.host.take_told(), (Vec::new(), 1));
+        // A call that wrote nothing tells nothing; booking goes on to tell through `book_command`.
+        sh.tell_host(&[], &Unrun::default());
+        assert_eq!(r.host.take_told(), (Vec::new(), 0));
+        sh.book_command(&[], &[inside], &delta, r.slot, &r.spine, None, 0, None, "x", true);
+        assert_eq!(r.host.take_told().1, 0);
+        assert!(!sh.words.covers(BASE + 0x9000, 4), "the booking itself is as before: the surface is not a word-book note");
+    }
+
+    /// The installed engine's held ranges: empty when none is installed (a test process has none).
+    #[test]
+    fn live_held_ranges_are_empty_with_no_engine_installed() {
+        if !installed() {
+            assert!(held_ranges().is_empty());
+        }
     }
 }

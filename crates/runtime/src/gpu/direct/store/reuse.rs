@@ -92,8 +92,8 @@ fn encode(prefix: &[u8], input: &StageInput<'_>) -> Vec<u8> {
     out.extend_from_slice(prefix);
     put_u32(&mut out, input.stage);
     put_u32(&mut out, input.next_stage);
-    // VkShaderCreateInfoEXT::flags (REQUIRE_FULL_SUBGROUPS is the one this port sets), codeType, pName.
-    put_u32(&mut out, if input.full { vk::ShaderCreateFlagsEXT::REQUIRE_FULL_SUBGROUPS.as_raw() } else { 0 });
+    // VkShaderCreateInfoEXT::flags (REQUIRE_FULL_SUBGROUPS, and DISPATCH_BASE on a compute stage: `shaders::create_flags`), codeType, pName.
+    put_u32(&mut out, super::super::shaders::create_flags(vk::ShaderStageFlags::from_raw(input.stage), input.full).as_raw());
     put_u32(&mut out, vk::ShaderCodeTypeEXT::SPIRV.as_raw() as u32);
     put_bytes(&mut out, b"main");
     // VkPipelineShaderStageRequiredSubgroupSizeCreateInfo, chained when a size is required.

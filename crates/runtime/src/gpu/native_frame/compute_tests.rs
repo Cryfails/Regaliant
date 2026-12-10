@@ -496,7 +496,7 @@ fn cs_a_dispatch_with_an_image_binding_refuses_as_unproven_contents_before_any_b
 #[test]
 fn cs_unknown_initiator_bits_and_registers_that_differ_from_the_header_refuse_by_name() {
     let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 0);
-    let bits = (1 << 3) | (1 << 9);
+    let bits = (1 << 14) | (1 << 9);
     assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], bits | INITIATOR_W32), PROG, &regs()), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, bits));
     // NUM_THREAD high half set: partial groups.
     let mut r = regs();
@@ -534,48 +534,88 @@ fn plain() -> Parts {
 
 #[test]
 fn cs_every_initiator_bit_is_accepted_or_refused_by_name_one_at_a_time() {
-    // Rows pm4 379 to 392 and sh 186 to 198: COMPUTE_DISPATCH_INITIATOR bit by bit. Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name
-    // bits 1 to 4, 10 to 14 and (RESERVED) 12 and no source holds a meaning for them; 7 to 9 and 16 to 31 are named by nothing.
-    let known = INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_W32 | INITIATOR_COMPUTE_SHADER_EN | INITIATOR_ORDER_MODE;
+    // Rows pm4 379 to 392 and sh 186 to 198: COMPUTE_DISPATCH_INITIATOR bit by bit. Mesa gfx103.json names bits 0 to 6, 10, 11, 13 to 15 and
+    // (RESERVED) 12. 0, 2, 5, 6, 10, 11, 13 and 15 are acted on or have no effect (`INITIATOR_*` docs); 1 needs the partial counts; 3 and 4 have no
+    // effect on a program with no ordered-count instruction (this consumer reads no program: `ordered_append_program_unread`); 14 stays refused
+    // as unknown, as do 7 to 9 (named by nothing), 12 and 16 to 31.
+    let known = INITIATOR_USE_THREAD_DIMENSIONS
+        | INITIATOR_W32
+        | INITIATOR_COMPUTE_SHADER_EN
+        | INITIATOR_ORDER_MODE
+        | INITIATOR_PARTIAL_TG_EN
+        | INITIATOR_FORCE_START_AT_000
+        | INITIATOR_ORDERED_APPEND_ENBL
+        | INITIATOR_ORDERED_APPEND_MODE
+        | INITIATOR_TUNNEL_ENABLE
+        | INITIATOR_SCALAR_L1_INV_VOL
+        | INITIATOR_VECTOR_L1_INV_VOL;
     assert_eq!(INITIATOR_KNOWN, known);
+    assert_eq!(known, 0xAC7F);
     for b in 0..32u32 {
         let mut c = plain();
         let mut d = direct_packet([1, 1, 1], 0);
         d.initiator = INITIATOR_COMPUTE_SHADER_EN | (1 << b);
         let v = c.consumer.dispatch(&at(), &d, PROG, &regs());
-        if known & (1 << b) != 0 {
+        if b == 1 {
+            // PARTIAL_TG_EN with no partial count in any NUM_THREAD register: no source defines it.
+            assert_eq!(v, Verdict::Skip(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
+            assert!(c.recorded.lock().is_empty());
+        } else if b == 3 || b == 4 {
+            assert_eq!(v, Verdict::Skip(refusal::ORDERED_APPEND_PROGRAM_UNREAD), "bit {b}");
+            assert!(c.recorded.lock().is_empty(), "bit {b}");
+        } else if known & (1 << b) != 0 {
             assert_eq!(v, Verdict::Done, "bit {b}");
         } else {
             assert_eq!(v, Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << b), "bit {b}");
             assert!(c.recorded.lock().is_empty(), "bit {b}");
         }
     }
-    // Every undefined bit at once: all of them are the detail.
+    // The named bits that stay unknown, and every undefined bit at once: all of them are the detail.
+    assert_eq!(!known & 0xFFFF, (1 << 7) | (1 << 8) | (1 << 9) | (1 << 12) | (1 << 14));
     let mut c = plain();
     let mut d = direct_packet([1, 1, 1], 0);
     d.initiator = u32::MAX;
     assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, !known));
+    // PARTIAL_TG_EN with a partial count in a NUM_THREAD register reaches the partial-group rule (`partial_group`), as before.
+    let mut c = plain();
+    let mut r = regs();
+    r.set(Space::Sh, REG_NUM_THREAD_X, LOCAL[0] | (3 << 16));
+    let mut d = direct_packet([1, 1, 1], 0);
+    d.initiator = INITIATOR_COMPUTE_SHADER_EN | INITIATOR_PARTIAL_TG_EN;
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &r), Verdict::Skip(refusal::PARTIAL_GROUP));
+    // The two L1 invalidate bits change nothing: the dispatch is recorded as without them.
+    let mut c = plain();
+    let mut d = direct_packet([3, 2, 1], 0x41);
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::Done);
+    d.initiator = 0x41 | INITIATOR_SCALAR_L1_INV_VOL | INITIATOR_VECTOR_L1_INV_VOL;
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::Done);
+    let rec = c.recorded.lock();
+    assert_eq!(rec.len(), 2);
+    assert_eq!(rec[0], rec[1]);
 }
 
 #[test]
-fn cs_a_dispatch_with_compute_shader_en_clear_is_refused_by_name_and_with_it_set_runs() {
-    // Row sh 186 (COMPUTE_SHADER_EN): 1 is the dispatch itself, 0 is refused.
+fn cs_a_dispatch_with_compute_shader_en_clear_launches_nothing_and_with_it_set_runs() {
+    // Row sh 186 (COMPUTE_SHADER_EN): 1 is the dispatch itself, 0 launches no waves.
     let mut c = plain();
     let mut d = direct_packet([1, 1, 1], 0);
     d.initiator = 0;
-    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::Skip(refusal::SHADER_EN_CLEAR));
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::Done);
     d.initiator = INITIATOR_W32 | INITIATOR_ORDER_MODE | INITIATOR_USE_THREAD_DIMENSIONS;
-    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::Skip(refusal::SHADER_EN_CLEAR));
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::Done);
     assert!(c.recorded.lock().is_empty());
+    assert!(c.mem.lock().writes.is_empty());
     // An undefined bit is named before the enable (the bits are the detail).
-    d.initiator = 1 << 3;
-    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 3));
+    d.initiator = 1 << 14;
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 14));
     // Where it must change nothing: the initiators of the saved frames, 0x41 and 0x61 and the indirect 0x41.
     for init in [0x41, 0x61, 0x41 | INITIATOR_W32] {
         d.initiator = init;
         assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::Done, "{init:#x}");
     }
+    assert_eq!(c.recorded.lock().len(), 3);
     assert_eq!(initiator_refusal(0x41), None);
+    assert!(shader_en_clear_noop(0) && shader_en_clear_noop(INITIATOR_W32) && !shader_en_clear_noop(1) && !shader_en_clear_noop(1 << 14) && shader_en_clear_noop(INITIATOR_TUNNEL_ENABLE));
 }
 
 #[test]
@@ -984,7 +1024,7 @@ fn cs_a_direct_dispatch_is_recorded_with_its_user_data_start_and_wave_size() {
     assert_eq!(c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], 0), PROG, &r), Verdict::Done);
     assert_eq!(c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], INITIATOR_W32), PROG, &r), Verdict::Done);
     let rec = c.recorded.lock();
-    // RSRC2 says 2 user dwords; COMPUTE_START is zero (a nonzero start is refused: `dispatch_start_offset_unproven`).
+    // RSRC2 says 2 user dwords; COMPUTE_START is zero (a nonzero start is `direct_launch`'s).
     assert_eq!(rec[0], ([3, 2, 1], [0, 0, 0], vec![0xAAAA, 0xBBBB], 2, true));
     assert!(!rec[1].4, "CS_W32_EN set: not wave64");
     // The write is declared to the memory contract at the tick the recorder returned: only for the buffer it stores to.
@@ -995,25 +1035,77 @@ fn cs_a_direct_dispatch_is_recorded_with_its_user_data_start_and_wave_size() {
 }
 
 #[test]
-fn cs_a_direct_dispatch_with_a_nonzero_start_is_refused_by_name_for_every_field_and_value() {
-    // Each of COMPUTE_START_X, Y and Z alone, a small and a full-width value, and all three at once: refused by name, nothing recorded,
-    // no write declared to the memory contract. The same packet with START zero is recorded (nothing else changed).
-    let cases: [[u32; 3]; 7] = [[1, 0, 0], [0, 5, 0], [0, 0, 7], [0xFFFF_FFFF, 0, 0], [0, 0xFFFF_FFFF, 0], [0, 0, 0xFFFF_FFFF], [2, 3, 4]];
-    for start in cases {
-        for initiator in [0, INITIATOR_W32, INITIATOR_USE_THREAD_DIMENSIONS] {
-            let mut c = consumer(Some(program(vec![buffer(0, false), buffer(1, true)])), Box::new(Resolves), 0);
-            let mut r = regs();
-            for k in 0..3 {
-                r.set(Space::Sh, REG_START_X + k, start[k as usize]);
-            }
-            assert_eq!(c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], initiator), PROG, &r), Verdict::Skip(refusal::DISPATCH_START_OFFSET_UNPROVEN), "{start:?} {initiator:#x}");
-            assert!(c.recorded.lock().is_empty());
-            assert!(c.mem.lock().writes.is_empty());
+fn cs_a_direct_dispatch_with_a_start_launches_from_the_base_with_the_end_minus_start() {
+    // RADV: with a start the packet's DIM are end values; Vulkan: WorkgroupId in [baseGroup, baseGroup + groupCount).
+    let run = |start: [u32; 3], dim: [u32; 3], initiator: u32| {
+        let mut c = consumer(Some(program(vec![buffer(0, false), buffer(1, true)])), Box::new(Resolves), 0);
+        let mut r = regs();
+        for k in 0..3 {
+            r.set(Space::Sh, REG_START_X + k, start[k as usize]);
         }
+        let v = c.consumer.dispatch(&at(), &direct_packet(dim, initiator), PROG, &r);
+        let rec: Vec<_> = c.recorded.lock().iter().map(|r| (r.0, r.1)).collect();
+        let writes = c.mem.lock().writes.len();
+        (v, rec, writes)
+    };
+    // START (2, 1, 0), DIM (5, 3, 1): base (2, 1, 0), count (3, 2, 1).
+    let (v, rec, writes) = run([2, 1, 0], [5, 3, 1], 0x41);
+    assert_eq!((v, rec, writes), (Verdict::Done, vec![([3, 2, 1], [2, 1, 0])], 1));
+    // Each axis alone, and a full-width start with a full-width end.
+    assert_eq!(run([1, 0, 0], [3, 2, 1], 0x41).1, vec![([2, 2, 1], [1, 0, 0])]);
+    assert_eq!(run([0, 5, 0], [3, 7, 1], 0x41).1, vec![([3, 2, 1], [0, 5, 0])]);
+    assert_eq!(run([0, 0, 7], [3, 2, 9], 0x41).1, vec![([3, 2, 2], [0, 0, 7])]);
+    assert_eq!(run([0xFFFF_FFFE, 0, 0], [0xFFFF_FFFF, 1, 1], 0x41).1, vec![([1, 1, 1], [0xFFFF_FFFE, 0, 0])]);
+    // USE_THREAD_DIMENSIONS: START and DIM are threads (group size 64, 1, 1): base 128 / 64 = 2, end ceil(320 / 64) = 5.
+    let (v, rec, _) = run([128, 1, 0], [320, 3, 1], 0x61);
+    assert_eq!((v, rec), (Verdict::Done, vec![([3, 2, 1], [2, 1, 0])]));
+    // A DIM that is not a whole group rounds the end up; a START that is not a whole group is refused by name.
+    assert_eq!(run([64, 0, 0], [129, 1, 1], 0x61).1, vec![([2, 1, 1], [1, 0, 0])]);
+    let (v, rec, writes) = run([65, 0, 0], [320, 1, 1], 0x61);
+    assert_eq!((v, rec, writes), (Verdict::Skip(refusal::DISPATCH_START_NOT_GROUP_ALIGNED), vec![], 0));
+    // FORCE_START_AT_000 (bit 2): base 0 and DIM are counts, whatever START holds.
+    let (v, rec, _) = run([2, 1, 0], [5, 3, 1], 0x41 | INITIATOR_FORCE_START_AT_000);
+    assert_eq!((v, rec), (Verdict::Done, vec![([5, 3, 1], [0, 0, 0])]));
+    assert_eq!(run([128, 1, 0], [320, 3, 1], 0x61 | INITIATOR_FORCE_START_AT_000).1, vec![([5, 3, 1], [0, 0, 0])]);
+    // DIM below START on any axis launches nothing (and nothing is written); DIM equal to START is zero groups, also nothing.
+    for (start, dim) in [([4, 0, 0], [3, 1, 1]), ([0, 4, 0], [3, 3, 1]), ([0, 0, 2], [3, 1, 1]), ([2, 1, 0], [2, 3, 1])] {
+        let (v, rec, writes) = run(start, dim, 0x41);
+        assert_eq!((v, rec, writes), (Verdict::Done, vec![], 0), "{start:?} {dim:?}");
     }
-    let mut c = consumer(Some(program(vec![buffer(0, false), buffer(1, true)])), Box::new(Resolves), 0);
-    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], 0), PROG, &regs()), Verdict::Done);
-    assert_eq!(c.recorded.lock().len(), 1);
+    // Where it must change nothing: START zero is the plain launch, with or without FORCE_START_AT_000.
+    assert_eq!(run([0; 3], [3, 2, 1], 0x41).1, vec![([3, 2, 1], [0; 3])]);
+    assert_eq!(run([0; 3], [3, 2, 1], 0x41 | INITIATOR_FORCE_START_AT_000).1, vec![([3, 2, 1], [0; 3])]);
+    // An indirect dispatch with a start is refused by name, with FORCE_START_AT_000 it launches from the origin.
+    let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 0);
+    c.mem.lock().settle = Some(Settle::Proven(Gen(2)));
+    c.mem.lock().args = [7, 8, 9];
+    let mut r = regs();
+    r.set(Space::Sh, REG_START_X, 2);
+    assert_eq!(c.consumer.dispatch(&at(), &indirect_packet(), PROG, &r), Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));
+    let mut d = indirect_packet();
+    d.initiator |= INITIATOR_FORCE_START_AT_000;
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &r), Verdict::Done);
+    assert_eq!(c.recorded.lock()[0].0, [7, 8, 9]);
+}
+
+#[test]
+fn cs_direct_launch_is_the_one_rule_for_every_form_with_the_device_limit() {
+    let l = |dim, start, init, local, max| direct_launch(dim, start, init, local, max);
+    let big = [65535; 3];
+    let r = l([5, 3, 1], [2, 1, 0], 0x41, [64, 1, 1], big).unwrap();
+    assert_eq!((r.base, r.end, r.count, r.past_end), ([2, 1, 0], [5, 3, 1], [3, 2, 1], false));
+    let r = l([320, 3, 1], [128, 1, 0], 0x61, [64, 1, 1], big).unwrap();
+    assert_eq!((r.base, r.end, r.count, r.whole_threads), ([2, 1, 0], [5, 3, 1], [3, 2, 1], true));
+    assert!(!l([321, 3, 1], [0; 3], 0x61, [64, 1, 1], big).unwrap().whole_threads);
+    // Vulkan valid usage of vkCmdDispatchBase: baseGroup < max and groupCount <= max - baseGroup.
+    assert_eq!(l([65535, 1, 1], [1, 0, 0], 0x41, [64, 1, 1], big).unwrap().count, [65534, 1, 1]);
+    assert_eq!(l([65536, 1, 1], [1, 0, 0], 0x41, [64, 1, 1], big), Err(refusal::DISPATCH_BASE_OVER_LIMIT));
+    assert_eq!(l([70000, 1, 1], [65535, 0, 0], 0x41, [64, 1, 1], big), Err(refusal::DISPATCH_BASE_OVER_LIMIT));
+    assert_eq!(l([1, 70000, 1], [0, 1, 0], 0x41, [64, 1, 1], big), Err(refusal::DISPATCH_BASE_OVER_LIMIT));
+    // No base: the launch keeps the checks it always had (none here).
+    assert_eq!(l([70000, 1, 1], [0; 3], 0x41, [64, 1, 1], big).unwrap().count, [70000, 1, 1]);
+    // A launch past its start names nothing over a limit.
+    assert!(l([1, 1, 1], [70000, 0, 0], 0x41, [64, 1, 1], big).unwrap().past_end);
 }
 
 #[test]
@@ -1260,6 +1352,8 @@ mod seam_consumer {
         unrun_stores: Vec<[u32; 8]>,
         /// The buffers the dispatch told the store it bound by an arena run (`ImageStore::note_arena_runs`).
         arena_runs: u32,
+        /// The compute launch rows the dispatches counted (`ImageStore::note_compute_launch`).
+        launch_notes: Vec<&'static str>,
     }
 
     impl ImageStore for Imgs {
@@ -1293,6 +1387,9 @@ mod seam_consumer {
         }
         fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
             self.unrun_stores.push(*tsharp);
+        }
+        fn note_compute_launch(&mut self, row: &'static str) {
+            self.launch_notes.push(row);
         }
     }
 
@@ -1845,33 +1942,197 @@ mod seam_consumer {
         assert_eq!(t.gpu.lock().runs.len(), 1);
     }
 
-    #[test]
-    fn a_direct_dispatch_with_a_nonzero_start_is_refused_by_name_and_launches_nothing() {
-        let p = hash_of(&READER);
-        // Every field alone, small and full-width values, all three together, and thread dimensions: refused, no launch recorded.
-        let cases: [[u32; 3]; 7] = [[1, 0, 0], [0, 5, 0], [0, 0, 7], [0xFFFF_FFFF, 0, 0], [0, 0xFFFF_FFFF, 0], [0, 0, 0xFFFF_FFFF], [2, 3, 4]];
-        for start in cases {
-            for initiator in [0, INITIATOR_USE_THREAD_DIMENSIONS] {
-                let mut t = rig(vec![]);
-                let mut r = regs_for(READER_AT, TABLE);
-                for k in 0..3 {
-                    r.set(Space::Sh, REG_START_X + k, start[k as usize]);
-                }
-                assert_eq!(t.dispatch(&direct_packet([4, 3, 1], initiator), p, &r), Verdict::Skip(refusal::DISPATCH_START_OFFSET_UNPROVEN), "{start:?}");
-                assert!(t.gpu.lock().runs.is_empty());
-            }
+    fn start_regs(start: [u32; 3]) -> Regs {
+        let mut r = regs_for(READER_AT, TABLE);
+        for k in 0..3 {
+            r.set(Space::Sh, REG_START_X + k, start[k as usize]);
         }
+        r
+    }
+
+    #[test]
+    fn a_direct_dispatch_with_a_start_is_vk_cmd_dispatch_base_with_the_end_minus_start() {
+        let p = hash_of(&READER);
+        // START (2, 1, 0), DIM (5, 3, 1): base (2, 1, 0), count (3, 2, 1).
+        let mut t = rig(vec![]);
+        assert_eq!(t.dispatch(&direct_packet([5, 3, 1], 0x41), p, &start_regs([2, 1, 0])), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs[0].1, Launch::Base { start: [2, 1, 0], count: [3, 2, 1] });
+        // Each axis alone and all three; full-width values.
+        for (start, dim, count) in [([1, 0, 0], [4, 3, 1], [3, 3, 1]), ([0, 5, 0], [4, 8, 1], [4, 3, 1]), ([0, 0, 7], [4, 3, 8], [4, 3, 1]), ([2, 3, 4], [4, 6, 8], [2, 3, 4])] {
+            let mut t = rig(vec![]);
+            assert_eq!(t.dispatch(&direct_packet(dim, 0x41), p, &start_regs(start)), Verdict::Done, "{start:?}");
+            assert_eq!(t.gpu.lock().runs[0].1, Launch::Base { start, count }, "{start:?}");
+        }
+        // USE_THREAD_DIMENSIONS (group size 64, 1, 1): START 128 threads is group 2, DIM 320 threads end 5.
+        let mut t = rig(vec![]);
+        assert_eq!(t.dispatch(&direct_packet([320, 3, 1], 0x61), p, &start_regs([128, 1, 0])), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs[0].1, Launch::Base { start: [2, 1, 0], count: [3, 2, 1] });
+        // A START that is not a whole group of threads: refused by name, nothing recorded.
+        let mut t = rig(vec![]);
+        assert_eq!(t.dispatch(&direct_packet([320, 3, 1], 0x61), p, &start_regs([100, 0, 0])), Verdict::Skip(refusal::DISPATCH_START_NOT_GROUP_ALIGNED));
+        assert!(t.gpu.lock().runs.is_empty());
+        // FORCE_START_AT_000: base 0 whatever START holds, the DIM are counts.
+        let mut t = rig(vec![]);
+        assert_eq!(t.dispatch(&direct_packet([5, 3, 1], 0x41 | INITIATOR_FORCE_START_AT_000), p, &start_regs([2, 1, 0])), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs[0].1, Launch::Direct([5, 3, 1]));
+        // DIM below START: nothing is launched or recorded, the dispatch is counted `dispatch_start_past_end`.
+        let mut t = rig(vec![]);
+        assert_eq!(t.dispatch(&direct_packet([1, 3, 1], 0x41), p, &start_regs([2, 0, 0])), Verdict::Done);
+        assert_eq!(t.dispatch(&direct_packet([2, 3, 1], 0x41), p, &start_regs([2, 0, 0])), Verdict::Done, "DIM equal to START is zero groups");
+        assert!(t.gpu.lock().runs.is_empty());
+        assert_eq!(t.images.launch_notes, vec![crate::gpu::native_frame::images::name::DISPATCH_START_PAST_END]);
+        // The device limit of vkCmdDispatchBase (the fake's 65535): base + count past it is refused by name.
+        let mut t = rig(vec![]);
+        assert_eq!(t.dispatch(&direct_packet([70000, 1, 1], 0x41), p, &start_regs([1, 0, 0])), Verdict::Skip(refusal::DISPATCH_BASE_OVER_LIMIT));
+        assert!(t.gpu.lock().runs.is_empty());
         // Must change nothing: START zero launches as before, and an indirect dispatch with a start keeps its own refusal.
         let mut t = rig(vec![]);
         t.ring = 0x9000;
         assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         assert_eq!(t.gpu.lock().runs[0].1, Launch::Direct([4, 3, 1]));
-        // COMPUTE_SHADER_EN is set: a dispatch with it clear is refused first (`compute_shader_en_clear`, `initiator_refusal`, Mesa gfx103.json names the bit only),
-        // and this row is about the start offset.
+        assert!(t.images.launch_notes.is_empty());
         let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: INITIATOR_COMPUTE_SHADER_EN, predicated: false };
-        let mut r = regs_for(READER_AT, TABLE);
-        r.set(Space::Sh, REG_START_X, 2);
-        assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));
+        assert_eq!(t.dispatch(&indirect, p, &start_regs([2, 0, 0])), Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));
+        // An indirect dispatch with FORCE_START_AT_000 (what RADV writes for every indirect dispatch) launches by its arguments.
+        let forced = DispatchPacket { initiator: INITIATOR_COMPUTE_SHADER_EN | INITIATOR_FORCE_START_AT_000, ..indirect };
+        assert_eq!(t.dispatch(&forced, p, &start_regs([2, 0, 0])), Verdict::Done);
+        assert!(matches!(t.gpu.lock().runs.last().unwrap().1, Launch::Indirect { .. }));
+    }
+
+    #[test]
+    fn every_compute_object_is_made_with_the_dispatch_base_flag_and_the_store_key_names_it() {
+        use crate::gpu::native_pass::direct::shaders::create_flags;
+        let compute = create_flags(vk::ShaderStageFlags::COMPUTE, false);
+        assert_eq!(compute, vk::ShaderCreateFlagsEXT::DISPATCH_BASE);
+        assert_eq!(create_flags(vk::ShaderStageFlags::COMPUTE, true), vk::ShaderCreateFlagsEXT::DISPATCH_BASE | vk::ShaderCreateFlagsEXT::REQUIRE_FULL_SUBGROUPS);
+        // Must change nothing: graphics stages keep their flags.
+        assert_eq!(create_flags(vk::ShaderStageFlags::VERTEX, false), vk::ShaderCreateFlagsEXT::empty());
+        assert_eq!(create_flags(vk::ShaderStageFlags::FRAGMENT, true), vk::ShaderCreateFlagsEXT::REQUIRE_FULL_SUBGROUPS);
+        // VK_EXT_shader_object: VK_SHADER_CREATE_DISPATCH_BASE_BIT_EXT is 0x10.
+        assert_eq!(vk::ShaderCreateFlagsEXT::DISPATCH_BASE.as_raw(), 0x10);
+    }
+
+    #[test]
+    fn compute_shader_en_clear_launches_no_waves_and_is_counted_before_the_store_is_asked() {
+        let p = hash_of(&READER);
+        let mut t = rig(vec![]);
+        let mut d = direct_packet([4, 3, 1], 0);
+        d.initiator = 0;
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        d.initiator = INITIATOR_W32 | INITIATOR_ORDER_MODE | INITIATOR_USE_THREAD_DIMENSIONS;
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        // A program the store does not hold is no refusal for a launch of nothing.
+        assert_eq!(t.dispatch(&d, p ^ 1, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert!(t.gpu.lock().runs.is_empty() && t.holes.0.is_empty());
+        assert_eq!(t.images.launch_notes, vec![crate::gpu::native_frame::images::name::COMPUTE_SHADER_EN_CLEAR_NOOP; 3]);
+        // An unknown bit is refused first, even with the enable clear.
+        d.initiator = 1 << 14;
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 14));
+        // Must change nothing: the enable set runs.
+        assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x41), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs.len(), 1);
+        assert_eq!(t.images.launch_notes.len(), 3);
+    }
+
+    #[test]
+    fn partial_tg_en_needs_the_partial_counts_and_the_other_new_bits_are_taken_by_the_walks_consumer() {
+        let p = hash_of(&READER);
+        let mut t = rig(vec![]);
+        let d = direct_packet([4, 3, 1], 0x41 | INITIATOR_PARTIAL_TG_EN);
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
+        // The L1 invalidate bits have no effect.
+        let d = direct_packet([4, 3, 1], 0x41 | INITIATOR_SCALAR_L1_INV_VOL | INITIATOR_VECTOR_L1_INV_VOL);
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs[0].1, Launch::Direct([4, 3, 1]));
+        // RESTORE stays an unknown bit (no source defines what it does).
+        assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x41 | 1 << 14), p, &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 14));
+        assert_eq!(t.gpu.lock().runs.len(), 1);
+    }
+
+    #[test]
+    fn ordered_append_and_tunnel_bits_change_nothing_a_program_without_ordered_count_reads_and_are_counted() {
+        use crate::gpu::native_frame::images::name;
+        let p = hash_of(&READER);
+        // Each bit alone, and both append bits: the launch is the plain one and the census rows name the bit.
+        for (bits, rows) in [
+            (INITIATOR_ORDERED_APPEND_ENBL, vec![name::DISPATCH_ORDERED_APPEND_NOOP]),
+            (INITIATOR_ORDERED_APPEND_MODE, vec![name::DISPATCH_ORDERED_APPEND_NOOP]),
+            (INITIATOR_ORDERED_APPEND, vec![name::DISPATCH_ORDERED_APPEND_NOOP]),
+            (INITIATOR_TUNNEL_ENABLE, vec![name::DISPATCH_TUNNEL_NOOP]),
+            (INITIATOR_ORDERED_APPEND | INITIATOR_TUNNEL_ENABLE, vec![name::DISPATCH_ORDERED_APPEND_NOOP, name::DISPATCH_TUNNEL_NOOP]),
+        ] {
+            let mut t = rig(vec![]);
+            assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x41 | bits), p, &regs_for(READER_AT, TABLE)), Verdict::Done, "{bits:#x}");
+            assert_eq!(t.gpu.lock().runs[0].1, Launch::Direct([4, 3, 1]), "{bits:#x}");
+            assert_eq!(t.images.launch_notes, rows, "{bits:#x}");
+            assert!(t.holes.0.is_empty(), "{:?}", t.holes.0);
+        }
+        // Must change nothing: the initiators of the saved frames (0x41, 0x61) count nothing and launch as before.
+        let mut t = rig(vec![]);
+        assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x41), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x61), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert!(t.images.launch_notes.is_empty());
+        // An indirect dispatch takes the bits the same way and still launches by its arguments.
+        let mut t = rig(vec![]);
+        t.ring = 0x9000;
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0x41 | INITIATOR_ORDERED_APPEND | INITIATOR_TUNNEL_ENABLE, predicated: false };
+        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert!(matches!(t.gpu.lock().runs[0].1, Launch::Indirect { .. }));
+        assert_eq!(t.images.launch_notes, vec![name::DISPATCH_ORDERED_APPEND_NOOP, name::DISPATCH_TUNNEL_NOOP]);
+        // With the enable clear nothing launches and the bits count nothing (the dispatch is the no-op).
+        let mut t = rig(vec![]);
+        let mut d = direct_packet([4, 3, 1], 0);
+        d.initiator = INITIATOR_ORDERED_APPEND | INITIATOR_TUNNEL_ENABLE;
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.images.launch_notes, vec![name::COMPUTE_SHADER_EN_CLEAR_NOOP]);
+        assert!(t.gpu.lock().runs.is_empty());
+    }
+
+    #[test]
+    fn ordered_append_with_a_gws_or_ordered_count_program_is_refused_on_any_queue_and_without_the_bits_runs_as_before() {
+        let gfx = At { queue: crate::gpu::GFX, ..at() };
+        let gws = [0xD800_0000 | 0x19 << 18 | 1 << 17, 0, 0xbf81_0000];
+        for bit in [INITIATOR_ORDERED_APPEND_ENBL, INITIATOR_ORDERED_APPEND_MODE, INITIATOR_ORDERED_APPEND] {
+            for (queue, name) in [(at(), refusal::ORDERED_APPEND_WITH_ORDERED_COUNT), (gfx, refusal::GFX_DISPATCH_ORDER_UNPROVEN)] {
+                let (mut t, p) = atomic_rig(&gws);
+                let v = t.dispatch_at(&queue, &direct_packet([1, 1, 1], 0x41 | bit), p, &regs_for(WRITER_AT, TABLE + 0x800));
+                assert_eq!(v, Verdict::Skip(name), "{bit:#x} queue {}", queue.queue);
+                assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), (name, WRITER_AT));
+                assert!(t.gpu.lock().runs.is_empty(), "nothing was recorded");
+                assert!(t.images.launch_notes.is_empty());
+            }
+        }
+        // Must change nothing: the same program on a compute queue without the bits is not refused by the new name (it goes on to the checks it always had;
+        // the store makes no program of a GWS instruction), and TUNNEL_ENABLE alone takes the same way and is counted.
+        let (mut t, p) = atomic_rig(&gws);
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0x41), p, &regs_for(WRITER_AT, TABLE + 0x800));
+        assert_ne!(v, Verdict::Skip(refusal::ORDERED_APPEND_WITH_ORDERED_COUNT));
+        assert!(t.images.launch_notes.is_empty());
+        let (mut t, p) = atomic_rig(&gws);
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0x41 | INITIATOR_TUNNEL_ENABLE), p, &regs_for(WRITER_AT, TABLE + 0x800));
+        assert_ne!(v, Verdict::Skip(refusal::ORDERED_APPEND_WITH_ORDERED_COUNT));
+        assert_eq!(t.images.launch_notes, vec![crate::gpu::native_frame::images::name::DISPATCH_TUNNEL_NOOP]);
+    }
+
+    #[test]
+    fn an_indirect_dispatch_with_a_start_on_any_axis_stays_refused_by_name_and_with_the_start_forced_or_zero_launches_by_its_arguments() {
+        let p = hash_of(&READER);
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0x41, predicated: false };
+        let mut t = rig(vec![]);
+        t.ring = 0x9000;
+        for axis in 0..3u32 {
+            let mut r = regs_for(READER_AT, TABLE);
+            r.set(Space::Sh, REG_START_X + axis, 3);
+            assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET), "axis {axis}");
+            // FORCE_START_AT_000 (PAL and RADV write it on every indirect dispatch) takes the start as zero: launched by the arguments.
+            let forced = DispatchPacket { initiator: 0x41 | INITIATOR_FORCE_START_AT_000, ..indirect };
+            assert_eq!(t.dispatch(&forced, p, &r), Verdict::Done, "axis {axis}");
+        }
+        assert_eq!(t.gpu.lock().runs.len(), 3);
+        // Must change nothing: a zero start is the plain indirect launch.
+        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs.len(), 4);
+        assert!(t.gpu.lock().runs.iter().all(|r| matches!(r.1, Launch::Indirect { .. })));
     }
 
     #[test]
@@ -1945,20 +2206,20 @@ mod seam_consumer {
     }
 
     #[test]
-    fn the_enable_bit_and_the_register_field_rules_refuse_through_the_walks_consumer_too() {
+    fn the_enable_bit_clear_is_a_no_op_and_the_register_field_rules_refuse_through_the_walks_consumer_too() {
         // Rows sh 186, sh 211 to 289 (R11): the same rules as the plain consumer, with their detail, and the saved frames' registers pass.
         let mut t = rig(vec![]);
         let p = hash_of(&READER);
         let mut d = direct_packet([1, 1, 1], 0);
         d.initiator = 0;
-        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::SHADER_EN_CLEAR));
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         let mut r = regs_for(READER_AT, TABLE);
         r.set(Space::Sh, 0x212, 0);
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::SkipDetail(refusal::FLOAT_MODE_DIFFERS, 0xB848));
         let mut r = regs_for(READER_AT, TABLE);
         r.set(Space::Sh, 0x20A, 1);
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::SkipDetail(refusal::REG_FIELD_UNDEFINED, 0xB828));
-        assert_eq!(t.holes.0.len(), 3);
+        assert_eq!(t.holes.0.len(), 2);
         assert!(t.gpu.lock().runs.is_empty());
         // Where it must change nothing: the registers of the saved frames run as before.
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
@@ -3018,21 +3279,33 @@ mod seam_consumer {
     }
 
     #[test]
-    fn what_the_translator_does_not_map_and_every_ordered_or_unclassified_form_stays_unproven() {
-        // csub, inc, dec and the float atomics (no equal SPIR-V operation), the 64-bit forms (no 64-bit mapping).
+    fn what_the_translator_does_not_map_runs_in_any_order_and_gws_and_ordered_count_stay_refused() {
+        // csub, inc, dec and the float atomics (no equal SPIR-V operation), the 64-bit forms (no 64-bit mapping): the order can matter,
+        // and any order is a valid result.
         for op in [0x34, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x50, 0x51, 0x52] {
             assert!(order_matters(&atomic_words(op, false)), "op {op:#x}");
             assert!(order_matters(&atomic_words(op, true)), "op {op:#x} with a return value");
+            assert_eq!(order_of(&atomic_words(op, false)), WaveOrder::AnyValid, "op {op:#x}");
+            assert_eq!(order_of(&atomic_words(op, true)), WaveOrder::AnyValid, "op {op:#x} with a return value");
         }
         // One unproven atomic among free ones is enough.
         let mix = [atomic_words(0x32, true)[..5].to_vec(), atomic_words(0x52, false)[3..].to_vec()].concat();
-        assert!(order_matters(&mix));
-        // Local data share: the ordered count and the global-data-share ops, GWS, and the GDS bit on an ordinary op.
+        assert_eq!(order_of(&mix), WaveOrder::AnyValid);
+        // Local data share: the ordered count and GWS stay refused (the ISA defines their order), the global data share is any-valid.
         let ds = |op: u32, gds: bool| [0xD800_0000 | op << 18 | u32::from(gds) << 17, 0, 0xbf81_0000];
-        assert!(order_matters(&ds(0x3f, false)) && order_matters(&ds(0x3f, true)), "ds_ordered_count");
-        assert!(order_matters(&ds(0x19, true)) && order_matters(&ds(0x1d, true)), "ds_gws_init and ds_gws_barrier");
-        assert!(order_matters(&ds(0, true)), "ds_add_u32 on the global data share");
-        assert!(!order_matters(&ds(0, false)), "ds_add_u32 on the local data share is the work-group's own");
+        assert_eq!(order_of(&ds(0x3f, false)), WaveOrder::Refused, "ds_ordered_count");
+        assert_eq!(order_of(&ds(0x3f, true)), WaveOrder::Refused, "ds_ordered_count on the global data share");
+        assert_eq!(order_of(&ds(0x19, true)), WaveOrder::Refused, "ds_gws_init");
+        assert_eq!(order_of(&ds(0x1d, true)), WaveOrder::Refused, "ds_gws_barrier");
+        assert_eq!(order_of(&ds(0, true)), WaveOrder::AnyValid, "ds_add_u32 on the global data share");
+        assert_eq!(order_of(&ds(0, false)), WaveOrder::Free, "ds_add_u32 on the local data share is the work-group's own");
+        // A refused form among any-valid ones stays refused.
+        let both: Vec<u32> = [atomic_words(0x52, false)[..5].to_vec(), ds(0x19, true)[..2].to_vec(), vec![0xbf81_0000]].concat();
+        assert_eq!(order_of(&both), WaveOrder::Refused);
+    }
+
+    fn order_of(words: &[u32]) -> WaveOrder {
+        wave_order(&rdna::decode_program(words).unwrap())
     }
 
     /// A rig whose program at WRITER_AT's slot is `words`; the program's hash.
@@ -3048,21 +3321,30 @@ mod seam_consumer {
     }
 
     #[test]
-    fn a_graphics_queue_dispatch_with_a_returning_atomic_is_refused_and_the_same_program_on_async_compute_runs() {
+    fn a_graphics_queue_dispatch_with_an_order_dependent_atomic_runs_and_is_counted_and_gws_is_still_refused() {
         let gfx = At { queue: crate::gpu::GFX, ..at() };
-        // A returned 64-bit add (0x52): the translator has no mapping for it, so its order is unproven.
+        // A returned 64-bit add (0x52): the order its waves run in can reach the result; any order is a valid one, so it is launched
+        // like any dispatch and counted `dispatch_order_any_valid`.
         let (mut t, p) = atomic_rig(&atomic_words(0x52, true));
         let v = t.dispatch_at(&gfx, &direct_packet([1, 1, 1], 0), p, &regs_for(WRITER_AT, TABLE + 0x800));
-        assert_eq!(v, Verdict::Skip(refusal::GFX_DISPATCH_ORDER_UNPROVEN));
-        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), (refusal::GFX_DISPATCH_ORDER_UNPROVEN, WRITER_AT));
-        assert!(t.gpu.lock().runs.is_empty(), "nothing was recorded");
-        // The same program on an asynchronous compute queue (the launch order is unordered there, as in Vulkan), on a
-        // fresh rig: the refused dispatch above is on the book as a writer of its buffer, so a second dispatch of the
-        // same writer would read memory it may have written (`unrun_writer_read`).
+        assert_eq!(v, Verdict::Done);
+        assert!(t.holes.0.is_empty(), "{:?}", t.holes.0);
+        assert_eq!(t.gpu.lock().runs.len(), 1);
+        assert_eq!(t.images.launch_notes, vec![crate::gpu::native_frame::images::name::DISPATCH_ORDER_ANY_VALID]);
+        // The same program on an asynchronous compute queue runs the same way (and is counted too).
         let (mut t, p) = atomic_rig(&atomic_words(0x52, true));
         let v = t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(WRITER_AT, TABLE + 0x800));
         assert_eq!(v, Verdict::Done);
         assert_eq!(t.gpu.lock().runs.len(), 1);
+        assert_eq!(t.images.launch_notes, vec![crate::gpu::native_frame::images::name::DISPATCH_ORDER_ANY_VALID]);
+        // A GWS program (ds_gws_init on the global data share): the graphics queue refuses it by the old name, nothing is recorded.
+        let gws = [0xD800_0000 | 0x19 << 18 | 1 << 17, 0, 0xbf81_0000];
+        let (mut t, p) = atomic_rig(&gws);
+        let v = t.dispatch_at(&gfx, &direct_packet([1, 1, 1], 0), p, &regs_for(WRITER_AT, TABLE + 0x800));
+        assert_eq!(v, Verdict::Skip(refusal::GFX_DISPATCH_ORDER_UNPROVEN));
+        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), (refusal::GFX_DISPATCH_ORDER_UNPROVEN, WRITER_AT));
+        assert!(t.gpu.lock().runs.is_empty(), "nothing was recorded");
+        assert!(t.images.launch_notes.is_empty());
     }
 
     #[test]

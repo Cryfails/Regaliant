@@ -371,6 +371,19 @@ pub mod name {
     /// Census count, never a refusal (owner G391): the pre-draw plane copies the frame's draws sampled instead of the depth or stencil plane they
     /// also write (`standin::PREDRAW_COPY`).
     pub const TEXTURE_IS_TARGET_PREDRAW_COPY: &str = super::standin::PREDRAW_COPY;
+    /// Census counts, never refusals, of the compute launch (`compute::direct_launch`, `compute::wave_order`; owner G391): the dispatches whose
+    /// program's result can depend on the order of its waves and ran as ordinary dispatches (the ISA promises no order, so any order is a valid
+    /// result); the dispatches with COMPUTE_SHADER_EN clear, which launch no waves; the dispatches whose DIM is below COMPUTE_START on some
+    /// axis, which launch nothing.
+    pub const DISPATCH_ORDER_ANY_VALID: &str = "dispatch_order_any_valid";
+    pub const COMPUTE_SHADER_EN_CLEAR_NOOP: &str = "compute_shader_en_clear_noop";
+    pub const DISPATCH_START_PAST_END: &str = "dispatch_start_past_end";
+    /// Census counts of the dispatch initiator bits that change nothing a program can read (`compute::launch_rule_notes`; owner G391): ORDERED_APPEND_ENBL or
+    /// ORDERED_APPEND_MODE set on a program with no ordered-count instruction, and TUNNEL_ENABLE set.
+    pub const DISPATCH_ORDERED_APPEND_NOOP: &str = "dispatch_ordered_append_noop";
+    pub const DISPATCH_TUNNEL_NOOP: &str = "dispatch_tunnel_noop";
+    /// The launch rows, in the order `launch_counts` keeps them.
+    pub const LAUNCH_ROWS: [&str; 5] = [DISPATCH_ORDER_ANY_VALID, COMPUTE_SHADER_EN_CLEAR_NOOP, DISPATCH_START_PAST_END, DISPATCH_ORDERED_APPEND_NOOP, DISPATCH_TUNNEL_NOOP];
 }
 
 /// The census tool (`--native-replay`) asks every image store for its frame's guest-sync counts (`guestsync::Counts`); the game never calls this,
@@ -784,6 +797,9 @@ pub struct NativeImages {
     /// The T# bases of the frame's uses of a linear block-compressed T# with a custom pitch (`linearpitch::custom_bc_pitch`): the census row
     /// `texture_linear_bc_pitch_texels`. Kept only when the census tool asked.
     bc_pitch_texels: std::cell::RefCell<BTreeSet<u64>>,
+    /// The frame's census counts of the compute launch rows (`name::LAUNCH_ROWS`; `ImageStore::note_compute_launch`). Kept only when the census
+    /// tool asked.
+    launch_counts: [u64; 5],
     /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
     /// Pushed by a reader that is kept, read by `early_readers_named` when an image is made over a save-named GPU base. No lock: one queue
     /// thread uses the store at a time.
@@ -1077,7 +1093,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, locations_wanted: false, locations_now: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default() }
+        NativeImages { lax_unread: false, store_only_maker: false, locations_wanted: false, locations_now: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5] }
     }
 
 
@@ -1668,6 +1684,11 @@ impl ImageStore for NativeImages {
             (name::TEXTURE_LINEAR_BC_PITCH_TEXELS, self.bc_pitch_texels.borrow().len() as u64),
             (name::TEXEL_SCALED_STORE_CVT_RULE, self.counts.scaled_modules()),
             (name::TEXTURE_IS_TARGET_PREDRAW_COPY, self.stand.predraw),
+            (name::LAUNCH_ROWS[0], self.launch_counts[0]),
+            (name::LAUNCH_ROWS[1], self.launch_counts[1]),
+            (name::LAUNCH_ROWS[2], self.launch_counts[2]),
+            (name::LAUNCH_ROWS[3], self.launch_counts[3]),
+            (name::LAUNCH_ROWS[4], self.launch_counts[4]),
         ];
         // The target state rules' rows (`targetstate`): the draws recorded since the last frame's census.
         rows.extend(super::targetstate::take_counts());
@@ -1682,6 +1703,14 @@ impl ImageStore for NativeImages {
 
     fn note_scaled_store_module(&mut self, handle: u64) {
         self.counts.note_scaled_module(handle);
+    }
+
+    fn note_compute_launch(&mut self, row: &'static str) {
+        if self.counts.on() {
+            if let Some(i) = name::LAUNCH_ROWS.iter().position(|r| *r == row) {
+                self.launch_counts[i] += 1;
+            }
+        }
     }
 
     fn note_float_module(&mut self, handle: u64) {
@@ -2075,6 +2104,7 @@ impl ImageStore for NativeImages {
         self.arena_runs = 0;
         self.bc_pitch_texels.get_mut().clear();
         self.stand.predraw = 0;
+        self.launch_counts = [0; 5];
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

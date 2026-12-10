@@ -574,7 +574,9 @@ impl PacketScan {
                 }
             }
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
-                let at = if opcode == op::DISPATCH_DIRECT { 3 } else { 1 };
+                // Direct: [x, y, z, initiator]; indirect on a compute queue: [address lo, address hi, initiator]; on the graphics ring: [offset, initiator]
+                // (`reader.rs` `cs_dispatch`). The compute form was read at index 1 (the address's high half) until 12-10.
+                let at = if opcode == op::DISPATCH_DIRECT { 3 } else if p.len() >= 3 { 2 } else { 1 };
                 match g(at) {
                     Some(init) => {
                         for b in 0..32u32 {

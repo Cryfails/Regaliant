@@ -1675,6 +1675,11 @@ pub trait ImageStore {
     fn note_scaled_store_module(&mut self, handle: u64) {
         let _ = handle;
     }
+    /// A dispatch took one of the compute launch rules the census counts (`images::name::LAUNCH_ROWS`: `dispatch_order_any_valid`,
+    /// `compute_shader_en_clear_noop`, `dispatch_start_past_end`, `dispatch_ordered_append_noop`, `dispatch_tunnel_noop`); counted once per dispatch, only when the census tool asked. Nothing by default.
+    fn note_compute_launch(&mut self, row: &'static str) {
+        let _ = row;
+    }
     /// A draw that would have written the surface at `base` was refused or skipped: nothing of it was recorded, so
     /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).
     fn refused_write(&mut self, base: u64) {

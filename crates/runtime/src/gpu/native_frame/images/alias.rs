@@ -455,6 +455,7 @@ mod tests {
         Entry {
             cube_ok: false,
             sparse: None,
+            dense: None,
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             format: vk::Format::R8G8B8A8_UNORM,

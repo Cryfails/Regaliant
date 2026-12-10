@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod dense;
 mod tsharp;
 mod target_spec;
 mod planes;

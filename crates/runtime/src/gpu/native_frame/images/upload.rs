@@ -226,6 +226,12 @@ pub(super) fn first_upload(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, n
 /// its levels (the saved image is the whole chain), else the view's levels. None when nothing was taken from the save's
 /// texels.
 pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
+    first_upload_range_zero(p, p.prt_zero, layout, arena, names, staging, regions)
+}
+
+/// [`first_upload_range`] with the zero under a non-resident span kept (`zero_nonres`: the plan's proof, `Plan::prt_zero`, or the dense route of
+/// the sparse residency, `images/sparse/dense.rs`) or not (the layer is not read and `prt_nonresident_value_unproven` names it).
+pub(super) fn first_upload_range_zero(p: &Plan, zero_nonres: bool, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
     let kind = arena.save_hole_at(p.base);
     let uint_route = arena.uint_block_route();
     let kind_ok = match p.made {
@@ -253,7 +259,7 @@ pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Ar
     // Not saved as GPU contents (or not this spec): what the save proves, read from the arena and detiled.
     let (staged, planned) = (staging.len(), regions.len());
     let mut read_names = BTreeSet::new();
-    let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), p.prt_zero, arena, &mut read_names, staging, regions);
+    let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), zero_nonres, arena, &mut read_names, staging, regions);
     // The frame-start rule: a surface the device held at the frame's start whose every byte is outside the save (`arena_gap`: no
     // layer was read, no other hole named) and for which the save holds the old core's whole image of this spec (`gimg-<i>`,
     // the device's own contents at the hold that starts the session): the image is made from that record, the way a texture

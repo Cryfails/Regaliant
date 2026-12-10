@@ -417,6 +417,8 @@ struct Entry {
     /// The image's sparse-residency record (`images/sparse`): None for every image made as before (placer-bound dense memory). Set only by the
     /// sparse creation path (piece prtb2make); until then it is None everywhere.
     sparse: Option<sparse::SparseId>,
+    /// The record of an image made dense by a named fallback of the sparse route (`images/sparse/dense.rs`, route C): None for every other image.
+    dense: Option<sparse::dense::Dense>,
     image: vk::Image,
     memory: vk::DeviceMemory,
     format: vk::Format,

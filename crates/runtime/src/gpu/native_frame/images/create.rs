@@ -23,6 +23,12 @@ impl NativeImages {
     pub(super) fn build(&mut self, io: &mut Io<'_>, p: &Plan, name_holes: bool) -> Result<(Entry, bool, Vec<String>), &'static str> {
         let c = ctx();
         let store_only = std::mem::take(&mut self.store_only_maker);
+        // Route C of the sparse residency (`images/sparse/dense.rs`): a texture over non-resident memory that a named fallback sends here is
+        // made dense and every non-resident span is uploaded as zero bytes; any other image is made as before.
+        let route = match &p.layout {
+            Ok(l) => sparse::dense::route_for(io.arena, p.base, l.slice_size, p.layers, p.volume, &sparse::dense::device_offer()),
+            Err(_) => sparse::dense::Route::Normal,
+        };
         let depth = old::is_depth(p.format);
         let aspect = old::aspects(p.format);
         let usage = if p.volume { Self::usage_of(p.format, depth) & !vk::ImageUsageFlags::COLOR_ATTACHMENT } else { Self::usage_of(p.format, depth) };
@@ -112,7 +118,7 @@ impl NativeImages {
             None => {
                 let arena: &dyn Arena = io.arena;
                 let stencil = if depth && p.stencil_hole { saved_stencil(arena, p) } else { None };
-                self.fill(io, image, p, aspect, depth, stencil)
+                self.fill(io, image, p, aspect, depth, stencil, route.is_dense())
             }
         };
         let (names, uploaded) = match names {
@@ -174,6 +180,10 @@ impl NativeImages {
             names
         };
         let created_holes = if p.made == Made::Texture { named_any } else { had_holes };
+        let dense = match route {
+            sparse::dense::Route::Dense(fallback) => self.dense_record(io.arena, p, fallback),
+            sparse::dense::Route::Normal => None,
+        };
         Ok((
             Entry {
                 image,
@@ -199,6 +209,7 @@ impl NativeImages {
                 native_made: false,
                 cube_ok,
                 sparse: None,
+                dense,
                 created_holes,
                 alias_holes: AliasHoles::default(),
                 prior_shape_wrote: false,
@@ -246,7 +257,7 @@ impl NativeImages {
 
     /// The first contents of a new image: the proven bytes of each layer detiled, the hole pattern under everything
     /// that is not proven, the holes named.
-    pub(super) fn fill(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<&SavedTexels>) -> Result<(Vec<String>, Option<(u32, u32)>), &'static str> {
+    pub(super) fn fill(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<&SavedTexels>, dense: bool) -> Result<(Vec<String>, Option<(u32, u32)>), &'static str> {
         let mut names: BTreeSet<String> = BTreeSet::new();
         let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
         let mut done: BTreeSet<u32> = BTreeSet::new();
@@ -265,10 +276,12 @@ impl NativeImages {
                 names.insert(hole::READ_BEFORE_WRITE.to_string());
             }
             (None, Ok(layout)) => {
-                (done, uploaded) = first_upload_range(p, layout, io.arena, &mut names, &mut staging, &mut regions);
-                // The zero the upload kept under a non-resident span: later uses of this image answer for it (`prt_zero_filled`).
+                // A dense image of the sparse route keeps the zero bytes under every non-resident span whatever the proof (`dense`: route C, owner G391).
+                (done, uploaded) = first_upload_range_zero(p, p.prt_zero || dense, layout, io.arena, &mut names, &mut staging, &mut regions);
+                // The zero the upload kept under a non-resident span: later uses of this image answer for it (`prt_zero_filled`). A dense image of
+                // the sparse route is not marked: its zero is the value a strict device gives, and a read of it is not refused.
                 let whole = GuestRange { base: p.base, len: layout.slice_size.saturating_mul(p.layers as u64) };
-                if p.prt_zero && !done.is_empty() && io.arena.non_resident(whole) {
+                if !dense && p.prt_zero && !done.is_empty() && io.arena.non_resident(whole) {
                     self.prt_zero_filled.insert(p.base);
                 } else {
                     self.prt_zero_filled.remove(&p.base);

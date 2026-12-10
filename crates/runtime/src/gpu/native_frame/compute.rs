@@ -3700,7 +3700,8 @@ impl SeamCompute {
                         None => Store::Unknown("dispatch_store_buffer_unbounded"),
                     },
                     ResKind::Global => {
-                        let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
+                        // The pointer as `Guest::ptr_addr` takes it (a canonical one at its low 48 bits); other high bits stay unbounded.
+                        let base = super::guest::pointer_address(u64::from(w[0]) | (u64::from(w[1]) << 32)).unwrap_or(u64::MAX);
                         match global_extent(res).filter(|len| base.checked_add(*len).is_some() && base >> 48 == 0) {
                             Some(len) => Store::Buffer(GuestRange { base, len }),
                             None => Store::Unknown("dispatch_store_pointer"),

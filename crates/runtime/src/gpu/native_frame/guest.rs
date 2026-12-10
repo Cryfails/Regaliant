@@ -40,13 +40,43 @@ impl Why {
     }
 }
 
-/// A pointer's value as an address to read or fetch through: bits 63:48 set is the named refusal [`refusal::POINTER_HIGH_BITS`]
-/// (the address of the value is its detail), never a read at a masked or an out of range address. See [`Guest::ptr_addr`].
+/// Canonical pointers taken at their low 48 bits since the last [`take_pointer_canonical_high`] (the census row `pointer_canonical_high`).
+/// Only the canonical branch of [`pointer_address`] writes it, one relaxed add; every other pointer touches nothing.
+static POINTER_CANONICAL_HIGH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The census row `pointer_canonical_high`: how many guest pointers were taken at their low 48 bits since the last call, and clears it
+/// (the replay tool prints it per frame; the game never calls this).
+pub(super) fn take_pointer_canonical_high() -> u64 {
+    POINTER_CANONICAL_HIGH.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A pointer's value as an address to read or fetch through, by its bits 63:48 (`h`):
+/// - `h` = 0: the address is the value (bits 47:0; a V# base and the 48-bit PC are this form: RDNA 2 ISA 8.1.8 Table 37, 3.12).
+/// - `h` = 0xFFFF with bit 47 set: the canonical, sign-extended form of a 48-bit GPU virtual address. The Linux amdgpu GMC defines the
+///   GPU virtual address as 48 bits sign-extended from bit 47 (the VA hole between 0x0000_8000_0000_0000 and 0xFFFF_8000_0000_0000
+///   is no address), so the address is bits 47:0. Counted as `pointer_canonical_high`. The PS5's own handling of an address with these
+///   bits is not documented; this is the best evidence answer (owner G391), general to every value of the field, never keyed to a save.
+/// - any other `h` (a V#'s stride and swizzle fields read as a pointer lie there, V# word 1 bits 31:16; 0xFFFF with bit 47 clear is no
+///   sign extension of anything): the named refusal [`refusal::POINTER_HIGH_BITS`] (the value is its detail), never a read at a masked
+///   or an out of range address.
+///
+/// See [`Guest::ptr_addr`]. Cost: one shift and compare per pointer read, at the walk; the canonical form adds one relaxed counter add.
 pub(super) fn pointer_address(value: u64) -> Result<u64, Why> {
-    if value >> 48 != 0 {
-        return Err(Why::at(refusal::POINTER_HIGH_BITS, value));
+    let (addr, canonical) = pointer_form(value)?;
+    if canonical {
+        POINTER_CANONICAL_HIGH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    Ok(value)
+    Ok(addr)
+}
+
+/// [`pointer_address`] without the census: the address, and whether the value was the canonical high form (bits 63:48 set, taken at its low 48).
+fn pointer_form(value: u64) -> Result<(u64, bool), Why> {
+    const LOW_48: u64 = (1 << 48) - 1;
+    match value >> 48 {
+        0 => Ok((value, false)),
+        0xFFFF if value >> 47 & 1 == 1 => Ok((value & LOW_48, true)),
+        _ => Err(Why::at(refusal::POINTER_HIGH_BITS, value)),
+    }
 }
 
 /// Guest words as the walk may use them: proven by the save, and not written by a skipped command. A word a shader of
@@ -320,8 +350,9 @@ impl Guest<'_> {
     /// The address a pointer names, for a read or a fetch through it (a scalar load, a descriptor word in memory, a table's
     /// base). The RDNA 2 ISA gives bits 47:0 of a V# base and the 48-bit PC, and says nothing of bits 63:48 of the 64-bit
     /// address of `s_load` ("ADDR = SGPR[base] + inst_offset + ...", the SMEM chapter): what the hardware does with them is not
-    /// defined there, so a pair with any of them set (the stride and swizzle fields of a V# lie in them) is refused by name and
-    /// never read as an address or masked. Cost: one shift and compare per pointer read, at the walk.
+    /// defined there: a pair whose bits 63:48 are all 1 with bit 47 set is the canonical GPU virtual address and is taken at its low 48
+    /// bits (amdgpu's 48-bit sign-extended VA, `pointer_address`); a pair with any other bit of them set (the stride and swizzle fields of a
+    /// V# lie in them) is refused by name and never read as an address or masked. Cost: one shift and compare per pointer read, at the walk.
     pub(super) fn ptr_addr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {
         pointer_address(self.ptr(p, user, code_base)?)
     }
@@ -502,5 +533,70 @@ mod tests {
             Addr::Gpu(_) => panic!("known"),
         }
         assert_eq!(g.ptr_addr(&Ptr::User(0), &[plain[0], plain[1]], 0).unwrap(), g_ok);
+    }
+
+    /// Every value of the pointer's bits 63:48 (`h`, all 65536) with bit 47 clear and set: only h = 0 (any bit 47) and h = 0xFFFF with bit 47 set
+    /// are addresses (the amdgpu GMC's 48-bit sign-extended GPU VA: bit 47 set, so bits 63:48 all set); each other value is the named refusal with the
+    /// value as detail. A refused value is never masked. The low bits are carried through unchanged.
+    #[test]
+    fn a_pointer_is_an_address_only_for_zero_or_canonical_high_bits_for_every_value_of_bits_63_to_48() {
+        let low = 0x0000_1234_5678u64;
+        for h in 0..=0xFFFFu64 {
+            for b47 in [0u64, 1] {
+                let v = h << 48 | b47 << 47 | low;
+                let got = pointer_form(v).map_err(|w| (w.verdict, w.addr));
+                match (h, b47) {
+                    (0, _) => assert_eq!(got, Ok((v, false)), "{v:#x}"),
+                    (0xFFFF, 1) => assert_eq!(got, Ok((1 << 47 | low, true)), "{v:#x}"),
+                    _ => assert_eq!(got, Err(("pointer_bits_63_48_undefined", Some(v))), "{v:#x}"),
+                }
+            }
+        }
+        assert_eq!(pointer_address(0xFFFF_8000_0000_1000).unwrap(), 0x8000_0000_1000);
+        assert_eq!(pointer_address(0xFFFF_FFFF_FFFF_FFFF).unwrap(), 0xFFFF_FFFF_FFFF);
+        assert_eq!(pointer_address(0x0010_0000_0000_1000).unwrap_err().verdict, "pointer_bits_63_48_undefined");
+        // The census row counts only the canonical form (others run in parallel and may add to it, so the count is a lower bound here).
+        take_pointer_canonical_high();
+        pointer_address(0xFFFF_8000_0000_2000).unwrap();
+        pointer_address(0xFFFF_8000_0000_3000).unwrap();
+        assert!(take_pointer_canonical_high() >= 2);
+    }
+
+    /// A canonical pair in the walk, through every way the walk reads a pointer: the user-data pair, a pair stored in memory, the two halves of a
+    /// table pointer: each resolves to bits 47:0. A V# of stride 0x3fff and both swizzle bits over a base with bit 47 clear (bits 63:48 all set
+    /// but bit 47 clear) and every other high bit stay refused.
+    #[test]
+    fn a_canonical_pair_resolves_to_its_low_48_bits_through_every_way_the_walk_reads_a_pointer() {
+        let mut mem = vec![0u32; 256];
+        // Memory at 0x100: the canonical pointer 0xFFFF_8000_0000_1000; at 0x110: the non canonical 0x0010_0000_0000_1000.
+        mem[0x100 / 4..0x100 / 4 + 2].copy_from_slice(&[0x1000, 0xFFFF_8000]);
+        mem[0x110 / 4..0x110 / 4 + 2].copy_from_slice(&[0x1000, 0x0010_0000]);
+        let arena = Words(mem);
+        let stale = RangeSet::default();
+        let g = guest(&arena, &stale);
+        let canon = [0x1000u32, 0xFFFF_8000];
+        let want = 0x8000_0000_1000u64;
+        assert_eq!(g.ptr_addr(&Ptr::User(0), &canon, 0).unwrap(), want);
+        match g.chain_ptr(&Ptr::User(0), &canon, 0).unwrap() {
+            Addr::Known(a) => assert_eq!(a, want),
+            Addr::Gpu(_) => panic!("known"),
+        }
+        match g.chain_ptr(&Ptr::Mem(Box::new(Ptr::User(0)), 0), &[0x100, 0], 0).unwrap() {
+            Addr::Known(a) => assert_eq!(a, want),
+            Addr::Gpu(_) => panic!("known"),
+        }
+        match g.pair_addr(&[Prov::Const(canon[0]), Prov::Const(canon[1])], &[], 0).unwrap() {
+            (Addr::Known(a), 0) => assert_eq!(a, want),
+            other => panic!("{other:?}"),
+        }
+        match g.pair_addr(&[Prov::User(0), Prov::User(1)], &canon, 0).unwrap() {
+            (Addr::Known(a), 0) => assert_eq!(a, want),
+            other => panic!("{other:?}"),
+        }
+        // Must change nothing: the same walk over a pair stored in memory with other high bits is the refusal, as before.
+        refused(g.chain_ptr(&Ptr::Mem(Box::new(Ptr::User(0)), 0), &[0x110, 0], 0), 0x0010_0000_0000_1000);
+        refused(g.ptr_addr(&Ptr::User(0), &[0x1000, 0x0010_0000], 0), 0x0010_0000_0000_1000);
+        // 0xFFFF in bits 63:48 with bit 47 clear is no sign extension: refused.
+        refused(g.ptr_addr(&Ptr::User(0), &[0x1000, 0xFFFF_0000], 0), 0xFFFF_0000_0000_1000);
     }
 }

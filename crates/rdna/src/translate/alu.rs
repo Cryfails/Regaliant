@@ -7,6 +7,31 @@ use rspirv::spirv::{self, GlslStd450Op as GLOp, Word};
 // ---------------------------------------------------------------------------
 // Shared helpers
 
+/// The register an M0-relative VGPR access (`v_movrel*`) reaches, from its index `base + M0 offset` (a 32-bit add): the index to use in the
+/// register array and whether the index is inside the program's allocation (None: no allocation known, `Spec::vgprs` None, the old
+/// core's translations).
+///
+/// RDNA2 ISA 3.6.1, "Out-of-Range behavior", VGPRs: "Out-of-range = (vgpr < 0 || (vgpr >= vgpr_size))", "If a source VGPR is out of range,
+/// VGPR0 is used. If a destination VGPR is out-of-range, the instruction is ignored and nothing is written (treated as an NOP)", and 6.2.6:
+/// "When the destination GPR is out-of-range, the instruction executes but does not write the results". The allocation is the
+/// program's own (`Spec::vgprs`, `Allocation::exact`), capped at the 256 the array holds; an allocation the two granule readings
+/// tell apart is refused (`vgprs::READING_UNPROVEN`), so a translation that gets here has the one answer both readings give.
+/// Without an allocation the index wraps at 256 as it always did (old core only).
+///
+/// Cost: per relative instruction one compare and one select (the wrap's one AND before), in the shader; nothing on the CPU.
+fn relative_index(tr: &mut T, idx: Word) -> R<(Word, Option<Word>)> {
+    let u = tr.t.u32;
+    let Some(allocation) = tr.spec.vgprs else {
+        let k255 = tr.u(255);
+        return Ok((e(tr.b.bitwise_and(u, None, idx, k255))?, None));
+    };
+    let alloc = allocation.exact()?;
+    let k = tr.u(alloc);
+    let in_range = e(tr.b.u_less_than(tr.t.bool_, None, idx, k))?;
+    let zero = tr.u(0);
+    Ok((e(tr.b.select(u, None, in_range, idx, zero))?, Some(in_range)))
+}
+
 /// 64-bit scalar operand: SGPR pair or a constant.
 fn s64(tr: &mut T, ins: &Inst, op: u16) -> R<(Word, Word)> {
     if op < 128 {
@@ -1718,12 +1743,15 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 _ => (Some(m0), Some(m0)),
             };
             let pt = tr.t.fn_u32;
-            let k255 = tr.u(255);
+            if tr.spec.vgprs.is_none() {
+                tr.u(255); // the wrap's constant, made where it always was (the module's ids do not move)
+            }
             let val = match (soff, v.src[0]) {
                 (Some(off), sv) if sv >= 256 => {
                     let base = tr.u((sv - 256) as u32);
                     let idx = e(tr.b.i_add(u, None, base, off))?;
-                    let idx = e(tr.b.bitwise_and(u, None, idx, k255))?;
+                    // A source out of the allocation reads VGPR0 (the index is replaced by 0, the lane's own register).
+                    let (idx, _) = relative_index(tr, idx)?;
                     let p = e(tr.b.access_chain(pt, None, tr.vgpr, [idx]))?;
                     e(tr.b.load(u, None, p, None, []))?
                 }
@@ -1733,9 +1761,13 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 Some(off) => {
                     let base = tr.u(v.dst as u32);
                     let idx = e(tr.b.i_add(u, None, base, off))?;
-                    let idx = e(tr.b.bitwise_and(u, None, idx, k255))?;
+                    let (idx, in_range) = relative_index(tr, idx)?;
                     let p = e(tr.b.access_chain(pt, None, tr.vgpr, [idx]))?;
-                    let act = tr.active()?;
+                    let mut act = tr.active()?;
+                    // A destination out of the allocation is not written: the register the index was replaced by keeps its value.
+                    if let Some(in_range) = in_range {
+                        act = e(tr.b.logical_and(tr.t.bool_, None, act, in_range))?;
+                    }
                     let old = e(tr.b.load(u, None, p, None, []))?;
                     let nv = e(tr.b.select(u, None, act, val, old))?;
                     ok(tr.b.store(p, nv, None, []))?;
@@ -1775,7 +1807,8 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         "v_readlane_b32" => {
             // A lane written by v_writelane (SGPR spill) reads its slot;
             // otherwise the lane's value via a subgroup shuffle.
-            let slot = ins.const_lane_op().and_then(|(_, g, l)| tr.lane_slots.get(&(g as u32, l)).copied());
+            // The lane is S1 modulo the wave size (RDNA2 ISA, V_READLANE_B32): a slot written under another operand of the same hardware lane counts.
+            let slot = ins.const_lane_op().and_then(|(_, g, l)| wlane::read_slot(&tr.lane_slots, g as u32, l, tr.spec.wave64));
             let a = match slot {
                 Some(var) => e(tr.b.load(u, None, var, None, []))?,
                 // An atomic's result: the invocation's own (see
@@ -1797,7 +1830,11 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 },
                 None => {
                     let x = tr.operand(ins, v.src[0])?;
-                    let l = tr.operand(ins, v.src[1])?;
+                    // An inline constant lane is reduced here (S1 % wave size); a lane in an SGPR is reduced by `wave_read`'s mask.
+                    let l = match ins.const_lane_op() {
+                        Some((_, _, l)) => tr.u(wlane::readlane_lane(l, tr.spec.wave64)),
+                        None => tr.operand(ins, v.src[1])?,
+                    };
                     tr.wave_read(ins, x, l)?
                 }
             };
@@ -1809,7 +1846,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let a = tr.operand(ins, v.src[0])?;
             match ins.const_lane_op() {
                 Some((_, g, l)) => {
-                    if let Some(&var) = tr.lane_slots.get(&(g as u32, l)) {
+                    for (_, var) in wlane::lane_slots_of(&tr.lane_slots, g as u32, l, tr.spec.wave64) {
                         ok(tr.b.store(var, a, None, []))?;
                     }
                     let lid = tr.lane()?;
@@ -2722,4 +2759,244 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         _ => unsupported(tr, ins),
     }
     Ok(())
+}
+
+/// The relative VGPR accesses' range rule (RDNA2 ISA 3.6.1), read back from the module: the index each `v_movrel*` reaches and whether its
+/// write happens, evaluated for given values of M0 from the dataflow the translation emitted (adds, masks, shifts, compares and selects of
+/// constants and the M0 register's slot; nothing else is accepted).
+#[cfg(test)]
+mod relative_tests {
+    use crate::tables::VOP1;
+    use crate::translate::{tests::cs_spec, translate, Output};
+    use crate::vgprs::{Allocation, READING_UNPROVEN};
+    use rspirv::dr::{self, Operand as O};
+    use rspirv::spirv::Op;
+    use std::collections::HashMap;
+
+    const END: u32 = 0xBF81_0000;
+
+    fn vop1(name: &str, vdst: u32, src: u32) -> Vec<u32> {
+        let op = VOP1.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap_or_else(|| panic!("{name}")).0 as u32;
+        vec![(0x3F << 25) | (vdst << 17) | (op << 9) | src, END]
+    }
+
+    fn make(words: &[u32], wave64: bool, vgprs: Option<Allocation>) -> Result<Output, String> {
+        let code = crate::decode_program(words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = cs_spec([1, 1, 1]);
+        spec.known_active = true;
+        spec.wave64 = wave64;
+        spec.vgprs = vgprs;
+        translate(&code, &plan, &spec)
+    }
+
+    /// One dynamic register access in the module: the id of its index and whether a store (a write) goes through it.
+    struct Access {
+        index: u32,
+        write: Option<u32>,
+    }
+
+    struct Module {
+        by_id: HashMap<u32, dr::Instruction>,
+        accesses: Vec<Access>,
+    }
+
+    fn id(o: &O) -> u32 {
+        match o {
+            O::IdRef(i) => *i,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn read(out: &Output) -> Module {
+        let m = dr::load_words(&out.spirv).expect("a module");
+        let mut by_id = HashMap::new();
+        for i in m.types_global_values.iter().chain(m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter())) {
+            if let Some(r) = i.result_id {
+                by_id.insert(r, i.clone());
+            }
+        }
+        let insts: Vec<&dr::Instruction> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).collect();
+        let mut accesses = Vec::new();
+        for i in &insts {
+            // A register array access with an index that is not a constant: the relative ones.
+            if i.class.opcode == Op::AccessChain && i.operands.len() == 2 {
+                let index = id(&i.operands[1]);
+                if by_id[&index].class.opcode != Op::Constant {
+                    let result = i.result_id.unwrap();
+                    let write = insts.iter().find(|s| s.class.opcode == Op::Store && id(&s.operands[0]) == result).map(|s| id(&s.operands[1]));
+                    accesses.push(Access { index, write });
+                }
+            }
+        }
+        Module { by_id, accesses }
+    }
+
+    impl Module {
+        fn eval(&self, i: u32, m0: u32) -> u32 {
+            let ins = &self.by_id[&i];
+            let a = |k: usize| self.eval(id(&ins.operands[k]), m0);
+            match ins.class.opcode {
+                Op::Constant => match ins.operands[0] {
+                    O::LiteralBit32(v) => v,
+                    ref o => panic!("{o:?}"),
+                },
+                Op::ConstantTrue => 1,
+                Op::ConstantFalse => 0,
+                Op::IAdd => a(0).wrapping_add(a(1)),
+                Op::BitwiseAnd => a(0) & a(1),
+                Op::ShiftRightLogical => a(0) >> a(1),
+                Op::ULessThan => u32::from(a(0) < a(1)),
+                Op::LogicalAnd => a(0) & a(1),
+                Op::Select => if a(0) != 0 { a(1) } else { a(2) },
+                // M0's slot of the scalar register array: the only register the index is made from.
+                Op::Load => {
+                    let ptr = &self.by_id[&id(&ins.operands[0])];
+                    assert_eq!(ptr.class.opcode, Op::AccessChain, "{ptr:?}");
+                    assert_eq!(self.eval(id(&ptr.operands[1]), m0), crate::OP_M0 as u32, "only M0 is read");
+                    m0
+                }
+                other => panic!("{other:?} in an index"),
+            }
+        }
+
+        /// The register index of access `k` and, for a write, whether the register gets the new value: the select the store's value is
+        /// (`select(written, new, old)`) evaluated on the part that is the range test (the `ULessThan`).
+        fn reach(&self, k: usize, m0: u32) -> (u32, Option<bool>) {
+            let acc = &self.accesses[k];
+            let index = self.eval(acc.index, m0);
+            let written = acc.write.map(|v| {
+                let sel = &self.by_id[&v];
+                assert_eq!(sel.class.opcode, Op::Select, "a write keeps the old value where it is dropped");
+                let cond = id(&sel.operands[0]);
+                let c = &self.by_id[&cond];
+                // The condition is the range test, or the lane's activity ANDed with it.
+                let ranges: Vec<u32> = if c.class.opcode == Op::LogicalAnd { c.operands.iter().map(id).collect() } else { vec![cond] };
+                let range = ranges.into_iter().find(|r| self.by_id[r].class.opcode == Op::ULessThan).expect("the write is range checked");
+                self.eval(range, m0) != 0
+            });
+            (index, written)
+        }
+    }
+
+    const AGREE_24: Allocation = Allocation { small: 24, large: 24 };
+
+    /// Read (movrels, base v5): an index inside the allocation reaches its register, the first at it and any past it read VGPR0.
+    #[test]
+    fn a_relative_read_at_or_past_the_allocation_reads_vgpr0_inside_it_the_register() {
+        let words = vop1("v_movrels_b32", 3, 256 + 5);
+        for wave64 in [true, false] {
+            let m = read(&make(&words, wave64, Some(AGREE_24)).unwrap());
+            assert_eq!(m.accesses.len(), 1);
+            // base 5: m0 18 is v23 (the last inside), 19 is v24 (at), 20 and 1000 past.
+            for (m0, want) in [(0, 5), (17, 22), (18, 23), (19, 0), (20, 0), (1000, 0), (251, 0)] {
+                assert_eq!(m.reach(0, m0), (want, None), "wave64 {wave64} m0 {m0}");
+            }
+        }
+    }
+
+    /// Write (movreld, base v5): inside lands on its register, at and past is dropped (nothing written, VGPR0 untouched).
+    #[test]
+    fn a_relative_write_at_or_past_the_allocation_is_dropped() {
+        let words = vop1("v_movreld_b32", 5, 256 + 7);
+        for wave64 in [true, false] {
+            let m = read(&make(&words, wave64, Some(AGREE_24)).unwrap());
+            assert_eq!(m.accesses.len(), 1);
+            assert!(m.accesses[0].write.is_some());
+            for (m0, index, written) in [(0, 5, true), (18, 23, true), (19, 0, false), (20, 0, false), (1000, 0, false)] {
+                assert_eq!(m.reach(0, m0), (index, Some(written)), "wave64 {wave64} m0 {m0}");
+            }
+        }
+    }
+
+    /// movrelsd reads and writes through one M0; movrelsd_2 takes the source offset from M0[9:0] and the destination's from M0[25:16]
+    /// (RDNA2 ISA 12.8, V_MOVRELSD_2_B32), each checked on its own: the source out of range reads VGPR0 and the move still happens.
+    #[test]
+    fn the_combined_forms_check_each_side() {
+        let both = read(&make(&vop1("v_movrelsd_b32", 5, 256 + 7), true, Some(AGREE_24)).unwrap());
+        assert_eq!(both.accesses.len(), 2);
+        // source v7 + 16 = v23 inside, destination v5 + 16 = v21 inside.
+        assert_eq!((both.reach(0, 16), both.reach(1, 16)), ((23, None), (21, Some(true))));
+        // 18: the source v25 is out (reads v0), the destination v23 is in.
+        assert_eq!((both.reach(0, 18), both.reach(1, 18)), ((0, None), (23, Some(true))));
+        // 19: the destination v24 is at the allocation: dropped.
+        assert_eq!(both.reach(1, 19), (0, Some(false)));
+        let two = read(&make(&vop1("v_movrelsd_2_b32", 5, 256 + 7), true, Some(AGREE_24)).unwrap());
+        let m0 = |src: u32, dst: u32| src | dst << 16;
+        assert_eq!((two.reach(0, m0(16, 0)), two.reach(1, m0(16, 0))), ((23, None), (5, Some(true))));
+        assert_eq!((two.reach(0, m0(17, 18)), two.reach(1, m0(17, 18))), ((0, None), (23, Some(true))));
+        assert_eq!((two.reach(0, m0(0, 19)), two.reach(1, m0(0, 19))), ((7, None), (0, Some(false))));
+        // Bits of M0 above the fields' are not in either index.
+        assert_eq!((two.reach(0, m0(16, 0) | 0xF << 10), two.reach(1, m0(0, 18) | 1 << 12)), ((23, None), (23, Some(true))));
+    }
+
+    /// Both wave sizes: the allocation `VGPRS` gives under each reading, the cap at the file of 256 and the one answer both readings give only
+    /// where the smaller one fills the file; everywhere else a relative program is refused by name and any other program is not.
+    #[test]
+    fn the_allocation_is_exact_only_where_both_readings_agree() {
+        let relative = vop1("v_movrels_b32", 3, 256 + 5);
+        let plain = vop1("v_mov_b32", 3, 256 + 5);
+        for wave64 in [true, false] {
+            let g = if wave64 { 4 } else { 8 };
+            for field in 0..64u32 {
+                let a = Allocation::of_field(field, wave64);
+                assert_eq!((a.small, a.large), ((field + 1) * g, (field + 1) * g * 2), "wave64 {wave64} field {field}");
+                let exact = (field + 1) * g >= 256;
+                assert_eq!(a.exact(), if exact { Ok(256) } else { Err(READING_UNPROVEN) }, "wave64 {wave64} field {field}");
+                match make(&relative, wave64, Some(a)) {
+                    Ok(out) => {
+                        assert!(exact, "wave64 {wave64} field {field}");
+                        // The allocation is the file: the last register reached is v255, the next is out.
+                        let m = read(&out);
+                        assert_eq!((m.reach(0, 250).0, m.reach(0, 251).0), (255, 0));
+                    }
+                    Err(e) => assert!(!exact && e.contains(READING_UNPROVEN), "wave64 {wave64} field {field}: {e}"),
+                }
+                assert!(make(&plain, wave64, Some(a)).is_ok(), "a program with no relative access is never refused by the allocation");
+            }
+            // The field is the six bits of RSRC1[5:0] only.
+            assert_eq!(Allocation::of_field(0x40 | 3, wave64), Allocation::of_field(3, wave64));
+        }
+    }
+
+    /// Where it must change nothing: a program with no relative access translates to the same SPIR-V whatever allocation the spec holds,
+    /// and a relative program without one keeps the wrap at 256 (the old core's translations).
+    #[test]
+    fn a_program_with_no_relative_access_translates_as_it_did_and_without_an_allocation_the_wrap_stays() {
+        let plain = vop1("v_mov_b32", 3, 256 + 5);
+        let none = make(&plain, true, None).unwrap().spirv;
+        for a in [AGREE_24, Allocation::of_field(63, true), Allocation::of_field(0, false)] {
+            assert_eq!(make(&plain, true, Some(a)).unwrap().spirv, none);
+        }
+        let m = read(&make(&vop1("v_movrels_b32", 3, 256 + 5), true, None).unwrap());
+        // 5 + 300 = 305 wraps to 49.
+        assert_eq!(m.accesses.len(), 1);
+        assert_eq!(m.by_id[&m.accesses[0].index].class.opcode, Op::BitwiseAnd);
+        assert_eq!(m.reach(0, 300), (49, None));
+    }
+
+    /// The allocation is part of the spec's words and hash only when set (a store key without one is what it was), and reads back as written.
+    #[test]
+    fn the_allocation_is_in_the_specs_words_and_hash_only_when_set() {
+        use std::hash::{Hash, Hasher};
+        let hash = |s: &crate::translate::Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let none = cs_spec([1, 1, 1]);
+        assert!(!none.to_words().split_whitespace().any(|w| w.starts_with('g') && w.contains('.')));
+        assert_eq!(crate::translate::Spec::from_words(&none.to_words()), Some(none.clone()));
+        for a in [AGREE_24, Allocation::of_field(63, true), Allocation::of_field(5, false)] {
+            let mut with = none.clone();
+            with.vgprs = Some(a);
+            assert_eq!(crate::translate::Spec::from_words(&with.to_words()), Some(with.clone()), "{a:?}");
+            assert_ne!(hash(&with), hash(&none));
+            assert_ne!(with.to_words(), none.to_words());
+        }
+        // Words that do not read back: a malformed allocation.
+        let mut with = none.clone();
+        with.vgprs = Some(AGREE_24);
+        assert_eq!(crate::translate::Spec::from_words(&with.to_words().replace("g24.24", "g24")), None);
+    }
 }

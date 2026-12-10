@@ -108,6 +108,8 @@ pub fn code_name(code: u32) -> Option<&'static str> {
         c if c == rdna::kernels::CODE_ARGS_INSTANCE_WORD => Some("indirect_start_instance"),
         c if c == rdna::kernels::CODE_ARGS_PAST_INDEX => Some("indirect_args_past_index_buffer"),
         c if c == rdna::kernels::CODE_ARGS_GROUPS_OVER_LIMIT => Some("indirect_groups_over_limit"),
+        // The LOD feedback kernel's taint (`lodfeed::ring_name`: a nearest-mip tie the sampler leaves to the device).
+        c if c == rdna::translate::lodfeed::CODE_LOD_STATS_TAINT => super::lodfeed::ring_name(c),
         _ => None,
     }
 }

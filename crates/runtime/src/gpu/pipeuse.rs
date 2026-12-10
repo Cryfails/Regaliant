@@ -128,7 +128,8 @@ fn state() -> &'static State {
         let recent_ids: HashMap<u64, u64> = last_ids.iter().filter(|&(_, &s)| s + keep >= session).map(|(&i, &s)| (i, s)).collect();
         // A file of many repeated or old lines is written again with each
         // key's last session (keys older than four times the window go).
-        if lines > 2 * last.len() as u64 + 4096 {
+        // (Not in a read-only session, `DS_STORE_READONLY` (`storero`).)
+        if lines > 2 * last.len() as u64 + 4096 && !super::storero::active() {
             if let Some(p) = PATH.get() {
                 let mut out = String::new();
                 for (k, &(s, id)) in &last {
@@ -149,10 +150,13 @@ fn state() -> &'static State {
         STATS[3].store(lines, Ordering::Relaxed);
         STATS[4].store(recent_ids.len() as u64, Ordering::Relaxed);
         crate::info!("gpu: pipeline uses: session {session}, {} pipelines ({} ids) used in the last {keep} sessions ({lines} lines read)", recent.len(), recent_ids.len());
-        let _ = std::thread::Builder::new().name("pipe-uses".into()).spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_secs(10));
-            flush();
-        });
+        // (A read-only session appends nothing: no thread.)
+        if !super::storero::active() {
+            let _ = std::thread::Builder::new().name("pipe-uses".into()).spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                flush();
+            });
+        }
         State { session, recent, recent_ids }
     })
 }
@@ -201,7 +205,8 @@ pub fn found_by_id() -> u64 {
 /// The pipeline of `key` was created (or loaded): its id is kept to be written with its key
 /// when a draw or dispatch uses it. Called where the translation is at hand.
 pub fn register(key: u64, id: impl FnOnce() -> u64) {
-    if PATH.get().is_none() {
+    // (Ids are kept to be written: a read-only session writes none.)
+    if PATH.get().is_none() || super::storero::active() {
         return;
     }
     let mut g = IDS.lock();
@@ -281,7 +286,9 @@ fn note_slow(key: u64) {
     let first = NOTED.lock().get_or_insert_with(HashSet::new).insert(key);
     if first {
         STATS[0].fetch_add(1, Ordering::Relaxed);
-        PENDING.lock().push(key);
+        if !super::storero::active() {
+            PENDING.lock().push(key);
+        }
     }
 }
 
@@ -289,7 +296,7 @@ fn note_slow(key: u64) {
 /// registered (`register`).
 fn flush() {
     let keys = std::mem::take(&mut *PENDING.lock());
-    if keys.is_empty() {
+    if keys.is_empty() || super::storero::active() {
         return;
     }
     let Some(p) = PATH.get() else { return };
@@ -417,5 +424,34 @@ mod tests {
         // (An id that does not read is none; the line counts.)
         let p = parse("7 00000000000000dd xyz\n");
         assert_eq!(p.last[&0xdd], (7, None));
+    }
+}
+
+/// The read-only session's child process (`storero`'s tests).
+#[cfg(test)]
+mod storero_tests {
+    use super::*;
+
+    #[test]
+    fn child() {
+        let Some((ro, root)) = crate::gpu::storero::child() else { return };
+        let store = root.join("specs").join("shader-specs.txt");
+        set_path(&store);
+        let used = PATH.get().unwrap().clone();
+        // (The first read: a file of many repeated lines is written again, unless read-only.)
+        assert!(!recent(0x77));
+        register(5, || 9);
+        note(5);
+        note(6);
+        assert_eq!(STATS[0].load(Ordering::Relaxed), 2, "keys used this session count either way");
+        flush();
+        let text = std::fs::read_to_string(&used).unwrap_or_default();
+        if ro {
+            assert_eq!(text.lines().count(), 6000);
+            assert!(PENDING.lock().is_empty());
+        } else {
+            assert!(text.lines().count() < 6000, "compacted and appended");
+            assert!(text.lines().any(|l| l.ends_with(" 0000000000000005 0000000000000009")), "{text}");
+        }
     }
 }

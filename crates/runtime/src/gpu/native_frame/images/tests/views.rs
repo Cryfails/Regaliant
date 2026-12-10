@@ -25,6 +25,8 @@ use crate::gpu::native_frame::issue::seam::fakes::OneRun;
 use crate::gpu::native_frame::issue::seam::HoleSink;
 use crate::gpu::vk as gvk;
 
+mod join;
+
 /// Where the test arena starts and how far it goes: every base below is inside it.
 const ARENA: u64 = 0x1000_0000;
 const ARENA_LEN: usize = 0x40_0000;

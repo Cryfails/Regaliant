@@ -12,7 +12,10 @@
 //! dword the CPU reads back from the same memory (a barrier to the HOST stage makes the writes available; the type is host-coherent, so
 //! no invalidate is needed, Vulkan 1.3 "Host Write Ordering Guarantees"). The same program runs over an ordinary host buffer: the result
 //! must be the same (the must-change-nothing case). A device that offers no host-coherent type for the window refuses it by the name
-//! `import_not_coherent` (`Ctx::import_host_coherent`), and the atomics are then not run on a window: the test asserts the name and stops.
+//! `import_not_coherent` (`Ctx::import_host_coherent`), and the atomics are then not run on a window. The choice of the type is the pure rule
+//! `vk::import_type::import_memory_type` over the reported memory types and the import bits (piece fuex3window); a refusal on the device
+//! is accepted only when that rule, given the device's own report, also refuses (a refusal where the device lists a host-coherent import
+//! type FAILS the test, it does not pass it), and the rule is tested over made-up reports.
 //! No device id, vendor or driver is read. A machine with no Vulkan device skips the device tests (they print why).
 //!
 //! Cost of the rule: nothing per draw or dispatch (the Device scope is a constant of the translated module, the refusal an existing branch
@@ -21,6 +24,7 @@
 use super::bindless;
 use super::live::name;
 use crate::gpu::vk as gvk;
+use crate::gpu::vk::import_type::{import_memory_type, ImportTypeRefusal, IMPORT_NOT_COHERENT};
 use ash::vk;
 use rdna::analysis::{self, ResKind};
 use rdna::translate::{self as tr, MrtSpec, ResSpec, Spec, Stage};
@@ -118,6 +122,7 @@ fn spec(resources: Vec<ResSpec>) -> Spec {
         lane_identity: false,
         vertex_input_limit: None,
         float_mode: None,
+        vgprs: None,
     }
 }
 
@@ -248,8 +253,26 @@ fn import_align(c: &gvk::Ctx) -> usize {
 
 enum Window {
     Ok(Target),
-    /// The device's own refusal, by name, and the test's stop.
-    Refused(String),
+    /// The device's own refusal, by name, with the import bits the device gave for the window (None when it gave none), and the test's stop.
+    Refused(String, Option<u32>),
+}
+
+/// A refusal of the window is accepted only where the device offers no coherent import type: without VK_EXT_external_memory_host, or
+/// where the rule over the device's own report and the window's import bits refuses too. Where the device lists a host-visible,
+/// host-coherent import type and the window was refused, the import was not used: that fails.
+fn assert_refusal_is_the_devices(c: &gvk::Ctx, e: &str, bits: Option<u32>) {
+    if c.ext_host.is_none() {
+        assert!(e.contains("not available"), "no host import on the device, yet the refusal is: {e}");
+        return;
+    }
+    let bits = bits.unwrap_or_else(|| panic!("the device has the host import, the window was refused ({e}) and no import bits could be read"));
+    match import_memory_type(&c.mem_props, bits, true) {
+        Ok(ty) => panic!("the device lists a host-coherent import type {ty} (bits {bits:#x}) and the window was refused: {e}"),
+        Err(r) => {
+            assert_eq!(r, ImportTypeRefusal::NotCoherent);
+            assert_eq!(e, IMPORT_NOT_COHERENT, "the refusal's name where no coherent import type exists");
+        }
+    }
 }
 
 /// A window: host memory of the game's kind (aligned and sized to the import alignment) imported by the engine's own call.
@@ -260,6 +283,7 @@ fn window(c: &gvk::Ctx) -> Window {
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!ptr.is_null());
     let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+    let bits = c.import_memory_bits(ptr as u64, size as u64, usage).ok();
     match c.import_host_coherent(ptr as u64, size as u64, usage) {
         Ok((buf, mem, addr)) => {
             assert_ne!(addr, 0, "the engine's address mode needs a device address for the window");
@@ -267,7 +291,7 @@ fn window(c: &gvk::Ctx) -> Window {
         }
         Err(e) => {
             unsafe { std::alloc::dealloc(ptr, layout) };
-            Window::Refused(e)
+            Window::Refused(e, bits)
         }
     }
 }
@@ -396,9 +420,10 @@ fn atomics_over_an_imported_window_are_atomic_across_work_groups_and_equal_an_or
     let cas = cmpswap_program();
     let w = match window(c) {
         Window::Ok(w) => w,
-        Window::Refused(e) => {
-            // No host-coherent type (or no host import): the window is refused by name and the atomics are not run on it.
-            assert!(e == name::IMPORT_NOT_COHERENT || e.contains("not available"), "an unnamed refusal: {e}");
+        Window::Refused(e, bits) => {
+            // No host-coherent import type (or no host import): the window is refused by name and the atomics are not run on it,
+            // but only where the device's own report offers none.
+            assert_refusal_is_the_devices(c, &e, bits);
             eprintln!("live window atomics: the device refuses the window: {e}");
             return;
         }
@@ -436,7 +461,8 @@ fn a_compare_swap_that_does_not_hold_leaves_the_window_unchanged() {
     let prog = program(&words);
     let w = match window(c) {
         Window::Ok(w) => w,
-        Window::Refused(e) => {
+        Window::Refused(e, bits) => {
+            assert_refusal_is_the_devices(c, &e, bits);
             eprintln!("live window atomics: the device refuses the window: {e}");
             return;
         }
@@ -452,18 +478,199 @@ fn the_not_coherent_refusal_keeps_its_name_from_the_device_import_to_the_window_
     // `Ctx::import_host_coherent` return exactly `import_not_coherent` (no buffer is made), and `VkWindows` passes that name on, so a
     // dispatch whose atomic buffer is such a window is refused by it and not run on a copy.
     assert_eq!(name::IMPORT_NOT_COHERENT, "import_not_coherent");
+    assert_eq!(IMPORT_NOT_COHERENT, name::IMPORT_NOT_COHERENT, "the rule's name is the scorer's name");
     let vk = include_str!("../vk/mod.rs");
-    let live = include_str!("live.rs");
-    // The coherent-only import has no fallback to a type without HOST_COHERENT, and the refusal is this name.
-    assert!(vk.contains("let ty = if coherent_only { ty } else { ty.or_else("), "the fallback to a non-coherent type is only for the plain import");
-    assert!(vk.contains("if coherent_only { \"import_not_coherent\".to_string() }"), "the refusal's name");
-    assert!(vk.contains("HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT"), "the coherent type wanted");
+    // The window book (the `VkWindows` import and its name mapping) lives in winhost.rs since the host seam (piece ex2livewinsea).
+    let book = include_str!("winhost.rs");
+    // The import asks the pure rule (tested below over made-up reports) for its type and passes its refusal text on.
+    assert!(vk.contains("import_type::import_memory_type(&self.mem_props, bits, coherent_only)"), "the import calls the pure rule");
+    assert!(vk.contains("return Err(refusal.text(bits));"), "the refusal's text is the rule's");
     // The window book keeps that name apart from the other import failures.
-    assert!(live.contains("if e == name::IMPORT_NOT_COHERENT { name::IMPORT_NOT_COHERENT } else { name::IMPORT_FAILED }"));
+    assert!(book.contains("if e == name::IMPORT_NOT_COHERENT { name::IMPORT_NOT_COHERENT } else { name::IMPORT_FAILED }"));
     // And no device id, vendor or driver decides it: the import code names none.
     let import = &vk[vk.find("fn import_host_mode").unwrap()..];
     let import = &import[..import.find("pub fn bar_buffer").unwrap()];
+    let rule = include_str!("../vk/import_type.rs");
+    let rule = &rule[..rule.find("#[cfg(test)]").unwrap()];
     for word in ["vendor_id", "device_id", "driver_version", "device_name"] {
         assert!(!import.contains(word), "the import reads {word}");
+        assert!(!rule.contains(word), "the rule reads {word}");
+    }
+}
+
+// ---- The memory type of the import as a pure rule over made-up device reports (piece fuex3window) ----
+
+type F = vk::MemoryPropertyFlags;
+
+/// A made-up device report: the flags of each type in order (the heap index is not read by the rule).
+fn report(types: &[F]) -> vk::PhysicalDeviceMemoryProperties {
+    let mut p = vk::PhysicalDeviceMemoryProperties::default();
+    p.memory_type_count = types.len() as u32;
+    for (i, f) in types.iter().enumerate() {
+        p.memory_types[i].property_flags = *f;
+    }
+    p
+}
+
+const HV: F = F::from_raw(F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw());
+const HVC: F = F::from_raw(F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw() | F::HOST_CACHED.as_raw());
+const ALL: u32 = u32::MAX;
+
+#[test]
+fn a_report_with_a_coherent_import_type_gives_its_index_cached_first() {
+    // A device-local type, a coherent type, a coherent cached type: the cached one is chosen (the engine's order), in both modes.
+    let p = report(&[F::DEVICE_LOCAL, HV, HVC]);
+    for coherent_only in [true, false] {
+        assert_eq!(import_memory_type(&p, ALL, coherent_only), Ok(2));
+        // Within the bits only the plain coherent type: that one.
+        assert_eq!(import_memory_type(&p, 0b010, coherent_only), Ok(1));
+        // The cached type outside the bits: the coherent one inside.
+        assert_eq!(import_memory_type(&p, 0b011, coherent_only), Ok(1));
+    }
+    // Two coherent types and no cached one: the first.
+    let p = report(&[F::DEVICE_LOCAL, HV, HV]);
+    assert_eq!(import_memory_type(&p, ALL, true), Ok(1));
+    assert_eq!(import_memory_type(&p, 0b100, true), Ok(2));
+    // A coherent type that is also device-local (a BAR type) is host-visible and coherent: chosen.
+    let p = report(&[F::DEVICE_LOCAL | HV]);
+    assert_eq!(import_memory_type(&p, ALL, true), Ok(0));
+}
+
+#[test]
+fn a_report_with_only_a_non_coherent_host_visible_type_is_the_named_refusal_for_a_window_and_a_fallback_for_the_plain_import() {
+    let p = report(&[F::DEVICE_LOCAL, F::HOST_VISIBLE, F::HOST_VISIBLE | F::HOST_CACHED]);
+    assert_eq!(import_memory_type(&p, ALL, true), Err(ImportTypeRefusal::NotCoherent));
+    assert_eq!(ImportTypeRefusal::NotCoherent.text(ALL), name::IMPORT_NOT_COHERENT);
+    // The plain import (nothing reads the result on the CPU) takes the first type within the bits, as before.
+    assert_eq!(import_memory_type(&p, ALL, false), Ok(0));
+    assert_eq!(import_memory_type(&p, 0b110, false), Ok(1));
+    // A coherent type outside the bits does not count.
+    let p = report(&[F::HOST_VISIBLE, HV]);
+    assert_eq!(import_memory_type(&p, 0b01, true), Err(ImportTypeRefusal::NotCoherent));
+    assert_eq!(import_memory_type(&p, 0b10, true), Ok(1));
+    // COHERENT without HOST_VISIBLE is not a host-coherent type (it cannot be mapped).
+    let p = report(&[F::HOST_COHERENT, F::DEVICE_LOCAL | F::HOST_COHERENT]);
+    assert_eq!(import_memory_type(&p, ALL, true), Err(ImportTypeRefusal::NotCoherent));
+}
+
+#[test]
+fn a_report_with_no_host_visible_type_or_no_bits_refuses() {
+    let p = report(&[F::DEVICE_LOCAL, F::DEVICE_LOCAL | F::LAZILY_ALLOCATED]);
+    assert_eq!(import_memory_type(&p, ALL, true), Err(ImportTypeRefusal::NotCoherent));
+    assert_eq!(import_memory_type(&p, ALL, false), Ok(0));
+    // No bits at all: the window refuses by name, the plain import by the count text.
+    let q = report(&[HV, HVC]);
+    assert_eq!(import_memory_type(&q, 0, true), Err(ImportTypeRefusal::NotCoherent));
+    assert_eq!(import_memory_type(&q, 0, false), Err(ImportTypeRefusal::NoType));
+    assert_eq!(ImportTypeRefusal::NoType.text(0), "no memory type for imported host memory (bits 0x0)");
+    // An empty report.
+    let e = report(&[]);
+    assert_eq!(import_memory_type(&e, ALL, true), Err(ImportTypeRefusal::NotCoherent));
+    assert_eq!(import_memory_type(&e, ALL, false), Err(ImportTypeRefusal::NoType));
+}
+
+#[test]
+fn only_types_within_the_reported_count_are_read_and_the_32_type_limit_holds() {
+    // A stale entry beyond memory_type_count is not a type, whatever its flags and bit.
+    let mut p = report(&[F::DEVICE_LOCAL]);
+    p.memory_types[1].property_flags = HVC;
+    assert_eq!(import_memory_type(&p, ALL, true), Err(ImportTypeRefusal::NotCoherent));
+    // All 32 types: the last one is reachable, a count above 32 does not index past the table.
+    let mut types = vec![F::DEVICE_LOCAL; 31];
+    types.push(HV);
+    let mut p = report(&types);
+    assert_eq!(import_memory_type(&p, ALL, true), Ok(31));
+    assert_eq!(import_memory_type(&p, 1 << 31, true), Ok(31));
+    assert_eq!(import_memory_type(&p, !(1 << 31), true), Err(ImportTypeRefusal::NotCoherent));
+    p.memory_type_count = 40;
+    assert_eq!(import_memory_type(&p, ALL, true), Ok(31));
+}
+
+#[test]
+fn every_flag_combination_of_a_type_is_chosen_exactly_when_it_is_host_visible_and_coherent() {
+    // Every value of the four flags the rule's order reads (and device-local), one type, in the bits: chosen by a window only when
+    // host-visible and host-coherent; the plain import takes any type in the bits.
+    for m in 0..16u32 {
+        let mut f = F::empty();
+        for (k, b) in [F::HOST_VISIBLE, F::HOST_COHERENT, F::HOST_CACHED, F::DEVICE_LOCAL].into_iter().enumerate() {
+            if m & (1 << k) != 0 {
+                f |= b;
+            }
+        }
+        let p = report(&[f]);
+        let want = f.contains(HV);
+        assert_eq!(import_memory_type(&p, 1, true).is_ok(), want, "window, flags {f:?}");
+        assert_eq!(import_memory_type(&p, 1, false), Ok(0), "plain, flags {f:?}");
+        assert_eq!(import_memory_type(&p, 0, false).is_ok(), false, "plain, no bits, flags {f:?}");
+    }
+}
+
+/// The choice the engine made before the rule was a function: `Ctx::memory_type` over the same report, in the same order.
+fn before(p: &vk::PhysicalDeviceMemoryProperties, bits: u32, coherent_only: bool) -> Option<u32> {
+    let mt = |want: F| (0..p.memory_type_count).find(|&i| bits & (1 << i) != 0 && p.memory_types[i as usize].property_flags.contains(want));
+    let ty = mt(HV | F::HOST_CACHED).or_else(|| mt(HV));
+    if coherent_only { ty } else { ty.or_else(|| mt(F::empty())) }
+}
+
+#[test]
+fn the_rule_picks_what_the_engine_picked_before_on_every_report_of_a_sweep() {
+    // Must change nothing: a deterministic sweep of made-up reports (types of every flag combination, counts 0..=32, bit sets of every
+    // density) gives the same index, or no index, as the choice before it was a function.
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let flags = [F::HOST_VISIBLE, F::HOST_COHERENT, F::HOST_CACHED, F::DEVICE_LOCAL, F::LAZILY_ALLOCATED];
+    for _ in 0..4000 {
+        let n = (next() % 33) as usize;
+        let types: Vec<F> = (0..n)
+            .map(|_| {
+                let m = next();
+                flags.iter().enumerate().fold(F::empty(), |a, (k, b)| if m & (1 << k) != 0 { a | *b } else { a })
+            })
+            .collect();
+        let p = report(&types);
+        let bits = (next() as u32) & (next() as u32 | (next() as u32));
+        for coherent_only in [true, false] {
+            assert_eq!(import_memory_type(&p, bits, coherent_only).ok(), before(&p, bits, coherent_only), "{types:?} bits {bits:#x} coherent_only {coherent_only}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the device (stage exam)"]
+fn the_real_device_gets_the_same_type_index_as_before_and_the_window_is_imported_when_it_lists_a_coherent_type() {
+    let _g = crate::mem::test_state::DEVICE.lock();
+    let Some(c) = device() else { return };
+    // The device's own report and the import bits for a window of the engine's kind.
+    let align = import_align(c);
+    let size = USED.next_multiple_of(align);
+    let layout = std::alloc::Layout::from_size_align(size, align).expect("layout");
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!ptr.is_null());
+    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+    let bits = c.import_memory_bits(ptr as u64, size as u64, usage);
+    unsafe { std::alloc::dealloc(ptr, layout) };
+    let Ok(bits) = bits else {
+        assert!(c.ext_host.is_none(), "the device has the host import and gave no import bits: {bits:?}");
+        eprintln!("live window atomics: no host import on the device");
+        return;
+    };
+    for coherent_only in [true, false] {
+        assert_eq!(import_memory_type(&c.mem_props, bits, coherent_only).ok(), before(&c.mem_props, bits, coherent_only), "coherent_only {coherent_only}");
+    }
+    // The engine's own `Ctx::memory_type` agrees with the rule's scan on the device's report.
+    let via_ctx = c.memory_type(bits, HV | F::HOST_CACHED).or_else(|| c.memory_type(bits, HV));
+    assert_eq!(import_memory_type(&c.mem_props, bits, true).ok(), via_ctx);
+    // The import was used where the device lists a coherent import type: the window is not refused.
+    match window(c) {
+        Window::Ok(_) => assert!(via_ctx.is_some(), "a window was imported on a device that lists no coherent import type"),
+        Window::Refused(e, b) => {
+            assert_refusal_is_the_devices(c, &e, b);
+            assert!(via_ctx.is_none(), "the device lists a coherent import type {via_ctx:?} and the window was refused: {e}");
+        }
     }
 }

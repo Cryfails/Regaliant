@@ -7,7 +7,9 @@ use super::range::{self, RangeCache, RANGE_HDR, RANGE_SDR};
 use super::*;
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LiveHost};
 
-pub(super) static PORT_LOCK: Mutex<()> = Mutex::new(());
+/// The one lock of the process-wide port (the clock tests and the receipt tests in `videoout.rs` take the same one: two
+/// locks over one port let a test close the port under another).
+pub(super) use super::PORT_TEST as PORT_LOCK;
 
 /// Holds `PORT_LOCK` with no port open; closes the port at the end.
 struct Fresh(#[allow(dead_code)] parking_lot::MutexGuard<'static, ()>);
@@ -254,8 +256,24 @@ fn output_status_range_is_sdr_while_hdr_transfer_is_unproven_with_made_up_displa
     }
     assert!(!sdr(None, true, Some(true), true).forced_unproven);
     // The HDR display word is not proven by native, and the SDR word is.
-    assert!(!crate::gpu::native_frame::offscreen::transfer_proven(range::HDR_DISPLAY_WORD));
-    assert!(crate::gpu::native_frame::offscreen::transfer_proven(SDR_WORD));
+    // The same display rule as the live present, on made-up device reports: one without the HDR colour space, one offering it
+    // (offered but no path carries it yet: still refused), an empty one. The SDR word is shown on every report.
+    use crate::gpu::native_frame::offscreen::{display_for, Field};
+    use ash::vk;
+    let a2b10 = vk::Format::A2B10G10R10_UNORM_PACK32;
+    let sdr_only = [vk::ColorSpaceKHR::SRGB_NONLINEAR];
+    let with_hdr = [vk::ColorSpaceKHR::SRGB_NONLINEAR, vk::ColorSpaceKHR::HDR10_ST2084_EXT];
+    assert!(display_for(range::HDR_DISPLAY_WORD, a2b10, &sdr_only).is_err());
+    assert!(display_for(range::HDR_DISPLAY_WORD, a2b10, &with_hdr).is_err());
+    assert_eq!(display_for(range::HDR_DISPLAY_WORD, a2b10, &sdr_only), Err(Field::HdrNotOffered));
+    assert_eq!(display_for(range::HDR_DISPLAY_WORD, a2b10, &with_hdr), Err(Field::HdrNotCarried));
+    for offered in [&sdr_only[..], &with_hdr[..], &[][..]] {
+        assert!(display_for(SDR_WORD, a2b10, offered).is_ok());
+        // The host answer is the same decision (image format taken from the word).
+        assert_eq!(range::hdr_transfer_proven_on(offered), display_for(range::HDR_DISPLAY_WORD, a2b10, offered).is_ok());
+    }
+    assert!(!range::hdr_transfer_proven_on(&sdr_only));
+    assert!(!range::hdr_transfer_proven_on(&with_hdr));
 }
 
 #[test]
@@ -481,11 +499,11 @@ fn wait_vblank_wakes_on_a_made_up_tick() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(0));
     t.join().unwrap();
     // Another handle and a closed port.
-    let h0 = arg(ArgCase::HandleWaitVblank);
+    let (h0, n0) = (arg(ArgCase::HandleWaitVblank), arg(ArgCase::WaitVblankNoPort));
     assert_eq!(answers::wait_vblank(2), ERR_INVALID_HANDLE);
     *PORT.lock() = None;
     assert_eq!(answers::wait_vblank(1), ERR_INVALID_HANDLE);
-    assert_eq!(arg(ArgCase::HandleWaitVblank) - h0, 2);
+    assert_eq!((arg(ArgCase::HandleWaitVblank) - h0, arg(ArgCase::WaitVblankNoPort) - n0), (1, 1));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -614,6 +632,7 @@ fn refused_rows() -> Vec<Row> {
         (HandleAdjustColor, Box::new(move || with_float(1.0, 2)), ERR_INVALID_HANDLE),
         (OutputStatusNull, Box::new(move || status(1, true)), ERR_INVALID_ADDRESS),
         (HandleGetOutputStatus, Box::new(move || status(2, false)), ERR_INVALID_HANDLE),
+        (SetAttrNull, Box::new(|| { unsafe { answers::set_buffer_attribute(std::ptr::null_mut(), SDR_WORD, 0, 1920, 1080, 0, 0, 0) }; 0 }), 0),
         (RegisterNullBuffers, Box::new(move || reg(0, 0, 1, 0, 0, 1, true, false)), ERR_INVALID_ADDRESS),
         (RegisterIndexRange, Box::new(move || reg(16, 0, 1, 0, 0, 1, false, false)), ERR_INVALID_INDEX),
         (HandleRegisterBuffers, Box::new(move || reg(0, 0, 1, 0, 0, 2, false, false)), ERR_INVALID_HANDLE),
@@ -639,6 +658,13 @@ fn refused_rows() -> Vec<Row> {
         (SubmitFlipRefused, Box::new(flipped(1, 15, 1)), ERR_INVALID_INDEX),
         (HandleIsFlipPending, Box::new(|| answers::is_flip_pending(2)), ERR_INVALID_HANDLE),
         (HandleWaitVblank, Box::new(|| answers::wait_vblank(2)), ERR_INVALID_HANDLE),
+        (WaitVblankNoPort, Box::new(|| {
+            // (Taken out and put back: the other rows run with the port open.)
+            let saved = PORT.lock().take();
+            let r = answers::wait_vblank(1);
+            *PORT.lock() = saved;
+            r
+        }), ERR_INVALID_HANDLE),
         (FlipStatusCalled, Box::new(move || flip_status(1, false)), 0),
         (FlipStatusNull, Box::new(move || flip_status(1, true)), ERR_INVALID_ADDRESS),
         (HandleGetFlipStatus, Box::new(move || flip_status(2, false)), ERR_INVALID_HANDLE),
@@ -679,4 +705,14 @@ fn every_argument_error_is_counted_by_name() {
     texts.sort();
     texts.dedup();
     assert_eq!(texts.len(), ArgCase::ALL.len());
+}
+
+#[test]
+fn a_slot_range_that_overflows_is_a_range_error() {
+    let _f = open();
+    let attr = attr_block(1920, 1080);
+    let before = arg(ArgCase::RegisterIndexRange);
+    // start + num would overflow i32: a panic in a debug build, a wrap to a negative (passing the check) in release.
+    assert_eq!(reg_bufs(0, i32::MAX, &[0x1000], &attr), ERR_INVALID_INDEX);
+    assert_eq!(arg(ArgCase::RegisterIndexRange) - before, 1);
 }

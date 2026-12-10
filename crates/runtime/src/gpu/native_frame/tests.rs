@@ -2174,14 +2174,15 @@ fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
 #[test]
 fn r13_a_clear_names_the_unsourced_clear_state_values_and_a_push_or_pop_does_not() {
     use super::regs::regdisp::{CLEAR_STATE_VALUES_UNSOURCED as CLEARED, Class, class_of_addr, count};
-    // The refused registers among the nonzero defaults, by class (the context file's reset values: `regs::context_defaults`).
+    // The refused registers among the nonzero defaults, by class (the non-zero values CLEAR_STATE stores: `regvalid::console::clear_state`).
     let mut want = std::collections::HashMap::new();
-    for &(i, _) in super::regs::context_defaults() {
-        if let Some(c) = class_of_addr(CTX_BASE + 4 * i) {
+    for &(i, _) in &super::regs::regvalid::console::clear_state().words {
+        if let Some(c) = class_of_addr(CTX_BASE + 4 * u32::from(i)) {
             *want.entry(c).or_insert(0u64) += 1;
         }
     }
-    assert!(want.get(&Class::Reserved) >= Some(&1) && want.get(&Class::Unlisted) >= Some(&2), "{want:?}");
+    // (The reserved register 0x2836C has two console values, so the clear stores none: no reserved write is counted.)
+    assert!(want.get(&Class::Reserved).is_none() && want.get(&Class::Unlisted) >= Some(&2), "{want:?}");
     for words in [pkt(op::CLEAR_STATE, &[0]), pkt(op::CLEAR_STATE, &[3]), private(pop::CONTEXT_STATE, &[0]), private(pop::CONTEXT_STATE, &[3])] {
         let mut rig = Rig::new();
         let at = rig.place(&words);

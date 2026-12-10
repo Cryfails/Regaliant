@@ -376,6 +376,8 @@ impl Reader {
         fn put(dst: &mut [u32], src: &[u32]) {
             let n = dst.len().min(src.len());
             dst[..n].copy_from_slice(&src[..n]);
+            // A save shorter than the file leaves the rest 0, as a queue without the console defaults did.
+            dst[n..].fill(0);
         }
         put(&mut self.regs.ctx, &s.ctx);
         put(&mut self.regs.sh, &s.sh);
@@ -387,6 +389,8 @@ impl Reader {
         self.draw_indirect_base = s.draw_indirect_base;
         self.dispatch_indirect_base = s.dispatch_indirect_base;
         self.pred = s.pred;
+        // The saved state is the test input that defines the frame's start: every register of it is proven (the save carries values, not proof).
+        self.regs.prove_all();
         regdisp::seed_pass(&mut self.regs);
     }
 
@@ -636,7 +640,17 @@ impl Reader {
     // Packets
     // -----------------------------------------------------------------------------------------
 
+    /// One packet. A packet that carries the predicate bit under a SET_PREDICATION (and is not a draw or dispatch, which test it) is applied as
+    /// if it had none, so whether it ran is not known: the registers it writes keep the value and lose their proof bit (`Regs::unproven_writes`).
+    /// Cost: one compare and two stores per packet.
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        self.regs.unproven_writes = h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode);
+        let flow = self.packet_body(opcode, h, at, n, p);
+        self.regs.unproven_writes = false;
+        flow
+    }
+
+    fn packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         // One compare per packet (the header's predicate bit); the rest only for a predicated packet. The reader tests the predicate for
         // draws and dispatches alone (`draw`, `dispatch`: `predication_not_applied`, then `draw_predicated` in the consumers): every
         // other packet is applied as if it had no predicate bit, so one that carries it under a SET_PREDICATION is named, with its opcode.
@@ -657,6 +671,8 @@ impl Reader {
             op::SET_SH_REG | op::SET_SH_REG_INDEX => {
                 if p(0) >> 23 != 0 {
                     self.skips.note_detail(name::REG_INDEX_UNMODELLED, p(0) >> 23);
+                    // The registers it would write take values this walk does not compute: they are not proven.
+                    self.regs.unprove_range(Space::Sh, p(0) & 0xFFFF, n.saturating_sub(1) as u32);
                 } else {
                     self.set_range(Space::Sh, p(0) & 0xFFFF, n, p)
                 }
@@ -672,10 +688,19 @@ impl Reader {
                         self.num_instances = p(1).max(1);
                     }
                 }
-                other => self.skips.note_detail(name::REG_INDEX_UNMODELLED, other),
+                other => {
+                    self.skips.note_detail(name::REG_INDEX_UNMODELLED, other);
+                    self.regs.unprove_range(Space::Uc, p(0) & 0xFFFF, n.saturating_sub(1) as u32);
+                }
             },
+            // (The config registers are in none of the three files.)
             op::SET_CONFIG_REG => self.skips.note(name::SET_CONFIG_REG),
-            op::SET_SH_REG_OFFSET => self.skips.note(name::SET_SH_REG_OFFSET),
+            // PAL `PM4_PFP_SET_SH_REG_OFFSET` has reg_offset (ordinal2 15:0) and an offset into a buffer, and no register count: which SH
+            // registers it writes is not defined by the packet, so none of them is proven afterwards.
+            op::SET_SH_REG_OFFSET => {
+                self.skips.note(name::SET_SH_REG_OFFSET);
+                self.regs.unprove(Space::Sh);
+            }
             // The three LOAD packets of the title's library (`sceAgcDcbSet{Cx,Sh,Uc}RegistersIndirect`): [address low, address high, pair count] and a table
             // of {offset, value} pairs. PAL's layout of the same opcodes has four payload dwords (`PM4_PFP_LOAD_*_INDEX` ordinal2 index 1:0 and address, ordinal3
             // address high, ordinal4 reg_offset and data_format, ordinal5 num_dwords): a packet of another payload length is named and not loaded, and so is an
@@ -692,6 +717,19 @@ impl Reader {
             op::CONTEXT_CONTROL => {
                 if p(0) != 0 || (n > 1 && p(1) != 0) {
                     self.skips.note(name::CONTEXT_CONTROL_BITS_UNMODELLED);
+                }
+                // PM4_ME_CONTEXT_CONTROL ordinal2: load_per_context_state bit 1, load_global_uconfig bit 15, load_gfx_sh_regs bit 16,
+                // load_cs_sh_regs bit 24 (the load of a register file from the shadow area: the values are not known). The shadow enables
+                // (ordinal3) only save, and change no register.
+                let load = p(0);
+                if load & (1 << 1) != 0 {
+                    self.regs.unprove(Space::Ctx);
+                }
+                if load & (1 << 16 | 1 << 24) != 0 {
+                    self.regs.unprove(Space::Sh);
+                }
+                if load & (1 << 15) != 0 {
+                    self.regs.unprove(Space::Uc);
                 }
             }
             // Partial flushes, cache actions and acquires order GPU work; none runs here.
@@ -1012,6 +1050,8 @@ impl Reader {
             Err(refusal::PACKET_SHORT)
         };
         let at = At { queue: self.queue, submit: self.counts.submits, packet: self.cur_packet, seq: self.counts.packets };
+        // The compute registers the dispatch applies must have been written (`regvalid`): else the dispatch is refused by the register's name.
+        let packet = packet.and_then(|d| super::regs::regvalid::dispatch(&self.regs).map(|()| d));
         let addr = super::compute::program_address(&self.regs);
         let cs = self.cs.as_mut()?;
         cs.dispatch(&*self.host, &at, packet, addr, &self.regs, indirect)
@@ -1050,8 +1090,11 @@ impl Reader {
     fn load_packet(&mut self, space: Space, payload: u64, p: &dyn Fn(u64) -> u32) {
         if payload != 3 {
             self.skips.note_detail(name::LOAD_PACKET_LAYOUT_UNMODELLED, payload as u32);
+            // Which registers a load of another layout writes is not known.
+            self.regs.unprove(space);
         } else if p(0) & 3 != 0 {
             self.skips.note_detail(name::LOAD_PACKET_INDEX_UNMODELLED, p(0) & 3);
+            self.regs.unprove(space);
         } else {
             self.load_pairs(space, addr64(p(0), p(1)), p(2));
         }
@@ -1063,9 +1106,11 @@ impl Reader {
         }
         if !self.host.mapped(a, 8 * n as u64) {
             self.skips.note(name::LOAD_PAIRS_UNREADABLE);
+            self.regs.unprove(space);
             return;
         }
         if !self.before_cpu_read(a, 8 * n as u64) {
+            self.regs.unprove(space);
             return;
         }
         if space == Space::Sh && crate::heapprobe::on() {
@@ -1077,12 +1122,8 @@ impl Reader {
         let versioned = self.cpu_pages.as_ref().is_some_and(|c| c.touches(a, 8 * n as u64));
         // The whole table in one pass into the register array (the one `mapped` check is above).
         if let Some(t) = self.host.view(a, 2 * n as u64).filter(|_| !versioned) {
-            #[cfg(test)]
-            for i in 0..n as usize {
-                self.regs.mark_written(space, t.get(2 * i) & 0xFFFF);
-            }
-            // One bit test per write (the register disposition table); an index past the file is named.
-            for _ in 0..regdisp::apply_pairs(&mut self.regs, space, n as usize, |i| (t.get(2 * i), t.get(2 * i + 1))) {
+            // One bit test per write (the register disposition table) and one proof bit; an index past the file is named.
+            for _ in 0..self.regs.apply_pairs(space, n as usize, |k| t.get(k)) {
                 self.skips.note_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
             }
             return;
@@ -1106,14 +1147,24 @@ impl Reader {
             1 => self.ctx_stack.push(self.regs.save_context()),
             2 => match self.ctx_stack.pop() {
                 Some(c) => self.regs.restore_context(c),
-                None => self.skips.note(name::CONTEXT_POP_EMPTY),
+                None => {
+                    self.skips.note(name::CONTEXT_POP_EMPTY);
+                    self.regs.unprove(Space::Ctx);
+                }
             },
             3 => {
                 self.ctx_stack.push(self.regs.save_context());
                 self.regs.clear_context();
                 self.skips.note(regdisp::CLEAR_STATE_VALUES_UNSOURCED);
             }
-            other => self.skips.note_detail(unknown, other),
+            other => {
+                self.skips.note_detail(unknown, other);
+                self.regs.unprove(Space::Ctx);
+            }
+        }
+        // A predicated clear, push or pop may not have run: no context register is proven.
+        if self.regs.unproven_writes {
+            self.regs.unprove(Space::Ctx);
         }
     }
 

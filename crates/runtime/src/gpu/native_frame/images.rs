@@ -39,6 +39,7 @@ mod guestsync;
 mod ledger;
 mod planes;
 mod refill;
+mod refill_slots;
 mod sheet;
 mod standin;
 mod target_spec;
@@ -1119,6 +1120,10 @@ impl ImageStore for NativeImages {
 
     fn refill_owed(&self, uses: &[RefillUse]) -> bool {
         NativeImages::refill_owed(self, uses)
+    }
+
+    fn refill_for_slots(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
+        NativeImages::refill_for_slots(self, io)
     }
 
     fn depth_planned(&self, regs: &Regs) -> bool {

@@ -2945,6 +2945,9 @@ impl SeamCompute {
         // images a descriptor can name are put in the layout it names (`Recorder::sync_unbounded_images`), before this command's own
         // uses are declared (so the layouts it declares are the ones it ends in).
         if jobs.iter().any(|j| j.kind == super::resolve::Kind::Image) {
+            // The device picks the slot: every image a slot views has its owed cells refilled first (no rendering instance is open here: the
+            // draw lane's group ends before a dispatch), or the dispatch is refused by the name of what cannot be given.
+            cx.images.refill_for_slots(&mut cx.io).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, at.packet))?;
             cx.io.rec.sync_unbounded_images(jobs.iter().any(Job::is_storage_image));
         }
         for (surface, write) in &images {

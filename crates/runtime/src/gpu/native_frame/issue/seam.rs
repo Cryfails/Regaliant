@@ -841,6 +841,9 @@ pub enum RefillUse {
     Texture { tsharp: [u32; 8], write: bool, uses: ImageUses },
     /// A colour or depth target at guest `base`, first slice and slice count.
     Target { base: u64, layers: (u32, u32) },
+    /// Every image a descriptor a shader wrote can name (the slots of the bindless table: the device picks one, the CPU does not know
+    /// which), as the marks stood at `epoch` (`ImageStore::refill_for_slots`).
+    Slots { epoch: u64 },
 }
 
 /// What a later frame of a session tells the image store when it starts (the first frame of a run needs none).
@@ -1370,6 +1373,13 @@ pub trait ImageStore {
     /// The image uses (textures, storage views, targets) asked since [`ImageStore::refill_watch_begin`], and stops the list. Empty by default.
     fn refill_watch_end(&mut self) -> Vec<RefillUse> {
         Vec::new()
+    }
+    /// A command whose descriptors a shader wrote (the device picks the image slot, so no T# is known to the CPU): every image a slot of the
+    /// bindless table views has the cells a write left owed refilled first (outside any rendering instance), or is refused by the name of
+    /// what cannot be given. The use is noted for the draw lane's group while it watches. Nothing by default.
+    fn refill_for_slots(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
+        let _ = io;
+        Ok(())
     }
     /// Whether any of `uses` (a group's resolve) owes a refill now: a write over the guest memory of an image the group holds left a
     /// cell of its view older than the arena's bytes after the group began. A pure query (nothing is recorded). When true the group

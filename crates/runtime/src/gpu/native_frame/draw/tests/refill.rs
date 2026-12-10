@@ -115,3 +115,97 @@ fn a_draw_that_began_a_group_is_not_counted_as_a_break() {
     assert_eq!(r.lane.refill_breaks(), 0);
     r.close();
 }
+
+// ---------------------------------------------------------------------------------------------
+// R18 step 4: the storage route, the route of a descriptor a shader wrote, and what cannot be served before the pass
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_storage_image_that_owes_a_refill_ends_the_group_before_the_copy() {
+    let mut r = storing_rig(true);
+    let mut regs = regs_with(BASE0);
+    set(&mut regs, 0x2880C, 1 << 12);
+    set(&mut regs, 0x28800, 1);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.imgs.owed_words.push(0x1234);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let log = r.take();
+    let end = at(&log, "end");
+    let refill = at(&log, "refill texture 0x1234");
+    let second_begin = log.iter().rposition(|l| l.starts_with("begin")).unwrap();
+    assert!(end < refill && refill < second_begin, "{log:#?}");
+    assert_eq!(r.lane.refill_breaks(), 1);
+    // Owing nothing, the next draw joins.
+    r.auto(&regs);
+    r.close();
+    assert_eq!(r.lane.refill_breaks(), 1);
+}
+
+/// A pixel stage whose image and sampler a shader wrote (the device resolves them into the bind block, `an_image_and_a_sampler_a_shader_wrote...`).
+fn script_gpu_written(r: &mut Rig) {
+    use resolve::{Chain, Kind, Op, Src};
+    r.live = true;
+    r.ring = 1;
+    r.joins.set(true);
+    let (_, ps, mut named) = textured(0x1000, 0x10_0100);
+    let mut vs = io(0xaa, vec![bind(0, BindingKind::SgprData)], vec![]);
+    vs.sgpr_pc = Some(0);
+    named.retain(|(stage, _)| *stage != GfxStage::Vertex);
+    let mut ps = ps.unwrap();
+    let words = |n: u32| (0..n).map(|k| Src::Chain(Chain { base: 0x10_0000, ops: vec![Op::Deref32(4 * k)] })).collect::<Vec<_>>();
+    ps.gpu_res = vec![GpuRes { res: 0, kind: Kind::Image, words: words(8), table: false, written: false }, GpuRes { res: 1, kind: Kind::Sampler, words: words(4), table: false, written: false }];
+    *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+    r.store = Store(Ok(bindless_program(named, vec![(GfxStage::Pixel, 0, 7), (GfxStage::Pixel, 1, 8)], vec![])));
+}
+
+#[test]
+fn a_descriptor_a_shader_wrote_has_the_slots_served_before_the_pass_and_a_later_debt_ends_the_group() {
+    let mut r = rig();
+    script_gpu_written(&mut r);
+    let regs = regs_with(BASE0);
+    r.imgs.owed_slots = true;
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    // The draw that opens the group serves what the slots owe before the instance begins, and it is no break.
+    let log = r.take();
+    assert!(at(&log, "slots") < at(&log, "refill slots") && at(&log, "refill slots") < at(&log, "begin"), "{log:#?}");
+    assert_eq!(r.lane.refill_breaks(), 0);
+    // Nothing owed: the next draw joins the group (asks the store once more, no copy).
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let log = r.take();
+    assert_eq!((count(&log, "begin"), count(&log, "end"), count(&log, "refill")), (0, 0, 0), "{log:#?}");
+    assert_eq!(r.lane.refill_breaks(), 0);
+    // A write left a cell in the view of a slot owed: the draw that would join ends the group, the new group serves it before it begins.
+    r.imgs.owed_slots = true;
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let log = r.take();
+    let end = at(&log, "end");
+    let refill = at(&log, "refill slots");
+    let begin = log.iter().rposition(|l| l.starts_with("begin")).unwrap();
+    assert!(end < refill && refill < begin, "{log:#?}");
+    assert_eq!(r.lane.refill_breaks(), 1);
+    r.close();
+}
+
+#[test]
+fn a_slot_cell_that_cannot_be_given_refuses_the_draw_by_name_before_any_instance_begins() {
+    let mut r = rig();
+    script_gpu_written(&mut r);
+    r.imgs.owed_slots = true;
+    r.imgs.fail_slots = Some("image_refill_depth_range");
+    assert_eq!(r.auto(&regs_with(BASE0)), Verdict::Skip("image_refill_depth_range"));
+    let log = r.take();
+    assert!(count(&log, "begin ") == 0 && count(&log, "draw") == 0 && count(&log, "refill") == 0 && !r.lane.is_open(), "{log:#?}");
+    // The refused resolve keeps no watch: the uses of a later resolve (a dispatch's) are not piled onto it.
+    assert!(r.imgs.watch.is_none());
+}
+
+#[test]
+fn a_draw_without_a_shader_written_descriptor_never_asks_for_the_slots() {
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.owed_slots = true;
+    assert_eq!(r.auto(&regs_with(BASE0)), Verdict::Done);
+    let log = r.take();
+    assert_eq!((count(&log, "slots"), count(&log, "refill")), (0, 0), "{log:#?}");
+    r.close();
+}

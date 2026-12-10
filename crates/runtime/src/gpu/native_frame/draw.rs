@@ -2239,6 +2239,11 @@ enum UseKey {
     StorageTexture([u32; 8]),
 }
 
+/// Whether a stage of the pair has a descriptor the device resolves into an image slot (a table or an image a shader wrote words of).
+fn has_image_jobs(pair: &StagePair) -> bool {
+    [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.table || g.kind == resolve::Kind::Image))
+}
+
 /// The texture the T# `t` names, fetched for the draw whose group is `g`: made once for every binding of the draw that
 /// names it (`table_uses`: what a table's instructions do with its entries, merged with the plain bindings' of the same T#),
 /// refused when it is a target of the draw or aliases one (the draw's own depth target is read in its read-only form).
@@ -3823,7 +3828,7 @@ impl DrawLane {
         // dispatch to record); it ends the instance (here or below, if the batch turns out closed) when it must dispatch.
         // An image whose descriptor a shader wrote is sampled with no use declared: the images written before it must be visible
         // (one global barrier, outside the rendering instance), so such a draw does not stay in an instance that began before.
-        let image_jobs = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.table || g.kind == resolve::Kind::Image));
+        let image_jobs = has_image_jobs(pair);
         let storage_jobs = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.kind == resolve::Kind::Image && g.written));
         let join_runs = if job_count != 0 { cx.io.arena.device_runs() } else { None };
         let joinable = join_runs.as_ref().is_some_and(|runs| {
@@ -3864,7 +3869,12 @@ impl DrawLane {
             if image_jobs {
                 cx.io.rec.sync_unbounded_images(storage_jobs);
             }
-            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0 || joinable, program.bindless)?;
+            let begun = self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0 || joinable, program.bindless);
+            // A resolve that was refused keeps no list of its image uses (the watch stops with it, not at the next frame).
+            if begun.is_err() {
+                let _ = cx.images.refill_watch_end();
+            }
+            begun?;
         }
         let reads = reads::reads_of(&state, tgt, sel);
         let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
@@ -4826,6 +4836,11 @@ impl DrawLane {
                     return Err(refusal::COMPARE_SAMPLER_SWIZZLE);
                 }
             }
+        }
+        // A descriptor a shader wrote names an image the device picks: every image of the bindless table's slots is served before the rendering
+        // instance begins, or the draw is refused by the name of what cannot be given (`ImageStore::refill_for_slots`).
+        if has_image_jobs(pair) {
+            cx.images.refill_for_slots(&mut cx.io)?;
         }
         g.refill = cx.images.refill_watch_end();
         // Uses, before the rendering begins.

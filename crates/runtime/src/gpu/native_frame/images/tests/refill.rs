@@ -738,3 +738,198 @@ fn the_watch_keeps_the_uses_of_one_resolve_and_stops_when_asked() {
     assert!(rec.0.is_empty(), "nothing is owed, nothing is recorded: {:?}", rec.0);
     done(s);
 }
+
+// ---------------------------------------------------------------------------------------------
+// R18 step 4: every route reaches the check, and what cannot be refilled is refused before any command is recorded
+// ---------------------------------------------------------------------------------------------
+
+use crate::gpu::native_frame::bindless::ViewInfo;
+
+/// The guest base of the stencil plane of the depth image `depth_with_plane` holds at `BASE`.
+const PLANE: u64 = 0x40_0000;
+
+/// A depth image (D32 and stencil, 64x64) at `BASE` whose stencil plane lies at `PLANE`, and an arena.
+fn depth_with_plane() -> (NativeImages, Arn) {
+    let layout = layout_of(27, 56, 64, 64, 1, 1);
+    let ss = layout.slice_size;
+    let mut s = NativeImages::new();
+    let mut e = entry(BASE, layout, vk::Format::D32_SFLOAT_S8_UINT, Made::Depth, 1, 1);
+    e.stencil = Some((PLANE, 0x1000));
+    s.surf_insert(BASE, e);
+    s.stencil_of.insert(PLANE, BASE);
+    (s, Arn::new(BASE, 2 * ss as usize))
+}
+
+/// The T# of the stencil plane (a one-level, one-layer view at the plane's base).
+fn plane_t() -> [u32; 8] {
+    let mut w = t_of(0, 0, 1);
+    w[0] = (PLANE >> 8) as u32;
+    w
+}
+
+fn view_of(base: u64, levels: (u32, u32), layers: (u32, u32), aspect: vk::ImageAspectFlags) -> ViewInfo {
+    ViewInfo { image: vk::Image::null(), base, levels, layers, aspect: aspect.as_raw() }
+}
+
+#[test]
+fn a_write_over_a_stencil_plane_makes_a_use_of_the_plane_owe_the_resolve_again_until_it_is_asked() {
+    let (mut s, a) = depth_with_plane();
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    let use_of = texture_use(plane_t(), false);
+    assert!(!s.refill_owed(&use_of), "nothing is marked");
+    // A write over the depth plane's own bytes marks a cell, not the stencil plane.
+    write(&mut s, &a, BASE, BASE + 0x100);
+    assert!(s.refill.stencil.is_empty());
+    assert!(!s.refill_owed(&use_of));
+    // A write over the plane's memory: a group that reads the plane must resolve it again (it is refused or proven there, never read as it was).
+    let before = s.refill.epoch;
+    write(&mut s, &a, PLANE + 0x10, PLANE + 0x20);
+    assert_eq!(s.refill.stencil.iter().copied().collect::<Vec<_>>(), vec![PLANE]);
+    assert!(s.refill.epoch > before);
+    assert!(s.refill_owed(&use_of));
+    // A write past the plane's end marks nothing more.
+    let was = s.refill.epoch;
+    write(&mut s, &a, PLANE + 0x1000, PLANE + 0x1100);
+    assert_eq!(s.refill.epoch, was);
+    // The resolve that asks for the plane is the one that decides it: the mark is spent, no copy is recorded for the plane (it is no cell).
+    s.refill_watch_begin();
+    s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &plane_t(), false, S).unwrap();
+    assert_eq!(s.refill_watch_end(), vec![RefillUse::Texture { tsharp: plane_t(), write: false, uses: S }]);
+    assert!(s.refill.stencil.is_empty());
+    assert!(!s.refill_owed(&use_of));
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    // A frame start drops the mark of a plane the store no longer holds.
+    write(&mut s, &a, PLANE, PLANE + 8);
+    assert!(s.refill_owed(&use_of));
+    s.stencil_of.clear();
+    next_frame(&mut s);
+    assert!(s.refill.stencil.is_empty());
+    s.surfaces.clear();
+}
+
+#[test]
+fn a_store_that_holds_no_stencil_plane_marks_none_and_a_write_elsewhere_changes_nothing() {
+    let (mut s, a) = rgba(BASE);
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    write(&mut s, &a, lo, hi);
+    assert!(s.refill.stencil.is_empty());
+    assert_eq!(marked(&s, BASE), vec![(1, 0)]);
+    // A write over no image's memory marks nothing and moves no epoch.
+    let epoch = s.refill.epoch;
+    write(&mut s, &a, 0x3000_0000, 0x3000_0100);
+    assert_eq!(s.refill.epoch, epoch);
+    done(s);
+}
+
+#[test]
+fn a_stencil_plane_a_slot_views_is_refused_by_name_before_any_command_unless_the_image_holds_what_was_written() {
+    let (mut s, a) = depth_with_plane();
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    let stencil = view_of(BASE, (0, 1), (0, 1), vk::ImageAspectFlags::STENCIL);
+    // Not marked: nothing is asked of the plane.
+    assert_eq!(s.refill_for_views(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &[stencil]), Ok(()));
+    write(&mut s, &a, PLANE, PLANE + 0x40);
+    assert!(s.refill_views_owed_for_test(&[stencil]));
+    // A buffer write over the plane that the image's stencil aspect does not hold: the slot's read is refused by the plane's own name.
+    assert_eq!(s.refill_for_views(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &[stencil]), Err(name::IMAGE_PLANE_BUFFER_WRITE));
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    assert!(!s.refill.stencil.is_empty(), "a refused resolve is asked again");
+    // The image holds what was written (a whole-plane fill its stencil aspect was cleared to): the plane is served and the mark is spent.
+    s.surfaces.get_mut(&BASE).unwrap().stencil_absorbed = true;
+    assert_eq!(s.refill_for_views(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &[stencil]), Ok(()));
+    assert!(s.refill.stencil.is_empty());
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    // The same facts the plane's own resolve (`stencil_surface`) asks.
+    assert_eq!(super::super::ledger::stencil_plane_refusal(true, false), Some(name::IMAGE_PLANE_BUFFER_WRITE));
+    assert_eq!(super::super::ledger::stencil_plane_refusal(true, true), None);
+    s.surfaces.clear();
+}
+
+#[test]
+fn a_cell_a_slots_view_holds_is_reached_by_the_check_a_cell_it_does_not_hold_is_not() {
+    // A depth cell on a device without the extension cannot be refilled: the use is refused by that name, with no command recorded.
+    let layout = layout_of(27, 56, 64, 64, 1, 1);
+    let ss = layout.slice_size;
+    let mut s = NativeImages::new();
+    s.surf_insert(BASE, entry(BASE, layout, vk::Format::D32_SFLOAT, Made::Depth, 1, 1));
+    s.transfer_caps = Some(TransferCaps::of_device(false));
+    let a = Arn::new(BASE, 2 * ss as usize);
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    let depth = view_of(BASE, (0, 1), (0, 1), vk::ImageAspectFlags::DEPTH);
+    let other = view_of(BASE + 0x1000_0000, (0, 1), (0, 1), vk::ImageAspectFlags::COLOR);
+    // Nothing marked: no walk, no command, the group's list has the use at the epoch the marks stood at.
+    s.refill_watch_begin();
+    assert_eq!(s.refill_for_views(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &[depth, other]), Ok(()));
+    assert_eq!(s.refill_watch_end(), vec![RefillUse::Slots { epoch: s.refill.epoch }]);
+    let epoch = s.refill.epoch;
+    write(&mut s, &a, BASE, BASE + ss);
+    // The view of another image owes nothing; the view that holds the cell is refused by name before anything is recorded.
+    assert_eq!(s.refill_for_views(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &[other]), Ok(()));
+    assert_eq!(s.refill_for_views(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &[other, depth, depth]), Err(IMAGE_REFILL_DEPTH_RANGE));
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    // The group that resolved at `epoch` is owed again by the write; one that resolved after it is not.
+    let calls = std::cell::Cell::new(0u32);
+    let views = || {
+        calls.set(calls.get() + 1);
+        vec![other, depth]
+    };
+    assert!(s.refill_slots_owed_of(epoch, &views));
+    assert!(s.refill_slots_owed_of(epoch, &views), "asked again at the same epoch: the walk's answer is kept");
+    assert_eq!(calls.get(), 1);
+    assert!(!s.refill_slots_owed_of(s.refill.epoch, &views), "nothing was marked since");
+    assert_eq!(calls.get(), 1, "no walk when nothing was marked since");
+    // Slots of images the marks do not reach owe nothing.
+    // (Each walk is of its own store: the answer of a store is kept for its epoch.)
+    let owed_in = |v: ViewInfo| {
+        let (mut t, b) = rgba(BASE);
+        let (lo, hi) = span(&t, BASE, 1, 0);
+        write(&mut t, &b, lo, hi);
+        let r = t.refill_slots_owed_of(0, &|| vec![v]);
+        done(t);
+        r
+    };
+    assert!(!owed_in(other));
+    assert!(owed_in(view_of(BASE, (0, 3), (0, 2), vk::ImageAspectFlags::COLOR)));
+    assert!(!owed_in(view_of(BASE, (2, 1), (0, 2), vk::ImageAspectFlags::COLOR)), "level 2 only: the cell is level 1");
+    // The uses the draw lane keeps: a Slots use at the current epoch is not owed, the production walk (no table here) finds no view.
+    assert!(!s.refill_owed(&[RefillUse::Slots { epoch: s.refill.epoch }]));
+    s.surfaces.clear();
+}
+
+#[test]
+fn a_texture_use_whatever_its_route_is_refused_by_the_refills_name_before_any_command() {
+    // `texture_used` is the one entry of the draw lane's sampled, storage and table uses and of the compute lane's image, storage and table
+    // uses: a stale depth cell the device cannot take ends the use there, before the surface is resolved and before anything is recorded.
+    let layout = layout_of(27, 56, 256, 256, 3, 2);
+    let ss = layout.slice_size;
+    let mut s = NativeImages::new();
+    s.surf_insert(BASE, entry(BASE, layout, vk::Format::D32_SFLOAT, Made::Depth, 3, 2));
+    s.transfer_caps = Some(TransferCaps::of_device(false));
+    let a = Arn::new(BASE, 4 * ss as usize);
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    write(&mut s, &a, lo, hi);
+    for write_use in [false, true] {
+        let got = ImageStore::texture_used(&mut s, &mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &t_of(1, 1, 1), write_use, S).err();
+        assert_eq!(got, Some(IMAGE_REFILL_DEPTH_RANGE), "write {write_use}");
+    }
+    // A view of the cell's other level owes nothing: the refill check passes it on (the resolver, which needs a device, is next).
+    assert_eq!(s.refill_view(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (2, 2), (0, 1)), Ok(()));
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    done(s);
+}
+
+#[test]
+fn a_cell_of_an_image_that_became_dcc_or_htile_after_the_write_is_refused_by_name_before_any_command() {
+    let (mut s, a) = rgba(BASE);
+    s.transfer_caps = Some(TransferCaps::default());
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    write(&mut s, &a, lo, hi);
+    s.surfaces.get_mut(&BASE).unwrap().metadata = true;
+    // The group that holds the image is owed the resolve again (a marked cell, whatever serving it meets); the resolve is refused by name.
+    assert!(s.refill_owed(&texture_use(t_of(1, 1, 1), false)));
+    assert_eq!(s.refill_view(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (1, 1), (0, 1)), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    done(s);
+}

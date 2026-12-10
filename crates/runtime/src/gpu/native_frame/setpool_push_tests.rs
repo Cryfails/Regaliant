@@ -6,20 +6,20 @@ use crate::gpu::offer::{Offer, Report};
 use ash::vk::Handle;
 
 /// The choice at every total for the switch on and off: the switch off gives an ordinary layout at every total (even 0), on gives
-/// the rule. Compute and graphics ask the one function with the one switch (`PUSH_SWITCH`).
+/// the rule. Compute and graphics ask the one function with the one switch (`push_switch`, the device's offer; on where no device exists).
 #[test]
 fn the_choice_is_the_switch_and_the_rule_at_every_total() {
-    assert!(PUSH_SWITCH);
+    assert!(push_switch(), "no device in a unit test: the engine's push layout");
     for total in 0..=300u32 {
         assert_eq!(push_choice(true, total), total <= 32, "{total}");
         assert!(!push_choice(false, total), "{total}");
-        assert_eq!(super::super::stagedecode::push_fits_total(total), push_choice(PUSH_SWITCH, total), "{total}");
+        assert_eq!(super::super::stagedecode::push_fits_total(total), push_choice(push_switch(), total), "{total}");
     }
     assert!(!push_choice(false, 0) && !push_choice(false, 12) && !push_choice(false, u32::MAX));
 }
 
-/// Made-up device reports of 0, 8, 32 and 256 push descriptors: the layout answer is the same on all four (the rule reads no
-/// device value; a stored layout is the layout on every device), and the two reports below the guarantee are stopped by name before
+/// Made-up device reports of 0, 8, 32 and 256 push descriptors with the extension named: the layout answer of the stores is the same on
+/// all four (the rule reads no limit above 32; a stored layout is the layout on every device), and the two reports below the guarantee are stopped by name before
 /// any layout is used. Must change nothing: a total of 12 stays a push layout on all four reports, the switch on.
 #[test]
 fn the_layout_answer_is_the_same_on_every_made_up_report_and_12_stays_push() {

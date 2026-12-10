@@ -224,8 +224,6 @@ struct Options {
     early_auto: bool,
     /// Depth-comparison sampling of colour images is emulated in the translation.
     cmp_emulate: bool,
-    /// Descriptors may be pushed (`VK_KHR_push_descriptor`).
-    push_descriptors: bool,
 }
 
 const OPTIONS: Options = Options {
@@ -238,7 +236,6 @@ const OPTIONS: Options = Options {
     sgpr_ubo: 1,
     early_auto: true,
     cmp_emulate: true,
-    push_descriptors: super::setpool::PUSH_SWITCH,
 };
 
 /// What the device gives the options (its features and limits, as the process's Vulkan context holds them).
@@ -447,11 +444,11 @@ impl NativeStage {
     }
 }
 
-/// Whether the descriptors of these stages fit a push layout: the engine's switch and the one push rule
+/// Whether the descriptors of these stages fit a push layout: the device's switch (`setpool::push_switch`: it offers push descriptors) and the one push rule
 /// (`setpool::push_layout`: at most the 32 `maxPushDescriptors` that VK_KHR_push_descriptor guarantees, the same rule the
-/// compute store applies, and no device value: a layout stored on one device is the layout on every device).
+/// compute store applies; the device enters only as whether it offers push descriptors, a mode in the store's key).
 pub fn push_fits(outs: &[&Output]) -> bool {
-    push_fits_with(OPTIONS.push_descriptors, outs)
+    push_fits_with(super::setpool::push_switch(), outs)
 }
 
 /// [`push_fits`] with the switch given: the one answer the draw and the store build (`wholeset::relayout`, which is handed `push_fits`) take.
@@ -461,7 +458,7 @@ pub(crate) fn push_fits_with(switch: bool, outs: &[&Output]) -> bool {
 
 /// [`push_fits`] over the stages' descriptor total.
 pub(crate) fn push_fits_total(total: u32) -> bool {
-    super::setpool::push_choice(OPTIONS.push_descriptors, total)
+    super::setpool::push_choice(super::setpool::push_switch(), total)
 }
 
 /// The image resources (a bit each) that depth-comparison sampling instructions use: only for them does the

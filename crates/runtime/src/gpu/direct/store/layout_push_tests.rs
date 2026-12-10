@@ -94,3 +94,33 @@ fn the_pool_per_set_counts_hold_a_program_of_every_binding_kind_in_both_stages()
         assert!(per_set.is_some_and(|n| count <= n), "descriptor type {kind}: {count} against {per_set:?}");
     }
 }
+
+/// The store build on made-up reports (the made-up reports of `native_frame::push_mode_tests`): where the device does not offer push descriptors
+/// every total of the stages is stored with the ordinary layout (no push flag, the same bindings); where it does, the answers of today
+/// (push up to 32, ordinary above): must change nothing.
+#[test]
+fn the_store_build_gives_the_set_layout_for_every_total_where_push_descriptors_are_not_offered() {
+    use crate::gpu::offer::{Offer, Report};
+    use crate::gpu::offer_modes::modes;
+    let report = |extension: bool| {
+        let mut r = Report::everything();
+        if !extension {
+            r.extensions.remove(setpool::PUSH_EXTENSION);
+            r.limits.max_push_descriptors = 0;
+        }
+        modes(&Offer::from_report(r), &crate::gpu::spirv_code::FloatFacts::NONE)
+    };
+    let (without, with) = (report(false), report(true));
+    for total in [0u32, 1, 12, 31, 32, 33, 64, 100] {
+        let (vs, ps) = (stage(false, &buffers(0, total / 2)), stage(true, &buffers(0, total - total / 2)));
+        let outs = [&vs.out, &ps.out];
+        for (m, push_expected) in [(&without, false), (&with, total <= 32)] {
+            let answer = stagedecode::push_fits_with(setpool::push_switch_of(Some(m)), &outs);
+            assert_eq!(answer, push_expected, "total {total} push_descriptors {}", m.push_descriptors);
+            let (flags, _, bindings) = layout_out((&vs.out, false), Some((&ps.out, false)), answer);
+            assert_eq!(flags == PUSH, push_expected, "total {total}");
+            assert_eq!(flags & !PUSH, 0);
+            assert_eq!(bindings.iter().map(|b| b.count).sum::<u32>(), total, "the bindings are the same in both layouts: {total}");
+        }
+    }
+}

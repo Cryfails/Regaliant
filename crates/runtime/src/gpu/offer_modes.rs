@@ -29,6 +29,9 @@ use std::sync::OnceLock;
 /// the invocations of a subgroup are together at a structured merge only to a module that declares `MaximallyReconvergesKHR`.
 pub const REFUSAL_RECONVERGENCE: &str = "reconvergence_not_offered";
 
+/// The word the digest takes in when push descriptors are not offered (the set-layout mode).
+const PUSH_NOT_OFFERED_WORD: u32 = 0x5055_5345;
+
 /// What the translation declares on this device, from what the device offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Modes {
@@ -45,11 +48,16 @@ pub struct Modes {
     pub compute_full32: bool,
     /// What the device offers for float controls and shader types (`FloatFacts::key`).
     pub float_controls: u32,
+    /// Programs may take the push layout: the device offers VK_KHR_push_descriptor with `maxPushDescriptors` of at least 32
+    /// (`native_frame::setpool::push_offered`). Where it does not, every program takes an ordinary set layout
+    /// (`native_frame::setpool::push_switch`).
+    pub push_descriptors: bool,
 }
 
 impl Modes {
-    /// No device (a unit test that builds none): nothing declared, nothing required.
-    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, float_controls: 0 };
+    /// No device (a unit test that builds none): nothing declared, nothing required; the push layout stays what the engine's stores
+    /// are made with (so a tool or test that builds no device keys its store as every store was keyed before the mode existed).
+    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, float_controls: 0, push_descriptors: true };
 
     /// The modes as one 64-bit FNV-1a over every field, in 16 hex digits: the key part of every store (`direct::store` identity and
     /// folder, the stored translation fingerprint, the pipeline cache's) that a translation's modes decide.
@@ -60,7 +68,13 @@ impl Modes {
     /// The digest as a number (`digest`'s 16 hex digits).
     pub fn digest_bits(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for w in [u32::from(self.max_reconv), self.nan_preserve, self.subgroup32.as_raw(), u32::from(self.compute_full32), self.float_controls] {
+        // The push mode adds its word only where push descriptors are NOT offered: every store built before the mode existed was a
+        // push-mode store, so its key is unchanged, and a store built for the set fallback has another key (never loaded under the
+        // other mode).
+        let set_fallback = (!self.push_descriptors).then_some(PUSH_NOT_OFFERED_WORD);
+        for w in [u32::from(self.max_reconv), self.nan_preserve, self.subgroup32.as_raw(), u32::from(self.compute_full32), self.float_controls]
+            .into_iter().chain(set_fallback)
+        {
             for b in w.to_le_bytes() {
                 h ^= u64::from(b);
                 h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -77,6 +91,7 @@ impl Modes {
             format!("mode subgroup32 stages {:?}", self.subgroup32),
             format!("mode compute_full32 {}", self.compute_full32),
             format!("mode float_controls {:#x}", self.float_controls),
+            format!("mode push_descriptors {}", if self.push_descriptors { "offered: programs of at most 32 descriptors take the push layout" } else { "not offered: every program takes an ordinary set layout" }),
             format!("modes digest {}", self.digest()),
         ]
     }
@@ -107,7 +122,8 @@ pub(in crate::gpu) fn modes(offer: &Offer, float: &FloatFacts) -> Modes {
     let control = f.subgroup_size_control && l.min_subgroup_size <= 32 && l.max_subgroup_size >= 32;
     let subgroup32 = if control && l.subgroup_size != 32 { l.required_subgroup_size_stages } else { vk::ShaderStageFlags::empty() };
     let compute_full32 = control && f.compute_full_subgroups && l.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
-    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, float_controls: float.key() }
+    let push_descriptors = crate::gpu::native_frame::setpool::push_offered(r);
+    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, float_controls: float.key(), push_descriptors }
 }
 
 static MODES: OnceLock<Modes> = OnceLock::new();
@@ -341,7 +357,7 @@ mod tests {
     fn a_device_that_offers_nothing_declares_nothing_and_refuses_what_needs_reconvergence() {
         let o = Offer::from_report(Report::nothing());
         let m = modes(&o, &nothing_float());
-        assert_eq!(m, Modes { float_controls: FloatFacts::NONE.key(), ..Modes::NONE });
+        assert_eq!(m, Modes { float_controls: FloatFacts::NONE.key(), push_descriptors: false, ..Modes::NONE });
         assert!(!m.needs_reconvergence_declared(&module(true, true)));
         // A subgroup operation after a divergent `if` is refused by name; one before any branch, and a module without one, run.
         assert_eq!(reconvergence_refusal_with(Some(&m), &module(true, true)), Some("reconvergence_not_offered"));
@@ -458,7 +474,7 @@ mod tests {
     fn the_rows_end_with_the_digest() {
         let m = modes(&Offer::from_report(owner_report()), &owner_float());
         let rows = m.rows();
-        assert_eq!(rows.len(), 6);
-        assert_eq!(rows[5], format!("modes digest {}", m.digest()));
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[6], format!("modes digest {}", m.digest()));
     }
 }

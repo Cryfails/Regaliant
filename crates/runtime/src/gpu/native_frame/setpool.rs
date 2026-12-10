@@ -7,7 +7,8 @@
 //! every set it used is free again (`vkResetDescriptorPool`, one call per pool, nothing freed one by one).
 //!
 //! The push rule (`push_layout`) is the one place that decides which of the two layouts a program has, for the store of
-//! compute programs and of draw programs alike: no device value enters it.
+//! compute programs and of draw programs alike. The device enters only as the switch: whether it offers push descriptors at all
+//! (`push_mode`, a mode of the device's offer and part of every store's key); no device limit above 32 enters it.
 //!
 //! Primary source, the Vulkan specification: vkCreateDescriptorPool (`maxSets` and the `pPoolSizes` counts are what a pool holds),
 //! vkAllocateDescriptorSets (an allocation fails with VK_ERROR_OUT_OF_POOL_MEMORY when the pool has no room for the sets or for
@@ -34,11 +35,15 @@ pub fn push_layout(total: u32) -> bool {
     total <= PUSH_DESCRIPTORS_GUARANTEED
 }
 
-/// The engine's own switch: descriptors may be pushed (`VK_KHR_push_descriptor`). One value for the draw's options and the compute
-/// store; off, every program takes an ordinary set layout.
-pub(crate) const PUSH_SWITCH: bool = true;
+// The switch (descriptors may be pushed: the device offers VK_KHR_push_descriptor) is `push_mode::push_switch`, a mode of the device's
+// offer; off, every program takes an ordinary set layout.
+#[path = "push_mode.rs"]
+mod push_mode;
+pub use push_mode::{push_capacity, push_offered, push_switch};
+#[allow(unused_imports)]
+pub(crate) use push_mode::{push_capacity_with, push_switch_of, BINDLESS_NEEDS_PUSH_DESCRIPTORS, PUSH_EXTENSION};
 
-/// The layout choice of one program: the switch and the one rule. The graphics store (`stagedecode::push_fits`) and the compute
+/// The layout choice of one program: the switch (`push_switch`) and the one rule. The graphics store (`stagedecode::push_fits`) and the compute
 /// store (`direct::store::compute::lower_with`) both ask it, so a total has one answer in both and on every device.
 pub fn push_choice(switch: bool, total: u32) -> bool {
     switch && push_layout(total)
@@ -178,3 +183,7 @@ mod setpool_tests;
 #[cfg(test)]
 #[path = "setpool_push_tests.rs"]
 mod setpool_push_tests;
+
+#[cfg(test)]
+#[path = "push_mode_tests.rs"]
+mod push_mode_tests;

@@ -350,6 +350,12 @@ fn hit_text(r: &[u64; 8], k: u64) -> String {
 
 /// The report: what each watched address saw, appended to the fatal-fault text. Nothing when the switch is off.
 pub fn report(out: &mut String) {
+    report_with(out, crate::heapprobe::ring_records_over);
+}
+
+/// `report` with the heap ring's records over [lo, hi) given by `ring` (None = the ring is off). The fault path passes
+/// `heapprobe::ring_records_over`; a test passes its own, so what it checks does not depend on the process-wide ring switch other tests set.
+fn report_with(out: &mut String, ring: impl Fn(u64, u64) -> Option<Vec<(u64, String)>>) {
     use std::fmt::Write as _;
     let n = N.load(Ordering::Relaxed);
     if n == 0 {
@@ -378,7 +384,7 @@ pub fn report(out: &mut String) {
         if lost != 0 {
             let _ = writeln!(out, "      {lost} of the listed hits were overwritten or being written when read");
         }
-        match crate::heapprobe::ring_records_over(addr, addr + len) {
+        match ring(addr, addr + len) {
             Some(v) => {
                 let _ = writeln!(out, "      heap ring records over {addr:#x}..{:#x}: {}", addr + len, if v.is_empty() { "none held" } else { "listed in order below" });
                 for (t, text) in v {
@@ -479,13 +485,41 @@ mod tests {
             hit(1, 0x7100_0000 + k, base + 0xf0, 0);
         }
         let mut out = String::new();
-        report(&mut out);
+        // The heap ring is injected as off: the process-wide ring switch belongs to the heapprobe tests and may be on in this run.
+        report_with(&mut out, |_, _| None);
         assert!(out.contains("watch DR0") && out.contains("2 hits"), "{out}");
         assert!(out.find("#0:").unwrap() < out.find("#1:").unwrap(), "{out}");
         assert!(out.contains("watch DR1") && out.contains("70 hits"), "{out}");
         assert!(out.contains("6 hits not listed (between #15 and #22)"), "{out}");
         assert!(out.contains("WRITE hit #15:") && !out.contains("WRITE hit #16:") && out.contains("WRITE hit #22:") && out.contains("WRITE hit #69:"), "{out}");
         assert!(out.contains("heap ring records: DS_HEAP_PROBE=<heap>,ring is off"), "{out}");
+        test_clear();
+    }
+
+    /// The ring source decides the ring line and the merge: off says so; on and empty says none held; on with records prints them in
+    /// time order among the hits and over the watched range only (the report asks for [addr, addr + len)).
+    #[test]
+    fn the_report_names_the_heap_ring_state_and_merges_its_records_by_time() {
+        let _t = TEST_LOCK.lock();
+        let mut mem = vec![0u64; 8];
+        let base = mem.as_mut_ptr() as u64;
+        set_entries(&[(base, 8)]);
+        mem[0] = 5;
+        hit(0, 0x7000_1000, base, 0);
+        let hit_time = test_hits(0)[0][0];
+        let asked = std::cell::Cell::new((0, 0));
+        let mut off = String::new();
+        report_with(&mut off, |lo, hi| { asked.set((lo, hi)); None });
+        assert_eq!(asked.get(), (base, base + 8));
+        assert!(off.contains("heap ring records: DS_HEAP_PROBE=<heap>,ring is off, so none") && !off.contains("HEAP RING"), "{off}");
+        let mut empty = String::new();
+        report_with(&mut empty, |_, _| Some(Vec::new()));
+        assert!(empty.contains(&format!("heap ring records over {base:#x}..{:#x}: none held", base + 8)) && !empty.contains("HEAP RING"), "{empty}");
+        let mut some = String::new();
+        report_with(&mut some, |_, _| Some(vec![(hit_time.wrapping_sub(10), "alloc early".to_string()), (hit_time + 10, "free late".to_string())]));
+        assert!(some.contains(": listed in order below"), "{some}");
+        let (a, h, f) = (some.find("HEAP RING alloc early").unwrap(), some.find("WRITE hit #0:").unwrap(), some.find("HEAP RING free late").unwrap());
+        assert!(a < h && h < f, "{some}");
         test_clear();
     }
 

@@ -1596,6 +1596,9 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
         depth_bounds_test: bounds_on,
         depth_bounds,
     };
+    // PS_INVOKE_DISABLE (DB_RENDER_CONTROL bit 13) with no depth or stencil plane bound: the pixel stage is never invoked, so nothing is
+    // written: `rasterizerDiscardEnable` (`targetstate`; `targets::decode` refused the word with a plane bound). Census `ps_invoke_disabled`.
+    let discard = discard || super::targetstate::ps_invoke_disabled(regs);
     let emission = RasterEmission {
         discard,
         polygon,
@@ -1620,14 +1623,12 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
         blend.write_mask = vk::ColorComponentFlags::from_raw(u32::from(sel.mask(i)));
         if enable {
             let e = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED)?;
-            if ds::is_integer(slot.format) {
-                // Blending is not defined for an integer attachment (`drawstate::integer_blend`): a slot that is not written, or
-                // whose equation passes the source through, is a slot without blending; any other equation is refused.
-                if !ds::integer_blend(sel.mask(i) != 0, (e.src_color, e.dst_color, e.color_op), (e.src_alpha, e.dst_alpha, e.alpha_op)) {
-                    return Err(ds::refusal::BLEND_INTEGER);
-                }
-            } else {
-                // A factor that reads the second source (`SRC1_*`) is served by the program's dual-source form (`form_need`).
+            // A slot whose CB_COLORn_INFO.BLEND_BYPASS is set, or whose number type is UINT or SINT (AMD drivers always bypass there: Mesa
+            // `ac_descriptors.c` "set blend bypass according to docs if SINT/UINT"), writes the source. Vulkan, Fragment Operations: "Blending
+            // is only defined for floating-point, UNORM, SNORM, and sRGB formats", so the slot is drawn with `blendEnable` false
+            // (`targetstate`; census `blend_bypass_writes_source`). Any other slot takes the equation (a factor that reads the second
+            // source is served by the program's dual-source form, `form_need`).
+            if !super::targetstate::slot_bypasses_blend(ctx(regs, 0x28C70 + 0x3C * i as u32)) {
                 blend.enable = true;
                 blend.color = (e.src_color, e.dst_color, e.color_op);
                 blend.alpha = (e.src_alpha, e.dst_alpha, e.alpha_op);
@@ -3724,6 +3725,8 @@ impl DrawLane {
                 Ok(Drawn::default())
             }
             Ok(recorded) => {
+                // The census rows of the target state rules (`targetstate`): one relaxed load a draw unless the census tool asked.
+                super::targetstate::note_draw(regs, &tgt, sel);
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
                 if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);

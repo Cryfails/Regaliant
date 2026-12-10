@@ -2028,6 +2028,61 @@ fn blend_comes_from_the_blend_control_through_the_native_table() {
     assert_eq!(state(&regs, 1), Err(refusal::BLEND_UNSUPPORTED).map(|_: ()| unreachable!()));
 }
 
+/// Made-up words for `targetstate`: the target state rules, over the rig's one written slot.
+#[test]
+fn a_bypass_or_integer_slot_is_drawn_with_blend_off_and_any_other_slot_blends() {
+    // CB_BLENDn_CONTROL: ENABLE, COLOR_SRCBLEND SRC_ALPHA, COLOR_DESTBLEND ONE_MINUS_SRC_ALPHA, ADD (the equation a blend over uses).
+    let over = (1u32 << 30) | 4 | (5 << 8);
+    let slot = |info: u32| {
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x28C70, info);
+        set(&mut regs, 0x28780, over);
+        state(&regs, 1)
+    };
+    // R32_UINT and R32_SINT (format 4, number types 4 and 5): the blend equation is not used.
+    for ntype in [4u32, 5] {
+        let s = slot((4 << 2) | (ntype << 8)).unwrap_or_else(|e| panic!("number type {ntype}: {e}"));
+        assert!(!s.colors[0].enable, "number type {ntype}");
+        assert_eq!(s.colors[0].write_mask, vk::ColorComponentFlags::from_raw(0xF));
+    }
+    // BLEND_BYPASS (INFO bit 16) on a float slot, with and without SIMPLE_FLOAT (bit 17).
+    for extra in [1u32 << 16, (1 << 16) | (1 << 17)] {
+        assert!(!slot((5 << 2) | (7 << 8) | extra).unwrap().colors[0].enable, "INFO bits {extra:#x}");
+    }
+    // Must change nothing: the float slot blends as it did, with SIMPLE_FLOAT 0 or 1; so does a UNORM one (number type 0).
+    for info in [(5 << 2) | (7 << 8), (5 << 2) | (7 << 8) | (1 << 17), (10 << 2), (10 << 2) | (1 << 17)] {
+        let s = slot(info).unwrap();
+        assert!(s.colors[0].enable, "INFO {info:#x}");
+        assert_eq!(s.colors[0].color, (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD));
+    }
+}
+
+#[test]
+fn ps_invoke_disable_with_no_plane_bound_is_a_rasterizer_discard_and_with_a_plane_a_refusal() {
+    let mut regs = regs_with(0x10d0980000);
+    assert!(!state(&regs, 1).unwrap().rasterizer_discard);
+    // PS_INVOKE_DISABLE (DB_RENDER_CONTROL bit 13), no depth or stencil plane: the pixel stage never runs.
+    set(&mut regs, 0x28000, 1 << 13);
+    assert!(state(&regs, 1).unwrap().rasterizer_discard);
+    // A depth clear and every copy bit beside it on a draw with no plane: they act on no surface, and the draw is not a discard.
+    for bit in [1u32, 2, 4, 8, 0x80, 0xF00, 0x1000] {
+        set(&mut regs, 0x28000, bit);
+        assert!(!state(&regs, 1).unwrap().rasterizer_discard, "bit {bit:#x}");
+    }
+    // The clip's own kill is still a discard, and the two together are one.
+    set(&mut regs, 0x28810, (1 << 19) | (1 << 22));
+    set(&mut regs, 0x28000, 1 << 13);
+    assert!(state(&regs, 1).unwrap().rasterizer_discard);
+    // A depth plane bound: PS_INVOKE_DISABLE and DEPTH_COPY keep their refusal.
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x28040, 1);
+    set(&mut regs, 0x2801C, (2159 << 16) | 3839);
+    for bit in [1u32 << 13, 1 << 2] {
+        set(&mut regs, 0x28000, bit);
+        assert_eq!(state(&regs, 1).err(), Some(targets::refusal::DB_RENDER_CONTROL_UNSUPPORTED), "bit {bit:#x}");
+    }
+}
+
 #[test]
 fn what_the_registers_cannot_prove_refuses_by_name() {
     let base = regs_with(0x10d0980000);

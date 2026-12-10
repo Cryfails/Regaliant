@@ -23,6 +23,7 @@ type Log = Rc<RefCell<Vec<String>>>;
 struct FakeDev {
     log: Log,
     uploads: Rc<RefCell<Vec<Vec<u32>>>>,
+    image_table_jobs: Rc<RefCell<Vec<Job>>>,
     storage_align: u64,
     /// (the multi-draw limit, drawIndirectFirstInstance) the device reports.
     indirect: Rc<Cell<(u32, bool)>>,
@@ -76,6 +77,18 @@ impl DrawDevice for FakeDev {
     fn buffer_address(&self, buffer: vk::Buffer) -> u64 {
         0x1000_0000 * (buffer.as_raw() + 1)
     }
+    fn image_table_slots(&mut self, binding: u32, classed: Option<[u32; 3]>, entries: &[super::super::bindless::TableEntry]) -> Result<(Vec<u32>, Vec<(u32, String, u64)>), &'static str> {
+        use super::super::bindless::{Slot, table_block_classed, table_block_with};
+        let slot = &mut |view: vk::ImageView, _layout, binding, _key| Ok(Slot { binding, index: view.as_raw() as u32 });
+        Ok(match classed {
+            Some(classes) => table_block_classed(&classes, entries, slot),
+            None => table_block_with(binding, entries, slot),
+        })
+    }
+    fn table_sampler_slot(&mut self, binding: u32, sampler: vk::Sampler, _key: super::super::bindless::Key) -> Result<u32, &'static str> {
+        assert_eq!(binding, tr::BINDLESS_SAMPLERS);
+        Ok(sampler.as_raw() as u32 - 7000)
+    }
     fn zero_page(&mut self) -> Result<u64, &'static str> {
         Ok(0x0F00_0000)
     }
@@ -110,6 +123,9 @@ impl DrawDevice for FakeDev {
         let blocks = jobs.iter().map(|j| j.block.0.as_raw()).collect::<Vec<_>>();
         self.log.borrow_mut().push(format!("resolve {blocks:?}"));
         for j in jobs {
+            if j.flags & rdna::kernels::JOB_FLAG_TABLE_ENTRY != 0 {
+                self.image_table_jobs.borrow_mut().push(j.clone());
+            }
             match &j.args {
                 Some(a) => {
                     // (The ids form carries the draw's index count in its first limit.)
@@ -624,6 +640,7 @@ struct Rig {
     lane: DrawLane,
     log: Log,
     uploads: Rc<RefCell<Vec<Vec<u32>>>>,
+    image_table_jobs: Rc<RefCell<Vec<Job>>>,
     script: Rc<RefCell<Option<Result<(StageIo, Option<StageIo>), &'static str>>>>,
     cb: Rc<RefCell<u64>>,
     arena: Spy,
@@ -675,6 +692,7 @@ const PS_INVOKE_DISABLE: u32 = super::super::targetstate::PS_INVOKE_DISABLE;
 fn rig() -> Rig {
     let log: Log = Default::default();
     let uploads: Rc<RefCell<Vec<Vec<u32>>>> = Default::default();
+    let image_table_jobs: Rc<RefCell<Vec<Job>>> = Default::default();
     let script = Rc::new(RefCell::new(None));
     let cb = Rc::new(RefCell::new(1u64));
     let instance = Rc::new(Cell::new(Instance::NoSlot));
@@ -688,9 +706,10 @@ fn rig() -> Rig {
     let max_fb = Rc::new(Cell::new(16384u32));
     let (open, start, splits) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(None)), Rc::new(Cell::new(0u32)));
     Rig {
-        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), features: features.clone(), pixel_interlock: pixel_interlock.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone(), msaa: msaa.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
+        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), image_table_jobs: image_table_jobs.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), features: features.clone(), pixel_interlock: pixel_interlock.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone(), msaa: msaa.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
         log: log.clone(),
         uploads,
+        image_table_jobs,
         script,
         cb: cb.clone(),
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
@@ -903,7 +922,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         writes_memory: Some(false),
         lod_feed: None,
         lod_forms: std::sync::Arc::from([]),
-        lod_info_at: 0,
+        table_layouts: Default::default(),
         mrtz_alpha: false,
     }
 }
@@ -1392,7 +1411,7 @@ fn a_sampler_held_per_pair_takes_the_perf_mod_of_each_image() {
     let build = |s: [u32; 4], table: Vec<Option<Tsharp>>| {
         let mut io = io(0xbb, vec![], vec![Resolved::Image(t(7)), Resolved::Image(t(0)), Resolved::ImageTable(table), Resolved::Sampler(s)]);
         io.sample_uses = vec![(0, 3, true, 1), (1, 3, true, 1), (2, 3, true, 1)];
-        io.pairs = (0..3).map(|img| PairRow { img, smp: 3, at: 100 + 2 * img, table: img == 2, plain: true, compare: true }).collect();
+        io.pairs = (0..3).map(|img| PairRow { img, smp: 3, at: 100 + 2 * img, table: img == 2, over_column: 1, plain: true, compare: true }).collect();
         io
     };
     let keys = |io: &StageIo, p: usize| io.pair_uses(&io.pairs[p]).unwrap().into_iter().map(|(k, u)| {
@@ -1454,7 +1473,7 @@ fn a_force_degamma_sampler_is_read_only_when_all_its_images_are_viewed_as_srgb()
     assert!(u.non_volume && !u.degamma_view && u.perf_mod.is_none());
     // A paired sampler is read the same way (every image resource of the S#).
     let mut paired = build(set, [srgb, srgb]);
-    paired.pairs = (0..2).map(|img| PairRow { img, smp: 2, at: 100 + 2 * img, table: false, plain: true, compare: false }).collect();
+    paired.pairs = (0..2).map(|img| PairRow { img, smp: 2, at: 100 + 2 * img, table: false, over_column: 0, plain: true, compare: false }).collect();
     assert!(paired.pair_uses(&paired.pairs[0]).unwrap().iter().all(|(_, u)| u.degamma_view));
     paired.image_uses[1] = plain;
     assert_eq!(paired.pair_uses(&paired.pairs[0]).unwrap_err(), crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED);
@@ -1493,7 +1512,7 @@ fn pair_io(border: u32) -> StageIo {
     let table = vec![Some(image(0xfac)), None, Some(image(0x1a4)), Some(image(0xfac)), Some(image(0x1a4))];
     let mut s = io(0xbb, vec![], vec![Resolved::Image(image(0xfac)), Resolved::Image(image(0x1a4)), Resolved::ImageTable(table), Resolved::Sampler([2, 0, 0, border << 30])]);
     s.sample_uses = vec![(0, 3, true, 1), (1, 3, true, 1), (2, 3, true, 1)];
-    s.pairs = (0..3).map(|img| PairRow { img, smp: 3, at: 100 + 2 * img, table: img == 2, plain: true, compare: true }).collect();
+    s.pairs = (0..3).map(|img| PairRow { img, smp: 3, at: 100 + 2 * img, table: img == 2, over_column: 1, plain: true, compare: true }).collect();
     s
 }
 
@@ -6429,18 +6448,136 @@ fn fragment_lod_address_fits_after_presence_at_the_96_dword_boundary() {
     check_draw_lod_address(tr::Stage::Fragment);
 }
 
-#[test]
-fn device_resolved_draw_table_jobs_stay_in_the_declared_fixed_row() {
-    let at = 100;
-    let row_len = tr::IMAGE_TABLE_LEN as usize;
-    for entries in [0, 1, row_len - 1, row_len, row_len + 1, row_len * 2, tr::IMAGE_TABLE_MAX as usize] {
-        let words = vec![resolve::Src::Known(0); entries * 8];
-        let jobs: Vec<_> = draw_table_jobs(&words, at, 7).collect();
-        assert_eq!(jobs.len(), entries.min(row_len));
-        for (i, job) in jobs.iter().enumerate() {
-            assert_eq!((job.out, job.expect), (at + i as u32, 7));
+/// Issue the real draw through the test device. Read the uploaded block by the shader's row contract (`mem::table_entry` and
+/// `mem::table_pair_slot`), independently of the Rust helpers that write the rows. Apply the recorded resolver destinations to a
+/// copy of that block for a device-written table.
+fn check_draw_image_table(n: usize, gpu_image: bool, gpu_sampler: bool, classed: bool) {
+    use rdna::analysis::{Plan, ResKind, Resource};
+    use resolve::Src;
+
+    let mut r = rig();
+    r.live = true;
+    r.ring = 1;
+    let resource = |kind| Resource {
+        kind, dwords: Vec::new(), read: true, written: false, formatted: false, atomic: false,
+        table: None, extent: None, proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false,
+    };
+    let mut plan = Plan { resources: vec![resource(ResKind::ImageTable)], ..Plan::default() };
+    let words = (0..n).map(|i| [0x800 + i as u32, if classed && i == n - 1 { 5 << 20 } else { 1 << 20 }, 0, 9 << 28 | 0x924, 0, 0, 0, 0]).collect::<Vec<_>>();
+    let entries = if gpu_image { Vec::new() } else { words.iter().map(|w| Some(Tsharp::decode(w))).collect() };
+    let mut bindings = vec![bind(0, BindingKind::SgprData), bind(1, BindingKind::ImageArray(0))];
+    let mut named_bindings = vec![named(GfxStage::Pixel, 0, BindKind::ImageTable)];
+    let float = tr::bindless_sampled_binding(0, tr::NumClass::Float);
+    let mut slots = vec![(GfxStage::Pixel, 0, float)];
+    if classed {
+        for c in [tr::NumClass::Sint, tr::NumClass::Uint] {
+            let binding = tr::bindless_sampled_binding(0, c);
+            slots.push((GfxStage::Pixel, 0, binding));
+            bindings.push(bind(binding, BindingKind::ImageArray(0)));
         }
     }
+    let sampler = [2, 0, 0, 0];
+    let mut resources = vec![Resolved::ImageTable(entries)];
+    if !classed {
+        plan.resources.push(resource(ResKind::Sampler));
+        plan.inst_res.insert(0, (0, Some(1)));
+        resources.push(Resolved::Sampler(if gpu_sampler { [0; 4] } else { sampler }));
+        slots.push((GfxStage::Pixel, 1, tr::BINDLESS_SAMPLERS));
+        bindings.push(bind(2, BindingKind::Sampler(1)));
+        named_bindings.push(named(GfxStage::Pixel, 1, BindKind::Sampler));
+    }
+    let vs = io(0xaa, vec![bind(0, BindingKind::SgprData)], vec![]);
+    let mut ps = io(0xbb, bindings, resources);
+    let pairs = tr::sampler_pairs(&plan);
+    let bind_at = tr::bind_info_offset(&plan) as usize;
+    let fixed_end = tr::presence_info_offset(&plan, true) as usize;
+    let table_at = tr::table_block_offset(&plan) as usize;
+    let fixed = tr::IMAGE_TABLE_LEN as usize;
+    let pair_at = tr::pair_block_offset(&plan) as usize;
+    ps.sgpr_data = vec![0x1234; bind_at];
+    ps.fixed_end = fixed_end;
+    ps.presence_at = Some(tr::presence_info_offset(&plan, false) as usize);
+    ps.table_layouts = plan.resources.iter().enumerate().map(|(i, r)| {
+        (r.kind == ResKind::ImageTable).then(|| super::super::bindless::TableLayout::of(&plan, &pairs, i))
+    }).collect();
+    if !classed {
+        ps.pairs.push(PairRow { img: 0, smp: 1, at: pair_at, table: true, over_column: 1, plain: true, compare: false });
+        ps.sample_uses.push((0, 1, true, 1));
+    }
+    if gpu_image {
+        ps.gpu_res.push(GpuRes { res: 0, kind: resolve::Kind::Image, words: words.iter().flatten().copied().map(Src::Known).collect(), table: true, written: false });
+    }
+    if gpu_sampler {
+        ps.gpu_res.push(GpuRes { res: 1, kind: resolve::Kind::Sampler, words: sampler.into_iter().map(Src::Known).collect(), table: false, written: false });
+    }
+    *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+    r.store = Store(Ok(bindless_program(named_bindings, slots, vec![])));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done, "{:?}", r.holes.0);
+    let mut data = r.uploads.borrow().last().unwrap().clone();
+    let over = data[bind_at + tr::TABLE_ROW_OVERFLOW as usize] as usize;
+    assert_eq!(data[bind_at + tr::TABLE_ROW_LEN as usize] as usize, n);
+    assert_eq!(over, if n > fixed { fixed_end + 1 } else { 0 });
+    let columns = if classed { 1 } else { 3 };
+    assert_eq!(data.len(), fixed_end + 1 + columns * (n - fixed));
+    let image_index = |i| if i < fixed { table_at + i } else { over + i - fixed };
+    let pair_index = |i| if i < fixed { pair_at + i } else { over + (n - fixed) + i - fixed };
+    let jobs = r.image_table_jobs.borrow();
+    assert_eq!(jobs.len(), if gpu_image { n } else { 0 });
+    for (i, job) in jobs.iter().enumerate() {
+        assert_eq!(job.block.0, vk::Buffer::from_raw(902));
+        assert_eq!((job.out as usize, job.expect), (image_index(i), float));
+        assert_eq!(job.words, words[i].map(Src::Known));
+        assert_eq!(job.flags & rdna::kernels::JOB_FLAG_TABLE_CLASSED != 0, classed);
+        assert_eq!(data[job.out as usize], 0);
+        let class = if classed { super::super::compute::num_class(Tsharp::decode(&words[i]).format).code() } else { 0 };
+        data[job.out as usize] = words[i][0] | (class << tr::TABLE_CLASS_SHIFT);
+    }
+    if gpu_sampler {
+        let log = r.take();
+        assert_eq!(count(&log, "job Sampler "), n + 1);
+        assert!(log.contains(&format!("job Sampler out={} expect={}", pair_index(n - 1), tr::BINDLESS_SAMPLERS)));
+    } else if !classed {
+        assert_eq!(data[pair_index(n - 1)], sampler[0]);
+    }
+    let last_class = if classed { tr::NumClass::Uint.code() } else { 0 };
+    assert_eq!(data[image_index(n - 1)], words[n - 1][0] | (last_class << tr::TABLE_CLASS_SHIFT));
+    if n == fixed {
+        let mut baseline = vec![0; fixed_end + 1];
+        baseline[..bind_at].fill(0x1234);
+        baseline[bind_at + tr::TABLE_ROW_LEN as usize] = fixed as u32;
+        baseline[fixed_end] = u32::MAX;
+        for (dst, src) in baseline[table_at..table_at + fixed].iter_mut().zip(&words) {
+            *dst = src[0];
+        }
+        baseline[pair_at..pair_at + fixed].fill(sampler[0]);
+        assert_eq!(data, baseline, "the legacy 64-entry block, including the sampler and presence rows");
+    }
+}
+
+#[test]
+fn cpu_draw_image_tables_reach_entries_64_and_199() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    for n in [65, 200] {
+        check_draw_image_table(n, false, false, false);
+        check_draw_image_table(n, false, false, true);
+        check_draw_image_table(n, false, true, false);
+    }
+}
+
+#[test]
+fn gpu_draw_image_tables_reach_entries_64_and_199() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    for n in [65, 200] {
+        check_draw_image_table(n, true, false, false);
+        check_draw_image_table(n, true, false, true);
+    }
+}
+
+#[test]
+fn the_64_entry_draw_image_table_block_is_unchanged() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    check_draw_image_table(64, false, false, false);
+    check_draw_image_table(64, true, false, false);
 }
 
 /// The info word of a bound T# (`put_lod_info`): a counted T# (word 5 bit 25) with the feedback on gets bank, level count and view minimum LOD in

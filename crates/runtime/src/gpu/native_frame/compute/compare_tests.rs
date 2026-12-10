@@ -295,7 +295,7 @@ fn every_entry_of_an_image_table_read_with_a_comparing_sampler_is_checked() {
     let s = slots(vec![row(2, 5, Some(SLOT))]);
     let depth = surface(vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH);
     let mut d32 = Device { depth_formats: vec![vk::Format::D32_SFLOAT], ..Default::default() };
-    let table = |entries: Vec<(u32, [u32; 8], Surface)>| Bound::Table { res: 0, binding: 3, spec: ResSpec::Buffer { format: 0, dst_sel: 0 }, entries, failed: Vec::new(), len: 64, classed: None, over: 0 };
+    let table = |entries: Vec<(u32, [u32; 8], Surface)>| Bound::Table { res: 0, binding: 3, spec: ResSpec::Buffer { format: 0, dst_sel: 0 }, entries, failed: Vec::new(), len: 64, classed: None };
     let ok = table(vec![(0, tsharp(9, 4), depth), (5, tsharp(13, 4), depth)]);
     assert_eq!(name_of(check_views(&[(0, 2)], &s, &[ok], &mut d32)), None);
     let bad = table(vec![(0, tsharp(9, 4), depth), (5, tsharp(9, 6), depth)]);
@@ -350,7 +350,7 @@ fn a_dispatch_gives_the_bind_row_of_a_paired_sampler_a_perf_mod_and_reads_force_
     let image = |res: usize, t: [u32; 8]| Bound::Image { res, binding: 0, surface: bare_surface(), written: false, words: t };
     let table = |res: usize, ts: &[[u32; 8]]| Bound::Table {
         res, binding: 0, spec: ResSpec::Buffer { format: 0, dst_sel: 0 },
-        entries: ts.iter().enumerate().map(|(k, t)| (k as u32, *t, bare_surface())).collect(), failed: Vec::new(), len: ts.len() as u32, classed: None, over: 0,
+        entries: ts.iter().enumerate().map(|(k, t)| (k as u32, *t, bare_surface())).collect(), failed: Vec::new(), len: ts.len() as u32, classed: None,
     };
     let (plain, sec) = ([0u32; 4], [0u32, 0, 1 << 14, 0]);
     let set = [1u32 << 20, 0, 0, 0];
@@ -431,7 +431,6 @@ fn a_dispatch_proves_non_volume_views_and_the_perf_mod_of_the_images_a_sampler_s
         failed: Vec::new(),
         len: ts.len() as u32,
         classed: None,
-        over: 0,
     };
     let mimg: BTreeMap<usize, tr::MimgFacts> = [(0, mimg_dims(&[1])), (1, mimg_dims(&[1, 5])), (2, mimg_dims(&[2]))].into_iter().collect();
     let plain = [0u32, 0, 0, 0];

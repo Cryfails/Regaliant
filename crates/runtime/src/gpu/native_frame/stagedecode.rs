@@ -744,8 +744,7 @@ fn closed_prefix(insts: &[rdna::Inst]) -> bool {
 ///   format. A formatted access through a V# a shader wrote has no CPU words to give the unit: `desc_gpu_formatted_buffer_written`.
 ///   A program whose formatted accesses no unit takes is the named refusal `fmtplan` gives (`buffer_format_d16_unsupported`, ...).
 /// * An image whose T# a shader of the frame wrote has the dimension its MIMG instructions name (RDNA 2 ISA, MIMG DIM) and the
-///   class its use gives (`one_form_images`: unfiltered `NumClass::Any`, a filtered sample or a comparison float). A dimension
-///   that is not one, or a table whose class no T# the CPU read gives, is a named refusal.
+///   class its use gives (`one_form_images` or `table_form`). A dimension that is not one is a named refusal.
 fn native_specs(planned: &Planned, facts: &Facts, spec: &mut Spec) -> Result<(), &'static str> {
     if planned.formats != 0 {
         if let Err(name) = &planned.fmt {
@@ -769,7 +768,12 @@ fn native_specs(planned: &Planned, facts: &Facts, spec: &mut Spec) -> Result<(),
     }
     for g in &facts.gpu {
         match g.kind {
-            Kind::Image if g.table => return Err("desc_gpu_table_class_unproven"),
+            Kind::Image if g.table => {
+                let f = planned.table_images.iter().find(|(i, _)| *i == g.res).map(|(_, f)| f).ok_or("image_dim_unknown")?;
+                let form = table_form(f)?;
+                spec.bindless |= matches!(form, ResSpec::Image { class: NumClass::Any, .. });
+                spec.resources[g.res] = form;
+            }
             Kind::Image => {
                 let f = planned.images.iter().find(|(i, _)| *i == g.res).map(|(_, f)| f).ok_or("image_dim_unknown")?;
                 let [d] = f.dims.iter().copied().collect::<Vec<_>>()[..] else { return Err(if f.dims.is_empty() { "image_dim_unknown" } else { "image_dim_not_single" }) };
@@ -945,6 +949,10 @@ struct Planned {
     /// The instruction-side facts of the plan's plain image resources (`rdna::translate::mimg_facts`), by resource index:
     /// the dimensions the code names and whether it samples with a filter or a comparison. Empty when the plan has none.
     images: Vec<(usize, rdna::translate::MimgFacts)>,
+    /// The corresponding facts for image tables, used by the fixed layout's table form.
+    table_images: Vec<(usize, rdna::translate::MimgFacts)>,
+    /// SGPR row offsets for the table resources, derived once from the plan.
+    table_layouts: Arc<[Option<super::bindless::TableLayout>]>,
 }
 
 /// Why a stage did not prepare: the draw's refusal name and the detail (the old core's text is gone: the detail names
@@ -1030,6 +1038,7 @@ struct Pre {
 
 /// One prepared stage.
 pub struct NativeStage {
+    table_layouts: Arc<[Option<super::bindless::TableLayout>]>,
     pub code: Arc<Code>,
     pub tr: Arc<Translated>,
     pub resources: Vec<Resolved>,
@@ -1110,6 +1119,7 @@ impl NativeStage {
         let mut io = StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone(), self.code.writes_memory);
         io.gpu_loads.clone_from(&self.loads);
         io.gpu_res.clone_from(&self.gpu);
+        io.table_layouts = self.table_layouts.clone();
         io.fetch = super::draw::FetchProof::of(Arc::clone(&self.code));
         io.mrtz_alpha = self.code.mrtz_alpha;
         if self.tr.spec.stage == StageKind::Fragment {
@@ -1834,6 +1844,20 @@ fn form_agrees(dim: &mut ImageDim, f: &translate::MimgFacts) -> Result<(), &'sta
     Ok(())
 }
 
+/// RDNA2 ISA, MIMG DIM names the resource type. Use the whole-game table form (`wholeset::image_choices`): cube array,
+/// float for a filtered or comparing use, and the entry's own numeric class for an unfiltered use. Storage tables retain
+/// their earlier refusal in `compute::read_table`.
+fn table_form(f: &translate::MimgFacts) -> Result<ResSpec, &'static str> {
+    let mut dims = f.dims.iter().copied();
+    let dim = dims.next().ok_or("image_dim_unknown")?;
+    if dims.next().is_some() {
+        return Err("image_dim_not_single");
+    }
+    let dim = if dim == 3 { ImageDim::CubeArray } else { translate::dims_of_mimg(dim)[0] };
+    let class = if f.class_agnostic() { NumClass::Any } else { f.atomic.unwrap_or(NumClass::Float) };
+    Ok(ResSpec::Image { dim, class, depth: false })
+}
+
 /// A stage's image resources in the one form (the one form): an unfiltered image the class its T# names, a cube a cube array, a
 /// compared image a depth-comparison one, and the other images as they are. An image whose T# TYPE is not the dimension the code
 /// names is `image_type_not_dim` (the MIMG DIM, `translate::dims_of_mimg`). `compared`: the images comparisons sample (a bit each).
@@ -2065,13 +2089,21 @@ impl NativeStages {
         let made = if plan.errors.is_empty() {
             let formats = if plan.resources.iter().any(|r| r.kind == ResKind::Buffer) { crate::gpu::desc::format_resources(&code.insts, &plan) } else { 0 };
             let compared = compared_images(&code.insts, &plan);
-            let images = if plan.resources.iter().any(|r| r.kind == ResKind::Image) {
-                rdna::translate::mimg_facts(&code.insts, &plan).into_iter().filter(|(i, _)| plan.resources[*i].kind == ResKind::Image).collect()
+            let (images, table_images): (Vec<_>, Vec<_>) = if plan.resources.iter().any(|r| matches!(r.kind, ResKind::Image | ResKind::ImageTable)) {
+                rdna::translate::mimg_facts(&code.insts, &plan).into_iter().partition(|(i, _)| plan.resources[*i].kind == ResKind::Image)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
+            };
+            let table_layouts = if table_images.is_empty() {
+                Arc::from([])
+            } else {
+                let pairs = translate::sampler_pairs(&plan);
+                plan.resources.iter().enumerate().map(|(res, r)| {
+                    (r.kind == ResKind::ImageTable).then(|| super::bindless::TableLayout::of(&plan, &pairs, res))
+                }).collect()
             };
             let fmt = if formats != 0 { translate::fmtplan::format_plan(&code.insts, &plan, user_base == NGG_USER_BASE).map(Arc::new) } else { Ok(Arc::new(translate::fmtplan::FormatPlan::default())) };
-            Ok(Arc::new(Planned { plan: Arc::new(plan), formats, fmt, compared, images }))
+            Ok(Arc::new(Planned { plan: Arc::new(plan), formats, fmt, compared, images, table_images, table_layouts }))
         } else {
             Err("plan_errors")
         };
@@ -2255,7 +2287,7 @@ impl NativeStages {
         let Pre { code, planned, spec, facts } = pre;
         let tr = self.translation(&code, &planned.plan, spec)?;
         let SgprBlock { words: sgpr_data, loads } = facts.sgpr.clone()?;
-        Ok(NativeStage { code, tr, resources: facts.resources.clone(), reads: facts.reads.clone(), sgpr_data, loads, gpu: facts.gpu.clone() })
+        Ok(NativeStage { table_layouts: planned.table_layouts.clone(), code, tr, resources: facts.resources.clone(), reads: facts.reads.clone(), sgpr_data, loads, gpu: facts.gpu.clone() })
     }
 
     /// The draw's two stages (`slot`: a draw whose vertex object names a start-instance slot).
@@ -2376,11 +2408,8 @@ impl NativeStages {
         let mut gpu: Vec<GpuRes> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
             if res.kind == ResKind::ImageTable {
-                // The entries of an image table: 32 bytes each from the table's base, as many as `table_entries` proves (a V#'s
-                // range, or the length the analysis proved for a pointer; None, or more than the `IMAGE_TABLE_LEN` entries the
-                // translation indexes, is refused by name, never cut: an index past the cut would read an entry the shader never
-                // had). A table (or an entry) a shader of the frame wrote is resolved on the device over the same count, and
-                // its spec is the stored pair's, as for an image.
+                // Read the same extent as a dispatch. A table a shader wrote is resolved on the device over that extent;
+                // `native_specs` supplies the form from the MIMG instructions.
                 match compute::read_table(guest, res, user, addr, true).map_err(refused)? {
                     compute::TableRead::Cpu(entries, _) => {
                         let first = entries.iter().flatten().next().ok_or(failed("image_table_unusable"))?;
@@ -2490,8 +2519,8 @@ impl NativeStages {
         if let Some(found) = self.translations.get(&(code.hash, spec_hash)).and_then(|v| v.iter().find(|t| t.spec == spec)) {
             return Ok(found.clone());
         }
-        // The decode is the plain form, which has the old core's LOD binding where `lod_stats` is set: the feedback of the fixed layout is the
-        // stored translation's (`lodfeed`), so the plain translation here is made without it. The spec as given is kept for the key.
+        // The decode normally uses plain bindings. A class-agnostic image table uses the fixed layout, the only form with a
+        // slot per entry class. LOD feedback belongs to the stored module. Keep the spec as given for the key.
         let plain = plain_spec(&spec);
         // The guest's cross-lane code on the subgroup size this device gives the stage (`offer_modes::Modes::translate`: its frame and size).
         let out = crate::gpu::offer_modes::translate_stage(&code.insts, plan, &plain).map_err(|e| {
@@ -2628,6 +2657,15 @@ impl NativeStages {
                     *class = NumClass::Any;
                     changed = true;
                 }
+            }
+            for (i, facts) in &planned.table_images {
+                let form = table_form(facts)?;
+                changed |= spec.resources[*i] != form;
+                if matches!(form, ResSpec::Image { class: NumClass::Any, .. }) {
+                    changed |= !spec.bindless;
+                    spec.bindless = true;
+                }
+                spec.resources[*i] = form;
             }
         }
         if !changed {
@@ -3618,6 +3656,71 @@ mod tests {
         let (four, one) = load_at(&vertex.unwrap());
         assert_eq!(pair.vertex.gpu_loads, [Job::load(Src::Chain(Chain { base: TABLE + 0x10, ops: Vec::new() }), 0, one as u32, 1)]);
         assert_eq!(pair.vertex.sgpr_data[four..four + 4], vsharp(BUFFER, 64));
+    }
+
+    #[test]
+    fn draw_stage_prepares_the_full_extent_from_known_and_shader_written_image_tables() {
+        struct ImageTableMem<'a> {
+            mem: &'a Mem,
+            gpu_entry: Option<u64>,
+        }
+        impl Arena for ImageTableMem<'_> {
+            fn locate(&self, r: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+                Ok(crate::gpu::native_frame::issue::seam::BufRef { buffer: ash::vk::Buffer::null(), offset: 0, len: r.len })
+            }
+            fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+                assert!(!self.gpu_written(r), "the CPU read a shader-written T#");
+                self.mem.read(r, out)
+            }
+            fn save_hole(&self, r: GuestRange) -> Option<&str> {
+                self.mem.save_hole(r)
+            }
+            fn gpu_written(&self, r: GuestRange) -> bool {
+                self.gpu_entry.is_some_and(|at| r.base < at + 32 && at < r.base + r.len)
+            }
+        }
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let op = |table: &[(u16, &str)], name| u32::from(table.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap().0);
+        let sop2 = |name, b: u32| (2 << 30) | (op(rdna::tables::SOP2, name) << 23) | (2 << 16) | (b << 8) | 2;
+        let load = (0x3c << 26) | (op(rdna::tables::MIMG, "image_load") << 18) | (0xf << 8) | (1 << 3);
+        let fragment = PROGRAM + 0x100;
+        for n in [65u32, 200] {
+            let mem = Mem::new(false);
+            // s_min_u32 s2,s2,n-1; s_lshl_b32 s2,s2,5; s_load_dwordx8 s[8:15],s[0:1],s2; s_waitcnt; image_load; s_endpgm.
+            mem.put(fragment, &[sop2("s_min_u32", 255), n - 1, sop2("s_lshl_b32", 133), 0xf40c_0200, 0x0400_0000, 0xbf8c_c07f, load, 4 << 8 | 2 << 16, END_PGM]);
+            for k in 0..n {
+                mem.put(TABLE + 32 * u64::from(k), &[0x1000 + k, 1 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+            }
+            let last = TABLE + 32 * u64::from(n - 1);
+            let mut regs = draw_regs(TABLE);
+            regs.sh[PS_PGM_LO as usize] = (fragment >> 8) as u32;
+            regs.sh[PS_RSRC2 as usize] |= 3 << 1;
+            regs.sh[PS_USER_DATA as usize] = TABLE as u32;
+            regs.sh[PS_USER_DATA as usize + 1] = (TABLE >> 32) as u32;
+            regs.sh[PS_USER_DATA as usize + 2] = n - 1;
+            for gpu in [false, true] {
+                let arena = ImageTableMem { mem: &mem, gpu_entry: gpu.then_some(last) };
+                let registry = Arc::new(registered());
+                let mut stages = lane(&registry);
+                let stage = stages.pixel_stage(&regs, &StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None }).unwrap().unwrap();
+                let (res, resource) = stage.tr.plan.resources.iter().enumerate().find(|(_, r)| r.kind == ResKind::ImageTable).unwrap();
+                assert_eq!(resource.proven_extent, Some(32 * n));
+                assert!(stage.io().table_layouts[res].is_some());
+                if gpu {
+                    let g = stage.gpu.iter().find(|g| g.res == res).unwrap();
+                    assert!(g.table && stage.tr.spec.bindless);
+                    assert_eq!(stage.tr.spec.resources[res], ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false });
+                    assert_eq!(g.words.len(), 8 * n as usize);
+                    for j in 0..8 {
+                        assert_eq!(g.words[8 * (n as usize - 1) + j], Src::Chain(Chain { base: last + 4 * j as u64, ops: vec![super::super::resolve::Op::Deref32(0)] }));
+                    }
+                } else {
+                    let Resolved::ImageTable(entries) = &stage.resources[res] else { panic!("missing image table") };
+                    assert_eq!(entries.len(), n as usize);
+                    assert_eq!(entries.last().unwrap().as_ref().unwrap().raw[0], 0x1000 + n - 1);
+                }
+            }
+        }
     }
 
     /// Where it must change nothing: a block made of proven words only holds the user data, the loaded word and the

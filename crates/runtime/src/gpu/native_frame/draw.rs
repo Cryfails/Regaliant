@@ -408,8 +408,8 @@ pub struct StageIo {
     lod_feed: Option<super::lodfeed::FeedSlot>,
     /// What the stage's sampling instructions do with each plan resource (`lodfeed::forms_by_resource`; empty: it has no image).
     pub lod_forms: std::sync::Arc<[super::lodfeed::ResForm]>,
-    /// Dword offset of the image tables' LOD information (`rdna::translate::lod_info_offset`).
-    pub lod_info_at: usize,
+    /// Translated layout by resource index, empty for stages without image tables.
+    pub(super) table_layouts: std::sync::Arc<[Option<super::bindless::TableLayout>]>,
     /// The program exports the alpha channel to the Z target (`rdna::translate::mrtz_alpha`): the draw counts `mrtz_alpha_ignored`
     /// (no depth-block field of this hardware reads it, `gfx103.json` `DB_SHADER_CONTROL`).
     pub mrtz_alpha: bool,
@@ -532,7 +532,7 @@ impl StageIo {
             writes_memory: None,
             lod_feed: None,
             lod_forms: std::sync::Arc::from([]),
-            lod_info_at: tr::lod_info_offset(plan) as usize,
+            table_layouts: Default::default(),
             mrtz_alpha: false,
         }
     }
@@ -567,6 +567,7 @@ impl StageIo {
             let at = *tr.lod_feed_at.get_or_init(|| tr::lod_feed_offset(&tr.plan));
             super::lodfeed::FeedSlot::at(at)
         });
+        let pairs = tr::sampler_pairs(&tr.plan);
         StageIo {
             code_hash,
             bindings: tr.out.bindings.clone(),
@@ -595,15 +596,18 @@ impl StageIo {
             fetch: FetchProof::default(),
             // (The stage is decoded in the plain form; the pairs are the plan's, used by a bindless program.)
             pairs: {
-                let list = tr::sampler_pairs(&tr.plan);
                 let has = |kind: BindingKind| tr.out.bindings.iter().any(|b| b.kind == kind);
-                list.iter().enumerate().map(|(k, &(img, smp))| PairRow {
-                    img,
-                    smp,
-                    at: tr::pair_row_offset(&tr.plan, &list, k) as usize,
-                    table: tr.plan.resources.get(img).is_some_and(|r| r.kind == rdna::analysis::ResKind::ImageTable),
-                    plain: has(BindingKind::Sampler(smp)),
-                    compare: has(BindingKind::CompareSampler(smp)) && compare_pairs.contains(&(img, smp)),
+                pairs.iter().enumerate().map(|(k, &(img, smp))| {
+                    let table = tr.plan.resources[img].kind == rdna::analysis::ResKind::ImageTable;
+                    PairRow {
+                        img,
+                        smp,
+                        at: tr::pair_row_offset(&tr.plan, &pairs, k) as usize,
+                        table,
+                        over_column: if table { tr::table_pair_over_column(&pairs, k, false) as usize } else { 0 },
+                        plain: has(BindingKind::Sampler(smp)),
+                        compare: has(BindingKind::CompareSampler(smp)) && compare_pairs.contains(&(img, smp)),
+                    }
                 }).collect()
             },
             compare_pairs,
@@ -636,7 +640,7 @@ impl StageIo {
             } else {
                 std::sync::Arc::from([])
             },
-            lod_info_at: tr::lod_info_offset(&tr.plan) as usize,
+            table_layouts: Default::default(),
             mrtz_alpha: tr::mrtz_alpha(insts),
         }
     }
@@ -1138,6 +1142,18 @@ pub trait DrawDevice {
     /// The device address of a buffer (0: none).
     fn buffer_address(&self, _buffer: vk::Buffer) -> u64 {
         0
+    }
+    /// Look up or bind a draw table's CPU-known entries in the native descriptor set.
+    fn image_table_slots(&mut self, binding: u32, classed: Option<[u32; 3]>, entries: &[super::bindless::TableEntry]) -> Result<(Vec<u32>, Vec<(u32, String, u64)>), &'static str> {
+        super::bindless::table_block(binding, classed, entries)
+    }
+    /// The index of a sampler with the mapping a table's image needs.
+    fn table_sampler_slot(&mut self, binding: u32, sampler: vk::Sampler, key: super::bindless::Key) -> Result<u32, &'static str> {
+        let slot = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?.sampler(sampler, Some(key))?;
+        if slot.binding != binding {
+            return Err(super::bindless::BINDING_DIFFERS);
+        }
+        Ok(slot.index)
     }
     /// The next frame of a session starts (the last was submitted and waited for): data given out by `upload` may be reused.
     fn begin_frame(&mut self) {}
@@ -1807,6 +1823,8 @@ pub struct PairRow {
     /// one's; an image table's row is that many dwords for each kind (the entries' indices of each).
     pub at: usize,
     pub table: bool,
+    /// The plain sampler's overflow column, followed by the comparing sampler's column.
+    over_column: usize,
     /// The translation samples the pair without depth comparison / with it.
     pub plain: bool,
     pub compare: bool,
@@ -1853,7 +1871,13 @@ impl StageIo {
                 BindingKind::Buffer(res) => Item::Buffer { binding: b.binding, res },
                 BindingKind::Address(res) if self.addressing.on => Item::Address { res },
                 BindingKind::Image(res) => Item::Image { binding: b.binding, res },
-                BindingKind::ImageArray(res) => Item::ImageTable { binding: b.binding, res },
+                BindingKind::ImageArray(res) => {
+                    // A class-agnostic translation declares the same table for each numeric class. It has one SGPR index row.
+                    if out.iter().any(|i| matches!(*i, Item::ImageTable { res: r, .. } if r == res)) {
+                        continue;
+                    }
+                    Item::ImageTable { binding: b.binding, res }
+                }
                 BindingKind::Sampler(res) => Item::Sampler { binding: b.binding, res },
                 BindingKind::CompareSampler(res) if self.compare_pairs.iter().any(|&(_, smp)| smp == res) =>
                     Item::CompareSampler { binding: b.binding, res },
@@ -1880,9 +1904,46 @@ impl StageIo {
     /// `items` without the images (sampled or stored) and samplers the device resolves (`gpu_res`): the CPU has no resource to bind for them.
     pub fn cpu_items(&self, mut items: Vec<Item>) -> Vec<Item> {
         if !self.gpu_res.is_empty() {
-            items.retain(|i| !matches!(*i, Item::Image { res, .. } | Item::StorageImage { res, .. } | Item::Sampler { res, .. } | Item::Address { res } if self.gpu_res.iter().any(|g| g.res == res)));
+            items.retain(|i| !matches!(*i, Item::Image { res, .. } | Item::StorageImage { res, .. } | Item::ImageTable { res, .. } | Item::Sampler { res, .. } | Item::Address { res } if self.gpu_res.iter().any(|g| g.res == res)));
         }
         items
+    }
+
+    fn table_layout(&self, res: usize) -> Result<super::bindless::TableLayout, &'static str> {
+        self.table_layouts.get(res).copied().flatten().ok_or(refusal::BINDING_MISMATCH)
+    }
+
+    fn table_extent(&self, block: &[u32], res: usize) -> Result<super::bindless::TableExtent, &'static str> {
+        Ok(super::bindless::TableExtent::read(block, self.table_layout(res)?.bind))
+    }
+
+    fn resolver_job_count(&self) -> Result<usize, &'static str> {
+        let mut count = self.gpu_loads.len();
+        for g in &self.gpu_res {
+            if g.table {
+                count += draw_table_entry_count(g)?;
+                continue;
+            }
+            count += 1;
+            if g.kind == resolve::Kind::Sampler {
+                for p in self.pairs.iter().filter(|p| p.smp == g.res && p.plain) {
+                    count += if p.table {
+                        self.table_extent_len(p.img)?.max(super::bindless::TABLE_FIXED)
+                    } else {
+                        1
+                    };
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    fn table_extent_len(&self, res: usize) -> Result<usize, &'static str> {
+        if let Some(g) = self.gpu_res.iter().find(|g| g.table && g.res == res) {
+            draw_table_entry_count(g)
+        } else {
+            Ok(self.table(res)?.len())
+        }
     }
 
     /// Whether a lane of this stage that leaves what was bound for resource `res`'s V# names itself to the refusal ring, so that a V# that
@@ -2133,7 +2194,8 @@ impl StageIo {
         match self.resources.get(p.img) {
             Some(Resolved::Image(t)) => push((self.border_for(p.smp, Some(&t.raw))?, perf(Some(&t.raw)))),
             Some(Resolved::ImageTable(e)) => {
-                push((None, self.null_perf(p.smp, e)));
+                let mapping = if self.gpu_res.iter().any(|g| g.table && g.res == p.img) { self.border_for(p.smp, None)? } else { None };
+                push((mapping, self.null_perf(p.smp, e)));
                 for t in e.iter().flatten() {
                     push((self.border_for(p.smp, Some(&t.raw))?, perf(Some(&t.raw))));
                 }
@@ -2278,6 +2340,28 @@ fn bindless_binding_of(slots: &[(GfxStage, u32, u32)], stage: GfxStage, res: usi
     let mut named = slots.iter().filter(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2);
     let first = named.clone().next();
     class.and_then(|c| named.find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == c))).or(first)
+}
+
+/// The stored image table declares one array, or three arrays of the same view type in numeric-class order.
+fn draw_table_binding(program: &GraphicsProgram, stage: GfxStage, res: usize) -> Result<(u32, Option<[u32; 3]>), &'static str> {
+    use super::bindless::array_dim_class;
+    let mut rows = program.bindless_slots.iter().filter(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2);
+    let first = rows.next().ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+    let Some(second) = rows.next() else { return Ok((first, None)) };
+    let third = rows.next().ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+    let (dim, _) = array_dim_class(first).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+    let mut classes = [0; 3];
+    for binding in [first, second, third] {
+        let (d, c) = array_dim_class(binding).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+        if d != dim || classes[c as usize] != 0 {
+            return Err(refusal::STORE_BINDINGS_DIFFER);
+        }
+        classes[c as usize] = binding;
+    }
+    if rows.next().is_some() {
+        return Err(refusal::STORE_BINDINGS_DIFFER);
+    }
+    Ok((classes[0], Some(classes)))
 }
 
 fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: Bound, class: Option<u32>) -> Result<u32, &'static str> {
@@ -4247,7 +4331,7 @@ impl DrawLane {
             return Err(refusal::STORE_BINDINGS_DIFFER);
         }
         // One more job for an indirect draw: the args job that copies its records into the engine's indirect ring.
-        let job_count = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().map(|io| io.gpu_loads.len() + io.gpu_res.len()).sum::<usize>()
+        let job_count = pair.vertex.resolver_job_count()? + pair.pixel.as_ref().map_or(Ok(0), StageIo::resolver_job_count)?
             + usize::from(matches!(issue, Issue::Indirect { .. } | Issue::Indexed { ids: Some(_), .. }));
         if job_count > resolve::MAX_JOBS {
             return Err(resolve::refusal::TOO_MANY);
@@ -4587,18 +4671,13 @@ impl DrawLane {
             let mut data = io.sgpr_data.clone();
             let mut sgpr_item = None;
             let mut stage_writes: Vec<DescWrite> = Vec::new();
-            // `stagedecode::sgpr_block` ends at `tr::bind_info_offset`. Its resolved resources match the plan in order and kind,
-            // so the bind rows end at `tr::table_block_offset` and the fixed table rows end at `tr::mip_block_offset`.
-            // Draws refuse mip-selecting storage bindings; a stage's pair rows, if present, still follow the mip block.
+            // `stagedecode::sgpr_block` ends at `tr::bind_info_offset`. Keep space through the translator's fixed layout
+            // before appending table overflow. Clip, presence and LOD feedback are reserved below before any overflow.
             let bind_at = data.len();
-            let table_at = bind_at + (tr::BIND_INFO_DWORDS as usize) * io.resources.len();
             if program.bindless {
-                let tables = io.resources.iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
-                data.resize(table_at + tr::IMAGE_TABLE_LEN as usize * tables, 0);
-                // The pair rows follow the mip block (`rdna::translate::pair_block_offset`).
-                if !io.pairs.is_empty() {
-                    data.resize(data.len().max(io.fixed_end), 0);
-                }
+                let bind_end = bind_at + tr::BIND_INFO_DWORDS as usize * io.resources.len();
+                let end = if io.table_layouts.is_empty() && io.pairs.is_empty() { bind_end } else { io.fixed_end.max(bind_end) };
+                data.resize(end, 0);
             }
             // The clip control dword (`Spec::clip_planes`): after the SGPR data, and after a bindless stage's blocks.
             if let Some(at) = io.clip_info {
@@ -4620,6 +4699,14 @@ impl DrawLane {
             }
             // The LOD feedback of a stage translated with it (`lodfeed`): the buffer's address and the samplers' LOD values; what the images bound below add.
             let lod_stage = put_lod_stage(io, if si == 0 { tr::Stage::Vertex } else { tr::Stage::Fragment }, program.bindless, &mut data, super::lodfeed::feed_address);
+            let fixed_dwords = data.len();
+            if program.bindless {
+                for (res, layout) in io.table_layouts.iter().enumerate().filter_map(|(res, layout)| layout.map(|layout| (res, layout))) {
+                    let len = io.table_extent_len(res)?;
+                    super::bindless::table_gate(len as u64)?;
+                    layout.reserve(&mut data, len);
+                }
+            }
             // A stage that reads its buffers by address has the zero page's address in the address block's header.
             if io.addressing.on {
                 let z = self.dev.zero_page()?;
@@ -4833,39 +4920,28 @@ impl DrawLane {
                         }
                     }
                     Item::ImageTable { res, .. } => {
-                        // The table block: the bindless index of each of the 64 entries. An entry with no view, or one that
+                        // An entry with no view, or one that
                         // is not the stored translation's kind of view, holds 0 (the null slot) and its reason: the
                         // shader's own refusal names it only when a lane selects it.
-                        // A table a shader wrote is filled by its jobs (below), over the count its words prove.
-                        // The table's row of the bind block: its entry count (a draw's table is the fixed part of the block alone).
-                        let row = bind_at + tr::BIND_INFO_DWORDS as usize * res;
-                        if let Some(g) = io.gpu_res.iter().find(|g| g.table && g.res == res) {
-                            if program.bindless {
-                                data[row + tr::TABLE_ROW_LEN as usize] = (g.words.len() / 8).min(tr::IMAGE_TABLE_LEN as usize) as u32;
-                            }
-                            continue;
-                        }
                         let entries = io.table(res)?;
-                        if program.bindless {
-                            data[row + tr::TABLE_ROW_LEN as usize] = entries.len().min(tr::IMAGE_TABLE_LEN as usize) as u32;
-                        }
-                        super::bindless::table_gate(entries.len().min(tr::IMAGE_TABLE_LEN as usize) as u64)?;
-                        let at_table = table_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
-                        let binding = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                        let layout = io.table_layout(res)?;
+                        let extent = io.table_extent(&data, res)?;
+                        let (binding, classed) = draw_table_binding(program, stage, res)?;
                         let mut failed: Vec<(u32, String, u64)> = Vec::new();
                         let mut known = Vec::new();
+                        let mut lod_overflow = false;
                         let array = io.image_uses_of(res).array_form;
-                        let lod_at = io.lod_info_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
-                        // (An entry past the table's first 64 has no info word of its own: a counted one is named.)
-                        if entries.iter().skip(tr::IMAGE_TABLE_LEN as usize).flatten().any(|t| (t.raw[5] >> 25) & 1 != 0) {
-                            super::lodfeed::taint(super::lodfeed::name::TABLE_OVERFLOW);
-                        }
-                        for (k, entry) in entries.iter().enumerate().take(tr::IMAGE_TABLE_LEN as usize) {
+                        for (k, entry) in entries.iter().enumerate() {
                             let Some(t) = entry else {
                                 failed.push((k as u32, "unusable_in_prepare".to_string(), 0));
                                 continue;
                             };
-                            put_lod_info(io, res, &t.raw, lod_at + k, &mut data, lod_stage)?;
+                            // LOD feedback keeps its separate fixed row. Its existing overflow diagnostic is independent of sampling.
+                            if k < super::bindless::TABLE_FIXED {
+                                put_lod_info(io, res, &t.raw, layout.lod_info + k, &mut data, lod_stage)?;
+                            } else {
+                                lod_overflow |= (t.raw[5] >> 25) & 1 != 0;
+                            }
                             if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &t.raw, io.image_uses_of(res).reach) {
                                 failed.push((k as u32, name.to_string(), t.base));
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, array)) {
@@ -4878,8 +4954,11 @@ impl DrawLane {
                                 failed.push((k as u32, group.table_failed.iter().find(|(k, _)| *k == t.raw).map_or("texture_unresolved", |f| f.1).to_string(), t.base));
                             }
                         }
-                        let (indices, slot_failed) = super::bindless::table_block(binding, &known)?;
-                        data[at_table..at_table + indices.len()].copy_from_slice(&indices);
+                        if lod_overflow {
+                            super::lodfeed::taint(super::lodfeed::name::TABLE_OVERFLOW);
+                        }
+                        let (indices, slot_failed) = self.dev.image_table_slots(binding, classed, &known)?;
+                        layout.entries(extent).write(&mut data, &indices);
                         failed.extend(slot_failed);
                         if !failed.is_empty() || entries.len() < tr::IMAGE_TABLE_LEN as usize {
                             if let Some(notes) = &cx.notes {
@@ -4911,23 +4990,30 @@ impl DrawLane {
                         let mut slot_of = |key: PairKey| -> Result<u32, &'static str> {
                             let (_, u) = uses.iter().find(|(m, _)| *m == key).ok_or(refusal::BINDING_MISMATCH)?;
                             let (_, smp) = group.samplers.iter().find(|(k, _)| *k == ((words, *u), compare)).ok_or(refusal::BINDING_MISMATCH)?;
-                            bindless_index(program, stage, p.smp, Bound::Sampler(*smp, super::bindless::Key::ssharp_perf(&words, compare, key.0, u.perf_mod)), None)
+                            let key = super::bindless::Key::ssharp_perf(&words, compare, key.0, u.perf_mod);
+                            if p.table {
+                                let binding = bindless_binding_of(&program.bindless_slots, stage, p.smp, None).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                                self.dev.table_sampler_slot(binding, *smp, key)
+                            } else {
+                                bindless_index(program, stage, p.smp, Bound::Sampler(*smp, key), None)
+                            }
                         };
                         // The sampler object of one image: its border mapping and the perf_mod of its own T# (`pair_uses`).
                         let key_of = |t: Option<&[u32; 8]>| -> Result<PairKey, &'static str> {
                             Ok((io.border_for(p.smp, t)?, crate::gpu::native_pass::rres_sampler::perf_mod_of_use(words, t)))
                         };
                         if p.table {
-                            let at = p.at + kind * tr::IMAGE_TABLE_LEN as usize;
+                            let extent = io.table_extent(&data, p.img)?;
+                            let row = extent.column(p.at + kind * super::bindless::TABLE_FIXED, p.over_column + kind);
                             let null = (None, match io.resources.get(p.img) {
                                 Some(Resolved::ImageTable(entries)) => io.null_perf(p.smp, entries),
                                 _ => None,
                             });
                             let none = slot_of(null)?;
-                            data.get_mut(at..at + tr::IMAGE_TABLE_LEN as usize).ok_or(refusal::BINDING_MISMATCH)?.fill(none);
+                            row.fill(&mut data, extent.len, none);
                             if let Some(Resolved::ImageTable(entries)) = io.resources.get(p.img) {
                                 let mut known: Vec<(PairKey, u32)> = vec![(null, none)];
-                                for (k, entry) in entries.iter().enumerate().take(tr::IMAGE_TABLE_LEN as usize) {
+                                for (k, entry) in entries.iter().enumerate() {
                                     let Some(t) = entry else { continue };
                                     let key = key_of(Some(&t.raw))?;
                                     let slot = match known.iter().find(|(m, _)| *m == key) {
@@ -4938,7 +5024,7 @@ impl DrawLane {
                                             s
                                         }
                                     };
-                                    data[at + k] = slot;
+                                    data[row.at(k)] = slot;
                                 }
                             }
                         } else {
@@ -4959,10 +5045,9 @@ impl DrawLane {
                     return Err(resolve::refusal::NOT_BINDLESS);
                 }
                 if g.table {
-                    // The draw declared a fixed table row. Jobs write only the entries that row declares to the shader.
-                    let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
-                    let at_table = (table_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..g.res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count()) as u32;
-                    stage_jobs.extend(draw_table_jobs(&g.words, at_table, expect));
+                    let (expect, classed) = draw_table_binding(program, stage, g.res)?;
+                    let row = io.table_layout(g.res)?.entries(io.table_extent(&data, g.res)?);
+                    stage_jobs.extend(draw_table_jobs(&g.words, row, expect, classed.is_some()));
                     continue;
                 }
                 let out = (bind_at + tr::BIND_INFO_DWORDS as usize * g.res) as u32;
@@ -4979,7 +5064,12 @@ impl DrawLane {
                         match io.resources.get(p.img) {
                             Some(Resolved::Image(t)) if p.plain => stage_jobs.push(Job::sampler_mapped(g.words.clone(), p.at as u32, expect, Some(&t.raw))),
                             Some(Resolved::ImageTable(entries)) if p.plain => {
-                                stage_jobs.extend(resolve::sampler_table_jobs(&g.words, expect, (0..tr::IMAGE_TABLE_LEN as usize).map(|k| ((p.at + k) as u32, entries.get(k).and_then(|e| e.as_ref()).map(|t| &t.raw)))));
+                                if io.gpu_res.iter().any(|r| r.table && r.res == p.img) {
+                                    return Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED);
+                                }
+                                let extent = io.table_extent(&data, p.img)?;
+                                let row = extent.column(p.at, p.over_column);
+                                stage_jobs.extend(resolve::sampler_table_jobs(&g.words, expect, (0..extent.len.max(super::bindless::TABLE_FIXED)).map(|k| (row.at(k) as u32, entries.get(k).and_then(|e| e.as_ref()).map(|t| &t.raw)))));
                             }
                             Some(Resolved::Image(_) | Resolved::ImageTable(_)) => {}
                             _ => return Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
@@ -5020,8 +5110,9 @@ impl DrawLane {
                 });
             }
             if let Some((binding, uniform)) = sgpr_item {
-                // The stored translation declared a uniform block only where the block with its bind block fit one.
-                if program.bindless && uniform && data.len() as u32 > tr::SGPR_UBO_MAX_DWORDS {
+                // Keep the fixed-form check. Table overflow is read through the bindless stage's device address,
+                // so the plain translation's uniform limit does not constrain those extra dwords.
+                if program.bindless && uniform && fixed_dwords as u32 > tr::SGPR_UBO_MAX_DWORDS {
                     return Err(refusal::BINDLESS_SGPR_FORM);
                 }
                 let align = if uniform { self.dev.min_uniform_alignment() } else { self.dev.min_storage_alignment() };
@@ -5905,9 +5996,19 @@ fn put_lod_info(io: &StageIo, res: usize, raw: &[u32; 8], at: usize, data: &mut 
     Ok(())
 }
 
-/// Jobs for the fixed table row counted by `TABLE_ROW_LEN`. Excess entries belong to no row of this draw.
-fn draw_table_jobs(words: &[resolve::Src], at: u32, binding: u32) -> impl Iterator<Item = Job> + '_ {
-    words.chunks_exact(8).zip(at..at + tr::IMAGE_TABLE_LEN).map(move |(entry, out)| Job::table_entry(entry.to_vec(), out, binding))
+fn draw_table_entry_count(g: &GpuRes) -> Result<usize, &'static str> {
+    if g.words.len() % 8 != 0 {
+        return Err(refusal::BINDING_MISMATCH);
+    }
+    Ok(g.words.len() / 8)
+}
+
+/// Each T# has a resolver destination in the same row the shader reads.
+fn draw_table_jobs(words: &[resolve::Src], row: super::bindless::TableRow, binding: u32, classed: bool) -> impl Iterator<Item = Job> + '_ {
+    words.chunks_exact(8).enumerate().map(move |(k, entry)| {
+        let out = row.at(k) as u32;
+        if classed { Job::table_entry_classed(entry.to_vec(), out, binding) } else { Job::table_entry(entry.to_vec(), out, binding) }
+    })
 }
 
 /// A stage translated with the LOD feedback (`Spec::lod_stats`), as a draw gives it its data (`lodfeed`): the feedback buffer's address, the LOD

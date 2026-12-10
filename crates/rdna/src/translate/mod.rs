@@ -1880,9 +1880,9 @@ pub fn table_block_offset(plan: &Plan) -> u32 {
     bind_info_offset(plan) + BIND_INFO_DWORDS * plan.resources.len() as u32
 }
 
-/// Total dwords of the fixed part of the SGPR data buffer of a bindless translation: the block `sgpr_data_dwords` counts, the bind
-/// block, the table block and the mip block. A table of more than [`IMAGE_TABLE_LEN`] entries has the rest of its entries after
-/// these dwords (the command's block is as long as its tables need; [`TABLE_ROW_OVERFLOW`]).
+/// Total dwords of the fixed part of the SGPR data buffer of a bindless translation: the block `sgpr_data_dwords` counts, the bind,
+/// table, mip and sampler pair blocks. A table of more than [`IMAGE_TABLE_LEN`] entries has the rest after all fixed data of the
+/// command, including any stage control or LOD feedback words. [`TABLE_ROW_OVERFLOW`] holds the resulting absolute dword offset.
 pub fn sgpr_data_dwords_bindless(plan: &Plan) -> u32 {
     pair_block_offset(plan) + pair_block_dwords(plan)
 }
@@ -10524,15 +10524,11 @@ mod tests {
         assert_eq!(calls(false, true, false), Err("layout_fixed_unsupported:buffer_descriptor".to_string()));
     }
 
-    /// Rows proof-0160 and proof-0161: an image table (an `ImageTable` resource: `s_load_dwordx8` at a run-time offset) in the fixed layout names a
-    /// lane whose index is at or past `IMAGE_TABLE_LEN` (`CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE`: one compare and a branch per access) and a lane
-    /// whose entry holds the null slot (`CODE_IMAGE_TABLE_ENTRY`): the module has calls of the refusal function that the plain layout's has not.
-    #[test]
-    fn an_image_table_in_the_fixed_layout_names_an_index_past_the_table_and_an_empty_entry() {
+    fn table_load_code() -> [u32; 10] {
         use crate::tables::{MIMG, MUBUF, SOP2};
         // s_and_b32 s2, s2, 3; s_lshl_b32 s2, s2, 5; s_load_dwordx8 s[8:15], s[0:1], s2; s_waitcnt; image_load v[4:7], v[0:2], s[8:15];
         // buffer_store_dwordx4 v[4:7], v0, s[4:7]; s_endpgm.
-        let words = [
+        [
             (0b10 << 30) | (r3_op(SOP2, "s_and_b32") << 23) | (2 << 16) | ((128 + 3) << 8) | 2,
             (0b10 << 30) | (r3_op(SOP2, "s_lshl_b32") << 23) | (2 << 16) | ((128 + 5) << 8) | 2,
             0xf40c_0200,
@@ -10543,8 +10539,14 @@ mod tests {
             (0x38 << 26) | (r3_op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
             4 << 8 | 1 << 16 | 0x80 << 24,
             0xBF81_0000,
-        ];
-        let code = crate::decode_program(&words).unwrap();
+        ]
+    }
+
+    /// Rows proof-0160 and proof-0161: a bindless image table names both an index outside the table's declared count
+    /// (`CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE`) and an entry that holds the null slot (`CODE_IMAGE_TABLE_ENTRY`).
+    #[test]
+    fn an_image_table_in_the_fixed_layout_names_an_index_past_the_table_and_an_empty_entry() {
+        let code = crate::decode_program(&table_load_code()).unwrap();
         let plan = crate::analysis::analyze_opts(&code, 8, 0, false);
         assert_eq!(plan.resources.iter().map(|r| r.kind).collect::<Vec<_>>(), vec![ResKind::Global, ResKind::ImageTable, ResKind::Buffer]);
         let make = |bindless: bool| {
@@ -10560,6 +10562,58 @@ mod tests {
         // (The plain layout has no ring: its module, where it is made, has no call of the refusal function.)
         if let Ok(plain) = make(false) {
             assert_eq!(r3_count(&plain.spirv, 57), 0);
+        }
+    }
+
+    #[test]
+    fn graphics_image_tables_load_from_the_declared_extent_and_overflow_address() {
+        use rspirv::spirv::Op;
+        let code = crate::decode_program(&table_load_code()).unwrap();
+        let plan = crate::analysis::analyze_opts(&code, 8, 0, false);
+        let res = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
+        let row = bind_info_offset(&plan) + BIND_INFO_DWORDS * res as u32;
+        let fixed = table_block_offset(&plan) + IMAGE_TABLE_LEN * table_slot(&plan, res);
+        for stage in [Stage::Vertex, Stage::Fragment, Stage::Compute] {
+            for class in [NumClass::Float, NumClass::Any] {
+                let mut spec = cs_spec([64, 1, 1]);
+                spec.stage = stage;
+                spec.user_sgprs = 8;
+                spec.bindless = true;
+                spec.addresses = true;
+                spec.resources = vec![ResSpec::Global, ResSpec::Image { dim: ImageDim::D2, class, depth: false }, ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+                let out = translate(&code, &plan, &spec).unwrap();
+                let module = rspirv::dr::load_words(&out.spirv).unwrap();
+                let insts: Vec<_> = module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).collect();
+                let defs: HashMap<_, _> = module.types_global_values.iter().chain(insts.iter().copied()).filter_map(|i| Some((i.result_id?, i))).collect();
+                let args = |id, op| defs.get(&id).filter(|i| i.class.opcode == op).map(|i| i.operands.as_slice());
+                let id = |ins: &[Operand], n: usize| ins[n].unwrap_id_ref();
+                let constant = |w| args(w, Op::Constant).and_then(|a| match a { [Operand::LiteralBit32(v)] => Some(*v), _ => None });
+                // Physical SGPR loads address base + 4 * index. Recover the dword index from the emitted load.
+                let load_at = |w| -> Option<Word> {
+                    let load = args(w, Op::Load)?;
+                    let ptr = args(id(load, 0), Op::ConvertUToPtr)?;
+                    let addr = args(id(ptr, 0), Op::IAdd)?;
+                    let bytes = args(id(addr, 1), Op::ShiftLeftLogical)?;
+                    let index = args(id(bytes, 0), Op::UConvert)?;
+                    Some(id(index, 0))
+                };
+                let uses_overflow = |w| -> Option<()> {
+                    let select = args(load_at(w)?, Op::Select)?;
+                    let in_fixed = args(id(select, 0), Op::ULessThan)?;
+                    let safe = id(in_fixed, 0);
+                    let checked = args(safe, Op::Select)?;
+                    let in_range = args(id(checked, 0), Op::ULessThan)?;
+                    let near = args(id(select, 1), Op::IAdd)?;
+                    let far = args(id(select, 2), Op::IAdd)?;
+                    let past = args(id(far, 1), Op::ISub)?;
+                    (constant(id(in_fixed, 1)) == Some(IMAGE_TABLE_LEN)
+                        && load_at(id(in_range, 1)).and_then(constant) == Some(row + TABLE_ROW_LEN)
+                        && constant(id(near, 0)) == Some(fixed) && id(near, 1) == safe
+                        && load_at(id(far, 0)).and_then(constant) == Some(row + TABLE_ROW_OVERFLOW)
+                        && id(past, 0) == safe && constant(id(past, 1)) == Some(IMAGE_TABLE_LEN)).then_some(())
+                };
+                assert!(insts.iter().filter_map(|i| i.result_id).any(|w| uses_overflow(w).is_some()), "{stage:?} {class:?}");
+            }
         }
     }
 }

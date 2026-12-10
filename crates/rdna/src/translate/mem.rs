@@ -5179,7 +5179,7 @@ fn table_index(tr: &mut T, ins: &Inst, pc: u32) -> R<Word> {
 }
 
 /// The bindless index the image table entry a lane selects holds (`Spec::bindless`; the table block, one dword per
-/// entry). An index of [`super::IMAGE_TABLE_LEN`] or more, or an entry of 0 (the CPU found no usable view for it),
+/// entry). An index at or past the table's declared count, or an entry of 0 (the binder found no usable view for it),
 /// gives slot 0, the null slot, and the lane appends a HOLE to the GPU refusal ring (`image_table_index_out_of_range`,
 /// `image_table_entry`): never another entry's slot, never an index past the array. Vulkan, "Descriptor Set
 /// Binding" (descriptor array indexing): an index at or past an array's size is undefined, and robustness2's

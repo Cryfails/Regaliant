@@ -2827,25 +2827,27 @@ mod seam_consumer {
     /// a row with its count and nothing else.
     #[test]
     fn a_table_of_more_than_the_fixed_length_has_its_rest_after_the_fixed_part_of_the_block() {
+        use crate::gpu::native_frame::bindless::TableLayout;
         let words = table_program();
         let insts = rdna::decode_program(&words).unwrap();
         let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
         let fixed = rdna::translate::sgpr_data_dwords_bindless(&plan) as usize;
         let row = rdna::translate::bind_info_offset(&plan) as usize + rdna::translate::BIND_INFO_DWORDS as usize;
-        let n_fixed = rdna::translate::IMAGE_TABLE_LEN;
+        let n_fixed = rdna::translate::IMAGE_TABLE_LEN as usize;
         let mut block = vec![0u32; fixed.next_multiple_of(4)];
         let len = block.len();
-        assert_eq!(table_rows(&mut block, &plan, 1, 8), 0);
+        let layout = TableLayout::of(&plan, &[], 1);
+        layout.reserve(&mut block, 8);
         assert_eq!((block[row + rdna::translate::TABLE_ROW_OVERFLOW as usize], block[row + rdna::translate::TABLE_ROW_LEN as usize]), (0, 8));
         assert_eq!(block.len(), len, "a table of up to the fixed length adds nothing");
-        assert_eq!(table_rows(&mut block, &plan, 1, 100), len as u32);
+        let entries = layout.entries(layout.reserve(&mut block, 100));
         assert_eq!((block[row + rdna::translate::TABLE_ROW_OVERFLOW as usize], block[row + rdna::translate::TABLE_ROW_LEN as usize]), (len as u32, 100));
-        assert_eq!(block.len(), len + 100 - n_fixed as usize);
-        let at = rdna::translate::table_block_offset(&plan);
-        assert_eq!(table_entry_at(at, len as u32, 0), at);
-        assert_eq!(table_entry_at(at, len as u32, n_fixed - 1), at + n_fixed - 1);
-        assert_eq!(table_entry_at(at, len as u32, n_fixed), len as u32);
-        assert_eq!(table_entry_at(at, len as u32, 99), len as u32 + 99 - n_fixed);
+        assert_eq!(block.len(), len + 100 - n_fixed);
+        let at = rdna::translate::table_block_offset(&plan) as usize;
+        assert_eq!(entries.at(0), at);
+        assert_eq!(entries.at(n_fixed - 1), at + n_fixed - 1);
+        assert_eq!(entries.at(n_fixed), len);
+        assert_eq!(entries.at(99), len + 99 - n_fixed);
         // The most a table has is the most a block holds; more is refused by name.
         assert_eq!(table_entries(true, false, Some(32 * u64::from(rdna::translate::IMAGE_TABLE_MAX))), Ok(u64::from(rdna::translate::IMAGE_TABLE_MAX)));
         assert_eq!(table_entries(true, false, Some(32 * (u64::from(rdna::translate::IMAGE_TABLE_MAX) + 1))), Err(refusal::IMAGE_TABLE_OVER));

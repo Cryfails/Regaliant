@@ -21,7 +21,7 @@
 #[cfg(feature = "loop-watchdog")]
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::effects::Host;
-use super::bindless::{Key, Purpose};
+use super::bindless::{Key, Purpose, TableExtent, TableLayout, TableRow};
 use super::guest::{Addr, Guest, Val, Why, covered};
 use super::issue::arena::DeviceRuns;
 use super::resolve::{Chain, Job, Src};
@@ -1969,7 +1969,7 @@ enum Bound {
     Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool, perf_mod: Option<u8> },
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
-    Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]>, over: u32 },
+    Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]> },
 }
 
 /// How an image table's entries are had: read by the CPU (every word of them in the save, or written by a command the CPU has the
@@ -2137,47 +2137,18 @@ pub fn plain_image_fit(slot: ResSpec, have: ResSpec, facts: Option<&rdna::transl
     }
 }
 
-/// Where entry `k` of an image table is in the command's block: in the table's fixed part from `at` (its first `IMAGE_TABLE_LEN`
-/// entries) or from `over` on (the rest: `table_rows`).
-pub(super) fn table_entry_at(at: u32, over: u32, k: u32) -> u32 {
-    if k < tr::IMAGE_TABLE_LEN { at + k } else { over + (k - tr::IMAGE_TABLE_LEN) }
-}
-
-/// The row of image table resource `res` in the bind block (`tr::TABLE_ROW_LEN`, `tr::TABLE_ROW_OVERFLOW`): the table's `n` entries,
-/// and where its entries past `IMAGE_TABLE_LEN` are, which the block is lengthened by (they go after everything the block has).
-/// Returns that place (0 for a table of no such entries). Cost: nothing for a table of up to `IMAGE_TABLE_LEN` entries, and one
-/// dword of the block for each entry past them.
-pub(super) fn table_rows(block: &mut Vec<u32>, plan: &Plan, res: usize, n: usize) -> u32 {
-    let row = tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * res;
-    let over = if n > tr::IMAGE_TABLE_LEN as usize {
-        let at = block.len();
-        // Column 0 holds the table's entries, then two columns for each sampler pair on the table (`tr::table_pair_over_column`).
-        let columns = tr::table_over_columns(&tr::sampler_pairs(plan), res) as usize;
-        block.resize(at + (n - tr::IMAGE_TABLE_LEN as usize) * columns, 0);
-        at as u32
-    } else {
-        0
-    };
-    block[row + tr::TABLE_ROW_OVERFLOW as usize] = over;
-    block[row + tr::TABLE_ROW_LEN as usize] = n as u32;
-    over
-}
-
 /// The jobs of a device-resolved image table: one per entry, each writing the bindless index of its T# into its entry of the
 /// command's table block (`bindless::table_block` writes the entries the CPU knows). An entry the device cannot have is the null
 /// slot and no hole (`Job::table_entry`): the shader's own refusal names the entry when a lane selects it.
-fn table_jobs(plan: &Plan, res: usize, binding: u32, spec: ResSpec, over: u32, entries: Vec<[Src; 8]>) -> Vec<Job> {
-    let at = tr::table_block_offset(plan) + tr::IMAGE_TABLE_LEN * tr::table_slot(plan, res);
+fn table_jobs(row: TableRow, binding: u32, spec: ResSpec, entries: Vec<[Src; 8]>) -> impl Iterator<Item = Job> {
     let classed = matches!(spec, ResSpec::Image { class: NumClass::Any, .. });
     entries
         .into_iter()
         .enumerate()
-        .map(|(k, w)| {
-            let k = k as u32;
-            let out = table_entry_at(at, over, k);
+        .map(move |(k, w)| {
+            let out = row.at(k) as u32;
             if classed { Job::table_entry_classed(w.to_vec(), out, binding) } else { Job::table_entry(w.to_vec(), out, binding) }
         })
-        .collect()
 }
 
 /// The mip block row of one storage image bound per level (`rdna::translate::mip_block_offset`): the bindless index of the storage view
@@ -2837,6 +2808,7 @@ impl SeamCompute {
             return Err(Why::new(refusal::PLAN_DIFFERS_STORE));
         }
         let bindless = prog.object.bindless;
+        let pairs = if bindless { tr::sampler_pairs(plan) } else { Vec::new() };
         // The LOD feedback (`lodfeed`): a program stored with it counts the explicit-LOD samples of the counted T# it reads, into the frame's
         // feedback buffer; one stored without it is named for each counted T# (`FORM_NOT_FIXED`). Nothing more for a program of neither.
         let lod_feed = if prog.object.lod_stats && bindless { Some(self.gpu.lod_feed()) } else { None };
@@ -3012,13 +2984,12 @@ impl SeamCompute {
                         // its image's view needs: the job is made with the image's T# below (`Job::sampler_mapped`; for an image table one job for
                         // each entry), and an image whose T# the device reads gives none (`sampler_border_map_gpu_resolved`).
                         if res.kind == ResKind::Sampler && bindless {
-                            let pairs = tr::sampler_pairs(plan);
                             for (pk, &(img, _)) in pairs.iter().enumerate().filter(|(_, p)| p.1 == i) {
                                 gpu_pair_jobs.push((jobs.len(), i, img, pk));
                                 jobs.push(Job::sampler(gpu_words.clone(), tr::pair_row_offset(plan, &pairs, pk), slot.binding));
                             }
                         }
-                        if res.kind == ResKind::Sampler && !(bindless && tr::sampler_pairs(plan).iter().any(|p| p.1 == i)) {
+                        if res.kind == ResKind::Sampler && !pairs.iter().any(|p| p.1 == i) {
                             gpu_bind_jobs.push((jobs.len(), i));
                         }
                         jobs.push(match (res.kind, res.written) {
@@ -3034,7 +3005,11 @@ impl SeamCompute {
                             return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, first));
                         }
                         match read_table(&guest, res, &user, code_base, false)? {
-                            TableRead::Device(entries) => jobs.extend(table_jobs(plan, i, slot.binding, slot.spec, table_rows(&mut block, plan, i, entries.len()), entries)),
+                            TableRead::Device(entries) => {
+                                let layout = TableLayout::of(plan, &pairs, i);
+                                let extent = layout.reserve(&mut block, entries.len());
+                                jobs.extend(table_jobs(layout.entries(extent), slot.binding, slot.spec, entries));
+                            }
                             TableRead::Cpu(..) => return Err(Why::at(super::resolve::refusal::REFUSED, first)),
                         }
                     }
@@ -3331,6 +3306,7 @@ impl SeamCompute {
                     }
                 }
                 ResKind::ImageTable => {
+                    let layout = TableLayout::of(plan, &pairs, i);
                     // The entries of the table, each a view of the table's one kind (the stored program's spec) or the null
                     // slot with its reason: the shader's own refusal names an entry only when a lane selects it.
                     let (read, unread) = match read_table(&guest, res, &user, code_base, false)? {
@@ -3341,7 +3317,8 @@ impl SeamCompute {
                                 return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, at.packet));
                             }
                             super::lodfeed::compute_gpu_resolved(false, &analysed.lod_forms.get(i).copied().unwrap_or_default(), &lod, &mut |why| self.gpu.lod_note(why, lod_at));
-                            jobs.extend(table_jobs(plan, i, slot.binding, slot.spec, table_rows(&mut block, plan, i, entries.len()), entries));
+                            let extent = layout.reserve(&mut block, entries.len());
+                            jobs.extend(table_jobs(layout.entries(extent), slot.binding, slot.spec, entries));
                             continue;
                         }
                     };
@@ -3351,7 +3328,7 @@ impl SeamCompute {
                     let mut entries = Vec::new();
                     let mut failed: Vec<(u32, String, u64)> = Vec::new();
                     let table_form = analysed.lod_forms.get(i).copied().unwrap_or_default();
-                    let table_lod_at = tr::lod_info_offset(plan) as usize + tr::IMAGE_TABLE_LEN as usize * tr::table_slot(plan, i) as usize;
+                    let table_lod_at = layout.lod_info;
                     for (k, entry) in read.iter().enumerate() {
                         let k = k as u32;
                         let Some(t) = entry else {
@@ -3390,15 +3367,13 @@ impl SeamCompute {
                         by_class
                     });
                     // The table of a program with a descriptor set of its own is the set's array of `IMAGE_TABLE_LEN` elements; the fixed layout's
-                    // is as long as the table (`table_rows`).
-                    let over = if bindless {
-                        table_rows(&mut block, plan, i, read.len())
+                    // is as long as the table (`TableLayout::reserve`).
+                    if bindless {
+                        layout.reserve(&mut block, read.len());
                     } else if read.len() > tr::IMAGE_TABLE_LEN as usize {
                         return Err(Why::at(refusal::IMAGE_TABLE_OVER, at.packet));
-                    } else {
-                        0
-                    };
-                    bound.push(Bound::Table { res: i, binding: slot.binding, spec: slot.spec, entries, failed, len: read.len() as u32, classed, over });
+                    }
+                    bound.push(Bound::Table { res: i, binding: slot.binding, spec: slot.spec, entries, failed, len: read.len() as u32, classed });
                 }
             }
         }
@@ -3410,7 +3385,6 @@ impl SeamCompute {
         // (`rdna::translate::sampler_pairs`). One S# resource with one image resource has its bind row's sampler made with that image's
         // mapping; a pair's row holds the sampler of its own image (an image table: of each entry's T#). A use whose T# the device
         // reads is a mapping nothing here can choose: the named refusal when the S# border is opaque black.
-        let pairs = if bindless { tr::sampler_pairs(plan) } else { Vec::new() };
         let mut pair_samplers: Vec<(u32, vk::Sampler, Key)> = Vec::new();
         let mut pair_fills: Vec<(usize, usize)> = Vec::new();
         {
@@ -3431,11 +3405,10 @@ impl SeamCompute {
                         return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet));
                     };
                     let trow = tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * img;
-                    let (n, over) = (block[trow + tr::TABLE_ROW_LEN as usize] as usize, block[trow + tr::TABLE_ROW_OVERFLOW as usize] as usize);
-                    let col = tr::table_pair_over_column(&pairs, pk, false) as usize;
-                    let at_of = |e: usize| if e < tr::IMAGE_TABLE_LEN as usize { row + e } else { over + col * (n - tr::IMAGE_TABLE_LEN as usize) + (e - tr::IMAGE_TABLE_LEN as usize) };
+                    let extent = TableExtent::read(&block, trow);
+                    let row = extent.column(row, tr::table_pair_over_column(&pairs, pk, false) as usize);
                     // The first entry's job takes the pair row's place, the rest follow.
-                    let mut made = super::resolve::sampler_table_jobs(&words, binding, (0..n).map(|e| (at_of(e) as u32, entries.iter().find(|(x, _, _)| *x as usize == e).map(|(_, t, _)| t)))).into_iter();
+                    let mut made = super::resolve::sampler_table_jobs(&words, binding, (0..extent.len).map(|e| (row.at(e) as u32, entries.iter().find(|(x, _, _)| *x as usize == e).map(|(_, t, _)| t)))).into_iter();
                     if let Some(first) = made.next() {
                         jobs[ji] = first;
                         jobs.extend(made);
@@ -3533,9 +3506,8 @@ impl SeamCompute {
                         // One dword for each entry of the table: the unmapped sampler for an entry with no T# (its image is the null slot),
                         // the entry's own mapping otherwise. A table the device resolves has no T# the CPU knows: the border must need none.
                         let trow = tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * img;
-                        let (n, over) = (block[trow + tr::TABLE_ROW_LEN as usize] as usize, block[trow + tr::TABLE_ROW_OVERFLOW as usize] as usize);
-                        let col = tr::table_pair_over_column(&pairs, pk, compare) as usize;
-                        let at_of = |e: usize| if e < tr::IMAGE_TABLE_LEN as usize { row + e } else { over + col * (n - tr::IMAGE_TABLE_LEN as usize) + (e - tr::IMAGE_TABLE_LEN as usize) };
+                        let extent = TableExtent::read(&block, trow);
+                        let row = extent.column(row, tr::table_pair_over_column(&pairs, pk, compare) as usize);
                         let entries = bound.iter().find_map(|b| match b {
                             Bound::Table { res: r, entries, .. } if *r == img => Some(entries),
                             _ => None,
@@ -3544,14 +3516,14 @@ impl SeamCompute {
                         // (The null slot's image is read by nothing a bias scales: it takes the perf_mod of the table's first entry, as the draw's.)
                         let none_perf = entries.and_then(|e| e.first()).and_then(|(_, t, _)| perf_of(Some(t)));
                         let none = sampler_for(&mut *cx.images, (none_map, none_perf), &mut pair_samplers)?;
-                        for e in 0..n {
-                            pair_fills.push((at_of(e), none));
+                        for e in 0..extent.len {
+                            pair_fills.push((row.at(e), none));
                         }
                         for (e, t, _) in entries.into_iter().flatten() {
                             let key = (unresolved(Some(*t))?, perf_of(Some(t)));
                             if key != (none_map, none_perf) {
                                 let s = sampler_for(&mut *cx.images, key, &mut pair_samplers)?;
-                                pair_fills.push((at_of(*e as usize), s));
+                                pair_fills.push((row.at(*e as usize), s));
                             }
                         }
                     } else {
@@ -3704,8 +3676,8 @@ impl SeamCompute {
                         // The comparing form's index is the bind row's second dword (`Translator::sampler_value`).
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res + usize::from(*compare)] = slot.index;
                     }
-                    Bound::Table { res, binding, entries, failed, len, classed, over, .. } => {
-                        let at_table = tr::table_block_offset(plan) as usize + tr::IMAGE_TABLE_LEN as usize * tr::table_slot(plan, *res) as usize;
+                    Bound::Table { res, binding, entries, failed, len, classed, .. } => {
+                        let layout = TableLayout::of(plan, &pairs, *res);
                         let mut failed = failed.clone();
                         let known: Vec<super::bindless::TableEntry> = entries
                             .iter()
@@ -3718,9 +3690,7 @@ impl SeamCompute {
                             Some(by_class) => super::bindless::table_block_classed(by_class, &known, &mut |view, layout, binding, key| self.gpu.slot_sampled(view, layout, binding, key)),
                             None => super::bindless::table_block_with(*binding, &known, &mut |view, layout, binding, key| self.gpu.slot_sampled(view, layout, binding, key)),
                         };
-                        let fixed = indices.len().min(tr::IMAGE_TABLE_LEN as usize);
-                        block[at_table..at_table + fixed].copy_from_slice(&indices[..fixed]);
-                        block[*over as usize..*over as usize + indices.len() - fixed].copy_from_slice(&indices[fixed..]);
+                        layout.entries(TableExtent::read(&block, layout.bind)).write(&mut block, &indices);
                         failed.extend(slot_failed);
                         if !failed.is_empty() || *len < tr::IMAGE_TABLE_LEN {
                             if let Some(notes) = &cx.notes {

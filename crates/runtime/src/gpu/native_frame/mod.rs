@@ -418,14 +418,22 @@ pub mod name {
     /// A WAIT_REG_MEM whose memory-space field (control bits 5:4) is neither register (0) nor memory (1): the packet is not
     /// carried out and the walk goes on. The values 2 and 3 are not defined by a source the port holds.
     pub const WAIT_SPACE_UNKNOWN: &str = "wait_space_unknown";
-    /// A WAIT_REG_MEM whose operation field (control bits 7:6) is 1, write, wait, write register (`wr_wait_wr_reg`, defined by
-    /// AMD's PM4 headers for the prefetch parser and the compute engine only, with register addresses in dwords 2 and 3):
-    /// the register writes are not carried out because no source the port holds says what is written and when, and a
-    /// memory-space wait cannot carry the operation at all. The packet is refused and the walk goes on.
-    pub const WAIT_OP_WRITE_REG: &str = "wait_op_write_reg";
-    /// A WAIT_REG_MEM whose operation field is 2 (`wait_reg_mem_cond`, defined for the micro engine only): no source the
-    /// port holds says what the conditional form does. The packet is refused and the walk goes on.
-    pub const WAIT_OP_COND: &str = "wait_op_cond";
+    /// A WAIT_REG_MEM whose operation field (control bits 7:6) is 1 (`wr_wait_wr_reg`, PAL: prefetch parser and compute engine; Linux
+    /// `gfx_v10_0_ring_emit_reg_write_reg_wait`) in memory space: dwords 2 and 3 are register addresses, so no memory-space form has a layout. The
+    /// packet is refused and the walk goes on. (The register form is carried out: `wait_op_write_reg_as_write_wait`.)
+    pub const WAIT_OP_WRITE_REG_MEMORY_SPACE: &str = "wait_op_write_reg_memory_space";
+    /// Operation 1 on the graphics ring with engine select 0 (the micro engine): PAL's `ME_WAIT_REG_MEM_operation_enum` has no operation 1 (only the
+    /// prefetch parser and the compute engine define it). Refused, the walk goes on.
+    pub const WAIT_OP_WRITE_REG_NOT_PFP_MEC: &str = "wait_op_write_reg_not_pfp_mec";
+    /// Operation 1 in a 64-bit packet whose reference has bits above 31: the reference is written to a 32-bit register, so there is no value to write.
+    pub const WAIT_OP_WRITE_REG_WIDE_REFERENCE: &str = "wait_op_write_reg_wide_reference";
+    /// Operation 1, register space: the reference was written to `reg_write_addr1` and the wait ran on `reg_write_addr2` (a count, not a refusal).
+    pub const WAIT_OP_WRITE_REG_AS_WRITE_WAIT: &str = "wait_op_write_reg_as_write_wait";
+    /// Operation 2 (`wait_reg_mem_cond`) outside the micro engine (a compute queue, or engine select 1 or above): PAL's `MEC_` and `PFP_` operation enums
+    /// do not define it. Refused, the walk goes on.
+    pub const WAIT_OP_COND_NOT_ME: &str = "wait_op_cond_not_me";
+    /// Operation 2 on the micro engine: PAL gives it the layout of operation 0, so it ran as that wait (a count, not a refusal).
+    pub const WAIT_OP_COND_AS_WAIT: &str = "wait_op_cond_as_wait";
     /// A WAIT_REG_MEM whose engine field (control bits 9:8) is not defined for the queue: 2 and 3 are defined by no engine,
     /// 1 (prefetch parser) is defined for the graphics ring only. The packet is refused and the walk goes on.
     pub const WAIT_ENGINE_UNKNOWN: &str = "wait_engine_unknown";
@@ -482,9 +490,18 @@ pub mod name {
     pub const OCCLUSION_COUNTER_NOT_MEASURED: &str = "occlusion_counter_not_measured";
     /// A WRITE_DATA or COPY_DATA whose engine_sel is neither 0 (micro engine) nor 1 (prefetch parser). The detail is the opcode.
     pub const CP_ENGINE_SEL_UNDEFINED: &str = "cp_engine_sel_undefined";
-    /// A DMA_DATA with src_indirect (dword 1 bit 1) or dst_indirect (bit 2): PAL defines the bits and nothing the port holds says what an
-    /// indirect address does; the packet is not carried out.
-    pub const DMA_DATA_INDIRECT_UNMODELLED: &str = "dma_data_indirect_unmodelled";
+    /// A DMA_DATA with src_indirect (dword 1 bit 1) or dst_indirect (bit 2) whose address is taken from SET_BASE base_index 5 (PAL
+    /// `PFP_SET_BASE_base_index_enum` 5 `indirect_data_base`): the address is that base plus the packet's address field (a count, not a refusal).
+    pub const DMA_DATA_INDIRECT_FROM_BASE5: &str = "dma_data_indirect_from_base5";
+    /// A DMA_DATA with an indirect address while no SET_BASE base_index 5 of the packet's shader type has set a base: no address exists. Refused.
+    pub const DMA_DATA_INDIRECT_NO_BASE: &str = "dma_data_indirect_no_base";
+    /// A DMA_DATA with src_indirect whose source is not an address (`src_sel` 1 gds, 2 data, or 0 with `sas` register): nothing to add the base to. Refused.
+    pub const DMA_DATA_INDIRECT_NOT_ADDRESS: &str = "dma_data_indirect_not_address";
+    /// A DMA_DATA with `sas` set and `src_sel` 3 (`src_addr_using_l2`, a memory address): PAL ties `sas` to `src_addr_using_sas` only, so `sas` is ignored and
+    /// the copy reads the memory address (`dma_data_sas_ignored:3`, the detail is the `src_sel`; a count, not a refusal).
+    pub const DMA_DATA_SAS_IGNORED: &str = "dma_data_sas_ignored:";
+    /// A private BRANCH whose mode bits (`ctl & 3`) are not 0 ran as the mode 0 call-and-return walk (`branch_mode_as_call:<mode>`; a count, not a refusal).
+    pub const BRANCH_MODE_AS_CALL: &str = "branch_mode_as_call:";
     /// A COPY_DATA with pq_exe_status (bit 29, the compute engine's phase update): not carried out.
     pub const COPY_DATA_PQ_EXE_STATUS: &str = "copy_data_pq_exe_status_unmodelled";
     pub const CONTEXT_POP_EMPTY: &str = "context_state_pop_empty";

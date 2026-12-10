@@ -1388,17 +1388,20 @@ fn submit_reader_wait_operation_and_engine_fields_are_decoded_per_pm4() {
     let wide = |c: u32| pkt(op::WAIT_REG_MEM64, &[(1 << 4) | 3 | c, lo(A), hi(A), 5, 0, 0xFFFF_FFFF, 0, 10]);
     // Plain: operation 0, operation 3 (wait_mem_preemptable), the prefetch parser engine in the graphics ring, both widths.
     r.submit(&cat(&[mem(0, 5), mem(3 << 6, 5), mem(1 << 8, 5), mem(3 << 6 | 1 << 8, 5), wide(0), wide(3 << 6), wide(1 << 8)]));
-    let none = [name::WAIT_SPACE_UNKNOWN, name::WAIT_OP_WRITE_REG, name::WAIT_OP_COND, name::WAIT_ENGINE_UNKNOWN, name::WAIT_REG_UNMATCHED];
+    let none = [name::WAIT_SPACE_UNKNOWN, name::WAIT_OP_WRITE_REG_MEMORY_SPACE, name::WAIT_OP_WRITE_REG_NOT_PFP_MEC, name::WAIT_OP_COND_NOT_ME, name::WAIT_OP_COND_AS_WAIT, name::WAIT_OP_WRITE_REG_AS_WRITE_WAIT, name::WAIT_ENGINE_UNKNOWN, name::WAIT_REG_UNMATCHED];
     for n in none {
         assert_eq!(r.reader.skips.count(n), 0, "{n}");
     }
     assert_eq!(r.reader.counts.waits, 7);
-    // Refused by name: operation 1 (memory space and register space forms, both widths), operation 2, engine 2 and 3.
-    // The reference 6 does not meet the word, so a refused wait that ran would be a timeout or a no-writer note instead.
+    // Refused by name: operation 1 (the memory-space form, both widths; the register form on the micro engine, which PAL does not give operation 1),
+    // engine 2 and 3. The reference 6 does not meet the word, so a refused wait that ran would be a timeout or a no-writer note instead.
     r.submit(&cat(&[mem(1 << 6, 6), pkt(op::WAIT_REG_MEM, &[3 | (1 << 6), 0x204, 0, 6, 0xFFFF_FFFF, 10]), wide(1 << 6)]));
-    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG), 3);
-    r.submit(&cat(&[mem(2 << 6, 6), wide(2 << 6)]));
-    assert_eq!(r.reader.skips.count(name::WAIT_OP_COND), 2);
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG_MEMORY_SPACE), 2);
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG_NOT_PFP_MEC), 1);
+    // Operation 2 on the micro engine is the operation 0 wait (reference 5 meets the word).
+    r.submit(&cat(&[mem(2 << 6, 5), wide(2 << 6)]));
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_COND_AS_WAIT), 2);
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_COND_NOT_ME), 0);
     r.submit(&cat(&[mem(2 << 8, 6), mem(3 << 8, 6), wide(2 << 8)]));
     assert_eq!(r.reader.skips.count(name::WAIT_ENGINE_UNKNOWN), 3);
     assert_eq!(r.reader.skips.count(name::WAIT_TIMEOUT), 0);
@@ -1418,7 +1421,7 @@ fn submit_reader_wait_engine_prefetch_parser_is_named_on_a_compute_queue() {
     let mem = |c: u32| pkt(op::WAIT_REG_MEM, &[(1 << 4) | 3 | c, lo(A), hi(A), 5, 0xFFFF_FFFF, 10]);
     r.submit(&cat(&[mem(0), mem(3 << 6), mem(1 << 8)]));
     assert_eq!(r.reader.skips.count(name::WAIT_ENGINE_UNKNOWN), 1);
-    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG) + r.reader.skips.count(name::WAIT_OP_COND), 0);
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG_MEMORY_SPACE) + r.reader.skips.count(name::WAIT_OP_COND_NOT_ME), 0);
     assert!(r.reader.stops.is_empty());
 }
 

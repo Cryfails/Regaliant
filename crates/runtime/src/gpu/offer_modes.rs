@@ -892,7 +892,8 @@ mod tests {
                     h = h.wrapping_mul(0x0000_0100_0000_01b3);
                 }
             }
-            assert_eq!(m.digest_bits(), h);
+            // (The digest of the modes without the LOD offer, which adds its own words only where a stage kind is offered the feedback.)
+            assert_eq!(Modes { lod: [false; 3], ..m }.digest_bits(), h);
         }
         let m = modes(&Offer::from_report(second_report()), &second_float());
         assert_eq!(subgroup_size_refusal_with(None, &staged(spirv::ExecutionModel::Fragment, Uses::Ballot)), None);

@@ -725,8 +725,6 @@ pub struct DeviceFacts {
     pub robust2_null: bool,
     pub subgroup_partitioned: bool,
     pub max_push: u32,
-    /// What the device offers the LOD feedback of the fixed layout, by stage kind (`lodfeed::offer`: reported features only).
-    pub lod: rdna::translate::lodfeed::LodOffer,
 }
 
 impl DeviceFacts {
@@ -741,7 +739,6 @@ impl DeviceFacts {
                 robust2_null: c.robust2_null,
                 subgroup_partitioned: crate::gpu::vk::subgroup_partitioned(),
                 max_push: c.max_push,
-                lod: super::lodfeed::device_offer(),
             },
             None => DeviceFacts::default(),
         }
@@ -1646,10 +1643,19 @@ pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, transl
     Ok(())
 }
 
+/// Whether a stage is translated with the LOD feedback (`Spec::lod_stats`) under these modes: the stored form is the fixed layout, the code
+/// has a sampling form the feedback counts, and the modes' offer (`Modes::lod_offer`, from the device's report and in the store key) offers
+/// the stage kind. The one decision of the draw stages' decode (`stage_pre`, with the modes of the device) and of the store tool
+/// (`one_form_recorded_spec`, with the modes it is given), so a program's key and its live module agree on every device. Never asks the
+/// process's Vulkan context. A few bool tests and a scan of the stage's instructions, once per stage decode.
+pub(crate) fn lod_stats_under(modes: &crate::gpu::offer_modes::Modes, fixed_form: bool, code: &[rdna::Inst], stage: translate::Stage) -> bool {
+    super::lodfeed::stage_wants(&modes.lod_offer(), fixed_form, code, stage)
+}
+
 /// The one form of a recorded stage's spec (the store tool's canonical program, `store::tool::canonical_program`): what `stage` gives a
 /// bound stage under the one form, made from the stage's code alone (the plan and the sampling instructions give the image facts,
 /// as `NativeStages::plan` does). The vertex stage writes its clip distances; the images are as `one_form_images` has them.
-pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool) -> Result<(), String> {
+pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool, modes: &crate::gpu::offer_modes::Modes) -> Result<(), String> {
     let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
     let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false);
     if !plan.errors.is_empty() {
@@ -1683,8 +1689,8 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     }
     spec.addresses = addressable(&plan);
     let ring = store_ring(spec);
-    // The LOD feedback: as the decode of a draw's stage gives it (`stage_pre`), from the same device offer.
-    (spec.lod_stats, spec.lod_lean) = (super::lodfeed::stage_wants(&DeviceFacts::of_device().lod, ring, &insts, spec.stage), false);
+    // The LOD feedback: as the decode of a draw's stage gives it (`stage_pre`), from the offer of the same modes (`lod_stats_under`).
+    (spec.lod_stats, spec.lod_lean) = (lod_stats_under(modes, ring, &insts, spec.stage), false);
     one_form_images(&mut spec.resources, &images, compared, ring).map_err(str::to_string)
 }
 
@@ -1963,8 +1969,9 @@ impl NativeStages {
             _ => one_form_mrt(&mut spec.mrt, &code.insts),
         }
         let ring = store_ring(&spec);
-        // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the device that offers it (the store tool's spec says the same).
-        spec.lod_stats = super::lodfeed::stage_wants(&self.device.lod, ring, &code.insts, spec.stage);
+        // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the offer of the engine's modes (the store tool's spec
+        // says the same: one function, `lod_stats_under`).
+        spec.lod_stats = lod_stats_under(crate::gpu::offer_modes::current(), ring, &code.insts, spec.stage);
         one_form_images(&mut spec.resources, &planned.images, planned.compared, ring).map_err(failed)?;
         Ok(Pre { code, planned, spec, facts })
     }
@@ -2742,10 +2749,96 @@ mod tests {
         spec.marks_part = true;
         spec.marks_held = true;
         assert!(spec.has_marks());
-        one_form_recorded_spec(&[0xbf81_0000], &mut spec, true).unwrap();
+        one_form_recorded_spec(&[0xbf81_0000], &mut spec, true, &crate::gpu::offer_modes::Modes::NONE).unwrap();
         assert!(!spec.has_marks());
         // And the bindless refusal that followed from them is gone: a spec as clear_marks leaves it has none.
         assert!(!common_spec_of(&DeviceFacts::default(), StageKind::Fragment).has_marks());
+    }
+
+    /// Instructions of a program that samples with an explicit-LOD form (`image_sample_l`, `image_sample_lz`) and stores the result: a form the
+    /// LOD feedback counts in every stage kind.
+    fn lod_sampling_insts(form: &str) -> Vec<rdna::Inst> {
+        let op = rdna::tables::MIMG.iter().find(|(_, n)| n.split('/').next() == Some(form)).unwrap().0 as u32;
+        rdna::decode_program(&[(0x3C << 26) | (op << 18) | (0xF << 8) | (1 << 3), 4 << 8 | 2 << 21, 0xBF81_0000]).unwrap()
+    }
+
+    /// The modes of a made-up device report, a made-up change of it applied first.
+    fn modes_of(change: &dyn Fn(&mut crate::gpu::offer::Report)) -> crate::gpu::offer_modes::Modes {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report = Report::everything();
+        change(&mut report);
+        crate::gpu::offer_modes::modes(&Offer::from_report(report), &crate::gpu::spirv_code::FloatFacts::NONE)
+    }
+
+    /// Row fl3lodcs3 (the draw stages' LOD feedback): a stage is translated with the feedback only where the modes' offer, which is made from a
+    /// device report, offers its stage kind, in the fixed layout, for code with a handled sampling form. Two made-up reports (everything, nothing)
+    /// and each fact the offer rests on taken away from the first give the matching answer for every stage kind; the modes of no device (the default,
+    /// what a test process without a device holds) keep the translation the stage always had (feedback off); another form, a stage that does not
+    /// sample and a stage not of the fixed layout never get it, on any report.
+    #[test]
+    fn the_draw_stages_lod_feedback_follows_the_offer_of_the_modes_alone() {
+        use crate::gpu::offer::Report;
+        use ash::vk::{ShaderStageFlags as S, SubgroupFeatureFlags as F};
+        let kinds = [StageKind::Vertex, StageKind::Fragment, StageKind::Compute];
+        let all = modes_of(&|_| {});
+        let none = modes_of(&|r| *r = Report::nothing());
+        for form in ["image_sample_l", "image_sample_lz"] {
+            let code = lod_sampling_insts(form);
+            for kind in kinds {
+                assert!(lod_stats_under(&all, true, &code, kind), "{form} {kind:?}: offered");
+                assert!(!lod_stats_under(&none, true, &code, kind), "{form} {kind:?}: not offered");
+                assert!(!lod_stats_under(&crate::gpu::offer_modes::Modes::NONE, true, &code, kind), "{form} {kind:?}: no device");
+                assert!(!lod_stats_under(&all, false, &code, kind), "{form} {kind:?}: not the fixed layout");
+                assert!(!lod_stats_under(&all, true, &rdna::decode_program(&[0xBF81_0000]).unwrap(), kind), "{form} {kind:?}: no sample");
+            }
+        }
+        // Each fact the offer rests on, taken away from the report that offers everything, takes the stage kinds it decides and no other.
+        let take = |f: &dyn Fn(&mut Report)| {
+            let m = modes_of(f);
+            let code = lod_sampling_insts("image_sample_l");
+            kinds.map(|k| lod_stats_under(&m, true, &code, k))
+        };
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !F::BALLOT), [false; 3]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !F::ARITHMETIC), [false; 3]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !F::BASIC), [false; 3]);
+        assert_eq!(take(&|r| r.features.shader_int64 = false), [false; 3]);
+        assert_eq!(take(&|r| r.features.buffer_device_address = false), [false; 3]);
+        assert_eq!(take(&|r| r.features.vertex_pipeline_stores_and_atomics = false), [false, true, true]);
+        assert_eq!(take(&|r| r.features.fragment_stores_and_atomics = false), [true, false, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !S::VERTEX), [false, true, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !S::FRAGMENT), [true, false, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !S::COMPUTE), [true, true, false]);
+        assert_eq!(take(&|_| {}), [true; 3]);
+        // The decision is the one of the offer the modes hold: for every offer of the three stage kinds the answer is that bit.
+        let code = lod_sampling_insts("image_sample_lz");
+        for bits in 0..8u32 {
+            let lod = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+            let m = crate::gpu::offer_modes::Modes { lod, ..all };
+            assert_eq!(kinds.map(|k| lod_stats_under(&m, true, &code, k)), lod, "{bits}");
+        }
+        // A form the feedback refuses (a gradient or compare sample) is no feedback on any report.
+        for form in ["image_sample_d", "image_sample_c", "image_gather4"] {
+            let refused = lod_sampling_insts(form);
+            assert!(!lod_stats_under(&all, true, &refused, StageKind::Fragment), "{form}");
+        }
+    }
+
+    /// Row fl3lodcs3 (the store tool and the stage decode agree): `DeviceFacts` carries no LOD offer, and no LOD decision of the decode reads the
+    /// process's device (its Vulkan context, a device report, `DeviceFacts::of_device`): the stage decode takes the offer from
+    /// `offer_modes::current()` and the store tool from the modes it is given, both through `lod_stats_under`.
+    #[test]
+    fn no_lod_decision_of_the_stage_decode_reads_the_process_device() {
+        let production = include_str!("stagedecode.rs").split("mod tests {").next().unwrap().to_string();
+        let code: String = production.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        for needle in [["device", ".lod"], ["of_device()", ".lod"], ["lod: super::lodfeed", "::device_offer"], ["device_", "report"]] {
+            let n = needle.concat();
+            assert!(!code.contains(&n), "the stage decode uses {n}");
+        }
+        assert_eq!(code.matches("lod_stats_under(").count(), 3, "the definition and the two calls (stage decode, one form of a recorded spec)");
+        assert!(code.contains("lod_stats_under(crate::gpu::offer_modes::current(), ring, &code.insts, spec.stage)"), "the stage decode");
+        assert!(code.contains("lod_stats_under(modes, ring, &insts, spec.stage)"), "the store tool's form");
+        let facts = code.split("pub struct DeviceFacts {").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(!facts.contains("lod"), "DeviceFacts has no LOD offer: {facts}");
     }
 
     #[test]
@@ -3291,7 +3384,9 @@ mod tests {
 
     /// The registers of a draw's stencil state: DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCIL_INFO and DB_DEPTH_VIEW.
     fn stencil_regs(shader_control: u32, depth_control: u32, stencil_control: u32, stencil_info: u32, depth_view: u32) -> Regs {
-        let mut regs = Regs::new();
+        // The values every saved command stream sends for the stage interface (the raster state and stage tables' `Only` values), then the
+        // registers the decision under test reads.
+        let mut regs = iface_baseline();
         for (a, v) in [(0x2880C, shader_control), (0x28800, depth_control), (0x2842C, stencil_control), (0x28044, stencil_info), (0x28008, depth_view)] {
             regs.ctx[((a - 0x28000) / 4) as usize] = v;
         }
@@ -3499,7 +3594,7 @@ mod tests {
 /// The registers of a draw that sends the values every saved command stream sends for the stage interface: each `Only` field at its
 /// first value, every `Any` and `Gated` field zero, no pixel interpolants.
 #[cfg(test)]
-fn iface_baseline() -> Regs {
+pub(crate) fn iface_baseline() -> Regs {
     let mut regs = Regs::new();
     for f in FIELDS {
         if let Rule::Only(v) = f.rule {

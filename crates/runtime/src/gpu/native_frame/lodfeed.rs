@@ -1,8 +1,9 @@
 //! LOD statistics feedback, the engine's side (`rdna::translate::lodfeed` is the translator's): what the private LOD_STATS packet
 //! (`sceAgcDcbGetLodStats`) answers.
 //!
-//! * The device offer: whether a stage kind may be translated with the feedback (`DeviceReport`, from Vulkan features and properties
-//!   alone, never a card, vendor or driver name). A device that does not offer it gets no feedback in that stage kind, and a counted
+//! * The device offer: whether a stage kind may be translated with the feedback (`DeviceReport`, made once from the device's report by
+//!   `offer_modes::lod_stages`; every read goes through the engine's modes, `offer_modes::current().lod_offer()`, never the process's device;
+//!   never a card, vendor or driver name). A device that does not offer it gets no feedback in that stage kind, and a counted
 //!   T# bound there is the named stop `lod_stats_subgroup_not_offered`.
 //! * The feedback buffer: one device buffer for the session (`feed`), its address in the SGPR data of every stage translated with the
 //!   feedback, reset by the resolve kernel at each packet.
@@ -113,40 +114,20 @@ pub fn offer(r: &DeviceReport) -> lf::LodOffer {
     }
 }
 
-/// The process's device report (all off before Vulkan is up).
-pub fn device_report() -> DeviceReport {
-    let Some(c) = crate::gpu::vk::try_ctx() else { return DeviceReport::default() };
-    let core = unsafe { c.instance.get_physical_device_features(c.pdev) };
-    let mut sg = vk::PhysicalDeviceSubgroupProperties::default();
-    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg);
-    unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut p2) };
-    let ops = sg.supported_operations;
-    let stage = |s: vk::ShaderStageFlags| sg.supported_stages.contains(s);
-    DeviceReport {
-        subgroup_basic: ops.contains(vk::SubgroupFeatureFlags::BASIC),
-        subgroup_ballot: ops.contains(vk::SubgroupFeatureFlags::BALLOT),
-        subgroup_arithmetic: ops.contains(vk::SubgroupFeatureFlags::ARITHMETIC),
-        subgroup_stages: [stage(vk::ShaderStageFlags::VERTEX), stage(vk::ShaderStageFlags::FRAGMENT), stage(vk::ShaderStageFlags::COMPUTE)],
-        vertex_stores: core.vertex_pipeline_stores_and_atomics != 0,
-        fragment_stores: core.fragment_stores_and_atomics != 0,
-        int64: core.shader_int64 != 0,
-        addresses: c.device_addresses,
-    }
+/// The offer of the LOD feedback every translation takes (owner G372): what the engine's modes say for each stage kind
+/// (`offer_modes::Modes::lod_offer`, from the device's report once at device creation, and in the store key through the modes' digest).
+/// Nothing here asks the process's Vulkan context: a stage's translation, a draw's data, a dispatch's feed and the store tool all read this one
+/// value, so a program has one translation per offer. Before a device exists the modes are those of no device: nothing is offered.
+/// Cost: one `OnceLock` read and a few bool copies; called once per stage decode, per draw stage and per dispatch of a program stored with
+/// the feedback, never per command.
+pub fn device_offer() -> lf::LodOffer {
+    crate::gpu::offer_modes::current().lod_offer()
 }
 
-/// The process's offer, asked once after Vulkan is up (a function of reported features only).
-pub fn device_offer() -> lf::LodOffer {
-    static OFFER: OnceLock<lf::LodOffer> = OnceLock::new();
-    if crate::gpu::vk::try_ctx().is_none() {
-        return lf::LodOffer::default();
-    }
-    *OFFER.get_or_init(|| {
-        // The facts the offer rests on, once (they are the device's own report, never a card or driver name).
-        let report = device_report();
-        let o = offer(&report);
-        crate::info!("native_frame: LOD feedback device report {report:?}, offer {o:?}");
-        o
-    })
+/// Whether these modes offer the feedback to a compute stage: the dispatch-time read (`CsGpu::lod_feed`), the offer the stored program was
+/// lowered under (`direct::store::compute::lower_with`) from the same modes. One bool test.
+pub fn compute_offered(modes: &crate::gpu::offer_modes::Modes) -> bool {
+    modes.lod_offer().of(Stage::Compute)
 }
 
 /// Whether a stage of `stage` kind, with this code, is translated with the feedback (`Spec::lod_stats`): the stored form is the fixed
@@ -578,7 +559,7 @@ pub struct ComputeLod {
 
 impl ComputeLod {
     /// `translated`: the stored program carries the feedback; `feed`: the feedback buffer's address; `offered`: the device offers it to a
-    /// compute stage (`device_offer().of(Stage::Compute)`); `gfx`: the dispatch is of the graphics queue.
+    /// compute stage (`offer_modes::current().lod_offer().of(Stage::Compute)`); `gfx`: the dispatch is of the graphics queue.
     pub fn of(translated: bool, feed: u64, offered: bool, gfx: bool) -> ComputeLod {
         let stage = if !translated || !offered { StageLod::Off { offered } } else { StageLod::of(true, feed, true) };
         ComputeLod { translated, stage, gfx }
@@ -794,6 +775,59 @@ mod tests {
         assert!(!offer(&r).of(Stage::Fragment));
         // The empty report (no device yet) offers nothing.
         assert!(!offer(&DeviceReport::default()).of(Stage::Compute));
+    }
+
+    /// Row fl3lodcs3 (the draw stages' data and the dispatch's offer): the draw stage's offer (`device_offer`) and the dispatch's
+    /// (`compute_offered`) are the offer the modes hold, for each stage kind: two made-up reports (everything, nothing) and the modes of no
+    /// device give the matching answer. A test process has no device, so the process's offer is that of no device (nothing offered), as before.
+    #[test]
+    fn the_draw_and_dispatch_offers_are_the_offer_of_the_modes_for_each_stage_kind() {
+        use crate::gpu::offer::{Offer, Report};
+        use crate::gpu::offer_modes::{current, known, lod_stages, modes, Modes};
+        use crate::gpu::spirv_code::FloatFacts;
+        let kinds = [Stage::Vertex, Stage::Fragment, Stage::Compute];
+        let (on, off) = (modes(&Offer::from_report(Report::everything()), &FloatFacts::NONE), modes(&Offer::from_report(Report::nothing()), &FloatFacts::NONE));
+        for (m, want) in [(&on, [true; 3]), (&off, [false; 3]), (&Modes::NONE, [false; 3])] {
+            assert_eq!(kinds.map(|k| m.lod_offer().of(k)), want);
+            assert_eq!(compute_offered(m), want[2]);
+        }
+        // Only the compute bit of the modes decides the dispatch's offer; the stage kinds of a draw their own.
+        for bits in 0..8u32 {
+            let lod = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+            let m = Modes { lod, ..on };
+            assert_eq!(compute_offered(&m), lod[2], "{bits}");
+            assert_eq!(kinds.map(|k| m.lod_offer().of(k)), lod, "{bits}");
+        }
+        // The modes are made from the report by `lod_stages` and nothing else.
+        assert_eq!(on.lod, lod_stages(&Report::everything()));
+        assert_eq!(off.lod, lod_stages(&Report::nothing()));
+        // The process's offer is the modes' (before a device exists, those of no device).
+        assert_eq!(device_offer(), current().lod_offer());
+        assert_eq!(compute_offered(current()), device_offer().of(Stage::Compute));
+        if !known() {
+            assert_eq!(device_offer().stages(), [false; 3]);
+        }
+    }
+
+    /// Row fl3lodcs3: no LOD offer read asks the process's device. `device_offer` is the modes' value and `device_report` is gone; the dispatch's
+    /// default `lod_feed` and the draw stages' data take the offer through it; the rest of the engine reads no `DeviceFacts` LOD field.
+    #[test]
+    fn no_lod_offer_read_asks_the_process_device() {
+        let strip = |src: &str, until: &str| -> String {
+            src.split(until).next().unwrap().lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+        };
+        let feed = strip(include_str!("lodfeed.rs"), "mod tests {");
+        assert!(!feed.contains("fn device_report"), "the process's device report is not read for the offer");
+        assert!(!feed.contains("get_physical_device_features") && !feed.contains("get_physical_device_properties2"), "no device query here");
+        let offer_fn = feed.split("pub fn device_offer()").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(offer_fn.contains("offer_modes::current().lod_offer()"), "{offer_fn}");
+        assert!(!offer_fn.contains("ctx") && !offer_fn.contains("OnceLock"), "{offer_fn}");
+        let compute = strip(include_str!("compute.rs"), "mod tests {");
+        let default_lod_feed = compute.split("fn lod_feed(&self)").nth(1).unwrap().split("\n    }").next().unwrap();
+        assert!(default_lod_feed.contains("compute_offered(crate::gpu::offer_modes::current())"), "{default_lod_feed}");
+        assert!(!default_lod_feed.contains("device_offer") && !default_lod_feed.contains("ctx"), "{default_lod_feed}");
+        let draw = strip(include_str!("draw.rs"), "mod tests;");
+        assert!(draw.contains("lod::device_offer().of(kind)"), "the draw stages' data read the offer through the modes' value");
     }
 
     #[test]

@@ -1263,7 +1263,7 @@ pub trait CsGpu {
     /// The LOD feedback's device side for a dispatch of a program stored with it (`lodfeed::ComputeLod`): the feedback buffer's address (0:
     /// none) and whether the device offers the feedback to a compute stage. Asked only by a dispatch of such a program.
     fn lod_feed(&self) -> (u64, bool) {
-        (super::lodfeed::feed_address(), super::lodfeed::device_offer().of(rdna::translate::Stage::Compute))
+        (super::lodfeed::feed_address(), super::lodfeed::compute_offered(crate::gpu::offer_modes::current()))
     }
     /// A taint of the interval the next LOD_STATS packet reports (`lodfeed::taint_at`), for the dispatch at `at` (`lod_point`).
     fn lod_note(&self, why: &'static str, at: Option<(usize, u64)>) {

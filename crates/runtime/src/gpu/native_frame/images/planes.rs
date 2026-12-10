@@ -741,11 +741,15 @@ impl NativeImages {
 
     /// A texture whose T# has `Compression Enable` and whose metadata a proven fill of the frame cleared whole: the value the
     /// image holds. The fill is the dispatch the dataflow proved (`fillproof.rs`) writing one word over the T#'s own metadata
-    /// range, exactly its extent (`texture_dcc_meta`); the word is a DCC clear code (`metaclear::dcc_code`). Only code 0x00 is
-    /// taken: every bit zero is a zero in every format, so it does not depend on which format the surface was written in
-    /// (the T# names the view's format; "1" and the register colour are the surface's format and the CB registers, which
-    /// no T# carries). A fill that does not match stays pending for a target that binds it, and the texture keeps
-    /// `texture_dcc`, the frame's text naming why. Cost: once per DCC texture made, a few comparisons and one clear.
+    /// range, exactly its extent (`texture_dcc_meta`); the word is a DCC clear code (`metaclear::dcc_code`). Codes 0x00, 0x40,
+    /// 0x80 and 0xC0 are taken, in the T#'s own format and number kind for every colour format the T# table names
+    /// (`metaclear::dcc_clear_view`; the texture is the first user of the image, so no writing target names another format),
+    /// the alpha of a mixed code on the T#'s own `Alpha is on MSB` bit (word 6 bit 22: a reversed swap is the named refusal
+    /// `texture_dcc_alpha_swap_unproven`); code 0x20 (the colour is in the writing target's clear registers, which a T# cannot
+    /// read) stays refused as `texture_dcc_register_clear_unread`. A fill that does not match, or a code with no value in the
+    /// T#'s format, stays pending for a target that binds it, and the texture keeps `texture_dcc`, the frame's text naming why;
+    /// a fill that covers the metadata in part only is `texture_dcc_fill_partial`, counted once per range and frame for the
+    /// census. Cost: once per DCC texture made, a few comparisons, a table lookup and one clear; nothing per draw.
     pub(super) fn texture_dcc_clear(&mut self, s: &TextureSpec) -> Option<vk::ClearColorValue> {
         let t = &s.t;
         let (lo, size) = match texture_dcc_meta(s) {
@@ -765,23 +769,45 @@ impl NativeImages {
         let f = match self.meta.find(lo, hi) {
             metaclear::Found::None => return None,
             metaclear::Found::Whole(f) if f.lo == lo && f.hi == hi => f,
-            metaclear::Found::Whole(f) | metaclear::Found::Partial(f) => {
+            metaclear::Found::Partial(f) => {
+                // A fill that covers the range in part only: refused by its own name, pending for a target that binds the image, counted.
+                if self.counts.on() {
+                    self.dcc_partial.insert(lo);
+                }
+                self.fill_line(format!("meta fill #{} dcc {:#x}..{:#x} in part of {lo:#x}+{size:#x}: texture {:#x} {:?} not cleared ({})", f.index, f.lo, f.hi, t.base, s.format, name::TEXTURE_DCC_FILL_PARTIAL));
+                return None;
+            }
+            metaclear::Found::Whole(f) => {
                 self.fill_line(format!("meta fill #{} dcc {lo:#x}+{size:#x}: texture {:#x} {:?} not cleared ({})", f.index, t.base, s.format, name::TEXTURE_DCC_CLEAR));
                 return None;
             }
         };
         let head = format!("meta fill #{} dcc {lo:#x}+{size:#x} word {:#010x}: texture {:#x} {:?}", f.index, f.word, t.base, s.format);
         match metaclear::dcc_code(f.word) {
-            Ok(metaclear::DccCode::C0000) => {
-                self.meta.take(lo, hi);
-                let value = metaclear::dcc_clear(metaclear::DccCode::C0000, s.format, 0, None).ok()?;
-                self.fill_line(format!("{head} cleared to zero"));
-                Some(value)
-            }
-            Ok(_) => {
-                self.fill_line(format!("{head} not cleared ({}: a nonzero clear code means the writing target's format and registers, which a T# does not carry)", name::TEXTURE_DCC_WRITER));
-                None
-            }
+            Ok(code) => match metaclear::dcc_clear_view(code, t.format, t.raw[6] & DCC_ALPHA_ON_MSB != 0) {
+                Ok(value) => {
+                    self.meta.take(lo, hi);
+                    if code == metaclear::DccCode::C0000 {
+                        self.fill_line(format!("{head} cleared to zero"));
+                    } else {
+                        // The code's "1" is read in the T#'s own format (`metaclear::dcc_clear_view`): counted for the census only. A mixed code
+                        // whose swap bit is clear took its alpha from stored channel 0 (`metaclear::mixed_alpha_channel`): counted apart.
+                        let reversed = t.raw[6] & DCC_ALPHA_ON_MSB == 0 && !matches!(code, metaclear::DccCode::C1111);
+                        if self.counts.on() {
+                            self.dcc_view_clears += 1;
+                            self.dcc_reversed_clears += u64::from(reversed);
+                        }
+                        let how = if reversed { format!("{}; {}: alpha on channel 0 of a reversed swap", name::TEXTURE_DCC_CLEAR_VIEW_FORMAT, name::TEXTURE_DCC_CLEAR_REVERSED_SWAP) } else { name::TEXTURE_DCC_CLEAR_VIEW_FORMAT.to_string() };
+                        self.fill_line(format!("{head} cleared to code {:#04x} in the T# format ({how})", f.word & 0xFF));
+                    }
+                    // The value is in the T#'s stored channel order; the image's Vulkan format may hold the channels in another (`vkformat`).
+                    Some(if s.chan == vkformat::IDENTITY_CHAN { value } else { metaclear::clear_in_components(value, s.chan) })
+                }
+                Err(why) => {
+                    self.fill_line(format!("{head} not cleared ({why})"));
+                    None
+                }
+            },
             Err(why) => {
                 self.fill_line(format!("{head} not cleared ({why})"));
                 None

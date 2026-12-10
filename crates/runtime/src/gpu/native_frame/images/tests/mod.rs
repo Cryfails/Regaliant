@@ -507,7 +507,7 @@ fn plane_tsharp(base: u64, fmt: u32) -> TextureSpec {
 
 
 fn fam(format: vk::Format, w: u32, h: u32) -> Family {
-    Family { format, width: w, height: h, volume_depth: None, levels: 1, sw_mode: 24 }
+    Family { format, width: w, height: h, volume_depth: None, levels: 1, sw_mode: 24, repack: false }
 }
 
 

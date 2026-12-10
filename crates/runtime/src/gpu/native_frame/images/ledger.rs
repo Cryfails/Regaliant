@@ -412,6 +412,9 @@ pub(super) struct Family {
     pub(super) volume_depth: Option<u32>,
     pub(super) levels: u32,
     pub(super) sw_mode: u32,
+    /// The image holds 10_10_10_2 texels rotated into its Vulkan format (`NativeLayout::repack`): the same Vulkan format holds the
+    /// guest's own bits for a 2_10_10_10 image, so the two are not one shape.
+    pub(super) repack: bool,
 }
 
 /// The bytes of a texel of the depth aspect of a depth format, when a colour image of the same-size float format can take the
@@ -530,12 +533,12 @@ pub(super) fn held_recorded(recorded_rows: bool, native_made: bool, refused_rows
 
 /// The shape of the memory an image holds.
 pub(super) fn family_of(e: &Entry) -> Family {
-    Family { format: e.format, width: e.width, height: e.height, volume_depth: e.volume.then_some(e.depth), levels: e.levels, sw_mode: e.sw_mode }
+    Family { format: e.format, width: e.width, height: e.height, volume_depth: e.volume.then_some(e.depth), levels: e.levels, sw_mode: e.sw_mode, repack: e.layout.as_ref().is_ok_and(|l| l.repack) }
 }
 
 /// The shape a T# asks for.
 pub(super) fn family_of_spec(s: &TextureSpec) -> Family {
-    Family { format: s.format, width: s.t.width, height: s.t.height, volume_depth: (s.dim == Dim::D3).then_some(s.depth), levels: s.levels, sw_mode: s.t.sw_mode }
+    Family { format: s.format, width: s.t.width, height: s.t.height, volume_depth: (s.dim == Dim::D3).then_some(s.depth), levels: s.levels, sw_mode: s.t.sw_mode, repack: s.layout.as_ref().is_ok_and(|l| l.repack) }
 }
 
 /// Whether a surface native made is only partly right at the end of a frame: a writer of it was refused or skipped (`refused`:

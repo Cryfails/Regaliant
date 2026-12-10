@@ -114,6 +114,23 @@ pub mod name {
     pub const TEXTURE_3D_MIPS: &str = "texture_3d_mips_unmodeled";
     /// The T# format has no Vulkan format here.
     pub const TEXTURE_FORMAT: &str = "texture_format_unmapped";
+    /// The T# format has a Vulkan format (`images/vkformat.rs`) but the device reports none of its candidates with the features a sampled
+    /// texture needs (sampled, transfer source and destination, linear filtering for a non-integer one): the named fallback of a
+    /// format the device does not offer. The T# is a hole; no near format is made.
+    pub const TEXTURE_FORMAT_NOT_OFFERED: &str = "texture_format_not_offered";
+    /// A storage view (a shader stores or loads through the image) of a T# format whose stored channels sit in other components of the
+    /// Vulkan format than their own (`vkformat::NativeFormat::chan` is not the identity: 5_5_5_1, 10_10_10_2, the reversed fallbacks of
+    /// 4_4_4_4 and 1_5_5_5). A storage view has no component mapping (Vulkan, `VkWriteDescriptorSet` valid usage: an image view
+    /// written as a `STORAGE_IMAGE` descriptor "must have been created with the identity swizzle"), so the shader's channel x would be the format's R, not the stored channel 0; only a
+    /// translation that permutes the access itself could serve it, and none is made.
+    pub const TEXTURE_STORAGE_CHANNEL_ORDER: &str = "texture_storage_channel_order_unproven";
+    /// A 10_10_10_2 image (`NativeLayout::repack`: its texels are rotated by two bits as they are uploaded) over memory the GPU wrote as a
+    /// buffer: the device detiler and the direct linear copy move bytes and never convert them, so the repack has no pass there.
+    pub const IMAGE_REPACK_DEVICE: &str = "image_repack_device_unmapped";
+    /// A transfer of bytes between a repacked 10_10_10_2 image and an image that is not repacked, or one that goes through the guest memory
+    /// (a write back or a refill from the arena of a repacked image): the guest bytes of the two are not the same bytes (the image holds
+    /// them rotated), and the kernels that write back move bytes without converting.
+    pub const IMAGE_REPACK_TRANSFER: &str = "image_repack_transfer";
     /// A swizzle selector the view cannot express (not 0, 1, 4 to 7).
     pub const TEXTURE_DST_SEL: &str = "texture_dst_sel_unmapped";
     /// The base or last level is outside the resource's mip chain, or the chain is longer than the size allows.
@@ -215,12 +232,21 @@ pub mod name {
     /// extent of a recorded fill (the extent is addrlib's for the allocation the T# describes: `texture_dcc_meta`). The
     /// frame's text says which.
     pub const TEXTURE_DCC_CLEAR: &str = "texture_dcc_clear_unproven";
-    /// A DCC texture whose metadata a proven fill holds with a clear code that means a colour in the format of the surface
-    /// that was written (0x40, 0x80, 0xC0: "one" is the format's own one, so it depends on the writer's number type; 0x20: the
-    /// colour is in the writing target's CB_COLORn_CLEAR_WORD registers). The texture is the first user of the image: no
-    /// target of this frame wrote it, so neither the writer's format nor its registers are proven. A target that binds the
-    /// image takes the same fill (`meta_clear`) with the CB format and registers.
-    pub const TEXTURE_DCC_WRITER: &str = "texture_dcc_writer_unproven";
+    /// A DCC texture whose metadata the T# names was touched by a fill that does not cover the whole metadata range (it starts after
+    /// the first byte of the range or ends before the last one): the fill stays pending for a target that binds the image, the
+    /// texture keeps `texture_dcc`, and nothing is cleared. A named refusal with its own census count (once per metadata range and
+    /// frame, counted only when the census tool asked); a fill that covers the range and more is `TEXTURE_DCC_CLEAR`.
+    pub const TEXTURE_DCC_FILL_PARTIAL: &str = "texture_dcc_fill_partial";
+    /// Census count, never a refusal (G391, `cgimgdcctex`): a DCC texture whose metadata a proven fill holds with the clear code 0x40,
+    /// 0x80 or 0xC0 was cleared to the value that code means in the T#'s own format and number kind (`metaclear::dcc_clear_view`:
+    /// "1" is 1.0 for a normalized or float channel, the maximum for an unsigned and the maximum of size minus one bits for a
+    /// signed integer channel). The texture is the first user of the image: no target wrote it, so the T#'s format is the one the
+    /// code is read in. The code 0x20 (the colour is in the writing target's clear registers, which a T# cannot read) is
+    /// `metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD`.
+    pub const TEXTURE_DCC_CLEAR_VIEW_FORMAT: &str = "texture_dcc_clear_view_format";
+    /// Census count, never a refusal (`cgimgdcctex3`): the part of `TEXTURE_DCC_CLEAR_VIEW_FORMAT` whose mixed code (0x40, 0x80) was read with the
+    /// T#'s "Alpha is on MSB" bit clear (a reversed component swap), where the alpha is stored channel 0 (`metaclear::dcc_clear_view`).
+    pub const TEXTURE_DCC_CLEAR_REVERSED_SWAP: &str = "texture_dcc_clear_reversed_swap";
     /// The save holds texels read back from the old core's GPU image at this base, and they are not native's own image spec
     /// (format, size, layers, levels): the save's refusal of the GPU-written contents stands.
     pub const GPU_IMAGE_SAVED_SPEC_DIFFERS: &str = "gpu_image_saved_spec_differs";
@@ -631,6 +657,13 @@ pub struct NativeImages {
     /// The shader objects (by handle) the frame's draws and dispatches ran whose f32 denormals the device decides (`ImageStore::note_float_module`):
     /// the census row `float_denorm32_device_choice`. Kept only when the census tool asked.
     float_left: BTreeSet<u64>,
+    /// The frame's census count of the DCC textures cleared by a nonzero code in the T#'s own format (`name::TEXTURE_DCC_CLEAR_VIEW_FORMAT`): counted only when the census tool asked.
+    dcc_view_clears: u64,
+    /// The part of `dcc_view_clears` whose mixed code was read with the swap bit clear (`name::TEXTURE_DCC_CLEAR_REVERSED_SWAP`).
+    dcc_reversed_clears: u64,
+    /// The frame's DCC textures whose metadata a fill covers in part only (`name::TEXTURE_DCC_FILL_PARTIAL`), by the first byte of the metadata range:
+    /// the census count is the number of ranges, so a texture met by several draws counts once. Kept only when the census tool asked.
+    dcc_partial: BTreeSet<u64>,
     /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
     /// Pushed by a reader that is kept, read by `early_readers_named` when an image is made over a save-named GPU base. No lock: one queue
     /// thread uses the store at a time.
@@ -914,7 +947,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default(), live_staging: None }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), refill: refill::Refill::default(), live_staging: None }
     }
 
 
@@ -1487,6 +1520,9 @@ impl ImageStore for NativeImages {
             (name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN, self.counts.plain()),
             (name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED, self.counts.merged()),
             (name::IMAGE_GUEST_DEPTH_PLANE_SERVED, self.counts.depth()),
+            (name::TEXTURE_DCC_CLEAR_VIEW_FORMAT, self.dcc_view_clears),
+            (name::TEXTURE_DCC_CLEAR_REVERSED_SWAP, self.dcc_reversed_clears),
+            (name::TEXTURE_DCC_FILL_PARTIAL, self.dcc_partial.len() as u64),
         ]
     }
 
@@ -1860,6 +1896,9 @@ impl ImageStore for NativeImages {
         self.readers.get_mut().clear();
         self.counts.new_frame();
         self.rl_uses = Default::default();
+        self.dcc_view_clears = 0;
+        self.dcc_reversed_clears = 0;
+        self.dcc_partial.clear();
         self.rl_cmds.get_mut().clear();
         self.float_left.clear();
         self.frame_no += 1;

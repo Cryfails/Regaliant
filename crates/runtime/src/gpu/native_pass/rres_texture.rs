@@ -6,8 +6,10 @@
 //! `Tsharp::decode` (desc.rs) stays the field reader. This adds what the old core's view mapping does silently and STRICT
 //! turns into refusals: words and bits the code never reads (w6, w7, the unread bits of w1 to w5), a nonzero T# min
 //! lod, a type it would turn into a 2D view (`_ => TYPE_2D`), a format with no Vulkan mapping (`vk_format(..).unwrap()`),
-//! a swizzle mode it cannot lay out, and a mip range that runs backwards (the old base level clamp). The pure format
-//! table (`images::vk_format`) is reused as it is: a table, no state.
+//! a swizzle mode it cannot lay out, and a mip range that runs backwards (the old base level clamp). The format is the native map's
+//! (`native_frame::images::vkformat::resolve`: the old table's format with the identity channel order, else the format the device
+//! offers for the layouts the old table lacks, with the channel order the decode carries as `chan`); it asks the device only for a
+//! format the old table has no entry for.
 //!
 //! Off is zero work: nothing calls this yet.
 
@@ -18,7 +20,8 @@ use rdna::translate::ImageDim;
 
 use super::rres_slot::WORDS_SHAPE;
 use crate::gpu::desc::Tsharp;
-use crate::gpu::{images, tiling};
+use crate::gpu::native_frame::images::vkformat;
+use crate::gpu::tiling;
 
 /// A nonzero T# bit that the decode does not map, or a value it cannot lay out. The row names the field.
 pub(in crate::gpu::native_pass) const WORDS_UNMAPPED: &str = "rres_texture_words_unmapped";
@@ -26,8 +29,11 @@ pub(in crate::gpu::native_pass) const WORDS_UNMAPPED: &str = "rres_texture_words
 pub(in crate::gpu::native_pass) const MIN_LOD: &str = "rres_texture_min_lod";
 /// The T# type is 1D (8), MSAA (14, 15) or not a type at all.
 pub(in crate::gpu::native_pass) const TYPE: &str = "rres_texture_type";
-/// The T# format has no Vulkan format.
+/// The T# format has no Vulkan format (not in the old table, not in the native map).
 pub(in crate::gpu::native_pass) const FORMAT: &str = "rres_texture_format";
+/// The T# format has a Vulkan format in the native map (`vkformat`) but the device offers none of its candidates with the features a
+/// sampled texture needs.
+pub(in crate::gpu::native_pass) const FORMAT_NOT_OFFERED: &str = "rres_texture_format_not_offered";
 /// The swizzle mode is an XOR mode (16 to 27): its layout needs the pipe count, which is unproven for the PS5.
 pub(in crate::gpu::native_pass) const XOR_UNPROVEN: &str = "rres_texture_xor_unproven";
 
@@ -62,6 +68,10 @@ const UNMAPPED: [&[(u32, &str)]; 8] = [
 pub(in crate::gpu::native_pass) struct TextureDecode {
     pub t: Tsharp,
     pub format: vk::Format,
+    /// Where the T#'s stored channels sit in `format`'s components (`vkformat::NativeFormat::chan`): the identity for every format the
+    /// old table maps. A view built from this decode puts the T#'s DST_SEL through it (`vkformat::in_components`), and a border or clear
+    /// value it makes does likewise.
+    pub chan: [u8; 4],
     pub dim: ImageDim,
 }
 
@@ -88,7 +98,7 @@ pub(in crate::gpu::native_pass) fn decode(words: &[u32]) -> Result<TextureDecode
         return refuse(TYPE, "type", t.ty);
     }
     let dim = ImageDim::from_type(t.ty, t.depth).ok_or(TextureRefusal { name: TYPE, field: "type", bits: t.ty })?;
-    let format = images::vk_format(t.format).ok_or(TextureRefusal { name: FORMAT, field: "format", bits: u32::from(t.format) })?;
+    let native = vkformat::resolve(t.format).map_err(|why| TextureRefusal { name: if why == crate::gpu::native_frame::images::name::TEXTURE_FORMAT_NOT_OFFERED { FORMAT_NOT_OFFERED } else { FORMAT }, field: "format", bits: u32::from(t.format) })?;
     if tiling::is_xor(t.sw_mode) {
         return refuse(XOR_UNPROVEN, "sw_mode", t.sw_mode);
     }
@@ -99,7 +109,7 @@ pub(in crate::gpu::native_pass) fn decode(words: &[u32]) -> Result<TextureDecode
     if t.last_level < t.base_level {
         return refuse(WORDS_UNMAPPED, "last_level_below_base", t.last_level);
     }
-    Ok(TextureDecode { t, format, dim })
+    Ok(TextureDecode { t, format: native.format, chan: native.chan, dim })
 }
 
 #[cfg(test)]
@@ -175,6 +185,48 @@ mod tests {
             assert_eq!(refusal(&at(f)), (FORMAT, "format"), "format {f}");
         }
         assert_eq!(decode(&at(22)).unwrap().format, vk::Format::R32_SFLOAT);
+    }
+
+    /// The format is the native map's (`vkformat`): the old table's format with the identity channel order and no question to the device,
+    /// else the format the device offers for the layouts the old table lacks, with the order the decode carries (`chan`, which a view's DST_SEL
+    /// goes through); a device that offers none of a format's candidates is `rres_texture_format_not_offered`, a format no map has is
+    /// `rres_texture_format`.
+    #[test]
+    fn rres_texture_decode_takes_the_native_format_map_and_carries_its_channel_order() {
+        use crate::gpu::native_frame::images::vkformat::made_up_device;
+        use vk::Format as F;
+        let at = |f: u32| with(1, (good()[1] & !(0x1ff << 20)) | (f << 20));
+        let id = [0u8, 1, 2, 3];
+        let added: [(u32, F, [u8; 4]); 9] = [
+            (44, F::A2B10G10R10_UNORM_PACK32, [3, 0, 1, 2]),
+            (45, F::A2B10G10R10_SNORM_PACK32, [3, 0, 1, 2]),
+            (48, F::A2B10G10R10_UINT_PACK32, [3, 0, 1, 2]),
+            (49, F::A2B10G10R10_SINT_PACK32, [3, 0, 1, 2]),
+            (51, F::A2B10G10R10_SNORM_PACK32, id),
+            (55, F::A2B10G10R10_SINT_PACK32, id),
+            (134, F::A1B5G5R5_UNORM_PACK16_KHR, id),
+            (135, F::R5G5B5A1_UNORM_PACK16, [3, 2, 1, 0]),
+            (136, F::A4B4G4R4_UNORM_PACK16, id),
+        ];
+        made_up_device(None);
+        for (f, vkf, chan) in added {
+            let d = decode(&at(f)).unwrap_or_else(|e| panic!("format {f}: {e:?}"));
+            assert_eq!((d.format, d.chan), (vkf, chan), "format {f}");
+        }
+        // Must change nothing: a format the old table maps keeps its format and the identity order.
+        let d = decode(&good()).unwrap();
+        assert_eq!((d.format, d.chan), (F::R8G8B8A8_UNORM, id));
+        // The scaled 10_10_10_2 kinds have no sampled Vulkan format on any device.
+        for f in [46u32, 47, 52, 53] {
+            assert_eq!(refusal(&at(f)), (FORMAT, "format"), "format {f}");
+        }
+        // A device that reports nothing: the added formats are the named fallback, the old table's are not asked.
+        made_up_device(Some((true, std::collections::HashMap::new())));
+        for (f, ..) in added {
+            assert_eq!(refusal(&at(f)), (FORMAT_NOT_OFFERED, "format"), "format {f}");
+        }
+        assert!(decode(&good()).is_ok());
+        made_up_device(None);
     }
 
     #[test]

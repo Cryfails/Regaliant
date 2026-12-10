@@ -4,8 +4,8 @@
 //! native: not yet checked (every item of this file).
 //!
 //! `Tsharp::decode` (desc.rs) stays the field reader. This adds what the old core's view mapping does silently and STRICT
-//! turns into refusals: words and bits the code never reads (w6, w7, the unread bits of w1 to w5), a nonzero T# min
-//! lod, a type it would turn into a 2D view (`_ => TYPE_2D`), a format with no Vulkan mapping (`vk_format(..).unwrap()`),
+//! turns into refusals: words and bits the code never reads (w6, w7, the unread bits of w1 to w5), a T# min
+//! lod above the view's last level, a type it would turn into a 2D view (`_ => TYPE_2D`), a format with no Vulkan mapping (`vk_format(..).unwrap()`),
 //! a swizzle mode it cannot lay out, and a mip range that runs backwards (the old base level clamp). The pure format
 //! table (`images::vk_format`) is reused as it is: a table, no state.
 //!
@@ -22,8 +22,9 @@ use crate::gpu::{images, tiling};
 
 /// A nonzero T# bit that the decode does not map, or a value it cannot lay out. The row names the field.
 pub(in crate::gpu::native_pass) const WORDS_UNMAPPED: &str = "rres_texture_words_unmapped";
-/// The T# min lod is nonzero (it is not mapped through `VK_EXT_image_view_min_lod`).
-pub(in crate::gpu::native_pass) const MIN_LOD: &str = "rres_texture_min_lod";
+/// The T# min lod is above the absolute index of the view's last mip level (`last_level`), which `VK_EXT_image_view_min_lod` cannot hold
+/// (VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456). The same rule as `images::view_min_lod`.
+pub(in crate::gpu::native_pass) const MIN_LOD: &str = "rres_texture_min_lod_beyond_view";
 /// The T# type is 1D (8), MSAA (14, 15) or not a type at all.
 pub(in crate::gpu::native_pass) const TYPE: &str = "rres_texture_type";
 /// The T# format has no Vulkan format.
@@ -66,7 +67,7 @@ pub(in crate::gpu::native_pass) struct TextureDecode {
 }
 
 /// The pure T# decode. Checks run in this order: shape (8 words, `rres_words_shape`), unmapped bits (word order),
-/// min lod, type, format, swizzle mode, mip range.
+/// type, format, swizzle mode, mip range, min lod (the last, it needs the mip range).
 ///
 /// native: not yet checked.
 pub(in crate::gpu::native_pass) fn decode(words: &[u32]) -> Result<TextureDecode, TextureRefusal> {
@@ -81,9 +82,6 @@ pub(in crate::gpu::native_pass) fn decode(words: &[u32]) -> Result<TextureDecode
         }
     }
     let t = Tsharp::decode(words);
-    if t.min_lod != 0 {
-        return refuse(MIN_LOD, "min_lod", t.min_lod);
-    }
     if matches!(t.ty, 8 | 14 | 15) {
         return refuse(TYPE, "type", t.ty);
     }
@@ -98,6 +96,15 @@ pub(in crate::gpu::native_pass) fn decode(words: &[u32]) -> Result<TextureDecode
     }
     if t.last_level < t.base_level {
         return refuse(WORDS_UNMAPPED, "last_level_below_base", t.last_level);
+    }
+    // The T# MIN_LOD (4.8 fixed point, w1 bits 19:8) is mapped, not refused: it is the view's `VkImageViewMinLodCreateInfoEXT::minLod`, an
+    // ABSOLUTE level index of the image (counted from level 0, not from BASE_LEVEL), so `t.min_lod` goes to the view as it is. Evidence:
+    // PAL `gfx9Device.cpp` `BuildImageSrd` writes `FloatToUFixed(viewInfo.minLod, 4, 8)` into `srd.gfx10.min_lod` beside a separate
+    // `srd.base_level`, the PAL Vulkan layer copies the Vulkan `minLod` into `viewInfo.minLod` unchanged, and the Vulkan spec's `d' =
+    // max(level_base + clamp(lambda, 0, q), minLod_imageView)` with "minLod_imageView must be less than or equal to level_base + q" is in
+    // image level indices (see `images::view_min_lod`). The device's `minLod` feature and the sampled-view rule are the view's (T2).
+    if t.min_lod > t.last_level * 256 {
+        return refuse(MIN_LOD, "min_lod", t.min_lod);
     }
     Ok(TextureDecode { t, format, dim })
 }
@@ -156,9 +163,30 @@ mod tests {
     }
 
     #[test]
-    fn rres_texture_min_lod_refuses() {
+    fn rres_texture_min_lod_is_absolute_and_refuses_beyond_the_last_level() {
+        // Must change nothing: MIN_LOD 0 decodes as before.
+        assert_eq!(decode(&good()).unwrap().t.min_lod, 0);
+        // good(): one level (last_level 0), so any nonzero MIN_LOD is past the last level index.
         assert_eq!(refusal(&with(1, good()[1] | (1 << 8))), (MIN_LOD, "min_lod"));
         assert_eq!(decode(&with(1, good()[1] | (1 << 8))).unwrap_err().bits, 1);
+        // BASE_LEVEL 0, last level 3 (w3 bits 19:16): up to 3.0 (0x300) maps and is kept raw; 0x301 refuses.
+        let lv = |base: u32, last: u32, lod: u32| {
+            let mut w = good();
+            w[3] |= (base << 12) | (last << 16);
+            w[1] |= lod << 8;
+            w
+        };
+        assert_eq!(decode(&lv(0, 3, 0x180)).unwrap().t.min_lod, 0x180);
+        assert_eq!(decode(&lv(0, 3, 0x300)).unwrap().t.min_lod, 0x300);
+        assert_eq!(refusal(&lv(0, 3, 0x301)), (MIN_LOD, "min_lod"));
+        // BASE_LEVEL 2, last level 5: the value is the image's level index, not shifted by the base: 5.0 (0x500) maps, and a value
+        // below the base (0x100) maps too; 0x501 refuses (it would be accepted if the bound were view-relative, levels - 1 = 3).
+        assert_eq!(decode(&lv(2, 5, 0x500)).unwrap().t.min_lod, 0x500);
+        assert_eq!(decode(&lv(2, 5, 0x100)).unwrap().t.min_lod, 0x100);
+        assert_eq!(decode(&lv(2, 5, 0x400)).unwrap().t.min_lod, 0x400);
+        assert_eq!(refusal(&lv(2, 5, 0x501)), (MIN_LOD, "min_lod"));
+        // Every 4.8 value up to the largest one the 12-bit field holds is read whole (no bit is dropped).
+        assert_eq!(Tsharp::decode(&lv(0, 15, 0xfff)).min_lod, 0xfff);
     }
 
     #[test]

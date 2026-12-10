@@ -91,7 +91,8 @@ pub mod name {
     /// The T# min lod is nonzero and the view cannot carry it: the device has no `VK_EXT_image_view_min_lod`, or the view is a
     /// storage view (a minimum LOD clamps sampling; nothing in Vulkan gives a store one).
     pub const TEXTURE_MIN_LOD: &str = "texture_min_lod";
-    /// The T# min lod is above the index of the view's last mip level (Vulkan VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456).
+    /// The T# min lod (absolute level index of the image, `view_min_lod`) is above the index of the view's last mip level, `base_level + levels - 1`
+    /// (Vulkan VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456).
     pub const TEXTURE_MIN_LOD_RANGE: &str = "texture_min_lod_beyond_view";
     /// 1D, 1D array, MSAA or no type.
     pub const TEXTURE_TYPE: &str = "texture_type_unmapped";

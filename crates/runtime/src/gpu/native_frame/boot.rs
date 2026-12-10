@@ -37,8 +37,8 @@ impl Old {
         match self {
             Old::PipelineCache => "native_boot: the old pipeline cache (pcache) is not opened: DS_NATIVE_FRAME=1 loads the native store instead and compiles nothing in play",
             Old::StartupPreload => "native_boot: the startup pipeline preload does not run: DS_NATIVE_FRAME=1 loads the native store instead",
-            Old::Resident => "native_boot: the resident mirror (resident::init) is not started: DS_NATIVE_FRAME=1 uses the game's memory in place",
-            Old::FrontEnd2 => "native_boot: front end 2 (fe2::init) is not started: DS_NATIVE_FRAME=1 arms no pages (write-watch is a counted probe only, DS_LIVE_WW_PROBE=1, off by default)",
+            Old::Resident => "native_boot: the resident mirror (the old core's mirror start-up) is not started: DS_NATIVE_FRAME=1 uses the game's memory in place",
+            Old::FrontEnd2 => "native_boot: front end 2 (the old core's front end 2 start-up) is not started: DS_NATIVE_FRAME=1 arms no pages (write-watch is a counted probe only, DS_LIVE_WW_PROBE=1, off by default)",
             Old::Precompile => "native_boot: the old pipeline precompile threads (gpu::precompile) do not start: DS_NATIVE_FRAME=1 loads the native store instead and makes no pipeline in play",
         }
     }

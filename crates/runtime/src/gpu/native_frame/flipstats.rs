@@ -15,7 +15,7 @@
 //! the top of its bucket). One histogram for the whole run and one for the window being filled; at the window's end the window's mean and
 //! p99 are kept as the last window's, and the window starts over.
 //!
-//! Cost. A blocked wait adds two relaxed atomic adds (one thread-local read for the role). A flip (once per frame, on the gfx reader's thread)
+//! Cost. A blocked wait adds three relaxed atomic adds (the third is the role's cumulative total that `snapshot` reads; one thread-local read for the role). `snapshot` is the live replay's per-interval read (`lr::time`): ROLES relaxed loads and one leaf lock, twice per played frame. A flip (once per frame, on the gfx reader's thread)
 //! takes one leaf lock and does about 25 histogram records and 200 relaxed loads, and once a window (60 flips) about 8 `GetThreadTimes`
 //! calls and one `GetProcessTimes`: about 1 us per flip plus 10 us a window. Nothing else runs per draw, dispatch or command.
 
@@ -90,13 +90,48 @@ pub fn reader_role(slot: usize) -> usize {
 
 static BLK_N: [AtomicU64; SITES * ROLES] = [const { AtomicU64::new(0) }; SITES * ROLES];
 static BLK_NS: [AtomicU64; SITES * ROLES] = [const { AtomicU64::new(0) }; SITES * ROLES];
+/// The blocked ns of each role over all sites, cumulative (what `snapshot` reads: the same ns as `BLK_NS`, summed over the sites).
+static ROLE_BLK_NS: [AtomicU64; ROLES] = [const { AtomicU64::new(0) }; ROLES];
 
 /// A thread was blocked at `site` for `ns` (called where the thread already read the clock).
 #[inline]
 pub fn blocked(site: usize, ns: u64) {
-    let i = site * ROLES + ROLE.with(Cell::get);
+    let r = ROLE.with(Cell::get);
+    let i = site * ROLES + r;
     BLK_N[i].fetch_add(1, Ordering::Relaxed);
     BLK_NS[i].fetch_add(ns, Ordering::Relaxed);
+    ROLE_BLK_NS[r].fetch_add(ns, Ordering::Relaxed);
+}
+
+/// The cumulative blocked ns of every role at one moment, and which roles have a registered engine thread. Two of them bound an interval:
+/// a role's blocked time over it is the later minus the earlier, and its busy time is the interval's wall time minus that. A wait is
+/// booked when it ends, so one that spans an end point of the interval lands in the interval where it ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Snap {
+    pub blocked_ns: [u64; ROLES],
+    pub registered: [bool; ROLES],
+}
+
+impl Snap {
+    /// The blocked ns of each role since `earlier` (the counters only grow; a smaller one is read as 0).
+    pub fn blocked_since(&self, earlier: &Snap) -> [u64; ROLES] {
+        std::array::from_fn(|r| self.blocked_ns[r].saturating_sub(earlier.blocked_ns[r]))
+    }
+}
+
+/// The roles that have a registered engine thread.
+fn registered_roles(s: &State) -> [bool; ROLES] {
+    let mut reg = [false; ROLES];
+    for t in &s.threads {
+        reg[t.role] = true;
+    }
+    reg
+}
+
+/// The counters now: ROLES relaxed loads and one leaf lock (taken by the player twice per frame, never by the engine's threads).
+pub fn snapshot() -> Snap {
+    let registered = STATE.lock().as_ref().map_or([false; ROLES], registered_roles);
+    Snap { blocked_ns: std::array::from_fn(|r| ROLE_BLK_NS[r].load(Ordering::Relaxed)), registered }
 }
 
 /// The time since `t`, booked at `site`.
@@ -284,8 +319,9 @@ fn file_time_us(k: windows_sys::Win32::Foundation::FILETIME, u: windows_sys::Win
     (n(k) + n(u)) / 10
 }
 
-/// The CPU time (kernel plus user) of the process, in microseconds (Win32 GetProcessTimes: 100 ns counts that advance in clock ticks).
-fn process_cpu_us() -> u64 {
+/// The CPU time (kernel plus user) of the process, in microseconds (Win32 GetProcessTimes: 100 ns counts that advance in clock ticks);
+/// None when the call failed.
+pub fn process_cpu_us_checked() -> Option<u64> {
     use windows_sys::Win32::{
         Foundation::FILETIME,
         System::Threading::{GetCurrentProcess, GetProcessTimes},
@@ -294,7 +330,11 @@ fn process_cpu_us() -> u64 {
     let (mut c, mut e, mut k, mut u) = (z, z, z, z);
     // SAFETY: the out-pointers name live locals; the pseudo-handle of the current process needs no close.
     let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } != 0;
-    if ok { file_time_us(k, u) } else { 0 }
+    ok.then(|| file_time_us(k, u))
+}
+
+fn process_cpu_us() -> u64 {
+    process_cpu_us_checked().unwrap_or(0)
 }
 
 fn thread_cpu_us(handle: usize) -> u64 {
@@ -524,6 +564,74 @@ mod tests {
         let p100 = h.percentile(100.0);
         assert!((40_000_000..=45_000_000).contains(&p100), "{p100}");
         assert_eq!(Hist::default().percentile(99.0), 0);
+    }
+
+    /// `snapshot` deltas by role equal the sums of the waits booked to each role (two roles, several sites); a role that was not blocked
+    /// shows 0 (the must-change-nothing case); a role's total over its sites is the same number as the per-site table holds.
+    #[test]
+    fn snapshot_deltas_by_role_equal_the_sums() {
+        let (ra, rb, rc) = (reader_role(5), reader_role(6), reader_role(7));
+        let before = snapshot();
+        let a = std::thread::spawn(move || {
+            set_role(ra);
+            blocked(SITE_FEED_IDLE, 1_000);
+            blocked(SITE_RING_FULL, 250);
+            blocked(SITE_FEED_IDLE, 4_000);
+        });
+        let b = std::thread::spawn(move || {
+            set_role(rb);
+            blocked(SITE_LABEL, 70);
+        });
+        a.join().unwrap();
+        b.join().unwrap();
+        let d = snapshot().blocked_since(&before);
+        assert_eq!(d[ra], 5_250);
+        assert_eq!(d[rb], 70);
+        assert_eq!(d[rc], 0, "a role that was not blocked changes nothing");
+        let by_site: u64 = (0..SITES).map(|s| BLK_NS[s * ROLES + ra].load(Ordering::Relaxed)).sum();
+        assert_eq!(by_site, ROLE_BLK_NS[ra].load(Ordering::Relaxed), "the role total is the sum of its sites");
+        // The same two snapshots again: nothing moved, so nothing is blocked over the interval.
+        let (p, q) = (snapshot(), snapshot());
+        assert_eq!(q.blocked_since(&p)[rc], 0);
+    }
+
+    /// `blocked_since` never goes below 0 (a later snapshot with a smaller count reads as 0), and each role's delta is its own.
+    #[test]
+    fn blocked_since_is_per_role_and_never_negative() {
+        let mut early = Snap::default();
+        let mut late = Snap::default();
+        early.blocked_ns[ROLE_PRESENT] = 10;
+        late.blocked_ns[ROLE_PRESENT] = 25;
+        early.blocked_ns[ROLE_FORMS] = 9;
+        late.blocked_ns[ROLE_FORMS] = 3;
+        let d = late.blocked_since(&early);
+        assert_eq!((d[ROLE_PRESENT], d[ROLE_FORMS], d[ROLE_GAME]), (15, 0, 0));
+    }
+
+    /// A role is registered when an engine thread of that role is in the registry; none of the others are.
+    #[test]
+    fn registered_roles_follow_the_registry() {
+        let mut s = State::new();
+        assert_eq!(registered_roles(&s), [false; ROLES]);
+        s.threads.push(Thread { role: ROLE_PRESENT, handle: 0, last_us: 0 });
+        s.threads.push(Thread { role: reader_role(1), handle: 0, last_us: 0 });
+        s.threads.push(Thread { role: reader_role(1), handle: 0, last_us: 0 });
+        let reg = registered_roles(&s);
+        for r in 0..ROLES {
+            assert_eq!(reg[r], r == ROLE_PRESENT || r == reader_role(1), "{r}");
+        }
+    }
+
+    /// The process CPU reading works on the test process (Win32 GetProcessTimes) and only grows.
+    #[test]
+    fn process_cpu_reading_is_available_and_grows() {
+        let a = process_cpu_us_checked().expect("GetProcessTimes");
+        let mut x = 0u64;
+        for i in 0..2_000_000u64 {
+            x = x.wrapping_add(i * i);
+        }
+        std::hint::black_box(x);
+        assert!(process_cpu_us_checked().unwrap() >= a);
     }
 
     /// A blocked wait is booked to the thread's role and its site.

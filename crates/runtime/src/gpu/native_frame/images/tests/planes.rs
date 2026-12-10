@@ -114,3 +114,461 @@ fn a_whole_image_metadata_clear_drops_the_carried_name() {
     // Must change nothing: a D32S8 target cleared with stencil None keeps the carried name and its stencil name.
     assert_eq!(pending_after_meta_clear(&p(&[name::TARGET_HTILE, name::TARGET_STENCIL, name::CARRY_INCOMPLETE]), &[name::TARGET_HTILE], false), p(&[name::TARGET_STENCIL, name::CARRY_INCOMPLETE]));
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// The fast-clear order: a target bound while a proven metadata fill is pending takes it as a Vulkan clear recorded at the bind.
+//
+// Vulkan spec, "Clear Commands" (vkCmdClearColorImage, vkCmdClearDepthStencilImage): "This command must only be called outside of
+// a render pass instance", and the image layout must be TRANSFER_DST_OPTIMAL or GENERAL (VK_IMAGE_USAGE_TRANSFER_DST_BIT). So the
+// clear is recorded at the bind, before any draw of the recorder (a draw begins the rendering instance), in TRANSFER_DST_OPTIMAL.
+//
+// The tests run on the real device (a machine with none skips them and says so): the recorder logs every `cmd()` it hands out and
+// every `image_use` it is asked for, in order, and the test's draw stands for the first draw of the frame. After the order is
+// checked, the image is read back from the card, so the value a clear wrote is the value the fill word means (`metaclear.rs`:
+// PAL `Gfx9Htile::GetClearValue`, Mesa `si_clear.c` for the DCC codes).
+// ---------------------------------------------------------------------------------------------------------------------------
+mod fast_clear {
+    use super::*;
+    use crate::gpu::native_frame::compute::GuestRange;
+    use crate::gpu::native_frame::issue::seam::fakes::{HoleList, OneRun};
+    use crate::gpu::native_frame::issue::seam::{BufRef, Io, Recorder, Use};
+    use crate::gpu::vk::ctx;
+    use ash::vk::Handle;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// One device test at a time (the queue is shared).
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Ev {
+        /// `image_use` of the image (raw handle) with the use's name.
+        Use(u64, String),
+        /// The n-th command buffer `cmd()` handed out.
+        Cmd(u32),
+        /// The test's draw stand-in, recorded through the n-th `cmd()`.
+        Draw(u32),
+    }
+
+    /// A recorder over a real command buffer that logs the order of what the store asks of it. It never begins a rendering instance.
+    struct Rec {
+        pool: vk::CommandPool,
+        cmd: vk::CommandBuffer,
+        fence: vk::Fence,
+        layouts: HashMap<vk::Image, vk::ImageLayout>,
+        handed: u32,
+        events: Vec<Ev>,
+        /// The layout each image was in when the n-th `cmd()` was handed out (the layout the command after it is recorded in).
+        layout_at: Vec<(u32, vk::Image, vk::ImageLayout)>,
+    }
+
+    impl Rec {
+        fn new() -> Rec {
+            let c = ctx();
+            unsafe {
+                let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).expect("pool");
+                let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cmd")[0];
+                let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).expect("fence");
+                let r = Rec { pool, cmd, fence, layouts: HashMap::new(), handed: 0, events: Vec::new(), layout_at: Vec::new() };
+                r.begin();
+                r
+            }
+        }
+
+        fn begin(&self) {
+            unsafe { ctx().device.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }.expect("begin");
+        }
+
+        /// The first draw of the frame, as far as the order goes: a command recorded through `cmd()` after the bind returned. A scissor
+        /// is a legal command anywhere in a command buffer and changes no image.
+        fn draw(&mut self) -> u32 {
+            let cb = self.cmd();
+            let n = self.handed;
+            self.events.pop();
+            self.events.push(Ev::Draw(n));
+            unsafe { ctx().device.cmd_set_scissor(cb, 0, &[vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: 1, height: 1 } }]) };
+            n
+        }
+
+        /// The events with the image handles left out (two runs make two images).
+        fn shape(&self) -> Vec<String> {
+            self.events
+                .iter()
+                .map(|e| match e {
+                    Ev::Use(_, u) => format!("use {u}"),
+                    Ev::Cmd(n) => format!("cmd {n}"),
+                    Ev::Draw(n) => format!("draw {n}"),
+                })
+                .collect()
+        }
+
+        /// How many `TransferDst` uses of any image were asked for (a new image's own first contents are one).
+        fn dst_uses(&self) -> usize {
+            self.events.iter().filter(|e| matches!(e, Ev::Use(_, u) if u == "TransferDst")).count()
+        }
+
+        /// Copies `bytes` of the image's `copy` aspect at `layer` to the host (one submit, waited).
+        fn read(&mut self, image: vk::Image, barrier_aspect: vk::ImageAspectFlags, copy: vk::ImageAspectFlags, layer: u32, (w, h): (u32, u32), bytes: usize) -> Vec<u8> {
+            self.image_use(image, barrier_aspect, Use::TransferSrc);
+            let c = ctx();
+            let (buf, mem, ptr) = c.host_buffer(bytes as u64, vk::BufferUsageFlags::TRANSFER_DST).expect("host buffer");
+            unsafe {
+                let region = vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: copy, mip_level: 0, base_array_layer: layer, layer_count: 1 },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
+                };
+                c.device.cmd_copy_image_to_buffer(self.cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+                let to_host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+                c.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[to_host], &[], &[]);
+                c.device.end_command_buffer(self.cmd).expect("end");
+                c.device.reset_fences(&[self.fence]).expect("reset fence");
+                c.submit(self.cmd, &[], &[], self.fence).expect("submit");
+                c.device.wait_for_fences(&[self.fence], true, 60_000_000_000).expect("fence");
+                c.device.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty()).expect("reset pool");
+                self.begin();
+                let mut out = vec![0u8; bytes];
+                std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), bytes);
+                c.device.unmap_memory(mem);
+                c.device.destroy_buffer(buf, None);
+                c.device.free_memory(mem, None);
+                out
+            }
+        }
+    }
+
+    impl Recorder for Rec {
+        fn cmd(&mut self) -> vk::CommandBuffer {
+            self.handed += 1;
+            self.events.push(Ev::Cmd(self.handed));
+            for (&image, &layout) in &self.layouts {
+                self.layout_at.push((self.handed, image, layout));
+            }
+            self.cmd
+        }
+        fn buffer_use(&mut self, _b: BufRef, _u: Use) {}
+        fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
+            self.events.push(Ev::Use(image.as_raw(), format!("{u:?}")));
+            let new = match u {
+                Use::Read => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                Use::Write | Use::Indirect => vk::ImageLayout::GENERAL,
+                Use::Color => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                Use::Depth { .. } | Use::DepthSplit { .. } => vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                Use::TransferSrc => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                Use::TransferDst => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            };
+            let old = self.layouts.insert(image, new).unwrap_or(vk::ImageLayout::UNDEFINED);
+            let b = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .old_layout(old)
+                .new_layout(new)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS });
+            unsafe { ctx().device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]) };
+        }
+        fn cp_write(&mut self, _dst: BufRef, _words: &[u32]) -> Result<(), &'static str> {
+            Err("no_device")
+        }
+        fn cp_copy(&mut self, _src: BufRef, _dst: BufRef) -> Result<(), &'static str> {
+            Err("no_device")
+        }
+        fn cp_fill(&mut self, _dst: BufRef, _value: u32) -> Result<(), &'static str> {
+            Err("no_device")
+        }
+        fn read_back(&mut self, _src: BufRef, _out: &mut [u8]) -> Result<(), &'static str> {
+            Err("no_device")
+        }
+    }
+
+    impl Drop for Rec {
+        fn drop(&mut self) {
+            let c = ctx();
+            unsafe {
+                c.wait_idle();
+                c.device.destroy_fence(self.fence, None);
+                c.device.destroy_command_pool(self.pool, None);
+            }
+        }
+    }
+
+    /// The device, or why not (a machine with none skips these tests).
+    fn device() -> Option<std::sync::MutexGuard<'static, ()>> {
+        let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = crate::gpu::vk::init() {
+            eprintln!("fast-clear order test skipped: no Vulkan device ({e})");
+            return None;
+        }
+        Some(guard)
+    }
+
+    const DEPTH_BASE: u64 = 0x1102_5900_00;
+    const DEPTH_HTILE: u64 = 0x1102_7900_00;
+    const COLOR_BASE: u64 = 0x1103_1000_00;
+    const COLOR_DCC: u64 = 0x1103_2000_00;
+    const SIDE: u32 = 256;
+
+    fn depth_spec(format: vk::Format, layers: u32, slice: u32, slice_count: u32) -> TargetSpec {
+        TargetSpec { base: DEPTH_BASE, format, width: SIDE, height: SIDE, layers, slice, slice_count, sw_mode: 24, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0 }
+    }
+
+    fn color_spec() -> TargetSpec {
+        TargetSpec { base: COLOR_BASE, format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0 }
+    }
+
+    fn htile_bind_of(t: &TargetSpec, depth: f32, stencil: u32, tile_stencil_disabled: bool) -> MetaBind {
+        MetaBind {
+            base: DEPTH_HTILE,
+            size: metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, true),
+            pipe_aligned: true,
+            kind: MetaKind::Htile { depth_bits: depth.to_bits(), stencil_clear: stencil, tile_stencil_disabled },
+        }
+    }
+
+    fn dcc_bind_of(comp_swap: u32, words: [u32; 2], shared: bool) -> MetaBind {
+        MetaBind { base: COLOR_DCC, size: Ok(0x1000), pipe_aligned: true, kind: MetaKind::Dcc { comp_swap, words, shared } }
+    }
+
+    /// One bind: the fills (range, word) are recorded the way the store's `meta_filled` records a proven fill, then the target binds
+    /// with `meta`, then `draw` records the first draw. `events_at_bind` is how many events the bind added.
+    struct Run {
+        t: TargetSpec,
+        made: Made,
+        im: NativeImages,
+        rec: Rec,
+        surface: Result<Surface, &'static str>,
+        before_bind: usize,
+        after_bind: usize,
+        draw: u32,
+    }
+
+    fn bind(t: TargetSpec, made: Made, fills: &[(u64, u64, u32)], meta: Option<MetaBind>) -> Run {
+        let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let mut holes = HoleList::default();
+        let mut rec = Rec::new();
+        let mut im = NativeImages::new();
+        for &(base, len, word) in fills {
+            ImageStore::meta_filled(&mut im, GuestRange { base, len }, word);
+        }
+        let before_bind = rec.events.len();
+        let surface = {
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            im.target(&mut io, t, made, meta, None)
+        };
+        let after_bind = rec.events.len();
+        let draw = rec.draw();
+        Run { t, made, im, rec, surface, before_bind, after_bind, draw }
+    }
+
+    impl Run {
+        fn image(&self) -> vk::Image {
+            self.surface.as_ref().unwrap_or_else(|e| panic!("the bind refused: {e}")).image
+        }
+
+        fn cleared_lines(&self) -> Vec<&String> {
+            self.im.fill_lines.iter().filter(|l| l.contains(" cleared to ")).collect()
+        }
+
+        /// The events of the bind that are the clear: the `TransferDst` use of the image and the `cmd()` after it.
+        fn clear_index(&self) -> u32 {
+            let image = self.image().as_raw();
+            let at = self.rec.events[self.before_bind..self.after_bind].iter().rposition(|e| matches!(e, Ev::Use(i, u) if *i == image && u == "TransferDst")).expect("the bind recorded a TransferDst use of the target image");
+            match self.rec.events[self.before_bind + at + 1] {
+                Ev::Cmd(n) => n,
+                ref other => panic!("the use is followed by {other:?}, not a command"),
+            }
+        }
+
+        /// The clear is recorded before the first draw, outside a rendering instance, in the layout a clear needs.
+        fn assert_clear_before_the_first_draw(&self) {
+            let image = self.image();
+            let clear = self.clear_index();
+            assert!(clear < self.draw, "the clear is command {clear}, the first draw command {}", self.draw);
+            let first_draw = self.rec.events.iter().position(|e| matches!(e, Ev::Draw(_))).expect("a draw");
+            let clear_at = self.rec.events.iter().position(|e| *e == Ev::Cmd(clear)).expect("the clear's command");
+            assert!(clear_at < first_draw, "no draw is recorded before the clear");
+            // The plain bind (no metadata) makes the image and records its own first contents; the clear is the one use more.
+            let plain = bind(self.t, self.made, &[], None);
+            assert_eq!(self.rec.dst_uses(), plain.rec.dst_uses() + 1, "one clear: one transfer-destination use more than the plain bind");
+            assert_eq!(self.rec.events.len(), plain.rec.events.len() + 2, "the clear is a use and a command, nothing else");
+            // Vulkan: a clear command takes the layout the image is in, TRANSFER_DST_OPTIMAL here (the recorder made it so with the use).
+            assert!(self.rec.layout_at.iter().any(|&(n, i, l)| n == clear && i == image && l == vk::ImageLayout::TRANSFER_DST_OPTIMAL), "the clear's command sees the image in TRANSFER_DST_OPTIMAL");
+            // The recorder never began a rendering instance: nothing but `cmd()` handouts and uses were asked of it.
+            assert_eq!(self.cleared_lines().len(), 1, "one clear line in the frame's text: {:?}", self.im.fill_lines);
+        }
+    }
+
+    fn depth_plane(r: &mut Run, aspect: vk::ImageAspectFlags, layer: u32, texel: usize) -> Vec<u8> {
+        let image = r.image();
+        let barrier = r.im.surfaces[&DEPTH_BASE].aspect;
+        r.rec.read(image, barrier, aspect, layer, (SIDE, SIDE), (SIDE * SIDE) as usize * texel)
+    }
+
+    fn all_f32(bytes: &[u8], v: f32) -> bool {
+        bytes.chunks_exact(4).all(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) == v)
+    }
+
+    /// Every form of the HTILE fast clear (HTILE without stencil results: D32 and D16; with stencil results: D32 with S8; the
+    /// whole image and the slices of an array): the clear is recorded at the bind, before the first draw, and its value is the
+    /// fill's.
+    #[test]
+    fn an_htile_fill_is_a_clear_recorded_at_the_bind_before_the_first_draw() {
+        let Some(_g) = device() else { return };
+        let f = metaclear::htile_word;
+        let whole = |t: &TargetSpec| metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, true).unwrap();
+        // The title's own fill: word 0 with a depth clear of 0, the HTILE without stencil results, D32.
+        let t = depth_spec(vk::Format::D32_SFLOAT, 1, 0, 1);
+        let mut r = bind(t, Made::Depth, &[(DEPTH_HTILE, whole(&t), 0)], Some(htile_bind_of(&t, 0.0, 0, true)));
+        r.assert_clear_before_the_first_draw();
+        assert!(r.cleared_lines()[0].contains("meta fill #0 htile") && r.cleared_lines()[0].contains("word 0x00000000") && r.cleared_lines()[0].contains("cleared to depth 0 stencil None"), "{:?}", r.im.fill_lines);
+        assert!(all_f32(&depth_plane(&mut r, vk::ImageAspectFlags::DEPTH, 0, 4), 0.0));
+        // Another depth than the one the image started with, so the readback shows the clear and not a zero image.
+        let mut r = bind(t, Made::Depth, &[(DEPTH_HTILE, whole(&t), f(0.5, false))], Some(htile_bind_of(&t, 0.5, 0, true)));
+        r.assert_clear_before_the_first_draw();
+        assert!(all_f32(&depth_plane(&mut r, vk::ImageAspectFlags::DEPTH, 0, 4), 0.5));
+        let mut r = bind(t, Made::Depth, &[(DEPTH_HTILE, whole(&t), f(1.0, false))], Some(htile_bind_of(&t, 1.0, 0, true)));
+        r.assert_clear_before_the_first_draw();
+        assert!(all_f32(&depth_plane(&mut r, vk::ImageAspectFlags::DEPTH, 0, 4), 1.0));
+        // D16: 1.0 is exact in 16 bits.
+        let t16 = depth_spec(vk::Format::D16_UNORM, 1, 0, 1);
+        let mut r = bind(t16, Made::Depth, &[(DEPTH_HTILE, whole(&t16), f(1.0, false))], Some(htile_bind_of(&t16, 1.0, 0, true)));
+        r.assert_clear_before_the_first_draw();
+        assert!(depth_plane(&mut r, vk::ImageAspectFlags::DEPTH, 0, 2).chunks_exact(2).all(|c| c == [0xFF, 0xFF]));
+        // The HTILE with stencil results: the stencil plane is cleared with DB_STENCIL_CLEAR too.
+        let ts = depth_spec(vk::Format::D32_SFLOAT_S8_UINT, 1, 0, 1);
+        let mut r = bind(ts, Made::Depth, &[(DEPTH_HTILE, whole(&ts), f(0.5, true))], Some(htile_bind_of(&ts, 0.5, 0x15A, false)));
+        r.assert_clear_before_the_first_draw();
+        assert!(r.cleared_lines()[0].contains("depth 0.5 stencil Some(90)"), "{:?}", r.im.fill_lines);
+        assert!(all_f32(&depth_plane(&mut r, vk::ImageAspectFlags::DEPTH, 0, 4), 0.5));
+        assert!(depth_plane(&mut r, vk::ImageAspectFlags::STENCIL, 0, 1).iter().all(|&b| b == 0x5A), "DB_STENCIL_CLEAR is its low 8 bits");
+        // A target bound to one slice of an array takes the fill of that slice's HTILE run, and clears that slice.
+        let ta = depth_spec(vk::Format::D32_SFLOAT, 2, 1, 1);
+        let per = whole(&ta) / 2;
+        let mut r = bind(ta, Made::Depth, &[(DEPTH_HTILE + per, per, f(0.5, false))], Some(htile_bind_of(&ta, 0.5, 0, true)));
+        r.assert_clear_before_the_first_draw();
+        assert!(r.cleared_lines()[0].contains("(slices 1..2)"), "{:?}", r.im.fill_lines);
+        assert!(all_f32(&depth_plane(&mut r, vk::ImageAspectFlags::DEPTH, 1, 4), 0.5));
+    }
+
+    /// Every DCC clear code (the fill byte of the DCC memory): zero, alpha one, colour one, all ones, and the colour in
+    /// CB_COLORn_CLEAR_WORD0/1: the clear is recorded at the bind before the first draw, and its colour is the code's.
+    #[test]
+    fn a_dcc_fill_is_a_clear_recorded_at_the_bind_before_the_first_draw() {
+        let Some(_g) = device() else { return };
+        let t = color_spec();
+        let cases: [(u32, [u32; 2], [u8; 4]); 5] = [
+            (0x0000_0000, [0, 0], [0, 0, 0, 0]),
+            (0x4040_4040, [0, 0], [0, 0, 0, 255]),
+            (0x8080_8080, [0, 0], [255, 255, 255, 0]),
+            (0xC0C0_C0C0, [0, 0], [255, 255, 255, 255]),
+            (0x2020_2020, [0x7F80_00FF, 0], [0xFF, 0x00, 0x80, 0x7F]),
+        ];
+        for (word, words, texel) in cases {
+            let mut r = bind(t, Made::Color, &[(COLOR_DCC, 0x1000, word)], Some(dcc_bind_of(0, words, false)));
+            r.assert_clear_before_the_first_draw();
+            let image = r.image();
+            let got = r.rec.read(image, vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::COLOR, 0, (64, 64), 64 * 64 * 4);
+            assert!(got.chunks_exact(4).all(|c| c == texel), "fill word {word:#010x}: texel {:?}, wanted {texel:?}", &got[..4]);
+        }
+    }
+
+    /// A fill the next fill replaced gives one clear, with the second fill's value: the pending table keeps one fill per range, and
+    /// the bind records one clear for it.
+    #[test]
+    fn a_fill_replaced_by_the_next_fill_gives_one_clear_of_the_next_value() {
+        let Some(_g) = device() else { return };
+        let f = metaclear::htile_word;
+        let t = depth_spec(vk::Format::D32_SFLOAT, 1, 0, 1);
+        let size = metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, true).unwrap();
+        let mut r = bind(t, Made::Depth, &[(DEPTH_HTILE, size, f(1.0, false)), (DEPTH_HTILE, size, f(0.5, false))], Some(htile_bind_of(&t, 0.5, 0, true)));
+        r.assert_clear_before_the_first_draw();
+        assert!(r.cleared_lines()[0].starts_with("meta fill #1 htile"), "the second fill's number: {:?}", r.im.fill_lines);
+        assert!(all_f32(&depth_plane(&mut r, vk::ImageAspectFlags::DEPTH, 0, 4), 0.5));
+        // The first fill alone would not have cleared to 0.5 (it is the word of 1.0 against a depth clear of 0.5): replaced, it is gone.
+        let r = bind(t, Made::Depth, &[(DEPTH_HTILE, size, f(0.5, false)), (DEPTH_HTILE, size, f(1.0, false))], Some(htile_bind_of(&t, 0.5, 0, true)));
+        assert_eq!(r.rec.dst_uses(), bind(t, Made::Depth, &[], None).rec.dst_uses(), "the replacing fill is not the clear word of the register: no clear");
+        assert!(r.im.fill_lines.iter().any(|l| l.contains("meta fill #1") && l.contains("not cleared (target_htile)")), "{:?}", r.im.fill_lines);
+    }
+
+    /// Must change nothing: a bind with no pending fill, a bind whose metadata is not the fill's, a second bind of metadata a target
+    /// already took, and every fill that is no clear (a word that is not the clear word, a partial fill, a DCC code that is no
+    /// colour, a shared DCC, a swap whose alpha is not proven) records the same commands as a bind with no metadata at all.
+    #[test]
+    fn a_bind_with_no_clear_to_take_records_nothing_the_plain_bind_does_not() {
+        let Some(_g) = device() else { return };
+        let f = metaclear::htile_word;
+        let td = depth_spec(vk::Format::D32_SFLOAT, 1, 0, 1);
+        let size = metaclear::htile_size(td.width, td.height, td.layers, td.sw_mode, true).unwrap();
+        let tc = color_spec();
+        let plain_depth = bind(td, Made::Depth, &[], None).rec.shape();
+        let plain_color = bind(tc, Made::Color, &[], None).rec.shape();
+        let plain_dst = bind(td, Made::Depth, &[], None).rec.dst_uses();
+        let plain_dst_c = bind(tc, Made::Color, &[], None).rec.dst_uses();
+        let none_cleared = |r: &Run, what: &str| {
+            let plain_dst = if r.made == Made::Color { plain_dst_c } else { plain_dst };
+            assert_eq!(r.rec.dst_uses(), plain_dst, "{what}: no clear recorded");
+            assert!(r.cleared_lines().is_empty(), "{what}: {:?}", r.im.fill_lines);
+        };
+        // No fill pending, metadata bound.
+        let r = bind(td, Made::Depth, &[], Some(htile_bind_of(&td, 0.5, 0, true)));
+        none_cleared(&r, "no fill pending");
+        assert_eq!(r.rec.shape(), plain_depth);
+        assert!(r.im.fill_lines.is_empty());
+        // A fill of other memory.
+        let r = bind(td, Made::Depth, &[(DEPTH_HTILE + 0x10_0000, size, f(0.5, false))], Some(htile_bind_of(&td, 0.5, 0, true)));
+        none_cleared(&r, "a fill elsewhere");
+        assert_eq!(r.rec.shape(), plain_depth);
+        // Fills that are no clear of the registers' value, or only part of the metadata.
+        let refused: Vec<(&str, Run)> = vec![
+            ("an uncompressed HTILE word", bind(td, Made::Depth, &[(DEPTH_HTILE, size, 0xFFFC_000F)], Some(htile_bind_of(&td, 0.0, 0, true)))),
+            ("the word of another depth", bind(td, Made::Depth, &[(DEPTH_HTILE, size, f(1.0, false))], Some(htile_bind_of(&td, 0.5, 0, true)))),
+            ("a partial fill", bind(td, Made::Depth, &[(DEPTH_HTILE, size / 2, f(0.5, false))], Some(htile_bind_of(&td, 0.5, 0, true)))),
+            ("a depth clear out of range", bind(td, Made::Depth, &[(DEPTH_HTILE, size, 0)], Some(htile_bind_of(&td, 2.0, 0, true)))),
+            ("the stencil layout on a depth-only format", bind(td, Made::Depth, &[(DEPTH_HTILE, size, f(0.5, true))], Some(htile_bind_of(&td, 0.5, 0, false)))),
+        ];
+        for (what, r) in &refused {
+            none_cleared(r, what);
+            assert_eq!(r.rec.shape(), plain_depth, "{what}");
+            assert_eq!(r.im.fill_lines.len(), 1, "{what}: one line of the frame's text: {:?}", r.im.fill_lines);
+            assert!(r.im.fill_lines[0].contains("not cleared"), "{what}: {:?}", r.im.fill_lines);
+        }
+        // DCC fills that are no colour: a byte that is no code, bytes that differ, "comp to single", "uncompressed", a shared block,
+        // a "1" code whose alpha is not proven, a register clear of a swap that is not proven.
+        let dcc: Vec<(&str, Run)> = vec![
+            ("an unknown byte", bind(tc, Made::Color, &[(COLOR_DCC, 0x1000, 0x3333_3333)], Some(dcc_bind_of(0, [0, 0], false)))),
+            ("bytes that differ", bind(tc, Made::Color, &[(COLOR_DCC, 0x1000, 0x0000_0040)], Some(dcc_bind_of(0, [0, 0], false)))),
+            ("comp to single", bind(tc, Made::Color, &[(COLOR_DCC, 0x1000, 0x1010_1010)], Some(dcc_bind_of(0, [0, 0], false)))),
+            ("uncompressed", bind(tc, Made::Color, &[(COLOR_DCC, 0x1000, 0xFFFF_FFFF)], Some(dcc_bind_of(0, [0, 0], false)))),
+            ("a shared block", bind(tc, Made::Color, &[(COLOR_DCC, 0x1000, 0)], Some(dcc_bind_of(0, [0, 0], true)))),
+            ("alpha not proven", bind(tc, Made::Color, &[(COLOR_DCC, 0x1000, 0x4040_4040)], Some(dcc_bind_of(1, [0, 0], false)))),
+            ("register clear, swap not proven", bind(tc, Made::Color, &[(COLOR_DCC, 0x1000, 0x2020_2020)], Some(dcc_bind_of(1, [0xFF, 0], false)))),
+            ("a partial fill", bind(tc, Made::Color, &[(COLOR_DCC, 0x800, 0)], Some(dcc_bind_of(0, [0, 0], false)))),
+        ];
+        for (what, r) in &dcc {
+            none_cleared(r, what);
+            assert_eq!(r.rec.shape(), plain_color, "{what}");
+            assert_eq!(r.im.fill_lines.len(), 1, "{what}: {:?}", r.im.fill_lines);
+            assert!(r.im.fill_lines[0].contains("not cleared"), "{what}: {:?}", r.im.fill_lines);
+        }
+        // A second bind of the metadata a target already took: the fill is gone, no second clear.
+        let mut r = bind(td, Made::Depth, &[(DEPTH_HTILE, size, f(0.5, false))], Some(htile_bind_of(&td, 0.5, 0, true)));
+        r.assert_clear_before_the_first_draw();
+        let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let mut holes = HoleList::default();
+        let seen = r.rec.events.len();
+        let dst_before = r.rec.dst_uses();
+        {
+            let mut io = Io { arena: &arena, rec: &mut r.rec, holes: &mut holes };
+            r.im.target(&mut io, td, Made::Depth, Some(htile_bind_of(&td, 0.5, 0, true)), None).expect("the second bind");
+        }
+        assert_eq!(r.rec.dst_uses(), dst_before, "a second bind records no clear: {:?}", &r.rec.events[seen..]);
+        assert_eq!(r.cleared_lines().len(), 1);
+    }
+
+    mod range;
+}

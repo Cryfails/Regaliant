@@ -20,18 +20,30 @@
 //! level load the title announces (`level_load`: the jobs not done yet, the pipelines the cap
 //! left), while the pipeline budget and the memory allow. A made pipeline is kept unused until
 //! its first draw or dispatch, and no eviction takes it before it (`exec::PRELOADED`).
+//!
+//! A level load makes that level's own pipelines first (2026-12-10). The pipelines a draw or
+//! dispatch uses while a level is loaded are recorded under it as jobs (`levelset`: programs by
+//! code hash, graphics pipelines by their stages'), a PC engine's per-level pipeline set; at the
+//! level's next load (`level_load`) the jobs of that set are listed first and made at normal
+//! priority (`background`'s front queue: the gate's priority, the title's own CPUs left to it
+//! by the thread count), then everything else at the lowest priority as before. A level with no
+//! recorded set (a first visit, a store the launcher built) falls back to the whole-store pass.
+//! A level loaded while the background still runs puts its set at the front of the running
+//! queue.
+//!
 //! `DS_STARTUP_PRELOAD=0` skips all of it (`DS_LEVEL_PRELOAD=0` only the level loads). The window
 //! closing, a time cap (`DS_STARTUP_PRELOAD_SECS`), a lost device or 64 failures in a row end it
 //! early; a refused binary is compiled and counted. Nothing of it runs in a frame: a level load's
 //! cost is the background threads' CPU, at the lowest priority, raised while a command processor
 //! waits for a pipeline they make (`precompile::boost`).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::exec::Preloaded;
+use super::levelset::LevelJob;
 use super::precompile::{Cand, PreJob};
 
 /// The gate runs (`perfhud::note_shader` stays silent: the gate has its own frame).
@@ -160,14 +172,90 @@ pub(crate) fn cpus_of(process_mask: usize, parallelism: usize) -> usize {
     }
 }
 
-/// The logical CPUs this process may run on (`GetProcessAffinityMask`, processor group 0). The
+/// What the system says of the processor groups and what this process may use of them
+/// (`cpu_topology`; made-up ones in the tests).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CpuTopology {
+    /// The active logical CPUs of each group, by group number (`GetActiveProcessorCount(group)`;
+    /// empty: the query failed).
+    pub active: Vec<u32>,
+    /// The groups a thread of the process is assigned to (`GetProcessGroupAffinity`: "a group
+    /// number is included in the array if a thread in the process is assigned to a processor in the
+    /// group"; empty: the call failed).
+    pub process_groups: Vec<u16>,
+    /// The calling thread's group, the primary group `GetProcessAffinityMask` reports on from
+    /// Windows 11 ("if hHandle specifies a handle to the current process, the function always uses
+    /// the calling thread's primary group").
+    pub primary: u16,
+    /// The process affinity mask in the primary group; 0: unknown (the call failed, or it
+    /// "returns zero for both affinity masks" for a process with threads explicitly placed in
+    /// several groups).
+    pub primary_mask: usize,
+}
+
+/// The logical CPUs the process may run on, over every group it is in: in the primary group the
+/// process affinity mask's CPUs (at most the group's active ones), in each other group of
+/// `process_groups` all its active CPUs (a multi-group process has no process-wide mask, "a
+/// multi-group process's affinity cannot be modified using SetProcessAffinityMask": each thread
+/// has its own, which a count taken before the threads exist cannot know). A group no thread
+/// of the process is assigned to is not counted. With no group information (`active` empty) the
+/// mask alone, as before; with none of that, `parallelism`.
+pub(crate) fn cpus_of_groups(t: &CpuTopology, parallelism: usize) -> usize {
+    let mut groups = t.process_groups.clone();
+    groups.push(t.primary);
+    groups.sort_unstable();
+    groups.dedup();
+    let mut n = 0usize;
+    for g in groups {
+        let Some(&active) = t.active.get(g as usize) else { continue };
+        let here = if g == t.primary && t.primary_mask != 0 { t.primary_mask.count_ones().min(active) } else { active };
+        n += here as usize;
+    }
+    if n == 0 {
+        cpus_of(t.primary_mask, parallelism)
+    } else {
+        n
+    }
+}
+
+/// The system's processor groups and this process's place in them (a handful of calls, once per
+/// pass).
+fn cpu_topology() -> CpuTopology {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};
+    use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+    use windows_sys::Win32::System::Threading::{
+        GetActiveProcessorCount, GetActiveProcessorGroupCount, GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, GetProcessGroupAffinity, GetThreadGroupAffinity,
+    };
+    let proc = unsafe { GetCurrentProcess() };
+    let active: Vec<u32> = (0..unsafe { GetActiveProcessorGroupCount() }).map(|g| unsafe { GetActiveProcessorCount(g) }).collect();
+    // (The array is as long as it says when it was too short: "sets the GroupCount parameter to
+    // the number of elements required".)
+    let mut count: u16 = 4;
+    let mut arr = vec![0u16; count as usize];
+    let mut ok = unsafe { GetProcessGroupAffinity(proc, &mut count, arr.as_mut_ptr()) } != 0;
+    if !ok && unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER {
+        arr = vec![0u16; count as usize];
+        ok = unsafe { GetProcessGroupAffinity(proc, &mut count, arr.as_mut_ptr()) } != 0;
+    }
+    let process_groups = if ok {
+        arr.truncate(count as usize);
+        arr
+    } else {
+        Vec::new()
+    };
+    let mut ga: GROUP_AFFINITY = unsafe { std::mem::zeroed() };
+    let primary = if unsafe { GetThreadGroupAffinity(GetCurrentThread(), &mut ga) } != 0 { ga.Group } else { 0 };
+    let (mut mask, mut system) = (0usize, 0usize);
+    let have = unsafe { GetProcessAffinityMask(proc, &mut mask, &mut system) } != 0;
+    CpuTopology { active, process_groups, primary, primary_mask: if have { mask } else { 0 } }
+}
+
+/// The logical CPUs this process may run on, across its processor groups (`cpus_of_groups`). The
 /// launcher pins the title to a few (6 of 20 in the live waves, 2026-12-10), where
-/// `available_parallelism` reported the machine's.
+/// `available_parallelism` reported the machine's (and, as `GetProcessAffinityMask`, only the
+/// 64 or fewer of one group).
 fn process_cpus() -> usize {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
-    let (mut process, mut system) = (0usize, 0usize);
-    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0;
-    cpus_of(if ok { process } else { 0 }, std::thread::available_parallelism().map_or(4, |n| n.get()))
+    cpus_of_groups(&cpu_topology(), std::thread::available_parallelism().map_or(4, |n| n.get()))
 }
 
 /// The gate's threads for `cpus` CPUs: two fewer (the present thread and the title's host), 2 to 20.
@@ -290,10 +378,10 @@ static SEEN: Mutex<Option<HashSet<(char, u64)>>> = Mutex::new(None);
 static LEFT: Mutex<Vec<Cand>> = Mutex::new(Vec::new());
 /// [pipelines found with stored binaries, of them used by a recent session, jobs resolved].
 static FOUND: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// Background threads running (`background`); a level load starts none while they do.
-static BG_RUNNING: AtomicUsize = AtomicUsize::new(0);
 /// A level load's pass is being set up or running its listing.
 static LEVEL_PASS: AtomicBool = AtomicBool::new(false);
+/// A level loaded while a pass listed: its pass follows.
+static LEVEL_NEXT: Mutex<Option<Option<std::sync::Arc<str>>>> = Mutex::new(None);
 
 /// Whether this is the first sight of the pipeline; false: another job found it already.
 fn first_seen(kind: char, key: u64) -> bool {
@@ -453,19 +541,22 @@ pub fn run() {
     );
     // What the cap, the time cap or the guard left goes on in the background after the first flip.
     if matches!(WHY.load(Relaxed), 0 | 2) {
-        let work = remaining(jobs);
+        let work = remaining(jobs, true);
         if !work.is_empty() {
-            background(work, "startup preload");
+            background(Vec::new(), work, "startup preload");
         }
     }
 }
 
-/// What a background or level pass has to make: the pipelines kept, then the jobs no pass has done.
-fn remaining(jobs: Vec<PreJob>) -> Vec<Work> {
+/// What a background or level pass has to make: the pipelines kept, then (`with_jobs`) the jobs no
+/// pass has done.
+fn remaining(jobs: Vec<PreJob>, with_jobs: bool) -> Vec<Work> {
     let mut w: Vec<Work> = LEFT.lock().drain(..).map(Work::Cand).collect();
-    let done = DONE.lock();
-    let empty = HashSet::new();
-    w.extend(undone(jobs, |j| j.id(), done.as_ref().unwrap_or(&empty)).into_iter().map(Work::Job));
+    if with_jobs {
+        let done = DONE.lock();
+        let empty = HashSet::new();
+        w.extend(undone(jobs, |j| j.id(), done.as_ref().unwrap_or(&empty)).into_iter().map(Work::Job));
+    }
     w
 }
 
@@ -475,33 +566,145 @@ enum Work {
     Job(PreJob),
 }
 
-/// The title announced a level load (`fs::console_write`, "Loading world"): the pipelines no pass
-/// has made yet are made live on the background threads, at the lowest priority, while the pipeline
-/// budget and the memory allow. Nothing is made while an earlier pass still runs; a pass listing
-/// finds the jobs learned since (a growing store) as well. Never in the frame: the caller's cost
-/// is two atomic loads, a thread starts only when a pass may run, and its listing is a sort of the
-/// learned jobs (11,039 at most today) once per level load.
-pub fn level_load() {
-    if BG_RUNNING.load(Relaxed) > 0 || LEVEL_PASS.load(Relaxed) || skip_reason(false).is_some() || std::env::var("DS_LEVEL_PRELOAD").ok().as_deref().map(str::trim) == Some("0") {
+impl Work {
+    /// The level-set job that makes this item (None: an object's job, no program known).
+    fn level_job(&self) -> Option<LevelJob> {
+        match self {
+            Work::Cand(c) => Some(c.level_job()),
+            Work::Job(j) => j.level_job(),
+        }
+    }
+}
+
+/// A level load's work split: the items the level's recorded set makes (in their order) and the rest.
+pub(crate) struct LevelPlan<T> {
+    pub front: Vec<T>,
+    pub back: Vec<T>,
+    /// The level has no recorded set: everything is in `back`, the whole-store pass of before.
+    pub fallback: bool,
+}
+
+/// Splits `items` by a level's recorded `set`: the items whose job (`job`) is in it go first, each
+/// side keeping its order (the learned rank). An empty set, or none of the items in it, is the
+/// whole-store pass (`fallback` for the first).
+pub(crate) fn plan_level<T>(items: Vec<T>, job: impl Fn(&T) -> Option<LevelJob>, set: &[LevelJob]) -> LevelPlan<T> {
+    if set.is_empty() {
+        return LevelPlan { front: Vec::new(), back: items, fallback: true };
+    }
+    let set: HashSet<LevelJob> = set.iter().copied().collect();
+    let (front, back): (Vec<T>, Vec<T>) = items.into_iter().partition(|x| job(x).is_some_and(|j| set.contains(&j)));
+    LevelPlan { front, back, fallback: false }
+}
+
+/// The background threads' queue: items to make at normal priority (the level being loaded's own,
+/// newest level first), then the items for the lowest priority; the threads running.
+struct Queue<T> {
+    front: VecDeque<T>,
+    back: VecDeque<T>,
+    running: usize,
+}
+
+impl<T> Queue<T> {
+    const fn new() -> Queue<T> {
+        Queue { front: VecDeque::new(), back: VecDeque::new(), running: 0 }
+    }
+
+    /// Hands work over; true when no thread ran, which the caller then starts (`threads` of them,
+    /// counted here). With threads running the new front goes before the old front (a level
+    /// loaded later is the one being played) and the new back after the old back; with none, what
+    /// a stopped pass left is dropped (the caller lists it again).
+    fn submit(&mut self, front: Vec<T>, back: Vec<T>, threads: usize) -> bool {
+        let start = self.running == 0;
+        if start {
+            self.front.clear();
+            self.back.clear();
+            self.running = threads;
+        }
+        for x in front.into_iter().rev() {
+            self.front.push_front(x);
+        }
+        self.back.extend(back);
+        start
+    }
+
+    /// The next item (the front's first) and whether it came from the front.
+    fn pop(&mut self) -> Option<(T, bool)> {
+        if let Some(x) = self.front.pop_front() {
+            return Some((x, true));
+        }
+        self.back.pop_front().map(|x| (x, false))
+    }
+
+    /// A thread leaves: true when it was the last.
+    fn leave(&mut self) -> bool {
+        self.running = self.running.saturating_sub(1);
+        self.running == 0
+    }
+}
+
+static BG: Mutex<Queue<Work>> = Mutex::new(Queue::new());
+/// [made live, failed, the longest thread's ms] since the threads last started.
+static BG_TOTALS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The title announced a level load (`fs::console_write`, "Loading world <name> (...)"): the level
+/// is made the current one (`levelset::enter`: the pipelines used from now are recorded under
+/// it), and the pipelines no pass has made yet are made live on the background threads while the
+/// pipeline budget and the memory allow, the level's own recorded set first at normal priority,
+/// the rest at the lowest. A level with no recorded set makes the whole store as before. Never in
+/// the frame: the caller's cost is a lock and a counter, a thread starts only when a pass may run,
+/// and its listing is a sort of the learned jobs (11,039 at most today) and a hash lookup of each
+/// once per level load.
+pub fn level_load(line: &str) {
+    let level = super::levelset::enter(line);
+    if skip_reason(false).is_some() || std::env::var("DS_LEVEL_PRELOAD").ok().as_deref().map(str::trim) == Some("0") {
         return;
     }
     if LEVEL_PASS.swap(true, Relaxed) {
+        // (A pass is listing: this level's follows it.)
+        *LEVEL_NEXT.lock() = Some(level);
         return;
     }
-    let r = std::thread::Builder::new().name("gpu-prep-preload-lv".into()).spawn(|| {
+    let r = std::thread::Builder::new().name("gpu-prep-preload-lv".into()).spawn(move || {
         crate::log::set_thread_name("gpu-prep-preload-lv");
-        let work = remaining(super::precompile::preload_jobs());
-        if work.is_empty() {
-            crate::info!("level load preload: nothing left to make");
-        } else {
-            background(work, "level load preload");
+        let mut level = level;
+        loop {
+            level_pass(level.as_deref());
+            // (The flag is dropped under the next-level lock: a level loaded now either lands here
+            // or finds the flag clear and starts its own pass.)
+            let mut next = LEVEL_NEXT.lock();
+            match next.take() {
+                Some(l) => level = l,
+                None => {
+                    LEVEL_PASS.store(false, Relaxed);
+                    break;
+                }
+            }
         }
-        LEVEL_PASS.store(false, Relaxed);
     });
     if let Err(e) = r {
         LEVEL_PASS.store(false, Relaxed);
         crate::warn!("level load preload: no thread: {e}");
     }
+}
+
+/// One level load's listing and hand-over to the background threads.
+fn level_pass(level: Option<&str>) {
+    let set = level.map(super::levelset::jobs_of).unwrap_or_default();
+    let all = remaining(super::precompile::preload_jobs(), true);
+    let plan = plan_level(all, |w| w.level_job(), &set);
+    let name = level.unwrap_or("(unnamed)");
+    let (levels, recorded, read) = super::levelset::stats();
+    crate::info!("level load preload: level {name}: {} recorded jobs; {levels} levels have a set ({read} lines read at the start, {recorded} new pairs recorded this session)", set.len());
+    if plan.front.is_empty() && plan.back.is_empty() {
+        crate::info!("level load preload: level {name}: nothing left to make");
+        return;
+    }
+    if plan.fallback {
+        crate::info!("level load preload: level {name} has no recorded pipeline set: the whole store goes on ({} items)", plan.back.len());
+    } else {
+        crate::info!("level load preload: level {name}: its set of {} programs holds {} of the items left, made first at normal priority; {} others follow at the lowest", set.len(), plan.front.len(), plan.back.len());
+    }
+    background(plan.front, plan.back, "level load preload");
 }
 
 /// Why a background thread should stop now: the window closed, shutdown, the device lost, the
@@ -522,30 +725,36 @@ fn bg_stop(budget: usize) -> Option<&'static str> {
     }
 }
 
-/// Makes `work` live on low-priority threads (`level_threads` of the process's CPUs), after the
-/// first flip, while the pipeline budget and the memory allow and the window is open. Returns once
-/// the threads run.
-fn background(work: Vec<Work>, label: &str) {
+/// Makes `front` (a level's own items, at normal priority) and then `back` (the lowest priority)
+/// live on `level_threads` of the process's CPUs, after the first flip, while the pipeline budget
+/// and the memory allow and the window is open. With threads running already the items join their
+/// queue (the front before theirs; jobs in `back` are left out, the queue has them: a job taken
+/// twice is skipped once done). Returns once the threads run.
+fn background(front: Vec<Work>, back: Vec<Work>, label: &str) {
     use std::cell::Cell;
-    use std::sync::Arc;
-    let left = work.len();
-    let items = Arc::new(work);
-    let next = Arc::new(AtomicUsize::new(0));
-    // made, failed, threads running, the longest thread's ms
-    let totals = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
     let (cpus, budget) = (process_cpus(), super::exec::pipe_budget());
     let n_threads = level_threads(cpus);
-    totals[2].store(n_threads as u64, Relaxed);
-    BG_RUNNING.fetch_add(n_threads, Relaxed);
-    crate::info!("{label}: {left} more items (pipelines and jobs) go on in the background ({n_threads} threads gpu-prep-preload-bg of the {cpus} CPUs of the process, budget {budget}, {} MiB the machine can give)", headroom(&mem_now()) >> 20);
+    let (n_front, n_back) = (front.len(), back.len());
+    let start = {
+        let mut q = BG.lock();
+        let back = if q.running > 0 { back.into_iter().filter(|w| matches!(w, Work::Cand(_))).collect() } else { back };
+        q.submit(front, back, n_threads)
+    };
+    if !start {
+        crate::info!("{label}: {n_front} items of the level's set go to the front of the running background pass");
+        return;
+    }
+    for t in &BG_TOTALS {
+        t.store(0, Relaxed);
+    }
+    crate::info!("{label}: {} more items (pipelines and jobs; {n_front} of them the level's own, first) go on in the background ({n_threads} threads gpu-prep-preload-bg of the {cpus} CPUs of the process, budget {budget}, {} MiB the machine can give)", n_front + n_back, headroom(&mem_now()) >> 20);
     for n in 0..n_threads {
-        let (items, next, totals_t) = (items.clone(), next.clone(), totals.clone());
         let name = format!("gpu-prep-preload-bg{n}");
         let label_t = label.to_string();
         let r = std::thread::Builder::new().name(name.clone()).stack_size(8 << 20).spawn(move || {
             crate::log::set_thread_name(&name);
             // (Lowest priority, raised while a command processor waits for a pipeline it makes:
-            // `exec::PipeFlight`, `precompile::boost`.)
+            // `exec::PipeFlight`, `precompile::boost`; normal for a level's own items.)
             super::precompile::boostable_lowest();
             // (Not before the title has drawn its first frame.)
             while super::FRAMES.load(Relaxed) == 0 && !super::vk::window::CLOSED.load(Relaxed) {
@@ -553,19 +762,37 @@ fn background(work: Vec<Work>, label: &str) {
             }
             let t = Instant::now();
             let mut st = Stats::default();
+            let mut left = false;
+            let mut last = false;
             let why = loop {
                 if let Some(w) = bg_stop(budget) {
                     break w;
                 }
-                let i = next.fetch_add(1, Relaxed);
-                let Some(w) = items.get(i) else { break "all made" };
-                match w {
+                // (Empty and leaving in one hold of the lock: a level's items handed over meanwhile
+                // find the thread still counted, or none and start their own.)
+                let next = {
+                    let mut q = BG.lock();
+                    let n = q.pop();
+                    if n.is_none() {
+                        last = q.leave();
+                        left = true;
+                    }
+                    n
+                };
+                let Some((w, urgent)) = next else { break "all made" };
+                if urgent {
+                    super::precompile::normal_priority();
+                }
+                match &w {
                     Work::Cand(x) => {
-                        if !make_one(x, &mut st, true) {
+                        if !make_one(x, &mut st, !urgent) {
                             break "the driver kept failing";
                         }
                     }
                     Work::Job(j) => {
+                        if DONE.lock().as_ref().is_some_and(|d| d.contains(&j.id())) {
+                            continue;
+                        }
                         let stopped: Cell<Option<&'static str>> = Cell::new(None);
                         let go = process_job(
                             j,
@@ -577,7 +804,7 @@ fn background(work: Vec<Work>, label: &str) {
                                 }
                                 None => true,
                             },
-                            true,
+                            !urgent,
                         );
                         mark_done(j.id());
                         if st.streak >= 64 {
@@ -588,23 +815,24 @@ fn background(work: Vec<Work>, label: &str) {
                         }
                     }
                 }
-                // (Back to the lowest after a boost; yields to the title between pipelines.)
+                // (Back to the lowest after a boost or a level's own item; yields to the title
+                // between pipelines.)
                 super::precompile::boostable_lowest();
                 std::thread::yield_now();
             };
-            totals_t[0].fetch_add(st.made[0] + st.made[1], Relaxed);
-            totals_t[1].fetch_add(st.failed, Relaxed);
-            totals_t[3].fetch_max(t.elapsed().as_millis() as u64, Relaxed);
-            let last = totals_t[2].fetch_sub(1, Relaxed) == 1;
-            BG_RUNNING.fetch_sub(1, Relaxed);
+            if !left {
+                last = BG.lock().leave();
+            }
+            BG_TOTALS[0].fetch_add(st.made[0] + st.made[1], Relaxed);
+            BG_TOTALS[1].fetch_add(st.failed, Relaxed);
+            BG_TOTALS[2].fetch_max(t.elapsed().as_millis() as u64, Relaxed);
             crate::info!("{label_t} (background): {name} stopped: {why}; {} made live, {} live already, {} failed in {} ms", st.made[0] + st.made[1], st.had, st.failed, t.elapsed().as_millis());
             if last {
-                crate::info!("{label_t} (background): done, {} made live of {left} items, {} failed, {} ms", totals_t[0].load(Relaxed), totals_t[1].load(Relaxed), totals_t[3].load(Relaxed));
+                crate::info!("{label_t} (background): done, {} made live, {} failed, {} ms", BG_TOTALS[0].load(Relaxed), BG_TOTALS[1].load(Relaxed), BG_TOTALS[2].load(Relaxed));
             }
         });
         if let Err(e) = r {
-            totals[2].fetch_sub(1, Relaxed);
-            BG_RUNNING.fetch_sub(1, Relaxed);
+            BG.lock().leave();
             crate::warn!("{label}: no background thread: {e}");
         }
     }
@@ -727,5 +955,107 @@ mod tests {
         assert!(!first_seen('c', 0xdead_0001_beef));
         // The same key as a graphics pipeline is another pipeline.
         assert!(first_seen('g', 0xdead_0001_beef));
+    }
+
+    /// A made-up machine of two or three groups: every group the process is in counts, the
+    /// primary one by its mask, the others whole; the threads' clamps follow.
+    #[test]
+    fn cpus_are_counted_over_every_group() {
+        let t = |active: &[u32], groups: &[u16], primary: u16, mask: usize| CpuTopology { active: active.to_vec(), process_groups: groups.to_vec(), primary, primary_mask: mask };
+        // One group of 20, pinned to 6 (the live waves): as before.
+        assert_eq!(cpus_of_groups(&t(&[20], &[0], 0, 0b11_1111), 20), 6);
+        assert_eq!(cpus_of_groups(&t(&[20], &[0], 0, 0xF_FFFF), 4), 20);
+        // Two groups of 64 and a process in both, primary 0 pinned to 6 of its group: 6 + 64.
+        let two = t(&[64, 64], &[0, 1], 0, 0b11_1111);
+        assert_eq!(cpus_of_groups(&two, 4), 70);
+        assert_eq!(gate_threads(70), 18 + 2);
+        assert_eq!(level_threads(70), 6);
+        // The same, the primary mask unrestricted: 128 (the clamps hold the threads at 20 and 6).
+        assert_eq!(cpus_of_groups(&t(&[64, 64], &[0, 1], 0, usize::MAX), 4), 128);
+        assert_eq!(gate_threads(128), 20);
+        // Three groups (64, 64, 20), all listed, primary the middle one with a full mask.
+        assert_eq!(cpus_of_groups(&t(&[64, 64, 20], &[2, 0, 1], 1, usize::MAX), 4), 148);
+        // A multi-group process's mask call returned zero: every listed group counts whole.
+        assert_eq!(cpus_of_groups(&t(&[64, 64], &[0, 1], 0, 0), 4), 128);
+        // A process in the second group only (the older rule: one group, round-robin assigned),
+        // pinned to 8: the second group's 8, none of the first's 64.
+        assert_eq!(cpus_of_groups(&t(&[64, 64], &[1], 1, 0xFF), 4), 8);
+        // The primary group missing from the array (the call failed): still counted.
+        assert_eq!(cpus_of_groups(&t(&[64, 64], &[], 1, 0xFF), 4), 8);
+        // A mask with more bits than the group has CPUs: the group's active ones.
+        assert_eq!(cpus_of_groups(&t(&[12], &[0], 0, usize::MAX), 4), 12);
+        // A group number the system does not list is passed.
+        assert_eq!(cpus_of_groups(&t(&[20], &[0, 5], 0, 0b111), 4), 3);
+        // No group information at all: the mask as `cpus_of`, then the system's count.
+        assert_eq!(cpus_of_groups(&t(&[], &[], 0, 0b11_1111), 20), 6);
+        assert_eq!(cpus_of_groups(&t(&[], &[], 0, 0), 20), 20);
+        assert_eq!(cpus_of_groups(&CpuTopology::default(), 0), 1);
+        // (This machine: a real query gives at least one CPU.)
+        assert!(cpu_topology().active.iter().sum::<u32>() >= 1);
+        assert!(process_cpus() >= 1);
+    }
+
+    /// A level's recorded set goes first, each side in its order; no set, or none of it among the
+    /// items, is the whole-store pass.
+    #[test]
+    fn a_levels_own_set_goes_first() {
+        let c = |h: u64| LevelJob::Compute(h);
+        let g = |v: u64, p: u64| LevelJob::Graphics(v, p);
+        // Made-up items (code hashes by item) in learned rank order; 5 is an object's job (none).
+        let items: Vec<(u32, Option<LevelJob>)> = vec![(0, Some(c(1))), (1, Some(g(2, 3))), (2, Some(c(4))), (3, None), (4, Some(c(5))), (5, Some(g(2, 0)))];
+        let job = |x: &(u32, Option<LevelJob>)| x.1;
+        // Level A recorded c(4), g(2,3) and c(9) (which is not among the items).
+        let plan = plan_level(items.clone(), job, &[c(4), g(2, 3), c(9)]);
+        assert!(!plan.fallback);
+        assert_eq!(plan.front.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2], "the level's own, in rank order");
+        assert_eq!(plan.back.iter().map(|x| x.0).collect::<Vec<_>>(), [0, 3, 4, 5], "the others, in rank order");
+        // A graphics pair is not another pair with the same vertex program.
+        let plan = plan_level(items.clone(), job, &[g(2, 0)]);
+        assert_eq!(plan.front.iter().map(|x| x.0).collect::<Vec<_>>(), [5]);
+        // Another level's set: another front.
+        let plan = plan_level(items.clone(), job, &[c(1), c(5)]);
+        assert_eq!(plan.front.iter().map(|x| x.0).collect::<Vec<_>>(), [0, 4]);
+        // No recorded set: the whole store, in order, named.
+        let plan = plan_level(items.clone(), job, &[]);
+        assert!(plan.fallback && plan.front.is_empty());
+        assert_eq!(plan.back.iter().map(|x| x.0).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+        // A recorded set none of the items is in (all made already, or learned in another build):
+        // nothing first, everything else, not named a fallback.
+        let plan = plan_level(items.clone(), job, &[c(77)]);
+        assert!(!plan.fallback && plan.front.is_empty() && plan.back.len() == 6);
+        // No items: nothing.
+        let plan = plan_level(Vec::<(u32, Option<LevelJob>)>::new(), job, &[c(1)]);
+        assert!(plan.front.is_empty() && plan.back.is_empty());
+    }
+
+    /// The background queue: the level's own items first, a later level before an earlier one's
+    /// left, the rest at the lowest priority; a thread leaves with the queue empty; a pass handed
+    /// work with no thread running starts clean.
+    #[test]
+    fn the_queue_makes_the_front_first() {
+        let mut q: Queue<u32> = Queue::new();
+        // Nothing running: the caller starts 2 threads.
+        assert!(q.submit(vec![1, 2], vec![10, 11], 2));
+        assert_eq!(q.running, 2);
+        assert_eq!(q.pop(), Some((1, true)));
+        // A level loads meanwhile: its set goes before the earlier level's left (2), jobs of the
+        // back follow the old back.
+        assert!(!q.submit(vec![3, 4], vec![12], 2));
+        assert_eq!(q.running, 2, "no thread is added");
+        let order: Vec<(u32, bool)> = std::iter::from_fn(|| q.pop()).collect();
+        assert_eq!(order, [(3, true), (4, true), (2, true), (10, false), (11, false), (12, false)]);
+        // Empty: each thread leaves, the last says so.
+        assert!(!q.leave());
+        assert!(q.leave());
+        // Threads gone with items left (the budget stopped them): the next hand-over starts clean.
+        let mut q: Queue<u32> = Queue::new();
+        assert!(q.submit(vec![1], vec![2, 3], 1));
+        assert!(q.leave());
+        assert!(q.submit(vec![9], vec![8], 1));
+        assert_eq!(std::iter::from_fn(|| q.pop()).collect::<Vec<_>>(), [(9, true), (8, false)]);
+        // A queue with nothing in it and no thread: a hand-over of nothing still starts nothing to do.
+        let mut q: Queue<u32> = Queue::new();
+        assert!(q.submit(vec![], vec![], 3));
+        assert_eq!(q.pop(), None);
     }
 }

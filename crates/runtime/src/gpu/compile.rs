@@ -331,7 +331,13 @@ fn run_batched(slot: &Slot) {
         if let Ok(q) = shaders::with_fmt_rt(|| shaders::with_batched(addr, || shaders::prepare_compute(regs, slot.wave64()))) {
             if !regs.missed.load(Ordering::Relaxed) && q.tr.spec.batched && q.tr.key != key {
                 let t = std::time::Instant::now();
-                if super::exec::precompile(&q) == Some(true) {
+                let r = super::exec::precompile(&q);
+                if r.is_some() {
+                    // (Its key spec joins the program's learned specs too: the next start makes this
+                    // variant at load, not in the background while dispatches wait on the specialized key.)
+                    super::precompile::note_run_time_variant(addr, &q.tr.spec);
+                }
+                if r == Some(true) {
                     STATS[BATCHED_RT].fetch_add(1, Ordering::Relaxed);
                     STATS[COMPILE_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }

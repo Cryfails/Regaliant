@@ -1815,6 +1815,7 @@ fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, pu
         let state = GfxState { rect: key.rect_gs.is_some(), colors: key.colors, blend: key.blend, masks: key.masks, depth: key.depth, topology_class: key.topology_class, depth_clamp: key.depth_clamp };
         super::super::pipeuse::gfx_id(vs.0, ps.map(|p| p.0), &state)
     });
+    super::super::pipeuse::register_job(hkey, || super::super::pipeuse::gfx_job(vs.0, ps.map(|p| p.0)));
     let p = graphics_pipeline(key, hkey, vs, ps, push_mode)?;
     // What a later session makes ahead when the title creates these
     // shaders' objects (`gpu::precompile`).

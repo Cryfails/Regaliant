@@ -160,6 +160,7 @@ mod tests {
             stencil_absorbed: false,
             stencil_tiled: false,
             stencil_sw_mode: 0,
+            stencil_binding: None,
         };
         edit(&mut e);
         e

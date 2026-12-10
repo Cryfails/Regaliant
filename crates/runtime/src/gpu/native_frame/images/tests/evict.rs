@@ -170,6 +170,7 @@ fn entry(base: u64, n: u64) -> Entry {
         stencil_absorbed: false,
         stencil_tiled: false,
         stencil_sw_mode: 0,
+        stencil_binding: None,
         samples: 1,
         locations: false,
         msaa_storage: false,

@@ -2082,6 +2082,42 @@ fn depthslice_key_tracks_both_bound_plane_layouts() {
 }
 
 #[test]
+fn depthslice_stencil_and_htile_changes_split_open_groups() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with_depth(0x10d0980000, zctl(1), true);
+    // TILE_SURFACE_ENABLE, TILE_STENCIL_DISABLE, HTILE base low/high, PIPE_ALIGNED, stencil SW_MODE.
+    let cases = [
+        (false, false, 0, 0, false, 24, true),
+        (false, true, 1, 1, true, 24, false), // Disabled HTILE names no backing.
+        (true, true, 1, 1, true, 24, true),   // Depth-only HTILE.
+        (true, false, 1, 1, true, 24, true),  // HTILE also backs stencil.
+        (true, false, 2, 1, true, 24, true),
+        (true, false, 2, 2, true, 24, true),
+        (true, false, 2, 2, false, 24, true),
+        (false, false, 2, 2, false, 24, true),
+        (false, false, 2, 2, false, 27, true),
+        (false, false, 2, 2, false, 27, false),
+    ];
+    let mut groups = 0;
+    for (enabled, disabled, lo, hi, aligned, sw, rebind) in cases {
+        set(&mut regs, 0x28040, 3 | (u32::from(enabled) << 29));
+        set(&mut regs, 0x28044, 1 | (sw << 4) | (u32::from(disabled) << 29));
+        set(&mut regs, 0x28014, lo);
+        set(&mut regs, 0x28078, hi);
+        set(&mut regs, 0x28ABC, u32::from(aligned) << 18);
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        groups += rebind as usize;
+        assert_eq!(count(&r.imgs.log.borrow(), "depth_target "), groups);
+    }
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "begin "), count(&log, "end "), count(&log, "draw ")), (groups, groups, 2 * cases.len()));
+}
+
+#[test]
 fn depthslice_color_already_rebinds_each_changed_range() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();

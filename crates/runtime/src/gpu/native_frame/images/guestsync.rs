@@ -814,6 +814,7 @@ mod tests {
             stencil_absorbed: false,
             stencil_tiled: false,
             stencil_sw_mode: 0,
+            stencil_binding: None,
             samples: 1,
             msaa_storage: false,
             locations: false,

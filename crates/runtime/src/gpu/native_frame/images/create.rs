@@ -301,6 +301,7 @@ impl NativeImages {
                 stencil_absorbed: false,
                 stencil_tiled: false,
                 stencil_sw_mode: 0,
+                stencil_binding: None,
                 samples: p.samples,
                 locations: ms.is_some() && p.locations,
                 msaa_storage: ms.is_some_and(|m| m.usage.contains(vk::ImageUsageFlags::STORAGE)),

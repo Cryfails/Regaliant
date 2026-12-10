@@ -550,9 +550,71 @@ mod fast_clear {
 
     const DEPTH_BASE: u64 = 0x1102_5900_00;
     const DEPTH_HTILE: u64 = 0x1102_7900_00;
+    const STENCIL_BASE: u64 = 0x1102_6900_00;
     const COLOR_BASE: u64 = 0x1103_1000_00;
     const COLOR_DCC: u64 = 0x1103_2000_00;
     const SIDE: u32 = 256;
+
+    fn depthslice_stencil_regs(htile: bool, stencil_disabled: bool, sw_mode: u32) -> Regs {
+        let mut r = Regs::new();
+        set(&mut r, 0x2801C, ((SIDE - 1) << 16) | (SIDE - 1));
+        set(&mut r, 0x28040, 3 | (24 << 4) | (u32::from(htile) << 29));
+        set(&mut r, 0x28044, 1 | (sw_mode << 4) | (u32::from(stencil_disabled) << 29));
+        set(&mut r, 0x28ABC, 1 << 18);
+        for (lo, hi, base) in [(0x28048, 0x28068, DEPTH_BASE), (0x2804C, 0x2806C, STENCIL_BASE), (0x28014, 0x28078, DEPTH_HTILE)] {
+            set(&mut r, lo, (base >> 8) as u32);
+            set(&mut r, hi, (base >> 40) as u32);
+        }
+        r
+    }
+
+    #[test]
+    fn depthslice_stencil_storage_change_refuses_before_recording() {
+        let Some(_device) = device() else { return };
+        let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let mut holes = HoleList::default();
+        // Either enable bit can switch stencil backing. Test both directions through the native bind.
+        for (before, after) in [((false, false), (true, false)), ((true, false), (false, false)), ((true, true), (true, false)), ((true, false), (true, true))] {
+            let mut rec = Rec::new();
+            let mut images = NativeImages::new();
+            let old = depthslice_stencil_regs(before.0, before.1, 24);
+            let new = depthslice_stencil_regs(after.0, after.1, 24);
+            let first = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &old).unwrap();
+            assert!(images.depth_planned(&old));
+            assert!(!images.depth_planned(&new));
+            let recorded = rec.events.len();
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            assert_eq!(images.depth_target(&mut io, &new), Err(name::TARGET_STENCIL_STORAGE_CHANGED));
+            assert_eq!(images.surfaces[&DEPTH_BASE].stencil_tiled, before.0 && !before.1);
+            assert_eq!(images.depth_target(&mut io, &old), Ok(first));
+            assert_eq!(rec.events.len(), recorded);
+        }
+    }
+
+    #[test]
+    fn depthslice_stencil_swizzle_change_does_not_reuse_equal_byte_ranges() {
+        // AMD AddrLib modes 24 and 27 (64KB_Z_X and 64KB_R_X) have different address patterns.
+        let old = depthslice_stencil_regs(false, false, 24);
+        let new = depthslice_stencil_regs(false, false, 27);
+        let range = |r: &Regs| stencil_bytes(&depth_target_spec(r).unwrap(), ctx_reg(r, 0x28044), STENCIL_BASE).unwrap();
+        let plane = range(&new);
+        assert_eq!(range(&old), plane);
+        let Some(_device) = device() else { return };
+        let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let mut rec = Rec::new();
+        let mut holes = HoleList::default();
+        let mut images = NativeImages::new();
+        images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &old).unwrap();
+        let recorded = rec.events.len();
+        assert_eq!(images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &new), Err(name::TARGET_STENCIL_LAYOUT_CHANGED));
+        assert_eq!(rec.events.len(), recorded);
+        assert_eq!(images.surfaces[&DEPTH_BASE].stencil_sw_mode, 24);
+
+        let mut fresh = NativeImages::new();
+        fresh.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &new).unwrap();
+        let e = &fresh.surfaces[&DEPTH_BASE];
+        assert_eq!((e.stencil, e.stencil_sw_mode), (Some((plane.base, plane.len)), 27));
+    }
 
     fn depth_spec(format: vk::Format, layers: u32, slice: u32, slice_count: u32) -> TargetSpec {
         TargetSpec { base: DEPTH_BASE, format, width: SIDE, height: SIDE, layers, slice, slice_count, sw_mode: 24, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 }

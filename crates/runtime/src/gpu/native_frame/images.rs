@@ -337,6 +337,10 @@ pub mod name {
     pub const TARGET_HTILE: &str = "target_htile";
     /// The stencil plane's frame-start contents are not read yet.
     pub const TARGET_STENCIL: &str = "target_stencil";
+    /// A held stencil aspect cannot supply the values of another metadata backing.
+    pub const TARGET_STENCIL_STORAGE_CHANGED: &str = "target_stencil_storage_changed";
+    /// A held stencil aspect cannot be reinterpreted under another guest swizzle.
+    pub const TARGET_STENCIL_LAYOUT_CHANGED: &str = "target_stencil_layout_changed";
     /// A proven fill of a surface's memory whose byte has no exact clear value in the surface's format (a float or snorm
     /// format with the byte 0xFF).
     pub const FILL_CLEAR_INEXACT: &str = "fill_clear_inexact";
@@ -646,6 +650,8 @@ struct Entry {
     /// The swizzle mode of the stencil plane's memory (DB_STENCIL_INFO, [`TargetSpec::stencil_sw_mode`]): what an image that
     /// takes the plane (`depth_plane_to_colour`) is made with, so the depth bind that follows finds it (`holds_stencil_plane`).
     stencil_sw_mode: u32,
+    /// The guest stencil backing of the most recent target bind, carried with its native texels.
+    stencil_binding: Option<StencilBinding>,
     /// Samples per pixel: 1, or 2, 4 or 8 for a multisampled image (`msaaimg`).
     samples: u32,
     /// A multisampled colour image made with the storage use (the engine's kernels can write and read its fragments); false for a plain image.
@@ -1492,8 +1498,9 @@ impl ImageStore for NativeImages {
 
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
         let t = depth_target_spec(regs)?;
-        let meta = if !self.meta.is_empty() { Some(htile_bind(regs, &t)) } else { None };
-        if let Some(m) = &meta {
+        let fills_pending = !self.meta.is_empty();
+        let meta = (t.compressed || fills_pending).then(|| htile_bind(regs, &t));
+        if let Some(m) = meta.as_ref().filter(|_| fills_pending) {
             // A depth target bound while fills wait: when the registers say it has no HTILE, or no pending fill holds the
             // HTILE's first byte, the frame's text says so (once).
             if !t.compressed || self.meta.find(m.base, m.base.saturating_add(1)) == metaclear::Found::None {
@@ -1546,9 +1553,11 @@ impl ImageStore for NativeImages {
             }
         }
         let stencil_ok = t.stencil_base == 0 || self.stencil_of.get(&t.stencil_base) == Some(&t.base);
+        let htile = (t.stencil && t.stencil_tiled).then(|| htile_layout(regs, ctx_reg(regs, 0x28044)));
         stencil_ok
             && self.surfaces.get(&t.base).is_some_and(|e| {
                 e.touched == self.frame_no && !e.volume && (e.format, e.width, e.height, e.levels, e.sw_mode) == (t.format, t.width, t.height, 1, t.sw_mode) && e.layers >= t.layers
+                    && e.stencil_binding == t.stencil_binding(htile)
             })
     }
 

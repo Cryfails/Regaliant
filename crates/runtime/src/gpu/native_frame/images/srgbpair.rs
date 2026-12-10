@@ -149,6 +149,7 @@ fn twin_of(e: &Entry, image: vk::Image, memory: vk::DeviceMemory, twin: vk::Form
         stencil_absorbed: e.stencil_absorbed,
         stencil_tiled: e.stencil_tiled,
         stencil_sw_mode: e.stencil_sw_mode,
+        stencil_binding: e.stencil_binding,
         samples: e.samples,
         msaa_storage: e.msaa_storage,
         locations: e.locations,

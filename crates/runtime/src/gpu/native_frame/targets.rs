@@ -191,6 +191,8 @@ pub struct DepthTarget {
     pub slices: (u32, u32),
     /// The guest layout of each bound plane (AMD gc_10_3_0_sh_mask.h: DB_Z_INFO and DB_STENCIL_INFO SW_MODE).
     pub sw_modes: [u8; 2],
+    /// Guest metadata backing is part of the binding only while TILE_SURFACE_ENABLE is set.
+    pub(in crate::gpu::native_frame) htile: Option<super::images::HtileLayout>,
 }
 
 /// The attachments of one draw. Equal values share a rendering instance (a pass group).
@@ -561,6 +563,7 @@ fn depth_of(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, DsFacts)
             has_stencil: stencil,
             slices,
             sw_modes: [((zinfo >> 4) & 0x1F) as u8, if stencil { ((sinfo >> 4) & 0x1F) as u8 } else { 0 }],
+            htile: super::images::depth_htile_enabled(zinfo).then(|| super::images::htile_layout(regs, sinfo)),
         }),
         facts,
     ))

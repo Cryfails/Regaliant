@@ -84,6 +84,7 @@ fn entry(base: u64, raw: u64) -> Entry {
         stencil_absorbed: false,
         stencil_tiled: false,
         stencil_sw_mode: 0,
+        stencil_binding: None,
     }
 }
 

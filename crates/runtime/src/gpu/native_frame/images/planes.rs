@@ -618,6 +618,7 @@ impl NativeImages {
         new.stale = old.stale;
         new.incomplete = old.incomplete;
         new.keep_compression_of(&old);
+        new.stencil_binding = old.stencil_binding;
         // The old bound stencil range covers only the copied layers. A bind with the new extent must prove a new range.
         new.stencil = None;
         new.touched = self.frame_no;

@@ -281,10 +281,20 @@ impl Key {
     /// A sampler's key: the S# words, the compare flag and the border colour mapping its object carries (the T# DST_SEL and the sRGB flag,
     /// `SampleUses::border_dst_sel`): the same S# under two mappings is two sampler objects.
     pub fn ssharp(s: &[u32; 4], compare: bool, border: Option<(u16, bool)>) -> Key {
+        Self::ssharp_perf(s, compare, border, None)
+    }
+
+    /// `ssharp` with the T# perf_mod the sampler's secondary LOD bias is scaled by (`SampleUses::perf_mod`; None when the S# has no such
+    /// bias): the same S# under two perf_mods is two sampler objects. Word 5 holds `perf_mod + 1` (0 for none, so every key without one
+    /// is what it was).
+    pub fn ssharp_perf(s: &[u32; 4], compare: bool, border: Option<(u16, bool)>, perf_mod: Option<u8>) -> Key {
         let mut words = [0; 8];
         words[..4].copy_from_slice(s);
         if let Some(m) = border {
             words[4] = border_word(m);
+        }
+        if let Some(k) = perf_mod {
+            words[5] = u32::from(k) + 1;
         }
         Key { words, purpose: if compare { Purpose::CompareSampler } else { Purpose::Sampler } }
     }

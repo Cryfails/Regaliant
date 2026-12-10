@@ -33,7 +33,8 @@ const LOWS_US: u64 = 20_000_000;
 const RATE_US: u64 = 1_000_000;
 
 /// The card Vulkan uses: its vendor and device id (NVML's devices are matched by it).
-static DEVICE: Mutex<Option<(u32, [u8; 16])>> = Mutex::new(None);
+/// The device's `deviceUUID` (VkPhysicalDeviceIDProperties), the id NVML names the same card by.
+static DEVICE: Mutex<Option<[u8; 16]>> = Mutex::new(None);
 
 /// The frame height and HDR the presenter last drew for (`height | hdr << 31`; 0 before any).
 static FRAME: AtomicU32 = AtomicU32::new(0);
@@ -50,8 +51,8 @@ pub struct Picture {
 
 static PICTURE: Mutex<Option<Arc<Picture>>> = Mutex::new(None);
 
-pub fn set_device(vendor: u32, uuid: [u8; 16]) {
-    *DEVICE.lock() = Some((vendor, uuid));
+pub fn set_device(uuid: [u8; 16]) {
+    *DEVICE.lock() = Some(uuid);
 }
 
 /// The setting (`pcsettings::apply`): 0 Off, 1 Frame Rate, 2 Full. The sampler starts at the
@@ -240,14 +241,13 @@ struct Nvml {
 unsafe impl Send for Nvml {}
 
 impl Nvml {
-    /// NVML on the card Vulkan uses (matched by its device id, or the only NVIDIA card); None on
-    /// other cards, or without the library.
+    /// NVML on the card Vulkan uses (matched by its device id); None where NVML has no card with it, or
+    /// without the library.
     fn open() -> Option<Nvml> {
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32, LOAD_WITH_ALTERED_SEARCH_PATH};
-        let (vendor, uuid) = (*DEVICE.lock())?;
-        if vendor != 0x10de {
-            return None;
-        }
+        // (By what the device reports, not its vendor: NVML is asked only for a card whose `deviceUUID` it lists; no NVML library,
+        // or none of its cards with this id, is the named "unavailable" below and the figures come from Windows' counters.)
+        let uuid = (*DEVICE.lock())?;
         let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
         unsafe {
             // (System32 since NVIDIA's drivers of 2019; before them in NVSMI.)
@@ -289,8 +289,11 @@ impl Nvml {
                 let id = if get_uuid(d, buf.as_mut_ptr(), buf.len() as u32) == 0 { parse_uuid(&buf) } else { None };
                 devs.push((d, id));
             }
-            // (The card by its id; one NVIDIA card without one is that card.)
-            let dev = devs.iter().find(|(_, id)| *id == Some(uuid)).or_else(|| (devs.len() == 1).then(|| &devs[0])).map(|x| x.0)?;
+            // (The card by its id only.)
+            let Some(dev) = devs.iter().find(|(_, id)| *id == Some(uuid)).map(|x| x.0) else {
+                crate::info!("performance overlay: NVML lists {} card(s), none with this device's id: the GPU's use from Windows' counters, no clock", devs.len());
+                return None;
+            };
             crate::info!("performance overlay: NVML on the card in use ({} NVIDIA card(s))", devs.len());
             Some(Nvml { dev, utilization, clock, memory })
         }

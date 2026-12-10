@@ -104,6 +104,251 @@ fn a_fill_over_a_dcc_textures_metadata_comes_after_the_saved_image() {
     assert!(!im.dcc_meta_touched(&texture_spec(&plain).unwrap()));
 }
 
+/// A DCC texture of T# format number `format` (64KB_R_X, 3840x2160, one level), the metadata extent its own, and a fill of exactly that extent
+/// holding the code byte `code` in every byte: what `texture_dcc_clear` gives for it, and whether the fill is still held afterwards. The T#'s
+/// word 6 has `Alpha is on MSB` set (the game sets it for a surface whose swap is not reversed).
+fn dcc_texture_clear(format: u32, code: u8) -> (Option<vk::ClearColorValue>, bool, Vec<String>) {
+    dcc_texture_fill(format, DCC_ALPHA_ON_MSB, |lo, size| (lo, lo + size), code, false).0
+}
+
+/// [`dcc_texture_clear`] with the T#'s word 6 `extra` bits, a fill `span(lo, size)` of the metadata (a range that is not the whole extent
+/// is a partial fill), and the census asked (`on`): also the census row count of the partial fills.
+fn dcc_texture_fill(format: u32, extra: u32, span: impl Fn(u64, u64) -> (u64, u64), code: u8, on_census: bool) -> ((Option<vk::ClearColorValue>, bool, Vec<String>), u64) {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let (width, height) = (3840u32 - 1, 2160u32 - 1);
+    let on = DCC_ENABLE | DCC_PIPE_ALIGNED | extra;
+    let words = [0x0010_0000, (format << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (27 << 20) | (9 << 28), 0, 0, on | (0x80 << 24), 0x0010_ea7f];
+    let s = texture_spec(&words).unwrap();
+    let (lo, size) = texture_dcc_meta(&s).unwrap();
+    if on_census {
+        census_counts_on();
+    }
+    let mut im = NativeImages::new();
+    let (a, b) = span(lo, size);
+    im.meta.add(a, b, u32::from_ne_bytes([code; 4]));
+    let got = im.texture_dcc_clear(&s);
+    if got.is_none() {
+        // A second look at the same texture (a later draw of the frame) adds nothing to the count.
+        im.texture_dcc_clear(&s);
+    }
+    let held = !matches!(im.meta.find(lo, lo + size), metaclear::Found::None);
+    let partial = im.census_names().into_iter().find(|(n, _)| *n == name::TEXTURE_DCC_FILL_PARTIAL).map_or(0, |(_, c)| c);
+    ((got, held, im.fill_lines.clone()), partial)
+}
+
+/// A DCC texture whose metadata a proven fill holds with the code 0x40, 0x80 or 0xC0 is cleared to the code's value in the T#'s own format and number
+/// kind (G391: a texture is the first user, no writing target names another format). Each field of a code and each number kind has a case, and the
+/// codes that keep their refusal keep it and leave the fill pending (the same as before for the bytes that are no code).
+#[test]
+fn a_dcc_texture_is_cleared_by_the_code_in_its_own_format() {
+    // T# format numbers: 56 RGBA8 UNORM, 20 R32 UINT, 12 R16 SINT, 14 RG8 UNORM, 54 RGB10A2 UINT, 71 RGBA16 float, 36 11_11_10 float, 1 R8 UNORM.
+    unsafe {
+        // 0xC0: RGBA8 UNORM 1.0, R32_UINT the maximum, R16_SINT the signed maximum.
+        let (v, held, lines) = dcc_texture_clear(56, 0xC0);
+        assert_eq!(v.unwrap().float32, [1.0; 4]);
+        assert!(!held, "the clear took the fill");
+        assert!(lines.iter().any(|l| l.contains(name::TEXTURE_DCC_CLEAR_VIEW_FORMAT)), "{lines:?}");
+        assert_eq!(dcc_texture_clear(20, 0xC0).0.unwrap().uint32[0], 0xFFFF_FFFF);
+        assert_eq!(dcc_texture_clear(12, 0xC0).0.unwrap().int32[0], 0x7FFF);
+        assert_eq!(dcc_texture_clear(54, 0xC0).0.unwrap().uint32, [1023, 1023, 1023, 3]);
+        assert_eq!(dcc_texture_clear(71, 0xC0).0.unwrap().float32, [1.0; 4]);
+        assert_eq!(dcc_texture_clear(36, 0xC0).0.unwrap().float32, [1.0, 1.0, 1.0, 0.0]);
+        // 0x40: alpha 1, colour 0. 0x80: colour 1, alpha 0.
+        assert_eq!(dcc_texture_clear(56, 0x40).0.unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(dcc_texture_clear(56, 0x80).0.unwrap().float32, [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(dcc_texture_clear(54, 0x40).0.unwrap().uint32, [0, 0, 0, 3]);
+        assert_eq!(dcc_texture_clear(14, 0x40).0.unwrap().float32, [0.0, 1.0, 0.0, 0.0]);
+        // 0x00 is the zero it always was (must change nothing), in the format's number kind.
+        let (v, held, lines) = dcc_texture_clear(56, 0x00);
+        assert_eq!(v.unwrap().float32, [0.0; 4]);
+        assert!(!held);
+        assert!(lines.iter().any(|l| l.contains("cleared to zero")), "{lines:?}");
+        assert_eq!(dcc_texture_clear(20, 0x00).0.unwrap().uint32, [0; 4]);
+    }
+    // 0x20 stays refused, by its new name, and the fill is left pending for a target that binds the image.
+    let (v, held, lines) = dcc_texture_clear(56, 0x20);
+    assert!(v.is_none() && held);
+    assert!(lines.iter().any(|l| l.contains(metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD)), "{lines:?}");
+    // A mixed code on a format with one channel or three has no alpha to name: refused, fill pending.
+    for f in [20, 1, 36] {
+        let (v, held, lines) = dcc_texture_clear(f, 0x40);
+        assert!(v.is_none() && held, "format {f}");
+        assert!(lines.iter().any(|l| l.contains(metaclear::name::TEXTURE_DCC_ALPHA_UNPROVEN)), "{lines:?}");
+    }
+    // Bytes that are no code keep the refusals they had (must change nothing).
+    for (b, why) in [(0x10u8, metaclear::name::DCC_COMP_TO_SINGLE), (0xFF, metaclear::name::DCC_UNCOMPRESSED), (0x22, metaclear::name::DCC_CODE_UNKNOWN)] {
+        let (v, held, lines) = dcc_texture_clear(56, b);
+        assert!(v.is_none() && held, "byte {b:#x}");
+        assert!(lines.iter().any(|l| l.contains(why)), "{lines:?}");
+    }
+    // The old name is gone: nothing of the frame's text names a writer's format.
+    assert!(!dcc_texture_clear(56, 0xC0).2.iter().any(|l| l.contains("writer_unproven")));
+}
+
+/// A mixed code (0x40, 0x80) finds its alpha channel from the T# bit "Alpha is on MSB" (word 6 bit 22, RDNA2 ISA Table 45) and the layout
+/// (Mesa `gfx8_get_dcc_clear_parameters`: the most significant stored channel when the swap is not reversed, else channel 0). A reversed
+/// swap (bit clear) is a proven position, counted by `texture_dcc_clear_reversed_swap`; a layout with one narrow channel whose bit says
+/// the alpha is elsewhere names no channel and is refused by `texture_dcc_alpha_layout_unproven`. The codes that name no alpha (0xC0,
+/// 0x00) do not depend on the bit (must change nothing).
+#[test]
+fn a_dcc_texture_with_a_reversed_swap_has_its_alpha_on_channel_zero() {
+    unsafe {
+        // 56 RGBA8 UNORM, 71 RGBA16 float, 14 RG8 UNORM (two channels), 60 RGBA8 UINT: bit clear, alpha is stored channel 0.
+        assert_eq!(dcc_texture_fill(56, 0, |lo, size| (lo, lo + size), 0x40, false).0 .0.unwrap().float32, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(dcc_texture_fill(56, 0, |lo, size| (lo, lo + size), 0x80, false).0 .0.unwrap().float32, [0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(dcc_texture_fill(71, 0, |lo, size| (lo, lo + size), 0x40, false).0 .0.unwrap().float32, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(dcc_texture_fill(14, 0, |lo, size| (lo, lo + size), 0x40, false).0 .0.unwrap().float32, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(dcc_texture_fill(60, 0, |lo, size| (lo, lo + size), 0x80, false).0 .0.unwrap().uint32, [0, 255, 255, 255]);
+        // The same textures with the bit set (not reversed): the last channel, as before (must change nothing).
+        assert_eq!(dcc_texture_clear(56, 0x40).0.unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(dcc_texture_clear(14, 0x40).0.unwrap().float32, [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(dcc_texture_clear(60, 0x80).0.unwrap().uint32, [255, 255, 255, 0]);
+    }
+    // 2_10_10_10 UINT (54): its narrow channel is the top one, so a reversed swap (alpha on channel 0, a 10 bit colour channel) has no clear.
+    for code in [0x40u8, 0x80] {
+        let (v, held, lines) = dcc_texture_fill(54, 0, |lo, size| (lo, lo + size), code, false).0;
+        assert!(v.is_none() && held, "code {code:#x}");
+        assert!(lines.iter().any(|l| l.contains(metaclear::name::TEXTURE_DCC_ALPHA_LAYOUT_UNPROVEN)), "{lines:?}");
+    }
+    assert_eq!(metaclear::name::TEXTURE_DCC_ALPHA_LAYOUT_UNPROVEN, "texture_dcc_alpha_layout_unproven");
+    // 0xC0 and 0x00 name no alpha: the bit changes nothing.
+    for f in [56u32, 54, 71, 14, 60] {
+        for code in [0xC0u8, 0x00] {
+            let (a, ha, _) = dcc_texture_fill(f, 0, |lo, size| (lo, lo + size), code, false).0;
+            let (b, hb, _) = dcc_texture_fill(f, DCC_ALPHA_ON_MSB, |lo, size| (lo, lo + size), code, false).0;
+            assert!(a.is_some() && b.is_some() && !ha && !hb, "format {f} code {code:#x}");
+            unsafe { assert_eq!(a.unwrap().uint32, b.unwrap().uint32, "format {f} code {code:#x}") };
+        }
+    }
+    // A format with no alpha channel to name keeps its own name whatever the bit says (the channel count is judged first).
+    for bit in [0, DCC_ALPHA_ON_MSB] {
+        let (v, held, lines) = dcc_texture_fill(20, bit, |lo, size| (lo, lo + size), 0x40, false).0;
+        assert!(v.is_none() && held);
+        assert!(lines.iter().any(|l| l.contains(metaclear::name::TEXTURE_DCC_ALPHA_UNPROVEN)), "{lines:?}");
+    }
+    // The census counts the reversed clears apart: one reversed mixed clear is one in each of the two rows; a bit-set clear only in the first.
+    let count = |extra: u32, code: u8| {
+        let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+        let (width, height) = (3840u32 - 1, 2160u32 - 1);
+        let on = DCC_ENABLE | DCC_PIPE_ALIGNED | extra;
+        let words = [0x0010_0000, (56u32 << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (27 << 20) | (9 << 28), 0, 0, on | (0x80 << 24), 0x0010_ea7f];
+        let s = texture_spec(&words).unwrap();
+        let (lo, size) = texture_dcc_meta(&s).unwrap();
+        census_counts_on();
+        let mut im = NativeImages::new();
+        im.meta.add(lo, lo + size, u32::from_ne_bytes([code; 4]));
+        assert!(im.texture_dcc_clear(&s).is_some());
+        let row = |n: &str| im.census_names().into_iter().find(|(m, _)| *m == n).unwrap().1;
+        (row(name::TEXTURE_DCC_CLEAR_VIEW_FORMAT), row(name::TEXTURE_DCC_CLEAR_REVERSED_SWAP), im.fill_lines.clone())
+    };
+    let (view, rev, lines) = count(0, 0x40);
+    assert_eq!((view, rev), (1, 1));
+    assert!(lines.iter().any(|l| l.contains(name::TEXTURE_DCC_CLEAR_REVERSED_SWAP)), "{lines:?}");
+    assert_eq!((count(DCC_ALPHA_ON_MSB, 0x40).0, count(DCC_ALPHA_ON_MSB, 0x40).1), (1, 0));
+    assert_eq!(count(0, 0xC0).1, 0, "0xC0 names no alpha: not a reversed read");
+    assert_eq!(name::TEXTURE_DCC_CLEAR_REVERSED_SWAP, "texture_dcc_clear_reversed_swap");
+}
+
+/// The T# formats the old table has no Vulkan format for are mapped by the native path when the device offers them (`vkformat`), and a DCC
+/// texture of one is cleared in the Vulkan format's own component order: 4_4_4_4 as A4B4G4R4 (identity) or, on a device without it, as
+/// R4G4B4A4 (reversed); 5_5_5_1 as R5G5B5A1 (reversed); 1_5_5_5 as A1B5G5R5 (identity) or A1R5G5B5; 2_10_10_10 SNORM and SINT as the A2B10G10R10 forms.
+#[test]
+fn the_new_texture_formats_decode_and_clear_in_the_formats_own_order() {
+    use crate::gpu::native_frame::images::tsharp::vkformat::made_up_device;
+    use vk::Format as F;
+    let ff = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR | vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
+    let t = |fmt: u32| texture_spec(&with(1, (fmt << 20) | (3 << 30)));
+    unsafe {
+        // The unlimited device: every candidate offered, the best taken.
+        made_up_device(None);
+        let s = t(135).unwrap();
+        assert_eq!((s.format, s.chan), (F::R5G5B5A1_UNORM_PACK16, [3, 2, 1, 0]));
+        // dst_sel XYZW (stored x y z w) reads components A B G R of the format.
+        assert_eq!((s.swizzle.r, s.swizzle.g, s.swizzle.b, s.swizzle.a), (vk::ComponentSwizzle::A, vk::ComponentSwizzle::B, vk::ComponentSwizzle::G, vk::ComponentSwizzle::R));
+        let s = t(136).unwrap();
+        assert_eq!((s.format, s.chan, s.swizzle.r), (F::A4B4G4R4_UNORM_PACK16, [0, 1, 2, 3], vk::ComponentSwizzle::R));
+        assert_eq!(t(134).unwrap().format, F::A1B5G5R5_UNORM_PACK16_KHR);
+        assert_eq!(t(51).unwrap().format, F::A2B10G10R10_SNORM_PACK32);
+        assert_eq!(t(55).unwrap().format, F::A2B10G10R10_SINT_PACK32);
+        // 10_10_10_2 is repacked into the A2B10G10R10 form of its number kind (`NativeLayout::repack`): stored channel 0 (the 2 bits) is the A
+        // component, 1, 2, 3 are R, G, B. Its scaled kinds have no sampled Vulkan format whatever the device offers.
+        for (id, f) in [(44u32, F::A2B10G10R10_UNORM_PACK32), (45, F::A2B10G10R10_SNORM_PACK32), (48, F::A2B10G10R10_UINT_PACK32), (49, F::A2B10G10R10_SINT_PACK32)] {
+            let s = t(id).unwrap();
+            assert_eq!((s.format, s.chan), (f, [3, 0, 1, 2]), "id {id}");
+            assert!(s.layout.as_ref().unwrap().repack, "id {id}");
+            assert_eq!((s.swizzle.r, s.swizzle.g, s.swizzle.b, s.swizzle.a), (vk::ComponentSwizzle::A, vk::ComponentSwizzle::R, vk::ComponentSwizzle::G, vk::ComponentSwizzle::B), "id {id}");
+        }
+        for id in [46u32, 47] {
+            assert_eq!(t(id).err(), Some(name::TEXTURE_FORMAT), "id {id}");
+        }
+        // A DCC clear of a 10_10_10_2 texture: its alpha is stored channel 0 (the layout's narrow channel, the swap bit clear), which is the A
+        // component of the repacked image; the 10-bit channels follow the repack (R = stored 1, G = 2, B = 3). UNORM 0x40 clears alpha to 1.
+        assert_eq!(dcc_texture_fill(44, 0, |lo, size| (lo, lo + size), 0x40, false).0 .0.unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(dcc_texture_fill(44, 0, |lo, size| (lo, lo + size), 0x80, false).0 .0.unwrap().float32, [1.0, 1.0, 1.0, 0.0]);
+        // SINT: the 10-bit channels hold the signed maximum 511, the 2-bit alpha channel 1 (stored channel 0 is the component A, so it is the last of int32).
+        assert_eq!(dcc_texture_fill(49, 0, |lo, size| (lo, lo + size), 0xC0, false).0 .0.unwrap().int32, [511, 511, 511, 1]);
+        // A DCC clear of each: stored order from the rule, component order from the format. 4_4_4_4 with the bit set: alpha is stored channel 3.
+        assert_eq!(dcc_texture_clear(136, 0x40).0.unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+        // 5_5_5_1 (narrow channel 0), bit clear: alpha 1 is stored channel 0, which is the A component of R5G5B5A1.
+        assert_eq!(dcc_texture_fill(135, 0, |lo, size| (lo, lo + size), 0x40, false).0 .0.unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(dcc_texture_fill(135, 0, |lo, size| (lo, lo + size), 0x80, false).0 .0.unwrap().float32, [1.0, 1.0, 1.0, 0.0]);
+        // 5_5_5_1 with the bit set, or 1_5_5_5 with it clear: the layout and the bit disagree, no value.
+        assert!(dcc_texture_clear(135, 0x40).0.is_none());
+        assert!(dcc_texture_fill(134, 0, |lo, size| (lo, lo + size), 0x40, false).0 .0.is_none());
+        assert_eq!(dcc_texture_clear(134, 0x40).0.unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+        // SINT: the signed maximum of 10 bits and 1 for the 2 bit alpha channel's 1.
+        assert_eq!(dcc_texture_clear(55, 0xC0).0.unwrap().int32, [511, 511, 511, 1]);
+
+        // A device that offers only the reversed 4444: the stored alpha (channel 3, the top nibble) is the R component of that format.
+        made_up_device(Some((true, [(F::R4G4B4A4_UNORM_PACK16, ff)].into_iter().collect())));
+        let s = t(136).unwrap();
+        assert_eq!((s.format, s.chan, s.swizzle.r, s.swizzle.a), (F::R4G4B4A4_UNORM_PACK16, [3, 2, 1, 0], vk::ComponentSwizzle::A, vk::ComponentSwizzle::R));
+        assert_eq!(dcc_texture_clear(136, 0x40).0.unwrap().float32, [1.0, 0.0, 0.0, 0.0]);
+        // The others are not offered by that device: the named fallback, never a near format.
+        for id in [51u32, 55, 134, 135, 44, 45, 48, 49] {
+            assert_eq!(t(id).err(), Some(name::TEXTURE_FORMAT_NOT_OFFERED), "id {id}");
+        }
+        // Must change nothing: a format the old table maps asks nothing of the device and keeps the identity order.
+        made_up_device(Some((false, std::collections::HashMap::new())));
+        let s = t(56).unwrap();
+        assert_eq!((s.format, s.chan), (F::R8G8B8A8_UNORM, [0, 1, 2, 3]));
+        assert_eq!(t(50).unwrap().format, F::A2B10G10R10_UNORM_PACK32);
+        made_up_device(None);
+    }
+}
+
+/// A fill that covers the metadata of a DCC texture in part only (it starts after the first byte of the range, or ends before the last one) is the
+/// named refusal `texture_dcc_fill_partial`: nothing is cleared, the fill stays pending, and the census counts the range once however often it is
+/// looked at. A fill of the whole range (must change nothing) is the clear and counts nothing; a fill that covers the range and more is
+/// `texture_dcc_clear_unproven` as before and is not a partial one.
+#[test]
+fn a_partial_fill_of_a_dcc_textures_metadata_is_counted_and_stays_pending() {
+    for span in [(0x100u64, 0u64), (0, 0x100)] {
+        let ((v, held, lines), partial) = dcc_texture_fill(56, DCC_ALPHA_ON_MSB, |lo, size| if span.0 != 0 { (lo + span.0, lo + size) } else { (lo, lo + size - span.1) }, 0xC0, true);
+        assert!(v.is_none() && held, "{span:?}");
+        assert!(lines.iter().any(|l| l.contains(name::TEXTURE_DCC_FILL_PARTIAL)), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains(name::TEXTURE_DCC_CLEAR)), "{lines:?}");
+        assert_eq!(partial, 1, "{span:?}: counted once for two looks");
+    }
+    assert_eq!(name::TEXTURE_DCC_FILL_PARTIAL, "texture_dcc_fill_partial");
+    // The whole range: cleared, nothing counted.
+    let ((v, held, _), partial) = dcc_texture_fill(56, DCC_ALPHA_ON_MSB, |lo, size| (lo, lo + size), 0xC0, true);
+    assert!(v.is_some() && !held);
+    assert_eq!(partial, 0);
+    // A fill that covers the range and more: the old refusal, not the partial one (must change nothing).
+    let ((v, held, lines), partial) = dcc_texture_fill(56, DCC_ALPHA_ON_MSB, |lo, size| (lo, lo + size + 0x1000), 0xC0, true);
+    assert!(v.is_none() && held);
+    assert!(lines.iter().any(|l| l.contains(name::TEXTURE_DCC_CLEAR)), "{lines:?}");
+    assert_eq!(partial, 0);
+    // The count restarts with the frame.
+    census_counts_on();
+    let mut im = NativeImages::new();
+    im.dcc_partial.insert(0x1000);
+    assert_eq!(im.census_names().into_iter().find(|(n, _)| *n == name::TEXTURE_DCC_FILL_PARTIAL).unwrap().1, 1);
+    im.dcc_partial.clear();
+    assert_eq!(im.census_names().into_iter().find(|(n, _)| *n == name::TEXTURE_DCC_FILL_PARTIAL).unwrap().1, 0);
+}
+
 #[test]
 fn a_whole_image_metadata_clear_drops_the_carried_name() {
     let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -310,11 +555,11 @@ mod fast_clear {
     const SIDE: u32 = 256;
 
     fn depth_spec(format: vk::Format, layers: u32, slice: u32, slice_count: u32) -> TargetSpec {
-        TargetSpec { base: DEPTH_BASE, format, width: SIDE, height: SIDE, layers, slice, slice_count, sw_mode: 24, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0 }
+        TargetSpec { base: DEPTH_BASE, format, width: SIDE, height: SIDE, layers, slice, slice_count, sw_mode: 24, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 }
     }
 
     fn color_spec() -> TargetSpec {
-        TargetSpec { base: COLOR_BASE, format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0 }
+        TargetSpec { base: COLOR_BASE, format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 }
     }
 
     fn htile_bind_of(t: &TargetSpec, depth: f32, stencil: u32, tile_stencil_disabled: bool) -> MetaBind {
@@ -323,6 +568,31 @@ mod fast_clear {
             size: metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, true),
             pipe_aligned: true,
             kind: MetaKind::Htile { depth_bits: depth.to_bits(), stencil_clear: stencil, tile_stencil_disabled },
+        }
+    }
+
+    #[test]
+    fn msaa_htile_needs_full_coverage_of_the_bound_slice_and_proves_each_aspect() {
+        for samples in [2, 4, 8] {
+            let t = TargetSpec { samples, stencil: true, ..depth_spec(vk::Format::D32_SFLOAT_S8_UINT, 4, 2, 1) };
+            let depth_only = htile_bind_of(&t, 0.375, 0x5a, true);
+            let both = htile_bind_of(&t, 0.375, 0x5a, false);
+            let bytes = depth_only.size.unwrap() / u64::from(t.layers);
+            let start = depth_only.base + 2 * bytes;
+            let mut pending = metaclear::Pending::default();
+            let word = metaclear::htile_word(0.375, false);
+            pending.add(start, start + bytes / 2, word);
+            assert!(depth_only.depth_clear(&pending, &t, t.layers).is_none());
+            pending.add(start + bytes / 2, start + bytes, word);
+            let (_, layers, value) = depth_only.depth_clear(&pending, &t, t.layers).unwrap();
+            assert_eq!(layers, (2, 1));
+            assert_eq!(value, metaclear::DepthClear { depth: 0.375, stencil: None });
+            assert!(depth_only.depth_clear(&pending, &t, t.layers + 1).is_none());
+            assert!(both.depth_clear(&pending, &t, t.layers).is_none());
+            let stencil_word = metaclear::htile_word(0.375, true);
+            pending.add(start, start + bytes, stencil_word);
+            assert_eq!(both.depth_clear(&pending, &t, t.layers).unwrap().2, metaclear::DepthClear { depth: 0.375, stencil: Some(0x5a) });
+            assert_eq!(pending.len(), 1, "preflight leaves the pending fill for the recorder");
         }
     }
 

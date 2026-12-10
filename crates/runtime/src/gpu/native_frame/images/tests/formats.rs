@@ -158,6 +158,10 @@ fn with_format(id: u32) -> [u32; 8] {
     with(1, (good()[1] & !(0x1ff << 20)) | (id << 20))
 }
 
+/// The T# FORMAT ids the old table leaves out and the native path's map (`vkformat`) takes where the device offers the format:
+/// 10_10_10_2 UNORM SNORM UINT SINT (repacked), 2_10_10_10 SNORM and SINT, 1_5_5_5, 5_5_5_1 and 4_4_4_4.
+const NATIVE_ONLY: [u16; 9] = [44, 45, 48, 49, 51, 55, 134, 135, 136];
+
 /// Every id the table maps (the answer must be non-None for exactly these).
 fn mapped_t_ids() -> Vec<u16> {
     (0..=511u16).filter(|&id| crate::gpu::images::vk_format(id).is_some()).collect()
@@ -206,6 +210,9 @@ fn every_t_format_id_maps_to_the_format_its_name_says() {
         let spec = texture_spec(&with_format(id as u32)).map(|s| s.format);
         match got {
             Some(f) => assert_eq!(spec, Ok(f), "texture_spec of T# FORMAT {id}"),
+            // The native path's own map (`vkformat`) takes the nine colour layouts the old table leaves out (here on a device that offers
+            // them all); every other id the table refuses stays the named refusal.
+            None if NATIVE_ONLY.contains(&id) => assert_eq!(spec, crate::gpu::native_frame::images::tsharp::vkformat::resolve(id).map(|n| n.format), "texture_spec of T# FORMAT {id}"),
             None => assert_eq!(spec, Err(name::TEXTURE_FORMAT), "texture_spec of T# FORMAT {id}"),
         }
     }
@@ -249,6 +256,12 @@ fn storage_format_keeps_every_format_but_is_named_for_srgb() {
         let srgb_name = mesa.get(&id).is_some_and(|n| n.ends_with("_SRGB")) && crate::gpu::images::vk_format(id).is_some();
         assert_eq!(view_format_is_srgb(&words), srgb_name, "sRGB naming of T# FORMAT {id}");
         let Some(f) = crate::gpu::images::vk_format(id) else {
+            if NATIVE_ONLY.contains(&id) {
+                // Taken from the native map: the sampled and the storage view are of the one format it gives.
+                let nf = crate::gpu::native_frame::images::tsharp::vkformat::resolve(id).expect("a device that offers every format").format;
+                assert_eq!((texture_spec(&words).unwrap().format, texture_spec_view(&words, false, store, true).unwrap().format), (nf, nf), "native view format of T# FORMAT {id}");
+                continue;
+            }
             assert_eq!(texture_spec_view(&words, false, store, true).unwrap_err(), name::TEXTURE_FORMAT, "storage, T# FORMAT {id}");
             continue;
         };
@@ -462,6 +475,7 @@ fn the_depth_stencil_and_compressed_predicates_cover_every_vulkan_format_the_tab
         set(&mut r, 0x28040, z);
         set(&mut r, 0x28044, s);
         set(&mut r, 0x28048, 0x10d2_9600);
+        set(&mut r, 0x2804C, 0x10d2_9700);
         set(&mut r, 0x2801C, 63 | (31 << 16));
         let got = depth_target_spec(&r).map(|t| (t.format, t.stencil));
         assert_eq!(got, want, "DB_Z_INFO FORMAT {z} DB_STENCIL_INFO FORMAT {s}");

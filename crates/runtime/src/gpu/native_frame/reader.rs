@@ -13,7 +13,7 @@ use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistr
 use super::effects::{Host, LabelBook, addr64, compare};
 use super::pm4_min;
 use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space, regdisp};
-use super::savefmt::{CpuVer, RegSeed};
+use super::savefmt::{CpuVer, DataBase, IndirectSeed, RegSeed};
 use super::submit::{Spine, Stop};
 use super::trace::TraceWriter;
 use super::{Counts, FlipSink, Skips, name};
@@ -36,9 +36,7 @@ const MAX_DEPTH: u32 = 8;
 const BRANCH_FUNCTION_UNDEFINED: u32 = 7;
 /// A BRANCH compare function no source defines (`branch_function_unmodelled:7`).
 const BRANCH_FUNCTION_UNMODELLED: &str = "branch_function_unmodelled:";
-/// A BRANCH with nonzero mode bits (`ctl & 3`; `branch_mode_unmodelled:<mode>`): no source gives them a meaning.
-const BRANCH_MODE_UNMODELLED: &str = "branch_mode_unmodelled:";
-/// A DMA_DATA with `sas` set and a `src_sel` of 1 (gds) or 3 (l2); the detail is the `src_sel` (`dma_data_src_sel_sas_unmodelled:1`).
+/// A DMA_DATA with `sas` set and a `src_sel` of 1 (gds); the detail is the `src_sel` (`dma_data_src_sel_sas_unmodelled:1`).
 const DMA_DATA_SRC_SEL_SAS_UNMODELLED: &str = "dma_data_src_sel_sas_unmodelled:";
 
 /// The save hole kind of a page the CPU rewrote while the frame's submissions were read (`save.rs`).
@@ -129,6 +127,16 @@ fn draw_or_dispatch(opcode: u32) -> bool {
     )
 }
 
+/// The private multi-instanced draw (`[NOP, DS_MAGIC, DRAW_INDEX_MULTI_INSTANCED, ...]`): a draw, so its predicate bit is the draw's
+/// (`draw_multi_instanced`), not a packet the walk applies as if it had none.
+fn private_draw(opcode: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+    opcode == op::NOP && n >= 2 && p(0) == DS_MAGIC && p(1) == pop::DRAW_INDEX_MULTI_INSTANCED
+}
+
+/// The arguments of a private DRAW_INDEX_MULTI_INSTANCED packet: count, index address low and high, ids address low and high, instances,
+/// draw initiator (what `sceAgcDcbDrawIndexMultiInstanced` writes).
+const MULTI_INSTANCED_ARGS: u64 = 7;
+
 impl CpuPages {
     /// The pages of `vers` the gate lets through, with the submission numbering of the frame's trace. None when no page does.
     pub fn new(vers: Arc<Vec<CpuVer>>, holes: &[(String, u64)], subs: HashMap<(u32, u64), u32>) -> Option<CpuPages> {
@@ -195,8 +203,14 @@ pub struct CommandCtx<'a> {
     pub bases_unknown: u8,
     /// NUM_INSTANCES as the walk holds it (1 until a packet sets it): what a DRAW_INDEX_AUTO draws.
     pub num_instances: u32,
+    /// NUM_INSTANCES was set on this queue (by its packet or SET_UCONFIG_REG_INDEX index 3) or a saved frame's seed carried it: a draw on a queue where it
+    /// is not refuses `num_instances_unset` (no source gives the hardware's value before the first write; `num_instances` holds the old core's start value 1).
+    pub num_instances_set: bool,
     /// The packet carries the predicate bit and a SET_PREDICATION is active.
     pub predicated: bool,
+    /// The private DRAW_INDEX_MULTI_INSTANCED draw (handed over as a DRAW_INDEX_2 whose `num_instances` is the packet's own instance
+    /// count): the address of its ids table (0: the packet names none). None for every other draw and dispatch.
+    pub instance_ids: Option<u64>,
 }
 
 /// Called for every draw and dispatch packet, after it is counted.
@@ -284,12 +298,20 @@ pub struct Reader {
     pub(super) index_base: u64,
     pub(super) index_count: u32,
     pub(super) num_instances: u32,
+    /// NUM_INSTANCES was set by a packet or a seed (see `CommandCtx::num_instances_set`).
+    pub(super) num_instances_set: bool,
     pub(super) draw_indirect_base: u64,
     pub(super) dispatch_indirect_base: u64,
     /// See `CommandCtx::bases_unknown`.
     pub(super) bases_unknown: u8,
+    /// SET_BASE base_index 5 (PAL `indirect_data_base`), per shader type (graphics, compute): the base a DMA_DATA's indirect address is added to. Like the
+    /// other persistent CP state it stays across submissions of the queue (this reader lives as long as the queue), and a saved frame's walk starts with the
+    /// one its `RegSeed` holds (`IndirectSeed`): `Absent` until a SET_BASE sets it, `Unrecorded` when the seed's source did not record it.
+    pub(super) indirect_data_base: [DataBase; 2],
     pub(super) pred: Option<Pred>,
     ctx_stack: Vec<super::regs::ContextState>,
+    /// The validated LOAD_*_REG input, reused by the next packet on this queue.
+    load_pairs_scratch: Vec<(u32, u32)>,
     pub(super) markers: u32,
     depth: u32,
     /// The packet being executed.
@@ -329,11 +351,14 @@ impl Reader {
             index_base: 0,
             index_count: 0,
             num_instances: 1,
+            num_instances_set: false,
             draw_indirect_base: 0,
             dispatch_indirect_base: 0,
             bases_unknown: 0,
+            indirect_data_base: [DataBase::Absent; 2],
             pred: None,
             ctx_stack: Vec::new(),
+            load_pairs_scratch: Vec::new(),
             markers: 0,
             depth: 0,
             cur_packet: 0,
@@ -372,20 +397,27 @@ impl Reader {
     /// arrays, the fields earlier frames set, the context stack and the predicate. Call before the first
     /// submission. (The predicate is kept but not applied, as everywhere here; the save names it open.)
     pub fn seed(&mut self, s: &RegSeed) {
-        fn put(dst: &mut [u32], src: &[u32]) {
-            let n = dst.len().min(src.len());
-            dst[..n].copy_from_slice(&src[..n]);
-        }
-        put(&mut self.regs.ctx, &s.ctx);
-        put(&mut self.regs.sh, &s.sh);
-        put(&mut self.regs.uc, &s.uc);
+        self.regs.seed_words(&s.ctx, &s.sh, &s.uc);
         self.ctx_stack = s.stack.iter().map(|w| super::regs::ContextState::from_words(w.clone())).collect();
         self.index_base = s.index_base;
         self.index_count = s.index_count;
         self.num_instances = s.num_instances;
+        self.num_instances_set = true;
         self.draw_indirect_base = s.draw_indirect_base;
         self.dispatch_indirect_base = s.dispatch_indirect_base;
         self.pred = s.pred;
+        // The SET_BASE state: a seed that records it gives the queue's own; one that does not (a version 1 file, the old core's snapshot) leaves the
+        // base_index 5 bases unrecorded, which a DMA_DATA that needs one names (`dma_data_indirect_base_not_in_seed`) and no undecoded SET_BASE is assumed.
+        match s.indirect {
+            Some(i) => {
+                self.indirect_data_base = i.data_base;
+                self.bases_unknown = i.unknown;
+            }
+            None => {
+                self.indirect_data_base = [DataBase::Unrecorded; 2];
+                self.bases_unknown = 0;
+            }
+        }
         regdisp::seed_pass(&mut self.regs);
     }
 
@@ -402,6 +434,9 @@ impl Reader {
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: self.dispatch_indirect_base,
             pred: self.pred,
+            // Nothing recorded (every base unrecorded, none undecoded) is what a seed without the field means: it round-trips as the same.
+            indirect: (self.indirect_data_base != [DataBase::Unrecorded; 2] || self.bases_unknown != 0)
+                .then_some(IndirectSeed { data_base: self.indirect_data_base, unknown: self.bases_unknown }),
         }
     }
 
@@ -423,6 +458,9 @@ impl Reader {
         }
         self.counts.submits += 1;
         self.sub_stopped = false;
+        if let Some(l) = &self.live {
+            l.before_submission();
+        }
         if let Some(t) = self.trace.as_ref().filter(|t| t.active()) {
             t.record(self.queue, super::trace::KIND_SUBMISSION_START, self.counts.submits, &[]);
         }
@@ -645,7 +683,17 @@ impl Reader {
     // Packets
     // -----------------------------------------------------------------------------------------
 
+    /// One packet. A packet that carries the predicate bit under a SET_PREDICATION (and is not a draw or dispatch, which test it) is applied as
+    /// if it had none, so whether it ran is not known: the registers it writes keep the value and lose their proof bit (`Regs::unproven_writes`).
+    /// Cost: one compare and two stores per packet.
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        self.regs.unproven_writes = h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode);
+        let flow = self.packet_body(opcode, h, at, n, p);
+        self.regs.unproven_writes = false;
+        flow
+    }
+
+    fn packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         // A packet with fewer payload dwords than its opcode's minimum (`pm4_min::PAYLOAD_MIN`, PAL's packet sizes) is named
         // `packet_payload_short:<op>` and not run: its handler would read its arguments from the next packet. One table load and one compare.
         if n < pm4_min::PAYLOAD_MIN[opcode as usize & 0xFF] as u64 {
@@ -655,14 +703,14 @@ impl Reader {
         // One compare per packet (the header's predicate bit); the rest only for a predicated packet. The reader tests the predicate for
         // draws and dispatches alone (`draw`, `dispatch`: `predication_not_applied`, then `draw_predicated` in the consumers): every
         // other packet is applied as if it had no predicate bit, so one that carries it under a SET_PREDICATION is named, with its opcode.
-        if h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode) {
+        if h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode) && !private_draw(opcode, n, p) {
             self.skips.note_detail(name::PREDICATED_PACKET_UNMODELLED, opcode);
         }
         match opcode {
             op::NOP => {
                 if n >= 2 && p(0) == DS_MAGIC {
                     let operation = p(1);
-                    return self.private(operation, at, n - 2, &|i| p(2 + i));
+                    return self.private(operation, h, at, n - 2, &|i| p(2 + i));
                 }
             }
             // PAL `PM4_PFP_SET_CONTEXT_REG` ordinal2: reg_offset 15:0, reserved1 31:16: a reserved bit set is a write this walk does not carry
@@ -672,7 +720,7 @@ impl Reader {
                 if p(0) >> 16 != 0 {
                     self.skips.note_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_RESERVED_DETAIL | p(0) >> 16);
                 } else {
-                    self.set_range(Space::Ctx, p(0), n, p)
+                    self.set_range(Space::Ctx, p(0), n, p);
                 }
             }
             op::SET_CONTEXT_REG_INDEX => self.skips.note_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_INDEX_FORM_DETAIL | p(0) >> 16),
@@ -682,25 +730,57 @@ impl Reader {
             op::SET_SH_REG | op::SET_SH_REG_INDEX => {
                 if p(0) >> 23 != 0 {
                     self.skips.note_detail(name::REG_INDEX_UNMODELLED, p(0) >> 23);
+                    // The registers it would write take values this walk does not compute: they are not proven.
+                    let first = p(0) & 0xFFFF;
+                    let count = n.saturating_sub(1);
+                    if self.regs.run_fits(Space::Sh, first, count) {
+                        self.regs.unprove_range(Space::Sh, first, count as u32);
+                    }
                 } else {
-                    self.set_range(Space::Sh, p(0) & 0xFFFF, n, p)
+                    self.set_range(Space::Sh, p(0) & 0xFFFF, n, p);
                 }
             }
-            op::SET_UCONFIG_REG => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
+            // PAL `PM4_ME_SET_UCONFIG_REG` / `PM4_PFP_SET_UCONFIG_REG` ordinal2: reg_offset 15:0, reserved1 31:16: as for SET_CONTEXT_REG.
+            op::SET_UCONFIG_REG => {
+                if p(0) >> 16 != 0 {
+                    self.skips.note_detail(name::REG_INDEX_UNMODELLED, p(0) >> 16);
+                } else {
+                    self.set_range(Space::Uc, p(0), n, p);
+                }
+            }
             // PAL `PFP_SET_UCONFIG_REG_INDEX_index_enum`: 0 default, 2 index_type (the register VGT_INDEX_TYPE, written like INDEX_TYPE), 3
             // num_instances (the register is VGT_NUM_INSTANCES: the reader's instance count is set as NUM_INSTANCES sets it); another index is named.
+            // `PM4_PFP_SET_UCONFIG_REG_INDEX` ordinal2 (gfx9_plus_merged_f32_pfp_pm4_packets.h): reg_offset 15:0, reserved1 27:16, index 31:28. A bit set in
+            // reserved1 is a write this walk does not carry out: named with the field (dword 1 bits 27:16), nothing written, whatever the index.
+            // Cost: one mask test per SET_UCONFIG_REG_INDEX.
+            op::SET_UCONFIG_REG_INDEX if (p(0) >> 16) & 0xFFF != 0 => self.skips.note_detail(name::REG_INDEX_UNMODELLED, (p(0) >> 16) & 0xFFF),
             op::SET_UCONFIG_REG_INDEX => match p(0) >> 28 {
-                0 | 2 => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
-                3 => {
+                0 | 2 => {
                     self.set_range(Space::Uc, p(0) & 0xFFFF, n, p);
-                    if n >= 2 {
+                }
+                3 => {
+                    if self.set_range(Space::Uc, p(0) & 0xFFFF, n, p) && n >= 2 {
                         self.num_instances = p(1).max(1);
+                        self.num_instances_set = true;
                     }
                 }
-                other => self.skips.note_detail(name::REG_INDEX_UNMODELLED, other),
+                other => {
+                    self.skips.note_detail(name::REG_INDEX_UNMODELLED, other);
+                    let first = p(0) & 0xFFFF;
+                    let count = n.saturating_sub(1);
+                    if self.regs.run_fits(Space::Uc, first, count) {
+                        self.regs.unprove_range(Space::Uc, first, count as u32);
+                    }
+                }
             },
+            // (The config registers are in none of the three files.)
             op::SET_CONFIG_REG => self.skips.note(name::SET_CONFIG_REG),
-            op::SET_SH_REG_OFFSET => self.skips.note(name::SET_SH_REG_OFFSET),
+            // PAL `PM4_PFP_SET_SH_REG_OFFSET` has reg_offset (ordinal2 15:0) and an offset into a buffer, and no register count: which SH
+            // registers it writes is not defined by the packet, so none of them is proven afterwards.
+            op::SET_SH_REG_OFFSET => {
+                self.skips.note(name::SET_SH_REG_OFFSET);
+                self.regs.unprove(Space::Sh);
+            }
             // The three LOAD packets of the title's library (`sceAgcDcbSet{Cx,Sh,Uc}RegistersIndirect`): [address low, address high, pair count] and a table
             // of {offset, value} pairs. PAL's layout of the same opcodes has four payload dwords (`PM4_PFP_LOAD_*_INDEX` ordinal2 index 1:0 and address, ordinal3
             // address high, ordinal4 reg_offset and data_format, ordinal5 num_dwords): a packet of another payload length is named and not loaded, and so is an
@@ -717,6 +797,19 @@ impl Reader {
             op::CONTEXT_CONTROL => {
                 if p(0) != 0 || (n > 1 && p(1) != 0) {
                     self.skips.note(name::CONTEXT_CONTROL_BITS_UNMODELLED);
+                }
+                // PM4_ME_CONTEXT_CONTROL ordinal2: load_per_context_state bit 1, load_global_uconfig bit 15, load_gfx_sh_regs bit 16,
+                // load_cs_sh_regs bit 24 (the load of a register file from the shadow area: the values are not known). The shadow enables
+                // (ordinal3) only save, and change no register.
+                let load = p(0);
+                if load & (1 << 1) != 0 {
+                    self.regs.unprove(Space::Ctx);
+                }
+                if load & (1 << 16 | 1 << 24) != 0 {
+                    self.regs.unprove(Space::Sh);
+                }
+                if load & (1 << 15) != 0 {
+                    self.regs.unprove(Space::Uc);
                 }
             }
             // Partial flushes, cache actions and acquires order GPU work; none runs here.
@@ -754,6 +847,10 @@ impl Reader {
                     } else if address_beyond_48_bits(p(2)) {
                         self.skips.note_detail(name::EVENT_ADDRESS_HIGH_BITS, event);
                     }
+                    // PAL `PM4_ME_EVENT_WRITE` ordinal3: reserved1 2:0 below address_lo 31:3. One AND per address-carrying event.
+                    if n >= 3 && p(1) & 7 != 0 {
+                        self.skips.note_detail(name::EVENT_WRITE_ADDRESS_RESERVED_BITS, event);
+                    }
                 }
             }
             op::INDEX_TYPE => {
@@ -761,7 +858,10 @@ impl Reader {
             }
             op::INDEX_BASE => self.index_base = addr64(p(0), p(1)),
             op::INDEX_BUFFER_SIZE => self.index_count = p(0),
-            op::NUM_INSTANCES => self.num_instances = p(0).max(1),
+            op::NUM_INSTANCES => {
+                self.num_instances = p(0).max(1);
+                self.num_instances_set = true;
+            }
             op::SET_BASE => {
                 // PAL `PM4_PFP_SET_BASE` (gfx9_plus_merged_f32_pfp_pm4_packets.h): base_index in bits 3:0 of the first word (0
                 // display_list_patch_table_base, 1 patch_table_base, 4 load_reg_index_base, 5 indirect_data_base, 6
@@ -775,7 +875,10 @@ impl Reader {
                 // pair, or a reserved bit set, is a base this reader does not decode: both indirect bases are then unknown
                 // (`bases_unknown`) until a SET_BASE that sets one, and a command that stands on one refuses.
                 let compute = h & 2 != 0;
-                if p(1) & 7 == 0 && ((p(0) == 1) || (p(0) == 2 && compute)) {
+                if p(1) & 7 == 0 && p(0) == 5 {
+                    // base_index 5, `indirect_data_base`: the base of DMA_DATA's indirect addresses, one per shader type; neither indirect-draw base changes.
+                    self.indirect_data_base[compute as usize] = DataBase::Set(addr64(p(1), p(2)));
+                } else if p(1) & 7 == 0 && ((p(0) == 1) || (p(0) == 2 && compute)) {
                     let base = addr64(p(1), p(2));
                     if compute {
                         self.dispatch_indirect_base = base;
@@ -811,7 +914,7 @@ impl Reader {
             op::DMA_DATA => {
                 self.probe_cmd("cp dma_data", opcode, self.counts.dma_data + 1);
                 if self.dma_data_source_defined(p(0), p(5)) {
-                    self.dma_data(p)
+                    self.dma_data(p, h & 2 != 0)
                 }
             }
             op::RELEASE_MEM => {
@@ -974,25 +1077,63 @@ impl Reader {
 
     /// Hands a draw or dispatch to the hook (one `Option` test when there is none).
     fn notify(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) {
-        let Some(mut hook) = self.hook.take() else { return };
+        if self.hook.is_none() {
+            return;
+        }
         let payload: Vec<u32> = (0..n.min(16)).map(p).collect();
+        self.notify_with(opcode, h, at, &payload, self.num_instances, self.num_instances_set, None);
+    }
+
+    /// `notify` with the payload, instance count (and whether NUM_INSTANCES was set: `CommandCtx::num_instances_set`) and ids table the caller names (the private multi-instanced draw hands its fields over
+    /// as a DRAW_INDEX_2 with the packet's own instance count; every other command holds the walk's NUM_INSTANCES).
+    fn notify_with(&mut self, opcode: u32, h: u32, at: u64, payload: &[u32], num_instances: u32, num_instances_set: bool, instance_ids: Option<u64>) {
+        let Some(mut hook) = self.hook.take() else { return };
         hook.command(&CommandCtx {
             queue: self.queue,
             submit: self.counts.submits,
             seq: self.counts.packets,
             opcode,
             at,
-            payload: &payload,
+            payload,
             regs: &self.regs,
             index_base: self.index_base,
             index_count: self.index_count,
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: self.dispatch_indirect_base,
             bases_unknown: self.bases_unknown,
-            num_instances: self.num_instances,
+            num_instances,
+            num_instances_set,
             predicated: h & 1 != 0 && self.pred.is_some(),
+            instance_ids,
         });
         self.hook = Some(hook);
+    }
+
+    /// The private DRAW_INDEX_MULTI_INSTANCED packet (`sceAgcDcbDrawIndexMultiInstanced`: count, index address low and high, ids address
+    /// low and high, instances, draw initiator): one indexed draw of `count` indices from the index address, `instances` times
+    /// (Vulkan `vkCmdDrawIndexed`: `indexCount`, `instanceCount`), handed to the consumer that draws DRAW_INDEX_2 as a DRAW_INDEX_2
+    /// whose payload is the library's own DrawIndex packet for the same arguments (`max_size` = `count`, the index address, `count`, the
+    /// initiator) and whose instance count is the packet's. `instances` 0 is a draw of no instance: counted, nothing to hand over.
+    /// The ids table travels beside it (`CommandCtx::instance_ids`). A packet of another argument count has no defined field: named.
+    /// Cost: one hook call per packet, a 5-word payload; nothing when no hook is installed.
+    fn draw_multi_instanced(&mut self, h: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) {
+        self.note_unrun_writer();
+        self.counts.draws += 1;
+        self.counts.draw_multi_instanced += 1;
+        if h & 1 != 0 && self.pred.is_some() {
+            self.skips.note(name::PREDICATION_NOT_APPLIED);
+        }
+        if n != MULTI_INSTANCED_ARGS {
+            self.skips.note_detail(name::DRAW_MULTI_INSTANCED_LAYOUT, n.min(u64::from(u32::MAX - 1)) as u32);
+            return;
+        }
+        let (count, instances) = (a(0), a(5));
+        if instances == 0 {
+            return;
+        }
+        let payload = [count, a(1), a(2), count, a(6)];
+        // (The packet carries its own instance count: the queue's NUM_INSTANCES is not read, so its being unset refuses nothing here.)
+        self.notify_with(op::DRAW_INDEX_2, h, at, &payload, instances, true, Some(addr64(a(3), a(4))));
     }
 
     fn dispatch(&mut self, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) {
@@ -1037,9 +1178,12 @@ impl Reader {
             Err(refusal::PACKET_SHORT)
         };
         let at = At { queue: self.queue, submit: self.counts.submits, packet: self.cur_packet, seq: self.counts.packets };
-        let addr = super::compute::program_address(&self.regs);
+        // The compute registers the dispatch applies must have been written (`regvalid`): else the dispatch is refused by the register's name.
         let cs = self.cs.as_mut()?;
-        cs.dispatch(&*self.host, &at, packet, addr, &self.regs, indirect)
+        if let Err(why) = super::regs::regvalid::dispatch(&self.regs) {
+            return cs.register_refused(&at, &self.regs, indirect, why);
+        }
+        cs.dispatch(&*self.host, &at, packet, super::compute::program_address(&self.regs), &self.regs, indirect)
     }
 
     /// Lane S: a draw or dispatch was decoded and not run (nothing runs yet): `complete_writes` stays below this submission.
@@ -1058,23 +1202,26 @@ impl Reader {
         }
     }
 
-    fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+        if !self.regs.set_run(space, first, n, p) {
+            self.skips.note_detail(name::REG_BEYOND_FILE, 1);
+            return false;
+        }
         if space == Space::Sh && crate::heapprobe::on() {
             crate::heapprobe::note_sh(first, n.saturating_sub(1) as u32, self.cur_packet);
         }
-        // One compare per packet: an index past the register file is named (the writes inside it are still done).
-        if first as u64 + n.saturating_sub(1) > self.regs.array_mut(space).len() as u64 {
-            self.skips.note_detail(name::REG_BEYOND_FILE, 1);
-        }
-        self.regs.set_run(space, first, n, p);
+        true
     }
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
     fn load_packet(&mut self, space: Space, payload: u64, p: &dyn Fn(u64) -> u32) {
         if payload != 3 {
             self.skips.note_detail(name::LOAD_PACKET_LAYOUT_UNMODELLED, payload as u32);
+            // Which registers a load of another layout writes is not known.
+            self.regs.unprove(space);
         } else if p(0) & 3 != 0 {
             self.skips.note_detail(name::LOAD_PACKET_INDEX_UNMODELLED, p(0) & 3);
+            self.regs.unprove(space);
         } else {
             self.load_pairs(space, addr64(p(0), p(1)), p(2));
         }
@@ -1086,83 +1233,95 @@ impl Reader {
         }
         if !self.host.mapped(a, 8 * n as u64) {
             self.skips.note(name::LOAD_PAIRS_UNREADABLE);
+            self.regs.unprove(space);
             return;
         }
         if !self.before_cpu_read(a, 8 * n as u64) {
+            self.regs.unprove(space);
             return;
         }
-        if space == Space::Sh && crate::heapprobe::on() {
-            for i in 0..n as u64 {
-                crate::heapprobe::note_sh(self.host.rd32(a + 8 * i) & 0xFFFF, 1, self.cur_packet);
-            }
-        }
-        // A table on a page the CPU rewrote in this frame is read as this submission saw it, dword by dword.
+        // AGC emits a pointer and a pair count (`set_regs_indirect`). Snapshot that table once:
+        // a live view reads volatile memory, and a saved page can have a submission-specific version.
         let versioned = self.cpu_pages.as_ref().is_some_and(|c| c.touches(a, 8 * n as u64));
-        // The whole table in one pass into the register array (the one `mapped` check is above).
-        if let Some(t) = self.host.view(a, 2 * n as u64).filter(|_| !versioned) {
-            #[cfg(test)]
-            for i in 0..n as usize {
-                self.regs.mark_written(space, t.get(2 * i) & 0xFFFF);
-            }
-            // One bit test per write (the register disposition table); an index past the file is named.
-            for _ in 0..regdisp::apply_pairs(&mut self.regs, space, n as usize, |i| (t.get(2 * i), t.get(2 * i + 1))) {
-                self.skips.note_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
-            }
+        let mut pairs = std::mem::take(&mut self.load_pairs_scratch);
+        pairs.clear();
+        if pairs.try_reserve(n as usize).is_err() {
+            self.load_pairs_scratch = pairs;
+            self.skips.note(name::LOAD_PAIRS_UNREADABLE);
+            self.regs.unprove(space);
             return;
         }
-        for i in 0..n as u64 {
-            let o = self.cpu_rd32(a + 8 * i);
-            let v = self.cpu_rd32(a + 8 * i + 4);
-            if !self.regs.set(space, o & 0xFFFF, v) {
-                self.skips.note_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
+        if let Some(t) = (!versioned).then(|| self.host.view(a, 2 * n as u64)).flatten() {
+            pairs.extend((0..n as usize).map(|i| (t.get(2 * i), t.get(2 * i + 1))));
+        } else {
+            pairs.extend((0..n as u64).map(|i| (self.cpu_rd32(a + 8 * i), self.cpu_rd32(a + 8 * i + 4))));
+        }
+        if !self.regs.apply_pairs(space, &pairs) {
+            self.skips.note_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
+        } else if space == Space::Sh && crate::heapprobe::on() {
+            for &(offset, _) in &pairs {
+                crate::heapprobe::note_sh(offset & 0xFFFF, 1, self.cur_packet);
             }
         }
+        self.load_pairs_scratch = pairs;
     }
 
     /// The four context-state operations (0 clear, 1 push, 2 pop, 3 push then clear) of CLEAR_STATE and of the private CONTEXT_STATE packet.
     fn context_state(&mut self, cmd: u32, unknown: &'static str) {
         match cmd {
-            0 => {
-                self.regs.clear_context();
-                self.skips.note(regdisp::CLEAR_STATE_VALUES_UNSOURCED);
-            }
+            0 => self.regs.clear_context(),
             1 => self.ctx_stack.push(self.regs.save_context()),
             2 => match self.ctx_stack.pop() {
                 Some(c) => self.regs.restore_context(c),
-                None => self.skips.note(name::CONTEXT_POP_EMPTY),
+                None => {
+                    self.skips.note(name::CONTEXT_POP_EMPTY);
+                    self.regs.unprove(Space::Ctx);
+                }
             },
             3 => {
                 self.ctx_stack.push(self.regs.save_context());
                 self.regs.clear_context();
-                self.skips.note(regdisp::CLEAR_STATE_VALUES_UNSOURCED);
             }
-            other => self.skips.note_detail(unknown, other),
+            other => {
+                self.skips.note_detail(unknown, other);
+                self.regs.unprove(Space::Ctx);
+            }
+        }
+        // A predicated clear, push or pop may not have run: no context register is proven.
+        if self.regs.unproven_writes {
+            self.regs.unprove(Space::Ctx);
         }
     }
 
     /// The private BRANCH's control dword (`mode | func << 8`, `sceAgcCbBranch` writes `mode & 3` and `func & 7`). The compare function is the
-    /// WAIT_REG_MEM function: PAL `ME_WAIT_REG_MEM_function_enum` defines 0 to 6 and no value 7 (`compare` has no answer for it). Nothing the port
-    /// holds gives the two mode bits (`ctl & 3`) a meaning. Either one makes the packet refuse by name: no condition is read and neither buffer
-    /// is taken (the walk goes on after the packet). Cost: two compares on the control dword already read.
+    /// WAIT_REG_MEM function: PAL `ME_WAIT_REG_MEM_function_enum` defines 0 to 6 and no value 7 (`compare` has no answer for it): that packet refuses
+    /// by name, no condition is read and neither buffer is taken. The mode bits (`ctl & 3`) have no public source of their own; the one meaning the same
+    /// library gives its `mode` argument is `sceAgcDcbJump`'s (`jump` in `hle/libs/agc_cmd.rs`: bit 0 is the INDIRECT_BUFFER chain bit, PAL
+    /// `PM4_PFP_INDIRECT_BUFFER` ordinal4 `chain` 20: 0 call, 1 chain). So mode 0 is the call-and-return walk, mode 1 the chain (the chosen buffer is
+    /// continued in, nothing after the packet runs, counted `branch_mode_chain:1`), and mode 2 and 3, which that writer would mask to a bit, have no
+    /// meaning: `branch_mode_undefined:<mode>`, nothing read or run. (Best evidence, not proof: the game's image calls `sceAgcCbBranch` nowhere.)
+    /// Cost: two compares on the control dword already read; a count per mode 1 packet.
     fn branch_fields_defined(&mut self, ctl: u32) -> bool {
         let (func, mode) = ((ctl >> 8) & 7, ctl & 3);
         if func == BRANCH_FUNCTION_UNDEFINED {
             self.skips.note_detail(BRANCH_FUNCTION_UNMODELLED, func);
+            return false;
         }
-        if mode != 0 {
-            self.skips.note_detail(BRANCH_MODE_UNMODELLED, mode);
+        if mode > 1 {
+            self.skips.note_detail(name::BRANCH_MODE_UNDEFINED, mode);
+            return false;
         }
-        func != BRANCH_FUNCTION_UNDEFINED && mode == 0
+        true
     }
 
     /// DMA_DATA `src_sel` (dword 1 bits 30:29, PAL `ME_DMA_DATA_src_sel_enum`: 0 `src_addr_using_sas`, 1 `gds`, 2 `data`, 3 `src_addr_using_l2`)
     /// and `sas` (dword 6 bit 26, `ME_DMA_DATA_sas_enum`: 0 memory, 1 register). PAL ties the address space to `src_addr_using_sas` only: with
-    /// `gds` there is no address, with `src_addr_using_l2` the address is an L2 one, and no source says what `sas` does for either. That
-    /// combination (`sceAgcDcbDmaData` can write it: `src & 3` and `(src >> 2) & 1` are independent) refuses by name and carries nothing out.
-    /// Every other value keeps its behaviour in `dma_data`. Cost: a shift and a compare on the two dwords already read.
+    /// `gds` there is no address and no source says what `sas` does. That combination (`sceAgcDcbDmaData` can write it: `src & 3` and
+    /// `(src >> 2) & 1` are independent) refuses by name and carries nothing out. With `src_addr_using_l2` (3) `sas` is not read: `dma_data`
+    /// copies from the memory address and counts `dma_data_sas_ignored:3`. Every other value keeps its behaviour in `dma_data`. Cost: a shift and a compare on the two dwords already read.
     fn dma_data_source_defined(&mut self, c1: u32, c6: u32) -> bool {
         let src_sel = (c1 >> 29) & 3;
-        if (c6 >> 26) & 1 != 0 && (src_sel == 1 || src_sel == 3) {
+        if (c6 >> 26) & 1 != 0 && src_sel == 1 {
             self.counts.dma_data += 1;
             self.skips.note_detail(DMA_DATA_SRC_SEL_SAS_UNMODELLED, src_sel);
             return false;
@@ -1171,7 +1330,7 @@ impl Reader {
     }
 
     /// The private packets (`[NOP header, DS_MAGIC, op, args...]`).
-    fn private(&mut self, operation: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
+    fn private(&mut self, operation: u32, h: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
         // Fewer arguments than the library writes for the operation: named `packet_payload_short` with `PRIVATE_DETAIL | operation`, not run.
         if pm4_min::private_args_min(operation).is_some_and(|m| n < m as u64) {
             self.skips.note_detail(name::PACKET_PAYLOAD_SHORT, pm4_min::PRIVATE_DETAIL | operation);
@@ -1184,6 +1343,16 @@ impl Reader {
             // Hardware LOD statistics (the title reads one entry per counter bank later): a live engine records the kernel that writes them from its
             // feedback buffer (`lodfeed`); every other reader has no such buffer and names the packet, as it always did.
             pop::LOD_STATS => {
+                // `sceAgcDcbGetLodStats` writes exactly four arguments: buffer lo, hi, size, flags. Refuse either a short or a long packet
+                // here so both lengths taint the interval and neither reads any payload words.
+                if n != 4 {
+                    self.skips.note(super::lodfeed::packet_name::LENGTH);
+                    if self.lod.is_some() {
+                        // The game asked for a report that is not made: the counts the next packet holds span more than one interval.
+                        super::lodfeed::packet_refused();
+                    }
+                    return Flow::Next;
+                }
                 let buffer = addr64(a(0), a(1));
                 if buffer != 0 {
                     match &self.lod {
@@ -1206,7 +1375,7 @@ impl Reader {
             pop::POP_MARKER => self.markers = self.markers.saturating_sub(1),
             pop::BRANCH => {
                 let ctl = a(0);
-                // The function 7 and the mode bits 1:0 refuse under their own names (`branch_fields_defined`); then any other bit of the control word
+                // The function 7 and mode 2 and 3 refuse under their own names (`branch_fields_defined`); then any other bit of the control word
                 // or of a target word that no source defines (`pm4_min::branch_field_unmodelled`) is not run. Three compares.
                 if !self.branch_fields_defined(ctl) {
                     return Flow::Next;
@@ -1229,17 +1398,20 @@ impl Reader {
                 let (lo, hi, s) = if pass { (a(7), a(8), a(9)) } else { (a(10), a(11), a(12)) };
                 let target = addr64(lo, hi);
                 let size = s & 0xF_FFFF;
+                // Mode 1 is a chain (`branch_fields_defined`): the buffer is continued in and the words after this packet never run.
+                if ctl & 3 == 1 {
+                    self.skips.note_detail(name::BRANCH_MODE_CHAIN, 1);
+                    if target != 0 && size != 0 {
+                        return Flow::Chain(target, size);
+                    }
+                    self.skips.note(name::BRANCH_CHAIN_NO_TARGET);
+                    return Flow::Stop;
+                }
                 if target != 0 && size != 0 {
                     self.nested(target, size, at);
                 }
             }
-            pop::DRAW_INDEX_MULTI_INSTANCED => {
-                self.note_unrun_writer();
-                self.counts.draws += 1;
-                self.counts.draw_multi_instanced += 1;
-                // The title's own packet (`sceAgcDcbDrawIndexMultiInstanced`: count, index address, ids address, instances): no consumer draws it.
-                self.skips.note(name::DRAW_MULTI_INSTANCED_UNMODELLED);
-            }
+            pop::DRAW_INDEX_MULTI_INSTANCED => self.draw_multi_instanced(h, at, n, a),
             other => self.skips.note_detail(name::UNKNOWN_PRIVATE_PREFIX, other),
         }
         Flow::Next

@@ -7,6 +7,7 @@
 //! the first float of the TAA's own constant buffer; `rdna::kernels::rgb_merge`).
 
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
+use super::plainset;
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
@@ -32,6 +33,12 @@ struct Retired {
 }
 
 struct Merge {
+    /// The merge's set layout, the push layout where the device offers it (`push`), else an ordinary set layout (`plainset`).
+    set_layout: vk::DescriptorSetLayout,
+    /// The merge-up's.
+    up_set_layout: vk::DescriptorSetLayout,
+    /// Whether the layouts above are push layouts (`native_frame::setpool::push_switch` when they were made).
+    push: bool,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     /// The linear sampler the merge reads an output smaller than the TAA's with.
@@ -51,7 +58,7 @@ struct Merge {
 /// Flips after an image is put aside before the batch sequence its work came before is taken:
 /// far more than a batch takes to be handed over (`FRAMES` is also stored by the display's
 /// thread, and a flip need not hand the open batch over: the review of 2026-11-24 night).
-const RETIRE_FLIPS: u64 = 120;
+const RETIRE_FLIPS: u64 = plainset::RETIRE_FLIPS;
 
 /// Images made and freed (the status line).
 pub static IMAGES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
@@ -60,23 +67,98 @@ unsafe impl Send for Merge {}
 
 static MERGE: Mutex<Option<Merge>> = Mutex::new(None);
 
+/// The merge's set layout bindings: the upscaler's output and the TAA's output (storage images), the exposure (storage buffer) and the
+/// output sampled at each pixel's place (combined image sampler). The same on the push layout and on the ordinary one.
+fn merge_bindings() -> [vk::DescriptorSetLayoutBinding<'static>; 4] {
+    [0, 1, 2, 3].map(|b| {
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(b)
+            .descriptor_type(match b {
+                2 => vk::DescriptorType::STORAGE_BUFFER,
+                3 => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                _ => vk::DescriptorType::STORAGE_IMAGE,
+            })
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+    })
+}
+
+/// The merge-up's: the upscaler's output and the TAA's output (storage images), the exposure (storage buffer).
+fn merge_up_bindings() -> [vk::DescriptorSetLayoutBinding<'static>; 3] {
+    [0, 1, 2].map(|b| {
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(b)
+            .descriptor_type(if b == 2 { vk::DescriptorType::STORAGE_BUFFER } else { vk::DescriptorType::STORAGE_IMAGE })
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+    })
+}
+
+/// The exposure copy's: the TAA's constant buffer (storage buffer) and the 1x1 exposure image (storage image).
+fn expo_bindings() -> [vk::DescriptorSetLayoutBinding<'static>; 2] {
+    [0, 1].map(|b| {
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(b)
+            .descriptor_type(if b == 0 { vk::DescriptorType::STORAGE_BUFFER } else { vk::DescriptorType::STORAGE_IMAGE })
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+    })
+}
+
+/// The mask kernel's: the title's mask (sampled image) and the mask image (storage image).
+fn mask_bindings() -> [vk::DescriptorSetLayoutBinding<'static>; 2] {
+    [0, 1].map(|b| {
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(b)
+            .descriptor_type(if b == 0 { vk::DescriptorType::SAMPLED_IMAGE } else { vk::DescriptorType::STORAGE_IMAGE })
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+    })
+}
+
+/// The merge's descriptor writes, one per binding of `merge_bindings` (the same on the push path and the set path).
+fn merge_writes<'a>(infos: &'a [[vk::DescriptorImageInfo; 1]; 3], ebuf: &'a [vk::DescriptorBufferInfo; 1]) -> [vk::WriteDescriptorSet<'a>; 4] {
+    [
+        vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[0]),
+        vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[1]),
+        vk::WriteDescriptorSet::default().dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(ebuf),
+        vk::WriteDescriptorSet::default().dst_binding(3).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&infos[2]),
+    ]
+}
+
+/// The merge-up's, one per binding of `merge_up_bindings`.
+fn merge_up_writes<'a>(infos: &'a [[vk::DescriptorImageInfo; 1]; 2], ebuf: &'a [vk::DescriptorBufferInfo; 1]) -> [vk::WriteDescriptorSet<'a>; 3] {
+    [
+        vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[0]),
+        vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[1]),
+        vk::WriteDescriptorSet::default().dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(ebuf),
+    ]
+}
+
+/// The exposure copy's, one per binding of `expo_bindings`.
+fn expo_writes<'a>(ebuf: &'a [vk::DescriptorBufferInfo; 1], info: &'a [vk::DescriptorImageInfo; 1]) -> [vk::WriteDescriptorSet<'a>; 2] {
+    [
+        vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(ebuf),
+        vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(info),
+    ]
+}
+
+/// The mask kernel's, one per binding of `mask_bindings`.
+fn mask_writes(infos: &[[vk::DescriptorImageInfo; 1]; 2]) -> [vk::WriteDescriptorSet<'_>; 2] {
+    [
+        vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&infos[0]),
+        vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[1]),
+    ]
+}
+
 unsafe fn new_merge() -> Result<Merge, String> {
     let c = ctx();
     let d = &c.device;
     unsafe {
-        let bindings = [0, 1, 2, 3].map(|b| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(b)
-                .descriptor_type(match b {
-                    2 => vk::DescriptorType::STORAGE_BUFFER,
-                    3 => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                    _ => vk::DescriptorType::STORAGE_IMAGE,
-                })
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        });
+        let push = super::native_frame::setpool::push_switch();
+        let bindings = merge_bindings();
         let dsl = d
-            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&bindings), None)
+            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(plainset::layout_flags(push)).bindings(&bindings), None)
             .map_err(|e| format!("merge set layout: {e}"))?;
         let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: rdna::kernels::RGB_MERGE_PC_BYTES }];
         let dsls = [dsl];
@@ -95,15 +177,9 @@ unsafe fn new_merge() -> Result<Merge, String> {
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .max_lod(0.0);
         let sampler = d.create_sampler(&sci, None).map_err(|e| format!("merge sampler: {e}"))?;
-        let up_bindings = [0, 1, 2].map(|b| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(b)
-                .descriptor_type(if b == 2 { vk::DescriptorType::STORAGE_BUFFER } else { vk::DescriptorType::STORAGE_IMAGE })
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        });
+        let up_bindings = merge_up_bindings();
         let up_dsl = d
-            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&up_bindings), None)
+            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(plainset::layout_flags(push)).bindings(&up_bindings), None)
             .map_err(|e| format!("merge-up set layout: {e}"))?;
         let up_dsls = [up_dsl];
         let up_pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 16 }];
@@ -115,7 +191,7 @@ unsafe fn new_merge() -> Result<Merge, String> {
             .work_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(up_stage).layout(up_layout)], None, Site::Upmerge)
             .map_err(|(_, e)| format!("merge-up pipeline: {e}"))?[0];
         d.destroy_shader_module(up_module, None);
-        Ok(Merge { layout, pipeline, sampler, up_layout, up_pipeline, target: None, retired: Vec::new() })
+        Ok(Merge { set_layout: dsl, up_set_layout: up_dsl, push, layout, pipeline, sampler, up_layout, up_pipeline, target: None, retired: Vec::new() })
     }
 }
 
@@ -143,6 +219,24 @@ unsafe fn image(w: u32, h: u32) -> Result<Img, String> {
         let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
         let view = c.device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(FORMAT).subresource_range(range), None).map_err(|e| e.to_string())?;
         Ok(Img { image, memory, view, w, h })
+    }
+}
+
+/// Sets a helper's descriptors in `cb` (set 0 of `layout`, made from `set_layout`): pushed where the device offers the push layout
+/// (`push`; vkCmdPushDescriptorSetKHR, as the records did), else written into an ordinary set (`plainset::bind`). false: no set could
+/// be given, nothing was recorded (the helper leaves its output as it was: the TAA's own).
+unsafe fn bind(cb: vk::CommandBuffer, layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, push: bool, writes: &[vk::WriteDescriptorSet<'_>]) -> bool {
+    let c = ctx();
+    let pushed = |w: &[vk::WriteDescriptorSet<'_>]| unsafe { c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, w) };
+    match unsafe { plainset::bind(cb, layout, set_layout, push, writes, pushed) } {
+        Ok(()) => true,
+        Err(e) => {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                crate::warn!("upscaler: no descriptor set for a kernel: {e} (its output stays as it was)");
+            }
+            false
+        }
     }
 }
 
@@ -268,13 +362,10 @@ pub fn record(cb: vk::CommandBuffer, src_view: vk::ImageView, sw: u32, sh: u32, 
             [vk::DescriptorImageInfo { sampler: m.sampler, image_view: src_view, image_layout: vk::ImageLayout::GENERAL }],
         ];
         let ebuf = [exposure];
-        let writes = [
-            vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[0]),
-            vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[1]),
-            vk::WriteDescriptorSet::default().dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&ebuf),
-            vk::WriteDescriptorSet::default().dst_binding(3).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&infos[2]),
-        ];
-        c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, m.layout, 0, &writes);
+        let writes = merge_writes(&infos, &ebuf);
+        if !bind(cb, m.layout, m.set_layout, m.push, &writes) {
+            return;
+        }
         let pc = [w, h, sw, sh];
         c.device.cmd_push_constants(cb, m.layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), 16));
         let local = rdna::kernels::RGB_MERGE_LOCAL;
@@ -304,12 +395,10 @@ pub fn record_up(cb: vk::CommandBuffer, io_view: vk::ImageView, ow: u32, oh: u32
             [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: taa_view, image_layout: vk::ImageLayout::GENERAL }],
         ];
         let ebuf = [exposure];
-        let writes = [
-            vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[0]),
-            vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[1]),
-            vk::WriteDescriptorSet::default().dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&ebuf),
-        ];
-        c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, m.up_layout, 0, &writes);
+        let writes = merge_up_writes(&infos, &ebuf);
+        if !bind(cb, m.up_layout, m.up_set_layout, m.push, &writes) {
+            return;
+        }
         let pc = [ow, oh, rw, rh];
         c.device.cmd_push_constants(cb, m.up_layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), 16));
         let local = rdna::kernels::RGB_MERGE_LOCAL;
@@ -329,6 +418,8 @@ const EXPO_FORMAT: vk::Format = vk::Format::R32_SFLOAT;
 const EXPO_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(vk::ImageUsageFlags::STORAGE.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_SRC.as_raw());
 
 struct Expo {
+    set_layout: vk::DescriptorSetLayout,
+    push: bool,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     image: vk::Image,
@@ -345,15 +436,10 @@ unsafe fn new_expo() -> Result<Expo, String> {
     let c = ctx();
     let d = &c.device;
     unsafe {
-        let bindings = [0, 1].map(|b| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(b)
-                .descriptor_type(if b == 0 { vk::DescriptorType::STORAGE_BUFFER } else { vk::DescriptorType::STORAGE_IMAGE })
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        });
+        let push = super::native_frame::setpool::push_switch();
+        let bindings = expo_bindings();
         let dsl = d
-            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&bindings), None)
+            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(plainset::layout_flags(push)).bindings(&bindings), None)
             .map_err(|e| format!("exposure set layout: {e}"))?;
         let dsls = [dsl];
         let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls), None).map_err(|e| format!("exposure layout: {e}"))?;
@@ -376,7 +462,7 @@ unsafe fn new_expo() -> Result<Expo, String> {
         d.bind_image_memory(image, memory, 0).map_err(|e| e.to_string())?;
         let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
         let view = d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(EXPO_FORMAT).subresource_range(range), None).map_err(|e| e.to_string())?;
-        Ok(Expo { layout, pipeline, image, view })
+        Ok(Expo { set_layout: dsl, push, layout, pipeline, image, view })
     }
 }
 
@@ -418,11 +504,10 @@ pub fn record_exposure(cb: vk::CommandBuffer, exposure: vk::DescriptorBufferInfo
         c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, e.pipeline);
         let ebuf = [exposure];
         let info = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: e.view, image_layout: vk::ImageLayout::GENERAL }];
-        let writes = [
-            vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&ebuf),
-            vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&info),
-        ];
-        c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, e.layout, 0, &writes);
+        let writes = expo_writes(&ebuf, &info);
+        if !bind(cb, e.layout, e.set_layout, e.push, &writes) {
+            return;
+        }
         c.device.cmd_dispatch(cb, 1, 1, 1);
         c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
     }
@@ -446,6 +531,8 @@ struct MaskRetired {
 }
 
 struct Mask {
+    set_layout: vk::DescriptorSetLayout,
+    push: bool,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     img: Option<Img>,
@@ -461,15 +548,10 @@ unsafe fn new_mask() -> Result<Mask, String> {
     let c = ctx();
     let d = &c.device;
     unsafe {
-        let bindings = [0, 1].map(|b| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(b)
-                .descriptor_type(if b == 0 { vk::DescriptorType::SAMPLED_IMAGE } else { vk::DescriptorType::STORAGE_IMAGE })
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        });
+        let push = super::native_frame::setpool::push_switch();
+        let bindings = mask_bindings();
         let dsl = d
-            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&bindings), None)
+            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(plainset::layout_flags(push)).bindings(&bindings), None)
             .map_err(|e| format!("mask set layout: {e}"))?;
         let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: rdna::kernels::UPSCALE_MASK_PC_BYTES }];
         let dsls = [dsl];
@@ -479,7 +561,7 @@ unsafe fn new_mask() -> Result<Mask, String> {
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         let pipeline = d.work_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None, Site::Upmerge).map_err(|(_, e)| format!("mask pipeline: {e}"))?[0];
         d.destroy_shader_module(module, None);
-        Ok(Mask { layout, pipeline, img: None, retired: Vec::new() })
+        Ok(Mask { set_layout: dsl, push, layout, pipeline, img: None, retired: Vec::new() })
     }
 }
 
@@ -590,11 +672,10 @@ pub fn record_mask(cb: vk::CommandBuffer, src_view: vk::ImageView, dst: &super::
             [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: src_view, image_layout: vk::ImageLayout::GENERAL }],
             [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: dst.view, image_layout: vk::ImageLayout::GENERAL }],
         ];
-        let writes = [
-            vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&infos[0]),
-            vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[1]),
-        ];
-        c.push_desc.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, m.layout, 0, &writes);
+        let writes = mask_writes(&infos);
+        if !bind(cb, m.layout, m.set_layout, m.push, &writes) {
+            return;
+        }
         let pc = [w, h, gain.to_bits(), cap.to_bits()];
         c.device.cmd_push_constants(cb, m.layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), 16));
         let local = rdna::kernels::RGB_MERGE_LOCAL;
@@ -602,3 +683,7 @@ pub fn record_mask(cb: vk::CommandBuffer, src_view: vk::ImageView, dst: &super::
         c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
     }
 }
+
+#[cfg(test)]
+#[path = "upmerge_tests.rs"]
+mod upmerge_tests;

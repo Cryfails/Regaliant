@@ -219,14 +219,8 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
             Ok(canon) => canon,
             Err(reason) => {
                 eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
-                // The names a canonical program has of its own: the pixel input control and the one form's image dimension.
-                tally.refuse(match reason.as_str() {
-                    r if r == tool::PIXEL_INPUT_CONTROL => tool::PIXEL_INPUT_CONTROL,
-                    "image_type_not_dim" => "image_type_not_dim",
-                    rdna::translate::semantic::ABSENT => rdna::translate::semantic::ABSENT,
-                    rdna::translate::semantic::OVER_LOCATIONS => rdna::translate::semantic::OVER_LOCATIONS,
-                    _ => "annotation_differs",
-                });
+                let name = if reason == "image_type_not_dim" { "image_type_not_dim" } else { tool::canonical_refusal(reason) };
+                tally.refuse(name);
                 continue;
             }
         };
@@ -301,7 +295,12 @@ fn compute_entries(
     let mut seen = std::collections::BTreeSet::new();
     let mut shown = std::collections::BTreeSet::new();
     let mut todo: Vec<(u64, super::compute::Lowered)> = Vec::new();
-    for shape in super::compute::read_shapes(input)? {
+    let (shapes, old_token) = super::compute::read_shapes_counted(input)?;
+    // (Shapes written under another words token are named, never read and never an error: the input made again has them under this one.)
+    for _ in 0..old_token {
+        tally.refuse(rdna::translate::OLD_TOKEN_NAME);
+    }
+    for shape in shapes {
         super::floatcensus::note_compute(&shape.capture.header);
         super::lanescensus::note_compute(&shape.capture.code);
         let lowered = match super::timer::time(super::timer::Phase::CmpTranslate, || shape.lower()) {
@@ -392,7 +391,11 @@ pub(super) fn run_lax(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, inpu
     // One program can come from several shapes (frames): its forms are the union of theirs.
     let mut entry_forms: BTreeMap<u64, Vec<&'static str>> = BTreeMap::new();
     let mut lowered_of: BTreeMap<u64, super::compute::Lowered> = BTreeMap::new();
-    for shape in super::compute::read_shapes(input)? {
+    let (shapes, old_token) = super::compute::read_shapes_counted(input)?;
+    for _ in 0..old_token {
+        tally.refuse(rdna::translate::OLD_TOKEN_NAME);
+    }
+    for shape in shapes {
         let Some(shape_forms) = forms.get(&shape.id()) else {
             tally.refuse("shape_not_in_lax_forms");
             continue;

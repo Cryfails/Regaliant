@@ -1,0 +1,289 @@
+//! The two proofs of `depthproof.rs` for a colour target's own registers: the colour plane's base is a base the address library can lay
+//! a surface on (`target_base_unproven:<plane>`), and the planes one slot binds (the colour plane, CMASK, FMASK and DCC) are different
+//! pieces of memory (`target_ranges_overlap:<planes>`).
+//!
+//! Sources:
+//! - Base alignment of the colour plane: AMD's address library (addrlib, `Gfx10Lib::HwlComputeSurfaceInfo`): a surface's `baseAlign`
+//!   is its swizzle mode's block size (`AddrSwizzleMode`, `addrtypes.h`; `depthproof::block_bytes`, the one table). A base that is zero
+//!   (CB_COLORn_BASE and CB_COLORn_BASE_EXT reset to 0, a plane that was never programmed, Mesa `gfx103.json`) or not a multiple of the
+//!   block is not an address the layout describes. The same rule, the same table and the same words as the depth plane's.
+//! - DCC base: only the zero case. A DCC (CB_COLORn_INFO bit 28, Mesa `gfx103.json` DCC_ENABLE) with no base (CB_COLORn_DCC_BASE and
+//!   CB_COLORn_DCC_BASE_EXT zero) has no metadata address. The address library's alignment of the DCC base is not in the sources of
+//!   this tree and the game's own DCC bases are on 4 KiB only (`cmdscan/regvals.tsv`), so no alignment is asserted: no value is made up.
+//! - CMASK and FMASK: a plane is present when its base words (CB_COLORn_CMASK, _CMASK_BASE_EXT, _FMASK, _FMASK_BASE_EXT) are not
+//!   zero. Neither their alignment nor their size is in the sources of this tree, so neither rule is asserted for them; every written
+//!   slot with such a base is refused anyway by name before the image is asked (`targets::refusal::TARGET_CMASK_FMASK_UNMODELED`).
+//! - Disjoint planes: the byte ranges (colour: the proven layout, `target_bytes`; DCC: `metaclear::dcc_size`) are laid separately by the
+//!   driver; two that overlap mean a base or a size is wrong (the same rule as `depthproof::ranges_overlap`, half open). A plane whose
+//!   size is not proven (CMASK and FMASK always, DCC and colour in a mode the layout does not prove) still has its base: a base that
+//!   lies inside another plane's proven range overlaps it (every plane holds at least one byte), and two planes on one base overlap.
+//!   Nothing else is said about a plane without a size.
+//!
+//! Cost: per colour slot a draw writes, six register reads and one equality test against the last question asked of the slot; when
+//! the slot's registers are unchanged nothing else runs (the layout sizes are not made again). A changed target costs one layout
+//! extent, one DCC size and at most six range compares. No GPU work, no allocation.
+
+use super::*;
+use std::cell::RefCell;
+
+/// The colour plane's base is zero or off its swizzle block (see the module text).
+pub const TARGET_BASE_UNPROVEN_COLOUR: &str = "target_base_unproven:colour";
+/// DCC is on and its base is zero (see the module text).
+pub const TARGET_BASE_UNPROVEN_DCC: &str = "target_base_unproven:dcc";
+
+/// The planes a colour slot binds, in the order their pairs are asked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Plane {
+    Colour,
+    Cmask,
+    Fmask,
+    Dcc,
+}
+
+const PLANES: [Plane; 4] = [Plane::Colour, Plane::Cmask, Plane::Fmask, Plane::Dcc];
+
+/// The refusal for two planes that overlap (`a` before `b` in `PLANES`).
+pub(super) fn overlap_name(a: Plane, b: Plane) -> &'static str {
+    use Plane::*;
+    match (a, b) {
+        (Colour, Cmask) => "target_ranges_overlap:colour+cmask",
+        (Colour, Fmask) => "target_ranges_overlap:colour+fmask",
+        (Colour, Dcc) => "target_ranges_overlap:colour+dcc",
+        (Cmask, Fmask) => "target_ranges_overlap:cmask+fmask",
+        (Cmask, Dcc) => "target_ranges_overlap:cmask+dcc",
+        _ => "target_ranges_overlap:fmask+dcc",
+    }
+}
+
+/// A plane that is present: its base and, when its size is proven, the end of its half-open range.
+pub(super) type Span = Option<(u64, Option<u64>)>;
+
+/// Whether two present planes share a byte (see the module text for the planes without a size).
+pub(super) fn meet(a: (u64, Option<u64>), b: (u64, Option<u64>)) -> bool {
+    match (a.1, b.1) {
+        (Some(ae), Some(be)) => a.0 < be && b.0 < ae,
+        (Some(ae), None) => b.0 >= a.0 && b.0 < ae,
+        (None, Some(be)) => a.0 >= b.0 && a.0 < be,
+        (None, None) => a.0 == b.0,
+    }
+}
+
+/// The first pair of the four planes (in `PLANES` order) that overlaps, by name.
+pub(super) fn first_overlap(spans: &[Span; 4]) -> Option<&'static str> {
+    for i in 0..4 {
+        for j in i + 1..4 {
+            if let (Some(a), Some(b)) = (spans[i], spans[j]) {
+                if meet(a, b) {
+                    return Some(overlap_name(PLANES[i], PLANES[j]));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The base a CMASK or FMASK pair of registers names (the register << 8, the extension in bits 47:40).
+fn aux_base(regs: &Regs, lo: u32, ext: u32) -> u64 {
+    ((ctx_reg(regs, lo) as u64) << 8) | ((ctx_reg(regs, ext) as u64 & 0xFF) << 40)
+}
+
+/// Everything the answer depends on besides the spec: the CMASK, FMASK and DCC bases and CB_COLORn_ATTRIB3 (the DCC size's PIPE_ALIGNED,
+/// RESOURCE_TYPE and META_LINEAR).
+type Key = (TargetSpec, u64, u64, u64, u32);
+
+thread_local! {
+    /// The last question asked of each colour slot and its answer.
+    static LAST: RefCell<[Option<(Key, Result<(), &'static str>)>; 8]> = const { RefCell::new([None; 8]) };
+}
+
+/// The answer for a spec and the three auxiliary bases.
+fn decide(regs: &Regs, slot: u32, t: &TargetSpec, cmask: u64, fmask: u64) -> Result<(), &'static str> {
+    if !depthproof::base_ok(t.base, t.sw_mode) {
+        return Err(TARGET_BASE_UNPROVEN_COLOUR);
+    }
+    let dcc = if t.compressed { Some(dcc_bind(regs, slot, t)) } else { None };
+    if dcc.as_ref().is_some_and(|d| d.base == 0) {
+        return Err(TARGET_BASE_UNPROVEN_DCC);
+    }
+    let end = |b: u64, len: u64| Some(b.saturating_add(len));
+    let colour = (t.base, target_bytes(t, false).ok().and_then(|r| end(r.base, r.len)));
+    let aux = |b: u64| if b == 0 { None } else { Some((b, None)) };
+    let dcc = dcc.map(|d| (d.base, d.size.ok().and_then(|s| end(d.base, s))));
+    match first_overlap(&[Some(colour), aux(cmask), aux(fmask), dcc]) {
+        Some(name) => Err(name),
+        None => Ok(()),
+    }
+}
+
+/// The colour slot `slot`'s planes are bases the layout can lay and are disjoint memory (rows of the colour plane rules, see the module
+/// text). `t` is the slot's spec as `color_target_spec` made it from `regs`.
+pub(super) fn proven(regs: &Regs, slot: u32, t: &TargetSpec) -> Result<(), &'static str> {
+    let cmask = aux_base(regs, 0x28C7C + 0x3C * slot, 0x28E60 + 4 * slot);
+    let fmask = aux_base(regs, 0x28C84 + 0x3C * slot, 0x28E80 + 4 * slot);
+    let dcc = if t.compressed { color_dcc_base(regs, slot) } else { 0 };
+    let key = (*t, cmask, fmask, dcc, ctx_reg(regs, 0x28EE0 + 4 * slot));
+    let at = (slot & 7) as usize;
+    if let Some(answer) = LAST.with(|last| last.borrow()[at].filter(|(k, _)| *k == key).map(|(_, a)| a)) {
+        return answer;
+    }
+    let answer = decide(regs, slot, t, cmask, fmask);
+    LAST.with(|last| last.borrow_mut()[at] = Some((key, answer)));
+    answer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::native_frame::regs::Space;
+
+    fn set(r: &mut Regs, a: u32, v: u32) {
+        r.set(Space::Ctx, (a - 0x28000) / 4, v);
+    }
+
+    /// Slot `slot`: RGBA16F 3840x2160 in swizzle mode `sw` at `base`, DCC on (with its pipe aligned bit) at `dcc` when non-zero.
+    fn slot_regs(slot: u32, sw: u32, base: u64, dcc: u64) -> Regs {
+        let mut r = Regs::new();
+        set(&mut r, 0x28C60 + 0x3C * slot, (base >> 8) as u32);
+        set(&mut r, 0x28E40 + 4 * slot, (base >> 40) as u32);
+        set(&mut r, 0x28C70 + 0x3C * slot, (12 << 2) | (7 << 8) | if dcc != 0 { 1 << 28 } else { 0 });
+        set(&mut r, 0x28EC0 + 4 * slot, (3839 << 14) | 2159);
+        set(&mut r, 0x28EE0 + 4 * slot, (sw << 14) | if dcc != 0 { (1 << 24) | (1 << 30) } else { 0 });
+        set(&mut r, 0x28C94 + 0x3C * slot, (dcc >> 8) as u32);
+        set(&mut r, 0x28EA0 + 4 * slot, (dcc >> 40) as u32);
+        r
+    }
+
+    fn set_aux(r: &mut Regs, slot: u32, cmask: u64, fmask: u64) {
+        set(r, 0x28C7C + 0x3C * slot, (cmask >> 8) as u32);
+        set(r, 0x28E60 + 4 * slot, (cmask >> 40) as u32);
+        set(r, 0x28C84 + 0x3C * slot, (fmask >> 8) as u32);
+        set(r, 0x28E80 + 4 * slot, (fmask >> 40) as u32);
+    }
+
+    /// The game's colour target (slot 1: 4K RGBA16F, mode 27, DCC) and its DCC are laid end to end: the colour plane is
+    /// 0x7E80000 bytes, the DCC 0x48000.
+    const COLOUR: u64 = 0x10_bf90_0000;
+    const DCC: u64 = 0x10_ea7f_8000;
+
+    fn colour_len() -> u64 {
+        target_bytes(&color_target_spec(&slot_regs(1, 27, COLOUR, 0), 1).unwrap(), false).unwrap().len
+    }
+
+    /// Every value of the swizzle-mode field: a zero base refuses, a base off the mode's block refuses, a base on it is accepted
+    /// (a mode with no block size here, the linear and variable modes, takes any non-zero base as the depth plane does).
+    #[test]
+    fn the_colour_planes_base_must_be_non_zero_and_on_its_swizzle_block() {
+        for sw in 0..32u32 {
+            for base in [0u64, 0x100, 0x1000, 0x1_0000, 0x1_8000, 0x10_0000_0000] {
+                let mut r = slot_regs(1, sw, base, 0);
+                let want_ok = base != 0 && depthproof::block_bytes(sw).is_none_or(|b| base % b == 0);
+                match color_target_spec(&r, 1) {
+                    Ok(_) => assert!(want_ok, "mode {sw} base {base:#x} was accepted"),
+                    Err(e) => {
+                        assert!(!want_ok, "mode {sw} base {base:#x} was refused as {e}");
+                        assert_eq!(e, TARGET_BASE_UNPROVEN_COLOUR, "mode {sw} base {base:#x}");
+                    }
+                }
+                // The extension word (bit 40 up) is part of the base.
+                set(&mut r, 0x28E40 + 4, 1);
+                let want_ok = depthproof::block_bytes(sw).is_none_or(|b| (base | 1 << 40) % b == 0);
+                assert_eq!(color_target_spec(&r, 1).is_ok(), want_ok, "mode {sw} base {base:#x} with the extension");
+            }
+        }
+    }
+
+    /// DCC on with no base refuses; with a base it is accepted, whatever its alignment (no source for one); DCC off ignores a DCC base word.
+    #[test]
+    fn dcc_without_a_base_refuses_and_a_base_is_enough() {
+        let mut r = slot_regs(1, 27, COLOUR, 0);
+        set(&mut r, 0x28C70 + 0x3C, (12 << 2) | (7 << 8) | (1 << 28));
+        assert_eq!(color_target_spec(&r, 1).unwrap_err(), TARGET_BASE_UNPROVEN_DCC);
+        for dcc in [DCC, 0x10_ea7f_9000, 0x10_ea7f_0100] {
+            assert!(color_target_spec(&slot_regs(1, 27, COLOUR, dcc), 1).is_ok(), "dcc {dcc:#x}");
+        }
+        // Without DCC the word is not a plane (a stale DCC base inside the colour plane changes nothing).
+        let mut r = slot_regs(1, 27, COLOUR, 0);
+        set(&mut r, 0x28C94 + 0x3C, (COLOUR >> 8) as u32);
+        assert!(color_target_spec(&r, 1).is_ok());
+    }
+
+    /// Every pair of the four planes, each as the first of its pair in `PLANES` order: laid end to end they pass, one byte overlapped
+    /// they refuse by the pair's name. CMASK and FMASK have no size, so the overlap is a base inside the other's range or on the same
+    /// base.
+    #[test]
+    fn every_pair_of_the_four_planes_that_overlaps_refuses_by_name() {
+        let len = colour_len();
+        let dcc_len = 0x48000u64;
+        // End to end: the game's layout, the CMASK and FMASK past the DCC, each on its own base.
+        let (cmask, fmask) = (DCC + dcc_len, DCC + dcc_len + 0x1000);
+        let mut r = slot_regs(1, 27, COLOUR, DCC);
+        assert!(color_target_spec(&r, 1).is_ok());
+        set_aux(&mut r, 1, cmask, fmask);
+        assert!(color_target_spec(&r, 1).is_ok());
+        assert!(COLOUR + len <= DCC, "the game's colour plane ends before its DCC");
+
+        let cases: [(&str, u64, u64, u64, u64); 6] = [
+            // (name, colour base, dcc base, cmask base, fmask base)
+            ("target_ranges_overlap:colour+cmask", COLOUR, DCC, COLOUR + len - 0x100, 0),
+            ("target_ranges_overlap:colour+fmask", COLOUR, DCC, 0, COLOUR + 0x100),
+            ("target_ranges_overlap:colour+dcc", COLOUR, COLOUR + len - 0x1000, 0, 0),
+            ("target_ranges_overlap:cmask+fmask", COLOUR, DCC, cmask, cmask),
+            ("target_ranges_overlap:cmask+dcc", COLOUR, DCC, DCC + dcc_len - 0x100, 0),
+            ("target_ranges_overlap:fmask+dcc", COLOUR, DCC, 0, DCC + 0x100),
+        ];
+        for (name, cb, dcc, cm, fm) in cases {
+            let mut r = slot_regs(1, 27, cb, dcc);
+            set_aux(&mut r, 1, cm, fm);
+            assert_eq!(color_target_spec(&r, 1).unwrap_err(), name);
+        }
+        // The edge: a DCC that starts exactly where the colour plane ends is no overlap (half open); one byte earlier is.
+        assert!(color_target_spec(&slot_regs(1, 27, COLOUR, COLOUR + len), 1).is_ok());
+        assert_eq!(color_target_spec(&slot_regs(1, 27, COLOUR, COLOUR + len - 0x1000), 1).unwrap_err(), "target_ranges_overlap:colour+dcc");
+        // The colour plane starting inside the DCC's range overlaps the same way round.
+        assert_eq!(color_target_spec(&slot_regs(1, 27, 0x10_ea80_0000, DCC), 1).unwrap_err(), "target_ranges_overlap:colour+dcc");
+        // The slot's own planes only: another slot's DCC over this colour plane is not this slot's question.
+        let mut r = slot_regs(1, 27, COLOUR, DCC);
+        set(&mut r, 0x28C94, (COLOUR >> 8) as u32);
+        set(&mut r, 0x28C70, (12 << 2) | (7 << 8) | (1 << 28));
+        assert!(color_target_spec(&r, 1).is_ok());
+    }
+
+    /// `meet` over every combination of proven and unproven sizes.
+    #[test]
+    fn meet_takes_a_base_inside_a_proven_range_and_equal_bases_of_unproven_ones() {
+        let known = |b: u64, e: u64| (b, Some(e));
+        let open = |b: u64| (b, None);
+        assert!(meet(known(0x100, 0x200), known(0x1FF, 0x300)));
+        assert!(!meet(known(0x100, 0x200), known(0x200, 0x300)));
+        assert!(!meet(known(0x200, 0x300), known(0x100, 0x200)));
+        assert!(meet(known(0x100, 0x200), open(0x100)));
+        assert!(meet(known(0x100, 0x200), open(0x1FF)));
+        assert!(!meet(known(0x100, 0x200), open(0x200)));
+        assert!(!meet(known(0x100, 0x200), open(0xFF)));
+        assert!(meet(open(0x1FF), known(0x100, 0x200)));
+        assert!(!meet(open(0x200), known(0x100, 0x200)));
+        assert!(meet(open(0x300), open(0x300)));
+        assert!(!meet(open(0x300), open(0x301)));
+    }
+
+    /// The game's own layouts change nothing: the colour planes of every slot the registers of the game name, DCC on or off, every slot
+    /// index, the answer of an unchanged target again, and a changed target after it.
+    #[test]
+    fn the_games_own_layout_changes_nothing_in_every_slot_and_is_answered_again_when_unchanged() {
+        for slot in 0..8u32 {
+            let plain = slot_regs(slot, 27, COLOUR, 0);
+            let with_dcc = slot_regs(slot, 27, COLOUR, DCC);
+            for _ in 0..3 {
+                assert!(color_target_spec(&plain, slot).is_ok(), "slot {slot}");
+                assert!(color_target_spec(&with_dcc, slot).is_ok(), "slot {slot} dcc");
+            }
+            // Another target in the same slot is a new question, not the remembered answer.
+            let moved = slot_regs(slot, 27, COLOUR + 0x1_0000, DCC);
+            assert!(color_target_spec(&moved, slot).is_ok());
+            let bad = slot_regs(slot, 27, COLOUR | 0x100, DCC);
+            assert_eq!(color_target_spec(&bad, slot).unwrap_err(), TARGET_BASE_UNPROVEN_COLOUR);
+            assert_eq!(color_target_spec(&bad, slot).unwrap_err(), TARGET_BASE_UNPROVEN_COLOUR);
+            assert!(color_target_spec(&plain, slot).is_ok(), "slot {slot} after a refusal");
+        }
+    }
+}

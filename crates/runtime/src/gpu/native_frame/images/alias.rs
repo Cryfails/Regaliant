@@ -66,28 +66,42 @@ impl AliasHoles {
 }
 
 /// Which (level, layer) subresources of an image hold contents the image was made or left with unproven: all of them
-/// (`created_holes`), or the ones an alias write reached.
+/// (`created_holes`), or the ones an alias write reached; except the layers it holds as the device's value for a non-resident region
+/// (`Layer::DeviceValue`, `Entry::device_value`): their value is the device's, not the hole pattern or what a write through an alias left,
+/// so a read of one is proven (and counted, `prt_nonresident_device_value`).
 #[derive(Clone, Copy, Default)]
 pub(super) struct CreatedHoles<'a> {
     whole: bool,
     alias: Option<&'a AliasHoles>,
+    device: &'a [(u32, u32)],
+}
+
+/// Whether `layer` lies in the sorted disjoint runs `[first, end)` of `Entry::device_value`.
+pub(super) fn in_device_runs(runs: &[(u32, u32)], layer: u32) -> bool {
+    runs.iter().any(|&(a, b)| a <= layer && layer < b)
 }
 
 impl<'a> CreatedHoles<'a> {
     /// Test only: the created holes of an image with `whole` set and `alias` marks.
     #[cfg(test)]
     pub(super) fn of(whole: bool, alias: Option<&'a AliasHoles>) -> Self {
-        CreatedHoles { whole, alias }
+        CreatedHoles { whole, alias, device: &[] }
+    }
+
+    /// Test only: the same with `device` runs of `Layer::DeviceValue` layers.
+    #[cfg(test)]
+    pub(super) fn with_device(whole: bool, alias: Option<&'a AliasHoles>, device: &'a [(u32, u32)]) -> Self {
+        CreatedHoles { whole, alias, device }
     }
 
     pub(super) fn at(&self, level: u32, layer: u32) -> bool {
-        self.whole || self.alias.is_some_and(|a| a.cells.contains(&(level, layer)))
+        (self.whole || self.alias.is_some_and(|a| a.cells.contains(&(level, layer)))) && !in_device_runs(self.device, layer)
     }
 }
 
 impl From<bool> for CreatedHoles<'_> {
     fn from(whole: bool) -> Self {
-        CreatedHoles { whole, alias: None }
+        CreatedHoles { whole, alias: None, device: &[] }
     }
 }
 
@@ -117,7 +131,7 @@ impl Entry {
 
     /// The image's created holes for a read of (level, layer).
     pub(super) fn holes(&self) -> CreatedHoles<'_> {
-        CreatedHoles { whole: self.created_holes, alias: (!self.alias_holes.is_empty()).then_some(&self.alias_holes) }
+        CreatedHoles { whole: self.created_holes, alias: (!self.alias_holes.is_empty()).then_some(&self.alias_holes), device: &self.device_value }
     }
 
     /// The bytes of `level` inside one array slice, as offsets from the slice's start: from the level's own offset to the next
@@ -244,6 +258,15 @@ impl NativeImages {
     /// What a write that reached `marks` of the surface at `b` takes from it: the recorded rows and covers of those subresources (the whole
     /// image: of every one) no longer prove them, and a read of one is `image_contents_unproven` until a write of its own is recorded.
     fn take_from_partner(&mut self, b: u64, marks: Marks) {
+        // A write through another alias cannot change what a non-resident layer of the partner gives: the memory is not mapped (Vulkan, a sparse
+        // image's non-resident region reads "as if the resource was populated with 0"; the write is discarded), so those cells keep the device's value.
+        let marks = match marks {
+            Marks::Cells(cells) => match self.surfaces.get(&b) {
+                Some(e) if !e.device_value.is_empty() => Marks::Cells(cells.into_iter().filter(|c| !in_device_runs(&e.device_value, c.1)).collect()),
+                _ => Marks::Cells(cells),
+            },
+            whole => whole,
+        };
         if let Marks::Cells(cells) = &marks {
             for k in cells {
                 self.ledger.unprove_cell(&(b, k.0, k.1));
@@ -454,7 +477,10 @@ mod tests {
         let ss = layout.slice_size;
         Entry {
             cube_ok: false,
+            device_value: Vec::new(),
             sparse: None,
+            srgb_pair: None,
+            dense: None,
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             format: vk::Format::R8G8B8A8_UNORM,
@@ -474,6 +500,7 @@ mod tests {
             deferred: Vec::new(),
             filled: (0, levels - 1),
             metadata: false,
+            dcc: false,
             touched: 0,
             native_made: false,
             created_holes: false,
@@ -491,6 +518,9 @@ mod tests {
             stencil_absorbed: false,
             stencil_tiled: false,
             stencil_sw_mode: 0,
+            samples: 1,
+            msaa_storage: false,
+            locations: false,
             alias_holes: AliasHoles::default(),
         }
     }
@@ -534,6 +564,24 @@ mod tests {
         assert_eq!(spans[2].1, spans[1].0);
         assert_eq!(spans[3], (0, spans[2].0), "the tail level is the tail block");
         assert!(spans.iter().all(|s| s.0 < s.1));
+    }
+
+    /// A write through another alias that reaches only a layer the partner holds as the device's value for a non-resident region unproves nothing
+    /// there (the memory is not mapped; Vulkan: the write is discarded, the read gives the value of a region populated with 0); the partner's other
+    /// layers are unproven as before (the test above: with no device-value layer a write marks every layer it reaches).
+    #[test]
+    fn a_write_reaching_only_a_device_value_layer_of_a_partner_unproves_nothing_there() {
+        let (mut s, a, b) = pair();
+        s.surfaces.get_mut(&b).unwrap().device_value = vec![(0, 1)];
+        // The writer's layer 1 lies on the partner's layer 0, a device-value layer.
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        assert_eq!(unproven(&s, b, 0, 0), None);
+        assert!(s.surfaces[&b].alias_holes.is_empty() && !s.surfaces[&b].created_holes);
+        // The writer's layer 2 lies on the partner's layer 1: marked.
+        s.mark_written_levels(a, 0, 0, (2, 1));
+        assert_eq!(unproven(&s, b, 0, 1), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        assert_eq!(unproven(&s, b, 0, 0), None, "the device-value layer still reads its value");
+        done(s);
     }
 
     #[test]
@@ -997,6 +1045,79 @@ mod tests {
         done(s);
     }
 
+    fn covpairs_binding(s: &NativeImages, base: u64) -> Surface {
+        let e = &s.surfaces[&base];
+        Surface {
+            base, image: e.image, view: vk::ImageView::null(), format: e.format,
+            extent: vk::Extent3D { width: e.width, height: e.height, depth: 1 },
+            aspect: e.aspect, image_aspect: e.aspect,
+        }
+    }
+
+    #[test]
+    fn covpairs_an_alias_write_takes_the_cover_and_each_cell_keeps_its_own_reason() {
+        let (s, a, b) = pair();
+        let mut s = std::mem::ManuallyDrop::new(s);
+        s.surfaces.get_mut(&b).unwrap().made = Made::Color;
+        let target = covpairs_binding(&s, b);
+        let read = |s: &NativeImages, layer, r| s.color_attachment_holes(&target, layer, r).into_iter().map(|h| h.name).collect::<Vec<_>>();
+        let (left, right, whole) = ((0, 0, 256, 512), (256, 0, 512, 512), (0, 0, 512, 512));
+        let alias = [hole::IMAGE_CONTENTS_UNPROVEN];
+        s.mark_written_levels(a, 0, 0, (1, 2));
+        assert_eq!(read(&s, 0, whole), alias);
+        assert_eq!(read(&s, 1, whole), alias);
+        s.mark_written_cover(b, 0, 0, (0, 1), Must::Rect { rect: left, extent: (0, 0) });
+        assert!(read(&s, 0, left).is_empty());
+        assert_eq!(read(&s, 0, whole), alias);
+        s.mark_written_cover(b, 0, 0, (0, 1), Must::Rect { rect: right, extent: (0, 0) });
+        assert!(read(&s, 0, whole).is_empty());
+        assert_eq!(unproven(&s, b, 0, 0), None);
+        assert_eq!(read(&s, 1, whole), alias);
+        assert!(s.surfaces[&b].pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN));
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        assert_eq!(read(&s, 0, left), alias);
+
+        s.refused_write_levels(b, 0, 0, (0, 1));
+        assert_eq!(read(&s, 0, left), [hole::READ_BEFORE_WRITE, hole::IMAGE_CONTENTS_UNPROVEN]);
+        s.mark_written_cover(b, 0, 0, (0, 1), Must::Rect { rect: left, extent: (0, 0) });
+        assert!(read(&s, 0, left).is_empty());
+        assert_eq!(read(&s, 0, whole).first().map(String::as_str), Some(hole::READ_BEFORE_WRITE));
+        assert_eq!(unproven(&s, b, 0, 0), Some((hole::READ_BEFORE_WRITE, 0)));
+        s.surfaces.get_mut(&b).unwrap().device_value = vec![(1, 2)];
+        assert!(read(&s, 1, whole).is_empty(), "the sparse device-value layer keeps its exemption");
+        assert!(read(&s, 0, (512, 0, 600, 100)).is_empty(), "an empty clipped scissor reads nothing");
+        done(std::mem::ManuallyDrop::into_inner(s));
+    }
+
+    #[test]
+    fn covpairs_a_different_shape_cannot_use_the_parked_images_cover() {
+        use super::super::ledger::{AskedShape, family_of};
+        let mut s = std::mem::ManuallyDrop::new(NativeImages::new());
+        let a = entry(A, layout_of(27, 512, 512, 1, 1), 1, 1, Made::Color);
+        let mut b = entry(A, layout_of(27, 256, 512, 1, 1), 1, 1, Made::Color);
+        b.width = 256;
+        b.created_holes = true;
+        let shape_a = AskedShape { family: family_of(&a), stencil: false, plane_of_held: false, write: true };
+        let shape_b = AskedShape { family: family_of(&b), ..shape_a };
+        s.surf_insert(A, a);
+        let rect = (0, 0, 128, 512);
+        let target_a = covpairs_binding(&s, A);
+        s.apply_marks(A, Marks::Cells([(0, 0)].into_iter().collect()));
+        s.mark_written_cover(A, 0, 0, (0, 1), Must::Rect { rect, extent: (0, 0) });
+        assert!(s.color_attachment_holes(&target_a, 0, rect).is_empty());
+        assert_eq!(s.reshape(A, &shape_b), Ok(Some(true)));
+        assert_eq!(s.color_attachment_holes(&target_a, 0, rect)[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        s.surf_insert(A, b);
+        let target_b = covpairs_binding(&s, A);
+        assert_eq!(s.color_attachment_holes(&target_b, 0, rect)[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        assert_eq!(s.reshape(A, &shape_a), Ok(None));
+        assert!(s.color_attachment_holes(&target_a, 0, rect).is_empty());
+        assert_eq!(s.color_attachment_holes(&target_a, 0, (0, 0, 512, 512))[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        assert_eq!(s.color_attachment_holes(&target_b, 0, rect)[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        s.parked.clear();
+        done(std::mem::ManuallyDrop::into_inner(s));
+    }
+
     /// The homes table after a write: the pieces over `[lo, hi)`.
     fn homes_over(s: &NativeImages, lo: u64, hi: u64) -> Vec<(u64, u64, Home, u64)> {
         s.ledger.homes.pieces(lo, hi)
@@ -1212,7 +1333,7 @@ mod tests {
     // The transfer decision of R18 step 3 (upload.rs, not called until the read path asks it); its tests sit here with the others of the round.
 
     fn fam(format: vk::Format, sw_mode: u32, w: u32) -> Family {
-        Family { format, width: w, height: w, volume_depth: None, levels: 1, sw_mode }
+        Family { format, width: w, height: w, volume_depth: None, levels: 1, sw_mode, repack: false, samples: 1 }
     }
 
     #[test]

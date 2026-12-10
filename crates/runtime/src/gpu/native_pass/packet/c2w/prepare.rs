@@ -196,6 +196,9 @@ impl Scratch {
         let plan = self.plan.as_ref().ok_or(Refusal::ProgramInterface)?;
         if runs.len() != states.len() || runs.len() != plan.inputs.len() { return Err(Refusal::ProgramInterface); }
         let walk = exec.begin_place_try(PlaceConfig::read()).map_err(|_| Refusal::BindUnknown)?;
+        // How many descriptors a push layout holds: the rule the stores take (`setpool::push_choice`), asked once per part. 0 where the
+        // device does not offer push descriptors: its programs have set layouts, which a C2W pair does not use (refused below).
+        let push_limit = crate::gpu::native_frame::setpool::push_capacity() as usize;
         let ubo_align = ring::ubo_align(ctx.limits.min_uniform_buffer_offset_alignment, ctx.limits.min_storage_buffer_offset_alignment) as u32;
         self.reads.extend(plan.words.reads.ranges().map(|(at, bytes)| (at, bytes.len() as u64)));
         for (run_id, (run, state)) in runs.iter().zip(states).enumerate() {
@@ -216,7 +219,7 @@ impl Scratch {
             } else if range.offset != 0 || range.size != 8 || ctx.limits.max_push_constants_size < 8
                 || range.stage_flags != (vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             { return Err(Refusal::ProgramInterface); }
-            if !objects.push || objects.sgpr_pc == uniform || objects.set_layout == vk::DescriptorSetLayout::null()
+            if !objects.push || push_limit == 0 || objects.sgpr_pc == uniform || objects.set_layout == vk::DescriptorSetLayout::null()
                 || objects.pipeline_layout == vk::PipelineLayout::null() || objects.shaders.geometry != vk::ShaderEXT::null()
                 || (objects.shaders.fragment != vk::ShaderEXT::null()) != input.lowered.pixel.is_some()
             { return Err(Refusal::ProgramInterface); }
@@ -254,7 +257,7 @@ impl Scratch {
                     if !layout.iter().any(|b| b.slot == descriptor.binding() && b.kind == kind.as_raw() as u32
                         && b.count == 1 && b.stages == stages.as_raw())
                     { return Err(Refusal::ProgramInterface); }
-                    descriptors.push(descriptor, ctx.max_push as usize).map_err(|_| Refusal::ProgramInterface)
+                    descriptors.push(descriptor, push_limit).map_err(|_| Refusal::ProgramInterface)
                 };
                 let words = plan.words.sgpr(run_id, i == 1).ok_or(Refusal::ProgramInterface)?;
                 let (base, stage_words) = pack_stage(&mut self.sgpr, stage, words, ubo_align)?;

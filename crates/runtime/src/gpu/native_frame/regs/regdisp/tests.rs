@@ -153,13 +153,43 @@ fn a_write_to_an_applied_gated_or_no_effect_register_names_nothing() {
     }
 }
 
-/// A LOAD_*_REG pair table goes through the same test: the same names as the SET path, an index past the file counted and dropped.
+/// PA_SC_TILE_STEERING_OVERRIDE (0x2835C) is the card's own layout: NoEffect, label `register_device_tuning`. Any value written, before or after a
+/// CLEAR_STATE, names nothing and changes nothing the draw proof reads (no draw applies it); the registers beside it keep their class.
 #[test]
-fn a_pair_table_names_its_refused_registers_and_counts_an_index_past_the_file() {
+fn the_tile_steering_override_is_no_effect_device_tuning_and_a_write_changes_nothing() {
+    assert_eq!(disp_of_addr(0x2835C), Disp::NoEffect(NoEffect::DeviceTuning));
+    assert_eq!(NoEffect::DeviceTuning.label(), Some("register_device_tuning"));
+    assert_eq!(NoEffect::Chksum.label(), None);
+    // Its neighbours are as they were: PA_SC_SCREEN_EXTENT_CONTROL applied, the unnamed registers after it refused.
+    assert_eq!(disp_of_addr(0x28358), Disp::Applied("R7"));
+    assert_eq!(disp_of_addr(0x28360), Disp::Refused(Class::NotCommandState));
+    for v in [0, 1, 0x2A00_126A, 0xFFFF_FFFF] {
+        // (The register layout label of a value that sets a bit only one table defines is its own count, not a class line: `class_lines`.)
+        assert!(class_lines(&write(0x2835C, v).1).is_empty(), "{v:#x}");
+        // The guest device chooses this value. CLEAR_STATE cannot prove it.
+        // A game write proves it, and the draw does not apply it.
+        let i = (0x2835C - CTX_BASE) / 4;
+        let mut r = Regs::new();
+        r.clear_context();
+        let mut ctx = r.proof.ctx;
+        assert_eq!((r.get(Space::Ctx, i), r.proven(Space::Ctx, i)), (0, false));
+        r.set(Space::Ctx, i, v);
+        assert_eq!((r.get(Space::Ctx, i), r.proven(Space::Ctx, i)), (v, true));
+        ctx[(i / 64) as usize] |= 1 << (i % 64);
+        assert_eq!((r.proof.ctx, r.proof.written(Space::Ctx, i)), (ctx, true));
+        assert!(super::super::regvalid::DRAW_CTX.iter().all(|e| e.addr != 0x2835C));
+    }
+}
+
+/// A valid LOAD_*_REG pair table has the same disposition as SET. An invalid table has no effect.
+#[test]
+fn a_pair_table_names_its_refused_registers_only_if_the_whole_table_fits() {
     let table: [(u32, u32); 5] = [(0xDB, 7), (0x10, 9), (0x92, 3), (0xFFFF, 1), (CTX_DWORDS as u32, 1)];
     let mut by_pairs = Regs::new();
-    let beyond = apply_pairs(&mut by_pairs, Space::Ctx, table.len(), |i| table[i]);
-    assert_eq!(beyond, 2, "0xFFFF and the first dword past the file");
+    assert!(!by_pairs.apply_pairs(Space::Ctx, &table));
+    assert!(by_pairs.pending.is_empty());
+    assert!(by_pairs.ctx.iter().all(|&word| word == 0));
+    assert!(by_pairs.apply_pairs(Space::Ctx, &table[..3]));
     let mut by_set = Regs::new();
     for &(o, v) in &table {
         by_set.set(Space::Ctx, o, v);
@@ -175,7 +205,7 @@ fn a_pair_table_names_its_refused_registers_and_counts_an_index_past_the_file() 
     );
     // The offset word's high half is not part of the register index.
     let mut r = Regs::new();
-    assert_eq!(apply_pairs(&mut r, Space::Sh, 1, |_| (0x1_0000 | 0x280, 5)), 0);
+    assert!(r.apply_pairs(Space::Sh, &[(0x1_0000 | 0x280, 5)]));
     assert_eq!(r.sh[0x280], 5);
     assert!(!r.pending.is_empty());
 }
@@ -241,17 +271,14 @@ fn clear_context_names_the_refused_registers_among_its_defaults() {
     let got = lines(&skips);
     assert!(got.keys().all(|k| !k.starts_with(layout::NAME_PREFIX)), "a clear-state default is not a layout write: {got:?}");
     let mut want = BTreeMap::new();
-    for &(i, _) in super::super::context_defaults().iter().filter(|d| (d.0 as usize) < CTX_DWORDS) {
+    for &(i, _) in &super::super::regvalid::console::clear_state().words {
+        let i = u32::from(i);
         if let Some(c) = class_of_addr(CTX_BASE + 4 * i) {
             *want.entry(name_of(c, CTX_BASE + 4 * i).to_string()).or_insert(0) += 1;
         }
     }
     assert_eq!(got, want);
-    // The nonzero defaults the table names: the reserved register 0x2836C (0x2000) and the unnamed pair 0x283AC and 0x283B0.
-    for n in ["reg_reserved_0x2836C", "reg_unlisted_0x283AC", "reg_unlisted_0x283B0"] {
-        assert!(got.contains_key(n), "{n} in {got:?}");
-    }
-    assert_eq!(CLEAR_STATE_VALUES_UNSOURCED, "clear_state_values_unsourced");
+    assert!(!got.contains_key("reg_reserved_0x2836C"), "{got:?}");
 }
 
 /// The default-table registers of the owner's list (agc rows 0382 to 0537): each is classed, and the classes are the ones the rows name.

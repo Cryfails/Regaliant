@@ -32,31 +32,45 @@
 #![allow(dead_code)]
 
 mod alias;
+mod attachment;
 mod cover;
+#[cfg(test)]
+pub(super) use cover::Cover as TestCover;
 mod create;
+mod createinfo;
+mod dccflag;
 mod envelope;
 mod evict;
+mod fresh;
 pub use evict::evict_counts;
 mod guestsync;
 mod ledger;
 mod memplace;
+mod msaaimg;
 pub(crate) use memplace::SharedPlacer;
 mod planes;
 mod refill;
+mod refill_overwrite;
+#[cfg(test)]
+pub use refill_overwrite::covered_layers as covered_layers_of;
+mod refill_slots;
 mod samplercap;
 mod sheet;
 pub mod sparse;
+mod srgbpair;
 mod standin;
+pub mod stagingretire;
 mod target_spec;
 mod tsharp;
 mod upload;
 
 use super::dccextent;
 // The moved items name native_frame's modules as `super::x`; the children reach the same modules through these.
-use super::{bindless, compute, detile, file_host, gpudetile, imagelife, issue, memstat, savefmt};
+use super::{bindless, compute, detile, file_host, gpudetile, imagelife, issue, memstat, savefmt, targets};
 
-use alias::{AliasHoles, CreatedHoles, Extent, Reach};
+use alias::{in_device_runs, AliasHoles, CreatedHoles, Extent, Reach};
 use cover::Cover;
+use createinfo::*;
 pub use cover::{Must, Rect as CoverRect};
 
 use super::compute::GuestRange;
@@ -74,13 +88,14 @@ use ash::vk;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-pub use envelope::{Fetch, describe_read, fetches, image_uses, is_compare_sample, reach_of_fetches};
+pub use envelope::{Fetch, degamma_of_fetches, describe_read, fetches, image_uses, is_compare_sample, reach_of_fetches};
 pub use sheet::hook as sheet_hook;
 pub use tsharp::*;
 pub use target_spec::*;
 use planes::*;
 pub use ledger::*;
 pub use upload::*;
+pub use msaaimg::samples_of_tsharp;
 
 // ---------------------------------------------------------------------------------------------
 // Names (stable: rows and holes-<i>.txt are matched by them)
@@ -95,7 +110,7 @@ pub mod name {
     /// The T# min lod (absolute level index of the image, `view_min_lod`) is above the index of the view's last mip level, `base_level + levels - 1`
     /// (Vulkan VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456).
     pub const TEXTURE_MIN_LOD_RANGE: &str = "texture_min_lod_beyond_view";
-    /// 1D, 1D array, MSAA or no type.
+    /// 1D, 1D array or no type (MSAA T# types 14 and 15 are `msaaimg`'s).
     pub const TEXTURE_TYPE: &str = "texture_type_unmapped";
     /// A 2D T# two bindings of one draw read in two forms, a plain 2D image and a one-layer 2D array (`ImageUses`): one view cannot be both.
     pub const IMAGE_VIEW_FORMS_DIFFER: &str = "image_view_forms_differ";
@@ -103,10 +118,27 @@ pub mod name {
     pub const TEXTURE_3D: &str = "texture_3d_unmodeled";
     /// A 3D T# whose swizzle mode is not the one the extent is sized for (64 KiB S, mode 9).
     pub const TEXTURE_3D_MODE: &str = "texture_3d_mode_unmodeled";
-    /// A 3D T# of more than one level (the chain's layout is not sized), or whose element is not 1 to 16 bytes plain.
+    /// A 3D T# whose element is a block format (every level of a plain volume is laid out, `detile::NativeLayout::for_game_3d`).
     pub const TEXTURE_3D_MIPS: &str = "texture_3d_mips_unmodeled";
     /// The T# format has no Vulkan format here.
     pub const TEXTURE_FORMAT: &str = "texture_format_unmapped";
+    /// The T# format has a Vulkan format (`images/vkformat.rs`) but the device reports none of its candidates with the features a sampled
+    /// texture needs (sampled, transfer source and destination, linear filtering for a non-integer one): the named fallback of a
+    /// format the device does not offer. The T# is a hole; no near format is made.
+    pub const TEXTURE_FORMAT_NOT_OFFERED: &str = "texture_format_not_offered";
+    /// A storage view (a shader stores or loads through the image) of a T# format whose stored channels sit in other components of the
+    /// Vulkan format than their own (`vkformat::NativeFormat::chan` is not the identity: 5_5_5_1, 10_10_10_2, the reversed fallbacks of
+    /// 4_4_4_4 and 1_5_5_5). A storage view has no component mapping (Vulkan, `VkWriteDescriptorSet` valid usage: an image view
+    /// written as a `STORAGE_IMAGE` descriptor "must have been created with the identity swizzle"), so the shader's channel x would be the format's R, not the stored channel 0; only a
+    /// translation that permutes the access itself could serve it, and none is made.
+    pub const TEXTURE_STORAGE_CHANNEL_ORDER: &str = "texture_storage_channel_order_unproven";
+    /// A 10_10_10_2 image (`NativeLayout::repack`: its texels are rotated by two bits as they are uploaded) over memory the GPU wrote as a
+    /// buffer: the device detiler and the direct linear copy move bytes and never convert them, so the repack has no pass there.
+    pub const IMAGE_REPACK_DEVICE: &str = "image_repack_device_unmapped";
+    /// A transfer of bytes between a repacked 10_10_10_2 image and an image that is not repacked, or one that goes through the guest memory
+    /// (a write back or a refill from the arena of a repacked image): the guest bytes of the two are not the same bytes (the image holds
+    /// them rotated), and the kernels that write back move bytes without converting.
+    pub const IMAGE_REPACK_TRANSFER: &str = "image_repack_transfer";
     /// A swizzle selector the view cannot express (not 0, 1, 4 to 7).
     pub const TEXTURE_DST_SEL: &str = "texture_dst_sel_unmapped";
     /// The base or last level is outside the resource's mip chain, or the chain is longer than the size allows.
@@ -136,11 +168,26 @@ pub mod name {
     pub const TARGET_VIEW: &str = "target_view_unmodeled";
     /// The Vulkan device refused the image, its memory or its views.
     pub const IMAGE_CREATE: &str = "image_create_failed";
+    /// The image's extent or layer count is above the device's `maxImageDimension2D`/`3D`/`Cube` or `maxImageArrayLayers` (read
+    /// from the device's report before the image is asked for, `offer::Offer::image_extent_fits`).
+    pub const IMAGE_OVER_LIMIT: &str = "image_over_limit";
+    /// The format's optimal tiling features do not hold a usage the image is made for (`offer::Offer::image_usage_refusal`).
+    pub const IMAGE_FORMAT_USAGE: &str = "image_format_usage_not_offered";
     /// More distinct sampler states than the device's `maxSamplerAllocationCount` (never a near sampler in their place).
     pub const SAMPLER_ALLOCATION_LIMIT: &str = "sampler_allocation_limit";
     /// A cube T# (or a CUBE view of a square array) asks for an image the device does not support as cube compatible for the
     /// format and usage (`vkGetPhysicalDeviceImageFormatProperties` with `CUBE_COMPATIBLE` fails or its limits are short).
     pub const IMAGE_CUBE_UNSUPPORTED: &str = "image_cube_compatible_unsupported";
+    /// An image sampled through a force-degamma S# (S# word 0 bit 20) is also read some other way: by a sampler without the bit, a gather, a
+    /// load or a store (or by another binding of the T# in the draw). One view is the sRGB twin of the format or it is not: the use is refused.
+    pub const TEXTURE_DEGAMMA_MIXED: &str = "texture_force_degamma_mixed_uses";
+    /// A force-degamma S# (RDNA2 ISA Table 46: "force format to srgb if data_format allows") with a T# whose Vulkan format has no sRGB twin
+    /// (the engine's table `tsharp::srgb_twin`): no source says what the hardware does with it, so no view is made.
+    pub const TEXTURE_DEGAMMA_NO_PAIR: &str = "texture_force_degamma_no_srgb_pair";
+    /// A force-degamma S# with a T# whose format has an sRGB twin, on an image that was not made viewable as it: the device offers no image
+    /// format lists (`vk::image_format_list`), or no image of the format, usage and size could be made with one, or the image is a volume,
+    /// or it was made by a path that has no list (a copy or a stand-in).
+    pub const TEXTURE_DEGAMMA_NO_VIEW_FORMAT: &str = "texture_force_degamma_no_view_format";
     /// A custom border colour (S# BORDER_COLOR_TYPE 3) under a view whose DST_SEL is not the identity or whose format is an integer one.
     pub const SAMPLER_BORDER_CUSTOM_MAPPED: &str = "sampler_border_custom_mapped";
     /// A sampler that needs a border colour component mapping on a device without `borderColorSwizzle`.
@@ -151,18 +198,26 @@ pub mod name {
     /// rule cannot serve are named, each by its reason: the memory is not on the device in one buffer, the layout is past the kernel's
     /// 32-bit arithmetic (a layer of 4 GiB or more), or the layer's device address is not a multiple of 4,
     pub const IMAGE_GPU_WRITTEN_RANGE: &str = "image_gpu_written_range";
-    /// bytes the save names non-resident (a partially resident texture's unmapped part, whose fetch value no source defines; the device copy holds other bytes there),
+    /// bytes the save names non-resident (a partially resident texture's unmapped part, whose fetch gets the device's value for a non-resident region,
+    /// `prt_nonresident_device_value`; the device copy holds other bytes there),
     pub const IMAGE_GPU_WRITTEN_NONRESIDENT: &str = "image_gpu_written_nonresident";
-    /// a texture over memory the save names non-resident (a PRT aperture's unmapped part) whose fetches are not all proven to read
-    /// the zero (`ImageUses::prt_zero_ok`: every fetch a sampler fetch whose S# has `blend_zero_prt`, TFE and LWE clear), or whose
-    /// format or view does not make the zero a zero texel (`prt_zero_exact`, `prt_view_ok`): what a fetch of a non-resident texel returns
-    /// is not defined by a source the port holds. The image is not made, or a later use of one made with the zero is refused,
-    pub const PRT_NONRESIDENT_VALUE_UNPROVEN: &str = "prt_nonresident_value_unproven";
     // ---- sparse residency of partially-resident textures (`images/sparse`; DRAFT-B, owner G391: a read of a non-resident layer is accepted
     // and counted, never refused for want of a console; an image the device cannot make sparse takes the named dense route, never a refusal of the read).
     /// A read of a non-resident layer of a PRT texture, given the value the device gives (Vulkan `residencyNonResidentStrict`: "as if the
-    /// resource was populated with 0"); counted by image format, never refused. Replaces `prt_nonresident_value_unproven`.
+    /// resource was populated with 0", the format's decoding of zero bytes); counted by image format on one census line, never refused.
+    /// Owner G391 (12-10): the engine does not stop for want of a console; the value is the device's, the best evidence there is, named.
+    /// Replaces the refusal `prt_nonresident_value_unproven`.
     pub const PRT_NONRESIDENT_DEVICE_VALUE: &str = "prt_nonresident_device_value";
+    /// Census suffix on `prt_nonresident_device_value`: a fetch whose S# has `BLEND_ZERO_PRT` set (RDNA 2 ISA, sampler word 2: "For PRT fetches,
+    /// zero out texel if not resident") on a format or view where the zero texel is not what the device's zero bytes decode to
+    /// (`prt_zero_exact`, `prt_view_ok` false; BC1 decodes zero bytes to opaque black). The read is accepted; the source difference stays visible.
+    pub const PRT_DEVICE_VALUE_BLEND_ZERO_PRT: &str = ":blend_zero_prt";
+    /// Census suffix: a fetch with TFE or LWE set (MIMG dword 0 bits 16 and 17) of a layer the device gave its value. The texture-fail status the
+    /// instruction also returns is the translator's own question, not this rule's; the fetch is accepted and counted.
+    pub const PRT_DEVICE_VALUE_TFE: &str = ":tfe";
+    /// Census suffix: a store through a storage view reached a non-resident layer. A sparse device discards the write (Vulkan, "as if the region
+    /// was bound to memory populated with all zeros; writes will be discarded"); a dense image takes it (route C). Accepted and counted.
+    pub const PRT_DEVICE_VALUE_WRITE: &str = ":write";
     /// The device does not report `residencyNonResidentStrict` (`VkPhysicalDeviceSparseProperties`): Vulkan leaves a non-resident read undefined, so the image takes the dense route.
     pub const PRT_DEVICE_NOT_STRICT: &str = "prt_device_not_strict";
     /// The device offers no `sparseBinding`, or no `sparseResidencyImage2D` (`sparseResidencyImage3D` for a volume, `sparseResidencyImageNSamples` for MSAA): dense route.
@@ -177,6 +232,9 @@ pub mod name {
     pub const PRT_BIND_GRANULARITY: &str = "prt_bind_granularity";
     /// The engine's sparse page pool cannot grow (device memory refused): dense route for the image.
     pub const PRT_PAGE_POOL_FULL: &str = "prt_page_pool_full";
+    /// Note, not a fallback: an image whose first byte lies in a PRT aperture has no guest layout (its own refusal names why), so its span cannot be asked of the
+    /// map and no unit can be formed; it is made by the plain path and the game's map changes under it are not followed. The read keeps the layout's refusal.
+    pub const PRT_LAYOUT_UNAVAILABLE: &str = "prt_layout_unavailable";
     /// Replay note, not a fallback: a `mapchg` line of the save meets a sparse image; the save gives ranges, not the state after, so the units keep their frame-start residency and are counted.
     pub const PRT_REPLAY_MAP_CHANGE: &str = "prt_replay_map_change";
     /// Live note, not a fallback: the kernel's change log overflowed between two reads, so every sparse image is queried again in full.
@@ -187,15 +245,61 @@ pub mod name {
     /// write over it, with no order between them (the arena's written set holds no stamps and the arena holds no image writes), so the
     /// device's copy of the memory is not the one true contents.
     pub const IMAGE_TWO_HOMES: &str = "image_two_homes";
-    /// A buffer reader meets memory whose newest bytes are an image's, and the image's guest-layout bytes cannot be given exactly: the
-    /// memory is DCC, HTILE, FMASK/CMASK or MSAA-metadata compressed and no recorded decompress made it plain (the console's compressor
-    /// produced those bytes; the engine cannot reproduce them).
+    /// A buffer reader meets memory whose newest bytes cannot be given as the image's plain guest-layout bytes: FMASK/CMASK or DCC/HTILE
+    /// memory the save holds with no image of the store over it (no image, so no plain contents), or bytes the game wrote over a compressed
+    /// surface that a use would take as texels (`refill.rs`: the console's compressed bytes, which the engine does not decode). (A layer of a
+    /// compressed surface whose bytes are in part newer buffer writes is given merged: `IMAGE_GUEST_BYTES_COMPRESSED_MERGED`.)
     pub const IMAGE_GUEST_BYTES_COMPRESSED: &str = "image_guest_bytes_compressed";
+    /// A buffer reader meets a DCC or HTILE surface whose newest bytes are the engine's own image: the engine keeps no compression, so the
+    /// image's plain guest-layout bytes are given as for an uncompressed surface (census row: layers served; best evidence, G391: PAL and
+    /// Mesa decompress before a raw access, the DCC encoding is not public).
+    pub const IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN: &str = "image_guest_bytes_compressed_as_plain";
+    /// A buffer reader meets a DCC or HTILE surface whose layer is in part newer buffer writes: the layer is given merged, the image's plain
+    /// bytes outside the written parts and the buffer's inside them, as an uncompressed surface's (census row: layers merged).
+    pub const IMAGE_GUEST_BYTES_COMPRESSED_MERGED: &str = "image_guest_bytes_compressed_merged";
+    /// A buffer reader meets a depth surface (HTILE or not) whose newest bytes are the engine's image: the depth plane's guest bytes are given in its
+    /// swizzle layout, Z_16 or Z_32_FLOAT texels unconverted (census row: layers served).
+    pub const IMAGE_GUEST_DEPTH_PLANE_SERVED: &str = "image_guest_depth_plane_served";
     /// A buffer reader meets memory the save names GPU-image memory (`gpu_image_contents`, a target's contents) at a base no image of the
     /// store covers yet, so no layout (swizzle, pitch, mip chain) says where its texels lie: the save's `gimg` lines carry none.
     pub const IMAGE_GUEST_LAYOUT_UNKNOWN: &str = "image_guest_layout_unknown";
-    /// A buffer reader meets a depth or stencil image's memory: the engine gives guest bytes of colour images only.
+    /// A buffer reader meets a depth image's stencil plane, or an image of a depth format with no console layout (a packed 24-bit depth, a
+    /// stencil-only image): the engine gives guest bytes of colour images and of the depth plane of Z_16 and Z_32_FLOAT images
+    /// (`IMAGE_GUEST_DEPTH_PLANE_SERVED`). The stencil plane's newest bytes are not proven: no write of the stencil aspect is recorded apart from
+    /// the depth image's (`WriteLedger` has no planes).
     pub const IMAGE_GUEST_DEPTH_UNSERVED: &str = "image_guest_depth_unserved";
+    /// A volume of several levels whose chain has a mip in the tail: the device detiler's volume form has no room for a tail mip's coordinates
+    /// (`NativeLayout::device_words`), so the memory is not put in the image's order on the device; the CPU detiler lays the mip out.
+    pub const IMAGE_GUEST_VOLUME_TAIL: &str = "image_guest_volume_tail_unserved";
+    /// A multisampled T# (type 14 or 15) whose view fields are not what the ISA defines for one: BASE_LEVEL other than 0, LAST_LEVEL not
+    /// the log2 of 2, 4 or 8 samples, or a MAX_MIP past the same count (RDNA2 ISA, T# word 3 BASE_LEVEL/LAST_LEVEL, word 5 MAX_MIP).
+    pub const TEXTURE_MSAA_RANGE: &str = "texture_msaa_range_unmodeled";
+    /// The device's report (`vkGetPhysicalDeviceImageFormatProperties`, `sampleCounts` for the image's format, usage and flags) does not list the
+    /// surface's sample count: no multisampled image of it is made (Vulkan, VkImageCreateInfo: `samples` must be a count the format supports).
+    pub const IMAGE_MSAA_SAMPLES: &str = "image_msaa_samples_unsupported";
+    /// The device does not enable `shaderStorageImageMultisample` (or reports no storage use for the format's size class): a multisampled image
+    /// cannot be given the guest bytes nor give them back, since `vkCmdCopyBufferToImage` and `vkCmdCopyImageToBuffer` need a one-sample image.
+    pub const IMAGE_MSAA_STORAGE: &str = "image_msaa_storage_unsupported";
+    /// A multisampled depth image has no contents from guest bytes and gives none back: a depth format is no storage-image format and no
+    /// buffer copy takes a multisampled image, so a target's start is a named hole and a texture of it is refused.
+    pub const IMAGE_MSAA_DEPTH: &str = "image_msaa_depth_contents_unserved";
+    /// A multisampled depth image rendered under custom sample locations needs `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT`, and the device's list of
+    /// sample counts for the format, usage and that flag (`vkGetPhysicalDeviceImageFormatProperties`) does not have the count: no such image is made.
+    pub const IMAGE_DEPTH_LOCATIONS: &str = "image_depth_sample_locations_unsupported";
+    /// A multisampled surface whose samples and fragments differ (EQAA: `CB_COLORn_ATTRIB` NUM_SAMPLES above NUM_FRAGMENTS): the fragment
+    /// plane count is not the sample count, and FMASK (which maps them) is its own mechanism.
+    pub const TARGET_MSAA_EQAA: &str = "target_eqaa_unmodeled";
+    /// A multisampled colour target with FMASK or CMASK metadata on (`CB_COLORn_INFO` FAST_CLEAR bit 13 or COMPRESSION bit 14): those bytes are not a
+    /// plane of samples. FMASK and CMASK are their own mechanism (the metadata decompress), not this piece's; the name is `targets.rs`' own.
+    pub const TARGET_MSAA_METADATA: &str = "target_cmask_fmask_unmodeled";
+    /// A copy between a multisampled image and a differently shaped one (a refill of a stale multisampled cell through the arena, a stand-in's
+    /// copy): only a direct copy of an image of the same shape is made, since the buffer copies take a one-sample image.
+    pub const IMAGE_MSAA_COPY: &str = "image_msaa_copy_unserved";
+    pub const IMAGE_MSAA_STENCIL_CLEAR_QUEUE: &str = "image_msaa_stencil_clear_queue";
+    pub const IMAGE_STENCIL_CLEAR_QUEUE: &str = "image_stencil_clear_queue";
+    pub const IMAGE_DEPTH_CLEAR_QUEUE: &str = "image_depth_clear_queue";
+    /// A shader stores through a multisampled T# (the stage's multisampled image dimension is sampled and fetched here, never stored).
+    pub const TEXTURE_MSAA_STORE: &str = "texture_msaa_store_unmodeled";
     /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).
     pub const IMAGE_GUEST_FORMAT: &str = "image_guest_format_unserved";
     /// A buffer, CP, DMA or fill write over the memory of an image cell the engine cannot apply to the image: the cell's guest bytes are not given by
@@ -217,12 +321,21 @@ pub mod name {
     /// extent of a recorded fill (the extent is addrlib's for the allocation the T# describes: `texture_dcc_meta`). The
     /// frame's text says which.
     pub const TEXTURE_DCC_CLEAR: &str = "texture_dcc_clear_unproven";
-    /// A DCC texture whose metadata a proven fill holds with a clear code that means a colour in the format of the surface
-    /// that was written (0x40, 0x80, 0xC0: "one" is the format's own one, so it depends on the writer's number type; 0x20: the
-    /// colour is in the writing target's CB_COLORn_CLEAR_WORD registers). The texture is the first user of the image: no
-    /// target of this frame wrote it, so neither the writer's format nor its registers are proven. A target that binds the
-    /// image takes the same fill (`meta_clear`) with the CB format and registers.
-    pub const TEXTURE_DCC_WRITER: &str = "texture_dcc_writer_unproven";
+    /// A DCC texture whose metadata the T# names was touched by a fill that does not cover the whole metadata range (it starts after
+    /// the first byte of the range or ends before the last one): the fill stays pending for a target that binds the image, the
+    /// texture keeps `texture_dcc`, and nothing is cleared. A named refusal with its own census count (once per metadata range and
+    /// frame, counted only when the census tool asked); a fill that covers the range and more is `TEXTURE_DCC_CLEAR`.
+    pub const TEXTURE_DCC_FILL_PARTIAL: &str = "texture_dcc_fill_partial";
+    /// Census count, never a refusal (G391, `cgimgdcctex`): a DCC texture whose metadata a proven fill holds with the clear code 0x40,
+    /// 0x80 or 0xC0 was cleared to the value that code means in the T#'s own format and number kind (`metaclear::dcc_clear_view`:
+    /// "1" is 1.0 for a normalized or float channel, the maximum for an unsigned and the maximum of size minus one bits for a
+    /// signed integer channel). The texture is the first user of the image: no target wrote it, so the T#'s format is the one the
+    /// code is read in. The code 0x20 (the colour is in the writing target's clear registers, which a T# cannot read) is
+    /// `metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD`.
+    pub const TEXTURE_DCC_CLEAR_VIEW_FORMAT: &str = "texture_dcc_clear_view_format";
+    /// Census count, never a refusal (`cgimgdcctex3`): the part of `TEXTURE_DCC_CLEAR_VIEW_FORMAT` whose mixed code (0x40, 0x80) was read with the
+    /// T#'s "Alpha is on MSB" bit clear (a reversed component swap), where the alpha is stored channel 0 (`metaclear::dcc_clear_view`).
+    pub const TEXTURE_DCC_CLEAR_REVERSED_SWAP: &str = "texture_dcc_clear_reversed_swap";
     /// The save holds texels read back from the old core's GPU image at this base, and they are not native's own image spec
     /// (format, size, layers, levels): the save's refusal of the GPU-written contents stands.
     pub const GPU_IMAGE_SAVED_SPEC_DIFFERS: &str = "gpu_image_saved_spec_differs";
@@ -243,6 +356,7 @@ pub mod name {
     /// same bytes through a layout native does not model, so the read is refused by this name. The title's stencil
     /// plane is memset by a compute program (`cs_set_uint4_c`) just before it is read.
     pub const IMAGE_PLANE_BUFFER_WRITE: &str = "image_plane_buffer_write";
+    pub const TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE: &str = "texture_stencil_compression_on_plain_plane";
     /// Why a depth surface whose HTILE the game bound stays `target_htile` (its reads name that): the game's depth
     /// contents at the start of the draws are a fast clear (HTILE = 0 is the driver library's fast-clear value for depth
     /// 0.0 with the stencil tiles off; the decompress draw then writes DB_DEPTH_CLEAR), and turning HTILE into a native
@@ -258,6 +372,10 @@ pub mod name {
     pub const NOTED_T_RESOURCE_LEVEL_0: &str = "noted_t_resource_level_0";
     pub const NOTED_T_RESOURCE_LEVEL_0_COMMANDS: &str = "noted_t_resource_level_0_commands";
     pub const NOTED_T_USES: &str = "noted_t_uses";
+    /// Census count, never a refusal (G391, `cgimgpipes`): the surfaces the frame put in the store whose layout takes the chip-wide pipe input without a
+    /// game record of its own (`detile::pipes_chip_wide`: an XOR mode with a pattern table at an element size the game's records of modes 24 and 27
+    /// do not cover), once each by base.
+    pub const DETILE_PIPES_CHIP_WIDE: &str = "detile_pipes_chip_wide";
     /// Census count, never a refusal (a device that offers neither an f32 flush nor an f32 preserve mode, the owner's choice (c) of 12-09, G374): the
     /// modules, once each, of the frame's draws and dispatches whose f32 denormals were left to the device (`spirv_code::denorm32_left`). The
     /// same row, from the same name, is counted at module load and in a store build's output (`rdna::translate::floatmode::refusal`).
@@ -266,12 +384,36 @@ pub mod name {
     /// byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) or a pointer no proof bounds. The translation names each lane that leaves the run to
     /// the refusal ring (`buffer_unchecked_out_of_extent`, `global_out_of_extent`). Counted at 0 in a frame whose V#s all check the offset.
     pub const BUFFER_UNBOUNDED_ARENA_RUN: &str = "buffer_unbounded_arena_run";
+    /// Census count, never a refusal: the surfaces (by T# base, once each a frame) read through a linear block-compressed 2D T# with a custom
+    /// pitch, whose field the engine takes as texels (`images/linearpitch.rs`, rule 5).
+    pub const TEXTURE_LINEAR_BC_PITCH_TEXELS: &str = "texture_linear_bc_pitch_texels";
+    /// Census count, never a refusal (cgimgscaled, owner G391): the modules, once each, of the frame's draws and dispatches that store a
+    /// scaled texel buffer format (USCALED, SSCALED) through the raw route, which converts the float as the ISA's `V_CVT_U32_F32` /
+    /// `V_CVT_I32_F32` do and saturates to the component (`mem::raw_encode`); `fmtbuf::raw_is_scaled`.
+    pub const TEXEL_SCALED_STORE_CVT_RULE: &str = "texel_scaled_store_cvt_rule";
+    /// Census count, never a refusal (owner G391): the pre-draw plane copies the frame's draws sampled instead of the depth or stencil plane they
+    /// also write (`standin::PREDRAW_COPY`).
+    pub const TEXTURE_IS_TARGET_PREDRAW_COPY: &str = super::standin::PREDRAW_COPY;
+    /// Census counts, never refusals, of the compute launch (`compute::direct_launch`, `compute::wave_order`; owner G391): the dispatches whose
+    /// program's result can depend on the order of its waves and ran as ordinary dispatches (the ISA promises no order, so any order is a valid
+    /// result); the dispatches with COMPUTE_SHADER_EN clear, which launch no waves; the dispatches whose DIM is below COMPUTE_START on some
+    /// axis, which launch nothing.
+    pub const DISPATCH_ORDER_ANY_VALID: &str = "dispatch_order_any_valid";
+    pub const COMPUTE_SHADER_EN_CLEAR_NOOP: &str = "compute_shader_en_clear_noop";
+    pub const DISPATCH_START_PAST_END: &str = "dispatch_start_past_end";
+    /// Census counts of the dispatch initiator bits that change nothing a program can read (`compute::launch_rule_notes`; owner G391): ORDERED_APPEND_ENBL or
+    /// ORDERED_APPEND_MODE set on a program with no ordered-count instruction, and TUNNEL_ENABLE set.
+    pub const DISPATCH_ORDERED_APPEND_NOOP: &str = "dispatch_ordered_append_noop";
+    pub const DISPATCH_TUNNEL_NOOP: &str = "dispatch_tunnel_noop";
+    /// The launch rows, in the order `launch_counts` keeps them.
+    pub const LAUNCH_ROWS: [&str; 5] = [DISPATCH_ORDER_ANY_VALID, COMPUTE_SHADER_EN_CLEAR_NOOP, DISPATCH_START_PAST_END, DISPATCH_ORDERED_APPEND_NOOP, DISPATCH_TUNNEL_NOOP];
 }
 
 /// The census tool (`--native-replay`) asks every image store for its frame's guest-sync counts (`guestsync::Counts`); the game never calls this,
 /// and then its queries count nothing.
 pub fn census_counts_on() {
     guestsync::ask_for_counts();
+    super::targetstate::ask_for_counts();
 }
 
 /// The hole a save hole kind (meta.txt) becomes: the GPU-written contents are `read_before_write`, the others
@@ -424,9 +566,19 @@ enum Purpose {
 struct Entry {
     /// The image was made with `CUBE_COMPATIBLE`: a CUBE or CUBE_ARRAY view of it can be made.
     cube_ok: bool,
+    /// The layers of the image that hold the device's value for a non-resident region (`Layer::DeviceValue`), as sorted disjoint runs
+    /// `[first, end)`: the upload read the arena's zero bytes under a span the save names non-resident (Vulkan, `residencyNonResidentStrict`: "as if the
+    /// resource was populated with 0"). A read through a view that meets a run is counted (`prt_nonresident_device_value`), never refused; the
+    /// layers of a sparse image that are unbound are the same runs. Empty for every image with no non-resident byte.
+    device_value: Vec<(u32, u32)>,
     /// The image's sparse-residency record (`images/sparse`): None for every image made as before (placer-bound dense memory). Set only by the
     /// sparse creation path (piece prtb2make); until then it is None everywhere.
     sparse: Option<sparse::SparseId>,
+    /// The sRGB twin of the image's format the image was made viewable as (`MUTABLE_FORMAT` and a format list of exactly the format and
+    /// its twin, `images/create.rs`): an sRGB view of the image (`ViewKey::format`) can be made. None: it was not.
+    srgb_pair: Option<vk::Format>,
+    /// The record of an image made dense by a named fallback of the sparse route (`images/sparse/dense.rs`, route C): None for every other image.
+    dense: Option<sparse::dense::Dense>,
     image: vk::Image,
     memory: vk::DeviceMemory,
     format: vk::Format,
@@ -454,6 +606,10 @@ struct Entry {
     filled: (u32, u32),
     /// DCC or HTILE metadata is on (its frame-start contents are not the memory's bytes).
     metadata: bool,
+    /// The surface's compression is on for its whole life: set by the T# (`Compression Enable`) or the target registers (DCC, HTILE) of any use of it, and
+    /// by a start hole, never cleared (`NativeImages::note_compression`). `metadata` is only the frame-start hole (a proven or saved start has none);
+    /// this flag stays, so bytes the arena holds over the surface are never taken for its texels (`refill.rs`, `refill_plan`).
+    dcc: bool,
     /// The frame (of the store's frames) that last asked for it.
     touched: u64,
     /// Recorded work of an earlier frame wrote it.
@@ -496,6 +652,12 @@ struct Entry {
     /// The swizzle mode of the stencil plane's memory (DB_STENCIL_INFO, [`TargetSpec::stencil_sw_mode`]): what an image that
     /// takes the plane (`depth_plane_to_colour`) is made with, so the depth bind that follows finds it (`holds_stencil_plane`).
     stencil_sw_mode: u32,
+    /// Samples per pixel: 1, or 2, 4 or 8 for a multisampled image (`msaaimg`).
+    samples: u32,
+    /// A multisampled colour image made with the storage use (the engine's kernels can write and read its fragments); false for a plain image.
+    msaa_storage: bool,
+    /// A multisampled depth image made with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` (`msaaimg::create_flags`): it can be rendered under custom locations.
+    locations: bool,
 }
 
 /// An image of a base that another shape (format or size) of the same memory took the place of: its ledger rows, and
@@ -526,6 +688,9 @@ struct Staging {
     memory: vk::DeviceMemory,
     /// What it holds of the budget (`memstat`).
     bytes: u64,
+    /// The queue slot whose call recorded the work that reads it (`ledger.slot`): a live engine ties it to that queue's timeline
+    /// (`stagingretire`).
+    slot: usize,
 }
 
 /// The seam's [`ImageStore`] on the Vulkan device.
@@ -535,6 +700,8 @@ pub struct NativeImages {
     /// The image being made is made by a store-only view (a view that reads nothing): the holes of its old bytes are not holes of
     /// the storing command, only of a later read of what the store did not write (`defer_start_holes`).
     store_only_maker: bool,
+    /// Sample positions of the draw whose depth target is being acquired.
+    depth_pattern: Option<(issue::barrier::Held, bool)>,
     /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
     pub last_sampler_field: &'static str,
     surfaces: HashMap<u64, Entry>,
@@ -544,17 +711,17 @@ pub struct NativeImages {
     /// Images made larger in layers (`grow`) so far: a fetch that spans one may hold the image it replaced.
     grown: u64,
     ledger: WriteLedger,
-    samplers: HashMap<([u32; 4], bool, Option<(u16, bool)>, bool), vk::Sampler>,
+    samplers: HashMap<([u32; 4], bool, Option<(u16, bool)>, bool, Option<u8>, bool), vk::Sampler>,
     /// One VkSampler for each distinct Vulkan state (`rres_sampler::SamplerSpec`, which `create_info` is a function of), shared by every S# word
     /// set that decodes to it: `samplers` maps words to these, `sampler_states` owns them.
     sampler_states: HashMap<(rres_sampler::SamplerSpec, Option<(u16, bool)>), vk::Sampler>,
     compare_formats: HashMap<vk::Format, bool>,
-    /// The bases of the images made with the zero under a non-resident span of their memory (`Plan::prt_zero`): a later fetch of one
-    /// with a use that is not proven to read that zero is `prt_nonresident_value_unproven`.
-    prt_zero_filled: BTreeSet<u64>,
     staging: Vec<Staging>,
     /// Bytes of `staging`: what `held_bytes` says.
     staging_bytes: u64,
+    /// A live engine's upload queue (`stagingretire`, `set_live_staging`): the staging a call held goes to it, tied to its queue's timeline, and is
+    /// freed once the queue has passed it. None (a replay): held until a settle or the store goes.
+    live_staging: Option<Arc<stagingretire::StagingBook>>,
     /// The device buffer plane copies go through: one, as large as the largest copy so far, reused (`scratch_for`).
     scratch: Option<(vk::Buffer, vk::DeviceMemory, u64)>,
     /// The frame of a session the store is in (0 for the first).
@@ -571,6 +738,8 @@ pub struct NativeImages {
     life: Option<Arc<super::imagelife::ImageLife>>,
     /// Retired surfaces are freed (a live engine) instead of kept until the store goes.
     live_retire: bool,
+    /// This store's place in the held-copy table's event log (`streamnote`): the events that rewrote memory under a surface it holds.
+    fresh: super::streamnote::Cursor,
     /// How many times `reap_retired` has run (a live engine's flips).
     reaps: u64,
     /// Where the images' device memory is (`memplace`): blocks with free lists, dedicated allocations where the device asks. The
@@ -606,6 +775,15 @@ pub struct NativeImages {
     meta: metaclear::Pending,
     /// What the device allows of a cube-compatible 2D image by (format, usage): (largest side, array layers, mip levels), or none.
     cube_limits: HashMap<(i32, u32), Option<(u32, u32, u32)>>,
+    /// What the device gives an image made viewable as its format's sRGB twin, by (format, usage, cube compatible): the extent, layer and
+    /// level limits, or None when no such image can be made (`srgb_pair_for`). One driver call the first time a combination is asked.
+    srgb_limits: HashMap<(i32, u32, bool), Option<(u32, u32, u32)>>,
+    /// The guest images (by base) a force-degamma sampler has read: every image the store makes of such a base is made viewable as the sRGB
+    /// twin of its format (`srgbpair.rs`), so a re-creation (a grown image, a new shape of the memory, an evicted image made again) keeps it.
+    /// Every other image is made plain. Cleared for a base the guest gave back (`retire_gone`).
+    srgb_family: BTreeSet<u64>,
+    /// Images made again viewable as their sRGB twin (`srgb_remake`), for the tests: each is once per image.
+    srgb_remade: u64,
     /// The surfaces whose guest memory overlaps another surface's at a different base (a transient resource pool puts
     /// several shapes over one block): each base to the bases it shares bytes with, made when an image is made.
     overlap: HashMap<u64, Vec<u64>>,
@@ -613,6 +791,8 @@ pub struct NativeImages {
     alias_last: (u64, Extent),
     /// `--run-all` stand-ins (`images/standin.rs`): off unless `ImageStore::set_run_all` turned them on.
     stand: standin::State,
+    /// The sparse residency state (`images/sparse/make.rs`): what the device offers, the binder and page pool, the records of the sparse images.
+    sparse: sparse::make::State,
     /// A number that changes whenever a surface is inserted or taken out (`surf_insert`, `surf_remove`) or made larger: the sorted index of
     /// the surfaces' guest ranges (`guestsync::Homes`) is built again when it differs.
     surf_epoch: u64,
@@ -628,9 +808,27 @@ pub struct NativeImages {
     /// The shader objects (by handle) the frame's draws and dispatches ran whose f32 denormals the device decides (`ImageStore::note_float_module`):
     /// the census row `float_denorm32_device_choice`. Kept only when the census tool asked.
     float_left: BTreeSet<u64>,
+    /// The frame's census count of the DCC textures cleared by a nonzero code in the T#'s own format (`name::TEXTURE_DCC_CLEAR_VIEW_FORMAT`): counted only when the census tool asked.
+    dcc_view_clears: u64,
+    /// The part of `dcc_view_clears` whose mixed code was read with the swap bit clear (`name::TEXTURE_DCC_CLEAR_REVERSED_SWAP`).
+    dcc_reversed_clears: u64,
+    /// The frame's DCC textures whose metadata a fill covers in part only (`name::TEXTURE_DCC_FILL_PARTIAL`), by the first byte of the metadata range:
+    /// the census count is the number of ranges, so a texture met by several draws counts once. Kept only when the census tool asked.
+    dcc_partial: BTreeSet<u64>,
+    /// The bases of the surfaces the frame put in the store whose layout took the chip-wide pipe input without a game record
+    /// (`surf_insert`): the census row `detile_pipes_chip_wide`. Kept only when the census tool asked.
+    pipes_wide: BTreeSet<u64>,
     /// The frame's count of the buffers its draws and dispatches bound by an arena run (`ImageStore::note_arena_runs`): the census row
     /// `buffer_unbounded_arena_run`. Kept only when the census tool asked.
     arena_runs: u64,
+    /// The T# bases of the frame's uses of a linear block-compressed T# with a custom pitch (`linearpitch::custom_bc_pitch`): the census row
+    /// `texture_linear_bc_pitch_texels`. Kept only when the census tool asked.
+    bc_pitch_texels: std::cell::RefCell<BTreeSet<u64>>,
+    /// The frame's census counts of the compute launch rows (`name::LAUNCH_ROWS`; `ImageStore::note_compute_launch`). Kept only when the census
+    /// tool asked.
+    launch_counts: [u64; 5],
+    /// The frame's census counts of the pixel order (`targets::ps_rows`, `ImageStore::note_ps_order`). Kept only when the census tool asked.
+    ps_order_rows: [u64; targets::ps_rows::COUNT],
     /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
     /// Pushed by a reader that is kept, read by `early_readers_named` when an image is made over a save-named GPU base. No lock: one queue
     /// thread uses the store at a time.
@@ -776,6 +974,9 @@ struct Plan {
     stencil_hole: bool,
     /// The guest base of the stencil plane when `stencil_hole` is set (the base the saved stencil texels lie at), else 0.
     stencil_base: u64,
+    /// A depth target's stencil plane in the game's memory: its guest base and DB_STENCIL_INFO swizzle mode (one byte a texel, `levels` 1, `layers` as the image's), set
+    /// whether or not its contents are a hole. The sparse path (`sparse::attempt`) follows the plane's own residency; None where the target names no plane of its own.
+    stencil_plane: Option<(u64, u32)>,
     /// A texture T#'s view interval: only those levels are read and uploaded. None: every level.
     view: Option<ViewFill>,
     /// The DCC start hole was not set because the saved texels of the old core's image fit this plan whole (a colour
@@ -786,10 +987,10 @@ struct Plan {
     /// The first layers of the image that a copy of an older image overwrites after the image is made (`grow`): their first
     /// contents are never read, so neither the save, nor memory, nor a fill is asked for them.
     skip_layers: u32,
-    /// The zero under a non-resident span of the texture's memory (`Arena::read_texture`) is the value of every fetch of the image
-    /// (`prt_zero_ok`, `prt_zero_exact`, `prt_view_ok`): the upload keeps it. False: a layer over such a span is not read
-    /// (`prt_nonresident_value_unproven`).
-    prt_zero: bool,
+    /// Samples per pixel: 1, or 2, 4 or 8 (`msaaimg`); the layout is then `NativeLayout::for_game_msaa`'s.
+    samples: u32,
+    /// A multisampled depth image made with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` (`msaaimg::create_flags`).
+    locations: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -811,11 +1012,13 @@ pub enum Layer {
     Gpu,
     /// The save names another hole kind there (its bytes are held but not proven).
     Other,
-    /// A non-resident layer of a sparse image (`images/sparse`): no bytes are uploaded and none are proven; a read of it gives the value the
-    /// device gives for a non-resident region (Vulkan, `VkPhysicalDeviceSparseProperties::residencyNonResidentStrict`: "access to
-    /// non-resident regions of resources will be guaranteed to return values as if the resource was populated with 0"), counted under
-    /// `prt_nonresident_device_value`. Nothing produces it yet (`classify_layer` never returns it); `first_touch` treats it like `Other`
-    /// (replace) until the piece that proves reads of it (prtb5value) says more.
+    /// A layer the save names non-resident (a PRT aperture's unmapped memory) that the image holds as the device's value for a non-resident
+    /// region (`Entry::device_value`): a read of it gives that value (Vulkan, `VkPhysicalDeviceSparseProperties::residencyNonResidentStrict`:
+    /// "access to non-resident regions of resources will be guaranteed to return values as if the resource was populated with 0"), counted
+    /// under `prt_nonresident_device_value`, never refused (owner G391). `classify_layer` does not make it (it needs the image's own marks:
+    /// `NativeImages::touch` does); `first_touch` keeps a surface whose layer is one when the layer is still non-resident, as it keeps a
+    /// `Proven` one (the bytes the image holds there are the zero bytes the device would give), and for a surface native wrote it is
+    /// `Gpu`-like (the save proves nothing there).
     DeviceValue,
 }
 
@@ -826,6 +1029,17 @@ pub fn classify_layer(save_hole: Option<&str>, held: bool) -> Layer {
         Some(_) => Layer::Other,
         None if held => Layer::Proven,
         None => Layer::Gpu,
+    }
+}
+
+/// [`classify_layer`] for a layer of an image that may hold the device's value there (`Entry::device_value`): `marked` (the image made the layer so) and the
+/// layer still non-resident (`still_non_resident`) is `Layer::DeviceValue`; a marked layer that is now mapped is `Other` (the image holds zero bytes, not the
+/// save's, so the surface is made again); an unmarked layer is the save's own class, as before.
+pub fn classify_marked_layer(marked: bool, still_non_resident: bool, save_hole: Option<&str>, held: bool) -> Layer {
+    match (marked, still_non_resident) {
+        (true, true) => Layer::DeviceValue,
+        (true, false) => Layer::Other,
+        (false, _) => classify_layer(save_hole, held),
     }
 }
 
@@ -871,21 +1085,24 @@ pub struct TouchFacts<'a> {
 ///    holds them once, at the first frame; a device image is not loaded again), kept, named when a command that did not run may
 ///    have written it since (`incomplete`);
 /// 6. otherwise replace.
+///
+/// A `Layer::DeviceValue` layer (non-resident then and now, the image holds the device's value there) counts as `Proven` in rule 4 and as `Gpu` in
+/// rules 2 and 5: the save proves no byte there and none is owed.
 pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
     if !f.same_spec || f.layers.is_empty() {
         return Touch::Replace;
     }
     if f.native_made {
-        return if f.layers.iter().all(|l| *l == Layer::Gpu) {
+        return if f.layers.iter().all(|l| matches!(*l, Layer::Gpu | Layer::DeviceValue)) {
             if f.created_holes || f.incomplete { Touch::KeepNamed } else { Touch::Keep }
         } else {
             Touch::Replace
         };
     }
-    if !f.created_holes && !f.stale && f.layers.iter().all(|l| *l == Layer::Proven) {
+    if !f.created_holes && !f.stale && f.layers.iter().all(|l| matches!(*l, Layer::Proven | Layer::DeviceValue)) {
         return Touch::Keep;
     }
-    if f.saved_gpu && !f.created_holes && !f.stale && f.layers.iter().all(|l| *l == Layer::Gpu) {
+    if f.saved_gpu && !f.created_holes && !f.stale && f.layers.iter().all(|l| matches!(*l, Layer::Gpu | Layer::DeviceValue)) {
         return if f.incomplete { Touch::KeepNamed } else { Touch::Keep };
     }
     Touch::Replace
@@ -920,7 +1137,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), arena_runs: 0, syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
+        NativeImages { lax_unread: false, store_only_maker: false, depth_pattern: None, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), sparse: Default::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5], ps_order_rows: [0; targets::ps_rows::COUNT] }
     }
 
 
@@ -943,6 +1160,8 @@ impl NativeImages {
     /// keys) out (a slot is handed out again only after the last frame that used it is finished, `bindless::Slots`) and frees the
     /// image in `reap` once every queue has finished its last use.
     fn bury(&mut self, e: Entry) {
+        // The change feed stops following it (a sparse image's units, a dense image's layers).
+        self.sparse_unfollow(&e);
         let bytes = u64::from(e.width) * u64::from(e.height) * u64::from(e.layers) * u64::from(old::texel_bytes(e.format));
         super::memstat::made(super::memstat::Kind::Retired, bytes);
         if self.live_retire {
@@ -969,14 +1188,29 @@ impl NativeImages {
     /// longer the surface's, so each is retired (`bury`). A native engine's resource goes with the memory it was made over. One
     /// binary search per held surface per flip that had a decommit; nothing otherwise.
     fn retire_gone(&mut self, gone: &[(u64, u64)]) {
+        let n = self.retire_meeting(gone);
+        DECOMMIT_RETIRED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Retires every surface and parked image that meets `gone` (sorted, joined); how many.
+    fn retire_meeting(&mut self, gone: &[(u64, u64)]) -> u64 {
         let meets = |r: Option<(u64, u64)>| r.is_some_and(|(b, l)| meets_sorted(gone, b, b.saturating_add(l)));
         let bases: Vec<u64> = self.surfaces.iter().filter(|(_, e)| meets(e.range) || meets(e.stencil)).map(|(b, _)| *b).collect();
-        let mut n = bases.len() as u64;
+        let n = bases.len() as u64;
         for b in bases {
+            self.srgb_family.remove(&b);
             self.retire(b);
         }
+        n + self.retire_parked_meeting(gone)
+    }
+
+    /// Retires every parked image that meets `gone` (sorted, joined); how many.
+    fn retire_parked_meeting(&mut self, gone: &[(u64, u64)]) -> u64 {
+        let meets = |r: Option<(u64, u64)>| r.is_some_and(|(b, l)| meets_sorted(gone, b, b.saturating_add(l)));
+        let mut n = 0;
         let parked_bases: Vec<u64> = self.parked.iter().filter(|(_, v)| v.iter().any(|p| meets(p.e.range) || meets(p.e.stencil))).map(|(b, _)| *b).collect();
         for b in parked_bases {
+            self.srgb_family.remove(&b);
             let Some(list) = self.parked.remove(&b) else { continue };
             let (go, keep): (Vec<Parked>, Vec<Parked>) = list.into_iter().partition(|p| meets(p.e.range) || meets(p.e.stencil));
             if !keep.is_empty() {
@@ -987,7 +1221,7 @@ impl NativeImages {
                 self.bury(p.e);
             }
         }
-        DECOMMIT_RETIRED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        n
     }
 
     /// The retired images the device is finished with, for the reaper to free (`evict.rs`: the frees run on its thread, not here). One
@@ -1055,7 +1289,7 @@ impl NativeImages {
     fn hold(&mut self, kind: super::memstat::Kind, buffer: vk::Buffer, memory: vk::DeviceMemory, bytes: u64) {
         super::memstat::held(kind, bytes);
         self.staging_bytes += bytes;
-        self.staging.push(Staging { buffer, memory, bytes });
+        self.staging.push(Staging { buffer, memory, bytes, slot: self.ledger.slot });
     }
 
     /// A device buffer of at least `bytes` for a copy that goes through a buffer (a depth plane to a colour image and back: the
@@ -1084,7 +1318,8 @@ impl NativeImages {
 
     /// The image behind a guest base (read back, copies).
     pub fn image_at(&self, base: u64) -> Option<(vk::Image, vk::Format, vk::ImageAspectFlags)> {
-        self.surfaces.get(&base).map(|e| (e.image, e.format, e.aspect))
+        // (The sheet tool copies the image to a buffer, which Vulkan takes only from a one-sample image: a multisampled surface is not listed.)
+        self.surfaces.get(&base).filter(|e| e.samples == 1).map(|e| (e.image, e.format, e.aspect))
     }
 
     /// The frame-start holes of the target at `base` (the pattern it was made with: unproven contents, DCC, HTILE,
@@ -1208,9 +1443,12 @@ impl ImageStore for NativeImages {
     }
 
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
-        // Cells a buffer write left the arena newer bytes of are served before the use (outside any rendering instance).
+        // The T#'s compression flag is set before the first check of the use (`dccflag.rs`), then the cells a buffer write left the arena
+        // newer bytes of are served before it (outside any rendering instance).
+        self.note_texture_compression(tsharp)?;
         self.refill_for_texture(io, tsharp, write, uses)?;
         let s = self.texture_surface(io, tsharp, write, uses)?;
+        self.note_compression(s.base, tsharp[6] & DCC_ENABLE != 0);
         // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
         // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
         let image = self.canon(s.base);
@@ -1252,28 +1490,45 @@ impl ImageStore for NativeImages {
         let meta = if t.compressed && !self.meta.is_empty() { Some(dcc_bind(regs, slot, &t)) } else { None };
         let (slice, count) = (t.slice, t.slice_count.max(1));
         let s = self.target(io, t, Made::Color, meta, None)?;
+        self.note_compression(s.base, t.compressed);
         // A draw writes some texels of a cell: a cell the arena holds newer bytes of is served before it.
         self.refill_for_target(io, s.base, (slice, count))?;
         Ok(s)
     }
 
-    fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
+    fn depth_preflight(&self, rec: &dyn Recorder, regs: &Regs, range: super::issue::barrier::Subresources, pattern: super::issue::barrier::Held, custom: bool, caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> {
+        use super::issue::barrier::ClearEvidence;
         let t = depth_target_spec(regs)?;
-        let meta = if !self.meta.is_empty() { Some(htile_bind(regs, &t)) } else { None };
-        if let Some(m) = &meta {
-            // A depth target bound while fills wait: when the registers say it has no HTILE, or no pending fill holds the
-            // HTILE's first byte, the frame's text says so (once).
-            if !t.compressed || self.meta.find(m.base, m.base.saturating_add(1)) == metaclear::Found::None {
-                let line = format!("meta htile: depth target {:#x} {:?}, TILE_SURFACE_ENABLE {}, htile base {:#x}: no pending fill holds it ({} pending)", t.base, t.format, t.compressed as u8, m.base, self.meta.len());
-                self.fill_line(line);
+        let Some(e) = self.surfaces.get(&t.base).filter(|e| e.samples > 1 && e.aspect.contains(vk::ImageAspectFlags::DEPTH)) else { return Ok(()) };
+        if e.locations && !custom && !super::msaa::locations_offered(caps, pattern.0, pattern.1, &pattern.2) {
+            return Err("standard_sample_locations_not_offered");
+        }
+        // A pending HTILE fill is clear evidence only if it covers every layer in the rendering.
+        let mut evidence = ClearEvidence::Recorded;
+        if t.compressed && !self.meta.is_empty() {
+            let meta = htile_bind(regs, &t);
+            let (lo, hi) = meta.void_range();
+            if self.meta.find(lo, hi) != metaclear::Found::None {
+                evidence = if meta.depth_clear(&self.meta, &t, e.layers.max(t.layers)).is_some_and(|(_, (base, count), _)| {
+                    base <= range.layer && range.layer + range.layers <= base + count
+                }) {
+                    ClearEvidence::PendingFull
+                } else {
+                    ClearEvidence::PendingUnproven
+                };
             }
         }
-        let meta = meta.filter(|_| t.compressed);
-        let stencil = if t.stencil && t.stencil_base != 0 { stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base).ok() } else { None };
-        let (slice, count) = (t.slice, t.slice_count.max(1));
-        let s = self.target(io, t, Made::Depth, meta, stencil)?;
-        self.refill_for_target(io, s.base, (slice, count))?;
-        Ok(s)
+        rec.depth_pattern_check(e.image, range, pattern, evidence)?;
+        if custom && !e.locations && !rec.depth_copy_locations_offered(e.image, caps) {
+            // A replacement can carry ordinary standard depth into a compatible image. Its
+            // old positions must have a legal representation in any later preserving barrier.
+            return Err("standard_sample_locations_not_offered");
+        }
+        Ok(())
+    }
+
+    fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
+        self.bind_depth(io, regs, false).map(|(surface, _)| surface)
     }
 
     fn refill_watch_begin(&mut self) {
@@ -1286,6 +1541,18 @@ impl ImageStore for NativeImages {
 
     fn refill_owed(&self, uses: &[RefillUse]) -> bool {
         NativeImages::refill_owed(self, uses)
+    }
+
+    fn refill_overwrite(&mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
+        NativeImages::refill_overwrite(self, tsharp, rects)
+    }
+
+    fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
+        NativeImages::refill_overwritten(self, base, level, rects)
+    }
+
+    fn refill_for_slots(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
+        NativeImages::refill_for_slots(self, io)
     }
 
     fn depth_planned(&self, regs: &Regs) -> bool {
@@ -1327,6 +1594,30 @@ impl ImageStore for NativeImages {
 
     fn grown(&self) -> u64 {
         self.grown
+    }
+
+    fn depth_target_draw(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(issue::barrier::Held, bool)>, defer: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+        self.depth_pattern = pattern;
+        let surface = self.bind_depth(io, regs, defer);
+        self.depth_pattern = None;
+        surface
+    }
+
+    fn claim_depth_clear(&mut self, clear: &DepthClearJob) -> Result<super::targets::DepthLoad, &'static str> {
+        let check = self.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image)
+            .and_then(|e| clear.meta.depth_clear(&self.meta, &clear.target, e.layers));
+        if check != Some((clear.fill, clear.slices, clear.value)) {
+            return Err("msaa_depth_clear_changed_before_recording");
+        }
+        let (lo, hi) = clear.meta.void_range();
+        self.meta.take(lo, hi);
+        Ok(super::targets::DepthLoad { depth: Some(clear.value.depth.to_bits()), stencil: clear.value.stencil })
+    }
+
+    fn finish_depth_clear(&mut self, clear: DepthClearJob) {
+        let all = clear.slices == (0, clear.target.layers);
+        let head = format!("meta fill #{} htile {:#x} word {:#010x}: target {:#x} {:?}", clear.fill.index, clear.meta.base, clear.fill.word, clear.target.base, clear.target.format);
+        self.after_htile_clear(clear.target.base, clear.value, (!all).then_some(clear.slices), &head);
     }
 
     fn mark_written(&mut self, base: u64) {
@@ -1396,8 +1687,8 @@ impl ImageStore for NativeImages {
         let (lo, hi) = (r.base, r.base.saturating_add(r.len));
         self.shadow_parked(lo, hi);
         self.fills_add(lo, hi, byte);
-        // The surfaces this frame has used whose whole memory the fill covers.
-        let bases: Vec<u64> = self.surfaces.iter().filter(|(_, e)| e.touched == self.frame_no && !e.metadata && e.range.is_some_and(|(b, l)| lo <= b && b + l <= hi)).map(|(b, _)| *b).collect();
+        // The surfaces this frame has used whose whole memory the fill covers and whose bytes are texels (`dccflag.rs`).
+        let bases = self.fill_clear_bases(lo, hi);
         let (mut cleared, mut refused) = (0u32, 0u32);
         for base in bases {
             let Some(e) = self.surfaces.get_mut(&base) else { continue };
@@ -1428,12 +1719,9 @@ impl ImageStore for NativeImages {
                 }
             }
         }
-        // The depth images this frame has used whose stencil plane the fill covers whole: their stencil aspect is that byte.
-        let planes: Vec<u64> = self.surfaces.iter().filter(|(_, e)| e.touched == self.frame_no && e.stencil.is_some_and(|(b, l)| lo <= b && b.saturating_add(l) <= hi)).map(|(b, _)| *b).collect();
-        for base in planes {
-            if self.surfaces.get(&base).is_some_and(|e| !e.stencil_tiled) {
-                self.clear_stencil_plane(io, base, byte);
-            }
+        // Every sample of a wholly covered plain stencil plane gets the fill byte.
+        for base in self.fill_stencil_planes(lo, hi) {
+            self.clear_stencil_plane(io, base, byte);
         }
         self.fill_line(format!("fill {lo:#x}+{:#x} byte {byte:#04x}: accepted by the proof, {cleared} surfaces cleared, {refused} refused", hi - lo));
     }
@@ -1451,18 +1739,60 @@ impl ImageStore for NativeImages {
         if !self.counts.on() {
             return Vec::new();
         }
-        vec![
+        let mut rows = vec![
             (name::NOTED_T_RESOURCE_LEVEL_0, self.rl_uses[0].get()),
             (name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS, self.rl_cmds.borrow().len() as u64),
             (name::NOTED_T_USES, self.rl_uses[1].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.float_left.len() as u64),
+            (name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN, self.counts.plain()),
+            (name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED, self.counts.merged()),
+            (name::IMAGE_GUEST_DEPTH_PLANE_SERVED, self.counts.depth()),
+            (name::TEXTURE_DCC_CLEAR_VIEW_FORMAT, self.dcc_view_clears),
+            (name::TEXTURE_DCC_CLEAR_REVERSED_SWAP, self.dcc_reversed_clears),
+            (name::TEXTURE_DCC_FILL_PARTIAL, self.dcc_partial.len() as u64),
+            (name::DETILE_PIPES_CHIP_WIDE, self.pipes_wide.len() as u64),
             (name::BUFFER_UNBOUNDED_ARENA_RUN, self.arena_runs),
-        ]
+            (name::TEXTURE_LINEAR_BC_PITCH_TEXELS, self.bc_pitch_texels.borrow().len() as u64),
+            (name::TEXEL_SCALED_STORE_CVT_RULE, self.counts.scaled_modules()),
+            (name::TEXTURE_IS_TARGET_PREDRAW_COPY, self.stand.predraw),
+            (name::LAUNCH_ROWS[0], self.launch_counts[0]),
+            (name::LAUNCH_ROWS[1], self.launch_counts[1]),
+            (name::LAUNCH_ROWS[2], self.launch_counts[2]),
+            (name::LAUNCH_ROWS[3], self.launch_counts[3]),
+            (name::LAUNCH_ROWS[4], self.launch_counts[4]),
+        ];
+        // The target state rules' rows (`targetstate`): the draws recorded since the last frame's census.
+        rows.extend(super::targetstate::take_counts());
+        // The first three rows are printed even when their count is zero.
+        rows.extend(targets::ps_rows::NAMES.iter().zip(&self.ps_order_rows).enumerate()
+            .filter(|&(i, (_, &n))| i <= targets::ps_rows::NO_STAGE || n != 0)
+            .map(|(_, (&name, &n))| (name, n)));
+        rows
     }
 
     fn note_arena_runs(&mut self, n: u32) {
         if self.counts.on() {
             self.arena_runs += u64::from(n);
+        }
+    }
+
+    fn note_scaled_store_module(&mut self, handle: u64) {
+        self.counts.note_scaled_module(handle);
+    }
+
+    fn note_compute_launch(&mut self, row: &'static str) {
+        if self.counts.on() {
+            if let Some(i) = name::LAUNCH_ROWS.iter().position(|r| *r == row) {
+                self.launch_counts[i] += 1;
+            }
+        }
+    }
+
+    fn note_ps_order(&mut self, row: usize) {
+        if self.counts.on() {
+            if let Some(n) = self.ps_order_rows.get_mut(row) {
+                *n += 1;
+            }
         }
     }
 
@@ -1572,8 +1902,7 @@ impl ImageStore for NativeImages {
             checks: self.ledger.checks.borrow().get(&base).cloned().unwrap_or_default(),
             named_by_image: self.ledger.named_by_image.borrow().iter().map(|(b, (n, c, v))| (*b, n.to_string(), *c, v.clone())).collect(),
             read_fields: self.ledger.read_fields.borrow().get(&base).cloned().unwrap_or_default(),
-            prt_images: self.ledger.prt_images.iter().map(|(f, n)| (format!("{:?}{}", vk::Format::from_raw(*f), if is_compressed(vk::Format::from_raw(*f)) { " (block-compressed)" } else { "" }), *n)).collect(),
-            prt_refused: self.ledger.prt_refused.iter().map(|(f, n)| (format!("{:?}{}", vk::Format::from_raw(*f), if is_compressed(vk::Format::from_raw(*f)) { " (block-compressed)" } else { "" }), *n)).collect(),
+            prt_device_value: self.ledger.prt_device_value_lines(),
             start_holes: e.pending.clone(),
         })
     }
@@ -1610,6 +1939,10 @@ impl ImageStore for NativeImages {
         self.ledger.unproven_of(image, base, lo, hi, layers, e.holes(), e.incomplete)
     }
 
+    fn color_attachment_holes(&self, surface: &Surface, layer: u32, rect: CoverRect) -> Vec<Hole> {
+        attachment::holes(self, surface, layer, rect)
+    }
+
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
@@ -1636,6 +1969,18 @@ impl ImageStore for NativeImages {
             Err(n) => return vec![n],
         };
         let t = &s.t;
+        // (The force-degamma checks `texture_surface_of` makes first: one view, and a format with an sRGB twin.)
+        if uses.degamma {
+            if uses.no_degamma || write {
+                return vec![name::TEXTURE_DEGAMMA_MIXED];
+            }
+            if !tsharp::is_srgb_format(s.format) && tsharp::srgb_twin(s.format).is_none() {
+                return vec![name::TEXTURE_DEGAMMA_NO_PAIR];
+            }
+        }
+        if self.counts.on() && linear_bc_custom_pitch(t) {
+            self.bc_pitch_texels.borrow_mut().insert(t.base);
+        }
         if let Err(n) = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod()) {
             return vec![n];
         }
@@ -1675,7 +2020,7 @@ impl ImageStore for NativeImages {
     }
 
     fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Option<&'static str> {
-        if self.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel, uses.non_volume)) {
+        if self.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel, uses.non_volume, uses.perf_mod, uses.degamma_view)) {
             return None;
         }
         let c = ctx();
@@ -1704,7 +2049,21 @@ impl ImageStore for NativeImages {
     }
 
     fn live_caller(&mut self, slot: usize) {
+        // The staging the call before this one held is recorded: it waits for its queue's timeline now (`stagingretire`).
+        self.stamp_staging();
         self.ledger.slot = slot;
+    }
+
+    fn attach_sparse(&mut self, host: Option<sparse::host::SharedBinder>, lane: Arc<sparse::feed::SparseLane>, pending: Arc<sparse::host::PendingMaps>) {
+        self.sparse.host = host;
+        self.sparse.lane = Some(lane);
+        self.sparse.pending = Some(pending);
+    }
+
+    fn map_work(&mut self, io: &mut Io<'_>) {
+        if let Err(n) = self.apply_map_work(io) {
+            crate::warn!("native images: the game's map change was not applied to the sparse images: {n}");
+        }
     }
 
     fn set_live_life(&mut self, life: Arc<super::imagelife::ImageLife>) {
@@ -1727,6 +2086,9 @@ impl ImageStore for NativeImages {
     }
 
     fn reap(&mut self, gate: &dyn super::issue::seam::RetireGate) {
+        self.stamp_staging();
+        // Surfaces over memory an event rewrote (`streamnote`) are retired first; the gate frees them once every queue is done with them.
+        self.fresh_flip();
         self.reap_evict(gate);
     }
 
@@ -1831,9 +2193,17 @@ impl ImageStore for NativeImages {
         self.readers.get_mut().clear();
         self.counts.new_frame();
         self.rl_uses = Default::default();
+        self.dcc_view_clears = 0;
+        self.dcc_reversed_clears = 0;
+        self.dcc_partial.clear();
         self.rl_cmds.get_mut().clear();
         self.float_left.clear();
+        self.pipes_wide.clear();
         self.arena_runs = 0;
+        self.bc_pitch_texels.get_mut().clear();
+        self.stand.predraw = 0;
+        self.launch_counts = [0; 5];
+        self.ps_order_rows = [0; targets::ps_rows::COUNT];
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {
@@ -1848,7 +2218,7 @@ impl ImageStore for NativeImages {
 impl Drop for NativeImages {
     fn drop(&mut self) {
         self.stop_reaper();
-        if self.scratch.is_none() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() && self.placer.is_empty() {
+        if self.scratch.is_none() && self.sparse.discarded.is_empty() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() && self.placer.is_empty() {
             return;
         }
         let c = ctx();
@@ -1859,11 +2229,18 @@ impl Drop for NativeImages {
                 for v in e.views.values() {
                     c.device.destroy_image_view(*v, None);
                 }
+                // A sparse image's pages return to the pool now (the device is idle): no bind is queued.
+                if let (Some(id), Some(host)) = (e.sparse, self.sparse.host.as_ref()) {
+                    host.lock().forget(id, e.image);
+                }
                 c.device.destroy_image(e.image, None);
                 // An image the placer placed gives its range back (its block is freed below); any other has memory of its own.
                 if !self.placer.release_on(c, e.image) {
                     c.device.free_memory(e.memory, None);
                 }
+            }
+            for (image, _) in self.sparse.discarded.drain(..) {
+                c.device.destroy_image(image, None);
             }
             self.placer.free_idle_on(c);
             self.samplers.clear();

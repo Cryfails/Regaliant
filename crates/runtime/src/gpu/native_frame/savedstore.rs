@@ -197,7 +197,7 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
         .into_iter()
         .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::Address).map(move |b| (stage, b.res)))
         .collect();
-    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, denorm32_left: e.denorm32_left, push: o.push, mrt: e.mrt, objects: Some(o), form: None })
+    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, ps_tests_declare: e.ps_tests_declare, ps_pops_interlock: e.ps_pops_interlock, pops_delivery_mask: e.pops_delivery_mask, denorm32_left: e.denorm32_left, push: o.push, mrt: e.mrt, objects: Some(o), form: None })
 }
 
 /// The file `storecap` writes next to the capture input's manifest: one `<packet address> <refusal name>` row for each
@@ -288,12 +288,18 @@ impl SavedStore {
         // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form.
         crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(root));
         let (store, keys) = NativeStore::load_shared(c, root, name)?;
-        let (compute, report) = startup::load_shared_compute(c, root, &keys, whole)?;
+        let (compute, report) = startup::load_shared_compute(c, root, &keys, whole, false)?;
         println!("shared store {name}: {} graphics keys, {} compute programs loaded ({} with no lowering again), {} failed to load", keys.graphics.len(), report.loaded, report.trusted, report.failed.len());
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
         Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true) })
+    }
+
+    /// Whether a draw waits for its second form (a replay: the census does not depend on compile timing) or is held back while it builds
+    /// (live play). An existing mode of the form service (`FormService::set_waits`); the no-game live replay sets it before its first draw.
+    pub fn set_form_waits(&self, waits: bool) {
+        self.forms.set_waits(waits);
     }
 
     /// The session's second forms: (built, refused, draws held back while pending).
@@ -349,9 +355,18 @@ fn whole_record(c: &crate::gpu::vk::Ctx, root: &Path) -> Result<crate::gpu::nati
     startup::whole_set_record(c, root).map_err(|why| format!("the whole-game set is not loaded: {why}"))
 }
 
+/// The live store's headerless compute programs (`ShaderStore::headerless_compute`), set when the live store is opened.
+static LIVE_HEADERLESS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+
+/// The content hashes of the programs the live store holds that were built from dispatch registers (sorted, without repeats), or None
+/// while no live store is open. The live replay's player asks it once the store is built.
+pub fn live_headerless_compute() -> Option<&'static [u64]> {
+    LIVE_HEADERLESS.get().map(Vec::as_slice)
+}
+
 impl SavedStore {
-    /// The live engine's store: every key of every key list under the shared store `root` (no save, so no one list), with no
-    /// compile. Vulkan is up (the shader-object device). Reads the store; writes nothing.
+    /// Load the shared store before the first frame. Shader objects whose binaries Vulkan rejects are rebuilt in
+    /// memory from the store's checked SPIR-V. The persistent store is read only.
     pub fn open_live(root: &Path) -> Result<SavedStore, String> {
         let c = crate::gpu::vk::ctx();
         // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form, as `open_shared` takes them.
@@ -365,7 +380,7 @@ impl SavedStore {
         }
         let t = std::time::Instant::now();
         let (store, keys) = NativeStore::load_shared_all(c, root)?;
-        let (compute, report) = startup::load_shared_compute(c, root, &keys, whole)?;
+        let (compute, report) = startup::load_shared_compute(c, root, &keys, whole, true)?;
         crate::info!(
             "live store {}: {} graphics keys, {} compute programs loaded ({} with no lowering again), {} failed to load, {} ms (the whole store before the first flip; compute objects {} ms on {} threads, {} ms of work)",
             root.display(), keys.graphics.len(), report.loaded, report.trusted, report.failed.len(), t.elapsed().as_millis(),
@@ -378,11 +393,15 @@ impl SavedStore {
         // DeviceFacts::of_device: a miss while `marks` is true may be that mismatch, not a coverage gap, until lane nsrc lands).
         let f = store_key_facts();
         crate::info!(
-            "NFRAME LIVE store key spec: barycentric={} subgroup_partitioned={} max_push={}",
-            f.barycentric, f.subgroup_partitioned, f.max_push
+            "NFRAME LIVE store key spec: barycentric={} subgroup_partitioned={} lod={:?}",
+            f.barycentric, f.subgroup_partitioned, crate::gpu::offer_modes::current().lod
         );
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
+        // The content hashes of the programs this store was built from dispatch registers (the eboot's own, no shader object): the live
+        // replay's player registers a headerless program of a saved frame only if the store holds it (`lr::hdrless`). One pass over the
+        // compute index, once per boot.
+        let _ = LIVE_HEADERLESS.set(compute.from_registers());
         Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(false) })
     }
 
@@ -562,7 +581,7 @@ mod tests {
         assert_eq!(live, capture);
         assert_eq!(store_key_facts(), capture, "the live spec does not depend on the switch");
         // The fields are the process's own, as in the capture (the source wall left no write-back field in the spec).
-        assert_eq!((live.barycentric, live.max_push), (on.barycentric, on.max_push));
+        assert_eq!(live, on);
     }
 
     #[test]
@@ -626,7 +645,7 @@ mod tests {
         let t = std::time::Instant::now();
         let (_store, keys) = NativeStore::load_shared_all(c, &root).unwrap();
         let graphics_ms = t.elapsed().as_millis();
-        let (compute, report) = startup::load_shared_compute(c, &root, &keys, false).unwrap();
+        let (compute, report) = startup::load_shared_compute(c, &root, &keys, false, true).unwrap();
         let total = t.elapsed().as_millis() as u64;
         println!("{}", live_phases_line(total, &report));
         println!("graphics half {graphics_ms} ms; compute half {} ms; {} compute programs loaded, {} failed", total as u128 - graphics_ms, report.loaded, report.failed.len());
@@ -636,7 +655,7 @@ mod tests {
         few.compute = keys.compute.iter().copied().step_by(12).collect();
         // One load thread for this thread's loads only (the process environment is no test's to set).
         let _one_thread = crate::mem::test_state::set_load_threads(1);
-        let (_one, one) = startup::load_shared_compute(c, &root, &few, false).unwrap();
+        let (_one, one) = startup::load_shared_compute(c, &root, &few, false, true).unwrap();
         let r = &one.records;
         println!(
             "one thread, {} of {} programs: records wall {} ms (read {} lowered again {} compared {} ms), objects wall {} ms (file {} recipe {} driver {} ms)",

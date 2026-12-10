@@ -67,8 +67,10 @@ impl RefusalLog {
 /// (`maxTexelBufferElements`, Vulkan "Limits"), `texel_offset_alignment` for an offset that is a multiple of 4 (`minTexelBufferOffsetAlignment`
 /// and `VkBufferViewCreateInfo` offset; the raw route reads dwords by device address, SPIR-V `Aligned 4`), `buffer_format_unsupported` for a
 /// format the card has no buffer feature for (earlier rounds). Each applies to every format the raw route has a layout for
-/// (`fmtplan::raw_word_of`: 8, 16 and 32-bit components of one size, 10_11_11 float, 2_10_10_10), loads and stores; a scaled store is
-/// `texel_scaled_store_undefined`.
+/// (`fmtplan::raw_word_of`: 8, 16 and 32-bit components of one size, 10_11_11 float, 2_10_10_10), loads and stores. A store of a scaled
+/// format (USCALED, SSCALED) always takes the raw route (`texel_view`): Vulkan defines no float to integer conversion for a scaled format's
+/// store, so the raw route converts as the ISA's own `V_CVT_U32_F32` / `V_CVT_I32_F32` do (`mem::raw_encode`), then saturates to the
+/// component (census `texel_scaled_store_cvt_rule`, `raw_is_scaled`).
 ///
 /// KEPT, WITH THE SOURCE:
 /// * `buffer_format_unsupported`, a format with neither a Vulkan format nor a raw layout: the block-compressed (BC1 to BC7), the 5_9_9_9,
@@ -180,10 +182,6 @@ pub mod refusal {
     pub const TEXEL_UNAVAILABLE: &str = "texel_buffer_unavailable";
     /// A V# range shorter than one element of its format: a view of it has no texel.
     pub const TEXEL_RANGE_EMPTY: &str = "texel_range_empty";
-    /// A store through a raw texel buffer (`texel_view`: the card has no texel buffer of the format for the use) of a scaled format
-    /// (USCALED, SSCALED): the float to integer conversion of a store is defined by no source the translator follows (Vulkan has
-    /// the integer to float conversion of a scaled format only, a vertex input one; the RDNA 2 ISA gives none for a store).
-    pub const TEXEL_SCALED_STORE_UNDEFINED: &str = "texel_scaled_store_undefined";
     /// A raw texel buffer (`texel_view`) of elements smaller than a dword over a range that is not a whole number of dwords: the last
     /// element's dword would reach past the V#'s range, which the shader's range check does not allow (a load would read 0 there).
     pub const TEXEL_RAW_RANGE_NOT_DWORD: &str = "texel_raw_range_not_dword";
@@ -696,7 +694,8 @@ pub enum TexelBind {
 /// bit, and with no maintenance5 both) is not refused when the translator can meet it as a raw buffer (`TexelBind::Raw`): the
 /// native route for a typed element a card's texel units lack, read as the format's dwords and converted by the format's own
 /// rule. A load or a store of any format whose components are 8, 16 or 32 bits of one size or whose layout is a packed one
-/// (`fmtplan::raw_word_of`; a store of a scaled one is `texel_scaled_store_undefined`). The formats the device offers keep their view.
+/// (`fmtplan::raw_word_of`; a store of a scaled one is always raw, whatever the device offers: its float to integer conversion is the
+/// ISA's own, `mem::raw_encode`). The formats the device offers keep their view.
 /// Any other format is `buffer_format_unsupported`.
 #[allow(clippy::too_many_arguments)]
 pub fn texel_view(
@@ -759,6 +758,10 @@ pub fn texel_view(
     let stride_split = stride != 0 && stride % m.bytes != 0;
     let dynamic = mine.iter().any(|t| t.dynamic);
     let offset_split = dynamic || mine.iter().any(|t| t.offset % m.bytes != 0);
+    // A store of a scaled format has no card conversion Vulkan defines (a scaled format is an integer converted to a float, nothing is said of
+    // the way back): where the format has a raw layout the store is the raw route's, whatever the device offers (`mem::raw_encode`); a stage
+    // that cannot read by device address names the card's view as not serving it (`buffer_format_unsupported`).
+    let scaled_store = mine.iter().any(|t| t.store) && rdna::translate::fmtplan::raw_word_of(unified).is_some_and(|(_, kind)| raw_kind_is_scaled(kind));
     let view_refusal = if sw {
         Some(refusal::SWIZZLED_ADDRESSING)
     } else if class_mismatch {
@@ -773,6 +776,8 @@ pub fn texel_view(
         Some(refusal::TEXEL_STRIDE_NOT_ELEMENT)
     } else if offset_split {
         Some(refusal::TEXEL_OFFSET_NOT_ELEMENT)
+    } else if scaled_store {
+        Some(refusal::FORMAT_UNSUPPORTED)
     } else {
         None
     };
@@ -780,10 +785,7 @@ pub fn texel_view(
         None => None,
         Some(why) => match rdna::translate::fmtplan::raw_word_of(unified) {
             Some((layout, kind)) => {
-                use rdna::translate::fmtplan::RawKind;
-                if mine.iter().any(|t| t.store) && matches!(kind, RawKind::Uscaled | RawKind::Sscaled) {
-                    return Err(refusal::TEXEL_SCALED_STORE_UNDEFINED);
-                }
+                let _ = kind;
                 Some((layout, why))
             }
             // (No layout the translator unpacks: the view's own refusal stands, the class first as it always was.)
@@ -963,6 +965,20 @@ pub fn bind_word_raw(class_word: Option<u32>, swizzle: u16, layout: u32, uncheck
     debug_assert!(layout >> (30 - rdna::translate::FMT_RAW_SHIFT) == 0, "the raw layout field reaches bit 30");
     class_word.unwrap_or(0) | rdna::translate::FMT_RAW | u32::from(swizzle) << rdna::translate::FMT_SWIZZLE_SHIFT | layout << rdna::translate::FMT_RAW_SHIFT
         | if unchecked { rdna::translate::FMT_UNCHECKED } else { 0 }
+}
+
+/// Whether a number format is a scaled one (USCALED, SSCALED): the integer a component holds converted to a float on a load, the float
+/// converted by the ISA's float to integer instruction and saturated to the component on a store (`mem::raw_encode`).
+fn raw_kind_is_scaled(kind: rdna::translate::fmtplan::RawKind) -> bool {
+    use rdna::translate::fmtplan::RawKind;
+    matches!(kind, RawKind::Uscaled | RawKind::Sscaled)
+}
+
+/// Whether the raw layout word `layout` (`bind_word_raw`'s field, `fmtplan::raw_word`) is of a scaled number format: the census row
+/// `texel_scaled_store_cvt_rule` counts each module that stores through such a resource (`images::name::TEXEL_SCALED_STORE_CVT_RULE`).
+/// Cost: a shift and a compare, once per raw texel resource a draw or dispatch binds.
+pub fn raw_is_scaled(layout: u32) -> bool {
+    rdna::translate::fmtplan::RawKind::from_code(layout >> 4 & 7).is_some_and(raw_kind_is_scaled)
 }
 
 /// The swizzle word of a vertex stage's V# whose accesses are the attributes `mine` (`fmtplan::AttrFetch`), the number of
@@ -1402,7 +1418,7 @@ mod tests {
         assert_eq!(texel_view(&l, &none, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 400, 2).unwrap_err(), refusal::TEXEL_OFFSET_ALIGNMENT);
         let (bind, _, _) = texel_view(&l, &none, &vsharp(56), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap();
         assert_eq!(raw_layout(&bind), Some(raw_word(4, 1, RawKind::Unorm).unwrap()));
-        // 8 and 16-bit stores of every number format but the scaled ones; a scaled one is refused by name (no source defines it).
+        // 8 and 16-bit stores of every number format but the scaled ones (the scaled ones next).
         for id in [2u16, 5, 6, 11, 12, 13, 14, 18, 23, 27, 29, 56, 57, 60, 61, 65, 66, 69, 70, 71] {
             let c = format::gfx10(id).unwrap();
             let (stride, len) = (c.bytes(), c.bytes() * 100);
@@ -1411,7 +1427,11 @@ mod tests {
         for id in [3u16, 4, 9, 10, 16, 17, 25, 26, 58, 59, 67, 68] {
             let c = format::gfx10(id).unwrap();
             let (stride, len) = (c.bytes(), c.bytes() * 100);
-            assert_eq!(texel_view(&l, &none, &vsharp(id), &[&access(true, c.components() as u8)], NumClass::Any, true, stride, u64::from(len), 0).unwrap_err(), refusal::TEXEL_SCALED_STORE_UNDEFINED, "format {id}");
+            // A store of a scaled format is the raw route (the float to integer rule of the ISA, `mem::raw_encode`), of the scaled layout.
+            let (bind, _, _) = texel_view(&l, &none, &vsharp(id), &[&access(true, c.components() as u8)], NumClass::Any, true, stride, u64::from(len), 0).unwrap();
+            let layout = raw_layout(&bind).unwrap_or_else(|| panic!("format {id}: not raw"));
+            assert!(raw_is_scaled(layout), "format {id}");
+            assert_eq!(layout, rdna::translate::fmtplan::raw_word_of(id).unwrap().0, "format {id}");
             // ... and a load of one is raw.
             assert!(matches!(texel_view(&l, &none, &vsharp(id), &[&access(false, c.components() as u8)], NumClass::Any, false, stride, u64::from(len), 0), Ok((TexelBind::Raw { .. }, ..))), "format {id}");
         }
@@ -1433,9 +1453,12 @@ mod tests {
             assert!(matches!(bind, TexelBind::Raw { .. }), "format {id}");
             assert_eq!((info.stride, info.count), (4, 100), "format {id}");
         }
-        // Only a scaled packed format is refused for a store.
-        assert_eq!(texel_view(&l, &none, &vsharp(52), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap_err(), refusal::TEXEL_SCALED_STORE_UNDEFINED);
-        assert_eq!(texel_view(&l, &none, &vsharp(53), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap_err(), refusal::TEXEL_SCALED_STORE_UNDEFINED);
+        // The scaled packed formats (2_10_10_10 USCALED and SSCALED) stored: raw, of the scaled layout.
+        for (id, kind) in [(52u16, RawKind::Uscaled), (53, RawKind::Sscaled)] {
+            let (bind, _, _) = texel_view(&l, &none, &vsharp(id), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap();
+            assert_eq!(raw_layout(&bind), Some(raw_word_packed(RawPacked::A2_10_10_10, kind)), "format {id}");
+            assert!(raw_is_scaled(raw_layout(&bind).unwrap()));
+        }
         // A format the translator has no layout for (a packed one with no Vulkan format maps nowhere): refused by name.
         assert_eq!(texel_view(&l, &none, &vsharp(44), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap_err(), refusal::FORMAT_UNSUPPORTED);
         // A code that uses the value as an integer against a float format is the class mismatch of a view: the raw route moves the converted
@@ -1444,6 +1467,57 @@ mod tests {
         let (bind, _, _) = texel_view(&l, &none, &v, &[&access(false, 3)], NumClass::Uint, false, 12, 1200, 0).unwrap();
         assert!(matches!(bind, TexelBind::Raw { view_refusal: refusal::TEXEL_CLASS_MISMATCH, .. }));
         assert_eq!(texel_view(&l, &none, &vsharp(130), &[&access(false, 4)], NumClass::Uint, false, 4, 400, 0).unwrap_err(), refusal::TEXEL_CLASS_MISMATCH);
+    }
+
+    /// A store of a scaled format is the raw route whatever the device offers (Vulkan defines no float to integer conversion for a scaled
+    /// format's store; the raw route's is the ISA's own, `mem::raw_encode`); a load of one and a store of its UINT / SINT twin keep the
+    /// card's view where it offers one (the case where the rule must change nothing); a stage that cannot read by address names the
+    /// card's view as not serving the store.
+    #[test]
+    fn a_scaled_store_is_raw_even_where_the_card_offers_the_view_and_nothing_else_changes() {
+        use rdna::translate::fmtplan::{raw_word_of, RawKind, RawPacked};
+        let l = Limits::GUARANTEED;
+        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let mut n = 0;
+        for id in [3u16, 4, 9, 10, 16, 17, 25, 26, 52, 53, 58, 59, 67, 68] {
+            let c = format::gfx10(id).unwrap();
+            let (stride, len) = (c.bytes(), c.bytes() * 100);
+            let comps = c.components() as u8;
+            let (bind, _, _) = texel_view(&l, &all, &vsharp(id), &[&access(true, comps)], NumClass::Any, true, stride, u64::from(len), 0).unwrap();
+            match bind {
+                TexelBind::Raw { layout, view_refusal } => {
+                    assert!(raw_is_scaled(layout), "format {id}");
+                    assert_eq!(raw_word_of(id).unwrap().0, layout, "format {id}");
+                    assert_eq!(view_refusal, refusal::FORMAT_UNSUPPORTED, "format {id}");
+                }
+                other => panic!("format {id}: a scaled store took {other:?}"),
+            }
+            // A load of it, with the card offering the view: the view, as before.
+            let (bind, _, _) = texel_view(&l, &all, &vsharp(id), &[&access(false, comps)], NumClass::Any, false, stride, u64::from(len), 0).unwrap();
+            assert!(matches!(bind, TexelBind::View { .. }), "format {id}: a load kept its view");
+            // A load and a store in one resource: one route for the resource, the raw one.
+            let both = [access(false, comps), access(true, comps)];
+            let mine: Vec<_> = both.iter().collect();
+            let (bind, _, _) = texel_view(&l, &all, &vsharp(id), &mine, NumClass::Any, true, stride, u64::from(len), 0).unwrap();
+            assert!(matches!(bind, TexelBind::Raw { .. }), "format {id}");
+            n += 1;
+        }
+        assert_eq!(n, 14);
+        // Must change nothing: the UINT and SINT twins stored with the card offering them keep their views, and so does a float one.
+        for id in [5u16, 6, 11, 12, 18, 19, 27, 28, 54, 55, 60, 61, 69, 70, 22, 77] {
+            let c = format::gfx10(id).unwrap();
+            let (stride, len) = (c.bytes(), c.bytes() * 100);
+            let (bind, _, _) = texel_view(&l, &all, &vsharp(id), &[&access(true, c.components() as u8)], NumClass::Any, true, stride, u64::from(len), 0).unwrap();
+            assert!(matches!(bind, TexelBind::View { .. }), "format {id}: a store of a non-scaled format kept its view");
+            assert!(!raw_is_scaled(raw_word_of(id).unwrap().0), "format {id}");
+        }
+        // The census test of a raw word: scaled kinds only, plain and packed.
+        for k in 0..7u32 {
+            let kind = RawKind::from_code(k).unwrap();
+            let plain = rdna::translate::fmtplan::raw_word(2, 2, kind).unwrap();
+            let packed = rdna::translate::fmtplan::raw_word_packed(RawPacked::A2_10_10_10, kind);
+            assert_eq!((raw_is_scaled(plain), raw_is_scaled(packed)), (k == 2 || k == 3, k == 2 || k == 3), "kind {k}");
+        }
     }
 
     #[test]

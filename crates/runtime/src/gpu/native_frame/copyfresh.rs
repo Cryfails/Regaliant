@@ -33,10 +33,21 @@
 //! `EVENTS_MAX` intervals the map is dropped and a floor is raised, so every copy older than the floor is rebuilt once
 //! (the safe side). No key on an address, a hash, a page size or a game: the table sees byte ranges only.
 //!
+//! Memory-map changes (`mapchange`, rows L1-trw-0005, L1-trw-0006): every map, unmap and protect of the memory manager is an event
+//! here (`mem::bump_gen` calls [`note_protection_change`] once per call), and the table prunes the intervals no held copy can
+//! be made stale by, at the flip (`Freshness::publish`), so the added events never reach `EVENTS_MAX`.
+//!
 //! Ranges are `(start, length)` in bytes (the shape `Arena::unchanged_since` takes); a zero length is nothing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+mod mapchange;
+pub use mapchange::Pruned;
+#[path = "copyfresh_label.rs"]
+mod label;
+pub use label::MISSES_MAX;
 
 /// The named refusal: the copy's ranges have no event source that proves a rewrite would be seen.
 pub const UNPROVEN: &str = "live_copy_freshness_unproven";
@@ -84,6 +95,19 @@ pub fn sources_of(basis: Basis) -> Option<&'static [Source]> {
 pub enum Event {
     PortWrite,
     ProtectionChange,
+    /// The game's own streaming code finished a texture chunk: its range holds the chunk's final data now
+    /// (`streamnote::chunk_done`, the title's `CTexture::SetCurrentStreamingChunk` site). It invalidates; it proves nothing
+    /// about a rewrite that raised no event.
+    StreamChunk,
+}
+
+/// What the event log says of the events after a cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Since {
+    /// Every event after the cursor, as `[start, end)` guest ranges in event order, and the newest event number they reach.
+    Ranges(Vec<(u64, u64)>, u64),
+    /// Events after the cursor were dropped (the log overflowed or `invalidate_all`): nothing says which ranges they named.
+    Lost(u64),
 }
 
 /// Why a copy must be rebuilt.
@@ -131,6 +155,9 @@ struct Copy {
     ranges: Box<[(u64, u64)]>,
     stamp: u64,
     basis: Basis,
+    /// A label-class write the table skipped (no held copy covered it then) may have touched it between its stamp and its
+    /// registration (`label.rs`): it is stale from the start.
+    gap: bool,
 }
 
 #[derive(Default)]
@@ -138,6 +165,7 @@ struct Counts {
     events: u64,
     port_writes: u64,
     protection_changes: u64,
+    stream_chunks: u64,
     inserts: u64,
     lookups: u64,
     fresh: u64,
@@ -159,14 +187,24 @@ struct Inner {
     /// Disjoint intervals: start -> (end, the number of the newest event over it).
     map: BTreeMap<u64, (u64, u64)>,
     limit: usize,
+    /// The newest events in order (`seq`, start, end), at most `limit`: what a consumer with a cursor reads.
+    log: VecDeque<(u64, u64, u64)>,
+    /// Events numbered up to here are not in the log: a cursor below it is [`Since::Lost`].
+    log_floor: u64,
     copies: HashMap<u64, Copy>,
     next_id: u64,
     n: Counts,
+    /// The holders of copies and what the prune has removed (`mapchange`).
+    prune: mapchange::Prune,
+    /// The granules held copies cover and the label writes that missed them (`label.rs`).
+    holds: label::Holds,
 }
 
 /// The table of copies and the events that invalidate them.
 pub struct Freshness {
     inner: Mutex<Inner>,
+    /// The newest event number, readable without the lock (a consumer's one-load test for news).
+    latest: AtomicU64,
 }
 
 fn end_of(start: u64, len: u64) -> u64 {
@@ -219,7 +257,9 @@ impl Inner {
             self.n.unproven += 1;
             return Verdict::Rebuild(Cause::Unproven);
         }
-        if stamp < self.floor {
+        if stamp < self.floor || stamp < self.prune.to {
+            // (Events up to `prune.to` were pruned as no holder's copy could be named by them: a reader that is none of the
+            // holders and is older than that cannot be told, the safe side.)
             self.n.rebuilt_dropped += 1;
             return Verdict::Rebuild(Cause::EventsDropped);
         }
@@ -243,7 +283,7 @@ impl Freshness {
     }
 
     pub fn with_limit(limit: usize) -> Self {
-        Freshness { inner: Mutex::new(Inner { wired: 0, seq: 0, floor: 0, map: BTreeMap::new(), limit: limit.max(1), copies: HashMap::new(), next_id: 1, n: Counts::default() }) }
+        Freshness { inner: Mutex::new(Inner { wired: 0, seq: 0, floor: 0, map: BTreeMap::new(), limit: limit.max(1), log: VecDeque::new(), log_floor: 0, copies: HashMap::new(), next_id: 1, n: Counts::default(), prune: Default::default(), holds: label::Holds::default() }), latest: AtomicU64::new(0) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -271,14 +311,45 @@ impl Freshness {
             return;
         }
         let mut g = self.lock();
+        self.event_locked(&mut g, base, len, event);
+    }
+
+    /// The event itself, with the lock held (`invalidate`, and a label write that hit a held copy).
+    fn event_locked(&self, g: &mut Inner, base: u64, len: u64, event: Event) {
         g.seq += 1;
         let seq = g.seq;
         g.n.events += 1;
         match event {
             Event::PortWrite => g.n.port_writes += 1,
             Event::ProtectionChange => g.n.protection_changes += 1,
+            Event::StreamChunk => g.n.stream_chunks += 1,
         }
-        g.insert(base, end_of(base, len), seq);
+        let end = end_of(base, len);
+        g.insert(base, end, seq);
+        g.log.push_back((seq, base, end));
+        if g.log.len() > g.limit {
+            if let Some((q, _, _)) = g.log.pop_front() {
+                g.log_floor = q;
+            }
+        }
+        self.latest.store(seq, Ordering::Release);
+    }
+
+    /// The newest event number, without the lock: a consumer whose cursor equals it has no news.
+    pub fn latest(&self) -> u64 {
+        self.latest.load(Ordering::Acquire)
+    }
+
+    /// The events after `cursor` (an event number a consumer saw before), in order, for a consumer that retires what they name
+    /// (`streamnote::Cursor`). `O(log n + k)` for `k` events; the log is bounded, a cursor older than its oldest entry is
+    /// [`Since::Lost`].
+    pub fn events_since(&self, cursor: u64) -> Since {
+        let g = self.lock();
+        if cursor < g.log_floor {
+            return Since::Lost(g.seq);
+        }
+        let from = g.log.partition_point(|e| e.0 <= cursor);
+        Since::Ranges(g.log.iter().skip(from).map(|&(_, a, b)| (a, b)).collect(), g.seq)
     }
 
     /// Every held copy is stale (the whole memory map changed): the floor rises, the map is dropped.
@@ -287,29 +358,31 @@ impl Freshness {
         g.seq += 1;
         g.floor = g.seq;
         g.map.clear();
+        g.log.clear();
+        g.log_floor = g.seq;
         g.n.events += 1;
         g.n.drops += 1;
+        self.latest.store(g.seq, Ordering::Release);
     }
 
     /// Whether an event rewrote any of `ranges` after `stamp`, with no regard to what proves what (the raw event query).
     pub fn changed_since(&self, ranges: &[(u64, u64)], stamp: u64) -> bool {
         let g = self.lock();
-        stamp < g.floor || g.newer(ranges, stamp)
+        stamp < g.floor || stamp < g.prune.to || g.newer(ranges, stamp)
     }
 
     /// Records a copy made of `ranges` after `stamp` was taken.
+    /// The copy is held: label-class CPU writes over it are events too (`hold_copy` says at once whether one already missed it).
     pub fn insert_copy(&self, ranges: &[(u64, u64)], stamp: u64, basis: Basis) -> CopyId {
-        let mut g = self.lock();
-        let id = g.next_id;
-        g.next_id += 1;
-        g.n.copies_made += 1;
-        g.copies.insert(id, Copy { ranges: ranges.iter().copied().filter(|r| r.1 > 0).collect(), stamp, basis });
-        CopyId(id)
+        self.hold_copy(ranges, stamp, basis).0
     }
 
     /// Forgets a copy (it was freed or replaced).
     pub fn release(&self, id: CopyId) {
-        self.lock().copies.remove(&id.0);
+        let mut g = self.lock();
+        if let Some(c) = g.copies.remove(&id.0) {
+            g.holds.remove(&c.ranges);
+        }
     }
 
     pub fn held(&self) -> usize {
@@ -324,7 +397,13 @@ impl Freshness {
             g.n.lookups += 1;
             return Verdict::Rebuild(Cause::NoCopy);
         };
-        let (ranges, stamp, basis) = (c.ranges.clone(), c.stamp, c.basis);
+        let (ranges, stamp, basis, gap) = (c.ranges.clone(), c.stamp, c.basis, c.gap);
+        if gap {
+            // A label write the table skipped may have touched it before it was held: the safe side (never fresh).
+            g.n.lookups += 1;
+            g.n.rebuilt_event += 1;
+            return Verdict::Rebuild(Cause::Event);
+        }
         g.verdict(&ranges, stamp, basis, still_read_only)
     }
 
@@ -338,10 +417,11 @@ impl Freshness {
         let g = self.lock();
         let n = &g.n;
         format!(
-            "copy_fresh_events={} copy_fresh_port_writes={} copy_fresh_protection_changes={} copy_fresh_inserts={} copy_fresh_lookups={} copy_fresh_reused={} copy_fresh_rebuilt_event={} copy_fresh_rebuilt_dropped={} copy_fresh_rebuilt_protection={} {UNPROVEN}={} copy_fresh_drops={} copy_fresh_copies_made={} copy_fresh_copies_held={} copy_fresh_intervals={}",
+            "copy_fresh_events={} copy_fresh_port_writes={} copy_fresh_protection_changes={} copy_fresh_stream_chunks={} copy_fresh_inserts={} copy_fresh_lookups={} copy_fresh_reused={} copy_fresh_rebuilt_event={} copy_fresh_rebuilt_dropped={} copy_fresh_rebuilt_protection={} {UNPROVEN}={} copy_fresh_drops={} copy_fresh_copies_made={} copy_fresh_copies_held={} copy_fresh_intervals={} {} copy_fresh_label_hits={} copy_fresh_label_skipped={}",
             n.events,
             n.port_writes,
             n.protection_changes,
+            n.stream_chunks,
             n.inserts,
             n.lookups,
             n.fresh,
@@ -352,7 +432,10 @@ impl Freshness {
             n.drops,
             n.copies_made,
             g.copies.len(),
-            g.map.len()
+            g.map.len(),
+            g.prune.row(),
+            g.holds.hits,
+            g.holds.skipped
         )
     }
 
@@ -369,14 +452,15 @@ impl Default for Freshness {
     }
 }
 
-/// The engine's table. The port's own write sites are wired to it (see [`note_port_write`]); the protection source is not
-/// wired until the memory map calls [`note_protection_change`] for every change, so read-only copies are unproven in a
-/// shipped build until then, and writable copies always are.
+/// The engine's table. The port's own write sites are wired to it (see [`note_port_write`]) and so is the memory map: every
+/// change of it reaches `mem::bump_gen`, which calls [`note_protection_change`] (the list test `mem::mapsites` names the change
+/// sites and checks each reaches it). Writable copies are unproven always: no source exists for them.
 pub fn global() -> &'static Freshness {
     static G: OnceLock<Freshness> = OnceLock::new();
     G.get_or_init(|| {
         let f = Freshness::new();
         f.wire(Source::PortWrites);
+        f.wire(Source::ProtectionChanges);
         f
     })
 }
@@ -387,8 +471,10 @@ pub fn note_port_write(base: u64, len: u64) {
     global().invalidate(base, len, Event::PortWrite);
 }
 
-/// The memory map changed the protection or the mapping of guest `[base, base + len)`. Wire the source with
-/// `global().wire(Source::ProtectionChanges)` only where every such change calls this.
+/// The memory map changed the protection or the mapping of guest `[base, base + len)` (`mem::bump_gen`, once per call, after the
+/// change for a map or a protect and before the pages go for an unmap). The table's lock is a leaf: nothing under it takes the
+/// memory manager's lock, and a `still_read_only` callback given to [`Freshness::reuse`] must not either (the memory manager
+/// calls this with its lock held).
 pub fn note_protection_change(base: u64, len: u64) {
     global().invalidate(base, len, Event::ProtectionChange);
 }

@@ -244,6 +244,12 @@ pub enum Purpose {
     StorageArray = 8,
     DepthReadArray = 9,
     SampledReadOnlyArray = 10,
+    /// The sRGB view of a T# a force-degamma S# samples (`ImageUses::srgb_view`): another view of the same image, so a key of its own
+    /// ([`Purpose::srgb_of`]); one purpose for each sampled purpose above. The GPU resolver asks the plain purposes only.
+    SampledSrgb = 11,
+    SampledReadOnlySrgb = 12,
+    SampledArraySrgb = 13,
+    SampledReadOnlyArraySrgb = 14,
 }
 
 impl Purpose {
@@ -255,6 +261,20 @@ impl Purpose {
             Purpose::Storage => Purpose::StorageArray,
             Purpose::DepthRead => Purpose::DepthReadArray,
             Purpose::SampledReadOnly => Purpose::SampledReadOnlyArray,
+            other => other,
+        }
+    }
+}
+
+impl Purpose {
+    /// The purpose of the sRGB view of the T# in the same form and layout (`ImageUses::srgb_view`): a view of its own, so a key of its own
+    /// (the plain and the sRGB view of one image are two slots; one key must name one). Every other purpose has no sRGB form.
+    pub fn srgb_of(self) -> Purpose {
+        match self {
+            Purpose::Sampled => Purpose::SampledSrgb,
+            Purpose::SampledReadOnly => Purpose::SampledReadOnlySrgb,
+            Purpose::SampledArray => Purpose::SampledArraySrgb,
+            Purpose::SampledReadOnlyArray => Purpose::SampledReadOnlyArraySrgb,
             other => other,
         }
     }
@@ -282,10 +302,20 @@ impl Key {
     /// A sampler's key: the S# words, the compare flag and the border colour mapping its object carries (the T# DST_SEL and the sRGB flag,
     /// `SampleUses::border_dst_sel`): the same S# under two mappings is two sampler objects.
     pub fn ssharp(s: &[u32; 4], compare: bool, border: Option<(u16, bool)>) -> Key {
+        Self::ssharp_perf(s, compare, border, None)
+    }
+
+    /// `ssharp` with the T# perf_mod the sampler's secondary LOD bias is scaled by (`SampleUses::perf_mod`; None when the S# has no such
+    /// bias): the same S# under two perf_mods is two sampler objects. Word 5 holds `perf_mod + 1` (0 for none, so every key without one
+    /// is what it was).
+    pub fn ssharp_perf(s: &[u32; 4], compare: bool, border: Option<(u16, bool)>, perf_mod: Option<u8>) -> Key {
         let mut words = [0; 8];
         words[..4].copy_from_slice(s);
         if let Some(m) = border {
             words[4] = border_word(m);
+        }
+        if let Some(k) = perf_mod {
+            words[5] = u32::from(k) + 1;
         }
         Key { words, purpose: if compare { Purpose::CompareSampler } else { Purpose::Sampler } }
     }

@@ -283,6 +283,9 @@ pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Re
     // The form's module is checked against the device as the stored program's was (`spirv_code::float_check`, once per form).
     let pixel_left = crate::gpu::spirv_code::float_check(&out.spirv)?;
     let words = crate::gpu::spirv_code::module_code_for_objects(&out.spirv);
+    if let Some(missing) = crate::gpu::offer::shader_current().and_then(|offer| offer.module_missing(&words)) {
+        return Err(missing.detail());
+    }
     let start = Instant::now();
     let subgroup = c.wants_subgroup32(ash::vk::ShaderStageFlags::FRAGMENT).then_some(32);
     let shader = unsafe { d.create_fragment_form(&objects.interface(), &words, subgroup) }.map_err(|_| refusal::CREATE)?;
@@ -303,7 +306,7 @@ pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Re
 /// (the same descriptor bindings, push constants and exported slots, no warning the stored one lacks), else `second_form_layout_differs`.
 pub fn translate_form(key: &FormKey, src: &FormSource) -> Result<(translate::Spec, translate::Output), &'static str> {
     let spec = super::stagedecode::second_form_spec(&src.tr.spec, &src.code.insts, key)?;
-    let out = translate::translate(&src.code.insts, &src.tr.plan, &spec).map_err(|_| refusal::TRANSLATE)?;
+    let out = crate::gpu::offer_modes::translate_stage(&src.code.insts, &src.tr.plan, &spec).map_err(|_| refusal::TRANSLATE)?;
     if out.warnings != src.tr.out.warnings {
         return Err(refusal::TRANSLATE);
     }
@@ -428,6 +431,8 @@ pub(crate) mod tests {
             storage_images: Vec::new(),
             compare_samplers: Vec::new(),
             ps_early_tests: false,
+            ps_tests_declare: rdna::translate::TestsDeclare::Nothing,
+            ps_pops_interlock: false, pops_delivery_mask: 0,
             denorm32_left: [false; 2],
             push: true,
             mrt: [None; 8],
@@ -456,7 +461,7 @@ pub(crate) mod tests {
         spec.mrt = mrt;
         let out = translate::translate(&insts, &plan, &spec).unwrap();
         let tr = Arc::new(super::super::stagedecode::translated(&insts, out, &plan, 0, 0, spec));
-        FormSource { code: Arc::new(Code { hash: 7, words, insts }), tr }
+        FormSource { code: Arc::new(Code { hash: 7, writes_memory: translate::writes_memory(&insts), words, insts, mrtz_alpha: false }), tr }
     }
 
     fn source() -> FormSource {

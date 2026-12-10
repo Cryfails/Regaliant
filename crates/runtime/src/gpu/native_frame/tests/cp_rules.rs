@@ -177,13 +177,20 @@ fn write_data_mem(addr: u64, values: &[u32]) -> Vec<u32> {
     pkt(op::WRITE_DATA, &payload)
 }
 
-/// RELEASE_MEM whose data is written (data_sel 1: a 32-bit label, 2: a 64-bit label, 3: the clock) to memory the host does not map is named
+/// RELEASE_MEM whose data is written (data_sel 1: a 32-bit label, 2: a 64-bit label, 3: the GPU timestamp) to memory the host does not map is named
 /// `release_mem_outside_memory` and writes nothing (the rule checks the eight bytes the widest form takes); the same packet at a mapped address
-/// writes it.
+/// writes the labels, while data_sel 3 (and 4) comes from the device stamp and with no device is named `gpu_stamp_not_measured`, counted, and writes
+/// nothing.
 #[test]
 fn cp_rules_release_mem_to_unmapped_memory_is_named_and_writes_nothing() {
     for data_sel in [1u32, 2, 3] {
         for (what, at) in [("valid and unmapped", MAPPED_END), ("outside the space", VALID_END + 0x1000), ("straddling the end", MAPPED_END - 4)] {
+            // PAL `PM4_ME_RELEASE_MEM` ordinal4: the 64-bit layout (data_sel 2) reserves address bits 2:0, so an address with bit 2 set is refused by
+            // the reserved-bits rule (`release_mem_address_reserved_bits`) before the memory is looked at; a 64-bit write at an 8-aligned address cannot
+            // straddle the end of the mapped memory (its end is 8-aligned). The case is pinned for that form below.
+            if data_sel == 2 && at & 4 != 0 {
+                continue;
+            }
             let mut rig = limited();
             rig.run(&release(at, 0x1122_3344_5566_7788, data_sel, 0, 0));
             let named: Vec<(String, u64)> = named_skips(&rig).into_iter().filter(|(n, _)| n == "release_mem_outside_memory").collect();
@@ -193,6 +200,14 @@ fn cp_rules_release_mem_to_unmapped_memory_is_named_and_writes_nothing() {
                 assert_eq!(rig.host.get(at + 4 * k), 0, "data_sel {data_sel}: {what}: nothing is written (dword {k})");
             }
         }
+        if data_sel == 2 {
+            let mut rig = limited();
+            rig.run(&release(MAPPED_END - 4, 0x1122_3344_5566_7788, 2, 0, 0));
+            let skips = named_skips(&rig);
+            assert_eq!(skips.iter().filter(|(n, _)| n == "release_mem_address_reserved_bits").count(), 1, "{skips:?}");
+            assert_eq!(skips.iter().filter(|(n, _)| n == "release_mem_outside_memory").count(), 0, "{skips:?}");
+            assert_eq!((rig.counts().labels, rig.host.get(MAPPED_END - 4), rig.host.get(MAPPED_END)), (0, 0, 0));
+        }
         // Must change nothing: eight bytes below the end of the mapped memory are written.
         let mut ok = limited();
         ok.run(&release(MAPPED_END - 8, 0x1122_3344_5566_7788, data_sel, 0, 0));
@@ -200,7 +215,12 @@ fn cp_rules_release_mem_to_unmapped_memory_is_named_and_writes_nothing() {
         match data_sel {
             1 => assert_eq!((ok.host.get(MAPPED_END - 8), ok.host.get(MAPPED_END - 4), ok.counts().labels), (0x5566_7788, 0, 1)),
             2 => assert_eq!((ok.host.rd64(MAPPED_END - 8), ok.counts().labels), (0x1122_3344_5566_7788, 1)),
-            _ => assert_eq!((ok.host.rd64(MAPPED_END - 8) != 0, ok.counts().timestamps), (true, 1)),
+            // The GPU timestamp comes from the device stamp; this rig has no device, so it is named, counted and nothing is written.
+            _ => {
+                assert_eq!((ok.host.rd64(MAPPED_END - 8), ok.counts().timestamps, ok.counts().labels), (0, 1, 0));
+                let measured: Vec<(String, u64)> = named_skips(&ok).into_iter().filter(|(n, _)| n == "gpu_stamp_not_measured").collect();
+                assert_eq!(measured, vec![("gpu_stamp_not_measured".to_string(), 1)]);
+            }
         }
     }
 }

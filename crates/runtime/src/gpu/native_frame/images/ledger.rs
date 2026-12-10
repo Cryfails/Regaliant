@@ -64,12 +64,10 @@ pub(super) struct WriteLedger {
     pub(super) removals: BTreeMap<u64, Vec<String>>,
     /// With `log_on`: the reads (`unproven_contents`) of a base that named its contents unproven, by base, with the rows they met.
     pub(super) checks: std::cell::RefCell<BTreeMap<u64, Vec<String>>>,
-    /// With `log_on`: the reads of an image made with the zero under a non-resident span that `prt_nonresident_value_unproven` refused,
-    /// by the image's format (`vk::Format` raw value).
-    pub(super) prt_refused: BTreeMap<i32, u32>,
-    /// With `log_on`: the images made this frame with the `prt_nonresident_value_unproven` hole (a layer over a span the save names
-    /// non-resident, with no proof of the zero), by the image's format.
-    pub(super) prt_images: BTreeMap<i32, u32>,
+    /// The reads this frame of a layer the image holds as the device's value for a non-resident region (`Layer::DeviceValue`,
+    /// `prt_nonresident_device_value`), by (the image's format as a `vk::Format` raw value, the suffix bits `DV_*`): (reads, non-resident layers
+    /// those reads met). One map update a read of such an image (none for any other); a handful of keys.
+    pub(super) prt_device: BTreeMap<(i32, u8), (u32, u64)>,
     /// With `log_on`: the T# and S# fields of the reads of each image (by base), the levels they asked (`LevelReach`); first 64 per base.
     pub(super) read_fields: std::cell::RefCell<BTreeMap<u64, Vec<String>>>,
     /// With `log_on`: every image (by base) whose contents a read named unproven this frame: (name) -> (reads, first command, the commands, first 40).
@@ -84,6 +82,30 @@ pub(super) struct WriteLedger {
     pub(super) fresh: Vec<Vec<Span>>,
     pub(super) wrote: Vec<Vec<Span>>,
     pub(super) slot: usize,
+}
+
+/// Suffix bits of a `prt_nonresident_device_value` count (`name::PRT_DEVICE_VALUE_BLEND_ZERO_PRT`, `_TFE`, `_WRITE`).
+pub(super) const DV_BLEND_ZERO_PRT: u8 = 1;
+pub(super) const DV_TFE: u8 = 2;
+pub(super) const DV_WRITE: u8 = 4;
+
+/// The number of layers of `first..first + count` that the sorted disjoint runs `[a, b)` hold (`Entry::device_value`). Cost: one pass over the runs
+/// (a pool has a few), never over the layers.
+pub(super) fn device_layers_in(runs: &[(u32, u32)], first: u32, count: u32) -> u64 {
+    let end = first.saturating_add(count.max(1));
+    runs.iter().map(|&(a, b)| u64::from(b.min(end).saturating_sub(a.max(first)))).sum()
+}
+
+/// The runs `[a, b)` of the sorted layers `layers` (adjacent layers merge).
+pub(super) fn runs_of(layers: impl IntoIterator<Item = u32>) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for l in layers {
+        match out.last_mut() {
+            Some(r) if r.1 == l => r.1 = l + 1,
+            _ => out.push((l, l + 1)),
+        }
+    }
+    out
 }
 
 /// Most bases the live host's per-command list holds (one command names a few targets; past it the rest are not listed).
@@ -117,6 +139,31 @@ pub(super) fn layer_span(layers: (u32, u32)) -> std::ops::Range<u32> {
 }
 
 impl WriteLedger {
+    /// A read (or, with `DV_WRITE`, a store) through a view that met `layers` non-resident layers of an image of `format`: counted once under
+    /// `prt_nonresident_device_value`, with the layers it met.
+    pub(super) fn note_device_value(&mut self, format: vk::Format, suffix: u8, layers: u64) {
+        let c = self.prt_device.entry((format.as_raw(), suffix)).or_default();
+        c.0 += 1;
+        c.1 += layers;
+    }
+
+    /// The census of `note_device_value` as the dump's line takes it: the image format (block-compressed ones marked) with its suffixes, the reads, the layers.
+    pub(super) fn prt_device_value_lines(&self) -> Vec<(String, u32, u64)> {
+        self.prt_device
+            .iter()
+            .map(|((f, bits), (reads, layers))| {
+                let format = vk::Format::from_raw(*f);
+                let mut key = format!("{:?}{}", format, if is_compressed(format) { " (block-compressed)" } else { "" });
+                for (bit, suffix) in [(DV_BLEND_ZERO_PRT, name::PRT_DEVICE_VALUE_BLEND_ZERO_PRT), (DV_TFE, name::PRT_DEVICE_VALUE_TFE), (DV_WRITE, name::PRT_DEVICE_VALUE_WRITE)] {
+                    if bits & bit != 0 {
+                        key.push_str(suffix);
+                    }
+                }
+                (key, *reads, *layers)
+            })
+            .collect()
+    }
+
     /// A surface fetched for writing, levels not known: level 0 stands for it.
     pub(super) fn attempt(&mut self, base: u64) {
         self.attempted.insert((base, 0));
@@ -315,6 +362,16 @@ impl WriteLedger {
         self.cover.get(k).is_some_and(Cover::is_full)
     }
 
+    /// The attachment read is bounded by a pixel rectangle in the actual rendered cell.
+    /// Refused and alias writes remove the old cover before later writes can add proof again.
+    pub(super) fn unproven_attachment(&self, k: (u64, u32, u32), rect: CoverRect, extent: (u32, u32), created: bool, incomplete: bool) -> Option<&'static str> {
+        let refused = self.refused.contains(&k);
+        if !(refused || created || incomplete) || self.cover.get(&k).is_some_and(|c| c.covers(rect, extent)) {
+            return None;
+        }
+        unproven_name(false, refused, self.named.contains(&k.0), created, incomplete)
+    }
+
     /// A write through another alias, or a creation over written bytes, took the proof of the (level, layer) `k`: what recorded
     /// writes covered of it no longer holds.
     pub(super) fn unprove_cell(&mut self, k: &(u64, u32, u32)) {
@@ -412,6 +469,11 @@ pub(super) struct Family {
     pub(super) volume_depth: Option<u32>,
     pub(super) levels: u32,
     pub(super) sw_mode: u32,
+    /// The image holds 10_10_10_2 texels rotated into its Vulkan format (`NativeLayout::repack`): the same Vulkan format holds the
+    /// guest's own bits for a 2_10_10_10 image, so the two are not one shape.
+    pub(super) repack: bool,
+    /// Samples per pixel: 1, or 2, 4 or 8 for a multisampled surface (`msaaimg`). Memory of another count is another layout.
+    pub(super) samples: u32,
 }
 
 /// The bytes of a texel of the depth aspect of a depth format, when a colour image of the same-size float format can take the
@@ -530,12 +592,12 @@ pub(super) fn held_recorded(recorded_rows: bool, native_made: bool, refused_rows
 
 /// The shape of the memory an image holds.
 pub(super) fn family_of(e: &Entry) -> Family {
-    Family { format: e.format, width: e.width, height: e.height, volume_depth: e.volume.then_some(e.depth), levels: e.levels, sw_mode: e.sw_mode }
+    Family { format: e.format, width: e.width, height: e.height, volume_depth: e.volume.then_some(e.depth), levels: e.levels, sw_mode: e.sw_mode, repack: e.layout.as_ref().is_ok_and(|l| l.repack), samples: e.samples }
 }
 
 /// The shape a T# asks for.
 pub(super) fn family_of_spec(s: &TextureSpec) -> Family {
-    Family { format: s.format, width: s.t.width, height: s.t.height, volume_depth: (s.dim == Dim::D3).then_some(s.depth), levels: s.levels, sw_mode: s.t.sw_mode }
+    Family { format: s.format, width: s.t.width, height: s.t.height, volume_depth: (s.dim == Dim::D3).then_some(s.depth), levels: s.levels, sw_mode: s.t.sw_mode, repack: s.layout.as_ref().is_ok_and(|l| l.repack), samples: s.samples }
 }
 
 /// Whether a surface native made is only partly right at the end of a frame: a writer of it was refused or skipped (`refused`:
@@ -641,7 +703,7 @@ impl NativeImages {
 
     pub(super) fn facts(&self, base: u64) -> Option<SurfaceFacts> {
         let e = self.surfaces.get(&base)?;
-        Some(SurfaceFacts { made: e.made, format: e.format, width: e.width, height: e.height, levels: e.levels, layers: e.layers, sw_mode: e.sw_mode, volume: e.volume, written: self.wrote(base, e) })
+        Some(SurfaceFacts { made: e.made, format: e.format, width: e.width, height: e.height, levels: e.levels, layers: e.layers, sw_mode: e.sw_mode, samples: e.samples, volume: e.volume, written: self.wrote(base, e) })
     }
 
     /// The base of the image whose memory `base` is: the depth image's own base for its stencil plane, else `base`.
@@ -808,24 +870,17 @@ impl NativeImages {
     }
 
     /// A surface made in an earlier frame of a session, asked for the first time in this one: kept, kept named, or
-    /// replaced by a new one made from the save (see [`first_touch`]). `metadata`: this frame's registers say its contents
-    /// are DCC or HTILE metadata, which native does not use (the save cannot give them either).
-    pub(super) fn touch(&mut self, io: &mut Io<'_>, base: u64, same_spec: bool, metadata: bool) {
+    /// replaced by a new one made from the save (see [`first_touch`]). `use_compressed`: this frame's registers say its contents
+    /// are DCC or HTILE compressed, which native does not use (the save cannot give them either); a surface that is compressed by its
+    /// own entry ([`Entry::compressed`]) is treated the same, whatever this use says (`dccflag.rs`).
+    pub(super) fn touch(&mut self, io: &mut Io<'_>, base: u64, same_spec: bool, use_compressed: bool) {
         let Some(e) = self.surfaces.get(&base) else { return };
         if e.touched == self.frame_no {
             return;
         }
         // A surface of an earlier frame whose whole memory a recorded dispatch filled since: made again (cleared).
-        let refilled = !metadata && !e.metadata && e.range.is_some_and(|(b, l)| self.fill_over(b, b + l).is_some_and(|byte| fill_clear_value(e.format, byte).is_ok()));
-        let layers: Vec<Layer> = (0..e.layers as u64)
-            .map(|l| match (metadata, e.slice) {
-                (false, Some(size)) => {
-                    let r = GuestRange { base: base + l * size, len: size };
-                    classify_layer(io.arena.save_hole(r), io.arena.locate(r).is_ok())
-                }
-                _ => Layer::Gpu,
-            })
-            .collect();
+        let refilled = self.touch_refilled(e, use_compressed);
+        let layers = self.touch_layers(io.arena, base, e, use_compressed);
         let facts = TouchFacts { same_spec, native_made: e.native_made, saved_gpu: e.saved_gpu, layers: &layers, created_holes: e.any_created_holes(), stale: e.stale, incomplete: e.incomplete };
         let verdict = if refilled { Touch::Replace } else { first_touch(&facts) };
         let slot = match verdict {

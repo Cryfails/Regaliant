@@ -39,6 +39,15 @@ impl DrawLane {
         if c.predicated {
             out.push(Reason::own(refusal::DRAW_PREDICATED));
         }
+        let shader = targets::ctx(regs, 0x2880C);
+        let fixed_resolve = (targets::ctx(regs, 0x28808) >> 4) & 7 == targets::CB_MODE_RESOLVE;
+        let pops = targets::pops_request(shader).and_then(|request| {
+            if fixed_resolve { Ok(targets::PopsForm::Off) } else { request.resolve(|| self.dev.pixel_interlock()) }
+        });
+        if let Err(name) = pops {
+            // Reasons::of also collapses this name when target decode reports it independently.
+            out.push(Reason::own(name));
+        }
         // The packet: what the draw issues, with its ranges placed. A packet that does not plan leaves the ranges unknown.
         let mut issue: Option<Issue> = None;
         let mut ranges_unknown = false;
@@ -163,7 +172,7 @@ impl DrawLane {
             out.push(Reason::unknown("draw_state"));
         }
         if let Some(s) = &state {
-            if s.scissor.extent.width == 0 || s.scissor.extent.height == 0 {
+            if s.scissors_empty() {
                 // Nothing of it is inside the scissor: it draws no pixel, and nothing below applies.
                 return;
             }
@@ -187,6 +196,21 @@ impl DrawLane {
         if let Err(n) = &p_items {
             out.push(Reason::own(*n));
         }
+        // The pixel stage of the draw (`targets::ps_draw_of`): none with EXEC_ON_NOOP clear and no consumer, else the order of the tests against
+        // a program that writes memory, as the draw decides it.
+        let early_and_late = crate::gpu::offer_modes::current().early_and_late;
+        let ps = match (pair.pixel.as_ref(), &decoded) {
+            (Some(p), Some((tgt, facts))) => match targets::ps_draw_of(regs, facts, tgt, p.writes_memory, early_and_late) {
+                Ok(d) => Some(d),
+                Err(n) => {
+                    out.push(Reason::own(n));
+                    None
+                }
+            },
+            _ => None,
+        };
+        let no_stage = ps.is_some_and(|d| d.no_stage);
+        let order = ps.map_or(targets::PsOrder::Unseen, |d| d.order);
         // The program against the draw.
         match &program {
             Some(program) => {
@@ -198,7 +222,20 @@ impl DrawLane {
                         out.push(Reason::own(n));
                     }
                 }
-                if let Ok(items) = &p_items {
+                if let (Some(p), false) = (pair.pixel.as_ref(), no_stage) {
+                    if program.ps_tests_declare != targets::tests_declare_of(targets::ctx(regs, 0x2880C), p.writes_memory == Some(true), early_and_late) {
+                        out.push(Reason::own(targets::refusal::PS_SHADER_CONTROL_DIFFERS));
+                    }
+                    if let Ok(form) = pops {
+                        if program.ps_pops_interlock != (form == targets::PopsForm::Interlock) {
+                            out.push(Reason::own(targets::refusal::PS_SHADER_CONTROL_DIFFERS));
+                        }
+                        if let Err(name) = targets::pops_delivery(regs, program.pops_delivery_mask) {
+                            out.push(Reason::own(name));
+                        }
+                    }
+                }
+                if let (Ok(items), false) = (&p_items, no_stage) {
                     if let Err(n) = check_program(program, GfxStage::Pixel, items) {
                         out.push(Reason::own(n));
                     }
@@ -207,16 +244,13 @@ impl DrawLane {
                         if early != program.ps_early_tests {
                             out.push(Reason::own(refusal::PS_EARLY_TESTS_DIFFER));
                         }
-                        if early && targets::ctx(regs, 0x2880C) & 7 != 0 {
-                            out.push(Reason::own(refusal::PS_EARLY_TESTS_DEPTH_EXPORT));
-                        }
                         let dctl = targets::ctx(regs, 0x28800);
                         // (Over the planes the draw binds; a draw whose targets did not decode is judged as if both planes were bound.)
                         let may_reject = match &decoded {
                             Some((tgt, _)) => targets::tests_can_reject(dctl, tgt),
                             None => targets::tests_can_reject_of(dctl, true, true),
                         };
-                        if !early && may_reject.any() {
+                        if !early && order == targets::PsOrder::Unseen && may_reject.any() {
                             out.push(Reason::own(refusal::PS_STORE_TEST_ORDER));
                         }
                     }

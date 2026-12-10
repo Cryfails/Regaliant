@@ -91,11 +91,11 @@ fn views_of(store: &NativeImages, base: u64) -> Vec<ViewKey> {
 }
 
 fn colour_target(base: u64, layers: u32, slice: u32, slice_count: u32) -> TargetSpec {
-    TargetSpec { base, format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers, slice, slice_count, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0 }
+    TargetSpec { base, format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers, slice, slice_count, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 }
 }
 
 fn depth_target(base: u64, format: vk::Format) -> TargetSpec {
-    TargetSpec { base, format, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1, sw_mode: 24, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0 }
+    TargetSpec { base, format, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1, sw_mode: 24, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 }
 }
 
 /// The usage the Vulkan spec's VkImageViewUsageCreateInfo lets a view of this purpose ask for.
@@ -410,4 +410,51 @@ fn the_depth_plane_copy_round_trips_a_d32_pattern() {
 fn the_depth_plane_copy_round_trips_a_d16_pattern() {
     // R16_UNORM storage is a device option (shaderStorageImageExtendedFormats): the swap is called directly.
     plane_round_trip("the_depth_plane_copy_round_trips_a_d16_pattern", vk::Format::D16_UNORM, vk::Format::R16_UNORM, 7, 2, true);
+}
+
+/// The pre-draw copy a draw takes of the depth plane it also writes (`pre_draw_copy`, `draw::own_plane`): the reader gets an image that is
+/// not the depth image, holding the plane's bytes as they were (Vulkan, "Depth/Stencil Aspect Copies": the bytes pass through a buffer
+/// unchanged between a D32_SFLOAT depth aspect and a 32-bit colour image), the depth image is left as it was, and the census row
+/// `texture_is_target:predraw_copy` counts one per copy, only when the census tool asked. A plain read of the plane is no copy (must change nothing).
+#[test]
+fn a_pre_draw_copy_of_the_depth_plane_holds_the_planes_bytes_and_is_counted() {
+    use crate::gpu::native_frame::images::standin::PREDRAW_COPY;
+    let what = "a_pre_draw_copy_of_the_depth_plane_holds_the_planes_bytes_and_is_counted";
+    let Some(mut rig) = rig(what) else { return };
+    let c = gvk::ctx();
+    let need = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST | vk::FormatFeatureFlags::SAMPLED_IMAGE;
+    if !unsafe { c.instance.get_physical_device_format_properties(c.pdev, vk::Format::D32_SFLOAT) }.optimal_tiling_features.contains(need) {
+        eprintln!("{what} skipped: the device has no depth attachment with transfers for D32_SFLOAT");
+        return;
+    }
+    let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == PREDRAW_COPY).map(|(_, c)| c);
+    let mut store = NativeImages::new();
+    let mut sink = Sink;
+    let pat = pattern(4);
+    let depth = store.target(&mut rig.io(&mut sink), depth_target(B, vk::Format::D32_SFLOAT), Made::Depth, None, None).unwrap_or_else(|e| panic!("{what}: depth target: {e}"));
+    put_plane(&mut rig, &mut store, depth.image, depth.image_aspect, vk::ImageAspectFlags::DEPTH, &pat);
+    let words = plane_words(B, 22);
+    // The census tool did not ask: the copy is made and nothing is kept or printed.
+    store.counts.set_on(false);
+    next_command(&mut store);
+    let copy = store.pre_draw_copy(&mut rig.io(&mut sink), &words, ImageUses::default()).unwrap_or_else(|e| panic!("{what}: copy: {e}"));
+    assert_eq!((store.stand.predraw, row(&store)), (0, None));
+    // Asked: a plain read of the plane is the depth image and no copy (nothing counted).
+    store.counts.set_on(true);
+    next_command(&mut store);
+    let plain = store.texture(&mut rig.io(&mut sink), &words, false).unwrap_or_else(|e| panic!("{what}: plain read: {e}"));
+    assert_eq!((plain.image, row(&store)), (depth.image, Some(0)));
+    // A copy is not the depth image, holds the plane's bytes, and is counted once.
+    next_command(&mut store);
+    let copy2 = store.pre_draw_copy(&mut rig.io(&mut sink), &words, ImageUses::default()).unwrap_or_else(|e| panic!("{what}: copy: {e}"));
+    assert_eq!(row(&store), Some(1));
+    assert_ne!(copy2.image, depth.image);
+    assert_eq!(copy2.image, copy.image, "the reader's image of the one description is kept for the frame");
+    rig.flush(&mut store);
+    let got = read_plane(&mut rig, copy2.image, vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::COLOR, 4);
+    assert_eq!(first_difference(&got, &pat), None, "{what}: the copy holds the plane's bytes");
+    let still = read_plane(&mut rig, depth.image, depth.image_aspect, vk::ImageAspectFlags::DEPTH, 4);
+    assert_eq!(first_difference(&still, &pat), None, "{what}: the depth plane is as it was");
+    assert_eq!(PREDRAW_COPY, "texture_is_target:predraw_copy");
+    rig.flush(&mut store);
 }

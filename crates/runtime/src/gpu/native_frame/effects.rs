@@ -16,8 +16,10 @@ mod dma_stream;
 mod dma_stream_tests;
 
 use super::reader::{Flow, Reader};
+use super::regs::{CTX_BASE, Regs, SH_BASE, SH_DWORDS, UC_BASE, UC_DWORDS};
 use super::submit::{Effect, Stop, WaitEnd, WaitReq};
 use super::name;
+use super::savefmt::DataBase;
 #[path = "dma_ranges.rs"]
 mod dma_ranges;
 use dma_ranges::DmaRanges;
@@ -107,6 +109,16 @@ pub trait Host: Send + Sync {
     }
     /// Copies bytes as memmove does.
     fn copy(&self, dst: u64, src: u64, bytes: u64);
+    /// The CP executor's CPU effect has just written guest `[a, a + bytes)` as a bulk run (the data words of a WRITE_DATA of
+    /// more than two dwords or with no increment, a DMA_DATA copy by dword). The host that holds the live memory tells
+    /// the held-copy table (`copyfresh`), after the write, at its real writer. Default: nothing (a host with no live
+    /// consumers). `copy` and `fill32` of a live host note their own range; this is for the writes that go dword by dword.
+    fn note_cpu_write(&self, _a: u64, _bytes: u64) {}
+    /// The CP executor's CPU effect has just written a label-class word at guest `[a, a + bytes)` (a one-dword or 64-bit
+    /// WRITE_DATA, a COPY_DATA immediate, a constant-destination or one-dword DMA_DATA, the data or the timestamp of a RELEASE_MEM:
+    /// fence words). Told after the write, at the real writer, like `note_cpu_write`, but asked cheaply: the table makes an event only
+    /// when a held copy covers the word's granule (`Freshness::invalidate_label`). Default: nothing (a host with no live consumers).
+    fn note_cpu_label(&self, _a: u64, _bytes: u64) {}
     /// Whether the value this host holds at `a..a+len` is not the word's value when the commands that read it run: the
     /// CPU wrote the word's page during the frame (the save's `cpuw` pages; a wait reads the frame-start block, never a
     /// version of the page) and no write of the walk covers the word since. The frame-start bytes are then the ones before the CPU's write (a label
@@ -115,7 +127,8 @@ pub trait Host: Send + Sync {
     fn frame_start_stale(&self, _a: u64, _len: u64) -> bool {
         false
     }
-    /// The GPU clock (100 MHz).
+    /// The GPU clock (100 MHz, 10 ns ticks; the unit source is best evidence, not proof: Linux amdgpu puts the Navi+ system and GPU clocks on the RLC
+    /// reference clock, `gamestamp`). The game's own stamps are measured by the device (`stamp`), not by this counter.
     fn clock(&self) -> u64;
     fn shutting_down(&self) -> bool;
     /// An end-of-pipe interrupt: wakes the title's event queues.
@@ -178,6 +191,34 @@ pub trait Host: Send + Sync {
     fn non_resident_spans(&self, r: super::compute::GuestRange) -> Vec<(u64, u64)> {
         super::issue::arena::non_resident_spans_by(r, &|x| self.non_resident(x))
     }
+
+    // What the engine's own work wrote (a no-game run's carry between saved frames). The running game ignores all of it (the defaults
+    // are empty, `LiveHost` keeps them): one empty call per noted range. A no-game run's host (`lr::host::ReplayHost`) keeps the ranges
+    // only while a later frame follows, to name the pages the player must not write.
+    /// The engine tells the game side a guest range `[start, end)` its recorded work writes or was booked to write (a refused or skipped
+    /// command's would-write range, an image's memory). Used only to name pages: no value enters through it.
+    fn device_wrote(&self, _start: u64, _end: u64) {}
+    /// The engine raised a write of unknown extent (a command that may have written anywhere): every page may have been written.
+    fn device_wrote_unknown(&self) {}
+    /// Whether this host keeps what `device_wrote` tells it right now. The engine resolves a recorded surface write to its guest range
+    /// only when this is true (one image-store take per command that wrote a surface), so the game's own host (false) pays one call.
+    fn device_writes_wanted(&self) -> bool {
+        false
+    }
+    /// Whether any byte of the range lies inside a partially-resident-texture aperture (memory the game may unmap later). See `Arena::prt_region`.
+    fn prt_region(&self, _r: super::compute::GuestRange) -> bool {
+        false
+    }
+    /// Whether the residency of a sparse image follows the kernel's map change log (`images/sparse/feed`): the game's own map and unmap calls, live.
+    /// A no-game run's residency is the save's frame-start state and never moves with the log (its own mapping at load is no game call).
+    fn sparse_follows_map_log(&self) -> bool {
+        true
+    }
+    /// The save's `mapchg` ranges of the frame (generation, start, end): changes the title made between the hold and the frame's end, given as ranges
+    /// only. A sparse image keeps its frame-start residency and the units they meet are counted (`prt_replay_map_change`). The game's host has none.
+    fn replay_map_changes(&self) -> &[(u64, u64, u64)] {
+        &[]
+    }
 }
 
 /// What `LiveCp::stream_words` put in the stream.
@@ -211,6 +252,12 @@ pub trait LiveCp: Send + Sync {
     fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str>;
     /// A fill of guest memory with `value` in the stream (DMA_DATA). Err: not recorded (named).
     fn fill(&self, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str>;
+    /// A game GPU stamp in the stream at this place (`gamestamp`): a device timestamp after all earlier work (`top` false: RELEASE_MEM
+    /// data_sel 3 and 4) or when the command processor reaches it (`top` true: COPY_DATA source 9 and 10). The booking for `Effect::Stamp`, or the
+    /// refusal (named; the word is not written). None by default: no device stream measures it.
+    fn stamp(&self, _top: bool) -> Result<u64, &'static str> {
+        Err(super::gamestamp::name::NOT_MEASURED)
+    }
     /// The queue's FLIP packet is about to close its batch (L4): the display buffer `info` names is copied into the present ring in this
     /// batch. The ticket names the image the sink's present shows; None: no picture of this flip (named and counted by the live present).
     fn before_flip(&self, _info: &FlipInfo) -> Option<super::livepresent::Ticket> {
@@ -218,6 +265,9 @@ pub trait LiveCp: Send + Sync {
     }
     /// The queue's FLIP packet was reached (its batch is closed and submitted).
     fn flip(&self) {}
+    /// A title submission is about to be walked: the game's own map and unmap calls since the last one reach the sparse images the engine made
+    /// (`images/sparse/feed`), at the first submission the reader takes after them. Two atomic loads when nothing moved.
+    fn before_submission(&self) {}
     /// A title submission was walked: the holes the live consumers named since the last one are the reader's refusals by name.
     fn end_submission(&self, _skips: &mut super::Skips) {}
 }
@@ -261,13 +311,21 @@ impl LabelBook {
 
 pub struct LiveHost {
     budget: Duration,
+    /// The held-copy table the CP executor's bulk CPU writes are events of (`copyfresh::global()`).
+    fresh: &'static super::copyfresh::Freshness,
 }
 
 impl LiveHost {
     pub fn new() -> LiveHost {
         // DS_NATIVE_FRAME_WAIT_MS: how long a wait polls before it is refused by name (default 2000).
         let ms = std::env::var("DS_NATIVE_FRAME_WAIT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2000);
-        LiveHost { budget: Duration::from_millis(ms) }
+        LiveHost { budget: Duration::from_millis(ms), fresh: super::copyfresh::global() }
+    }
+
+    /// A live host whose CP effect writes are events of `table` (the tests' own table, so that the process's is not shared).
+    #[cfg(test)]
+    pub(super) fn with_table(table: &'static super::copyfresh::Freshness) -> LiveHost {
+        LiveHost { budget: Duration::from_millis(2000), fresh: table }
     }
 }
 
@@ -308,8 +366,32 @@ impl Host for LiveHost {
         unsafe { std::ptr::write_volatile(a as *mut [u8; 8], v.to_ne_bytes()) }
     }
 
+    fn fill32(&self, a: u64, v: u32, dwords: u64) {
+        for i in 0..dwords {
+            unsafe { std::ptr::write_volatile((a + 4 * i) as *mut [u8; 4], v.to_ne_bytes()) }
+        }
+        // One event for the whole fill, after it. A fill of one dword is the DMA_DATA dword class: a label by the packet's
+        // purpose, asked of the table cheaply (`note_cpu_label`), never an event per word.
+        if dwords > 1 {
+            self.note_cpu_write(a, 4 * dwords);
+        } else if dwords == 1 {
+            self.note_cpu_label(a, 4);
+        }
+    }
+
     fn copy(&self, dst: u64, src: u64, bytes: u64) {
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, bytes as usize) }
+        self.note_cpu_write(dst, bytes);
+    }
+
+    fn note_cpu_write(&self, a: u64, bytes: u64) {
+        // (`invalidate` ignores an empty range.) The port's own CPU effect wrote these bytes: copies held over them are stale.
+        self.fresh.invalidate(a, bytes, super::copyfresh::Event::PortWrite);
+    }
+
+    fn note_cpu_label(&self, a: u64, bytes: u64) {
+        // A fence word: an event only over a granule some held copy covers (a lock and a lookup otherwise, no event).
+        self.fresh.invalidate_label(a, bytes, super::copyfresh::Event::PortWrite);
     }
 
     fn clock(&self) -> u64 {
@@ -383,6 +465,21 @@ impl Host for LiveHost {
     fn wait_budget(&self) -> Duration {
         self.budget
     }
+
+    // The game's own map: a texture's pages that are unmapped inside a PRT aperture the title set are non-resident (the sparse residency of
+    // `images/sparse`; the save tool records the same spans, `save.rs` `unresolved`). No aperture set: false and no lock.
+    fn non_resident(&self, r: super::compute::GuestRange) -> bool {
+        !self.non_resident_spans(r).is_empty()
+    }
+
+    fn non_resident_spans(&self, r: super::compute::GuestRange) -> Vec<(u64, u64)> {
+        super::images::sparse::feed::live_non_resident_spans(r, &crate::hle::kernel::ps5::prt_apertures(), &crate::mem::unmapped_runs)
+    }
+
+    // The range meets an aperture the title set: the game can unmap it later (one lock of the three-entry table, no walk of the mappings).
+    fn prt_region(&self, r: super::compute::GuestRange) -> bool {
+        super::images::sparse::feed::in_prt_aperture(r, &crate::hle::kernel::ps5::prt_apertures())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -418,6 +515,9 @@ pub struct SparseHost {
     reserve_flips: std::sync::atomic::AtomicBool,
     pub reserved: Mutex<Vec<u64>>,
     pub committed: Mutex<Vec<u64>>,
+    /// Tests of what the engine tells the game side (`Host::device_wrote`): None (the default) wants and keeps nothing, as `LiveHost` does;
+    /// Some keeps every told range, in order, and counts the writes of unknown extent.
+    told: Mutex<Option<(Vec<(u64, u64)>, u32)>>,
 }
 
 impl Default for SparseHost {
@@ -439,11 +539,22 @@ impl Default for SparseHost {
             reserve_flips: std::sync::atomic::AtomicBool::new(false),
             reserved: Mutex::new(Vec::new()),
             committed: Mutex::new(Vec::new()),
+            told: Mutex::new(None),
         }
     }
 }
 
 impl SparseHost {
+    /// Keeps (true) or drops and stops wanting (false) what the engine tells the host its work wrote (tests).
+    pub fn keep_told(&self, on: bool) {
+        *self.told.lock() = on.then(|| (Vec::new(), 0));
+    }
+
+    /// The ranges and the count of unknown writes told since the last take (tests); emptied.
+    pub fn take_told(&self) -> (Vec<(u64, u64)>, u32) {
+        self.told.lock().as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
     /// The word at `a` holds a value from before a CPU write of the frame (tests): waits do not pass on it until a write.
     pub fn mark_stale(&self, a: u64) {
         self.stale.lock().push(a & !3);
@@ -501,6 +612,22 @@ impl SparseHost {
 }
 
 impl Host for SparseHost {
+    fn device_wrote(&self, start: u64, end: u64) {
+        if let Some((v, _)) = self.told.lock().as_mut() {
+            v.push((start, end));
+        }
+    }
+
+    fn device_wrote_unknown(&self) {
+        if let Some((_, n)) = self.told.lock().as_mut() {
+            *n += 1;
+        }
+    }
+
+    fn device_writes_wanted(&self) -> bool {
+        self.told.lock().is_some()
+    }
+
     fn valid(&self, a: u64, len: u64) -> bool {
         a.checked_add(len).is_some_and(|e| e <= self.valid_end.load(Ordering::Relaxed))
     }
@@ -621,6 +748,21 @@ pub(super) fn reg_in_windows(a: u32) -> bool {
     matches!(a, 0x28000..=0x2FFFF | 0xB000..=0xBFFF | 0x30000..=0x3FFFF)
 }
 
+/// The width of a WAIT_REG_MEM register address field (PAL `reg_poll_addr`, `reg_write_addr1`, `reg_write_addr2`: 18 bits).
+const REG_FIELD_MASK: u32 = 0x3_FFFF;
+
+/// A register address as the register file reads it: a byte address in a window stays, a dword (MMIO) index is scaled to its byte address
+/// (the order `Regs::write_by_addr` uses, so a register written by one form is waited on by the same form).
+fn reg_byte_addr(r: u32) -> u32 {
+    if reg_in_windows(r) {
+        r
+    } else if (1..=0xFFFF).contains(&r) {
+        r * 4
+    } else {
+        r
+    }
+}
+
 /// The hardware occlusion counter registers (UCONFIG, byte addresses): DB_OCCLUSION_COUNT0..3 LOW/HIGH (0x30f00 to 0x30f1c) and DB_ZPASS_COUNT LOW/HIGH
 /// (0x30ff8, 0x30ffc). The hardware writes them at ZPASS_DONE (Mesa `gfx103.json`, Linux `gc_10_3_0_offset.h`); no packet of the engine measures them
 /// (`occlusion_event_unmodelled`), so a read of one has no value to give.
@@ -678,12 +820,16 @@ impl Reader {
     /// recorded GPU work or other pending work of the queue: see `put_words`.
     fn live_words(&mut self, words: Vec<(u64, u32)>) {
         let Some((s, slot)) = self.spine.clone() else {
+            let run = words.iter().map(|w| w.0).min().zip(words.iter().map(|w| w.0).max());
             for (a, v) in words {
                 self.host.wr32(a, v);
             }
+            if let Some((lo, hi)) = run {
+                self.host.note_cpu_label(lo, hi + 4 - lo);
+            }
             return;
         };
-        if let Err(Stop(n)) = self.put_words(&s, slot, words, None) {
+        if let Err(Stop(n)) = self.put_words(&s, slot, words, None, false) {
             self.stop(n, self.cur_packet);
         }
     }
@@ -694,7 +840,11 @@ impl Reader {
     /// write keep the CPU effect: those the stream refused (named), and those a CPU effect still pending in the queue writes
     /// to the same address (the later word must not land ahead of it: the CPU effect stays their final writer, and the
     /// stream also writes them at their place for the GPU work recorded after them).
-    fn put_words(&mut self, s: &Arc<super::submit::Spine>, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>) -> Result<(), Stop> {
+    ///
+    /// `bulk`: the words are the data of a bulk packet (not a label-class word): the words a CPU effect writes are an event of the
+    /// held-copy table at the write itself (`Host::note_cpu_write`, from the spine's `run_plain`, when the batch is done or at
+    /// once). The words the stream writes are device writes and are not noted.
+    fn put_words(&mut self, s: &Arc<super::submit::Spine>, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>, bulk: bool) -> Result<(), Stop> {
         let mut from = 0;
         let mut also_stream = false;
         if let Some(l) = self.live.clone().filter(|_| s.would_defer_words(slot)) {
@@ -713,7 +863,7 @@ impl Reader {
             }
         }
         let rest = words[from..].to_vec();
-        let batch = s.write_words(slot, rest.clone(), if from == 0 { label } else { None })?;
+        let batch = s.write_words_noted(slot, rest.clone(), if from == 0 { label } else { None }, bulk)?;
         if let (Some(l), Some(b)) = (&self.live, batch) {
             if let Err(n) = l.cpu_words(&rest, b, also_stream) {
                 self.skips.note(n);
@@ -724,11 +874,18 @@ impl Reader {
 
     /// WRITE_DATA: to memory (destination 1, 2, 5) or to a register address (0).
     pub(super) fn write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
+        // PAL PM4_{PFP,ME,MEC}_WRITE_DATA_SIZEDW__CORE is four dwords including the header.
+        // CmdUtil::BuildWriteDataInternal encodes the core plus the transfer count. The encoding alone
+        // gives no execution or confirmation rule for zero transfers. The AGC emitter sends no packet.
+        if n == 3 {
+            self.skips.note(name::WRITE_DATA_ZERO_TRANSFER_UNPROVEN);
+            return;
+        }
         let c = p(0);
         let dst = (c >> 8) & 0xF;
         let no_incr = (c >> 16) & 1 != 0;
         let a = addr64(p(1), p(2));
-        let count = n.saturating_sub(3);
+        let count = n - 3;
         self.counts.write_data += 1;
         // PAL `PM4_PFP_WRITE_DATA` / `PM4_ME_WRITE_DATA` ordinal2: wr_confirm 20 (0 or 1, both defined: the walk's own writes are in order and
         // an effect behind the queue's batch is read only after it has published), cache_policy 26:25 (lru, stream, noa, bypass: all four
@@ -737,14 +894,17 @@ impl Reader {
             self.skips.note_detail(name::CP_ENGINE_SEL_UNDEFINED, crate::hle::libs::agc_cmd::op::WRITE_DATA);
             return;
         }
+        // PAL `PM4_ME_WRITE_DATA` ordinal3 for a memory destination: reserved3 1:0 below dst_mem_addr_lo 31:2: a reserved bit set writes nothing.
+        // Cost: one AND per WRITE_DATA.
+        if matches!(dst, 1 | 2 | 5) && p(1) & 3 != 0 {
+            self.skips.note(name::WRITE_DATA_ADDRESS_RESERVED_BITS);
+            return;
+        }
         match dst {
             1 | 2 | 5 => {
-                let len = 4 * count.max(1);
+                let len = 4 * count;
                 if !self.host.mapped(a, len) {
                     self.skips.note(name::WRITE_DATA_OUTSIDE_MEMORY);
-                    return;
-                }
-                if count == 0 {
                     return;
                 }
                 if let Some((s, slot)) = self.spine.clone() {
@@ -760,7 +920,9 @@ impl Reader {
                     if label.is_some() {
                         self.counts.labels += 1;
                     }
-                    if let Err(Stop(n)) = self.put_words(&s, slot, words, label) {
+                    // (`label` is None exactly for the bulk forms: more than two dwords, or no increment with two.)
+                    let bulk = label.is_none();
+                    if let Err(Stop(n)) = self.put_words(&s, slot, words, label, bulk) {
                         self.stop(n, self.cur_packet);
                         return;
                     }
@@ -787,17 +949,64 @@ impl Reader {
                     if count == 2 {
                         self.book.note(a + 4);
                     }
+                    self.host.note_cpu_label(a, 4 * count);
+                } else {
+                    // The bulk forms: one event after the run, the range the words went to (one dword when there is no increment).
+                    self.host.note_cpu_write(a, if no_incr { 4 } else { 4 * count });
                 }
             }
-            0 => {
-                for i in 0..count {
-                    let r = (a as u32).wrapping_add(if no_incr { 0 } else { 4 * i as u32 });
-                    if !self.regs.write_by_addr(r, p(3 + i)) {
-                        self.skips.note_detail(name::REG_BEYOND_FILE, 2);
-                    }
-                }
-            }
+            0 => self.write_data_register(a, count, no_incr, p),
             other => self.skips.note_detail(name::WRITE_DATA_DST_UNSUPPORTED, other),
+        }
+    }
+
+    fn write_data_register(&mut self, a: u64, count: u64, no_incr: bool, p: &dyn Fn(u64) -> u32) {
+        // PAL PM4_ME_WRITE_DATA (gfx9_plus_merged_f32_me_pm4_packets.h) defines
+        // addr_incr 0 = increment address and 1 = hold. BuildWriteData supplies one
+        // payload DWORD per write. For dst_mmreg_addr, AMD's gfx_v10_0_write_data_to_reg
+        // emits a DWORD register index, so an increment advances one register.
+        if a > u64::from(REG_FIELD_MASK) {
+            self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+            return;
+        }
+        let first = a as u32;
+        // The former context/UCONFIG byte aliases have no packet encoding.
+        // An overlapping SH byte address is a valid context DWORD index here.
+        if first >= CTX_BASE && reg_in_windows(first) {
+            self.skips.note(name::WRITE_DATA_REGISTER_ADDRESS_FORM_UNPROVEN);
+            return;
+        }
+        let address = 4 * first;
+        if !reg_in_windows(address) {
+            self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+            return;
+        }
+        let step = if no_incr { 0 } else { 4 };
+        if !no_incr && count > 1 {
+            // Context and UCONFIG are adjacent. SH ends before the next window.
+            // A contiguous span must fit before the first unsupported word.
+            let end = if address < CTX_BASE {
+                SH_BASE + 4 * SH_DWORDS as u32
+            } else {
+                UC_BASE + 4 * UC_DWORDS as u32
+            };
+            if count > u64::from((end - address) / 4) {
+                self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+                return;
+            }
+        }
+        for i in 0..count {
+            self.regs.write_by_addr(address + step * i as u32, p(3 + i));
+        }
+    }
+
+    /// Report why a register had no value to give a CP read.
+    #[cold]
+    fn note_unproven_reg_read(&mut self, address: u32) {
+        if let Some(reason) = self.regs.clear_conflict_at(address) {
+            self.skips.note(reason);
+        } else {
+            self.skips.note_detail(super::regs::regvalid::REGISTER_UNWRITTEN, address);
         }
     }
 
@@ -827,12 +1036,20 @@ impl Reader {
             self.skips.note(name::COPY_DATA_WIDE_REGISTER);
             return;
         }
+        // PAL `PM4_ME_COPY_DATA`: a memory source (src_sel 1, 2) is `src_32b_addr_lo` (reserved 1:0) for count_sel 32 bits of data and `src_64b_addr_lo`
+        // (reserved 2:0) for 64 bits; a memory destination (dst_sel 1, 2, 5) is `dst_32b_addr_lo` / `dst_64b_addr_lo` likewise. A reserved bit set: not carried out.
+        // Cost: two ANDs per COPY_DATA.
+        let reserved = if wide { 7 } else { 3 };
+        if (matches!(src, 1 | 2) && p(1) & reserved != 0) || (matches!(dst, 1 | 2 | 5) && p(3) & reserved != 0) {
+            self.skips.note(name::COPY_DATA_ADDRESS_RESERVED_BITS);
+            return;
+        }
         if matches!(src, 1 | 2) && !self.host.mapped(src_v, if wide { 8 } else { 4 }) {
             self.skips.note(name::COPY_DATA_SRC_UNREADABLE);
             return;
         }
-        if !matches!(src, 0 | 1 | 2 | 5 | 9) {
-            // GDS, performance counters, atomic returns and the system clock count: no value is proven for them; nothing is written.
+        if !matches!(src, 0 | 1 | 2 | 5 | 9 | 10) {
+            // GDS, performance counters and atomic returns: no value is proven for them; nothing is written.
             self.skips.note_detail(name::COPY_DATA_SRC_UNSUPPORTED, src);
             return;
         }
@@ -845,6 +1062,15 @@ impl Reader {
                 self.skips.note_detail(name::REG_BEYOND_FILE, 3);
                 return;
             }
+        }
+        // A register nothing wrote has no value to copy: nothing is written, and a register destination is no longer proven (its value is
+        // not known either).
+        if src == 0 && !self.regs.proven_addr(src_v as u32) {
+            self.note_unproven_reg_read(src_v as u32);
+            if dst == 0 {
+                self.regs.unprove_addr(dst_a as u32);
+            }
+            return;
         }
         let live = self.live_recording();
         if let Some(l) = &live {
@@ -863,8 +1089,9 @@ impl Reader {
                 return;
             }
         }
-        if src == 9 {
-            self.skips.note(name::GPU_CLOCK_UNIT_UNPROVEN);
+        if matches!(src, 9 | 10) {
+            self.copy_data_stamp(src, dst, dst_a, wide);
+            return;
         }
         let value = match src {
             0 => self.regs.by_addr(src_v as u32) as u64,
@@ -879,7 +1106,6 @@ impl Reader {
                 }
             }
             5 => src_v,
-            9 => self.host.clock(),
             _ => 0,
         };
         match dst {
@@ -900,8 +1126,10 @@ impl Reader {
                     self.live_words(words);
                 } else if wide {
                     self.host.wr64(dst_a, value);
+                    self.host.note_cpu_label(dst_a, 8);
                 } else {
                     self.host.wr32(dst_a, value as u32);
+                    self.host.note_cpu_label(dst_a, 4);
                 }
             }
             0 => {
@@ -914,32 +1142,80 @@ impl Reader {
     }
 
     /// DMA_DATA: a copy, or a fill with the immediate dword, of CPU-visible memory.
-    pub(super) fn dma_data(&mut self, p: &dyn Fn(u64) -> u32) {
+    pub(super) fn dma_data(&mut self, p: &dyn Fn(u64) -> u32, compute_type: bool) {
         let c1 = p(0);
         let c6 = p(5);
         let src_sel = (c1 >> 29) & 3;
         let dst_sel = (c1 >> 20) & 3;
         let bytes = (c6 & 0x03FF_FFFF) as u64;
-        let sas = (c6 >> 26) & 1 != 0;
+        let mut sas = (c6 >> 26) & 1 != 0;
         let das = (c6 >> 27) & 1 != 0;
         let saic = (c6 >> 28) & 1 != 0;
         let daic = (c6 >> 29) & 1 != 0;
-        let src = addr64(p(1), p(2));
-        let dst = addr64(p(3), p(4));
+        let mut src = addr64(p(1), p(2));
+        let mut dst = addr64(p(3), p(4));
         self.counts.dma_data += 1;
         self.spine_note_copy();
+        // `src_addr_using_l2` (3): the source is a memory address read through L2 and `sas` (the source address space of `src_addr_using_sas`)
+        // is not read: the packet is the memory copy, counted. Two compares per packet.
+        if src_sel == 3 && sas {
+            self.skips.note(dma_stream::DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2);
+            sas = false;
+        }
         // PAL `PM4_ME_DMA_DATA` ordinal2: engine_sel 0, src_indirect 1, dst_indirect 2, src_cache_policy 14:13, dst_cache_policy 26:25 (all four
         // values defined cache hints), cp_sync 31 and ordinal7 raw_wait 30, dis_wc 31 (waits and write-combining hints: the copy is carried out
-        // here before the next packet, ordered behind the queue's pending effects). The two indirect bits are not carried out.
+        // here before the next packet, ordered behind the queue's pending effects).
+        // src_indirect (bit 1) and dst_indirect (bit 2): PAL defines the bits and names SET_BASE base_index 5 `indirect_data_base` as the base of indirect
+        // data; the address is that base (the walk's own, set by a SET_BASE of this packet's shader type) plus the packet's address field. A source
+        // that is not an address (gds, immediate data, a register) has nothing to add it to (`dma_data_indirect_not_address`); no base 5 set is
+        // `dma_data_indirect_no_base`. A destination that is not memory (nowhere, register) keeps the refusal or the no-op it always had.
         if c1 & 6 != 0 {
-            self.skips.note(name::DMA_DATA_INDIRECT_UNMODELLED);
-            return;
+            let src_is_address = src_sel == 3 || (src_sel == 0 && !sas);
+            let dst_is_memory = !das && (dst_sel == 0 || dst_sel == 3);
+            let (src_ind, dst_ind) = (c1 & 2 != 0, c1 & 4 != 0 && dst_is_memory);
+            if src_ind && !src_is_address {
+                self.skips.note(name::DMA_DATA_INDIRECT_NOT_ADDRESS);
+                return;
+            }
+            if src_ind || dst_ind {
+                // The base is the walk's own, or the one the saved frame's seed held (`RegSeed::indirect`). Absent: the queue holds none, refused. Unrecorded: the
+                // seed's source did not record the queue's SET_BASE state, so whether a base existed is unknown, refused under its own name.
+                let base = match self.indirect_data_base[compute_type as usize] {
+                    DataBase::Set(base) => base,
+                    DataBase::Absent => {
+                        self.skips.note(name::DMA_DATA_INDIRECT_NO_BASE);
+                        return;
+                    }
+                    DataBase::Unrecorded => {
+                        self.skips.note(name::DMA_DATA_INDIRECT_BASE_NOT_IN_SEED);
+                        return;
+                    }
+                };
+                if src_ind {
+                    src = src.wrapping_add(base);
+                }
+                if dst_ind {
+                    dst = dst.wrapping_add(base);
+                }
+                self.skips.note(name::DMA_DATA_INDIRECT_FROM_BASE5);
+            }
         }
         if bytes == 0 {
             return;
         }
         if dst_sel == 1 || das {
             self.skips.note(name::DMA_DATA_DST_REGISTER_OR_GDS);
+            if das && dst_sel != 1 {
+                // PAL `PM4_ME_DMA_DATA` ordinal7 `das` 1 is a register destination (`daic` holds its address): the write is not carried out, so
+                // the registers it names (a byte address or an MMIO dword offset, as `write_by_addr` takes them) are no longer proven.
+                let dwords = if daic { 1 } else { (bytes / 4).max(1) };
+                for i in 0..dwords as u32 {
+                    self.regs.unprove_addr((dst as u32).wrapping_add(4 * i));
+                    if dst <= 0xFFFF {
+                        self.regs.unprove_addr((dst as u32).wrapping_add(i));
+                    }
+                }
+            }
             return;
         }
         // PAL `ME_DMA_DATA_dst_sel_enum` 2 `dst_nowhere`: the data goes nowhere.
@@ -974,6 +1250,7 @@ impl Reader {
                         self.live_words(vec![(dst, v)]);
                     } else {
                         self.host.wr32(dst, v);
+                        self.host.note_cpu_label(dst, 4);
                     }
                 } else if let Some(l) = &live {
                     // Behind recorded GPU work: in the stream, at its place.
@@ -1015,6 +1292,15 @@ impl Reader {
                         let v = self.cpu_rd32(s);
                         self.host.wr32(d, v);
                     }
+                    // A copy by dword to a destination that moves is a bulk write: one event after the loop. (A destination
+                    // that does not move is one dword written again and again: the label class, asked of the table cheaply.)
+                    if dwords != 0 {
+                        if daic {
+                            self.host.note_cpu_label(dst, 4);
+                        } else {
+                            self.host.note_cpu_write(dst, 4 * dwords);
+                        }
+                    }
                 } else {
                     if !self.before_live_cpu_read(src, bytes) {
                         return;
@@ -1037,6 +1323,10 @@ impl Reader {
                     self.skips.note_detail(name::REG_BEYOND_FILE, 3);
                     return;
                 }
+                if !self.regs.proven_addr(src as u32) {
+                    self.note_unproven_reg_read(src as u32);
+                    return;
+                }
                 let v = self.regs.by_addr(src as u32);
                 if let Some(l) = &live {
                     // Behind recorded GPU work the register's value (the file's, in packet order) goes in the stream: one word with daic, else one fill.
@@ -1047,9 +1337,23 @@ impl Reader {
                     }
                 } else if daic {
                     self.host.wr32(dst, v);
+                    self.host.note_cpu_label(dst, 4);
                 } else {
                     self.host.fill32(dst, v, (bytes / 4).max(1));
                 }
+            }
+        }
+    }
+
+    /// Counts one game GPU clock stamp under the census labels (not refusals): every form under `gpu_clock_refclk_100mhz`, the system clock forms
+    /// (RELEASE_MEM data_sel 4, COPY_DATA src_sel 10) also under their own. `copy`: COPY_DATA, else RELEASE_MEM. Three integer adds, no lock.
+    pub(super) fn count_clock_stamp(&mut self, system: bool, copy: bool) {
+        self.counts.gpu_clock_refclk_100mhz += 1;
+        if system {
+            if copy {
+                self.counts.copy_data_system_clock_as_device_stamp += 1;
+            } else {
+                self.counts.release_mem_system_clock_as_device_stamp += 1;
             }
         }
     }
@@ -1075,16 +1379,12 @@ impl Reader {
         if data_sel > 4 {
             self.skips.note(name::RELEASE_MEM_GDS_DATA);
         }
-        // PAL `ME_RELEASE_MEM_data_sel_enum`: 3 send_gpu_clock_counter (the engine's one counter, `Host::clock`), 4 send_system_clock_counter: no
-        // source separates its value or unit from 3, so it writes nothing. `int_sel`: 4 unconditionally_send_int_ctxid is an interrupt like 1 and 2;
+        // PAL `ME_RELEASE_MEM_data_sel_enum`: 3 send_gpu_clock_counter and 4 send_system_clock_counter (Linux `nvd.h`: "4 - send 64bit sys counter value"): both a
+        // device timestamp in the batch's command buffer (`gamestamp`). On a Navi+ part the system clock is the RLC reference clock, the GPU clock's own 100 MHz
+        // counter (Linux `amdgpu_atomfirmware.c`: "if asic is Navi+, the rlc reference clock is used for system clock"), and the game's one consumer divides by
+        // 100,000,000 (`gamestamp`): the same stamp, counted under its own label. `int_sel`: 4 unconditionally_send_int_ctxid is an interrupt like 1 and 2;
         // 5 and 6 send it on a compare of the word against cmp_data and 7 is undefined: the interrupt is not sent. `dst_sel` (bits 17:16): 0
         // memory_controller and 1 tc_l2 write the memory; 2 and 3 are GFX11 queue write pointer forms.
-        if data_sel == 4 {
-            self.skips.note(name::RELEASE_MEM_SYSTEM_CLOCK);
-        } else if data_sel == 3 {
-            // The stamp is written (at the completion of the batch), the unit of the count is not defined by any source: named once per stamp.
-            self.skips.note(name::GPU_CLOCK_UNIT_UNPROVEN);
-        }
         let int_sel_ok = !matches!(int_sel, 5..=7);
         if !int_sel_ok {
             self.skips.note_detail(name::RELEASE_MEM_INT_SEL_UNMODELLED, int_sel);
@@ -1094,7 +1394,16 @@ impl Reader {
         if !dst_ok {
             self.skips.note_detail(name::RELEASE_MEM_DST_SEL_UNMODELLED, dst_sel);
         }
-        let write = matches!(data_sel, 1..=3) && dst_ok;
+        // PAL `PM4_ME_RELEASE_MEM` ordinal4: address_lo_32b (reserved 1:0) and address_lo_64b (reserved 2:0). The packet writes a 32-bit word for data_sel 1
+        // and a 64-bit value for 2 and 3: the 32-bit layout's reserved bits (1:0) are reserved in both layouts and are refused for every write; bit 2 is
+        // reserved only in the 64-bit layout, which is the one a 64-bit data_sel 2 uses (data_sel 3 and 4, the two clock counters, name no width: bit 2 is not refused there).
+        // The word is not written; the interrupt the packet asks for is not tied to the address and is still sent. Cost: one AND per RELEASE_MEM.
+        let reserved = if data_sel == 2 { 7 } else { 3 };
+        let addr_ok = !matches!(data_sel, 1..=4) || p(2) & reserved == 0;
+        if !addr_ok && dst_ok {
+            self.skips.note(name::RELEASE_MEM_ADDRESS_RESERVED_BITS);
+        }
+        let write = matches!(data_sel, 1..=4) && dst_ok && addr_ok;
         if let Some((s, slot)) = self.spine.clone() {
             // Lane S: the label, the clock stamp and the interrupt are effects of the queue's next batch, written by the
             // completion thread once the queue's timeline passes it. Counted here as the step 1 path counts them.
@@ -1114,8 +1423,13 @@ impl Reader {
                         self.counts.labels += 1;
                     }
                     _ => {
-                        effects.push(Effect::Stamp { addr: a });
+                        // The device's timestamp at this place, written to the word when the batch is done (`gamestamp`).
                         self.counts.timestamps += 1;
+                        self.count_clock_stamp(data_sel == 4, false);
+                        match self.live.as_ref().map_or(Err(super::gamestamp::name::NOT_MEASURED), |l| l.stamp(false)) {
+                            Ok(at) => effects.push(Effect::Stamp { addr: a, at, wide: true }),
+                            Err(n) => self.skips.note(n),
+                        }
                     }
                 }
             }
@@ -1144,19 +1458,21 @@ impl Reader {
             match data_sel {
                 1 => {
                     self.host.wr32(a, data as u32);
+                    self.host.note_cpu_label(a, 4);
                     self.counts.labels += 1;
                     self.book.note(a);
                 }
                 2 => {
                     self.host.wr64(a, data);
+                    self.host.note_cpu_label(a, 8);
                     self.counts.labels += 1;
                     self.book.note(a);
                 }
-                // 3 and 4: the title's GPU timestamps, the GPU clock.
+                // 3 and 4: the title's GPU timestamp: no device stream measures it here, named, not written.
                 _ => {
-                    let t = self.host.clock();
-                    self.host.wr64(a, t);
+                    self.skips.note(super::gamestamp::name::NOT_MEASURED);
                     self.counts.timestamps += 1;
+                    self.count_clock_stamp(data_sel == 4, false);
                 }
             }
         }
@@ -1178,10 +1494,22 @@ impl Reader {
         //  - operation 0 (`wait_reg_mem`): defined by the micro engine, the prefetch parser and the compute engine.
         //  - operation 3 (`wait_mem_preemptable`): defined by all three; by its name a memory wait the engine may be preempted in; the compare is the
         //    same one, so it runs as a plain memory wait with no note.
-        //  - operation 1 (`wr_wait_wr_reg`): defined for the prefetch parser and the compute engine; its dwords 2 and 3 are
-        //    register addresses, so no memory-space form of it exists: `wait_op_write_reg`.
-        //  - operation 2 (`wait_reg_mem_cond`): defined for the micro engine only; nothing says what it does:
-        //    `wait_op_cond`.
+        //  - operation 1 (`wr_wait_wr_reg`): defined by PAL for the prefetch parser (`PFP_WAIT_REG_MEM_operation_enum`) and the compute engine
+        //    (`MEC_WAIT_REG_MEM_operation_enum`), not for the micro engine. Its dwords 2 and 3 are register addresses (`reg_write_addr1`
+        //    and `reg_write_addr2`, 18 bits each), dword 4 the reference, dword 5 the mask. Linux `gfx_v10_0_ring_emit_reg_write_reg_wait`
+        //    (`gfx_v10_0_wait_reg_mem(ring, usepfp, 0, 1, reg0, reg1, ref, mask, 0x20)`, usepfp 1 on the graphics ring and 0 on a compute
+        //    ring) writes the reference to reg0 and then waits on reg1: here the reference goes to the register file through the same
+        //    write WRITE_DATA makes (`Regs::write_by_addr`, so the register classes and the proof bit apply as for any register
+        //    write), then the register wait of operation 0 runs on the second address. No memory-space form exists
+        //    (`wait_op_write_reg_memory_space`); on the graphics ring the micro engine (engine 0) does not define it
+        //    (`wait_op_write_reg_not_pfp_mec`); a 64-bit packet whose reference does not fit the 32-bit register is
+        //    `wait_op_write_reg_wide_reference`. Counted `wait_op_write_reg_as_write_wait`.
+        //  - operation 2 (`wait_reg_mem_cond`): defined for the micro engine only (graphics ring, engine 0): PAL `ME_WAIT_REG_MEM_operation_enum` lists
+        //    0, 2 and 3 (no 1) and `PFP_`/`MEC_WAIT_REG_MEM_operation_enum` list 0, 1 and 3 (no 2). PAL has no prose for it and gives it the packet layout of
+        //    every other operation (`PM4_ME_WAIT_REG_MEM`: function, poll address, reference, mask, poll_interval; only operation 1 reads ordinals 3 and 4 as
+        //    register addresses), and Linux `nvd.h` `WAIT_REG_MEM_OPERATION` lists 0 and 1 only. Best evidence (G391), not proof: the fields it has are the
+        //    ones the wait reads, so it runs as the operation 0 wait with the same fields
+        //    (`wait_op_cond_as_wait`); on any other engine or queue it is `wait_op_cond_not_me`.
         //  - engine 0 (micro engine) is defined everywhere; 1 (prefetch parser) only in the graphics ring's packet (the compute
         //    engine's word has bits 9:8 reserved); 2 and 3 are defined by no engine.
         // Function 7 is not defined (PAL: 0 always, 1 less than, 2 less or equal, 3 equal, 4 not equal, 5 greater or equal, 6 greater than): the
@@ -1196,21 +1524,45 @@ impl Reader {
             self.skip_wait(a, name::WAIT_SPACE_UNKNOWN);
             return Flow::Next;
         }
-        match (control >> 6) & 3 {
+        let op = (control >> 6) & 3;
+        let engine = (control >> 8) & 3;
+        match op {
             0 | 3 => {}
             1 => {
-                self.skip_wait(a, name::WAIT_OP_WRITE_REG);
-                return Flow::Next;
+                if space == 1 {
+                    self.skip_wait(a, name::WAIT_OP_WRITE_REG_MEMORY_SPACE);
+                    return Flow::Next;
+                }
             }
             _ => {
-                self.skip_wait(a, name::WAIT_OP_COND);
-                return Flow::Next;
+                if engine != 0 || self.compute {
+                    self.skip_wait(a, name::WAIT_OP_COND_NOT_ME);
+                    return Flow::Next;
+                }
+                self.skips.note(name::WAIT_OP_COND_AS_WAIT);
             }
         }
-        let engine = (control >> 8) & 3;
         if engine > 1 || (engine == 1 && self.compute) {
             self.skip_wait(a, name::WAIT_ENGINE_UNKNOWN);
             return Flow::Next;
+        }
+        let mut a = a;
+        if op == 1 {
+            if engine == 0 && !self.compute {
+                self.skip_wait(a, name::WAIT_OP_WRITE_REG_NOT_PFP_MEC);
+                return Flow::Next;
+            }
+            if reference >> 32 != 0 {
+                self.skip_wait(a, name::WAIT_OP_WRITE_REG_WIDE_REFERENCE);
+                return Flow::Next;
+            }
+            let (r1, r2) = ((a as u32) & REG_FIELD_MASK, ((a >> 32) as u32) & REG_FIELD_MASK);
+            if !self.regs.write_by_addr(r1, reference as u32) {
+                self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+                return Flow::Next;
+            }
+            self.skips.note(name::WAIT_OP_WRITE_REG_AS_WRITE_WAIT);
+            a = reg_byte_addr(r2) as u64;
         }
         let mem = space == 1;
         if !mem {
@@ -1222,10 +1574,21 @@ impl Reader {
                 self.skips.note_detail(name::REG_BEYOND_FILE, 3);
                 return Flow::Next;
             }
+            if !self.regs.proven_addr(a as u32) {
+                // A register nothing wrote has no value to compare.
+                self.note_unproven_reg_read(a as u32);
+                return Flow::Next;
+            }
             let v = self.regs.by_addr(a as u32) as u64;
             if !compare(func, v & mask, reference & mask) {
                 self.skips.note(name::WAIT_REG_UNMATCHED);
             }
+            return Flow::Next;
+        }
+        // PAL `mem_poll_addr_lo`: reserved1 1:0 in `PM4_ME_WAIT_REG_MEM`, reserved1 2:0 in `PM4_ME_WAIT_REG_MEM64`. Cost: one AND per memory wait.
+        let reserved: u64 = if wide { 7 } else { 3 };
+        if a & reserved != 0 {
+            self.skip_wait(a, name::WAIT_REG_MEM_ADDRESS_RESERVED_BITS);
             return Flow::Next;
         }
         let bytes = if wide { 8 } else { 4 };
@@ -1527,3 +1890,7 @@ impl Reader {
 
 /// The opcodes whose effects live here (documentation of what `Reader::packet` hands over).
 pub const EFFECT_OPS: [u32; 6] = [op::WRITE_DATA, op::COPY_DATA, op::DMA_DATA, op::RELEASE_MEM, op::WAIT_REG_MEM, op::WAIT_REG_MEM64];
+
+#[cfg(test)]
+#[path = "cpunote_tests.rs"]
+mod cpunote_tests;

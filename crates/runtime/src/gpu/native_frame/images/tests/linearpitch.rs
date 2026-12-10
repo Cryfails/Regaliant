@@ -1,9 +1,9 @@
 //! The row pitch of a linear 2D T# (`linearpitch`): the game's own descriptor, every value of DEPTH and PITCH_MSB, every element
 //! size, and the cases that must change nothing.
 
-use crate::gpu::native_frame::detile::{NativeLayout, Refusal};
+use crate::gpu::native_frame::detile::{self, NativeLayout, Refusal, SurfaceDesc};
 use crate::gpu::native_frame::images::*;
-use super::name::UNALIGNED;
+use super::name::{BC_UNALIGNED, UNALIGNED};
 use super::PITCH_MSB;
 
 /// The game's linear .ctxr T# (R32_FLOAT 1024x1024, mode 0, DEPTH 0, PITCH_MSB 0; the file's own dwords 1 to 7, with a base in w0).
@@ -158,14 +158,152 @@ fn a_linear_array_cube_or_volume_gets_no_pitch_and_refuses_by_name() {
     }
 }
 
+/// The gfx10 FORMAT codes of BC1 to BC7 (`rdna::format`): the block bytes of each are what `format_elem` gives.
+const BC_FORMATS: [u32; 14] = [169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182];
+
+fn block_bytes(fmt: u32) -> u32 {
+    1 << detile::format_elem(fmt as u16).unwrap().0
+}
+
 #[test]
-fn a_linear_block_format_is_not_covered_and_keeps_its_refusal() {
-    for fmt in [169u32, 170, 172, 174] {
-        for w4 in [0, w4_of(2048)] {
-            let Ok(s) = texture_spec(&t_sharp(fmt, (1024, 64), 0, 9, w4, 0)) else { continue };
-            assert_eq!(s.desc.linear_pitch, None, "format {fmt}");
-            assert_eq!(s.layout.unwrap_err().name(), "detile_linear_pitch_missing", "format {fmt}");
+fn a_linear_block_format_has_its_natural_pitch_in_blocks() {
+    // BC1 and BC4 are 8 bytes a block (256 / 8 = 32 blocks), the others 16 (16 blocks). 100x60 is 25x15 blocks: both round to 32.
+    for (fmt, bytes) in [(169u32, 8u32), (170, 8), (175, 8), (171, 16), (173, 16), (177, 16), (179, 16), (181, 16), (182, 16)] {
+        assert_eq!(block_bytes(fmt), bytes, "format {fmt}");
+    }
+    for fmt in [169u32, 181] {
+        let s = texture_spec(&t_sharp(fmt, (100, 60), 0, 9, 0, 0)).unwrap();
+        assert_eq!(s.desc.linear_pitch, Some(32), "format {fmt}");
+        let l = s.layout.as_ref().unwrap();
+        assert_eq!((l.mips[0].pitch, l.mips[0].width, l.mips[0].height), (32, 25, 15));
+        assert_eq!((l.mips[0].texel_w, l.mips[0].texel_h), (100, 60));
+        assert_eq!(l.slice_size, 32 * 15 * u64::from(block_bytes(fmt)));
+        assert_eq!(texture_bytes(&t_sharp(fmt, (100, 60), 0, 9, 0, 0)).unwrap().len, l.slice_size);
+    }
+    // 60 texels is 15 blocks: 16 for a 16-byte block, 32 for an 8-byte one. 64 texels is 16 blocks exactly.
+    assert_eq!(texture_spec(&t_sharp(181, (60, 60), 0, 9, 0, 0)).unwrap().desc.linear_pitch, Some(16));
+    assert_eq!(texture_spec(&t_sharp(169, (60, 60), 0, 9, 0, 0)).unwrap().desc.linear_pitch, Some(32));
+    assert_eq!(texture_spec(&t_sharp(181, (64, 64), 0, 9, 0, 0)).unwrap().desc.linear_pitch, Some(16));
+    for fmt in BC_FORMATS {
+        let align = 256 / block_bytes(fmt);
+        for w in [1u32, 2, 3, 4, 5, 60, 64, 65, 100, 127, 128, 129, 256, 1000, 4096, 16384] {
+            let s = texture_spec(&t_sharp(fmt, (w, 9), 0, 9, 0, 0)).unwrap();
+            let want = w.div_ceil(4).next_multiple_of(align);
+            assert_eq!(s.desc.linear_pitch, Some(want), "format {fmt} width {w}");
+            let l = s.layout.as_ref().unwrap();
+            assert_eq!((l.mips[0].pitch, l.mips[0].width, l.slice_size), (want, w.div_ceil(4), u64::from(want) * 3 * u64::from(block_bytes(fmt))), "format {fmt} width {w}");
         }
+    }
+}
+
+#[test]
+fn a_custom_block_pitch_is_a_texel_count() {
+    // 256 texels: 64 blocks (BC1: 512 bytes, BC7: 1024 bytes, both multiples of 256).
+    for (fmt, texels, blocks) in [(169u32, 256u32, 64u32), (181, 256, 64), (181, 64, 16), (169, 128, 32), (181, 8448, 2112), (169, 16384, 4096)] {
+        let words = t_sharp(fmt, (texels.min(200), 40), 0, 9, w4_of(texels), 0);
+        assert_eq!(unread_field(&words), None, "pitch {texels}");
+        let s = texture_spec(&words).unwrap();
+        assert_eq!(s.desc.linear_pitch, Some(blocks), "format {fmt} texels {texels}");
+        let l = s.layout.as_ref().unwrap();
+        assert_eq!((l.mips[0].pitch, l.slice_size), (blocks, u64::from(blocks) * 10 * u64::from(block_bytes(fmt))));
+        assert!(crate::gpu::native_frame::images::linear_bc_custom_pitch(&s.t), "the census row counts it");
+    }
+}
+
+/// Every one of the 16384 values of DEPTH and PITCH_MSB, for every block format, against the rule.
+#[test]
+fn every_value_of_depth_and_pitch_msb_of_a_block_format_is_natural_taken_short_or_unaligned() {
+    for fmt in BC_FORMATS {
+        let (w, bytes) = (1000u32, block_bytes(fmt));
+        for code in 0..=0x3fffu32 {
+            let words = t_sharp(fmt, (w, 8), 0, 9, code, 0);
+            assert_eq!(unread_field(&words), None, "code {code:#x}");
+            let r = texture_spec(&words);
+            if code == 0 {
+                assert_eq!(r.unwrap().desc.linear_pitch, Some(250u32.next_multiple_of(256 / bytes)));
+                continue;
+            }
+            let texels = code + 1;
+            if texels < w {
+                let s = r.unwrap();
+                assert_eq!(s.desc.linear_pitch, Some(texels / 4), "format {fmt} code {code:#x}");
+                assert_eq!(s.layout.unwrap_err(), Refusal::LinearPitchShort, "format {fmt} code {code:#x}");
+            } else if texels % 4 != 0 || ((texels / 4) * bytes) % 256 != 0 {
+                assert_eq!(r.unwrap_err(), BC_UNALIGNED, "format {fmt} code {code:#x}");
+            } else {
+                let s = r.unwrap();
+                assert_eq!(s.desc.linear_pitch, Some(texels / 4), "format {fmt} code {code:#x}");
+                assert_eq!(s.layout.unwrap().mips[0].pitch, texels / 4);
+            }
+        }
+    }
+    assert_eq!(BC_UNALIGNED, "texture_linear_bc_pitch_unaligned");
+}
+
+#[test]
+fn a_block_pitch_that_is_not_a_whole_number_of_blocks_or_of_256_bytes_refuses() {
+    // 258 and 260 texels: 258 is no multiple of 4; 260 is 65 blocks, 520 bytes of BC1 (not a multiple of 256).
+    assert_eq!(texture_spec(&t_sharp(169, (200, 40), 0, 9, w4_of(258), 0)).unwrap_err(), BC_UNALIGNED);
+    assert_eq!(texture_spec(&t_sharp(181, (200, 40), 0, 9, w4_of(258), 0)).unwrap_err(), BC_UNALIGNED);
+    assert_eq!(texture_spec(&t_sharp(169, (200, 40), 0, 9, w4_of(260), 0)).unwrap_err(), BC_UNALIGNED);
+    // 64 texels: 16 blocks of 8 bytes is 128 bytes (refused for BC1), 256 bytes of BC7 (taken).
+    assert_eq!(texture_spec(&t_sharp(169, (60, 40), 0, 9, w4_of(64), 0)).unwrap_err(), BC_UNALIGNED);
+    assert_eq!(texture_spec(&t_sharp(181, (60, 40), 0, 9, w4_of(64), 0)).unwrap().desc.linear_pitch, Some(16));
+    // Below the width in texels: the layout names it.
+    let s = texture_spec(&t_sharp(181, (1024, 64), 0, 9, w4_of(512), 0)).unwrap();
+    assert_eq!(s.desc.linear_pitch, Some(128));
+    assert_eq!(s.layout.unwrap_err(), Refusal::LinearPitchShort);
+    // More than one level: the layout names it, as for a plain format.
+    let s = texture_spec(&t_sharp(169, (256, 256), 0, 9, 0, 3)).unwrap();
+    assert_eq!(s.layout.unwrap_err(), Refusal::LinearLevels);
+}
+
+#[test]
+fn a_linear_block_array_cube_or_volume_gets_no_pitch() {
+    let array = t_sharp(169, (256, 256), 0, 13, 3, 0);
+    let s = texture_spec(&array).unwrap();
+    assert_eq!((s.dim, s.desc.linear_pitch), (Dim::D2Array, None));
+    assert_eq!(s.layout.unwrap_err().name(), "detile_linear_pitch_missing");
+    assert!(!crate::gpu::native_frame::images::linear_bc_custom_pitch(&s.t), "an array is no 2D T#: no census row");
+}
+
+/// The block bytes of a linear BC1 surface of 100x60 texels, as the game lays them (rows of 32 blocks), come out as the source blocks.
+#[test]
+fn a_linear_block_surface_detiles_to_its_source_blocks() {
+    for (fmt, w4) in [(169u32, 0u32), (169, w4_of(256)), (181, 0), (181, w4_of(256))] {
+        let bytes = block_bytes(fmt) as usize;
+        let s = texture_spec(&t_sharp(fmt, (100, 60), 0, 9, w4, 0)).unwrap();
+        let l = s.layout.as_ref().unwrap();
+        let pitch = l.mips[0].pitch as usize;
+        let blocks = noise(25 * 15 * bytes);
+        let mut mem = vec![0u8; l.size(1) as usize];
+        l.tile_mip(&blocks, 0, 0, &mut mem).unwrap();
+        // Block row 3 lies `pitch` blocks after row 2, and the padding after 25 blocks stays empty.
+        assert_eq!(&mem[3 * pitch * bytes..(3 * pitch + 25) * bytes], &blocks[3 * 25 * bytes..4 * 25 * bytes]);
+        assert!(mem[25 * bytes..pitch * bytes].iter().all(|&b| b == 0));
+        assert_eq!(l.detile_mip(&mem, 0, 0), blocks, "format {fmt} pitch {pitch}");
+    }
+}
+
+/// Must change nothing: an uncompressed linear T# keeps its pitch in texels, a tiled block T# takes no pitch and keeps its layout, and the census
+/// row does not count either.
+#[test]
+fn uncompressed_linear_and_tiled_block_t_sharps_are_unchanged() {
+    for (fmt, log2) in FORMATS {
+        let s = texture_spec(&t_sharp(fmt, (100, 60), 0, 9, 0, 0)).unwrap();
+        assert_eq!(s.desc.linear_pitch, Some(100u32.next_multiple_of(256 >> log2)), "format {fmt}");
+        assert!(!crate::gpu::native_frame::images::linear_bc_custom_pitch(&s.t));
+        let s = texture_spec(&t_sharp(fmt, (1000, 3), 0, 9, w4_of(1024), 0)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!crate::gpu::native_frame::images::linear_bc_custom_pitch(&s.t), "a custom pitch of a plain format is not the BC row");
+    }
+    assert_eq!(texture_spec(&t_sharp(22, (100, 60), 0, 9, w4_of(1000), 0)).unwrap_err(), UNALIGNED, "plain: texels times 4 bytes must be 256");
+    for sw in [1u32, 5, 9, 24, 27] {
+        let w = t_sharp(169, (64, 32), sw, 9, 0x123, 0);
+        let s = texture_spec(&w).unwrap();
+        assert_eq!(s.desc.linear_pitch, None, "mode {sw}");
+        assert!(!crate::gpu::native_frame::images::linear_bc_custom_pitch(&s.t));
+        let same = NativeLayout::for_game(&SurfaceDesc { linear_pitch: None, ..s.desc }).unwrap();
+        assert_eq!(s.layout.unwrap().slice_size, same.slice_size);
     }
 }
 

@@ -7,8 +7,8 @@
 //! entry served silently, so no whole entry is ever reused.
 //!
 //! The key is the whole input of `vkCreateShadersEXT`, compared byte for byte, never by hash alone. Each build writes, for each stage,
-//! a `.dri` file (magic `DSA7D001`, then the fields below, sealed): the driver (`Identity::key_text` and the fields beside it), the
-//! device as created (`Ctx::device_digest`: extensions, features, application info), and the create info of the stage (stage,
+//! a `.dri` file (magic `DSA7D002`, then the fields below, sealed): Vulkan compatibility and translation modes
+//! (`Identity::key_text`), the enabled extensions and features, and the create info of the stage (stage,
 //! next stage, flags, code type, entry point name, required subgroup size, every set layout's create info in full, the push
 //! constant ranges, the specialization info, which is none). Compute programs also write their SPIR-V as `.spv` (graphics entries
 //! have one). A hit needs the old `.dri` bytes equal to the fresh ones and the old `.spv` bytes equal to the fresh SPIR-V, and
@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const MAGIC: &[u8; 8] = b"DSA7D001";
+const MAGIC: &[u8; 8] = b"DSA7D002";
 
 /// One set layout's create info: its flags, then each binding as (binding, descriptor type, count, stage flags, binding flags).
 /// The binding flags are `Some` when the layout's create info chains `VkDescriptorSetLayoutBindingFlagsCreateInfo`.
@@ -62,26 +62,23 @@ pub(super) struct StageInput<'a> {
     pub push: &'a [vk::PushConstantRange],
 }
 
-/// The driver and device part of every key, made once per process: `None` when the device cannot be stated (no digest, or the
-/// driver's card and binary ids read zero), so no key proves anything and nothing is written or reused.
+/// The compatibility and features shared by every stage, built once per process.
 fn prefix(c: &runtime_vk::Ctx) -> Option<&'static [u8]> {
     static PREFIX: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     PREFIX.get_or_init(|| {
-        let digest = c.device_digest.as_deref()?;
-        let id = Identity::query(c);
-        let key = id.key_text()?;
-        let mut out = Vec::new();
-        put_bytes(&mut out, key.as_bytes());
-        put_bytes(&mut out, id.driver_info.as_bytes());
-        out.extend_from_slice(&[u8::from(id.max_reconvergence), u8::from(id.nan_preserve)]);
-        put_u32(&mut out, id.nan_preserve_widths);
-        put_u32(&mut out, id.float_controls);
-        put_bytes(&mut out, digest);
-        Some(out)
+        compatibility_prefix(&Identity::query(c).ok()?, c.device_digest.as_deref()?)
     }).as_deref()
 }
 
-/// The `.dri` bytes of a stage: the canonical form of everything the driver is given. None when the device cannot be stated.
+pub(super) fn compatibility_prefix(id: &Identity, enabled: &[u8]) -> Option<Vec<u8>> {
+    let key = id.key_text()?;
+    let mut out = Vec::new();
+    put_bytes(&mut out, key.as_bytes());
+    put_bytes(&mut out, enabled);
+    Some(out)
+}
+
+/// The `.dri` bytes of a stage: the canonical form of everything the driver is given.
 pub(super) fn dri(c: &runtime_vk::Ctx, input: &StageInput<'_>) -> Option<Vec<u8>> {
     Some(encode(prefix(c)?, input))
 }
@@ -92,8 +89,8 @@ fn encode(prefix: &[u8], input: &StageInput<'_>) -> Vec<u8> {
     out.extend_from_slice(prefix);
     put_u32(&mut out, input.stage);
     put_u32(&mut out, input.next_stage);
-    // VkShaderCreateInfoEXT::flags (REQUIRE_FULL_SUBGROUPS is the one this port sets), codeType, pName.
-    put_u32(&mut out, if input.full { vk::ShaderCreateFlagsEXT::REQUIRE_FULL_SUBGROUPS.as_raw() } else { 0 });
+    // VkShaderCreateInfoEXT::flags (REQUIRE_FULL_SUBGROUPS, and DISPATCH_BASE on a compute stage: `shaders::create_flags`), codeType, pName.
+    put_u32(&mut out, super::super::shaders::create_flags(vk::ShaderStageFlags::from_raw(input.stage), input.full).as_raw());
     put_u32(&mut out, vk::ShaderCodeTypeEXT::SPIRV.as_raw() as u32);
     put_bytes(&mut out, b"main");
     // VkPipelineShaderStageRequiredSubgroupSizeCreateInfo, chained when a size is required.
@@ -334,6 +331,63 @@ mod tests {
         // An old `.dri` whose bytes differ from the one the index was made from (changed since).
         std::fs::write(bin.with_extension("dri"), b"other").unwrap();
         assert!(source.payload(&dri, &spirv).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An entry of a store: `<driver>/<translator>/entries/<K>/` with the stage's `.dri`, `.spv`, `.bin` and the program record file
+    /// `record.a7p` holding `record` (made-up bytes: this reader never opens it).
+    fn store_entry(root: &Path, driver: &str, translator: &str, key: &str, dri: &[u8], spirv: &[u8], payload: &[u8], record: &[u8]) {
+        let dir = root.join(driver).join(translator).join("entries").join(key);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{key}-vs-1.dri")), dri).unwrap();
+        std::fs::write(dir.join(format!("{key}-vs-1.spv")), spirv).unwrap();
+        std::fs::write(dir.join("record.a7p"), record).unwrap();
+        let header = super::super::BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 7, bindings_hash: 8, subgroup_size: 0, ps_facts: Default::default() };
+        use super::super::{kinds, recipe::{RecipeOp, RecipeRow}};
+        let rows = [
+            RecipeRow { op: RecipeOp::Stage, flags: 1, a: 0, b: 0, c: 38 },
+            RecipeRow { op: RecipeOp::Sgpr, flags: 0, a: 0, b: u32::MAX, c: 32 },
+            RecipeRow { op: RecipeOp::Stores, flags: 0, a: 0, b: 1, c: kinds::VERSION },
+        ];
+        super::super::write_binary(&dir.join(format!("{key}-vs-1.bin")), "identity", header, 0xaa, &rows, payload).unwrap();
+    }
+
+    /// `--reuse-from` of a store whose records hold the words of an earlier token (`s1`): the reuse key is the driver's whole input (the `.dri`
+    /// bytes, the SPIR-V bytes), no spec words and no stage id, and no program record is ever opened, so an old-token store opens (never an
+    /// error, even with a record that does not read), counts only its stage inputs, and gives a binary only for byte-equal input. Must change
+    /// nothing for current data: an entry of the current token beside it hits as before.
+    #[test]
+    fn a_store_with_records_of_an_old_words_token_opens_and_is_reused_only_by_equal_driver_input() {
+        let root = temp("oldtoken");
+        let identity = Identity { uuid: [2; 16], binary_version: 3, pipeline_cache_uuid: [4; 16], modes: 5 };
+        let driver = identity.folder_name();
+        let set = SetShape { flags: 2, bindings: vec![(0, 7, 1, 1, None)] };
+        let (dri_old, dri_new) = (input_bytes(std::slice::from_ref(&set), &[], Some(32), false), input_bytes(&[], &[], None, false));
+        let (spv_old, spv_new) = (vec![3u8; 64], vec![4u8; 64]);
+        let old_record = format!("{} v 12 0 0 0 0 0 0 0", "s1");
+        let new_record = format!("{} v 12 0 0 0 0 0 0 0", rdna::translate::WORDS_TOKEN);
+        // An old translator's entry (records written with the earlier token, one of them torn), and a current one.
+        store_entry(&root, &driver, "DSA7B005-0000000000000001", "00000000000000a1", &dri_old, &spv_old, &[1, 1, 1], old_record.as_bytes());
+        store_entry(&root, &driver, "DSA7B005-0000000000000002", "00000000000000a2", &dri_new, &spv_new, &[2, 2, 2], new_record.as_bytes());
+        store_entry(&root, &driver, "DSA7B005-0000000000000001", "00000000000000a3", &input_bytes(&[], &[], Some(16), true), &[8u8; 8], &[3], &old_record.as_bytes()[..5]);
+        let source = Source::open(&root, &identity, false).expect("a store of an old words token opens");
+        assert_eq!((source.stages, source.whole), (3, false));
+        // Each entry gives its binary for its own byte-equal input, whatever token its record has.
+        assert_eq!(source.payload(&dri_old, &spv_old).as_deref(), Some(&[1u8, 1, 1][..]));
+        assert_eq!(source.payload(&dri_new, &spv_new).as_deref(), Some(&[2u8, 2, 2][..]));
+        // An input no old entry made (another SPIR-V, another create info) gets nothing from the old store: it compiles.
+        assert!(source.payload(&dri_old, &spv_new).is_none());
+        assert!(source.payload(&input_bytes(&[], &[], Some(64), false), &spv_old).is_none());
+        // The records are never read: removing them changes nothing.
+        for (translator, key) in [("DSA7B005-0000000000000001", "00000000000000a1"), ("DSA7B005-0000000000000002", "00000000000000a2")] {
+            std::fs::remove_file(root.join(&driver).join(translator).join("entries").join(key).join("record.a7p")).unwrap();
+        }
+        let again = Source::open(&root, &identity, false).unwrap();
+        assert_eq!(again.stages, 3);
+        assert_eq!(again.payload(&dri_old, &spv_old).as_deref(), Some(&[1u8, 1, 1][..]));
+        // Another driver's folder is not this device's: nothing found.
+        let other = Identity { uuid: [2; 16], binary_version: 4, pipeline_cache_uuid: [4; 16], modes: 5 };
+        assert_eq!(Source::open(&root, &other, false).unwrap().stages, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

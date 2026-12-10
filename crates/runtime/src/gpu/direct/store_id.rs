@@ -31,6 +31,21 @@ impl Fnv {
     }
 }
 
+/// The native binary store identity includes declarations the device can accept even when they do not
+/// change translation modes (for example, SampleRateShading). Guest program ids stay device independent.
+pub(super) fn device_key(modes: u64, offer: &crate::gpu::offer::Offer, enabled: &[u8]) -> u64 {
+    let (capabilities, subgroup_operations, subgroup_stages, quad_all_stages) = offer.shader_capability_key();
+    let mut hash = Fnv::new();
+    hash.bytes(b"native shader offer v2");
+    hash.u64(modes);
+    hash.u64(capabilities);
+    hash.u32(subgroup_operations);
+    hash.u32(subgroup_stages);
+    hash.u32(u32::from(quad_all_stages));
+    hash.bytes(enabled);
+    hash.finish()
+}
+
 /// FNV-1a64 over the two u32 little-endian lengths, then the exact header
 /// and code bytes. Read the header before AGC relocates it. Code includes
 /// the entire registered extent, even bytes after the last instruction.
@@ -203,6 +218,8 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 }
 
 const DB_SHADER_CONTROL_PAIR: u32 = 0x203;
+/// PA_CL_VS_OUT_CNTL (0x2881C), as a pair id: (address - 0x28000) / 4.
+const PA_CL_VS_OUT_CNTL_PAIR: u32 = 0x207;
 const SPI_PS_IN_CONTROL_PAIR: u32 = 0x1b6;
 const SPI_BARYC_CNTL_PAIR: u32 = 0x1b8;
 const SPI_PS_INPUT_CNTL_0_PAIR: u32 = 0x191;
@@ -236,8 +253,20 @@ pub(super) fn recorded_shader_control(header: &[u8]) -> Option<u32> {
     unique_register(recorded_pairs(header)?, DB_SHADER_CONTROL_PAIR)
 }
 
+/// The vertex stage's PA_CL_VS_OUT_CNTL as its header records it (the layout of its position exports, `rdna::translate::posexport`);
+/// `None` when the header has no such pair or two.
+pub(super) fn recorded_vs_out(header: &[u8]) -> Option<u32> {
+    unique_register(recorded_pairs(header)?, PA_CL_VS_OUT_CNTL_PAIR)
+}
+
 pub(super) fn recorded_pixel_inputs(header: &[u8]) -> Option<PixelInputs> {
-    pixel_inputs(recorded_pairs(header)?, recorded_shader_control(header)?)
+    recorded_pixel_inputs_with_control(header).map(|(inputs, _)| inputs)
+}
+
+pub(super) fn recorded_pixel_inputs_with_control(header: &[u8]) -> Option<(PixelInputs, u32)> {
+    let pairs = recorded_pairs(header)?;
+    let shader = unique_register(pairs, DB_SHADER_CONTROL_PAIR)?;
+    Some((pixel_inputs(pairs, shader)?, shader))
 }
 
 /// Every interpolator declared by the shader header needs its own CX pair.
@@ -436,6 +465,33 @@ impl StoreId {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_store_device_key_changes_with_capabilities_and_subgroup_permissions() {
+        use crate::gpu::offer::{Offer, Report};
+        use ash::vk;
+
+        let report = Report::everything();
+        let key = |r| super::device_key(31, &Offer::from_report(r), b"enabled");
+        let original = key(report.clone());
+        let changes: &[fn(&mut Report)] = &[
+            |r| r.features.sample_rate_shading = false,
+            |r| r.features.shader_float16 = false,
+            |r| r.features.shader_resource_residency = false,
+            |r| { r.extensions.remove("VK_EXT_fragment_shader_interlock"); },
+            |r| r.limits.subgroup_supported_operations = vk::SubgroupFeatureFlags::BASIC,
+            |r| r.limits.subgroup_supported_stages = vk::ShaderStageFlags::COMPUTE,
+            |r| r.limits.subgroup_quad_operations_in_all_stages = false,
+        ];
+        for change in changes {
+            let mut other = report.clone();
+            change(&mut other);
+            assert_ne!(key(other), original);
+        }
+        let mut same_offer = report;
+        same_offer.name = "other name".into();
+        same_offer.features.independent_blend = false;
+        assert_eq!(key(same_offer), original);
+    }
     use super::*;
 
     #[test]

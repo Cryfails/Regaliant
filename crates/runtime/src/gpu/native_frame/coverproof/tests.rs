@@ -417,7 +417,7 @@ fn eval_follows_the_ops_and_flags_what_it_rounded() {
 
 /// The pixel programs.
 fn pixel(parts: &[Vec<u32>]) -> Result<(), &'static str> {
-    prove_pixel(&insts(parts))
+    prove_pixel(&insts(parts)).map(|_| ())
 }
 
 fn colour() -> Vec<Vec<u32>> {
@@ -471,6 +471,63 @@ fn a_pixel_program_that_can_drop_a_lane_before_an_export_is_refused() {
     // Code after an s_endpgm that is not padding (a branch target beyond the first end keeps the decoder going past it).
     let after = vec![sopp("s_cbranch_execz", 3), vec![ENDPGM], vop1("v_mov_b32", 0, ONE), exp(0, [0, 0, 0, 0]), vec![ENDPGM]];
     assert_eq!(pixel(&after), Err(name::PS_BRANCH));
+}
+
+#[test]
+fn covpairs_color_export_and_write_masks_have_to_cover_every_format_channel() {
+    use super::super::draw;
+    let formats = [vk::Format::R16_SFLOAT, vk::Format::R16G16_SFLOAT, vk::Format::B10G11R11_UFLOAT_PACK32, vk::Format::R16G16B16A16_SFLOAT];
+    for packed in [false, true] {
+        for en in 0..16 {
+            let mut export = exp(0, [0; 4]);
+            export[0] = (export[0] & !0xF) | en | (u32::from(packed) << 10);
+            let proof = prove_pixel(&insts(&[export, vec![ENDPGM]])).unwrap();
+            for (format, &channels) in formats.iter().zip(&[1u8, 3, 7, 15]) {
+                assert_eq!(draw::reads::format_channels(*format), channels);
+                for col in 0..16u8 {
+                    let expected = match (packed, col) {
+                        (false, 1) => 1,
+                        (false, 2) => 3,
+                        (false, 3) => 9,
+                        (false, 9) => 15,
+                        (true, 4..=8) if matches!(en, 3 | 12 | 15) => 15,
+                        _ => 0,
+                    } & en as u8;
+                    for enabled in 0..16 {
+                        assert_eq!(proof.covers_color(0, col, enabled, channels), expected & enabled & channels == channels,
+                            "COMPR={packed} EN={en:#x} COL_FORMAT={col} WRITE_MASK={enabled:#x} {format:?}");
+                        assert!(!proof.covers_color(1, col, enabled, channels), "missing MRT 1 EXP");
+                    }
+                }
+            }
+        }
+    }
+    let mut rg = exp(0, [0; 4]);
+    rg[0] = (rg[0] & !0xF) | 3 | (1 << 10);
+    let mut ba = rg.clone();
+    ba[0] = (ba[0] & !0xF) | 12;
+    assert!(!prove_pixel(&insts(&[rg, ba, vec![ENDPGM]])).unwrap().covers_color(0, 4, 15, 15), "separate EXP instructions are vector stores");
+    let complete = insts(&[exp(0, [0; 4]), vec![ENDPGM]]);
+    assert!(prove_pixel(&complete[..complete.len() - 1]).is_err(), "the export must have a complete instruction walk");
+}
+
+#[test]
+fn covpairs_every_raster_sample_must_be_enabled() {
+    let vs = quad();
+    for count in [1u32, 2, 4, 8, 16, 32, 64] {
+        let mut r = raster();
+        r.samples = vk::SampleCountFlags::from_raw(count);
+        r.sample_mask = [!0, !0];
+        assert_eq!(run(&vs, &USER, 4, &r), Ok((0, 0, 64, 64)));
+        for sample in 0..count {
+            r.sample_mask[(sample / 32) as usize] ^= 1u32 << (sample % 32);
+            assert_eq!(run(&vs, &USER, 4, &r), Err(name::STATE), "sample {sample} of {count}");
+            r.sample_mask = [!0, !0];
+        }
+    }
+    let mut r = raster();
+    r.samples = vk::SampleCountFlags::from_raw(3);
+    assert_eq!(run(&vs, &USER, 4, &r), Err(name::STATE));
 }
 
 // ---------------------------------------------------------------------------------------------

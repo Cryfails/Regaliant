@@ -6,6 +6,7 @@ use super::part::{DsFacts, RasterFacts, Seven};
 use super::shaders::GraphicsShaders;
 use crate::gpu::vk::defer::{self, ShaderState};
 use ash::vk;
+use crate::gpu::native_frame::msaa::{self, Locations};
 
 /// Floating-point values are compared by their recorded bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -66,8 +67,16 @@ pub(crate) const RESTART_LIST_UNOFFERED: &str = "primitive_restart_list_unoffere
 /// A point of another size than one pixel, on a device without `largePoints` (named device fallback).
 pub(crate) const POINT_SIZE_UNOFFERED: &str = "point_size_unoffered";
 
+/// A vertex-sourced point (PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE) whose clamp, PA_SU_POINT_MINMAX, is narrower than the device's own `pointSizeRange`:
+/// Vulkan clamps the written size to that range alone (named refusal).
+pub(crate) const POINT_SIZE_VERTEX_LIMITS: &str = "point_size_vertex_limits_narrower";
+
 /// The point size of one pixel in PA_SU_POINT_SIZE's unit (12.4 fixed point of the half size: 8 is a half size of 0.5, a size of 1.0).
 pub(crate) const POINT_SIZE_ONE: u16 = 8;
+/// `State::point_size` of a draw whose points take the size the vertex stage's own program exports (PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE, bit 16;
+/// `rdna::translate::posexport`): the size is the program's value, data the draw cannot read, so it is not one pixel (needs `largePoints`), and
+/// no size of the registers applies (the raster rules refuse the size zero, so the value is free as a marker).
+pub(crate) const POINT_SIZE_VERTEX: u16 = 0;
 
 /// `offset * 2^k` exactly, or none when the result is not that value in an f32 (overflow, or bits lost in the denormal range).
 fn scaled(offset: u32, k: i32) -> Option<u32> {
@@ -111,6 +120,11 @@ impl BiasUnit {
 pub(crate) struct State {
     pub viewport: Viewport,
     pub scissor: vk::Rect2D,
+    /// Viewports 1 and up with their scissors, for a draw whose vertex stage writes `ViewportIndex` (the console's sixteen viewports,
+    /// `drawstate::vs_out_viewports`); empty for every other draw: one viewport and one scissor, set as they always were. The viewport count
+    /// of the draw is `1 + extra.len()` (Vulkan: `vkCmdSetViewportWithCount` and `vkCmdSetScissorWithCount` with equal counts; more than one
+    /// needs `multiViewport`, which the caller checked).
+    pub extra: Vec<(Viewport, vk::Rect2D)>,
     pub topology: vk::PrimitiveTopology,
     pub primitive_restart: bool,
     pub rasterizer_discard: bool,
@@ -126,7 +140,14 @@ pub(crate) struct State {
     /// The size of a point (PA_SU_POINT_SIZE after PA_SU_POINT_MINMAX, 12.4 fixed point of the half size: 8 is one pixel), for the draws that
     /// rasterize points (a point list, the point polygon mode); 8 for any other. The vertex stage writes it to `PointSize` (the draw's own
     /// control dword, `rdna::translate::Spec::clip_planes`).
+    ///
+    /// `POINT_SIZE_VERTEX` when the vertex stage's program exports the size (its export is the one `PointSize` write of the stage; the draw's
+    /// control dword is then not read for the size).
     pub point_size: u16,
+    /// PA_SU_POINT_MINMAX's (MIN_SIZE, MAX_SIZE) of a draw whose size is the vertex stage's (`POINT_SIZE_VERTEX`): the hardware clamps the program's
+    /// size to them (same 12.4 unit); Vulkan clamps it to `pointSizeRange` only, which is the same result where the pair covers that range
+    /// (`validate`). Unused for any other draw.
+    pub point_limits: (u16, u16),
     pub depth_test: bool,
     pub depth_write: bool,
     pub depth_compare: vk::CompareOp,
@@ -138,12 +159,20 @@ pub(crate) struct State {
     pub clip_negative_one: bool,
     /// The provoking vertex of a primitive is its last (PA_SU_SC_MODE_CNTL.PROVOKING_VTX_LAST), not its first.
     pub provoking_last: bool,
+    /// The line rasterization mode (VK_EXT_line_rasterization; `DEFAULT` for a draw that does not rasterize lines and for the console's
+    /// plain line state), set dynamically where the device offers the extension's dynamic state.
+    pub line_mode: vk::LineRasterizationModeEXT,
     /// The depth clamp range when it is not the viewport's (PA_SC_VPORT_ZMIN_0 and ZMAX_0 as f32 bits).
     pub clamp_range: Option<[u32; 2]>,
     pub stencil_test: bool,
     /// Front, then back.
     pub stencil: [StencilFace; 2],
     pub samples: vk::SampleCountFlags,
+    /// Where the samples are (VK_EXT_sample_locations when not `Standard`, `msaa::Locations`). `Standard` for every one-sample draw.
+    pub sample_locations: Locations,
+    /// A depth or stencil plane is attached to the rendering this draw is in (the device's framebuffer sample counts differ for colour and
+    /// depth: `validate`). False for the old core's states, which are one sample.
+    pub depth_attached: bool,
     pub sample_mask: [vk::SampleMask; 2],
     pub alpha_to_coverage: bool,
     pub alpha_to_one: bool,
@@ -161,8 +190,10 @@ pub(crate) struct StateCalls {
 }
 
 pub(super) enum Command {
-    Viewports(Viewport),
-    Scissors(vk::Rect2D),
+    /// Viewport 0, then viewports 1 and up (`State::extra`).
+    Viewports(Viewport, Vec<Viewport>),
+    /// Scissor 0, then scissors 1 and up.
+    Scissors(vk::Rect2D, Vec<vk::Rect2D>),
     Topology(vk::PrimitiveTopology),
     PrimitiveRestart(bool),
     RasterizerDiscard(bool),
@@ -206,16 +237,16 @@ impl State {
             }
         }));
         Self {
-            viewport: Viewport(state.viewport), scissor: state.scissor, topology: state.topology,
+            viewport: Viewport(state.viewport), scissor: state.scissor, extra: Vec::new(), topology: state.topology,
             primitive_restart: fixed.primitive_restart, rasterizer_discard: fixed.rasterizer_discard,
             polygon_mode: fixed.polygon_mode, cull: run.cull, front: run.front,
             line_width: state.line_width, depth_bias_enable: state.depth_bias_enable, depth_bias: state.depth_bias,
-            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE,
+            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX),
             depth_test: state.depth_test, depth_write: state.depth_write, depth_compare: state.depth_compare,
             depth_bounds_test: fixed.depth_bounds_test, depth_bounds: state.depth_bounds,
-            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, clamp_range: None,
+            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None,
             stencil_test: state.stencil_test, stencil: state.stencil,
-            samples: state.samples, sample_mask: fixed.sample_mask,
+            samples: state.samples, sample_locations: Locations::Standard, depth_attached: false, sample_mask: fixed.sample_mask,
             alpha_to_coverage: fixed.alpha_to_coverage, alpha_to_one: fixed.alpha_to_one,
             colors, color_count: state.color_count, blend_constants: state.blend_constants,
             logic_enable: fixed.logic_op_enable, logic_op: state.logic_op,
@@ -231,23 +262,42 @@ impl State {
         depth_clamp: bool, seven: &Seven, emission: RasterEmission,
     ) -> Self {
         Self {
-            viewport: Viewport(viewport), scissor, topology,
+            viewport: Viewport(viewport), scissor, extra: Vec::new(), topology,
             primitive_restart: raster.restart, rasterizer_discard: emission.discard,
             polygon_mode: emission.polygon, cull: raster.cull, front: raster.front,
             line_width: emission.line_width, depth_bias_enable: raster.bias_on, depth_bias: raster.bias.unwrap_or([0; 3]),
-            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE,
+            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX),
             depth_test: ds.z_test, depth_write: ds.z_write, depth_compare: raster.zop,
             depth_bounds_test: seven.depth_bounds_test, depth_bounds: seven.depth_bounds,
-            depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, clamp_range: None,
+            depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None,
             stencil_test: ds.s_test,
             stencil: raster.stencil.map(|face| StencilFace {
                 ops: face.ops, compare_mask: face.compare_mask, write_mask: face.write_mask, reference: face.reference,
             }),
-            samples: emission.samples, sample_mask: seven.sample_mask,
+            samples: emission.samples, sample_locations: Locations::Standard, depth_attached: false, sample_mask: seven.sample_mask,
             alpha_to_coverage: seven.alpha_to_coverage, alpha_to_one: seven.alpha_to_one,
             colors: [BlendSlot::default(); 8], color_count: 0, blend_constants: None,
             logic_enable: seven.logic_enable, logic_op: seven.logic_op,
         }
+    }
+
+    /// Whether no scissor of the draw has a pixel: viewport 0's and every other viewport's are empty (the draw draws nothing).
+    pub(in crate::gpu) fn scissors_empty(&self) -> bool {
+        let empty = |r: &vk::Rect2D| r.extent.width == 0 || r.extent.height == 0;
+        empty(&self.scissor) && self.extra.iter().all(|e| empty(&e.1))
+    }
+
+    /// The pixel rectangle of every non-empty scissor of the draw together (x0, y0, x1, y1, the far edges outside): viewport 0's scissor
+    /// alone for a draw with one viewport, the bounding box of them all for one with a viewport index. Empty (x1 <= x0) when all are.
+    pub(in crate::gpu) fn scissor_bounds(&self) -> (i64, i64, i64, i64) {
+        let rect = |r: &vk::Rect2D| {
+            let (x0, y0) = (i64::from(r.offset.x.max(0)), i64::from(r.offset.y.max(0)));
+            (x0, y0, x0 + i64::from(r.extent.width), y0 + i64::from(r.extent.height))
+        };
+        let first = rect(&self.scissor);
+        self.extra.iter().map(|e| rect(&e.1)).filter(|r| r.2 > r.0 && r.3 > r.1).fold(first, |a, r| {
+            if a.2 <= a.0 || a.3 <= a.1 { r } else { (a.0.min(r.0), a.1.min(r.1), a.2.max(r.2), a.3.max(r.3)) }
+        })
     }
 
     /// Both stencil faces as plain values (ops, compare mask, write mask, reference), for code outside `direct`, where
@@ -260,28 +310,36 @@ impl State {
     /// any part of a draw. The caller validates attachments and other Vulkan
     /// limits when preparing the draw.
     pub(in crate::gpu) fn validate(&self, caps: Capabilities, shader: GraphicsShaders) -> Result<(), &'static str> {
-        let vp = self.viewport.0.map(f32::from_bits);
-        if !vp.iter().all(|v| v.is_finite()) || vp[2] <= 0.0 || vp[3] == 0.0
-        {
-            return Err("dynamic.state.viewport");
-        }
+        // The device's own limits (`offer::Offer`, read once at device creation; per draw: a few compares). Vulkan's valid usage of
+        // vkCmdSetViewport: the size within maxViewportDimensions, the corners within viewportBoundsRange.
+        let offer = crate::gpu::offer::current();
         // Valid usage of vkCmdSetViewport and vkCmdSetDepthBounds: the depth ranges are within [0, 1] unless
         // VK_EXT_depth_range_unrestricted is enabled.
         let unit = |v: f32| (0.0..=1.0).contains(&v);
-        if !caps.depth_range_unrestricted {
-            if !unit(vp[4]) || !unit(vp[5]) {
+        let fits = |offset: i32, size: u32| offset >= 0 && i64::from(offset) + i64::from(size) <= i64::from(i32::MAX);
+        // Each viewport with its scissor: the draw's own, then the others of a draw that writes a viewport index.
+        for (viewport, scissor) in std::iter::once((&self.viewport, &self.scissor)).chain(self.extra.iter().map(|(v, s)| (v, s))) {
+            let vp = viewport.0.map(f32::from_bits);
+            if !vp.iter().all(|v| v.is_finite()) || vp[2] <= 0.0 || vp[3] == 0.0 {
                 return Err("dynamic.state.viewport");
             }
+            if let Some(name) = offer.and_then(|o| o.viewport_refusal([vp[0], vp[1], vp[2], vp[3]])) {
+                return Err(name);
+            }
+            if !caps.depth_range_unrestricted && (!unit(vp[4]) || !unit(vp[5])) {
+                return Err("dynamic.state.viewport");
+            }
+            if !fits(scissor.offset.x, scissor.extent.width) || !fits(scissor.offset.y, scissor.extent.height) {
+                return Err("dynamic.state.scissor");
+            }
+        }
+        if !caps.depth_range_unrestricted {
             if self.depth_bounds_test && !self.depth_bounds.iter().all(|&b| unit(f32::from_bits(b))) {
                 return Err("dynamic.state.depth_bounds");
             }
             if self.clamp_range.is_some_and(|r| !r.iter().all(|&b| unit(f32::from_bits(b)))) {
                 return Err("dynamic.state.depth_clamp_range");
             }
-        }
-        let fits = |offset: i32, size: u32| offset >= 0 && i64::from(offset) + i64::from(size) <= i64::from(i32::MAX);
-        if !fits(self.scissor.offset.x, self.scissor.extent.width) || !fits(self.scissor.offset.y, self.scissor.extent.height) {
-            return Err("dynamic.state.scissor");
         }
         let line_width = f32::from_bits(self.line_width);
         if !line_width.is_finite() || line_width <= 0.0 {
@@ -309,8 +367,32 @@ impl State {
         if self.point_size != POINT_SIZE_ONE && !caps.large_points {
             return Err(POINT_SIZE_UNOFFERED);
         }
+        // A size the program writes is clamped by the hardware to PA_SU_POINT_MINMAX (12.4 fixed point of the half size: pixels = value / 8) and by
+        // Vulkan to pointSizeRange (VkPhysicalDeviceLimits: "the range [minimum,maximum] of supported sizes for points"): the same where the pair
+        // covers the range.
+        if self.point_size == POINT_SIZE_VERTEX {
+            let (min, max) = (f32::from(self.point_limits.0) / 8.0, f32::from(self.point_limits.1) / 8.0);
+            if min > caps.point_size_range[0] || max < caps.point_size_range[1] {
+                return Err(POINT_SIZE_VERTEX_LIMITS);
+            }
+        }
         if self.samples.as_raw().count_ones() != 1 || self.samples.as_raw() > 64 {
             return Err("sample_count");
+        }
+        // A count the device offers for no attachment of the draw (`framebufferColorSampleCounts`, `framebufferDepthSampleCounts`,
+        // `framebufferNoAttachmentsSampleCounts`, each for the attachments the draw has: a stricter test than the union of the colour and depth lists) is
+        // refused `sample_count_not_offered` from the capability table, which also checks the sample locations; one sample is always offered.
+        if self.samples != vk::SampleCountFlags::TYPE_1 {
+            self.validate_samples(caps)?;
+        }
+        // Without independentBlend every attachment's blend state is the same (Vulkan valid usage of the colour blend state); the
+        // holes between attachments are the default slot and are not attachments.
+        if let Some(o) = offer {
+            let mut real = self.colors.iter().take(self.color_count.into()).filter(|c| **c != BlendSlot::default());
+            let differ = real.next().is_some_and(|first| real.any(|c| c != first));
+            if let Some(name) = o.blend_state_refusal(differ) {
+                return Err(name);
+            }
         }
         if (!caps.depth_bounds && self.depth_bounds_test)
             || (!caps.depth_clamp && self.depth_clamp)
@@ -325,10 +407,56 @@ impl State {
         {
             return Err("state_feature_disabled");
         }
+        // The line rasterization modes the device offers (`VK_EXT_line_rasterization`: `bresenhamLines`, `rectangularLines`, each with
+        // the dynamic mode state): a mode it does not offer is a named stop; `DEFAULT` is always valid.
+        if (self.line_mode == vk::LineRasterizationModeEXT::BRESENHAM && !caps.line_bresenham)
+            || (self.line_mode == vk::LineRasterizationModeEXT::RECTANGULAR && !caps.line_rectangular)
+        {
+            return Err("line_rasterization_mode_unavailable");
+        }
         if shader.vertex == vk::ShaderEXT::null() || (!caps.geometry_shader && shader.geometry != vk::ShaderEXT::null()) {
             return Err("shader_stage_unavailable");
         }
         Ok(())
+    }
+
+    /// What a multisampled draw asks of the device, each from the device's own report (`Capabilities`, never a card name). Vulkan: the
+    /// rasterization sample count of a draw with attachments is the attachments' and one the device lists for the framebuffer
+    /// (`framebufferColorSampleCounts`, `framebufferDepthSampleCounts` and `framebufferStencilSampleCounts`; with none,
+    /// `framebufferNoAttachmentsSampleCounts`); custom sample locations need VK_EXT_sample_locations with the count in
+    /// the device's sample location report. Fixed standard positions require `standardSampleLocations`.
+    fn validate_samples(&self, caps: Capabilities) -> Result<(), &'static str> {
+        let n = self.samples;
+        let has = |c: vk::SampleCountFlags| c.contains(n);
+        let counts_ok = if self.color_count == 0 && !self.depth_attached {
+            has(caps.no_attachment_sample_counts)
+        } else {
+            (self.color_count == 0 || has(caps.color_sample_counts)) && (!self.depth_attached || has(caps.depth_sample_counts))
+        };
+        if !counts_ok {
+            return Err("sample_count_not_offered");
+        }
+        if self.sample_locations == Locations::Standard && caps.standard_sample_locations {
+            return Ok(());
+        }
+        let why = match self.sample_locations {
+            Locations::Standard => "standard_sample_locations_not_offered",
+            Locations::Custom { .. } => "sample_locations_not_offered",
+        };
+        // VUID-vkCmdSetSampleLocationsEXT-variableSampleLocations-01530 requires a matching
+        // post-subpass declaration on non-variable devices. The shader-object path uses dynamic rendering.
+        let Some((grid2, packed)) = self.locations_to_set(caps) else { return Err(why) };
+        if caps.variable_sample_locations && msaa::locations_offered(caps, n.as_raw(), grid2, &packed) {
+            Ok(())
+        } else {
+            Err(why)
+        }
+    }
+
+    /// The custom locations to set for this draw, None for none: the game's own, or, on a device whose standard locations are not the
+    /// Vulkan table's (`standardSampleLocations` false), the table itself. One sample: never.
+    fn locations_to_set(&self, caps: Capabilities) -> Option<(bool, [u8; 32])> {
+        msaa::locations_to_set(self.samples.as_raw(), &self.sample_locations, caps.standard_sample_locations)
     }
 
     /// The command that sets the depth bias: the plain one, or (a unit only the FLOAT representation expresses) `vkCmdSetDepthBias2EXT`. A
@@ -368,8 +496,10 @@ impl State {
                 }
             };
         }
-        change!(viewport => C::Viewports(self.viewport));
-        change!(scissor => C::Scissors(self.scissor));
+        change!(old.is_some_and(|p| p.viewport == self.viewport && p.extra.len() == self.extra.len() && p.extra.iter().zip(&self.extra).all(|(a, b)| a.0 == b.0)),
+            C::Viewports(self.viewport, self.extra.iter().map(|e| e.0).collect()));
+        change!(old.is_some_and(|p| p.scissor == self.scissor && p.extra.len() == self.extra.len() && p.extra.iter().zip(&self.extra).all(|(a, b)| a.1 == b.1)),
+            C::Scissors(self.scissor, self.extra.iter().map(|e| e.1).collect()));
         change!(topology => C::Topology(self.topology));
         change!(primitive_restart => C::PrimitiveRestart(self.primitive_restart));
         change!(rasterizer_discard => C::RasterizerDiscard(self.rasterizer_discard));
@@ -398,6 +528,9 @@ impl State {
         if caps.provoking_last {
             change!(provoking_last => C::Extension(S::ProvokingVertex(if self.provoking_last { vk::ProvokingVertexModeEXT::LAST_VERTEX } else { vk::ProvokingVertexModeEXT::FIRST_VERTEX })));
         }
+        if caps.line_modes() {
+            change!(line_mode => C::Extension(S::LineRasterizationMode(self.line_mode)));
+        }
         if caps.depth_clamp_control {
             change!(clamp_range => C::Extension(S::DepthClampRange(self.clamp_range)));
         }
@@ -416,6 +549,16 @@ impl State {
             C::Extension(S::SampleMask(self.samples, self.sample_mask))
         );
         change!(alpha_to_coverage => C::Extension(S::AlphaToCoverage(self.alpha_to_coverage.into())));
+        // Custom sample locations (VK_EXT_sample_locations): only a device that offers them has the state, then the enable is set where the
+        // previous draw's differs (the first draw of a command buffer sets it), and the locations only while on.
+        if caps.sample_locations {
+            let new = self.locations_to_set(caps);
+            let prev = old.map(|p| (p.locations_to_set(caps), p.samples));
+            change!(prev.is_some_and(|(p, _)| p.is_some() == new.is_some()), C::Extension(S::SampleLocationsEnable(new.is_some().into())));
+            if let Some((grid2, packed)) = new {
+                change!(prev.is_some_and(|(p, s)| p == new && s == self.samples), C::Extension(S::SampleLocations { samples: self.samples, grid2, packed }));
+            }
+        }
         if caps.alpha_to_one {
             change!(alpha_to_one => C::Extension(S::AlphaToOne(self.alpha_to_one.into())));
         }
@@ -447,8 +590,16 @@ impl Command {
     pub(super) unsafe fn record(self, cb: vk::CommandBuffer, d: &ash::Device, f: &ash::ext::shader_object::DeviceFn) {
         unsafe {
             match self {
-                Self::Viewports(vp) => defer::viewports_with_count(cb, d, &[vp.into()]),
-                Self::Scissors(rect) => defer::scissors_with_count(cb, d, &[rect]),
+                Self::Viewports(vp, more) if more.is_empty() => defer::viewports_with_count(cb, d, &[vp.into()]),
+                Self::Viewports(vp, more) => {
+                    let all: Vec<vk::Viewport> = std::iter::once(vp).chain(more).map(Into::into).collect();
+                    defer::viewports_with_count(cb, d, &all)
+                }
+                Self::Scissors(rect, more) if more.is_empty() => defer::scissors_with_count(cb, d, &[rect]),
+                Self::Scissors(rect, more) => {
+                    let all: Vec<vk::Rect2D> = std::iter::once(rect).chain(more).collect();
+                    defer::scissors_with_count(cb, d, &all)
+                }
                 Self::Topology(value) => d.cmd_set_primitive_topology(cb, value),
                 Self::PrimitiveRestart(value) => d.cmd_set_primitive_restart_enable(cb, value),
                 Self::RasterizerDiscard(value) => d.cmd_set_rasterizer_discard_enable(cb, value),
@@ -482,6 +633,305 @@ impl Command {
 }
 
 #[cfg(test)]
+mod line_mode_tests {
+    use super::*;
+    use vk::LineRasterizationModeEXT as M;
+
+    fn state(line_mode: M) -> State {
+        let face = StencilFace { ops: (vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS), compare_mask: 0xFF, write_mask: 0xFF, reference: 0 };
+        State {
+            viewport: Viewport([0, 0, 1f32.to_bits(), 1f32.to_bits(), 0, 1f32.to_bits()]), scissor: vk::Rect2D::default(),
+            topology: vk::PrimitiveTopology::LINE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
+            cull: vk::CullModeFlags::NONE, front: vk::FrontFace::COUNTER_CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
+            depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode, clamp_range: None,
+            stencil_test: false, stencil: [face; 2], samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2], alpha_to_coverage: false,
+            alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 0, blend_constants: None, logic_enable: false, logic_op: None,
+            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),
+        }
+    }
+
+    /// A made-up device report: `bresenham` and `rectangular` are the line modes it offers (the device module sets both only with
+    /// the extension's feature and the extended dynamic state 3 command).
+    fn caps(bresenham: bool, rectangular: bool) -> Capabilities {
+        Capabilities {
+            geometry_shader: false, depth_bounds: false, depth_clamp: false, depth_clip: true, alpha_to_one: false, logic_op: false,
+            max_indirect_count: 1, draw_indirect_first_instance: false, depth_bias_clamp: false, fill_mode_non_solid: false, wide_lines: false,
+            legacy_vertex_attributes: false, depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false,
+            depth_clamp_control: false, line_bresenham: bresenham, line_rectangular: rectangular,
+            ..Capabilities::OFF
+        }
+    }
+
+    fn shaders() -> GraphicsShaders {
+        GraphicsShaders { vertex: <vk::ShaderEXT as ash::vk::Handle>::from_raw(1), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() }
+    }
+
+    fn line_commands(new: &State, old: Option<&State>, caps: Capabilities) -> Vec<M> {
+        let mut found = Vec::new();
+        new.visit(old, caps, |c| {
+            if let Command::Extension(ShaderState::LineRasterizationMode(m)) = c {
+                found.push(m);
+            }
+        });
+        found
+    }
+
+    /// A mode the device offers validates; one it does not offer is a named stop; `DEFAULT` needs nothing of the device.
+    #[test]
+    fn a_line_mode_the_device_does_not_offer_is_a_named_stop() {
+        let validate = |m: M, c: Capabilities| state(m).validate(c, shaders());
+        assert_eq!(validate(M::DEFAULT, caps(false, false)), Ok(()));
+        assert_eq!(validate(M::DEFAULT, caps(true, true)), Ok(()));
+        assert_eq!(validate(M::BRESENHAM, caps(true, false)), Ok(()));
+        assert_eq!(validate(M::BRESENHAM, caps(false, true)), Err("line_rasterization_mode_unavailable"));
+        assert_eq!(validate(M::BRESENHAM, caps(false, false)), Err("line_rasterization_mode_unavailable"));
+        assert_eq!(validate(M::RECTANGULAR, caps(false, true)), Ok(()));
+        assert_eq!(validate(M::RECTANGULAR, caps(true, false)), Err("line_rasterization_mode_unavailable"));
+        assert_eq!(validate(M::RECTANGULAR, caps(false, false)), Err("line_rasterization_mode_unavailable"));
+    }
+
+    /// The mode is one dynamic command, recorded when it changes (and at the first draw of a command buffer), and none on a device
+    /// without the dynamic state: a draw whose mode does not change records nothing for it.
+    #[test]
+    fn the_line_mode_is_one_dynamic_command_when_it_changes() {
+        let on = caps(true, true);
+        let default = state(M::DEFAULT);
+        let bres = state(M::BRESENHAM);
+        assert_eq!(line_commands(&default, None, on), [M::DEFAULT]);
+        assert_eq!(line_commands(&bres, None, on), [M::BRESENHAM]);
+        assert_eq!(line_commands(&bres, Some(&default), on), [M::BRESENHAM]);
+        assert_eq!(line_commands(&default, Some(&bres), on), [M::DEFAULT]);
+        assert_eq!(line_commands(&bres, Some(&bres), on), Vec::<M>::new());
+        assert_eq!(line_commands(&state(M::RECTANGULAR), Some(&bres), on), [M::RECTANGULAR]);
+        // A device that offers neither mode has no dynamic state to set: nothing is recorded, whatever the mode.
+        assert_eq!(line_commands(&bres, None, caps(false, false)), Vec::<M>::new());
+        // Must change nothing: the other state is recorded as before (the same state twice records no command at all).
+        let calls = default.visit(Some(&default), on, |_| {});
+        assert_eq!(calls.recorded, 0);
+        let first = default.visit(None, caps(false, false), |_| {}).recorded;
+        assert_eq!(default.visit(None, on, |_| {}).recorded, first + 1);
+    }
+}
+
+#[cfg(test)]
+mod ms_tests {
+    use super::*;
+
+    fn face() -> StencilFace {
+        StencilFace { ops: (vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS), compare_mask: 0xFF, write_mask: 0xFF, reference: 0 }
+    }
+
+    /// A one-sample state with one colour slot, the shape of every draw of the saved frames.
+    fn base() -> State {
+        State {
+            viewport: Viewport([0, 0, 1f32.to_bits(), 1f32.to_bits(), 0, 1f32.to_bits()]),
+            scissor: vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 4, height: 4 } },
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
+            cull: vk::CullModeFlags::NONE, front: vk::FrontFace::CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
+            depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, stencil_test: false, stencil: [face(), face()],
+            samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2],
+            alpha_to_coverage: false, alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 1, blend_constants: None, logic_enable: false, logic_op: None,
+            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),
+        }
+    }
+
+    const ALL: vk::SampleCountFlags = vk::SampleCountFlags::from_raw(0b1_1111);
+    use ash::vk::Handle as _;
+    fn shaders() -> GraphicsShaders {
+        GraphicsShaders { vertex: vk::ShaderEXT::from_raw(1), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() }
+    }
+
+    /// Device reports, made up: what a device lists and nothing else.
+    fn report(color: vk::SampleCountFlags, depth: vk::SampleCountFlags, none: vk::SampleCountFlags, standard: bool, locs: Option<(vk::SampleCountFlags, u32)>) -> Capabilities {
+        Capabilities {
+            depth_clip: true, depth_range_unrestricted: true,
+            color_sample_counts: color, depth_sample_counts: depth, no_attachment_sample_counts: none, standard_sample_locations: standard,
+            sample_locations: locs.is_some(), sample_location_counts: locs.map_or(vk::SampleCountFlags::empty(), |l| l.0), sample_location_grid: locs.map_or([0, 0], |l| [l.1, l.1]),
+            sample_location_grids: [[locs.map_or(0, |l| l.1); 2]; 5], sample_location_range: [0.0, 0.9375], sample_location_bits: 4, variable_sample_locations: true,
+            ..Capabilities::OFF
+        }
+    }
+
+    fn custom(grid2: bool) -> Locations {
+        let mut packed = [0u8; 32];
+        packed[0] = 0x13;
+        Locations::Custom { grid2, packed }
+    }
+
+    fn commands(state: &State, old: Option<&State>, caps: Capabilities) -> (Vec<Command>, StateCalls) {
+        let mut out = Vec::new();
+        let calls = state.visit(old, caps, |c| out.push(c));
+        (out, calls)
+    }
+
+    fn locs_commands(v: &[Command]) -> (usize, usize) {
+        let e = v.iter().filter(|c| matches!(c, Command::Extension(ShaderState::SampleLocationsEnable(_)))).count();
+        let l = v.iter().filter(|c| matches!(c, Command::Extension(ShaderState::SampleLocations { .. }))).count();
+        (e, l)
+    }
+
+    #[test]
+    fn a_made_up_report_decides_each_sample_count_by_its_own_lists() {
+        for n in [2u32, 4, 8, 16] {
+            let samples = vk::SampleCountFlags::from_raw(n);
+            let mut s = base();
+            s.samples = samples;
+            // Colour only: the colour list decides; depth's does not.
+            for (color, depth, ok) in [(ALL, vk::SampleCountFlags::empty(), true), (vk::SampleCountFlags::TYPE_1, ALL, false), (ALL ^ samples, ALL, false)] {
+                let c = report(color, depth, vk::SampleCountFlags::empty(), true, None);
+                assert_eq!(s.validate(c, shaders()), if ok { Ok(()) } else { Err("sample_count_not_offered") }, "{n} colour {color:?}");
+            }
+            // With a depth plane both lists decide.
+            s.depth_attached = true;
+            for (color, depth, ok) in [(ALL, ALL, true), (ALL, ALL ^ samples, false), (ALL ^ samples, ALL, false)] {
+                let c = report(color, depth, vk::SampleCountFlags::empty(), true, None);
+                assert_eq!(s.validate(c, shaders()), if ok { Ok(()) } else { Err("sample_count_not_offered") }, "{n} depth {depth:?}");
+            }
+            // No attachment at all: the no-attachment list decides.
+            s.depth_attached = false;
+            s.color_count = 0;
+            for (none, ok) in [(ALL, true), (ALL ^ samples, false), (vk::SampleCountFlags::empty(), false)] {
+                let c = report(ALL, ALL, none, true, None);
+                assert_eq!(s.validate(c, shaders()), if ok { Ok(()) } else { Err("sample_count_not_offered") }, "{n} none {none:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn custom_locations_need_the_extension_the_count_and_the_grid_and_standard_ones_need_a_standard_device() {
+        let four = vk::SampleCountFlags::TYPE_4;
+        let mut s = base();
+        s.samples = four;
+        s.sample_locations = custom(false);
+        // The extension absent, the count missing from its list, a grid too small: each by name.
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, None), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((vk::SampleCountFlags::TYPE_8, 1))), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 0))), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 1))), shaders()), Ok(()));
+        s.sample_locations = custom(true);
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 1))), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 2))), shaders()), Ok(()));
+        // Standard locations: a device whose own locations are the standard ones needs nothing; one whose are not needs the extension to set them.
+        s.sample_locations = Locations::Standard;
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, None), shaders()), Ok(()));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, false, None), shaders()), Err("standard_sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, false, Some((ALL, 1))), shaders()), Ok(()));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, false, Some((vk::SampleCountFlags::TYPE_2, 1))), shaders()), Err("standard_sample_locations_not_offered"));
+    }
+
+    #[test]
+    fn msaa_device_offers_are_checked_on_the_actual_ordered_pattern() {
+        let mut state = base();
+        state.samples = vk::SampleCountFlags::TYPE_4;
+        state.sample_locations = custom(true);
+        let mut on = report(ALL, ALL, ALL, true, Some((ALL, 2)));
+        on.sample_location_range = [0.5, 0.6875];
+        assert_eq!(state.validate(on, shaders()), Ok(()), "only the coordinates the draw uses need to fit");
+        let mut per_count_x = on;
+        per_count_x.sample_location_grids[2][0] = 3;
+        let mut per_count_y = on;
+        per_count_y.sample_location_grids[2][1] = 3;
+        for rejected in [
+            Capabilities { sample_location_counts: vk::SampleCountFlags::TYPE_2, ..on },
+            Capabilities { sample_location_grid: [1, 2], ..on },
+            Capabilities { sample_location_grid: [2, 1], ..on },
+            per_count_x,
+            per_count_y,
+            Capabilities { sample_location_range: [0.5625, 0.6875], ..on },
+            Capabilities { sample_location_range: [0.5, 0.625], ..on },
+            Capabilities { sample_location_bits: 3, ..on },
+            Capabilities { variable_sample_locations: false, ..on },
+        ] {
+            assert_eq!(state.validate(rejected, shaders()), Err("sample_locations_not_offered"));
+        }
+        // Half-pixel positions are exactly representable with one subpixel bit.
+        state.sample_locations = Locations::Custom { grid2: false, packed: [0; 32] };
+        assert_eq!(state.validate(Capabilities { sample_location_range: [0.5; 2], sample_location_bits: 1, ..on }, shaders()), Ok(()));
+        state.sample_locations = Locations::Standard;
+        assert_eq!(state.validate(Capabilities { variable_sample_locations: false, ..on }, shaders()), Ok(()));
+        assert_eq!(state.validate(Capabilities { standard_sample_locations: false, ..on }, shaders()), Err("standard_sample_locations_not_offered"));
+        assert_eq!(state.validate(Capabilities { standard_sample_locations: false, sample_location_range: [0.0, 0.9375], ..on }, shaders()), Ok(()));
+        state.samples = vk::SampleCountFlags::TYPE_1;
+        assert_eq!(state.validate(report(vk::SampleCountFlags::empty(), vk::SampleCountFlags::empty(), vk::SampleCountFlags::empty(), false, None), shaders()), Ok(()));
+    }
+
+    #[test]
+    fn the_locations_commands_follow_the_state_and_the_device() {
+        let on = report(ALL, ALL, ALL, true, Some((ALL, 2)));
+        let mut one = base();
+        let mut four = base();
+        four.samples = vk::SampleCountFlags::TYPE_4;
+        // A device with the extension: the first draw of a command buffer sets the enable (off), later equal draws nothing.
+        let (first, _) = commands(&one, None, on);
+        assert_eq!(locs_commands(&first), (1, 0));
+        assert!(first.iter().any(|c| matches!(c, Command::Extension(ShaderState::SampleLocationsEnable(0)))));
+        let (again, _) = commands(&one, Some(&one), on);
+        assert_eq!(locs_commands(&again), (0, 0));
+        // Standard locations on a standard device: the enable stays off and no locations are set.
+        let (std4, _) = commands(&four, Some(&one), on);
+        assert_eq!(locs_commands(&std4), (0, 0));
+        // Custom: the enable on and the locations, once; the same again nothing; back to one sample the enable off.
+        four.sample_locations = custom(false);
+        let (c1, _) = commands(&four, Some(&one), on);
+        assert_eq!(locs_commands(&c1), (1, 1));
+        assert!(c1.iter().any(|c| matches!(c, Command::Extension(ShaderState::SampleLocationsEnable(1)))));
+        let (c2, _) = commands(&four, Some(&four), on);
+        assert_eq!(locs_commands(&c2), (0, 0));
+        let mut other = four.clone();
+        other.sample_locations = custom(true);
+        let (c3, _) = commands(&other, Some(&four), on);
+        assert_eq!(locs_commands(&c3), (0, 1));
+        let (back, _) = commands(&one, Some(&four), on);
+        assert_eq!(locs_commands(&back), (1, 0));
+        // A device whose standard locations are not the table's, with the extension: the standard table is set as the locations.
+        let odd = report(ALL, ALL, ALL, false, Some((ALL, 1)));
+        four.sample_locations = Locations::Standard;
+        let (t, _) = commands(&four, Some(&one), odd);
+        assert_eq!(locs_commands(&t), (1, 1));
+        let set = t.iter().find_map(|c| match c { Command::Extension(ShaderState::SampleLocations { samples, grid2, packed }) => Some((*samples, *grid2, *packed)), _ => None }).unwrap();
+        assert_eq!((set.0, set.1), (vk::SampleCountFlags::TYPE_4, false));
+        assert_eq!(set.2[..4], msaa::standard(4).unwrap()[..4]);
+        // Eight samples need all eight, sixteen all sixteen of their own table.
+        one.samples = vk::SampleCountFlags::TYPE_8;
+        let (e, _) = commands(&one, None, odd);
+        assert_eq!(locs_commands(&e), (1, 1));
+        one.samples = vk::SampleCountFlags::TYPE_16;
+        let (s16, _) = commands(&one, None, odd);
+        assert_eq!(locs_commands(&s16), (1, 1));
+        let set = s16.iter().find_map(|c| match c { Command::Extension(ShaderState::SampleLocations { samples, grid2, packed }) => Some((*samples, *grid2, *packed)), _ => None }).unwrap();
+        assert_eq!((set.0, set.1), (vk::SampleCountFlags::TYPE_16, false));
+        assert_eq!(set.2[..16], msaa::standard(16).unwrap()[..16]);
+        // A device that lists no 16-sample locations refuses the state by name, as for any count.
+        let eight = report(ALL, ALL, ALL, false, Some((vk::SampleCountFlags::from_raw(0b1111), 1)));
+        assert_eq!(one.validate(eight, shaders()), Err("standard_sample_locations_not_offered"));
+    }
+
+    #[test]
+    fn a_one_sample_state_records_the_same_commands_as_before_on_a_device_without_the_extension() {
+        let none = report(ALL, ALL, ALL, true, None);
+        let one = base();
+        // With the extension absent the state records no locations command whatever the state holds (a custom one is refused in `validate`).
+        for s in [one.clone(), { let mut s = one.clone(); s.sample_locations = custom(true); s }] {
+            let (v, calls) = commands(&s, None, none);
+            assert_eq!(locs_commands(&v), (0, 0));
+            assert_eq!(calls.skipped, 0);
+            // Every command of the first draw plus none: the same count with the extension (one more: the enable) as without.
+            let (w, _) = commands(&s, None, report(ALL, ALL, ALL, true, Some((ALL, 1))));
+            assert_eq!(w.len(), v.len() + 1);
+        }
+        // A one-sample draw never sets locations even when the state asks for custom ones: the draw has no multisample state.
+        let mut s = one.clone();
+        s.sample_locations = custom(false);
+        let (v, _) = commands(&s, None, report(ALL, ALL, ALL, true, Some((ALL, 2))));
+        assert_eq!(locs_commands(&v), (1, 0));
+        // And its validation is the old one: sample count one asks nothing of the multisample lists.
+        assert_eq!(base().validate(report(vk::SampleCountFlags::empty(), vk::SampleCountFlags::empty(), vk::SampleCountFlags::empty(), false, None), shaders()), Ok(()));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ash::vk::Handle;
@@ -494,6 +944,7 @@ mod tests {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             line_width: 1f32.to_bits(),
             point_size: POINT_SIZE_ONE,
+            point_limits: (0, u16::MAX),
             samples: vk::SampleCountFlags::TYPE_1,
             ..State::default()
         }
@@ -537,6 +988,28 @@ mod tests {
             s.primitive_restart = false;
             assert_eq!(s.validate(caps(), shaders()), Ok(()), "{t:?} off");
         }
+    }
+
+    /// A point whose size the vertex program writes is data the draw cannot read: it needs `largePoints` (a made-up device without it refuses, one
+    /// size or another), and the hardware's clamp, PA_SU_POINT_MINMAX, must cover the device's `pointSizeRange` (the pair in the unit of 8 per pixel).
+    #[test]
+    fn a_vertex_written_point_needs_large_points_and_its_limits_to_cover_the_range() {
+        let mut s = plain();
+        s.point_size = POINT_SIZE_VERTEX;
+        let dev = |large_points, range| Capabilities { large_points, point_size_range: range, ..caps() };
+        for limits in [(0, u16::MAX), (8, 16380)] {
+            s.point_limits = limits;
+            assert_eq!(s.validate(dev(false, [1.0, 1.0]), shaders()), Err(POINT_SIZE_UNOFFERED), "{limits:?} without largePoints");
+            assert_eq!(s.validate(dev(true, [1.0, 2047.5]), shaders()), Ok(()), "{limits:?}");
+        }
+        for (limits, range, ok) in [((9, 16380), [1.0, 2047.5], false), ((8, 16379), [1.0, 2047.5], false), ((8, 16380), [0.5, 2047.5], false), ((4, 16380), [0.5, 2047.5], true), ((0, 8), [1.0, 1.0], true)] {
+            s.point_limits = limits;
+            assert_eq!(s.validate(dev(true, range), shaders()), if ok { Ok(()) } else { Err(POINT_SIZE_VERTEX_LIMITS) }, "{limits:?} {range:?}");
+        }
+        // The registers' point (any other size) reads no limits here.
+        s.point_size = 16;
+        s.point_limits = (0, 0);
+        assert_eq!(s.validate(dev(true, [1.0, 2047.5]), shaders()), Ok(()));
     }
 
     /// A point of another size than one pixel is the device's `largePoints`; one pixel needs nothing.

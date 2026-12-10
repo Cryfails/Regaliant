@@ -88,6 +88,23 @@ impl ShaderCache {
     }
 }
 
+/// `VkShaderCreateInfoEXT::flags` of a stage this port creates: REQUIRE_FULL_SUBGROUPS when `full`, and for every compute stage
+/// DISPATCH_BASE. VK_EXT_shader_object: DISPATCH_BASE "specifies that a shader can be used with vkCmdDispatchBase"; vkCmdDispatchBase's valid
+/// usage (VUID-vkCmdDispatchBase-baseGroupX-00427): with any base group not zero "the bound compute shader object must have been created with the
+/// VK_SHADER_CREATE_DISPATCH_BASE_BIT_EXT flag". A dispatch with COMPUTE_START set is launched that way (`native_frame::compute::direct_launch`),
+/// so every compute object carries the flag and there is no second form of a program. The one function also decides the store's driver key
+/// (`store::reuse`), so a key and the object it names cannot disagree.
+pub(in crate::gpu) fn create_flags(stage: vk::ShaderStageFlags, full: bool) -> vk::ShaderCreateFlagsEXT {
+    let mut flags = vk::ShaderCreateFlagsEXT::empty();
+    if full {
+        flags |= vk::ShaderCreateFlagsEXT::REQUIRE_FULL_SUBGROUPS;
+    }
+    if stage == vk::ShaderStageFlags::COMPUTE {
+        flags |= vk::ShaderCreateFlagsEXT::DISPATCH_BASE;
+    }
+    flags
+}
+
 impl Device {
     /// Shared unlinked shader create info. The caller supplies aligned code.
     pub(super) unsafe fn create_stage(
@@ -114,6 +131,21 @@ impl Device {
         required_subgroup_size: Option<u32>,
         full: bool,
     ) -> Result<vk::ShaderEXT, vk::Result> {
+        // Every shader object passes here: a module that declares what the device does not offer (`Offer::module_missing`) is not
+        // handed to the driver. The named refusal is made where the translation is (`stagedecode`, the compute store); this stop is
+        // for a module that came from a store another device made. Once per object creation (never per draw).
+        if code_type == vk::ShaderCodeTypeEXT::SPIRV {
+            if let Some(missing) = crate::gpu::offer::shader_current().and_then(|o| o.module_missing_bytes(bytes)) {
+                static NOTED: std::sync::Mutex<Vec<(&str, &str)>> = std::sync::Mutex::new(Vec::new());
+                if let Ok(mut noted) = NOTED.lock() {
+                    if !noted.contains(&(missing.name, missing.what)) {
+                        noted.push((missing.name, missing.what));
+                        crate::warn!("shader object not made: {missing} (the device's report)");
+                    }
+                }
+                return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+            }
+        }
         let mut info = vk::ShaderCreateInfoEXT::default()
             .stage(stage)
             .next_stage(next_stage)
@@ -122,8 +154,9 @@ impl Device {
             .name(c"main")
             .set_layouts(interface.set_layouts)
             .push_constant_ranges(interface.push_ranges);
-        if full {
-            info = info.flags(vk::ShaderCreateFlagsEXT::REQUIRE_FULL_SUBGROUPS);
+        let flags = create_flags(stage, full);
+        if !flags.is_empty() {
+            info = info.flags(flags);
         }
         let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
         if let Some(size) = required_subgroup_size {

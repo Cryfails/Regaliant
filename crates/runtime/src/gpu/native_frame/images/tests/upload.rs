@@ -279,6 +279,39 @@ fn gpu_written_rows_of_a_linear_surface_are_copied_from_the_device() {
     assert!(linear_copies(&arena, base, 1, vk::Format::R8G8B8A8_UNORM, false, &tiled, &none).is_none());
 }
 
+/// A linear block-compressed surface (BC1, 100x60 texels, rows of 32 blocks) goes into an optimal image as its source blocks: the CPU upload
+/// gives the blocks tightly packed, and the device copy reads the rows as they lie with a row length of 128 texels (32 blocks).
+#[test]
+fn a_linear_block_surface_uploads_as_its_source_blocks() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let words = [0x0010_0000u32, (169 << 20) | (3 << 30), 24 | (59 << 14) | (1 << 31), (4 | (5 << 3) | (6 << 6) | (7 << 9)) | (9 << 28), 0, 0, 0, 0];
+    let s = texture_spec(&words).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    assert_eq!((layout.mips[0].pitch, layout.mips[0].width, layout.mips[0].height, layout.slice_size), (32, 25, 15, 32 * 15 * 8));
+    let blocks: Vec<u8> = (0..25 * 15 * 8).map(|i: u32| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+    let mut mem = vec![0u8; layout.slice_size as usize];
+    layout.tile_mip(&blocks, 0, 0, &mut mem).unwrap();
+    let base = s.t.base;
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done = upload_layers(base, 1, layout, None, &OneRun { base, bytes: mem.clone(), save_holes: Vec::new() }, &mut names, &mut staging, &mut regions);
+    assert!(names.is_empty(), "{names:?}");
+    assert_eq!(done.len(), 1);
+    let r = &regions[0];
+    assert_eq!((r.mip, r.layer, r.width, r.height), (0, 0, 100, 60));
+    assert_eq!(&staging[r.buffer_offset as usize..r.buffer_offset as usize + blocks.len()], blocks.as_slice(), "the blocks, tightly packed, equal the source");
+    // The device copy: rows of 32 blocks in memory, 128 texels a row; the extent is the texels.
+    let arena = GpuWritten(OneRun { base, bytes: mem, save_holes: Vec::new() });
+    let got = linear_copies(&arena, base, 1, vk::Format::BC1_RGBA_UNORM_BLOCK, false, layout, &BTreeSet::new()).unwrap();
+    assert_eq!(got.len(), 1);
+    let c = &got[0].2;
+    assert_eq!((c.buffer_row_length, c.buffer_image_height, c.image_extent.width, c.image_extent.height), (128, 0, 100, 60));
+    assert_eq!(c.buffer_row_length % 4, 0, "a multiple of the block width");
+    assert_eq!(c.buffer_offset % 8, 0, "a multiple of the block size");
+    // A plain layout under a block format (or the reverse) is not a block copy.
+    let plain = NativeLayout::new(&SurfaceDesc { sw_mode: 0, format: 56, width: 100, height: 60, levels: 1, slices: 1, linear_pitch: Some(128) }, crate::gpu::native_frame::detile::Pipes::NonRbPlus { pipes_log2: 4 }).unwrap();
+    assert!(linear_copies(&arena, base, 1, vk::Format::BC1_RGBA_UNORM_BLOCK, false, &plain, &BTreeSet::new()).is_none());
+}
+
 /// An image over memory the GPU wrote as a buffer takes the device path for every layout the upload path decodes (`device_layer`): one
 /// region and one set of kernel words for each mip of the view, the source at the layer's own place; only a layer the rule cannot serve
 /// is named, each by its reason.
@@ -319,7 +352,7 @@ fn an_image_over_gpu_written_memory_takes_the_device_path_for_every_layout() {
 }
 
 #[test]
-fn a_non_resident_span_reads_as_zero_only_where_every_fetch_is_proven_and_else_the_layer_is_named() {
+fn a_non_resident_span_is_read_as_zero_bytes_and_never_named() {
     use crate::gpu::native_frame::issue::seam::fakes::OneRun;
     let s = texture_spec(&view_tsharp(6, 1, 5, 2)).unwrap();
     let layout = s.layout.as_ref().unwrap();
@@ -327,22 +360,17 @@ fn a_non_resident_span_reads_as_zero_only_where_every_fetch_is_proven_and_else_t
     let slice = layout.slice_size;
     // Two layers of poison; the save names layer 1 non-resident (the whole slice), layer 0 resident.
     let arena = NonRes { run: OneRun { base, bytes: vec![0xEEu8; 2 * slice as usize], save_holes: Vec::new() }, nonres: vec![(base + slice, base + 2 * slice)] };
-    // Proven: the layer is read, its bytes the zero of the span (nothing of the poison reaches the staging of layer 1).
     let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
-    let done = upload_layers_from(0, base, 2, layout, None, true, &arena, &mut names, &mut staging, &mut regions);
-    assert!(names.is_empty(), "{names:?}");
+    let done = upload_layers_from(0, base, 2, layout, None, &arena, &mut names, &mut staging, &mut regions);
+    assert!(names.is_empty(), "no name for a layer over a non-resident span: {names:?}");
     assert_eq!(done.len(), 2);
     for r in regions.iter().filter(|r| r.layer == 1) {
         let end = staging.len().min(r.buffer_offset as usize + (r.width * r.height * 4) as usize);
-        assert!(staging[r.buffer_offset as usize..end].iter().all(|b| *b == 0), "layer 1 mip {} is the zero texel", r.mip);
+        assert!(staging[r.buffer_offset as usize..end].iter().all(|b| *b == 0), "layer 1 mip {} is the zero bytes", r.mip);
     }
     assert!(regions.iter().any(|r| r.layer == 0), "the resident layer 0 is read");
-    // Not proven (a fetch with the bit clear, a load, TFE): layer 1 is not read and the refusal is named; layer 0 (resident) still is.
-    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
-    let done = upload_layers_from(0, base, 2, layout, None, false, &arena, &mut names, &mut staging, &mut regions);
-    assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(), [name::PRT_NONRESIDENT_VALUE_UNPROVEN]);
-    assert_eq!(done.into_iter().collect::<Vec<_>>(), [0]);
-    assert!(regions.iter().all(|r| r.layer == 0));
+    // The layer is the one the image marks as the device's value.
+    assert_eq!(device_value_layers(0, base, 2, layout, None, &done, &arena), vec![(1, 2)]);
 }
 
 /// An NFSAVE3 record of a block-compressed image is the image itself: saved in its own `VkFormat`, a level `ceil(w/4) x ceil(h/4)`
@@ -382,6 +410,92 @@ fn a_layer_over_non_resident_memory_is_named_and_a_resident_one_is_not() {
     let arena = NonRes { run: OneRun { base, bytes: vec![0u8; 2 * slice as usize], save_holes: Vec::new() }, nonres: vec![(base + slice + 0x100, base + slice + 0x200)] };
     assert_eq!(device_layer(&arena, base, layout, None, 1).unwrap_err(), name::IMAGE_GPU_WRITTEN_NONRESIDENT);
     assert!(device_layer(&arena, base, layout, None, 0).is_ok(), "layer 0 holds no non-resident byte");
+}
+
+/// A T# of the 64 KiB S 256x256 form `view_tsharp` makes, with FORMAT `fmt`.
+fn view_tsharp_fmt(levels: u32, base: u32, last: u32, layers: u32, fmt: u32) -> [u32; 8] {
+    let mut w = view_tsharp(levels, base, last, layers);
+    w[1] = (w[1] & !(0x1ff << 20)) | (fmt << 20);
+    w
+}
+
+/// A 10_10_10_2 texture (T# 44 to 49) is made of the guest's bytes with each texel rotated by two bits (`NativeLayout::repack`) in the
+/// pass that detiles them; it takes no saved record of the old core's (the texels would go in unrotated), no device detile and no
+/// direct linear copy (both move bytes and never convert), each by name; a 2_10_10_10 texture of the same element size (T# 50) does all of
+/// those as before.
+#[test]
+fn a_10_10_10_2_texture_uploads_its_texels_rotated_and_takes_no_pass_that_would_move_them_unrotated() {
+    use crate::gpu::native_frame::detile::Pipes;
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    use crate::gpu::native_frame::images::vkformat::made_up_device;
+    made_up_device(None);
+    let rot = |b: &[u8]| -> Vec<u8> { b.chunks_exact(4).flat_map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]).rotate_right(2).to_le_bytes()).collect() };
+    // The CPU upload: every number kind that maps (44 UNORM, 45 SNORM, 48 UINT, 49 SINT) and the plain control (50).
+    for fmt in [44u32, 45, 48, 49, 50] {
+        let s = texture_spec(&view_tsharp_fmt(1, 0, 0, 1, fmt)).unwrap();
+        let layout = s.layout.as_ref().unwrap();
+        assert_eq!(layout.repack, fmt != 50, "format {fmt}");
+        assert_eq!(s.chan, if fmt == 50 { [0, 1, 2, 3] } else { [3, 0, 1, 2] }, "format {fmt}");
+        // The guest's bytes, tiled through the plain layout of the same element size (T# 50): the texels as the guest holds them.
+        let plain = texture_spec(&view_tsharp_fmt(1, 0, 0, 1, 50)).unwrap();
+        let (tiled, mips) = tiled_slice(plain.layout.as_ref().unwrap(), 0);
+        let arena = OneRun { base: s.t.base, bytes: tiled, save_holes: Vec::new() };
+        let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let done = first_upload(&plan_of(&s), layout, &arena, &mut names, &mut staging, &mut regions);
+        assert!(names.is_empty(), "format {fmt}: {names:?}");
+        assert_eq!(done.len(), 1);
+        let r = regions[0];
+        let n = mips[0].len();
+        let want = if fmt == 50 { mips[0].clone() } else { rot(&mips[0]) };
+        assert_eq!(&staging[r.buffer_offset as usize..r.buffer_offset as usize + n], want.as_slice(), "format {fmt}");
+    }
+    // The saved record of the old core's image of this memory (A2B10G10R10 UNORM, the guest's bits as they lie): taken by 2_10_10_10 as
+    // before, never by 10_10_10_2 (the memory is then read as the guest holds it, and the save's hole is named).
+    let holes = |base: u64, len: u64| vec![(GuestRange { base, len }, "gpu_image_contents".to_string())];
+    for (fmt, takes) in [(50u32, true), (44, false)] {
+        let s = texture_spec(&view_tsharp_fmt(6, 1, 5, 3, fmt)).unwrap();
+        let layout = s.layout.as_ref().unwrap();
+        let base = s.t.base;
+        let arena = WithTexels { run: OneRun { base, bytes: Vec::new(), save_holes: holes(base, 3 * layout.slice_size) }, texels: vec![saved_rgba(base, vk::Format::A2B10G10R10_UNORM_PACK32.as_raw())] };
+        let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let done = first_upload(&plan_of(&s), layout, &arena, &mut names, &mut staging, &mut regions);
+        assert_eq!(done.len(), if takes { 3 } else { 0 }, "format {fmt}");
+        assert_eq!(names.is_empty(), takes, "format {fmt}: {names:?}");
+    }
+    // The device paths: a layer over memory the GPU wrote.
+    let base = 0x10_0000u64;
+    let pipes = Pipes::NonRbPlus { pipes_log2: 4 };
+    let sw27 = |fmt: u16| NativeLayout::new_evidence(&SurfaceDesc { sw_mode: 27, format: fmt, width: 256, height: 128, levels: 1, slices: 1, linear_pitch: None }, pipes).unwrap();
+    let (plain, packed) = (sw27(50), sw27(44));
+    let gpu = |l: &NativeLayout| GpuWritten(OneRun { base, bytes: vec![0; 2 * l.slice_size as usize], save_holes: Vec::new() });
+    assert!(device_layer(&gpu(&plain), base, &plain, None, 1).is_ok());
+    assert_eq!(device_layer(&gpu(&packed), base, &packed, None, 1).unwrap_err(), name::IMAGE_REPACK_DEVICE);
+    let lin = |fmt: u16| NativeLayout::new(&SurfaceDesc { sw_mode: 0, format: fmt, width: 100, height: 10, levels: 1, slices: 1, linear_pitch: Some(128) }, pipes).unwrap();
+    let (plain, packed) = (lin(50), lin(44));
+    let none = BTreeSet::new();
+    assert_eq!(linear_copies(&gpu(&plain), base, 2, vk::Format::A2B10G10R10_UNORM_PACK32, false, &plain, &none).unwrap().len(), 2);
+    assert!(linear_copies(&gpu(&packed), base, 2, vk::Format::A2B10G10R10_UNORM_PACK32, false, &packed, &none).is_none());
+}
+
+/// Bytes move between two cells of one guest span only where both hold them the same way: a repacked 10_10_10_2 image and an image that is
+/// not (the same Vulkan format holds 2_10_10_10's own bits) are refused by name in both directions, a pair of repacked ones copies as
+/// before (`Direct`), and every pair of images that are not repacked is decided as it was.
+#[test]
+fn a_repacked_image_is_copied_only_to_another_repacked_image() {
+    let caps = TransferCaps::default();
+    let plain = Family { repack: false, ..fam(vk::Format::A2B10G10R10_UNORM_PACK32, 256, 256) };
+    let packed = Family { repack: true, ..plain };
+    assert!(same_addressing(&plain, &plain) && same_addressing(&packed, &packed) && !same_addressing(&plain, &packed) && !same_addressing(&packed, &plain));
+    assert_eq!(transfer_between(&packed, &packed, caps), Transfer::Direct);
+    assert_eq!(transfer_between(&plain, &plain, caps), Transfer::Direct);
+    assert_eq!(transfer_between(&packed, &plain, caps), Transfer::Refuse(name::IMAGE_REPACK_TRANSFER));
+    assert_eq!(transfer_between(&plain, &packed, caps), Transfer::Refuse(name::IMAGE_REPACK_TRANSFER));
+    // A repacked image's other shapes (size, format) go through the arena for no cell: refused too, not written back unrotated.
+    let other = Family { repack: true, width: 128, ..packed };
+    assert_eq!(transfer_between(&packed, &other, caps), Transfer::Refuse(name::IMAGE_REPACK_TRANSFER));
+    // Must change nothing: pairs without a repack are decided as before (size-compatible same addressing is direct, the rest through the arena).
+    assert_eq!(transfer_between(&plain, &fam(vk::Format::R8G8B8A8_UNORM, 256, 256), caps), Transfer::Direct);
+    assert_eq!(transfer_between(&plain, &fam(vk::Format::R8G8B8A8_UNORM, 128, 256), caps), Transfer::ViaArena);
 }
 
 /// A texture plan made as the depth twin of a colour format (`Made::Texture`, a depth format), `w` x `h`, `layers` layers, one level.

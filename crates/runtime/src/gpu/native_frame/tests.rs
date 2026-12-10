@@ -126,7 +126,7 @@ fn set_base_of_index_1_sets_the_graphics_or_the_compute_base_by_the_shader_type_
     assert_eq!((s2.draw_indirect_base, s2.dispatch_indirect_base, rig2.reader.bases_unknown), (draw, dispatch, 0));
     assert!(rig2.reader.skips.is_empty(), "{:?}", rig2.reader.skips);
     // Index 2 of the graphics shader type, the other indices of PAL's enum, and a reserved address bit: no base changes, both are unknown.
-    for words in [[2, lo(draw + 0x100), hi(draw)], [5, lo(draw + 0x100), hi(draw)], [1, lo(draw + 0x100) | 1, hi(draw)], [0x11, lo(draw + 0x100), hi(draw)]] {
+    for words in [[2, lo(draw + 0x100), hi(draw)], [6, lo(draw + 0x100), hi(draw)], [1, lo(draw + 0x100) | 1, hi(draw)], [0x11, lo(draw + 0x100), hi(draw)]] {
         let mut rig = Rig::new();
         rig.run(&cat(&[pkt(op::SET_BASE, &[1, lo(draw), hi(draw)]), pkt(op::SET_BASE, &words)]));
         assert_eq!((rig.reader.state().draw_indirect_base, rig.reader.bases_unknown), (draw, 3), "{words:?}");
@@ -233,8 +233,9 @@ fn native_frame_every_opcode_class_is_counted() {
     assert_eq!(c.flips, 1);
     assert_eq!(rig.host.flips.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(c.packets, stream_packets(&stream));
-    // The private multi-instanced draw, which no consumer draws (`draw_multi_instanced_unmodelled`), and the one GPU clock stamp (`gpu_clock_unit_unproven`).
-    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_unmodelled".to_string(), 1), ("gpu_clock_unit_unproven".to_string(), 1)]);
+    // The private multi-instanced draw has its seven arguments and is handed on (tests/multi_instanced.rs); the one GPU clock stamp, which no device
+    // stream measures in this rig (`gpu_stamp_not_measured`, not written).
+    assert_eq!(named_skips(&rig), vec![("gpu_stamp_not_measured".to_string(), 1)]);
     // Effects: the registers, the labels, the copy and the fill.
     assert_eq!(rig.reader.reg(Space::Ctx, 0x10), 0xAAAA);
     assert_eq!(rig.reader.reg(Space::Ctx, 0x11), 0xBBBB);
@@ -243,7 +244,7 @@ fn native_frame_every_opcode_class_is_counted() {
     assert_eq!(rig.reader.reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE), 1);
     assert_eq!(rig.host.get(label), 7);
     assert_eq!(rig.host.get(label + 8), 9);
-    assert_ne!(rig.host.rd64(label + 16), 0, "the timestamp is the clock");
+    assert_eq!(rig.host.rd64(label + 16), 0, "no device stream measures the timestamp in this rig: no made-up clock is written");
     assert_eq!(rig.host.get(dst), 1);
     assert_eq!(rig.host.get(dst + 0x100 + 12), 4);
     assert_eq!(rig.host.get(dst + 0x200), 0xAB);
@@ -493,27 +494,30 @@ fn native_frame_register_pairs_and_context_state_packets() {
 fn native_frame_a_register_table_on_a_page_the_cpu_rewrote_is_read_as_its_submission_saw_it() {
     use super::savefmt::CpuVer;
     let page = BASE + 0xB_0000;
-    let words = |a: u32, b: u32| {
+    let words = |a: u32, offset: u32, b: u32| {
         let mut bytes = vec![0u8; 4096];
-        bytes[..16].copy_from_slice(&[5u32, a, 6, b].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+        bytes[..16].copy_from_slice(&[5u32, a, offset, b].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
         bytes
     };
     // The frame-start bytes are the first reader's (all zero here); submission 1 sees the CPU's later write; submission 0 the first.
     let vers = Arc::new(vec![
-        CpuVer { page, first_sub: 0, last_sub: 0, bytes: words(0, 0) },
-        CpuVer { page, first_sub: 1, last_sub: u32::MAX, bytes: words(0x111, 0x222) },
+        CpuVer { page, first_sub: 0, last_sub: 0, bytes: words(0, 6, 0) },
+        CpuVer { page, first_sub: 1, last_sub: 1, bytes: words(0x111, 6, 0x222) },
+        CpuVer { page, first_sub: 2, last_sub: u32::MAX, bytes: words(0x333, 0xffff, 0x444) },
     ]);
     let holes = vec![("cpu_rewrote_between_reads".to_string(), page)];
-    let subs: std::collections::HashMap<(u32, u64), u32> = [((crate::gpu::GFX, 1), 0), ((crate::gpu::GFX, 2), 1)].into_iter().collect();
+    let subs: std::collections::HashMap<(u32, u64), u32> = [((crate::gpu::GFX, 1), 0), ((crate::gpu::GFX, 2), 1), ((crate::gpu::GFX, 3), 2)].into_iter().collect();
     let stream = pkt(op::LOAD_CONTEXT_REG_INDEX, &[lo(page), hi(page), 2]);
-    for (submit, want) in [(1u64, (0u32, 0u32)), (2, (0x111, 0x222))] {
+    for (submit, want, refused) in [(1u64, (0u32, 0u32), 0), (2, (0x111, 0x222), 0), (3, (17, 0), 1)] {
         let mut rig = Rig::new();
+        rig.reader.regs.set(Space::Ctx, 5, 17);
         rig.host.put(page, &[5, 9, 6, 9]);
         rig.reader.cpu_pages = super::reader::CpuPages::new(vers.clone(), &holes, subs.clone()).map(Arc::new);
         assert!(rig.reader.cpu_pages.is_some());
         rig.reader.counts.submits = submit;
         rig.run(&stream);
         assert_eq!((rig.reader.reg(Space::Ctx, 5), rig.reader.reg(Space::Ctx, 6)), want, "submission {submit}");
+        assert_eq!(rig.skip(name::REG_BEYOND_FILE), refused, "submission {submit}");
     }
     // A page the gate does not let through (a second hole kind names it) is read as the host holds it.
     let holes = vec![("cpu_rewrote_between_reads".to_string(), page), ("texture_unmapped".to_string(), page)];
@@ -608,6 +612,65 @@ fn the_lod_stats_packet_goes_to_the_feedback_sink() {
     assert_eq!(rig.skip("lod_stats_flags_unproven"), 1);
     assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 0);
     assert_eq!(sink.0.lock().unwrap().len(), 2);
+}
+
+/// A recording sink for the LOD_STATS packet tests.
+struct CountingSink(std::sync::Mutex<Vec<(u64, u32, u32)>>);
+impl super::lodfeed::LodSink for CountingSink {
+    fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
+        self.0.lock().unwrap().push((addr, size, flags));
+        Ok(())
+    }
+}
+
+/// The private packets of the game's workload calls (ops 3 and 4) change nothing and name nothing; the LOD_STATS packet (op 10) reaches the
+/// sink (the old skip is gone); a stream without op 10 shows the sink nothing and leaves every count where it was.
+#[test]
+fn private_ops_3_and_4_change_nothing_and_op_10_reaches_the_sink() {
+    let sink = Arc::new(CountingSink(Default::default()));
+    let mut rig = Rig::new();
+    rig.reader.lod = Some(sink.clone());
+    rig.run(&cat(&[
+        private(pop::WORKLOADS_ACTIVE, &[1, 1, 2]),
+        private(pop::WORKLOAD_COMPLETE, &[1, 3]),
+        private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0x80000]),
+    ]));
+    assert_eq!(*sink.0.lock().unwrap(), vec![(BASE, 0x1000, 0x80000)]);
+    assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 0);
+    let mut named = std::collections::BTreeMap::new();
+    rig.reader.skips.add_into(&mut named);
+    assert!(named.is_empty(), "nothing is named: {named:?}");
+    // The same stream without op 10: the sink sees nothing and the skips are the same (none).
+    let sink = Arc::new(CountingSink(Default::default()));
+    let mut rig = Rig::new();
+    rig.reader.lod = Some(sink.clone());
+    rig.run(&cat(&[private(pop::WORKLOADS_ACTIVE, &[1, 1, 2]), private(pop::WORKLOAD_COMPLETE, &[1, 3])]));
+    assert!(sink.0.lock().unwrap().is_empty());
+    let mut named = std::collections::BTreeMap::new();
+    rig.reader.skips.add_into(&mut named);
+    assert!(named.is_empty(), "nothing is named: {named:?}");
+}
+
+/// The library writes four argument dwords; a LOD_STATS packet of another length is named and never reaches the sink (its words are
+/// not the buffer, the size and the flags).
+#[test]
+fn a_lod_stats_packet_of_another_length_is_named() {
+    let sink = Arc::new(CountingSink(Default::default()));
+    let mut rig = Rig::new();
+    rig.reader.lod = Some(sink.clone());
+    rig.run(&cat(&[
+        private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000]),
+        private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0x80000, 0]),
+        private(pop::LOD_STATS, &[]),
+    ]));
+    assert!(sink.0.lock().unwrap().is_empty());
+    assert_eq!(rig.skip(super::lodfeed::packet_name::LENGTH), 3);
+    assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 0);
+    // A reader without a sink names it the same way. The packet of four words is unchanged (named as not written).
+    let mut rig = Rig::new();
+    rig.run(&cat(&[private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000]), private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0x80000])]));
+    assert_eq!(rig.skip(super::lodfeed::packet_name::LENGTH), 1);
+    assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 1);
 }
 
 #[test]
@@ -930,7 +993,8 @@ fn native_frame_rows_have_a_stable_token_order() {
         [
             "queue", "packets", "draws", "dispatches", "indirect_draws", "indirect_dispatches", "copies", "fills", "labels", "waits", "flips", "submits", "ms_per_flip", "wait_ms",
             "draw_index_2", "draw_index_auto", "draw_index_offset_2", "draw_multi_auto", "draw_indirect", "draw_index_indirect", "draw_indirect_multi",
-            "draw_index_indirect_multi", "draw_multi_instanced", "release_mem", "eop_interrupts", "timestamps", "write_data", "copy_data", "dma_data", "events", "display_waits"
+            "draw_index_indirect_multi", "draw_multi_instanced", "release_mem", "eop_interrupts", "timestamps", "write_data", "copy_data", "dma_data", "events", "display_waits",
+            "gpu_clock_refclk_100mhz", "release_mem_system_clock_as_device_stamp", "copy_data_system_clock_as_device_stamp"
         ]
     );
 }
@@ -1522,7 +1586,7 @@ fn r12_the_header_bits_shader_type_and_reset_filter_cam_change_nothing_outside_s
 }
 
 /// Rows pm4-164, pm4-167 .. pm4-171 (SET_BASE base_index 0 and 3 to 15, and index 2 of the graphics type): every base_index of the 4-bit field in
-/// both shader types: only (1, either) and (2, compute) set a base; every other pair is named `set_base_unknown` and makes both bases unknown.
+/// both shader types: only (1, either), (2, compute) and (5, either: DMA_DATA's indirect base) set a base; every other pair is named `set_base_unknown` and makes both bases unknown.
 #[test]
 fn r12_every_set_base_index_in_both_shader_types_is_a_base_or_named() {
     let a = BASE + 0x1000;
@@ -1531,9 +1595,11 @@ fn r12_every_set_base_index_in_both_shader_types_is_a_base_or_named() {
             let mut rig = Rig::new();
             let words = pkt(op::SET_BASE, &[index, lo(a), hi(a)]);
             rig.run(&if compute { with_header_bits(words, 2) } else { words });
-            let defined = index == 1 || (index == 2 && compute);
+            let defined = index == 1 || index == 5 || (index == 2 && compute);
             assert_eq!(rig.skip(name::SET_BASE_UNKNOWN), if defined { 0 } else { 1 }, "index {index} compute {compute}");
             assert_eq!(rig.reader.bases_unknown == 3, !defined, "index {index} compute {compute}");
+            // base_index 5 (`indirect_data_base`) is its own base: it changes neither indirect-draw base.
+            assert_eq!(rig.reader.indirect_data_base[compute as usize], if index == 5 { super::savefmt::DataBase::Set(a) } else { super::savefmt::DataBase::Absent }, "index {index} compute {compute}");
         }
     }
 }
@@ -1693,7 +1759,7 @@ fn r12_write_data_selectors_and_hints() {
     }
     // A register inside a window is written.
     let mut rig = Rig::new();
-    rig.run(&pkt(op::WRITE_DATA, &[0, 0xB000 + 4 * 3, 0, 0x55]));
+    rig.run(&pkt(op::WRITE_DATA, &[0, 0xB000 / 4 + 3, 0, 0x55]));
     assert_eq!(rig.reader.reg(Space::Sh, 3), 0x55);
     assert!(rig.reader.skips.is_empty());
 }
@@ -1709,14 +1775,25 @@ fn r12_copy_data_selectors_and_hints() {
     for s in 0u32..16 {
         let mut rig = Rig::new();
         copy(s | (5 << 8), &mut rig);
-        let ok = matches!(s, 1 | 2 | 5 | 9);
+        let ok = matches!(s, 1 | 2 | 5);
+        let c = rig.counts();
+        // The census labels (not refusals): sources 9 and 10 are the one device stamp, 10 also under its own label; no other source is counted.
+        assert_eq!(
+            (c.gpu_clock_refclk_100mhz, c.copy_data_system_clock_as_device_stamp, c.release_mem_system_clock_as_device_stamp),
+            (matches!(s, 9 | 10) as u64, (s == 10) as u64, 0),
+            "src {s}"
+        );
         if s == 0 {
             // src is a register address: outside the windows here.
             assert_eq!(named_skips(&rig), vec![("reg_beyond_file:3".to_string(), 1)]);
             assert_eq!(rig.host.get(dst), 0);
+        } else if s == 9 || s == 10 {
+            // Sources 9 (gpu_clock_count) and 10 (system_clock_count) are one device timestamp: no device stream measures it in this rig, named and not
+            // written; source 10 is no longer `copy_data_src_10`.
+            assert_eq!(named_skips(&rig), vec![("gpu_stamp_not_measured".to_string(), 1)], "src {s}");
+            assert_eq!(rig.host.get(dst), 0, "src {s}");
         } else if ok {
-            // Source 9 (the GPU clock count) is written and named for its unit; the others name nothing.
-            assert_eq!(named_skips(&rig), if s == 9 { vec![("gpu_clock_unit_unproven".to_string(), 1)] } else { vec![] }, "src {s}");
+            assert_eq!(named_skips(&rig), vec![], "src {s}");
             assert_ne!(rig.host.get(dst), 0, "src {s}");
         } else {
             assert_eq!(named_skips(&rig), vec![(format!("copy_data_src_{s}"), 1)], "src {s}");
@@ -1796,7 +1873,7 @@ fn r12_dma_data_selectors_and_hints() {
     for c1 in [2u32, 4, 6] {
         let rig = run(c1, 16);
         assert_eq!(rig.host.get(dst), 0);
-        assert_eq!(named_skips(&rig), vec![("dma_data_indirect_unmodelled".to_string(), 1)]);
+        assert_eq!(named_skips(&rig), vec![("dma_data_indirect_no_base".to_string(), 1)]);
     }
     // A GDS source (src_sel 1) is named and writes nothing.
     let rig = run(1 << 29, 16);
@@ -1823,17 +1900,23 @@ fn r12_release_mem_selectors() {
     for data_sel in 0u32..8 {
         let rig = run(data_sel, 0, 1);
         let wrote = rig.host.rd64(at) != 0;
-        assert_eq!(wrote, matches!(data_sel, 1..=3), "data_sel {data_sel}");
+        // data_sel 3 and 4 are one device timestamp: no device stream measures it in this rig, named and not written; neither is a skip of its own.
+        assert_eq!(wrote, matches!(data_sel, 1..=2), "data_sel {data_sel}");
+        let c = rig.counts();
+        assert_eq!(
+            (c.timestamps, c.gpu_clock_refclk_100mhz, c.release_mem_system_clock_as_device_stamp, c.copy_data_system_clock_as_device_stamp),
+            (matches!(data_sel, 3 | 4) as u64, matches!(data_sel, 3 | 4) as u64, (data_sel == 4) as u64, 0),
+            "data_sel {data_sel}: one label count each"
+        );
         match data_sel {
-            3 => assert_eq!(named_skips(&rig), vec![("gpu_clock_unit_unproven".to_string(), 1)]),
-            4 => assert_eq!(named_skips(&rig), vec![("release_mem_system_clock_unproven".to_string(), 1)]),
+            3 | 4 => assert_eq!(named_skips(&rig), vec![("gpu_stamp_not_measured".to_string(), 1)], "data_sel {data_sel}"),
             5..=7 => assert_eq!(named_skips(&rig), vec![("release_mem_gds_data".to_string(), 1)], "data_sel {data_sel}"),
             _ => assert!(rig.reader.skips.is_empty()),
         }
     }
-    // The clock written for data_sel 3 is the host's one counter.
+    // No made-up clock: data_sel 3 with dst_sel 0 writes nothing here either.
     let rig = run(3, 0, 0);
-    assert_eq!(rig.host.rd64(at), 1);
+    assert_eq!(rig.host.rd64(at), 0);
     for int_sel in 0u32..8 {
         let rig = run(1, int_sel, 0);
         let sent = rig.host.eops.load(std::sync::atomic::Ordering::Relaxed);
@@ -1898,33 +1981,34 @@ fn r12_wait_reg_mem_function_hints_and_register_space() {
     assert_eq!(rig.skip(name::REG_BEYOND_FILE), 1);
     rig.run(&pkt(op::WAIT_REG_MEM, &[3, 0x30FFC, 0, 0, 0xFFFF_FFFF, 10]));
     assert_eq!(rig.skip(name::OCCLUSION_COUNTER_NOT_MEASURED), 1);
-    // Operation 1 and 2, memory space 2, engine 2 are named and not carried out (rows pm4-291, 292, 289, 296).
-    for (ctl, n) in [((1 << 4) | 3 | (1 << 6), "wait_op_write_reg"), ((1 << 4) | 3 | (2 << 6), "wait_op_cond"), (2 << 4 | 3, "wait_space_unknown"), ((1 << 4) | 3 | (2 << 8), "wait_engine_unknown")] {
+    // Operation 1 in memory space, memory space 2, engine 2 are named and not carried out (rows pm4-291, 292, 289, 296).
+    for (ctl, n) in [((1 << 4) | 3 | (1 << 6), "wait_op_write_reg_memory_space"), (2 << 4 | 3, "wait_space_unknown"), ((1 << 4) | 3 | (2 << 8), "wait_engine_unknown")] {
         let (rig, _) = wait(ctl, 10);
         assert_eq!(named_skips(&rig), vec![(n.to_string(), 1)], "{ctl:#x}");
     }
 }
 
-/// Row pm4-370 (SET_*_REG): a register index past the file is named once for the packet and the writes inside the file are still done.
+/// Row pm4-370 (SET_*_REG): one out-of-range index refuses the entire packet.
 #[test]
-fn r12_a_set_register_packet_past_the_file_is_named_and_its_inside_part_is_written() {
+fn r12_a_set_register_packet_past_the_file_is_refused_whole() {
     let mut rig = Rig::new();
     let last = crate::gpu::native_frame::regs::SH_DWORDS as u32 - 1;
     rig.run(&pkt(op::SET_SH_REG, &[last, 5, 6]));
-    assert_eq!(rig.reader.reg(Space::Sh, last), 5);
+    assert_eq!(rig.reader.reg(Space::Sh, last), 0);
     assert_eq!(named_skips(&rig), vec![("reg_beyond_file:1".to_string(), 1)]);
     let mut inside = Rig::new();
     inside.run(&cat(&[pkt(op::SET_SH_REG, &[last, 5]), pkt(op::SET_CONTEXT_REG, &[0x10, 1, 2, 3])]));
     assert!(inside.reader.skips.is_empty());
 }
 
-/// Rows pm4-413 / fix-65 (the private multi-instanced draw): counted as a draw and named, handed to no consumer.
+/// Rows pm4-413 / fix-65 (the private multi-instanced draw): counted as a draw; a packet of the six arguments an older library wrote has no
+/// defined initiator field and is named with its argument count, handed to no consumer (the full rule: tests/multi_instanced.rs).
 #[test]
-fn r12_the_private_multi_instanced_draw_is_counted_and_named() {
+fn r12_the_private_multi_instanced_draw_is_counted_and_a_short_one_is_named() {
     let mut rig = Rig::new();
     rig.run(&private(pop::DRAW_INDEX_MULTI_INSTANCED, &[4, 0, 0, 0, 0, 2]));
     assert_eq!((rig.counts().draws, rig.counts().draw_multi_instanced), (1, 1));
-    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_unmodelled".to_string(), 1)]);
+    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_layout:6".to_string(), 1)]);
 }
 
 /// Rows desc-63, desc-67, pm4-414 (LOD statistics): the private op names the unwritten counters when it has an address and only then.
@@ -2123,7 +2207,9 @@ fn r12_a_flip_queue_that_stays_full_is_refused_by_name_when_the_budget_is_spent(
 }
 
 // Rule tests of the command processor packet forms and waits (owner G350 a): the cases are in tests/cp_forms.rs and tests/cp_rules.rs.
+mod cp_fields;
 mod cp_forms;
+mod multi_instanced;
 mod cp_rules;
 
 /// Round R13 (the register disposition table), through the reader: the registers a walk writes that the table names are counted in `reader.skips` once the
@@ -2140,15 +2226,15 @@ fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
         pkt(op::SET_UCONFIG_REG, &[0x24A, 0]), // GE_INDX_OFFSET: reg_value_unsourced
         pkt(op::SET_SH_REG, &[6, 0x55]),      // SPI_SHADER_PGM_CHKSUM_PS: no effect, nothing
         pkt(op::LOAD_CONTEXT_REG_INDEX, &[lo(table), hi(table), 3]), // 0xDB again, 0x10, and an index past the file
-        pkt(op::WRITE_DATA, &[0, 0xB000, 0, 3]),                     // SH dword 0 by address: reg_unlisted
+        pkt(op::WRITE_DATA, &[0, 0xB000 / 4, 0, 3]),                 // SH dword 0 by MMIO index: reg_unlisted
     ]);
     let at = rig.place(&stream);
     rig.reader.run(at, stream.len() as u32);
     let mut got = std::collections::BTreeMap::new();
     rig.reader.skips.add_into(&mut got);
     let want: std::collections::BTreeMap<String, u64> = [
-        ("reg_reserved_0x2836C", 2),
-        ("register_layout_one_table:0x2836C", 2), // gfx103.json names CONTEXT_RESERVED_REG0, gfx10.json has no register there
+        ("reg_reserved_0x2836C", 1),
+        ("register_layout_one_table:0x2836C", 1), // gfx103.json names CONTEXT_RESERVED_REG0, gfx10.json has no register there
         ("reg_value_unsourced_0x30928", 1),
         ("reg_unlisted_0x0B000", 1),
         ("reg_beyond_file:4", 1),
@@ -2158,8 +2244,8 @@ fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
     .collect();
     assert_eq!(got, want);
     assert!(rig.reader.regs.pending.is_empty(), "the fold empties the pending list");
-    // Every value is kept.
-    assert_eq!(rig.reader.reg(Space::Ctx, 0xDB), 7);
+    // The valid writes are kept. The refused LOAD packet has no effect.
+    assert_eq!(rig.reader.reg(Space::Ctx, 0xDB), 5);
     assert_eq!(rig.reader.reg(Space::Sh, 0), 3);
     // `Rig::run` keeps these lines aside and leaves `reader.skips` to the packets' own names.
     let mut aside = Rig::new();
@@ -2168,24 +2254,21 @@ fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
     assert_eq!(super::regs::regdisp::count(&aside.registers, super::regs::regdisp::Class::Reserved), 1);
 }
 
-/// CLEAR_STATE and the private CONTEXT_STATE with op 0 or 3 load the Agc default table, which came from a public research table: each is named once and
-/// names the refused registers among the defaults; a push and a pop name nothing (the values come back as they were).
+/// Clearing can write known values to registers the disposition table names.
 #[test]
-fn r13_a_clear_names_the_unsourced_clear_state_values_and_a_push_or_pop_does_not() {
-    use super::regs::regdisp::{CLEAR_STATE_VALUES_UNSOURCED as CLEARED, Class, class_of_addr, count};
-    // The refused registers among the nonzero defaults, by class (the context file's reset values: `regs::context_defaults`).
+fn r13_a_clear_names_its_register_dispositions_and_a_push_or_pop_does_not() {
+    use super::regs::regdisp::{Class, class_of_addr, count};
+    // The refused registers among the nonzero defaults, by class (the non-zero values CLEAR_STATE stores: `regvalid::console::clear_state`).
     let mut want = std::collections::HashMap::new();
-    for &(i, _) in super::regs::context_defaults() {
-        if let Some(c) = class_of_addr(CTX_BASE + 4 * i) {
+    for &(i, _) in &super::regs::regvalid::console::clear_state().words {
+        if let Some(c) = class_of_addr(CTX_BASE + 4 * u32::from(i)) {
             *want.entry(c).or_insert(0u64) += 1;
         }
     }
-    assert!(want.get(&Class::Reserved) >= Some(&1) && want.get(&Class::Unlisted) >= Some(&2), "{want:?}");
     for words in [pkt(op::CLEAR_STATE, &[0]), pkt(op::CLEAR_STATE, &[3]), private(pop::CONTEXT_STATE, &[0]), private(pop::CONTEXT_STATE, &[3])] {
         let mut rig = Rig::new();
         let at = rig.place(&words);
         rig.reader.run(at, words.len() as u32);
-        assert_eq!(rig.reader.skips.count(CLEARED), 1);
         for c in Class::IN_FILE {
             assert_eq!(count(&rig.reader.skips, c), want.get(&c).copied().unwrap_or(0), "{c:?}");
         }
@@ -2194,7 +2277,6 @@ fn r13_a_clear_names_the_unsourced_clear_state_values_and_a_push_or_pop_does_not
         let mut rig = Rig::new();
         let at = rig.place(&words);
         rig.reader.run(at, words.len() as u32);
-        assert_eq!(rig.reader.skips.count(CLEARED), 0);
         assert_eq!(count(&rig.reader.skips, Class::Reserved) + count(&rig.reader.skips, Class::Unlisted), 0);
     }
 }

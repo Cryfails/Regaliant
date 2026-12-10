@@ -1206,14 +1206,6 @@ pub mod tune {
         get(42) != 0
     }
 
-    /// The listed compute programs are translated per lane
-    /// (`shaders::PER_LANE_PROGRAMS`, `Spec::per_lane`): 1 all, 2 those
-    /// without subgroup-decided EXEC branches (`Spec::lane_votes`), 0 none;
-    /// switching translates them anew.
-    #[inline]
-    pub fn per_lane() -> u64 {
-        get(43)
-    }
 
     /// Batch-start copies of ranges no submitted batch writes run on the
     /// copy queue when there is one (`DS_COPY_QUEUE=0` at boot: none; 0
@@ -3565,6 +3557,8 @@ mod gfx_key;
 pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
     exec::imports_may_cover(base, len)
 }
+pub mod offer;
+pub mod offer_modes;
 pub mod pcache;
 pub mod storero;
 pub mod reconv;
@@ -3674,6 +3668,7 @@ pub mod swizzle_tables;
 pub mod tiling;
 pub mod upscale;
 pub mod upmerge;
+pub(crate) mod plainset;
 pub mod upcomp;
 pub mod passmap;
 pub mod uiscale;

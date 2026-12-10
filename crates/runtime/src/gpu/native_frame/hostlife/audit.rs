@@ -94,7 +94,7 @@ const EXEMPT: &[(&str, &[&str], &str)] = &[
     ("gpu/vk/mod.rs", &["get_device_fault_info_ext"], "the fault report read after a loss was already reported (VK_EXT_device_fault diagnosis)"),
     (
         "gpu/native_frame/submit/device.rs",
-        &["reset_command_pool", "allocate_command_buffers", "begin_command_buffer", "end_command_buffer", "queue_submit2", "get_semaphore_counter_value", "wait_semaphores"],
+        &["reset_command_pool", "allocate_command_buffers", "begin_command_buffer", "end_command_buffer", "queue_submit2", "queue_bind_sparse", "get_semaphore_counter_value", "wait_semaphores"],
         "the spine backend: every result ends in `map`, which gives `BackendError::DeviceLost`, which `Spine::fail` reports to `hostlife::device_lost` (lane fuex1hostlife; test `device_every_vulkan_result_of_the_backend_goes_through_map`)",
     ),
 ];

@@ -265,12 +265,25 @@ impl ReqEntry {
     }
 }
 
-/// The sparse description of an image's format: the block shape, the format flags and the mip tail, taken from the device's own entries
-/// (the physical-device format entries `props` and the image's requirements `reqs`).
+/// Whether the physical-device format query `props` offers the aspect and block shape of an image's requirement entry `f`: the feature gate.
 ///
-/// The shape is the entry's (`imageGranularity`), whether or not it is the standard one (`NONSTANDARD_BLOCK_SIZE` is kept in the flags).
-/// Refused by `prt_sparse_format_unsupported` (the dense route): no format entry or no requirement entry; a requirement whose aspect or format
-/// properties the physical-device query did not give (the two must agree); a zero block dimension; a `METADATA` aspect (the image's sparse
+/// The query is a gate, not the source of the image's flags. The flags of an entry describe how one image's mip levels lie: "`VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT`
+/// specifies that the image uses a single mip tail region for all array layers", "`VK_SPARSE_IMAGE_FORMAT_ALIGNED_MIP_SIZE_BIT` ... specifies that the first mip level whose
+/// dimensions are not integer multiples of the corresponding dimensions of the sparse image block begins the mip tail region" (Vulkan specification, `VkSparseImageFormatFlagBits`).
+/// What the image's own `vkGetImageSparseMemoryRequirements` says of this image is what its mip tail does, so the flags are the image's (an image smaller than a block
+/// can report `SINGLE_MIPTAIL` where the format's query reports none). The aspect and the `imageGranularity` block must be the query's: a block shape the query does not
+/// offer for the aspect is a disagreement, not a flag difference. Pure, no card key.
+fn query_offers(props: &[FormatEntry], f: &FormatEntry) -> bool {
+    props.iter().any(|p| p.aspect == f.aspect && p.granularity == f.granularity)
+}
+
+/// The sparse description of an image's format: the block shape, the format flags and the mip tail, taken from the device's own entries
+/// (the physical-device format entries `props` as the gate and the image's requirements `reqs` as the facts of the image).
+///
+/// The shape is the entry's (`imageGranularity`), whether or not it is the standard one (`NONSTANDARD_BLOCK_SIZE` is kept in the flags). The flags are the
+/// image's own per-image flags ([`query_offers`]), whatever the format query's flags say.
+/// Refused by `prt_sparse_format_unsupported` (the dense route): no format entry or no requirement entry; a requirement whose aspect or block shape
+/// the physical-device query did not give; a zero block dimension; a `METADATA` aspect (the image's sparse
 /// metadata would have to be bound too, which `FormatSparse` does not carry); more than one image aspect (depth with stencil: `FormatSparse` holds
 /// one aspect's mip tail).
 pub fn format_sparse(props: &[FormatEntry], reqs: &[ReqEntry]) -> Result<FormatSparse, &'static str> {
@@ -285,13 +298,109 @@ pub fn format_sparse(props: &[FormatEntry], reqs: &[ReqEntry]) -> Result<FormatS
         return no;
     }
     let r = &reqs[0];
-    if !props.iter().any(|p| *p == r.format) {
+    if !query_offers(props, &r.format) {
         return no;
     }
     if r.format.granularity.contains(&0) {
         return no;
     }
     Ok(FormatSparse { granularity: r.format.granularity, flags: r.format.flags, first_tail_lod: r.first_tail_lod, tail_size: r.tail_size, tail_offset: r.tail_offset, tail_stride: r.tail_stride })
+}
+
+/// One entry of an image's requirements as the first-entry facts of [`FormatSparse`] plus the aspects the entry names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneSparse {
+    /// The entry's `aspectMask`.
+    pub aspect: vk::ImageAspectFlags,
+    pub fs: FormatSparse,
+}
+
+/// The sparse description of an image of every aspect: one [`PlaneSparse`] per entry of the image's own aspects, and the metadata aspect's tail.
+///
+/// `vkGetImageSparseMemoryRequirements` returns one entry for each aspect the implementation separates: a colour image one entry (`COLOR`); a depth image
+/// one (`DEPTH`); a depth and stencil image either one entry whose `aspectMask` is `DEPTH | STENCIL` (the two share their blocks) or two ("depth/stencil
+/// images where the implementation separates ... The depth and stencil data planes each have unique VkSparseImageFormatProperties data"); and any image
+/// may have one more entry, `METADATA`, the image's sparse metadata ("All metadata must be bound prior to device use of the sparse image").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AspectSparse {
+    /// The entry of the colour or depth aspect (the depth and stencil entry when shared; the stencil entry of a stencil-only format).
+    pub primary: PlaneSparse,
+    /// The stencil aspect's own entry, when the device reports depth and stencil as two.
+    pub stencil: Option<PlaneSparse>,
+    /// The metadata aspect's entry; None when the device reports none or reports a tail of no bytes (nothing to bind).
+    pub meta: Option<FormatSparse>,
+}
+
+impl AspectSparse {
+    /// One shared entry names depth and stencil: a block holds both aspects.
+    pub fn shared_stencil(&self) -> bool {
+        self.primary.aspect.contains(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+    }
+    /// The image has a stencil aspect beside its depth, under a shared or an own entry (a stencil-only format's one entry is its first entry).
+    pub fn has_stencil(&self) -> bool {
+        self.stencil.is_some() || self.shared_stencil()
+    }
+}
+
+fn entry_sparse(r: &ReqEntry) -> FormatSparse {
+    FormatSparse { granularity: r.format.granularity, flags: r.format.flags, first_tail_lod: r.first_tail_lod, tail_size: r.tail_size, tail_offset: r.tail_offset, tail_stride: r.tail_stride }
+}
+
+/// The sparse description of an image whose own aspects are `aspect`, from the device's entries for every aspect: the physical-device format entries
+/// `props` and the image's requirements `reqs` (the query offers each entry's aspect and block, the flags are the image's: [`query_offers`]).
+///
+/// Taken: the entries that name the image's own aspects, each aspect in exactly one entry (colour; depth; depth and stencil in one entry or in two; stencil),
+/// and at most one entry whose `aspectMask` is exactly `METADATA` (the image's own, not gated by the format query). Refused by `prt_sparse_format_unsupported` (the dense route): no entry; an entry the
+/// physical-device query did not give; a zero block dimension; an entry with no aspect, or with `METADATA` beside another aspect; two metadata entries; an
+/// aspect in two entries, or an aspect of the image in none, or an entry of an aspect the image does not have. Pure, no card key.
+pub fn aspects_sparse(props: &[FormatEntry], reqs: &[ReqEntry], aspect: vk::ImageAspectFlags) -> Result<AspectSparse, &'static str> {
+    let no = Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED);
+    if props.is_empty() || reqs.is_empty() {
+        return no;
+    }
+    let mut own: Vec<PlaneSparse> = Vec::new();
+    let mut meta: Option<FormatSparse> = None;
+    for r in reqs {
+        // The metadata aspect is the image's own (Vulkan specification, `vkGetPhysicalDeviceSparseImageFormatProperties`: the entries it returns are for "one set of
+        // image aspects that are bound simultaneously" of depth, stencil and colour data, and its description names no metadata aspect): the format query does not
+        // gate it, the image's requirement entry says whether and where the image has metadata. Every other aspect's block is offered by the query.
+        let own_aspect = r.format.aspect != vk::ImageAspectFlags::METADATA;
+        if (own_aspect && !query_offers(props, &r.format)) || r.format.granularity.contains(&0) || r.format.aspect.is_empty() {
+            return no;
+        }
+        if r.format.aspect.contains(vk::ImageAspectFlags::METADATA) {
+            if r.format.aspect != vk::ImageAspectFlags::METADATA || meta.is_some() {
+                return no;
+            }
+            meta = Some(entry_sparse(r));
+        } else {
+            own.push(PlaneSparse { aspect: r.format.aspect, fs: entry_sparse(r) });
+        }
+    }
+    let mut union = vk::ImageAspectFlags::empty();
+    for e in &own {
+        if union.intersects(e.aspect) {
+            return no;
+        }
+        union |= e.aspect;
+    }
+    if union != aspect {
+        return no;
+    }
+    let meta = meta.filter(|m| m.tail_size > 0);
+    match own.as_slice() {
+        [only] => Ok(AspectSparse { primary: *only, stencil: None, meta }),
+        [a, b] => {
+            // Two entries: depth and stencil, in either order.
+            let (d, s) = if a.aspect == vk::ImageAspectFlags::DEPTH { (a, b) } else { (b, a) };
+            if d.aspect == vk::ImageAspectFlags::DEPTH && s.aspect == vk::ImageAspectFlags::STENCIL {
+                Ok(AspectSparse { primary: *d, stencil: Some(*s), meta })
+            } else {
+                no
+            }
+        }
+        _ => no,
+    }
 }
 
 /// The answers of the format queries, kept per key so each query runs once. `V` is cloned out. The query is made under the caller's lock,
@@ -545,6 +654,27 @@ mod tests {
         assert_eq!(format_sparse(&[z], &[req(z)]), Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED));
     }
 
+    /// The flags are the image's: an image smaller than a block reports `SINGLE_MIPTAIL` where the format query reports none (this machine's device), and the
+    /// other way round; the query still has to offer the aspect and the block shape.
+    #[test]
+    fn the_per_image_flags_are_taken_and_the_format_query_is_the_gate_in_both_shapes() {
+        let none = vk::SparseImageFormatFlags::empty();
+        let single = vk::SparseImageFormatFlags::SINGLE_MIPTAIL;
+        let query_plain = entry(vk::ImageAspectFlags::COLOR, [128, 128, 1], none);
+        let image_single = entry(vk::ImageAspectFlags::COLOR, [128, 128, 1], single);
+        let got = format_sparse(&[query_plain], &[req(image_single)]).unwrap();
+        assert!(got.single_miptail(), "the image's SINGLE_MIPTAIL, the query's none");
+        assert_eq!(got.granularity, [128, 128, 1]);
+        let got = format_sparse(&[image_single], &[req(query_plain)]).unwrap();
+        assert!(!got.single_miptail(), "the image's none, the query's SINGLE_MIPTAIL: the query's flag is not the image's");
+        // Must change nothing: equal flags give the same answer as before; another block shape or aspect is still the named dense route.
+        assert_eq!(format_sparse(&[query_plain], &[req(query_plain)]).unwrap().flags, none);
+        let other_block = entry(vk::ImageAspectFlags::COLOR, [64, 64, 1], single);
+        assert_eq!(format_sparse(&[other_block], &[req(image_single)]), Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED));
+        let other_aspect = entry(vk::ImageAspectFlags::DEPTH, [128, 128, 1], single);
+        assert_eq!(format_sparse(&[other_aspect], &[req(image_single)]), Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED));
+    }
+
     #[test]
     fn a_depth_only_format_is_taken_but_metadata_and_two_aspects_are_named_refusals() {
         let d = entry(vk::ImageAspectFlags::DEPTH, [128, 128, 1], vk::SparseImageFormatFlags::empty());
@@ -574,5 +704,132 @@ mod tests {
         // A failure is kept: not asked again.
         assert_eq!(m.get_or_query(&k2, |_| { calls += 1; Ok(vec![c]) }), Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED));
         assert_eq!(calls, 3);
+    }
+}
+
+/// Made-up device reports for every aspect shape of an image's requirements (piece prtb8ds): colour, depth, depth and stencil shared and split, metadata.
+#[cfg(test)]
+mod aspect_tests {
+    use super::*;
+
+    const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
+    const D: vk::ImageAspectFlags = vk::ImageAspectFlags::DEPTH;
+    const S: vk::ImageAspectFlags = vk::ImageAspectFlags::STENCIL;
+    const M: vk::ImageAspectFlags = vk::ImageAspectFlags::METADATA;
+    const NONE: vk::SparseImageFormatFlags = vk::SparseImageFormatFlags::empty();
+
+    fn fe(aspect: vk::ImageAspectFlags, g: u32, flags: vk::SparseImageFormatFlags) -> FormatEntry {
+        FormatEntry { aspect, granularity: [g, g, 1], flags }
+    }
+    fn re(f: FormatEntry, first: u32, tail: u64, offset: u64) -> ReqEntry {
+        ReqEntry { format: f, first_tail_lod: first, tail_size: tail, tail_offset: offset, tail_stride: 0x2_0000 }
+    }
+
+    #[test]
+    fn every_aspect_entry_takes_the_images_flags_and_the_query_only_gates_it() {
+        let single = vk::SparseImageFormatFlags::SINGLE_MIPTAIL;
+        // A colour image, a split depth and stencil image and its metadata: the image's entries carry SINGLE_MIPTAIL, the query's none (and the reverse).
+        let (qc, ic) = (fe(C, 128, NONE), fe(C, 128, single));
+        assert!(aspects_sparse(&[qc], &[re(ic, 0, 0, 0)], C).unwrap().primary.fs.single_miptail());
+        assert!(!aspects_sparse(&[ic], &[re(qc, 0, 0, 0)], C).unwrap().primary.fs.single_miptail());
+        let (qd, qs, qm) = (fe(D, 128, NONE), fe(S, 64, NONE), fe(M, 64, NONE));
+        let (id, is, im) = (fe(D, 128, NONE), fe(S, 64, single), fe(M, 64, single));
+        let got = aspects_sparse(&[qd, qs, qm], &[re(id, 0, 0, 0), re(is, 0, 0, 0), re(im, 0, 0x1_0000, 0)], D | S).unwrap();
+        assert!(got.stencil.unwrap().fs.single_miptail() && !got.primary.fs.single_miptail());
+        assert!(got.meta.unwrap().single_miptail(), "the metadata entry is the image's too");
+        // The metadata entry is the image's own: a format query that lists none is no disagreement (a metadata entry beside another aspect is still refused).
+        let (qd1, id1, im1) = (fe(D, 128, NONE), fe(D, 128, NONE), fe(M, 64, single));
+        let got = aspects_sparse(&[qd1], &[re(id1, 0, 0, 0), re(im1, 0, 0x1_0000, 0)], D).unwrap();
+        assert!(got.meta.unwrap().single_miptail() && !got.primary.fs.single_miptail());
+        // The query still offers the block: another shape for the aspect is the named dense route.
+        assert_eq!(aspects_sparse(&[fe(C, 64, single)], &[re(ic, 0, 0, 0)], C), Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED));
+    }
+
+    #[test]
+    fn a_colour_or_depth_image_of_one_entry_has_no_stencil_and_no_metadata() {
+        for a in [C, D, S] {
+            let f = fe(a, 128, NONE);
+            let r = aspects_sparse(&[f], &[re(f, 3, 0x1_0000, 0x40_0000)], a).unwrap();
+            assert_eq!((r.primary.aspect, r.stencil, r.meta, r.shared_stencil(), r.has_stencil()), (a, None, None, false, false), "{a:?}");
+            assert_eq!((r.primary.fs.granularity, r.primary.fs.first_tail_lod, r.primary.fs.tail_size, r.primary.fs.tail_offset), ([128, 128, 1], 3, 0x1_0000, 0x40_0000));
+        }
+    }
+
+    #[test]
+    fn a_shared_depth_and_stencil_entry_is_the_first_entry_and_names_both_aspects() {
+        let ds = D | S;
+        let f = fe(ds, 128, NONE);
+        let r = aspects_sparse(&[f], &[re(f, 0, 0, 0)], ds).unwrap();
+        assert_eq!((r.primary.aspect, r.stencil, r.shared_stencil(), r.has_stencil()), (ds, None, true, true));
+        // Depth only in the entries for a depth and stencil image: the stencil aspect is not covered.
+        let d = fe(D, 128, NONE);
+        assert_eq!(aspects_sparse(&[d], &[re(d, 0, 0, 0)], ds), Err("prt_sparse_format_unsupported"));
+    }
+
+    #[test]
+    fn a_split_depth_and_stencil_image_has_its_own_stencil_entry_in_either_order() {
+        let (d, s) = (fe(D, 128, NONE), fe(S, 256, vk::SparseImageFormatFlags::SINGLE_MIPTAIL));
+        for reqs in [vec![re(d, 2, 0x1_0000, 0x10_0000), re(s, 1, 0x2_0000, 0x20_0000)], vec![re(s, 1, 0x2_0000, 0x20_0000), re(d, 2, 0x1_0000, 0x10_0000)]] {
+            let r = aspects_sparse(&[d, s], &reqs, D | S).unwrap();
+            assert_eq!((r.primary.aspect, r.shared_stencil(), r.has_stencil()), (D, false, true));
+            let st = r.stencil.unwrap();
+            assert_eq!((st.aspect, st.fs.granularity, st.fs.first_tail_lod, st.fs.tail_size, st.fs.tail_offset, st.fs.single_miptail()), (S, [256, 256, 1], 1, 0x2_0000, 0x20_0000, true));
+            assert_eq!((r.primary.fs.granularity, r.primary.fs.first_tail_lod, r.primary.fs.single_miptail()), ([128, 128, 1], 2, false), "each entry keeps its own facts");
+        }
+        // The physical-device query must give both entries; one missing is the dense route.
+        let reqs = [re(d, 0, 0, 0), re(s, 0, 0, 0)];
+        assert_eq!(aspects_sparse(&[d], &reqs, D | S), Err("prt_sparse_format_unsupported"));
+        assert_eq!(aspects_sparse(&[s], &reqs, D | S), Err("prt_sparse_format_unsupported"));
+    }
+
+    #[test]
+    fn the_metadata_aspect_is_its_own_tail_beside_every_other_shape() {
+        let m = fe(M, 64, vk::SparseImageFormatFlags::SINGLE_MIPTAIL);
+        let rm = re(m, 0, 0x4_0000, 0x80_0000);
+        // Colour, depth, shared depth and stencil, split depth and stencil: each with a metadata entry before or after.
+        let cases: Vec<(vk::ImageAspectFlags, Vec<FormatEntry>)> = vec![(C, vec![fe(C, 64, NONE)]), (D, vec![fe(D, 64, NONE)]), (D | S, vec![fe(D | S, 64, NONE)]), (D | S, vec![fe(D, 64, NONE), fe(S, 64, NONE)])];
+        for (aspect, own) in cases {
+            let mut props = own.clone();
+            props.push(m);
+            let mut reqs: Vec<ReqEntry> = own.iter().map(|f| re(*f, 0, 0, 0)).collect();
+            reqs.push(rm);
+            let at_end = aspects_sparse(&props, &reqs, aspect).unwrap();
+            reqs.rotate_right(1);
+            let at_start = aspects_sparse(&props, &reqs, aspect).unwrap();
+            assert_eq!(at_end, at_start, "the order of the entries is not a fact {aspect:?}");
+            let meta = at_end.meta.expect("the metadata entry");
+            assert_eq!((meta.tail_size, meta.tail_offset, meta.single_miptail()), (0x4_0000, 0x80_0000, true), "{aspect:?}");
+            assert_eq!(at_end.stencil.is_some(), own.len() == 2);
+        }
+    }
+
+    #[test]
+    fn a_metadata_entry_of_no_bytes_is_nothing_to_bind() {
+        let (c, m) = (fe(C, 64, NONE), fe(M, 64, vk::SparseImageFormatFlags::SINGLE_MIPTAIL));
+        let r = aspects_sparse(&[c, m], &[re(c, 0, 0, 0), re(m, 0, 0, 0x80_0000)], C).unwrap();
+        assert_eq!(r.meta, None);
+    }
+
+    #[test]
+    fn metadata_beside_another_aspect_or_twice_and_every_malformed_shape_are_the_dense_route() {
+        let no = Err("prt_sparse_format_unsupported");
+        let (c, d, s, m) = (fe(C, 64, NONE), fe(D, 64, NONE), fe(S, 64, NONE), fe(M, 64, NONE));
+        let ok = re(c, 0, 0, 0);
+        assert_eq!(aspects_sparse(&[], &[ok], C), no, "no physical-device entry");
+        assert_eq!(aspects_sparse(&[c], &[], C), no, "no requirement entry");
+        assert_eq!(aspects_sparse(&[m], &[re(m, 0, 0x1_0000, 0)], C), no, "metadata alone covers no aspect");
+        let cm = fe(C | M, 64, NONE);
+        assert_eq!(aspects_sparse(&[cm], &[re(cm, 0, 0, 0)], C), no, "metadata beside another aspect in one entry");
+        assert_eq!(aspects_sparse(&[c, m], &[ok, re(m, 0, 1, 0), re(m, 0, 1, 0)], C), no, "two metadata entries");
+        assert_eq!(aspects_sparse(&[c], &[ok, ok], C), no, "an aspect in two entries");
+        assert_eq!(aspects_sparse(&[d], &[re(d, 0, 0, 0)], C), no, "an entry of an aspect the image does not have");
+        assert_eq!(aspects_sparse(&[d, s], &[re(d, 0, 0, 0), re(s, 0, 0, 0)], D), no, "a stencil entry for a depth-only image");
+        let z = fe(C, 0, NONE);
+        assert_eq!(aspects_sparse(&[z], &[re(z, 0, 0, 0)], C), no, "a block of no size");
+        let none = fe(vk::ImageAspectFlags::empty(), 64, NONE);
+        assert_eq!(aspects_sparse(&[none], &[re(none, 0, 0, 0)], C), no, "an entry of no aspect");
+        assert_eq!(aspects_sparse(&[c], &[re(fe(C, 128, NONE), 0, 0, 0)], C), no, "the two queries disagree");
+        let (ds, d2) = (fe(D | S, 64, NONE), fe(D, 64, NONE));
+        assert_eq!(aspects_sparse(&[ds, d2], &[re(ds, 0, 0, 0), re(d2, 0, 0, 0)], D | S), no, "depth in two entries");
     }
 }

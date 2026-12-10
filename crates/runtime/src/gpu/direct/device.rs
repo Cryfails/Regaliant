@@ -39,6 +39,27 @@ pub(crate) struct Capabilities {
     pub provoking_last: bool,
     /// VK_EXT_depth_clamp_control with `vkCmdSetDepthClampRangeEXT`: the depth clamp range of the draw's own.
     pub depth_clamp_control: bool,
+    /// VK_EXT_line_rasterization with `bresenhamLines` and the extended dynamic state 3 `vkCmdSetLineRasterizationModeEXT`: the
+    /// diamond-exit line mode (`VK_LINE_RASTERIZATION_MODE_BRESENHAM`) is offered.
+    pub line_bresenham: bool,
+    /// The same with `rectangularLines`: `VK_LINE_RASTERIZATION_MODE_RECTANGULAR` is offered.
+    pub line_rectangular: bool,
+    /// The sample counts of a framebuffer with colour attachments, with depth attachments (the limits' depth and stencil counts both), and
+    /// with no attachment (`VkPhysicalDeviceLimits::framebufferColorSampleCounts` and the others): what a multisampled draw may ask for.
+    pub color_sample_counts: vk::SampleCountFlags,
+    pub depth_sample_counts: vk::SampleCountFlags,
+    pub no_attachment_sample_counts: vk::SampleCountFlags,
+    /// `VkPhysicalDeviceLimits::standardSampleLocations`: the device's sample locations are the Vulkan standard table's.
+    pub standard_sample_locations: bool,
+    /// VK_EXT_sample_locations is enabled with its dynamic state and its command loaded.
+    pub sample_locations: bool,
+    /// `VkPhysicalDeviceSampleLocationsPropertiesEXT::sampleLocationSampleCounts` and `maxSampleLocationGridSize` (zero without the extension).
+    pub sample_location_counts: vk::SampleCountFlags,
+    pub sample_location_grid: [u32; 2],
+    pub sample_location_grids: [[u32; 2]; 5],
+    pub sample_location_range: [f32; 2],
+    pub sample_location_bits: u32,
+    pub variable_sample_locations: bool,
     /// VK_EXT_primitive_topology_list_restart with `primitiveTopologyListRestart` (Vulkan, VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT:
     /// "list type primitives ... can use the primitive restart index value in index buffers"): a list topology may have the restart enabled.
     pub list_restart: bool,
@@ -48,6 +69,29 @@ pub(crate) struct Capabilities {
     /// The core feature `largePoints` (VkPhysicalDeviceFeatures: "If this feature is not enabled, only a point size of 1.0 written by a shader
     /// is supported"): a point of another size than 1.0.
     pub large_points: bool,
+    /// The device's `pointSizeRange` limit (VkPhysicalDeviceLimits): the range Vulkan clamps a written `PointSize` to.
+    pub point_size_range: [f32; 2],
+    /// The core feature `sampleRateShading` (VkPhysicalDeviceFeatures: "specifies whether Sample Shading and multisample interpolation are
+    /// supported. If this feature is not enabled, the sampleShadingEnable member of the VkPipelineMultisampleStateCreateInfo structure must be
+    /// set to VK_FALSE"; a module that declares SampleRateShading, as one reading SampleId does, needs it): a pixel stage that runs for every sample.
+    pub sample_rate_shading: bool,
+}
+
+impl Capabilities {
+    /// Whether the device sets the line rasterization mode as dynamic state (one of the two modes beyond `DEFAULT` is offered).
+    pub const fn line_modes(&self) -> bool {
+        self.line_bresenham || self.line_rectangular
+    }
+
+    /// A device report that offers nothing optional and has no multisample counts: the base of the made-up reports of the tests (`..Capabilities::OFF`).
+    pub const OFF: Capabilities = Capabilities {
+        geometry_shader: false, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
+        max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
+        depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false,
+        color_sample_counts: vk::SampleCountFlags::empty(), depth_sample_counts: vk::SampleCountFlags::empty(), no_attachment_sample_counts: vk::SampleCountFlags::empty(),
+        standard_sample_locations: false, sample_locations: false, sample_location_counts: vk::SampleCountFlags::empty(), sample_location_grid: [0, 0],
+        sample_location_grids: [[0; 2]; 5], sample_location_range: [0.0; 2], sample_location_bits: 0, variable_sample_locations: false,
+    };
 }
 
 /// VkPhysicalDeviceDepthClampControlFeaturesEXT (VK_EXT_depth_clamp_control; the ash this port builds with has no binding for it).
@@ -73,6 +117,12 @@ impl DepthClampControlFeatures {
 /// `vkCmdSetDepthClampRangeEXT(commandBuffer, depthClampMode, pDepthClampRange)`, loaded when the device enables the extension.
 pub(in crate::gpu) type SetDepthClampRange = unsafe extern "system" fn(vk::CommandBuffer, i32, *const [f32; 2]);
 static CLAMP_RANGE: std::sync::OnceLock<SetDepthClampRange> = std::sync::OnceLock::new();
+static SAMPLE_LOCATIONS: std::sync::OnceLock<vk::PFN_vkCmdSetSampleLocationsEXT> = std::sync::OnceLock::new();
+
+/// `vkCmdSetSampleLocationsEXT`, loaded when the device enables VK_EXT_sample_locations.
+pub(in crate::gpu) fn set_sample_locations() -> Option<vk::PFN_vkCmdSetSampleLocationsEXT> {
+    SAMPLE_LOCATIONS.get().copied()
+}
 
 pub(in crate::gpu) fn set_depth_clamp_range() -> Option<SetDepthClampRange> {
     CLAMP_RANGE.get().copied()
@@ -112,6 +162,8 @@ unsafe impl vk::ExtendsDeviceCreateInfo for LegacyVertexAttributesFeatures {}
 unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for LegacyVertexAttributesFeatures {}
 
 const LEGACY_VERTEX_ATTRIBUTES: &CStr = c"VK_EXT_legacy_vertex_attributes";
+const LINE_RASTERIZATION_EXT: &CStr = c"VK_EXT_line_rasterization";
+const LINE_RASTERIZATION_KHR: &CStr = c"VK_KHR_line_rasterization";
 
 pub(crate) struct Device {
     pub shaders: ext::shader_object::Device,
@@ -135,6 +187,10 @@ pub(in crate::gpu) struct Report {
     pub clamp_control: DepthClampControlFeatures,
     pub list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static>,
     pub bias_control: vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
+    pub line: vk::PhysicalDeviceLineRasterizationFeaturesEXT<'static>,
+    /// VK_EXT_sample_locations' properties (counts, grid, precision, range): asked only where the extension and its dynamic state are, else zero.
+    pub locs: vk::PhysicalDeviceSampleLocationsPropertiesEXT<'static>,
+    pub loc_grids: [[u32; 2]; 5],
 }
 
 /// Feature structures are kept alive through vkCreateDevice.
@@ -148,6 +204,9 @@ pub(in crate::gpu) struct Enable {
     clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
     clip_control: vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static>,
     provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
+    line: vk::PhysicalDeviceLineRasterizationFeaturesEXT<'static>,
+    /// The extension name the device offers the line rasterization features under (EXT, else KHR).
+    line_name: &'static CStr,
     clamp_control: DepthClampControlFeatures,
     list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static>,
     bias_control: vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
@@ -160,12 +219,20 @@ pub(in crate::gpu) struct Enable {
 
 impl Enable {
     pub(in crate::gpu) fn query(
+        entry: &ash::Entry,
         instance: &ash::Instance,
         physical: vk::PhysicalDevice,
         has: impl Fn(&CStr) -> bool,
         core: &vk::PhysicalDeviceFeatures,
         limits: &vk::PhysicalDeviceLimits,
     ) -> Option<Self> {
+        // The commands the native device records on every draw need the extended dynamic state bits and the vertex input state (no
+        // per-draw test of them): a device that does not offer all of them gets no native device, by these names, and the old path
+        // stays (`Offer::direct_missing`).
+        if let Some(missing) = crate::gpu::offer::current().map(|o| o.direct_missing()).filter(|m| !m.is_empty()) {
+            crate::info!("DIRECT DEVICE off: the device does not offer {}", missing.join(", "));
+            return None;
+        }
         if !has(ext::shader_object::NAME) {
             return None;
         }
@@ -178,6 +245,8 @@ impl Enable {
         let mut legacy_vertex = LegacyVertexAttributesFeatures::default();
         let mut clip_control = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default();
         let mut provoking = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default();
+        let mut line = vk::PhysicalDeviceLineRasterizationFeaturesEXT::default();
+        let line_name: &'static CStr = if has(LINE_RASTERIZATION_EXT) { LINE_RASTERIZATION_EXT } else { LINE_RASTERIZATION_KHR };
         let mut clamp_control = DepthClampControlFeatures::new(false);
         let mut list_restart = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default();
         let mut bias_control = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
@@ -209,6 +278,9 @@ impl Enable {
             if has(c"VK_EXT_provoking_vertex") {
                 features = features.push_next(&mut provoking);
             }
+            if has(line_name) {
+                features = features.push_next(&mut line);
+            }
             if has(c"VK_EXT_depth_clamp_control") {
                 features = features.push_next(&mut clamp_control);
             }
@@ -220,7 +292,23 @@ impl Enable {
             }
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
         }
-        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control })
+        // VK_EXT_sample_locations: its properties (counts, grid, precision, range), asked only where the extension and its dynamic state are.
+        let mut locs = vk::PhysicalDeviceSampleLocationsPropertiesEXT::default();
+        let mut loc_grids = [[0; 2]; 5];
+        if has(ext::sample_locations::NAME) && has_eds3 && eds3.extended_dynamic_state3_sample_locations_enable != vk::FALSE {
+            let mut query = vk::PhysicalDeviceProperties2::default().push_next(&mut locs);
+            unsafe { instance.get_physical_device_properties2(physical, &mut query) };
+            let ext = ext::sample_locations::Instance::new(entry, instance);
+            for (log2, grid) in loc_grids.iter_mut().enumerate() {
+                let count = vk::SampleCountFlags::from_raw(1 << log2);
+                if locs.sample_location_sample_counts.contains(count) {
+                    let mut report = vk::MultisamplePropertiesEXT::default();
+                    unsafe { ext.get_physical_device_multisample_properties(physical, count, &mut report) };
+                    *grid = [report.max_sample_location_grid_size.width, report.max_sample_location_grid_size.height];
+                }
+            }
+        }
+        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids })
     }
 
     /// What the device enables, from what it reports: the queried feature structures (`Report`), the names of the extensions it offers
@@ -232,12 +320,25 @@ impl Enable {
         limits: &vk::PhysicalDeviceLimits,
         report: Report,
     ) -> Option<Self> {
-        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control } = report;
+        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids } = report;
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
+        let line_name: &'static CStr = if has(LINE_RASTERIZATION_EXT) { LINE_RASTERIZATION_EXT } else { LINE_RASTERIZATION_KHR };
         if object.shader_object == vk::FALSE {
             return None;
         }
+        let has_locs = has(ext::sample_locations::NAME) && has_eds3 && eds3.extended_dynamic_state3_sample_locations_enable != vk::FALSE;
         let capabilities = Capabilities {
+            color_sample_counts: limits.framebuffer_color_sample_counts,
+            depth_sample_counts: limits.framebuffer_depth_sample_counts & limits.framebuffer_stencil_sample_counts,
+            no_attachment_sample_counts: limits.framebuffer_no_attachments_sample_counts,
+            standard_sample_locations: limits.standard_sample_locations != vk::FALSE,
+            sample_locations: has_locs,
+            sample_location_counts: locs.sample_location_sample_counts,
+            sample_location_grid: [locs.max_sample_location_grid_size.width, locs.max_sample_location_grid_size.height],
+            sample_location_grids: loc_grids,
+            sample_location_range: locs.sample_location_coordinate_range,
+            sample_location_bits: locs.sample_location_sub_pixel_bits,
+            variable_sample_locations: locs.variable_sample_locations != vk::FALSE,
             geometry_shader: core.geometry_shader != vk::FALSE,
             depth_bounds: core.depth_bounds != vk::FALSE,
             depth_clamp: core.depth_clamp != vk::FALSE,
@@ -253,12 +354,17 @@ impl Enable {
             depth_clip_control: has_eds3 && clip_control.depth_clip_control != vk::FALSE && eds3.extended_dynamic_state3_depth_clip_negative_one_to_one != vk::FALSE,
             depth_clamp_control: has(c"VK_EXT_depth_clamp_control") && clamp_control.depth_clamp_control != vk::FALSE,
             provoking_last: has_eds3 && provoking.provoking_vertex_last != vk::FALSE && eds3.extended_dynamic_state3_provoking_vertex_mode != vk::FALSE,
+            // The line modes (VK_EXT_line_rasterization): the feature of the mode and the dynamic state that sets it.
+            line_bresenham: has_eds3 && has(line_name) && line.bresenham_lines != vk::FALSE && eds3.extended_dynamic_state3_line_rasterization_mode != vk::FALSE,
+            line_rectangular: has_eds3 && has(line_name) && line.rectangular_lines != vk::FALSE && eds3.extended_dynamic_state3_line_rasterization_mode != vk::FALSE,
             list_restart: has(c"VK_EXT_primitive_topology_list_restart") && list_restart.primitive_topology_list_restart != vk::FALSE,
             depth_bias_float: has(c"VK_EXT_depth_bias_control")
                 && bias_control.depth_bias_control != vk::FALSE
                 && bias_control.float_representation != vk::FALSE
                 && bias_control.depth_bias_exact != vk::FALSE,
             large_points: core.large_points != vk::FALSE,
+            point_size_range: limits.point_size_range,
+            sample_rate_shading: core.sample_rate_shading != vk::FALSE,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -281,12 +387,18 @@ impl Enable {
                 .extended_dynamic_state3_color_blend_equation(eds3.extended_dynamic_state3_color_blend_equation != vk::FALSE)
                 .extended_dynamic_state3_color_write_mask(eds3.extended_dynamic_state3_color_write_mask != vk::FALSE)
                 .extended_dynamic_state3_depth_clip_negative_one_to_one(capabilities.depth_clip_control)
-                .extended_dynamic_state3_provoking_vertex_mode(capabilities.provoking_last),
+                .extended_dynamic_state3_provoking_vertex_mode(capabilities.provoking_last)
+                .extended_dynamic_state3_line_rasterization_mode(capabilities.line_modes())
+                .extended_dynamic_state3_sample_locations_enable(capabilities.sample_locations),
             vertex: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default().vertex_input_dynamic_state(vertex.vertex_input_dynamic_state != vk::FALSE),
             legacy_vertex: LegacyVertexAttributesFeatures { legacy_vertex_attributes: vk::Bool32::from(capabilities.legacy_vertex_attributes), ..Default::default() },
             clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(capabilities.depth_clip),
             clip_control: vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(capabilities.depth_clip_control),
             provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT::default().provoking_vertex_last(capabilities.provoking_last),
+            line: vk::PhysicalDeviceLineRasterizationFeaturesEXT::default()
+                .bresenham_lines(capabilities.line_bresenham)
+                .rectangular_lines(capabilities.line_rectangular),
+            line_name,
             clamp_control: DepthClampControlFeatures::new(capabilities.depth_clamp_control),
             list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default().primitive_topology_list_restart(capabilities.list_restart),
             bias_control: vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default()
@@ -312,7 +424,9 @@ impl Enable {
             (self.capabilities.depth_range_unrestricted, c"VK_EXT_depth_range_unrestricted"),
             (self.capabilities.depth_clip_control, c"VK_EXT_depth_clip_control"),
             (self.capabilities.provoking_last, c"VK_EXT_provoking_vertex"),
+            (self.capabilities.line_modes(), self.line_name),
             (self.capabilities.depth_clamp_control, c"VK_EXT_depth_clamp_control"),
+            (self.capabilities.sample_locations, ext::sample_locations::NAME),
             (self.capabilities.list_restart, c"VK_EXT_primitive_topology_list_restart"),
             (self.capabilities.depth_bias_float, c"VK_EXT_depth_bias_control"),
         ]
@@ -354,6 +468,9 @@ impl Enable {
         if self.capabilities.provoking_last {
             info = info.push_next(&mut self.provoking);
         }
+        if self.capabilities.line_modes() {
+            info = info.push_next(&mut self.line);
+        }
         if self.capabilities.depth_clamp_control {
             info = info.push_next(&mut self.clamp_control);
         }
@@ -380,7 +497,18 @@ impl Enable {
         });
         let uuid: String = props.shader_binary_uuid.iter().map(|b| format!("{b:02x}")).collect();
         crate::info!("DIRECT DEVICE enabled={names} shader_binary_version={} shader_binary_uuid={uuid}", props.shader_binary_version);
-        enabled.map(|features| {
+        enabled.map(|mut features| {
+            if features.capabilities.sample_locations {
+                // SAFETY: the name is the extension's command and the device enabled it; the signature is the specification's. A device that
+                // does not give the command offers no custom locations.
+                let f = unsafe { instance.get_device_proc_addr(device.handle(), c"vkCmdSetSampleLocationsEXT".as_ptr()) };
+                match f {
+                    Some(f) => {
+                        let _ = SAMPLE_LOCATIONS.set(unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkCmdSetSampleLocationsEXT>(f) });
+                    }
+                    None => features.capabilities.sample_locations = false,
+                }
+            }
             if features.capabilities.depth_clamp_control {
                 // SAFETY: the name is the extension's command and the device enabled it; the signature is the specification's.
                 let f = unsafe { instance.get_device_proc_addr(device.handle(), c"vkCmdSetDepthClampRangeEXT".as_ptr()) };
@@ -429,6 +557,9 @@ impl Report {
             clamp_control: DepthClampControlFeatures::new(true),
             list_restart: Default::default(),
             bias_control: Default::default(),
+            line: Default::default(),
+            locs: Default::default(),
+            loc_grids: [[0; 2]; 5],
         };
         on(&mut report.object);
         on(&mut report.eds1);
@@ -441,6 +572,14 @@ impl Report {
         on(&mut report.provoking);
         on(&mut report.list_restart);
         on(&mut report.bias_control);
+        on(&mut report.line);
+        // The properties of a device that offers sixteenths-precise locations over the whole unit square, any count, a grid of two.
+        report.locs.sample_location_sub_pixel_bits = 4;
+        report.locs.sample_location_coordinate_range = [0.0, 0.9375];
+        report.locs.sample_location_sample_counts = vk::SampleCountFlags::from_raw(0x7F);
+        report.locs.max_sample_location_grid_size = vk::Extent2D { width: 2, height: 2 };
+        report.locs.variable_sample_locations = vk::TRUE;
+        report.loc_grids = [[2, 2]; 5];
         report
     }
 }
@@ -474,6 +613,26 @@ mod tests {
         out
     }
 
+    #[test]
+    fn msaa_sample_location_properties_survive_device_admission() {
+        let limits = vk::PhysicalDeviceLimits { standard_sample_locations: vk::TRUE, ..Default::default() };
+        let mut report = Report::all_on();
+        report.locs.sample_location_sample_counts = vk::SampleCountFlags::TYPE_8;
+        report.locs.max_sample_location_grid_size = vk::Extent2D { width: 3, height: 5 };
+        report.loc_grids[3] = [4, 6];
+        report.locs.sample_location_coordinate_range = [0.125, 0.875];
+        report.locs.sample_location_sub_pixel_bits = 3;
+        report.locs.variable_sample_locations = vk::FALSE;
+        let caps = Enable::from_report(|_| true, &core(), &limits, report).unwrap().capabilities;
+        assert!(caps.sample_locations && caps.standard_sample_locations);
+        assert!(!caps.variable_sample_locations);
+        assert_eq!(caps.sample_location_counts, vk::SampleCountFlags::TYPE_8);
+        assert_eq!(caps.sample_location_grid, [3, 5]);
+        assert_eq!(caps.sample_location_grids[3], [4, 6]);
+        assert_eq!(caps.sample_location_range, [0.125, 0.875]);
+        assert_eq!(caps.sample_location_bits, 3);
+    }
+
     /// A device that offers everything enables the list restart and depth bias control structures and their extensions, and chains them.
     #[test]
     fn device_chain_of_a_device_offering_everything_holds_the_list_restart_and_bias_control_structures() {
@@ -485,7 +644,8 @@ mod tests {
         let core = core();
         let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
         let t = types(&info);
-        assert_eq!(t.len(), 12);
+        // (The shader object device's twelve, with the line rasterization features of a device that offers a line mode.)
+        assert_eq!(t.len(), 13);
         assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT.as_raw()));
         assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT.as_raw()));
     }
@@ -500,7 +660,7 @@ mod tests {
         let core = core();
         let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
         let t = types(&info);
-        assert_eq!(t.len(), 10);
+        assert_eq!(t.len(), 11);
         assert!(!t.contains(&vk::StructureType::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT.as_raw()));
         assert!(!t.contains(&vk::StructureType::PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT.as_raw()));
         // Reported off while offered: the same.
@@ -513,5 +673,24 @@ mod tests {
         let mut none = Report::all_on();
         none.object = Default::default();
         assert!(Enable::from_report(|_| true, &core, &limits, none).is_none());
+    }
+
+    /// `Capabilities::sample_rate_shading` is the device's own `sampleRateShading` report, nothing else (a made-up report, feature on and off):
+    /// reported on is on, reported off is off, and no other feature or extension moves it.
+    #[test]
+    fn sample_rate_shading_is_the_core_feature_the_device_reports() {
+        let limits = vk::PhysicalDeviceLimits::default();
+        let mut on = core();
+        on.sample_rate_shading = vk::TRUE;
+        let enable = Enable::from_report(|_| true, &on, &limits, Report::all_on()).expect("shader objects offered");
+        assert!(enable.capabilities.sample_rate_shading);
+        let mut off = core();
+        off.sample_rate_shading = vk::FALSE;
+        let enable = Enable::from_report(|_| true, &off, &limits, Report::all_on()).expect("shader objects offered");
+        assert!(!enable.capabilities.sample_rate_shading);
+        // Reported on, with every extension withheld: still on (a core feature, no extension decides it).
+        let enable = Enable::from_report(|n| n == ext::shader_object::NAME, &on, &limits, Report::all_on()).expect("shader objects offered");
+        assert!(enable.capabilities.sample_rate_shading);
+        assert!(!Capabilities::OFF.sample_rate_shading);
     }
 }

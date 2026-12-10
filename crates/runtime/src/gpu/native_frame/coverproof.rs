@@ -2,8 +2,8 @@
 //!
 //! The write ledger and `reads::Wrote` hold only what a recorded draw is proven to have overwritten. A draw overwrites a
 //! rectangle of its target when every pixel of it is covered by the draw's primitives and no later stage can drop the pixel.
-//! Nothing here reads the GPU or guest memory and nothing runs on a live or shipping path: the proofs are made once per
-//! program, and the rectangle per replayed draw.
+//! Strict replay makes the shader proofs once per program and the rectangle per candidate draw.
+//! Geometry can use saved bytes. Live draws leave rasterization and blending to Vulkan.
 //!
 //! * [`prove_vertex`] (once per vertex program): a walk over the decoded program in address order, like `storeproof::prove`,
 //!   that follows what each register holds as a node of a small expression DAG over the vertex id (VGPR 5 of the NGG vertex
@@ -40,8 +40,7 @@
 //!
 //! Cost: per program, one pass over its code; per replayed draw of at most six vertices, at most six evaluations of at most
 //! 64 nodes and a few f64 operations (no allocation, no GPU work), plus for each fetch of the position at most one 16 byte read
-//! of the save per vertex (at most four fetches a program). A live draw does none of it: the fetch needs [`Draw::mem`], which only
-//! a strict replay gives.
+//! of the save per vertex (at most four fetches a program). The fetch needs [`Draw::mem`], which only strict replay gives.
 
 use super::storeproof::{smem_width, vgprs_written};
 use crate::gpu::native_pass::direct::part::EmitState;
@@ -52,6 +51,9 @@ use std::sync::{Arc, Mutex};
 
 /// A pixel rectangle: x0, y0, x1, y1 (the far edges are outside), as `reads::Rect`.
 pub type Rect = (i64, i64, i64, i64);
+
+mod covpairs;
+pub use covpairs::Pixel;
 
 /// The most nodes a position's DAG may have.
 pub const MAX_NODES: usize = 64;
@@ -77,6 +79,7 @@ pub mod name {
     pub const PS_EXEC: &str = "cover_ps_exec";
     pub const PS_BRANCH: &str = "cover_ps_branch";
     pub const PS_KILL: &str = "cover_ps_kill_enable";
+    pub const PS_EXPORT_MASK: &str = "cover_ps_export_mask";
     pub const DRAW_KIND: &str = "cover_draw_kind";
     pub const DEFERRED: &str = "cover_stage_deferred";
     pub const DEPTH_CLEAR: &str = "cover_depth_clear";
@@ -118,7 +121,7 @@ pub enum StageCover {
     #[default]
     Deferred,
     Vertex(Result<Arc<VsPos>, &'static str>),
-    Pixel(Result<(), &'static str>),
+    Pixel(Result<Pixel, &'static str>),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -371,13 +374,13 @@ fn fin(r: f32) -> Result<f32, &'static str> {
 impl VsPos {
     /// The four components of vertex `vid`'s position for the draw's user data. Pure; at most [`MAX_NODES`] operations. A fetch of
     /// memory is refused (`cover_vs_load`): see [`VsPos::eval_with`].
-    pub fn eval(&self, vid: u32, user: &[u32; 32]) -> Result<[Val; 4], &'static str> {
+    pub fn eval(&self, vid: u32, user: &[u32]) -> Result<[Val; 4], &'static str> {
         self.eval_with(vid, user, None)
     }
 
     /// [`VsPos::eval`] with the memory a typed fetch reads (`mem`; None: a fetch is `cover_vs_load`). A fetch is read once for its
     /// four components.
-    pub fn eval_with(&self, vid: u32, user: &[u32; 32], mem: Option<&dyn FetchMem>) -> Result<[Val; 4], &'static str> {
+    pub fn eval_with(&self, vid: u32, user: &[u32], mem: Option<&dyn FetchMem>) -> Result<[Val; 4], &'static str> {
         let mut vals = [Val { bits: 0, err: 0.0 }; MAX_NODES];
         // The records of the fetches met so far; a fetch node's value is the number of its record.
         let mut recs = [[Val { bits: 0, err: 0.0 }; 4]; MAX_FETCH];
@@ -386,7 +389,7 @@ impl VsPos {
             vals[k] = match *n {
                 Node::Const(c) => Val { bits: c, err: 0.0 },
                 Node::Vid => Val { bits: vid, err: 0.0 },
-                Node::User(n) => Val { bits: user[usize::from(n) & 31], err: 0.0 },
+                Node::User(n) => Val { bits: *user.get(usize::from(n)).ok_or(name::VS_INPUT)?, err: 0.0 },
                 Node::Op(op, [a, b, c]) => eval_op(op, vals[usize::from(a)], vals[usize::from(b)], vals[usize::from(c)])?,
                 Node::Fetch(f) => {
                     if made >= MAX_FETCH {
@@ -1251,8 +1254,9 @@ impl Builder {
     }
 
     fn export(&mut self, i: &Inst, pos: &mut Option<[u16; 4]>) -> Result<(), &'static str> {
-        // Position 0 only: the others (the layer, the viewport index, the clip and cull distances) are named by the draw's own
-        // registers, which the draw state refuses, and the native stage ignores them.
+        // Position 0 only: the others (the layer, the viewport index, the clip and cull distances) are outputs of the stage the draw's own
+        // registers name. A draw whose primitives pick a layer or a viewport index proves no cover (the draw takes `Overwrites::default()`
+        // for it, `draw::record`); the distances only clip or cull inside the rectangle this walk bounds, never outside it.
         if i.exp_target() != 12 {
             return Ok(());
         }
@@ -1367,13 +1371,13 @@ enum ExecIs {
 }
 
 /// Whether the pixel program's exports run on every live lane: see the module documentation.
-pub fn prove_pixel(insts: &[Inst]) -> Result<(), &'static str> {
+pub fn prove_pixel(insts: &[Inst]) -> Result<Pixel, &'static str> {
     let mut exec = ExecIs::Live;
+    let mut pixel = Pixel::default();
     // The pairs that hold a copy of EXEC, and what it was then.
     let mut saved: [Option<ExecIs>; 128] = [None; 128];
     let mut ended = false;
     for i in insts {
-        let name = i.base_name().unwrap_or("");
         if ended {
             // After the program's end only padding (no instruction a lane could reach).
             if i.enc != Enc::Sopp || i.branch_target().is_some() {
@@ -1381,6 +1385,7 @@ pub fn prove_pixel(insts: &[Inst]) -> Result<(), &'static str> {
             }
             continue;
         }
+        let name = i.base_name().ok_or(name::PS_BRANCH)?;
         if matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_call_b64" | "s_rfe_b64") {
             return Err(name::PS_BRANCH);
         }
@@ -1412,6 +1417,7 @@ pub fn prove_pixel(insts: &[Inst]) -> Result<(), &'static str> {
             }
             continue;
         }
+        pixel.export(i);
         // A copy of EXEC into a scalar pair.
         if i.enc == Enc::Sop1 && name == "s_mov_b64" && s0_is_exec(i) && i.sdst() < 126 && i.sdst() % 2 == 0 {
             saved[usize::from(i.sdst())] = Some(exec);
@@ -1424,7 +1430,10 @@ pub fn prove_pixel(insts: &[Inst]) -> Result<(), &'static str> {
             }
         }
     }
-    Ok(())
+    if !ended {
+        return Err(name::PS_BRANCH);
+    }
+    Ok(pixel)
 }
 
 fn s0_is_exec(i: &Inst) -> bool {
@@ -1484,7 +1493,7 @@ impl Raster {
 pub struct Draw<'a> {
     pub vs: &'a VsPos,
     /// The vertex stage's user data words (`stagedecode::vertex_user`).
-    pub user: &'a [u32; 32],
+    pub user: &'a [u32],
     pub vertices: u32,
     pub instances: u32,
     pub raster: &'a Raster,
@@ -1555,10 +1564,14 @@ pub fn must_rect(d: &Draw<'_>) -> Result<Rect, &'static str> {
     if d.instances == 0 || !(3..=6).contains(&d.vertices) {
         return Err(name::DRAW_KIND);
     }
-    // The state: polygons filled, nothing discarded or dropped after the rasterizer, every sample of the mask on.
-    // (A sample count is its flag value: 1, 2, 4 .. 64.) Every sample's bit of the mask must be set.
-    let samples = r.samples.as_raw();
-    let need = if samples >= 64 { [u32::MAX, u32::MAX] } else if samples >= 32 { [u32::MAX, 0] } else { [(1u32 << samples) - 1, 0] };
+    // Vulkan Fragment Operations, Sample Mask: each bit selects one sample. An unrecognised
+    // rasterization sample count has no mask proof.
+    let need = match r.samples.as_raw() {
+        64 => [u32::MAX, u32::MAX],
+        32 => [u32::MAX, 0],
+        samples @ (1 | 2 | 4 | 8 | 16) => [(1u32 << samples) - 1, 0],
+        _ => return Err(name::STATE),
+    };
     if r.discard
         || r.alpha_to_coverage
         || r.logic

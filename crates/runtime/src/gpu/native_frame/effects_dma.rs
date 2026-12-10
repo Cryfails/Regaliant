@@ -17,9 +17,13 @@
 //! - a register source (`sas`): the value is the register file's at this packet (the file is the walk's own state, in packet order, as
 //!   for COPY_DATA); it goes in the stream as one fill (`LiveCp::fill`), or as one word with `daic`.
 //! - a GDS source (`src_sel` 1) without `sas`: refused by name, nothing is written (named `dma_data_src_register_or_gds`).
-//! - `sas` with `src_sel` 1 (gds) or 3 (src_addr_using_l2): refused by name, `dma_data_src_sel_sas_unmodelled:<src_sel>`, nothing is
-//!   written. This is the walk's own guard (`Reader::dma_data_source_defined`, which runs first and also covers a packet the checks
-//!   below would refuse for another reason), so one rule holds with and without recorded work; `refuse_form` answers with the same name.
+//! - `sas` with `src_sel` 1 (gds): refused by name, `dma_data_src_sel_sas_unmodelled:1`, nothing is written. This is the walk's own guard
+//!   (`Reader::dma_data_source_defined`, which runs first and also covers a packet the checks below would refuse for another reason), so one
+//!   rule holds with and without recorded work; `refuse_form` answers with the same name.
+//! - `sas` with `src_sel` 3 (src_addr_using_l2): `sas` is not read. PAL's `ME_DMA_DATA_src_sel_enum` names the address space of the source for
+//!   `src_addr_using_sas` (0) only; `src_addr_using_l2` (3) is a source address read through L2, which is memory (Linux `nvd.h`, `PACKET3_DMA_DATA_SRC_SEL`:
+//!   "0 - SRC_ADDR using SAS ... 3 - SRC_ADDR using L2", and `PACKET3_DMA_DATA_CMD_SAS` "0 - memory 1 - register"). The packet is the memory
+//!   copy of `sas` 0, counted `dma_data_sas_ignored:3` (best evidence, not proof: neither header has prose for the field).
 //!
 //! The field check (`refuse_form`, called once per packet by `dma_data` before any write). The layout is checked against
 //! `gfx9_plus_merged_f32_me_pm4_packets.h` (`PM4_ME_DMA_DATA`, line 1224; `gfx9_plus_merged_f32_pfp_pm4_packets.h` `PM4_PFP_DMA_DATA` has the
@@ -46,11 +50,12 @@ use std::sync::Arc;
 pub(super) const DMA_DATA_OVERLAP_UNMODELLED: &str = "dma_data_overlap_unmodelled";
 
 /// `src_sel` 1 (`src_sel__me_dma_data__gds`) without `sas` is refused with the packet walk's own name (`name::DMA_DATA_SRC_REGISTER_OR_GDS`).
-/// `sas` is the source address space of `src_sel` 0 only (`src_addr_using_sas`); with `src_sel` 1 (gds) or 3 (`src_addr_using_l2`) the walk
-/// refuses it as `dma_data_src_sel_sas_unmodelled:<src_sel>` (the names below are the same strings, so `refuse_form` and the walk agree), and with
-/// `src_sel` 2 (`data`) no source says what a set `sas` does.
+/// `sas` is the source address space of `src_sel` 0 only (`src_addr_using_sas`); with `src_sel` 1 (gds) the walk refuses it as
+/// `dma_data_src_sel_sas_unmodelled:1` (the name below is the same string, so `refuse_form` and the walk agree), with `src_sel` 3
+/// (`src_addr_using_l2`) it is not read (counted `dma_data_sas_ignored:3`), and with `src_sel` 2 (`data`) no source says what a set `sas` does.
 pub(super) const DMA_DATA_SAS_WITH_SRC_SEL_GDS: &str = "dma_data_src_sel_sas_unmodelled:1";
-pub(super) const DMA_DATA_SAS_WITH_SRC_SEL_L2: &str = "dma_data_src_sel_sas_unmodelled:3";
+/// `sas` with `src_sel` 3 (`src_addr_using_l2`): the packet runs as the memory copy and this is counted (not a refusal), once per packet.
+pub(super) const DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2: &str = "dma_data_sas_ignored:3";
 pub(super) const DMA_DATA_SAS_WITH_SRC_SEL_DATA: &str = "dma_data_sas_with_src_sel_data";
 /// A fill, or a form with an increment flag, whose byte count is not whole dwords: the dword by dword forms have no source for the tail.
 pub(super) const DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE: &str = "dma_data_byte_count_not_dword_multiple";
@@ -76,9 +81,11 @@ pub(super) const SRC_SEL_SRC_ADDR_USING_L2: u32 = 3;
 /// - `src_sel` 0, `sas` 0 (`sas__me_dma_data__memory`): a memory copy. Plain copy: any byte count. With an increment flag the count must be dwords.
 /// - `src_sel` 0, `sas` 1 (`sas__me_dma_data__register`): the register file's value; whole dwords; with `saic` 0 (increment) only one dword.
 /// - `src_sel` 1 (`gds`): refused (with `sas`: `dma_data_src_sel_sas_unmodelled:1`). 2 (`data`): the immediate fill, whole dwords, `sas` must be 0.
-///   3 (`src_addr_using_l2`): a memory copy, `sas` must be 0 (else `dma_data_src_sel_sas_unmodelled:3`).
+///   3 (`src_addr_using_l2`): a memory copy whatever `sas` is (`sas` is not read for this source: the form is checked as `sas` 0; the walk counts
+///   `dma_data_sas_ignored:3`).
 pub(super) fn refuse_form(src_sel: u32, sas: bool, bytes: u64, saic: bool, daic: bool) -> Option<&'static str> {
     let whole_dwords = bytes % 4 == 0;
+    let sas = sas && src_sel != SRC_SEL_SRC_ADDR_USING_L2;
     match src_sel {
         SRC_SEL_GDS if sas => Some(DMA_DATA_SAS_WITH_SRC_SEL_GDS),
         SRC_SEL_GDS => Some(crate::gpu::native_frame::name::DMA_DATA_SRC_REGISTER_OR_GDS),
@@ -91,7 +98,6 @@ pub(super) fn refuse_form(src_sel: u32, sas: bool, bytes: u64, saic: bool, daic:
                 None
             }
         }
-        SRC_SEL_SRC_ADDR_USING_L2 if sas => Some(DMA_DATA_SAS_WITH_SRC_SEL_L2),
         SRC_SEL_SRC_ADDR_USING_SAS | SRC_SEL_SRC_ADDR_USING_L2 => {
             if sas {
                 if !whole_dwords {

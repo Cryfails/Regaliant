@@ -38,12 +38,14 @@ pub mod compute;
 pub mod effects;
 pub mod file_host;
 pub mod copyfresh;
+pub mod streamnote;
 pub mod copyproof;
 pub mod fillproof;
 mod guest;
 pub mod hostlife;
 pub mod imagelife;
 pub mod flipstats;
+pub mod gamestamp;
 pub mod gputime;
 pub mod lockstat;
 pub mod images;
@@ -74,11 +76,14 @@ pub mod forms;
 pub mod stagedecode;
 pub mod savedstore;
 pub mod setpool;
+pub mod sgprring;
 pub mod savefmt;
 pub mod storecap;
 pub mod submit;
 pub mod wordbook;
 pub mod targets;
+pub mod msaa;
+pub mod targetstate;
 pub mod trace;
 pub(crate) mod worker;
 pub mod wwprobe;
@@ -280,6 +285,13 @@ counts! {
     dma_data,
     events,
     display_waits,
+    /// Counted labels (not refusals) of the game's GPU clock stamps, all four forms (RELEASE_MEM data_sel 3 and 4, COPY_DATA src_sel 9 and 10): one 100 MHz
+    /// device counter in the game's 10 ns ticks (`gamestamp`). A stamp the device cannot measure is also named by its `gpu_stamp_*` refusal.
+    gpu_clock_refclk_100mhz,
+    /// Of those: RELEASE_MEM data_sel 4 (PAL `send_system_clock_counter`), written as the device stamp of data_sel 3.
+    release_mem_system_clock_as_device_stamp,
+    /// Of those: COPY_DATA src_sel 10 (PAL `system_clock_count`), written as the device stamp of src_sel 9.
+    copy_data_system_clock_as_device_stamp,
 }
 
 /// The detail of a refusal name that has none.
@@ -370,6 +382,7 @@ fn render_name(n: &str, detail: u32) -> String {
         d if n == name::UNKNOWN_OP_PREFIX => format!("{n}{d:#04x}"),
         d if n == name::OCCLUSION_EVENT_UNMODELLED
             || n == name::OCCLUSION_EVENT_NO_ADDRESS
+            || n == name::EVENT_WRITE_ADDRESS_RESERVED_BITS
             || n == name::EVENT_ADDRESS_HIGH_BITS
             || n == name::STREAMOUT_STAT_EVENT_UNMODELLED
             || n == name::CP_ENGINE_SEL_UNDEFINED
@@ -387,6 +400,7 @@ fn render_name(n: &str, detail: u32) -> String {
             || n == name::PRIVATE_FIELD_UNMODELLED
             || n == name::LOAD_PACKET_LAYOUT_UNMODELLED
             || n == name::LOAD_PACKET_INDEX_UNMODELLED
+            || n == name::DRAW_MULTI_INSTANCED_LAYOUT
             || n == name::REG_BEYOND_FILE => format!("{n}:{d}"),
         d => format!("{n}{d}"),
     }
@@ -433,6 +447,7 @@ pub mod name {
     /// A LOAD packet whose address word has a nonzero PAL `index` (bits 1:0 of dword 1: 1 offset, 2 indirect_addr): the address is not a direct one, nothing is
     /// loaded. The detail is the index.
     pub const LOAD_PACKET_INDEX_UNMODELLED: &str = "load_packet_index_unmodelled";
+    pub const WRITE_DATA_ZERO_TRANSFER_UNPROVEN: &str = "write_data_zero_transfer_unproven";
     pub const WRITE_DATA_OUTSIDE_MEMORY: &str = "write_data_outside_memory";
     pub const WRITE_DATA_DST_UNSUPPORTED: &str = "write_data_dst_";
     pub const COPY_DATA_SRC_UNREADABLE: &str = "copy_data_src_unreadable";
@@ -449,14 +464,22 @@ pub mod name {
     /// A WAIT_REG_MEM whose memory-space field (control bits 5:4) is neither register (0) nor memory (1): the packet is not
     /// carried out and the walk goes on. The values 2 and 3 are not defined by a source the port holds.
     pub const WAIT_SPACE_UNKNOWN: &str = "wait_space_unknown";
-    /// A WAIT_REG_MEM whose operation field (control bits 7:6) is 1, write, wait, write register (`wr_wait_wr_reg`, defined by
-    /// AMD's PM4 headers for the prefetch parser and the compute engine only, with register addresses in dwords 2 and 3):
-    /// the register writes are not carried out because no source the port holds says what is written and when, and a
-    /// memory-space wait cannot carry the operation at all. The packet is refused and the walk goes on.
-    pub const WAIT_OP_WRITE_REG: &str = "wait_op_write_reg";
-    /// A WAIT_REG_MEM whose operation field is 2 (`wait_reg_mem_cond`, defined for the micro engine only): no source the
-    /// port holds says what the conditional form does. The packet is refused and the walk goes on.
-    pub const WAIT_OP_COND: &str = "wait_op_cond";
+    /// A WAIT_REG_MEM whose operation field (control bits 7:6) is 1 (`wr_wait_wr_reg`, PAL: prefetch parser and compute engine; Linux
+    /// `gfx_v10_0_ring_emit_reg_write_reg_wait`) in memory space: dwords 2 and 3 are register addresses, so no memory-space form has a layout. The
+    /// packet is refused and the walk goes on. (The register form is carried out: `wait_op_write_reg_as_write_wait`.)
+    pub const WAIT_OP_WRITE_REG_MEMORY_SPACE: &str = "wait_op_write_reg_memory_space";
+    /// Operation 1 on the graphics ring with engine select 0 (the micro engine): PAL's `ME_WAIT_REG_MEM_operation_enum` has no operation 1 (only the
+    /// prefetch parser and the compute engine define it). Refused, the walk goes on.
+    pub const WAIT_OP_WRITE_REG_NOT_PFP_MEC: &str = "wait_op_write_reg_not_pfp_mec";
+    /// Operation 1 in a 64-bit packet whose reference has bits above 31: the reference is written to a 32-bit register, so there is no value to write.
+    pub const WAIT_OP_WRITE_REG_WIDE_REFERENCE: &str = "wait_op_write_reg_wide_reference";
+    /// Operation 1, register space: the reference was written to `reg_write_addr1` and the wait ran on `reg_write_addr2` (a count, not a refusal).
+    pub const WAIT_OP_WRITE_REG_AS_WRITE_WAIT: &str = "wait_op_write_reg_as_write_wait";
+    /// Operation 2 (`wait_reg_mem_cond`) outside the micro engine (a compute queue, or engine select 1 or above): PAL's `MEC_` and `PFP_` operation enums
+    /// do not define it. Refused, the walk goes on.
+    pub const WAIT_OP_COND_NOT_ME: &str = "wait_op_cond_not_me";
+    /// Operation 2 on the micro engine: PAL gives it the layout of operation 0, so it ran as that wait (a count, not a refusal).
+    pub const WAIT_OP_COND_AS_WAIT: &str = "wait_op_cond_as_wait";
     /// A WAIT_REG_MEM whose engine field (control bits 9:8) is not defined for the queue: 2 and 3 are defined by no engine,
     /// 1 (prefetch parser) is defined for the graphics ring only. The packet is refused and the walk goes on.
     pub const WAIT_ENGINE_UNKNOWN: &str = "wait_engine_unknown";
@@ -484,8 +507,10 @@ pub mod name {
     /// An INDIRECT_BUFFER with a field the walk does not carry out: the detail is 1 for a nonzero vmid (another address space), 2 for
     /// pre_resume (a buffer resumed after a preemption). The buffer is not followed.
     pub const INDIRECT_BUFFER_FIELD_UNMODELLED: &str = "indirect_buffer_field_unmodelled";
-    /// The private DRAW_INDEX_MULTI_INSTANCED packet: counted as a draw and handed to no consumer.
-    pub const DRAW_MULTI_INSTANCED_UNMODELLED: &str = "draw_multi_instanced_unmodelled";
+    /// A private DRAW_INDEX_MULTI_INSTANCED packet whose argument count is not the seven the title's library writes (count, index address
+    /// low and high, ids address low and high, instances, draw initiator): no field of another layout is defined, so the packet is counted
+    /// as a draw and handed to no consumer. The detail is the argument count.
+    pub const DRAW_MULTI_INSTANCED_LAYOUT: &str = "draw_multi_instanced_layout";
     /// A RELEASE_MEM int_sel of 5 or 6 (a conditional interrupt on a compare) or 7 (undefined): the interrupt is not sent. The detail is int_sel.
     pub const RELEASE_MEM_INT_SEL_UNMODELLED: &str = "release_mem_int_sel_unmodelled";
     /// A RELEASE_MEM whose event_index (dword 1 bits 11:8) is neither 5 (end_of_pipe) nor 6 (shader_done), the two PAL `ME_RELEASE_MEM_event_index_enum`
@@ -496,11 +521,6 @@ pub mod name {
     pub const REG_INDEX_UNMODELLED: &str = "reg_index_unmodelled";
     /// A CONTEXT_CONTROL with a load, shadow or update enable bit set: the loads and shadows of register state across a context switch are not modelled.
     pub const CONTEXT_CONTROL_BITS_UNMODELLED: &str = "context_control_bits_unmodelled";
-    /// A RELEASE_MEM data_sel 4 (send_system_clock_counter): no source separates its value or unit from the GPU clock counter; nothing is written.
-    pub const RELEASE_MEM_SYSTEM_CLOCK: &str = "release_mem_system_clock_unproven";
-    /// A RELEASE_MEM data_sel 3 (send_gpu_clock_counter) or COPY_DATA src_sel 9 (gpu_clock_count): the word written is the host's one monotonic counter taken when the
-    /// batch is done (`Host::clock`, 10 ns steps); no source defines the unit of the console's GPU clock, so the value is a stand-in in time order only.
-    pub const GPU_CLOCK_UNIT_UNPROVEN: &str = "gpu_clock_unit_unproven";
     /// A RELEASE_MEM dst_sel of 2 or 3 (GFX11 queue write pointer forms, undefined on this console's GPU): nothing is written. The detail is dst_sel.
     pub const RELEASE_MEM_DST_SEL_UNMODELLED: &str = "release_mem_dst_sel_unmodelled";
     /// A WAIT_REG_MEM function of 7 (PAL defines 0 to 6): the packet is not carried out, no wait is spent.
@@ -513,9 +533,26 @@ pub mod name {
     pub const OCCLUSION_COUNTER_NOT_MEASURED: &str = "occlusion_counter_not_measured";
     /// A WRITE_DATA or COPY_DATA whose engine_sel is neither 0 (micro engine) nor 1 (prefetch parser). The detail is the opcode.
     pub const CP_ENGINE_SEL_UNDEFINED: &str = "cp_engine_sel_undefined";
-    /// A DMA_DATA with src_indirect (dword 1 bit 1) or dst_indirect (bit 2): PAL defines the bits and nothing the port holds says what an
-    /// indirect address does; the packet is not carried out.
-    pub const DMA_DATA_INDIRECT_UNMODELLED: &str = "dma_data_indirect_unmodelled";
+    /// A DMA_DATA with src_indirect (dword 1 bit 1) or dst_indirect (bit 2) whose address is taken from SET_BASE base_index 5 (PAL
+    /// `PFP_SET_BASE_base_index_enum` 5 `indirect_data_base`): the address is that base plus the packet's address field (a count, not a refusal).
+    pub const DMA_DATA_INDIRECT_FROM_BASE5: &str = "dma_data_indirect_from_base5";
+    /// A DMA_DATA with an indirect address while no SET_BASE base_index 5 of the packet's shader type has set a base: no address exists. Refused.
+    pub const DMA_DATA_INDIRECT_NO_BASE: &str = "dma_data_indirect_no_base";
+    /// A DMA_DATA with an indirect address while the walk's starting state (`RegSeed::indirect`) did not record the queue's SET_BASE base_index 5 bases (a
+    /// `regs-<i>.bin` of version 1, or a snapshot taken by a source that does not track them) and no SET_BASE base_index 5 of the packet's shader type has set
+    /// one in the walk: whether the queue held a base is not known. Refused, under its own name so a missing field is told from a base that does not exist.
+    pub const DMA_DATA_INDIRECT_BASE_NOT_IN_SEED: &str = "dma_data_indirect_base_not_in_seed";
+    /// A DMA_DATA with src_indirect whose source is not an address (`src_sel` 1 gds, 2 data, or 0 with `sas` register): nothing to add the base to. Refused.
+    pub const DMA_DATA_INDIRECT_NOT_ADDRESS: &str = "dma_data_indirect_not_address";
+    /// A private BRANCH with mode 1 (`ctl & 3`; the same library's `sceAgcDcbJump` mode 1 is the INDIRECT_BUFFER chain bit): the chosen buffer is continued in and
+    /// the packets after the branch never run (`branch_mode_chain:1`; a count, not a refusal).
+    pub const BRANCH_MODE_CHAIN: &str = "branch_mode_chain:";
+    /// A private BRANCH with mode 2 or 3 (`ctl & 3`): the library has no meaning for it (`sceAgcDcbJump` takes a chain flag of one bit). Refused, nothing read or run
+    /// (`branch_mode_undefined:<mode>`).
+    pub const BRANCH_MODE_UNDEFINED: &str = "branch_mode_undefined:";
+    /// A mode 1 (chain) private BRANCH whose chosen buffer is empty (no address or no size): a chain has no return, so this buffer ends there and the packets
+    /// after the branch do not run.
+    pub const BRANCH_CHAIN_NO_TARGET: &str = "branch_chain_no_target";
     /// A COPY_DATA with pq_exe_status (bit 29, the compute engine's phase update): not carried out.
     pub const COPY_DATA_PQ_EXE_STATUS: &str = "copy_data_pq_exe_status_unmodelled";
     /// A COPY_DATA with count_sel 1 (64 bits of data, PAL `ME_COPY_DATA_count_sel_enum`) and dst_sel 0 (a memory mapped register,
@@ -525,6 +562,23 @@ pub mod name {
     /// video-out submit-flip ignores its mode too) and no source defines its values; one note per distinct value, detail the value
     /// (`flip_mode_unread:<n>`).
     pub const FLIP_MODE_UNREAD: &str = "flip_mode_unread";
+    /// A WRITE_DATA to memory (dst_sel 1, 2, 5) whose address low dword has a reserved bit set (PAL `PM4_ME_WRITE_DATA` ordinal3 `reserved3 : 2` below
+    /// `dst_mem_addr_lo : 30`): nothing is written.
+    pub const WRITE_DATA_ADDRESS_RESERVED_BITS: &str = "write_data_address_reserved_bits";
+    /// A register WRITE_DATA in the former context/UCONFIG byte-address form has no sourced encoding.
+    pub const WRITE_DATA_REGISTER_ADDRESS_FORM_UNPROVEN: &str = "write_data_register_address_form_unproven";
+    /// A COPY_DATA memory address word (source for src_sel 1 or 2, destination for dst_sel 1, 2 or 5) with a reserved low bit set (PAL `PM4_ME_COPY_DATA`:
+    /// `src_32b_addr_lo` / `dst_32b_addr_lo` reserve bits 1:0, `src_64b_addr_lo` / `dst_64b_addr_lo` bits 2:0; count_sel 32 or 64 bits picks the form): not carried out.
+    pub const COPY_DATA_ADDRESS_RESERVED_BITS: &str = "copy_data_address_reserved_bits";
+    /// A RELEASE_MEM that writes (data_sel 1, 2, 3) with a reserved low bit set in its address word (PAL `PM4_ME_RELEASE_MEM` ordinal4: `address_lo_32b`
+    /// reserves bits 1:0, `address_lo_64b` bits 2:0): the word is not written; an interrupt the packet asks for is still sent.
+    pub const RELEASE_MEM_ADDRESS_RESERVED_BITS: &str = "release_mem_address_reserved_bits";
+    /// An address-carrying EVENT_WRITE whose address low dword has a reserved bit set (PAL `PM4_ME_EVENT_WRITE` ordinal3 `reserved1 : 3` below `address_lo : 29`).
+    /// The detail is the event type.
+    pub const EVENT_WRITE_ADDRESS_RESERVED_BITS: &str = "event_write_address_reserved_bits";
+    /// A WAIT_REG_MEM or WAIT_REG_MEM64 on memory whose poll address low dword has a reserved bit set (PAL `mem_poll_addr_lo`: bits 1:0 reserved in
+    /// WAIT_REG_MEM, bits 2:0 in WAIT_REG_MEM64): no wait is spent.
+    pub const WAIT_REG_MEM_ADDRESS_RESERVED_BITS: &str = "wait_reg_mem_address_reserved_bits";
     pub const CONTEXT_POP_EMPTY: &str = "context_state_pop_empty";
     pub const CONTEXT_OP_UNKNOWN: &str = "context_state_op_";
     pub const BRANCH_CONDITION_UNREADABLE: &str = "branch_condition_unreadable";
@@ -586,7 +640,8 @@ pub struct WindowEnd {
 /// copies= fills= labels= waits= flips= submits= ms_per_flip=` then the appended tokens
 /// `wait_ms= draw_index_2= draw_index_auto= draw_index_offset_2= draw_multi_auto= draw_indirect=
 /// draw_index_indirect= draw_indirect_multi= draw_index_indirect_multi= draw_multi_instanced=
-/// release_mem= eop_interrupts= timestamps= write_data= copy_data= dma_data= events= display_waits=`
+/// release_mem= eop_interrupts= timestamps= write_data= copy_data= dma_data= events= display_waits= gpu_clock_refclk_100mhz=
+/// release_mem_system_clock_as_device_stamp= copy_data_system_clock_as_device_stamp=`
 ///
 /// `NFRAME SKIP name=<refusal> count=` (one row per name, CUMULATIVE since the readers started, all
 /// queues added), `NFRAME STOP name=<name> queue=<queue>` (only an unreadable stream),
@@ -611,11 +666,11 @@ pub fn render_rows(end: &WindowEnd) -> Vec<String> {
         let busy = c.busy_ns as f64 / 1e6;
         let ms_per_flip = if end.flips == 0 { 0.0 } else { busy / end.flips as f64 };
         rows.push(format!(
-            "NFRAME READ queue={} packets={} draws={} dispatches={} indirect_draws={} indirect_dispatches={} copies={} fills={} labels={} waits={} flips={} submits={} ms_per_flip={:.3} wait_ms={:.3} draw_index_2={} draw_index_auto={} draw_index_offset_2={} draw_multi_auto={} draw_indirect={} draw_index_indirect={} draw_indirect_multi={} draw_index_indirect_multi={} draw_multi_instanced={} release_mem={} eop_interrupts={} timestamps={} write_data={} copy_data={} dma_data={} events={} display_waits={}",
+            "NFRAME READ queue={} packets={} draws={} dispatches={} indirect_draws={} indirect_dispatches={} copies={} fills={} labels={} waits={} flips={} submits={} ms_per_flip={:.3} wait_ms={:.3} draw_index_2={} draw_index_auto={} draw_index_offset_2={} draw_multi_auto={} draw_indirect={} draw_index_indirect={} draw_indirect_multi={} draw_index_indirect_multi={} draw_multi_instanced={} release_mem={} eop_interrupts={} timestamps={} write_data={} copy_data={} dma_data={} events={} display_waits={} gpu_clock_refclk_100mhz={} release_mem_system_clock_as_device_stamp={} copy_data_system_clock_as_device_stamp={}",
             q.queue, c.packets, c.draws, c.dispatches, c.indirect_draws, c.indirect_dispatches, c.copies, c.fills, c.labels, c.waits, c.flips, c.submits,
             ms_per_flip, c.wait_ns as f64 / 1e6, c.draw_index_2, c.draw_index_auto, c.draw_index_offset_2, c.draw_multi_auto, c.draw_indirect, c.draw_index_indirect,
             c.draw_indirect_multi, c.draw_index_indirect_multi, c.draw_multi_instanced, c.release_mem, c.eop_interrupts, c.timestamps, c.write_data, c.copy_data, c.dma_data,
-            c.events, c.display_waits,
+            c.events, c.display_waits, c.gpu_clock_refclk_100mhz, c.release_mem_system_clock_as_device_stamp, c.copy_data_system_clock_as_device_stamp,
         ));
         q.skips.add_into(&mut skips);
         q.skips.notes_since_into(&Skips::default(), &mut notes);
@@ -962,7 +1017,11 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod cp_rules_tests;
+#[cfg(test)]
 mod compute_tests;
+#[cfg(test)]
+mod cp4_tests;
 #[cfg(test)]
 mod hostlife_tests;
 #[cfg(test)]
@@ -973,6 +1032,8 @@ mod source_wall;
 mod fmtbuf_device_tests;
 #[cfg(test)]
 mod cp4refuse_tests;
+#[cfg(test)]
+mod pops_validation_tests;
 #[cfg(test)]
 mod live_host_tests;
 #[cfg(test)]

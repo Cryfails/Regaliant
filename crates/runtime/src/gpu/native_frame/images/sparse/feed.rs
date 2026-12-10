@@ -1,0 +1,1027 @@
+//! The change feed of sparse residency (DRAFT-B, piece prtb4feed): the game's own map and unmap calls become the binds of a sparse image.
+//!
+//! Native standard: Vulkan sparse residency as the spec defines it, driven by the game's own map and unmap calls. Residency of a texel is the
+//! game's map state, as the kernel keeps it (`mem` mapping table, `MAP_GEN`, `CHANGES`); a unit of a sparse image is resident when its guest
+//! bytes are mapped and non-resident when they are unmapped inside a PRT aperture (`ps5::PRT_APERTURES`, `sceKernelSetPrtAperture`). The feed
+//! turns a change of that state into the binds Vulkan needs (`vkQueueBindSparse`, Vulkan spec "Sparse Resources", "Binding Resource Memory": a
+//! bind to memory makes the region resident, a bind with a null memory handle makes it non-resident), and nothing else: no value is computed (a
+//! read of a non-resident region is the device's, `residencyNonResidentStrict`), nothing is read back from the GPU, no shader or per-fetch check
+//! is made.
+//!
+//! Rules (each by the draft's text):
+//! - A change is applied at the first game submission the reader takes after it ([`SparseLane::submission`], called at the start of a
+//!   submission); the game sees completion only through the engine's labels, so an unmap after a label wait comes after the reads it waited for.
+//! - One atomic load per submission when the map did not change (`FeedGate::moved`: `MAP_GEN` against the generation last seen; no lock, no
+//!   allocation). With no sparse image registered a moved map is ignored (no lock either).
+//! - When it moved: one read lock of the change log (`mem::changes_since`), the ranges merged, and for each sparse image a range meets (a
+//!   `BTreeMap` by base; aliased images may share a base and spans may overlap) one query of the image's non-resident spans and one diff of its
+//!   units against the residency last bound. A map makes a unit resident (a page of the pool, [`Pages::place`], bound; its texels come by the
+//!   upload path at the next read, which is told by [`ImageChange::mapped`]); an unmap makes it non-resident (an unbind, first in the list; the
+//!   pool takes its pages back after the unbind's value has passed: prtb3bind).
+//! - The change log is a ring (`mem::CHANGES_KEEP`); when it no longer reaches back, every sparse image is queried again in full and the note
+//!   `prt_change_log_overflow` is counted ([`FeedNotes::overflow`]).
+//! - A query that gives a unit no bind can have (a map edge that cuts a unit, `prt_bind_granularity`) or a pool that is full
+//!   (`prt_page_pool_full`) leaves the image's recorded residency as it was and names it in [`FeedOut::refused`]: its fallback is the caller's
+//!   (route C), never a guess here, and the next change that meets the image asks again.
+//! - Replay: the save gives the frame-start state (the host's `non_resident_spans` from the save's `nonres` lines) and the changes made between
+//!   the hold and the frame's end as ranges only (`mapchg`), not the state after them. A sparse image keeps its frame-start residency; the units a
+//!   `mapchg` range meets are counted once ([`Feed::replay_changes`], note `prt_replay_map_change`), never bound or unbound.
+//!
+//! Per-frame cost: per submission two atomic loads (`MAP_GEN`, the registered-image count; no lock). Per map change that meets a sparse image:
+//! the log's read lock once per poll, one walk of the mappings under `MEM` per query (`mem::unmapped_runs`, once per image met), one `units`
+//! walk and a diff of its units, and one bind list per changed image (prtb3bind batches them into `vkQueueBindSparse`). GPU work: the bind
+//! itself; nothing per draw or dispatch. Replay: counted once at the first submission after the images exist, nothing per draw.
+
+#![allow(dead_code)]
+
+use super::super::name;
+use super::{BindList, MapEvent, PageRef, Part, Residency, SparseBinds, SparseId};
+use crate::gpu::native_frame::compute::GuestRange;
+use ash::vk;
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// The kernel's map change log as the feed reads it: the generation now (one atomic load) and the changes since a generation.
+pub trait MapLog {
+    /// `mem::MAP_GEN` now.
+    fn generation(&self) -> u64;
+    /// The generation the changes end at and the changes after `generation`, oldest first (`mem::changes_since`); None when the ring no longer reaches back.
+    fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)>;
+}
+
+/// The process's own log: `mem::MAP_GEN` and `mem::changes_since`.
+pub struct KernelLog;
+
+impl MapLog for KernelLog {
+    fn generation(&self) -> u64 {
+        crate::mem::MAP_GEN.load(Ordering::Acquire)
+    }
+    fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)> {
+        crate::mem::changes_since(generation).map(|(now, v)| (now, v.into_iter().map(|(map_gen, start, end)| MapEvent { map_gen, start, end }).collect()))
+    }
+}
+
+/// The residency units of one sparse image, from its guest layout (made by prtb2make over the image's layout and `FormatSparse`).
+pub trait UnitMap {
+    /// Every unit of the image with its residency, given the non-resident spans inside the image's guest span (sorted, disjoint, cut to it). Err: a
+    /// name of the draft (`prt_bind_granularity`, `prt_sparse_single_miptail`): the spans cut a unit or a tail that Vulkan cannot bind in part.
+    fn units(&self, nonres: &[(u64, u64)]) -> Result<Vec<(Part, Residency)>, &'static str>;
+    /// The guest bytes of a unit, as one contiguous [start, end) (a level of a layer, a block of one, or a layer's mip tail); None for a part that has none.
+    fn extent(&self, part: Part) -> Option<(u64, u64)>;
+    /// The guest bytes of the same part in a second plane, for a part that holds two aspects (a depth and stencil image under one shared entry: the
+    /// stencil plane's bytes of the unit). None for every other part.
+    fn second_extent(&self, _part: Part) -> Option<(u64, u64)> {
+        None
+    }
+}
+
+/// The engine's page pool, as the feed asks it for the pages of a unit that became resident (prtb3bind owns the chunks).
+pub trait Pages {
+    /// The pages for `part` of `image`. Err: a name (`prt_page_pool_full`).
+    fn place(&mut self, image: SparseId, part: Part) -> Result<PageRef, &'static str>;
+}
+
+/// Where the feed takes pages and queues binds.
+pub trait Binder: Pages + SparseBinds {}
+impl<T: Pages + SparseBinds> Binder for T {}
+
+/// The binder of a lane that has none: no pages, nothing queued.
+struct NoBinder;
+
+impl Pages for NoBinder {
+    fn place(&mut self, _image: SparseId, _part: Part) -> Result<PageRef, &'static str> {
+        Err(name::PRT_SPARSE_UNSUPPORTED)
+    }
+}
+
+impl SparseBinds for NoBinder {
+    fn queue(&mut self, _image: vk::Image, _list: BindList) -> u64 {
+        0
+    }
+    fn try_queue(&mut self, _image: vk::Image, _list: BindList) -> Result<u64, &'static str> {
+        Err(name::PRT_SPARSE_UNSUPPORTED)
+    }
+}
+
+/// One sparse image the feed follows: its guest span `base..end`, its Vulkan handle, its units and the residency last bound.
+struct FeedImage {
+    id: SparseId,
+    image: vk::Image,
+    base: u64,
+    end: u64,
+    /// Every guest range the image's parts lie in, sorted: the first plane's `base..end` and, for a depth and stencil image, the stencil plane's.
+    planes: Vec<(u64, u64)>,
+    map: Box<dyn UnitMap + Send>,
+    state: BTreeMap<Part, Residency>,
+}
+
+/// What one poll did to one image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageChange {
+    pub id: SparseId,
+    pub image: vk::Image,
+    /// Units that became resident (bound to pages): their texels come by the upload path at the next read.
+    pub mapped: Vec<Part>,
+    /// Units that became non-resident (unbound): their pages return to the pool after `bind_value` has passed.
+    pub unmapped: Vec<Part>,
+    /// The value `SparseBinds::queue` gave for this image's list.
+    pub bind_value: u64,
+}
+
+/// What one poll did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeedOut {
+    pub changes: Vec<ImageChange>,
+    /// Images (or units of them) left as they were, with the name: `prt_bind_granularity` (a map edge cuts a unit), `prt_sparse_single_miptail`,
+    /// `prt_page_pool_full`.
+    pub refused: Vec<(SparseId, &'static str)>,
+    /// The changes of the log this poll read (every merged range as an event), kept only while a dense image (route C) is followed: its layers are
+    /// zeroed or read again by `NativeImages::dense_apply` from the same log. An overflowed log gives one event over the whole address space.
+    pub events: Vec<MapEvent>,
+}
+
+/// The counted notes of the feed (`take_notes` hands them over and clears them).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FeedNotes {
+    /// `prt_change_log_overflow`: polls whose log no longer reached back (every sparse image queried again).
+    pub overflow: u64,
+    /// `prt_replay_map_change`: units of sparse images a replay `mapchg` range meets (counted once each).
+    pub replay_units: u64,
+    /// Images queried (a change met them, or an overflow).
+    pub requeries: u64,
+    /// Bind lists queued.
+    pub binds: u64,
+}
+
+/// What the submission path reads without a lock: the generation last seen and how many sparse images are registered.
+pub struct FeedGate {
+    seen: AtomicU64,
+    images: AtomicUsize,
+}
+
+impl FeedGate {
+    /// Whether the map moved since the feed last looked and there is an image (sparse or dense) to look at: two atomic loads, no lock, no allocation.
+    pub fn moved(&self, log: &dyn MapLog) -> bool {
+        let now = log.generation();
+        now != self.seen.load(Ordering::Relaxed) && self.images.load(Ordering::Acquire) != 0
+    }
+}
+
+/// A short fingerprint of a replay frame's `mapchg` lines (they are the same slice for a whole replay).
+fn lines_hash(changes: &[(u64, u64, u64)]) -> u64 {
+    changes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, c| [c.0, c.1, c.2].iter().fold(h, |h, &w| (h ^ w).wrapping_mul(0x0100_0000_01b3)))
+}
+
+/// Sorted, disjoint ranges from `(start, end)` pairs (empty ones dropped, touching and overlapping ones joined).
+fn merged_ranges(pairs: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = pairs.filter(|r| r.0 < r.1).collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        match merged.last_mut() {
+            Some(l) if r.0 <= l.1 => l.1 = l.1.max(r.1),
+            _ => merged.push(r),
+        }
+    }
+    merged
+}
+
+/// The feed: the sparse images it follows and the generation it has seen.
+pub struct Feed {
+    gate: Arc<FeedGate>,
+    /// The dense images (route C) followed by their guest base: they take no binds from the feed, only the events (`FeedOut::events`).
+    dense: BTreeMap<u64, u32>,
+    /// By guest base and id (aliased images may share a base).
+    images: BTreeMap<(u64, SparseId), FeedImage>,
+    /// The second plane of an image (its stencil plane): its guest base and id, to the plane's end and the key of the image in `images`.
+    planes: BTreeMap<(u64, SparseId), (u64, (u64, SparseId))>,
+    /// The longest guest span of any image: a range meets only images that start within it below the range.
+    max_len: u64,
+    notes: FeedNotes,
+    /// Registrations and removals so far: a replay count is not made twice for the same images and the same `mapchg` lines.
+    epoch: u64,
+    replay_done: Option<(u64, u64)>,
+}
+
+impl Default for Feed {
+    fn default() -> Self {
+        Feed::new()
+    }
+}
+
+impl Feed {
+    pub fn new() -> Feed {
+        Feed { gate: Arc::new(FeedGate { seen: AtomicU64::new(0), images: AtomicUsize::new(0) }), dense: BTreeMap::new(), images: BTreeMap::new(), planes: BTreeMap::new(), max_len: 0, notes: FeedNotes::default(), epoch: 0, replay_done: None }
+    }
+
+    /// The lock-free side the submission path checks first.
+    pub fn gate(&self) -> Arc<FeedGate> {
+        self.gate.clone()
+    }
+
+    pub fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    /// Follows a sparse image made with the residency `state` (the units as the creation bound them) over the guest bytes `base..end`.
+    /// `gen_before_query` is `log.generation()` read BEFORE the creation asked for the non-resident spans: a change after it is applied by the
+    /// next poll (a change the query already saw gives no diff).
+    pub fn register(&mut self, id: SparseId, image: vk::Image, base: u64, end: u64, map: Box<dyn UnitMap + Send>, state: Vec<(Part, Residency)>, gen_before_query: u64) {
+        self.register_planes(id, image, &[(base, end)], map, state, gen_before_query);
+    }
+
+    /// [`Feed::register`] for an image whose parts lie in more than one guest range (a depth image and its stencil plane, which the game keeps in memory of its
+    /// own): `planes[0]` is the image's own span (its key), the rest are met by their own ranges and bring the same image to the query. The planes are disjoint
+    /// (the image's creation names an image whose planes overlap by `prt_bind_granularity`), so the non-resident spans of all of them, sorted, are one list
+    /// for the image's [`UnitMap::units`].
+    pub fn register_planes(&mut self, id: SparseId, image: vk::Image, planes: &[(u64, u64)], map: Box<dyn UnitMap + Send>, state: Vec<(Part, Residency)>, gen_before_query: u64) {
+        if (self.images.is_empty() && self.dense.is_empty()) || gen_before_query < self.gate.seen.load(Ordering::Relaxed) {
+            self.gate.seen.store(gen_before_query, Ordering::Relaxed);
+        }
+        let (base, end) = planes[0];
+        let key = (base, id);
+        for &(b, e) in &planes[1..] {
+            self.max_len = self.max_len.max(e.saturating_sub(b));
+            self.planes.insert((b, id), (e, key));
+        }
+        self.max_len = self.max_len.max(end.saturating_sub(base));
+        let mut sorted = planes.to_vec();
+        sorted.sort_unstable();
+        self.images.insert(key, FeedImage { id, image, base, end, planes: sorted, map, state: state.into_iter().collect() });
+        self.epoch += 1;
+        self.store_count();
+    }
+
+    /// Follows a dense image (route C) made at guest `base`: its layers are kept in step with the game's map by `NativeImages::dense_apply` from the
+    /// events of the same log (`FeedOut::events`). `gen_before_query`: as for [`Feed::register`].
+    pub fn register_dense(&mut self, base: u64, gen_before_query: u64) {
+        if (self.images.is_empty() && self.dense.is_empty()) || gen_before_query < self.gate.seen.load(Ordering::Relaxed) {
+            self.gate.seen.store(gen_before_query, Ordering::Relaxed);
+        }
+        *self.dense.entry(base).or_insert(0) += 1;
+        self.store_count();
+    }
+
+    /// Stops following a dense image of guest `base` (made again, or retired).
+    pub fn unregister_dense(&mut self, base: u64) {
+        if let Some(n) = self.dense.get_mut(&base) {
+            *n -= 1;
+            if *n == 0 {
+                self.dense.remove(&base);
+            }
+        }
+        self.store_count();
+    }
+
+    fn store_count(&self) {
+        let dense: u32 = self.dense.values().sum();
+        self.gate.images.store(self.images.len() + dense as usize, Ordering::Release);
+    }
+
+    /// Stops following an image (it was destroyed or reshaped).
+    pub fn unregister(&mut self, id: SparseId) {
+        self.images.retain(|_, i| i.id != id);
+        self.planes.retain(|k, _| k.1 != id);
+        self.max_len = self.images.values().flat_map(|i| i.planes.iter()).map(|p| p.1.saturating_sub(p.0)).max().unwrap_or(0);
+        self.epoch += 1;
+        self.store_count();
+    }
+
+    pub fn take_notes(&mut self) -> FeedNotes {
+        std::mem::take(&mut self.notes)
+    }
+
+    /// The images whose span meets any of the sorted, disjoint `ranges`, in guest order.
+    fn meeting(&self, ranges: &[(u64, u64)]) -> Vec<(u64, SparseId)> {
+        let mut keys: Vec<(u64, SparseId)> = ranges
+            .iter()
+            .flat_map(|&(lo, hi)| {
+                let from = (lo.saturating_sub(self.max_len), SparseId(0));
+                self.images.range(from..(hi, SparseId(0))).filter(move |(_, i)| i.end > lo && i.base < hi).map(|(&k, _)| k)
+            })
+            .collect();
+        // The images whose second plane (a stencil plane) a range meets.
+        for &(lo, hi) in ranges {
+            let from = (lo.saturating_sub(self.max_len), SparseId(0));
+            keys.extend(self.planes.range(from..(hi, SparseId(0))).filter(|(k, v)| v.0 > lo && k.0 < hi).map(|(_, v)| v.1));
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// One game submission's look at the change log (live). Quiet when the generation did not move: one `log.generation()`, nothing else.
+    /// `nonres` answers the non-resident spans inside a guest range (`Arena::non_resident_spans`).
+    pub fn poll(&mut self, log: &dyn MapLog, nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, io: &mut dyn Binder) -> FeedOut {
+        let mut out = FeedOut::default();
+        let now = log.generation();
+        if now == self.gate.seen.load(Ordering::Relaxed) {
+            return out;
+        }
+        if self.images.is_empty() && self.dense.is_empty() {
+            self.gate.seen.store(now, Ordering::Relaxed);
+            return out;
+        }
+        let (to, keys) = match log.changes_since(self.gate.seen.load(Ordering::Relaxed)) {
+            Some((to, events)) => {
+                let ranges = merged_ranges(events.iter().map(|e| (e.start, e.end)));
+                let keys = self.meeting(&ranges);
+                if !self.dense.is_empty() {
+                    out.events = events;
+                }
+                (to, keys)
+            }
+            None => {
+                // The ring no longer reaches back: nothing is known of what changed, so every image is asked again in full.
+                self.notes.overflow += 1;
+                if !self.dense.is_empty() {
+                    out.events = vec![MapEvent { map_gen: now, start: 0, end: u64::MAX }];
+                }
+                (now, self.images.keys().copied().collect())
+            }
+        };
+        for k in keys {
+            let img = self.images.get_mut(&k).expect("a key just found");
+            self.notes.requeries += 1;
+            if let Some(c) = requery(img, nonres, io, &mut out) {
+                self.notes.binds += 1;
+                out.changes.push(c);
+            }
+        }
+        self.gate.seen.store(to, Ordering::Relaxed);
+        out
+    }
+
+    /// Replay: counts the units of the sparse images the save's `mapchg` ranges `(generation, start, end)` meet (note `prt_replay_map_change`).
+    /// Residency is the frame-start state and is never changed: the save gives the ranges, not the state after them. Counted once for one set of
+    /// images and one set of lines (a second call with the same lines and images returns 0); returns the units counted now.
+    pub fn replay_changes(&mut self, changes: &[(u64, u64, u64)]) -> u64 {
+        if changes.is_empty() || self.images.is_empty() {
+            return 0;
+        }
+        let done = (self.epoch, lines_hash(changes));
+        if self.replay_done == Some(done) {
+            return 0;
+        }
+        self.replay_done = Some(done);
+        let ranges = merged_ranges(changes.iter().map(|c| (c.1, c.2)));
+        let mut counted = 0u64;
+        for k in self.meeting(&ranges) {
+            let img = &self.images[&k];
+            for &part in img.state.keys() {
+                // (`ranges` is sorted and disjoint: the first range that ends after the unit's start is the only one that can meet it.)
+                let meets = |(s, e): (u64, u64)| ranges.get(ranges.partition_point(|r| r.1 <= s)).is_some_and(|r| r.0 < e);
+                if img.map.extent(part).is_some_and(meets) || img.map.second_extent(part).is_some_and(meets) {
+                    counted += 1;
+                }
+            }
+        }
+        self.notes.replay_units += counted;
+        counted
+    }
+}
+
+/// Asks one image for its units again and queues the binds the difference needs: unbinds first, then binds, each in unit order. None: nothing changed
+/// (or nothing could be bound: the refusals are in `out`).
+fn requery(img: &mut FeedImage, nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, io: &mut dyn Binder, out: &mut FeedOut) -> Option<ImageChange> {
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    for &(b, e) in &img.planes {
+        spans.extend(nonres(GuestRange { base: b, len: e - b }));
+    }
+    let units = match img.map.units(&spans) {
+        Ok(u) => u,
+        Err(n) => {
+            out.refused.push((img.id, n));
+            return None;
+        }
+    };
+    let mut changed: Vec<(Part, Residency)> = units.into_iter().filter(|(p, r)| img.state.get(p) != Some(r)).collect();
+    if changed.is_empty() {
+        return None;
+    }
+    changed.sort_unstable_by_key(|c| c.0);
+    let mut list = BindList::default();
+    let (mut mapped, mut unmapped) = (Vec::new(), Vec::new());
+    for &(part, _) in changed.iter().filter(|c| c.1 == Residency::NonResident) {
+        list.unbind(part);
+        unmapped.push(part);
+    }
+    for &(part, _) in changed.iter().filter(|c| c.1 == Residency::Resident) {
+        match io.place(img.id, part) {
+            Ok(pages) => {
+                list.bind(part, pages);
+                mapped.push(part);
+            }
+            Err(n) => out.refused.push((img.id, n)),
+        }
+    }
+    if list.is_empty() {
+        return None;
+    }
+    // A list the binder refuses leaves the image's recorded residency as it was (the binder returns the pages it was given) and is named; the next
+    // change that meets the image asks again.
+    match io.try_queue(img.image, list) {
+        Ok(bind_value) => {
+            for &p in &unmapped {
+                img.state.insert(p, Residency::NonResident);
+            }
+            for &p in &mapped {
+                img.state.insert(p, Residency::Resident);
+            }
+            Some(ImageChange { id: img.id, image: img.image, mapped, unmapped, bind_value })
+        }
+        Err(n) => {
+            out.refused.push((img.id, n));
+            None
+        }
+    }
+}
+
+/// The non-resident spans of `r` in the process's own memory: the unmapped runs (`unmapped(lo, hi)`: `mem::unmapped_runs`) inside the PRT
+/// apertures (`apertures`: `(base, size)`, size 0 = not set; `ps5::prt_apertures`), cut to `r`, sorted, disjoint. The unmapped pages of an aperture
+/// are the non-resident ones (`sceKernelSetPrtAperture`); an unmapped page outside every aperture is no PRT page and is not named here. No aperture
+/// meets `r`: empty, and `unmapped` (the mapping table's lock) is not asked.
+pub fn live_non_resident_spans(r: GuestRange, apertures: &[(u64, u64); 3], unmapped: &dyn Fn(u64, u64) -> Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let end = r.base.saturating_add(r.len);
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for &(b, n) in apertures {
+        if n == 0 {
+            continue;
+        }
+        let (lo, hi) = (b.max(r.base), b.saturating_add(n).min(end));
+        if lo < hi {
+            out.extend(unmapped(lo, hi));
+        }
+    }
+    // (Apertures may overlap: the same pages are then asked twice; join them.)
+    merged_ranges(out.into_iter())
+}
+
+/// Whether any byte of `r` lies inside one of the PRT apertures (`apertures`: `(base, size)`, size 0 = not set; `ps5::prt_apertures`). Only the pages of an
+/// aperture can be non-resident (`live_non_resident_spans`), so an image over none of them can never gain a non-resident byte, whatever the game unmaps;
+/// an image over one can (the late unmap). Pure: no lock, no walk of the mappings. An empty range holds no byte.
+pub fn in_prt_aperture(r: GuestRange, apertures: &[(u64, u64); 3]) -> bool {
+    let end = r.base.saturating_add(r.len);
+    apertures.iter().any(|&(b, n)| n != 0 && b.max(r.base) < b.saturating_add(n).min(end))
+}
+
+/// What a lane of the live engine owns: the feed behind its own lock, the lock-free gate in front of it and the binder (set by the sparse path
+/// when the device offers sparse residency; without one no image is registered).
+pub struct SparseLane {
+    gate: Arc<FeedGate>,
+    inner: Mutex<LaneInner>,
+}
+
+struct LaneInner {
+    feed: Feed,
+    io: Option<Box<dyn Binder + Send>>,
+}
+
+impl Default for SparseLane {
+    fn default() -> Self {
+        SparseLane::new()
+    }
+}
+
+impl SparseLane {
+    pub fn new() -> SparseLane {
+        SparseLane::from_feed(Feed::new())
+    }
+
+    /// A lane over a feed that already follows images (its gate becomes the lane's).
+    pub fn from_feed(feed: Feed) -> SparseLane {
+        SparseLane { gate: feed.gate(), inner: Mutex::new(LaneInner { feed, io: None }) }
+    }
+
+    /// The binder (the page pool and the bind queue), once the device has one.
+    pub fn set_binder(&self, io: Box<dyn Binder + Send>) {
+        self.inner.lock().io = Some(io);
+    }
+
+    /// Runs `f` on the feed and the binder with the lane's lock held (to register or remove an image).
+    pub fn with<R>(&self, f: impl FnOnce(&mut Feed, Option<&mut Box<dyn Binder + Send>>) -> R) -> R {
+        let mut g = self.inner.lock();
+        let g = &mut *g;
+        f(&mut g.feed, g.io.as_mut())
+    }
+
+    /// The start of a game submission. `follow_log`: the residency is the game's map as the kernel keeps it (live); false for a replay, whose residency
+    /// is the save's frame-start state. `replay`: the save's `mapchg` ranges (empty live). Returns what was bound, with the notes counted.
+    /// Nothing moved and nothing to count: two atomic loads and a slice test, no lock.
+    pub fn submission(&self, log: &dyn MapLog, follow_log: bool, replay: &[(u64, u64, u64)], nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>) -> Option<(FeedOut, FeedNotes)> {
+        let moved = follow_log && self.gate.moved(log);
+        if !moved && (replay.is_empty() || self.gate.images.load(Ordering::Acquire) == 0) {
+            return None;
+        }
+        let mut g = self.inner.lock();
+        let g = &mut *g;
+        let mut out = FeedOut::default();
+        if moved {
+            // With no binder (a device that offers no sparse images) only the dense images are followed: nothing is bound.
+            out = match g.io.as_deref_mut() {
+                Some(io) => g.feed.poll(log, nonres, io),
+                None => g.feed.poll(log, nonres, &mut NoBinder),
+            };
+        }
+        g.feed.replay_changes(replay);
+        let notes = g.feed.take_notes();
+        Some((out, notes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Tail, Unit};
+    use super::*;
+    use ash::vk::Handle;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    const BASE: u64 = 0x10_0000_0000;
+    const SLOT: u64 = 0x1_0000;
+
+    fn unit(layer: u32) -> Part {
+        Part::Unit(Unit { layer, level: 0, block: None, slab: 0 })
+    }
+
+    /// An image of `n` slots, one unit per slot at `base + layer * SLOT`: a slot is non-resident when wholly inside a span, resident when wholly outside
+    /// every span, and a span that cuts it is `prt_bind_granularity`.
+    struct Slots {
+        base: u64,
+        n: u32,
+    }
+    impl UnitMap for Slots {
+        fn units(&self, nonres: &[(u64, u64)]) -> Result<Vec<(Part, Residency)>, &'static str> {
+            let mut v = Vec::new();
+            for l in 0..self.n {
+                let (s, e) = (self.base + l as u64 * SLOT, self.base + (l as u64 + 1) * SLOT);
+                let covered: u64 = nonres.iter().map(|&(a, b)| b.min(e).saturating_sub(a.max(s))).sum();
+                match covered {
+                    0 => v.push((unit(l), Residency::Resident)),
+                    c if c == SLOT => v.push((unit(l), Residency::NonResident)),
+                    _ => return Err(name::PRT_BIND_GRANULARITY),
+                }
+            }
+            Ok(v)
+        }
+        fn extent(&self, part: Part) -> Option<(u64, u64)> {
+            match part {
+                Part::Unit(u) if u.layer < self.n => Some((self.base + u.layer as u64 * SLOT, self.base + (u.layer as u64 + 1) * SLOT)),
+                _ => None,
+            }
+        }
+    }
+
+    /// The kernel log of a test: a ring of `keep` changes; the calls counted.
+    struct Log {
+        gen_now: Cell<u64>,
+        ring: RefCell<VecDeque<MapEvent>>,
+        keep: usize,
+        gen_calls: Cell<u32>,
+        since_calls: Cell<u32>,
+    }
+    impl Log {
+        fn new(keep: usize) -> Log {
+            Log { gen_now: Cell::new(0), ring: RefCell::new(VecDeque::new()), keep, gen_calls: Cell::new(0), since_calls: Cell::new(0) }
+        }
+        fn change(&self, start: u64, end: u64) {
+            let g = self.gen_now.get() + 1;
+            self.gen_now.set(g);
+            let mut r = self.ring.borrow_mut();
+            if r.len() >= self.keep {
+                r.pop_front();
+            }
+            r.push_back(MapEvent { map_gen: g, start, end });
+        }
+    }
+    impl MapLog for Log {
+        fn generation(&self) -> u64 {
+            self.gen_calls.set(self.gen_calls.get() + 1);
+            self.gen_now.get()
+        }
+        fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)> {
+            self.since_calls.set(self.since_calls.get() + 1);
+            let now = self.gen_now.get();
+            let r = self.ring.borrow();
+            if now == generation {
+                return Some((now, vec![]));
+            }
+            if r.front().is_none_or(|e| e.map_gen > generation + 1) {
+                return None;
+            }
+            Some((now, r.iter().filter(|e| e.map_gen > generation).copied().collect()))
+        }
+    }
+
+    /// The pool and the bind queue of a test: every call recorded; `full` makes the pool refuse.
+    #[derive(Default)]
+    struct Rec {
+        placed: Vec<(SparseId, Part)>,
+        lists: Vec<(vk::Image, BindList)>,
+        full: bool,
+        /// The binder refuses every list by this name (`try_queue`).
+        refuse: Option<&'static str>,
+    }
+    impl Pages for Rec {
+        fn place(&mut self, image: SparseId, part: Part) -> Result<PageRef, &'static str> {
+            if self.full {
+                return Err(name::PRT_PAGE_POOL_FULL);
+            }
+            self.placed.push((image, part));
+            Ok(PageRef { chunk: 0, offset: self.placed.len() as u64 * SLOT })
+        }
+    }
+    impl SparseBinds for Rec {
+        fn queue(&mut self, image: vk::Image, list: BindList) -> u64 {
+            self.lists.push((image, list));
+            self.lists.len() as u64
+        }
+        fn try_queue(&mut self, image: vk::Image, list: BindList) -> Result<u64, &'static str> {
+            match self.refuse {
+                Some(n) => Err(n),
+                None => Ok(self.queue(image, list)),
+            }
+        }
+    }
+
+    /// The unmapped spans of the test's memory, as the arena answers them (cut to the range); the questions counted.
+    struct Mem(RefCell<Vec<(u64, u64)>>, Cell<u32>);
+    impl Mem {
+        fn new(spans: &[(u64, u64)]) -> Mem {
+            Mem(RefCell::new(spans.to_vec()), Cell::new(0))
+        }
+        fn answer(&self) -> impl Fn(GuestRange) -> Vec<(u64, u64)> + '_ {
+            move |r| {
+                self.1.set(self.1.get() + 1);
+                crate::gpu::native_frame::issue::arena::non_resident_spans_of(&self.0.borrow(), r)
+            }
+        }
+    }
+
+    fn slot(i: u64) -> (u64, u64) {
+        (BASE + i * SLOT, BASE + (i + 1) * SLOT)
+    }
+
+    fn all_resident(n: u32) -> Vec<(Part, Residency)> {
+        (0..n).map(|l| (unit(l), Residency::Resident)).collect()
+    }
+
+    /// A feed with one pool image of 4 slots, slot 2 unmapped, registered at generation 0 over a fresh log.
+    fn pool(img: u64) -> (Feed, Log, Mem, Rec) {
+        let mut f = Feed::new();
+        let mut state = all_resident(4);
+        state[2].1 = Residency::NonResident;
+        f.register(SparseId(1), vk::Image::from_raw(img), BASE, BASE + 4 * SLOT, Box::new(Slots { base: BASE, n: 4 }), state, 0);
+        (f, Log::new(8), Mem::new(&[slot(2)]), Rec::default())
+    }
+
+    /// The game maps a slot and then unmaps it: a bind list, then an unbind list; a poll that holds both kinds puts the unbinds first.
+    #[test]
+    fn map_then_unmap_of_one_slot_gives_a_bind_then_an_unbind_list() {
+        let (mut f, log, mem, mut io) = pool(7);
+        // The game maps slot 2.
+        mem.0.borrow_mut().clear();
+        log.change(slot(2).0, slot(2).1);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(out.changes.len(), 1);
+        let c = &out.changes[0];
+        assert_eq!((c.id, c.image, c.mapped.clone(), c.unmapped.clone(), c.bind_value), (SparseId(1), vk::Image::from_raw(7), vec![unit(2)], vec![], 1));
+        assert_eq!(io.lists[0].1 .0, vec![(unit(2), Some(PageRef { chunk: 0, offset: SLOT }))]);
+        assert_eq!(io.placed, vec![(SparseId(1), unit(2))]);
+        // The game unmaps it again.
+        *mem.0.borrow_mut() = vec![slot(2)];
+        log.change(slot(2).0, slot(2).1);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        let c = &out.changes[0];
+        assert_eq!((c.mapped.clone(), c.unmapped.clone(), c.bind_value), (vec![], vec![unit(2)], 2));
+        assert_eq!(io.lists[1].1 .0, vec![(unit(2), None)]);
+        assert_eq!(io.placed.len(), 1, "an unbind takes no page");
+        assert!(out.refused.is_empty());
+        // Two changes in one gap: slots 0 and 3 unmapped, slot 2 mapped again: one list, the unbinds first.
+        *mem.0.borrow_mut() = vec![slot(0), slot(3)];
+        log.change(slot(0).0, slot(0).1);
+        log.change(slot(2).0, slot(3).1);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(out.changes.len(), 1, "one image, one list for the two changes");
+        assert_eq!((out.changes[0].mapped.clone(), out.changes[0].unmapped.clone()), (vec![unit(2)], vec![unit(0), unit(3)]));
+        assert_eq!(io.lists[2].1 .0.iter().map(|b| (b.0, b.1.is_some())).collect::<Vec<_>>(), vec![(unit(0), false), (unit(3), false), (unit(2), true)]);
+        // Must change nothing: a change that leaves every unit as it is binds nothing.
+        log.change(slot(1).0, slot(1).1);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!((out, io.lists.len()), (FeedOut::default(), 3));
+    }
+
+    /// Must change nothing: a change outside every sparse image (below, above and touching its edges) asks nothing, binds nothing and moves the generation on.
+    #[test]
+    fn a_change_outside_every_sparse_image_asks_and_binds_nothing() {
+        let (mut f, log, mem, mut io) = pool(7);
+        log.change(BASE - 0x2000, BASE); // ends where the image starts: half open, no meeting
+        log.change(BASE + 4 * SLOT, BASE + 4 * SLOT + 0x1000); // starts where it ends
+        log.change(0x1000, 0x2000);
+        log.change(BASE + 0x100_0000, BASE + 0x100_1000);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!((out, mem.1.get(), io.lists.len(), io.placed.len()), (FeedOut::default(), 0, 0, 0));
+        assert_eq!(f.gate().seen.load(Ordering::Relaxed), 4);
+        assert_eq!(f.take_notes(), FeedNotes::default());
+        // and a change that touches it by one byte does ask
+        log.change(BASE + 4 * SLOT - 1, BASE + 4 * SLOT + 1);
+        f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(mem.1.get(), 1);
+    }
+
+    /// Several images: only those a change meets are asked, aliased images (one base) both, and a range wider than everything meets all.
+    #[test]
+    fn only_the_images_a_change_meets_are_asked() {
+        let mut f = Feed::new();
+        let far = 0x20_0000_0000u64;
+        f.register(SparseId(1), vk::Image::from_raw(1), BASE, BASE + 4 * SLOT, Box::new(Slots { base: BASE, n: 4 }), all_resident(4), 0);
+        f.register(SparseId(2), vk::Image::from_raw(2), BASE, BASE + 2 * SLOT, Box::new(Slots { base: BASE, n: 2 }), all_resident(2), 0); // aliases the first
+        f.register(SparseId(3), vk::Image::from_raw(3), far, far + 2 * SLOT, Box::new(Slots { base: far, n: 2 }), all_resident(2), 0);
+        let (log, mem, mut io) = (Log::new(8), Mem::new(&[]), Rec::default());
+        log.change(BASE + SLOT, BASE + SLOT + 1);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(mem.1.get(), 2, "the two images at BASE, not the far one");
+        assert_eq!(out.changes.len(), 0, "nothing differs: still resident");
+        log.change(0, u64::MAX);
+        f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(mem.1.get(), 5, "a range over everything meets all three");
+    }
+
+    /// The ring no longer reaches back: every sparse image is queried in full, the note is counted, and the diff is applied.
+    #[test]
+    fn a_log_overflow_asks_every_image_again_and_counts_the_note() {
+        let (mut f, log, mem, mut io) = pool(7);
+        let other = 0x30_0000_0000u64;
+        f.register(SparseId(2), vk::Image::from_raw(9), other, other + 2 * SLOT, Box::new(Slots { base: other, n: 2 }), all_resident(2), 0);
+        let log = Log { keep: 2, ..log };
+        mem.0.borrow_mut().clear(); // slot 2 of the first image was mapped, in changes the ring lost
+        for k in 0..5 {
+            log.change(0x1000 * k, 0x1000 * k + 0x1000);
+        }
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(mem.1.get(), 2, "both images asked in full");
+        assert_eq!(out.changes.len(), 1);
+        assert_eq!((out.changes[0].id, out.changes[0].mapped.clone()), (SparseId(1), vec![unit(2)]));
+        let n = f.take_notes();
+        assert_eq!((n.overflow, n.requeries, n.binds), (1, 2, 1));
+        assert_eq!(f.take_notes(), FeedNotes::default(), "taken once");
+        // the generation moved on: the next poll is quiet
+        f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(mem.1.get(), 2);
+        // Must change nothing: a ring that still reaches back is no overflow.
+        log.change(slot(0).0, slot(0).1);
+        f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(f.take_notes().overflow, 0);
+    }
+
+    /// Must change nothing: the generation did not move, so one `generation()` call and nothing else; a gate with no image ignores a moved map.
+    #[test]
+    fn an_unmoved_map_costs_one_load_and_no_lock() {
+        let (mut f, log, mem, mut io) = pool(7);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!((out, log.gen_calls.get(), log.since_calls.get(), mem.1.get(), io.lists.len()), (FeedOut::default(), 1, 0, 0, 0));
+        let empty = Feed::new();
+        log.change(0x1000, 0x2000);
+        assert!(!empty.gate().moved(&log), "no sparse image: nothing to follow");
+        assert!(f.gate().moved(&log));
+        // the lane with nothing registered never asks for the changes
+        let lane = SparseLane::new();
+        let before = log.since_calls.get();
+        assert!(lane.submission(&log, true, &[], &mem.answer()).is_none());
+        assert!(lane.submission(&log, true, &[(1, 0, 0x1000)], &mem.answer()).is_none());
+        assert_eq!(log.since_calls.get(), before);
+        // a poll with no image only moves the generation on
+        let mut e = Feed::new();
+        assert_eq!(e.poll(&log, &mem.answer(), &mut io), FeedOut::default());
+        assert_eq!((log.since_calls.get(), e.gate().seen.load(Ordering::Relaxed)), (before, 1));
+    }
+
+    /// A map edge that cuts a unit, and a pool that is full: the image keeps its recorded residency, the name is returned, nothing is bound; a later
+    /// change that meets it asks again and succeeds.
+    #[test]
+    fn a_cut_unit_and_a_full_pool_leave_the_image_as_it_was_and_are_named() {
+        let (mut f, log, mem, mut io) = pool(7);
+        *mem.0.borrow_mut() = vec![(slot(2).0, slot(2).0 + 0x1000)]; // the span covers only the first page of slot 2
+        log.change(slot(2).0, slot(2).1);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!((out.changes.len(), out.refused.clone(), io.lists.len()), (0, vec![(SparseId(1), name::PRT_BIND_GRANULARITY)], 0));
+        // slot 2 fully mapped now, but the pool is full
+        mem.0.borrow_mut().clear();
+        io.full = true;
+        log.change(slot(2).0, slot(2).1);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!((out.changes.len(), out.refused.clone(), io.lists.len()), (0, vec![(SparseId(1), name::PRT_PAGE_POOL_FULL)], 0));
+        // the pool has room: the next change that meets the image binds it
+        io.full = false;
+        log.change(slot(2).0, slot(2).0 + 1);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!((out.changes[0].mapped.clone(), out.refused.len()), (vec![unit(2)], 0));
+        // unmaps go whether or not the pool is full; the binds that fail are named, one each, and the unmapped units stay unbound
+        io.full = true;
+        *mem.0.borrow_mut() = vec![slot(0), slot(1), slot(3)];
+        log.change(BASE, BASE + 4 * SLOT);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(out.changes[0].unmapped, vec![unit(0), unit(1), unit(3)]);
+        mem.0.borrow_mut().clear();
+        log.change(BASE, BASE + 4 * SLOT);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!((out.changes.len(), out.refused.len()), (0, 3));
+        io.full = false;
+        log.change(BASE, BASE + 4 * SLOT);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(out.changes[0].mapped, vec![unit(0), unit(1), unit(3)]);
+    }
+
+    /// Replay: the units a `mapchg` range meets are counted once and never bound; a range outside, an empty list and a second call count nothing; a
+    /// newly registered image is counted for the same lines.
+    #[test]
+    fn a_replay_map_change_over_a_pool_counts_the_units_it_meets_and_binds_none() {
+        let (mut f, _log, _mem, io) = pool(7);
+        // slots 1 and 2 are met by the first line, slot 2 again by the second: two units
+        let lines = [(8u64, slot(1).0 + 0x800, slot(2).0 + 0x10), (9, slot(2).0 + 0x20, slot(2).0 + 0x30)];
+        assert_eq!(f.replay_changes(&lines), 2);
+        assert_eq!(f.take_notes().replay_units, 2);
+        assert_eq!(f.replay_changes(&lines), 0, "counted once for the same images and lines");
+        assert_eq!(f.replay_changes(&[]), 0);
+        // outside, and touching the edge only: nothing (and a different set of lines of the same length is not mistaken for the first)
+        assert_eq!(f.replay_changes(&[(10, 0x1000, 0x2000), (11, slot(3).1, slot(3).1 + 0x100)]), 0);
+        assert_eq!(f.take_notes(), FeedNotes::default());
+        // the whole pool: its four units, the non-resident one too; residency is untouched and nothing is bound
+        let before: Vec<_> = f.images.values().next().unwrap().state.iter().map(|(p, r)| (*p, *r)).collect();
+        assert_eq!(f.replay_changes(&[(12, BASE, BASE + 4 * SLOT)]), 4);
+        assert_eq!(f.take_notes().replay_units, 4);
+        let after: Vec<_> = f.images.values().next().unwrap().state.iter().map(|(p, r)| (*p, *r)).collect();
+        assert_eq!(before, after, "the frame-start residency is kept");
+        assert!(io.lists.is_empty() && io.placed.is_empty());
+        // another image registered later is counted for the same lines
+        f.register(SparseId(5), vk::Image::from_raw(5), BASE + 8 * SLOT, BASE + 9 * SLOT, Box::new(Slots { base: BASE + 8 * SLOT, n: 1 }), all_resident(1), 0);
+        assert_eq!(f.replay_changes(&[(12, BASE, BASE + 9 * SLOT)]), 5);
+        // a part with no extent (a tail here, `Slots` makes units only) is met but not counted
+        assert_eq!(Slots { base: BASE, n: 4 }.extent(Part::Tail(Tail { layer: 0 })), None);
+    }
+
+    /// Unregistering stops following: nothing is asked, the gate sees no image.
+    #[test]
+    fn an_unregistered_image_is_not_followed() {
+        let (mut f, log, mem, mut io) = pool(7);
+        f.unregister(SparseId(1));
+        assert_eq!((f.image_count(), f.max_len), (0, 0));
+        log.change(slot(2).0, slot(2).1);
+        assert!(!f.gate().moved(&log));
+        assert_eq!(f.poll(&log, &mem.answer(), &mut io), FeedOut::default());
+        assert_eq!(mem.1.get(), 0);
+    }
+
+    /// A registration keeps the generation read BEFORE its query: a change between the two is applied by the next poll (a change the query had
+    /// already seen gives no diff).
+    #[test]
+    fn a_registration_keeps_the_generation_read_before_its_query() {
+        let log = Log::new(8);
+        let mem = Mem::new(&[]);
+        let mut f = Feed::new();
+        let g0 = log.generation();
+        // the creation's query saw slot 2 non-resident; the game mapped it after the generation was read
+        let mut state = all_resident(4);
+        state[2].1 = Residency::NonResident;
+        f.register(SparseId(1), vk::Image::from_raw(1), BASE, BASE + 4 * SLOT, Box::new(Slots { base: BASE, n: 4 }), state, g0);
+        log.change(slot(2).0, slot(2).1);
+        let mut io = Rec::default();
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(out.changes[0].mapped, vec![unit(2)]);
+        // a second image registered with a generation older than the one seen pulls the generation back; the replayed change gives no diff
+        let far = 0x40_0000_0000u64;
+        f.register(SparseId(2), vk::Image::from_raw(2), far, far + SLOT, Box::new(Slots { base: far, n: 1 }), all_resident(1), 0);
+        assert_eq!(f.gate().seen.load(Ordering::Relaxed), 0);
+        let before = io.lists.len();
+        f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(io.lists.len(), before, "the first image is already as the game's map says");
+    }
+
+    /// The lane: live polls bind, a replay (no log following) never binds and counts, nothing moved is `None`.
+    #[test]
+    fn the_lane_binds_live_and_only_counts_in_replay() {
+        let (f, log, mem, io) = pool(7);
+        let lane = SparseLane::from_feed(f);
+        lane.set_binder(Box::new(io));
+        assert!(lane.submission(&log, true, &[], &mem.answer()).is_none(), "nothing moved");
+        mem.0.borrow_mut().clear();
+        log.change(slot(2).0, slot(2).1);
+        let (out, notes) = lane.submission(&log, true, &[], &mem.answer()).unwrap();
+        assert_eq!((out.changes.len(), notes.binds), (1, 1));
+        // replay: the map log moved again but is not followed; the lines are counted once
+        *mem.0.borrow_mut() = vec![slot(2)];
+        log.change(slot(2).0, slot(2).1);
+        let asked = mem.1.get();
+        let lines = [(1u64, slot(0).0, slot(0).1 + 1)];
+        let (out, notes) = lane.submission(&log, false, &lines, &mem.answer()).unwrap();
+        assert_eq!((out, notes.replay_units, notes.binds, mem.1.get()), (FeedOut::default(), 2, 0, asked));
+        assert_eq!(lane.submission(&log, false, &lines, &mem.answer()).unwrap().1, FeedNotes::default());
+        assert!(lane.submission(&log, false, &[], &mem.answer()).is_none());
+    }
+
+    /// Live non-resident spans: the unmapped pages inside the apertures, cut to the range; nothing outside an aperture; no aperture asks no lock.
+    #[test]
+    fn live_non_resident_spans_are_the_unmapped_pages_inside_the_apertures() {
+        // memory is mapped only at 0x2000..0x3000 and 0x8000..0x9000
+        let gaps = |lo: u64, hi: u64| -> Vec<(u64, u64)> {
+            let mut out = Vec::new();
+            let mut at = lo;
+            for &(s, e) in &[(0x2000u64, 0x3000u64), (0x8000, 0x9000)] {
+                if e <= at || s >= hi {
+                    continue;
+                }
+                if s > at {
+                    out.push((at, s));
+                }
+                at = e.max(at);
+            }
+            if at < hi {
+                out.push((at, hi));
+            }
+            out
+        };
+        let asked = Cell::new(0);
+        let counted = |lo: u64, hi: u64| {
+            asked.set(asked.get() + 1);
+            gaps(lo, hi)
+        };
+        let r = |base, len| GuestRange { base, len };
+        // no aperture: empty, nothing asked
+        assert!(live_non_resident_spans(r(0, 0x10000), &[(0, 0); 3], &counted).is_empty());
+        assert_eq!(asked.get(), 0);
+        // one aperture 0x1000..0xA000: the unmapped runs inside it
+        let ap = [(0x1000, 0x9000), (0, 0), (0, 0)];
+        assert_eq!(live_non_resident_spans(r(0, 0x10000), &ap, &counted), vec![(0x1000, 0x2000), (0x3000, 0x8000), (0x9000, 0xA000)]);
+        // cut to the range, from inside the aperture
+        assert_eq!(live_non_resident_spans(r(0x1800, 0x2000), &ap, &counted), vec![(0x1800, 0x2000), (0x3000, 0x3800)]);
+        assert_eq!(live_non_resident_spans(r(0x3800, 0x1000), &ap, &counted), vec![(0x3800, 0x4800)]);
+        // a range outside the aperture: nothing, nothing asked
+        let n = asked.get();
+        assert!(live_non_resident_spans(r(0xB000, 0x1000), &ap, &counted).is_empty() && live_non_resident_spans(r(0, 0x1000), &ap, &counted).is_empty());
+        assert_eq!(asked.get(), n);
+        // two apertures that overlap and one that touches them: joined
+        let ap2 = [(0x1000, 0x4000), (0x3000, 0x3000), (0x5000, 0x1000)];
+        assert_eq!(live_non_resident_spans(r(0, 0x10000), &ap2, &counted), vec![(0x1000, 0x2000), (0x3000, 0x6000)]);
+        // an empty range, and one at the top of the address space
+        assert!(live_non_resident_spans(r(0x3000, 0), &ap, &counted).is_empty());
+        assert!(live_non_resident_spans(r(u64::MAX - 8, 100), &ap, &counted).is_empty());
+    }
+
+    /// A binder that refuses the list (the pages were taken, the list was not queued): the image's recorded residency stays as it was, the refusal is
+    /// named, and the next change that meets the image asks again and binds.
+    #[test]
+    fn a_refused_list_leaves_the_recorded_residency_and_names_the_refusal() {
+        let (mut f, log, mem, mut io) = pool(7);
+        mem.0.borrow_mut().clear();
+        log.change(slot(2).0, slot(2).1);
+        io.refuse = Some(name::PRT_SPARSE_UNSUPPORTED);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert!(out.changes.is_empty());
+        assert_eq!(out.refused, vec![(SparseId(1), name::PRT_SPARSE_UNSUPPORTED)]);
+        assert!(io.lists.is_empty(), "nothing was queued");
+        // The binder works again; any change that meets the image asks again, and the map the game made is bound now.
+        io.refuse = None;
+        log.change(slot(0).0, slot(0).1);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(out.changes.len(), 1);
+        assert_eq!((out.changes[0].mapped.clone(), out.changes[0].unmapped.clone()), (vec![unit(2)], vec![]));
+        assert!(out.refused.is_empty());
+    }
+
+    /// A dense image (route C) is followed by its base: the gate counts it, a poll hands its events out, an overflowed log hands out the whole address
+    /// space, and a feed with no dense image hands out none. Must change nothing: a sparse image alone gets no events.
+    #[test]
+    fn a_dense_image_gets_the_events_of_the_log_and_an_overflow_gives_the_whole_space() {
+        let mut f = Feed::new();
+        let (log, mem, mut io) = (Log::new(2), Mem::new(&[]), Rec::default());
+        let gate = f.gate();
+        assert!(!gate.moved(&log));
+        log.change(BASE, BASE + SLOT);
+        assert!(!gate.moved(&log), "no image, nothing to look at");
+        f.register_dense(BASE, 0);
+        f.register_dense(BASE, 0);
+        assert!(gate.moved(&log), "a dense image is looked at");
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(out.events, vec![MapEvent { map_gen: 1, start: BASE, end: BASE + SLOT }]);
+        assert!(out.changes.is_empty() && out.refused.is_empty() && io.lists.is_empty());
+        // A log that no longer reaches back.
+        for i in 0..4 {
+            log.change(BASE + i, BASE + i + 1);
+        }
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(out.events, vec![MapEvent { map_gen: log.gen_now.get(), start: 0, end: u64::MAX }]);
+        assert_eq!(f.take_notes().overflow, 1);
+        // Two registrations, two removals.
+        f.unregister_dense(BASE);
+        log.change(BASE, BASE + 1);
+        assert!(gate.moved(&log), "one dense registration is left");
+        f.unregister_dense(BASE);
+        assert!(!gate.moved(&log));
+        // A sparse image alone: the events are not kept.
+        let (mut f, log, mem, mut io) = pool(7);
+        log.change(slot(2).0, slot(2).1);
+        assert!(f.poll(&log, &mem.answer(), &mut io).events.is_empty());
+    }
+}

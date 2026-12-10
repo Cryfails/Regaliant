@@ -120,7 +120,26 @@ pub enum Gate {
 pub enum NoEffect {
     /// SPI_SHADER_PGM_CHKSUM_{PS,VS,GS,HS} and COMPUTE_SHADER_CHKSUM: shader profiling for power (PAL `supportSpp`), see the module doc.
     Chksum,
+    /// PA_SC_TILE_STEERING_OVERRIDE (ENABLE, NUM_SE, NUM_RB_PER_SE, NUM_SC, NUM_RB_PER_SC, NUM_PACKER_PER_SC: Mesa `gfx103.json`): how the card spreads
+    /// raster work over its render backends, the device's own layout. Mesa's CLEAR_STATE emulation (`ac_shadowed_regs.c`) writes the value from
+    /// the device's properties (`info->pa_sc_tile_steering_override`), not from the game. Vulkan has no such state, and the drawn result is defined
+    /// in rasterization order whatever the card's layout is (`drawstate.rs`, `Kind::Free`: the layout of the card): the written value changes
+    /// nothing. Label `REGISTER_DEVICE_TUNING`.
+    DeviceTuning,
 }
+
+impl NoEffect {
+    /// The label of the reason, where the owner's rows name one (a write names nothing either way).
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            NoEffect::Chksum => None,
+            NoEffect::DeviceTuning => Some(REGISTER_DEVICE_TUNING),
+        }
+    }
+}
+
+/// The label of a register that tunes the card (`NoEffect::DeviceTuning`): PA_SC_TILE_STEERING_OVERRIDE. Never a refusal, never counted per write.
+pub const REGISTER_DEVICE_TUNING: &str = "register_device_tuning";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Disp {
@@ -276,11 +295,7 @@ pub fn name_of(class: Class, addr: u32) -> &'static str {
     *m.entry((class, addr)).or_insert_with(|| Box::leak(format!("{}_{:#07X}", class.name(), addr).into_boxed_str()))
 }
 
-/// The census name of a CLEAR_STATE or CONTEXT_STATE that clears to the Agc default table (ctx-1070): `agc_defaults.rs` says that table
-/// came from a public research table, not from the firmware, so its values are not a primary source. Counted per clear; nothing is changed.
-pub const CLEAR_STATE_VALUES_UNSOURCED: &str = "clear_state_values_unsourced";
-
-/// The detail of `reg_beyond_file` for a LOAD_*_REG pair-table entry whose register index is past the file (1 to 3 are the SET_*,
+/// The detail of `reg_beyond_file` for a LOAD_*_REG packet with an index past the file (1 to 3 are the SET_*,
 /// WRITE_DATA and COPY_DATA and register read forms, named at their packets).
 pub const BEYOND_FILE_PAIR_DETAIL: u32 = 4;
 
@@ -366,56 +381,46 @@ pub fn count(skips: &Skips, class: Class) -> u64 {
     out.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, v)| *v).sum()
 }
 
-/// A LOAD_*_REG pair table written into the register array in one pass: `pair(i)` is the (offset word, value) of entry `i`; the register
-/// index is the low 16 bits of the offset word. One flag word load per write (the refused bit, and the layout probe or-ed into a word the table
-/// keeps: `layout::probe`); an index past the file is dropped and counted in the return value (the caller names it `reg_beyond_file`, detail
-/// `BEYOND_FILE_PAIR_DETAIL`).
+/// Commit the pair table already checked by `Regs::apply_pairs`, folding layout probes in one pass.
 #[inline]
-pub fn apply_pairs(regs: &mut Regs, space: Space, n: usize, pair: impl Fn(usize) -> (u32, u32)) -> usize {
+pub(super) fn apply_pairs(regs: &mut Regs, space: Space, pairs: &[(u32, u32)]) {
     let done = match space {
-        Space::Ctx => <&mut [u32; CTX_DWORDS]>::try_from(regs.ctx.as_mut_slice()).map(|a| pairs_in(a, &mut regs.pending, space, &FLAGS_CTX, n, &pair)),
-        Space::Sh => <&mut [u32; SH_DWORDS]>::try_from(regs.sh.as_mut_slice()).map(|a| pairs_in(a, &mut regs.pending, space, &FLAGS_SH, n, &pair)),
-        Space::Uc => <&mut [u32; UC_DWORDS]>::try_from(regs.uc.as_mut_slice()).map(|a| pairs_in(a, &mut regs.pending, space, &FLAGS_UC, n, &pair)),
+        Space::Ctx => <&mut [u32; CTX_DWORDS]>::try_from(regs.ctx.as_mut_slice()).map(|a| pairs_in(a, &mut regs.pending, space, &FLAGS_CTX, pairs)),
+        Space::Sh => <&mut [u32; SH_DWORDS]>::try_from(regs.sh.as_mut_slice()).map(|a| pairs_in(a, &mut regs.pending, space, &FLAGS_SH, pairs)),
+        Space::Uc => <&mut [u32; UC_DWORDS]>::try_from(regs.uc.as_mut_slice()).map(|a| pairs_in(a, &mut regs.pending, space, &FLAGS_UC, pairs)),
     };
-    match done {
-        Ok(beyond) => beyond,
-        // A register file that is not the size of its window (`Regs` never builds one): write by write, each as `Regs::set` does.
-        Err(_) => (0..n).filter(|&i| !regs.set(space, pair(i).0 & 0xFFFF, pair(i).1)).count(),
+    if done.is_err() {
+        for &(offset, value) in pairs {
+            regs.set(space, offset & 0xFFFF, value);
+        }
     }
 }
 
 /// `apply_pairs` for one window of `N` dwords. The file and the flag table are arrays of the window's size, so a register index below `N` needs no
 /// bounds test on either; one load of the flag word gives both the refused bit and the layout key.
 #[inline(always)]
-fn pairs_in<const N: usize>(arr: &mut [u32; N], pending: &mut Pending, space: Space, flags: &[u64; N], n: usize, pair: &impl Fn(usize) -> (u32, u32)) -> usize {
-    let mut beyond = 0;
+fn pairs_in<const N: usize>(arr: &mut [u32; N], pending: &mut Pending, space: Space, flags: &[u64; N], pairs: &[(u32, u32)]) {
     let mut probed = 0u64;
-    for i in 0..n {
-        let (o, v) = pair(i);
+    for &(o, v) in pairs {
         let index = (o & 0xFFFF) as usize;
-        if index < N {
-            arr[index] = v;
-            let f = flags[index];
-            if f & REFUSED_BIT != 0 {
-                pending.note(space, index as u32);
-            }
-            probed |= layout::probe(f, v);
-        } else {
-            beyond += 1;
+        arr[index] = v;
+        let f = flags[index];
+        if f & REFUSED_BIT != 0 {
+            pending.note(space, index as u32);
         }
+        probed |= layout::probe(f, v);
     }
     if probed != 0 {
-        rescan(pending, space, N, n, |i| {
-            let (o, v) = pair(i);
+        rescan(pending, space, N, pairs.len(), |i| {
+            let (o, v) = pairs[i];
             ((o & 0xFFFF) as usize, v)
         });
     }
-    beyond
 }
 
-/// One SET packet's run (`Regs::set_run`): `p(i)` for `i` in `1..n` goes to registers `first`, `first + 1`, ...; an index past the file is dropped.
+/// Commit the inclusive range already checked by `Regs::set_run`.
 #[inline]
-pub fn set_run(regs: &mut Regs, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+pub(super) fn set_run(regs: &mut Regs, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
     let done = match space {
         Space::Ctx => <&mut [u32; CTX_DWORDS]>::try_from(regs.ctx.as_mut_slice()).map(|a| run_in(a, &mut regs.pending, space, &FLAGS_CTX, first, n, p)),
         Space::Sh => <&mut [u32; SH_DWORDS]>::try_from(regs.sh.as_mut_slice()).map(|a| run_in(a, &mut regs.pending, space, &FLAGS_SH, first, n, p)),
@@ -431,16 +436,14 @@ pub fn set_run(regs: &mut Regs, space: Space, first: u32, n: u64, p: &dyn Fn(u64
 #[inline(always)]
 fn run_in<const N: usize>(arr: &mut [u32; N], pending: &mut Pending, space: Space, flags: &[u64; N], first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
     let at = first as usize;
-    if at >= N {
-        return;
-    }
-    let count = (n.saturating_sub(1) as usize).min(N - at);
+    let count = n.saturating_sub(1) as usize;
+    let values = &mut arr[at..at + count];
+    let flags = &flags[at..at + count];
     let mut probed = 0u64;
-    for k in 0..count {
+    for (k, (slot, &f)) in values.iter_mut().zip(flags).enumerate() {
         let index = at + k;
         let v = p(k as u64 + 1);
-        arr[index] = v;
-        let f = flags[index];
+        *slot = v;
         if f & REFUSED_BIT != 0 {
             pending.note(space, index as u32);
         }

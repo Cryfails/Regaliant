@@ -30,9 +30,19 @@
 
 #![allow(dead_code)]
 
+pub mod attempt;
+pub mod bind;
+pub mod make;
 pub mod offer;
+pub mod pool;
+pub mod units;
 
 use ash::vk;
+
+pub mod dense;
+pub mod feed;
+pub mod host;
+pub mod remap;
 
 /// Names an image's sparse record (`Entry::sparse`). Handed out by the piece that creates sparse images (prtb2make); a plain index, never reused in a store's life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -111,12 +121,14 @@ impl FormatSparse {
 }
 
 /// One residency unit below the mip tail: level `level` of array layer `layer`, whole (`block` None: the level is one unit), or one sparse image
-/// block of it at block coordinates (x, y) (`block` Some: per-block residency).
+/// block of it at block coordinates (x, y) (`block` Some: per-block residency). `slab` is the block's coordinate along the depth of a 3D image (the
+/// z block, `imageGranularity.depth` slices each); it is 0 for every unit of a 2D image and for a whole-level unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Unit {
     pub layer: u32,
     pub level: u32,
     pub block: Option<(u32, u32)>,
+    pub slab: u32,
 }
 
 /// The mip tail of array layer `layer` (all levels from `imageMipTailFirstLod`): one unit, bound through the opaque memory bind. With
@@ -126,11 +138,20 @@ pub struct Tail {
     pub layer: u32,
 }
 
-/// A unit of either kind, as a bind names it.
+/// A unit of either kind, as a bind names it. `Unit` and `Tail` are the image's first requirements entry (`offer::AspectSparse::primary`: the colour, or the
+/// depth, or the depth and stencil together when the device reports one shared entry). The other three exist only for an image whose requirements have more
+/// entries (`vkGetImageSparseMemoryRequirements` "one entry per aspect"): `Stencil` and `StencilTail` the stencil aspect's own entry (a device that splits depth
+/// from stencil), `Meta` the metadata aspect's mip tail region (bound with `VK_SPARSE_MEMORY_BIND_METADATA_BIT`, never from the game's map).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Part {
     Unit(Unit),
     Tail(Tail),
+    /// A unit of the stencil aspect's own entry.
+    Stencil(Unit),
+    /// The mip tail of the stencil aspect's own entry.
+    StencilTail(Tail),
+    /// The metadata aspect's mip tail region (`layer` 0 with SINGLE_MIPTAIL, else one per array layer).
+    Meta(Tail),
 }
 
 /// Whether a unit holds memory, by the game's own map state of its guest bytes.
@@ -179,6 +200,11 @@ pub struct MapEvent {
 /// by semaphores). Nothing on the CPU waits for a bind. Implemented by prtb3bind; a test double records the lists.
 pub trait SparseBinds {
     fn queue(&mut self, image: vk::Image, list: BindList) -> u64;
+    /// The same, with the refusal by name (`prt_page_pool_full` and the others of `images::name`, or the spine's stop name) for a caller that sends an
+    /// image to the dense fallback. The default cannot refuse (a test double). A binder's `queue` returns 0, "nothing to wait", on a refusal.
+    fn try_queue(&mut self, image: vk::Image, list: BindList) -> Result<u64, &'static str> {
+        Ok(self.queue(image, list))
+    }
 }
 
 #[cfg(test)]
@@ -233,7 +259,7 @@ mod tests {
     fn a_bind_list_holds_binds_and_unbinds_in_order_and_the_binder_hands_back_values() {
         let mut l = BindList::default();
         assert!(l.is_empty());
-        let u = Part::Unit(Unit { layer: 2, level: 1, block: Some((3, 4)) });
+        let u = Part::Unit(Unit { layer: 2, level: 1, block: Some((3, 4)), slab: 0 });
         let t = Part::Tail(Tail { layer: 2 });
         l.bind(u, PageRef { chunk: 0, offset: 0x1_0000 });
         l.unbind(t);
@@ -247,16 +273,19 @@ mod tests {
 
     #[test]
     fn the_value_types_order_and_compare_by_field() {
-        assert!(Unit { layer: 0, level: 5, block: None } < Unit { layer: 1, level: 0, block: None });
-        assert!(Unit { layer: 0, level: 0, block: None } < Unit { layer: 0, level: 0, block: Some((0, 0)) });
+        assert!(Unit { layer: 0, level: 5, block: None, slab: 0 } < Unit { layer: 1, level: 0, block: None, slab: 0 });
+        assert!(Unit { layer: 0, level: 0, block: None, slab: 0 } < Unit { layer: 0, level: 0, block: Some((0, 0)), slab: 0 });
         assert_ne!(Residency::Resident, Residency::NonResident);
         assert_eq!(MapEvent { map_gen: 3, start: 0x1000, end: 0x2000 }, MapEvent { map_gen: 3, start: 0x1000, end: 0x2000 });
-        assert_ne!(Part::Tail(Tail { layer: 0 }), Part::Unit(Unit { layer: 0, level: 0, block: None }));
+        assert_ne!(Part::Tail(Tail { layer: 0 }), Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 }));
+        assert!(Unit { layer: 0, level: 0, block: Some((9, 9)), slab: 0 } < Unit { layer: 0, level: 0, block: Some((9, 9)), slab: 1 }, "the z block orders last");
     }
 
-    /// The ten names are the census names of DRAFT-B, exactly.
+    /// The ten names are the census names of DRAFT-B, exactly, and the one the join added (`prt_layout_unavailable`, a named plain case).
     #[test]
     fn the_sparse_names_are_the_drafts_ten() {
+        assert_eq!(super::super::name::PRT_LAYOUT_UNAVAILABLE, "prt_layout_unavailable");
+        assert!(!super::dense::FALLBACKS.contains(&super::super::name::PRT_LAYOUT_UNAVAILABLE), "a note, not a fallback");
         use super::super::name;
         assert_eq!(
             [name::PRT_NONRESIDENT_DEVICE_VALUE, name::PRT_DEVICE_NOT_STRICT, name::PRT_SPARSE_UNSUPPORTED, name::PRT_SPARSE_FORMAT_UNSUPPORTED, name::PRT_SPARSE_NO_QUEUE, name::PRT_SPARSE_SINGLE_MIPTAIL, name::PRT_BIND_GRANULARITY, name::PRT_PAGE_POOL_FULL, name::PRT_REPLAY_MAP_CHANGE, name::PRT_CHANGE_LOG_OVERFLOW],

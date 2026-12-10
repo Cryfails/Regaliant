@@ -67,28 +67,28 @@ pub(in crate::gpu) fn enabled() -> bool {
 pub(in crate::gpu) fn load_saved_compute(c: &runtime_vk::Ctx) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
     let paths = PATHS.get().ok_or("native store not configured")?;
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
-    let folder = Folder::new(&paths.store, &Identity::query(c))?;
+    let folder = Folder::new(&paths.store, &Identity::query(c)?)?;
     super::computevk::load(c, d, &folder, &paths.store)
 }
 
-/// The shared store's compute programs for the keys of a save (`shared`): their records and driver binaries, loaded with no compile.
+/// Load a shared store's compute records. Live startup can rebuild a driver-rejected binary in memory.
 pub(in crate::gpu) fn load_shared_compute(
-    c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList, trusted: bool,
+    c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList, trusted: bool, rebuild_rejected: bool,
 ) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
     let opened = Instant::now();
-    let root = super::shared::SharedRoot::open(shared_root, &Identity::query(c), false)?;
+    let root = super::shared::SharedRoot::open(shared_root, &Identity::query(c)?, false)?;
     let root_us = opened.elapsed().as_micros();
-    let (index, mut report) = super::computevk::load_shared(c, d, &root, &keys.compute, trusted)?;
+    let (index, mut report) = super::computevk::load_shared(c, d, &root, &keys.compute, trusted, rebuild_rejected)?;
     report.root_us = root_us;
     Ok((index, report))
 }
 
-/// The whole-game set's completion record under `shared_root` for this card and driver (`wholetool::trusted_record`): the build
+/// The whole-game set's completion record under `shared_root` for this compatible device offer (`wholetool::trusted_record`): the build
 /// writes it only after every record and binary of the set was lowered, made and read back, so a valid one means the load does not
 /// lower again.
 pub(in crate::gpu) fn whole_set_record(c: &runtime_vk::Ctx, shared_root: &Path) -> Result<super::wholetool::SetRecord, &'static str> {
-    super::wholetool::trusted_record(shared_root, &Identity::query(c))
+    super::wholetool::trusted_record(shared_root, &Identity::query(c)?)
 }
 
 /// What the graphics half of a shared load spent, in ms, for the live store line: [key lists read, store root and conflicts, threaded
@@ -105,8 +105,8 @@ pub(in crate::gpu) fn load_lax_compute(
     c: &runtime_vk::Ctx, lax_root: &Path, keys: &super::shared::KeyList,
 ) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport, std::collections::BTreeMap<u64, Vec<&'static str>>), String> {
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
-    let root = super::shared::SharedRoot::open(lax_root, &Identity::query(c), false)?;
-    let (index, report) = super::computevk::load_shared(c, d, &root, &keys.compute, false)?;
+    let root = super::shared::SharedRoot::open(lax_root, &Identity::query(c)?, false)?;
+    let (index, report) = super::computevk::load_shared(c, d, &root, &keys.compute, false, false)?;
     let mut forms = std::collections::BTreeMap::new();
     for &k in &keys.compute {
         if root.has_entry(k) {
@@ -222,6 +222,7 @@ struct Ready {
     vs_recipe: RecipeRange,
     ps_recipe: Option<RecipeRange>,
     ps_shader_control: Option<u32>,
+    pops_delivery_mask: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -282,6 +283,8 @@ enum Poison {
     ObjectsDiffer,
     RecipeDiffers,
     ShaderControl,
+    PixelOrder(&'static str),
+    ShaderModule(&'static str),
 }
 
 impl Poison {
@@ -296,6 +299,8 @@ impl Poison {
             Self::ObjectsDiffer => "objects_differ",
             Self::RecipeDiffers => "recipe_differs",
             Self::ShaderControl => "shader_control_differs",
+            Self::PixelOrder(name) => name,
+            Self::ShaderModule(name) => name,
         }
     }
 }
@@ -395,6 +400,11 @@ pub(in crate::gpu) struct GraphicsEntry {
     /// The pixel stage was built with the early depth and stencil tests (`Spec::early_tests`, from the game's own
     /// DEPTH_BEFORE_SHADER bit); false without a pixel stage.
     pub ps_early_tests: bool,
+    /// The order of the depth and stencil tests the pixel stage declares (`Spec::tests_declare`); Nothing without a pixel stage.
+    pub ps_tests_declare: rdna::translate::TestsDeclare,
+    /// The pixel stage declares the pixel interlock (`Spec::pops_interlock`); false without a pixel stage.
+    pub ps_pops_interlock: bool,
+    pub pops_delivery_mask: u32,
     /// Whether each stage's module (vertex, pixel) leaves its f32 denormals to the device: the stage's own float mode against what the
     /// device reports it offers (`spirv_code::denorm32_left`; the device's offers are in the store's key, so the answer is the one the
     /// store was made for). False for a stage with no float mode and for a missing pixel stage.
@@ -422,8 +432,9 @@ impl NativeStore {
         let (mut incompatible, mut missing) = (0, 0);
         match c.direct.as_ref() {
             Some(d) => {
-                let identity = Identity::query(c);
-                let result = store.load_records(c, d, paths, &identity, &mut incompatible, &mut missing);
+                let result = Identity::query(c).map_err(str::to_owned).and_then(|identity| {
+                    store.load_records(c, d, paths, &identity, &mut incompatible, &mut missing)
+                });
                 match result {
                     Ok(()) => store.p7 = P7StoreLoad::validated(super::BINARY_MAGIC, &store.lowered),
                     Err(error) => crate::warn!("native shader object store: {error}"),
@@ -527,6 +538,8 @@ impl NativeStore {
                     let poison = if reason == tool::PIXEL_INPUT_CONTROL {
                         crate::warn!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
                         Poison::PixelInputControl
+                    } else if let Some(name) = tool::pixel_order_refusal(&reason) {
+                        Poison::PixelOrder(name)
                     } else {
                         Poison::Annotation
                     };
@@ -590,7 +603,7 @@ impl NativeStore {
             *missing += 1;
             return Ok(Err(Poison::Unavailable));
         }
-        let staged = match stage_record(c, d, folder, captured, id, program, modules, incompatible, missing)? {
+        let staged = match stage_record(c, d, folder, captured, id, program, modules, incompatible, missing, false)? {
             Ok(staged) => staged,
             Err(poison) => return Ok(Err(poison)),
         };
@@ -601,7 +614,7 @@ impl NativeStore {
     fn admit(
         &mut self, id: u64, program: &super::Program, staged: Staged<'_>, missing: &mut u64,
     ) -> Result<Result<u64, Poison>, String> {
-        let Staged { objects, recipes, headers, vs_spec, ps_spec, mrt_classes, ps_shader_control } = staged;
+        let Staged { objects, recipes, headers, vs_spec, ps_spec, mrt_classes, ps_shader_control, pops_delivery_mask } = staged;
         // Handles are u16 and recipe rows are addressed by u32: a program past either is not admitted.
         if self.handles.len() >= MAX_PROGRAMS {
             *missing += 1;
@@ -639,7 +652,7 @@ impl NativeStore {
             handle, prepared, headers, vs_key, ps_key, vs_spec, ps_spec,
             bindings: program.bindings.clone(), vs_write_bits: program.vs.write_bits.clone(),
             ps_write_bits: program.ps.as_ref().and_then(|stage| stage.write_bits.clone()),
-            vs_recipe, ps_recipe, ps_shader_control,
+            vs_recipe, ps_recipe, ps_shader_control, pops_delivery_mask,
         });
         Ok(Ok(id))
     }
@@ -713,6 +726,9 @@ impl NativeStore {
         GraphicsEntry {
             objects: ready.prepared,
             ps_early_tests: ready.ps_spec.as_ref().is_some_and(|spec| spec.early_tests),
+            ps_tests_declare: ready.ps_spec.as_ref().map_or(rdna::translate::TestsDeclare::Nothing, |spec| spec.tests_declare),
+            ps_pops_interlock: ready.ps_spec.as_ref().is_some_and(|spec| spec.pops_interlock),
+            pops_delivery_mask: ready.pops_delivery_mask,
             denorm32_left: {
                 let d = crate::gpu::vk::float_facts();
                 let left = |spec: Option<&Spec>| spec.and_then(|s| s.float_mode).is_some_and(|fm| crate::gpu::spirv_code::denorm32_left(fm, &d));
@@ -731,7 +747,7 @@ impl NativeStore {
         if keys.graphics.is_empty() && keys.compute.is_empty() {
             return Err(format!("the shared store has no key list for {name}"));
         }
-        Self::load_shared_keys(c, shared_root, keys)
+        Self::load_shared_keys(c, shared_root, keys, false)
     }
 
     /// `load_shared` for every key any save's list names (`<root>/saves/*.keys`): the live engine's store (no save, so no one
@@ -743,14 +759,14 @@ impl NativeStore {
         if keys.graphics.is_empty() && keys.compute.is_empty() {
             return Err("the shared store has no key list".to_string());
         }
-        Self::load_shared_keys(c, shared_root, keys)
+        Self::load_shared_keys(c, shared_root, keys, true)
     }
 
-    fn load_shared_keys(c: &runtime_vk::Ctx, shared_root: &Path, keys: super::shared::KeyList) -> Result<(NativeStore, super::shared::KeyList), String> {
+    fn load_shared_keys(c: &runtime_vk::Ctx, shared_root: &Path, keys: super::shared::KeyList, rebuild_rejected: bool) -> Result<(NativeStore, super::shared::KeyList), String> {
         use super::shared::SharedRoot;
         let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
         let start = Instant::now();
-        let root = SharedRoot::open(shared_root, &Identity::query(c), false)?;
+        let root = SharedRoot::open(shared_root, &Identity::query(c)?, false)?;
         let mut store = Self::default();
         store.cap = Some(SHARED_MAX_PROGRAMS);
         store.note_conflicts(root.conflict_keys()?);
@@ -767,7 +783,7 @@ impl NativeStore {
             staged += batch.len();
             crate::info!("STORE LOAD graphics done={staged} total={total}");
             let staged_at = Instant::now();
-            let outs = super::wholetool::parallel(batch, threads, |&key| stage_shared_key(c, d, &root, &store.conflicts, key));
+            let outs = super::wholetool::parallel(batch, threads, |&key| stage_shared_key(c, d, &root, &store.conflicts, key, rebuild_rejected));
             phase(6, staged_at);
             for (&key, out) in batch.iter().zip(outs) {
                 incompatible += out.incompatible;
@@ -938,12 +954,49 @@ pub(super) struct Staged<'a> {
     ps_spec: Option<Spec>,
     mrt_classes: MrtClasses,
     ps_shader_control: Option<u32>,
+    pops_delivery_mask: u32,
+}
+
+#[cfg(test)]
+#[test]
+fn pops_stale_store_records_are_checked_before_loading_modules() {
+    use crate::gpu::native_frame::targets::refusal as ps;
+    let ordered = 1 << 16;
+    for interlock in [false, true] {
+        for module in [false, true] {
+            let expected = if !interlock {
+                Err(Poison::PixelOrder(ps::PS_OVERLAP_ORDER_UNOFFERED))
+            } else if !module {
+                Err(Poison::PixelOrder(ps::PS_SHADER_CONTROL_DIFFERS))
+            } else {
+                Ok(())
+            };
+            assert_eq!(check_stored_pops(ordered, module, interlock), expected);
+            assert_eq!(check_stored_pops(1 << 17, module, interlock), Err(Poison::PixelOrder(ps::DB_SHADER_ORDER_UNMODELED)));
+        }
+        assert_eq!(check_stored_pops(0, false, interlock), Ok(()));
+    }
+}
+
+fn check_stored_pops(shader: u32, interlock_module: bool, pixel_interlock: bool) -> Result<(), Poison> {
+    use crate::gpu::native_frame::targets::{self, PopsForm};
+    let form = targets::pops_form(shader, pixel_interlock).map_err(Poison::PixelOrder)?;
+    if interlock_module != (form == PopsForm::Interlock) {
+        return Err(Poison::PixelOrder(targets::refusal::PS_SHADER_CONTROL_DIFFERS));
+    }
+    Ok(())
+}
+
+fn stored_pops_delivery(words: &[u32], spec: &Spec) -> Result<u32, &'static str> {
+    use rdna::translate::pops;
+    let code = rdna::decode_native_program(words).map_err(|_| pops::WAIT_SEQUENCE)?;
+    pops::delivery_mask(&code, spec).map_err(|e| pops::refusal(&e).unwrap_or(pops::WAIT_SEQUENCE))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn stage_record<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, folder: &Folder, captured: u64, id: u64, program: &super::Program, modules: Modules,
-    incompatible: &mut u64, missing: &mut u64,
+    incompatible: &mut u64, missing: &mut u64, rebuild_rejected: bool,
 ) -> Result<Result<Staged<'a>, Poison>, String> {
     let ps_shader_control = match &program.ps {
         Some(ps) => match recorded_shader_control(&ps.header) {
@@ -958,6 +1011,22 @@ fn stage_record<'a>(
     let headers = Headers::new(c, program, modules);
     let vs_spec = program.vs.key_spec()?;
     let ps_spec = program.ps.as_ref().map(StageRecord::key_spec).transpose()?;
+    if let Some((shader, spec)) = ps_shader_control.zip(ps_spec.as_ref()) {
+        if let Err(poison) = check_stored_pops(shader, spec.pops_interlock, crate::gpu::offer_modes::current().pixel_interlock) {
+            *missing += 1;
+            return Ok(Err(poison));
+        }
+    }
+    let pops_delivery_mask = match program.ps.as_ref().zip(ps_spec.as_ref()) {
+        Some((record, spec)) if spec.pops_interlock => match stored_pops_delivery(&record.code, spec) {
+            Ok(mask) => mask,
+            Err(name) => {
+                *missing += 1;
+                return Ok(Err(Poison::PixelOrder(name)));
+            }
+        },
+        _ => 0,
+    };
     let mut mrt_classes = [None; 8];
     if let Some((spec, (_, facts))) = ps_spec.as_ref().zip(modules.fs) {
         for (slot, class) in mrt_classes.iter_mut().enumerate() {
@@ -973,16 +1042,22 @@ fn stage_record<'a>(
             *class = Some(emitted);
         }
     }
-    let attempt = tool::attempt(folder, id, headers, |b| b.validate(program), |binaries| {
-        vulkan::load(c, d, program, headers, &binaries.vs, binaries.fs.as_deref())
+    let offer = crate::gpu::offer::shader_current();
+    let rebuild = rebuild_rejected.then_some(|| {
+        tool::rebuild_graphics(folder, id, headers, offer, |vs, fs| {
+            vulkan::create_spirv(c, d, program, headers, vs, fs).map(|(objects, _)| objects)
+        })
     });
+    let attempt = tool::attempt_rebuilding(folder, id, headers, offer, |b| b.validate(program), |binaries| {
+        vulkan::load(c, d, program, headers, &binaries.vs, binaries.fs.as_deref())
+    }, rebuild);
     LOAD_US[2].fetch_add(attempt.read_us as u64, Relaxed);
     LOAD_US[3].fetch_add(attempt.create_us as u64, Relaxed);
     let (objects, recipes) = match attempt.result {
         Ok(loaded) => loaded,
         Err(error) => return Ok(Err(load_refusal(error, captured, incompatible, missing))),
     };
-    Ok(Ok(Staged { objects, recipes, headers, vs_spec, ps_spec, mrt_classes, ps_shader_control }))
+    Ok(Ok(Staged { objects, recipes, headers, vs_spec, ps_spec, mrt_classes, ps_shader_control, pops_delivery_mask }))
 }
 
 /// Keys staged on the threads at a time.
@@ -1014,16 +1089,16 @@ struct KeyOut<'a> {
 /// The first half of one key's load. Ok(Done(Ok)) is a conflict or an absent key left to the lookup, Done(Err(name))
 /// a refusal.
 fn stage_shared_key<'a>(
-    c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64,
+    c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64, rebuild_rejected: bool,
 ) -> KeyOut<'a> {
     let (mut incompatible, mut missing) = (0, 0);
-    let load = stage_shared_key_inner(c, d, root, conflicts, key, &mut incompatible, &mut missing);
+    let load = stage_shared_key_inner(c, d, root, conflicts, key, &mut incompatible, &mut missing, rebuild_rejected);
     KeyOut { load, incompatible, missing }
 }
 
 fn stage_shared_key_inner<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64,
-    incompatible: &mut u64, missing: &mut u64,
+    incompatible: &mut u64, missing: &mut u64, rebuild_rejected: bool,
 ) -> Result<KeyLoad<'a>, String> {
     if conflicts.contains(&key) {
         return Ok(KeyLoad::Done(Ok(())));
@@ -1052,7 +1127,7 @@ fn stage_shared_key_inner<'a>(
         return Ok(KeyLoad::Done(Err(Poison::Annotation.label())));
     }
     phase(1, t1);
-    Ok(match stage_record(c, d, &folder, key, key, &program, index.modules, incompatible, missing)? {
+    Ok(match stage_record(c, d, &folder, key, key, &program, index.modules, incompatible, missing, rebuild_rejected)? {
         Ok(staged) => KeyLoad::Staged { program, staged },
         Err(poison) => KeyLoad::Done(Err(refusal_name(poison, &program))),
     })
@@ -1072,6 +1147,10 @@ fn load_refusal(error: ReloadError, captured: u64, incompatible: &mut u64, missi
         ReloadError::Missing => {
             *missing += 1;
             Poison::MissingRecipe
+        }
+        ReloadError::ShaderModule(name) => {
+            *missing += 1;
+            Poison::ShaderModule(name)
         }
         ReloadError::Failed(reason) if reason.starts_with("recipe_") => {
             *missing += 1;
@@ -1140,7 +1219,7 @@ fn lowered_sgpr_rows<'a>(handles: impl Iterator<Item = (u64, Option<&'a Lowered>
 }
 
 fn equivalent(a: &Ready, b: &Ready, arena: &[RecipeRow]) -> Result<(), Poison> {
-    if a.ps_shader_control != b.ps_shader_control { return Err(Poison::ShaderControl); }
+    if a.ps_shader_control != b.ps_shader_control || a.pops_delivery_mask != b.pops_delivery_mask { return Err(Poison::ShaderControl); }
     if a.vs_recipe.rows(arena) != b.vs_recipe.rows(arena)
         || a.ps_recipe.map(|r| r.rows(arena)) != b.ps_recipe.map(|r| r.rows(arena))
     {
@@ -1202,6 +1281,15 @@ impl Device {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shader_module_load_refusal_reaches_the_store_by_name() {
+        let name = "capability_not_offered(SampleRateShading)";
+        let (mut incompatible, mut missing) = (0, 0);
+        let poison = load_refusal(ReloadError::ShaderModule(name), 1, &mut incompatible, &mut missing);
+        assert_eq!(poison.label(), name);
+        assert_eq!((incompatible, missing), (0, 1));
+    }
+
     #[test]
     fn each_refused_handle_gets_one_lower_refused_row_and_a_lowered_one_none() {
         let rows = lower_refused_rows([
@@ -1311,7 +1399,7 @@ mod tests {
                     handle: 0, headers, vs_key, ps_key: None,
                     vs_spec: spec.clone(), ps_spec: None, bindings: Vec::new(),
                     vs_write_bits: Some(Vec::new()), ps_write_bits: None,
-                    vs_recipe, ps_recipe: None, ps_shader_control,
+                    vs_recipe, ps_recipe: None, ps_shader_control, pops_delivery_mask: 0,
                     prepared: PreparedObjects::plain(
                         GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
                         vk::DescriptorSetLayout::null(), vk::PipelineLayout::null(), 0, false, false,
@@ -1367,7 +1455,7 @@ mod tests {
             handle, headers, vs_key: StageKey::record(&program.vs, &spec), ps_key: None,
             vs_spec: spec, ps_spec: None, bindings: Vec::new(),
             vs_write_bits: Some(Vec::new()), ps_write_bits: None,
-            vs_recipe: RecipeRange { start: 0, count: 0 }, ps_recipe: None, ps_shader_control: None,
+            vs_recipe: RecipeRange { start: 0, count: 0 }, ps_recipe: None, ps_shader_control: None, pops_delivery_mask: 0,
             prepared: PreparedObjects::plain(
                 GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
                 vk::DescriptorSetLayout::null(), vk::PipelineLayout::null(), generation, false, false,
@@ -1442,7 +1530,7 @@ mod tests {
         let mut pixel = capture.vs.clone();
         pixel.code = instructions.to_vec();
         pixel.code_hash = crate::gpu::shaders::hash_words(instructions);
-        pixel.spec = pixel.spec.replacen("s1 v ", "s1 f ", 1);
+        pixel.spec = pixel.spec.replacen("s2 v ", "s2 f ", 1);
         pixel.header.truncate(0x1e);
         pixel.header[0x1b] = 5;
         for (reg, value) in [(0x203u32, 0), (0x1b6, 1 << 15), (0x1b4, 0), (0x1c5, u32::from(export)), (0x1c4, 0)] {
@@ -1455,6 +1543,7 @@ mod tests {
 
     #[test]
     fn p7_legacy_draw_variations_project_to_one_k2_id() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use crate::gpu::native_pass::direct::store_id::PresetWrites;
         let capture = p7_capture(4, &[0xf8000890, 0, 0xbf810000]);
         let mut ids = std::collections::BTreeSet::new();
@@ -1488,6 +1577,7 @@ mod tests {
 
     #[test]
     fn p7_unbuilt_export_requires_a_class_only_at_emitted_locations() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         for (first, refused) in [(0xf800080f, false), (0xf8000890, false)] {
             let mut capture = p7_capture(9, &[first, 0, 0xbf810000]);
             capture.store_ids = super::super::native::decode(
@@ -1537,7 +1627,7 @@ mod tests {
         spec.resources = vec![rdna::translate::ResSpec::Buffer { format: 0, dst_sel: 0 }];
         program.vs.spec = spec.to_words();
         let mut ps = super::super::tests::sample().vs;
-        ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
+        ps.spec = ps.spec.replacen("s2 v ", "s2 f ", 1);
         ps.spec = {
             let mut spec = ps.key_spec().unwrap();
             spec.sgpr_pc = Some(4);

@@ -1,13 +1,13 @@
 //! The no-game native shader object tool.
 
 use super::vulkan::{self, Binaries, Headers, Identity, Modules, Sources};
-use super::{BinaryReadError, Family, Manifest, NativeTag, PairRow, Program, PsFacts, atomic_write, child, checksum, independent_path, read_binary, read_limited, reparse, write_binary};
+use super::{BinaryReadError, Family, MAX_BINARY_BYTES, Manifest, NativeTag, PairRow, Program, PsFacts, atomic_write, child, checksum, independent_path, read_binary, read_limited, reparse, write_binary};
 use super::kinds::{self, StoreKinds};
 use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::native_pass::direct::store_id::{
-    recorded_pixel_inputs, recorded_ps_input_controls, recorded_ps_input_raw_controls,
-    recorded_semantics, semantic_ps_input_controls,
+    recorded_ps_input_controls, recorded_ps_input_raw_controls,
+    recorded_semantics, recorded_vs_out, semantic_ps_input_controls,
 };
 use rdna::translate::MrtSpec;
 use crate::gpu::{spirv_code, trcache, vk as runtime_vk};
@@ -121,6 +121,36 @@ impl Folder {
     pub(super) fn module_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
         let driver = checksum(self.identity.as_bytes());
         child(&self.dir, format!("{id:016x}-{stage}-{driver:016x}.spv"))
+    }
+
+    /// Check the SPIR-V identified by the binary's sealed header before submitting its opaque payload.
+    pub(super) fn check_module(
+        &self, id: u64, stage: &str, hash: u64, offer: &crate::gpu::offer::Offer,
+    ) -> Result<(), &'static str> {
+        self.checked_module(id, stage, hash, offer).map(|_| ())
+    }
+
+    fn checked_module(
+        &self, id: u64, stage: &str, hash: u64, offer: &crate::gpu::offer::Offer,
+    ) -> Result<Vec<u8>, &'static str> {
+        let path = self.module_path(id, stage).map_err(|_| "shader_store_spirv_unreadable")?;
+        let bytes = read_limited(&path, MAX_BINARY_BYTES).map_err(|_| "shader_store_spirv_unreadable")?;
+        if bytes.len() % 4 != 0 || bytes.len() < 20 || !bytes.starts_with(&0x0723_0203u32.to_le_bytes()) || checksum(&bytes) != hash {
+            return Err("shader_store_spirv_differs");
+        }
+        match offer.module_missing_bytes(&bytes) {
+            Some(missing) => Err(missing.detail()),
+            None => Ok(bytes),
+        }
+    }
+
+    /// Recheck the sealed SPIR-V witness on the cold retry path and return aligned words for Vulkan.
+    pub(super) fn spirv_words(
+        &self, id: u64, stage: &str, hash: u64, offer: Option<&crate::gpu::offer::Offer>,
+    ) -> Result<Vec<u32>, &'static str> {
+        let offer = offer.ok_or("shader_store_spirv_offer_unavailable")?;
+        let bytes = self.checked_module(id, stage, hash, offer)?;
+        Ok(bytes.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect())
     }
 
     /// A stage's canonical driver input (`reuse`): written by every build, full or with reuse.
@@ -268,6 +298,7 @@ pub(super) enum ReloadError {
     Version(&'static str),
     Incompatible,
     Vulkan(vk::Result),
+    ShaderModule(&'static str),
     Failed(String),
 }
 
@@ -278,6 +309,7 @@ impl ReloadError {
             Self::Version(_) => "failed:binary_version".into(),
             Self::Incompatible => "incompatible".into(),
             Self::Vulkan(rc) => format!("failed:{}", rc.as_raw()),
+            Self::ShaderModule(name) => format!("failed:{name}"),
             Self::Failed(_) => "failed:record".into(),
         }
     }
@@ -303,12 +335,29 @@ pub(super) struct Attempt<T> {
 
 pub(super) fn attempt<T>(
     folder: &Folder, id: u64, headers: Headers,
+    offer: Option<&crate::gpu::offer::Offer>,
     validate: impl FnOnce(&Binaries) -> Result<(), String>,
     load: impl FnOnce(&Binaries) -> Result<(T, u128), (vk::Result, u128)>,
+) -> Attempt<T> {
+    attempt_rebuilding(folder, id, headers, offer, validate, load, None::<fn() -> Result<T, ReloadError>>)
+}
+
+pub(super) fn attempt_rebuilding<T>(
+    folder: &Folder, id: u64, headers: Headers,
+    offer: Option<&crate::gpu::offer::Offer>,
+    validate: impl FnOnce(&Binaries) -> Result<(), String>,
+    load: impl FnOnce(&Binaries) -> Result<(T, u128), (vk::Result, u128)>,
+    rebuild: Option<impl FnOnce() -> Result<T, ReloadError>>,
 ) -> Attempt<T> {
     let read = Instant::now();
     let binaries = folder.read(id, headers).and_then(|binaries| {
         validate(&binaries).map_err(ReloadError::Failed)?;
+        if let Some(offer) = offer {
+            folder.check_module(id, "vs", headers.vs.spirv_hash, offer).map_err(ReloadError::ShaderModule)?;
+            if let Some(fs) = headers.fs {
+                folder.check_module(id, "fs", fs.spirv_hash, offer).map_err(ReloadError::ShaderModule)?;
+            }
+        }
         Ok(binaries)
     });
     let read_us = read.elapsed().as_micros();
@@ -321,11 +370,37 @@ pub(super) fn attempt<T>(
             }
             Err((error, us)) => {
                 create_us = us;
-                Err(shader_error(error))
+                // Vulkan, Binary Shader Compatibility: this result means "the provided
+                // binary shader code is not compatible with the device." Other failures stand.
+                if error == vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT && let Some(rebuild) = rebuild {
+                    let start = Instant::now();
+                    let rebuilt = rebuild().map(|objects| (objects, binaries.recipes));
+                    create_us += start.elapsed().as_micros();
+                    rebuilt
+                } else {
+                    Err(shader_error(error))
+                }
             }
         }
     });
     Attempt { result, read_us, create_us }
+}
+
+pub(super) fn rebuild_graphics<T>(
+    folder: &Folder, id: u64, headers: Headers, offer: Option<&crate::gpu::offer::Offer>,
+    create: impl FnOnce(&[u32], Option<&[u32]>) -> Result<T, vk::Result>,
+) -> Result<T, ReloadError> {
+    let stage = |name, header: super::BinaryHeader| {
+        let words = folder.spirv_words(id, name, header.spirv_hash, offer).map_err(ReloadError::ShaderModule)?;
+        spirv_code::float_check(&words).map_err(ReloadError::ShaderModule)?;
+        Ok(words)
+    };
+    let vs = stage("vs", headers.vs)?;
+    let fs = headers.fs.map(|header| stage("fs", header)).transpose()?;
+    create(&vs, fs.as_deref()).map_err(|error| {
+        crate::warn!("native shader SPIR-V rebuild failed for {id:016x}: {error:?}");
+        ReloadError::ShaderModule("shader_store_spirv_rebuild_failed")
+    })
 }
 
 fn hex_id(text: &str) -> Option<u64> {
@@ -407,7 +482,12 @@ pub(super) fn bindless_layout(program: &mut Program) -> Result<(), String> {
 }
 
 pub(super) fn canonical_program(program: Program) -> Result<Program, String> {
-    let mut program = canonical_plain(program)?;
+    canonical_program_with(program, crate::gpu::offer_modes::current())
+}
+
+/// `canonical_program` under the modes of a device (the device's: `offer_modes::current`; a test's: a made-up report's).
+pub(super) fn canonical_program_with(program: Program, modes: &crate::gpu::offer_modes::Modes) -> Result<Program, String> {
+    let mut program = canonical_plain(program, modes)?;
     if BINDLESS_RECORDS.load(std::sync::atomic::Ordering::Relaxed) {
         for stage in std::iter::once(&mut program.vs).chain(program.ps.as_mut()) {
             let mut spec = stage.key_spec()?;
@@ -418,17 +498,41 @@ pub(super) fn canonical_program(program: Program) -> Result<Program, String> {
     Ok(program)
 }
 
-fn canonical_plain(mut program: Program) -> Result<Program, String> {
+/// Return the stable name used by the native draw and the shader store.
+pub(super) fn pixel_order_refusal(reason: &str) -> Option<&'static str> {
+    use crate::gpu::native_frame::targets::refusal as ps;
+    match reason {
+        ps::DB_SHADER_ORDER_UNMODELED => Some(ps::DB_SHADER_ORDER_UNMODELED),
+        ps::POPS_OVERLAP_SAMPLES_RESERVED => Some(ps::POPS_OVERLAP_SAMPLES_RESERVED),
+        ps::PS_OVERLAP_ORDER_UNOFFERED => Some(ps::PS_OVERLAP_ORDER_UNOFFERED),
+        _ => None,
+    }
+}
+
+/// Preserve register and capability refusals in both the whole-game build and the live lookup.
+pub(super) fn canonical_refusal(reason: String) -> &'static str {
+    match reason.as_str() {
+        PIXEL_INPUT_CONTROL => PIXEL_INPUT_CONTROL,
+        rdna::translate::semantic::ABSENT => rdna::translate::semantic::ABSENT,
+        rdna::translate::semantic::OVER_LOCATIONS => rdna::translate::semantic::OVER_LOCATIONS,
+        "pixel_header" => "pixel_header",
+        _ => pixel_order_refusal(&reason).unwrap_or("annotation_differs"),
+    }
+}
+
+fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes) -> Result<Program, String> {
     program.vs.original_modules.push((program.vs.spec.clone(), program.vs.spirv_hash));
     if let Some(ps) = &mut program.ps {
         ps.original_modules.push((ps.spec.clone(), ps.spirv_hash));
     }
     let pixel = program.ps.as_ref().map(|ps| {
-        recorded_pixel_inputs(&ps.header).ok_or("pixel_header")
+        let (inputs, shader) = super::super::store_id::recorded_pixel_inputs_with_control(&ps.header).ok_or("pixel_header")?;
+        let pops = crate::gpu::native_frame::targets::pops_form(shader, modes.pixel_interlock)?;
+        Ok::<_, &'static str>((inputs, shader, pops))
     }).transpose()?;
     let mut vertex = None;
     for id in program.store_ids.iter().filter_map(|tag| tag.formed()) {
-        if id.spec.pixel != pixel || vertex.is_some_and(|vs| vs != id.spec.vertex) {
+        if id.spec.pixel != pixel.map(|(inputs, _, _)| inputs) || vertex.is_some_and(|vs| vs != id.spec.vertex) {
             return Err("shader store id disagrees with recorded stage inputs".into());
         }
         vertex = Some(id.spec.vertex);
@@ -463,22 +567,30 @@ fn canonical_plain(mut program: Program) -> Result<Program, String> {
     // The one form of the vertex stage, whether or not its record names the stage's inputs (`stagedecode`).
     {
         let mut spec = program.vs.key_spec()?;
-        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&program.vs.code, &mut spec, true)?;
+        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&program.vs.code, &mut spec, true, modes, recorded_vs_out(&program.vs.header))?;
         spec.out_semantics = out_semantics;
         program.vs.spec = spec.to_words();
     }
-    if let Some((stage, inputs)) = program.ps.as_mut().zip(pixel) {
+    if let Some((stage, (inputs, shader, pops))) = program.ps.as_mut().zip(pixel) {
         let mut spec = stage.key_spec()?;
         spec.wave64 = inputs.wave64;
         spec.ps_input_addr = inputs.input_addr;
         spec.ps_inputs = ps_inputs.clone().unwrap_or_default();
-        let code = rdna::decode_program(&stage.code).map_err(|error| format!("decode stored code: {}", error.0))?;
+        let code = rdna::decode_native_program(&stage.code).map_err(|error| format!("decode stored code: {}", error.0))?;
         if code.iter().any(|inst| inst.enc == rdna::Enc::Vintrp && inst.intrp_attr() as usize >= spec.ps_inputs.len()) {
             return Err(PIXEL_INPUT_CONTROL.into());
         }
-        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&stage.code, &mut spec, false)?;
+        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&stage.code, &mut spec, false, modes, None)?;
         spec.early_tests = inputs.early_tests;
         spec.early_ok = false;
+        // The order of the tests against a program that writes memory (`targets::tests_declare_of`): from the header's own DB_SHADER_CONTROL,
+        // as the stage decode makes it from the draw's, on this device's offer (the modes' digest is in the store's key).
+        spec.tests_declare = crate::gpu::native_frame::targets::tests_declare_of(shader, rdna::translate::writes_memory(&code), modes.early_and_late);
+        spec.pops_interlock = pops == crate::gpu::native_frame::targets::PopsForm::Interlock;
+        // The stencil export (DB_SHADER_CONTROL bits 1 and 2, kept in `export_control`) is kept or dropped by the device's offer alone: the
+        // live decode (`stagedecode::pixel_spec`) makes the same decision from the same word, so the store's key and the live key agree and
+        // a program has one module on a device (`Modes::drops_stencil_export`).
+        spec.stencil_dropped = modes.drops_stencil_export(u32::from(inputs.export_control));
         // (The LOD feedback of the fixed layout is `one_form_recorded_spec`'s: `Spec::lod_stats` where the code and the device have it. The old
         // core's LOD-statistics binding is not admitted: `lod_lean` stays off.)
         spec.lod_lean = false;
@@ -798,7 +910,7 @@ pub(super) fn compile_sink(
     let mut again = |source: &Sources, program: &Program| {
         source.create(c, d, program, Headers::new(c, program, source.modules())).map(|(_, create_us)| create_us)
     };
-    compile_with(folder, programs, measure, out, err, &mut first, &mut again, id_of)
+    compile_with(folder, programs, measure, crate::gpu::offer::shader_current(), out, err, &mut first, &mut again, id_of)
 }
 
 /// The compile pass with the two device calls handed in: `create` makes a pair's objects from its SPIR-V
@@ -806,12 +918,24 @@ pub(super) fn compile_sink(
 /// the second pass, so only it adds a second set of SPIR-V objects.
 pub(super) fn compile_with(
     folder: &Folder, programs: &[(PairRow, Program)], measure: bool,
+    offer: Option<&crate::gpu::offer::Offer>,
     out: &mut dyn FnMut(&str), err: &mut dyn FnMut(&str),
     create: &mut dyn FnMut(&Sources, &Program, Modules) -> Result<(Headers, Binaries, u128), String>,
     recreate: &mut dyn FnMut(&Sources, &Program) -> Result<u128, vk::Result>,
     id_of: &dyn Fn(&Program) -> u64,
 ) -> Result<(), String> {
     let sources = check_sources(programs, |line| out(line), |line| err(line))?;
+    if let Some(offer) = offer {
+        for ((row, _), source) in programs.iter().zip(&sources) {
+            for (stage, words) in [("vs", Some(source.vs.as_slice())), ("fs", source.fs.as_deref())] {
+                if let Some(missing) = words.and_then(|words| offer.module_missing(words)) {
+                    let reason = format!("A7 SOURCE_REFUSED prog={:016x} stage={stage} reason={}", row.id, missing.detail());
+                    err(&reason);
+                    return Err(reason);
+                }
+            }
+        }
+    }
     // From the first write on, no completion record may claim this folder is whole.
     super::ready::remove_record(&folder.dir)?;
     let nonce = measure.then(spirv_code::fresh_module_nonce);
@@ -894,7 +1018,7 @@ fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, programs: Programs, 
         let Attempt { result, read_us, create_us } = match folder.modules(id, &captures[&id], program.ps.is_some()) {
             Ok(index) if index.accepts(&program) => {
                 let headers = Headers::new(c, &program, index.modules);
-                attempt(folder, id, headers, |b| reload_check(&program, b, &tally), |binaries| {
+                attempt(folder, id, headers, crate::gpu::offer::shader_current(), |b| reload_check(&program, b, &tally), |binaries| {
                     vulkan::load(c, d, &program, headers, &binaries.vs, binaries.fs.as_deref())
                 })
             }
@@ -967,7 +1091,7 @@ impl super::ready::Backend for VkBackend<'_> {
         }
         let headers = Headers::new(self.c, program, index.modules);
         let tally = std::cell::Cell::new((0, 0));
-        let attempted = attempt(self.folder, id, headers, |b| reload_check(program, b, &tally), |binaries| {
+        let attempted = attempt(self.folder, id, headers, crate::gpu::offer::shader_current(), |b| reload_check(program, b, &tally), |binaries| {
             vulkan::load(self.c, self.d, program, headers, &binaries.vs, binaries.fs.as_deref())
         });
         // The objects the driver made are destroyed here; only the proof is kept.
@@ -1068,9 +1192,8 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
         runtime_vk::init()?;
         let c = runtime_vk::ctx();
         let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
-        let id = Identity::query(c);
-        println!("A7 DRIVER uuid={} version={} vendor={:x} device={:x} driver_version={:x} driver_id={}",
-            id.uuid_hex(), id.binary_version, id.vendor, id.device, id.driver_version, id.driver_id);
+        let id = Identity::query(c)?;
+        println!("A7 DRIVER uuid={} version={} modes={:016x}", id.uuid_hex(), id.binary_version, id.modes);
         if let Some(name) = &request.shared {
             return if request.lax { super::sharedtool::run_lax(c, d, &id, &input, &store, name) } else { super::sharedtool::run(c, d, &id, &input, &store, name) };
         }
@@ -1188,6 +1311,7 @@ mod tests {
 
     #[test]
     fn recipe_refusal_preserves_the_equal_spirv_count() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (ok, reports, refusals) = source_report(true, false);
         assert!(!ok);
         assert!(reports.iter().any(|line| line == "A7 SPIRV same=1 differ=0"), "{reports:?}");
@@ -1197,6 +1321,7 @@ mod tests {
 
     #[test]
     fn an_unexplained_spirv_difference_refuses_a_valid_recipe() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (ok, reports, refusals) = source_report(false, true);
         assert!(!ok);
         assert!(reports.iter().any(|line| line == "A7 SPIRV same=0 differ=1"), "{reports:?}");
@@ -1206,6 +1331,7 @@ mod tests {
 
     #[test]
     fn recipe_refusal_and_spirv_difference_are_both_reported() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (ok, reports, refusals) = source_report(true, true);
         assert!(!ok);
         assert!(reports.iter().any(|line| line == "A7 SPIRV same=0 differ=1"), "{reports:?}");
@@ -1218,6 +1344,7 @@ mod tests {
 
     #[test]
     fn valid_recipe_and_equal_spirv_keep_the_build_rows() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (ok, reports, refusals) = source_report(false, false);
         assert!(ok);
         assert!(refusals.is_empty());
@@ -1258,7 +1385,148 @@ mod tests {
     }
 
     #[test]
+    fn per_sample_store_build_and_reload_require_sample_rate_shading_before_creation() {
+        use crate::gpu::offer::{Offer, Report};
+        use rdna::translate::SampleMode;
+        use std::cell::Cell;
+
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let root = Temp::new();
+        let mut report = Report::everything();
+        let supported = Offer::from_report(report.clone());
+        report.features.sample_rate_shading = false;
+        let unsupported = Offer::from_report(report);
+        let refusal = "capability_not_offered(SampleRateShading)";
+        for mode in [SampleMode::Single, SampleMode::Multi, SampleMode::PerSample] {
+            let folder = Folder::new(&root.0.join(format!("{mode:?}")), &identity()).unwrap();
+            let mut program = captured_ps(vec![0xbf81_0000], 0, 0, false, 0);
+            let pixel = program.ps.as_mut().unwrap();
+            let mut spec = pixel.key_spec().unwrap();
+            spec.sample_mode = mode;
+            pixel.spec = spec.to_words();
+            let translated = crate::gpu::shaders::translate_code_unkept(&pixel.code, pixel.code_hash, spec).unwrap();
+            pixel.spirv_hash = super::super::words_hash(&spirv_code::module_code_for_objects(&translated.out.spirv));
+            let id = program.id();
+            let row = PairRow {
+                id, vs: program.vs.id(), ps: program.ps.as_ref().map(|ps| ps.id()),
+                draws: 1, store_ids: program.store_ids.clone(),
+            };
+            let programs = [(row, program)];
+            let created = Cell::new(0);
+            let saved_headers = Cell::new(None);
+            let build = |offer| compile_with(&folder, &programs, false, Some(offer), &mut |_| {}, &mut |_| {},
+                &mut |source, _, modules| {
+                    created.set(created.get() + 1);
+                    let head = |stage, next_stage, spirv_hash, ps_facts| {
+                        BinaryHeader { stage, next_stage, spirv_hash, bindings_hash: 9, subgroup_size: 0, ps_facts }
+                    };
+                    let headers = Headers {
+                        vs: head(1, 16, modules.vs_hash, PsFacts::default()),
+                        fs: modules.fs.map(|(hash, facts)| head(16, 0, hash, facts)),
+                    };
+                    saved_headers.set(Some(headers));
+                    Ok((headers, Binaries { vs: vec![1], fs: Some(vec![2]), recipes: source.recipes.clone() }, 0))
+                },
+                &mut |_, _| panic!("an ordinary build does not recreate objects"), &Program::id);
+            let result = build(&unsupported);
+            if mode == SampleMode::PerSample {
+                assert!(result.unwrap_err().ends_with(refusal));
+                assert_eq!(created.get(), 0);
+                assert!(!folder.dir.exists());
+            } else {
+                result.unwrap();
+                assert_eq!(created.get(), 1);
+            }
+            build(&supported).unwrap();
+            let headers = saved_headers.get().unwrap();
+            let reload = |offer| attempt(&folder, id, headers, Some(offer), |_| Ok(()), |binaries| {
+                assert_eq!(binaries.fs.as_deref(), Some(&[2][..]));
+                Ok(((), 1))
+            });
+            assert_eq!(reload(&supported).create_us, 1);
+            let loaded = reload(&unsupported);
+            if mode == SampleMode::PerSample {
+                assert!(matches!(loaded.result, Err(ReloadError::ShaderModule(name)) if name == refusal));
+                assert_eq!(loaded.create_us, 0);
+            } else {
+                assert!(loaded.result.is_ok());
+                assert_eq!(loaded.create_us, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn live_graphics_load_rebuilds_rejected_binaries_from_the_witnesses() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let root = Temp::new();
+        let offer = crate::gpu::offer::Offer::from_report(crate::gpu::offer::Report::everything());
+        let (id, vs_words, fs_words) = (7, [0x0723_0203, 0x10000, 0, 1, 0], [0x0723_0203, 0x10000, 0, 2, 0]);
+        let header = |stage, next_stage, words: &[u32]| BinaryHeader {
+            stage, next_stage, spirv_hash: super::super::words_hash(words),
+            bindings_hash: 9, subgroup_size: 0, ps_facts: PsFacts::default(),
+        };
+
+        for pixel in [false, true] {
+            let folder = Folder::new(&root.0.join(format!("pixel-{pixel}")), &identity()).unwrap();
+            let headers = Headers {
+                vs: header(1, if pixel { 16 } else { 0 }, &vs_words),
+                fs: pixel.then(|| header(16, 0, &fs_words)),
+            };
+            let mut pair = binary(5);
+            if pixel {
+                let mut rows = pair.recipes.vs.clone();
+                rows[0].flags = 16;
+                pair.fs = Some(vec![6]);
+                pair.recipes.fs = Some(rows);
+            }
+            folder.write_pair(id, headers, pair).unwrap();
+            folder.publish_identity().unwrap();
+            for (stage, words) in [("vs", Some(&vs_words)), ("fs", pixel.then_some(&fs_words))] {
+                if let Some(words) = words {
+                    let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    fs::write(folder.module_path(id, stage).unwrap(), bytes).unwrap();
+                }
+            }
+
+            let calls = std::cell::Cell::new(0);
+            let load = |result| attempt_rebuilding(&folder, id, headers, Some(&offer), |_| Ok(()),
+                |stored| {
+                    assert_eq!(stored.vs, [5]);
+                    assert_eq!(stored.fs.as_deref(), pixel.then_some(&[6][..]));
+                    result
+                }, Some(|| rebuild_graphics(&folder, id, headers, Some(&offer), |vs, fs| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(vs, vs_words);
+                    assert_eq!(fs, pixel.then_some(fs_words.as_slice()));
+                    Ok(42)
+                })));
+            assert_eq!(load(Ok((12, 1))).result.unwrap().0, 12);
+            assert!(matches!(load(Err((vk::Result::ERROR_DEVICE_LOST, 1))).result,
+                Err(ReloadError::Vulkan(vk::Result::ERROR_DEVICE_LOST))));
+            assert_eq!(calls.get(), 0);
+            let rejected = Err((vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT, 1));
+            let rebuilt = load(rejected).result.unwrap();
+            assert_eq!(rebuilt.0, 42);
+            assert_eq!(rebuilt.1.fs.is_some(), pixel);
+            assert_eq!(calls.get(), 1);
+            assert_eq!(folder.read(id, headers).unwrap().vs, [5], "in-memory recovery leaves the stored payload intact");
+
+            assert!(matches!(attempt(&folder, id, headers, Some(&offer), |_| Ok(()), |_| rejected).result,
+                Err(ReloadError::Incompatible)));
+            // A witness changed between the binary validation and the retry is refused again.
+            let stage = if pixel { "fs" } else { "vs" };
+            let witness = folder.module_path(id, stage).unwrap();
+            let corrupted = attempt_rebuilding(&folder, id, headers, Some(&offer), |_| Ok(()), |_| {
+                fs::write(&witness, [0; 20]).unwrap();
+                rejected
+            }, Some(|| rebuild_graphics(&folder, id, headers, Some(&offer), |_, _| panic!("changed witness"))));
+            assert!(matches!(corrupted.result, Err(ReloadError::ShaderModule("shader_store_spirv_differs"))));
+        }
+    }
+
+    #[test]
     fn only_a_measured_compile_makes_a_second_set_of_spirv_objects_and_every_compile_drops_the_record() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use std::cell::Cell;
         let root = Temp::new();
         let folder = Folder::new(&root.0, &identity()).unwrap();
@@ -1270,7 +1538,7 @@ mod tests {
         let mut compile = |measure: bool| {
             fs::write(&record, "an old claim").unwrap();
             let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32, ps_facts: PsFacts::default() };
-            compile_with(&folder, &programs, measure, &mut |line| rows.push(line.to_owned()), &mut |_| {},
+            compile_with(&folder, &programs, measure, None, &mut |line| rows.push(line.to_owned()), &mut |_| {},
                 &mut |_, _, _| { first.set(first.get() + 1); Ok((Headers { vs: head, fs: None }, binary(7), 5)) },
                 &mut |_, _| { again.set(again.get() + 1); Ok(3) }, &Program::id)
         };
@@ -1288,6 +1556,7 @@ mod tests {
 
     #[test]
     fn a_compile_that_stops_before_its_first_write_leaves_the_record() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let root = Temp::new();
         let folder = Folder::new(&root.0, &identity()).unwrap();
         fs::create_dir_all(&folder.dir).unwrap();
@@ -1295,7 +1564,7 @@ mod tests {
         fs::write(&record, "claim").unwrap();
         let (row, mut program) = buildable();
         program.vs.spirv_hash ^= 1;
-        let result = compile_with(&folder, &[(row, program)], false, &mut |_| {}, &mut |_| {},
+        let result = compile_with(&folder, &[(row, program)], false, None, &mut |_| {}, &mut |_| {},
             &mut |_, _, _| panic!("created"), &mut |_, _| panic!("recreated"), &Program::id);
         assert!(result.is_err());
         assert!(record.exists(), "nothing was written, so the record still tells the truth");
@@ -1344,7 +1613,7 @@ mod tests {
         seal(&mut old);
         assert_eq!(Bytes::checked(&old, BINARY_MAGIC_V2).unwrap().bytes(8192).unwrap(), folder.identity.as_bytes());
         fs::write(&path, &old).unwrap();
-        let result: Attempt<()> = attempt(&folder, id, headers,
+        let result: Attempt<()> = attempt(&folder, id, headers, None,
             |_| panic!("B002 reached recipe validation"), |_| panic!("B002 reached the Vulkan callback"));
         let error = result.result.err().unwrap();
         assert!(matches!(error, ReloadError::Version("DSA7B002")));
@@ -1352,7 +1621,7 @@ mod tests {
         assert_eq!(result.create_us, 0);
         assert_eq!(fs::read(&path).unwrap(), old);
         folder.write_pair(id, headers, binary(42)).unwrap();
-        assert!(attempt(&folder, id, headers, |_| Ok(()), |b| {
+        assert!(attempt(&folder, id, headers, None, |_| Ok(()), |b| {
             assert_eq!(b.vs, [42]);
             Ok(((), 1))
         }).result.is_ok());
@@ -1374,7 +1643,7 @@ mod tests {
         ps.code_hash = crate::gpu::shaders::hash_words(&code);
         ps.code = code;
         pixel_header(&mut ps, control, exports);
-        ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
+        ps.spec = ps.spec.replacen("s2 v ", "s2 f ", 1);
         let mut spec = ps.key_spec().unwrap();
         spec.wave64 = false;
         spec.early_tests = control & (1 << 12) != 0;
@@ -1393,6 +1662,90 @@ mod tests {
         }
         program.ps = Some(ps);
         program
+    }
+
+    #[test]
+    fn pops_store_translation_keeps_the_stable_reason_with_stage_context() {
+        use rdna::translate::pops;
+        let words = [0xbe94_03ef, 0xbf81_0000]; // s_mov_b32 s20, src_pops_exiting_wave_id
+        let capture = captured_ps(vec![0xbf81_0000], 1 << 16, 0, false, 0);
+        let mut key = capture.ps.unwrap().key_spec().unwrap();
+        key.pops_interlock = true;
+        let error = crate::gpu::shaders::translate_code_unkept(&words, crate::gpu::native_frame::compute::content_hash(&words), key)
+            .err().expect("standalone source 239 must refuse");
+        assert_eq!(pops::refusal(&error), Some(pops::COLLISION_STATE), "{error}");
+        assert!(error.contains("Fragment shader"));
+    }
+
+    #[test]
+    fn pops_store_and_stage_decode_use_the_same_admission_rule() {
+        use crate::gpu::{
+            native_frame::{stagedecode::{DeviceFacts, NativeStages, iface_baseline}, targets::refusal as ps},
+            offer::{Offer, Report},
+            offer_modes,
+            spirv_code::FloatFacts,
+        };
+        let code = vec![0xf8000890, 0, 0xbf810000];
+        let mut ordinary = None;
+        for (extension, feature) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut report = Report::everything();
+            if !extension {
+                report.extensions.remove("VK_EXT_fragment_shader_interlock");
+            }
+            report.features.fragment_shader_pixel_interlock = feature;
+            let modes = offer_modes::modes(&Offer::from_report(report), &FloatFacts::NONE);
+            let stages = NativeStages::with_device(false, DeviceFacts { pixel_interlock: modes.pixel_interlock, ..Default::default() });
+            for (shader, want) in [
+                (0, Ok(false)),
+                (7 << 20, Ok(false)),
+                (1 << 16, if modes.pixel_interlock { Ok(true) } else { Err(ps::PS_OVERLAP_ORDER_UNOFFERED) }),
+                ((1 << 16) | (4 << 20), if modes.pixel_interlock { Ok(true) } else { Err(ps::PS_OVERLAP_ORDER_UNOFFERED) }),
+                ((1 << 16) | (5 << 20), Err(ps::POPS_OVERLAP_SAMPLES_RESERVED)),
+                (1 << 17, Err(ps::DB_SHADER_ORDER_UNMODELED)),
+                ((1 << 17) | (1 << 16), Err(ps::DB_SHADER_ORDER_UNMODELED)),
+                ((1 << 17) | (1 << 16) | (7 << 20), Err(ps::POPS_OVERLAP_SAMPLES_RESERVED)),
+            ] {
+                let mut regs = iface_baseline();
+                regs.ctx[((0x2880C - 0x28000) / 4) as usize] = shader;
+                let stage = stages.pixel_spec_with(&regs, &modes).map(|spec| spec.pops_interlock).map_err(|r| r.name);
+                assert_eq!(stage, want, "stage decode {shader:#x}");
+                for stale_interlock in [false, true] {
+                    let mut capture = captured_ps(code.clone(), shader, 0, false, 0);
+                    let ps = capture.ps.as_mut().unwrap();
+                    let mut spec = ps.key_spec().unwrap();
+                    spec.pops_interlock = stale_interlock;
+                    ps.spec = spec.to_words();
+                    match (canonical_program_with(capture, &modes), want) {
+                        (Ok(p), Ok(interlock)) => {
+                            let spec = p.ps.unwrap().key_spec().unwrap();
+                            assert_eq!(spec.pops_interlock, interlock, "store {shader:#x}");
+                            if shader == 0 {
+                                let words = spec.to_words();
+                                let expected = ordinary.get_or_insert_with(|| words.clone());
+                                assert_eq!(words.as_str(), expected.as_str());
+                            }
+                        }
+                        (Err(reason), Err(name)) => {
+                            assert_eq!(reason, name);
+                            assert_eq!(canonical_refusal(reason), name);
+                        }
+                        (got, want) => panic!("store {shader:#x}: {got:?}, expected {want:?}"),
+                    }
+                }
+            }
+            for duplicate in [false, true] {
+                let mut capture = captured_ps(code.clone(), 1 << 16, 0, false, 0);
+                let header = &mut capture.ps.as_mut().unwrap().header;
+                if duplicate {
+                    header.extend_from_within(0x1e..0x26);
+                    header[0x1b] += 1;
+                } else {
+                    header.drain(0x1e..0x26);
+                    header[0x1b] -= 1;
+                }
+                assert_eq!(canonical_program_with(capture, &modes).unwrap_err(), "pixel_header");
+            }
+        }
     }
 
     fn import_fixture(root: &Path, capture: Program, tags: &str) -> (PairRow, Program) {
@@ -1417,6 +1770,7 @@ mod tests {
 
     #[test]
     fn native_pixel_lod_policy_ignores_preset_writes_and_early_auto() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use crate::gpu::{shaders, tune};
         use crate::gpu::native_pass::direct::store_id::PresetWrites;
         use rdna::translate::{ImageDim, NumClass, ResSpec};
@@ -1469,8 +1823,144 @@ mod tests {
         }
     }
 
+    /// The modes of a made-up device report that does or does not offer VK_EXT_shader_stencil_export.
+    fn modes_offering(stencil_export: bool) -> crate::gpu::offer_modes::Modes {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report = Report::everything();
+        if !stencil_export {
+            report.extensions.remove("VK_EXT_shader_stencil_export");
+        }
+        crate::gpu::offer_modes::modes(&Offer::from_report(report), &crate::gpu::spirv_code::FloatFacts::NONE)
+    }
+
+    /// Whether a translated module declares `StencilExportEXT` (the capability and the extension).
+    fn exports_stencil(spirv: &[u32]) -> bool {
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(spirv, &mut loader).unwrap();
+        loader.module().capabilities.iter().any(|c| matches!(c.operands.first(), Some(rspirv::dr::Operand::Capability(rspirv::spirv::Capability::StencilExportEXT))))
+    }
+
+    /// Row fl3lodcs3 (the store tool's LOD feedback): the stored pixel program that samples with an explicit-LOD form, in the fixed layout, is
+    /// stored with the feedback (`Spec::lod_stats`) under the modes of a made-up report that offers it and without it under one that does not,
+    /// with the same decision as the live decode (`stagedecode::lod_stats_under`); a program that does not sample, and the modes of no device,
+    /// keep the spec words they always had (must change nothing). The tool reads the modes it is given, never the process's device.
+    #[test]
+    fn the_stored_pixel_program_is_stored_with_the_lod_feedback_under_the_modes_it_is_given() {
+        use crate::gpu::offer::{Offer, Report};
+        use crate::gpu::offer_modes::{modes, Modes};
+        use crate::gpu::shaders;
+        use rdna::translate::{ImageDim, NumClass, ResSpec};
+        let float = crate::gpu::spirv_code::FloatFacts::NONE;
+        let (on, off) = (modes(&Offer::from_report(Report::everything()), &float), modes(&Offer::from_report(Report::nothing()), &float));
+        let sampling = |form: &str| {
+            let mut capture = captured_ps(vec![0xf8000890, 0, 0xbf810000], 1 << 6, 0, false, 0);
+            let stage = capture.ps.as_mut().unwrap();
+            let op = rdna::tables::MIMG.iter().find(|(_, name)| *name == form).unwrap().0 as u32;
+            stage.code.splice(..0, [(0x3c << 26) | (op << 18) | (0xf << 8) | (1 << 3), 4 << 8 | 2 << 21]);
+            stage.code_hash = shaders::hash_words(&stage.code);
+            let mut spec = stage.key_spec().unwrap();
+            spec.user_sgprs = 12;
+            spec.bindless = true;
+            spec.resources = vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, ResSpec::Sampler];
+            stage.spec = spec.to_words();
+            capture
+        };
+        for form in ["image_sample_l", "image_sample_lz"] {
+            let spec_under = |m: &Modes| canonical_program_with(sampling(form), m).unwrap().ps.unwrap().key_spec().unwrap();
+            let (a, b, none) = (spec_under(&on), spec_under(&off), spec_under(&Modes::NONE));
+            assert!(a.lod_stats && !a.lod_lean, "{form}: the device offers it");
+            assert!(!b.lod_stats && !none.lod_stats, "{form}: the device does not");
+            assert_ne!(a.to_words(), b.to_words(), "{form}: another offer is another key");
+            assert_eq!(b.to_words(), none.to_words(), "{form}: a device without the offer keeps the spec it had");
+            // Every stage kind other than fragment is no offer to a pixel program.
+            for lod in [[true, false, true], [true, false, false], [false, false, true]] {
+                assert!(!spec_under(&Modes { lod, ..on }).lod_stats, "{form} {lod:?}");
+            }
+            assert!(spec_under(&Modes { lod: [false, true, false], ..on }).lod_stats, "{form}: the fragment bit alone");
+        }
+        // A program that does not sample is the same spec on both devices.
+        let plain = |m: &Modes| canonical_program_with(captured_ps(vec![0xf8000890, 0, 0xbf810000], 1 << 6, 0, false, 0), m).unwrap().ps.unwrap().spec;
+        assert_eq!(plain(&on), plain(&off));
+        // No call of the tool asks the process's device for the offer.
+        let production = include_str!("tool.rs").split("mod tests {").next().unwrap().to_string();
+        assert_eq!(production.matches("one_form_recorded_spec(").count(), 2);
+        assert!(production.contains("(&program.vs.code, &mut spec, true, modes, recorded_vs_out(&program.vs.header))?;") && production.contains("(&stage.code, &mut spec, false, modes, None)?;"));
+        assert!(!production.contains("DeviceFacts"));
+    }
+
+    /// The stencil export of a stored pixel program follows the device's offer and the live decode agrees (owner G372, G274): the same
+    /// program has the export in its module on a made-up device that offers VK_EXT_shader_stencil_export and none on one that does not, in the
+    /// store build (`canonical_program_with`, from the program's own recorded DB_SHADER_CONTROL) and in the live decode (`pixel_spec_with`,
+    /// from the draw's), with the same spec bit and the same module form; a program that exports no stencil value keeps its spec words, hash
+    /// and module on both devices, and a device that offers it keeps the spec it had.
+    #[test]
+    fn the_stencil_export_of_a_stored_program_follows_the_device_offer_as_the_live_decode_does() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        use crate::gpu::native_frame::{regs::Regs, stagedecode::{DeviceFacts, NativeStages}};
+        use std::hash::{Hash, Hasher};
+        let hash = |s: &rdna::translate::Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let (offered, withheld) = (modes_offering(true), modes_offering(false));
+        let stages = NativeStages::with_device(false, DeviceFacts::default());
+        // A pixel program: one Z export of depth, stencil and mask, then s_endpgm; and one that exports depth and mask only.
+        let with_stencil = vec![0xF800_0000 | (8 << 4) | 0x7 | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let without_stencil = vec![0xF800_0000 | (8 << 4) | 0x5 | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let module_of = |program: &Program| {
+            let ps = program.ps.as_ref().unwrap();
+            crate::gpu::shaders::translate_code_unkept(&ps.code, ps.code_hash, ps.key_spec().unwrap()).unwrap().out.spirv
+        };
+        // Every value of the two export bits, with the bits around them.
+        for control in [0u32, 1, 2, 4, 6, 3, 5, 7, 0x10, 0x50, 0x52, 0x54, 0x56, 0x810, 0x1410, 0x1052, 0x0600] {
+            let exports = control & 6 != 0;
+            for code in [&with_stencil, &without_stencil] {
+                let stencil_in_code = std::ptr::eq(code, &with_stencil);
+                // The stage interface registers at the values the saved streams send, which the pixel decode requires.
+                let mut regs = crate::gpu::native_frame::stagedecode::iface_baseline();
+                regs.ctx[((0x2880C - 0x28000) / 4) as usize] = control;
+                let (mut stored, mut forms) = (Vec::new(), Vec::new());
+                for modes in [&offered, &withheld] {
+                    let capture = captured_ps(code.clone(), control, 0, false, 0);
+                    let program = canonical_program_with(capture, modes).unwrap();
+                    let spec = program.ps.as_ref().unwrap().key_spec().unwrap();
+                    let live = stages.pixel_spec_with(&regs, modes).unwrap();
+                    // The store build and the live decode make the same decision from the same word.
+                    assert_eq!(spec.stencil_dropped, live.stencil_dropped, "control {control:#x}");
+                    assert_eq!(spec.stencil_dropped, exports && !modes.stencil_export, "control {control:#x}");
+                    // The module declares the export when it is kept and the program writes one.
+                    let module = module_of(&program);
+                    assert_eq!(exports_stencil(&module), stencil_in_code && !spec.stencil_dropped, "control {control:#x}");
+                    stored.push((spec.to_words(), hash(&spec)));
+                    forms.push(module);
+                }
+                if exports && stencil_in_code {
+                    // Two forms, one per device.
+                    assert_ne!(stored[0], stored[1]);
+                    assert!(forms[0] != forms[1]);
+                } else if !exports {
+                    // No stencil export in the registers: the words, the hash and the module are the same on both devices.
+                    assert_eq!(stored[0], stored[1], "control {control:#x}");
+                    assert!(forms[0] == forms[1], "control {control:#x}");
+                } else {
+                    // The registers say it exports and this program writes none: the key differs per device (the register word is the key),
+                    // the module is the same.
+                    assert!(forms[0] == forms[1], "control {control:#x}");
+                }
+            }
+        }
+        // A device that offers it keeps the spec words of a program as they were before the field existed: the bit is clear.
+        let kept = canonical_program_with(captured_ps(with_stencil.clone(), 0x52, 0, false, 0), &offered).unwrap();
+        assert!(!kept.ps.as_ref().unwrap().key_spec().unwrap().stencil_dropped);
+        let dropped = canonical_program_with(captured_ps(with_stencil, 0x52, 0, false, 0), &withheld).unwrap();
+        assert!(dropped.ps.as_ref().unwrap().key_spec().unwrap().stencil_dropped);
+        assert_ne!(kept.ps.as_ref().unwrap().spec, dropped.ps.as_ref().unwrap().spec);
+    }
+
     #[test]
     fn native_pixel_inputs_use_registered_controls_or_refuse_by_name() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use rdna::translate::PsInput;
         let root = Temp::new();
         // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
@@ -1504,6 +1994,7 @@ mod tests {
 
     #[test]
     fn native_pixel_inputs_follow_the_games_mapping_rule_over_saved_arrays() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use rdna::translate::PsInput;
         // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
         let mut capture = captured_ps(vec![0xc8160302, 0xf8001801, 5, 0xbf810000], 0, 4, false, 0);
@@ -1575,6 +2066,7 @@ mod tests {
 
     #[test]
     fn registered_input_controls_are_compared_strictly_with_the_semantic_ones() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let _whole = crate::mem::test_state::whole();
         use rdna::translate::PsInput;
         // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
@@ -1668,6 +2160,7 @@ mod tests {
 
     #[test]
     fn a_32_bit_export_has_the_one_form_whatever_the_record_says() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let root = Temp::new();
         // EXP MRT0 with all four channels, done; s_endpgm: the registers it exports are never written, so the code says nothing of
         // the number type and the stage writes every class (`MRT_SPLIT`); the record's class (CB_COLOR0_INFO) and its origin
@@ -1687,6 +2180,7 @@ mod tests {
 
     #[test]
     fn canonical_ps_uses_registered_early_and_shader_output_types() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use rspirv::{dr::Operand, spirv::{Decoration, ExecutionMode, Op, StorageClass}};
         let root = Temp::new();
         for (nibble, signedness) in [(4, None), (5, None), (6, None), (7, Some(0)), (8, Some(1))] {
@@ -1726,7 +2220,11 @@ mod tests {
         let source = Sources::check(&depth).unwrap().sources.unwrap();
         let modes = execution_modes(source.fs.as_deref().unwrap());
         assert!(modes.contains(&ExecutionMode::DepthReplacing));
-        assert!(!modes.contains(&ExecutionMode::EarlyFragmentTests));
+        // The game's own DEPTH_BEFORE_SHADER (control bit 12) beside a depth export keeps the early tests (cgshdpsorderjoin); the export reaches no test.
+        assert!(modes.contains(&ExecutionMode::EarlyFragmentTests));
+        let (_, late) = import_fixture(&root.0, captured_ps(vec![0xf8000881, 0, 0xbf810000], 0x1, 0, true, 0), "unformed:registered_bytes");
+        let modes = execution_modes(Sources::check(&late).unwrap().sources.unwrap().fs.as_deref().unwrap());
+        assert!(modes.contains(&ExecutionMode::DepthReplacing) && !modes.contains(&ExecutionMode::EarlyFragmentTests), "no game bit: no early tests with a depth export");
 
         let (_, raw) = import_fixture(&root.0, captured_ps(vec![0xf800080f, 0, 0xbf810000], 0, 9, true, 0), "unformed:registered_bytes");
         assert_eq!(raw.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 9, class: rdna::translate::MRT_SPLIT });
@@ -1738,6 +2236,7 @@ mod tests {
 
     #[test]
     fn legacy_draw_variants_validate_then_coalesce_into_one_program() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let root = Temp::new();
         let code = vec![0xf8000890, 0, 0xbf810000];
         let mut variants = Vec::new();
@@ -1760,6 +2259,7 @@ mod tests {
 
     #[test]
     fn offline_stage_recipes_reload_with_the_pair_and_each_field_intact() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use crate::gpu::{exec, shaders};
         use crate::gpu::native_pass::direct::store_id::{HeaderInputs, PixelInputs, RegisteredStage, StoreId, VertexInputs};
         use std::num::NonZeroU64;
@@ -1768,7 +2268,7 @@ mod tests {
         let folder = Folder::new(&root.0.join("native"), &identity()).unwrap();
         let mut program = super::super::tests::sample();
         let mut ps = super::super::tests::sample().vs;
-        ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
+        ps.spec = ps.spec.replacen("s2 v ", "s2 f ", 1);
         pixel_header(&mut ps, 0x10, 0);
         // Resolve a V# and a scalar through the same user pointer.
         program.vs.code = vec![0xf4080100, 0xfa000000, 0xf4000200, 0xfa000010, 0xbf8cc07f,
@@ -1813,7 +2313,7 @@ mod tests {
         };
         let binaries = Binaries { vs: vec![1], fs: Some(vec![2]), recipes: source.recipes.clone() };
         folder.write_pair(pair, headers, binaries).unwrap();
-        let loaded = attempt(&folder, pair, headers, |b| b.validate(&program), |b| {
+        let loaded = attempt(&folder, pair, headers, None, |b| b.validate(&program), |b| {
             assert_eq!((&b.vs[..], b.fs.as_deref()), (&[1][..], Some(&[2][..])));
             Ok(((), 0))
         }).result.unwrap().1;
@@ -1886,6 +2386,9 @@ mod tests {
 
     #[test]
     fn the_stores_record_leaves_the_translators_spirv_byte_equal() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        // (The module takes the device's modes (`offer_modes::current`, set once by any test that makes a device): the golden is the
+        // module with none, which the guard above gives this thread whatever a device test in the process did.)
         // `GOLDEN` is `words_hash` of the module `spirv_code::module_code_for_objects` makes for these
         // programs, taken at d3b4c918 (before the store record existed). The sample is a lone
         // `s_endpgm`; the stores are dropped by the translator, so both modules are the same.
@@ -1911,6 +2414,7 @@ mod tests {
 
     #[test]
     fn the_kinds_row_names_each_stage_and_the_pair_flag() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let program = program_of(storing_code(), None);
         let source = Sources::check(&program).unwrap().sources.unwrap();
         assert_eq!(kinds_line(9, &source.recipes),
@@ -1924,6 +2428,7 @@ mod tests {
 
     #[test]
     fn a_tampered_mask_differs_on_reload_and_fails_without_repair() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let root = Temp::new();
         let folder = Folder::new(&root.0, &identity()).unwrap();
         let program = program_of(storing_code(), None);
@@ -1932,7 +2437,7 @@ mod tests {
             bindings_hash: super::super::bindings_hash(program.flags, &program.bindings), subgroup_size: 0, ps_facts: PsFacts::default() };
         let headers = Headers { vs: head, fs: None };
         let tally = std::cell::Cell::new((0, 0));
-        let reload = |id: u64| attempt::<()>(&folder, id, headers, |b| reload_check(&program, b, &tally),
+        let reload = |id: u64| attempt::<()>(&folder, id, headers, None, |b| reload_check(&program, b, &tally),
             |_| Ok(((), 0)));
         // The saved row as the build made it: same.
         folder.write_pair(1, headers, Binaries { vs: vec![1], fs: None, recipes: source.recipes.clone() }).unwrap();
@@ -1981,7 +2486,7 @@ mod tests {
         seal(&mut old);
         assert_eq!(Bytes::checked(&old, BINARY_MAGIC_V4).unwrap().bytes(8192).unwrap(), folder.identity.as_bytes());
         fs::write(&path, &old).unwrap();
-        let result: Attempt<()> = attempt(&folder, id, headers,
+        let result: Attempt<()> = attempt(&folder, id, headers, None,
             |_| panic!("B004 reached recipe validation"), |_| panic!("B004 reached the Vulkan callback"));
         let error = result.result.err().unwrap();
         assert!(matches!(error, ReloadError::Version("DSA7B004")));
@@ -2015,6 +2520,7 @@ mod tests {
 
     #[test]
     fn both_reload_paths_check_b004_before_reading_a_pixel_capture() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use super::super::{BINARY_MAGIC_V4, put_bytes, put_u32, put_u64, seal};
         let root = Temp::new();
         let input = root.0.join("capture");
@@ -2088,7 +2594,7 @@ mod tests {
             run(Request { build, prepare: false, compute: false, shared: None, whole: None, lax: false, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
         }
 
-        let identity = Identity::query(runtime_vk::ctx());
+        let identity = Identity::query(runtime_vk::ctx()).unwrap();
         let old = Folder::new(&reference, &identity).unwrap();
         let new = Folder::new(&output, &identity).unwrap();
         let baseline_words = output.join("b004-words");
@@ -2141,9 +2647,7 @@ mod tests {
 
     fn identity() -> Identity {
         Identity {
-            device_uuid: [0x2b; 16], uuid: [0x1a; 16], binary_version: 11, vendor: 2, device: 3,
-            driver_version: 4, driver_id: 5, driver_info: "fake".into(),
-            pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0, float_controls: 0,
+            uuid: [0x1a; 16], binary_version: 11, pipeline_cache_uuid: [0; 16], modes: 0,
         }
     }
 
@@ -2177,10 +2681,10 @@ mod tests {
         other.publish_identity().unwrap();
         folder.write_pair(8, headers, binary(3)).unwrap();
         folder.publish_identity().unwrap();
-        let missing: Attempt<()> = attempt(&folder, 7, headers, |_| Ok(()), |_| panic!("missing files cannot reach the loader"));
+        let missing: Attempt<()> = attempt(&folder, 7, headers, None, |_| Ok(()), |_| panic!("missing files cannot reach the loader"));
         assert!(matches!(missing.result, Err(ReloadError::Missing)));
         let fake = |b: &Binaries| if b.vs == [42] { Ok(((), 12)) } else { Err((vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT, 7)) };
-        let mismatch = attempt(&folder, 8, headers, |_| Ok(()), fake);
+        let mismatch = attempt(&folder, 8, headers, None, |_| Ok(()), fake);
         assert!(matches!(mismatch.result, Err(ReloadError::Incompatible)));
         assert_eq!(mismatch.create_us, 7);
         assert!(repair(&folder, vec![7], |id| *id, |_| Err("transient write failure".into())).is_err());
@@ -2195,8 +2699,8 @@ mod tests {
             folder.publish_identity()
         }).unwrap());
         assert!(!repair(&folder, vec![7, 8], |id| *id, |_| panic!("must not compile twice")).unwrap());
-        assert!(attempt(&folder, 7, headers, |_| Ok(()), fake).result.is_ok());
-        assert!(attempt(&folder, 8, headers, |_| Ok(()), fake).result.is_ok());
+        assert!(attempt(&folder, 7, headers, None, |_| Ok(()), fake).result.is_ok());
+        assert!(attempt(&folder, 8, headers, None, |_| Ok(()), fake).result.is_ok());
         assert_eq!(other.read(7, headers).unwrap().vs, [55]);
         assert!(matches!(other.read(8, headers), Err(ReloadError::Missing)));
     }
@@ -2206,10 +2710,11 @@ mod tests {
         let root = Temp::new();
         let old_driver = identity();
         let mut new_driver = identity();
-        new_driver.driver_version += 1;
+        // (Another pipeline cache id: the driver's own validity id for what it made, not a version number read by the store.)
+        new_driver.pipeline_cache_uuid[0] ^= 1;
         let old = Folder::new(&root.0, &old_driver).unwrap();
         let new = Folder::new(&root.0, &new_driver).unwrap();
-        assert_eq!(old.dir, new.dir);
+        assert_ne!(old.dir, new.dir);
         let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32, ps_facts: PsFacts::default() };
         let headers = Headers { vs: head, fs: None };
         old.write_pair(1, headers, binary(31)).unwrap();

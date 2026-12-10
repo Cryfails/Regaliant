@@ -21,7 +21,7 @@ impl Drop for Temp {
 
 pub(in crate::gpu::native_pass::direct) fn sample() -> Program {
     let code = vec![0xbf810000];
-    let spec = "s1 v 0 0 0 0 0 1,1,1 0 0 - - - - 0 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - -";
+    let spec = "s2 v 0 0 0 0 0 1,1,1 0 0 - - - - 0 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - -";
     Program {
         vs: StageRecord {
             header: vec![0; 0x1e],
@@ -49,7 +49,7 @@ fn codec_round_trip_and_bad_checksum() {
         ResourceWriteBits { written: true, global: Some(true) },
     ]);
     let mut ps = sample().vs;
-    ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
+    ps.spec = ps.spec.replacen("s2 v ", "s2 f ", 1);
     ps.write_bits = Some(vec![ResourceWriteBits { written: true, global: None }]);
     pair.ps = Some(ps);
     pair.bindings.push(Binding { slot: 1, kind: 7, count: 2, stages: 1 });
@@ -65,8 +65,43 @@ fn codec_round_trip_and_bad_checksum() {
     assert_eq!(pair.encode().unwrap_err(), "stored code does not match its hash");
 }
 
+/// A stored program whose stage words are of another version token (`s1`): never read with the current grammar and never an unnamed error,
+/// the error is the named skip `spec_words_old_token` at the stage record (`key_spec`), the record codec (`decode`) and the writer
+/// (`encode`); words that are no token stay "can't decode spec". Must change nothing: the current words read and encode as before.
+#[test]
+fn a_program_of_an_old_words_token_is_refused_by_the_name_spec_words_old_token() {
+    let pair = sample();
+    let encoded = pair.encode().unwrap();
+    let old_words = pair.vs.spec.replacen("s2 ", "s1 ", 1);
+    // The record file an earlier build wrote: the same bytes with its words, sealed again.
+    let at = encoded.windows(old_words.len()).position(|w| w == pair.vs.spec.as_bytes()).expect("the words are in the record");
+    let mut old = encoded[..encoded.len() - 8].to_vec();
+    old[at..at + old_words.len()].copy_from_slice(old_words.as_bytes());
+    seal(&mut old);
+    let error = Program::decode(&old).unwrap_err();
+    assert!(is_old_token(&error), "{error}");
+    assert!(error.contains("s1"), "{error}");
+    let mut stage = pair.vs.clone();
+    stage.spec = old_words;
+    assert!(is_old_token(&stage.key_spec().unwrap_err()));
+    let mut written = pair.clone();
+    written.vs = stage;
+    assert!(is_old_token(&written.encode().unwrap_err()));
+    // Words that are no token, and a token form that does not parse: the unnamed error.
+    for spec in ["v 0 0 0 0 0 1,1,1", "", "S2 v 0"] {
+        let mut stage = pair.vs.clone();
+        stage.spec = spec.into();
+        assert_eq!(stage.key_spec().unwrap_err(), "can't decode spec", "{spec:?}");
+    }
+    // Current words: unchanged.
+    assert_eq!(Program::decode(&encoded).unwrap(), pair);
+    assert!(pair.vs.key_spec().is_ok());
+    assert!(!is_old_token("can't decode spec") && !is_old_token("bad checksum"));
+}
+
 #[test]
 fn store_ids_round_trip_in_records_and_both_manifest_spellings() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut pair = sample();
     let tags = "k1:000000000000000b:0000000000000000:1:0:-:-:-,unformed:registered_bytes";
     pair.store_ids = native::decode(tags).unwrap();

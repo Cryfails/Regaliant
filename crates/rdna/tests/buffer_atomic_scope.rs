@@ -98,6 +98,7 @@ fn spec(resources: Vec<ResSpec>, by_address: bool, cs_rsrc2: u32) -> Spec {
         wave64: false,
         ps_input_addr: 0,
         ps_inputs: Vec::new(),
+        sample_mode: Default::default(),
         barycentric: false,
         bary_gs: false,
         mrt: [MrtSpec::default(); 8],
@@ -117,6 +118,8 @@ fn spec(resources: Vec<ResSpec>, by_address: bool, cs_rsrc2: u32) -> Spec {
         lod_lean: false,
         early_tests: false,
         early_ok: false,
+        tests_declare: rdna::translate::TestsDeclare::Nothing,
+        pops_interlock: false,
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,
@@ -147,10 +150,13 @@ fn spec(resources: Vec<ResSpec>, by_address: bool, cs_rsrc2: u32) -> Spec {
         clip_planes: false,
         out_semantics: Vec::new(),
         lane_identity: false,
+        lane_pad: false,
+        stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
         ps_words: rdna::translate::PsWords::default(),
+        vs_out: None,
     }
 }
 

@@ -262,7 +262,8 @@ pub trait Arena {
     /// Not what shaders wrote (that is [`Recorder::read_back`]). For descriptors, program words and detile input.
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str>;
     /// [`Arena::read`] for the bytes of a texture: the parts of `r` the save names non-resident (memory not mapped inside a
-    /// partially-resident-texture aperture, `nonres.<i>.<k>`; the value a GPU read of it returns is not defined by the sources) are filled with the engine's zero bytes. The default is
+    /// partially-resident-texture aperture, `nonres.<i>.<k>`; a fetch of one gets the device's value for a non-resident region) read as zero bytes, the
+    /// value Vulkan gives with `residencyNonResidentStrict` ("as if the resource was populated with 0"; `prt_nonresident_device_value`). The default is
     /// `read` (an arena that has none).
     fn read_texture(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.read(r, out)
@@ -386,6 +387,13 @@ pub trait Arena {
     fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
         super::arena::non_resident_spans_by(r, &|x| self.non_resident(x))
     }
+    /// Whether any byte of `r` lies inside a partially-resident-texture aperture (`sceKernelSetPrtAperture`): memory the game may unmap later, so an
+    /// image over it can have non-resident bytes at any time, even when none is non-resident now (`images/sparse/attempt`, the late unmap). The
+    /// default says no: a replay's residency is the save's frame-start state and never moves (`Host::sparse_follows_map_log`), so no later unmap
+    /// reaches an image there.
+    fn prt_region(&self, _r: GuestRange) -> bool {
+        false
+    }
     /// The parts of `r` recorded device work wrote (each cut to `r`): what a read back of `r` into the CPU view replaces.
     /// `--run-all` names the draws that read them. Empty by default.
     fn gpu_written_pieces(&self, _r: GuestRange) -> Vec<(u64, u64)> {
@@ -468,6 +476,27 @@ pub trait Recorder {
     }
     /// The same for an image (the whole `aspect` of it); also moves it to the layout `u` needs.
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use);
+    /// Replay records on the main graphics/compute family. Live uses the recording slot's family.
+    fn graphics_queue(&self) -> bool { true }
+    /// Emit a transfer clear after the caller admits the queue and transitions the image.
+    /// VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool: the pool "must support VK_QUEUE_GRAPHICS_BIT operations".
+    fn clear_depth_stencil_image(&mut self, cmd: vk::CommandBuffer, image: vk::Image, range: vk::ImageSubresourceRange, value: vk::ClearDepthStencilValue) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+    }
+    /// Declare a transfer that will fully initialize the named aspects and subresources before any read.
+    fn image_initialize(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, _init: super::barrier::Initialize) {
+        self.image_use(image, aspect, Use::TransferDst);
+    }
+    fn depth_attachment_clear(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
+        self.image_use(image, aspect, u);
+    }
+    fn depth_image_created(&mut self, _image: vk::Image, _range: super::barrier::Subresources, _compatible: bool, _initial: Option<super::barrier::Held>) {}
+    fn depth_image_initial(&self, _image: vk::Image) -> Option<super::barrier::Held> { None }
+    fn depth_copy_locations_offered(&self, _image: vk::Image, _caps: crate::gpu::native_pass::direct::device::Capabilities) -> bool { true }
+    fn depth_pattern_check(&self, _image: vk::Image, _range: super::barrier::Subresources, _pattern: super::barrier::Held, _evidence: super::barrier::ClearEvidence) -> Result<Option<f32>, &'static str> { Ok(None) }
+    fn depth_image_cleared(&mut self, _image: vk::Image, _init: super::barrier::Initialize, _depth: Option<f32>) {}
+    fn depth_image_rendered(&mut self, _image: vk::Image, _range: super::barrier::Subresources, _pattern: super::barrier::Held, _written: vk::ImageAspectFlags) {}
+    fn depth_image_copied(&mut self, _src: vk::Image, _dst: vk::Image, _range: super::barrier::Subresources) {}
     /// CP ops at their packet: WRITE_DATA and labels (words), COPY_DATA and DMA_DATA (copy), DMA fills (fill).
     fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str>;
     fn cp_copy(&mut self, src: BufRef, dst: BufRef) -> Result<(), &'static str>;
@@ -846,6 +875,9 @@ enum Kind<'a> {
     Live(&'a LiveBook, &'a mut Unrun),
 }
 
+/// Permission to ask for strict coverage evidence, issued only by the strict replay's book.
+pub struct StrictReplay(());
+
 /// The unrun book as a consumer sees it. In a replay it is the walk's book, where commands are skipped and a later reader of what they
 /// may have written cannot be proven. A live call holds its own delta: its notes go there, and a query asks the shared book (a short read
 /// lock, none while the book is clear) and the delta. [`UnrunBook::live`] is no book (`covers*` are false, `unknown` is 0).
@@ -965,6 +997,13 @@ impl<'a> UnrunBook<'a> {
     /// (`resolve::strict_check`): a replay only. A live call has no such check, and its entries would only fill the refusal ring.
     pub fn records_uses(&self) -> bool {
         matches!(self.0, Kind::Replay(_))
+    }
+
+    pub fn strict_replay(&self) -> Option<StrictReplay> {
+        match &self.0 {
+            Kind::Replay(u) if !u.run_all => Some(StrictReplay(())),
+            _ => None,
+        }
     }
 
     /// Skipped commands that may have written anywhere (0 without a book).
@@ -1181,6 +1220,9 @@ pub enum RefillUse {
     Texture { tsharp: [u32; 8], write: bool, uses: ImageUses },
     /// A colour or depth target at guest `base`, first slice and slice count.
     Target { base: u64, layers: (u32, u32) },
+    /// Every image a descriptor a shader wrote can name (the slots of the bindless table: the device picks one, the CPU does not know
+    /// which), as the marks stood at `epoch` (`ImageStore::refill_for_slots`).
+    Slots { epoch: u64 },
 }
 
 /// What a later frame of a session tells the image store when it starts (the first frame of a run needs none).
@@ -1235,13 +1277,24 @@ pub struct ImageUses {
     /// format (`images.rs` `depth_twin`), since Vulkan's depth-comparison sampling is a feature of depth formats.
     pub compared: bool,
     /// Every texel fetch of the resource the stage's program makes is a sampler fetch whose resolved S# has `blend_zero_prt` set and
-    /// whose MIMG word has TFE and LWE clear (`images/envelope.rs` `prt_zero_uses`), and at least one such fetch exists. RDNA 2 ISA
-    /// (sampler word 2, `blend_zero_prt`): "For PRT fetches, zero out texel if not resident". False: no proof (a compute program's
-    /// analysis, which holds no S#, never has one).
+    /// whose MIMG word has TFE and LWE clear (`draw.rs` `prt_zero_uses`), and at least one such fetch exists. RDNA 2 ISA
+    /// (sampler word 2, `blend_zero_prt`): "For PRT fetches, zero out texel if not resident". False: no such fetch (a compute program's
+    /// analysis, which holds no S#, never has one). It only splits the census of a read of a non-resident layer (`:blend_zero_prt` on
+    /// `prt_nonresident_device_value`); the read is never refused for it.
     pub prt_proven: bool,
     /// Some use of the resource is not that fetch (a load, a store, an atomic, a compare, a sampler with the bit clear or one the stage
-    /// cannot read, TFE or LWE set): what a non-resident texel gives it is not defined by a source the port holds.
+    /// cannot read, TFE or LWE set): a source defines no value for it, so the device's is the one it is given (`prt_nonresident_device_value`).
     pub prt_unproven: bool,
+    /// Some sampling use of the resource goes through a sampler whose S# has `force_degamma` (word 0 bit 20, RDNA2 ISA Table 46: "force
+    /// format to srgb if data_format allows"): the resource's view is then the sRGB twin of its format (`srgb_view`). False when no use does.
+    pub degamma: bool,
+    /// With `degamma`: some use of the resource (or of another binding of the same T# in the draw) is not such a sampling use (a sampler
+    /// without the bit, a gather, a load, a store, a sampler the stage cannot read). One view cannot be both: the image store refuses it by
+    /// name (`texture_force_degamma_mixed_uses`). False when `degamma` is false.
+    pub no_degamma: bool,
+    /// Some texel fetch of the resource has TFE or LWE set (MIMG dword 0 bits 16 and 17; `images/envelope.rs` `image_uses`): counted under the suffix
+    /// `:tfe` of `prt_nonresident_device_value` when it reads a non-resident layer.
+    pub prt_tfe: bool,
     /// The mip levels a fetch of the resource can reach, from its instructions and the S# each samples with
     /// ([`LevelReach`]); not known (the whole view) when the stage says nothing.
     pub reach: LevelReach,
@@ -1334,13 +1387,20 @@ impl LevelReach {
 }
 
 impl ImageUses {
-    /// Every fetch of the resource has the proof (`prt_proven`, no `prt_unproven`).
+    /// Every fetch of the resource is an S# fetch with the bit set (`prt_proven`, no `prt_unproven`): the source says zero texel for every one.
     pub fn prt_zero_ok(&self) -> bool {
         self.prt_proven && !self.prt_unproven
     }
 
+    /// Every use of the resource is a sample through a force-degamma sampler: its view is the sRGB twin of its format.
+    pub fn srgb_view(&self) -> bool {
+        self.degamma && !self.no_degamma
+    }
+
     pub fn merge(self, o: ImageUses) -> ImageUses {
         ImageUses {
+            degamma: self.degamma || o.degamma,
+            no_degamma: self.no_degamma || o.no_degamma,
             sample: self.sample || o.sample,
             gather: self.gather || o.gather,
             fetch: self.fetch || o.fetch,
@@ -1352,6 +1412,7 @@ impl ImageUses {
             compared: self.compared || o.compared,
             prt_proven: self.prt_proven || o.prt_proven,
             prt_unproven: self.prt_unproven || o.prt_unproven,
+            prt_tfe: self.prt_tfe || o.prt_tfe,
             reach: self.reach.merge(o.reach),
         }
     }
@@ -1389,10 +1450,9 @@ pub struct DumpFacts {
     pub named_by_image: Vec<(u64, String, u32, Vec<u64>)>,
     /// The T# and S# fields of the reads of the image and the levels they asked (`LevelReach`), the command first.
     pub read_fields: Vec<String>,
-    /// Reads refused as `prt_nonresident_value_unproven` this frame, by the format of the image: (format, count).
-    pub prt_refused: Vec<(String, u32)>,
-    /// Images made this frame with the `prt_nonresident_value_unproven` hole, by format: (format, count).
-    pub prt_images: Vec<(String, u32)>,
+    /// Reads given the device's value of a non-resident layer this frame (`prt_nonresident_device_value`), by the format of the image and the
+    /// census suffixes (`:blend_zero_prt`, `:tfe`, `:write`): (format and suffixes, reads, non-resident layers those reads met).
+    pub prt_device_value: Vec<(String, u32, u64)>,
     /// The frame-start holes the image was built with and has not named yet.
     pub start_holes: Vec<String>,
 }
@@ -1535,6 +1595,13 @@ pub trait ImageStore {
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
     /// The depth (and stencil) target from the DB registers.
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str>;
+    /// Read-only admission before binding any target of a multisampled draw.
+    fn depth_preflight(&self, _rec: &dyn Recorder, _regs: &Regs, _range: super::barrier::Subresources, _pattern: super::barrier::Held, _custom: bool, _caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> { Ok(()) }
+    fn depth_target_draw(&mut self, io: &mut Io<'_>, regs: &Regs, _pattern: Option<(super::barrier::Held, bool)>, _defer: bool) -> Result<(Surface, Option<super::super::images::DepthClearJob>), &'static str> {
+        self.depth_target(io, regs).map(|surface| (surface, None))
+    }
+    fn claim_depth_clear(&mut self, _clear: &super::super::images::DepthClearJob) -> Result<super::super::targets::DepthLoad, &'static str> { Err("msaa_depth_clear_changed_before_recording") }
+    fn finish_depth_clear(&mut self, _clear: super::super::images::DepthClearJob) {}
     /// A sampler from the 4 S# dwords (the `rres_sampler.rs` decode); refusals by its names.
     fn sampler(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str>;
     /// A sampler for a draw that proved how every instruction uses it. The default ignores the proof.
@@ -1642,6 +1709,23 @@ pub trait ImageStore {
     fn note_arena_runs(&mut self, n: u32) {
         let _ = n;
     }
+    /// A draw or dispatch is about to run the shader object `handle`, a module that stores a scaled texel buffer format (USCALED, SSCALED)
+    /// through the raw route; the census tool counts each module once per frame (`texel_scaled_store_cvt_rule`). Nothing by default and
+    /// unless the census tool asked.
+    fn note_scaled_store_module(&mut self, handle: u64) {
+        let _ = handle;
+    }
+    /// A dispatch took one of the compute launch rules the census counts (`images::name::LAUNCH_ROWS`: `dispatch_order_any_valid`,
+    /// `compute_shader_en_clear_noop`, `dispatch_start_past_end`, `dispatch_ordered_append_noop`, `dispatch_tunnel_noop`); counted once per dispatch, only when the census tool asked. Nothing by default.
+    fn note_compute_launch(&mut self, row: &'static str) {
+        let _ = row;
+    }
+    /// A draw met the pixel order: row `row` of `targets::ps_rows` (the census rows `ps_store_early_late`, `ps_store_late_fallback`,
+    /// `ps_noop_no_fragment_stage`, `ps_store_early_alpha_to_mask` and the split of the draws that write memory). Nothing by default and unless
+    /// the census tool asked.
+    fn note_ps_order(&mut self, row: usize) {
+        let _ = row;
+    }
     /// A draw that would have written the surface at `base` was refused or skipped: nothing of it was recorded, so
     /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).
     fn refused_write(&mut self, base: u64) {
@@ -1682,6 +1766,12 @@ pub trait ImageStore {
     fn unproven_contents(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {
         let _ = (base, lo, hi, layers);
         None
+    }
+    /// Strict colour destination read of the selected layer of mip zero. The scissor bounds what it may read.
+    /// Stores without attachment contents evidence fail closed.
+    fn color_attachment_holes(&self, surface: &Surface, layer: u32, rect: super::super::images::CoverRect) -> Vec<Hole> {
+        let _ = (layer, rect);
+        vec![Hole::new(hole::IMAGE_CONTENTS_UNPROVEN, surface.base)]
     }
     /// Report only (the replay's `also:` list): the refusals a read of this T# would meet that need no new surface, as far
     /// as the store can tell without making or changing anything. A texture whose surface the store would first have to make
@@ -1811,6 +1901,13 @@ pub trait ImageStore {
     fn refill_watch_end(&mut self) -> Vec<RefillUse> {
         Vec::new()
     }
+    /// A command whose descriptors a shader wrote (the device picks the image slot, so no T# is known to the CPU): every image a slot of the
+    /// bindless table views has the cells a write left owed refilled first (outside any rendering instance), or is refused by the name of
+    /// what cannot be given. The use is noted for the draw lane's group while it watches. Nothing by default.
+    fn refill_for_slots(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
+        let _ = io;
+        Ok(())
+    }
     /// Whether any of `uses` (a group's resolve) owes a refill now: a write over the guest memory of an image the group holds left a
     /// cell of its view older than the arena's bytes after the group began. A pure query (nothing is recorded). When true the group
     /// ends before the copy is recorded (Vulkan: no transfer command inside a render pass instance) and a new one resolves its
@@ -1818,6 +1915,20 @@ pub trait ImageStore {
     fn refill_owed(&self, uses: &[RefillUse]) -> bool {
         let _ = uses;
         false
+    }
+    /// A dispatch's storage view `tsharp` (stored to, never read and never updated by an atomic in that dispatch) is about to be bound, and `rects` (asked only
+    /// when a cell of the view is owed a refill: one call, nothing built otherwise) gives the texels of the T#'s base level the dispatch's stores are proven to
+    /// overwrite, as (layer, rectangle) (`storeproof::dispatch_rects`). A cell of the view whose rectangles cover the whole level is not served or refused by
+    /// the bind that follows (`texture_used` of this T#): Vulkan gives a fully overwritten image no need of its old contents, and the dispatch is no reader of
+    /// them. The marks stay until [`ImageStore::refill_overwritten`] says the dispatch was recorded. Nothing by default (a store without it serves or refuses as before).
+    fn refill_overwrite(&mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, super::super::images::CoverRect)>) {
+        let _ = (tsharp, rects);
+    }
+    /// The dispatch that stored through the view of `base` at `level` was recorded, and `rects` (asked only when the image has a cell owed) gives the texels of
+    /// that level its stores are proven to overwrite: every (level, layer) cell they cover whole holds the image's own bytes, so the arena's older ones are not
+    /// owed it. Nothing by default.
+    fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, super::super::images::CoverRect)>) {
+        let _ = (base, level, rects);
     }
     /// Whether a buffer reader of `r` is owed a [`ImageStore::sync_to_arena`]: an image whose guest memory meets `r` holds the newest bytes,
     /// or the save names GPU-image memory in `r` that no image of the store covers. A pure query (nothing is recorded); false by default.
@@ -1848,6 +1959,16 @@ pub trait ImageStore {
     /// write ledger books its writes to that queue). Nothing by default.
     fn live_caller(&mut self, slot: usize) {
         let _ = slot;
+    }
+    /// A live engine with a sparse binder (`images/sparse`): the store follows the game's map changes through it. Nothing by default.
+    fn attach_sparse(&mut self, host: Option<super::super::images::sparse::host::SharedBinder>, lane: Arc<super::super::images::sparse::feed::SparseLane>, pending: Arc<super::super::images::sparse::host::PendingMaps>) {
+        let _ = (host, lane, pending);
+    }
+    /// The game's map changes the change feed left (`PendingMaps`) are applied with this call's recorder: dense images zeroed or read again, the
+    /// units that became resident of a sparse image given their texels. Nothing by default; the live engine calls it at a texture fetch when
+    /// `PendingMaps::waiting`.
+    fn map_work(&mut self, io: &mut Io<'_>) {
+        let _ = io;
     }
     /// A live engine's images across queues: an image a reshape replaces is buried there (`ImageLife::bury`). Nothing by default.
     fn set_live_life(&mut self, life: Arc<super::super::imagelife::ImageLife>) {
@@ -1920,6 +2041,14 @@ pub struct GraphicsProgram {
     pub compare_samplers: Vec<(GfxStage, u32, u32)>,
     /// The pixel stage was built with the early depth and stencil tests (the game's own DEPTH_BEFORE_SHADER bit).
     pub ps_early_tests: bool,
+    /// The order of the depth and stencil tests the pixel stage was built to declare beyond the game's DEPTH_BEFORE_SHADER (`Spec::tests_declare`,
+    /// from the program's own DB_SHADER_CONTROL by `targets::tests_declare_of`): the draw's own word must give the same one, else the program
+    /// met two order values (`ps_shader_control_differs`).
+    pub ps_tests_declare: rdna::translate::TestsDeclare,
+    /// The pixel stage was built with the pixel interlock (`Spec::pops_interlock`: the draw's PRIMITIVE_ORDERED_PIXEL_SHADER on a device that
+    /// offers it, `targets::pops_form`): the draw's own word must give the same form.
+    pub ps_pops_interlock: bool,
+    pub pops_delivery_mask: u32,
     /// Whether the vertex and the pixel module leave their f32 denormals to the device (`spirv_code::denorm32_left`): the draw tells the image
     /// store the modules it ran by their handles, for the replay census's row `float_denorm32_device_choice` (`ImageStore::note_float_module`).
     pub denorm32_left: [bool; 2],
@@ -1935,6 +2064,32 @@ pub struct GraphicsProgram {
     /// Set on a second form (`forms::FormService`): the form's colour outputs, which the draw maps its attachments by instead of
     /// the stage's stored form's (`StageIo::mrt_*`).
     pub form: Option<super::super::forms::MrtMap>,
+}
+
+impl GraphicsProgram {
+    /// The program of a draw built with no fragment stage (`targets::ps_no_consumer`, DB_SHADER_CONTROL.EXEC_ON_NOOP clear and no consumer of
+    /// the pixel program): the same vertex shader and layouts, nothing of the pixel stage bound or checked. A clone of the program's small
+    /// tables, made only for a draw that has no consumer.
+    pub fn without_pixel(&self) -> GraphicsProgram {
+        let mut p = self.clone();
+        p.pixel = None;
+        p.bindings.retain(|(s, _)| *s != GfxStage::Pixel);
+        p.bindless_slots.retain(|(s, ..)| *s != GfxStage::Pixel);
+        p.buffer_slots.retain(|(s, ..)| *s != GfxStage::Pixel);
+        p.addressed.retain(|(s, _)| *s != GfxStage::Pixel);
+        #[cfg(feature = "loop-watchdog")]
+        p.watchdogs.retain(|(s, _)| *s != GfxStage::Pixel);
+        p.storage_images.retain(|(s, ..)| *s != GfxStage::Pixel);
+        p.compare_samplers.retain(|(s, ..)| *s != GfxStage::Pixel);
+        p.ps_early_tests = false;
+        p.ps_tests_declare = rdna::translate::TestsDeclare::Nothing;
+        p.ps_pops_interlock = false;
+        p.pops_delivery_mask = 0;
+        p.denorm32_left[1] = false;
+        p.mrt = [None; 8];
+        p.form = None;
+        p
+    }
 }
 
 /// Lane F: the native store built from this save (only under `temp/perf-runs/m1-store/`). Lookup only, nothing

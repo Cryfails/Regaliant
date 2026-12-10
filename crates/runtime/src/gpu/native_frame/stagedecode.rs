@@ -11,7 +11,8 @@
 use super::compute::{self, AgcRegistry, GuestRange, Lookup, ProgramRegistry, content_hash, program_extent, refusal as cs_refusal};
 use super::draw::{CodeStore, Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
 use super::guest::{Addr, Guest, Val, Why};
-use super::issue::seam::{Arena, BufRef, Unrun};
+use super::coverproof::{self, StageCover};
+use super::issue::seam::{Arena, BufRef, StrictReplay, Unrun};
 use super::issue::taint::{StandIn, stand_in_of_lax};
 use super::regs::Regs;
 use super::resolve::{Chain, GpuRes, Job, Kind, Src};
@@ -79,10 +80,13 @@ pub(crate) fn vertex_addr(regs: &Regs) -> u64 {
     program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI))
 }
 
-/// The vertex stage's user data words as the game's registers hold them (`GS_USER_DATA` and the 31 after): what the cover proof's
-/// evaluator reads as user SGPR `n` (SGPR `NGG_USER_BASE + n`). These are the registers' own words, not the resolved SGPR block.
-pub(crate) fn vertex_user(regs: &Regs) -> [u32; 32] {
-    std::array::from_fn(|i| sh(regs, GS_USER_DATA + i as u32))
+/// The vertex inputs used by the cover evaluator (SGPR `NGG_USER_BASE + n`), within the register run the stage declares.
+pub(crate) fn vertex_user(regs: &Regs) -> &[u32] {
+    stage_user(regs, GS_USER_DATA, user_count(sh(regs, GS_RSRC2)))
+}
+
+fn stage_user(regs: &Regs, base: u32, count: u16) -> &[u32] {
+    &regs.sh[base as usize..base as usize + usize::from(count)]
 }
 
 /// The address of the draw's pixel program from the registers (`PS_PGM_LO`/`HI`), 0 when none is set.
@@ -103,6 +107,9 @@ const NGG_USER_BASE: u16 = 8;
 /// `mmVGT_SHADER_STAGES_EN` 0x02d5; `VGT_SHADER_STAGES_EN__GS_W32_EN_MASK` 0x00400000 (bit 22): the NGG stage runs
 /// as wave32; clear means wave64.
 const VGT_SHADER_STAGES_EN: u32 = ctx_addr(0x02d5);
+/// `mmPA_CL_VS_OUT_CNTL` 0x0207 (`gfx103.json`): which outputs the vertex stage exports after POS0 and in which vector
+/// (`rdna::translate::posexport`).
+const PA_CL_VS_OUT_CNTL: u32 = ctx_addr(0x0207);
 /// `mmSPI_PS_IN_CONTROL` 0x01b6: `NUM_INTERP_MASK` 0x3F (bits 5:0), `PS_W32_EN_MASK` 0x8000 (bit 15).
 const SPI_PS_IN_CONTROL: u32 = ctx_addr(0x01b6);
 /// `mmSPI_PS_INPUT_CNTL_0` 0x0191 (the following dwords are `_1` to `_31`): `OFFSET_MASK` 0x3F, `DEFAULT_VAL_MASK`
@@ -161,11 +168,16 @@ const VGT_PRIMITIVE_TYPE: usize = 0x242;
 //   gives the complete initial state of a wave and none of these is in it. SPI_TMPRING_SIZE sizes the scratch ring, which a
 //   stage reads only with SCRATCH_EN (ISA 3.12.2), and SCRATCH_EN is `Only(0)`. VS_EXPORT_COUNT and PRIM_EXPORT_COUNT size the
 //   parameter cache for the exports the vertex program's own `exp` instructions make.
-// * `Gated`: a register of a stage the draw lane does not run (the legacy VS, GS_VS, HS and LS programs). The decode never reads
-//   it, and a draw whose VGT_SHADER_STAGES_EN names such a stage (or has no NGG, PRIMGEN_EN clear) is refused as
-//   `legacy_stage_enabled` (Mesa `gfx103.json` enums VGT_STAGES_*_EN; RADV 23.1.0 radv_emit_hw_ngg writes the NGG stage's program
-//   to the ES register and its resources to the GS registers). No saved source says that a legacy register left in the file
-//   is ignored while its stage is off, so the 88 rows stay refused by name, not handled (R8b, brief item 3).
+// * `Counted`: `Any` for a field that only sizes, places or paces waves and has no state in ISA 3.12: ROTATE_PC_PTR (SPI_PS_INPUT_CNTL),
+//   LATE_PC_DEALLOC (SPI_PS_IN_CONTROL), CU_GROUP_DISABLE and CU_GROUP_ENABLE (the pixel and NGG RSRC1), and the second-attribute block of
+//   SPI_PS_INPUT_CNTL (DUP, USE_DEFAULT_ATTR1, DEFAULT_VAL_ATTR1, PT_SPRITE_TEX_ATTR1: inert while ATTR1_VALID and FP16_INTERP_MODE are 0, and
+//   both of those stay `Only(0)`). Every value is taken and nothing is read; the replay census counts the draws that carry a nonzero value
+//   (`counted_nonzero`, rows `reg_field_no_effect:<name>`), which no draw does itself.
+// * `Gated`: a register of a stage the draw lane does not run (the legacy VS, GS_VS, HS and LS programs). The decode never reads it while
+//   VGT_SHADER_STAGES_EN keeps that stage off, so whatever the register holds changes nothing, and no refusal is made for it; a draw whose
+//   VGT_SHADER_STAGES_EN names such a stage (or has no NGG, PRIMGEN_EN clear) is refused as `legacy_stage_enabled` (Mesa `gfx103.json`
+//   enums VGT_STAGES_*_EN; RADV 23.1.0 radv_emit_hw_ngg writes the NGG stage's program to the ES register and its resources to the GS
+//   registers; PAL fills a stage's registers only when the pipeline has the stage): the stage itself is unbuilt, not its registers.
 // * `FollowAddr`: SPI_PS_INPUT_ENA must equal SPI_PS_INPUT_ADDR, the word the translation lays the pixel VGPRs out by.
 //
 // Cost per draw: `pixel_spec` reads six registers and tests them against a mask and value each (one compare per register),
@@ -189,6 +201,10 @@ enum Def {
 #[derive(Clone, Copy, Debug)]
 enum Rule {
     Any,
+    /// `Any` for a field that only sizes, places or paces waves (cgshdwavefields): every value is taken, nothing is read, and the replay
+    /// census counts the draws that carry a nonzero value, by name (`counted_nonzero`, `reg_field_no_effect:<name>`). The counting is
+    /// census only: a draw does the same mask tests as before, fewer bits of them.
+    Counted,
     Gated,
     FollowAddr,
     /// VGPRS of the PS and NGG RSRC1: taken whatever the value, and it sets `Spec::vgprs` (the program's own allocation, `rdna::vgprs`) and
@@ -225,35 +241,36 @@ struct Fld {
 /// What the primary source of each field says (one line each; file names are the sources' own).
 mod src {
     pub const OFFSET: &str = "RADV 23.1.0 radv_pipeline_graphics.c offset_to_ps_input: OFFSET 0..31 is a parameter (FLAT_SHADE by the interpolation mode); the passthrough (explicit) form ORs bit 5 into a parameter number and sets FLAT_SHADE; a DEFAULT_VAL constant is OFFSET 0x20 with DEFAULT_VAL and no FLAT_SHADE";
-    pub const ROTATE: &str = "PAL gfx9AbiToPipelineRegisters.h SpiPsInputCntl writes ROTATE_PC_PTR (gfx10.3 on) from a pipeline flag; RADV 23.1.0 never sets it; no source gives value 1 a form the translator has";
+    pub const ROTATE: &str = "RDNA 2 ISA 3.12 Initial Wave State (3.12.1 Table 6, 3.12.2 Pixel Shader SGPR order and VGPRs) lists the complete state of a pixel wave and ROTATE_PC_PTR is not in it; PAL SpiPsInputCntl writes it (gfx10.3 on) from a pipeline flag and RADV 23.1.0 never sets it; Mesa gfx103.json names it and gives it no other meaning; it places the wave's parameter reads, so no interpolated value a program reads depends on it";
     pub const CYL: &str = "PAL SpiPsInputCntl writes CYL_WRAP (gfx10) from the pipeline's cylWrap word, PAL pipeline metadata cylWrap: \"Cylindrical wrap control\" (4 bits, bit c wraps channel c: best evidence, the field's width and name); RADV never sets it; a wrapped channel is interpolated the shorter way round [0, 1] from the per-vertex values (VK_KHR_fragment_shader_barycentric, `rdna::translate::mem::cyl_wrap_vertex`), without that feature the refusal is cyl_wrap_unoffered";
     pub const PTSPRITE: &str = "RADV radv_emit_ps_inputs sets PT_SPRITE_TEX with OFFSET 0x20 for gl_PointCoord; PAL SpiPsInputCntl writes it from a flag; the point coordinate needs the translator (list note, float-mode lane)";
     pub const UNWRITTEN: &str = "Mesa gfx103.json names the field; neither RADV 23.1.0 (radv_pipeline_graphics.c) nor PAL (SpiPsInputCntl) sets it: RADV writes the whole word, so 0 is the value a conformant driver sends and no source defines another";
     pub const FP16: &str = "RADV offset_to_ps_input sets FP16_INTERP_MODE with ATTR0_VALID for a 16-bit input; PAL SpiPsInputCntl writes both from flags; the translator interpolates 32-bit parameters only";
     pub const ATTR1: &str = "PAL SpiPsInputCntl writes ATTR1_VALID from a flag; RADV never sets it; the translator has no second 16-bit attribute";
+    pub const ATTR1_BLOCK: &str = "Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name DUP (bit 18), USE_DEFAULT_ATTR1 (20), DEFAULT_VAL_ATTR1 (22:21) and PT_SPRITE_TEX_ATTR1 (23) beside ATTR0_VALID (24) and ATTR1_VALID (25) and FP16_INTERP_MODE (19); PAL SpiPsInputCntl writes none of them and RADV 23.1.0 sets only the ATTR*_VALID and FP16 bits for a 16-bit input; the _ATTR1 fields belong to the second 16-bit attribute, which exists only with ATTR1_VALID and FP16_INTERP_MODE set, and both stay refused here (`Rule::Only(&[0])`, rows ctx-0307 and ctx-0312), so every interpolant word the decode takes has the block inert";
     pub const VSOUT_COUNT: &str = "RADV radv_emit_hw_ngg: VS_EXPORT_COUNT = param exports - 1 and PRIM_EXPORT_COUNT = per-primitive exports, both counted from the program's own exports, which the translation reads from its exp instructions";
     pub const HALFPACK: &str = "PAL SpiVsOutConfig sets VS_HALF_PACK when the export count passes a driver setting; RADV 23.1.0 never sets it; half-packed exports have no form in the translation";
     pub const NOPC: &str = "RADV radv_emit_hw_ngg: NO_PC_EXPORT = the program has no parameter and no per-primitive exports; PAL SpiVsOutConfig writes it from a flag; both values follow the program's own exports";
     pub const ENA: &str = "RADV radv_compute_spi_ps_input (radv_shader.c) builds ENA from the inputs the program reads; the translation lays the pixel VGPRs out by SPI_PS_INPUT_ADDR, so ENA must equal it";
-    pub const ADDR: &str = "RADV radv_compute_spi_ps_input sets PERSP_PULL_MODEL and ANCILLARY from the inputs read and never LINE_STIPPLE_TEX or POS_FIXED_PT; the translation fills these VGPRs with zero (rdna translate/mem.rs stage_inputs), a value no source gives";
+    pub const ADDR: &str = "RADV radv_compute_spi_ps_input sets PERSP_PULL_MODEL and ANCILLARY from the inputs read and never LINE_STIPPLE_TEX or POS_FIXED_PT; the translation fills these VGPRs with zero (rdna translate/mem.rs stage_inputs), a value no source gives, except ANCILLARY of a per-sample draw (`pixel_spec`: the sample id in bits 11:8, LLPC BuiltInSampleId)";
     pub const INTERP_FLAT: &str = "RADV si_cmd_buffer.c si_emit_graphics writes FLAT_SHADE_ENA 1 once for every command buffer and PAL SpiInterpControl0 writes (shadeMode == Flat), 0 otherwise: a Vulkan interpolant is flat or smooth by its own FLAT_SHADE bit (SPI_PS_INPUT_CNTL, RADV offset_to_ps_input) under either value";
     pub const SPRITE: &str = "RADV si_cmd_buffer.c si_emit_graphics writes PNT_SPRITE_ENA 1, OVRD_X S, OVRD_Y T, OVRD_Z 0, OVRD_W 1, TOP_1 0; PAL SpiInterpControl0 writes them from the pipeline; Mesa enum SPI_PNT_SPRITE_OVERRIDE 0..4; the point coordinate needs the translator (list note, float-mode lane)";
     pub const NUMINTERP: &str = "RADV radv_emit_fragment_shader: NUM_INTERP = the program's input count; Mesa gfx103.json NUM_INTERP[5:0]; the interpolant words are SPI_PS_INPUT_CNTL_0..31, so a count above 32 is no count";
     pub const OFFCHIP: &str = "PAL SpiPsInControl writes OFFCHIP_PARAM_EN from a pipeline flag; RADV never sets it; parameters read off chip have no form";
-    pub const LATEPC: &str = "PAL SpiPsInControl writes LATE_PC_DEALLOC from a pipeline flag; RADV never sets it; no source states what value 1 changes for a program";
+    pub const LATEPC: &str = "RDNA 2 ISA 3.12 Initial Wave State lists the complete state of a pixel wave and LATE_PC_DEALLOC is not in it; PAL SpiPsInControl writes it from a pipeline flag and RADV never sets it; Mesa gfx103.json names it and gives it no other meaning; it paces when the parameter cache is freed, so no value a program reads depends on it";
     pub const NUMPRIM: &str = "RADV radv_emit_fragment_shader: NUM_PRIM_INTERP = the program's per-primitive inputs (mesh shaders), listed last; the translation has no per-primitive interpolant";
     pub const BCOPT: &str = "PAL SpiPsInControl writes BC_OPTIMIZE_DISABLE from a pipeline flag; RADV never sets it; RDNA 2 ISA 3.12.2 pixel SGPRs {bc_optimize, prim_mask, lds_offset} carry the optimisation's bit";
     pub const CNTLS: &str = "Mesa gfx103.json names PERSP_CENTER_CNTL, PERSP_CENTROID_CNTL, LINEAR_CENTER_CNTL and LINEAR_CENTROID_CNTL (SPI_BARYC_CNTL bits 0, 4, 8, 12); RADV radv_emit_rasterization_samples writes 0 in them; Mesa radeonsi commit 5edcb682 (\"The centroid / center interpolation related bits have different meanings as of SI\") stopped setting them; their meaning has not been read: no public text read defines them. Sources read for it, none giving a meaning: Mesa gfx10.json and gfx103.json (names and bit positions only), Linux amdgpu gc_10_3_0_sh_mask.h and gc_10_3_0_offset.h (names only), Mesa ac_shadowed_regs.c, RADV radv_cmd_buffer.c and radv_shader_graphics.c, radeonsi si_state_shaders.cpp, PAL gfx9AbiToPipelineRegisters.h (SpiBarycCntl sets only POS_FLOAT_LOCATION and FRONT_FACE_ALL_BITS), PAL gfx9GraphicsPipeline.cpp, the RDNA 2 ISA text (no mention), Linux radeon evergreend.h (the older SPI_PS_IN_CONTROL_0 centroid bits only: POSITION_CENTROID, BARYC_SAMPLE_CNTL), Mesa r600 evergreen_state.c (SPI_INTERP_CONTROL_0 only) and PAL gfx9GraphicsPipeline.cpp on the web (first 100000 characters; no mention); the AMD register guides are PDFs and not read (a download the owner has not allowed): the refusal says so, it is not a PS5 unknown";
     pub const ULC: &str = "Mesa radeonsi si_shader_ps (23.1, si_state_shaders.cpp) writes SPI_BARYC_CNTL POS_FLOAT_ULC(info->base.fs.pixel_center_integer): 1 puts the upper-left corner of the pixel in the position VGPRs (GLSL pixel_center_integer: FragCoord.xy a half pixel below Vulkan's pixel-center FragCoord), 0 the center; RADV never sets it";
-    pub const POSLOC: &str = "RADV radv_emit_rasterization_samples: POS_FLOAT_LOCATION 2 when the pixel shader runs per sample, else 0; the position at the sample needs the translator (list note, float-mode lane)";
+    pub const POSLOC: &str = "RADV radv_emit_rasterization_samples: POS_FLOAT_LOCATION 2 when the pixel shader runs per sample, else 0; the position at the sample is the value of a per-sample draw (`pixel_spec`, one sample count: Vulkan FragCoord under sample shading), pinned to 0 for every other draw";
     pub const FFALL: &str = "Value 0, the float sign: Mesa (main, src/amd/common/nir/ac_nir_lower_intrinsics_to_args.c) lowers load_front_face to a float compare `0 < VGPR` (nir_fgt_imm) and load_front_face_fsign to the VGPR itself, and RADV (radv_emit_rast_samples_state) writes FRONT_FACE_ALL_BITS(0): +1.0 front, -1.0 back, the form the translation builds from FrontFacing. Value 1 (the game's own, and RADV 23.1.0's): the name says every bit of the VGPR is the facing, so all ones for a front face and zero for a back face, a form an integer nonzero test reads (older Mesa read value 1 so: the previous commits switching radv and radeonsi to value 0, hashes aee0c7274 and 43fca7ff, whose pages could not be fetched in this round). The game's own pixel programs read it that way: of the 32 distinct pixel programs of the three saved stores that name the front face VGPR in their input address and use it in code, 31 test it first with v_cmp_lg_u32 0, v (integer not equal zero) and none with a float compare (v_cmp_*_f32); the one other first mention is an SDWA v_max_f32 operand the disassembler cannot place, not a front face test. Each value gets its own form (PsWords::front_all_bits), counted by value (ps_front_face_bits:<v>)";
     pub const IDX: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT (0 NONE, 1 1COMP, 2 2COMP, 3 4COMPRESS, 4 4COMP); RADV radv_emit_hw_ngg writes IDX0 1COMP, or 2COMP when a layer, viewport index or shading rate is exported per primitive (no form)";
     pub const POS: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT; RADV radv_emit_hw_ngg writes POS0 4COMP and POS1..3 4COMP when the program exports that many positions, NONE otherwise; what position exports 1 to 4 carry comes from PA_CL_VS_OUT_CNTL (raster rows)";
     pub const COL: &str = "Mesa gfx103.json enum SPI_SHADER_EX_FORMAT (0 ZERO, 1 32_R, 2 32_GR, 3 32_AR, 4 FP16_ABGR, 5 UNORM16_ABGR, 6 SNORM16_ABGR, 7 UINT16_ABGR, 8 SINT16_ABGR, 9 32_ABGR): the export format of each colour slot, which the translation reads (MrtSpec.export_format)";
     pub const SIZING: &str = "RDNA 2 ISA 3.12 Initial Wave State lists the complete state of a wave and none of this field is in it: it sizes or places waves, or sizes the parameter cache for exports the program makes";
     pub const VGPRS: &str = "LLVM AMDGPUUsage GRANULATED_WORKITEM_VGPR_COUNT (GFX10-GFX12: max(0, ceil(vgprs_used / g) - 1), g 4 wave64 / 8 wave32) and RDNA 2 ISA 3.6.1 (an M0-relative VGPR index at or past the allocation reads VGPR0 or drops the write): the field is the program's own VGPR allocation, which the translation of an M0-relative access checks against (`Spec::vgprs`); RDNA 2 ISA 3.12 Initial Wave State has none of it, so no other part of the spec depends on it";
-    pub const GATE: &str = "Mesa gfx103.json enums VGT_STAGES_*_EN name the stages; a register of a stage that is off is not read by the decode (no saved source says the hardware ignores it: refused by name)";
-    pub const CUGRP: &str = "Mesa gfx103.json names CU_GROUP_DISABLE (pixel) and CU_GROUP_ENABLE (NGG); neither RADV 23.1.0 nor PAL's ABI path writes them; no source defines value 1";
+    pub const GATE: &str = "Mesa gfx103.json enums VGT_STAGES_*_EN name the stages; PAL and RADV write only the active stage's registers (RADV radv_emit_hw_ngg writes the NGG stage's program to the ES register and its resources to the GS registers; PAL AbiRegisters fill a stage's registers only when the pipeline has the stage) and VGT_SHADER_STAGES_EN is the documented enable of each stage (Mesa enums VGT_STAGES_*_EN), so a register of a stage that VGT_SHADER_STAGES_EN keeps off is not read by the decode and cannot act; a draw that turns one of those stages on is refused `legacy_stage_enabled`";
+    pub const CUGRP: &str = "RDNA 2 ISA 3.12 Initial Wave State lists the complete state of a wave and CU_GROUP_DISABLE (pixel) and CU_GROUP_ENABLE (NGG) are not in it; PAL pal-gfx9AbiToPipelineRegisters.h writes them from its device settings (gsCuGroupEnabled, numPsWavesSoftGroupedPerCu: scheduling settings, not pipeline results); Mesa gfx103.json names them; they place waves on compute units, so no result of a draw depends on them";
     pub const FMTR: &str = "FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL: owned by the float-mode lane (tree Regaliant-fmtr), left refused here; RADV writes DX10_CLAMP 1 and the shader's FLOAT_MODE (radv_postprocess_config)";
     pub const FWD: &str = "LLVM AMDGPUUsage FWD_PROGRESS: 1 executes SIMD wavefronts so that wavefronts make forward progress (a program that waits on another wave); RADV never sets it; the engine promises no forward progress between invocations";
     pub const PROVOKE: &str = "RDNA 2 ISA 3.12.2 pixel SGPRs: LOAD_PROVOKING_VTX adds the provoking vertex as one more SGPR; the translation initialises none";
@@ -261,7 +278,7 @@ mod src {
     pub const PRIO: &str = "RDNA 2 ISA 4.1 S_SETPRIO: priority 0 lowest to 3 highest, scheduling only; LLVM AMDGPUUsage PRIORITY: the wavefront's starting priority; the translation takes s_setprio as a nop (rdna translate/alu.rs)";
     pub const PRIV: &str = "LLVM AMDGPUUsage PRIV (the same-named field of SPI_SHADER_PGM_RSRC1_*, Mesa gfx103.json): start in privilege trap handler mode, must be 0; RADV never sets it";
     pub const EXCP: &str = "RDNA 2 ISA MODE.EXCP_EN[8:0] floating point and memory exception enables, Mesa enum EXCP_EN bits 0..8; RADV sets bit 8 (memory violation) only with a trap handler; the engine runs no trap handler";
-    pub const COLLISION: &str = "RDNA 2 ISA 3.12.2 pixel SGPRs: LOAD_COLLISION_WAVEID adds the POPS collision wave id, LOAD_INTRAWAVE_COLLISION the quad overlap word; ordered pixel shading has no native form";
+    pub const COLLISION: &str = "RDNA 2 ISA 3.12.2 places the enabled POPS inputs after the user data and prim-mask SGPR. Native translation proves the GFX10.3 wave wait or refuses a read of guest collision state";
     pub const SCRATCH: &str = "RDNA 2 ISA 3.12.2: SCRATCH_EN adds the scratch offset SGPR; RADV sets it when the program uses scratch (scratch_bytes_per_wave > 0); the translation has no scratch ring";
     pub const SHARED: &str = "RADV radv_postprocess_config: SHARED_VGPR_CNT in blocks of 8 shared VGPRs (RDNA ref 3.6.5), from the program's own count; the translation has no shared VGPR file";
     pub const TRAP: &str = "RADV radv_postprocess_config: TRAP_PRESENT when a trap handler shader exists; both values pass here and the translation refuses s_trap itself (translate::RSRC2_TRAP_PRESENT)";
@@ -281,6 +298,7 @@ const UP_TO_9: [u32; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 /// 0x286D4, SPI_BARYC_CNTL 0x286E0 and the three export formats, as Mesa `gfx103.json` `register_mappings` has them. The stage
 /// registers the decode already reads (`SPI_PS_IN_CONTROL`, `SPI_PS_INPUT_ADDR`, `SPI_SHADER_COL_FORMAT`, `*_RSRC2`) are above.
 const SPI_PS_INPUT_ENA: u32 = ctx_addr(0x01b3);
+/// `mmSPI_BARYC_CNTL` 0x286E0.
 const SPI_BARYC_CNTL: u32 = ctx_addr(0x01b8);
 const SPI_VS_OUT_CONFIG: u32 = ctx_addr(0x01b1);
 const VGT_STAGES_LEGACY: u32 = 0xFF;
@@ -291,22 +309,22 @@ const LEGACY_STAGE_ENABLED: &str = "legacy_stage_enabled";
 /// The fields of the round, by coverage row.
 static FIELDS: &[Fld] = &[
     Fld { row: "ctx-0300", sp: Sp::Ctx, addr: 0x28644, lo: 0, w: 6, inst: 20, stride: 4, def: Def::All, src: src::OFFSET, rule: Rule::Only(&UP_TO_32), refusal: "ps_input_offset" },
-    Fld { row: "ctx-0303", sp: Sp::Ctx, addr: 0x28644, lo: 11, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::ROTATE, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0303", sp: Sp::Ctx, addr: 0x28644, lo: 11, w: 1, inst: 20, stride: 4, def: Def::All, src: src::ROTATE, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0304", sp: Sp::Ctx, addr: 0x28644, lo: 13, w: 4, inst: 20, stride: 4, def: Def::All, src: src::CYL, rule: Rule::Words, refusal: "ps_input_control_bits" },
     Fld { row: "ctx-0305", sp: Sp::Ctx, addr: 0x28644, lo: 17, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::PTSPRITE, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0306", sp: Sp::Ctx, addr: 0x28644, lo: 18, w: 1, inst: 20, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0306", sp: Sp::Ctx, addr: 0x28644, lo: 18, w: 1, inst: 20, stride: 4, def: Def::All, src: src::ATTR1_BLOCK, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0307", sp: Sp::Ctx, addr: 0x28644, lo: 19, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0308", sp: Sp::Ctx, addr: 0x28644, lo: 20, w: 1, inst: 20, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0309", sp: Sp::Ctx, addr: 0x28644, lo: 21, w: 2, inst: 20, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0310", sp: Sp::Ctx, addr: 0x28644, lo: 23, w: 1, inst: 20, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0308", sp: Sp::Ctx, addr: 0x28644, lo: 20, w: 1, inst: 20, stride: 4, def: Def::All, src: src::ATTR1_BLOCK, rule: Rule::Counted, refusal: "" },
+    Fld { row: "ctx-0309", sp: Sp::Ctx, addr: 0x28644, lo: 21, w: 2, inst: 20, stride: 4, def: Def::All, src: src::ATTR1_BLOCK, rule: Rule::Counted, refusal: "" },
+    Fld { row: "ctx-0310", sp: Sp::Ctx, addr: 0x28644, lo: 23, w: 1, inst: 20, stride: 4, def: Def::All, src: src::ATTR1_BLOCK, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0311", sp: Sp::Ctx, addr: 0x28644, lo: 24, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
     Fld { row: "ctx-0312", sp: Sp::Ctx, addr: 0x28644, lo: 25, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::ATTR1, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
     Fld { row: "ctx-0313", sp: Sp::Ctx, addr: 0x28694, lo: 0, w: 6, inst: 12, stride: 4, def: Def::All, src: src::OFFSET, rule: Rule::Only(&UP_TO_32), refusal: "ps_input_offset" },
-    Fld { row: "ctx-0316", sp: Sp::Ctx, addr: 0x28694, lo: 11, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::ROTATE, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0317", sp: Sp::Ctx, addr: 0x28694, lo: 18, w: 1, inst: 12, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0316", sp: Sp::Ctx, addr: 0x28694, lo: 11, w: 1, inst: 12, stride: 4, def: Def::All, src: src::ROTATE, rule: Rule::Counted, refusal: "" },
+    Fld { row: "ctx-0317", sp: Sp::Ctx, addr: 0x28694, lo: 18, w: 1, inst: 12, stride: 4, def: Def::All, src: src::ATTR1_BLOCK, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0318", sp: Sp::Ctx, addr: 0x28694, lo: 19, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0319", sp: Sp::Ctx, addr: 0x28694, lo: 20, w: 1, inst: 12, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0320", sp: Sp::Ctx, addr: 0x28694, lo: 21, w: 2, inst: 12, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0319", sp: Sp::Ctx, addr: 0x28694, lo: 20, w: 1, inst: 12, stride: 4, def: Def::All, src: src::ATTR1_BLOCK, rule: Rule::Counted, refusal: "" },
+    Fld { row: "ctx-0320", sp: Sp::Ctx, addr: 0x28694, lo: 21, w: 2, inst: 12, stride: 4, def: Def::All, src: src::ATTR1_BLOCK, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0321", sp: Sp::Ctx, addr: 0x28694, lo: 24, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
     Fld { row: "ctx-0322", sp: Sp::Ctx, addr: 0x28694, lo: 25, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::ATTR1, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
     Fld { row: "ctx-0323", sp: Sp::Ctx, addr: 0x286C4, lo: 1, w: 5, inst: 1, stride: 0, def: Def::All, src: src::VSOUT_COUNT, rule: Rule::Any, refusal: "" },
@@ -342,7 +360,7 @@ static FIELDS: &[Fld] = &[
     Fld { row: "ctx-0365", sp: Sp::Ctx, addr: 0x286D4, lo: 14, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::SPRITE, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
     Fld { row: "ctx-0366", sp: Sp::Ctx, addr: 0x286D8, lo: 0, w: 6, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]), src: src::NUMINTERP, rule: Rule::Only(&UP_TO_32), refusal: "ps_in_control_count" },
     Fld { row: "ctx-0367", sp: Sp::Ctx, addr: 0x286D8, lo: 7, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::OFFCHIP, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
-    Fld { row: "ctx-0368", sp: Sp::Ctx, addr: 0x286D8, lo: 8, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::LATEPC, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
+    Fld { row: "ctx-0368", sp: Sp::Ctx, addr: 0x286D8, lo: 8, w: 1, inst: 1, stride: 0, def: Def::All, src: src::LATEPC, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0369", sp: Sp::Ctx, addr: 0x286D8, lo: 9, w: 5, inst: 1, stride: 0, def: Def::All, src: src::NUMPRIM, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
     Fld { row: "ctx-0370", sp: Sp::Ctx, addr: 0x286D8, lo: 14, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::BCOPT, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
     Fld { row: "ctx-0372", sp: Sp::Ctx, addr: 0x286E0, lo: 0, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::CNTLS, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl_meaning_not_read" },
@@ -372,7 +390,7 @@ static FIELDS: &[Fld] = &[
     Fld { row: "sh-0004", sp: Sp::Sh, addr: 0xB01C, lo: 0, w: 16, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0005", sp: Sp::Sh, addr: 0xB01C, lo: 22, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0006", sp: Sp::Sh, addr: 0xB01C, lo: 16, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0009", sp: Sp::Sh, addr: 0xB028, lo: 24, w: 1, inst: 1, stride: 4, def: Def::List(&[0]), src: src::CUGRP, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0009", sp: Sp::Sh, addr: 0xB028, lo: 24, w: 1, inst: 1, stride: 4, def: Def::All, src: src::CUGRP, rule: Rule::Counted, refusal: "" },
     Fld { row: "sh-0010", sp: Sp::Sh, addr: 0xB028, lo: 21, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[1]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0011", sp: Sp::Sh, addr: 0xB028, lo: 12, w: 8, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[192]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0012", sp: Sp::Sh, addr: 0xB028, lo: 29, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
@@ -386,8 +404,8 @@ static FIELDS: &[Fld] = &[
     Fld { row: "sh-0020", sp: Sp::Sh, addr: 0xB028, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::VGPRS, rule: Rule::Vgprs, refusal: "" },
     Fld { row: "sh-0021", sp: Sp::Sh, addr: 0xB02C, lo: 16, w: 9, inst: 1, stride: 4, def: Def::All, src: src::EXCP, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0022", sp: Sp::Sh, addr: 0xB02C, lo: 8, w: 8, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0023", sp: Sp::Sh, addr: 0xB02C, lo: 25, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0024", sp: Sp::Sh, addr: 0xB02C, lo: 26, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0023", sp: Sp::Sh, addr: 0xB02C, lo: 25, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0024", sp: Sp::Sh, addr: 0xB02C, lo: 26, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0025", sp: Sp::Sh, addr: 0xB02C, lo: 0, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::SCRATCH, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0026", sp: Sp::Sh, addr: 0xB02C, lo: 28, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SHARED, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0027", sp: Sp::Sh, addr: 0xB02C, lo: 6, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::TRAP, rule: Rule::Only(&[0, 1]), refusal: "ps_rsrc_bits" },
@@ -459,7 +477,7 @@ static FIELDS: &[Fld] = &[
     Fld { row: "sh-0103", sp: Sp::Sh, addr: 0xB21C, lo: 22, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0104", sp: Sp::Sh, addr: 0xB21C, lo: 16, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0106", sp: Sp::Sh, addr: 0xB224, lo: 0, w: 8, inst: 1, stride: 4, def: Def::All, src: src::MEMBASE, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0107", sp: Sp::Sh, addr: 0xB228, lo: 24, w: 1, inst: 1, stride: 4, def: Def::List(&[0]), src: src::CUGRP, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0107", sp: Sp::Sh, addr: 0xB228, lo: 24, w: 1, inst: 1, stride: 4, def: Def::All, src: src::CUGRP, rule: Rule::Counted, refusal: "" },
     Fld { row: "sh-0108", sp: Sp::Sh, addr: 0xB228, lo: 21, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[1]), refusal: "ngg_rsrc_bits" },
     Fld { row: "sh-0109", sp: Sp::Sh, addr: 0xB228, lo: 12, w: 8, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[192]), refusal: "ngg_rsrc_bits" },
     Fld { row: "sh-0110", sp: Sp::Sh, addr: 0xB228, lo: 31, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
@@ -566,6 +584,46 @@ struct Folded {
     cntl_mask: u32,
 }
 
+/// The census names of the `Counted` fields, by row (one name for the rows of one field: SPI_PS_INPUT_CNTL_0..19 and 20..31 share a layout).
+const COUNTED_NAMES: &[(&str, &str)] = &[
+    ("ctx-0303", "SPI_PS_INPUT_CNTL.ROTATE_PC_PTR"),
+    ("ctx-0316", "SPI_PS_INPUT_CNTL.ROTATE_PC_PTR"),
+    ("ctx-0306", "SPI_PS_INPUT_CNTL.DUP"),
+    ("ctx-0317", "SPI_PS_INPUT_CNTL.DUP"),
+    ("ctx-0308", "SPI_PS_INPUT_CNTL.USE_DEFAULT_ATTR1"),
+    ("ctx-0319", "SPI_PS_INPUT_CNTL.USE_DEFAULT_ATTR1"),
+    ("ctx-0309", "SPI_PS_INPUT_CNTL.DEFAULT_VAL_ATTR1"),
+    ("ctx-0320", "SPI_PS_INPUT_CNTL.DEFAULT_VAL_ATTR1"),
+    ("ctx-0310", "SPI_PS_INPUT_CNTL.PT_SPRITE_TEX_ATTR1"),
+    ("ctx-0368", "SPI_PS_IN_CONTROL.LATE_PC_DEALLOC"),
+    ("sh-0009", "SPI_SHADER_PGM_RSRC1_PS.CU_GROUP_DISABLE"),
+    ("sh-0107", "SPI_SHADER_PGM_RSRC1_GS.CU_GROUP_ENABLE"),
+];
+
+/// The bits of an SPI_PS_INPUT_CNTL word the decode takes without reading (ROTATE_PC_PTR 11, DUP 18, USE_DEFAULT_ATTR1 20, DEFAULT_VAL_ATTR1
+/// 22:21, PT_SPRITE_TEX_ATTR1 23: the `Counted` fields of the interpolant words), and of an SPI_PS_IN_CONTROL word (LATE_PC_DEALLOC 8). The store
+/// builder that makes a record from a draw's registers (`direct::store::fromsave`) drops them, so a record never depends on them.
+pub(crate) const PS_INPUT_CNTL_NO_EFFECT: u32 = (1 << 11) | (1 << 18) | (1 << 20) | (3 << 21) | (1 << 23);
+pub(crate) const PS_IN_CONTROL_NO_EFFECT: u32 = 1 << 8;
+
+/// The `Counted` fields of the registers in force that hold a nonzero value the decode takes without reading it, by name, each once (the replay
+/// census's rows `reg_field_no_effect:<name>`). An interpolant word counts only inside NUM_INTERP, the words the decode reads. Census only:
+/// no draw calls it, so it costs the frame nothing.
+pub(super) fn counted_nonzero(regs: &Regs) -> Vec<&'static str> {
+    let words = (targets::ctx(regs, SPI_PS_IN_CONTROL) & 0x3F).min(32);
+    let mut out: Vec<&'static str> = Vec::new();
+    for f in FIELDS.iter().filter(|f| matches!(f.rule, Rule::Counted)) {
+        let Some(&(_, name)) = COUNTED_NAMES.iter().find(|(row, _)| *row == f.row) else { continue };
+        let mask = (((1u64 << f.w) - 1) as u32) << f.lo;
+        let per_word = f.addr == SPI_PS_INPUT_CNTL_0 || f.addr == SPI_PS_INPUT_CNTL_0 + 80;
+        let nonzero = if per_word { (0..words).any(|n| targets::ctx(regs, SPI_PS_INPUT_CNTL_0 + 4 * n) & mask != 0) } else { iface_read(regs, f.sp, f.addr) & mask != 0 };
+        if nonzero && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
 /// Whether a field is checked by the vertex stage's decode (the NGG stage's registers and the vertex-side SPI registers).
 fn vertex_side(f: &Fld) -> bool {
     f.refusal.starts_with("ngg_") || f.sp == Sp::Ctx && matches!(f.addr, 0x286C4 | 0x28708 | 0x2870C)
@@ -609,10 +667,48 @@ fn folded() -> &'static Folded {
     })
 }
 
+#[cfg(test)]
+#[test]
+fn cp3resid_stage_pins_and_choices_are_proof_inputs() {
+    use super::regs::regvalid::{DRAW_CTX, DRAW_SH, Gate};
+    let folded = folded();
+    for (pins, choices, gate) in [
+        (&folded.vertex, &folded.vertex_choices, Gate::Always),
+        (&folded.pixel, &folded.pixel_choices, Gate::PsOn),
+    ] {
+        for (space, addr) in pins.iter().map(|p| (p.sp, p.addr)).chain(choices.iter().map(|p| (p.sp, p.addr))) {
+            let table = match space { Sp::Ctx => DRAW_CTX, Sp::Sh => DRAW_SH };
+            assert!(table.iter().any(|e| e.addr == addr && (e.gate == gate || e.gate == Gate::Always)),
+                "proof for stage input {addr:#x} ({gate:?})");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cp3resid_user_data_reads_the_declared_run_only() {
+    use super::regs::Space;
+
+    let mut regs = Regs::new();
+    regs.set(Space::Sh, GS_USER_DATA, 42);
+    regs.set(Space::Sh, GS_USER_DATA + 1, 99);
+    regs.unprove_range(Space::Sh, GS_USER_DATA + 1, 31);
+    assert!(vertex_user(&regs).is_empty());
+    regs.set(Space::Sh, GS_RSRC2, 1 << 1);
+    assert_eq!(vertex_user(&regs), [42]);
+}
+
 /// The first register of `pins` and `choices` whose value is not the one the decode takes, as its refusal name.
 fn iface_refusal(regs: &Regs, pins: &[Pin], choices: &[Choice]) -> Option<&'static str> {
+    iface_refusal_free(regs, pins, choices, &[])
+}
+
+/// `iface_refusal` with bits of some registers left out of the pins: `free` is `(address, mask)` pairs, the bits another rule of the decode judges (a
+/// per-sample draw's POS_FLOAT_LOCATION and ANCILLARY bit, `pixel_spec`). No allocation; the slice is empty for every draw that is not per-sample.
+fn iface_refusal_free(regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u32, u32)]) -> Option<&'static str> {
     for p in pins {
-        if iface_read(regs, p.sp, p.addr) & p.mask != p.want {
+        let mask = free.iter().filter(|f| f.0 == p.addr).fold(p.mask, |m, f| m & !f.1);
+        if iface_read(regs, p.sp, p.addr) & mask != p.want & mask {
             return Some(p.refusal);
         }
     }
@@ -625,16 +721,16 @@ fn iface_refusal(regs: &Regs, pins: &[Pin], choices: &[Choice]) -> Option<&'stat
 }
 
 
-/// `s_endpgm`: SOPP opcode 1 with simm16 0 (RDNA 2 instruction set, SOPP encoding).
+#[cfg(test)]
 const END_PGM: u32 = 0xBF81_0000;
 
 /// No instruction of the program leaves it: every branch lands on an instruction start inside it, and none jumps or
 /// calls through a register.
 fn closed_prefix(insts: &[rdna::Inst]) -> bool {
     let end = insts.last().map_or(0, |l| l.pc + l.len as u32 * 4);
-    insts.iter().all(|i| {
+    insts.last().is_some_and(rdna::Inst::is_endpgm) && insts.iter().all(|i| {
         let indirect = i.name().is_some_and(|n| n.starts_with("s_setpc") || n.starts_with("s_swappc") || n.starts_with("s_call"));
-        let lands = i.branch_target().is_none_or(|t| t < end && insts.iter().any(|j| j.pc == t));
+        let lands = i.branch_target().is_none_or(|t| t < end && insts.binary_search_by_key(&t, |j| j.pc).is_ok());
         !indirect && lands
     })
 }
@@ -767,8 +863,6 @@ struct Options {
     early_auto: bool,
     /// Depth-comparison sampling of colour images is emulated in the translation.
     cmp_emulate: bool,
-    /// Descriptors may be pushed (`VK_KHR_push_descriptor`).
-    push_descriptors: bool,
 }
 
 const OPTIONS: Options = Options {
@@ -781,7 +875,6 @@ const OPTIONS: Options = Options {
     sgpr_ubo: 1,
     early_auto: true,
     cmp_emulate: true,
-    push_descriptors: true,
 };
 
 /// What the device gives the options (its features and limits, as the process's Vulkan context holds them).
@@ -791,9 +884,15 @@ pub struct DeviceFacts {
     pub bary_gs: bool,
     pub robust2_null: bool,
     pub subgroup_partitioned: bool,
-    pub max_push: u32,
-    /// What the device offers the LOD feedback of the fixed layout, by stage kind (`lodfeed::offer`: reported features only).
-    pub lod: rdna::translate::lodfeed::LodOffer,
+    /// The device offers `EarlyAndLateFragmentTests` (`offer_modes::Modes::early_and_late`): what a pixel program that writes memory
+    /// under an early-then-late Z_ORDER declares (`targets::ps_order`).
+    pub early_and_late: bool,
+    /// The device offers the pixel interlock (`offer_modes::Modes::pixel_interlock`): what a primitive ordered pixel program declares
+    /// (`targets::pops_form`).
+    pub pixel_interlock: bool,
+    /// What the device offers the vertex stage's outputs (`rdna::translate::posexport::Offer`: clip and cull distances, the layer and the
+    /// viewport index, with the limits): reported features and limits only. A made-up report (`Default`: nothing) refuses each by name.
+    pub vs_out: rdna::translate::posexport::Offer,
 }
 
 impl DeviceFacts {
@@ -807,8 +906,9 @@ impl DeviceFacts {
                 bary_gs: c.bary_gs,
                 robust2_null: c.robust2_null,
                 subgroup_partitioned: crate::gpu::vk::subgroup_partitioned(),
-                max_push: c.max_push,
-                lod: super::lodfeed::device_offer(),
+                early_and_late: crate::gpu::offer_modes::current().early_and_late,
+                pixel_interlock: crate::gpu::offer_modes::current().pixel_interlock,
+                vs_out: c.vs_out,
             },
             None => DeviceFacts::default(),
         }
@@ -825,6 +925,11 @@ pub struct Code {
     pub hash: u64,
     pub words: Vec<u32>,
     pub insts: Vec<rdna::Inst>,
+    /// Whether the program writes memory (`rdna::translate::writes_memory`), made once with the program: the order of the depth and
+    /// stencil tests against a pixel program matters only to one that does (`targets::ps_order`).
+    pub writes_memory: bool,
+    /// The program exports the alpha channel to the Z target (`rdna::translate::mrtz_alpha`): a draw counts `mrtz_alpha_ignored`.
+    pub mrtz_alpha: bool,
 }
 
 /// What the plan of a program is asked for besides the plan.
@@ -862,8 +967,26 @@ fn image_type_name(ty: u32) -> &'static str {
     NAMES.get(ty as usize).copied().unwrap_or("image_type_unknown")
 }
 
+fn pops_translation_refusal(error: &str) -> Option<Refuse> {
+    let name = translate::pops::refusal(error)?;
+    Some(Refuse { name, detail: name, addr: None })
+}
+
 fn failed(detail: &'static str) -> Refuse {
     Refuse { name: refusal::STAGE_PREPARE_FAILED, detail, addr: None }
+}
+
+/// The vertex stage's output layout (`Spec::vs_out`): the register under its mask when the program exports after POS0, else none (its
+/// translation is the same whatever the register holds). A layout whose enabled distance has no vector, or one the device cannot give
+/// (a feature or a limit it does not report, `DeviceFacts::vs_out`), is refused by the name of what is missing.
+pub(crate) fn vs_out_spec(insts: &[rdna::Inst], word: u32, device: &DeviceFacts) -> Result<Option<u32>, Refuse> {
+    use rdna::translate::posexport::{spec_word, Layout};
+    let Some(w) = spec_word(insts, word) else { return Ok(None) };
+    let layout = Layout::of(w);
+    layout.check().map_err(failed)?;
+    // The two Z planes (`Spec::clip_planes`) count against the limits: the vertex stage always has them.
+    layout.check_offer(&device.vs_out, 2).map_err(failed)?;
+    Ok(Some(w))
 }
 
 /// The detail of a `desc_not_proven` refusal: the save hole kind that names the word (a static match over the kinds
@@ -984,10 +1107,11 @@ impl NativeStage {
     }
 
     pub fn io(&self) -> StageIo {
-        let mut io = StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone());
+        let mut io = StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone(), self.code.writes_memory);
         io.gpu_loads.clone_from(&self.loads);
         io.gpu_res.clone_from(&self.gpu);
-        io.fetch = super::draw::FetchProof::of(Arc::clone(&self.code), Arc::clone(&self.tr));
+        io.fetch = super::draw::FetchProof::of(Arc::clone(&self.code));
+        io.mrtz_alpha = self.code.mrtz_alpha;
         if self.tr.spec.stage == StageKind::Fragment {
             io.form = Some(super::forms::FormSource { code: Arc::clone(&self.code), tr: Arc::clone(&self.tr) });
         }
@@ -995,10 +1119,21 @@ impl NativeStage {
     }
 }
 
-/// Whether the descriptors of these stages fit a push layout: the engine's switch and the device's limit
-/// (`maxPushDescriptors`, VkPhysicalDevicePushDescriptorPropertiesKHR).
+/// Whether the descriptors of these stages fit a push layout: the device's switch (`setpool::push_switch`: it offers push descriptors) and the one push rule
+/// (`setpool::push_layout`: at most the 32 `maxPushDescriptors` that VK_KHR_push_descriptor guarantees, the same rule the
+/// compute store applies; the device enters only as whether it offers push descriptors, a mode in the store's key).
 pub fn push_fits(outs: &[&Output]) -> bool {
-    OPTIONS.push_descriptors && outs.iter().map(|o| layout::descriptor_total(o, false)).sum::<u32>() <= DeviceFacts::of_device().max_push
+    push_fits_with(super::setpool::push_switch(), outs)
+}
+
+/// [`push_fits`] with the switch given: the one answer the draw and the store build (`wholeset::relayout`, which is handed `push_fits`) take.
+pub(crate) fn push_fits_with(switch: bool, outs: &[&Output]) -> bool {
+    super::setpool::push_choice(switch, outs.iter().map(|o| layout::descriptor_total(o, false)).sum::<u32>())
+}
+
+/// [`push_fits`] over the stages' descriptor total.
+pub(crate) fn push_fits_total(total: u32) -> bool {
+    super::setpool::push_choice(super::setpool::push_switch(), total)
 }
 
 /// The image resources (a bit each) that depth-comparison sampling instructions use: only for them does the
@@ -1304,7 +1439,7 @@ impl Book {
         let unset = |v: u32| if v == super::census::UNSET { 0 } else { v };
         let ctx = |index: u32| unset(regs.ctx.get(index as usize).copied().unwrap_or(0));
         let prim = regs.uc.get(VGT_PRIMITIVE_TYPE).copied().unwrap_or(0);
-        let in_control = ctx(0x1b6);
+        let in_control = ps.map_or(0, |_| ctx(0x1b6));
         let inputs = KeyInputs {
             rect_list: prim & 0x3F == 0x11,
             instance_slot,
@@ -1366,10 +1501,8 @@ pub struct NativeStages {
     translations: HashMap<(u64, u64), Vec<Arc<Translated>>>,
     /// A stage's whole-game form (`rt_form`) by its translation's key: a function of the stage's code and spec alone.
     rt_forms: HashMap<u64, Result<Option<Arc<Translated>>, &'static str>>,
-    /// The draw coverage proofs (`coverproof`): a vertex stage's position by its code, user data count and base, a pixel stage's no-kill
-    /// proof by its code. Functions of the code alone, so kept across frames.
-    cover_vs: HashMap<(u64, u16, u16), Result<Arc<super::coverproof::VsPos>, &'static str>>,
-    cover_ps: HashMap<u64, Result<(), &'static str>>,
+    /// Lazily created by strict replay and kept across its frames.
+    replay_cover: Option<Box<ReplayCover>>,
     /// The arena-reading part of the stage decodes of this frame, by everything it is a function of.
     memo: HashMap<MemoKey, Memo>,
     /// Whether the code of a program (by its hash) is closed and stores nothing (`Stages::stores_nothing`).
@@ -1390,6 +1523,24 @@ pub struct NativeStages {
     pub last_error: Option<&'static str>,
 }
 
+#[derive(Default)]
+struct ReplayCover {
+    vertex: HashMap<(u64, u16, u16), Result<Arc<coverproof::VsPos>, &'static str>>,
+    pixel: HashMap<u64, Result<coverproof::Pixel, &'static str>>,
+}
+
+impl ReplayCover {
+    fn attach(&mut self, pair: &mut StagePair, vs: &NativeStage, ps: Option<&NativeStage>) {
+        let key = (vs.code.hash, vs.tr.spec.user_sgprs, vs.tr.spec.user_base);
+        let vertex = self.vertex.entry(key).or_insert_with(|| coverproof::prove_vertex(&vs.code.insts, key.1, key.2).map(Arc::new));
+        pair.vertex.cover = StageCover::Vertex(vertex.clone());
+        if let (Some(io), Some(ps)) = (pair.pixel.as_mut(), ps) {
+            let pixel = self.pixel.entry(ps.code.hash).or_insert_with(|| coverproof::prove_pixel(&ps.code.insts));
+            io.cover = StageCover::Pixel(*pixel);
+        }
+    }
+}
+
 /// The fields every graphics stage's spec has from the engine's options and the device alone.
 pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
     let o = &OPTIONS;
@@ -1401,6 +1552,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         wave64: false,
         ps_input_addr: 0,
         ps_inputs: Vec::new(),
+        sample_mode: Default::default(),
         barycentric: false,
         bary_gs: false,
         mrt: [MrtSpec::default(); 8],
@@ -1452,10 +1604,15 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         clip_planes: false,
         out_semantics: Vec::new(),
         lane_identity: false,
+        lane_pad: false,
+        stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
+        tests_declare: translate::TestsDeclare::Nothing,
+        pops_interlock: false,
         ps_words: rdna::translate::PsWords::default(),
+        vs_out: None,
     }
 }
 
@@ -1631,6 +1788,12 @@ pub fn take_type_dim() -> Vec<String> {
     v.into_iter().map(|(k, n)| format!("{k} n={n}")).collect()
 }
 
+/// The spec the plain decode translates under: the plain form has the old core's LOD binding where `lod_stats` is set, and the feedback of the
+/// fixed layout is the stored translation's (`lodfeed`), so the plain translation here is made without it. The spec as given is kept for the key.
+pub(super) fn plain_spec(spec: &Spec) -> Spec {
+    if spec.lod_stats { Spec { lod_stats: false, lod_lean: false, ..spec.clone() } } else { spec.clone() }
+}
+
 /// Whether the stage's translation in the store has the refusal ring (`translate::ring::PUSH_ADDR`): the stage
 /// is of the fixed layout (the spec says so, or this process reads and builds a store of bindless programs, whose records are all of
 /// it: `tool::set_bindless_records`, decided by the store's folder name) and is not batched. One relaxed atomic load.
@@ -1696,11 +1859,23 @@ pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, transl
     Ok(())
 }
 
+/// Whether a stage is translated with the LOD feedback (`Spec::lod_stats`) under these modes: the stored form is the fixed layout, the code
+/// has a sampling form the feedback counts, and the modes' offer (`Modes::lod_offer`, from the device's report and in the store key) offers
+/// the stage kind. The one decision of the draw stages' decode (`stage_pre`, with the modes of the device) and of the store tool
+/// (`one_form_recorded_spec`, with the modes it is given), so a program's key and its live module agree on every device. Never asks the
+/// process's Vulkan context. A few bool tests and a scan of the stage's instructions, once per stage decode.
+pub(crate) fn lod_stats_under(modes: &crate::gpu::offer_modes::Modes, fixed_form: bool, code: &[rdna::Inst], stage: translate::Stage) -> bool {
+    super::lodfeed::stage_wants(&modes.lod_offer(), fixed_form, code, stage)
+}
+
 /// The one form of a recorded stage's spec (the store tool's canonical program, `store::tool::canonical_program`): what `stage` gives a
 /// bound stage under the one form, made from the stage's code alone (the plan and the sampling instructions give the image facts,
 /// as `NativeStages::plan` does). The vertex stage writes its clip distances; the images are as `one_form_images` has them.
-pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool) -> Result<(), String> {
-    let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
+///
+/// `vs_out`: the vertex stage's recorded PA_CL_VS_OUT_CNTL (None: the record has none). A vertex stage that exports after POS0 has the
+/// layout in its spec (`vs_out_spec`, from the same device offer as a draw's); one without such an export needs no layout.
+pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool, modes: &crate::gpu::offer_modes::Modes, vs_out: Option<u32>) -> Result<(), String> {
+    let insts = rdna::decode_native_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
     let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false);
     if !plan.errors.is_empty() {
         return Err("plan_errors".into());
@@ -1716,6 +1891,10 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     spec.clear_marks();
     if vertex {
         spec.clip_planes = true;
+        if rdna::translate::posexport::exports_pos1(&insts) && vs_out.is_none() {
+            return Err("vs_out_layout_unrecorded".into());
+        }
+        spec.vs_out = vs_out_spec(&insts, vs_out.unwrap_or(0), &DeviceFacts::of_device()).map_err(|r| r.detail.to_string())?;
     }
     // The rules `native_specs` gives a draw's stage: a formatted buffer is converted by the card's own units, buffers are read by address.
     let formats = crate::gpu::desc::format_resources(&insts, &plan);
@@ -1733,8 +1912,8 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     }
     spec.addresses = addressable(&plan);
     let ring = store_ring(spec);
-    // The LOD feedback: as the decode of a draw's stage gives it (`stage_pre`), from the same device offer.
-    (spec.lod_stats, spec.lod_lean) = (super::lodfeed::stage_wants(&DeviceFacts::of_device().lod, ring, &insts, spec.stage), false);
+    // The LOD feedback: as the decode of a draw's stage gives it (`stage_pre`), from the offer of the same modes (`lod_stats_under`).
+    (spec.lod_stats, spec.lod_lean) = (lod_stats_under(modes, ring, &insts, spec.stage), false);
     one_form_images(&mut spec.resources, &images, compared).map_err(str::to_string)
 }
 
@@ -1784,8 +1963,7 @@ impl NativeStages {
             plans: HashMap::new(),
             translations: HashMap::new(),
             rt_forms: HashMap::new(),
-            cover_vs: HashMap::new(),
-            cover_ps: HashMap::new(),
+            replay_cover: None,
             memo: HashMap::new(),
             store_free: HashMap::new(),
             log: RefCell::new(Vec::new()),
@@ -1844,8 +2022,10 @@ impl NativeStages {
         if let Some(known) = self.decoded.get(&hash) {
             return Ok(known.clone());
         }
-        let insts = rdna::decode_program(&words).map_err(|_| cs_refusal::PGM_UNDECODABLE)?;
-        let code = Arc::new(Code { hash, words, insts });
+        let insts = rdna::decode_native_program(&words).map_err(|_| cs_refusal::PGM_UNDECODABLE)?;
+        let writes_memory = translate::writes_memory(&insts);
+        let mrtz_alpha = translate::mrtz_alpha(&insts);
+        let code = Arc::new(Code { hash, words, insts, writes_memory, mrtz_alpha });
         self.decoded.insert(hash, code.clone());
         Ok(code)
     }
@@ -1864,9 +2044,9 @@ impl NativeStages {
             }
             tried = bytes.len() as u64;
             let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
-            for (i, _) in words.iter().enumerate().filter(|(_, w)| **w == END_PGM) {
+            for (i, _) in words.iter().enumerate().filter(|(_, w)| rdna::native_end_word(**w)) {
                 // Decoded from the start, the word must be an instruction of its own (not a literal) and the last one.
-                let Ok(insts) = rdna::decode_program(&words[..=i]) else { continue };
+                let Ok(insts) = rdna::decode_native_program(&words[..=i]) else { continue };
                 if !insts.last().is_some_and(|l| l.is_endpgm() && l.pc as usize == 4 * i) {
                     continue;
                 }
@@ -1925,12 +2105,35 @@ impl NativeStages {
     /// The pixel stage's spec from the registers. A pixel input or an MRT the registers give in a form the cited
     /// sources do not define is refused.
     fn pixel_spec(&self, regs: &Regs) -> Result<Spec, Refuse> {
+        self.pixel_spec_with(regs, crate::gpu::offer_modes::current())
+    }
+
+    /// `pixel_spec` under the modes of a device (the device's: `offer_modes::current`; a test's: a made-up report's).
+    pub(crate) fn pixel_spec_with(&self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes) -> Result<Spec, Refuse> {
         let ctx = |a: u32| targets::ctx(regs, a);
         let rsrc2 = sh(regs, PS_RSRC2);
         let in_control = ctx(SPI_PS_IN_CONTROL);
         let f = folded();
-        if let Some(d) = iface_refusal(regs, &f.pixel, &f.pixel_choices) {
+        // How the stage meets the samples (`msaa::pixel_mode`): nothing is read for a one-sample draw. A per-sample draw runs the stage once for
+        // every sample: RADV `radv_emit_rasterization_samples` then writes SPI_BARYC_CNTL.POS_FLOAT_LOCATION 2 (the position at the sample, which is
+        // what Vulkan's FragCoord is under sample shading), and the program that reads the sample id has the ANCILLARY VGPR enabled (LLPC: the id is
+        // Ancillary[11:8]). Those two fields are this rule's, not the pinned zero of a one-sample draw; every other field of both words is pinned as ever.
+        let mode = super::msaa::pixel_mode(regs, ctx(SPI_PS_INPUT_ADDR));
+        let per_sample = mode == translate::SampleMode::PerSample;
+        let free: &[(u32, u32)] = if per_sample { &[(0x286E0, 3 << 16), (0x286D0, 1 << 13)] } else { &[] };
+        if let Some(d) = iface_refusal_free(regs, &f.pixel, &f.pixel_choices, free) {
             return Err(failed(d));
+        }
+        if per_sample {
+            // POS_FLOAT_LOCATION 2 and nothing else (0 would put FragCoord at the pixel, 1 and 3 name no Vulkan state), and no SAMPLE_COVERAGE VGPR:
+            // under sample shading Vulkan's SampleMask input holds the one sample's bit, and the hardware's VGPR is the pixel's coverage (LLPC masks it
+            // to the sample), so the value a program would read is not the one Vulkan offers.
+            if (ctx(SPI_BARYC_CNTL) >> 16) & 3 != 2 {
+                return Err(failed("ps_per_sample_pos_float_location"));
+            }
+            if ctx(SPI_PS_INPUT_ADDR) & (1 << 14) != 0 {
+                return Err(failed("ps_per_sample_coverage"));
+            }
         }
         // The enabled inputs are the laid-out ones, and an interpolant count above the 32 words there are is no count.
         if ctx(SPI_PS_INPUT_ENA) != ctx(SPI_PS_INPUT_ADDR) {
@@ -1945,12 +2148,14 @@ impl NativeStages {
         }
         let mut spec = self.common_spec(StageKind::Fragment);
         spec.user_sgprs = user_count(rsrc2);
-        spec.cs_rsrc2 = rsrc2 & translate::RSRC2_TRAP_PRESENT;
+        // The trap bit and the two POPS collision loads (`translate::RSRC2_PS_BITS`): the words the pixel stage's SGPRs carry (`translate::ps_collision_sgprs`).
+        spec.cs_rsrc2 = rsrc2 & translate::RSRC2_PS_BITS;
         spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Fragment, sh(regs, PS_RSRC1)));
         spec.user_base = 0;
         spec.wave64 = (in_control >> 15) & 1 == 0;
         spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, PS_RSRC1), spec.wave64));
         spec.ps_input_addr = ctx(SPI_PS_INPUT_ADDR);
+        spec.sample_mode = mode;
         spec.barycentric = self.device.barycentric;
         spec.bary_gs = self.device.bary_gs;
         spec.binding_base = PS_BINDING_BASE;
@@ -1991,6 +2196,12 @@ impl NativeStages {
         }
         spec.early_tests = ctx(DB_SHADER_CONTROL) & (1 << 12) != 0;
         spec.early_ok = early_ok(&ctx);
+        // The stencil export (DB_SHADER_CONTROL bits 1 and 2) is kept or dropped by what the device offers, never by the draw's state: one module per
+        // program on a device, and the store build (`store::tool::canonical_program`) makes the same decision from the program's own header.
+        // A draw that consumes the exported reference runs or is refused by name in `targets::decode` (`stencil_export_unsupported`, `stencil_export_replace_opval`).
+        spec.stencil_dropped = modes.drops_stencil_export(ctx(DB_SHADER_CONTROL));
+        spec.pops_interlock = targets::pops_form(ctx(DB_SHADER_CONTROL), self.device.pixel_interlock)
+            .map_err(|name| Refuse { name, detail: name, addr: None })? == targets::PopsForm::Interlock;
         Ok(spec)
     }
 
@@ -2005,21 +2216,35 @@ impl NativeStages {
             StageKind::Vertex => (self.vertex_spec(regs, base_instance)?, GS_USER_DATA),
             _ => (self.pixel_spec(regs)?, PS_USER_DATA),
         };
-        let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
+        let user = stage_user(regs, user_data, spec.user_sgprs);
         let code = self.program(mem, addr)?;
-        let planned = self.plan(&code, spec.user_sgprs, spec.user_base)?;
-        let facts = self.facts(mem, &code, &planned, &user, addr, (spec.user_sgprs, spec.user_base))?;
+        // The order of the depth and stencil tests against a program that writes memory (DB_SHADER_CONTROL's Z_ORDER and EXEC_ON_HIER_FAIL,
+        // `targets::ps_order`): the declaration is part of the program's form, so of its store key (`Spec::tests_declare`). A word and a bool
+        // test per pixel stage; what depends on the draw is the draw's own (`targets::ps_draw_of`).
+        if kind == StageKind::Fragment {
+            spec.tests_declare = targets::tests_declare_of(targets::ctx(regs, DB_SHADER_CONTROL), code.writes_memory, self.device.early_and_late);
+        }
+        let preserve_pops = |error| {
+            translate::pops::delivery_mask(&code.insts, &spec).err().as_deref()
+                .and_then(pops_translation_refusal).unwrap_or(error)
+        };
+        let planned = self.plan(&code, spec.user_sgprs, spec.user_base).map_err(preserve_pops)?;
+        let facts = self.facts(mem, &code, &planned, user, addr, (spec.user_sgprs, spec.user_base)).map_err(preserve_pops)?;
         self.stand_now.extend(facts.stood.iter().copied());
         spec.resources = facts.spec_resources.clone();
         Self::depth_views(mem, &planned, &facts.resources, &mut spec);
         native_specs(&planned, &facts, &mut spec).map_err(failed)?;
         match kind {
-            StageKind::Vertex => spec.clip_planes = true,
+            StageKind::Vertex => {
+                spec.clip_planes = true;
+                spec.vs_out = vs_out_spec(&code.insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device)?;
+            }
             _ => one_form_mrt(&mut spec.mrt, &code.insts),
         }
         let ring = store_ring(&spec);
-        // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the device that offers it (the store tool's spec says the same).
-        spec.lod_stats = super::lodfeed::stage_wants(&self.device.lod, ring, &code.insts, spec.stage);
+        // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the offer of the engine's modes (the store tool's spec
+        // says the same: one function, `lod_stats_under`).
+        spec.lod_stats = lod_stats_under(crate::gpu::offer_modes::current(), ring, &code.insts, spec.stage);
         one_form_images(&mut spec.resources, &planned.images, planned.compared).map_err(failed)?;
         Ok(Pre { code, planned, spec, facts })
     }
@@ -2031,19 +2256,6 @@ impl NativeStages {
         let tr = self.translation(&code, &planned.plan, spec)?;
         let SgprBlock { words: sgpr_data, loads } = facts.sgpr.clone()?;
         Ok(NativeStage { code, tr, resources: facts.resources.clone(), reads: facts.reads.clone(), sgpr_data, loads, gpu: facts.gpu.clone() })
-    }
-
-    /// The vertex stage's position proof, once per program (`coverproof::prove_vertex`).
-    fn cover_vertex(&mut self, vs: &NativeStage) -> super::coverproof::StageCover {
-        let key = (vs.code.hash, vs.tr.spec.user_sgprs, vs.tr.spec.user_base);
-        let proof = self.cover_vs.entry(key).or_insert_with(|| super::coverproof::prove_vertex(&vs.code.insts, key.1, key.2).map(Arc::new));
-        super::coverproof::StageCover::Vertex(proof.clone())
-    }
-
-    /// The pixel stage's no-kill proof, once per program (`coverproof::prove_pixel`).
-    fn cover_pixel(&mut self, ps: &NativeStage) -> super::coverproof::StageCover {
-        let proof = self.cover_ps.entry(ps.code.hash).or_insert_with(|| super::coverproof::prove_pixel(&ps.code.insts));
-        super::coverproof::StageCover::Pixel(*proof)
     }
 
     /// The draw's two stages (`slot`: a draw whose vertex object names a start-instance slot).
@@ -2073,7 +2285,13 @@ impl NativeStages {
             return Ok(None);
         }
         let pre = self.stage_pre(StageKind::Fragment, regs, mem, addr, None)?;
-        self.stage_post(pre).map(Some)
+        let stage = self.stage_post(pre)?;
+        let mask = stage.tr.out.pops_delivery_mask;
+        if mask != 0 {
+            targets::pops_delivery(regs, mask)
+                .map_err(|name| Refuse { name, detail: name, addr: None })?;
+        }
+        Ok(Some(stage))
     }
 
     /// A dispatch's program and the descriptors its plan names, read as the dispatch lane reads them: the program through the
@@ -2089,8 +2307,8 @@ impl NativeStages {
         }
         let code = self.program(mem, addr)?;
         let planned = self.plan(&code, user_sgprs as u16, 0)?;
-        let user: [u32; 32] = std::array::from_fn(|i| if (i as u32) < user_sgprs { sh(regs, compute::REG_USER_DATA + i as u32) } else { 0 });
-        let facts = self.facts(mem, &code, &planned, &user, addr, (user_sgprs as u16, 0))?;
+        let user = stage_user(regs, compute::REG_USER_DATA, user_sgprs as u16);
+        let facts = self.facts(mem, &code, &planned, user, addr, (user_sgprs as u16, 0))?;
         if !facts.gpu.is_empty() {
             return Err(failed("desc_gpu_written"));
         }
@@ -2100,8 +2318,10 @@ impl NativeStages {
     /// The descriptors, the scalar loads and the ranges read for a stage of this program and user data: found by
     /// everything they are a function of ([`MemoKey`]) while no page of the ranges the earlier decode tried changed since
     /// (the arena's own stamps; an arena with none is read every time). The reads go through [`Guest`] as before, logged.
-    fn facts(&mut self, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32; 32], addr: u64, counts: (u16, u16)) -> Result<Arc<Facts>, Refuse> {
-        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: *user, sub: mem.sub };
+    fn facts(&mut self, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32], addr: u64, counts: (u16, u16)) -> Result<Arc<Facts>, Refuse> {
+        let mut key_user = [0; 32];
+        key_user[..user.len()].copy_from_slice(user);
+        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: key_user, sub: mem.sub };
         if let Some(m) = self.memo.get(&key) {
             if mem.arena.unchanged_since(&m.tried, m.stamp) {
                 return m.out.clone();
@@ -2149,7 +2369,7 @@ impl NativeStages {
     }
 
     /// The descriptors of the plan's resources, read through the arena, and their specs.
-    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32; 32], addr: u64, _stood: &RefCell<Vec<StandIn>>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
+    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32], addr: u64, _stood: &RefCell<Vec<StandIn>>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
         let plan = &planned.plan;
         let mut resources = Vec::with_capacity(plan.resources.len());
         let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
@@ -2272,11 +2492,15 @@ impl NativeStages {
         }
         // The decode is the plain form, which has the old core's LOD binding where `lod_stats` is set: the feedback of the fixed layout is the
         // stored translation's (`lodfeed`), so the plain translation here is made without it. The spec as given is kept for the key.
-        let plain = if spec.lod_stats { Spec { lod_stats: false, lod_lean: false, ..spec.clone() } } else { spec.clone() };
-        let out = translate::translate(&code.insts, plan, &plain).map_err(|e| {
+        let plain = plain_spec(&spec);
+        // The guest's cross-lane code on the subgroup size this device gives the stage (`offer_modes::Modes::translate`: its frame and size).
+        let out = crate::gpu::offer_modes::translate_stage(&code.insts, plan, &plain).map_err(|e| {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
             use translate::fmtplan::refusal as fr;
+            if let Some(refused) = pops_translation_refusal(&e) {
+                return refused;
+            }
             if let Some(name) = [fr::LDS_TFE, fr::D16, fr::TEXEL_OFFSET_NOT_ELEMENT].into_iter().find(|n| *n == e) {
                 return failed(name);
             }
@@ -2289,6 +2513,14 @@ impl NativeStages {
             }
             failed("translate_failed")
         })?;
+        // The module's declarations against what the device offers (`Offer::module_missing`): a stage that needs a capability, a
+        // subgroup operation or a subgroup stage the device does not offer is refused by that name. Once per translation.
+        if let Some(refused) = crate::gpu::offer::shader_current().and_then(|o| offer_refusal(o, &out.spirv)) {
+            return Err(refused);
+        }
+        if let Some(name) = crate::gpu::offer::current().and_then(|o| o.stage_stores_refusal(spec.stage == StageKind::Vertex, spec.stage == StageKind::Fragment, plan.resources.iter().any(|r| r.written))) {
+            return Err(failed(name));
+        }
         let plan_key = code.hash ^ u64::from(spec.user_sgprs) << 48 ^ u64::from(spec.user_base) << 56;
         let made = Arc::new(translated(&code.insts, out, plan, plan_key, spec_hash, spec));
         self.translations.entry((code.hash, spec_hash)).or_default().push(made.clone());
@@ -2297,7 +2529,7 @@ impl NativeStages {
 
     /// The stage's SGPR data block: the user data, the scalar loads as read, the resource info blocks (their index
     /// range unchecked until the draw places them), the program's address.
-    fn sgpr_block(guest: &Guest<'_>, plan: &Plan, user: &[u32; 32], addr: u64) -> Result<SgprBlock, Refuse> {
+    fn sgpr_block(guest: &Guest<'_>, plan: &Plan, user: &[u32], addr: u64) -> Result<SgprBlock, Refuse> {
         let mut data = Vec::with_capacity((translate::sgpr_data_dwords(plan) as usize).max(translate::SGPR_DATA_USER as usize));
         let mut loads = Vec::new();
         data.extend_from_slice(user);
@@ -2480,11 +2712,7 @@ impl NativeStages {
             (None, None)
         };
         let presence = if ps.is_some() { self.book.presence(&*self.objects, vs_header, ps_header) } else { u32::MAX };
-        let mut pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), slot_check, key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence };
-        pair.vertex.cover = self.cover_vertex(&vs);
-        if let (Some(io), Some(p)) = (pair.pixel.as_mut(), ps.as_ref()) {
-            io.cover = self.cover_pixel(p);
-        }
+        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), slot_check, key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence, pixel_off: None };
         Ok((pair, Some(vs), ps))
     }
 }
@@ -2492,6 +2720,14 @@ impl NativeStages {
 impl Stages for NativeStages {
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare_stages(regs, mem).map(|(pair, ..)| pair)
+    }
+
+    fn prepare_strict(&mut self, regs: &Regs, mem: &StageMem<'_>, _replay: StrictReplay) -> Result<StagePair, &'static str> {
+        let (mut pair, vs, ps) = self.prepare_stages(regs, mem)?;
+        if let Some(vs) = vs.as_ref() {
+            self.replay_cover.get_or_insert_with(Box::default).attach(&mut pair, vs, ps.as_ref());
+        }
+        Ok(pair)
     }
 
     fn last_refusal(&self) -> Option<&'static str> {
@@ -2529,9 +2765,9 @@ impl Stages for NativeStages {
                 continue;
             }
             let planned = self.plan(&code, user_sgprs, user_base).map_err(|r| r.detail)?;
-            let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
+            let user = stage_user(regs, user_data, user_sgprs);
             for res in planned.plan.resources.iter().filter(|r| r.written) {
-                stores.push(CodeStore { kind: res.kind, proven_extent: res.proven_extent, dwords: res.dwords.clone(), user, code_base: addr });
+                stores.push(CodeStore { kind: res.kind, proven_extent: res.proven_extent, dwords: res.dwords.clone(), user: user.to_vec(), code_base: addr });
             }
         }
         Ok(stores)
@@ -2571,6 +2807,18 @@ fn sh(regs: &Regs, i: u32) -> u32 {
     regs.sh.get(i as usize).copied().unwrap_or(0)
 }
 
+/// The stage refusal of a module the device does not offer something for (`Offer::module_missing`): `stage_prepare_failed` with the
+/// stable name and, for a capability or subgroup operation, what is missing: `capability_not_offered(StencilExportEXT)`.
+fn offer_refusal(offer: &crate::gpu::offer::Offer, spirv: &[u32]) -> Option<Refuse> {
+    offer.module_missing(spirv).map(|m| failed(missing_detail(&m)))
+}
+
+/// `name(what)` of a `Missing` as a static string: one string for each distinct pair (the capabilities and subgroup operations of
+/// `offer.rs`'s tables, a few dozen at most), made on the first refusal of it and kept.
+fn missing_detail(m: &crate::gpu::offer::Missing) -> &'static str {
+    m.detail()
+}
+
 /// Whether the draw's state lets the depth and stencil tests run before a pixel program that writes no memory
 /// (`Spec::early_ok`): it exports no depth, stencil or coverage (`DB_SHADER_CONTROL` bits 0 to 2 and 7 to 8), and it
 /// cannot kill (`KILL_ENABLE` clear, no `ALPHA_TO_MASK_ENABLE`) or the draw writes neither depth nor stencil.
@@ -2590,6 +2838,42 @@ const _: NumClass = NumClass::Float;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plain decode makes the stage without the LOD feedback, which is the stored fixed layout's: a spec with `lod_stats` set is translated
+    /// by the decode without it, so the old core's `LodStats` binding (`draw.rs` names it unsupported) is never reached from the native path;
+    /// a spec without it is unchanged.
+    #[test]
+    fn the_plain_decode_has_no_lod_binding() {
+        use translate::BindingKind;
+        // `image_sample v[4:7], v[0:1], s[0:7], s[8:11] dmask 0xf dim 2D; s_endpgm`: counted by the old core's form, not by the plain decode.
+        let op = rdna::tables::MIMG.iter().find(|(_, x)| x.split('/').next() == Some("image_sample")).unwrap().0 as u32;
+        let code = rdna::decode_program(&[(0x3C << 26) | (op << 18) | (0xF << 8) | (1 << 3), 4 << 8 | 2 << 21, 0xBF81_0000]).unwrap();
+        let plan = rdna::analysis::analyze(&code, 24, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let mut spec = common_spec_of(&DeviceFacts::default(), StageKind::Fragment);
+        spec.user_sgprs = 24;
+        spec.resources = plan
+            .resources
+            .iter()
+            .map(|r| match r.kind {
+                rdna::analysis::ResKind::Image => translate::ResSpec::Image { dim: translate::ImageDim::D2, class: translate::NumClass::Float, depth: false },
+                rdna::analysis::ResKind::Sampler => translate::ResSpec::Sampler,
+                _ => translate::ResSpec::Buffer { format: 0, dst_sel: 0 },
+            })
+            .collect();
+        assert_eq!(plain_spec(&spec), spec, "no feedback asked: the spec is as it was");
+        let has = |s: &Spec| translate::translate(&code, &plan, s).map(|o| o.bindings.iter().any(|b| matches!(b.kind, BindingKind::LodStats)));
+        assert_eq!(has(&spec), Ok(false));
+        let mut counted = spec.clone();
+        counted.lod_stats = true;
+        counted.lod_lean = true;
+        let plain = plain_spec(&counted);
+        assert!(!plain.lod_stats && !plain.lod_lean);
+        assert_eq!(plain, spec, "nothing else of the spec changes");
+        assert_eq!(has(&plain), Ok(false));
+        // (The spec as given, with the feedback, is the old core's form: it has the binding, which is why the decode never translates it.)
+        assert_eq!(has(&counted), Ok(true));
+    }
 
     /// The rings a draw binds an arena run for are those of the stored translation (`store_form_bindless`): the fixed layout, which the decode
     /// never says itself (`Spec::bindless` false), and never a batched stage. A global pointer needs the ring when the analysis proves no
@@ -2712,6 +2996,28 @@ mod tests {
         assert_eq!(NativeStages::unregistered_words(&arena, 0), Err(cs_refusal::PGM_UNREGISTERED));
     }
 
+    #[test]
+    fn pops_stagedecode_extents_distinguish_ordered_end_from_a_literal() {
+        let literal = 0xbe80_03ff; // s_mov_b32 s0, literal
+        let end = 0xbf9e_0000;
+        let arena = Words(vec![literal, end, NOP, end, NOP]);
+        assert_eq!(NativeStages::unregistered_words(&arena, 0), Ok(vec![literal, end, NOP, end]));
+        assert_eq!(program_extent(&arena.0), Ok(4));
+        let closed = [BRANCH_PLUS_1, END_PGM, NOP, end, NOP];
+        assert_eq!(program_extent(&closed), Ok(4));
+        let bad_target = [BRANCH_PLUS_1, literal, end, end];
+        assert!(NativeStages::unregistered_words(&Words(bad_target.to_vec()), 0).is_err());
+    }
+
+    #[test]
+    fn pops_stagedecode_refusal_keeps_both_names() {
+        for name in [translate::pops::COLLISION_STATE, translate::pops::WAIT_SEQUENCE, translate::pops::INPUT_UNAVAILABLE] {
+            let r = pops_translation_refusal(name).unwrap();
+            assert_eq!((r.name, r.detail, r.addr), (name, name, None));
+        }
+        assert!(pops_translation_refusal("another translation error").is_none());
+    }
+
     /// The draw lane's stage decode reads no process memory and calls none of the old core's preparation.
     /// A recorded spec with write-back marks (an old-core capture's) is made mark-free by the one form: the store's translations
     /// of a written buffer never refuse it as `layout_fixed_unsupported:marks`.
@@ -2727,10 +3033,168 @@ mod tests {
         spec.marks_part = true;
         spec.marks_held = true;
         assert!(spec.has_marks());
-        one_form_recorded_spec(&[0xbf81_0000], &mut spec, true).unwrap();
+        one_form_recorded_spec(&[0xbf81_0000], &mut spec, true, &crate::gpu::offer_modes::Modes::NONE, None).unwrap();
         assert!(!spec.has_marks());
         // And the bindless refusal that followed from them is gone: a spec as clear_marks leaves it has none.
         assert!(!common_spec_of(&DeviceFacts::default(), StageKind::Fragment).has_marks());
+    }
+
+    /// Instructions of a program that samples with an explicit-LOD form (`image_sample_l`, `image_sample_lz`) and stores the result: a form the
+    /// LOD feedback counts in every stage kind.
+    fn lod_sampling_insts(form: &str) -> Vec<rdna::Inst> {
+        let op = rdna::tables::MIMG.iter().find(|(_, n)| n.split('/').next() == Some(form)).unwrap().0 as u32;
+        rdna::decode_program(&[(0x3C << 26) | (op << 18) | (0xF << 8) | (1 << 3), 4 << 8 | 2 << 21, 0xBF81_0000]).unwrap()
+    }
+
+    /// The modes of a made-up device report, a made-up change of it applied first.
+    fn modes_of(change: &dyn Fn(&mut crate::gpu::offer::Report)) -> crate::gpu::offer_modes::Modes {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report = Report::everything();
+        change(&mut report);
+        crate::gpu::offer_modes::modes(&Offer::from_report(report), &crate::gpu::spirv_code::FloatFacts::NONE)
+    }
+
+    /// Row fl3lodcs3 (the draw stages' LOD feedback): a stage is translated with the feedback only where the modes' offer, which is made from a
+    /// device report, offers its stage kind, in the fixed layout, for code with a handled sampling form. Two made-up reports (everything, nothing)
+    /// and each fact the offer rests on taken away from the first give the matching answer for every stage kind; the modes of no device (the default,
+    /// what a test process without a device holds) keep the translation the stage always had (feedback off); another form, a stage that does not
+    /// sample and a stage not of the fixed layout never get it, on any report.
+    #[test]
+    fn the_draw_stages_lod_feedback_follows_the_offer_of_the_modes_alone() {
+        use crate::gpu::offer::Report;
+        use ash::vk::{ShaderStageFlags as S, SubgroupFeatureFlags as F};
+        let kinds = [StageKind::Vertex, StageKind::Fragment, StageKind::Compute];
+        let all = modes_of(&|_| {});
+        let none = modes_of(&|r| *r = Report::nothing());
+        for form in ["image_sample_l", "image_sample_lz"] {
+            let code = lod_sampling_insts(form);
+            for kind in kinds {
+                assert!(lod_stats_under(&all, true, &code, kind), "{form} {kind:?}: offered");
+                assert!(!lod_stats_under(&none, true, &code, kind), "{form} {kind:?}: not offered");
+                assert!(!lod_stats_under(&crate::gpu::offer_modes::Modes::NONE, true, &code, kind), "{form} {kind:?}: no device");
+                assert!(!lod_stats_under(&all, false, &code, kind), "{form} {kind:?}: not the fixed layout");
+                assert!(!lod_stats_under(&all, true, &rdna::decode_program(&[0xBF81_0000]).unwrap(), kind), "{form} {kind:?}: no sample");
+            }
+        }
+        // Each fact the offer rests on, taken away from the report that offers everything, takes the stage kinds it decides and no other.
+        let take = |f: &dyn Fn(&mut Report)| {
+            let m = modes_of(f);
+            let code = lod_sampling_insts("image_sample_l");
+            kinds.map(|k| lod_stats_under(&m, true, &code, k))
+        };
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !F::BALLOT), [false; 3]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !F::ARITHMETIC), [false; 3]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !F::BASIC), [false; 3]);
+        assert_eq!(take(&|r| r.features.shader_int64 = false), [false; 3]);
+        assert_eq!(take(&|r| r.features.buffer_device_address = false), [false; 3]);
+        assert_eq!(take(&|r| r.features.vertex_pipeline_stores_and_atomics = false), [false, true, true]);
+        assert_eq!(take(&|r| r.features.fragment_stores_and_atomics = false), [true, false, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !S::VERTEX), [false, true, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !S::FRAGMENT), [true, false, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !S::COMPUTE), [true, true, false]);
+        assert_eq!(take(&|_| {}), [true; 3]);
+        // The decision is the one of the offer the modes hold: for every offer of the three stage kinds the answer is that bit.
+        let code = lod_sampling_insts("image_sample_lz");
+        for bits in 0..8u32 {
+            let lod = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+            let m = crate::gpu::offer_modes::Modes { lod, ..all };
+            assert_eq!(kinds.map(|k| lod_stats_under(&m, true, &code, k)), lod, "{bits}");
+        }
+        // Every sample form the feedback has a rule for (`lodfeed::lod_use`: a gradient, a compare, a gather) is translated with it where the offer
+        // is made; a form that reads no texel (`image_get_lod`) is no feedback on any report.
+        for form in ["image_sample_d", "image_sample_c", "image_gather4"] {
+            let counted = lod_sampling_insts(form);
+            assert!(lod_stats_under(&all, true, &counted, StageKind::Fragment), "{form}");
+            assert!(!lod_stats_under(&none, true, &counted, StageKind::Fragment), "{form}: not offered");
+        }
+        let reads_no_texel = lod_sampling_insts("image_get_lod");
+        for kind in kinds {
+            assert!(!lod_stats_under(&all, true, &reads_no_texel, kind), "image_get_lod {kind:?}");
+        }
+    }
+
+    /// Row fl3lodcs3 (the store tool and the stage decode agree): `DeviceFacts` carries no LOD offer, and no LOD decision of the decode reads the
+    /// process's device (its Vulkan context, a device report, `DeviceFacts::of_device`): the stage decode takes the offer from
+    /// `offer_modes::current()` and the store tool from the modes it is given, both through `lod_stats_under`.
+    #[test]
+    fn no_lod_decision_of_the_stage_decode_reads_the_process_device() {
+        let production = include_str!("stagedecode.rs").split("mod tests {").next().unwrap().to_string();
+        let code: String = production.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        for needle in [["device", ".lod"], ["of_device()", ".lod"], ["lod: super::lodfeed", "::device_offer"], ["device_", "report"]] {
+            let n = needle.concat();
+            assert!(!code.contains(&n), "the stage decode uses {n}");
+        }
+        assert_eq!(code.matches("lod_stats_under(").count(), 3, "the definition and the two calls (stage decode, one form of a recorded spec)");
+        assert!(code.contains("lod_stats_under(crate::gpu::offer_modes::current(), ring, &code.insts, spec.stage)"), "the stage decode");
+        assert!(code.contains("lod_stats_under(modes, ring, &insts, spec.stage)"), "the store tool's form");
+        let facts = code.split("pub struct DeviceFacts {").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(!facts.contains("lod"), "DeviceFacts has no LOD offer: {facts}");
+    }
+
+    /// A vertex program that exports POS0 and then `targets`, all four channels.
+    fn vertex_exporting(targets: &[u32]) -> (Vec<u32>, Vec<rdna::Inst>) {
+        let mut words = Vec::new();
+        for t in [12u32].iter().chain(targets) {
+            words.extend([0xF800_0000 | (t << 4) | 0xF | (1 << 11), 0x0302_0100]);
+        }
+        words.push(0xBF81_0000);
+        let insts = rdna::decode_program(&words).unwrap();
+        (words, insts)
+    }
+
+    /// The layout of the vertex stage's position exports is asked of the device by the name of what is missing, whatever the device (a
+    /// made-up report included), and a program with no export after POS0 asks nothing and has no layout.
+    #[test]
+    fn the_vertex_stage_layout_is_asked_of_the_device_by_name() {
+        use rdna::translate::posexport::{refusal as pr, Offer, MASK};
+        let (_, layer) = vertex_exporting(&[13]);
+        let (_, none) = vertex_exporting(&[]);
+        let full = Offer { clip_distance: true, cull_distance: true, output_layer: true, output_viewport_index: true, viewport_index_layer_ext: true, multi_viewport: true, max_clip: 8, max_cull: 8, max_combined: 8, max_viewports: 16, max_framebuffer_layers: 256 };
+        let dev = |vs_out| DeviceFacts { vs_out, ..DeviceFacts::default() };
+        let name = |r: Result<Option<u32>, Refuse>| r.err().map(|e| e.detail);
+        let (misc_layer, clip0, cull0) = (1u32 << 21 | 1 << 18, 1u32 << 22 | 1, 1u32 << 22 | 1 << 8);
+        // A layer export with the feature off, on a made-up device that reports nothing and on one that lacks one piece each.
+        assert_eq!(name(vs_out_spec(&layer, misc_layer, &DeviceFacts::default())), Some(pr::DEVICE_LAYER));
+        assert_eq!(name(vs_out_spec(&layer, misc_layer, &dev(Offer { output_layer: false, ..full }))), Some(pr::DEVICE_LAYER));
+        assert_eq!(name(vs_out_spec(&layer, misc_layer, &dev(Offer { viewport_index_layer_ext: false, ..full }))), Some(pr::DEVICE_VIEWPORT_LAYER_EXT));
+        assert_eq!(name(vs_out_spec(&layer, 1 << 21 | 1 << 19, &dev(Offer { output_viewport_index: false, ..full }))), Some(pr::DEVICE_VIEWPORT));
+        assert_eq!(name(vs_out_spec(&layer, clip0, &dev(Offer { clip_distance: false, ..full }))), Some(pr::DEVICE_CLIP));
+        assert_eq!(name(vs_out_spec(&layer, cull0, &dev(Offer { cull_distance: false, ..full }))), Some(pr::DEVICE_CULL));
+        // The device's limits count the two Z planes the stage always has.
+        assert_eq!(name(vs_out_spec(&layer, clip0, &dev(Offer { max_clip: 2, ..full }))), Some(pr::DEVICE_MAX_CLIP));
+        assert_eq!(vs_out_spec(&layer, clip0, &dev(Offer { max_clip: 3, ..full })).unwrap(), Some(clip0));
+        // A device that offers everything takes the layout (under the mask); an enabled distance with no vector is the layout's refusal.
+        assert_eq!(vs_out_spec(&layer, misc_layer | 0xFF00_0000, &dev(full)).unwrap(), Some(misc_layer));
+        assert_eq!(MASK & misc_layer, misc_layer);
+        assert_eq!(name(vs_out_spec(&layer, 1, &dev(full))), Some(pr::DISTANCE_VECTOR_OFF));
+        // Must change nothing: no export after POS0, no layout, whatever the register holds and whatever the device is.
+        for word in [0, misc_layer, clip0, 0xFFFF_FFFF] {
+            assert_eq!(vs_out_spec(&none, word, &DeviceFacts::default()).unwrap(), None, "{word:#x}");
+            assert_eq!(vs_out_spec(&none, word, &dev(full)).unwrap(), None, "{word:#x}");
+        }
+    }
+
+    /// The store tool's canonical spec of a vertex stage has the layout its header recorded, and a header that records none cannot state
+    /// it for a program that exports after POS0.
+    #[test]
+    fn a_recorded_vertex_stage_takes_its_layout_from_the_header() {
+        // The recorded form checks the process's Vulkan offer. Use a child without a device.
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::a_recorded_vertex_stage_takes_its_layout_from_the_header")) {
+            return;
+        }
+        let (words, _) = vertex_exporting(&[13]);
+        let mut spec = common_spec_of(&DeviceFacts::default(), StageKind::Vertex);
+        assert_eq!(one_form_recorded_spec(&words, &mut spec, true, &crate::gpu::offer_modes::Modes::NONE, None), Err("vs_out_layout_unrecorded".to_string()));
+        // A recorded layout reaches the device check (this process has no device: the layer is refused by name).
+        let mut spec = common_spec_of(&DeviceFacts::default(), StageKind::Vertex);
+        assert_eq!(one_form_recorded_spec(&words, &mut spec, true, &crate::gpu::offer_modes::Modes::NONE, Some(1 << 21 | 1 << 18)), Err(rdna::translate::posexport::refusal::DEVICE_LAYER.to_string()));
+        // No export after POS0: no layout needed, none made, the spec as it was.
+        let (words, _) = vertex_exporting(&[]);
+        let (mut a, mut b) = (common_spec_of(&DeviceFacts::default(), StageKind::Vertex), common_spec_of(&DeviceFacts::default(), StageKind::Vertex));
+        one_form_recorded_spec(&words, &mut a, true, &crate::gpu::offer_modes::Modes::NONE, None).unwrap();
+        one_form_recorded_spec(&words, &mut b, true, &crate::gpu::offer_modes::Modes::NONE, Some(0xFFFF_FFFF)).unwrap();
+        assert_eq!((a.vs_out, b.vs_out), (None, None));
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -2870,6 +3334,43 @@ mod tests {
         regs.sh[GS_USER_DATA as usize] = table as u32;
         regs.sh[GS_USER_DATA as usize + 1] = (table >> 32) as u32;
         regs
+    }
+
+    #[test]
+    fn covpairs_stage_preparation_caches_exports_only_in_strict_replay() {
+        use super::super::issue::seam::{LiveBook, UnrunBook};
+
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let (arena, registry) = (Mem::new(true), Arc::new(registered()));
+        let fragment = PROGRAM + 0x100;
+        // v_mov_b32 v0, 0; exp mrt0 v0, v0, v0, v0 done; s_endpgm (RDNA 2 ISA §11.1).
+        arena.put(fragment, &[0x7e00_0280, 0xf800_080f, 0, END_PGM]);
+        let mut regs = draw_regs(TABLE);
+        regs.sh[PS_PGM_LO as usize] = (fragment >> 8) as u32;
+        regs.ctx[((SPI_SHADER_COL_FORMAT - 0x28000) / 4) as usize] = 9; // 32_ABGR
+        let mem = StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None };
+        let mut stages = lane(&registry);
+        let live = stages.prepare(&regs, &mem).unwrap_or_else(|e| panic!("{e}: {:?}", stages.last_error));
+        let live_pixel = live.pixel.unwrap();
+        assert!(matches!(live.vertex.cover, StageCover::Deferred));
+        assert!(matches!(live_pixel.cover, StageCover::Deferred));
+        assert!(stages.replay_cover.is_none());
+
+        let live_book = LiveBook::default();
+        let mut book = Unrun::default();
+        assert!(UnrunBook::live().strict_replay().is_none());
+        assert!(UnrunBook::live_call(&live_book, &mut book).strict_replay().is_none());
+        book.run_all = true;
+        assert!(UnrunBook::replay(&mut book).strict_replay().is_none());
+        book.run_all = false;
+        let strict = UnrunBook::replay(&mut book).strict_replay().unwrap();
+        let replay = stages.prepare_strict(&regs, &mem, strict).unwrap();
+        let pixel = replay.pixel.unwrap();
+        assert_eq!(pixel.code_hash, live_pixel.code_hash);
+        assert!(matches!(pixel.cover, StageCover::Pixel(Ok(p)) if p.covers_color(0, 9, 15, 15) && !p.covers_color(1, 9, 15, 15)));
+        let cache = stages.replay_cover.as_ref().unwrap();
+        assert_eq!((cache.vertex.len(), cache.pixel.len()), (1, 1));
+        assert!(matches!(stages.prepare(&regs, &mem).unwrap().pixel.unwrap().cover, StageCover::Deferred));
     }
 
     fn decode(lane: &mut NativeStages, mem: &Mem, regs: &Regs) -> Result<NativeStage, &'static str> {
@@ -3273,12 +3774,220 @@ mod tests {
         regs.sh[compute::REG_RSRC2 as usize] = 17 << 1;
         assert_eq!(lane.dispatch_stage(&regs, &mem).err().map(|e| e.detail), Some("dispatch_user_sgprs"));
     }
+
+    /// The registers of a draw's stencil state: DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCIL_INFO and DB_DEPTH_VIEW.
+    fn stencil_regs(shader_control: u32, depth_control: u32, stencil_control: u32, stencil_info: u32, depth_view: u32) -> Regs {
+        // The values every saved command stream sends for the stage interface (the raster state and stage tables' `Only` values), then the
+        // registers the decision under test reads.
+        let mut regs = iface_baseline();
+        for (a, v) in [(0x2880C, shader_control), (0x28800, depth_control), (0x2842C, stencil_control), (0x28044, stencil_info), (0x28008, depth_view)] {
+            regs.ctx[((a - 0x28000) / 4) as usize] = v;
+        }
+        regs
+    }
+
+    /// The modes of a made-up device report that does or does not offer VK_EXT_shader_stencil_export (the rest as the report gives it).
+    fn modes_offering(stencil_export: bool) -> crate::gpu::offer_modes::Modes {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report = Report::everything();
+        if !stencil_export {
+            report.extensions.remove("VK_EXT_shader_stencil_export");
+        }
+        let float = crate::gpu::spirv_code::FloatFacts::NONE;
+        crate::gpu::offer_modes::modes(&Offer::from_report(report), &float)
+    }
+
+    /// The draw states the old rule tried: stencil test off, no plane, a compare that reads the reference, ALWAYS with every operation KEEP,
+    /// with an operation REPLACE (either face), and a read-only stencil view.
+    fn stencil_states() -> Vec<(u32, u32, u32, u32)> {
+        const PLANE: u32 = 1;
+        const ENABLE: u32 = 1;
+        const ALWAYS: u32 = ENABLE | 1 << 7 | 7 << 8 | 7 << 20;
+        const EQUAL: u32 = ENABLE | 1 << 7 | 2 << 8 | 7 << 20;
+        const REPLACE_TEST: u32 = 3 << 4;
+        const STENCIL_READ_ONLY: u32 = 1 << 25;
+        vec![
+            (0, 0, PLANE, 0),
+            (2 | 4, 0x321, PLANE, 0),
+            (EQUAL, 0, 0, 0),
+            (EQUAL, 0, PLANE, 0),
+            (ENABLE, 0, PLANE, 0),
+            (ALWAYS, 0, PLANE, 0),
+            (ALWAYS, REPLACE_TEST, PLANE, 0),
+            (ALWAYS, REPLACE_TEST << 12, PLANE, 0),
+            (ENABLE | 7 << 8 | 7 << 20, 0, PLANE, 0),
+            (ALWAYS, REPLACE_TEST, PLANE, STENCIL_READ_ONLY),
+            (EQUAL, REPLACE_TEST, PLANE, STENCIL_READ_ONLY),
+        ]
+    }
+
+    /// The stencil export is kept or dropped by the device's offer alone: where the registers say the program exports a stencil value
+    /// (bit 1, bit 2 or both of DB_SHADER_CONTROL) the spec drops it on a device that does not offer it and keeps it on one that does, in
+    /// every draw state alike (the state that used to decide it no longer does); a program with no export has the same spec, words and
+    /// hash on both devices and in every state. Every value of the two bits and of the bits around them.
+    #[test]
+    fn the_stencil_export_is_kept_or_dropped_by_the_device_offer_not_the_draw() {
+        let stages = NativeStages::with_device(false, DeviceFacts::default());
+        let (offered, withheld) = (modes_offering(true), modes_offering(false));
+        let hash = |s: &Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        for dsc in [2u32, 4, 6, 2 | 1, 4 | 1 << 6, 6 | 1 | 1 << 6 | 1 << 12, 2 | 1 << 12, 6 | 1 << 12] {
+            let mut first: Option<(Spec, Spec)> = None;
+            for (dctl, sctl, info, view) in stencil_states() {
+                let regs = stencil_regs(dsc, dctl, sctl, info, view);
+                let (kept, dropped) = (stages.pixel_spec_with(&regs, &offered).unwrap(), stages.pixel_spec_with(&regs, &withheld).unwrap());
+                assert!(!kept.stencil_dropped && dropped.stencil_dropped, "dsc {dsc:#x} dctl {dctl:#x} sctl {sctl:#x} info {info} view {view:#x}");
+                // Only the bit differs, so the words and the hash differ on the device that drops it, and the early-test fields are the registers'.
+                let (mut a, b) = (kept.clone(), dropped.clone());
+                a.stencil_dropped = true;
+                assert_eq!(a, b);
+                assert_ne!((kept.to_words(), hash(&kept)), (dropped.to_words(), hash(&dropped)));
+                assert_eq!(kept.early_tests, dsc & (1 << 12) != 0);
+                assert_eq!(dropped.early_tests, kept.early_tests);
+                // One spec per device whatever the draw states.
+                match &first {
+                    None => first = Some((kept, dropped)),
+                    Some((k, d)) => assert_eq!((&kept.to_words(), &dropped.to_words()), (&k.to_words(), &d.to_words()), "dsc {dsc:#x}: the draw state changed the spec"),
+                }
+            }
+        }
+        // No stencil export in the registers (bits 1 and 2 clear: nothing, depth only, mask and kill bits): the same spec on both devices
+        // and in every state, with the words and hash it always had.
+        for dsc in [0u32, 1, 1 << 6, 1 << 7 | 1 << 8, 1 << 12, 0x10, 0x50, 0x810, 0x1410, 0x0600] {
+            let mut first: Option<Spec> = None;
+            for (dctl, sctl, info, view) in stencil_states() {
+                let regs = stencil_regs(dsc, dctl, sctl, info, view);
+                let (mut kept, mut dropped) = (stages.pixel_spec_with(&regs, &offered).unwrap(), stages.pixel_spec_with(&regs, &withheld).unwrap());
+                assert!(!kept.stencil_dropped && !dropped.stencil_dropped, "dsc {dsc:#x}");
+                // (`early_ok` is the draw's own state: whether it writes depth or stencil. It is what it was and is not the decision under test.)
+                (kept.early_ok, dropped.early_ok) = (false, false);
+                assert_eq!((&kept, kept.to_words(), hash(&kept)), (&dropped, dropped.to_words(), hash(&dropped)));
+                match &first {
+                    None => first = Some(kept),
+                    Some(k) => assert_eq!((&kept, kept.to_words(), hash(&kept)), (k, k.to_words(), hash(k)), "dsc {dsc:#x}"),
+                }
+            }
+        }
+        // No device (the modes of no device): nothing is dropped, the program is translated as it writes it.
+        let none = stages.pixel_spec_with(&stencil_regs(6, 0, 0, 1, 0), &crate::gpu::offer_modes::Modes::NONE).unwrap();
+        assert!(!none.stencil_dropped);
+    }
+
+    /// The module form per device, from the live decode: a program with a Z export of depth, stencil and mask has the export in its module
+    /// on a made-up device that offers VK_EXT_shader_stencil_export and none on one that does not, the same module for every draw state;
+    /// the device that does not offer it never refuses the module for the capability (it declares none), and the module with the export is
+    /// the one it refuses by name; a program with no stencil export is the same module on both devices. (The draw that consumes the exported
+    /// reference is refused by `targets::decode`, tested there.)
+    #[test]
+    fn a_program_has_one_module_per_device() {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report_without = Report::everything();
+        report_without.extensions.remove("VK_EXT_shader_stencil_export");
+        let (offer_without, offer_with) = (Offer::from_report(report_without), Offer::from_report(Report::everything()));
+        let (offered, withheld) = (modes_offering(true), modes_offering(false));
+        let stages = NativeStages::with_device(false, DeviceFacts::default());
+        let module = |words: &[u32], regs: &Regs, modes: &crate::gpu::offer_modes::Modes| {
+            let code = rdna::decode_program(words).unwrap();
+            let plan = rdna::analysis::analyze(&code, 0, 0);
+            let spec = stages.pixel_spec_with(regs, modes).unwrap();
+            translate::translate(&code, &plan, &spec).unwrap().spirv
+        };
+        // A pixel program: one Z export of depth, stencil and mask (`export done vm target 8 en 0x7`), then s_endpgm.
+        let z_export = [0xF800_0000 | (8 << 4) | 0x7 | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        const PLANE: u32 = 1;
+        let mut forms: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
+        for (dctl, sctl, info, view) in stencil_states() {
+            let regs = stencil_regs(6, dctl, sctl, info, view);
+            let (kept, dropped) = (module(&z_export, &regs, &offered), module(&z_export, &regs, &withheld));
+            assert_ne!(kept, dropped);
+            // The device that offers the extension takes the module with the export; the one that does not takes the other: no refusal either way.
+            assert_eq!(offer_refusal(&offer_with, &kept), None);
+            assert_eq!(offer_refusal(&offer_without, &dropped), None);
+            // The module with the export is the one a device without the extension would refuse by name (so it is never made for it).
+            let refused = offer_refusal(&offer_without, &kept).expect("refused");
+            assert_eq!((refused.name, refused.detail, refused.addr), (refusal::STAGE_PREPARE_FAILED, "capability_not_offered(StencilExportEXT)", None));
+            forms.push((kept, dropped));
+        }
+        assert!(forms.windows(2).all(|w| w[0] == w[1]), "one module form per device, whatever the draw state");
+        // A program with no stencil export (depth and mask only): the same module on both devices and in every state.
+        let depth_mask = [0xF800_0000 | (8 << 4) | 0x5 | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let plain = module(&depth_mask, &stencil_regs(0, 0, 0, PLANE, 0), &offered);
+        for (dctl, sctl, info, view) in stencil_states() {
+            let regs = stencil_regs(0, dctl, sctl, info, view);
+            assert!(module(&depth_mask, &regs, &offered) == plain && module(&depth_mask, &regs, &withheld) == plain);
+        }
+        assert_eq!(offer_refusal(&offer_without, &plain), None);
+        // A module with no capability the device lacks is not refused, and the name text is one string for each pair.
+        let missing = crate::gpu::offer::Missing { name: crate::gpu::offer::Missing::CAPABILITY, what: "StencilExportEXT" };
+        assert!(std::ptr::eq(missing_detail(&missing), missing_detail(&missing)));
+        let sub = crate::gpu::offer::Missing { name: crate::gpu::offer::Missing::SUBGROUP_OPERATION, what: "GroupNonUniformBallot" };
+        assert_eq!(missing_detail(&sub), "subgroup_operation_not_offered(GroupNonUniformBallot)");
+    }
+
+    /// The test value export alone (DB_SHADER_CONTROL bit 1) in both Z export formats (plain with depth, stencil and mask; compressed with
+    /// stencil and mask): on a made-up device that offers VK_EXT_shader_stencil_export the module writes `FragStencilRefEXT` and the device takes
+    /// it, on one that does not the module has none; the op value export (bit 2) alone or with bit 1 gives the same spec words and module
+    /// (one module per program, the key changes only with the module), and a program with no Z export is the same module on both.
+    #[test]
+    fn the_test_value_export_alone_writes_the_stencil_reference_in_both_export_formats() {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report_without = Report::everything();
+        report_without.extensions.remove("VK_EXT_shader_stencil_export");
+        let (offer_without, offer_with) = (Offer::from_report(report_without), Offer::from_report(Report::everything()));
+        let (offered, withheld) = (modes_offering(true), modes_offering(false));
+        let stages = NativeStages::with_device(false, DeviceFacts::default());
+        // OpDecorate (71) BuiltIn (11) FragStencilRefEXT (5014).
+        let writes_ref = |spirv: &[u32]| {
+            let mut i = 5;
+            let mut found = false;
+            while i < spirv.len() {
+                let (n, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xFFFF);
+                found |= op == 71 && n >= 4 && spirv[i + 2] == 11 && spirv[i + 3] == 5014;
+                i += n.max(1);
+            }
+            found
+        };
+        let build = |words: &[u32], regs: &Regs, modes: &crate::gpu::offer_modes::Modes| {
+            let code = rdna::decode_program(words).unwrap();
+            let plan = rdna::analysis::analyze(&code, 0, 0);
+            let mut spec = stages.pixel_spec_with(regs, modes).unwrap();
+            // (`early_ok` is the draw's own state, whether it writes depth or stencil: not the decision under test.)
+            spec.early_ok = false;
+            (translate::translate(&code, &plan, &spec).unwrap().spirv, spec.to_words())
+        };
+        let plain = [0xF800_0000 | (8 << 4) | 0x7 | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let compressed = [0xF800_0000 | (8 << 4) | 0xF | (1 << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        for (name, words) in [("plain", &plain[..]), ("compressed", &compressed[..])] {
+            let (test_only, test_only_key) = build(words, &stencil_regs(2, 1 | 2 << 8, 0, 1, 0), &offered);
+            assert!(writes_ref(&test_only), "{name}: the module writes FragStencilRefEXT");
+            assert_eq!(offer_refusal(&offer_with, &test_only), None, "{name}");
+            // The device without the extension would refuse that module by name; its own module has no export and is not refused.
+            assert!(offer_refusal(&offer_without, &test_only).is_some(), "{name}");
+            let (dropped, dropped_key) = build(words, &stencil_regs(2, 1 | 2 << 8, 0, 1, 0), &withheld);
+            assert!(!writes_ref(&dropped) && offer_refusal(&offer_without, &dropped).is_none(), "{name}");
+            assert_ne!(test_only_key, dropped_key);
+            // The module and the key are the program's: the same with the op value bit alone or with it, in every state of the draw.
+            for dsc in [2u32, 4, 6] {
+                for (dctl, sctl, info, view) in stencil_states() {
+                    let regs = stencil_regs(dsc, dctl, sctl, info, view);
+                    let (m, k) = build(words, &regs, &offered);
+                    assert!(writes_ref(&m), "{name} dsc {dsc:#x}");
+                    assert_eq!((&m, &k), (&test_only, &test_only_key), "{name} dsc {dsc:#x}");
+                    let (d, _) = build(words, &regs, &withheld);
+                    assert!(!writes_ref(&d), "{name} dsc {dsc:#x}");
+                }
+            }
+        }
+    }
 }
 
 /// The registers of a draw that sends the values every saved command stream sends for the stage interface: each `Only` field at its
 /// first value, every `Any` and `Gated` field zero, no pixel interpolants.
 #[cfg(test)]
-fn iface_baseline() -> Regs {
+pub(crate) fn iface_baseline() -> Regs {
     let mut regs = Regs::new();
     for f in FIELDS {
         if let Rule::Only(v) = f.rule {
@@ -3381,6 +4090,7 @@ mod r8_tests {
     /// the field takes the value, refuses with the field's name otherwise, and a taken value changes nothing else of the spec.
     #[test]
     fn r8_pixel_stage_interface_context_rows_take_or_refuse_every_value() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lane = lane();
         let base = iface_baseline();
         let mut regs = base.clone();
@@ -3447,6 +4157,7 @@ mod r8_tests {
     /// and the values that source defines (`def`); each taken value is one of them, and a value outside `def` is refused by the field's name.
     #[test]
     fn r8_every_taken_value_is_defined_by_the_fields_source() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut fmtr = Vec::new();
         for f in FIELDS {
             assert!(f.src.len() > 40, "{}: a source", f.row);
@@ -3487,12 +4198,27 @@ mod r8_tests {
             let all = matches!(f.rule, Rule::Any) || matches!(f.rule, Rule::Only(v) if v.len() == 1 << f.w);
             assert!(all, "{row}: every value taken");
         }
+        // The `Counted` rows (cgshdwavefields) take every value of the field, so the source defines none of them as a refusal: no refusal name,
+        // every value of the field is `Def::All`, the source names ISA 3.12 or the field's own sibling rows, and each has a census name.
+        let mut counted: Vec<&str> = FIELDS.iter().filter(|f| matches!(f.rule, Rule::Counted)).map(|f| f.row).collect();
+        let mut named: Vec<&str> = COUNTED_NAMES.iter().map(|(r, _)| *r).collect();
+        counted.sort_unstable();
+        named.sort_unstable();
+        assert_eq!(counted, named, "one census name per Counted row");
+        let union = |addr: u32, span: u32| FIELDS.iter().filter(|f| matches!(f.rule, Rule::Counted) && f.addr >= addr && f.addr < addr + span).fold(0u32, |m, f| m | ((((1u64 << f.w) - 1) as u32) << f.lo));
+        assert_eq!(union(SPI_PS_INPUT_CNTL_0, 128), PS_INPUT_CNTL_NO_EFFECT);
+        assert_eq!(union(SPI_PS_IN_CONTROL, 4), PS_IN_CONTROL_NO_EFFECT);
+        for f in FIELDS.iter().filter(|f| matches!(f.rule, Rule::Counted)) {
+            assert!(matches!(f.def, Def::All) && f.refusal.is_empty(), "{}: takes every value", f.row);
+            assert!(f.src.contains("ISA 3.12") || f.src == src::ATTR1_BLOCK, "{}: {}", f.row, f.src);
+        }
     }
 
     /// OFFSET (ctx-0300, 0313): 0 to 31 a parameter, 0x20 with no FLAT_SHADE a DEFAULT_VAL constant (all four values), and every passthrough
     /// form refused: OFFSET 0x21 to 0x3F, and OFFSET 0x20 with FLAT_SHADE (RADV 23.1.0 `offset_to_ps_input`: the explicit form of parameter 0).
     #[test]
     fn r8_offset_0x20_with_flat_shade_is_the_passthrough_form_and_is_refused() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lane = lane();
         let mut base = iface_baseline();
         let at = ((SPI_PS_IN_CONTROL - 0x28000) / 4) as usize;
@@ -3536,10 +4262,77 @@ mod r8_tests {
         *slot = *slot & !(1 << lo) | (x & 1) << lo;
     }
 
+    /// The words of a draw of `1 << l` samples on top of the baseline: RADV's multisample state, with the layout and enable words `addr` and, for a
+    /// per-sample draw, PS_ITER_SAMPLES l (DB_EQAA bits 6:4 and PS_ITER_SAMPLE) and POS_FLOAT_LOCATION `pos`.
+    fn sample_draw(l: u32, per_sample: bool, pos: u32, addr: u32) -> Regs {
+        let mut regs = iface_baseline();
+        if l > 0 {
+            super::super::msaa::radv_words(&mut regs, l);
+        }
+        let set = |regs: &mut Regs, a: u32, v: u32| regs.ctx[((a - 0x28000) / 4) as usize] = v;
+        if per_sample {
+            let eqaa = regs.ctx[((0x28804 - 0x28000) / 4) as usize];
+            set(&mut regs, 0x28804, eqaa & !(7 << 4) | l << 4);
+            let m1 = regs.ctx[((0x28A4C - 0x28000) / 4) as usize];
+            set(&mut regs, 0x28A4C, m1 | 1 << 16);
+        }
+        let baryc = regs.ctx[((0x286E0 - 0x28000) / 4) as usize];
+        set(&mut regs, 0x286E0, baryc & !(3 << 16) | pos << 16);
+        let prev = regs.ctx[((0x286D0 - 0x28000) / 4) as usize];
+        set(&mut regs, 0x286D0, prev | addr);
+        let ena = regs.ctx[((0x286CC - 0x28000) / 4) as usize];
+        set(&mut regs, 0x286CC, ena | addr);
+        regs
+    }
+
+    /// Where the change matters: how the pixel stage meets the samples. A one-sample draw keeps every pin (POS_FLOAT_LOCATION 2 and ANCILLARY are
+    /// refused as before); a multisampled draw that reads no coverage is the one-sample draw's stage; SAMPLE_COVERAGE gives `Multi`; a per-sample draw
+    /// (PS_ITER_SAMPLES = the count, 2 to 16 samples) takes POS_FLOAT_LOCATION 2 and ANCILLARY and gives `PerSample`, and refuses 0, 1 or 3 there and the
+    /// coverage VGPR by name.
+    #[test]
+    fn the_pixel_stage_meets_the_samples_by_the_draws_multisample_state() {
+        use rdna::translate::SampleMode;
+        let lane = lane();
+        let anc = 1u32 << 13;
+        let cov = 1u32 << 14;
+        // Must change nothing: a one-sample draw, and a stale per-sample word with one sample (not read).
+        let one = pixel(&lane, &sample_draw(0, false, 0, 0)).unwrap();
+        assert_eq!(one.sample_mode, SampleMode::Single);
+        assert_eq!(pixel(&lane, &sample_draw(0, false, 2, 0)).err(), Some("ps_baryc_cntl"));
+        assert_eq!(pixel(&lane, &sample_draw(0, false, 0, anc)).err(), Some("ps_input_addr_bit"));
+        let mut stale = sample_draw(0, false, 0, 0);
+        stale.ctx[((0x28804 - 0x28000) / 4) as usize] |= 3 << 4;
+        assert_eq!(pixel(&lane, &stale).unwrap(), one);
+        for l in 1..=4u32 {
+            // A multisampled draw with no coverage input: the same stage as the one-sample draw's, so the same key.
+            let plain = pixel(&lane, &sample_draw(l, false, 0, 0)).unwrap();
+            assert_eq!(plain, one, "{} samples", 1 << l);
+            assert_eq!(pixel(&lane, &sample_draw(l, false, 0, anc)).err(), Some("ps_input_addr_bit"));
+            assert_eq!(pixel(&lane, &sample_draw(l, false, 2, 0)).err(), Some("ps_baryc_cntl"));
+            // SAMPLE_COVERAGE: Multi, and nothing else of the spec changes.
+            let multi = pixel(&lane, &sample_draw(l, false, 0, cov)).unwrap();
+            assert_eq!(multi.sample_mode, SampleMode::Multi);
+            assert_eq!(Spec { sample_mode: SampleMode::Single, ps_input_addr: one.ps_input_addr, ..multi.clone() }, one);
+            // Per sample: with and without ANCILLARY.
+            for addr in [0, anc] {
+                let spec = pixel(&lane, &sample_draw(l, true, 2, addr)).unwrap_or_else(|e| panic!("{} samples, {addr:#x}: {e}", 1 << l));
+                assert_eq!(spec.sample_mode, SampleMode::PerSample);
+                assert_eq!(spec.ps_input_addr & anc, addr);
+            }
+            for pos in [0u32, 1, 3] {
+                assert_eq!(pixel(&lane, &sample_draw(l, true, pos, anc)).err(), Some("ps_per_sample_pos_float_location"), "{} samples pos {pos}", 1 << l);
+            }
+            assert_eq!(pixel(&lane, &sample_draw(l, true, 2, cov)).err(), Some("ps_per_sample_coverage"));
+            // Every other pinned bit of those two words stays pinned for a per-sample draw: ANCILLARY is free, PERSP_PULL_MODEL (bit 15) is not.
+            assert_eq!(pixel(&lane, &sample_draw(l, true, 2, 1 << 15)).err(), Some("ps_input_addr_bit"));
+        }
+    }
+
     /// An interpolant count above the 32 interpolant words there are was clamped to 32; it is refused now (ctx-0366 {33..63}), and
     /// a count of 32 reads the last word.
     #[test]
     fn r8_an_interpolant_count_above_32_is_refused_not_clamped() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lane = lane();
         let mut regs = iface_baseline();
         for n in 33..64 {
@@ -3585,6 +4378,7 @@ mod r8_tests {
     /// TRAP_PRESENT passes both values (sh-0027, sh-0126) and keeps its bit for the translator's `s_trap` refusal.
     #[test]
     fn r8_stage_resource_registers_take_or_refuse_every_value() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lane = lane();
         let base = iface_baseline();
         let want_ps = pixel(&lane, &base).unwrap();
@@ -3604,6 +4398,11 @@ mod r8_tests {
                         let spec = got.unwrap_or_else(|e| panic!("{note}: refused {e}"));
                         if f.row == "sh-0027" || f.row == "sh-0126" {
                             assert_eq!(spec.cs_rsrc2, x << 6, "{note}: the trap bit is kept");
+                            assert_eq!(Spec { cs_rsrc2: 0, ..spec }, Spec { cs_rsrc2: 0, ..want.clone() }, "{note}");
+                        } else if f.row == "sh-0023" || f.row == "sh-0024" {
+                            // The POPS collision loads (cgshdpopsxlate): both values taken, the bit kept in the pixel stage's spec (`RSRC2_PS_BITS`) for
+                            // the SGPRs the translator checks (`translate::ps_collision_sgprs`), nothing else of the spec changes.
+                            assert_eq!(spec.cs_rsrc2, x << f.lo, "{note}: the load bit is kept");
                             assert_eq!(Spec { cs_rsrc2: 0, ..spec }, Spec { cs_rsrc2: 0, ..want.clone() }, "{note}");
                         } else if matches!(f.rule, Rule::Vgprs) {
                             // VGPRS is the program's own allocation (Spec::vgprs, RDNA 2 ISA 3.6.1): a taken value sets it and nothing else.
@@ -3627,6 +4426,7 @@ mod r8_tests {
     /// is refused (`legacy_stage_enabled`) before any of them could matter.
     #[test]
     fn r8_legacy_stage_registers_are_not_read_and_the_stage_gate_refuses_their_use() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lane = lane();
         let base = iface_baseline();
         let want_ps = pixel(&lane, &base).unwrap();
@@ -3660,10 +4460,110 @@ mod r8_tests {
         assert!(vertex(&lane, &regs).is_ok());
     }
 
+    /// Rows ctx-0303, 0306, 0308 to 0310, 0316, 0317, 0319, 0320, 0368, sh-0009, sh-0107 (cgshdwavefields): every value of each `Counted` field
+    /// is taken, changes nothing of the spec, and is counted by its own name; the baseline (what the saves send) counts nothing; an interpolant
+    /// word past NUM_INTERP is not read and not counted.
+    #[test]
+    fn r8_counted_fields_take_every_value_and_are_counted_by_name() {
+        let lane = lane();
+        let base = iface_baseline();
+        assert_eq!(counted_nonzero(&base), Vec::<&str>::new(), "the saved registers count nothing");
+        let mut full = base.clone();
+        all_interpolants(&mut full);
+        let want_ps = pixel(&lane, &full).unwrap();
+        let want_vs = vertex(&lane, &full).unwrap();
+        let mut seen = 0;
+        for f in FIELDS.iter().filter(|f| matches!(f.rule, Rule::Counted)) {
+            let name = COUNTED_NAMES.iter().find(|(r, _)| *r == f.row).unwrap().1;
+            let ngg = f.addr >= 0xB100;
+            for k in insts(f) {
+                for x in probes(f.w) {
+                    let mut regs = full.clone();
+                    iface_write(&mut regs, f, k, x);
+                    let note = format!("{} instance {k} value {x}", f.row);
+                    if ngg {
+                        assert_eq!(vertex(&lane, &regs).unwrap(), want_vs, "{note}");
+                    } else {
+                        assert_eq!(pixel(&lane, &regs).unwrap(), want_ps, "{note}");
+                    }
+                    assert_eq!(counted_nonzero(&regs), if x == 0 { Vec::new() } else { vec![name] }, "{note}");
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 50, "{seen}");
+        // An interpolant word the decode does not read (past NUM_INTERP) is not counted, and still changes nothing.
+        let mut regs = base.clone();
+        let f = FIELDS.iter().find(|f| f.row == "ctx-0303").unwrap();
+        iface_write(&mut regs, f, 5, 1);
+        assert_eq!(counted_nonzero(&regs), Vec::<&str>::new());
+        assert_eq!(pixel(&lane, &regs).unwrap(), pixel(&lane, &base).unwrap());
+        // The same field in the first and in the second group of words (CNTL_0..19 and CNTL_20..31) is one name.
+        let mut regs = full.clone();
+        iface_write(&mut regs, f, 19, 1);
+        let g = FIELDS.iter().find(|f| f.row == "ctx-0316").unwrap();
+        iface_write(&mut regs, g, 11, 1);
+        assert_eq!(counted_nonzero(&regs), vec!["SPI_PS_INPUT_CNTL.ROTATE_PC_PTR"]);
+    }
+
+    /// The second-attribute block (DUP 18, USE_DEFAULT_ATTR1 20, DEFAULT_VAL_ATTR1 22:21, PT_SPRITE_TEX_ATTR1 23) is taken only while
+    /// FP16_INTERP_MODE (19) and ATTR1_VALID (25) are 0: with either set the word is refused by name, as ATTR0_VALID (24), CYL_WRAP (16:13) and
+    /// PT_SPRITE_TEX (17) still are. Where it must change nothing: the other refusals of the same registers.
+    #[test]
+    fn r8_the_attr1_block_is_inert_only_with_attr1_valid_and_fp16_clear_and_the_other_bits_still_refuse() {
+        let lane = lane();
+        let mut base = iface_baseline();
+        all_interpolants(&mut base);
+        let word = ((SPI_PS_INPUT_CNTL_0 - 0x28000) / 4) as usize;
+        let block = (1u32 << 18) | (1 << 20) | (3 << 21) | (1 << 23);
+        let mut regs = base.clone();
+        regs.ctx[word] = block;
+        assert_eq!(pixel(&lane, &regs).unwrap(), pixel(&lane, &base).unwrap());
+        assert_eq!(counted_nonzero(&regs), vec!["SPI_PS_INPUT_CNTL.DUP", "SPI_PS_INPUT_CNTL.USE_DEFAULT_ATTR1", "SPI_PS_INPUT_CNTL.DEFAULT_VAL_ATTR1", "SPI_PS_INPUT_CNTL.PT_SPRITE_TEX_ATTR1"]);
+        for guard in [1u32 << 19, 1 << 25, 1 << 24, 1 << 17, 1 << 13, 1 << 14, 1 << 15, 1 << 16, 0xF << 13] {
+            for with in [0, block] {
+                let mut regs = base.clone();
+                regs.ctx[word] = guard | with;
+                // CYL_WRAP (16:13) is the pixel stage's own input word rule (`PsWords`): refused `cyl_wrap_unoffered` where the device gives no
+                // per-vertex values; every other bit is refused as before.
+                let want = if guard & (0xF << 13) != 0 { translate::CYL_WRAP_UNOFFERED } else { "ps_input_control_bits" };
+                assert_eq!(pixel(&lane, &regs).err(), Some(want), "{guard:#x} with block {with:#x}");
+            }
+        }
+    }
+
+    /// The fields the round leaves refused keep their names: PRIV of both stages, the rest of SPI_PS_IN_CONTROL, and a draw that turns a legacy
+    /// stage on, whatever the counted fields hold.
+    #[test]
+    fn r8_priv_the_other_in_control_bits_and_a_legacy_stage_on_still_refuse_by_name() {
+        let lane = lane();
+        let mut base = iface_baseline();
+        all_interpolants(&mut base);
+        for row in ["ctx-0303", "ctx-0368", "sh-0009", "sh-0107"] {
+            let f = FIELDS.iter().find(|f| f.row == row).unwrap();
+            iface_write(&mut base, f, 0, 1);
+        }
+        assert!(pixel(&lane, &base).is_ok() && vertex(&lane, &base).is_ok());
+        for (row, name, ngg) in [("sh-0018", "ps_rsrc_bits", false), ("sh-0116", "ngg_rsrc_bits", true), ("ctx-0367", "ps_in_control_bits", false), ("ctx-0370", "ps_in_control_bits", false), ("sh-0013", "ps_rsrc_bits", false), ("sh-0111", "ngg_rsrc_bits", true)] {
+            let f = FIELDS.iter().find(|f| f.row == row).unwrap();
+            let mut regs = base.clone();
+            iface_write(&mut regs, f, 0, 1);
+            let got = if ngg { vertex(&lane, &regs) } else { pixel(&lane, &regs) };
+            assert_eq!(got.err(), Some(name), "{row}");
+        }
+        let at = ((VGT_SHADER_STAGES_EN - 0x28000) / 4) as usize;
+        for bit in 0..8 {
+            let mut regs = base.clone();
+            regs.ctx[at] |= 1 << bit;
+            assert_eq!(vertex(&lane, &regs).err(), Some(LEGACY_STAGE_ENABLED), "stage bit {bit}");
+        }
+    }
+
     /// Must change nothing: the values the seven saved frames write for these registers (every distinct value of the command-stream scan
     /// that is in force at a draw) are all taken, and the spec of the draw is the baseline's but for the fields the decode reads.
     #[test]
     fn r8_the_values_the_saves_write_are_taken() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lane = lane();
         let write = |regs: &mut Regs, addr: u32, v: u32| {
             if addr >= 0x28000 {
@@ -3748,6 +4648,45 @@ mod r8_tests {
                 }
             }
         }
+    }
+
+    /// Every field the decode takes only some values of (`Rule::Only`), on every register instance a production state holds a value of
+    /// (a console default, Mesa's clear-state value, AMD's reset value), holds a value the decode takes when the field's value is not 0. A
+    /// nonzero default that met a refusing field would refuse the first draw of a queue that never wrote the register (the SH defaults of the
+    /// draw stages: RSRC3 and RSRC4 of the PS, GS and HS, CHKSUM_HS, and the context defaults). A field that holds 0 is the state the file held
+    /// before the console defaults (every register 0): the fields whose rule takes only another value (the float mode and DX10 clamp of RSRC1,
+    /// FRONT_FACE_ALL_BITS, the console's zero RSRC words) are the ones the game writes with each program or pass, and a draw that does not is
+    /// refused by the field's own name, as it was.
+    #[test]
+    fn every_default_of_the_production_states_meets_the_stage_field_rules() {
+        let mut cleared = Regs::fresh();
+        cleared.clear_context();
+        let mut reset = Regs::fresh();
+        reset.clear_sh();
+        let mut bad = Vec::new();
+        let mut checked = 0;
+        for (state, regs) in [("fresh", Regs::fresh()), ("cleared", cleared), ("acb reset", reset)] {
+            for f in FIELDS {
+                let Rule::Only(values) = f.rule else { continue };
+                for k in 0..u32::from(f.inst) {
+                    let addr = f.addr + k * u32::from(f.stride);
+                    let (space, index) = match f.sp {
+                        Sp::Ctx => (crate::gpu::native_frame::regs::Space::Ctx, (addr - 0x28000) / 4),
+                        Sp::Sh => (crate::gpu::native_frame::regs::Space::Sh, (addr - 0xB000) / 4),
+                    };
+                    if !regs.proven(space, index) {
+                        continue;
+                    }
+                    checked += 1;
+                    let x = (regs.get(space, index) >> f.lo) & (((1u64 << f.w) - 1) as u32);
+                    if x != 0 && !values.contains(&x) {
+                        bad.push(format!("{state}: {} [{addr:#x}] bits {}..{} = {x:#x}, the decode takes {values:?}", f.row, f.lo, u32::from(f.lo) + u32::from(f.w) - 1));
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "{checked}");
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }
 

@@ -727,12 +727,27 @@ fn cpuw_pages(dir: &std::path::Path, frame: usize) -> Result<Option<Vec<u64>>, S
 /// The page the CPU-write kinds name (`save.rs` `PAGE`; `resolve_cpu` and `post_holes` print the page's base address).
 const SAVE_PAGE: u64 = 4096;
 
+/// The page kind a no-game player's carry between saved frames names when the native engine's own work wrote (or was booked to write)
+/// a page the game's CPU also wrote: the save cannot say which came last, so the page is not written and a read over it is refused.
+pub const CARRY_PAGE_GPU_WRITTEN: &str = "carry_page_gpu_written";
+/// The page kind the carry names when the saved bytes of a page changed between two frames and nothing the save lists (no CPU-written
+/// page) and nothing the engine did (no write noted or booked) explains the change: the page is not written.
+pub const CARRY_PAGE_CHANGED_UNLISTED: &str = "carry_page_changed_unlisted";
+
 /// The save hole kinds whose address is a 4 KiB page of memory: the CPU's writes the save could not prove
-/// (`cpu_take_failed` prints a take index, not an address: it stays out of this list and matches nothing real).
+/// (`cpu_take_failed` prints a take index, not an address: it stays out of this list and matches nothing real) and the two pages a
+/// no-game player's carry names (`CARRY_PAGE_GPU_WRITTEN`, `CARRY_PAGE_CHANGED_UNLISTED`; a saved frame's own list never holds them).
 fn page_kind(name: &str) -> bool {
     matches!(
         name,
-        "cpu_start_not_saved" | "cpu_version_not_kept" | "cpu_rewrote_between_reads" | "read_after_cpu_wait" | "cpu_write_after_frame" | "cpu_write_unseen"
+        "cpu_start_not_saved"
+            | "cpu_version_not_kept"
+            | "cpu_rewrote_between_reads"
+            | "read_after_cpu_wait"
+            | "cpu_write_after_frame"
+            | "cpu_write_unseen"
+            | CARRY_PAGE_GPU_WRITTEN
+            | CARRY_PAGE_CHANGED_UNLISTED
     )
 }
 
@@ -951,7 +966,9 @@ pub struct GpuArena {
     /// store wrote the image's guest-layout bytes into the arena (`ImageStore::sync_to_arena`), so the save's stale bytes are gone from the
     /// device and the hole no longer applies there. Empty at a frame's start.
     synced: Mutex<BTreeSet<u64>>,
-    /// The frame's non-resident texture memory (`Meta::nonres`), sorted: not mapped, inside a PRT aperture; filled with the engine's zero bytes (not a claim of the value a console fetch returns).
+    /// The frame's non-resident texture memory (`Meta::nonres`), sorted: not mapped, inside a PRT aperture; read as zero bytes, which is the value the
+    /// device gives a fetch of a non-resident region (Vulkan `residencyNonResidentStrict`: "as if the resource was populated with 0"; owner G391: best
+    /// evidence, counted `prt_nonresident_device_value`, not a claim about what a console returns).
     nonres: Vec<(u64, u64)>,
     /// The current frame's page versions (`cpuv-<i>.bin`), empty when the save has none.
     cpu_vers: Arc<Vec<CpuVer>>,
@@ -2120,5 +2137,32 @@ mod tests {
         assert_eq!(save_hole_of(&holes, r(0x1000_2ff0, 8)), Some("cpu_start_not_saved"));
         // The block of a home not written back is covered whole.
         assert_eq!(save_hole_of(&holes, r(0x11dc_2000_00 + 0xf000, 4)), Some("gpu_home_not_written_back"));
+    }
+
+    /// The two names a carry between saved frames gives a page are page kinds (the 4 KiB page is named whole, a neighbour is not); every
+    /// name the saved arena knew before answers as it did (page kinds, block kinds, kinds that name a base, a name no table lists).
+    #[test]
+    fn the_carry_page_kinds_cover_their_page_and_the_old_names_answer_as_before() {
+        let r = |base, len| GuestRange { base, len };
+        for name in [CARRY_PAGE_GPU_WRITTEN, CARRY_PAGE_CHANGED_UNLISTED] {
+            assert!(page_kind(name) && !block_kind(name), "{name}");
+            let holes = vec![(name.to_string(), 0x5000_3000)];
+            assert_eq!(save_hole_of(&holes, r(0x5000_3000, 4)), Some(name));
+            assert_eq!(save_hole_of(&holes, r(0x5000_3ffc, 4)), Some(name), "the last word of the page");
+            assert_eq!(save_hole_of(&holes, r(0x5000_2ff0, 0x20)), Some(name), "a range that reaches into the page from below");
+            assert_eq!(save_hole_of(&holes, r(0x5000_2ffc, 4)), None);
+            assert_eq!(save_hole_of(&holes, r(0x5000_4000, 4)), None);
+            assert_eq!(save_hole_besides_of(&holes, r(0x5000_3000, 4), name), None);
+            assert_eq!(save_hole_besides_of(&holes, r(0x5000_3000, 4), "target_dcc"), Some(name));
+        }
+        for old in ["cpu_start_not_saved", "cpu_version_not_kept", "cpu_rewrote_between_reads", "read_after_cpu_wait", "cpu_write_after_frame", "cpu_write_unseen"] {
+            assert!(page_kind(old) && !block_kind(old), "{old}");
+        }
+        for old in ["cpu_write_during_frame", "block_not_snapshotted", "gpu_write_not_undone", "gpu_home_not_written_back"] {
+            assert!(!page_kind(old) && block_kind(old), "{old}");
+        }
+        for old in ["cpu_take_failed", "gpu_image_contents", "target_contents", "target_dcc", "an_unlisted_kind", "carry_page", ""] {
+            assert!(!page_kind(old) && !block_kind(old), "{old}");
+        }
     }
 }

@@ -3,16 +3,32 @@
 
 use super::*;
 
+mod dense;
 mod tsharp;
 mod target_spec;
 mod planes;
 mod ledger;
 mod upload;
+mod stagingretire;
+mod createinfo;
 mod formats;
 mod refill;
 mod fills;
 mod views;
+mod devmsaa;
 mod samplercap;
+mod rewrite_order;
+mod degamma;
+mod prtvalue;
+mod sparse_make;
+mod join;
+mod queue;
+mod sparse_aspects;
+mod sparse_volume;
+mod late;
+mod devsparse;
+mod msaasparse;
+mod joinall;
 
 /// A 2D RGBA8 UNORM T#, 64x32, one mip, 64 KiB S swizzle (9), identity selectors (4 5 6 7).
 fn good() -> [u32; 8] {
@@ -68,10 +84,10 @@ fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
     w
 }
 
-const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
-const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
-const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
-const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, degamma: false, no_degamma: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, degamma: false, no_degamma: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, degamma: false, no_degamma: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, degamma: false, no_degamma: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
 
 /// A T# of type `ty` and format code `fmt`, `w` x `h`, views level `base`..=`last` of a chain of `max_mip + 1` levels
 /// (`max_mip` 0: the view's last level is the chain), DCC on or off, resource level `level`; identity selectors, 64 KiB S.
@@ -430,7 +446,7 @@ fn saved_rgba(base: u64, vkformat: i32) -> SavedTexels {
 }
 
 fn plan_of(s: &TextureSpec) -> Plan {
-    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, sw_mode: s.t.sw_mode, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, stencil_base: 0, view: view_fill(s), dcc_saved: false, dcc_clear: None, skip_layers: 0, prt_zero: false }
+    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, sw_mode: s.t.sw_mode, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, stencil_base: 0, stencil_plane: None, view: view_fill(s), dcc_saved: false, dcc_clear: None, skip_layers: 0, samples: s.samples, locations: false }
 }
 
 
@@ -455,7 +471,7 @@ fn a_pointer_with_bits_63_to_48_set_is_no_address() {
 
 /// What the store holds of one image, as the planning rules ask.
 fn held(made: Made, format: vk::Format, written: bool) -> SurfaceFacts {
-    SurfaceFacts { made, format, width: 3840, height: 2160, levels: 1, layers: 1, sw_mode: 24, volume: false, written }
+    SurfaceFacts { made, format, width: 3840, height: 2160, levels: 1, layers: 1, sw_mode: 24, samples: 1, volume: false, written }
 }
 
 /// The title's depth target: D32 with stencil, 3840x2160, one layer, HTILE on, its stencil plane at 0x10c9860000.
@@ -474,6 +490,7 @@ fn title_depth() -> TargetSpec {
         stencil_base: 0x10c9860000,
         stencil_tiled: false,
         stencil_sw_mode: 24,
+        samples: 1,
     }
 }
 
@@ -506,7 +523,7 @@ fn plane_tsharp(base: u64, fmt: u32) -> TextureSpec {
 
 
 fn fam(format: vk::Format, w: u32, h: u32) -> Family {
-    Family { format, width: w, height: h, volume_depth: None, levels: 1, sw_mode: 24 }
+    Family { format, width: w, height: h, volume_depth: None, levels: 1, sw_mode: 24, repack: false, samples: 1 }
 }
 
 
@@ -543,7 +560,7 @@ fn a_grown_image_reads_nothing_for_the_layers_a_copy_overwrites() {
     let bytes = vec![0u8; 3 * layout.slice_size as usize];
     let arena = OneRun { base: base + 2 * layout.slice_size, bytes: bytes[..layout.slice_size as usize].to_vec(), save_holes: Vec::new() };
     let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
-    let done = upload_layers_from(2, base, 3, layout, None, true, &arena, &mut names, &mut staging, &mut regions);
+    let done = upload_layers_from(2, base, 3, layout, None, &arena, &mut names, &mut staging, &mut regions);
     assert!(names.is_empty(), "{names:?}");
     assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![0, 1, 2], "the copied layers count as done");
     assert!(regions.iter().all(|r| r.layer == 2), "nothing is detiled for layers 0 and 1");
@@ -663,7 +680,8 @@ mod cover_ledger {
     }
 }
 
-/// An arena with non-resident spans: `OneRun` plus the frame's PRT holes, read as the real arena reads them (the engine's zero bytes under a span).
+/// An arena with non-resident spans: `OneRun` plus the frame's PRT holes, read as the real arena reads them (zero bytes under a span: the device's value for a
+/// non-resident region on a strict device, Vulkan `residencyNonResidentStrict`).
 struct NonRes {
     run: crate::gpu::native_frame::issue::seam::fakes::OneRun,
     nonres: Vec<(u64, u64)>,
@@ -739,24 +757,38 @@ fn an_arena_with_no_non_resident_span_has_no_spans() {
     }
 }
 
-/// The ledger cell `Layer::DeviceValue` (a non-resident layer of a sparse image): `classify_layer` never makes it (nothing produces it in this piece), and
-/// `first_touch` replaces a surface that has one, as it does for `Other`: no behaviour change.
+/// The ledger cell `Layer::DeviceValue` (a non-resident layer the image holds as the device's value, prtb5value): `classify_layer` never makes it (the image's own marks
+/// do, `NativeImages::touch`); `first_touch` keeps a surface whose layer is one like a `Proven` layer where native did not write it, like a `Gpu` layer where native did, and
+/// still replaces it on every other count (another spec, a hole made, a stale block, a layer the save proves next to native's own writes).
 #[test]
-fn a_device_value_layer_is_never_classified_and_is_replaced_at_first_touch() {
+fn a_device_value_layer_is_never_classified_and_is_kept_like_a_proven_or_gpu_layer_at_first_touch() {
     for k in [None, Some("gpu_image_contents"), Some("cpu_write_during_frame")] {
         for held in [true, false] {
             assert_ne!(classify_layer(k, held), Layer::DeviceValue);
         }
     }
-    for native_made in [false, true] {
-        for saved_gpu in [false, true] {
-            let f = TouchFacts { native_made, saved_gpu, ..facts(&[Layer::DeviceValue]) };
-            assert_eq!(first_touch(&f), Touch::Replace);
-            let g = TouchFacts { native_made, saved_gpu, ..facts(&[Layer::Proven, Layer::DeviceValue]) };
-            assert_eq!(first_touch(&g), Touch::Replace);
-        }
-    }
-    assert_eq!(first_touch(&facts(&[Layer::Proven])), Touch::Keep, "the cases without it are as before");
+    use Layer::{DeviceValue as D, Gpu, Other, Proven};
+    // Native did not write it: rule 4 keeps Proven and DeviceValue layers (nothing to upload); rule 5 keeps Gpu and DeviceValue layers of a saved-GPU image.
+    assert_eq!(first_touch(&facts(&[D])), Touch::Keep);
+    assert_eq!(first_touch(&facts(&[Proven, D, Proven])), Touch::Keep);
+    assert_eq!(first_touch(&facts(&[Gpu, D])), Touch::Replace, "Gpu next to DeviceValue is rule 5's, which needs saved_gpu");
+    assert_eq!(first_touch(&TouchFacts { saved_gpu: true, ..facts(&[Gpu, D]) }), Touch::Keep);
+    assert_eq!(first_touch(&TouchFacts { saved_gpu: true, incomplete: true, ..facts(&[Gpu, D]) }), Touch::KeepNamed);
+    // Native wrote it: Gpu and DeviceValue layers (the save proves no byte there) keep it; a Proven or Other layer replaces it, as before.
+    assert_eq!(first_touch(&TouchFacts { native_made: true, ..facts(&[D, Gpu]) }), Touch::Keep);
+    assert_eq!(first_touch(&TouchFacts { native_made: true, created_holes: true, ..facts(&[D]) }), Touch::KeepNamed);
+    assert_eq!(first_touch(&TouchFacts { native_made: true, ..facts(&[D, Proven]) }), Touch::Replace);
+    assert_eq!(first_touch(&TouchFacts { native_made: true, ..facts(&[D, Other]) }), Touch::Replace);
+    // Every other count still replaces.
+    assert_eq!(first_touch(&TouchFacts { created_holes: true, ..facts(&[D]) }), Touch::Replace);
+    assert_eq!(first_touch(&TouchFacts { stale: true, ..facts(&[Proven, D]) }), Touch::Replace);
+    assert_eq!(first_touch(&TouchFacts { same_spec: false, ..facts(&[D]) }), Touch::Replace);
+    assert_eq!(first_touch(&facts(&[Other, D])), Touch::Replace);
+    // Must change nothing: the cases without it are as before.
+    assert_eq!(first_touch(&facts(&[Proven])), Touch::Keep);
+    assert_eq!(first_touch(&facts(&[Gpu])), Touch::Replace);
+    assert_eq!(first_touch(&TouchFacts { native_made: true, ..facts(&[Gpu]) }), Touch::Keep);
+    assert_eq!(first_touch(&TouchFacts { native_made: true, ..facts(&[Proven]) }), Touch::Replace);
 }
 
 #[test]
@@ -767,14 +799,16 @@ fn a_texture_with_no_non_resident_span_is_the_same_whatever_the_proof() {
     let base = s.t.base;
     let bytes: Vec<u8> = (0..2 * layout.slice_size as usize).map(|i| (i * 7) as u8).collect();
     let arena = NonRes { run: OneRun { base, bytes, save_holes: Vec::new() }, nonres: Vec::new() };
-    let run = |zero: bool| {
-        let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
-        let done = upload_layers_from(0, base, 2, layout, None, zero, &arena, &mut names, &mut staging, &mut regions);
-        (names, done, staging, regions.iter().map(|r| (r.mip, r.layer, r.buffer_offset)).collect::<Vec<_>>())
-    };
-    let (with, without) = (run(true), run(false));
-    assert!(with.0.is_empty() && with.1.len() == 2);
-    assert_eq!(with, without, "a texture with no non-resident span reads the same bytes with or without the proof");
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done = upload_layers_from(0, base, 2, layout, None, &arena, &mut names, &mut staging, &mut regions);
+    assert!(names.is_empty() && done.len() == 2);
+    // The same arena without the non-resident table reads the same bytes: the nonres arena adds nothing where no span is non-resident.
+    let plain = OneRun { base, bytes: (0..2 * layout.slice_size as usize).map(|i| (i * 7) as u8).collect(), save_holes: Vec::new() };
+    let (mut names2, mut staging2, mut regions2) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done2 = upload_layers_from(0, base, 2, layout, None, &plain, &mut names2, &mut staging2, &mut regions2);
+    assert_eq!((&names, &done, &staging, regions.iter().map(|r| (r.mip, r.layer, r.buffer_offset)).collect::<Vec<_>>()), (&names2, &done2, &staging2, regions2.iter().map(|r| (r.mip, r.layer, r.buffer_offset)).collect::<Vec<_>>()));
+    // And it marks no layer: the cells an image made from it has are today's.
+    assert!(device_value_layers(0, base, 2, layout, None, &done, &arena).is_empty());
 }
 
 

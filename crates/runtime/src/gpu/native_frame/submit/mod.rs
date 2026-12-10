@@ -24,6 +24,7 @@
 //!   FLIP; another queue's waiter can ask it to submit earlier (the request flag, served at a packet boundary);
 //! * the completion thread publishes a batch's CPU effects after the writers it waits on have published theirs.
 
+pub mod binds;
 pub mod device;
 pub mod family;
 pub mod pending;
@@ -31,6 +32,8 @@ pub mod rows;
 pub mod waits;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod bind_tests;
 #[cfg(test)]
 mod pending_tests;
 #[cfg(test)]
@@ -127,6 +130,9 @@ pub struct SubmitItem {
     pub value: u64,
     pub cmd: Option<CmdId>,
     pub waits: WaitValues,
+    /// The sparse bind (`binds`) this batch waits on the bind timeline, None for every batch when no sparse image binds (the waits are then
+    /// byte-identical to a build without sparse binds).
+    pub bind_wait: Option<u64>,
 }
 
 pub type WaitValues = [u64; MAX_QUEUES];
@@ -145,6 +151,19 @@ pub trait Backend: Send + Sync {
     fn value(&self, slot: usize) -> Result<u64, BackendError>;
     /// Returns when any `(slot, value)` target is reached, or after `timeout` (both are Ok).
     fn wait_any(&self, targets: &[(usize, u64)], timeout: Duration) -> Result<(), BackendError>;
+    /// One `vkQueueBindSparse` call for the batch: waits the queues' values in `waits`, signals the bind timeline with `value`. Only a sparse
+    /// image's binder calls it; a backend with no sparse support refuses by name.
+    fn bind_sparse(&self, _batch: &binds::BindBatch) -> Result<(), BackendError> {
+        Err(BackendError::Failed("vkQueueBindSparse"))
+    }
+    /// The bind timeline's value now (a bind batch whose value is at most this has executed). 0 on a backend with no sparse support.
+    fn bind_value(&self) -> Result<u64, BackendError> {
+        Ok(0)
+    }
+    /// Allocates device-local chunk `chunk` of `bytes` bytes of memory type `type_index` for the sparse page pool. False: the device refused.
+    fn alloc_chunk(&self, _type_index: u32, _chunk: u32, _bytes: u64) -> bool {
+        false
+    }
 }
 
 /// Timeouts and polls. The defaults are the draft's.
@@ -184,11 +203,14 @@ pub enum Effect {
     /// `gpu`: the words are written by the queue's own command stream, at their place in it (a live engine: the one writer
     /// of those words, into the game's memory imported in place); the effect is then the book of them (the history, the
     /// waits and the CPU reads that wait for their batch) and writes nothing when the batch is done.
-    Words { words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>, gpu: bool },
+    /// `note`: the words are the data of a bulk packet (not a label-class word) that the CPU writes: the host is told of the
+    /// run after the write (`Host::note_cpu_write`), at the write itself, so the event comes when the memory changes.
+    Words { words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>, gpu: bool, note: bool },
     /// RELEASE_MEM data_sel 1 or 2: a 32 or 64-bit label.
     Label { addr: u64, value: u64, wide: bool },
-    /// RELEASE_MEM data_sel 3 or 4: the GPU clock, written at completion.
-    Stamp { addr: u64 },
+    /// RELEASE_MEM data_sel 3 or 4 or COPY_DATA source 9 or 10: the device timestamp the batch's command buffer wrote at the packet's place (`at`, the
+    /// `gamestamp` booking), in the game's unit, written at completion: 64 bits, or the low 32 when not `wide`. Not written when unavailable.
+    Stamp { addr: u64, at: u64, wide: bool },
     /// RELEASE_MEM end-of-pipe interrupt (after the write).
     Eop { ctx: u32 },
     /// A FLIP packet's video-out ticket (`Host::flip_reserved`): the flip is shown and reported to the title when the batch holding this effect is
@@ -206,7 +228,7 @@ impl Effect {
         match self {
             Effect::Words { words, .. } => words.iter().any(|&(addr, _)| overlaps(addr, 4)),
             Effect::Label { addr, wide, .. } => overlaps(*addr, if *wide { 8 } else { 4 }),
-            Effect::Stamp { addr } => overlaps(*addr, 8),
+            Effect::Stamp { addr, wide, .. } => overlaps(*addr, if *wide { 8 } else { 4 }),
             Effect::Eop { .. } | Effect::FlipReady { .. } => false,
         }
     }
@@ -221,6 +243,8 @@ struct Batch {
     cmd: Option<CmdId>,
     pool: Option<usize>,
     waits: WaitValues,
+    /// Waits this sparse bind value on the bind timeline (`Spine::queue_bind`), once.
+    bind_wait: Option<u64>,
 }
 
 impl Batch {
@@ -416,6 +440,14 @@ pub struct Spine {
     /// writers raised since the last flip (`set_word_book`). Read by a waiting reader every `Cfg::scan`; it must not take the
     /// engine's world lock.
     word_book: OnceLock<Box<dyn Fn(u64, u64) -> waits::Book + Send + Sync>>,
+    /// Sparse binds (`binds`): the newest bind value and the batch not yet submitted. Taken after a queue's lock, never before it.
+    binds: Mutex<binds::BindState>,
+    /// Serialises `queue_bind` callers (held while the queues are locked one by one, which `binds` must not be).
+    bind_form: Mutex<()>,
+    /// A bind batch is open (queued, not submitted).
+    bind_open_a: AtomicBool,
+    /// The newest bind value that `vkQueueBindSparse` has been called for: a batch with `bind_wait` v is ready when this is at least v.
+    bind_submitted_a: AtomicU64,
 }
 
 fn warn_rows(what: &str) {
@@ -451,6 +483,10 @@ impl Spine {
             shader_writes: OnceLock::new(),
             batch_end: OnceLock::new(),
             word_book: OnceLock::new(),
+            binds: Mutex::new(binds::BindState::default()),
+            bind_form: Mutex::new(()),
+            bind_open_a: AtomicBool::new(false),
+            bind_submitted_a: AtomicU64::new(0),
         })
     }
 
@@ -668,7 +704,16 @@ impl Spine {
         if q.closed.is_empty() {
             return Ok(false);
         }
-        let ready = |b: &&Batch| b.waits.iter().enumerate().all(|(w, &v)| v == 0 || self.submitted_a[w].load(Ordering::SeqCst) >= v);
+        // A batch that waits a sparse bind submits the open bind batch first (its waits are all submitted values, so this never blocks).
+        if let Some(need) = q.closed.iter().filter_map(|b| b.bind_wait).max() {
+            if self.bind_submitted_a.load(Ordering::SeqCst) < need {
+                self.seal_binds()?;
+            }
+        }
+        let ready = |b: &&Batch| {
+            b.bind_wait.is_none_or(|v| self.bind_submitted_a.load(Ordering::SeqCst) >= v)
+                && b.waits.iter().enumerate().all(|(w, &v)| v == 0 || self.submitted_a[w].load(Ordering::SeqCst) >= v)
+        };
         let mut n = q.closed.iter().take_while(ready).count();
         if n < q.closed.len() {
             // Mark, then look again: a writer that submitted after the first look but read the mask before the mark
@@ -679,7 +724,7 @@ impl Spine {
         if n == q.closed.len() {
             self.blocked.fetch_and(!(1 << slot), Ordering::SeqCst);
         }
-        let items: Vec<SubmitItem> = q.closed.iter().take(n).map(|b| SubmitItem { value: b.value, cmd: b.cmd, waits: b.waits }).collect();
+        let items: Vec<SubmitItem> = q.closed.iter().take(n).map(|b| SubmitItem { value: b.value, cmd: b.cmd, waits: b.waits, bind_wait: b.bind_wait }).collect();
         let Some(last) = items.last() else { return Ok(false) };
         if let Err(e) = self.backend.submit(slot, &items) {
             let s = self.fail_stop(e, "vkQueueSubmit2");
@@ -700,6 +745,116 @@ impl Spine {
         self.prune_cpu_waits(slot, q);
         self.advance_submitted(slot, q);
         Ok(true)
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // Sparse binds (piece prtb3bind; the rule is in `binds`)
+    // -------------------------------------------------------------------------------------------
+
+    /// Queues the binds of one change set (the caller's images) for the next `vkQueueBindSparse` batch and returns that batch's value on the bind
+    /// timeline (0: nothing to bind, nothing to wait). Binds queued before the batch is submitted join the same batch (two binds in one gap are one
+    /// batch). The bind waits the newest value each game queue has submitted; every batch of every queue that is not yet submitted waits the
+    /// bind. No CPU wait. Call it from a thread that holds no queue's lock. The batch is submitted by `submit_binds`, by the next `flush` of any queue, or by
+    /// the first `submit_closed` that finds a batch waiting it, whichever comes first.
+    pub fn queue_bind(&self, images: Vec<binds::ImageBindOp>) -> Result<u64, Stop> {
+        let images: Vec<binds::ImageBindOp> = images.into_iter().filter(|i| !i.is_empty()).collect();
+        if images.is_empty() {
+            return Ok(0);
+        }
+        if let Some(f) = self.fatal.get() {
+            return Err(Stop(f));
+        }
+        let _form = self.bind_form.lock();
+        // The game's own map or unmap of memory an image already used (`ImageBindOp::ordered`): a draw it recorded before the change must run before the
+        // bind, but every batch not yet submitted waits the bind (below). So the work recorded so far goes to the device first, the bind waits its values
+        // and the batches recorded after it wait the bind: the game's order holds. A creation's or a release's bind needs none of this.
+        if images.iter().any(|i| i.ordered) {
+            self.submit_recorded_work()?;
+        }
+        {
+            let mut b = self.binds.lock();
+            if let Some(open) = b.open.as_mut() {
+                open.merge(images);
+                return Ok(open.value);
+            }
+        }
+        let value = self.binds.lock().last + 1;
+        let mut waits = [0u64; MAX_QUEUES];
+        for (slot, w) in waits.iter_mut().enumerate() {
+            let mut q = self.q(slot);
+            self.check(&q)?;
+            // Under the queue's lock `submitted` is exact: every batch past it is in `closed` or `open` and waits this bind.
+            *w = q.submitted;
+            q.open.bind_wait = Some(value);
+            for b in q.closed.iter_mut() {
+                b.bind_wait = Some(value);
+            }
+        }
+        let mut batch = binds::BindBatch { value, waits, images: Vec::new() };
+        batch.merge(images);
+        let mut b = self.binds.lock();
+        b.last = value;
+        b.open = Some(batch);
+        self.bind_open_a.store(true, Ordering::Release);
+        Ok(value)
+    }
+
+    /// Closes every queue's open batch that holds work and submits the closed batches that are ready (an open bind batch first, since a closed batch may wait
+    /// it). Cost: the one lock of each of the eight queues a change set already takes; nothing when no batch holds work. A batch that cannot be submitted yet
+    /// (it waits another queue's value that is not submitted) stays closed: it then waits the bind queued next, and the order of its work against the change is
+    /// the game's own label order (a game does not unmap what work it has not seen finish still reads).
+    fn submit_recorded_work(&self) -> Result<(), Stop> {
+        self.seal_binds()?;
+        for slot in 0..MAX_QUEUES {
+            let mut q = self.q(slot);
+            self.check(&q)?;
+            if q.open.has_work() {
+                self.close_open(slot, &mut q);
+            }
+            if !q.closed.is_empty() {
+                self.submit_closed(slot, &mut q)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Submits the open bind batch now (the end of a change set), then retries the queues that wait for it.
+    pub fn submit_binds(&self) -> Result<(), Stop> {
+        if self.seal_binds()? {
+            self.retry_closed();
+        }
+        Ok(())
+    }
+
+    /// Calls `vkQueueBindSparse` for the open bind batch, if there is one. True when it did.
+    fn seal_binds(&self) -> Result<bool, Stop> {
+        if !self.bind_open_a.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut b = self.binds.lock();
+        let Some(batch) = b.open.take() else { return Ok(false) };
+        self.bind_open_a.store(false, Ordering::Release);
+        if let Some(f) = self.fatal.get() {
+            return Err(Stop(f));
+        }
+        if self.host.shutting_down() {
+            return Err(Stop(name::STOP_SHUTDOWN));
+        }
+        if let Err(e) = self.backend.bind_sparse(&batch) {
+            return Err(self.fail_stop(e, "vkQueueBindSparse"));
+        }
+        self.bind_submitted_a.store(batch.value, Ordering::SeqCst);
+        Ok(true)
+    }
+
+    /// The newest bind value the device has executed (what the page pool reads before it reuses a freed page).
+    pub fn bind_done(&self) -> u64 {
+        self.backend.bind_value().unwrap_or(0)
+    }
+
+    /// Allocates chunk `chunk` of the sparse page pool (`Backend::alloc_chunk`).
+    pub fn alloc_bind_chunk(&self, type_index: u32, chunk: u32, bytes: u64) -> bool {
+        self.backend.alloc_chunk(type_index, chunk, bytes)
     }
 
     /// Drops awaited writers that have published their effects.
@@ -733,6 +888,7 @@ impl Spine {
         let mut q = self.q(slot);
         self.check(&q)?;
         self.close_open(slot, &mut q);
+        self.seal_binds()?;
         self.submit_closed(slot, &mut q)?;
         let last = q.last_value;
         drop(q);
@@ -822,7 +978,7 @@ impl Spine {
         q.stats.data_deferred += 1;
         q.pending += 1;
         let rseq = self.next_rseq();
-        q.open.push_effect(Effect::Words { words, label, gpu: true }, rseq);
+        q.open.push_effect(Effect::Words { words, label, gpu: true, note: false }, rseq);
         let value = q.last_value + 1;
         let own = BatchPoint { slot, value };
         if !q.cpu_waits.contains(&own) {
@@ -840,9 +996,14 @@ impl Spine {
     /// The value of the batch whose effect list took the words (None: written at once): the words reach memory when that
     /// batch is done, and a live consumer reads them from its overlay until then (`live.rs`).
     pub fn write_words(&self, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>) -> Result<Option<u64>, Stop> {
+        self.write_words_noted(slot, words, label, false)
+    }
+
+    /// `write_words` of the data words of a bulk packet when `note`: the host is told of the run after the write.
+    pub fn write_words_noted(&self, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>, note: bool) -> Result<Option<u64>, Stop> {
         let mut q = self.q(slot);
         self.check(&q)?;
-        let e = Effect::Words { words, label, gpu: false };
+        let e = Effect::Words { words, label, gpu: false, note };
         if !self.words_defer(slot, &q) {
             q.stats.data_at_once += 1;
             drop(q);
@@ -943,7 +1104,7 @@ impl Spine {
 
     /// An effect that needs no timeline check (WRITE_DATA words).
     fn run_plain(&self, slot: usize, batch: u64, e: &Effect, rseq: u64, acc: &mut QStats) {
-        if let Effect::Words { words, label, gpu } = e {
+        if let Effect::Words { words, label, gpu, note } = e {
             for &(a, v) in words {
                 if !*gpu {
                     self.host.wr32(a, v);
@@ -957,6 +1118,18 @@ impl Spine {
             if let Some((a, v, wide)) = *label {
                 self.hist_note_batch(slot, batch, a, v, wide, rseq, acc);
                 acc.label_writes += 1;
+            }
+            // The words the CPU wrote: one event for the run, after the last of them (the words are consecutive, or all at one
+            // address when the packet has no increment). A bulk packet's run is an event; any other words (a label: one dword, a
+            // 64-bit pair, a COPY_DATA immediate, a constant-destination DMA_DATA dword) ask the table cheaply (`note_cpu_label`).
+            if !*gpu {
+                if let (Some(lo), Some(hi)) = (words.iter().map(|w| w.0).min(), words.iter().map(|w| w.0).max()) {
+                    if *note {
+                        self.host.note_cpu_write(lo, hi + 4 - lo);
+                    } else {
+                        self.host.note_cpu_label(lo, hi + 4 - lo);
+                    }
+                }
             }
         }
     }
@@ -1249,6 +1422,7 @@ impl Spine {
                 } else {
                     self.host.wr32(*addr, *value as u32);
                 }
+                self.host.note_cpu_label(*addr, if *wide { 8 } else { 4 });
                 let v = if *wide { *value } else { *value as u32 as u64 };
                 crate::heapprobe::word_write(crate::heapprobe::WordStage::Written { gpu: false }, *addr, v, slot, batch);
                 self.hist_note_batch(slot, batch, *addr, v, *wide, rseq, acc);
@@ -1258,9 +1432,18 @@ impl Spine {
                 acc.label_writes += 1;
                 late(acc);
             }
-            Effect::Stamp { addr } => {
-                self.host.wr64(*addr, self.host.clock());
-                acc.timestamps += 1;
+            Effect::Stamp { addr, at, wide } => {
+                // (A stamp not available is counted by `gamestamp` and not written.)
+                if let Ok(v) = super::gamestamp::value(*at) {
+                    if *wide {
+                        self.host.wr64(*addr, v);
+                        self.host.note_cpu_label(*addr, 8);
+                    } else {
+                        self.host.wr32(*addr, v as u32);
+                        self.host.note_cpu_label(*addr, 4);
+                    }
+                    acc.timestamps += 1;
+                }
                 late(acc);
             }
             Effect::Eop { ctx } => {

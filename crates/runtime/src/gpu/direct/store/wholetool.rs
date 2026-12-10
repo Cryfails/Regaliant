@@ -677,7 +677,7 @@ fn collect_entries(root: &Path, out: &mut Vec<std::path::PathBuf>) {
 fn spec_field_differences(a: &rdna::translate::Spec, b: &rdna::translate::Spec) -> Vec<&'static str> {
     let mut out = Vec::new();
     macro_rules! field { ($($f:ident),*) => { $( if a.$f != b.$f { out.push(stringify!($f)); } )* } }
-    field!(stage, user_sgprs, user_base, wave64, ps_input_addr, ps_inputs, ps_words, barycentric, bary_gs, mrt, binding_base, early_tests, early_ok,
+    field!(stage, user_sgprs, user_base, wave64, ps_input_addr, ps_inputs, ps_words, barycentric, bary_gs, mrt, binding_base, early_tests, early_ok, tests_declare, pops_interlock, stencil_dropped, lane_pad, vs_out,
         hw_bounds, base_instance_sgpr, resources, lod_stats, lod_lean, write_marks, sgpr_ubo, known_active, dom_nest, reg_vars, lane_guards, mip_views,
         pkrtz_rtz, marks_untouched, touch_test, marks_part, marks_held, sgpr_pc, addresses, batched);
     out
@@ -974,7 +974,11 @@ fn run_compute_proof(game: &Path, input: &Path) -> Result<(), String> {
             .filter(|p| p.extension().is_some_and(|x| x == "a7cd")).collect();
         paths.sort();
         for path in paths {
-            let Ok(shape) = super::compute::ComputeShape::read(&path) else { *tally.entry("shape_unreadable".into()).or_default() += 1; continue };
+            let shape = match super::compute::ComputeShape::read(&path) {
+                Ok(shape) => shape,
+                // (The words of an earlier token are named: `spec_words_old_token`, made again under the current one.)
+                Err(e) => { *tally.entry(if super::is_old_token(&e) { rdna::translate::OLD_TOKEN_NAME } else { "shape_unreadable" }.into()).or_default() += 1; continue }
+            };
             let cap = &shape.capture;
             if !seen.insert(cap.id()) { continue; }
             *tally.entry(if cap.from_registers { "wave64_no_modifier_in_shape" } else if shape.wave64 == compute_wave64(cap) { "wave64_agrees_with_modifier" } else { "wave64_differs_from_modifier" }.to_string()).or_default() += 1;
@@ -1180,7 +1184,7 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     tool::set_bindless_records(true);
     let c = runtime_vk::ctx();
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
-    let identity = Identity::query(c);
+    let identity = Identity::query(c)?;
     super::reuse::install(c, &identity, &root, true)?;
     let cap = pair_cap();
     let heaps_before = c.heap_report();
@@ -1460,8 +1464,7 @@ mod tests {
         assert_eq!(parse_record_text(old.as_bytes(), "driver"), None);
         // No record on disk, or none for a folder: named, never read as valid.
         let identity = super::super::vulkan::Identity {
-            device_uuid: [0xcd; 16], uuid: [0xab; 16], binary_version: 27, vendor: 1, device: 2, driver_version: 3, driver_id: 4,
-            driver_info: "driver".into(), pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0, float_controls: 0,
+            uuid: [0xab; 16], binary_version: 27, pipeline_cache_uuid: [0; 16], modes: 0,
         };
         assert_eq!(trusted_record(Path::new("no-such-store-root-for-the-test"), &identity), Err("complete_set_missing"));
     }

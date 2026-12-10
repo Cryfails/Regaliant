@@ -399,7 +399,7 @@ mod tests {
     use super::*;
 
     fn spec() -> Spec {
-        let words = "s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4";
+        let words = "s2 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4";
         Spec::from_words(words).expect("words read")
     }
 
@@ -499,6 +499,36 @@ mod tests {
         // (An id that does not read is none; the line counts.)
         let p = parse("7 00000000000000dd xyz\n");
         assert_eq!(p.last[&0xdd], (7, None));
+    }
+
+    /// The usage file holds pipeline keys and ids (hashes), never spec words, so no line of it has a words token to skip: a file written by
+    /// a build of the earlier words token (`s1`) reads whole, its keys and ids simply match no pipeline of this build (not recent, nothing
+    /// fails), and a line of this build's pipeline beside them is found by its key and by its id. Must change nothing: a file of this
+    /// build's lines alone reads as it did.
+    #[test]
+    fn a_usage_file_of_an_earlier_words_token_reads_whole_and_matches_no_pipeline_of_this_build() {
+        let a = spec();
+        let (key, id) = (key_of(0x1234, &a), id_of(0x1234, &a));
+        // (Keys and ids the earlier build gave its pipelines: other values than this build's for the same program.)
+        let (old_key, old_id) = (key ^ 0x5151_5151, id ^ 0x2a2a_2a2a);
+        let file = format!("1 {old_key:016x} {old_id:016x}\n2 {old_key:016x}\n3 {key:016x} {id:016x}\n");
+        let p = parse(&file);
+        assert_eq!((p.top, p.lines, p.last.len(), p.last_ids.len()), (3, 3, 2, 2));
+        assert_eq!(p.last[&key], (3, Some(id)));
+        assert_eq!(p.last[&old_key], (2, Some(old_id)));
+        assert_eq!(p.last_ids[&id], 3);
+        // (No spec words token is in the file; a pipeline of another spec of the program is not recent.)
+        assert!(!file.contains("s1 ") && !file.contains(rdna::translate::WORDS_TOKEN));
+        let other = {
+            let mut b = a.clone();
+            b.cs_local_size = [8, 8, 1];
+            b
+        };
+        assert!(!p.last.contains_key(&key_of(0x1234, &other)));
+        assert!(!p.last_ids.contains_key(&id_of(0x1234, &other)));
+        // (This build's lines alone.)
+        let alone = parse(&format!("3 {key:016x} {id:016x}\n"));
+        assert_eq!((alone.top, alone.lines, alone.last.len()), (3, 1, 1));
     }
 }
 

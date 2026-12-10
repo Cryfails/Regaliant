@@ -40,7 +40,7 @@ fn area(r: Rect) -> u64 {
     u64::from(r.2.saturating_sub(r.0)) * u64::from(r.3.saturating_sub(r.1))
 }
 
-fn clip(r: Rect, extent: (u32, u32)) -> Option<Rect> {
+pub(super) fn clip(r: Rect, extent: (u32, u32)) -> Option<Rect> {
     let c = (r.0, r.1, r.2.min(extent.0), r.3.min(extent.1));
     (c.0 < c.2 && c.1 < c.3).then_some(c)
 }
@@ -81,6 +81,18 @@ impl Cover {
     /// Whether every texel of the level is covered.
     pub fn is_full(&self) -> bool {
         matches!(self, Cover::Full)
+    }
+
+    /// Whether a rectangle inside this level is fully proven. The stored rectangles are disjoint,
+    /// so each potential read contributes to the sum at most once. The sum fits in the level's u64 area.
+    pub fn covers(&self, rect: Rect, size: (u32, u32)) -> bool {
+        match self {
+            Cover::Full => true,
+            Cover::Rects { extent, rects } => {
+                *extent == size
+                    && rects.iter().map(|r| area((rect.0.max(r.0), rect.1.max(r.1), rect.2.min(r.2), rect.3.min(r.3)))).sum::<u64>() == area(rect)
+            }
+        }
     }
 
     /// The covered texels' count (the whole level's `extent` when full).

@@ -59,7 +59,7 @@ impl RegisterReport {
 
 /// The blocks frame `frame` lists, as the registry reads them: runs and live ranges as the arena builds them
 /// (`GpuArena::load_frame`: a block whose length the save index does not give is not live), made without a device.
-fn frame_table(save: &Save, frame: usize) -> Result<LiveTable, String> {
+pub(super) fn frame_table(save: &Save, frame: usize) -> Result<LiveTable, String> {
     let list = save.frame_blocks(frame)?;
     let mut sizes: Vec<(u64, u64)> = Vec::with_capacity(list.len());
     let mut live = RangeSet::default();
@@ -76,8 +76,8 @@ fn frame_table(save: &Save, frame: usize) -> Result<LiveTable, String> {
 
 /// Asks the registry for the programs each command runs, the same lookups the issue walk's hook and the draw lane make
 /// (`sched::Hook`, `stagedecode::prepare_stages`): a dispatch's compute program, a draw's vertex and pixel programs.
-struct AskRegistry {
-    registry: Arc<SavedRegistry>,
+pub(super) struct AskRegistry {
+    pub(super) registry: Arc<SavedRegistry>,
 }
 
 impl CommandHook for AskRegistry {
@@ -105,10 +105,28 @@ fn queue_name(id: u32) -> String {
 /// The (header address, code address) of every program frame `frame` of the save runs that a header laid out after its code names,
 /// sorted and without repeats. Reader-only: one walk of the frame's records over a host of the saved memory, no device, no draw.
 /// Errors are the save's (a frame or file that does not load).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn pre_pass(save: &Arc<Save>, frame: usize) -> Result<Vec<(u64, u64)>, String> {
+    let walk = walk_frame(save, frame, &|w| Box::new(AskRegistry { registry: w.registry.clone() }))?;
+    Ok(walk.registry.found())
+}
+
+/// What a reader-only walk of one frame stands on: the registry of the frame's saved memory (no headerless program known to it), the
+/// host of that memory and the frame's listed blocks.
+pub(super) struct Walk {
+    pub registry: Arc<SavedRegistry>,
+    pub host: Arc<FileHost>,
+    pub table: Arc<LiveTable>,
+}
+
+/// The reader-only walk of frame `frame` (see [`pre_pass`]) with the hook `make` gives each queue's reader. Returns what it stood on,
+/// whose registry holds what the hooks' lookups found.
+pub(super) fn walk_frame(save: &Arc<Save>, frame: usize, make: &dyn Fn(&Walk) -> Box<dyn CommandHook>) -> Result<Walk, String> {
     let host = Arc::new(FileHost::new(save.clone(), frame)?);
     let registry = Arc::new(SavedRegistry::unframed(host.clone(), Vec::new()));
-    registry.begin_frame(Arc::new(frame_table(save, frame)?));
+    let table = Arc::new(frame_table(save, frame)?);
+    registry.begin_frame(table.clone());
+    let walk = Walk { registry, host: host.clone(), table };
     let records = save.records(frame)?;
     let seeds = save.regs(frame)?;
     let seeds = seeds.as_deref().unwrap_or(&[]);
@@ -123,7 +141,7 @@ pub fn pre_pass(save: &Arc<Save>, frame: usize) -> Result<Vec<(u64, u64)>, Strin
                 if let Some((_, seed)) = seeds.iter().find(|(q, _)| *q == r.queue) {
                     rd.seed(seed);
                 }
-                rd.hook = Some(Box::new(AskRegistry { registry: registry.clone() }));
+                rd.hook = Some(make(&walk));
                 readers.push(rd);
                 readers.len() - 1
             }
@@ -139,7 +157,7 @@ pub fn pre_pass(save: &Arc<Save>, frame: usize) -> Result<Vec<(u64, u64)>, Strin
             _ => {}
         }
     }
-    Ok(registry.found())
+    Ok(walk)
 }
 
 /// Whether every word `agc::register_saved_shader(h, ..)` reads from the header at `h` is readable: the header's fixed fields, the SH

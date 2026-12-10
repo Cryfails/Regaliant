@@ -251,16 +251,18 @@ fn submit_label_is_written_only_after_the_queue_timeline_passes() {
     assert_eq!(r.spine.complete_through(g), Ok(1));
 }
 
+/// A stamp booked with no device book (`gamestamp`): its batch completes and the word is not written with a made-up value.
 #[test]
-fn submit_timestamp_is_written_at_completion() {
+fn submit_timestamp_without_a_device_value_is_not_written() {
     let r = Rig::new();
     let g = r.gfx();
-    r.spine.release(g, vec![Effect::Stamp { addr: A }]).unwrap();
+    r.spine.release(g, vec![Effect::Stamp { addr: A, at: crate::gpu::native_frame::gamestamp::pack(7, 31, 255), wide: true }]).unwrap();
     r.spine.end_submission(g, 1, true).unwrap();
     assert_eq!(r.host.rd64(A), 0);
     r.finish_all();
-    assert_ne!(r.host.rd64(A), 0);
-    assert_eq!(r.stats(g).timestamps, 1);
+    assert_eq!(r.host.rd64(A), 0);
+    assert_eq!(r.stats(g).timestamps, 0);
+    assert_eq!(r.spine.complete_through(g), Ok(1));
 }
 
 #[test]
@@ -1402,17 +1404,20 @@ fn submit_reader_wait_operation_and_engine_fields_are_decoded_per_pm4() {
     let wide = |c: u32| pkt(op::WAIT_REG_MEM64, &[(1 << 4) | 3 | c, lo(A), hi(A), 5, 0, 0xFFFF_FFFF, 0, 10]);
     // Plain: operation 0, operation 3 (wait_mem_preemptable), the prefetch parser engine in the graphics ring, both widths.
     r.submit(&cat(&[mem(0, 5), mem(3 << 6, 5), mem(1 << 8, 5), mem(3 << 6 | 1 << 8, 5), wide(0), wide(3 << 6), wide(1 << 8)]));
-    let none = [name::WAIT_SPACE_UNKNOWN, name::WAIT_OP_WRITE_REG, name::WAIT_OP_COND, name::WAIT_ENGINE_UNKNOWN, name::WAIT_REG_UNMATCHED];
+    let none = [name::WAIT_SPACE_UNKNOWN, name::WAIT_OP_WRITE_REG_MEMORY_SPACE, name::WAIT_OP_WRITE_REG_NOT_PFP_MEC, name::WAIT_OP_COND_NOT_ME, name::WAIT_OP_COND_AS_WAIT, name::WAIT_OP_WRITE_REG_AS_WRITE_WAIT, name::WAIT_ENGINE_UNKNOWN, name::WAIT_REG_UNMATCHED];
     for n in none {
         assert_eq!(r.reader.skips.count(n), 0, "{n}");
     }
     assert_eq!(r.reader.counts.waits, 7);
-    // Refused by name: operation 1 (memory space and register space forms, both widths), operation 2, engine 2 and 3.
-    // The reference 6 does not meet the word, so a refused wait that ran would be a timeout or a no-writer note instead.
+    // Refused by name: operation 1 (the memory-space form, both widths; the register form on the micro engine, which PAL does not give operation 1),
+    // engine 2 and 3. The reference 6 does not meet the word, so a refused wait that ran would be a timeout or a no-writer note instead.
     r.submit(&cat(&[mem(1 << 6, 6), pkt(op::WAIT_REG_MEM, &[3 | (1 << 6), 0x204, 0, 6, 0xFFFF_FFFF, 10]), wide(1 << 6)]));
-    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG), 3);
-    r.submit(&cat(&[mem(2 << 6, 6), wide(2 << 6)]));
-    assert_eq!(r.reader.skips.count(name::WAIT_OP_COND), 2);
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG_MEMORY_SPACE), 2);
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG_NOT_PFP_MEC), 1);
+    // Operation 2 on the micro engine is the operation 0 wait (reference 5 meets the word).
+    r.submit(&cat(&[mem(2 << 6, 5), wide(2 << 6)]));
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_COND_AS_WAIT), 2);
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_COND_NOT_ME), 0);
     r.submit(&cat(&[mem(2 << 8, 6), mem(3 << 8, 6), wide(2 << 8)]));
     assert_eq!(r.reader.skips.count(name::WAIT_ENGINE_UNKNOWN), 3);
     assert_eq!(r.reader.skips.count(name::WAIT_TIMEOUT), 0);
@@ -1432,7 +1437,7 @@ fn submit_reader_wait_engine_prefetch_parser_is_named_on_a_compute_queue() {
     let mem = |c: u32| pkt(op::WAIT_REG_MEM, &[(1 << 4) | 3 | c, lo(A), hi(A), 5, 0xFFFF_FFFF, 10]);
     r.submit(&cat(&[mem(0), mem(3 << 6), mem(1 << 8)]));
     assert_eq!(r.reader.skips.count(name::WAIT_ENGINE_UNKNOWN), 1);
-    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG) + r.reader.skips.count(name::WAIT_OP_COND), 0);
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG_MEMORY_SPACE) + r.reader.skips.count(name::WAIT_OP_COND_NOT_ME), 0);
     assert!(r.reader.stops.is_empty());
 }
 
@@ -1736,8 +1741,8 @@ fn r12_a_dma_fill_over_a_pending_label_is_written_after_it() {
     assert_eq!(rig.host.get(B), 8);
 }
 
-/// Row fix-23 (GPU clock stamps): RELEASE_MEM data_sel 3 and COPY_DATA source 9 write the host's one counter at the batch's completion, not when the
-/// packet is read: nothing is in memory before the batch is done, and a later batch's stamp is not less than an earlier one's.
+/// Row fix-23 (GPU clock stamps): RELEASE_MEM data_sel 3 is a device timestamp (`gamestamp`); a reader with no live device stream names it
+/// and writes no made-up value, before or after the batch is done. (The order and the unit: `gamestamp` tests.)
 #[test]
 fn r12_a_clock_stamp_is_written_at_completion_and_never_goes_backwards() {
     let rig = Rig::new();
@@ -1746,16 +1751,114 @@ fn r12_a_clock_stamp_is_written_at_completion_and_never_goes_backwards() {
     assert_eq!((rig.host.rd64(A), rig.host.rd64(B)), (0, 0), "no stamp before its batch is done");
     rig.finish_all();
     rig.finish_all();
-    let (a, b) = (rig.host.rd64(A), rig.host.rd64(B));
-    assert!(a != 0 && b >= a, "{a} {b}");
-    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::GPU_CLOCK_UNIT_UNPROVEN), 2, "each stamp names that its unit is unproven");
-    // The system clock counter (data_sel 4) writes nothing and is named.
+    assert_eq!((rig.host.rd64(A), rig.host.rd64(B)), (0, 0), "no made-up stamp after it either");
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::gamestamp::name::NOT_MEASURED), 2, "each stamp is named");
+    // The system clock counter (data_sel 4) is the same stamp: named the same way when unmeasured, never its own refusal, counted under its labels.
     let rig = Rig::new();
     let mut w = RRig::on(&rig, "gpu-gfx", GFX);
     w.submit(&release(A, 0, 4, 0, 0));
     rig.finish_all();
     assert_eq!(rig.host.rd64(A), 0);
-    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::RELEASE_MEM_SYSTEM_CLOCK), 1);
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::gamestamp::name::NOT_MEASURED), 1);
+    assert_eq!(w.reader.skips.count("release_mem_system_clock_unproven"), 0);
+    let c = &w.reader.counts;
+    assert_eq!((c.timestamps, c.gpu_clock_refclk_100mhz, c.release_mem_system_clock_as_device_stamp), (1, 1, 1));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Game GPU stamps (`gamestamp`): the reader's routing to the device stream
+// ---------------------------------------------------------------------------------------------
+
+/// A live engine that books every stamp the reader asks for (the device side is `gamestamp`'s own tests) and records nothing else.
+#[derive(Default)]
+struct StampLive {
+    calls: Mutex<Vec<bool>>,
+}
+
+impl crate::gpu::native_frame::effects::LiveCp for StampLive {
+    fn recording(&self) -> bool {
+        false
+    }
+    fn stream_words(&self, _w: &[(u64, u32)], _l: Option<(u64, u64, bool)>) -> Result<crate::gpu::native_frame::effects::StreamWords, Stop> {
+        Ok(crate::gpu::native_frame::effects::StreamWords { recorded: 0, batch: None, refused: Some("stamp_live_records_no_words") })
+    }
+    fn cpu_words(&self, _w: &[(u64, u32)], _batch: u64, _stream: bool) -> Result<(), &'static str> {
+        Ok(())
+    }
+    fn copy(&self, _d: u64, _s: u64, _n: u64) -> Result<(), &'static str> {
+        Err("stamp_live_records_no_copy")
+    }
+    fn fill(&self, _d: u64, _v: u32, _n: u64) -> Result<(), &'static str> {
+        Err("stamp_live_records_no_fill")
+    }
+    fn stamp(&self, top: bool) -> Result<u64, &'static str> {
+        let mut c = self.calls.lock();
+        c.push(top);
+        // (A booking no device book holds: block BLOCKS - 1 of slot 7, never used by the device test that may share the process.)
+        Ok(crate::gpu::native_frame::gamestamp::pack(7, crate::gpu::native_frame::gamestamp::BLOCKS - 1, c.len() as u32 - 1))
+    }
+}
+
+/// RELEASE_MEM data_sel 3 asks the queue's device stream for one stamp after all earlier work and books it; nothing is written when the
+/// packet is read. Must change nothing: data_sel 1 and 2 labels are written with the same values and counts and never ask for a stamp, and
+/// data_sel 4 is the same stamp as 3 (after all earlier work, booked in packet order from the one device book), counted under the system clock label.
+#[test]
+fn gamestamp_release_mem_routes_to_the_device_stream() {
+    let rig = Rig::new();
+    let live = Arc::new(StampLive::default());
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.reader.live = Some(live.clone());
+    w.submit(&cat(&[release(A, 0x11, 1, 0, 0), release(A + 8, 0x1_0000_0022, 2, 0, 0), release(B, 0, 3, 2, 6), release(B + 8, 0, 4, 0, 0)]));
+    assert_eq!(*live.calls.lock(), vec![false, false], "data_sel 3 and 4 each ask for a stamp, after all earlier work");
+    assert_eq!((rig.host.rd64(B), rig.host.rd64(B + 8)), (0, 0), "nothing is written when the packet is read");
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::gamestamp::name::NOT_MEASURED), 0);
+    assert!(w.reader.skips.is_empty(), "no refusal for the system clock form");
+    assert!(w.reader.stops.is_empty(), "{:?}", w.reader.stops);
+    rig.finish_all();
+    rig.finish_all();
+    assert_eq!(rig.host.get(A), 0x11);
+    assert_eq!(rig.host.rd64(A + 8), 0x1_0000_0022);
+    assert_eq!((w.reader.counts.labels, w.reader.counts.timestamps, w.reader.counts.eop_interrupts), (2, 2, 1));
+    let c = &w.reader.counts;
+    assert_eq!((c.gpu_clock_refclk_100mhz, c.release_mem_system_clock_as_device_stamp, c.copy_data_system_clock_as_device_stamp), (2, 1, 0));
+    assert_eq!(rig.host.eops.load(Ordering::Relaxed), 1, "the stamp's interrupt is sent");
+    assert_eq!(rig.host.last_eop_ctx.load(Ordering::Relaxed), 6);
+}
+
+/// COPY_DATA source 9 and 10 (the system clock count) to memory ask for a top-of-pipe stamp and books it behind the queue's work without closing a batch; to a register it
+/// is named and asks for nothing.
+#[test]
+fn gamestamp_copy_data_source_9_is_a_top_of_pipe_stamp() {
+    let rig = Rig::new();
+    let live = Arc::new(StampLive::default());
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.reader.live = Some(live.clone());
+    let copy = |c: u32, dst: u64| pkt(op::COPY_DATA, &[c, 0, 0, lo(dst), hi(dst)]);
+    // Must change nothing: sources 4, 6, 7 and 8 (no value proven) are still named and ask for nothing.
+    w.submit(&cat(&[
+        release(A, 5, 1, 0, 0),
+        copy(9 | (5 << 8) | (1 << 16), X),
+        copy(9 | (2 << 8), Y),
+        copy(9, 0x3000),
+        copy(10 | (5 << 8) | (1 << 16), X + 16),
+        copy(10 | (2 << 8), Y + 16),
+        copy(10, 0x3000),
+        copy(4 | (5 << 8), Y + 0x100),
+        copy(6 | (5 << 8), Y + 0x100),
+        copy(7 | (5 << 8), Y + 0x100),
+        copy(8 | (5 << 8), Y + 0x100),
+    ]));
+    assert_eq!(*live.calls.lock(), vec![true; 4], "four memory destinations (sources 9 and 10), each a top-of-pipe stamp");
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::gamestamp::name::TO_REGISTER), 2);
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::COPY_DATA_SRC_UNSUPPORTED), 4);
+    let c = &w.reader.counts;
+    assert_eq!((c.gpu_clock_refclk_100mhz, c.copy_data_system_clock_as_device_stamp, c.release_mem_system_clock_as_device_stamp), (4, 2, 0));
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::gamestamp::name::NOT_MEASURED), 0);
+    assert!(w.reader.stops.is_empty(), "{:?}", w.reader.stops);
+    rig.finish_all();
+    rig.finish_all();
+    assert_eq!(rig.host.get(A), 5);
+    assert_eq!((rig.host.rd64(X), rig.host.get(Y)), (0, 0), "no device value in this rig: not written");
 }
 
 #[test]

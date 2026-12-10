@@ -89,8 +89,9 @@ fn pending_effect_forms_each_refuse_exactly_their_bytes() {
     let forms: Vec<(Effect, u64, u64)> = vec![
         (label(A, 7), A, 4),
         (Effect::Label { addr: A, value: 7, wide: true }, A, 8),
-        (Effect::Stamp { addr: A }, A, 8),
-        (Effect::Words { words: vec![(A, 1), (A + 4, 2)], label: None, gpu: false }, A, 8),
+        (Effect::Stamp { addr: A, at: 0, wide: true }, A, 8),
+        (Effect::Stamp { addr: A, at: 0, wide: false }, A, 4),
+        (Effect::Words { words: vec![(A, 1), (A + 4, 2)], label: None, gpu: false, note: false }, A, 8),
     ];
     for (e, first, len) in forms {
         let r = Rig::new();
@@ -111,7 +112,7 @@ fn pending_effect_forms_each_refuse_exactly_their_bytes() {
 fn effects_that_write_nothing_refuse_nothing() {
     assert!(pending::cpu_ranges(&Effect::Eop { ctx: 1 }).is_empty());
     assert!(pending::cpu_ranges(&Effect::FlipReady { ticket: 1 }).is_empty());
-    assert!(pending::cpu_ranges(&Effect::Words { words: vec![(A, 1)], label: None, gpu: true }).is_empty());
+    assert!(pending::cpu_ranges(&Effect::Words { words: vec![(A, 1)], label: None, gpu: true, note: false }).is_empty());
     let r = Rig::new();
     let (g, c) = (r.gfx(), r.cs());
     r.spine.release(g, vec![Effect::Eop { ctx: 1 }]).unwrap();

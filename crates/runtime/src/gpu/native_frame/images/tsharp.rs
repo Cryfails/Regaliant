@@ -1,9 +1,25 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
 
+/// The hardware LOD counter of a T#: `Some(bank)` when LOD_HDW_CNT_EN (word 5 bit 25) is set, with COUNTER_BANK_ID (word 6 bits 7:0), else
+/// None. Mesa `gfx10-rsrc.json` names both fields; the RDNA2 ISA's Table 45 does not list them; the game's own test of the enable is
+/// eboot 0xac91d5 and its `bextr` of the bank 0xac91e9. One decode for the feedback (`lodfeed`), every other bit of either word leaves it
+/// unchanged. Cost: one bit test.
+pub fn lod_counter(raw: &[u32; 8]) -> Option<u8> {
+    (raw[5] >> 25 & 1 != 0).then_some((raw[6] & 0xFF) as u8)
+}
+
 // The row pitch of a linear (SW_MODE 0) 2D T# (a file beside this one; declared here so no other file takes a `mod` line).
 #[path = "linearpitch.rs"]
 mod linearpitch;
+// The native map from a T# format to a Vulkan format, for the colour layouts the old table has none for (same reason).
+#[path = "vkformat.rs"]
+pub mod vkformat;
+
+/// Whether this T# is a linear block-compressed 2D one with a custom pitch (the census row `texture_linear_bc_pitch_texels`).
+pub(super) fn linear_bc_custom_pitch(t: &Tsharp) -> bool {
+    linearpitch::custom_bc_pitch(t)
+}
 
 /// The bits of each T# word the decode does not read, with the field's name. This is not the R-RES table of the pass
 /// close: w2 bit 31 (resource level) and
@@ -52,6 +68,10 @@ const UNMAPPED: [&[(u32, &str)]; 8] = [
 /// T# word 6 bit 21: delta colour compression on (RDNA2 ISA Table 45, "compression enable"). DCC is lossless, so a
 /// texture fetch returns the values written; with it set, the DCC fields (w6 bits 15 and up, all of w7) are read.
 pub const DCC_ENABLE: u32 = 1 << 21;
+
+/// T# word 6 bit 22: "Alpha is on MSB" (RDNA2 ISA Table 45, bit 214: "Set to 1 if the surface's component swap is not reversed
+/// (DCC)"). Read by the DCC texture clear for a mixed code (`metaclear::dcc_clear_view`); the other bits of the DCC fields stay unread.
+pub const DCC_ALPHA_ON_MSB: u32 = 1 << 22;
 
 /// The first nonzero unread T# bit, as (field name, bits). For the rows; the refusal itself is [`name::TEXTURE_WORDS`].
 pub fn unread_field(words: &[u32; 8]) -> Option<(&'static str, u32)> {
@@ -137,6 +157,10 @@ pub enum Dim {
     CubeArray,
     /// A volume (T# TYPE 10): one `VkImage` of `TYPE_3D`, one level, the T#'s depth in slices.
     D3,
+    /// A multisampled 2D surface (T# TYPE 14) and its array (TYPE 15): one `VkImage` of `TYPE_2D` with the T#'s sample count, one level
+    /// (`msaaimg`). Viewed as `TYPE_2D` or `TYPE_2D_ARRAY` (Vulkan VUID-VkImageViewCreateInfo-image-04972).
+    D2Msaa,
+    D2MsaaArray,
 }
 
 /// A T# that passed every check, with the layout `detile.rs` gives it (or the refusal that makes it a hole).
@@ -144,12 +168,17 @@ pub enum Dim {
 pub struct TextureSpec {
     pub t: Tsharp,
     pub format: vk::Format,
+    /// Where the T#'s stored channels sit in `format`'s components (`vkformat::NativeFormat::chan`): the identity for every format the old
+    /// table maps. `swizzle` already goes through it.
+    pub chan: [u8; 4],
     pub dim: Dim,
     /// The resource's mip count and layer count (the image's).
     pub levels: u32,
     pub layers: u32,
     /// The volume's depth in slices (a `Dim::D3` T#), else 1.
     pub depth: u32,
+    /// Samples per pixel: 1, or 2, 4 or 8 for a multisampled T# (`Dim::D2Msaa`, `Dim::D2MsaaArray`).
+    pub samples: u32,
     /// The view's range.
     pub base_level: u32,
     pub view_levels: u32,
@@ -179,6 +208,10 @@ pub struct ViewFill {
 /// outside the resource) or when it disagrees with this layout: another slice size or layer count, or a view mip
 /// whose bytes are not inside [lo, hi). A disagreement is never trusted either way.
 pub fn view_fill(s: &TextureSpec) -> Option<ViewFill> {
+    // A multisampled surface is read whole: one level of every fragment plane (`msaaimg`), no interval of a slice.
+    if s.samples > 1 {
+        return None;
+    }
     let layout = s.layout.as_ref().ok()?;
     let (slice, layers, lo, hi) = old::guest_view_extent(&s.t)?;
     if slice != layout.slice_size || layers != s.layers || hi > slice || lo >= hi {
@@ -313,7 +346,7 @@ fn component(sel: u16) -> Option<vk::ComponentSwizzle> {
 pub fn view_format_is_srgb(t: &[u32; 8]) -> bool {
     use vk::Format as F;
     matches!(
-        old::vk_format(Tsharp::decode(t).format),
+        vkformat::kind_format(Tsharp::decode(t).format),
         Some(F::R8_SRGB | F::R8G8_SRGB | F::R8G8B8A8_SRGB | F::B8G8R8A8_SRGB | F::BC1_RGB_SRGB_BLOCK | F::BC1_RGBA_SRGB_BLOCK | F::BC2_SRGB_BLOCK | F::BC3_SRGB_BLOCK | F::BC7_SRGB_BLOCK)
     )
 }
@@ -327,7 +360,7 @@ pub const BORDER_INT: u16 = 0x1000;
 
 /// Whether the T#'s format makes a Vulkan view of an integer format (UINT or SINT).
 pub fn view_format_is_int(t: &[u32; 8]) -> bool {
-    old::vk_format(Tsharp::decode(t).format).is_some_and(is_int)
+    vkformat::kind_format(Tsharp::decode(t).format).is_some_and(is_int)
 }
 
 /// The border colour mapping a sampler needs when the S# `s` is used with the image whose T# is `t`: None when the sampler object of the S#
@@ -347,7 +380,8 @@ pub fn view_format_is_int(t: &[u32; 8]) -> bool {
 pub fn border_map(s: &[u32; 4], t: &[u32; 8]) -> Option<(u16, bool)> {
     const IDENTITY_DST_SEL: u16 = 0xfac;
     let ty = s[3] >> 30;
-    let dst = (t[3] & 0xfff) as u16;
+    // The view's own components (a format whose Vulkan components run in another order than the T#'s channels: `vkformat`).
+    let dst = if ty == 1 { vkformat::view_dst_sel(&Tsharp::decode(t)) } else { (t[3] & 0xfff) as u16 };
     let int = ty != 3 && uses_border(s) && view_format_is_int(t);
     let swizzle = ty == 1 && dst != IDENTITY_DST_SEL && !crate::gpu::vk::border_color_swizzle_from_image();
     match (swizzle, int) {
@@ -399,9 +433,16 @@ pub const IDENTITY: vk::ComponentMapping = vk::ComponentMapping { r: vk::Compone
 pub fn texture_layers(words: &[u32; 8]) -> (u32, u32) {
     let t = Tsharp::decode(words);
     match t.ty {
-        11 | 13 => (t.base_array, t.depth.max(1).saturating_sub(t.base_array).max(1)),
+        11 | 13 | 15 => (t.base_array, t.depth.max(1).saturating_sub(t.base_array).max(1)),
         _ => (0, 1),
     }
+}
+
+/// The refusal of a storage view (`write`) of a T# whose stored channels sit in other components of its Vulkan format than their own
+/// (`TextureSpec::chan`): a storage view keeps the identity mapping, so the shader's channel x would be the format's R and not the stored
+/// channel 0. A sampled view carries the order in its component mapping and has none. Cost: one comparison a view made.
+pub fn storage_view_refusal(s: &TextureSpec, write: bool) -> Option<&'static str> {
+    (write && s.chan != vkformat::IDENTITY_CHAN).then_some(name::TEXTURE_STORAGE_CHANNEL_ORDER)
 }
 
 /// The pure T# decode: the 8 words in, a checked description or a named refusal out. Checks run in this order:
@@ -448,8 +489,23 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
         11 if t.depth.saturating_sub(t.base_array) == 6 => Dim::Cube,
         11 if t.depth.saturating_sub(t.base_array) % 6 == 0 && t.depth > t.base_array => Dim::CubeArray,
         10 => Dim::D3,
+        14 => Dim::D2Msaa,
+        15 => Dim::D2MsaaArray,
         _ => return Err(name::TEXTURE_TYPE),
     };
+    // A multisampled T#: the sample count is LAST_LEVEL's log2, BASE_LEVEL is 0 (RDNA2 ISA, image resource; `msaaimg::samples_of_tsharp`), and the
+    // resource is one level. The view is that one level, so the level fields are read once here and are 0 and 0 below.
+    let msaa = matches!(dim, Dim::D2Msaa | Dim::D2MsaaArray);
+    if msaa && storage {
+        // No storage use of a multisampled T#: the stage's image dimension has no multisampled storage form here.
+        return Err(name::TEXTURE_MSAA_STORE);
+    }
+    let samples = if msaa { super::msaaimg::samples_of_tsharp(t.base_level, t.last_level, t.max_mip)? } else { 1 };
+    let mut t = t;
+    if msaa {
+        t.last_level = 0;
+        t.max_mip = 0;
+    }
     // A 2D T# the stage's code reads as a 2D array of slice 0 (`stagedecode::dim_agrees`): the one-layer 2D-array view of its
     // layer, sampled or stored through (a storage view of a 2D image is a 2D-array view of layerCount 1 as well: Vulkan, "Image View
     // Type" table, a 2D-array view of a 2D image). A T# two bindings read in both forms is one view of one type, so it is refused.
@@ -458,22 +514,24 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
         return Err(name::IMAGE_VIEW_FORMS_DIFFER);
     }
     if dim == Dim::D3 {
-        // The same refusals as `texture_3d_bytes`: the 64 KiB S mode (9) and one level. (The T#'s SRV or UAV bit, w5 bit 0,
+        // The same refusals as `texture_3d_bytes`: a mode `detile::volume_mode` lays out. (The T#'s SRV or UAV bit, w5 bit 0,
         // is an unread bit here, so only a shader resource view reaches this point, where the ISA says "base_array ignored".)
-        if t.sw_mode != 9 {
+        if !super::detile::volume_mode(t.sw_mode) {
             return Err(name::TEXTURE_3D_MODE);
         }
-        if (if t.max_mip > 0 { t.max_mip + 1 } else { t.last_level + 1 }) != 1 || t.base_level != 0 {
-            return Err(name::TEXTURE_3D_MIPS);
-        }
+        // (Every level of the volume is laid out: `detile::NativeLayout::for_game_3d` takes the mip chain of AMD's `ComputeSurfaceInfoMacroTiled`;
+        // the level range is checked below as for any other T#, against the chain the volume's own size allows.)
     }
-    let format = old::vk_format(t.format).filter(|f| old::texel_bytes(*f) != 0).ok_or(name::TEXTURE_FORMAT)?;
+    // The format the T# names, by the old table or the native map (`vkformat`: the device offers it, else a named refusal).
+    let native = vkformat::resolve(t.format)?;
+    let format = Some(native.format).filter(|f| old::texel_bytes(*f) != 0).ok_or(name::TEXTURE_FORMAT)?;
     if dim == Dim::D3 && super::detile::format_elem(t.format).is_ok_and(|(_, block)| block) {
         return Err(name::TEXTURE_3D_MIPS);
     }
-    let swizzle = swizzle_of(t.dst_sel).ok_or(name::TEXTURE_DST_SEL)?;
+    let swizzle = vkformat::in_components(swizzle_of(t.dst_sel).ok_or(name::TEXTURE_DST_SEL)?, native.chan);
     // The resource's mip count (T# MAX_MIP) when it is set, else the view's last level.
-    let longest = t.width.max(t.height);
+    // (A volume's chain runs to 1x1x1: its depth counts in the longest side, Vulkan's `floor(log2(max(width, height, depth))) + 1` levels.)
+    let longest = if dim == Dim::D3 { t.width.max(t.height).max(t.depth) } else { t.width.max(t.height) };
     let levels = if all_levels { 32 - longest.leading_zeros() } else if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
     // A storage view reads BASE_LEVEL only (`texture_spec_view`): its LAST_LEVEL is not checked and the view is that level.
     let mut t = t;
@@ -486,19 +544,25 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
         return Err(name::TEXTURE_MIPS);
     }
     let layers = match dim {
-        Dim::D2 | Dim::D3 => 1,
+        Dim::D2 | Dim::D3 | Dim::D2Msaa => 1,
         _ => t.depth.max(1),
     };
     let (base_layer, view_layers) = match dim {
-        Dim::D2 | Dim::D3 => (0, 1),
+        Dim::D2 | Dim::D3 | Dim::D2Msaa => (0, 1),
         _ => (t.base_array, layers.saturating_sub(t.base_array).max(1)),
     };
     let dim = if array_view { Dim::D2Array } else { dim };
     let depth = if dim == Dim::D3 { t.depth } else { 1 };
     let linear_pitch = linearpitch::linear_pitch(&t)?;
     let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: if dim == Dim::D3 { depth } else { layers }, linear_pitch };
-    let layout = if dim == Dim::D3 { NativeLayout::for_game_3d(&desc) } else { NativeLayout::for_game(&desc) };
-    Ok(TextureSpec { t, format, dim, levels, layers, depth, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
+    let layout = if dim == Dim::D3 {
+        NativeLayout::for_game_3d(&desc)
+    } else if msaa {
+        NativeLayout::for_game_msaa(&desc, samples)
+    } else {
+        NativeLayout::for_game(&desc)
+    };
+    Ok(TextureSpec { t, format, chan: native.chan, dim, levels, layers, depth, samples, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
 }
 
 /// The guest memory a T# covers (every slice of its mip chain), or the name of why its extent is not known (the T#
@@ -518,6 +582,7 @@ pub fn texture_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'s
 /// chain refuses by its own name as before.
 pub fn texture_write_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
     match texture_bytes(words) {
+        Err(name::TEXTURE_MIPS) if Tsharp::decode(words).ty == 10 => texture_3d_bytes_levels(words, true),
         Err(name::TEXTURE_MIPS) => {
             let s = texture_spec_levels(words, true, true, false, ImageUses::default())?;
             Ok(super::compute::GuestRange { base: s.t.base, len: extent_bytes(&s.desc)? })
@@ -526,39 +591,98 @@ pub fn texture_write_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRang
     }
 }
 
-/// A 3D volume's memory (single level, thick standard swizzle), from AMD's address library
-/// (`Lib::ComputeThickBlockDimension`, `Gfx10Lib::ComputeSurfaceInfoMacroTiled`): the block is `Block1K_3d[element]`
-/// grown evenly over width, height and depth (the odd bit to depth first, then height); the pitch and height round up
-/// to the block, the depth to the block's slices, and the surface is pitch x height x slices elements. Any other mode,
-/// more than one level, or an element that is not 1 to 16 plain bytes is refused by name.
+/// A 3D volume's memory (every level), from AMD's address library (`Lib::ComputeBlockDimensionForSurf`, `Gfx10Lib::ComputeSurfaceInfoMacroTiled`):
+/// a thick mode (5, 9, 17, 21, 25, 26) has the block `Block1K_3d[element]` grown evenly over width, height and depth (the odd bit to depth
+/// first, then height), a thin mode (24, 27) the 2D block with depth 1 (`detile::volume_block_log2`); the pitch and height round up to the
+/// block, the depth to the block's slices, and a chain of several levels is the one of `NativeLayout::for_game_3d` (mip tail, slabs). Any other mode (`volume_mode`),
+/// a block format, or an element that is not 1 to 16 plain bytes is refused by name.
 fn texture_3d_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
+    texture_3d_bytes_levels(words, false)
+}
+
+/// [`texture_3d_bytes`]; `all_levels`: the level range is not read, the volume is taken to hold every level its size allows (the bound of a
+/// write whose T# names a range the decode does not map, `texture_write_bytes`).
+fn texture_3d_bytes_levels(words: &[u32; 8], all_levels: bool) -> Result<super::compute::GuestRange, &'static str> {
     let t = Tsharp::decode(words);
     if t.base == 0 {
         return Err(name::TEXTURE_BASE);
     }
-    // 64 KiB S (9): the thick standard mode of the 64 KiB block (the one the game's volumes are in); the 4 KiB, the
-    // transposed and the XOR variants have the same sizing rule but are not covered here.
-    let block_log2 = match t.sw_mode {
-        9 => 16,
-        _ => return Err(name::TEXTURE_3D_MODE),
-    };
-    // One level: the same rule the 2D decode reads the level count by (T# MAX_MIP, else the last level).
-    let levels = if t.max_mip > 0 { t.max_mip + 1 } else { t.last_level + 1 };
-    if levels != 1 || t.base_level != 0 {
-        return Err(name::TEXTURE_3D_MIPS);
+    if !super::detile::volume_mode(t.sw_mode) {
+        return Err(name::TEXTURE_3D_MODE);
     }
-    let (elem_log2, block) = super::detile::format_elem(t.format).map_err(|r| r.name())?;
+    // The resource's level count: the same rule the 2D decode reads it by (T# MAX_MIP, else the last level); a range that runs past the chain
+    // the volume's size allows is `texture_mip_range_unmapped`, as for any T#.
+    let longest = 32 - t.width.max(t.height).max(t.depth).leading_zeros();
+    let levels = if all_levels { longest } else if t.max_mip > 0 { t.max_mip + 1 } else { t.last_level + 1 };
+    if !all_levels && (levels > longest || t.last_level < t.base_level) {
+        return Err(name::TEXTURE_MIPS);
+    }
+    let (_, block) = super::detile::format_elem(t.format).map_err(|r| r.name())?;
     if block {
         return Err(name::TEXTURE_3D_MIPS);
     }
-    const BLOCK_1K_3D: [(u32, u32, u32); 5] = [(16, 8, 8), (8, 8, 8), (8, 8, 4), (8, 4, 4), (4, 4, 4)];
-    let (w0, h0, d0) = BLOCK_1K_3D[elem_log2 as usize];
-    let in_1k = block_log2 - 10;
-    let (avg, rest) = (in_1k / 3, in_1k % 3);
-    let (bw, bh, bd) = (w0 << avg, h0 << (avg + rest / 2), d0 << (avg + u32::from(rest != 0)));
-    let (pitch, height, slices) = (u64::from(t.width.next_multiple_of(bw)), u64::from(t.height.next_multiple_of(bh)), u64::from(t.depth.next_multiple_of(bd)));
-    let len = pitch.checked_mul(height).and_then(|v| v.checked_mul(slices)).and_then(|v| v.checked_mul(1 << elem_log2)).ok_or("extent_overflow")?;
-    Ok(super::compute::GuestRange { base: t.base, len })
+    // The whole chain (`NativeLayout::for_game_3d`: mips, the mip tail and the slabs of `blockSlices`); one level is the one mip.
+    let layout = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: t.depth, linear_pitch: None }).map_err(|r| r.name())?;
+    Ok(super::compute::GuestRange { base: t.base, len: layout.slice_size })
+}
+
+/// The sRGB twin of a UNORM format: the format of the same texel layout whose texels the sampler decodes from sRGB (Vulkan, "Format
+/// Compatibility Classes": a `_UNORM` and its `_SRGB` format of one name are in one compatibility class, so an image made as one can be
+/// viewed as the other when it is made with `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`). The formats the port's T# decode makes that have a twin:
+/// the 8-bit ones and the block-compressed BC1, BC2, BC3 and BC7 (the ones `view_format_is_srgb` lists as sRGB). None for every other.
+pub(super) fn srgb_twin(format: vk::Format) -> Option<vk::Format> {
+    use vk::Format as F;
+    Some(match format {
+        F::R8_UNORM => F::R8_SRGB,
+        F::R8G8_UNORM => F::R8G8_SRGB,
+        F::R8G8B8A8_UNORM => F::R8G8B8A8_SRGB,
+        F::B8G8R8A8_UNORM => F::B8G8R8A8_SRGB,
+        F::A8B8G8R8_UNORM_PACK32 => F::A8B8G8R8_SRGB_PACK32,
+        F::BC1_RGB_UNORM_BLOCK => F::BC1_RGB_SRGB_BLOCK,
+        F::BC1_RGBA_UNORM_BLOCK => F::BC1_RGBA_SRGB_BLOCK,
+        F::BC2_UNORM_BLOCK => F::BC2_SRGB_BLOCK,
+        F::BC3_UNORM_BLOCK => F::BC3_SRGB_BLOCK,
+        F::BC7_UNORM_BLOCK => F::BC7_SRGB_BLOCK,
+        _ => return None,
+    })
+}
+
+/// Whether the format is an sRGB one that has a UNORM twin (`srgb_twin`'s other side): a force-degamma S# over it forces what it already is.
+pub(super) fn is_srgb_format(format: vk::Format) -> bool {
+    use vk::Format as F;
+    matches!(
+        format,
+        F::R8_SRGB | F::R8G8_SRGB | F::R8G8B8A8_SRGB | F::B8G8R8A8_SRGB | F::A8B8G8R8_SRGB_PACK32 | F::BC1_RGB_SRGB_BLOCK | F::BC1_RGBA_SRGB_BLOCK | F::BC2_SRGB_BLOCK | F::BC3_SRGB_BLOCK | F::BC7_SRGB_BLOCK
+    )
+}
+
+/// The format of the view a force-degamma sampler (S# word 0 bit 20, RDNA2 ISA Table 46: "force format to srgb if data_format allows")
+/// reads an image of T# format `format` through, when the image was made viewable as `pair` (`Entry::srgb_pair`): an sRGB format is its
+/// own view (forcing sRGB on what is sRGB is no change); a UNORM format with an sRGB twin reads through the twin, which the image must have
+/// been made with (`image_format_list` and a format list of exactly the two); every other format has no twin: refused by name. Pure.
+pub(super) fn degamma_view_format(format: vk::Format, image_format: vk::Format, pair: Option<vk::Format>) -> Result<vk::Format, &'static str> {
+    if is_srgb_format(format) {
+        return Ok(format);
+    }
+    let twin = srgb_twin(format).ok_or(name::TEXTURE_DEGAMMA_NO_PAIR)?;
+    // The view format must be one the image was declared with: its own format or the twin of it.
+    if twin == image_format || pair == Some(twin) { Ok(twin) } else { Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT) }
+}
+
+/// Whether an image of Vulkan format `image_format` (declared viewable as `pair`) must be made again, viewable as the twin, before a
+/// force-degamma sampler reads a T# of `format` through the sRGB view (`degamma_view_format` would refuse it): the T# format has a twin
+/// that is neither the image's own format nor what it was declared with. An sRGB T# format, a format without a twin and an image already
+/// declared with its twin need nothing. Pure.
+pub(super) fn needs_srgb_pair(format: vk::Format, image_format: vk::Format, pair: Option<vk::Format>) -> bool {
+    !is_srgb_format(format) && srgb_twin(format).is_some_and(|twin| twin != image_format && pair != Some(twin))
+}
+
+/// The sRGB twin an image of `format` is declared viewable as when it is made (`MUTABLE_FORMAT` and a format list of exactly the format and
+/// its twin): the twin of `format` when the device offers image format lists (`vk::image_format_list`, Vulkan 1.2 core) and an image of the
+/// shape can be made so (`supported`); None otherwise (a device without lists keeps every image as it was: a force-degamma use of it is
+/// `texture_force_degamma_no_view_format`). Pure.
+pub(super) fn srgb_pair_of(format: vk::Format, lists: bool, supported: bool) -> Option<vk::Format> {
+    srgb_twin(format).filter(|_| lists && supported)
 }
 
 pub(super) fn is_int(format: vk::Format) -> bool {
@@ -566,14 +690,15 @@ pub(super) fn is_int(format: vk::Format) -> bool {
     n.contains("UINT") || n.contains("SINT")
 }
 
-/// Whether an image of `format` holding all-zero bytes gives the zero texel (0, 0, 0, 0) to every fetch, so the zero the upload puts
-/// under a non-resident span is "zero out texel" (RDNA 2 ISA, sampler word 2 `blend_zero_prt`: "For PRT fetches, zero out texel if
+/// Whether an image of `format` holding all-zero bytes gives the zero texel (0, 0, 0, 0) to every fetch, so the value the device gives for a
+/// non-resident region equals "zero out texel" (RDNA 2 ISA, sampler word 2 `blend_zero_prt`: "For PRT fetches, zero out texel if
 /// not resident"). Vulkan, `VkPhysicalDeviceSparseProperties::residencyNonResidentStrict`: "access to non-resident regions of resources
-/// will be guaranteed to return values as if the resource was populated with 0", so the engine's own exact fill and a sparse image
+/// will be guaranteed to return values as if the resource was populated with 0", so the engine's own zero bytes and a sparse image
 /// give the same value, the format's reading of zero bytes. That is the zero texel only for an uncompressed format of four
 /// components, alpha included: a block-compressed zero block decodes to a colour of its own (BC1 to opaque black), and a format with
 /// fewer than four components returns its missing components as the format's own constants (alpha 1), which no source says the
-/// hardware zero shares. Every other format is `prt_nonresident_value_unproven`.
+/// hardware zero shares. It decides no refusal (owner G391): only the census suffix `:blend_zero_prt` (`count_device_value`), which keeps
+/// the difference between the S# bit's zero texel and the device value visible for every other format.
 pub(super) fn prt_zero_exact(format: vk::Format) -> bool {
     use vk::Format as F;
     matches!(
@@ -592,9 +717,31 @@ pub(super) fn prt_zero_exact(format: vk::Format) -> bool {
 
 /// Whether a view's component mapping keeps the zero texel of `prt_zero_exact` a zero texel: no component is the constant one (a T#
 /// DST_SEL of 1 returns 1 whatever the memory holds; no source says whether the hardware zero comes before or after it). A selector of
-/// zero or of a component of the image gives zero.
+/// zero or of a component of the image gives zero. Like `prt_zero_exact` it only splits the census (`:blend_zero_prt`), it refuses nothing.
 pub(super) fn prt_view_ok(m: &vk::ComponentMapping) -> bool {
     ![m.r, m.g, m.b, m.a].contains(&vk::ComponentSwizzle::ONE)
+}
+
+/// What a read (or store) through a view of `layers` (first, count) of an image of `format` that holds the non-resident layers `runs`
+/// (`Entry::device_value`) adds to the census `prt_nonresident_device_value`: None when the view meets none of them; else the suffix bits
+/// (`DV_BLEND_ZERO_PRT` for a fetch with the S# bit set where the zero texel is not what zero bytes decode to, `DV_TFE` for a TFE or LWE
+/// fetch, `DV_WRITE` for a store) and the number of non-resident layers the view meets. Pure; never a refusal (owner G391).
+pub(super) fn device_value_census(runs: &[(u32, u32)], format: vk::Format, layers: (u32, u32), swizzle: &vk::ComponentMapping, write: bool, uses: ImageUses) -> Option<(u8, u64)> {
+    let met = device_layers_in(runs, layers.0, layers.1);
+    if met == 0 {
+        return None;
+    }
+    let mut bits = 0;
+    if uses.prt_proven && !(prt_zero_exact(format) && prt_view_ok(swizzle)) {
+        bits |= DV_BLEND_ZERO_PRT;
+    }
+    if uses.prt_tfe {
+        bits |= DV_TFE;
+    }
+    if write {
+        bits |= DV_WRITE;
+    }
+    Some((bits, met))
 }
 
 pub(super) fn is_compressed(format: vk::Format) -> bool {
@@ -608,7 +755,7 @@ pub(super) fn is_compressed(format: vk::Format) -> bool {
 /// light) as the layers of an array target, and then reads the same memory through a cube T#; the image is made before
 /// either use is known, so every square array of six layers or more is made so. The flag costs nothing per frame.
 pub(super) fn cube_compatible(p: &Plan) -> bool {
-    p.cube || (!p.volume && p.depth == 1 && p.layers >= 6 && p.width == p.height)
+    super::createinfo::cube_shape(p.cube, p.volume, p.depth, p.layers, p.width, p.height)
 }
 
 impl NativeImages {
@@ -619,9 +766,11 @@ impl NativeImages {
 
     pub(super) fn sampler_inner(&mut self, s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
         let border = uses.border_dst_sel;
-        // The memo key holds what the decode reads of the uses (the border mapping and `non_volume`): a sampler made under the proof of
-        // non-volume views is not handed to a use without it.
-        let key = (*s, compare, border, uses.non_volume);
+        // The memo key holds what the decode reads of the uses (the border mapping, `non_volume`, `perf_mod` and `degamma_view`): a sampler
+        // made under the proof of non-volume views, or under one perf_mod, is not handed to a use without it (the count by name and the
+        // secondary bias differ), and the S# bit `force_degamma` makes a sampler only under the proof of the sRGB views (else it is refused).
+        // The Vulkan sampler of a force-degamma S# is the one of the same words with the bit clear (`sampler_states`): the view is what differs.
+        let key = (*s, compare, border, uses.non_volume, uses.perf_mod, uses.degamma_view);
         if let Some(&v) = self.samplers.get(&key) {
             return Ok(v);
         }
@@ -678,36 +827,34 @@ impl NativeImages {
         Ok(sampler)
     }
 
-    /// Whether the device creates a 2D optimal-tiling image of `format` and `usage` with `CUBE_COMPATIBLE` at the plan's size and
-    /// layer count. Vulkan spec, `vkGetPhysicalDeviceImageFormatProperties`: it returns `VK_ERROR_FORMAT_NOT_SUPPORTED` "if the
-    /// combination of parameters is not supported by the implementation for use in vkCreateImage", and its `maxExtent` and
-    /// `maxArrayLayers` bound the image (VkImageCreateInfo valid usage: `extent.width` and `arrayLayers` must not exceed them
-    /// for the flags used). The answer is kept by format and usage: one driver call the first time a cube-compatible image of
-    /// the pair is made, none after.
-    pub(super) fn cube_supported(&mut self, format: vk::Format, usage: vk::ImageUsageFlags, p: &Plan) -> bool {
+    /// The sRGB twin the image of plan `p` is made viewable as (`srgb_pair_of`): the twin of its format when the device offers image format
+    /// lists and creates a 2D image of the format, `usage` and this size with `MUTABLE_FORMAT` and the list {format, twin}. Vulkan spec,
+    /// `vkGetPhysicalDeviceImageFormatProperties2` with a `VkImageFormatListCreateInfo` in the chain: "returns `VK_ERROR_FORMAT_NOT_SUPPORTED`
+    /// if the combination of parameters is not supported by the implementation for use in vkCreateImage", and `maxExtent`, `maxArrayLayers`
+    /// and `maxMipLevels` bound it. A volume is not made so. Cost: one driver call the first time a (format, usage, cube compatible)
+    /// combination is asked, none after; no work for a format without a twin.
+    pub(super) fn srgb_pair_for(&mut self, format: vk::Format, usage: vk::ImageUsageFlags, cube_ok: bool, volume: bool, (width, height, layers, levels): (u32, u32, u32, u32)) -> Option<vk::Format> {
+        let twin = srgb_twin(format)?;
+        if volume || !crate::gpu::vk::image_format_list() {
+            return None;
+        }
         let c = ctx();
-        let limits = *self.cube_limits.entry((format.as_raw(), usage.as_raw())).or_insert_with(|| {
-            unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::CUBE_COMPATIBLE).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")) }
+        let limits = *self.srgb_limits.entry((format.as_raw(), usage.as_raw(), cube_ok)).or_insert_with(|| {
+            let formats = [format, twin];
+            let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+            let info = vk::PhysicalDeviceImageFormatInfo2::default()
+                .format(format)
+                .ty(vk::ImageType::TYPE_2D)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .flags(vk::ImageCreateFlags::MUTABLE_FORMAT | if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+                .push_next(&mut list);
+            let mut out = vk::ImageFormatProperties2::default();
+            unsafe { c.instance.get_physical_device_image_format_properties2(c.pdev, &info, &mut out).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties2")) }
                 .ok()
-                .map(|f| (f.max_extent.width.min(f.max_extent.height), f.max_array_layers, f.max_mip_levels))
+                .map(|_| (out.image_format_properties.max_extent.width.min(out.image_format_properties.max_extent.height), out.image_format_properties.max_array_layers, out.image_format_properties.max_mip_levels))
         });
-        limits.is_some_and(|(extent, layers, mips)| p.width <= extent && p.height <= extent && p.layers <= layers && p.levels <= mips)
-    }
-
-    pub(super) fn usage_of(format: vk::Format, depth: bool) -> vk::ImageUsageFlags {
-        let c = ctx();
-        let f = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features;
-        let mut u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-        if depth {
-            return u | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-        }
-        if f.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
-            u |= vk::ImageUsageFlags::STORAGE;
-        }
-        if f.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(format) {
-            u |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
-        }
-        u
+        srgb_pair_of(format, true, limits.is_some_and(|(extent, max_layers, mips)| width <= extent && height <= extent && layers <= max_layers && levels <= mips))
     }
 
     pub(super) fn view(&mut self, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {
@@ -757,7 +904,8 @@ impl NativeImages {
         match self.texture_surface_of(io, tsharp, write, uses) {
             // `--run-all`: a reader of memory another description of it made or a buffer wrote gets an image of its own description
             // made from the arena's bytes (`side_texture`); a strict run keeps the refusal.
-            Err(why) if self.stand.on && !write && matches!(why, name::SURFACE_ALIAS | name::IMAGE_PLANE_BUFFER_WRITE) => {
+            // (A force-degamma use is refused: the made image has no sRGB view, `texture_force_degamma_no_view_format`.)
+            Err(why) if self.stand.on && !write && !uses.degamma && matches!(why, name::SURFACE_ALIAS | name::IMAGE_PLANE_BUFFER_WRITE) => {
                 let s = self.spec_face(tsharp, uses, write)?;
                 self.side_texture(io, &s, why)
             }
@@ -771,11 +919,34 @@ impl NativeImages {
         let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = self.spec_face(tsharp, uses, write)?;
+        // A storage view keeps the identity mapping (`name::TEXTURE_STORAGE_CHANNEL_ORDER`): a format whose stored channels sit in other
+        // components has no storage view that reads or writes them in the shader's order.
+        if let Some(why) = storage_view_refusal(&s, write) {
+            return Err(why);
+        }
         let t = &s.t;
+        // A force-degamma S# reads the image through the sRGB twin of its format (`degamma_view_format`): one view for every use of the image
+        // (a use that is not such a sample, or a store, is `texture_force_degamma_mixed_uses`), a format with a twin, and never a depth plane.
+        if uses.degamma {
+            if uses.no_degamma || write {
+                return Err(name::TEXTURE_DEGAMMA_MIXED);
+            }
+            if !is_srgb_format(s.format) && srgb_twin(s.format).is_none() {
+                return Err(name::TEXTURE_DEGAMMA_NO_PAIR);
+            }
+            // The guest image is read through an sRGB view: from now on every image made of it is viewable as the twin (`srgb_family`), so an
+            // image made for this use has the pair at once and one held plain is made again by `srgb_remake`.
+            if srgb_twin(s.format).is_some() {
+                self.srgb_family.insert(t.base);
+            }
+        }
         // The view's minimum LOD (the T# MIN_LOD field): a clamp on the sampled view, or a named refusal.
         let min_lod = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod())?;
         // The stencil plane of a depth image: the T# at its base reads the image's stencil aspect.
         if let Some(&dbase) = self.stencil_of.get(&t.base) {
+            if uses.degamma {
+                return Err(name::TEXTURE_DEGAMMA_NO_PAIR);
+            }
             self.touch(io, dbase, true, false);
             if let Some(f) = self.facts(dbase) {
                 return match self.stencil_surface(io, &s, write, dbase, &f) {
@@ -804,6 +975,8 @@ impl NativeImages {
         {
             self.retire(t.base);
         }
+        // A held copy of bytes an event rewrote since is not used again (`streamnote`): it is retired and made again below.
+        self.fresh_use(t.base);
         // A T# of another format or size over memory an image of this base holds: see `reshape_of`.
         let family = family_of_spec(&s);
         let plane_of_held = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));
@@ -818,6 +991,10 @@ impl NativeImages {
         });
         self.touch(io, t.base, same, s.dcc);
         let depth_read = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));
+        // (A depth plane, a compare twin or a depth image has no sRGB twin: `degamma_view_format`.)
+        if uses.degamma && (depth_read || twin.is_some()) {
+            return Err(name::TEXTURE_DEGAMMA_NO_PAIR);
+        }
         if depth_read && matches!(s.dim, Dim::Cube | Dim::CubeArray) {
             return Err(name::SURFACE_ALIAS);
         }
@@ -845,6 +1022,7 @@ impl NativeImages {
                 }
             } else if self.surfaces.get(&t.base).is_some_and(|e| {
                 e.aspect == vk::ImageAspectFlags::COLOR && (e.volume, e.depth) == (s.dim == Dim::D3, s.depth) && (e.format, e.width, e.height, e.levels, e.layers) == (s.format, t.width, t.height, s.levels, s.layers)
+                    && family_of(e).repack == family_of_spec(&s).repack
             }) {
                 if let Some(value) = self.texture_dcc_clear(&s) {
                     self.clear_texture_dcc(io, t.base, value);
@@ -869,19 +1047,14 @@ impl NativeImages {
                 if e.made == Made::Depth && e.range.is_some_and(|(base, len)| io.arena.gpu_written(GuestRange { base, len })) {
                     return Err(name::IMAGE_PLANE_BUFFER_WRITE);
                 }
+                self.count_device_value(t.base, &s, write, uses);
                 return self.depth_plane_surface(t.base, &s, min_lod);
             }
             if family_of(e) != family || e.layers < s.layers {
                 return Err(name::SURFACE_ALIAS);
             }
-            // The image was made with the zero under a non-resident span of its memory: only a use proven to read that zero may fetch it.
-            if self.prt_zero_filled.contains(&t.base) && (write || !uses.prt_zero_ok() || !prt_view_ok(&s.swizzle)) {
-                if self.ledger.log_on {
-                    // Replay test tool: the refused reads by the image's format.
-                    *self.ledger.prt_refused.entry(e.format.as_raw()).or_default() += 1;
-                }
-                return Err(name::PRT_NONRESIDENT_VALUE_UNPROVEN);
-            }
+            // (A layer the image holds as the device's value for a non-resident region is no reason to refuse a read of it: the read is
+            // accepted and counted below, `count_device_value`; owner G391.)
             // Only the creating T#'s view interval was filled: a view of other levels would read the hole pattern as data.
             // A level a command that ran wrote this frame holds data too (the ledger is the one record of that).
             let layers = (s.base_layer, s.view_layers);
@@ -923,11 +1096,13 @@ impl NativeImages {
                 start_hole: (s.dcc && !dcc_saved && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC),
                 stencil_hole: false,
                 stencil_base: 0,
+                stencil_plane: None,
                 view: view_fill(&s),
                 dcc_saved,
                 dcc_clear,
                 skip_layers: 0,
-                prt_zero: !write && uses.prt_zero_ok() && prt_zero_exact(twin.unwrap_or(s.format)) && prt_view_ok(&s.swizzle),
+                samples: s.samples,
+                locations: false,
             };
             // A store-only view reads nothing (`view_levels_check`): the DCC start hole of the image it makes is not its own.
             self.store_only_maker = write && !reads;
@@ -940,12 +1115,18 @@ impl NativeImages {
             }
             if twin.is_some() {
                 // The image just made is the depth image of the T#'s bytes: it is read through its depth aspect.
+                self.count_device_value(t.base, &s, write, uses);
                 return self.depth_plane_surface(t.base, &s, min_lod);
             }
         }
+        self.count_device_value(t.base, &s, write, uses);
         // A storage view is single level and keeps the identity mapping; a sampled view carries the T#'s swizzle.
         let ty = match s.dim {
-            Dim::D2 if !write => vk::ImageViewType::TYPE_2D,
+            Dim::D2 | Dim::D2Msaa if !write => vk::ImageViewType::TYPE_2D,
+            // A view of a multisampled image is `TYPE_2D` or `TYPE_2D_ARRAY` (Vulkan VUID-VkImageViewCreateInfo-image-04972); a store through one is
+            // refused at the decode.
+            Dim::D2MsaaArray => vk::ImageViewType::TYPE_2D_ARRAY,
+            Dim::D2Msaa => vk::ImageViewType::TYPE_2D,
             Dim::D2 | Dim::D2Array => if write && s.dim == Dim::D2 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY },
             // The one form of a sampled cube is a cube array (`stagedecode`): a single cube is its layer 0 (Vulkan,
             // textures.adoc: the layer is `clamp(RNE(a), 0, layerCount - 1)`; spirvenv.adoc: Dim Cube with Arrayed 1 reads a
@@ -957,9 +1138,20 @@ impl NativeImages {
         };
         let (comps, levels) = if write { (IDENTITY, (s.base_level, 1)) } else { (s.swizzle, (s.base_level, s.view_levels)) };
         let aspect = self.surfaces[&t.base].aspect;
+        // The sRGB view of a force-degamma sampler: the twin of the T#'s format, which the image must have been declared with.
+        let view_format = if uses.degamma {
+            // An image made plain is made again viewable as the twin, once, the first time a force-degamma sampler reads it (`srgb_remake`).
+            if self.surfaces.get(&t.base).is_some_and(|e| needs_srgb_pair(s.format, e.format, e.srgb_pair)) {
+                self.srgb_remake(io, t.base)?;
+            }
+            let e = &self.surfaces[&t.base];
+            degamma_view_format(s.format, e.format, e.srgb_pair)?
+        } else {
+            s.format
+        };
         let key = ViewKey {
             ty: ty.as_raw(),
-            format: s.format.as_raw(),
+            format: view_format.as_raw(),
             aspect: aspect.as_raw(),
             comps: [comps.r.as_raw(), comps.g.as_raw(), comps.b.as_raw(), comps.a.as_raw()],
             levels,
@@ -970,7 +1162,28 @@ impl NativeImages {
         let view = self.view(t.base, key)?;
         let image = self.surfaces[&t.base].image;
         let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: s.depth };
-        Ok(self.remember(Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect }, write))
+        let surface = Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect };
+        // (The sRGB view of a force-degamma use is no image's representative view: `remember` keeps the first plain one.)
+        if view_format != s.format {
+            return Ok(surface);
+        }
+        Ok(self.remember(surface, write))
+    }
+
+    /// A read (or store) through the view `s` of the image at `base` that meets a layer the image holds as the device's value for a non-resident
+    /// region (`Entry::device_value`): counted once, by the image's format, under `prt_nonresident_device_value`, with the suffixes that keep a
+    /// difference from the source visible: `:blend_zero_prt` (an S# fetch with the bit set, where the zero texel is not what zero bytes decode to,
+    /// `prt_zero_exact`, `prt_view_ok`), `:tfe` (a fetch with TFE or LWE set), `:write` (a store). Never a refusal (owner G391). Cost: nothing for an
+    /// image with no such layer (one empty-slice test); else a pass over its few runs and one map update, per read.
+    fn count_device_value(&mut self, base: u64, s: &TextureSpec, write: bool, uses: ImageUses) {
+        let Some(e) = self.surfaces.get(&base) else { return };
+        if e.device_value.is_empty() {
+            return;
+        }
+        let format = e.format;
+        if let Some((bits, met)) = device_value_census(&e.device_value, format, (s.base_layer, s.view_layers), &s.swizzle, write, uses) {
+            self.ledger.note_device_value(format, bits, met);
+        }
     }
 
     /// The view of the depth plane of the depth image held at `base` that a T# reads (R32 over D32, R16 over D16): the image's own

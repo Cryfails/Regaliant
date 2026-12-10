@@ -1464,7 +1464,7 @@ pub(in crate::gpu) mod w2_begin_fixture {
             assert!(REAL.set(device.clone()).is_ok());
             super::super::Ctx {
                 direct: None, pdev: vk::PhysicalDevice::null(), queue: Mutex::new(vk::Queue::null()),
-                queue_family: 0, present_queue: None, mem_props: Default::default(), limits: Default::default(),
+                queue_family: 0, queue_family_properties: Vec::new(), present_queue: None, mem_props: Default::default(), limits: Default::default(),
                 surface_i: ash::khr::surface::Instance::new(&entry, &instance),
                 win32_i: ash::khr::win32_surface::Instance::new(&entry, &instance),
                 swapchain_d: ash::khr::swapchain::Device::new(&instance, &device),
@@ -1472,9 +1472,9 @@ pub(in crate::gpu) mod w2_begin_fixture {
                 entry, instance, device, max_push: 0, ext_host: None, checkpoints: None,
                 exec_props: None, device_name: String::new(), validation: false, host_query_reset: false,
                 labels: None, names: None, barycentric: false, bary_gs: false, partitioned: false,
-                memory_budget: false, subgroup_size: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, device_digest: None,
+                memory_budget: false, subgroup_size: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, device_digest: None, vs_out: Default::default(),
                 calibrated: None, fault: None, fse: None, colorspaces: false, hdr_metadata: None,
-                device_addresses: false, robust2_null: false, draw_indirect_count: false,
+                device_addresses: false, storage_image_multisample: false, robust2_null: false, draw_indirect_count: false,
                 sparse_buffers: false, sparse: Default::default(), sparse_queue: None, sparse_formats: Default::default(), draw_parameters: false, copy: None, compute: None,
                 g_progress: vk::Semaphore::null(), g_count: Default::default(), families: Vec::new(),
                 batches: vk::Semaphore::null(), cpu_done: vk::Semaphore::null(), pbin: None, maintenance5: false,

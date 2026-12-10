@@ -1,5 +1,6 @@
 //! Cells of an image the arena holds newer bytes of: marked at the write, refilled at the next read or write of the cell
-//! (R18 step 2; COVERAGE mem-0018, mem-0019, mem-0046 to mem-0049, ex7 rows 0003, 0005, 0160, 0161).
+//! (R18 step 2; COVERAGE mem-0018, mem-0019, mem-0046 to mem-0049, ex7 rows 0003, 0005, 0160, 0161; a surface with DCC or HTILE is marked
+//! too and its use is refused, `image_guest_bytes_compressed`, see `refill_mark`).
 //!
 //! A `VkImage` in optimal tiling is its own allocation: a buffer, CP, DMA or fill write over the guest memory it was made from
 //! is not in the image (Vulkan, "Memory Aliasing": two aliases of one memory interpret its contents consistently only when both are
@@ -22,7 +23,9 @@
 //!
 //! Where the refill cannot be done the read or write is refused by the reason's name, never silent: a layer the kernel cannot take, a
 //! depth cell on a device without `VK_EXT_depth_range_unrestricted` (`image_refill_depth_range`), a depth packing no buffer copy defines
-//! (`image_refill_depth_packing`), a cell whose guest bytes the layout does not give (`image_memory_write_not_applied`).
+//! (`image_refill_depth_packing`), a cell whose guest bytes the layout does not give (`image_memory_write_not_applied`), a cell of a
+//! surface whose data is DCC or HTILE compressed (`image_guest_bytes_compressed`: the bytes are the console's compressor's, and a native
+//! engine does not decode hardware compression).
 //!
 //! Cost. Per recorded buffer, CP, DMA or fill write: one binary search and, for each surface it meets, one pass over that surface's
 //! cells inside the write's reach. Per texture or target use: one hash-map emptiness test while nothing is marked, one lookup of the
@@ -72,17 +75,31 @@ struct Index {
 /// The store's refill state.
 #[derive(Default)]
 pub(super) struct Refill {
-    stale: HashMap<u64, Record>,
+    pub(super) stale: HashMap<u64, Record>,
     index: Index,
-    /// This frame's counts: cells marked, cells refilled, bytes refilled (the regions' bytes), layers synced first.
-    pub(super) counts: [u64; 4],
+    /// This frame's counts: cells marked, cells refilled, bytes refilled (the regions' bytes), layers synced first, and (a part of the
+    /// first) cells marked over a surface with DCC or HTILE, which a use refuses by name.
+    pub(super) counts: [u64; 5],
     /// The image uses a group's resolve asked for while the draw lane watches (`ImageStore::refill_watch_begin`); None: not watching.
-    watch: Option<Vec<RefillUse>>,
+    pub(super) watch: Option<Vec<RefillUse>>,
+    /// The stencil planes (the plane's own T# base) a recorded write reached since a resolve last asked for the plane: a plane is no cell
+    /// (the image's stencil aspect is not refilled from a buffer; `refill_slots.rs`), so a group that reads it ends when a write may have
+    /// changed what its resolve proved, and the resolve decides again (`image_plane_buffer_write` or served).
+    pub(super) stencil: BTreeSet<u64>,
+    /// Counts the writes that marked a cell or a plane.
+    pub(super) epoch: u64,
+    /// The last answer of the walk over the bindless table's slots, and the epoch it was made at.
+    pub(super) slots: std::cell::Cell<Option<(u64, bool)>>,
+    /// The (base, level, layer) cells a dispatch about to be bound is proven to overwrite whole (`refill_overwrite.rs`, `ImageStore::refill_overwrite`): taken by
+    /// the bind of that dispatch's storage view, which is the next `refill_for_texture`.
+    pub(super) armed: Vec<(u64, u32, u32)>,
+    /// The cells `refill_plan` leaves unserved and unrefused: `armed` while that bind runs, empty otherwise.
+    pub(super) skip: Vec<(u64, u32, u32)>,
 }
 
 impl Refill {
     pub(super) fn is_idle(&self) -> bool {
-        self.stale.is_empty()
+        self.stale.is_empty() && self.stencil.is_empty()
     }
 
     #[cfg(test)]
@@ -94,14 +111,26 @@ impl Refill {
     /// or its image replaced or destroyed (`NativeImages::refill_prune`), whichever frame reads it next. (A frame that has changed the
     /// memory under an image makes the image stale and the store makes it again from the arena, which drops its marks.)
     pub(super) fn new_frame(&mut self) {
-        self.counts = [0; 4];
+        self.counts = [0; 5];
         self.watch = None;
     }
 
     /// The frame's census line, for the census tool.
     pub(super) fn line(&self) -> String {
-        format!("image_refills: {} cells marked, {} cells refilled ({} bytes), {} layers synced first", self.counts[0], self.counts[1], self.counts[2], self.counts[3])
+        format!(
+            "image_refills: {} cells marked ({} of compressed surfaces, refused where used), {} cells refilled ({} bytes), {} layers synced first",
+            self.counts[0], self.counts[4], self.counts[1], self.counts[2], self.counts[3]
+        )
     }
+}
+
+/// What a texture or storage use asks of the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TextureUse {
+    /// The cells of a view: base, levels (first, last), layers (first, count).
+    Cells(u64, (u32, u32), (u32, u32)),
+    /// The stencil plane of a depth image, by the plane's own T# base.
+    Plane(u64),
 }
 
 /// How one cell's bytes reach the image.
@@ -175,19 +204,22 @@ impl NativeImages {
 
     /// A recorded buffer, CP, DMA or fill write of `r` (`ImageStore::memory_written`): the (level, layer) cells of every surface it
     /// meets hold older bytes than the arena. A surface whose cells its layout does not give is marked whole. A surface with DCC or
-    /// HTILE is not marked: its data bytes are not its texels (the console's compressor made them; mem-0051, mem-0052 stay named). A
-    /// write over memory no surface holds marks nothing. Cost: see the module text.
+    /// HTILE (`Entry::metadata`) is marked like any other: its data bytes are not its texels (the console's compressor made them, and a
+    /// native engine does not decode it; mem-0051, mem-0052), so a use of a marked cell cannot be served and is refused by
+    /// `image_guest_bytes_compressed` (`refill_plan`), and the draw lane's group that holds the surface ends at its next joining draw
+    /// (`refill_owed`) so the resolve decides again. Before this mark a write over such a surface after its group began was neither
+    /// refilled nor refused. A write over memory no surface holds marks nothing. Cost: see the module text; a compressed surface costs
+    /// the same as any other (one lookup, one pass over its cells inside the write's reach).
     pub(super) fn refill_mark(&mut self, r: GuestRange) {
         if r.len == 0 {
             return;
         }
         let end = r.base.saturating_add(r.len);
         let grown = self.grown;
+        let mut marked = self.refill_mark_stencil(r);
         for base in self.refill_over(r.base, end) {
             let Some(e) = self.surfaces.get(&base) else { continue };
-            if e.metadata {
-                continue;
-            }
+            let compressed = e.compressed();
             let cells = e.cells_meeting(&[(r.base, end)]);
             if cells.as_ref().is_some_and(|c| c.is_empty()) {
                 continue;
@@ -202,14 +234,20 @@ impl NativeImages {
                     rec.grown = grown;
                 }
             }
+            marked = true;
             match cells {
                 Some(c) => {
                     self.refill.counts[0] += c.len() as u64;
+                    self.refill.counts[4] += if compressed { c.len() as u64 } else { 0 };
                     rec.cells.extend(c);
                 }
-                None => rec.all = true,
+                None => {
+                    rec.all = true;
+                    self.refill.counts[4] += u64::from(compressed);
+                }
             }
         }
+        self.refill.epoch += u64::from(marked);
     }
 
     /// Every cell of the surface at `base` (levels, layers).
@@ -249,6 +287,9 @@ impl NativeImages {
     /// old layers were carried over). A parked image keeps its record (it comes back as it was). Cost: one pass over the records, none
     /// while nothing is marked.
     pub(super) fn refill_prune(&mut self) {
+        // (A plane of a depth image the store no longer holds a stencil plane of is not asked for again.)
+        let planes = &self.stencil_of;
+        self.refill.stencil.retain(|p| planes.contains_key(p));
         if self.refill.stale.is_empty() {
             return;
         }
@@ -323,8 +364,23 @@ impl NativeImages {
         if want.is_empty() {
             return Ok(None);
         }
-        // What the cell's bytes are and where they lie: a layout and a layer stride, or the write cannot be applied.
-        if e.metadata {
+        // A stale cell of a multisampled image is refilled by no buffer copy (Vulkan: they take a one-sample image).
+        if e.samples > 1 {
+            return Err(name::IMAGE_MSAA_COPY);
+        }
+        // The cells a dispatch is proven to overwrite whole need no bytes of the arena (`refill_overwrite.rs`).
+        if !self.refill.skip.is_empty() {
+            want.retain(|&(l, y)| !self.refill.skip.contains(&(base, l, y)));
+            if want.is_empty() {
+                return Ok(None);
+            }
+        }
+        // What the cell's bytes are and where they lie: a layout and a layer stride, or the write cannot be applied. A surface whose compression is on (the
+        // frame-start hole `metadata`, or `dcc`, which a proven or saved start does not clear) holds the console's compressed bytes, not texels.
+        // This is the write direction (the game's bytes into the image), which stays refused by name: bytes the game wrote over compressed memory
+        // are of unknown provenance and the DCC encoding is not public. The read direction (the image's bytes to a buffer reader) is given as plain
+        // bytes (`guestsync.rs`, `image_guest_bytes_compressed_as_plain`).
+        if e.compressed() {
             return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
         }
         let (Ok(layout), Some((lo, _)), Some(slice)) = (&e.layout, e.range, e.slice) else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
@@ -397,7 +453,7 @@ impl NativeImages {
                     device.push(device_layer(io.arena, base, layout, Some(&view), c.layer)?);
                 } else {
                     let mut names = BTreeSet::new();
-                    let done = upload_layers_from(c.layer, base, c.layer + 1, layout, Some(&view), false, io.arena, &mut names, &mut staging, &mut cpu_regions);
+                    let done = upload_layers_from(c.layer, base, c.layer + 1, layout, Some(&view), io.arena, &mut names, &mut staging, &mut cpu_regions);
                     if !done.contains(&c.layer) {
                         // The reasons the bytes could not be read are the holes of this use.
                         for n in names {
@@ -485,16 +541,16 @@ impl NativeImages {
         Ok(())
     }
 
-    /// The view of an image a texture or storage use reads or writes: (base, levels, layers). None: the T# does not decode, a stencil plane
-    /// (`image_plane_buffer_write` names it) or no cell can be asked of it; those are left to the resolver.
-    fn refill_texture_view(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Option<(u64, (u32, u32), (u32, u32))> {
+    /// What a texture or storage use reads or writes: the cells of a view (base, levels, layers), or a stencil plane (no cell: the resolver
+    /// proves it or refuses it by `image_plane_buffer_write`). None: the T# does not decode; that is left to the resolver.
+    pub(super) fn refill_texture_view(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Option<TextureUse> {
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = texture_spec_view(tsharp, self.lax_unread, uses, write).ok()?;
         if self.stencil_of.contains_key(&s.t.base) {
-            return None;
+            return Some(TextureUse::Plane(s.t.base));
         }
         let last = if write { s.base_level } else { s.base_level.saturating_add(s.view_levels.max(1) - 1) };
-        Some((s.t.base, (s.base_level, last), (s.base_layer, s.view_layers.max(1))))
+        Some(TextureUse::Cells(s.t.base, (s.base_level, last), (s.base_layer, s.view_layers.max(1))))
     }
 
     /// The T# of a texture or storage use, before the surface is resolved: the cells of the view the arena holds newer bytes of are
@@ -505,11 +561,30 @@ impl NativeImages {
         if let Some(w) = self.refill.watch.as_mut() {
             w.push(RefillUse::Texture { tsharp: *tsharp, write, uses });
         }
+        // The cells a dispatch is proven to overwrite whole, armed for this one bind of its storage view (`ImageStore::refill_overwrite`).
+        let skip = std::mem::take(&mut self.refill.armed);
         if self.refill.is_idle() {
             return Ok(());
         }
-        let Some((base, levels, layers)) = self.refill_texture_view(tsharp, write, uses) else { return Ok(()) };
-        self.refill_view(io, base, levels, layers)
+        if write {
+            self.refill.skip = skip;
+        }
+        let served = self.refill_for_texture_view(io, tsharp, write, uses);
+        self.refill.skip.clear();
+        served
+    }
+
+    fn refill_for_texture_view(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<(), &'static str> {
+        match self.refill_texture_view(tsharp, write, uses) {
+            Some(TextureUse::Cells(base, levels, layers)) => self.refill_view(io, base, levels, layers),
+            // The resolve that follows decides the plane (`stencil_surface`): the mark has done its work, a group that began on this answer
+            // ends again only when a write reaches the plane after it.
+            Some(TextureUse::Plane(base)) => {
+                self.refill.stencil.remove(&base);
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     /// The target bound at `base` over `layers` (first slice, count) is used: noted for the draw lane's group while it watches, and its
@@ -523,7 +598,7 @@ impl NativeImages {
 
     /// Whether the cells of the view `levels`, `layers` of the image at `base` are owed (a pure test of what `refill_plan` would
     /// serve: a marked cell of the view, whatever route or refusal serving it meets). Cost: one lookup.
-    fn refill_view_owed(&self, base: u64, levels: (u32, u32), layers: (u32, u32)) -> bool {
+    pub(super) fn refill_view_owed(&self, base: u64, levels: (u32, u32), layers: (u32, u32)) -> bool {
         let (Some(rec), Some(e)) = (self.refill.stale.get(&base), self.surfaces.get(&base)) else { return false };
         // A record of another image than the one held is dropped where it is next met (`refill_current`); it owes nothing to this one,
         // unless the image grew since (its old layers were carried over).
@@ -558,8 +633,13 @@ impl NativeImages {
             return false;
         }
         uses.iter().any(|u| match *u {
-            RefillUse::Texture { tsharp, write, uses } => self.refill_texture_view(&tsharp, write, uses).is_some_and(|(base, levels, layers)| self.refill_view_owed(base, levels, layers)),
+            RefillUse::Texture { tsharp, write, uses } => match self.refill_texture_view(&tsharp, write, uses) {
+                Some(TextureUse::Cells(base, levels, layers)) => self.refill_view_owed(base, levels, layers),
+                Some(TextureUse::Plane(base)) => self.refill.stencil.contains(&base),
+                None => false,
+            },
             RefillUse::Target { base, layers } => self.refill_view_owed(base, (0, 0), layers),
+            RefillUse::Slots { epoch } => self.refill_slots_owed(epoch),
         })
     }
 }

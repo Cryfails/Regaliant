@@ -414,25 +414,146 @@ fn the_sampler_memo_makes_one_vksampler_per_distinct_state() {
     assert!(u64::from(gvk::ctx().limits.max_sampler_allocation_count) > states as u64);
 }
 
-/// The memo holds what the decode reads of the uses: a sampler made under the proof that every use is a non-volume view (the z filter of
-/// an aniso S# is then inert) is not handed to a use without the proof, and the proof does not change the other samplers.
+/// The memo holds what the decode reads of the uses (the non-volume proof and the perf_mod): a sampler made under the proof that every use is
+/// a non-volume view is not handed to a use without it (the count by name differs), and no use makes a second Vulkan sampler (the state
+/// is the xy filters either way, `sampler_states`); an S# with a secondary LOD bias refuses without a perf_mod, and one made under
+/// another perf_mod is another sampler.
 #[test]
 fn the_sampler_memo_keeps_the_non_volume_proof_apart() {
     let Some(_rig) = rig("the_sampler_memo_keeps_the_non_volume_proof_apart") else { return };
     let mut store = NativeImages::new();
-    // Aniso-linear min and mag filters with z filter 1 (point): not the xy request, so it needs the proof; ratio 4:1 asks for the device's feature.
+    // Aniso-linear min and mag filters with z filter 1 (point): not the xy request; ratio 4:1 asks for the device's feature.
     let words: [u32; 4] = [4 << 9, 2048 << 12, (1 << 24) | (2 << 26) | (3 << 22) | (3 << 20), 0];
     let proof = rres_sampler::SampleUses { non_volume: true, ..Default::default() };
     let none = rres_sampler::SampleUses::default();
-    assert_eq!(store.sampler_inner(&words, false, none), Err("rres_sampler_bits_unmapped:z_filter_with_aniso_filter_unproven"));
-    assert!(store.samplers.is_empty());
-    let made = store.sampler_inner(&words, false, proof).unwrap_or_else(|e| panic!("sampler: {e}"));
-    assert_eq!(store.sampler_inner(&words, false, proof).unwrap(), made);
+    // No refusal without the proof: the xy filters on every axis; one memo entry for each use, one Vulkan sampler for both.
+    let made = store.sampler_inner(&words, false, none).unwrap_or_else(|e| panic!("sampler: {e}"));
     assert_eq!(store.samplers.len(), 1);
-    // Without the proof it still refuses, whatever the memo holds.
-    assert_eq!(store.sampler_inner(&words, false, none), Err("rres_sampler_bits_unmapped:z_filter_with_aniso_filter_unproven"));
+    assert_eq!(store.sampler_inner(&words, false, proof).unwrap(), made);
+    assert_eq!((store.samplers.len(), store.sampler_states.len()), (2, 1));
+    assert_eq!(store.sampler_inner(&words, false, proof).unwrap(), made);
+    assert_eq!(store.samplers.len(), 2);
+    // The secondary LOD bias: no perf_mod known refuses by name; a perf_mod makes the sampler, another perf_mod another one (its LOD bias differs).
+    let sec: [u32; 4] = [0, 2048 << 12, (2 << 26) | (1 << 22) | (1 << 20) | (16 << 14), 0];
+    let k = |k: u8| rres_sampler::SampleUses { perf_mod: Some(k), ..Default::default() };
+    assert_eq!(store.sampler_inner(&sec, false, none), Err("rres_sampler_bits_unmapped:lod_bias_sec"));
+    let full = store.sampler_inner(&sec, false, k(7)).unwrap();
+    let half = store.sampler_inner(&sec, false, k(3)).unwrap();
+    assert_ne!(full, half);
+    assert_eq!(store.sampler_inner(&sec, false, k(7)).unwrap(), full);
+    // perf_mod 0 adds nothing: the very sampler of the S# with no secondary bias.
+    let zero = [sec[0], sec[1], sec[2] & !(0x3f << 14), sec[3]];
+    assert_eq!(store.sampler_inner(&sec, false, k(0)).unwrap(), store.sampler_inner(&zero, false, none).unwrap());
     // A sampler that needs no proof is the same object with or without it (the decoded state is one state).
     let plain: [u32; 4] = [0, 2048 << 12, (2 << 26) | (1 << 22) | (1 << 20), 0];
     let a = store.sampler_inner(&plain, false, none).unwrap();
     assert_eq!(store.sampler_inner(&plain, false, proof).unwrap(), a);
+    // force_degamma (S# word 0 bit 20): refused without the proof of the sRGB views, and under it the very Vulkan sampler of the same words
+    // with the bit clear (the view does the conversion): no second object, two memo entries. An S# without the bit is unchanged by the proof.
+    let set = [plain[0] | (1 << 20), plain[1], plain[2], plain[3]];
+    let degamma = rres_sampler::SampleUses { degamma_view: true, ..Default::default() };
+    assert_eq!(store.sampler_inner(&set, false, none), Err("rres_sampler_bits_unmapped:force_degamma"));
+    let (memo, states) = (store.samplers.len(), store.sampler_states.len());
+    assert_eq!(store.sampler_inner(&set, false, degamma).unwrap(), a);
+    assert_eq!((store.samplers.len(), store.sampler_states.len()), (memo + 1, states));
+    assert_eq!(store.sampler_inner(&plain, false, degamma).unwrap(), a);
+    assert_eq!(store.sampler_states.len(), states);
+}
+
+/// `force_degamma` on a real image (S# word 0 bit 20, RDNA2 ISA Table 46: "force format to srgb if data_format allows"). Vulkan spec,
+/// VkImageCreateInfo (`VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`, `VkImageFormatListCreateInfo`) and VkImageViewCreateInfo (the view's format is
+/// compatible with the image's and in its format list). Piece cgshdsampler3: an image is made plain (no flag, no list), and only the first
+/// force-degamma use of a guest image makes it again, once, viewable as the sRGB twin with its contents copied on the GPU; the guest image
+/// then keeps the flag for every later image of it. A plain use of the same T# keeps working on the new image, a use that is also read another
+/// way is refused by name, and a device without image format lists leaves the image as it is and names the refusal.
+#[test]
+fn a_force_degamma_use_reads_the_image_through_its_srgb_twin() {
+    let what = "a_force_degamma_use_reads_the_image_through_its_srgb_twin";
+    let Some(mut rig) = rig(what) else { return };
+    if !gvk::image_format_list() {
+        eprintln!("{what} skipped: the device offers no image format lists");
+        return;
+    }
+    let mut store = NativeImages::new();
+    let mut sink = Sink;
+    let t = t_sharp(A, 1, 0, 0, IDENTITY_DST);
+    let sample = ImageUses { sample: true, ..Default::default() };
+    let degamma = ImageUses { degamma: true, ..sample };
+    let usage = NativeImages::usage_of(vk::Format::R8G8B8A8_UNORM, false);
+    if store.srgb_pair_for(vk::Format::R8G8B8A8_UNORM, usage, false, false, (256, 256, 1, 1)).is_none() {
+        eprintln!("{what} skipped: the device makes no RGBA8 image viewable as its sRGB twin ({:?})", store.srgb_limits);
+        return;
+    }
+    // A plain use makes a plain image: no flag, no list, nothing remembered (the must-change-nothing case: no force-degamma sampler reads it).
+    let plain = store.texture_used(&mut rig.io(&mut sink), &t, false, sample).unwrap_or_else(|e| panic!("plain: {e}"));
+    assert_eq!(store.surfaces[&A].srgb_pair, None);
+    assert!(store.srgb_family.is_empty());
+    assert_eq!(store.surfaces[&A].format, vk::Format::R8G8B8A8_UNORM);
+    let formats = |store: &NativeImages| {
+        let mut f: Vec<(i32, Purpose)> = views_of(store, A).iter().map(|k| (k.format, k.purpose)).collect();
+        f.sort_by_key(|k| k.0);
+        f
+    };
+    assert_eq!(formats(&store), vec![(vk::Format::R8G8B8A8_UNORM.as_raw(), Purpose::Sampled)]);
+    for _ in 0..3 {
+        next_command(&mut store);
+        assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, false, sample).unwrap().view, plain.view);
+    }
+    assert_eq!((store.srgb_remade, store.surfaces[&A].image), (0, plain.image), "plain uses change nothing");
+    // The first force-degamma use: the image is made again viewable as the twin (one new image, copied over), the old one retired; the use
+    // gets the sRGB view of the new image, a view of its own, the image's own format kept in the surface.
+    next_command(&mut store);
+    let srgb = store.texture_used(&mut rig.io(&mut sink), &t, false, degamma).unwrap_or_else(|e| panic!("degamma: {e}"));
+    assert_eq!(store.srgb_remade, 1);
+    assert_ne!(srgb.image, plain.image, "a new image");
+    assert_eq!(srgb.image, store.surfaces[&A].image);
+    assert_eq!(store.surfaces[&A].srgb_pair, Some(vk::Format::R8G8B8A8_SRGB));
+    assert!(store.srgb_family.contains(&A));
+    assert_eq!(srgb.format, vk::Format::R8G8B8A8_UNORM);
+    assert_eq!(formats(&store), vec![(vk::Format::R8G8B8A8_UNORM.as_raw(), Purpose::Sampled), (vk::Format::R8G8B8A8_SRGB.as_raw(), Purpose::Sampled)]);
+    // The representative surface of the base points at the new image (the display read back uses it, never the retired one).
+    assert_eq!(store.held(A).map(|s| s.image), Some(srgb.image));
+    // A second use does not make it again; the view is made once.
+    next_command(&mut store);
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, false, degamma).unwrap().view, srgb.view);
+    assert_eq!(store.srgb_remade, 1);
+    // The plain use after it reads the new image through its UNORM view (made again on it).
+    let again = store.texture_used(&mut rig.io(&mut sink), &t, false, sample).unwrap();
+    assert_eq!((again.image, again.format), (srgb.image, vk::Format::R8G8B8A8_UNORM));
+    assert_ne!(again.view, srgb.view);
+    assert_eq!(store.surfaces[&A].views.len(), 2);
+    // A use that is also read another way, or a store through the view: one view cannot be both.
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, false, ImageUses { no_degamma: true, ..degamma }), Err(name::TEXTURE_DEGAMMA_MIXED));
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, true, degamma), Err(name::TEXTURE_DEGAMMA_MIXED));
+    // The guest image remembers the flag: made again by any path (here: retired, then read plain), it is made viewable as the twin at once,
+    // and a force-degamma use of it needs no second copy.
+    store.retire(A);
+    next_command(&mut store);
+    let third = store.texture_used(&mut rig.io(&mut sink), &t, false, sample).unwrap_or_else(|e| panic!("after retire: {e}"));
+    assert_eq!(store.surfaces[&A].srgb_pair, Some(vk::Format::R8G8B8A8_SRGB));
+    assert_ne!(third.image, srgb.image);
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, false, degamma).map(|s| s.image), Ok(third.image));
+    assert_eq!(store.srgb_remade, 1);
+    // A guest that gave the memory back takes the flag with it.
+    if let Some(range) = store.surfaces[&A].range {
+        store.retire_gone(&[(range.0, range.0 + range.1)]);
+        assert!(!store.srgb_family.contains(&A));
+    }
+    // A format with no sRGB twin (RGBA16F, T# format 71): refused by name before any image is made.
+    let mut float = t_sharp(B, 1, 0, 0, IDENTITY_DST);
+    float[1] = (float[1] & !(0x1ff << 20)) | (71 << 20);
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &float, false, degamma), Err(name::TEXTURE_DEGAMMA_NO_PAIR));
+    assert!(!store.surfaces.contains_key(&B));
+    assert!(!store.srgb_family.contains(&B));
+    // A device without image format lists makes the image as before (no flag, no pair): the force-degamma use is refused by its name and
+    // makes nothing again; the plain use of the same image is exactly what it was.
+    let _none = crate::mem::test_state::device_report::set_image_format_list(false);
+    let t2 = t_sharp(C, 1, 0, 0, IDENTITY_DST);
+    let p2 = store.texture_used(&mut rig.io(&mut sink), &t2, false, sample).unwrap_or_else(|e| panic!("plain, no lists: {e}"));
+    assert_eq!(store.surfaces[&C].srgb_pair, None);
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t2, false, degamma), Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT));
+    assert_eq!((store.srgb_remade, store.surfaces[&C].image), (1, p2.image));
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t2, false, sample).unwrap().view, p2.view);
+    assert_eq!(store.surfaces[&C].views.len(), 1);
+    rig.flush(&mut store);
 }

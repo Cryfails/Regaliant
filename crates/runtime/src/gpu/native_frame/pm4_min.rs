@@ -25,7 +25,7 @@ pub(super) const PAYLOAD_MIN: [u8; 256] = {
     t[op::INDEX_BASE as usize] = 2; // PFP 3
     t[op::CONTEXT_CONTROL as usize] = 2; // PFP 3, ME 3
     t[op::NUM_INSTANCES as usize] = 1; // PFP 2
-    t[op::WRITE_DATA as usize] = 3; // PFP 4, ME 4, MEC 4: control and address, then the data
+    t[op::WRITE_DATA as usize] = 3; // PAL PFP/ME/MEC: four core dwords including header. The zero-transfer rule is in effects::write_data.
     t[op::WAIT_REG_MEM as usize] = 6; // PFP 7, ME 7, MEC 7
     t[op::INDIRECT_BUFFER as usize] = 3; // PFP 4, MEC 4
     t[op::COPY_DATA as usize] = 5; // PFP 6, ME 6, MEC 6
@@ -45,7 +45,7 @@ pub(super) const PAYLOAD_MIN: [u8; 256] = {
 
 /// The minimum argument count of a private NOP operation (`[NOP header, DS_MAGIC, op, args...]`): the arguments the library writes for it
 /// (`hle/libs/agc_cmd.rs`, the call of `private` for each operation, and the field list beside each `pop` constant). `None` for an
-/// operation the reader does not know (it is named `unknown_private_op_<op>` by the walk).
+/// operation with its own length rule (`LOD_STATS` in `Reader::private`) or an unknown operation.
 pub(super) fn private_args_min(operation: u32) -> Option<u32> {
     Some(match operation {
         pop::FLIP => 5,                       // handle, index, mode, arg lo, arg hi
@@ -56,7 +56,6 @@ pub(super) fn private_args_min(operation: u32) -> Option<u32> {
         pop::POP_MARKER => 0,
         pop::BRANCH => 13,                    // ctl, compare address lo/hi, mask lo/hi, reference lo/hi, two targets of (lo, hi, size and cp)
         pop::DRAW_INDEX_MULTI_INSTANCED => 6, // count, address lo/hi, ids lo/hi, instances
-        pop::LOD_STATS => 4,                  // buffer lo/hi, size, flags
         pop::ACB_RESET => 1,                  // operation
         pop::CONTEXT_STATE => 1,              // operation
         _ => return None,
@@ -76,9 +75,9 @@ pub(super) const CTX_INDEX_FORM_DETAIL: u32 = 0x2_0000;
 
 /// The BRANCH words the library defines (`sceAgcCbBranch`): the first word is `(mode & 3) | (func & 7) << 8` and the two target words are
 /// `size & 0xFFFFF | (cp & 3) << 28` (the cache policy, all four values defined as for INDIRECT_BUFFER's `cache_policy`). The walk reads the compare
-/// function (bits 10:8) and the sizes (19:0) and nothing else: no source defines what `mode` (bits 1:0) asks of the walk or any bit
-/// the library does not write, so a packet with one set is named `private_field_unmodelled:<op>` and not run.
-const BRANCH_CTL_DEFINED: u32 = 7 << 8;
+/// function (bits 10:8) and the sizes (19:0) and nothing else, and the mode bits 1:0, which `Reader::branch_fields_defined` takes as 0 call-and-return and
+/// 1 chain (counted `branch_mode_chain:1`; 2 and 3 refuse as `branch_mode_undefined:<mode>`): any bit the library does not write is named `private_field_unmodelled:<op>` and not run.
+const BRANCH_CTL_DEFINED: u32 = 7 << 8 | 3;
 const BRANCH_TARGET_DEFINED: u32 = 0xF_FFFF | 3 << 28;
 
 /// Whether a BRANCH carries a bit in its control word or in either target word that no source defines.

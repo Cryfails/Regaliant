@@ -1,5 +1,11 @@
 use super::*;
 
+#[path = "depthproof.rs"]
+pub(in crate::gpu::native_frame::images) mod depthproof;
+pub use depthproof::{DEPTH_BASE_UNPROVEN, DEPTH_RANGES_OVERLAP};
+#[path = "colorproof.rs"]
+mod colorproof;
+
 pub(super) fn ctx_reg(regs: &Regs, addr: u32) -> u32 {
     regs.ctx.get(((addr - 0x28000) / 4) as usize).copied().unwrap_or(0)
 }
@@ -40,6 +46,18 @@ pub struct TargetSpec {
     pub stencil_tiled: bool,
     /// Depth only: the swizzle mode of the stencil plane (DB_STENCIL_INFO bits 8:4, its own field), 0 without a stencil plane.
     pub stencil_sw_mode: u32,
+    /// Samples per pixel: 1, or 2, 4 or 8 (CB_COLORn_ATTRIB NUM_SAMPLES and NUM_FRAGMENTS, or DB_Z_INFO NUM_SAMPLES: each the log2 of the count).
+    pub samples: u32,
+}
+
+impl TargetSpec {
+    pub(super) fn stencil_fill(&self, fills: &[(u64, u64, u8)], plane: Option<GuestRange>, image_layers: u32) -> Option<u8> {
+        if !self.stencil || self.layers != image_layers || self.stencil_base == 0 || self.stencil_base == self.base {
+            return None;
+        }
+        let r = plane?;
+        stencil_plane_fill(fills, (r.base, r.len), self.stencil_tiled)
+    }
 }
 
 /// The slice range a CB_COLORn_VIEW names: (first, last). AMD's register database (Mesa `gfx103.json` type CB_COLOR0_VIEW): SLICE_START
@@ -79,6 +97,18 @@ mod view_tests {
     }
 }
 
+pub(in crate::gpu::native_frame) fn color_info_addr(slot: u32) -> u32 {
+    0x28C70 + 0x3C * slot
+}
+
+pub(in crate::gpu::native_frame) fn color_view_inputs(slot: u32) -> [u32; 4] {
+    [0x28C60 + 0x3C * slot, 0x28E40 + 4 * slot, 0x28C6C + 0x3C * slot, 0x28EE0 + 4 * slot]
+}
+
+pub(in crate::gpu::native_frame) fn color_dcc_inputs(slot: u32) -> [u32; 2] {
+    [0x28C94 + 0x3C * slot, 0x28EA0 + 4 * slot]
+}
+
 /// Colour target `slot` from CB_COLORn_*: a named refusal, or the spec. A 2D surface with a view of its first mip
 /// (a 3D surface or another mip is [`name::TARGET_VIEW`]). The image has the layers the slots on this base name.
 pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static str> {
@@ -86,14 +116,14 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
         return Err(name::TARGET_UNBOUND);
     }
     let one = |slot: u32| -> Option<(u64, u32, u32, u32, u32)> {
-        let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
-        let info = r(0x10);
+        let info = ctx_reg(regs, color_info_addr(slot));
         if (info >> 2) & 0x1F == 0 {
             return None;
         }
-        let base = ((r(0) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
-        let (first, last) = color_view_slices(r(0xC));
-        Some((base, info, first, last, (ctx_reg(regs, 0x28EE0 + 4 * slot) & 0x1FFF) + 1))
+        let [lo, hi, view, attrib3] = color_view_inputs(slot);
+        let base = ((ctx_reg(regs, lo) as u64) << 8) | ((ctx_reg(regs, hi) as u64 & 0xFF) << 40);
+        let (first, last) = color_view_slices(ctx_reg(regs, view));
+        Some((base, info, first, last, (ctx_reg(regs, attrib3) & 0x1FFF) + 1))
     };
     let (base, info, first, last, a3_layers) = one(slot).ok_or(name::TARGET_UNBOUND)?;
     // CB_COLORn_INFO bits 1:0 are ENDIAN (Linux gc_10_3_0_sh_mask.h `CB_COLOR0_INFO__ENDIAN_MASK` 0x3): a swapped colour
@@ -114,8 +144,22 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
         return Err(name::TARGET_VIEW);
     }
     // The image must hold every slice any slot on this base views.
+    // CB_COLORn_ATTRIB (0x28C74 + 0x3C n) NUM_SAMPLES bits 14:12 and NUM_FRAGMENTS bits 16:15 (AMD's gfx10.3 register database, `CB_COLOR0_ATTRIB`): each
+    // the log2 of its count. One fragment per sample is plain multisampling (`MsaaLayout`: one plane per sample); more samples than fragments is EQAA,
+    // whose FMASK maps them (its own mechanism). FAST_CLEAR (INFO bit 13) and COMPRESSION (bit 14) mean CMASK and FMASK bytes, not planes of samples.
+    let attrib = r(0x14);
+    let (log_samples, log_frags) = ((attrib >> 12) & 7, (attrib >> 15) & 3);
+    if log_samples != log_frags {
+        return Err(name::TARGET_MSAA_EQAA);
+    }
+    if log_frags != 0 && info & ((1 << 13) | (1 << 14)) != 0 {
+        return Err(name::TARGET_MSAA_METADATA);
+    }
     let layers = (0..8).filter_map(one).filter(|o| o.0 == base).map(|o| (o.3 + 1).max(o.4)).max().unwrap_or(1).max(last + 1).max(a3_layers);
-    Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0 })
+    let spec = TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags };
+    // The colour plane's base and the slot's planes (colour, CMASK, FMASK, DCC) are proven as the depth target's are (`colorproof.rs`).
+    colorproof::proven(regs, slot, &spec)?;
+    Ok(spec)
 }
 
 /// The depth (and stencil) target from DB_*: D16, D32, or D32 with the stencil plane.
@@ -141,7 +185,7 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
     if slice_max < slice || mip != 0 || levels != 1 {
         return Err(name::TARGET_VIEW);
     }
-    Ok(TargetSpec {
+    let spec = TargetSpec {
         base,
         format,
         width: (size & 0x3FFF) + 1,
@@ -154,15 +198,26 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
         compressed: zinfo & (1 << 29) != 0,
         stencil: sinfo & 1 != 0,
         stencil_base: if sinfo & 1 != 0 { stencil_base } else { 0 },
-        // DB_STENCIL_INFO bit 29, TILE_STENCIL_DISABLE (the bit `htile_bind` reads).
+        // Linux gc_10_3_0_sh_mask.h gives TILE_STENCIL_DISABLE mask 0x20000000. Mesa gfx103.json names
+        // bit 29 "TILE_SURFACE_ENABLE" in DB_Z_INFO and "TILE_STENCIL_DISABLE" in DB_STENCIL_INFO.
+        // RADV radv_image_tile_stencil_disabled describes using "the entire HTILE buffer ... for depth".
+        // radv_get_htile_initial_value selects HTILE_Z_UNCOMPRESSED then, and HTILE_ZS_UNCOMPRESSED for regular Z/S HTILE.
         stencil_tiled: zinfo & (1 << 29) != 0 && sinfo & (1 << 29) == 0,
         // DB_STENCIL_INFO bits 8:4: the stencil plane's own swizzle mode (Mesa gfx103.json DB_STENCIL_INFO.SW_MODE).
         stencil_sw_mode: if sinfo & 1 != 0 { (sinfo >> 4) & 0x1F } else { 0 },
-    })
+        // DB_Z_INFO NUM_SAMPLES (bits 3:2, Mesa gfx103.json `DB_Z_INFO`): the log2 of the sample count.
+        samples: 1 << ((zinfo >> 2) & 3),
+    };
+    // Rows L1-im1-0299, 0314 and 0327: every bound plane has a base (non-zero, on its swizzle block), and the planes and the HTILE are
+    // disjoint memory (`depthproof.rs`).
+    depthproof::bases_proven(&spec)?;
+    depthproof::planes_disjoint(&spec, htile_base(regs), ctx_reg(regs, 0x28ABC) & (1 << 18) != 0)?;
+    Ok(spec)
 }
 
 /// What the registers of a target say about its metadata (DCC or HTILE): where it is, how big it is, and what a clear of
 /// it asks for (`metaclear.rs`).
+#[derive(Clone, Copy)]
 pub(super) struct MetaBind {
     /// The metadata's guest base and byte size (or why the size is not proven).
     pub(super) base: u64,
@@ -173,6 +228,17 @@ pub(super) struct MetaBind {
 }
 
 impl MetaBind {
+    pub(super) fn depth_clear(&self, pending: &metaclear::Pending, target: &TargetSpec, layers: u32) -> Option<(metaclear::MetaFill, (u32, u32), metaclear::DepthClear)> {
+        if layers != target.layers {
+            return None;
+        }
+        let size = self.size.ok()?;
+        let (metaclear::Found::Whole(fill), slices) = super::planes::find_fill(pending, self.base, size, layers, target.slice, target.slice_count) else { return None };
+        let MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } = self.kind else { return None };
+        let value = metaclear::htile_clear(fill.word, depth_bits, stencil_clear, tile_stencil_disabled, target.format).ok()?;
+        Some((fill, slices.unwrap_or((0, layers)), value))
+    }
+
     /// The metadata bytes a write through the target can change: the metadata's own extent, or from its base on as far as any
     /// fill goes when its size is not proven. One rule for a target that binds (`meta_clear`) and one that was only noted from
     /// its registers (`ImageStore::unrun_target_write`).
@@ -181,6 +247,7 @@ impl MetaBind {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum MetaKind {
     Dcc {
         comp_swap: u32,
@@ -198,9 +265,40 @@ pub(super) enum MetaKind {
     },
 }
 
+/// A proved HTILE clear that covers exactly the layer opened by this rendering instance.
+/// The pending fill is consumed only when the instance actually opens.
+pub struct DepthClearJob {
+    pub(super) image: vk::Image,
+    pub(super) target: TargetSpec,
+    pub(super) meta: MetaBind,
+    pub(super) fill: metaclear::MetaFill,
+    pub(super) slices: (u32, u32),
+    pub(super) value: metaclear::DepthClear,
+}
+
+impl NativeImages {
+    pub(super) fn bind_depth(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+        let t = depth_target_spec(regs)?;
+        let meta = (!self.meta.is_empty()).then(|| htile_bind(regs, &t));
+        if let Some(m) = &meta {
+            if !t.compressed || self.meta.find(m.base, m.base.saturating_add(1)) == metaclear::Found::None {
+                let line = format!("meta htile: depth target {:#x} {:?}, TILE_SURFACE_ENABLE {}, htile base {:#x}: no pending fill holds it ({} pending)", t.base, t.format, t.compressed as u8, m.base, self.meta.len());
+                self.fill_line(line);
+            }
+        }
+        let meta = meta.filter(|_| t.compressed);
+        let stencil = if t.stencil && t.stencil_base != 0 { stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base).ok() } else { None };
+        let (surface, clear) = self.target_with_clear(io, t, Made::Depth, meta, stencil, defer)?;
+        self.note_compression(surface.base, t.compressed);
+        self.refill_for_target(io, surface.base, (t.slice, t.slice_count.max(1)))?;
+        Ok((surface, clear))
+    }
+}
+
 /// Colour slot `slot`'s DCC base (CB_COLORn_DCC_BASE and its high bits, Mesa gfx103.json).
 fn color_dcc_base(regs: &Regs, slot: u32) -> u64 {
-    ((ctx_reg(regs, 0x28C94 + 0x3C * slot) as u64) << 8) | ((ctx_reg(regs, 0x28EA0 + 4 * slot) as u64 & 0xFF) << 40)
+    let [lo, hi] = color_dcc_inputs(slot);
+    ((ctx_reg(regs, lo) as u64) << 8) | ((ctx_reg(regs, hi) as u64 & 0xFF) << 40)
 }
 
 /// The HTILE base (DB_HTILE_DATA_BASE and its high bits, Mesa gfx103.json).
@@ -249,7 +347,7 @@ pub(super) fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
     let size = metaclear::dcc_size(t.width, t.height, t.layers, bytes, t.sw_mode, pipe_aligned, (a3 >> 24) & 3, a3 & (1 << 13) != 0);
     let image_base = |s: u32| ((ctx_reg(regs, 0x28C60 + 0x3C * s) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * s) as u64 & 0xFF) << 40);
     let shared = (0..8).filter(|&o| o != slot).any(|o| {
-        let oi = ctx_reg(regs, 0x28C70 + 0x3C * o);
+        let oi = ctx_reg(regs, color_info_addr(o));
         (oi >> 2) & 0x1F != 0 && oi & (1 << 28) != 0 && dcc_base(o) == base && image_base(o) != t.base
     });
     let words = [ctx_reg(regs, 0x28C8C + 0x3C * slot), ctx_reg(regs, 0x28C90 + 0x3C * slot)];
@@ -262,6 +360,9 @@ pub(super) fn htile_bind(regs: &Regs, t: &TargetSpec) -> MetaBind {
     let base = htile_base(regs);
     // DB_HTILE_SURFACE (0x28ABC) bit 18, PIPE_ALIGNED.
     let pipe_aligned = ctx_reg(regs, 0x28ABC) & (1 << 18) != 0;
+    // AMD addrlib, Gfx10Lib::HwlComputeHtileInfo: the depth metadata block extent and slice size
+    // are computed from the dimensions and swizzle, independent of sample count. This proves a
+    // fill of the entire slice, without interpreting the within-slice HTILE addressing equation.
     let size = metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, pipe_aligned);
     MetaBind {
         base,
@@ -285,17 +386,22 @@ fn target_desc(t: &TargetSpec, depth: bool) -> SurfaceDesc {
 /// so it is made once per description on each thread and kept (at most [`EXTENT_MEMO_MAX`] descriptions, then the memo starts over).
 /// A draw the engine does not run names its targets' memory at every draw; a target repeats for thousands of them.
 pub fn extent_bytes(desc: &SurfaceDesc) -> Result<u64, &'static str> {
-    type Key = (u32, u16, u32, u32, u32, Option<u32>);
+    extent_bytes_with_samples(desc, 1)
+}
+
+fn extent_bytes_with_samples(desc: &SurfaceDesc, samples: u32) -> Result<u64, &'static str> {
+    type Key = (u32, u16, u32, u32, u32, Option<u32>, u32);
     thread_local! {
         static ONE_SLICE: std::cell::RefCell<std::collections::HashMap<Key, Result<u64, &'static str>>> = std::cell::RefCell::new(std::collections::HashMap::new());
     }
-    let key: Key = (desc.sw_mode, desc.format, desc.width, desc.height, desc.levels, desc.linear_pitch);
+    let key: Key = (desc.sw_mode, desc.format, desc.width, desc.height, desc.levels, desc.linear_pitch, samples);
     let slice = ONE_SLICE.with(|m| {
         if let Some(&hit) = m.borrow().get(&key) {
             return hit;
         }
         let one = SurfaceDesc { slices: 1, ..*desc };
-        let made = NativeLayout::for_game(&one).map_err(|r| r.name()).map(|l| l.slice_size);
+        let layout = if samples == 1 { NativeLayout::for_game(&one) } else { NativeLayout::for_game_msaa(&one, samples) };
+        let made = layout.map_err(|r| r.name()).map(|l| l.slice_size);
         let mut m = m.borrow_mut();
         if m.len() >= EXTENT_MEMO_MAX {
             m.clear();
@@ -320,6 +426,13 @@ pub(super) fn slice_extent(layout: &Result<NativeLayout, Refusal>, desc: &Surfac
 
 /// The guest memory a target covers, or the name of why its extent is not known.
 pub fn target_bytes(t: &TargetSpec, depth: bool) -> Result<super::compute::GuestRange, &'static str> {
+    // A multisampled target's slice holds every fragment plane (`MsaaLayout`: `pitch * height * element bytes * fragments`).
+    if t.samples > 1 {
+        let desc = SurfaceDesc { slices: 1, ..target_desc(t, depth) };
+        let slice = NativeLayout::for_game_msaa(&desc, t.samples).map_err(|r| r.name())?.slice_size;
+        let len = slice.checked_mul(u64::from(t.layers.max(1))).ok_or("extent_overflow")?;
+        return Ok(super::compute::GuestRange { base: t.base, len });
+    }
     Ok(super::compute::GuestRange { base: t.base, len: extent_bytes(&target_desc(t, depth))? })
 }
 
@@ -327,7 +440,8 @@ pub fn target_bytes(t: &TargetSpec, depth: bool) -> Result<super::compute::Guest
 /// like DB_Z_INFO's), or why its extent is not known.
 pub fn stencil_bytes(t: &TargetSpec, sinfo: u32, base: u64) -> Result<super::compute::GuestRange, &'static str> {
     let desc = SurfaceDesc { sw_mode: (sinfo >> 4) & 0x1F, format: layout_format(1), width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None };
-    Ok(super::compute::GuestRange { base, len: extent_bytes(&desc)? })
+    // AMD AddrLib, Gfx10Lib::ComputeSurfaceInfoMacroTiled: the padded slice size includes numFrags.
+    Ok(super::compute::GuestRange { base, len: extent_bytes_with_samples(&desc, t.samples)? })
 }
 
 impl NativeImages {
@@ -348,6 +462,10 @@ impl NativeImages {
     }
 
     pub(super) fn target(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>) -> Result<Surface, &'static str> {
+        self.target_with_clear(io, t, made, meta, stencil, false).map(|(surface, _)| surface)
+    }
+
+    pub(super) fn target_with_clear(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>, defer_clear: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let depth = made == Made::Depth;
         // A bind of another format or size over memory an image of this base holds: a native engine's own image of the shape.
         // The planes of a depth target are the memory an earlier read or write made a colour image of (R32 over the depth
@@ -372,7 +490,7 @@ impl NativeImages {
                 }
             }
         }
-        let family = Family { format: t.format, width: t.width, height: t.height, volume_depth: None, levels: 1, sw_mode: t.sw_mode };
+        let family = Family { format: t.format, width: t.width, height: t.height, volume_depth: None, levels: 1, sw_mode: t.sw_mode, repack: false, samples: t.samples };
         // The planes the bind covers were taken above. A bind of a depth-and-stencil format is a shape like any other here
         // (the AskedShape `stencil` flag is for a texture read of a stencil format); a held depth-and-stencil image of
         // another shape stays with the checks below, which refuse it by name.
@@ -410,8 +528,11 @@ impl NativeImages {
             if family_of(e) != family || (e.layers < t.layers && e.made != made) {
                 return Err(self.put_back_planes(planes, name::SURFACE_ALIAS));
             }
-            if e.layers < t.layers {
-                if let Err(why) = self.grow(io, t.base, t.layers) {
+            // A multisampled depth image rendered under custom sample locations has the flag for them (`msaaimg::create_flags`): one made without it
+            // is made again, with its layers and contents (`regrow`), the first time it is so rendered.
+            let remake = depth && self.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
+            if e.layers < t.layers || remake {
+                if let Err(why) = self.regrow(io, t.base, t.layers.max(e.layers), remake) {
                     return Err(self.put_back_planes(planes, why));
                 }
             }
@@ -435,17 +556,17 @@ impl NativeImages {
             }
             // An image of an earlier frame this bind meets first, after a whole-plane fill of its stencil plane: the stencil
             // aspect is made the fill's byte.
-            if (first_use || stencil_changed) && self.surfaces[&t.base].layers == t.layers {
-                if let Some(b) = stencil.filter(|_| depth && t.stencil_base != 0 && t.stencil_base != t.base).and_then(|r| stencil_plane_fill(&self.fills, (t.stencil_base, r.len), t.stencil_tiled)) {
+            if first_use || stencil_changed {
+                if let Some(b) = t.stencil_fill(&self.fills, stencil, self.surfaces[&t.base].layers) {
                     self.clear_stencil_plane(io, t.base, b);
                 }
             }
         } else {
             let desc = target_desc(&TargetSpec { layers, ..t }, depth);
-            let layout = NativeLayout::for_game(&desc);
+            let layout = if t.samples > 1 { NativeLayout::for_game_msaa(&desc, t.samples) } else { NativeLayout::for_game(&desc) };
             // A whole-plane one-byte fill of the stencil plane the bind names: the stencil aspect is cleared to that byte
             // after the image is made, so the plane is no hole.
-            let plane_fill = stencil.filter(|_| depth && layers == t.layers && t.stencil_base != 0 && t.stencil_base != t.base).and_then(|r| stencil_plane_fill(&self.fills, (t.stencil_base, r.len), t.stencil_tiled));
+            let plane_fill = t.stencil_fill(&self.fills, stencil, layers);
             let slice_extent = slice_extent(&layout, &desc);
             // A colour target with DCC whose old-core image the save holds whole: the native image is plain and takes
             // the saved values; no DCC byte is decoded. Else the DCC start hole stays. A recorded one-byte fill over its
@@ -476,11 +597,13 @@ impl NativeImages {
                 start_hole: (t.compressed && !dcc_saved).then_some(if depth { name::TARGET_HTILE } else { name::TARGET_DCC }),
                 stencil_hole: depth && t.stencil && plane_fill.is_none(),
                 stencil_base: if depth && t.stencil && plane_fill.is_none() { t.stencil_base } else { 0 },
+                stencil_plane: if depth && t.stencil && layers == t.layers && t.stencil_base != 0 && t.stencil_base != t.base { Some((t.stencil_base, t.stencil_sw_mode)) } else { None },
                 view: None,
                 dcc_saved,
                 dcc_clear: None,
                 skip_layers: 0,
-                prt_zero: false,
+                samples: t.samples,
+                locations: self.depth_pattern.is_some_and(|(_, custom)| custom),
             };
             // The rows the ledger kept for the imported depth plane (what the read image's writers did) outlive the new image's
             // own creation records, as `grow` keeps them.
@@ -507,9 +630,16 @@ impl NativeImages {
                 e.stencil_sw_mode = t.stencil_sw_mode;
             }
         }
-        if let Some(m) = meta {
+        let clear = meta.and_then(|m| {
+            let e = &self.surfaces[&t.base];
+            if defer_clear && e.samples > 1 && e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+                if let Some((fill, slices, value)) = m.depth_clear(&self.meta, &t, e.layers).filter(|(_, slices, _)| *slices == (t.slice, 1)) {
+                    return Some(DepthClearJob { image: e.image, target: t, meta: m, fill, slices, value });
+                }
+            }
             self.meta_clear(io, &t, m);
-        }
+            None
+        });
         let aspect = self.surfaces[&t.base].aspect;
         let ty = if t.slice_count == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
         let view = self.view(
@@ -517,7 +647,8 @@ impl NativeImages {
             ViewKey { ty: ty.as_raw(), format: t.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (t.slice, t.slice_count), min_lod: 0, purpose: if depth { Purpose::Depth } else { Purpose::Color } },
         )?;
         let image = self.surfaces[&t.base].image;
-        Ok(self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect, image_aspect: aspect }, true))
+        let surface = self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect, image_aspect: aspect }, true);
+        Ok((surface, clear))
     }
 
     /// The frame's line for a target whose DCC or HTILE start hole stays: which condition of the whole-record rule failed (a

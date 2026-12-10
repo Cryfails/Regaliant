@@ -69,6 +69,66 @@ impl Rig {
     }
 }
 
+#[test]
+fn cp3resid_write_data_requires_a_proven_transfer_before_any_effect() {
+    let register = 0x28408;
+    let target = BASE + 0x100000;
+    for compute in [false, true] {
+        let controls = (0..16).map(|dst| (dst << 8, if dst == 0 { register } else { target }))
+            .chain((0..4).map(|engine| (engine << 30 | 5 << 8, target)))
+            .chain((0..4).map(|policy| (policy << 25 | 5 << 8, target)))
+            .chain((0..=1).flat_map(|confirm| (0..=1).map(move |fixed| (confirm << 20 | fixed << 16 | 5 << 8, target))))
+            .chain([(5 << 8, target + 0x10000), (3 << 30 | 5 << 8, target + 1)]);
+        for (control, addr) in controls {
+            let mut rig = Rig::new();
+            rig.reader = Reader::new("cp3resid", 0x50, compute, rig.host.clone(), Arc::new(LabelBook::default()));
+            rig.reader.regs.unprove_addr(register as u32);
+            rig.host.set_limits(u64::MAX, target + 0x1000);
+            rig.host.put(target, &[71, 0]);
+            rig.run(&cat(&[
+                pkt(op::WRITE_DATA, &[5 << 8, target as u32]),
+                pkt(op::WRITE_DATA, &[control, addr as u32, (addr >> 32) as u32]),
+                pkt(op::WRITE_DATA, &[5 << 8, target as u32 + 4, (target >> 32) as u32, 0xabcd]),
+            ]));
+            assert_eq!(rig.named(), [
+                ("packet_payload_short:0x37".to_string(), 1),
+                ("write_data_zero_transfer_unproven".to_string(), 1),
+            ]);
+            assert_eq!(rig.reader.counts.write_data, 1);
+            assert_eq!(rig.reader.counts.labels, 1);
+            assert!(!rig.reader.regs.proven_addr(register as u32));
+            assert_eq!((rig.host.get(target), rig.host.get(target + 4)), (71, 0xabcd));
+        }
+    }
+}
+
+#[test]
+fn cp3resid_nonempty_write_data_keeps_register_and_memory_dispositions() {
+    let mut rig = Rig::new();
+    let addr = BASE + 0x100000;
+    rig.host.set_limits(u64::MAX, addr + 0x1000);
+    let register = 0x28408;
+    rig.reader.regs.unprove_addr(register);
+    rig.run(&cat(&[
+        pkt(op::WRITE_DATA, &[0, register / 4, 0, 7]),
+        pkt(op::WRITE_DATA, &[5 << 8, addr as u32 | 1, (addr >> 32) as u32, 8]),
+        pkt(op::WRITE_DATA, &[3 << 30 | 5 << 8, addr as u32, (addr >> 32) as u32, 9]),
+        pkt(op::WRITE_DATA, &[4 << 8, addr as u32, (addr >> 32) as u32, 10]),
+        pkt(op::WRITE_DATA, &[5 << 8, addr as u32 + 0x10000, (addr >> 32) as u32, 11]),
+        pkt(op::WRITE_DATA, &[5 << 8 | 1 << 20, addr as u32, (addr >> 32) as u32, 12]),
+        pkt(op::INDEX_BUFFER_SIZE, &[0x1234]),
+    ]));
+    assert_eq!(rig.reader.regs.by_addr(register), 7);
+    assert!(rig.reader.regs.proven_addr(register));
+    assert_eq!(rig.skip(name::WRITE_DATA_ADDRESS_RESERVED_BITS), 1);
+    assert_eq!(rig.skip(name::WRITE_DATA_OUTSIDE_MEMORY), 1);
+    let named = rig.named();
+    assert!(named.iter().any(|(n, c)| n.starts_with(name::CP_ENGINE_SEL_UNDEFINED) && *c == 1));
+    assert!(named.iter().any(|(n, c)| n.starts_with(name::WRITE_DATA_DST_UNSUPPORTED) && *c == 1));
+    assert_eq!(rig.host.get(addr), 12);
+    assert_eq!(rig.reader.state().index_count, 0x1234);
+}
+
 /// Row cp1-0023: a packet whose payload passes the end of its range is named `packet_past_range_end:<op>` and not run, whatever the opcode and by
 /// how little (the old allowance of 0x4000 dwords is gone); the same packet ending exactly at the range end runs and names nothing.
 #[test]
@@ -252,7 +312,8 @@ fn cp1_private_operations_with_too_few_arguments_are_named_and_not_run() {
         ok.run(&private(operation, &vec![0; min as usize]));
         assert_eq!(ok.skip(name::PACKET_PAYLOAD_SHORT), 0, "private {operation} at its minimum");
     }
-    assert_eq!(tested, 12);
+    // LOD_STATS uses an exact-length refusal, covered in a_lod_stats_packet_of_another_length_is_named.
+    assert_eq!(tested, 11);
     // A marker with its color and text pushes one; a one-argument marker pushes none.
     let mut rig = Rig::new();
     rig.run(&cat(&[private(pop::PUSH_MARKER, &[0, 0x6968]), private(pop::PUSH_MARKER, &[0])]));
@@ -324,13 +385,18 @@ fn cp1_branch_fields_no_source_defines_are_named_and_a_defined_branch_takes_the_
         let r = run(3 << 8, 3 | cp << 28, 6 | cp << 28, 5, 5);
         assert_eq!((r.reader.counts.draws, r.reader.skips.is_empty()), (1, true), "cp {cp}");
     }
-    // Every control bit outside the function field, one at a time. The mode bits 1:0 refuse under the mode's own name (`branch_mode_unmodelled`,
-    // the stricter, more specific refusal of the BRANCH field rule); every other bit is `private_field_unmodelled:8`.
+    // Every control bit outside the function field, one at a time. The mode bits 1:0 are the library's own: bit 0 (mode 1) is the chain (the compare picks
+    // target one: one draw, counted `branch_mode_chain:1`), bit 1 (mode 2) has no meaning (`branch_mode_undefined:2`, no target walked); every other bit
+    // is `private_field_unmodelled:8` and no target is walked.
     for bit in (0..8).chain(11..32) {
         let r = run(3 << 8 | 1 << bit, 3, 6, 5, 5);
-        let want = if bit < 2 { format!("branch_mode_unmodelled:{}", 1u32 << bit) } else { "private_field_unmodelled:8".to_string() };
+        let (want, draws) = match bit {
+            0 => ("branch_mode_chain:1".to_string(), 1),
+            1 => ("branch_mode_undefined:2".to_string(), 0),
+            _ => ("private_field_unmodelled:8".to_string(), 0),
+        };
         assert_eq!(r.named(), vec![(want, 1)], "ctl bit {bit}");
-        assert_eq!(r.reader.counts.draws, 0, "ctl bit {bit}: no target walked");
+        assert_eq!(r.reader.counts.draws, draws, "ctl bit {bit}");
     }
     // Every target-word bit outside size and cache policy, in either word.
     for bit in (20..28).chain(30..32) {

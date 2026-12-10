@@ -1297,7 +1297,7 @@ pub fn create_with(kind: char, key: u64, fp: u64, info: *const std::ffi::c_void,
             if check == KeyCheck::Match {
                 let tb = std::time::Instant::now();
                 let shared_ok = stored.iter().all(|part| match part {
-                    super::vk::pbin::Part::Shared(k) => pb.has_shared(k) || load_shared(k).is_some_and(|d| pb.share(k, &d).is_ok()),
+                    super::vk::pbin::Part::Shared(k) => pb.has_shared(k) || load_shared(pb, k).is_some_and(|(file, offset)| pb.share(k, &file[offset..]).is_ok()),
                     super::vk::pbin::Part::Own(..) => true,
                 });
                 // (`DS_SIM_PB_REFUSE=1`, a test: every stored binary refused, as the other PC's
@@ -1363,10 +1363,15 @@ pub fn create_with(kind: char, key: u64, fp: u64, info: *const std::ffi::c_void,
     }
     if let (Ok(pipe), Some(p), false) = (&r, &path, stepped) {
         let t = std::time::Instant::now();
-        match pb.capture(*pipe, &|k| shared_path(k).is_some_and(|p| p.exists())) {
+        match pb.capture(*pipe, &|k| shared_path(pb.shared_prefix, k).is_some_and(|p| p.exists())) {
             Ok(bins) => {
                 // (With the key of this create info; none when the driver gave none.)
                 let pkey = cur.get().map(|k| k.to_vec()).unwrap_or_default();
+                for (key, data) in &bins {
+                    if data.len() >= SHARED_MIN {
+                        store_shared(pb, key, data);
+                    }
+                }
                 let enc = encode_pb(&pb.global, fp, &pkey, &bins);
                 if write_file(p, &enc) {
                     PB[3].fetch_add(1, Ordering::Relaxed);
@@ -1395,14 +1400,13 @@ fn discard_refused(p: &Path) {
     }
 }
 
-/// The code fingerprint of a pipeline made from translations: `fingerprint` of its parts, and
-/// whether its modules declare maximal reconvergence (`exec::module_code`, `vk::max_reconvergence`:
-/// binaries made without the declaration are not taken for modules with it, nor the other way).
+/// The code fingerprint of a pipeline made from translations: `fingerprint` of its parts and the digest of the modes its modules are
+/// declared with (`offer_modes::Modes`: maximal reconvergence, the float controls; `spirv_code::module_modes`): binaries made under other
+/// modes are not taken for modules declared with these.
 pub fn translated_fingerprint(parts: &[&[u32]]) -> u64 {
     let h = fingerprint(parts);
-    let h = if super::vk::max_reconvergence() { fingerprint(&[&[h as u32, (h >> 32) as u32], &[0x4d52_4331]]) } else { h };
-    // (`vk::nan_preserve`: modules declaring it are other code.)
-    if super::vk::nan_preserve() { fingerprint(&[&[h as u32, (h >> 32) as u32], &[0x4e50_5631, super::vk::nan_preserve_widths()]]) } else { h }
+    let d = super::offer_modes::current().digest_bits();
+    fingerprint(&[&[h as u32, (h >> 32) as u32], &[0x4d52_4331, d as u32, (d >> 32) as u32]])
 }
 
 /// A pipeline's code fingerprint (`create_with`): its stages' SPIR-V words
@@ -1418,7 +1422,7 @@ pub fn fingerprint(parts: &[&[u32]]) -> u64 {
     h
 }
 
-fn fnv64(b: &[u8]) -> u64 {
+pub(super) fn fnv64(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
 }
 
@@ -1426,36 +1430,51 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// A shared binary's file (`<key>.shared`): its data and an FNV-1a hash.
-fn shared_path(key: &[u8]) -> Option<PathBuf> {
-    BIN_DIR.get().map(|d| d.join(format!("{}.shared", hex(key))))
+/// Shared binaries have the same compatibility scope as the files that refer to them.
+fn shared_path(prefix: u64, key: &[u8]) -> Option<PathBuf> {
+    BIN_DIR.get().map(|d| d.join(format!("v2-{prefix:016x}-{}.shared", hex(key))))
+}
+
+fn encode_shared(global: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + global.len() + data.len() + 8);
+    out.extend_from_slice(&(global.len() as u32).to_le_bytes());
+    out.extend_from_slice(global);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&fnv64(data).to_le_bytes());
+    out
+}
+
+fn shared_header_matches(file: &[u8], global: &[u8]) -> bool {
+    file.starts_with(&(global.len() as u32).to_le_bytes()) && file.get(4..4 + global.len()) == Some(global)
 }
 
 /// Stores a shared binary's data once (`SHARED_MIN`).
-fn store_shared(key: &[u8], data: &[u8]) {
-    let Some(p) = shared_path(key) else { return };
-    if p.exists() {
-        return;
+fn store_shared(pb: &super::vk::pbin::Fns, key: &[u8], data: &[u8]) {
+    let Some(path) = shared_path(pb.shared_prefix, key) else { return };
+    if !path.exists() {
+        write_file(&path, &encode_shared(&pb.global, data));
     }
-    let mut w = data.to_vec();
-    w.extend_from_slice(&fnv64(data).to_le_bytes());
-    write_file(&p, &w);
 }
 
-fn load_shared(key: &[u8]) -> Option<Vec<u8>> {
-    let mut b = std::fs::read(shared_path(key)?).ok()?;
-    if b.len() < 8 {
+fn load_shared(pb: &super::vk::pbin::Fns, key: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let path = shared_path(pb.shared_prefix, key)?;
+    let mut file = std::fs::read(&path).ok()?;
+    // The filename hash is only a lookup hint. Check the exact key before using the payload.
+    if !shared_header_matches(&file, &pb.global) {
         return None;
     }
-    let tail = b.split_off(b.len() - 8);
-    if fnv64(&b) != u64::from_le_bytes(tail.try_into().ok()?) {
-        // (Damaged: removed, so the next capture stores it again; not by the launcher's probe.)
-        if !READ_ONLY.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(shared_path(key)?);
+    let offset = 4 + pb.global.len();
+    if let Some((data, checksum)) = file.get(offset..).and_then(|data| data.split_last_chunk::<8>()) {
+        if fnv64(data) == u64::from_le_bytes(*checksum) {
+            file.truncate(file.len() - 8);
+            return Some((file, offset));
         }
-        return None;
     }
-    Some(b)
+    // A damaged payload for this key can be captured again.
+    if !READ_ONLY.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(path);
+    }
+    None
 }
 
 /// A pipeline binary file (`PB_MAGIC`); shared data stored once apart. `pkey`: the pipeline key
@@ -1473,10 +1492,7 @@ fn encode_pb(global: &[u8], fp: u64, pkey: &[u8], bins: &[(Vec<u8>, Vec<u8>)]) -
         w.extend_from_slice(&(k.len() as u32).to_le_bytes());
         w.extend_from_slice(k);
         if d.is_empty() || d.len() >= SHARED_MIN {
-            // (Empty: a shared binary stored before, `pbin::Fns::capture`.)
-            if !d.is_empty() {
-                store_shared(k, d);
-            }
+            // Shared data is written by the capture caller. An empty payload refers to an existing file.
             w.extend_from_slice(&u64::MAX.to_le_bytes());
         } else {
             w.extend_from_slice(&(d.len() as u64).to_le_bytes());
@@ -1691,6 +1707,19 @@ mod tests {
             assert!(decode_into(&file(pre, post), &mut d));
             assert_eq!(d.data, whole(pre, post));
         }
+    }
+
+    #[test]
+    fn pipeline_binary_shared_payload_requires_the_exact_compatibility_key() {
+        let key = b"compatibility plus features";
+        let data = b"shared pipeline binary";
+        let file = encode_shared(key, data);
+        assert!(shared_header_matches(&file, key));
+        assert!(!shared_header_matches(&file, b"compatibility plus featureS"));
+        assert!(!shared_header_matches(&file, b"compatibility plus feature"));
+        assert!(!shared_header_matches(&file, data));
+        assert!(!shared_header_matches(&file[..4 + key.len() - 1], key));
+        assert_eq!(&file[4 + key.len()..file.len() - 8], data);
     }
 
     /// Two pipelines' data sharing a 1.5 MiB block at different offsets:
@@ -1981,11 +2010,13 @@ fn sim_refuse() -> bool {
     *ON.get_or_init(|| std::env::var("DS_SIM_PB_REFUSE").ok().as_deref() == Some("1"))
 }
 
-/// This device's name and pipeline cache id (`vk::init`): the store's binary mode is theirs.
+/// This device's shader binary id and pipeline cache id (`vk::init`; `offer::Offer::cache_identity`: the device's
+/// shaderBinaryUUID or "none", and its pipelineCacheUUID, the ids Vulkan gives a stored binary or cache data to be valid for): the
+/// store's binary mode is theirs, not the device's name or driver version.
 static IDENTITY: OnceLock<(String, String)> = OnceLock::new();
 
-pub fn set_identity(device: &str, cache_id: &str) {
-    let _ = IDENTITY.set((device.to_string(), cache_id.to_string()));
+pub fn set_identity(binary_id: &str, cache_id: &str) {
+    let _ = IDENTITY.set((binary_id.to_string(), cache_id.to_string()));
 }
 
 // (Until 2026-12-10 the store had a pipeline-binary mode file, `binaries-mode.txt`, that switched

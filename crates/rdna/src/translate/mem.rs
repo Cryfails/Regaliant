@@ -111,6 +111,34 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             } else {
                 None
             };
+            // The samples of the pixel (`SampleMode`). A stage that runs for every sample reads `SampleId`, which is what makes a shader-object
+            // fragment shader run that way ("If a fragment shader entry point's interface includes an input variable decorated with SampleId, Sample
+            // Shading is considered enabled with a minSampleShading value of 1.0", Vulkan, interfaces; the capability is SampleRateShading), and the
+            // ANCILLARY VGPR carries the id in bits 11:8 (AMD's LLPC `BuiltInSampleId`: "gl_SampleID = Ancillary[11:8]"; the other fields of the VGPR
+            // are zero here, and a draw whose program may read them is refused by the draw's decode, `stagedecode`). A multisampled stage that reads
+            // SAMPLE_COVERAGE takes the SPIR-V `SampleMask` input, "a bitmask of the set of samples covered by the primitive" (Vulkan, interfaces,
+            // SampleMask). Neither is made for a `Single` stage, so its translation is what it always was.
+            let sample_id = if tr.spec.sample_mode == super::SampleMode::PerSample {
+                tr.b.capability(rspirv::spirv::Capability::SampleRateShading);
+                let v = tr.input(tr.t.i32, Some(BuiltIn::SampleId), None);
+                tr.b.decorate(v, Decoration::Flat, []);
+                let id = e(tr.b.load(tr.t.i32, None, v, None, []))?;
+                Some(tr.to_u(id)?)
+            } else {
+                None
+            };
+            let coverage_in = if tr.spec.sample_mode == super::SampleMode::Multi && tr.spec.ps_input_addr & (1 << 14) != 0 {
+                let one = tr.u(1);
+                let arr = tr.b.type_array(tr.t.u32, one);
+                let v = tr.input(arr, Some(BuiltIn::SampleMask), None);
+                tr.b.decorate(v, Decoration::Flat, []);
+                let p = tr.b.type_pointer(None, StorageClass::Input, tr.t.u32);
+                let z = tr.u(0);
+                let elem = e(tr.b.access_chain(p, None, v, [z]))?;
+                Some(e(tr.b.load(tr.t.u32, None, elem, None, []))?)
+            } else {
+                None
+            };
             let mut vg = 0u32;
             let addr = if tr.spec.ps_input_addr == 0 { 0x2 } else { tr.spec.ps_input_addr };
             for bit in 0..16 {
@@ -166,12 +194,37 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                                 tr.to_u(s)?
                             }
                         }
+                        // ANCILLARY: the sample id in bits 11:8 under per-sample shading, else the zero it has always been given.
+                        13 if sample_id.is_some() => {
+                            let id = sample_id.unwrap();
+                            let k8 = tr.u(8);
+                            e(tr.b.shift_left_logical(tr.t.u32, None, id, k8))?
+                        }
+                        // SAMPLE_COVERAGE: the covered samples of a multisampled draw, the one sample of every other (a per-sample stage's
+                        // coverage is the decode's refusal: no source gives its value, so it is a warning here).
+                        14 if coverage_in.is_some() => coverage_in.unwrap(),
+                        14 if sample_id.is_some() => {
+                            tr.warn("sample coverage VGPR of a per-sample pixel stage (no source for its value)".to_string());
+                            tr.u(0)
+                        }
                         14 => tr.u(1),
                         _ => tr.u(0),
                     };
                     tr.set_vreg_raw(vg + k, val)?;
                 }
                 vg += n;
+            }
+            if !tr.strict_pops {
+                // The reference route retains its existing synthetic wave inputs.
+                let (collision, intrawave) = super::ps_collision_sgprs(tr.spec);
+                if let Some(at) = collision {
+                    let k = tr.u(super::POPS_COLLISION_SGPR);
+                    tr.set_sreg(at, k)?;
+                }
+                if let Some(at) = intrawave {
+                    let k = tr.u(0);
+                    tr.set_sreg(at, k)?;
+                }
             }
         }
         Stage::Compute => {
@@ -192,7 +245,9 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 tr.b.capability(Capability::GroupNonUniform);
                 let sg = e(tr.b.load(tr.t.u32, None, sgid, None, []))?;
                 let in_sg = tr.subgroup_lane()?;
-                let k32 = tr.u(32);
+                // The required subgroup size (`T::frame`): 32 lanes, or the wide size the pipeline requires (`sgframe`).
+                let r = tr.frame.lanes();
+                let k32 = tr.u(r);
                 let base = e(tr.b.i_mul(tr.t.u32, None, sg, k32))?;
                 let idx = e(tr.b.i_add(tr.t.u32, None, base, in_sg))?;
                 let [sx, sy, sz] = tr.spec.cs_local_size.map(|x| x.max(1));
@@ -254,6 +309,17 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 tr.set_sreg(s, v)?;
             }
             tr.local_index = Some(idx);
+            // A padded group (`Spec::lane_pad`): an invocation past the group's threads is a lane with no work-item, which starts with its
+            // EXEC bit 0 (RDNA 2 ISA, section 3.12.1, Table 6: EXEC is "workitem valid mask") and so writes nothing until the program turns
+            // its bit on. In wave-mask mode the entry masks are the valid masks already (`translate`), the lane's own bit in them is 0.
+            if tr.pad_threads != 0 && !tr.wave_masks {
+                let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+                let kt = tr.u(threads);
+                let valid = e(tr.b.u_less_than(tr.t.bool_, None, idx, kt))?;
+                let (one, zero) = (tr.u(1), tr.u(0));
+                let lo = e(tr.b.select(tr.t.u32, None, valid, one, zero))?;
+                tr.set_sreg(crate::OP_EXEC_LO as u32, lo)?;
+            }
             // (Subgroup waves: lanes numbered within the subgroup, `T::lane`.)
             if !tr.sg_waves {
                 let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });
@@ -2426,6 +2492,9 @@ pub(super) trait Alu {
     /// `c ? x : y` of two 32-bit integers / of two floats.
     fn a_sel(&mut self, c: Self::W, x: Self::W, y: Self::W) -> R<Self::W>;
     fn a_self(&mut self, c: Self::W, x: Self::W, y: Self::W) -> R<Self::W>;
+    /// `then(self)` when `c` holds, else `other`: a structured branch (the shader's `OpSelectionMerge` and `OpBranchConditional`, the result an
+    /// `OpPhi`), so the work of `then` is not run by an invocation whose `c` is false. `then` is straight arithmetic of its captured values.
+    fn a_when(&mut self, c: Self::W, then: &mut dyn FnMut(&mut Self) -> R<Self::W>, other: Self::W) -> R<Self::W>;
     /// The float of the integer's bits / the integer of the float's bits.
     fn a_bitf(&mut self, x: Self::W) -> R<Self::W>;
     fn a_bitu(&mut self, x: Self::W) -> R<Self::W>;
@@ -2435,6 +2504,10 @@ pub(super) trait Alu {
     fn a_s2f(&mut self, x: Self::W) -> R<Self::W>;
     fn a_f2u(&mut self, x: Self::W) -> R<Self::W>;
     fn a_f2s(&mut self, x: Self::W) -> R<Self::W>;
+    /// `x >= y` of two floats (ordered: false for a NaN).
+    fn a_fge(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    /// Whether the float `x` is a NaN, from its bits (`alu::nan_bits`: a driver free to assume no NaNs may fold `OpIsNan`).
+    fn a_isnan(&mut self, x: Self::W) -> R<Self::W>;
     fn a_fmul(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
     fn a_fdiv(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
     fn a_fmax(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
@@ -2503,6 +2576,19 @@ impl Alu for T<'_> {
     fn a_self(&mut self, c: Word, x: Word, y: Word) -> R<Word> {
         e(self.b.select(self.t.f32, None, c, x, y))
     }
+    fn a_when(&mut self, c: Word, then: &mut dyn FnMut(&mut Self) -> R<Word>, other: Word) -> R<Word> {
+        let head = self.current_label()?;
+        let (merge, body) = (self.b.id(), self.b.id());
+        ok(self.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(self.b.branch_conditional(c, body, merge, []))?;
+        e(self.b.begin_block(Some(body)))?;
+        let v = then(self)?;
+        // (The phi names the block `then` ends in, as the branch above it names the one it began in.)
+        let end = self.current_label()?;
+        ok(self.b.branch(merge))?;
+        e(self.b.begin_block(Some(merge)))?;
+        e(self.b.phi(self.t.u32, None, [(v, end), (other, head)]))
+    }
     fn a_bitf(&mut self, x: Word) -> R<Word> {
         e(self.b.bitcast(self.t.f32, None, x))
     }
@@ -2522,6 +2608,12 @@ impl Alu for T<'_> {
     fn a_f2s(&mut self, x: Word) -> R<Word> {
         let i = e(self.b.convert_f_to_s(self.t.i32, None, x))?;
         e(self.b.bitcast(self.t.u32, None, i))
+    }
+    fn a_fge(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.f_ord_greater_than_equal(self.t.bool_, None, x, y))
+    }
+    fn a_isnan(&mut self, x: Word) -> R<Word> {
+        super::alu::nan_bits(self, x)
     }
     fn a_fmul(&mut self, x: Word, y: Word) -> R<Word> {
         e(self.b.f_mul(self.t.f32, None, x, y))
@@ -2659,6 +2751,43 @@ pub(super) fn small_float_encode<A: Alu>(a: &mut A, vbits: A::W, mb: A::W) -> R<
     a.a_sel(isnan, nanv, r)
 }
 
+/// `V_CVT_U32_F32` (RDNA 2 ISA, VOP1 opcode 7): "Convert from a single-precision float to an unsigned integer. 1ULP accuracy, out-of-range
+/// floating point values (including infinity) saturate. NaN is converted to 0", `D.u = (unsigned)S0.f` (truncation toward zero). The one
+/// body of the instruction (`alu.rs`) and of the store of a USCALED component (`raw_encode`). A value below 0 gives 0; 2^32 and above
+/// (infinity too) give 0xffffffff (NClamp's bound alone gives 0xffffff00); a NaN gives 0, tested on the source's bits.
+pub(super) fn cvt_u32_f32<A: Alu>(a: &mut A, x: A::W) -> R<A::W> {
+    let z = a.a_f(0.0);
+    let mx = a.a_f(4294967040.0);
+    let c = a.a_nclamp(x, z, mx)?;
+    let cv = a.a_f2u(c)?;
+    let top = a.a_f(4294967296.0);
+    let over = a.a_fge(x, top)?;
+    let all = a.a_u(u32::MAX);
+    let cv = a.a_sel(over, all, cv)?;
+    let n = a.a_isnan(x)?;
+    let zu = a.a_u(0);
+    a.a_sel(n, zu, cv)
+}
+
+/// `V_CVT_I32_F32` (RDNA 2 ISA, VOP1 opcode 8): "Convert from a single-precision float to a signed integer. 1ULP accuracy, out-of-range
+/// floating point values (including infinity) saturate. NaN is converted to 0". `x` is the value converted (the source itself, or the
+/// source rounded by the `v_cvt_rpi_i32_f32` and `v_cvt_flr_i32_f32` forms) and `src` the source whose bits are tested for a NaN. -2^31
+/// and below give 0x80000000, 2^31 and above (infinity too) 0x7fffffff (NClamp's bound alone gives 0x7fffff80), a NaN 0 (the D3D rule).
+/// The one body of the instructions (`alu.rs`) and of the store of an SSCALED component (`raw_encode`).
+pub(super) fn cvt_i32_f32<A: Alu>(a: &mut A, x: A::W, src: A::W) -> R<A::W> {
+    let lo = a.a_f(-2147483648.0);
+    let hi = a.a_f(2147483520.0);
+    let c = a.a_nclamp(x, lo, hi)?;
+    let cv = a.a_f2s(c)?;
+    let top = a.a_f(2147483648.0);
+    let over = a.a_fge(x, top)?;
+    let imax = a.a_u(0x7fff_ffff);
+    let cv = a.a_sel(over, imax, cv)?;
+    let n = a.a_isnan(src)?;
+    let z = a.a_u(0);
+    a.a_sel(n, z, cv)
+}
+
 /// The register value of one component of a raw texel buffer element (`raw`: its `width` bits, zero extended) of number format `kind`
 /// (`fmtplan::RawKind`): the 32-bit float or integer bits a buffer format load returns. Vulkan, "Conversion from Normalized
 /// Fixed-Point to Floating-Point": unorm `c / (2^b - 1)`, snorm `max(c / (2^(b-1) - 1), -1)`; the scaled formats are the integer converted to
@@ -2707,7 +2836,11 @@ pub(super) fn raw_decode<A: Alu>(a: &mut A, raw: A::W, width: A::W, kind: A::W) 
 /// `f * (2^b - 1)` to the closest integer, snorm clamps to [-1, 1] and takes `f * (2^(b-1) - 1)` to the closest (round to nearest, ties
 /// to even; a NaN is taken as 0); a float one is the half (`PackHalf2x16`), the single or the unsigned 11 or 10-bit float
 /// (`small_float_encode`); an integer one keeps the low `b` bits of the integer (a value outside the format's range is not defined by
-/// Vulkan or the RDNA 2 ISA; every value inside it is exact). The scaled formats are not stored (`fmtbuf::refusal::TEXEL_SCALED_STORE_UNDEFINED`).
+/// Vulkan or the RDNA 2 ISA; every value inside it is exact). A scaled one (USCALED, SSCALED) takes the conversion of the instruction that
+/// makes an integer of a float, `cvt_u32_f32` or `cvt_i32_f32` (RDNA 2 ISA, V_CVT_U32_F32 and V_CVT_I32_F32: truncation toward zero, a
+/// value out of the 32-bit range saturates, a NaN is 0), then saturates to the component's width (USCALED: `0..2^b - 1`, SSCALED:
+/// `-2^(b-1)..2^(b-1) - 1`) and packs as the UINT or SINT twin. Vulkan defines a scaled format only as an integer converted to a float
+/// (its vertex input: "Fetching Vertex Input Attribute"), so the store's float to integer rule is the translator's own, best evidence.
 pub(super) fn raw_encode<A: Alu>(a: &mut A, vbits: A::W, width: A::W, kind: A::W) -> R<A::W> {
     let k32 = a.a_u(32);
     let un = a.a_sub(k32, width)?;
@@ -2739,8 +2872,38 @@ pub(super) fn raw_encode<A: Alu>(a: &mut A, vbits: A::W, width: A::W, kind: A::W
     let is16 = a.a_eq(width, k16)?;
     let float = a.a_sel(is16, half, small)?;
     let float = a.a_sel(is32, vbits, float)?;
-    // (Kinds 2 and 3, the scaled ones, are refused before a store: they take the integer's bits here and are never run.)
-    let cands = [unorm, snorm, int, int, int, int, float];
+    // The scaled ones (kinds 2 and 3): the float to integer instruction's conversion, then the component's range. About 40 instructions a
+    // component, so they are in a branch that a store of any other kind skips: the kind is the bind word's field (read from the command's
+    // SGPR data at a constant index, `raw_texel_access`), the same for every invocation of a draw or of a workgroup, so the branch is uniform
+    // and costs a store of a kind that is not scaled the shift and compare of the test and the branch itself. (The branch is also right
+    // where the word differs between invocations: each takes the value its own word names.) The result is the same in every case.
+    let one_k = a.a_u(1);
+    let high = a.a_shr(kind, one_k)?;
+    let is_scaled = a.a_eq(high, one_k)?;
+    let zero_u = a.a_u(0);
+    let scaled = a.a_when(
+        is_scaled,
+        &mut |a| {
+            let uscaled = cvt_u32_f32(a, vf)?;
+            let uscaled = a.a_umin(uscaled, mask)?;
+            let sconv = cvt_i32_f32(a, vf, vf)?;
+            let (hi, bias) = (smax, a.a_u(0x8000_0000));
+            let zero_u = a.a_u(0);
+            let lo = a.a_add(smax, one_u)?;
+            let lo = a.a_sub(zero_u, lo)?;
+            let (sb, hib, lob) = (a.a_add(sconv, bias)?, a.a_add(hi, bias)?, a.a_add(lo, bias)?);
+            let over = a.a_gt(sb, hib)?;
+            let under = a.a_lt(sb, lob)?;
+            let sscaled = a.a_sel(over, hi, sconv)?;
+            let sscaled = a.a_sel(under, lo, sscaled)?;
+            let sscaled = a.a_and(sscaled, mask)?;
+            let two = a.a_u(2);
+            let is_u = a.a_eq(kind, two)?;
+            a.a_sel(is_u, uscaled, sscaled)
+        },
+        zero_u,
+    )?;
+    let cands = [unorm, snorm, scaled, scaled, int, int, float];
     let mut v = cands[6];
     for c in (0..6u32).rev() {
         let cc = a.a_u(c);
@@ -2763,6 +2926,21 @@ pub(super) mod eval {
     }
 
     pub struct Ev;
+
+    thread_local! {
+        static OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Counts `n` shader instructions of the conversion being evaluated (one for each operation of the `Alu` trait but the constants; a
+    /// structured branch is four: the merge, the conditional branch, the branch to the merge and the phi).
+    fn tick(n: u64) {
+        OPS.with(|c| c.set(c.get() + n));
+    }
+
+    /// The instructions the conversions evaluated on this thread so far have run.
+    pub fn ops() -> u64 {
+        OPS.with(|c| c.get())
+    }
 
     impl V {
         fn u(self) -> u32 {
@@ -2824,95 +3002,142 @@ pub(super) mod eval {
             V::F(v)
         }
         fn a_add(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u().wrapping_add(y.u())))
         }
         fn a_sub(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u().wrapping_sub(y.u())))
         }
         fn a_shl(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u().checked_shl(y.u()).unwrap_or(0)))
         }
         fn a_shr(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u().checked_shr(y.u()).unwrap_or(0)))
         }
         fn a_sar(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(((x.u() as i32) >> y.u().min(31)) as u32))
         }
         fn a_and(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u() & y.u()))
         }
         fn a_or(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u() | y.u()))
         }
         fn a_eq(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.u() == y.u()))
         }
         fn a_ne(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.u() != y.u()))
         }
         fn a_lt(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.u() < y.u()))
         }
         fn a_gt(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.u() > y.u()))
         }
         fn a_ge(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.u() >= y.u()))
         }
         fn a_lor(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.b() || y.b()))
         }
         fn a_land(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.b() && y.b()))
         }
         fn a_sel(&mut self, c: V, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(if c.b() { x.u() } else { y.u() }))
         }
         fn a_self(&mut self, c: V, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::F(if c.b() { x.f() } else { y.f() }))
         }
+        fn a_when(&mut self, c: V, then: &mut dyn FnMut(&mut Self) -> R<V>, other: V) -> R<V> {
+            // (The branch's own instructions: the selection merge, the conditional branch, the branch to the merge and the phi.)
+            tick(4);
+            if c.b() {
+                then(self)
+            } else {
+                Ok(other)
+            }
+        }
         fn a_bitf(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::F(f32::from_bits(x.u())))
         }
         fn a_bitu(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.f().to_bits()))
         }
         fn a_u2f(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::F(x.u() as f32))
         }
         fn a_s2f(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::F(x.u() as i32 as f32))
         }
         fn a_f2u(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.f() as u32))
         }
         fn a_f2s(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.f() as i32 as u32))
         }
+        fn a_fge(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
+            Ok(V::B(x.f() >= y.f()))
+        }
+        fn a_isnan(&mut self, x: V) -> R<V> {
+            tick(1);
+            Ok(V::B(x.f().is_nan()))
+        }
         fn a_fmul(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::F(x.f() * y.f()))
         }
         fn a_fdiv(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::F(x.f() / y.f()))
         }
         fn a_fmax(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::F(x.f().max(y.f())))
         }
         fn a_nclamp(&mut self, x: V, lo: V, hi: V) -> R<V> {
+            tick(1);
             let (x, lo, hi) = (x.f(), lo.f(), hi.f());
             let m = if x.is_nan() { lo } else { x.max(lo) };
             Ok(V::F(m.min(hi)))
         }
         fn a_round_even(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::F(x.f().round_ties_even()))
         }
         fn a_unpack_half(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::F(half_decode(x.u() & 0xFFFF)))
         }
         fn a_pack_half(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::U(half_encode(x.f()) & 0xFFFF))
         }
         fn a_umin(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u().min(y.u())))
         }
     }
@@ -4668,10 +4893,13 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 cs[2] = slice_clamp(tr, ins, image, l, Layers::of(storage))?;
             }
             let coord = int_coord(tr, idim, rdim, cs)?;
+            // The level operand's raw dword (`lodfeed::after_operand` counts it).
+            let mut level_raw = None;
             let res = if storage {
                 // image_load_mip reads the level its operand selects.
                 let img = if mips && name == "image_load_mip" {
                     let lod = ad.take_int(tr, a16)?;
+                    level_raw = Some(lod);
                     mip_view(tr, var, img_ty, lod, bind)?
                 } else {
                     image
@@ -4683,12 +4911,16 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             } else {
                 let lod = if name == "image_load_mip" {
                     let v = ad.take_int(tr, a16)?;
+                    level_raw = Some(v);
                     tr.to_i(v)?
                 } else {
                     tr.i(0)
                 };
                 e(tr.b.image_fetch(res_ty, None, image, coord, Some(ImageOperands::LOD), [Operand::IdRef(lod)]))?
             };
+            if tr.spec.bindless && tr.spec.lod_stats {
+                super::lodfeed::after_operand(tr, ins, level_raw)?;
+            }
             if d16 {
                 // Enabled components packed as 16-bit halves, two per VGPR.
                 let mut halves = Vec::new();
@@ -4735,8 +4967,10 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             // written.
             let mut target = image;
             let mut in_range = None;
+            let mut level_raw = None;
             if name == "image_store_mip" {
                 let lod = ad.take_int(tr, a16)?;
+                level_raw = Some(lod);
                 if mips {
                     target = mip_view(tr, var, img_ty, lod, bind)?;
                     in_range = Some(mip_in_range(tr, ins, lod)?);
@@ -4786,7 +5020,11 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             if let Some(k) = in_range {
                 act = e(tr.b.logical_and(tr.t.bool_, None, act, k))?;
             }
-            tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))
+            tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))?;
+            if tr.spec.bindless && tr.spec.lod_stats {
+                super::lodfeed::after_operand(tr, ins, level_raw)?;
+            }
+            Ok(())
         }
         n if n.starts_with("image_atomic_") => {
             // RDNA2 ISA, MIMG atomics: "tmp = MEM[ADDR]; MEM[ADDR] = op(tmp, DATA); RETURN_DATA = tmp" on 32 bits, the
@@ -4830,7 +5068,12 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     }
                 }
                 Ok(())
-            })
+            })?;
+            // An atomic has no level operand: the view's level (its base level).
+            if tr.spec.bindless && tr.spec.lod_stats {
+                super::lodfeed::after_operand(tr, ins, None)?;
+            }
+            Ok(())
         }
         "image_get_resinfo" => {
             // [width, height, depth or layers, levels]
@@ -5954,12 +6197,27 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     // After the sample (its sampled image is consumed in this block; the
     // statistics open blocks of their own).
     if tr.spec.bindless && tr.spec.lod_stats {
-        // The fixed layout: the feedback buffer by address, the level the card's own (`lodfeed`); the forms it has no rule for add nothing
-        // (the runtime names a counted T# they read, at the packet).
+        // The fixed layout: the feedback buffer by address and the level determined by the form's rule (`lodfeed`).
         let msaa = matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray);
-        let form = super::lodfeed::lod_form(name, tr.spec.stage, msaa);
+        let lu = super::lodfeed::lod_use(name, tr.spec.stage, msaa);
+        // Gradients of a cube are replaced by LOD 0 in the read above: the level Vulkan selects is that of an explicit LOD 0.
+        let form = if lu.form == super::lodfeed::LodForm::Gradient && cube { super::lodfeed::LodForm::ExplicitZero } else { lu.form };
         if form.handled() {
-            super::lodfeed::after_sample(tr, ins, simg, coord, rdim, form, bias, lod_or_clamp)?;
+            let grad = match (&derivs, cube) {
+                (Some((dx, dy)), false) => Some((dx.as_slice(), dy.as_slice())),
+                _ => None,
+            };
+            let s = super::lodfeed::SampleIn {
+                image,
+                simg,
+                coord,
+                rdim,
+                bias,
+                lod: if has_l { lod_or_clamp } else { None },
+                clamp: if has_cl && !has_l { lod_or_clamp } else { None },
+                grad,
+            };
+            super::lodfeed::after_sample(tr, ins, &s, form)?;
         }
     } else if tr.lod_stats_var.is_some() && !gather && !has_c {
         let how = match (&derivs, cube) {
@@ -6065,19 +6323,14 @@ fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, 
 /// near, bit 1 far) says which plane clips; one that does not writes 1.0, positive everywhere, so no primitive is clipped by
 /// it. Vulkan (chapters/clipping.adoc, Primitive Clipping): a primitive is clipped to the half-space where each clip distance
 /// is not negative, and the interpolated distance is linear in clip space, as the hardware clips against its plane.
+///
+/// With the stage's own clip distances (`Spec::vs_out`, `posexport`) the array is longer (the two planes are its first two elements) and
+/// the planes are stored as elements; without them it is the two-element array stored whole, as it always was.
 fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
     let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
     let two = tr.u(2);
     let arr_ty = tr.b.type_array(f, two);
-    let var = match tr.clip_var {
-        Some(v) => v,
-        None => {
-            tr.b.capability(spirv::Capability::ClipDistance);
-            let v = tr.output(arr_ty, Some(BuiltIn::ClipDistance), None);
-            tr.clip_var = Some(v);
-            v
-        }
-    };
+    let (var, len) = super::posexport::clip_var(tr);
     let info = tr.sgpr_data(super::clip_info_offset(&tr.plan, tr.spec.bindless))?;
     let zero = tr.u(0);
     let one_f = tr.f(1.0);
@@ -6089,8 +6342,17 @@ fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
         let clips = e(tr.b.i_not_equal(bt, None, on, zero))?;
         d.push(e(tr.b.select(f, None, clips, plane, one_f))?);
     }
-    let v = e(tr.b.composite_construct(arr_ty, None, d))?;
-    ok(tr.b.store(var, v, None, []))
+    if len == 2 {
+        let v = e(tr.b.composite_construct(arr_ty, None, d))?;
+        return ok(tr.b.store(var, v, None, []));
+    }
+    let p = tr.b.type_pointer(None, StorageClass::Output, f);
+    for (k, plane) in d.into_iter().enumerate() {
+        let at = tr.u(k as u32);
+        let elem = e(tr.b.access_chain(p, None, var, [at]))?;
+        ok(tr.b.store(elem, plane, None, []))?;
+    }
+    Ok(())
 }
 
 /// The point size of the draw (`Spec::clip_planes`): `PointSize` is the size the draw's control dword (`clip_info_offset`, bits 16..31) holds in
@@ -6098,16 +6360,16 @@ fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
 /// `size` pixels), i.e. bits / 8 pixels. A word of 0 is Vulkan's default (Built-in Variables, PointSize: "If PointSize is not written, a default
 /// value of 1.0 is used"). Vulkan clamps the written value to pointSizeRange and supports a size other than 1.0 only with largePoints; the draw
 /// refuses (`point_size_unoffered`) a size the device does not offer. Per vertex: one load of the dword, a shift, a convert, a divide and a select.
+///
+/// The stage has one `PointSize` variable (`posexport::point_size_var`) and one writer of it: where PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE is set the
+/// program's own export is the size (the hardware reads it from the position export, `posexport`) and the draw's dword is not read, else this
+/// is (`posexport::program_sets_point_size`).
 fn point_size(tr: &mut T) -> R<()> {
+    if super::posexport::program_sets_point_size(tr.spec.vs_out) {
+        return Ok(());
+    }
     let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
-    let var = match tr.point_var {
-        Some(v) => v,
-        None => {
-            let v = tr.output(f, Some(BuiltIn::PointSize), None);
-            tr.point_var = Some(v);
-            v
-        }
-    };
+    let var = super::posexport::point_size_var(tr);
     let info = tr.sgpr_data(super::clip_info_offset(&tr.plan, tr.spec.bindless))?;
     let sixteen = tr.u(16);
     let half = e(tr.b.shift_right_logical(u, None, info, sixteen))?;
@@ -6129,7 +6391,8 @@ fn point_size(tr: &mut T) -> R<()> {
 /// sample mask in `out[2]` (0x4); the `V_028710_SPI_SHADER_UINT16_ABGR` format (COMPR 1, stencil and sample mask only): stencil in
 /// X[23:16] ("Stencil should be in X[23:16]", `out[0]`, enabled channels 0x3) and the sample mask in Y[15:0] ("SampleMask should be
 /// in Y[15:0]", `out[1]`, 0xc), X and Y being the two dwords (VSRC0 and VSRC1) of a compressed export. The alpha channel (0x8) is
-/// Mesa's GFX11 alpha-to-coverage route only; no source here defines it for this hardware: it stays a warning (a refusal).
+/// Mesa's GFX11 alpha-to-coverage route only; no DB field of this hardware reads it (`gfx103.json` DB_SHADER_CONTROL), so it is
+/// ignored and counted (`mrtz_alpha`).
 ///
 /// The stencil is Vulkan's `FragStencilRefEXT` (VK_EXT_shader_stencil_export, `StencilExportEXT`, SPV_EXT_shader_stencil_export)
 /// and the mask its `SampleMask` output, each a value for all samples of the fragment: Vulkan (chapters/builtins, FragStencilRefEXT):
@@ -6140,6 +6403,11 @@ fn point_size(tr: &mut T) -> R<()> {
 /// the compiler above emits them, so the same bits go to the same built-ins. Which channels the hardware reads is the stage's
 /// SPI_SHADER_Z_FORMAT (`Spec` does not carry it: the store build checks each MRTZ export against the format its pixel shader's
 /// header records, `wholeset::relayout`).
+///
+/// With `Spec::stencil_dropped` the stencil channel is not emitted: no value, no output, no `StencilExportEXT` capability or
+/// extension and no `StencilRefReplacingEXT` mode (the runtime sets it only for a draw whose stencil test reads no exported value;
+/// Vulkan: the exported value "will be used as the stencil reference value used in stencil testing", so nothing reads it). The
+/// export is noted in `T::stencil_dropped` for the early-fragment-test decision. The depth and the mask are emitted as before.
 fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
     let en = ins.exp_en();
     let (u, f) = (tr.t.u32, tr.t.f32);
@@ -6151,10 +6419,14 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
             return Ok(());
         }
         if en & 3 != 0 {
-            let x = tr.to_u(vals[0])?;
-            let k16 = tr.u(16);
-            let k8 = tr.u(8);
-            stencil = Some(e(tr.b.bit_field_u_extract(u, None, x, k16, k8))?);
+            if tr.spec.stencil_dropped {
+                tr.stencil_dropped = true;
+            } else {
+                let x = tr.to_u(vals[0])?;
+                let k16 = tr.u(16);
+                let k8 = tr.u(8);
+                stencil = Some(e(tr.b.bit_field_u_extract(u, None, x, k16, k8))?);
+            }
         }
         if en & 0xC != 0 {
             let y = tr.to_u(vals[1])?;
@@ -6167,14 +6439,20 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
             depth = Some(tr.to_f(vals[0])?);
         }
         if en & 2 != 0 {
-            stencil = Some(tr.to_u(vals[1])?);
+            if tr.spec.stencil_dropped {
+                tr.stencil_dropped = true;
+            } else {
+                stencil = Some(tr.to_u(vals[1])?);
+            }
         }
         if en & 4 != 0 {
             mask = Some(tr.to_u(vals[2])?);
         }
-        if en & 8 != 0 {
-            tr.warn(format!("{:#x}: mrtz alpha export (no source for this hardware)", ins.pc));
-        }
+        // The alpha channel (0x8) has no consumer on this hardware: no DB register field takes an alpha from the Z export (Mesa
+        // `gfx103.json` DB_SHADER_CONTROL: Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE, STENCIL_OP_VAL_EXPORT_ENABLE and
+        // MASK_EXPORT_ENABLE are the Z exports; Mesa routes alpha to coverage through the Z export on GFX11 only). It is ignored,
+        // and a draw whose pixel stage exports it counts `mrtz_alpha_ignored` (`mrtz_alpha`).
+
     }
     if let Some(d) = depth {
         let var = match tr.out_depth {
@@ -6222,6 +6500,12 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
     Ok(())
 }
 
+/// Whether the program exports the alpha channel (enabled-channels bit 0x8 of an uncompressed export) to the Z target: the draw counts
+/// `mrtz_alpha_ignored` for it (`mrtz`: no DB field of this hardware reads it).
+pub fn mrtz_alpha(insts: &[Inst]) -> bool {
+    insts.iter().any(|i| i.enc == Enc::Exp && i.exp_target() == 8 && !i.exp_compr() && i.exp_en() & 8 != 0)
+}
+
 pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
     // The DONE flag ("the final pixel shader or vertex-position export of the program ... set to zero for parameters", RDNA 2 ISA
     // guide, Table 56) marks the last export for the hardware's output unit; it carries no data, so it changes nothing in the
@@ -6243,6 +6527,7 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(nact, kill, merge, []))?;
         e(tr.b.begin_block(Some(kill)))?;
+        super::pops_end(tr)?;
         ok(tr.b.kill())?;
         e(tr.b.begin_block(Some(merge)))?;
     }
@@ -6458,10 +6743,15 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 point_size(tr)?;
             }
         }
-        // The guide's target list has "12-16 Position 0..4" (Table 56) and says what only POS0 carries (x, y, z, w); what the channels
-        // of POS1 to POS4 hold (point size, layer, viewport index, clip distances ...) is in no source this port holds, so the export
-        // is a named refusal: `export_pos_channels_undefined`.
-        13..=16 => tr.warn(format!("export to pos{} ignored: export_pos_channels_undefined (the guide defines the target, not its channels)", tgt - 12)),
+        // The guide's target list has "12-16 Position 0..4" (Table 56) and says what only POS0 carries (x, y, z, w). What POS1 to POS3
+        // carry is the vertex stage's export ABI, laid out by PA_CL_VS_OUT_CNTL (`posexport`: the misc vector, then the clip and cull
+        // distances): with the layout (`Spec::vs_out`) each lands in its Vulkan built-in. Without one, and for POS4 (no vector of
+        // PA_CL_VS_OUT_CNTL lands there), the export is a named refusal: `export_pos_channels_undefined`.
+        13..=15 if tr.spec.vs_out.is_some() => {
+            let w = tr.spec.vs_out.unwrap_or_default();
+            super::posexport::export(tr, ins, w, &vals)?;
+        }
+        13..=16 => tr.warn(format!("export to pos{} ignored: export_pos_channels_undefined (no layout of PA_CL_VS_OUT_CNTL gives the target a vector)", tgt - 12)),
         32..=63 => {
             let p = tgt - 32;
             // The interface by semantic: a parameter is written at its semantic's Location, and one no semantic names is not.
@@ -6583,6 +6873,7 @@ fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
 /// (lane i of each quad reads lane offset[2i+1:2i]); otherwise lanes read
 /// lane ((id & and) | or) ^ xor within groups of 32.
 fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
+    tr.frame_site(ins.pc, "ds_swizzle_b32");
     let u = tr.t.u32;
     let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
     let v = tr.vreg(ins.ds_data0() as u32)?;
@@ -6698,8 +6989,18 @@ fn swizzle_exact(tr: &mut T, ins: &Inst) -> R<()> {
     tr.exchange_site(ins, "ds_swizzle_b32");
     let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
     let v = tr.vreg(ins.ds_data0() as u32)?;
-    let l = tr.subgroup_lane()?;
+    // The swizzle works inside a group of 32 lanes (`j |= i & 0x20`): in a wide subgroup the lane is the lane in its 32-lane window and
+    // the source lane is in that window too (`sgframe`); in the 32-lane frame the subgroup is the window.
+    let wide = tr.guest_window().is_some();
+    let s = tr.subgroup_lane()?;
+    let l = if wide {
+        let k31 = tr.u(31);
+        e(tr.b.bitwise_and(tr.t.u32, None, s, k31))?
+    } else {
+        s
+    };
     let src = swizzle_source(tr, off, l)?;
+    let src = if wide { tr.in_window(32, src)? } else { src };
     let (r, _) = tr.lane_fetch_active(v, src)?;
     tr.set_vreg(ins.vdst() as u32, r)
 }
@@ -6731,7 +7032,11 @@ fn permute_exact(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     let idx = e(tr.b.bitwise_and(u, None, idx, k31))?;
     let v = tr.vreg(ins.ds_data0() as u32)?;
     let vd = ins.vdst() as u32;
+    // In a wide subgroup the 32 lanes of the permute are the lane's 32-lane window (`sgframe`): sources are `B | index`, ballots
+    // are read at the window's word.
+    let wide = tr.guest_window().is_some();
     if name == "ds_bpermute_b32" {
+        let idx = if wide { tr.in_window(32, idx)? } else { idx };
         let (r, _) = tr.lane_fetch_active(v, idx)?;
         return tr.set_vreg(vd, r);
     }
@@ -6741,7 +7046,11 @@ fn permute_exact(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     let lane = tr.subgroup_lane()?;
     let mut sources = {
         let b = e(tr.b.group_non_uniform_ballot(tr.t.v4u, None, sg, act))?;
-        e(tr.b.composite_extract(u, None, b, [0]))?
+        if wide {
+            tr.window_mask(b, 32)?.0
+        } else {
+            e(tr.b.composite_extract(u, None, b, [0]))?
+        }
     };
     for bit in 0..5u32 {
         let kb = tr.u(bit);
@@ -6752,7 +7061,7 @@ fn permute_exact(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         let set = e(tr.b.i_not_equal(bt, None, ib, z))?;
         let c = e(tr.b.logical_and(bt, None, act, set))?;
         let b = e(tr.b.group_non_uniform_ballot(tr.t.v4u, None, sg, c))?;
-        let m = e(tr.b.composite_extract(u, None, b, [0]))?;
+        let m = if wide { tr.window_mask(b, 32)?.0 } else { e(tr.b.composite_extract(u, None, b, [0]))? };
         let nm = e(tr.b.not(u, None, m))?;
         let lb = e(tr.b.shift_right_logical(u, None, lane, kb))?;
         let lb = e(tr.b.bitwise_and(u, None, lb, one))?;
@@ -6765,6 +7074,7 @@ fn permute_exact(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     let msb = tr.glsl1(tr.t.i32, spirv::GlslStd450Op::FindUMsb, sources)?;
     let msb = tr.to_u(msb)?;
     let src = e(tr.b.select(u, None, any, msb, z))?;
+    let src = if wide { tr.in_window(32, src)? } else { src };
     let (x, _) = tr.lane_fetch(v, src)?;
     let r = e(tr.b.select(u, None, any, x, z))?;
     tr.set_vreg(vd, r)
@@ -6799,6 +7109,8 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
         if name == "ds_permute_b32" {
             tr.warn(format!("{:#x}: ds_permute_b32 approximated as a backward permute", ins.pc));
         }
+        tr.frame_site(ins.pc, name);
+        let l = if tr.guest_window().is_some() { tr.in_window(32, l)? } else { l };
         let (r, _) = tr.lane_fetch_active(v, l)?;
         return tr.set_vreg(vd, r);
     }

@@ -397,6 +397,7 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
         return None;
     }
     Some(Output {
+        pops_delivery_mask: 0,
         spirv,
         bindings,
         params,
@@ -416,6 +417,8 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
         in_mask,
         bary_gs,
         first_lane: Vec::new(),
+        pad_needed: false,
+        group_padded_lanes: 0,
     })
 }
 
@@ -426,6 +429,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let o = Output {
+            pops_delivery_mask: 0,
             spirv: vec![0x0723_0203, 1, 2, 3, 0xFFFF_FFFF],
             bindings: vec![Binding { binding: 0, kind: BindingKind::SgprData }, Binding { binding: 3, kind: BindingKind::Buffer(7) }, Binding { binding: 9, kind: BindingKind::CompareSampler(2) }],
             params: 4,
@@ -445,6 +449,8 @@ mod tests {
             in_mask: 0b1011,
             bary_gs: Some(rdna::translate::gs::BaryIo { per_vertex: vec![(1, [4, 5])], bary: [6, 7] }),
             first_lane: Vec::new(),
+            pad_needed: false,
+            group_padded_lanes: 0,
         };
         let b = encode(&o, 0x1234, 0x5678);
         let d = decode(&b, 0x1234, 0x5678).expect("decodes");
@@ -473,6 +479,7 @@ mod storero_tests {
         // (A miss is a miss in both: the translation is made in memory.)
         assert!(load(1, 2).is_none());
         let out = Output {
+            pops_delivery_mask: 0,
             spirv: vec![0x0723_0203, 1, 2],
             bindings: vec![Binding { binding: 0, kind: BindingKind::SgprData }],
             params: 0,
@@ -492,6 +499,8 @@ mod storero_tests {
             in_mask: 0,
             bary_gs: None,
             first_lane: Vec::new(),
+            pad_needed: false,
+            group_padded_lanes: 0,
         };
         store(1, 2, &out);
         if ro {

@@ -46,23 +46,62 @@ pub const REG_RSRC2: u32 = 0x213;
 pub const REG_USER_DATA: u32 = 0x240;
 /// The most user-data dwords a compute program takes.
 pub const MAX_USER_SGPRS: u32 = 16;
-/// DISPATCH_INITIATOR bits the old core reads and acts on: USE_THREAD_DIMENSIONS (5) and CS_W32_EN (15).
-/// Two more are accepted because every dispatch of the saved title frame sets exactly them (0x41, and 0x61 with
-/// USE_THREAD_DIMENSIONS) and the old core runs them without reading them: COMPUTE_SHADER_EN (0, the enable of the
-/// dispatch itself) and ORDER_MODE (6). Any other set bit is refused `initiator_bits_unknown` with the bits as detail.
+/// COMPUTE_DISPATCH_INITIATOR bits (Mesa gfx103.json, the register's field list: COMPUTE_SHADER_EN 0, PARTIAL_TG_EN 1,
+/// FORCE_START_AT_000 2, ORDERED_APPEND_ENBL 3, ORDERED_APPEND_MODE 4, USE_THREAD_DIMENSIONS 5, ORDER_MODE 6, SCALAR_L1_INV_VOL 10,
+/// VECTOR_L1_INV_VOL 11, TUNNEL_ENABLE 13, RESTORE 14, CS_W32_EN 15) and what a dispatch does with each:
 ///
-/// ORDER_MODE, proven from AMD's own code: bit 6 = 1 is "unordered mode", set "to allow waves launch faster", and it
-/// "only applies to asynchronous compute pipe and the graphics pipe simply ignores it" (PAL,
-/// src/core/hw/gfxip/gfx9/gfx9CmdUtil.cpp, lines 1228-1231, commit c5e800072a32f68b6ccc4422936d96167c6e0728).
-/// So on an asynchronous compute queue the game gets no launch-order promise, which is what Vulkan gives too. On the
-/// graphics queue the bit is ignored and the launch order the game gets there is unproven: a dispatch on the graphics
-/// queue whose program's result can depend on the order its waves run is refused `gfx_dispatch_order_unproven`
-/// (`wave_order_can_matter`).
+/// * COMPUTE_SHADER_EN (0): clear launches no waves, set is an ordinary launch (`shader_en_clear_noop`; census `compute_shader_en_clear_noop`).
+/// * PARTIAL_TG_EN (1): taken as RADV uses it (radv_cmd_buffer.c `radv_get_dispatch_params`): it is set together with the
+///   COMPUTE_NUM_THREAD_PARTIAL fields (the high halves of COMPUTE_NUM_THREAD_X/Y/Z) holding the thread counts of the last group. The
+///   dispatch path reads those fields (`PARTIAL_GROUP`); set with all three zero, which RADV never writes, is named `partial_tg_en_without_counts`.
+/// * FORCE_START_AT_000 (2): the launch starts at group (0, 0, 0) whatever COMPUTE_START_X/Y/Z hold (`direct_launch`).
+/// * USE_THREAD_DIMENSIONS (5): DIM (and START) are in threads (`direct_launch`).
+/// * ORDER_MODE (6), proven from AMD's own code: bit 6 = 1 is "unordered mode", set "to allow waves launch faster", and it "only applies
+///   to asynchronous compute pipe and the graphics pipe simply ignores it" (PAL, src/core/hw/gfxip/gfx9/gfx9CmdUtil.cpp, lines
+///   1228-1231, commit c5e800072a32f68b6ccc4422936d96167c6e0728). The ISA promises no wave launch order at all, so a program whose result
+///   depends on the order its waves run in gets a valid result in any order: it runs as an ordinary dispatch on either queue
+///   (`WaveOrder::AnyValid`, census `dispatch_order_any_valid`). The ordered-count and GWS forms, whose order the ISA does define (lines
+///   703 and 11369 of the RDNA2 ISA text), keep their refusal on the graphics queue (`WaveOrder::Refused`, `gfx_dispatch_order_unproven`).
+/// * SCALAR_L1_INV_VOL (10), VECTOR_L1_INV_VOL (11): no effect. They invalidate the volatile lines of an L1 cache; every ordering this engine
+///   needs between one dispatch and the next is a Vulkan barrier (`issue/barrier.rs`), which makes the writes visible to the later reads.
+/// * CS_W32_EN (15): the wave size, in the program's id.
+///
+/// * ORDERED_APPEND_ENBL (3), ORDERED_APPEND_MODE (4) (owner G391): Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name them and give them no meaning. The
+///   RDNA2 ISA names what they are for: the GDS block holds "domain launch ordered append/consume" (section 2.3, line 703 of the text) and
+///   DS_ORDERED_COUNT queues each wave's request in the GDS "ordered append module" until it is the oldest wave, the compute wave's launch-order id
+///   arriving in M0 (DS_ORDERED_COUNT, line 11369). The only way a program sees the launch order is through a DS_ORDERED_COUNT (or a GWS)
+///   instruction, which is GDS only; the store makes no program of one (`SRC_GDS`). So for a program with no such instruction the two bits change
+///   nothing it can read: no effect, counted (`dispatch_ordered_append_noop`). For a program that has one (`WaveOrder::Refused`) the order is the
+///   ISA's own and no unordered Vulkan dispatch gives it: refused `ordered_append_with_ordered_count`, on any queue.
+/// * TUNNEL_ENABLE (13) (owner G391): PAL (src/core/hw/gfxip/gfx9/gfx9CmdUtil.cpp) sets it on every dispatch of a queue created with
+///   `QueueCreateInfo::dispatchTunneling` ("This queue uses compute dispatch tunneling", palQueue.h; "Mask of QueuePrioritySupport flags indicating which queue
+///   priority levels support dispatch tunneling on this engine", palDevice.h): a property of how the queue is scheduled against others, which
+///   moves no data. Vulkan promises no order between queues' work beyond its barriers either. No effect, counted (`dispatch_tunnel_noop`).
+/// * RESTORE (14) and every bit above 15 (and 7 to 9, 12) stay refused `initiator_bits_unknown` with the bits as detail: Mesa and Linux name RESTORE, no
+///   source read defines what a dispatch with it does (its place beside the COMPUTE_WAVE_RESTORE_ADDR registers points at relaunching saved
+///   waves, which no title code does: the Agc dispatch writer keeps only the bits `0xA038`, bit 14 not among them), so there is nothing to carry out.
 pub const INITIATOR_USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 pub const INITIATOR_W32: u32 = 1 << 15;
 pub const INITIATOR_COMPUTE_SHADER_EN: u32 = 1;
+pub const INITIATOR_PARTIAL_TG_EN: u32 = 1 << 1;
+pub const INITIATOR_FORCE_START_AT_000: u32 = 1 << 2;
 pub const INITIATOR_ORDER_MODE: u32 = 1 << 6;
-pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_W32 | INITIATOR_COMPUTE_SHADER_EN | INITIATOR_ORDER_MODE;
+pub const INITIATOR_ORDERED_APPEND_ENBL: u32 = 1 << 3;
+pub const INITIATOR_ORDERED_APPEND_MODE: u32 = 1 << 4;
+pub const INITIATOR_ORDERED_APPEND: u32 = INITIATOR_ORDERED_APPEND_ENBL | INITIATOR_ORDERED_APPEND_MODE;
+pub const INITIATOR_TUNNEL_ENABLE: u32 = 1 << 13;
+pub const INITIATOR_SCALAR_L1_INV_VOL: u32 = 1 << 10;
+pub const INITIATOR_VECTOR_L1_INV_VOL: u32 = 1 << 11;
+pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS
+    | INITIATOR_W32
+    | INITIATOR_COMPUTE_SHADER_EN
+    | INITIATOR_ORDER_MODE
+    | INITIATOR_PARTIAL_TG_EN
+    | INITIATOR_FORCE_START_AT_000
+    | INITIATOR_ORDERED_APPEND
+    | INITIATOR_TUNNEL_ENABLE
+    | INITIATOR_SCALAR_L1_INV_VOL
+    | INITIATOR_VECTOR_L1_INV_VOL;
 
 // ---------------------------------------------------------------------------------------------
 // The compute registers in force at a dispatch: what each field is allowed to hold (round R11)
@@ -75,8 +114,11 @@ pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_W32
 pub enum FieldRule {
     /// Read and acted on by the launch itself (the `why` names where and the test that exercises it).
     Acted,
-    /// No source we hold gives the field a meaning beyond its name. 0 (the state of a register no packet wrote: every save leaves it
-    /// there) passes; any other value is refused `cs_reg_field_undefined`. Nothing is guessed about what a nonzero value would do.
+    /// No source we hold gives the field a meaning beyond its name. 0 passes; any other value is refused `cs_reg_field_undefined`.
+    /// Nothing is guessed about what a nonzero value would do. The unwritten state of a register is the console's default where the
+    /// console's table names the register (`Regs::fresh`, `Regs::clear_sh`: `regvalid::console`), else 0 and unproven: a register
+    /// that has a nonzero console default and is rated here would refuse every dispatch of a queue that never wrote it, so such a
+    /// register must be rated by what its default means (the test `every_nonzero_console_default_meets_the_compute_rules`).
     Undefined,
     /// The RDNA2 ISA defines the field's effect on the program's results or its launch and nothing here models it: only the value
     /// every dispatch of the saved frames carries passes (the program is the one the translator was proven on); any other value is
@@ -94,6 +136,16 @@ pub enum FieldRule {
     /// No value of the field can reach the result of a dispatch that runs (the `why` gives the source and the code that proves it);
     /// the field is never read.
     NoEffect,
+    /// A field whose only job is to size, place, pace or trace waves (a launch limit, a priority, a trace enable, a request-control
+    /// weight, a scratch-ring size that only `SCRATCH_EN` reads): RDNA2 ISA 3.12 Initial Wave State lists none of them, so no result of
+    /// a dispatch that runs depends on it. Every value is taken and the field is never read (the same as `NoEffect`), and the replay
+    /// census counts the dispatches that carry a nonzero value, per field (`reg_field_no_effect:<name>`, `wave_only_nonzero`): a
+    /// value the game sends is named, not silently dropped. No work per dispatch: the field leaves the zero-mask of `checks`.
+    WaveOnly,
+    /// RSRC2 EXCP_EN and EXCP_EN_MSB: the exception enables have no effect while COMPUTE_PGM_RSRC2.TRAP_PRESENT is 0 (RDNA2 ISA 3.10:
+    /// with no trap handler present no trap or exception is taken, and every trap instruction is a nop). With TRAP_PRESENT set a nonzero
+    /// value is refused `cs_reg_field_undefined` as before (a taken trap has no form here). Counted like `WaveOnly` while it passes.
+    NoEffectWithoutTrap,
     /// Not closed: the value is not checked and no rule claims it (the `why` says what the rule needs).
     Open,
 }
@@ -128,7 +180,11 @@ impl Field {
 }
 
 const SRC_NAME: &str = "Mesa src/amd/registers/gfx103.json and Linux gc_10_3_0_sh_mask.h name the field and give it no meaning; the RDNA2 ISA and the PAL PM4 headers do not mention it";
+const SRC_WAVES: &str = "RDNA2 ISA 3.12 Initial Wave State (3.12.1 Table 6, 3.12.2 Compute Shader SGPR order, the three VGPRs) lists the complete state a launched compute wave starts with and none of this field is in it; the field only sizes, places, paces or traces waves (a launch limit, a priority, a request-control weight, a trace enable), so no result of a dispatch that runs reads it; Mesa src/amd/registers/gfx103.json and Linux gc_10_3_0_sh_mask.h name the field and give it no other meaning; the same fields of the pixel and NGG stages are already `Rule::Any` (stagedecode.rs src::SIZING)";
+const SRC_SCRATCH_SIZE: &str = "RDNA2 ISA 3.12.2 Compute Shader: the scratch offset SGPR is built only with COMPUTE_PGM_RSRC2.scratch_en, and sh-0234 keeps SCRATCH_EN at 0 (`FieldRule::Unmodeled(0)`), so the scratch ring's size and base (TMPRING_SIZE, DISPATCH_SCRATCH_BASE_HI) are read by no wave of a dispatch that runs; ISA 3.12 lists no other use";
+const SRC_EXCP: &str = "RDNA2 ISA 3.12.1 Table 6 (EXCP_EN initialised from the stage's RSRC2 excp_en) and 3.5 Table 4 (EXCP_EN: 'Enabled means if the exception occurs and TRAP_EN==1, a trap is taken'), 3.10 (STATUS.TRAP_EN: 'When one [a trap handler] is not present, traps are not taken ... If trap_en == 0, all traps and exceptions are ignored, and s_trap is converted by hardware to NOP'); COMPUTE_PGM_RSRC2.TRAP_PRESENT (bit 6, rdna translate RSRC2_TRAP_PRESENT; Mesa radv_postprocess_config sets it when a trap handler shader exists) is the trap handler's presence, so with it clear no value of EXCP_EN is observable; with it set a nonzero EXCP_EN can take a trap, which nothing here models, and stays refused";
 const SRC_MODE: &str = "RDNA2 ISA 3.5 Table 4 (MODE register: FP_ROUND, FP_DENORM, DX10_CLAMP, IEEE, FP16_OVFL) and 3.12.1 Table 6 (round and denorm modes, dx10_clamp initialised from the stage RSRC1); Mesa gfx103.json for the fields' bits; the translation is made from the program's own header RSRC1 (translate/floatmode.rs, Spec::float_mode), so the dispatch's fields must equal the program's (Program rule)";
+const SRC_TUNNEL: &str = "COMPUTE_DISPATCH_TUNNEL (SH 0x27D, byte 0xB9F4: OFF_DELAY bits 9:0, IMMEDIATE bit 10; Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h give the bits) is command state (Mesa ac_shadowed_regs.c Gfx10CsShShadowRange holds 0xB9F4) that tunnels a queue's dispatch waves ahead of the other queues, a scheduling control for the order the card runs waves of different queues in. The engine orders work across queues only by the game's own sync packets (a release, a wait, an event), and Vulkan gives no other cross-queue order; the PC way to say how urgent a queue is is the queue priority given at queue creation (VkDeviceQueueCreateInfo.pQueuePriorities), never a value per dispatch. So no value of either field reaches what a dispatch computes or writes, and the console's own default (0x4FF: OFF_DELAY 0xFF, IMMEDIATE 1, hle/libs/agc_defaults.rs, register type 0xBE7DCD73) is in force on every queue the game never wrote it on";
 const SRC_GDS: &str = "RDNA2 ISA: GDS is reached only by DS instructions with the GDS bit, DS_GWS_* and DS_ORDERED_COUNT; the store refuses every program that has one (direct/store/compute.rs binding_refusal: BindingKind::Gds is `compute_binding_unsupported:gds`, translate/mod.rs layout_fixed_unsupported:gds), so no dispatch that runs reads a GDS register";
 
 macro_rules! fld {
@@ -141,18 +197,18 @@ macro_rules! fld {
 /// registers (0x31028..0x31080). The fields of the same registers other rounds close (RSRC2 LDS_SIZE, TGID_*_EN, TG_SIZE_EN,
 /// TRAP_PRESENT, the program address) are not here.
 pub const FIELDS: &[Field] = &[
-    fld!("sh-0211", "COMPUTE_PIPELINESTAT_ENABLE.PIPELINESTAT_ENABLE", Sh, 0x20A, 0, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0212", "COMPUTE_PERFCOUNT_ENABLE.PERFCOUNT_ENABLE", Sh, 0x20B, 0, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0216", "COMPUTE_DISPATCH_PKT_ADDR_HI.DATA", Sh, 0x20F, 0, 8, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0218", "COMPUTE_DISPATCH_SCRATCH_BASE_HI.DATA", Sh, 0x211, 0, 8, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0211", "COMPUTE_PIPELINESTAT_ENABLE.PIPELINESTAT_ENABLE", Sh, 0x20A, 0, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0212", "COMPUTE_PERFCOUNT_ENABLE.PERFCOUNT_ENABLE", Sh, 0x20B, 0, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0216", "COMPUTE_DISPATCH_PKT_ADDR_HI.DATA", Sh, 0x20F, 0, 8, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0218", "COMPUTE_DISPATCH_SCRATCH_BASE_HI.DATA", Sh, 0x211, 0, 8, FieldRule::WaveOnly, SRC_SCRATCH_SIZE),
     fld!("sh-0229", "COMPUTE_PGM_RSRC1.VGPRS", Sh, 0x212, 0, 6, FieldRule::VgprAlloc, "LLVM AMDGPUUsage compute_pgm_rsrc1 GRANULATED_WORKITEM_VGPR_COUNT (GFX10-GFX12: max(0, ceil(vgprs_used / 4) - 1) wave64, / 8 wave32, vgprs_used the highest VGPR named plus one) and RDNA2 ISA 3.6.1 (a source VGPR out of the allocation reads VGPR0, a destination is dropped: the translation of an M0-relative access checks the index against the program's own allocation, Spec::vgprs), LLVM AMDGPUBaseInfo.cpp getVGPREncodingGranule (4 wave64, 8 wave32) and getVGPRAllocGranule with hasGFX10_3Insts (8 wave64, 16 wave32; RDNA2 ISA 3.6.4): the allocation is (VGPRS + 1) encoding granules rounded up to the allocation granule (rdna::vgprs::Allocation::of_field), and the program fits when its highest VGPR is inside it"),
     fld!("sh-0228", "COMPUTE_PGM_RSRC1.SGPRS", Sh, 0x212, 6, 4, FieldRule::NoEffect, "RDNA2 ISA 3.6.2: every wavefront is allocated a fixed number of SGPRs (106 + VCC + 16 trap temporaries) and SGPRs cannot be out of range (3.6.1), so the field sizes nothing a program can observe"),
-    fld!("sh-0226", "COMPUTE_PGM_RSRC1.PRIORITY", Sh, 0x212, 10, 2, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0226", "COMPUTE_PGM_RSRC1.PRIORITY", Sh, 0x212, 10, 2, FieldRule::WaveOnly, SRC_WAVES),
     fld!("sh-0221", "COMPUTE_PGM_RSRC1.FLOAT_MODE", Sh, 0x212, 12, 8, FieldRule::Program, SRC_MODE),
     fld!("sh-0227", "COMPUTE_PGM_RSRC1.PRIV", Sh, 0x212, 20, 1, FieldRule::Undefined, SRC_NAME),
     fld!("sh-0220", "COMPUTE_PGM_RSRC1.DX10_CLAMP", Sh, 0x212, 21, 1, FieldRule::Program, SRC_MODE),
     fld!("sh-0224", "COMPUTE_PGM_RSRC1.IEEE_MODE", Sh, 0x212, 23, 1, FieldRule::Program, SRC_MODE),
-    fld!("sh-0219", "COMPUTE_PGM_RSRC1.BULKY", Sh, 0x212, 24, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0219", "COMPUTE_PGM_RSRC1.BULKY", Sh, 0x212, 24, 1, FieldRule::WaveOnly, SRC_WAVES),
     fld!("sh-0222", "COMPUTE_PGM_RSRC1.FP16_OVFL", Sh, 0x212, 26, 1, FieldRule::Program, SRC_MODE),
     fld!("sh-0230", "COMPUTE_PGM_RSRC1.WGP_MODE", Sh, 0x212, 29, 1, FieldRule::Unmodeled(0), "RDNA2 ISA 10.3 (LDS modes and allocation: CU vs WGP mode: the waves of a workgroup may span both CUs of a WGP and the LDS is allocated by mode); nothing here models the WGP mode"),
     fld!("sh-0225", "COMPUTE_PGM_RSRC1.MEM_ORDERED", Sh, 0x212, 30, 1, FieldRule::Unmodeled(1), SRC_NAME),
@@ -160,47 +216,47 @@ pub const FIELDS: &[Field] = &[
     fld!("sh-0234", "COMPUTE_PGM_RSRC2.SCRATCH_EN", Sh, 0x213, 0, 1, FieldRule::Unmodeled(0), "RDNA2 ISA 3.12.2 (CS SGPR order: the scratch offset follows the thread group SGPRs when COMPUTE_PGM_RSRC2.scratch_en is set); no scratch offset SGPR is built"),
     fld!("sh-0241", "COMPUTE_PGM_RSRC2.USER_SGPR", Sh, 0x213, 1, 5, FieldRule::Acted, "read at compute.rs `ComputeConsumer::run` and `SeamCompute::run` (the user-data count, over 16 refused user_sgpr_over_16); the word must equal the program object's RSRC2"),
     fld!("sh-0239", "COMPUTE_PGM_RSRC2.TIDIG_COMP_CNT", Sh, 0x213, 11, 2, FieldRule::AtMost(2), "RDNA2 ISA 3.12.2: compute shaders have up to 3 VGPRs initialised, and the LLVM AMDGPUUsage table of `ENABLE_VGPR_WORKITEM_ID` defines 0 (X), 1 (X, Y), 2 (X, Y, Z) (rdna/src/lanes.rs:44); 3 names no axes and is refused"),
-    fld!("sh-0232", "COMPUTE_PGM_RSRC2.EXCP_EN_MSB", Sh, 0x213, 13, 2, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0231", "COMPUTE_PGM_RSRC2.EXCP_EN", Sh, 0x213, 24, 7, FieldRule::Undefined, "RDNA2 ISA 3.5 Table 4 (EXCP_EN: enable mask for exceptions; a trap is taken only if TRAP_EN is set); the dispatch has no trap handler, and no value other than 0 is proven to leave the results alone"),
-    fld!("sh-0242", "COMPUTE_VMID.DATA", Sh, 0x214, 0, 4, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0248", "COMPUTE_RESOURCE_LIMITS.WAVES_PER_SH", Sh, 0x215, 0, 10, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0247", "COMPUTE_RESOURCE_LIMITS.TG_PER_CU", Sh, 0x215, 12, 4, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0245", "COMPUTE_RESOURCE_LIMITS.LOCK_THRESHOLD", Sh, 0x215, 16, 6, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0246", "COMPUTE_RESOURCE_LIMITS.SIMD_DEST_CNTL", Sh, 0x215, 22, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0244", "COMPUTE_RESOURCE_LIMITS.FORCE_SIMD_DIST", Sh, 0x215, 23, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0243", "COMPUTE_RESOURCE_LIMITS.CU_GROUP_COUNT", Sh, 0x215, 24, 3, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0251", "COMPUTE_TMPRING_SIZE.WAVES", Sh, 0x218, 0, 12, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0252", "COMPUTE_TMPRING_SIZE.WAVESIZE", Sh, 0x218, 12, 13, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0258", "COMPUTE_THREAD_TRACE_ENABLE.THREAD_TRACE_ENABLE", Sh, 0x21E, 0, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0262", "COMPUTE_MISC_RESERVED.SEND_SEID", Sh, 0x21F, 0, 2, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0259", "COMPUTE_MISC_RESERVED.RESERVED2", Sh, 0x21F, 2, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0260", "COMPUTE_MISC_RESERVED.RESERVED3", Sh, 0x21F, 3, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0261", "COMPUTE_MISC_RESERVED.RESERVED4", Sh, 0x21F, 4, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0263", "COMPUTE_MISC_RESERVED.WAVE_ID_BASE", Sh, 0x21F, 5, 12, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0274", "COMPUTE_REQ_CTRL.SOFT_GROUPING_EN", Sh, 0x222, 0, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0271", "COMPUTE_REQ_CTRL.NUMBER_OF_REQUESTS_PER_CU", Sh, 0x222, 1, 4, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0273", "COMPUTE_REQ_CTRL.SOFT_GROUPING_ALLOCATION_TIMEOUT", Sh, 0x222, 5, 4, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0269", "COMPUTE_REQ_CTRL.HARD_LOCK_HYSTERESIS", Sh, 0x222, 9, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0270", "COMPUTE_REQ_CTRL.HARD_LOCK_LOW_THRESHOLD", Sh, 0x222, 10, 5, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0272", "COMPUTE_REQ_CTRL.PRODUCER_REQUEST_LOCKOUT", Sh, 0x222, 15, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0268", "COMPUTE_REQ_CTRL.GLOBAL_SCANNING_EN", Sh, 0x222, 16, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0266", "COMPUTE_REQ_CTRL.ALLOCATION_RATE_THROTTLING_THRESHOLD", Sh, 0x222, 17, 3, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0267", "COMPUTE_REQ_CTRL.DEDICATED_PREALLOCATION_BUFFER_LIMIT", Sh, 0x222, 20, 7, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0275", "COMPUTE_USER_ACCUM_0.CONTRIBUTION", Sh, 0x224, 0, 7, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0275", "COMPUTE_USER_ACCUM_1.CONTRIBUTION", Sh, 0x225, 0, 7, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0275", "COMPUTE_USER_ACCUM_2.CONTRIBUTION", Sh, 0x226, 0, 7, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0275", "COMPUTE_USER_ACCUM_3.CONTRIBUTION", Sh, 0x227, 0, 7, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0232", "COMPUTE_PGM_RSRC2.EXCP_EN_MSB", Sh, 0x213, 13, 2, FieldRule::NoEffectWithoutTrap, SRC_EXCP),
+    fld!("sh-0231", "COMPUTE_PGM_RSRC2.EXCP_EN", Sh, 0x213, 24, 7, FieldRule::NoEffectWithoutTrap, SRC_EXCP),
+    fld!("sh-0242", "COMPUTE_VMID.DATA", Sh, 0x214, 0, 4, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0248", "COMPUTE_RESOURCE_LIMITS.WAVES_PER_SH", Sh, 0x215, 0, 10, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0247", "COMPUTE_RESOURCE_LIMITS.TG_PER_CU", Sh, 0x215, 12, 4, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0245", "COMPUTE_RESOURCE_LIMITS.LOCK_THRESHOLD", Sh, 0x215, 16, 6, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0246", "COMPUTE_RESOURCE_LIMITS.SIMD_DEST_CNTL", Sh, 0x215, 22, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0244", "COMPUTE_RESOURCE_LIMITS.FORCE_SIMD_DIST", Sh, 0x215, 23, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0243", "COMPUTE_RESOURCE_LIMITS.CU_GROUP_COUNT", Sh, 0x215, 24, 3, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0251", "COMPUTE_TMPRING_SIZE.WAVES", Sh, 0x218, 0, 12, FieldRule::WaveOnly, SRC_SCRATCH_SIZE),
+    fld!("sh-0252", "COMPUTE_TMPRING_SIZE.WAVESIZE", Sh, 0x218, 12, 13, FieldRule::WaveOnly, SRC_SCRATCH_SIZE),
+    fld!("sh-0258", "COMPUTE_THREAD_TRACE_ENABLE.THREAD_TRACE_ENABLE", Sh, 0x21E, 0, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0262", "COMPUTE_MISC_RESERVED.SEND_SEID", Sh, 0x21F, 0, 2, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0259", "COMPUTE_MISC_RESERVED.RESERVED2", Sh, 0x21F, 2, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0260", "COMPUTE_MISC_RESERVED.RESERVED3", Sh, 0x21F, 3, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0261", "COMPUTE_MISC_RESERVED.RESERVED4", Sh, 0x21F, 4, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0263", "COMPUTE_MISC_RESERVED.WAVE_ID_BASE", Sh, 0x21F, 5, 12, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0274", "COMPUTE_REQ_CTRL.SOFT_GROUPING_EN", Sh, 0x222, 0, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0271", "COMPUTE_REQ_CTRL.NUMBER_OF_REQUESTS_PER_CU", Sh, 0x222, 1, 4, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0273", "COMPUTE_REQ_CTRL.SOFT_GROUPING_ALLOCATION_TIMEOUT", Sh, 0x222, 5, 4, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0269", "COMPUTE_REQ_CTRL.HARD_LOCK_HYSTERESIS", Sh, 0x222, 9, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0270", "COMPUTE_REQ_CTRL.HARD_LOCK_LOW_THRESHOLD", Sh, 0x222, 10, 5, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0272", "COMPUTE_REQ_CTRL.PRODUCER_REQUEST_LOCKOUT", Sh, 0x222, 15, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0268", "COMPUTE_REQ_CTRL.GLOBAL_SCANNING_EN", Sh, 0x222, 16, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0266", "COMPUTE_REQ_CTRL.ALLOCATION_RATE_THROTTLING_THRESHOLD", Sh, 0x222, 17, 3, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0267", "COMPUTE_REQ_CTRL.DEDICATED_PREALLOCATION_BUFFER_LIMIT", Sh, 0x222, 20, 7, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0275", "COMPUTE_USER_ACCUM_0.CONTRIBUTION", Sh, 0x224, 0, 7, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0275", "COMPUTE_USER_ACCUM_1.CONTRIBUTION", Sh, 0x225, 0, 7, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0275", "COMPUTE_USER_ACCUM_2.CONTRIBUTION", Sh, 0x226, 0, 7, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0275", "COMPUTE_USER_ACCUM_3.CONTRIBUTION", Sh, 0x227, 0, 7, FieldRule::WaveOnly, SRC_WAVES),
     fld!("sh-0276", "COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT", Sh, 0x228, 0, 4, FieldRule::Undefined, "RDNA2 ISA 3.6.4 (wave64 waves may be allocated wave-shared VGPRs in blocks of 16 dwords); nothing here models shared VGPRs, so only 0 passes"),
-    fld!("sh-0277", "COMPUTE_DDID_INDEX.INDEX", Sh, 0x229, 0, 11, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0281", "COMPUTE_RELAUNCH.PAYLOAD", Sh, 0x22B, 0, 30, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0279", "COMPUTE_RELAUNCH.IS_EVENT", Sh, 0x22B, 30, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0280", "COMPUTE_RELAUNCH.IS_STATE", Sh, 0x22B, 31, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0283", "COMPUTE_WAVE_RESTORE_ADDR_HI.ADDR", Sh, 0x22D, 0, 16, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0286", "COMPUTE_RELAUNCH2.PAYLOAD", Sh, 0x22E, 0, 30, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0284", "COMPUTE_RELAUNCH2.IS_EVENT", Sh, 0x22E, 30, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0285", "COMPUTE_RELAUNCH2.IS_STATE", Sh, 0x22E, 31, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0289", "COMPUTE_DISPATCH_TUNNEL.OFF_DELAY", Sh, 0x27D, 0, 10, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0288", "COMPUTE_DISPATCH_TUNNEL.IMMEDIATE", Sh, 0x27D, 10, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0277", "COMPUTE_DDID_INDEX.INDEX", Sh, 0x229, 0, 11, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0281", "COMPUTE_RELAUNCH.PAYLOAD", Sh, 0x22B, 0, 30, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0279", "COMPUTE_RELAUNCH.IS_EVENT", Sh, 0x22B, 30, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0280", "COMPUTE_RELAUNCH.IS_STATE", Sh, 0x22B, 31, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0283", "COMPUTE_WAVE_RESTORE_ADDR_HI.ADDR", Sh, 0x22D, 0, 16, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0286", "COMPUTE_RELAUNCH2.PAYLOAD", Sh, 0x22E, 0, 30, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0284", "COMPUTE_RELAUNCH2.IS_EVENT", Sh, 0x22E, 30, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0285", "COMPUTE_RELAUNCH2.IS_STATE", Sh, 0x22E, 31, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0289", "COMPUTE_DISPATCH_TUNNEL.OFF_DELAY", Sh, 0x27D, 0, 10, FieldRule::WaveOnly, SRC_TUNNEL),
+    fld!("sh-0288", "COMPUTE_DISPATCH_TUNNEL.IMMEDIATE", Sh, 0x27D, 10, 1, FieldRule::WaveOnly, SRC_TUNNEL),
     // The GDS registers (UCONFIG space, byte addresses 0x31028..0x31080): never read by a dispatch that runs.
     fld!("sh-0718", "GDS_ATOM_CNTL.AINC", Uc, 0x40A, 0, 6, FieldRule::NoEffect, SRC_GDS),
     fld!("sh-0720", "GDS_ATOM_CNTL.UNUSED1", Uc, 0x40A, 6, 2, FieldRule::NoEffect, SRC_GDS),
@@ -257,13 +313,15 @@ struct Checks {
     program_mask: u32,
     /// COMPUTE_PGM_RSRC1.VGPRS: the field's mask (`FieldRule::VgprAlloc`).
     vgpr_mask: u32,
+    /// The bits of COMPUTE_PGM_RSRC2 that must be zero while TRAP_PRESENT is set (`FieldRule::NoEffectWithoutTrap`).
+    trap_mask: u32,
 }
 
 fn checks() -> &'static Checks {
     static CHECKS: std::sync::OnceLock<Checks> = std::sync::OnceLock::new();
     CHECKS.get_or_init(|| {
         let mut zero: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut c = Checks { zero: Vec::new(), exact: Vec::new(), at_most: Vec::new(), program_mask: 0, vgpr_mask: 0 };
+        let mut c = Checks { zero: Vec::new(), exact: Vec::new(), at_most: Vec::new(), program_mask: 0, vgpr_mask: 0, trap_mask: 0 };
         for f in FIELDS.iter().filter(|f| f.space == Space::Sh) {
             match f.rule {
                 FieldRule::Undefined => *zero.entry(f.index).or_insert(0) |= f.mask(),
@@ -277,7 +335,11 @@ fn checks() -> &'static Checks {
                     assert_eq!((f.index, f.lo), (REG_RSRC1, 0), "the allocation is RSRC1[5:0]");
                     c.vgpr_mask |= f.mask();
                 }
-                FieldRule::Acted | FieldRule::NoEffect | FieldRule::Open => {}
+                FieldRule::NoEffectWithoutTrap => {
+                    assert_eq!(f.index, REG_RSRC2, "the exception enables are COMPUTE_PGM_RSRC2 fields");
+                    c.trap_mask |= f.mask();
+                }
+                FieldRule::Acted | FieldRule::NoEffect | FieldRule::WaveOnly | FieldRule::Open => {}
             }
         }
         c.zero = zero.into_iter().collect();
@@ -288,7 +350,8 @@ fn checks() -> &'static Checks {
 /// The first field of the compute registers in force that holds a value its rule refuses: the refusal name and the register's byte
 /// address (the detail). `prog` is the bound program's record (its header's RSRC1 and its VGPR extent), `wave64` the dispatch's wave
 /// size. Cost per dispatch: one read, one mask and one or per register of the rules (about 25 registers, no allocation, no branch until
-/// the end), plus for RSRC1 one xor against the program's own value and one multiply-compare for the VGPR allocation; the field lookup
+/// the end; the wave-sizing fields left the zero-mask, so the registers only they used are no longer read: fewer loads than before), plus
+/// one and, one shift and one subtract for the exception enables, plus for RSRC1 one xor against the program's own value and one multiply-compare for the VGPR allocation; the field lookup
 /// that names the offender runs only for a refused dispatch.
 pub fn registers_refusal(regs: &Regs, prog: &CsProgram, wave64: bool) -> Option<(&'static str, u32)> {
     let c = checks();
@@ -304,6 +367,9 @@ pub fn registers_refusal(regs: &Regs, prog: &CsProgram, wave64: bool) -> Option<
         bad |= u32::from(((regs.get(Space::Sh, i) >> lo) & mask) > max);
     }
     bad |= (rsrc1 ^ prog.rsrc1) & c.program_mask;
+    // EXCP_EN counts only with a trap handler present (RSRC2 TRAP_PRESENT set): the all-ones mask of the bit, no branch.
+    let rsrc2 = regs.get(Space::Sh, REG_RSRC2);
+    bad |= rsrc2 & c.trap_mask & 0u32.wrapping_sub(u32::from(rsrc2 & rdna::translate::RSRC2_TRAP_PRESENT != 0));
     if bad == 0 {
         return vgpr_refusal(rsrc1 & c.vgpr_mask, prog, wave64);
     }
@@ -313,11 +379,29 @@ pub fn registers_refusal(regs: &Regs, prog: &CsProgram, wave64: bool) -> Option<
         match f.rule {
             FieldRule::Undefined if field != 0 => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
             FieldRule::AtMost(m) if field > m => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
+            FieldRule::NoEffectWithoutTrap if field != 0 && regs.get(Space::Sh, REG_RSRC2) & rdna::translate::RSRC2_TRAP_PRESENT != 0 => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
             FieldRule::Unmodeled(want) if field != want => Some((refusal::REG_FIELD_UNMODELED, f.address())),
             FieldRule::Program if (rsrc1 ^ prog.rsrc1) & f.mask() != 0 => Some((refusal::FLOAT_MODE_DIFFERS, f.address())),
             _ => None,
         }
     })
+}
+
+/// The fields of the compute registers in force that carry a value the dispatch takes without reading it: a nonzero `WaveOnly` field,
+/// and a nonzero `NoEffectWithoutTrap` field while TRAP_PRESENT is clear (the replay census's rows `reg_field_no_effect:<name>`).
+/// Census only: never called by a dispatch, so it costs the frame nothing.
+pub fn wave_only_nonzero(regs: &Regs) -> Vec<&'static str> {
+    let traps = regs.get(Space::Sh, REG_RSRC2) & rdna::translate::RSRC2_TRAP_PRESENT != 0;
+    FIELDS
+        .iter()
+        .filter(|f| f.space == Space::Sh && (regs.get(Space::Sh, f.index) & f.mask()) != 0)
+        .filter(|f| match f.rule {
+            FieldRule::WaveOnly => true,
+            FieldRule::NoEffectWithoutTrap => !traps,
+            _ => false,
+        })
+        .map(|f| f.name)
+        .collect()
 }
 
 /// The VGPR allocation rule (`FieldRule::VgprAlloc`): the allocation is `rdna::vgprs::Allocation::of_field`, the `(VGPRS + 1)` encoding
@@ -344,24 +428,98 @@ fn vgpr_refusal(vgprs_field: u32, prog: &CsProgram, wave64: bool) -> Option<(&'s
     None
 }
 
-/// The dispatch initiator's own refusal: a bit no source defines (`INITIATOR_BITS_UNKNOWN`, the bits as the detail) or COMPUTE_SHADER_EN clear.
+/// The dispatch initiator's own refusal: a bit no source defines (`INITIATOR_BITS_UNKNOWN`, the bits as the detail).
 pub fn initiator_refusal(initiator: u32) -> Option<(&'static str, Option<u32>)> {
     let unknown = initiator & !INITIATOR_KNOWN;
-    if unknown != 0 {
-        return Some((refusal::INITIATOR_BITS_UNKNOWN, Some(unknown)));
+    (unknown != 0).then_some((refusal::INITIATOR_BITS_UNKNOWN, Some(unknown)))
+}
+
+/// The census rows of the initiator bits that change nothing a program can read (`ORDERED_APPEND_*` here is only called for a program that
+/// passed the ordered-count check): `dispatch_ordered_append_noop` once when either append bit is set, `dispatch_tunnel_noop` once when TUNNEL_ENABLE
+/// is. Cost: two bit tests per dispatch that runs; the notes themselves cost nothing unless the census tool asked.
+pub fn launch_rule_notes(initiator: u32, mut note: impl FnMut(&'static str)) {
+    if initiator & INITIATOR_ORDERED_APPEND != 0 {
+        note(super::images::name::DISPATCH_ORDERED_APPEND_NOOP);
     }
-    if initiator & INITIATOR_COMPUTE_SHADER_EN == 0 {
-        return Some((refusal::SHADER_EN_CLEAR, None));
+    if initiator & INITIATOR_TUNNEL_ENABLE != 0 {
+        note(super::images::name::DISPATCH_TUNNEL_NOOP);
     }
-    None
+}
+
+/// COMPUTE_SHADER_EN clear: the dispatch launches no waves (the bit is the enable of the dispatch itself; Linux gc_10_3_0_sh_mask.h and
+/// Mesa gfx103.json name it). Only when no unknown bit is set: an unknown bit is refused first (`initiator_refusal`).
+pub fn shader_en_clear_noop(initiator: u32) -> bool {
+    initiator & INITIATOR_COMPUTE_SHADER_EN == 0 && initiator & !INITIATOR_KNOWN == 0
+}
+
+/// PARTIAL_TG_EN is set and the COMPUTE_NUM_THREAD_PARTIAL fields (the high halves of COMPUTE_NUM_THREAD_X/Y/Z) are all zero. The dispatch path
+/// refuses a nonzero partial field (`PARTIAL_GROUP`) before this is asked.
+pub fn partial_tg_en_without_counts(initiator: u32, regs: &Regs) -> bool {
+    initiator & INITIATOR_PARTIAL_TG_EN != 0 && (0..3).all(|k| regs.get(Space::Sh, REG_NUM_THREAD_X + k) >> 16 == 0)
+}
+
+/// A direct dispatch's launch: where it starts and how many groups it runs (`direct_launch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectLaunch {
+    /// The first group (`vkCmdDispatchBase`'s base); all 0 when COMPUTE_START is zero or FORCE_START_AT_000 is set.
+    pub base: [u32; 3],
+    /// The packet's end value in groups (the group count itself when `base` is zero).
+    pub end: [u32; 3],
+    /// Groups to run per axis: `end - base`.
+    pub count: [u32; 3],
+    /// DIM is below START on some axis: the launch is empty (`dispatch_start_past_end`).
+    pub past_end: bool,
+    /// Every DIM is a whole number of groups (only meaningful with USE_THREAD_DIMENSIONS).
+    pub whole_threads: bool,
+}
+
+/// A direct dispatch's groups from the packet's DIM, the COMPUTE_START registers and the initiator.
+///
+/// * FORCE_START_AT_000 (initiator bit 2) set, or START all zero: base (0, 0, 0), the DIM are group counts.
+/// * START set and FORCE_START_AT_000 clear: `vkCmdDispatchBase(base = START, count = DIM - START)`. RADV (radv_cmd_buffer.c
+///   `radv_get_dispatch_params`): "The blocks in the packet are not counts but end values", written as `dim[i] += start[i]` whenever a start is
+///   set, and FORCE_START_AT_000 is set only when the start is zero. Vulkan (`vkCmdDispatchBase`): "WorkgroupId values ranging from
+///   [baseGroup*, baseGroup* + groupCount*) in each component", so the launch the packet names is exactly START .. DIM.
+/// * USE_THREAD_DIMENSIONS: START and DIM are in threads; the groups are `START / group` and `ceil(DIM / group)` as RADV makes them
+///   (`params->start[i] /= cs_block_size[i]`, `DIV_ROUND_UP(dim, block)`). RADV asserts START is a whole number of groups there; a START
+///   that is not is refused `dispatch_start_not_group_aligned` (no source defines it).
+/// * DIM below START on any axis launches nothing (`past_end`).
+/// * Vulkan's valid usage for `vkCmdDispatchBase`: baseGroup less than `maxComputeWorkGroupCount` and groupCount at most
+///   `maxComputeWorkGroupCount` minus baseGroup, per axis (`max`, what the device reports); a launch past it is refused
+///   `dispatch_base_over_limit`. A launch with no base keeps the checks it always had.
+///
+/// Cost: a handful of integer compares per direct dispatch; nothing per frame.
+pub fn direct_launch(dim: [u32; 3], start: [u32; 3], initiator: u32, local: [u32; 3], max: [u32; 3]) -> Result<DirectLaunch, &'static str> {
+    let thread = initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
+    let start = if initiator & INITIATOR_FORCE_START_AT_000 != 0 { [0; 3] } else { start };
+    let (mut base, mut end, mut whole_threads) = ([0u32; 3], [0u32; 3], true);
+    for k in 0..3 {
+        if thread {
+            let l = local[k].max(1);
+            if start[k] % l != 0 {
+                return Err(refusal::DISPATCH_START_NOT_GROUP_ALIGNED);
+            }
+            whole_threads &= dim[k] % l == 0;
+            base[k] = start[k] / l;
+            end[k] = dim[k].div_ceil(l);
+        } else {
+            base[k] = start[k];
+            end[k] = dim[k];
+        }
+    }
+    let past_end = (0..3).any(|k| dim[k] < start[k]);
+    let count = [end[0].saturating_sub(base[0]), end[1].saturating_sub(base[1]), end[2].saturating_sub(base[2])];
+    if base != [0; 3] && !past_end && !count.contains(&0) && (0..3).any(|k| base[k] >= max[k] || count[k] > max[k] - base[k]) {
+        return Err(refusal::DISPATCH_BASE_OVER_LIMIT);
+    }
+    Ok(DirectLaunch { base, end, count, past_end, whole_threads })
 }
 
 /// Refusal names of the dispatch path (stable: lane T's scorer matches them).
 pub mod refusal {
-    /// COMPUTE_DISPATCH_INITIATOR bit 0 (COMPUTE_SHADER_EN, the enable of the dispatch itself) is clear: no source we hold says what a
-    /// dispatch with the shader disabled does (Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name the bit only), and every dispatch of
-    /// the saved frames sets it. Refused, never run as if it were set.
-    pub const SHADER_EN_CLEAR: &str = "compute_shader_en_clear";
+    /// PARTIAL_TG_EN is set and COMPUTE_NUM_THREAD_PARTIAL_X/Y/Z are all zero: RADV sets the bit only together with the thread counts of the
+    /// last group (1 to the group size), so no source defines this launch.
+    pub const PARTIAL_TG_EN_WITHOUT_COUNTS: &str = "partial_tg_en_without_counts";
     /// A field of the compute registers in force that no source we hold gives a meaning beyond its name (`FieldRule::Undefined`) is not
     /// zero, or a field holds a value the sources do not define (`FieldRule::AtMost`). Detail: the register's byte address.
     pub const REG_FIELD_UNDEFINED: &str = "cs_reg_field_undefined";
@@ -385,11 +543,17 @@ pub mod refusal {
     /// Registered, but its code is not mapped.
     pub const PGM_UNREADABLE: &str = "cs_pgm_unreadable";
     pub const PGM_UNDECODABLE: &str = "cs_pgm_undecodable";
-    /// A dispatch on the graphics queue, whose program's result can depend on the order its waves run in (a 64-bit,
-    /// inc, dec, csub or float atomic, a global-data-share, GWS or ordered-count instruction, a scalar-memory atomic,
-    /// or anything the decoder cannot classify: `wave_order_can_matter`). The graphics pipe ignores ORDER_MODE; the
-    /// order it gives is unproven.
+    /// A dispatch on the graphics queue whose program has a GWS or ordered-count instruction (the ISA defines the launch order of those, so
+    /// no unordered launch gives their result) or an instruction of a memory encoding the decoder cannot name (`WaveOrder::Refused`). Every
+    /// other program whose result can depend on the order of its waves runs as an ordinary dispatch (`WaveOrder::AnyValid`).
     pub const GFX_DISPATCH_ORDER_UNPROVEN: &str = "gfx_dispatch_order_unproven";
+    /// A dispatch with ORDERED_APPEND_ENBL or ORDERED_APPEND_MODE set whose program has a GWS or ordered-count instruction (or one of a memory encoding the
+    /// decoder cannot name, `WaveOrder::Refused`): the ISA gives those the launch order of the waves (lines 703 and 11369 of the RDNA2 ISA text) and Vulkan's
+    /// dispatch promises none. Any queue. Without such an instruction the two bits change nothing a program can read (`dispatch_ordered_append_noop`).
+    pub const ORDERED_APPEND_WITH_ORDERED_COUNT: &str = "ordered_append_with_ordered_count";
+    /// The consumer that has no program code to read (`ComputeConsumer`) takes ORDERED_APPEND_ENBL or ORDERED_APPEND_MODE as refused: whether the program
+    /// has an ordered-count instruction is not known to it (`SeamCompute` knows, and counts the dispatch instead).
+    pub const ORDERED_APPEND_PROGRAM_UNREAD: &str = "ordered_append_program_unread";
     pub const PGM_EMPTY: &str = "cs_pgm_empty";
     /// The registration changed twice while it was read.
     pub const PGM_REGISTRATION_MOVED: &str = "cs_pgm_registration_moved";
@@ -500,15 +664,24 @@ pub mod refusal {
     /// An indirect launch names a group count beyond the device's `maxComputeWorkGroupCount` (Vulkan's valid usage for
     /// vkCmdDispatchIndirect): the args job (`resolve.rs`) launches nothing and the device names it after the fence, never clamped.
     pub const INDIRECT_GROUPS_OVER_LIMIT: &str = "indirect_groups_over_limit";
-    /// An indirect dispatch with a start offset (COMPUTE_START_X/Y/Z not 0): Vulkan has no indirect form of vkCmdDispatchBase, so
-    /// the launch cannot be made without reading the arguments (a translator workgroup-base contract is the part that clears it).
+    /// An indirect dispatch with a start offset (COMPUTE_START_X/Y/Z not 0) and FORCE_START_AT_000 clear (owner G391: kept as a name, the sources read).
+    /// What the packet asks is `vkCmdDispatchBase(START, args - START)` with the arguments in memory: RADV (`radv_get_dispatch_params`) and PAL
+    /// (`BuildDispatchIndirectGfx`, `BuildDispatchIndirectMec`: FORCE_START_AT_000 = 1) both force the start to 0 on every indirect dispatch, and RADV says why:
+    /// "Indirect CS does not support offsets in the API. Must program this in case there have been preceding 1D RT dispatch or vkCmdDispatchBase", so a
+    /// stale start is honoured by the hardware on an indirect launch. The Vulkan specification has `vkCmdDispatchIndirect` (counts from memory, base 0) and
+    /// `vkCmdDispatchBase` (base given by the CPU, counts too): no call, and no token of VK_EXT_device_generated_commands (`VkDispatchIndirectCommand`),
+    /// takes both from the GPU. The one native route is a base the shader adds to its workgroup id, read from the dispatch's own SGPR block with the
+    /// arguments adjusted by one small GPU pass (a PC engine's push-constant base): that changes the SPIR-V prolog of every compute program and so
+    /// every stored program's key, which is the translator part's, not a launch rule (G274: no variant). The game never asks for it: no SET packet of any
+    /// saved frame (7 saves, `cmdscan` regs.tsv) writes COMPUTE_START_X/Y/Z, the Agc dispatch writer (`sceAgcCbDispatch`, `sceAgcAcbDispatchIndirect`)
+    /// has no start parameter, and its indirect initiators never carry FORCE_START_AT_000 off a zero start. Indirect with FORCE_START_AT_000 set or START
+    /// all zero launches by its arguments as before.
     pub const INDIRECT_DISPATCH_START_OFFSET: &str = "indirect_dispatch_start_offset";
-    /// A direct dispatch with a nonzero COMPUTE_START_X/Y/Z (sh 0xB810, 0xB814, 0xB818 in the Linux register header, which gives the
-    /// field and no more). No primary source in hand defines how START enters the thread-group id (whether the shader's
-    /// WorkgroupId / global invocation id carry it), so the dispatch is not launched by a guess. A launch needs both that definition
-    /// and compute shader objects made with `VK_SHADER_CREATE_DISPATCH_BASE_BIT_EXT` (VK_EXT_shader_object: "specifies that a
-    /// shader can be used with vkCmdDispatchBase"; the engine makes them without it). Not reached by any saved frame.
-    pub const DISPATCH_START_OFFSET_UNPROVEN: &str = "dispatch_start_offset_unproven";
+    /// USE_THREAD_DIMENSIONS with a COMPUTE_START that is not a whole number of groups: RADV asserts it is (`params->start[i] /= block`) and no source
+    /// defines what the hardware does otherwise.
+    pub const DISPATCH_START_NOT_GROUP_ALIGNED: &str = "dispatch_start_not_group_aligned";
+    /// A launch with a base group whose base or end is past `maxComputeWorkGroupCount` (Vulkan valid usage of `vkCmdDispatchBase`), per axis.
+    pub const DISPATCH_BASE_OVER_LIMIT: &str = "dispatch_base_over_limit";
     /// A SET_BASE the reader does not decode came since the last one that set the base this dispatch reads (`reader.rs`).
     pub const SET_BASE_UNKNOWN: &str = "set_base_unknown";
 }
@@ -574,8 +747,11 @@ pub fn content_hash(words: &[u32]) -> u64 {
 
 /// How many leading words of `code` the program covers: up to its last decoded instruction.
 pub fn program_extent(code: &[u32]) -> Result<usize, &'static str> {
-    let insts = rdna::decode_program(code).map_err(|_| refusal::PGM_UNDECODABLE)?;
+    let insts = rdna::decode_native_program(code).map_err(|_| refusal::PGM_UNDECODABLE)?;
     let last = insts.last().ok_or(refusal::PGM_EMPTY)?;
+    if insts.iter().filter_map(rdna::Inst::branch_target).any(|pc| insts.binary_search_by_key(&pc, |i| i.pc).is_err()) {
+        return Err(refusal::PGM_UNDECODABLE);
+    }
     let words = (last.pc / 4 + last.len as u32) as usize;
     Ok(words.min(code.len()))
 }
@@ -924,11 +1100,11 @@ pub trait DispatchSink: Send {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict;
     /// A dispatch the book skipped before the sink (the program is not identified, or the packet is short): `addr` is
     /// the program's address, `why` the book's name. The sink notes what the dispatch may have written.
-    fn skipped(&mut self, _at: &At, _addr: u64, _regs: &Regs, _why: &'static str) {}
+    fn skipped(&mut self, _at: &At, _addr: Option<u64>, _regs: &Regs, _why: &'static str) {}
     /// `skipped` for a dispatch whose program identified (`program`: the registered content hash) and whose packet did not
     /// decode: the sink names it (it has no verdict of its own).
     fn packet_refused(&mut self, at: &At, addr: u64, _program: u64, regs: &Regs, why: &'static str) {
-        self.skipped(at, addr, regs, why);
+        self.skipped(at, Some(addr), regs, why);
     }
 }
 
@@ -1007,6 +1183,16 @@ impl ComputeBook {
         }
     }
 
+    /// A register proof failure precedes shader identification. The refusal-side consumer
+    /// must treat the dispatch's write set as unknown and never inspect an unproven address.
+    pub fn register_refused(&mut self, at: &At, regs: &Regs, indirect: bool, why: &'static str) -> Option<Verdict> {
+        self.pending.note(Err(why), indirect);
+        self.sink.as_mut()?.skipped(at, None, regs, why);
+        let verdict = Verdict::Skip(why);
+        self.pending.verdict(verdict);
+        Some(verdict)
+    }
+
     /// Counts one dispatch under its program, and offers it to the consumer. The consumer's verdict (None: no consumer).
     pub fn dispatch(&mut self, host: &dyn Host, at: &At, packet: Result<DispatchPacket, &'static str>, addr: u64, regs: &Regs, indirect: bool) -> Option<Verdict> {
         let id = self.identify(host, addr);
@@ -1014,7 +1200,7 @@ impl ComputeBook {
         let sink = self.sink.as_mut()?;
         let verdict = match (id, packet) {
             (Err(n), _) => {
-                sink.skipped(at, addr, regs, n);
+                sink.skipped(at, Some(addr), regs, n);
                 Verdict::Skip(n)
             }
             (Ok(h), Err(n)) => {
@@ -1117,6 +1303,9 @@ pub struct ComputeObject {
     /// The dyn_buffers variant (`Spec::addresses`, with `bindless`): the program reads its buffers through device addresses the
     /// SGPR block holds (the address block), so none is a descriptor of its own set.
     pub addresses: bool,
+    /// The program was translated with the LOD feedback of the fixed layout (`Spec::lod_stats`, `lodfeed`): its explicit-LOD samples of a counted
+    /// T# add to the frame's feedback buffer, whose address and the counted images' info words the dispatch writes into its SGPR block.
+    pub lod_stats: bool,
     pub local_size: [u32; 3],
 }
 
@@ -1274,9 +1463,9 @@ pub struct Recording<'a> {
     /// The user-data dwords (COMPUTE_USER_DATA_0 up to the program's count).
     pub user_data: &'a [u32],
     pub bindings: &'a [Resolved],
-    /// Thread groups to run (USE_THREAD_DIMENSIONS already converted).
+    /// Thread groups to run from `start` (USE_THREAD_DIMENSIONS already converted, the start already taken off the packet's end values).
     pub groups: [u32; 3],
-    /// COMPUTE_START_X/Y/Z.
+    /// The first group (`vkCmdDispatchBase`'s base): COMPUTE_START_X/Y/Z, in groups, or 0 with FORCE_START_AT_000 (`direct_launch`).
     pub start: [u32; 3],
 }
 
@@ -1300,9 +1489,14 @@ pub struct ComputeConsumer {
 }
 
 impl ComputeConsumer {
-    fn groups(&mut self, d: &DispatchPacket, local: [u32; 3]) -> Result<[u32; 3], Verdict> {
+    /// The first group and the groups to run. A direct launch is `direct_launch` (this consumer has no device: no group-count limit); an
+    /// indirect one reads the arguments, and a start offset cannot be launched by them (`INDIRECT_DISPATCH_START_OFFSET`).
+    fn groups(&mut self, d: &DispatchPacket, regs: &Regs, local: [u32; 3]) -> Result<([u32; 3], [u32; 3]), Verdict> {
         let mut g = match (d.groups, d.indirect) {
-            (Some(g), None) => g,
+            (Some(g), None) => {
+                let l = direct_launch(g, start_of(regs), d.initiator, local, [u32::MAX; 3]).map_err(Verdict::Skip)?;
+                return Ok((l.base, if l.past_end { [0; 3] } else { l.count }));
+            }
             (None, Some(r)) => {
                 // Arguments the GPU wrote are read only when their writer is complete.
                 match self.mem.settled(r) {
@@ -1322,13 +1516,16 @@ impl ComputeConsumer {
             // The reader builds exactly one of them.
             _ => return Err(Verdict::Skip(refusal::PACKET_SHORT)),
         };
+        if d.initiator & INITIATOR_FORCE_START_AT_000 == 0 && start_of(regs) != [0; 3] {
+            return Err(Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));
+        }
         if d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
             // The sizes are threads: groups are their quotient, rounded up.
             for k in 0..3 {
                 g[k] = g[k].div_ceil(local[k].max(1));
             }
         }
-        Ok(g)
+        Ok(([0; 3], g))
     }
 }
 
@@ -1363,6 +1560,14 @@ impl ComputeConsumer {
             Some((n, None)) => return Err(Verdict::Skip(n)),
             None => {}
         }
+        // This consumer reads no program code: ORDERED_APPEND_* (no effect unless the program has an ordered-count instruction) is refused here.
+        if d.initiator & INITIATOR_ORDERED_APPEND != 0 {
+            return Err(Verdict::Skip(refusal::ORDERED_APPEND_PROGRAM_UNREAD));
+        }
+        // COMPUTE_SHADER_EN clear launches no waves.
+        if shader_en_clear_noop(d.initiator) {
+            return Ok(());
+        }
         // The dispatch must run the object as the game created it: the old core masks the high half of
         // NUM_THREAD and takes RSRC2 from the registers; native refuses what differs (counted, not guessed).
         let mut local = [0u32; 3];
@@ -1372,6 +1577,9 @@ impl ComputeConsumer {
                 return Err(Verdict::Skip(refusal::PARTIAL_GROUP));
             }
             *l = w & 0xFFFF;
+        }
+        if partial_tg_en_without_counts(d.initiator, regs) {
+            return Err(Verdict::Skip(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
         }
         if local != prog.object.local_size || regs.get(Space::Sh, REG_RSRC2) != prog.rsrc2 {
             return Err(Verdict::Skip(refusal::REGS_DIFFER_HEADER));
@@ -1388,22 +1596,16 @@ impl ComputeConsumer {
         if prog.bindings.iter().any(|b| b.kind == BindKind::Image) {
             return Err(Verdict::Skip(hole::IMAGE_CONTENTS_UNPROVEN));
         }
-        // One compare of three words per dispatch (`refusal::DISPATCH_START_OFFSET_UNPROVEN`); a direct launch only, an indirect one is
-        // the arguments' (this consumer reads them in `groups`).
-        if d.indirect.is_none() && start_of(regs) != [0, 0, 0] {
-            return Err(Verdict::Skip(refusal::DISPATCH_START_OFFSET_UNPROVEN));
-        }
-        let groups = self.groups(d, local)?;
+        let (start, groups) = self.groups(d, regs, local)?;
         let mut resolved = Vec::with_capacity(prog.bindings.len());
         for b in &prog.bindings {
             resolved.push(self.resolver.resolve(at, regs, &prog, b).map_err(Verdict::Skip)?);
         }
         if groups.contains(&0) {
-            // Nothing to run (the old core counts a no-op too).
+            // Nothing to run (the old core counts a no-op too; a DIM below START launches nothing).
             return Ok(());
         }
         let user_data: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let start = start_of(regs);
         let tick = self
             .recorder
             .record(&Recording { at, program: &prog, id, user_data: &user_data, bindings: &resolved, groups, start })
@@ -1441,6 +1643,7 @@ impl ComputeConsumer {
 use super::issue::arena::RangeSet;
 use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, ImageStore, Surface, Unrun, Use, hole};
 use crate::gpu::desc::{Tsharp, Vsharp};
+use compare::SampleUses;
 use rdna::analysis::{Plan, ResKind};
 use rdna::translate::{self as tr, ImageDim, NumClass, ResSpec};
 
@@ -1506,9 +1709,8 @@ pub const MAX_ASKS: usize = 16;
 pub const READ_BACK_MAX: u64 = 1 << 20;
 /// The words of the SGPR block a uniform binding holds (`translate::SGPR_UBO_MAX_DWORDS`).
 const SGPR_BLOCK_MAX: u32 = tr::SGPR_UBO_MAX_DWORDS;
-/// The per-frame ring the SGPR blocks are copied into (one block per dispatch, 256-byte aligned).
-const SGPR_RING_BYTES: u64 = 16 << 20;
-const SGPR_ALIGN: u64 = 256;
+// The per-frame ring the SGPR blocks are copied into (one block per dispatch, 256-byte aligned): `sgprring.rs`.
+use super::sgprring::{SGPR_ALIGN, SGPR_RING_BYTES, SGPR_WINDOW_BYTES};
 /// The loop watchdog's scratch buffer: one slot of `WATCHDOG_SLOT_BYTES` for each dispatch of a program with a loop
 /// (the translation's record is `WATCHDOG_DWORDS` dwords at the start of its slot; the slot's offset is aligned to
 /// what a storage-buffer offset may be, at most 256 bytes by the Vulkan limits).
@@ -1599,6 +1801,21 @@ pub trait CsGpu {
     fn storage_align(&self) -> u64;
     /// The largest storage-buffer range one binding may hold.
     fn max_range(&self) -> u64;
+    /// Where a dispatch of this lane stands to the LOD_STATS packet (`lodfeed`): None for the graphics queue's own stream (the packet is in
+    /// its order); `Some((queue slot, the batch value the dispatch completes at))` for work that is ordered against the packet only by
+    /// the game's own waits.
+    fn lod_point(&self) -> Option<(usize, u64)> {
+        None
+    }
+    /// The LOD feedback's device side for a dispatch of a program stored with it (`lodfeed::ComputeLod`): the feedback buffer's address (0:
+    /// none) and whether the device offers the feedback to a compute stage. Asked only by a dispatch of such a program.
+    fn lod_feed(&self) -> (u64, bool) {
+        (super::lodfeed::feed_address(), super::lodfeed::compute_offered(crate::gpu::offer_modes::current()))
+    }
+    /// A taint of the interval the next LOD_STATS packet reports (`lodfeed::taint_at`), for the dispatch at `at` (`lod_point`).
+    fn lod_note(&self, why: &'static str, at: Option<(usize, u64)>) {
+        super::lodfeed::taint_at(why, at);
+    }
     /// Called once per dispatch before anything of it is recorded (before the first command buffer use): a ring that must
     /// wait for earlier work to be done before it reuses a region does that here, since a wait must not sit between a
     /// command buffer being begun and used. `bytes` is the block's size. The default has nothing to do (a replay's ring
@@ -1749,7 +1966,7 @@ enum Bound {
     Mips { res: usize, binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
     /// `border`: the border colour mapping the sampler object carries (`images::border_map`). `compare`: the row of the comparing
     /// form of the S# (`compare.rs`): the sampler has `compareEnable` and the S# DEPTH_COMPARE_FUNC as its `compareOp`.
-    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool },
+    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool, perf_mod: Option<u8> },
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]>, over: u32 },
@@ -1776,7 +1993,7 @@ pub(super) fn table_vsharp_bytes(v: &Vsharp) -> Option<u64> {
 /// The entries of the image table resource `res`: T#s of 32 bytes from the table's base, as many as `table_entries` proves (a
 /// V#'s range check, or the length the analysis proved for a pointer; at most `tr::IMAGE_TABLE_MAX`, the most a command's block holds; a table whose length is not proven is refused by the name `table_entries` gives, never cut at a guess). The count
 /// does not depend on the contents, so a table a shader wrote is resolved over the same count. An entry is usable when its
-/// words read, it has a base and a format the device has, a dimension, and the dimension of the first usable entry. A word the
+/// words read, it has a base and a format the device has (the old table's, or the native map's where the device offers it: `vkformat::resolve`), a dimension, and the dimension of the first usable entry. A word the
 /// save does not prove refuses the dispatch (as every descriptor word does); any other unreadable word is an unusable entry,
 /// with its own name in the second part (`strict`: every word error refuses, as a draw's stage decode does). A V# a shader wrote has no range the CPU can check: `image_table_unchecked`.
 pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user: &[u32], code_base: u64, strict: bool) -> Result<TableRead, Why> {
@@ -1854,7 +2071,9 @@ pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user
         }
         let t = Tsharp::decode(&d);
         let dim = ImageDim::from_type(t.ty, t.depth);
-        let usable = why.is_none() && t.base != 0 && crate::gpu::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|f| Some(f) == dim);
+        // (A T# format the old table maps, or one the native map offers on this device: `vkformat::resolve`, the map the view is made by,
+        // so the entry's view carries the format's channel order. Nothing is asked of the device for a format the old table maps.)
+        let usable = why.is_none() && t.base != 0 && super::images::vkformat::resolve(t.format).is_ok() && dim.is_some() && first.is_none_or(|f| Some(f) == dim);
         if usable && first.is_none() {
             first = dim;
         }
@@ -2033,14 +2252,36 @@ impl Bound {
 /// from were drawn or dispatched by the application." So the native result of such an atomic is the same set of
 /// original values the console gives, in an order neither promises.
 ///
-/// Anything else can depend on the order, and counts here: `_x2` (64-bit) atomics (the translator has no mapping), inc,
-/// dec, csub, compare-swap of floats and every float atomic (no equal SPIR-V operation), a global-data-share, GWS or
-/// ordered-count instruction (the ISA defines the launch order for ordered count and ordered append: lines 703 and
-/// 11369), a scalar-memory atomic, an atomic of the flat or image encodings unless it returns nothing and the program
-/// has only one kind of them (the rule before this one), and any instruction of a memory encoding the decoder cannot
-/// name. The local data share is the work-group's own. Only decoded words are read.
+/// Anything else can depend on the order and is `WaveOrder::AnyValid`: `_x2` (64-bit) atomics, inc, dec, csub, compare-swap of floats and
+/// every float atomic (no equal SPIR-V operation), a global-data-share instruction, a scalar-memory atomic, an atomic of the flat or image
+/// encodings unless it returns nothing and the program has only one kind of them (the rule before this one). A GWS or ordered-count
+/// instruction (the ISA defines the launch order for ordered count and ordered append: lines 703 and 11369) and any instruction of a memory
+/// encoding the decoder cannot name are `WaveOrder::Refused`. The local data share is the work-group's own. Only decoded words are read.
+///
+/// `wave_order_can_matter`: the program is not `Free`.
 pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
+    wave_order(insts) != WaveOrder::Free
+}
+
+/// Whether the order a program's waves run in can reach its result, and what a dispatch does about it (`wave_order`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveOrder {
+    /// Nothing in the program depends on the order of its waves.
+    Free,
+    /// The result can depend on the order, and any order is a valid one: the RDNA2 ISA promises no wave launch order, so a console result is
+    /// one of the orders too, and Vulkan's unordered dispatch gives another. The dispatch runs as an ordinary one (census `dispatch_order_any_valid`).
+    AnyValid,
+    /// A GWS or ordered-count instruction (the ISA defines the order those give) or a memory instruction the decoder cannot name: the
+    /// graphics queue refuses it (`gfx_dispatch_order_unproven`).
+    Refused,
+}
+
+/// The program's `WaveOrder`. The atomics the translator maps to a SPIR-V atomic (the 32-bit add, sub, min, max, and, or, xor, swap and
+/// compare-swap) leave the order free (see the paragraph above); every other atomic, the global data share and a scalar-memory atomic are
+/// `AnyValid`; GWS, ordered count and an instruction of a memory encoding the decoder cannot name are `Refused`. Only decoded words are read.
+pub fn wave_order(insts: &[rdna::Inst]) -> WaveOrder {
     use rdna::Enc;
+    let mut order = WaveOrder::Free;
     // The kind (the operation) of the flat and image atomics, which keep the rule that did not look at the order of
     // returns: no return value and one kind in the program.
     let mut other_kind: Option<&str> = None;
@@ -2048,13 +2289,16 @@ pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
         let memory = matches!(i.enc, Enc::Smem | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch);
         let Some(name) = i.name() else {
             if memory || i.enc == Enc::Ds {
-                return true;
+                return WaveOrder::Refused;
             }
             continue;
         };
         if i.enc == Enc::Ds {
-            if i.ds_gds() || name.contains("gws") || name.contains("ordered") {
-                return true;
+            if name.contains("gws") || name.contains("ordered") {
+                return WaveOrder::Refused;
+            }
+            if i.ds_gds() {
+                order = WaveOrder::AnyValid;
             }
             continue;
         }
@@ -2065,26 +2309,31 @@ pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
             continue;
         }
         // A scalar-memory atomic is not one of the four the rule names: not classified.
-        let Some((_, op)) = name.split_once("_atomic_") else { return true };
+        let Some((_, op)) = name.split_once("_atomic_") else {
+            order = WaveOrder::AnyValid;
+            continue;
+        };
         if i.enc == Enc::Smem || op.ends_with("_x2") {
-            return true;
+            order = WaveOrder::AnyValid;
+            continue;
         }
         if matches!(i.enc, Enc::Mubuf | Enc::Global) {
             if !matches!(op, "swap" | "cmpswap" | "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
-                return true;
+                order = WaveOrder::AnyValid;
             }
             continue;
         }
         if i.glc() || !matches!(op, "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
-            return true;
+            order = WaveOrder::AnyValid;
+            continue;
         }
         match other_kind {
             None => other_kind = Some(op),
             Some(k) if k == op => {}
-            Some(_) => return true,
+            Some(_) => order = WaveOrder::AnyValid,
         }
     }
-    false
+    order
 }
 
 /// The name of a resolver ring code (`ring::code_name`).
@@ -2103,7 +2352,7 @@ pub struct Analysed {
     /// The texel fetches of each image resource (`images::fetches`): with the S# words a dispatch resolves they give the levels a read
     /// reaches (`ImageUses::reach`, per dispatch).
     pub fetches: Vec<Vec<super::images::Fetch>>,
-    pub order_matters: bool,
+    pub order: WaveOrder,
     /// What the program stores when it fills memory with its user data (`fillproof.rs`), or why it is not proven to.
     pub fill: Result<super::fillproof::FillShape, &'static str>,
     /// What the program stores when it copies dwords from one buffer to another by a rule of its user data (`copyproof.rs`), or
@@ -2124,6 +2373,9 @@ pub struct Analysed {
     pub mimg: std::collections::BTreeMap<usize, rdna::translate::MimgFacts>,
     /// The plain image resources that take the class of their bound T# (`rdna::translate::class_agnostic_images`), ascending.
     pub class_agnostic: Vec<usize>,
+    /// What the program's sampling instructions do with each plan resource, for the LOD feedback (`lodfeed::forms_by_resource`): one entry per
+    /// resource, made once for the program.
+    pub lod_forms: Vec<super::lodfeed::ResForm>,
     /// The (image, sampler) resource pairs of the program's depth-comparing samples (`compare::compare_pairs`), ascending.
     pub compare_pairs: Vec<(usize, usize)>,
 }
@@ -2236,12 +2488,12 @@ impl SeamCompute {
             if program != 0 && content_hash(&words[..n]) != program {
                 continue;
             }
-            let insts = rdna::decode_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE)?;
+            let insts = rdna::decode_native_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE)?;
             let plan = rdna::analysis::analyze_seeded(&insts, user_sgprs as u16, 0, false, &seeds);
             if !plan.errors.is_empty() {
                 return Err(refusal::PLAN_ERRORS);
             }
-            let order_matters = wave_order_can_matter(&insts);
+            let order = wave_order(&insts);
             let image_uses = super::images::image_uses(&insts, &plan);
             let fetches = super::images::fetches(&insts, &plan);
             let fill = super::fillproof::prove(&insts, user_sgprs as u16);
@@ -2256,8 +2508,9 @@ impl SeamCompute {
             let fmt = rdna::translate::fmtplan::format_plan(&insts, &plan, false);
             let mimg = rdna::translate::mimg_facts(&insts, &plan);
             let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
+            let lod_forms = super::lodfeed::forms_by_resource(&insts, &plan, rdna::translate::Stage::Compute);
             let compare_pairs = compare::compare_pairs(&insts, &plan);
-            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order_matters, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, compare_pairs }));
+            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, lod_forms, compare_pairs }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -2379,6 +2632,12 @@ impl SeamCompute {
         if d.predicated {
             return Err(Why::new(refusal::PREDICATION_UNPROVEN));
         }
+        // COMPUTE_SHADER_EN clear: no waves launch, so there is nothing to look up, bind or record (an unknown initiator bit is refused first,
+        // below). Counted: `compute_shader_en_clear_noop`.
+        if shader_en_clear_noop(d.initiator) {
+            cx.images.note_compute_launch(super::images::name::COMPUTE_SHADER_EN_CLEAR_NOOP);
+            return Ok(());
+        }
         let cs = NonZeroU64::new(program).ok_or(Why::new(refusal::PGM_EMPTY))?;
         let wave64 = d.initiator & INITIATOR_W32 == 0;
         let id = ComputeId { cs, spec: ComputeSpec { wave64 } };
@@ -2460,6 +2719,9 @@ impl SeamCompute {
             }
             *l = w & 0xFFFF;
         }
+        if partial_tg_en_without_counts(d.initiator, regs) {
+            return Err(Why::new(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
+        }
         if local != prog.object.local_size || regs.get(Space::Sh, REG_RSRC2) != prog.rsrc2 {
             return Err(Why::new(refusal::REGS_DIFFER_HEADER));
         }
@@ -2472,17 +2734,23 @@ impl SeamCompute {
         }
 
         // The launch: direct groups, or the arguments. Arguments the device cannot use as they are (thread
-        // dimensions, a start offset) are read as guest words: the CPU view, or what the walk read back of a
-        // range a shader wrote.
-        let start = start_of(regs);
+        // dimensions) are read as guest words: the CPU view, or what the walk read back of a range a shader wrote.
+        // The first group: COMPUTE_START unless FORCE_START_AT_000 is set (`direct_launch`; the direct form's own, below).
+        let mut start = if d.initiator & INITIATOR_FORCE_START_AT_000 != 0 { [0; 3] } else { start_of(regs) };
         let thread_dims = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
         let mut args: Option<BufRef> = None;
         // Pages of the arguments the CPU rewrote between reads: this submission's version goes on the device before the launch.
         let mut args_pages: Vec<(u64, u32)> = Vec::new();
         let mut whole_threads = true;
-        let mut groups = match (d.groups, d.indirect) {
-            (Some(_), None) if start != [0, 0, 0] => return Err(Why::new(refusal::DISPATCH_START_OFFSET_UNPROVEN)),
-            (Some(g), None) => g,
+        // `groups` is the end value of the launch in groups (the count itself without a start); `count` is what runs.
+        let mut count = [0u32; 3];
+        let mut past_end = false;
+        let groups = match (d.groups, d.indirect) {
+            (Some(g), None) => {
+                let l = direct_launch(g, start_of(regs), d.initiator, local, self.gpu.max_group_count()).map_err(Why::new)?;
+                (start, count, past_end, whole_threads) = (l.base, l.count, l.past_end, l.whole_threads);
+                l.end
+            }
             (None, Some(r)) => {
                 // An image's bytes the arguments lie in are put in the arena first (the args job reads them there).
                 serve_images(cx, r).map_err(|n| Why::at(n, r.base))?;
@@ -2518,13 +2786,12 @@ impl SeamCompute {
             _ => return Err(Why::new(refusal::PACKET_SHORT)),
         };
         if args.is_none() {
-            if thread_dims {
-                for k in 0..3 {
-                    whole_threads &= groups[k] % local[k].max(1) == 0;
-                    groups[k] = groups[k].div_ceil(local[k].max(1));
-                }
+            if past_end {
+                // DIM is below START: the launch is empty (`dispatch_start_past_end`).
+                cx.images.note_compute_launch(super::images::name::DISPATCH_START_PAST_END);
+                return Ok(());
             }
-            if groups.contains(&0) {
+            if count.contains(&0) {
                 // Nothing to run (the old core counts a no-op too).
                 return Ok(());
             }
@@ -2539,11 +2806,17 @@ impl SeamCompute {
         super::live5time::mark(super::live5time::Part::DSetup);
         let analysed = self.plan(cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs))?;
         let plan = &analysed.plan;
-        // The graphics pipe ignores ORDER_MODE: what order it launches the waves in is unproven (`INITIATOR_ORDER_MODE`).
-        // An asynchronous compute queue is unordered, as Vulkan is.
-        if at.queue == crate::gpu::GFX && analysed.order_matters {
-            return Err(Why::at(refusal::GFX_DISPATCH_ORDER_UNPROVEN, code_base));
+        // The graphics pipe ignores ORDER_MODE and the ISA promises no launch order, so a program whose result depends on the order of its
+        // waves gets a valid result in any order (`WaveOrder::AnyValid`, counted); the forms whose order the ISA defines keep the refusal.
+        match analysed.order {
+            WaveOrder::Free => {}
+            WaveOrder::AnyValid => cx.images.note_compute_launch(super::images::name::DISPATCH_ORDER_ANY_VALID),
+            WaveOrder::Refused if at.queue == crate::gpu::GFX => return Err(Why::at(refusal::GFX_DISPATCH_ORDER_UNPROVEN, code_base)),
+            WaveOrder::Refused if d.initiator & INITIATOR_ORDERED_APPEND != 0 => return Err(Why::at(refusal::ORDERED_APPEND_WITH_ORDERED_COUNT, code_base)),
+            WaveOrder::Refused => {}
         }
+        // ORDERED_APPEND_* with no ordered-count instruction in the program, and TUNNEL_ENABLE: no effect, counted (`launch_rule_notes`).
+        launch_rule_notes(d.initiator, |row| cx.images.note_compute_launch(row));
         let same = plan.resources.len() == prog.bindings.len()
             && plan.resources.iter().zip(&prog.bindings).enumerate().all(|(i, (r, b))| {
                 let kind = match r.kind {
@@ -2562,6 +2835,11 @@ impl SeamCompute {
             return Err(Why::new(refusal::PLAN_DIFFERS_STORE));
         }
         let bindless = prog.object.bindless;
+        // The LOD feedback (`lodfeed`): a program stored with it counts the explicit-LOD samples of the counted T# it reads, into the frame's
+        // feedback buffer; one stored without it is named for each counted T# (`FORM_NOT_FIXED`). Nothing more for a program of neither.
+        let lod_feed = if prog.object.lod_stats && bindless { Some(self.gpu.lod_feed()) } else { None };
+        let lod = super::lodfeed::ComputeLod::of(lod_feed.is_some(), lod_feed.map_or(0, |f| f.0), lod_feed.is_some_and(|f| f.1), at.queue == crate::gpu::GFX);
+        let lod_at = self.gpu.lod_point();
         let has_table = plan.resources.iter().any(|r| r.kind == ResKind::ImageTable);
         if has_table && (!bindless || cx.ring == 0) {
             return Err(Why::new(if bindless { refusal::RING_UNAVAILABLE } else { refusal::IMAGE_TABLE }));
@@ -2587,8 +2865,11 @@ impl SeamCompute {
         let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
-        let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
+        let mut block = vec![0u32; (block_dwords as usize + lod.block_extra()).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
         block[..user.len()].copy_from_slice(&user);
+        if lod.translated {
+            super::lodfeed::put_compute_feed(&mut block, plan, lod.feed(lod_feed.map_or(0, |f| f.0)));
+        }
         // A program that reads its buffers by address has the zero page's address in the address block's header (an engine
         // buffer: reads outside a range land there).
         let zero_page = if addressed {
@@ -2631,6 +2912,11 @@ impl SeamCompute {
         }
 
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
+        // What the store proof is asked about (`overwrite.rs`): the cells a stored-only storage image owes the arena no bytes of.
+        let ovw = overwrite::Launch { user: &user, groups, local, whole_groups };
+        // The image resources whose view is the sRGB twin of the format (`ImageUses::srgb_view`, a force-degamma S# reads them alone): the
+        // key purpose of their views (`Purpose::srgb_of`) and the proof a force-degamma sampler needs (`sampler_uses`).
+        let mut srgb_res = vec![false; plan.resources.len()];
         // The sampler resources the device reads that have pair rows (`sampler_pairs`).
         // The pair rows of the samplers the device reads: (the job's place in `jobs`, the S# resource, the image resource, the pair).
         let mut gpu_pair_jobs: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -2689,6 +2975,14 @@ impl SeamCompute {
                     return Err(Why::at(refusal::DESC_GPU_WRITTEN_TABLE_STORE, first));
                 }
                 device_ranged |= res.written;
+                {
+                    let form = analysed.lod_forms.get(i).copied().unwrap_or_default();
+                    match res.kind {
+                        ResKind::Image | ResKind::ImageTable => super::lodfeed::compute_gpu_resolved(false, &form, &lod, &mut |why| self.gpu.lod_note(why, lod_at)),
+                        ResKind::Sampler => super::lodfeed::compute_gpu_resolved(true, &form, &lod, &mut |why| self.gpu.lod_note(why, lod_at)),
+                        _ => {}
+                    }
+                }
                 match res.kind {
                     ResKind::Buffer => {
                         // The fixed layout reads every buffer by address (`Spec::addresses`).
@@ -2917,6 +3211,11 @@ impl SeamCompute {
                                     if !addressed {
                                         return Err(Why::at(view_refusal, base));
                                     }
+                                    // A module that stores a scaled format here is counted once a frame by the census tool (`texel_scaled_store_cvt_rule`);
+                                    // else this is a flag test and a shift per raw resource.
+                                    if super::fmtbuf::raw_is_scaled(layout) && mine.iter().any(|t| t.store) {
+                                        cx.images.note_scaled_store_module(ash::vk::Handle::as_raw(prog.object.shader));
+                                    }
                                     Some((None, super::fmtbuf::bind_word_raw((class == NumClass::Any).then(|| view_class.code()), info.swizzle, layout, v.unchecked())))
                                 }
                             }
@@ -2936,7 +3235,11 @@ impl SeamCompute {
                 }
                 ResKind::Image => {
                     let t = Tsharp::decode(&w);
-                    super::lodfeed::taint_compute_image(&t);
+                    let lod_form = analysed.lod_forms.get(i).copied().unwrap_or_default();
+                    let info = super::lodfeed::compute_image_info(&t, &lod_form, &lod, &mut |why| self.gpu.lod_note(why, lod_at));
+                    if info != 0 {
+                        block[ri + tr::RES_INFO_DWORDS as usize * i] = info;
+                    }
                     // The store builds its image specs by this rule (`image_spec`): the T#'s own type and format.
                     let want = image_spec(&t).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))?;
                     let mut uses = analysed.image_uses.get(i).copied().unwrap_or_default();
@@ -2953,6 +3256,8 @@ impl SeamCompute {
                         block[ri + tr::RES_INFO_DWORDS as usize * i + tr::IMAGE_CLASS_INFO as usize] = num_class(t.format).code();
                     }
                     uses.reach = dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
+                    (uses.degamma, uses.no_degamma) = dispatch_degamma(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
+                    srgb_res[i] = uses.srgb_view();
                     if slot.mips {
                         // A storage image the program stores to at levels its stores name: one view per level from the T#'s base.
                         // A read of it, more levels than views, or levels no proof names are refused by name (the dispatch's
@@ -2970,6 +3275,9 @@ impl SeamCompute {
                             // The view of level `level`: the T# with its base level there (the store's one-level storage view).
                             let mut wk = w;
                             wk[3] = (wk[3] & !(0xf << 12)) | (level << 12);
+                            if levels.contains(&(level - t.base_level)) {
+                                overwrite::arm(&mut *cx.images, res, analysed.stores.get(i), &wk, level - t.base_level, &ovw);
+                            }
                             surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &wk, true, false, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?);
                         }
                         bound.push(Bound::Mips { res: i, binding: slot.binding, surfaces, levels, words: w });
@@ -2995,16 +3303,26 @@ impl SeamCompute {
                                 super::images::describe_read(&t, uses, uses.reach.levels(t.base_level, t.last_level, t.min_lod), &smps)
                             });
                         }
+                        overwrite::arm(&mut *cx.images, res, analysed.stores.get(i), &w, 0, &ovw);
                         let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?;
                         bound.push(Bound::Image { res: i, binding: slot.binding, surface, written: res.written, words: w });
                     }
                 }
                 ResKind::Sampler => {
                     let s = [w[0], w[1], w[2], w[3]];
+                    if let Some(words) = super::lodfeed::compute_sampler_info(&s, &analysed.lod_forms.get(i).copied().unwrap_or_default(), &lod) {
+                        block[ri + tr::RES_INFO_DWORDS as usize * i..][..4].copy_from_slice(&words);
+                    }
                     // One bound sampler for each row of the S# the program has: the plain form, the comparing form, or both.
                     for row in compare::sampler_rows(&slots, i) {
-                        let sampler = compare::sampler_of(&mut *cx.images, &s, row.compare, None).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
-                        bound.push(Bound::Sampler { res: i, binding: row.binding, sampler, words: s, border: None, compare: row.compare });
+                        // An S# whose decode reads what the dispatch proves of its images (`compare::reads_uses`: a z filter apart from the xy
+                        // request, a secondary LOD bias) is made below, once every image is bound.
+                        let sampler = if compare::reads_uses(s) {
+                            vk::Sampler::null()
+                        } else {
+                            compare::sampler_of(&mut *cx.images, &s, row.compare, SampleUses::default()).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?
+                        };
+                        bound.push(Bound::Sampler { res: i, binding: row.binding, sampler, words: s, border: None, compare: row.compare, perf_mod: None });
                     }
                 }
                 ResKind::ImageTable => {
@@ -3017,13 +3335,18 @@ impl SeamCompute {
                             if !bindless {
                                 return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, at.packet));
                             }
+                            super::lodfeed::compute_gpu_resolved(false, &analysed.lod_forms.get(i).copied().unwrap_or_default(), &lod, &mut |why| self.gpu.lod_note(why, lod_at));
                             jobs.extend(table_jobs(plan, i, slot.binding, slot.spec, table_rows(&mut block, plan, i, entries.len()), entries));
                             continue;
                         }
                     };
-                    let uses = super::issue::seam::ImageUses { reach: dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None }), ..analysed.image_uses.get(i).copied().unwrap_or_default() };
+                    let (degamma, no_degamma) = dispatch_degamma(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
+                    let uses = super::issue::seam::ImageUses { reach: dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None }), degamma, no_degamma, ..analysed.image_uses.get(i).copied().unwrap_or_default() };
+                    srgb_res[i] = uses.srgb_view();
                     let mut entries = Vec::new();
                     let mut failed: Vec<(u32, String, u64)> = Vec::new();
+                    let table_form = analysed.lod_forms.get(i).copied().unwrap_or_default();
+                    let table_lod_at = tr::lod_info_offset(plan) as usize + tr::IMAGE_TABLE_LEN as usize * tr::table_slot(plan, i) as usize;
                     for (k, entry) in read.iter().enumerate() {
                         let k = k as u32;
                         let Some(t) = entry else {
@@ -3031,7 +3354,11 @@ impl SeamCompute {
                             failed.push((k, why.to_string(), 0));
                             continue;
                         };
-                        super::lodfeed::taint_compute_image(t);
+                        if let Some(info) = super::lodfeed::compute_table_entry(t, k as usize, &table_form, &lod, &mut |why| self.gpu.lod_note(why, lod_at)) {
+                            if info != 0 {
+                                block[table_lod_at + k as usize] = info;
+                            }
+                        }
                         // An entry that is not the stored program's kind of view is never bound as another kind.
                         let bound_as = match image_spec(t) {
                             Ok(spec) if spec_fits(slot.spec, spec) => match super::draw::table_entry_unproven(&cx.unrun, &*cx.images, &t.raw, uses.reach) {
@@ -3125,6 +3452,12 @@ impl SeamCompute {
                     _ => continue,
                 };
                 let named = |n: &'static str| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet);
+                // What the dispatch proves of the views this S# samples (the images are all bound by now): the proof that none is a volume
+                // and the one perf_mod of their T#s, which the decode reads for the z filter count and the secondary LOD bias. The S#
+                // words that read neither are not looked at (one `reads_uses` test); their sampler was made above, as before.
+                let reads = compare::reads_uses(words);
+                let paired = pairs.iter().any(|p| p.1 == res);
+                let base = if reads { compare::sampler_row_proof(plan, &bound, &srgb_res, res, words, paired, compare::sampler_uses(plan, &analysed.mimg, &bound, res, words)).map_err(named)? } else { SampleUses::default() };
                 // The mapping an S# needs with a view: the named refusal for a custom border under a view that remaps it, and for a view
                 // whose T# the device reads when the S# border is opaque black or addresses with its border (the view's format is unknown).
                 let unresolved = |t: Option<[u32; 8]>| -> Result<Option<(u16, bool)>, Why> {
@@ -3151,26 +3484,38 @@ impl SeamCompute {
                         [m] => *m,
                         _ => return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_FIXED_LAYOUT, at.packet)),
                     };
-                    if map.is_some() {
-                        let made = compare::sampler_of(&mut *cx.images, &words, compare, map).map_err(named)?;
-                        if let Bound::Sampler { sampler, border, .. } = &mut bound[k] {
+                    if map.is_some() || reads {
+                        let made = compare::sampler_of(&mut *cx.images, &words, compare, SampleUses { border_dst_sel: map, ..base }).map_err(named)?;
+                        if let Bound::Sampler { sampler, border, perf_mod, .. } = &mut bound[k] {
                             *sampler = made;
                             *border = map;
+                            *perf_mod = base.perf_mod;
                         }
                     }
                     continue;
                 }
-                // The pair rows of this sampler: the sampler objects made once for each distinct mapping.
-                let mut made: Vec<(Option<(u16, bool)>, usize)> = Vec::new();
-                let mut sampler_for = |images: &mut dyn super::issue::seam::ImageStore, m: Option<(u16, bool)>, pair_samplers: &mut Vec<(u32, vk::Sampler, Key)>| -> Result<usize, Why> {
-                    if let Some(&(_, s)) = made.iter().find(|(x, _)| *x == m) {
+                // The bind row of a sampler held per pair: made here when its decode reads the proof (above, otherwise).
+                if reads {
+                    let made = compare::sampler_of(&mut *cx.images, &words, compare, base).map_err(named)?;
+                    if let Bound::Sampler { sampler, perf_mod, .. } = &mut bound[k] {
+                        *sampler = made;
+                        *perf_mod = base.perf_mod;
+                    }
+                }
+                // The pair rows of this sampler: the sampler objects made once for each distinct (mapping, perf_mod). The perf_mod is the one of
+                // the pair's own image (`rres_sampler::perf_mod_of_use`: the secondary LOD bias of the S# is scaled by the T# perf_mod), so one S#
+                // used with images of different perf_mod has an object for each.
+                let mut made: Vec<((Option<(u16, bool)>, Option<u8>), usize)> = Vec::new();
+                let mut sampler_for = |images: &mut dyn super::issue::seam::ImageStore, key: (Option<(u16, bool)>, Option<u8>), pair_samplers: &mut Vec<(u32, vk::Sampler, Key)>| -> Result<usize, Why> {
+                    if let Some(&(_, s)) = made.iter().find(|(x, _)| *x == key) {
                         return Ok(s);
                     }
-                    let s = compare::sampler_of(images, &words, compare, m).map_err(named)?;
-                    pair_samplers.push((binding, s, Key::ssharp(&words, compare, m)));
-                    made.push((m, pair_samplers.len() - 1));
+                    let s = compare::sampler_of(images, &words, compare, SampleUses { border_dst_sel: key.0, perf_mod: key.1, ..base }).map_err(named)?;
+                    pair_samplers.push((binding, s, Key::ssharp_perf(&words, compare, key.0, key.1)));
+                    made.push((key, pair_samplers.len() - 1));
                     Ok(pair_samplers.len() - 1)
                 };
+                let perf_of = |t: Option<&[u32; 8]>| compare::perf_mod_of_use(words, t);
                 for (pk, &(img, _)) in pairs.iter().enumerate().filter(|(_, p)| p.1 == res) {
                     // The comparing form's dwords of a pair are the second half of its row (`pair_block_offset`); a pair no depth-comparing
                     // sample uses has none to fill.
@@ -3191,21 +3536,23 @@ impl SeamCompute {
                             _ => None,
                         });
                         let none_map = if entries.is_some() { None } else { unresolved(None)? };
-                        let none = sampler_for(&mut *cx.images, none_map, &mut pair_samplers)?;
+                        // (The null slot's image is read by nothing a bias scales: it takes the perf_mod of the table's first entry, as the draw's.)
+                        let none_perf = entries.and_then(|e| e.first()).and_then(|(_, t, _)| perf_of(Some(t)));
+                        let none = sampler_for(&mut *cx.images, (none_map, none_perf), &mut pair_samplers)?;
                         for e in 0..n {
                             pair_fills.push((at_of(e), none));
                         }
                         for (e, t, _) in entries.into_iter().flatten() {
-                            let m = unresolved(Some(*t))?;
-                            if m.is_some() {
-                                let s = sampler_for(&mut *cx.images, m, &mut pair_samplers)?;
+                            let key = (unresolved(Some(*t))?, perf_of(Some(t)));
+                            if key != (none_map, none_perf) {
+                                let s = sampler_for(&mut *cx.images, key, &mut pair_samplers)?;
                                 pair_fills.push((at_of(*e as usize), s));
                             }
                         }
                     } else {
                         let t = image_t(&bound, img);
-                        let m = unresolved(t)?;
-                        let s = sampler_for(&mut *cx.images, m, &mut pair_samplers)?;
+                        let key = (unresolved(t)?, perf_of(t.as_ref()));
+                        let s = sampler_for(&mut *cx.images, key, &mut pair_samplers)?;
                         pair_fills.push((row, s));
                     }
                 }
@@ -3330,21 +3677,22 @@ impl SeamCompute {
                 block[at_dword] = pair_slots[s];
             }
             let write_of = |image: vk::Image| images.iter().any(|(s, w)| s.image == image && *w);
-            let sampled = |gpu: &mut dyn CsGpu, surface: &Surface, binding: u32, words: &[u32; 8]| {
+            let sampled = |gpu: &mut dyn CsGpu, surface: &Surface, binding: u32, words: &[u32; 8], srgb: bool| {
                 let (layout, purpose) = if write_of(surface.image) { (LAYOUT_WRITE, Purpose::Sampled) } else { (LAYOUT_READ, Purpose::SampledReadOnly) };
-                gpu.slot_sampled(surface.view, layout, binding, Key::tsharp(words, purpose))
+                // The sRGB view of a force-degamma use is a view of its own, so a key of its own.
+                gpu.slot_sampled(surface.view, layout, binding, Key::tsharp(words, if srgb { purpose.srgb_of() } else { purpose }))
             };
             for b in &bound {
                 match b {
                     Bound::Image { res, binding, surface, written, words } => {
-                        let slot = if *written { self.gpu.slot_storage(surface.view, *binding, Key::tsharp(words, Purpose::Storage)) } else { sampled(&mut *self.gpu, surface, *binding, words) }.map_err(Why::new)?;
+                        let slot = if *written { self.gpu.slot_storage(surface.view, *binding, Key::tsharp(words, Purpose::Storage)) } else { sampled(&mut *self.gpu, surface, *binding, words, srgb_res[*res]) }.map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
                     }
-                    Bound::Sampler { res, binding, sampler, words, border, compare } => {
-                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, *compare, *border)).map_err(Why::new)?;
+                    Bound::Sampler { res, binding, sampler, words, border, compare, perf_mod } => {
+                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp_perf(words, *compare, *border, *perf_mod)).map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
@@ -3358,7 +3706,7 @@ impl SeamCompute {
                             .iter()
                             .map(|(k, words, surface)| {
                                 let (layout, purpose) = if write_of(surface.image) { (LAYOUT_WRITE, Purpose::Sampled) } else { (LAYOUT_READ, Purpose::SampledReadOnly) };
-                                super::bindless::TableEntry { index: *k, words: *words, view: surface.view, layout, purpose, base: surface.base }
+                                super::bindless::TableEntry { index: *k, words: *words, view: surface.view, layout, purpose: if srgb_res[*res] { purpose.srgb_of() } else { purpose }, base: surface.base }
                             })
                             .collect();
                         let (indices, slot_failed) = match classed {
@@ -3413,6 +3761,9 @@ impl SeamCompute {
         // images a descriptor can name are put in the layout it names (`Recorder::sync_unbounded_images`), before this command's own
         // uses are declared (so the layouts it declares are the ones it ends in).
         if jobs.iter().any(|j| j.kind == super::resolve::Kind::Image) {
+            // The device picks the slot: every image a slot views has its owed cells refilled first (no rendering instance is open here: the
+            // draw lane's group ends before a dispatch), or the dispatch is refused by the name of what cannot be given.
+            cx.images.refill_for_slots(&mut cx.io).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, at.packet))?;
             cx.io.rec.sync_unbounded_images(jobs.iter().any(Job::is_storage_image));
         }
         for (surface, write) in &images {
@@ -3523,7 +3874,7 @@ impl SeamCompute {
         let direct = launch_args.is_none();
         let launch = match launch_args {
             Some((buffer, offset)) => Launch::Indirect { buffer, offset },
-            None if start != [0, 0, 0] => Launch::Base { start, count: [groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2])] },
+            None if start != [0, 0, 0] => Launch::Base { start, count },
             None => Launch::Direct(groups),
         };
         if bindless {
@@ -3560,6 +3911,7 @@ impl SeamCompute {
                             cx.images.mark_written_cover(surface.base, level, level, (layer, 1), super::images::Must::Rect { rect, extent: (0, 0) });
                         }
                     }
+                    overwrite::done(&mut *cx.images, &plan.resources[*res], analysed.stores.get(*res), surface.base, level, words, 0, &ovw);
                 }
             }
             if let Bound::Mips { res, words, surfaces, levels, .. } = b {
@@ -3578,6 +3930,9 @@ impl SeamCompute {
                                 cx.images.mark_written_cover(surfaces[0].base, t.base_level + level, t.base_level + level, (layer, 1), super::images::Must::Rect { rect, extent: (0, 0) });
                             }
                         }
+                    }
+                    for &level in levels.iter().filter(|&&l| t.base_level + l <= t.last_level) {
+                        overwrite::done(&mut *cx.images, &plan.resources[*res], analysed.stores.get(*res), surfaces[0].base, t.base_level + level, words, level, &ovw);
                     }
                 }
             }
@@ -3882,6 +4237,10 @@ impl VkGpu {
         }
         // Addressable and a storage buffer: the descriptor check (`resolve.rs`) zeroes words of a block through its address.
         let c = crate::gpu::vk::ctx();
+        // A device that cannot bind the block window is stopped by name here, once, never given a clipped window.
+        if let Some(name) = crate::gpu::offer::current().and_then(|o| o.sgpr_window_refusal()) {
+            return Err(name);
+        }
         let (buffer, memory, _) = c
             .device_buffer_addressed(SGPR_RING_BYTES, vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
             .map_err(|_| refusal::SGPR_RING_FULL)?;
@@ -3970,10 +4329,7 @@ impl CsGpu for VkGpu {
     fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
         let buffer = self.ring()?;
         let bytes = words.len() as u64 * 4;
-        let at = self.at.next_multiple_of(SGPR_ALIGN);
-        if at + bytes > SGPR_RING_BYTES || bytes > 65536 {
-            return Err(refusal::SGPR_RING_FULL);
-        }
+        let at = super::sgprring::place(self.at, bytes, SGPR_RING_BYTES, Some(SGPR_WINDOW_BYTES))?;
         let c = crate::gpu::vk::ctx();
         unsafe {
             let data = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
@@ -4104,16 +4460,16 @@ impl CsGpu for VkGpu {
     fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
         let c = crate::gpu::vk::ctx();
         if self.host_ring.is_none() {
+            if let Some(name) = crate::gpu::offer::current().and_then(|o| o.sgpr_window_refusal()) {
+                return Err(name);
+            }
             // Addressable (the kernel writes the block through its address), uniform and storage like the device ring.
             let (b, m, p) = c.host_buffer(SGPR_RING_BYTES, vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|_| refusal::SGPR_RING_FULL)?;
             self.host_ring = Some((b, m, HostMap(p)));
         }
         let (buffer, _, map) = self.host_ring.as_ref().expect("made above");
         let bytes = words.len() as u64 * 4;
-        let at = self.host_at.next_multiple_of(SGPR_ALIGN);
-        if at + bytes > SGPR_RING_BYTES {
-            return Err(refusal::SGPR_RING_FULL);
-        }
+        let at = super::sgprring::place(self.host_at, bytes, SGPR_RING_BYTES, None)?;
         // SAFETY: `[at, at + bytes)` is inside the mapping (checked above) and no earlier block of the frame overlaps it.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), map.0.add(at as usize), bytes as usize) };
         self.host_at = at + bytes;
@@ -4269,6 +4625,20 @@ fn take_image(
 /// The levels the `fetches` of one image resource can reach in this dispatch (`LevelReach`): the program's fetches (`Analysed::fetches`)
 /// with the S# words of the samplers they use, each word read as `word` reads it (None: a descriptor a shader wrote, or one that does not
 /// read, which leaves the sampler unresolved and the whole view).
+/// The `force_degamma` flags of `ImageUses` (`degamma`, `no_degamma`) of an image resource of the program, from its fetches and the S# words
+/// the dispatch reads (`images::degamma_of_fetches`; the words are known when every dword of the sampler resource is a proven value).
+fn dispatch_degamma(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word: impl Fn(&rdna::analysis::Prov) -> Option<u32>) -> (bool, bool) {
+    let Some(fetches) = fetches else { return (false, false) };
+    super::images::degamma_of_fetches(fetches, |j| {
+        let r = plan.resources.get(j).filter(|r| r.kind == ResKind::Sampler)?;
+        let mut w = [0u32; 4];
+        for (k, p) in r.dwords.iter().take(4).enumerate() {
+            w[k] = word(p)?;
+        }
+        Some(w)
+    })
+}
+
 fn dispatch_reach(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word: impl Fn(&rdna::analysis::Prov) -> Option<u32>) -> super::issue::seam::LevelReach {
     let Some(fetches) = fetches else { return Default::default() };
     super::images::reach_of_fetches(fetches, |j| {
@@ -4284,5 +4654,6 @@ fn dispatch_reach(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word
 mod compare;
 #[cfg(test)]
 mod compare_tests;
+mod overwrite;
 mod survey;
 mod teardown;

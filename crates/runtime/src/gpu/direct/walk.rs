@@ -372,8 +372,8 @@ fn opener_budget(state: &State, previous: Option<&State>, caps: Capabilities, bi
     let mut words = bindings;
     let calls = state.visit(previous, caps, |command| {
         words += match command {
-            Command::Viewports(_) => 3,
-            Command::Scissors(_) => 2,
+            Command::Viewports(..) => 3,
+            Command::Scissors(..) => 2,
             _ => 0,
         };
     });
@@ -851,7 +851,8 @@ mod part_tests {
         draw_indirect_first_instance: true,
         fill_mode_non_solid: true,
         wide_lines: true,
-        legacy_vertex_attributes: false, depth_range_unrestricted: true, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, list_restart: false, depth_bias_float: false, large_points: false,
+        legacy_vertex_attributes: false, depth_range_unrestricted: true, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, list_restart: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], line_bresenham: false, line_rectangular: false,
+        ..Capabilities::OFF
     };
     const WINDOW: Window = Window { flip: 25, priced: false, max_push: 32, ubo_align: 64 };
     const CBS: [u64; 2] = [0x71, 0x72];
@@ -1033,7 +1034,7 @@ mod part_tests {
     /// error here until its words are classified, and the test below measures the classification.
     fn pushes_words(command: &Command) -> bool {
         match command {
-            Command::Viewports(_) | Command::Scissors(_) => true,
+            Command::Viewports(..) | Command::Scissors(..) => true,
             Command::Topology(_) | Command::PrimitiveRestart(_) | Command::RasterizerDiscard(_) | Command::Cull(_)
             | Command::Front(_) | Command::LineWidth(_) | Command::DepthBiasEnable(_) | Command::DepthBias(_)
             | Command::DepthTest(_) | Command::DepthWrite(_) | Command::DepthCompare(_) | Command::DepthBoundsTest(_)
@@ -1046,7 +1047,8 @@ mod part_tests {
                 | ShaderState::RasterSamples(_) | ShaderState::SampleMask(..) | ShaderState::AlphaToCoverage(_)
                 | ShaderState::AlphaToOne(_) | ShaderState::LogicOpEnable(_) | ShaderState::LogicOp(_)
                 | ShaderState::BlendEnable(..) | ShaderState::BlendEquation(..) | ShaderState::ColorWriteMask(..)
-                | ShaderState::DepthClipNegativeOneToOne(_) | ShaderState::ProvokingVertex(_) | ShaderState::DepthClampRange(_) | ShaderState::DepthBiasFloat(_) => false,
+                | ShaderState::DepthClipNegativeOneToOne(_) | ShaderState::ProvokingVertex(_) | ShaderState::DepthClampRange(_) | ShaderState::LineRasterizationMode(_)
+                | ShaderState::SampleLocationsEnable(_) | ShaderState::SampleLocations { .. } | ShaderState::DepthBiasFloat(_) => false,
             },
         }
     }
@@ -1062,7 +1064,7 @@ mod part_tests {
         let ops = (vk::StencilOp::KEEP, vk::StencilOp::REPLACE, vk::StencilOp::ZERO, vk::CompareOp::ALWAYS);
         let samples = vk::SampleCountFlags::TYPE_1;
         let commands = [
-            Command::Viewports(Viewport::default()), Command::Scissors(vk::Rect2D::default()),
+            Command::Viewports(Viewport::default(), Vec::new()), Command::Scissors(vk::Rect2D::default(), Vec::new()),
             Command::Topology(vk::PrimitiveTopology::TRIANGLE_LIST), Command::PrimitiveRestart(false),
             Command::RasterizerDiscard(false), Command::Cull(vk::CullModeFlags::BACK), Command::Front(vk::FrontFace::CLOCKWISE),
             Command::LineWidth(1f32.to_bits()), Command::DepthBiasEnable(true), Command::DepthBias([1, 2, 3]),

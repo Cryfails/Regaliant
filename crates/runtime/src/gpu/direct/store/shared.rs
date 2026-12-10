@@ -625,16 +625,14 @@ mod tests {
 
     pub(super) fn identity() -> Identity {
         Identity {
-            device_uuid: [0xcd; 16], uuid: [0xab; 16], binary_version: 27,
-            vendor: 1, device: 2, driver_version: 3, driver_id: 4, driver_info: "driver".into(),
-            pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0, float_controls: 0,
+            uuid: [0xab; 16], binary_version: 27, pipeline_cache_uuid: [0; 16], modes: 0,
         }
     }
 
     /// A pixel stage: the fixed prefix and the context pairs `pairs` (register, value), then `sh` pairs.
     fn pixel(control: u32, sh: &[(u32, u32)]) -> StageRecord {
         let mut stage = sample().vs;
-        stage.spec = stage.spec.replacen("s1 v ", "s1 f ", 1);
+        stage.spec = stage.spec.replacen("s2 v ", "s2 f ", 1);
         stage.header[0x1b] = 1;
         stage.header[0x1c] = sh.len() as u8;
         stage.header.extend_from_slice(&0x203u32.to_le_bytes());

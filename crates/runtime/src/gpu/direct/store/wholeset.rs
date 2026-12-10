@@ -19,7 +19,6 @@
 
 use super::super::store_id::{
     HeaderInputs, MrtClass, PixelInputs, RegisteredStage, StoreId, VertexInputs, content_hash, recorded_pixel_inputs,
-    recorded_shader_control,
 };
 use super::normalize_header;
 use crate::gpu::shaders::hash_words;
@@ -97,7 +96,8 @@ pub(super) struct ObjectView {
     pub registered: RegisteredStage,
     /// The stage's user data dword count (its RSRC2 pair's USER_SGPR and USER_SGPR_MSB fields, `stagedecode::user_count`).
     pub user_sgprs: u16,
-    /// The RSRC2 pair's TRAP_PRESENT bit (`rdna::translate::RSRC2_TRAP_PRESENT`), the rest of the word cleared.
+    /// The RSRC2 pair's bits the stage's spec carries (`Spec::cs_rsrc2`), the rest of the word cleared: TRAP_PRESENT (`rdna::translate::RSRC2_TRAP_PRESENT`),
+    /// and for a pixel stage also the two POPS collision loads (`rdna::translate::RSRC2_PS_BITS`).
     pub trap_present: u32,
     /// The stage's own float mode, from the RSRC1 pair of its header (`rdna::translate::floatmode`).
     pub float_mode: rdna::translate::floatmode::FloatMode,
@@ -169,7 +169,7 @@ impl ObjectView {
             (Some(v), None) => (rdna::translate::floatmode::FloatMode::from_rsrc1(stage, v), (v & rdna::vgprs::FIELD_MASK) as u8),
             _ => return Err(rdna::translate::floatmode::refusal::HEADER_MISSING),
         };
-        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & rdna::translate::RSRC2_TRAP_PRESENT, float_mode, vgprs })
+        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & if kind == BUNDLE_VERTEX { rdna::translate::RSRC2_TRAP_PRESENT } else { rdna::translate::RSRC2_PS_BITS }, float_mode, vgprs })
     }
 
     pub(super) fn vertex(&self) -> Option<VertexInputs> {
@@ -259,7 +259,7 @@ impl Stage {
             return Err("code_size");
         }
         let words: Vec<u32> = raw.code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
-        let insts = rdna::decode_program(&words).map_err(|_| "code_undecodable")?;
+        let insts = rdna::decode_native_program(&words).map_err(|_| "code_undecodable")?;
         let last = insts.last().ok_or("code_empty")?;
         let end = ((last.pc / 4 + u32::from(last.len)) as usize).min(words.len());
         let code = words[..end].to_vec();
@@ -569,7 +569,7 @@ pub(super) struct Facts {
 }
 
 pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
-    let Ok(insts) = rdna::decode_program(code) else {
+    let Ok(insts) = rdna::decode_native_program(code) else {
         return Facts { plan_error: Some("code_undecodable".into()), ..Facts::default() };
     };
     let plan = rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, false);
@@ -903,14 +903,7 @@ pub(super) fn build_program(
         vs: record(&vs.stage, &vspec), ps: ps_record.as_ref().map(|(r, _)| r.clone()), push: false, sgpr_pc: false, flags: 0,
         bindings: Vec::new(), store_ids: NativeTags::from([NativeTag::Unformed(Unformed::GameFile)]),
     };
-    let mut canon = super::tool::canonical_program(program).map_err(|reason| {
-        match reason.as_str() {
-            super::tool::PIXEL_INPUT_CONTROL => super::tool::PIXEL_INPUT_CONTROL,
-            rdna::translate::semantic::ABSENT => rdna::translate::semantic::ABSENT,
-            rdna::translate::semantic::OVER_LOCATIONS => rdna::translate::semantic::OVER_LOCATIONS,
-            _ => "annotation_differs",
-        }
-    })?;
+    let mut canon = super::tool::canonical_program(program).map_err(super::tool::canonical_refusal)?;
     let named = relayout(&mut canon, push_fits)?;
     Ok((canon, named))
 }
@@ -950,7 +943,8 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
     }
     let translate = |stage: &StageRecord| -> Result<crate::gpu::shaders::Translated, &'static str> {
         crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().map_err(|_| "spec_not_canonical")?)
-            .map_err(|e| super::shared::intern(&format!("translate_failed:{}", super::compute::normalized(&e))))
+            .map_err(|e| rdna::translate::pops::refusal(&e)
+                .unwrap_or_else(|| super::shared::intern(&format!("translate_failed:{}", super::compute::normalized(&e)))))
     };
     let span = super::timer::begin();
     let translated = translate(&canon.vs).and_then(|vt| Ok((vt, canon.ps.as_ref().map(translate).transpose()?)));
@@ -969,7 +963,7 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
     // An export to the Z target reads the channels the pixel shader's SPI_SHADER_Z_FORMAT (the header's own record) enables.
     let mut z_format_differs = false;
     if let Some(ps) = canon.ps.as_ref() {
-        if let (Some(inputs), Ok(insts)) = (recorded_pixel_inputs(&ps.header), rdna::decode_program(&ps.code)) {
+        if let (Some(inputs), Ok(insts)) = (recorded_pixel_inputs(&ps.header), rdna::decode_native_program(&ps.code)) {
             z_format_differs = insts.iter().any(|i| i.enc == rdna::Enc::Exp && i.exp_target() == 8 && !z_format_admits(inputs.depth_export_format, i.exp_compr(), i.exp_en()));
         }
     }
@@ -1003,6 +997,8 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
         finish(stage, t);
     }
     canon.encode().map_err(|_| "program_record_invalid")?;
+    // A bindless program has no set of its own (`layout::native_layout`: the table's set 0 and the push constant range): the push switch
+    // (`setpool::push_switch`, a mode in the store's key) does not touch it, so it is stored the same where push descriptors are not offered.
     Ok(if z_format_differs { Some("mrtz_format_differs") } else { warned })
 }
 
@@ -1231,7 +1227,7 @@ mod tests {
         assert_eq!(Stage::from_raw(&raw(BUNDLE_VERTEX, &end[..6], vertex_object(6, 2))).err(), Some("code_size"));
         assert_eq!(compute_capture(&raw(BUNDLE_COMPUTE, &end[..6], compute_object(6))).err(), Some("code_size"));
         assert_eq!(Stage::from_raw(&raw(BUNDLE_VERTEX, &[], vertex_object(0, 2))).err(), Some("object_registration"));
-        assert!(rdna::decode_program(&[]).map_or(true, |insts| insts.is_empty()), "a program with no instruction is what `code_empty` names");
+        assert!(rdna::decode_native_program(&[]).map_or(true, |insts| insts.is_empty()), "a program with no instruction is what `code_empty` names");
     }
 
     /// Row miss-0002 (a vertex program of the executable's own code): the executable's vertex objects, placed by the game's own data
@@ -1280,7 +1276,7 @@ mod tests {
             match compute_capture(&p.raw) {
                 Ok(cap) => {
                     let regs = super::super::compute::ComputeRegs::read(&cap.header).unwrap();
-                    let insts = rdna::decode_program(&cap.code).unwrap();
+                    let insts = rdna::decode_native_program(&cap.code).unwrap();
                     for i in &insts {
                         *seen.entry((format!("{:?}", i.enc), i.op)).or_default() += 1;
                     }
@@ -1324,3 +1320,7 @@ mod tests {
         assert_eq!(user_count(0x08000000 | (4 << 1)), 32.min(4 + 32));
     }
 }
+
+#[cfg(test)]
+#[path = "wholeset_push_tests.rs"]
+mod wholeset_push_tests;

@@ -23,17 +23,29 @@
 //!    and the device copy (`upload::linear_copies`) already do this from `SurfaceDesc::linear_pitch`; this file only decides that
 //!    number. No address maths reaches a shader.
 //!
-//! Covered: a 2D T# (type 9), mode 0, an uncompressed format of 1 to 16 bytes (`detile::format_elem`). The pitch is then
-//! `Some(pitch)`; `NativeLayout::new_linear` refuses by its own names a pitch below the width (`detile_linear_pitch_short`) and more
+//! 5. Block-compressed formats (BC1 to BC7, `detile::format_elem` block flag). addrlib's `Lib::ComputeSurfaceInfo` takes a block
+//!    format as elements before it reaches `HwlComputeSurfaceInfoLinear` (`ElemLib::AdjustSurfaceInfo`: width `ceil(width / 4)`,
+//!    bits per element = bits per block), so with no custom pitch the pitch is `PowTwoAlign(ceil(width / 4), 256 / blockBytes)`
+//!    BLOCKS (BC1 and BC4: 32 blocks of 8 bytes; the 16-byte formats: 16 blocks). A custom pitch field is in TEXELS: Mesa
+//!    `ac_descriptors.c` (lines 775 to 792, `ac_set_mutable_tex_desc_fields`) says "Subsampled images have the pitch in the units of
+//!    blocks" and doubles the block pitch it writes for those, so the field is a texel count (decision 5 of the best-evidence note
+//!    for the lane's rows, which read those lines). The block pitch is `texels / 4`. A texel pitch that is not a multiple of 4, or
+//!    whose blocks times the block bytes are not a multiple of 256 (addrlib's `pitchAlign` in elements, applied to blocks), is refused
+//!    [`name::BC_UNALIGNED`]; a pitch below the width is named by the layout as for any format. `NativeLayout::new_linear` takes the
+//!    block pitch (every `MipLayout` of a block format counts blocks; `texel_w` and `texel_h` the texels). Vulkan
+//!    (`VkBufferImageCopy`, compressed formats): "bufferRowLength must be a multiple of the compressed texel block width" and the
+//!    row length is in texels, so a device copy of a block surface passes `blocks * 4` (`upload::linear_copies`).
+//!
+//! Covered: a 2D T# (type 9), mode 0, a format of 1 to 16 bytes (`detile::format_elem`), plain or block-compressed. The pitch is then
+//! `Some(pitch)` (elements; blocks for a block format); `NativeLayout::new_linear` refuses by its own names a pitch below the width (`detile_linear_pitch_short`) and more
 //! than one level (`detile_linear_levels`). A custom pitch that is not a multiple of 256 bytes is refused by name here
 //! ([`name::UNALIGNED`]). Every other T# (a tiled mode, an array, a cube, a volume) gets no pitch and decodes as before; a linear
-//! array or cube therefore still refuses `detile_linear_pitch_missing`, a linear volume `texture_3d_mode_unmodeled`. A block
-//! compressed linear surface is not covered (the unit of its T# pitch, texels or blocks, is in no source read here): it gets no pitch
-//! and keeps refusing `detile_linear_pitch_missing`. Mesa also doubles the field for subsampled formats; those ids (147 to 154) have
+//! array or cube therefore still refuses `detile_linear_pitch_missing`, a linear volume `texture_3d_mode_unmodeled`. Mesa also doubles the field for subsampled formats; those ids (147 to 154) have
 //! no Vulkan format here and refuse as `texture_format_unmapped` before this point.
 //!
-//! Cost: a few bit tests and one `format_elem` lookup per T# decode, which `view_memo` memoises per T#. Nothing per draw or per
-//! dispatch.
+//! Cost: a few bit tests, one `format_elem` lookup and for a block format one shift and one division by 4 per T# decode, which
+//! `view_memo` memoises per T#. Nothing per draw or per dispatch. The census row `texture_linear_bc_pitch_texels` (`images::name::TEXTURE_LINEAR_BC_PITCH_TEXELS`) costs one flag test per
+//! T# use in a game (it counts only when the census tool asked).
 
 use super::*;
 
@@ -44,11 +56,16 @@ const DEPTH_MASK: u32 = 0x1fff;
 /// ADDR_SW_LINEAR's pitch alignment in bytes (`HwlComputeSurfaceInfoLinear`: `256 / elementBytes` elements) and the custom
 /// pitch's (Mesa: "a multiple of 256B").
 const ALIGN_BYTES: u32 = 256;
+/// The texels of a block-compressed format's block edge (BC1 to BC7: 4x4).
+const BLOCK_TEXELS: u32 = 4;
 
 pub mod name {
     /// A linear 2D T# whose custom pitch (DEPTH and PITCH_MSB) is not a multiple of 256 bytes: AMD's address library takes no such pitch
     /// (`ApplyCustomizedPitchHeight`) and Mesa never writes one.
     pub const UNALIGNED: &str = "texture_linear_pitch_unaligned";
+    /// A linear block-compressed 2D T# whose custom pitch (a texel count) is not a multiple of 4, or whose blocks are not a multiple of
+    /// 256 bytes of block rows: no source defines such a surface (module text, rule 5).
+    pub const BC_UNALIGNED: &str = "texture_linear_bc_pitch_unaligned";
 }
 
 /// Whether w4 bit 13 of these T# words is PITCH_MSB: a linear (w3 bits 24:20 = 0) 2D (w3 bits 31:28 = 9) T#.
@@ -62,10 +79,26 @@ pub(super) fn linear_pitch(t: &Tsharp) -> Result<Option<u32>, &'static str> {
     if t.sw_mode != 0 || t.ty != 9 {
         return Ok(None);
     }
-    let Ok((elem_log2, false)) = detile::format_elem(t.format) else {
+    let Ok((elem_log2, block)) = detile::format_elem(t.format) else {
         return Ok(None);
     };
     let code = t.raw[4] & (DEPTH_MASK | PITCH_MSB);
+    if block {
+        let blocks_wide = t.width.div_ceil(BLOCK_TEXELS);
+        if code == 0 {
+            return Ok(Some(blocks_wide.next_multiple_of(ALIGN_BYTES >> elem_log2)));
+        }
+        let texels = code + 1;
+        // Below the width: the layout names it (`detile_linear_pitch_short`; texels / 4 is then below the width in blocks).
+        if texels < t.width {
+            return Ok(Some(texels / BLOCK_TEXELS));
+        }
+        let blocks = texels / BLOCK_TEXELS;
+        if texels % BLOCK_TEXELS != 0 || (u64::from(blocks) << elem_log2) % u64::from(ALIGN_BYTES) != 0 {
+            return Err(name::BC_UNALIGNED);
+        }
+        return Ok(Some(blocks));
+    }
     if code == 0 {
         return Ok(Some(t.width.next_multiple_of(ALIGN_BYTES >> elem_log2)));
     }
@@ -75,6 +108,11 @@ pub(super) fn linear_pitch(t: &Tsharp) -> Result<Option<u32>, &'static str> {
         return Err(name::UNALIGNED);
     }
     Ok(Some(pitch))
+}
+
+/// Whether this T# is a linear block-compressed 2D one that names a custom pitch (the census row `texture_linear_bc_pitch_texels`).
+pub(super) fn custom_bc_pitch(t: &Tsharp) -> bool {
+    t.sw_mode == 0 && t.ty == 9 && t.raw[4] & (DEPTH_MASK | PITCH_MSB) != 0 && detile::format_elem(t.format).is_ok_and(|(_, block)| block)
 }
 
 #[cfg(test)]

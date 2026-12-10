@@ -1,0 +1,435 @@
+//! Route C of the partially-resident textures (DRAFT-B, piece prtb6dense): the dense image the named fallbacks send an image to.
+//!
+//! An image whose span holds non-resident bytes (the arena's `non_resident` spans: memory not mapped inside a PRT aperture) is made as
+//! sparse (route B, prtb2make) where the device offers it; where it does not, one of the seven fallback names ([`FALLBACKS`]) sends it here.
+//! Here it is the dense image of today (`placer.bind_on`, memory for the whole reserved span), with every non-resident span uploaded as zero
+//! bytes (`Arena::read_texture` already gives zero bytes under a span) and the fallback name noted once per image (`fill_lines`). The read of
+//! it is not refused (owner G391, 12-10: no stop for want of a console; the value is the one a strict device gives, zero bytes decoded).
+//!
+//! The game's own map and unmap calls keep it in step ([`NativeImages::dense_apply`], called with the change log's events by the feed piece
+//! prtb4feed): a layer whose bytes are now wholly unmapped is overwritten with zero bytes by `vkCmdCopyBufferToImage` from a zero buffer
+//! (a compressed colour format has no clear, and a depth plane is written by a copy as `fill` writes it); a layer that became mapped or is
+//! cut by the change is read again from the arena by the upload path (`upload_layers_from`: zero bytes under what is still unmapped).
+//!
+//! A multisampled image (piece prtb8msaa, `msaaimg`) takes this route too, and every copy into it goes through the engine's own kernels, never a buffer-image copy
+//! (Vulkan, `vkCmdCopyBufferToImage`: "dstImage must have a sample count equal to VK_SAMPLE_COUNT_1_BIT"): its first contents (`NativeImages::fill_msaa`), the zero
+//! bytes of a layer the game unmapped and the layer read again after a map (`dense_apply` below: one `msaa_image_store` dispatch a layer over every sample plane, from
+//! a zero buffer or from the layer's detiled planes), and its sync back (`msaa_image_load`, `guestsync`). A depth image's contents have no kernel
+//! (`image_msaa_depth_contents_unserved`) and a device without `shaderStorageImageMultisample` has none (`image_msaa_storage_unsupported`): the layers keep what
+//! they held and the name is the image's hole. Which layers are written is the single-sample rule's (`changes`): only a layer the change met.
+//!
+//! Sources, quoted from the Vulkan specification:
+//! - Sparse Resources, `VkPhysicalDeviceSparseProperties::residencyNonResidentStrict`: "access to non-resident regions of resources will be
+//!   guaranteed to return values as if the resource was populated with 0". The dense image gives the same value by holding zero bytes there.
+//! - `vkCmdCopyBufferToImage`: copies buffer data to image subresources; with `bufferRowLength` and `bufferImageHeight` 0 the rows are tightly
+//!   packed by the image extent, which is the layout the upload path's staging already uses (`Region`). A depth aspect copy of a 32-bit float
+//!   plane takes the buffer's bytes as the float, so zero bytes are 0.0. `vkCmdClearColorImage` is not used: it is not valid on a block
+//!   compressed format ("image must not have a compressed or depth/stencil format").
+//! - `VkPhysicalDeviceFeatures::sparseBinding` ("whether resource memory can be managed at opaque sparse block level instead of at the object
+//!   level"), `sparseResidencyImage2D` ("whether the device can access partially resident 2D images with 1 sample per pixel") and
+//!   `sparseResidencyImage3D` (the same for 3D images): without them a sparse image cannot be created, so the dense route is the only one.
+//!   `VK_QUEUE_SPARSE_BINDING_BIT` ("queues in this queue family support sparse memory management operations"): without a family that has it
+//!   `vkQueueBindSparse` has no queue. The device facts enter only as the device reports them (`SparseOffer`, owner G372): no card, vendor or
+//!   driver key.
+//!
+//! What this route does not do, by name: a write to a non-resident region of the dense image lands in its memory (the device discards it
+//! on a sparse image), and is zeroed again only by the next unmap of the layer; the memory is the whole reserved span (1-1: about 996 MiB
+//! against 546 MiB sparse). Both are the price of a device without sparse images, not a refusal.
+//!
+//! Per-frame cost: none unless the game maps or unmaps inside a dense image. Creation: one `non_resident` query of the image's span and, for
+//! a PRT image, one `non_resident_spans` query; nothing per draw or dispatch. A change set: one `non_resident_spans` query and one cut per
+//! layer of each dense image the change meets, one zero buffer for all the layers zeroed by the call (host memory, held to the frame's fence)
+//! with one `vkCmdCopyBufferToImage` per call and image (a region per level of each layer), and the refilled layers' staging as the
+//! creation's upload does. A multisampled image (prtb8msaa): one host zero buffer for all its zeroed layers (`layer_bytes` of the largest) and the refilled layers'
+//! staging, each readable by the GPU by address, and one store-kernel dispatch per written layer over every sample plane (`msaa_store_layers`: one storage view
+//! made once, two barriers a call); the CPU work is the detile of each refilled layer, as for any image. Per draw and dispatch: nothing.
+
+use super::super::*;
+use super::feed::MapLog;
+use super::{MapEvent, SparseOffer};
+use std::ops::Range;
+
+/// The seven names that send an image to route C, each a census name of DRAFT-B. `prt_replay_map_change` and `prt_change_log_overflow` are
+/// notes of sparse images, not fallbacks, and `prt_nonresident_device_value` is the count of a read; none of them sends an image here.
+pub const FALLBACKS: [&str; 7] = [
+    name::PRT_DEVICE_NOT_STRICT,
+    name::PRT_SPARSE_UNSUPPORTED,
+    name::PRT_SPARSE_NO_QUEUE,
+    name::PRT_SPARSE_FORMAT_UNSUPPORTED,
+    name::PRT_SPARSE_SINGLE_MIPTAIL,
+    name::PRT_BIND_GRANULARITY,
+    name::PRT_PAGE_POOL_FULL,
+];
+
+/// Where an image goes: today's path, or route C under the fallback name that sent it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Not this route's: made as before.
+    Normal,
+    /// The dense image with zero bytes under its non-resident spans, noted under the name.
+    Dense(&'static str),
+}
+
+impl Route {
+    pub fn is_dense(self) -> bool {
+        matches!(self, Route::Dense(_))
+    }
+}
+
+/// The route a fallback name gives: `Dense` for each of [`FALLBACKS`], `Normal` for no name and for any other (a note or a value name never
+/// sends an image here).
+pub fn route_of(fallback: Option<&str>) -> Route {
+    match fallback.and_then(|n| FALLBACKS.iter().find(|f| **f == n)) {
+        Some(f) => Route::Dense(f),
+        None => Route::Normal,
+    }
+}
+
+/// The fallback name the device's own report gives for an image of this kind, or None when the device offers sparse images for it: no
+/// `sparseBinding`, or no `sparseResidencyImage2D` (`sparseResidencyImage3D` for a volume) is [`name::PRT_SPARSE_UNSUPPORTED`]; no queue family
+/// with `VK_QUEUE_SPARSE_BINDING_BIT` is [`name::PRT_SPARSE_NO_QUEUE`]; a device without `residencyNonResidentStrict` (Vulkan leaves the value
+/// of a non-resident read undefined) is [`name::PRT_DEVICE_NOT_STRICT`]. The format's own entry (`prt_sparse_format_unsupported`), the units
+/// (`prt_sparse_single_miptail`, `prt_bind_granularity`) and the page pool (`prt_page_pool_full`) are decided where those facts are known
+/// (prtb2make, prtb3bind) and come to [`route_of`] by name. Pure: no card, vendor or driver key.
+pub fn offer_fallback(offer: &SparseOffer, volume: bool) -> Option<&'static str> {
+    // The one rule is the offer's own (`SparseOffer::fallback`, prtb1dev).
+    offer_fallback_kind(offer, if volume { super::offer::ImageKind::Image3D } else { super::offer::ImageKind::Image2D })
+}
+
+/// [`offer_fallback`] for any kind of image, a multisampled one included: an image of 2, 4, 8 or 16 samples asks for the feature of its own count
+/// (`sparseResidency2Samples` ... `16Samples`, `offer::ImageKind::Msaa`), so a device that offers 4 samples and not 8 sends only the 8-sample image here
+/// (`prt_sparse_unsupported`, route C with the engine's kernels). Pure: the offer's own rule, no card key.
+pub fn offer_fallback_kind(offer: &SparseOffer, kind: super::offer::ImageKind) -> Option<&'static str> {
+    offer.fallback(kind)
+}
+
+/// What the device offers for sparse images, as it reports it (`Ctx::sparse`, prtb1dev: the features, `residencyNonResidentStrict` and the family that
+/// binds). No card, vendor or driver key (owner G372).
+pub fn device_offer() -> SparseOffer {
+    crate::gpu::vk::ctx().sparse
+}
+
+/// The route of an image of `layers` layers of `slice` bytes at `base`: route C only for a PRT image (its span holds a non-resident byte, a byte of
+/// a PRT aperture the game left unmapped, or lies in an aperture so that the game can unmap it later: `attempt::prt_case`) for which the device's
+/// report gives a fallback name. An image outside every aperture with no non-resident byte (every image that is not a partially resident texture)
+/// is `Normal`, whatever the device offers. Cost: one `non_resident` query and, when it says no, one `prt_region` test.
+pub fn route_for(arena: &dyn Arena, base: u64, slice: u64, layers: u32, volume: bool, offer: &SparseOffer) -> Route {
+    route_for_kind(arena, base, slice, layers, if volume { super::offer::ImageKind::Image3D } else { super::offer::ImageKind::Image2D }, offer)
+}
+
+/// [`route_for`] for any kind of image (a multisampled one: `ImageKind::Msaa(samples)`).
+pub fn route_for_kind(arena: &dyn Arena, base: u64, slice: u64, layers: u32, kind: super::offer::ImageKind, offer: &SparseOffer) -> Route {
+    let whole = GuestRange { base, len: slice.saturating_mul(u64::from(layers)) };
+    if slice == 0 || !(arena.non_resident(whole) || arena.prt_region(whole)) {
+        return Route::Normal;
+    }
+    route_of(offer_fallback_kind(offer, kind))
+}
+
+/// What happens to a layer when the game's map state changes under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// The layer's bytes are now wholly unmapped: overwritten with zero bytes.
+    Zero,
+    /// The layer became (partly) mapped, or the unmapped part moved: read again from the arena (zero bytes under what is still unmapped).
+    Refill,
+}
+
+/// The record of a dense image: the layers' geometry and the non-resident spans its layers were last made to match.
+#[derive(Clone, Debug)]
+pub struct Dense {
+    /// The fallback name that sent the image here.
+    pub fallback: &'static str,
+    pub base: u64,
+    /// Bytes of one array slice (`NativeLayout::slice_size`).
+    pub slice: u64,
+    pub layers: u32,
+    /// The bytes of a slice the upload covered (the T#'s view interval, else the whole slice): a layer's residency is that of these bytes.
+    pub lo: u64,
+    pub hi: u64,
+    /// The view interval of the upload, kept so a refill reads what the creation read.
+    pub view: Option<ViewFill>,
+    /// The levels the upload covered (a volume has one).
+    pub mips: Range<usize>,
+    /// The non-resident spans of the whole image the layers match now: sorted, disjoint.
+    pub spans: Vec<(u64, u64)>,
+}
+
+impl Dense {
+    /// The record of the image of `p` (whose layout is `layout`), made when its non-resident spans were `spans`.
+    pub fn new(p: &Plan, layout: &NativeLayout, fallback: &'static str, spans: Vec<(u64, u64)>) -> Dense {
+        let (lo, hi, mips) = match &p.view {
+            Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
+            None => (0, layout.slice_size, 0..layout.mips.len()),
+        };
+        Dense { fallback, base: p.base, slice: layout.slice_size, layers: p.layers, lo, hi, view: p.view, mips, spans }
+    }
+
+    /// The guest range of the whole image.
+    pub fn range(&self) -> GuestRange {
+        GuestRange { base: self.base, len: self.slice.saturating_mul(u64::from(self.layers)) }
+    }
+
+    /// The guest bytes of layer `layer` the upload covered.
+    pub fn interval(&self, layer: u32) -> (u64, u64) {
+        let start = self.base.saturating_add(u64::from(layer).saturating_mul(self.slice));
+        (start.saturating_add(self.lo), start.saturating_add(self.hi))
+    }
+
+    /// Whether any of the changes `events` overlaps the image's span.
+    pub fn meets(&self, events: &[MapEvent]) -> bool {
+        let r = self.range();
+        let end = r.base.saturating_add(r.len);
+        events.iter().any(|e| e.start < end && r.base < e.end)
+    }
+}
+
+/// The parts of the sorted, disjoint `spans` inside `lo..hi`, cut to it, touching parts joined.
+pub fn cut(spans: &[(u64, u64)], lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    if lo >= hi {
+        return out;
+    }
+    let first = spans.partition_point(|s| s.1 <= lo);
+    for &(a, b) in spans[first..].iter().take_while(|s| s.0 < hi) {
+        let (a, b) = (a.max(lo), b.min(hi));
+        if a >= b {
+            continue;
+        }
+        match out.last_mut() {
+            Some(l) if l.1 >= a => l.1 = l.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// The layers of `d` whose bytes the move from `d.spans` to `now` (the image's non-resident spans now) changed, with what each needs, in
+/// layer order. A layer that is now wholly unmapped is zeroed; any other changed layer (newly mapped, or its unmapped part moved) is
+/// refilled; a layer whose own unmapped parts are the same is not in the list. Cost: two cuts (binary search) per layer.
+pub fn changes(d: &Dense, now: &[(u64, u64)]) -> Vec<(u32, Action)> {
+    let mut out = Vec::new();
+    for layer in 0..d.layers {
+        let (a, b) = d.interval(layer);
+        let was = cut(&d.spans, a, b);
+        let is = cut(now, a, b);
+        if was == is {
+            continue;
+        }
+        out.push((layer, if is.len() == 1 && is[0] == (a, b) { Action::Zero } else { Action::Refill }));
+    }
+    out
+}
+
+/// The copies that overwrite layers with zero bytes: one region per level of each layer, every region reading the buffer from offset 0 (all of
+/// them read the same zeros), and the size the zero buffer needs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZeroPlan {
+    pub regions: Vec<Region>,
+    /// The bytes of the largest region: the zero buffer's size.
+    pub bytes: u64,
+}
+
+/// The zero copies of `layers` over the levels `mips` of an image of `layout`. A volume (`layout.thick`) is one layer and one region, mip 0 with
+/// all its slices, as the upload makes it. The bytes of a region are the rows the upload stages: `width x height` elements of the layout.
+pub fn zero_plan(layout: &NativeLayout, mips: &Range<usize>, layers: &[u32]) -> ZeroPlan {
+    let mut plan = ZeroPlan::default();
+    let elem = 1u64 << layout.elem_log2;
+    for &layer in layers {
+        if let Some(thick) = &layout.thick {
+            let m = &layout.mips[0];
+            plan.regions.push(Region { mip: 0, layer, buffer_offset: 0, width: m.texel_w, height: m.texel_h, depth: thick.depth });
+            plan.bytes = plan.bytes.max(u64::from(m.texel_w) * u64::from(m.texel_h) * u64::from(thick.depth) * elem);
+            continue;
+        }
+        for mip in mips.clone().filter(|m| *m < layout.mips.len()) {
+            let m = &layout.mips[mip];
+            plan.regions.push(Region { mip: mip as u32, layer, buffer_offset: 0, width: m.texel_w, height: m.texel_h, depth: 1 });
+            plan.bytes = plan.bytes.max(u64::from(m.width) * u64::from(m.height) * elem);
+        }
+    }
+    plan
+}
+
+/// The layers of `layers` read again from the arena, staged and listed as the creation's upload does (`upload_layers_from`: zero bytes under
+/// a span still unmapped, the saved holes and unreadable bytes named). Returns the layers read and the names of those not. The layers are
+/// not proven by the creation's gate (`prt_zero` true): this route reads every unmapped span as zero bytes.
+pub fn refill(arena: &dyn Arena, layout: &NativeLayout, d: &Dense, layers: &[u32], staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (Vec<u32>, BTreeSet<String>) {
+    let (mut read, mut names) = (Vec::new(), BTreeSet::new());
+    for &layer in layers {
+        let done = upload_layers_from(layer, d.base, layer + 1, layout, d.view.as_ref(), arena, &mut names, staging, regions);
+        if done.contains(&layer) {
+            read.push(layer);
+        }
+    }
+    (read, names)
+}
+
+/// What one call of [`NativeImages::dense_apply`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// Dense images a change met.
+    pub images: u32,
+    /// Layers overwritten with zero bytes.
+    pub zeroed: u32,
+    /// Layers read again from the arena.
+    pub refilled: u32,
+}
+
+/// The copies one image's changes need, worked out before anything is recorded.
+struct Job {
+    base: u64,
+    image: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    zero: ZeroPlan,
+    zeroed: u32,
+    staging: Vec<u8>,
+    refill: Vec<Region>,
+    refilled: u32,
+    unread: BTreeSet<String>,
+    spans: Vec<(u64, u64)>,
+    area: (u32, u32),
+    /// A multisampled image: the layers to zero and the bytes of one layer's planes (`msaaimg::layer_bytes`); its copies are the kernel's.
+    ms: Option<MsJob>,
+}
+
+/// What a multisampled dense image needs of a call of [`NativeImages::dense_apply`]: the layers that are now wholly unmapped (zero planes) and the bytes of one
+/// layer's planes.
+struct MsJob {
+    zero_layers: Vec<u32>,
+    layer_bytes: u64,
+}
+
+/// The aspect a copy into an image of `format` and image aspects `aspect` writes: the depth plane of a depth image (a 32-bit float plane takes
+/// the buffer's bytes as the float, so zero bytes are 0.0; `fill` writes the creation's depth the same way), the stencil plane of a
+/// stencil-only image, the colour plane of any other. The stencil plane of a depth-stencil image keeps what it held.
+pub fn copy_aspect(format: vk::Format, aspect: vk::ImageAspectFlags) -> vk::ImageAspectFlags {
+    if old::is_depth(format) && aspect.contains(vk::ImageAspectFlags::DEPTH) {
+        vk::ImageAspectFlags::DEPTH
+    } else {
+        aspect
+    }
+}
+
+pub(super) fn copy_of(r: &Region, aspect: vk::ImageAspectFlags) -> vk::BufferImageCopy {
+    vk::BufferImageCopy::default()
+        .buffer_offset(r.buffer_offset)
+        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
+        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
+}
+
+impl NativeImages {
+    /// Records the notes and the record of a dense image just made: the fallback name once per image (`fill_lines`), and the non-resident spans
+    /// its layers match. Returns the record for the entry.
+    pub(in crate::gpu::native_frame::images) fn dense_record(&mut self, arena: &dyn Arena, p: &Plan, fallback: &'static str) -> Option<Dense> {
+        let layout = p.layout.as_ref().ok()?;
+        // The change feed follows the image (its layers are zeroed or read again by `dense_apply` from the same log): the generation is read before the
+        // spans are asked, so a change after it reaches the image at the feed's next poll.
+        let generation = super::feed::KernelLog.generation();
+        let spans = arena.non_resident_spans(GuestRange { base: p.base, len: layout.slice_size.saturating_mul(u64::from(p.layers)) });
+        self.fill_line(format!("{fallback}: surface {:#x} {:?} {}x{} lv{} x{} made dense, {} non-resident span(s) uploaded as zero bytes", p.base, p.format, p.width, p.height, p.levels, p.layers, spans.len()));
+        if let Some(lane) = &self.sparse.lane {
+            lane.with(|feed, _| feed.register_dense(p.base, generation));
+        }
+        Some(Dense::new(p, layout, fallback, spans))
+    }
+
+    /// The game mapped or unmapped inside the memory of dense images (`events`: the change log since the last call): each dense image a change
+    /// meets takes the layers it changed, wholly unmapped ones overwritten with zero bytes and the others read again from the arena
+    /// (`changes`). Nothing is recorded for an image no event meets or whose layers did not change. A layer that cannot be read again is named
+    /// as a hole of the image (the layer keeps what it held). Called by the feed with the events of one read of the change log.
+    pub(in crate::gpu::native_frame::images) fn dense_apply(&mut self, io: &mut Io<'_>, events: &[MapEvent]) -> Result<Applied, &'static str> {
+        let mut done = Applied::default();
+        if events.is_empty() {
+            return Ok(done);
+        }
+        // What each image needs, before anything is recorded (the store is borrowed here, recording takes it mutably).
+        let mut jobs: Vec<Job> = Vec::new();
+        for (base, e) in self.surfaces.iter() {
+            let Some(d) = &e.dense else { continue };
+            if !d.meets(events) {
+                continue;
+            }
+            let now = io.arena.non_resident_spans(d.range());
+            let ch = changes(d, &now);
+            done.images += 1;
+            let Ok(layout) = &e.layout else { continue };
+            let zero: Vec<u32> = ch.iter().filter(|c| c.1 == Action::Zero).map(|c| c.0).collect();
+            let again: Vec<u32> = ch.iter().filter(|c| c.1 == Action::Refill).map(|c| c.0).collect();
+            let (mut staging, mut regions) = (Vec::new(), Vec::new());
+            let aspect = copy_aspect(e.format, e.aspect);
+            // A multisampled image: the kernels move its bytes, or the image says why they cannot (no layer is written, the layers keep what they held).
+            if let Some(ms) = layout.msaa.as_deref() {
+                if let Some(why) = msaaimg::store_refusal(e) {
+                    let unread: BTreeSet<String> = std::iter::once(why.to_string()).collect();
+                    jobs.push(Job { base: *base, image: e.image, aspect, zero: ZeroPlan::default(), zeroed: 0, staging, refill: regions, refilled: 0, unread, spans: now, area: (e.width, e.height), ms: None });
+                    continue;
+                }
+                let (read, unread) = refill(io.arena, layout, d, &again, &mut staging, &mut regions);
+                let ms_job = MsJob { zero_layers: zero.clone(), layer_bytes: msaaimg::layer_bytes(ms) };
+                jobs.push(Job { base: *base, image: e.image, aspect, zero: ZeroPlan::default(), zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: Some(ms_job) });
+                continue;
+            }
+            let (read, unread) = refill(io.arena, layout, d, &again, &mut staging, &mut regions);
+            jobs.push(Job { base: *base, image: e.image, aspect, zero: zero_plan(layout, &d.mips, &zero), zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: None });
+        }
+        if jobs.is_empty() {
+            return Ok(done);
+        }
+        let c = ctx();
+        // One zero buffer for every layer zeroed by this call: the largest region's bytes, held to the frame's fence.
+        let zero_bytes = jobs.iter().map(|j| j.zero.bytes).max().unwrap_or(0);
+        let zero_buffer = if zero_bytes > 0 {
+            let (buffer, memory, ptr) = c.host_buffer(zero_bytes, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+                crate::warn!("native images: dense zero buffer {zero_bytes} bytes: {e}");
+                name::IMAGE_UPLOAD
+            })?;
+            // Host memory from the allocator holds anything: the zeros are written, not assumed.
+            unsafe { std::ptr::write_bytes(ptr, 0, zero_bytes as usize) };
+            self.hold(super::super::memstat::Kind::Upload, buffer, memory, zero_bytes);
+            Some(buffer)
+        } else {
+            None
+        };
+        // One zero buffer for the multisampled layers zeroed by this call (the planes of a layer read the same zeros), the kernel's: addressable storage.
+        let ms_zero_bytes = jobs.iter().filter_map(|j| j.ms.as_ref().filter(|m| !m.zero_layers.is_empty()).map(|m| m.layer_bytes)).max().unwrap_or(0);
+        let ms_zero = if ms_zero_bytes > 0 { Some(self.msaa_stage(&vec![0u8; ms_zero_bytes as usize])?) } else { None };
+        for j in jobs {
+            if let Some(m) = &j.ms {
+                let mut fills = ms_zero.map_or_else(Vec::new, |a| msaaimg::zero_fills_of(&m.zero_layers, a));
+                if !j.refill.is_empty() {
+                    let addr = self.msaa_stage(&j.staging)?;
+                    fills.extend(msaaimg::fills_of(&j.refill, addr));
+                }
+                self.msaa_store_layers(io, j.base, &fills)?;
+            } else {
+                if !j.zero.regions.is_empty() || !j.refill.is_empty() {
+                    io.rec.image_use(j.image, j.aspect, Use::TransferDst);
+                }
+                if let (Some(buffer), false) = (zero_buffer, j.zero.regions.is_empty()) {
+                    let copies: Vec<vk::BufferImageCopy> = j.zero.regions.iter().map(|r| copy_of(r, j.aspect)).collect();
+                    unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, j.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+                }
+                if !j.refill.is_empty() {
+                    let (buffer, memory, ptr) = c.host_buffer(j.staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+                        crate::warn!("native images: dense refill staging {} bytes: {e}", j.staging.len());
+                        name::IMAGE_UPLOAD
+                    })?;
+                    unsafe { std::ptr::copy_nonoverlapping(j.staging.as_ptr(), ptr, j.staging.len()) };
+                    self.hold(super::super::memstat::Kind::Upload, buffer, memory, j.staging.len() as u64);
+                    let copies: Vec<vk::BufferImageCopy> = j.refill.iter().map(|r| copy_of(r, j.aspect)).collect();
+                    unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, j.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+                }
+            }
+            for n in j.unread {
+                io.holes.hole(Hole { name: n, addr: j.base, at: None, area: Some(Area { surface: j.base, x: 0, y: 0, w: j.area.0, h: j.area.1 }), detail: None, span: None });
+            }
+            done.zeroed += j.zeroed;
+            done.refilled += j.refilled;
+            if let Some(d) = self.surfaces.get_mut(&j.base).and_then(|e| e.dense.as_mut()) {
+                d.spans = j.spans;
+            }
+        }
+        Ok(done)
+    }
+}

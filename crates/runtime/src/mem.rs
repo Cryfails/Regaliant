@@ -17,6 +17,7 @@
 
 use crate::gpu::native_observe as obs;
 use crate::gpu::native_observe::code::publication;
+pub mod kernel_fill;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use windows_sys::Win32::System::Memory::*;
@@ -186,13 +187,17 @@ fn unpark(va: u64, phys: u64, size: u64, prot: u32) {
             unsafe { VirtualProtect(a as _, (e - a) as usize, PAGE_READWRITE, &mut old) };
         }
     }
+    let mut copied: Vec<u64> = Vec::with_capacity(keys.len());
     for k in keys {
         if let Some(b) = g.remove(&k) {
             unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (va + (k - phys)) as *mut u8, PARK_PAGE as usize) };
             PARK_STATS[4].fetch_sub(PARK_PAGE, Relaxed);
             PARK_STATS[2].fetch_add(1, Relaxed);
+            copied.push(va + (k - phys));
         }
     }
+    // The pages the port copied into the new mapping: one event per run of adjacent ones.
+    kernel_fill::note_pages(&copied, PARK_PAGE);
     if !writable {
         for (a, e) in host_pieces(va, va + size) {
             unsafe { VirtualProtect(a as _, (e - a) as usize, win_prot(prot), &mut old) };
@@ -515,7 +520,7 @@ fn observe_memory_lifetime(op: u64, generation: u64, base: u64, bytes: u64, back
     obs::emit(obs::Tag::Lifetime, 0, [op, obs::U, generation, base, bytes, obs::U, backing, obs::U]);
 }
 
-/// Notes a mapping change of [start, end) (inside the MEM lock).
+/// Notes a mapping change of [start, end) (inside the MEM lock). Every change of the guest map reaches it (`mapsites` lists them).
 fn bump_gen(start: u64, end: u64) -> Option<u64> {
     let mut c = CHANGES.write();
     let generation = MAP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -525,6 +530,9 @@ fn bump_gen(start: u64, end: u64) -> Option<u64> {
     c.push_back((generation, start, end));
     crate::gpu::native_pass::mapping_changed(generation, start, end);
     drop(c);
+    // The held-copy table learns of the change from this call (`copyfresh::mapchange`): one insert, once per call. A split of one
+    // view with its contents kept (`split_at`, `section_split`) does not come here and raises nothing.
+    crate::gpu::native_frame::copyfresh::note_protection_change(start, end.saturating_sub(start));
     let observed = (obs::history(obs::group::RESOURCES)).then(|| {
         observe_memory_lifetime(publication::MAPPING_CHANGE, generation, start, end - start, obs::U);
         generation
@@ -1158,6 +1166,40 @@ pub fn gpu_visible_totals() -> (u64, u64, u64) {
         n += 1;
     }
     (direct, flexible, n)
+}
+
+/// The parts of [lo, hi) that are not mapped, as sorted, disjoint [start, end) runs: a byte is mapped when a mapping that is not Reserved
+/// and has a protection holds it (the test of `mapped`, `readable` and `mapped_span`; a Reserved or protection-less mapping holds no bytes
+/// the guest can use, so it counts as unmapped here too). Pure over the table.
+fn unmapped_runs_in(vmas: &BTreeMap<u64, Vma>, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    if lo >= hi {
+        return out;
+    }
+    // (The mapping holding `lo`, if any, then the ones that start inside the range: one ordered walk, no allocation but the output.)
+    let from = vmas.range(..=lo).next_back().filter(|(_, v)| lo < v.end()).map_or(lo, |(&k, _)| k);
+    let mut at = lo;
+    for (_, v) in vmas.range(from..hi) {
+        if v.kind == VmaKind::Reserved || v.prot == 0 {
+            continue;
+        }
+        if v.start > at {
+            out.push((at, v.start));
+        }
+        at = at.max(v.end().min(hi));
+    }
+    if at < hi {
+        out.push((at, hi));
+    }
+    out
+}
+
+/// The parts of [lo, hi) that are not mapped (`unmapped_runs_in`), under one `MEM` lock: what the sparse residency of a partially-resident
+/// texture reads as its non-resident pages (the unmapped pages of a PRT aperture, `ps5::PRT_APERTURES`). One lock take and one walk of the
+/// mappings the range meets; the caller asks for a texture's span, never the whole address space.
+pub fn unmapped_runs(lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let st = MEM.lock();
+    unmapped_runs_in(&st.vmas, lo, hi)
 }
 
 /// The mapped, readable mapping containing `a` as [start, end), if any.
@@ -2889,6 +2931,7 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
                 let p = unsafe { VirtualAlloc(a as _, (e - a) as usize, MEM_COMMIT, PAGE_READWRITE) };
                 if !p.is_null() {
                     unsafe { std::ptr::write_bytes(a as *mut u8, 0, (e - a) as usize) };
+                    crate::gpu::native_frame::wwprobe::note_port_write(a, e - a);
                 }
             }
         }
@@ -4071,7 +4114,7 @@ pub static KERNEL_IO: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::at
 /// sees a failed read (the 8-1 load of tour 20261015-151613 never ended).
 /// They are run again after the split (pages disarmed again), a few times,
 /// with what the range looked like logged.
-pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: bool, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+pub fn kernel_io<T: kernel_fill::GuestFill>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: bool, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     use std::sync::atomic::Ordering::Relaxed;
     // Mirror mode: no-access pages with GPU-written dwords first.
     crate::gpu::resident::release_range(base, len);
@@ -4083,10 +4126,8 @@ pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: 
             crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it begins (try {tries}, into guest {into_guest}): {} ({base:#x}+{len:#x})", what()));
         }
         let r = op();
-        if into_guest {
-            // The probe's ledger of what the port's own read code filled (off: one cached bool read).
-            crate::gpu::native_frame::wwprobe::note_port_write(base, len);
-        }
+        // What the port's own read code filled, exactly (`kernel_fill`): the held-copy table's port-write event.
+        kernel_fill::note(base, len, into_guest, &r);
         if let Some(p) = traced {
             crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it ended (try {tries}): {}", if r.is_ok() { "ok".to_string() } else { format!("{:?}", r.as_ref().err().and_then(|e| e.raw_os_error())) }));
         }
@@ -4223,6 +4264,19 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     }
     note_host_call(5, t0);
     if ok == 0 { Err(MemError::HostFailure(last_error())) } else { Ok(()) }
+}
+
+/// Runs `f` (which writes into the host pages of [addr, addr+size)) with those pages set to `writable`, then puts `back` on them and
+/// notes a mapping change of the range (`bump_gen`): the held-copy table (`copyfresh`) hears that the bytes under it were written, as
+/// for any other change of the guest map. The guest map's own protection word is not touched. Cost: two `host_protect` calls and one
+/// table event per call (a load-time replay of a saved run, once per non-writable run). The error names the step that failed.
+pub fn with_host_pages_writable<R>(addr: u64, size: u64, writable: u32, back: u32, f: impl FnOnce() -> R) -> Result<R, (&'static str, MemError)> {
+    host_protect(addr, size, writable).map_err(|e| ("host_protect writable", e))?;
+    let r = f();
+    let put_back = host_protect(addr, size, back).map_err(|e| ("host_protect back", e));
+    bump_gen(addr, addr.saturating_add(size));
+    put_back?;
+    Ok(r)
 }
 
 /// A recent unmap or protection removal (`note_unmap`): its guest range,
@@ -5044,6 +5098,9 @@ pub fn arena_cstr(s: &str) -> u64 {
 }
 
 #[cfg(test)]
+mod mapsites;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5134,6 +5191,32 @@ mod tests {
         assert_eq!((t(&st, 0x1000_0000), t(&st, 0x2000_0000), t(&st, 0x3000_0000)), (3, 5, 7), "a mapping starting before the range keeps the type at its start; others are untouched");
         st.dmem_set_type(0x4000, 0x8000, 4);
         assert_eq!(t(&st, 0x1000_0000), 4, "the mapping starting in the range follows the allocation");
+    }
+
+    /// `unmapped_runs_in`: gaps between mappings, a Reserved and a protection-less mapping count as unmapped, the range's own edges cut the
+    /// runs, adjacent mappings leave no run, and an empty or reversed range has none.
+    #[test]
+    fn unmapped_runs_are_the_gaps_a_reserved_and_a_protectionless_mapping_and_the_edges() {
+        let mut t: BTreeMap<u64, Vma> = BTreeMap::new();
+        let mut put = |start: u64, size: u64, kind: VmaKind, prot: u32| {
+            t.insert(start, vma_of(start, size, kind, prot, 0, 0, "t"));
+        };
+        put(0x1_0000, 0x1_0000, VmaKind::Flexible, 3); // 1_0000..2_0000 mapped
+        put(0x2_0000, 0x1_0000, VmaKind::Direct, 1); // adjacent: no run between
+        put(0x4_0000, 0x1_0000, VmaKind::Reserved, 3); // reserved: unmapped
+        put(0x5_0000, 0x1_0000, VmaKind::Flexible, 0); // no protection: unmapped
+        put(0x7_0000, 0x1_0000, VmaKind::Flexible, 3);
+        assert_eq!(unmapped_runs_in(&t, 0, 0x9_0000), vec![(0, 0x1_0000), (0x3_0000, 0x7_0000), (0x8_0000, 0x9_0000)]);
+        // cut to the range, from inside a mapping and ending inside one
+        assert_eq!(unmapped_runs_in(&t, 0x1_8000, 0x7_8000), vec![(0x3_0000, 0x7_0000)]);
+        assert_eq!(unmapped_runs_in(&t, 0x2_8000, 0x3_8000), vec![(0x3_0000, 0x3_8000)]);
+        // wholly mapped, wholly unmapped, empty, reversed
+        assert!(unmapped_runs_in(&t, 0x1_0000, 0x3_0000).is_empty());
+        assert_eq!(unmapped_runs_in(&t, 0x4_1000, 0x4_2000), vec![(0x4_1000, 0x4_2000)]);
+        assert!(unmapped_runs_in(&t, 0x1_0000, 0x1_0000).is_empty() && unmapped_runs_in(&t, 0x2_0000, 0x1_0000).is_empty());
+        assert_eq!(unmapped_runs_in(&BTreeMap::new(), 0x1000, 0x3000), vec![(0x1000, 0x3000)]);
+        // must change nothing: a range wholly inside one mapping has no run
+        assert!(unmapped_runs_in(&t, 0x1_2000, 0x1_4000).is_empty());
     }
 
     fn vma_of(start: u64, size: u64, kind: VmaKind, prot: u32, phys: u64, mtype: i32, name: &str) -> Vma {

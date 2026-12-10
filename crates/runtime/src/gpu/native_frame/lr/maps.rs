@@ -93,10 +93,8 @@ impl MapCall {
             return Ok(f());
         }
         let err = |what: &str, e: MemError| format!("{what} {:#x}+{:#x}: {e:?}", self.start, self.size);
-        crate::mem::host_protect(self.start, self.size, PROT_CPU_READ | PROT_CPU_WRITE).map_err(|e| err("host_protect writable", e))?;
-        let r = f();
-        crate::mem::host_protect(self.start, self.size, self.prot).map_err(|e| err("host_protect back", e))?;
-        Ok(r)
+        // Through the memory manager's own helper: it puts the protection back and tells the held-copy table the range was written.
+        crate::mem::with_host_pages_writable(self.start, self.size, PROT_CPU_READ | PROT_CPU_WRITE, self.prot, f).map_err(|(what, e)| err(what, e))
     }
 }
 

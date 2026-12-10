@@ -72,6 +72,8 @@ struct Device {
     depth_formats: Vec<vk::Format>,
     plain: Vec<[u32; 4]>,
     made: Vec<([u32; 4], bool, Option<(u16, bool)>)>,
+    /// The whole `SampleUses` of each `sampler_compare` call.
+    uses: Vec<SampleUses>,
 }
 
 impl ImageStore for Device {
@@ -90,6 +92,7 @@ impl ImageStore for Device {
     }
     fn sampler_compare(&mut self, s: &[u32; 4], compare: bool, uses: rs::SampleUses) -> Result<vk::Sampler, &'static str> {
         self.made.push((*s, compare, uses.border_dst_sel));
+        self.uses.push(uses);
         Ok(vk::Sampler::from_raw(200 + u64::from(compare)))
     }
     fn depth_compare_format(&mut self, format: vk::Format) -> bool {
@@ -123,7 +126,7 @@ fn every_depth_compare_func_of_the_s_number_becomes_its_vulkan_compare_op_and_re
         assert_eq!((ci.compare_enable, ci.compare_op), (vk::TRUE, *op), "func {func}");
         // The dispatch asks the image store for exactly that: the S# whole, the compare flag, no border mapping.
         let mut dev = Device::default();
-        let s = sampler_of(&mut dev, &words, true, None).unwrap();
+        let s = sampler_of(&mut dev, &words, true, SampleUses::default()).unwrap();
         assert_eq!(s, vk::Sampler::from_raw(201));
         assert_eq!(dev.made, vec![(words, true, None)], "func {func}");
         assert!(dev.plain.is_empty());
@@ -139,14 +142,14 @@ fn every_depth_compare_func_of_the_s_number_becomes_its_vulkan_compare_op_and_re
 fn a_plain_sampler_is_made_as_before_and_a_border_mapping_goes_through_unchanged() {
     let words = [0, 2048 << 12, 1 << 20, 0];
     let mut dev = Device::default();
-    assert_eq!(sampler_of(&mut dev, &words, false, None).unwrap(), vk::Sampler::from_raw(100));
+    assert_eq!(sampler_of(&mut dev, &words, false, SampleUses::default()).unwrap(), vk::Sampler::from_raw(100));
     assert_eq!((dev.plain.as_slice(), dev.made.len()), (&[words][..], 0));
     // A plain sampler under a border mapping: the store's used-sampler path, not the comparing one.
     let map = Some((0x4f1, true));
-    assert_eq!(sampler_of(&mut dev, &words, false, map).unwrap(), vk::Sampler::from_raw(200));
+    assert_eq!(sampler_of(&mut dev, &words, false, SampleUses { border_dst_sel: map, ..Default::default() }).unwrap(), vk::Sampler::from_raw(200));
     assert_eq!(dev.made, vec![(words, false, map)]);
     // The comparing form under the same mapping carries both.
-    sampler_of(&mut dev, &words, true, map).unwrap();
+    sampler_of(&mut dev, &words, true, SampleUses { border_dst_sel: map, ..Default::default() }).unwrap();
     assert_eq!(dev.made.last(), Some(&(words, true, map)));
 }
 
@@ -297,4 +300,167 @@ fn every_entry_of_an_image_table_read_with_a_comparing_sampler_is_checked() {
     assert_eq!(name_of(check_views(&[(0, 2)], &s, &[ok], &mut d32)), None);
     let bad = table(vec![(0, tsharp(9, 4), depth), (5, tsharp(9, 6), depth)]);
     assert_eq!(name_of(check_views(&[(0, 2)], &s, &[bad], &mut d32)), Some(dref::COMPARE_SAMPLER_SWIZZLE));
+}
+
+/// `sampler_of` hands the proof of a dispatch whole to the store, and only an S# with nothing to prove, no mapping and no comparison takes the
+/// plain path (the same sampler object as before).
+#[test]
+fn a_sampler_with_a_proof_goes_through_the_used_path_whole() {
+    let words = [0, 2048 << 12, (1 << 24) | (2 << 26) | (1 << 22) | (1 << 20), 0];
+    let mut dev = Device::default();
+    let proof = SampleUses { non_volume: true, perf_mod: Some(7), ..Default::default() };
+    assert_eq!(sampler_of(&mut dev, &words, false, proof).unwrap(), vk::Sampler::from_raw(200));
+    assert_eq!(dev.uses, vec![proof]);
+    assert!(dev.plain.is_empty());
+    assert_eq!(sampler_of(&mut dev, &words, false, SampleUses::default()).unwrap(), vk::Sampler::from_raw(100));
+    assert_eq!(dev.plain, vec![words]);
+}
+
+fn t_of(ty: u32, perf_mod: u32) -> [u32; 8] {
+    [0x1000 + ty, 0, 0, (ty << 28) | 4, 0, perf_mod << 20, 0, 0]
+}
+
+fn bare_surface() -> Surface {
+    Surface {
+        base: 0,
+        image: vk::Image::null(),
+        view: vk::ImageView::null(),
+        format: vk::Format::R8G8B8A8_UNORM,
+        extent: vk::Extent3D { width: 4, height: 4, depth: 1 },
+        aspect: vk::ImageAspectFlags::COLOR,
+        image_aspect: vk::ImageAspectFlags::COLOR,
+    }
+}
+
+fn mimg_dims(dims: &[u8]) -> tr::MimgFacts {
+    tr::MimgFacts { dims: dims.iter().copied().collect(), ..Default::default() }
+}
+
+/// A dispatch whose sampler is held per pair (`sampler_row_proof`): the bind row of the sampler, which the program never reads, takes the
+/// perf_mod of the first T# the CPU holds when its images differ (each pair row has the sampler of its own image, `perf_mod_of_use`); with one
+/// perf_mod, or an S# with no secondary bias, or a sampler not held per pair, the row is what `sampler_uses` found. `force_degamma` (S# word 0
+/// bit 20, RDNA2 ISA Table 46) is read only when every image resource of the S# is viewed as the sRGB twin (`srgb`), else it is
+/// `texture_force_degamma_mixed_uses`; an S# without the bit never is, whatever `srgb` holds (the must-change-nothing case).
+#[test]
+fn a_dispatch_gives_the_bind_row_of_a_paired_sampler_a_perf_mod_and_reads_force_degamma_under_the_srgb_views() {
+    let mut plan = Plan::default();
+    plan.inst_res.insert(0, (0, Some(5)));
+    plan.inst_res.insert(2, (1, Some(5)));
+    plan.inst_res.insert(4, (2, Some(5)));
+    let image = |res: usize, t: [u32; 8]| Bound::Image { res, binding: 0, surface: bare_surface(), written: false, words: t };
+    let table = |res: usize, ts: &[[u32; 8]]| Bound::Table {
+        res, binding: 0, spec: ResSpec::Buffer { format: 0, dst_sel: 0 },
+        entries: ts.iter().enumerate().map(|(k, t)| (k as u32, *t, bare_surface())).collect(), failed: Vec::new(), len: ts.len() as u32, classed: None, over: 0,
+    };
+    let (plain, sec) = ([0u32; 4], [0u32, 0, 1 << 14, 0]);
+    let set = [1u32 << 20, 0, 0, 0];
+    let mixed = vec![image(0, t_of(9, 7)), image(1, t_of(9, 5)), table(2, &[t_of(9, 3)])];
+    let base = SampleUses::default();
+    let proof = |bound: &[Bound], srgb: &[bool], words: [u32; 4], paired: bool| sampler_row_proof(&plan, bound, srgb, 5, words, paired, base);
+    // Images of perf_mod 7, 5 and 3: no one value (`sampler_uses` found none); a paired sampler's bind row takes the first, a fixed one stays none.
+    assert_eq!(proof(&mixed, &[], sec, true).unwrap().perf_mod, Some(7));
+    assert_eq!(proof(&mixed, &[], sec, false).unwrap().perf_mod, None);
+    // A value `sampler_uses` found is kept; no secondary bias gives none; no T# the CPU holds gives none.
+    let found = SampleUses { perf_mod: Some(2), ..Default::default() };
+    assert_eq!(sampler_row_proof(&plan, &mixed, &[], 5, sec, true, found).unwrap().perf_mod, Some(2));
+    assert_eq!(proof(&mixed, &[], plain, true).unwrap(), base);
+    assert_eq!(proof(&[], &[], sec, true).unwrap().perf_mod, None);
+    // A table's first entry is the first T# of a table image.
+    assert_eq!(sampler_row_proof(&plan, &[table(0, &[t_of(9, 4), t_of(9, 6)])], &[], 5, sec, true, base).unwrap().perf_mod, Some(4));
+    // force_degamma: every image resource of sampler 5 (0, 1 and 2) must be an sRGB view.
+    assert!(proof(&mixed, &[true, true, true], set, false).unwrap().degamma_view);
+    for srgb in [&[true, true, false][..], &[true, false, true], &[][..], &[false, false, false]] {
+        assert_eq!(proof(&mixed, srgb, set, false), Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED), "{srgb:?}");
+    }
+    // No instruction uses a sampler 6: nothing to view, refused.
+    assert_eq!(sampler_row_proof(&plan, &mixed, &[true, true, true], 6, set, false, base), Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED));
+    // No bit: unchanged whatever the views hold.
+    for srgb in [&[true, true, true][..], &[], &[false, true, false]] {
+        assert!(!proof(&mixed, srgb, plain, false).unwrap().degamma_view);
+    }
+}
+
+/// The `force_degamma` flags of a dispatch's image (`dispatch_degamma`): from the program's fetches of the image and the S# words every dword
+/// of which is a proven value; a sampler whose words are not known is not a force-degamma use.
+#[test]
+fn a_dispatch_flags_the_force_degamma_uses_of_an_image() {
+    use crate::gpu::native_frame::images::Fetch;
+    use rdna::analysis::{Prov, ResKind};
+    let mut plan = Plan::default();
+    let sampler = |dwords: Vec<Prov>| rdna::analysis::Resource {
+        kind: ResKind::Sampler, dwords, written: false, read: false, formatted: false, atomic: false, table: None, extent: None,
+        proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false,
+    };
+    // Resource 0 is no sampler; 1 holds the proven words of a force-degamma S#, 2 a clear one, 3 words that are not proven (a user dword).
+    let known = |w: u32| Prov::Const(w);
+    let mut image = sampler(vec![]);
+    image.kind = ResKind::Image;
+    plan.resources = vec![image, sampler(vec![known(1 << 20), known(0), known(0), known(0)]), sampler(vec![known(0); 4]), sampler(vec![Prov::User(2), known(0), known(0), known(0)])];
+    let word = |p: &Prov| match p {
+        Prov::Const(w) => Some(*w),
+        _ => None,
+    };
+    let f = |fetches: &[Fetch]| dispatch_degamma(Some(&fetches.to_vec()), &plan, word);
+    assert_eq!(f(&[Fetch::Sample(1)]), (true, false));
+    assert_eq!(f(&[Fetch::Sample(1), Fetch::SampleLz(2)]), (true, true));
+    assert_eq!(f(&[Fetch::Sample(2)]), (false, false));
+    assert_eq!(f(&[Fetch::Sample(1), Fetch::Whole]), (true, true));
+    assert_eq!(f(&[Fetch::Sample(3)]), (false, false), "a sampler whose words are not all known");
+    assert_eq!(f(&[Fetch::Sample(0)]), (false, false), "a resource that is no sampler");
+    assert_eq!(dispatch_degamma(None, &plan, word), (false, false));
+    // Words that are not proven values: not known, so not a force-degamma use.
+    assert_eq!(dispatch_degamma(Some(&vec![Fetch::Sample(1)]), &plan, |_| None), (false, false));
+}
+
+/// What a dispatch proves of the views one sampler samples (`sampler_uses`): none is a volume (T# type 10 or MIMG dim 2) -> `non_volume`;
+/// the perf_mod of the T#s, only when the S# has a secondary LOD bias; a table's entries all count; nothing known proves nothing. The
+/// must-change-nothing cases: a 3D T#, a 3D instruction, a T# the CPU does not hold, and no use at all prove nothing.
+#[test]
+fn a_dispatch_proves_non_volume_views_and_the_perf_mod_of_the_images_a_sampler_samples() {
+    // Instruction at pc 0 reads image 0 through sampler 5; pc 2 reads image 1 through sampler 5; pc 4 reads image 2 through sampler 6.
+    let mut plan = Plan::default();
+    plan.inst_res.insert(0, (0, Some(5)));
+    plan.inst_res.insert(2, (1, Some(5)));
+    plan.inst_res.insert(4, (2, Some(6)));
+    let image = |res: usize, t: [u32; 8]| Bound::Image { res, binding: 0, surface: bare_surface(), written: false, words: t };
+    let table = |res: usize, ts: &[[u32; 8]]| Bound::Table {
+        res,
+        binding: 0,
+        spec: ResSpec::Buffer { format: 0, dst_sel: 0 },
+        entries: ts.iter().enumerate().map(|(k, t)| (k as u32, *t, bare_surface())).collect(),
+        failed: Vec::new(),
+        len: ts.len() as u32,
+        classed: None,
+        over: 0,
+    };
+    let mimg: BTreeMap<usize, tr::MimgFacts> = [(0, mimg_dims(&[1])), (1, mimg_dims(&[1, 5])), (2, mimg_dims(&[2]))].into_iter().collect();
+    let plain = [0u32, 0, 0, 0];
+    let sec = [0u32, 0, 1 << 14, 0];
+    let bound = vec![image(0, t_of(9, 7)), image(1, t_of(9, 7)), image(2, t_of(9, 3))];
+    // Sampler 5: both images 2D, perf_mod 7 on both. Without a secondary bias the perf_mod is not asked for.
+    assert_eq!(sampler_uses(&plan, &mimg, &bound, 5, plain), SampleUses { non_volume: true, ..Default::default() });
+    assert_eq!(sampler_uses(&plan, &mimg, &bound, 5, sec), SampleUses { non_volume: true, perf_mod: Some(7), ..Default::default() });
+    // Sampler 6: its image has a 3D instruction (dim 2): not a proof, though the T# is 2D; the perf_mod is its own.
+    assert_eq!(sampler_uses(&plan, &mimg, &bound, 6, sec), SampleUses { non_volume: false, perf_mod: Some(3), ..Default::default() });
+    // A 3D T# (type 10) on one of the images: no proof.
+    let bound3 = vec![image(0, t_of(9, 7)), image(1, t_of(10, 7)), image(2, t_of(9, 3))];
+    assert!(!sampler_uses(&plan, &mimg, &bound3, 5, plain).non_volume);
+    // Two perf_mods: none known (a fixed layout holds one sampler object).
+    let mixed = vec![image(0, t_of(9, 7)), image(1, t_of(9, 5)), image(2, t_of(9, 3))];
+    assert_eq!(sampler_uses(&plan, &mimg, &mixed, 5, sec), SampleUses { non_volume: true, perf_mod: None, ..Default::default() });
+    // An image the CPU does not hold (not bound: a T# a shader wrote): no proof, no perf_mod.
+    let unbound = vec![image(0, t_of(9, 7))];
+    assert_eq!(sampler_uses(&plan, &mimg, &unbound, 5, sec), SampleUses::default());
+    // A sampler with no use at all proves nothing.
+    assert_eq!(sampler_uses(&plan, &mimg, &bound, 9, sec), SampleUses::default());
+    // An image table: every entry counts; an empty one proves nothing.
+    let mut tplan = Plan::default();
+    tplan.inst_res.insert(0, (0, Some(5)));
+    let tmimg: BTreeMap<usize, tr::MimgFacts> = [(0, mimg_dims(&[1]))].into_iter().collect();
+    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[t_of(9, 7), t_of(13, 7)])], 5, sec), SampleUses { non_volume: true, perf_mod: Some(7), ..Default::default() });
+    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[t_of(9, 7), t_of(10, 7)])], 5, sec).non_volume, false);
+    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[t_of(9, 7), t_of(9, 1)])], 5, sec).perf_mod, None);
+    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[])], 5, sec), SampleUses::default());
+    // An image whose instructions name no dimension proves nothing.
+    assert!(!sampler_uses(&tplan, &BTreeMap::new(), &[image(0, t_of(9, 7))], 5, plain).non_volume);
 }

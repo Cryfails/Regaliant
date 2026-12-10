@@ -299,7 +299,9 @@ fn exec_zero(st: &mut State) {
 /// known set (per-invocation translations only: not lockstep, not
 /// wave-mask mode, not lane votes). Empty where the program uses relative
 /// SGPR addressing or computed jumps.
-pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::HashSet<u32> {
+/// `entry_set`: this invocation's EXEC bit is set at the program's start (every invocation of an unpadded group is a work-item). A padded
+/// group's invocations past its threads start with it off (`Spec::lane_pad`), so for it the bit is not known at the start.
+pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends, entry_set: bool) -> crate::HashSet<u32> {
     let mut out = crate::HashSet::default();
     if code.is_empty() {
         return out;
@@ -317,7 +319,7 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
         }
     }
     let mut entry = [UNKNOWN; 128];
-    entry[OP_EXEC_LO as usize] = V { b0: Tri::O, rest: Tri::Z };
+    entry[OP_EXEC_LO as usize] = V { b0: if entry_set { Tri::O } else { Tri::U }, rest: Tri::Z };
     entry[OP_EXEC_HI as usize] = ZERO;
     let mut at: crate::HashMap<u32, State> = crate::HashMap::default();
     at.insert(code[0].pc, entry);
@@ -420,9 +422,36 @@ mod tests {
 
     fn known(words: &[u32]) -> Vec<u32> {
         let code = crate::decode_program(words).unwrap();
-        let mut v: Vec<u32> = known_active(&code, true, &Appends::default()).into_iter().collect();
+        let mut v: Vec<u32> = known_active(&code, true, &Appends::default(), true).into_iter().collect();
         v.sort();
         v
+    }
+
+    /// A padded group's invocation past the group's threads starts with its EXEC bit off (`Spec::lane_pad`): where the program does not set
+    /// EXEC, no instruction is known active (every write keeps the guard); the all-lanes idiom (`s_orn2_saveexec` with EXEC) is still known
+    /// after it, where EXEC is all ones whatever it was. An unpadded group is as it was.
+    #[test]
+    fn a_padded_group_does_not_know_its_entry_exec() {
+        let plain = [
+            0x7E0402F2, // 0x00 v_mov_b32 v2, 1.0
+            0x7E060280, // 0x04 v_mov_b32 v3, 0
+            0xBF810000, // 0x08 s_endpgm
+        ];
+        let code = crate::decode_program(&plain).unwrap();
+        let mut set: Vec<u32> = known_active(&code, true, &Appends::default(), true).into_iter().collect();
+        set.sort();
+        assert_eq!(set, vec![0x00, 0x04, 0x08]);
+        assert!(known_active(&code, true, &Appends::default(), false).is_empty());
+        let idiom = [
+            0x7E0402F2, // 0x00 v_mov_b32 v2, 1.0      (entry EXEC bit not known)
+            0xBE8A287E, // 0x04 s_orn2_saveexec_b64 s[10:11], exec
+            0x7E060280, // 0x08 v_mov_b32 v3, 0        (known: every lane)
+            0xBF810000, // 0x0c s_endpgm
+        ];
+        let code = crate::decode_program(&idiom).unwrap();
+        let mut set: Vec<u32> = known_active(&code, true, &Appends::default(), false).into_iter().collect();
+        set.sort();
+        assert_eq!(set, vec![0x08, 0x0c]);
     }
 
     /// A per-lane region (`s_and_saveexec` + `s_cbranch_execz`) and the

@@ -1877,7 +1877,11 @@ mod tests {
         let source = Sources::check(&depth).unwrap().sources.unwrap();
         let modes = execution_modes(source.fs.as_deref().unwrap());
         assert!(modes.contains(&ExecutionMode::DepthReplacing));
-        assert!(!modes.contains(&ExecutionMode::EarlyFragmentTests));
+        // The game's own DEPTH_BEFORE_SHADER (control bit 12) beside a depth export keeps the early tests (cgshdpsorderjoin); the export reaches no test.
+        assert!(modes.contains(&ExecutionMode::EarlyFragmentTests));
+        let (_, late) = import_fixture(&root.0, captured_ps(vec![0xf8000881, 0, 0xbf810000], 0x1, 0, true, 0), "unformed:registered_bytes");
+        let modes = execution_modes(Sources::check(&late).unwrap().sources.unwrap().fs.as_deref().unwrap());
+        assert!(modes.contains(&ExecutionMode::DepthReplacing) && !modes.contains(&ExecutionMode::EarlyFragmentTests), "no game bit: no early tests with a depth export");
 
         let (_, raw) = import_fixture(&root.0, captured_ps(vec![0xf800080f, 0, 0xbf810000], 0, 9, true, 0), "unformed:registered_bytes");
         assert_eq!(raw.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 9, class: rdna::translate::MRT_SPLIT });

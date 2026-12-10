@@ -730,6 +730,13 @@ mod tests {
         for w in [u32::from(m.max_reconv), m.nan_preserve, m.subgroup32.as_raw(), u32::from(m.compute_full32), m.float_controls] {
             fold(w);
         }
+        // (The early and late and the pixel interlock words follow the five, only where offered.)
+        if m.early_and_late {
+            fold(0x4541_4C54);
+        }
+        if m.pixel_interlock {
+            fold(0x5049_4C4B);
+        }
         if m.subgroup_default_not_32 {
             fold(1);
         }
@@ -960,8 +967,8 @@ mod tests {
                     h = h.wrapping_mul(0x0000_0100_0000_01b3);
                 }
             }
-            // (The digest of the modes without the LOD offer, which adds its own words only where a stage kind is offered the feedback.)
-            assert_eq!(Modes { lod: [false; 3], ..m }.digest_bits(), h);
+            // (The digest of the modes without the LOD offer, which adds its own words only where a stage kind is offered the feedback, and without the early and late and the pixel interlock offers, which add theirs only where offered.)
+            assert_eq!(Modes { lod: [false; 3], early_and_late: false, pixel_interlock: false, ..m }.digest_bits(), h);
         }
         let m = modes(&Offer::from_report(second_report()), &second_float());
         assert_eq!(subgroup_size_refusal_with(None, &staged(spirv::ExecutionModel::Fragment, Uses::Ballot)), None);

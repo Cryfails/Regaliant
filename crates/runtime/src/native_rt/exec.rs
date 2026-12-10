@@ -1758,6 +1758,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "arm" => &AB_ARM,
         "armcpu" => &AB_ARM_CPU,
         "slowexec" => &AB_SLOW_EXEC,
+        "slowflip" => &AB_SLOW_FLIP,
         "slowrec" => &AB_SLOW_REC,
         "slowwalk" => &AB_SLOW_WALK,
         "leanwalk" => &AB_LEAN_WALK,
@@ -1782,7 +1783,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "splitflat" => &AB_SPLIT_FLAT,
         "bytesfirst" => &AB_BYTES_FIRST,
         "satwaits" => &::native::exec::AB_SAT_WAITS,
-        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat)")),
+        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3631,6 +3632,10 @@ fn walk_slab() -> Option<crate::recslab::Scope> {
 pub static AB_SLOW_EXEC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static AB_SLOW_REC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static AB_SLOW_WALK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `native set slowflip 0|1` (a probe): the order side's flip op held `DS_NATIVE_SLOW_FLIP_US`
+/// (500) after its first wait for the lister, the lister then idle: how much of a ms at the
+/// flip op reaches the frame (~0.76 at the save's place, 2026-12-10, NATIVE-FINDINGS.md).
+pub static AB_SLOW_FLIP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// `native set leanwalk 0|1` (A/B; NATIVE-DESIGN.md 10 step 4 in the walk, the stage that sets
 /// the pace at window 2's spot: slowed by 2.32 ms a flip it cost the frame 1.75, sw2 -180835,
@@ -17481,6 +17486,14 @@ impl Run {
                 self.k.want.flips = self.flips;
                 // (The lister's counters for the reports, as it left them: NATIVE-DESIGN.md 10.)
                 self.lsnap = self.k.sync().stats.clone();
+                if AB_SLOW_FLIP.load(Ordering::Relaxed) == 1 {
+                    static US: OnceLock<u64> = OnceLock::new();
+                    let us = *US.get_or_init(|| std::env::var("DS_NATIVE_SLOW_FLIP_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500));
+                    let t = Tick::now();
+                    while t.elapsed() < Duration::from_micros(us) {
+                        std::hint::spin_loop();
+                    }
+                }
                 EXEC_FLIPS.store(self.flips, Ordering::Relaxed);
                 // (Each flip: the submissions the GPU finished since the last that took over 50 ms
                 // of its own time, logged with what they held: an arrival's flip took 0.8 s on the

@@ -7,6 +7,7 @@
 //! family's queue when the device has one, else to the main VkQueue. Several game queues share a VkQueue; their
 //! timelines stay separate. A VkQueue's lock is taken only around vkQueueSubmit2.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::{Backend, BackendError, CmdId, MAX_QUEUES, RING, SubmitItem, name};
 use crate::gpu::vk::{Ctx, try_ctx};
 use ash::vk::{self, Handle};
@@ -57,11 +58,11 @@ impl VkBackend {
         let mut pools: Vec<Vec<Mutex<Pool>>> = Vec::new();
         for (slot, s) in sems.iter_mut().enumerate() {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-            *s = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None) }.map_err(|e| setup(e, "timeline semaphore"))?;
+            *s = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(vk_lost("vkCreateSemaphore")) }.map_err(|e| setup(e, "timeline semaphore"))?;
             let family = Self::family(ctx, slot);
             let mut ring = Vec::new();
             for _ in 0..RING {
-                let pool = unsafe { ctx.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None) }.map_err(|e| setup(e, "command pool"))?;
+                let pool = unsafe { ctx.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None).map_err(vk_lost("vkCreateCommandPool")) }.map_err(|e| setup(e, "command pool"))?;
                 ring.push(Mutex::new(Pool { pool, bufs: Vec::new(), next: 0 }));
             }
             pools.push(ring);

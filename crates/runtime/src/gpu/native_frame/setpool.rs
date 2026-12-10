@@ -6,6 +6,7 @@
 //! The sets come from pools made on demand and reset together when the frame starts over: the earlier frame is complete, so
 //! every set it used is free again (`vkResetDescriptorPool`, one call per pool, nothing freed one by one).
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::compute::refusal;
 use ash::vk;
 
@@ -38,12 +39,12 @@ impl SetPool {
             if self.pool == self.pools.len() {
                 let sizes: Vec<vk::DescriptorPoolSize> = POOL_PER_SET.iter().map(|&(ty, n)| vk::DescriptorPoolSize { ty, descriptor_count: n * POOL_SETS }).collect();
                 let info = vk::DescriptorPoolCreateInfo::default().max_sets(POOL_SETS).pool_sizes(&sizes);
-                let pool = unsafe { c.device.create_descriptor_pool(&info, None) }.map_err(|_| refusal::DESCRIPTOR_SET_UNAVAILABLE)?;
+                let pool = unsafe { c.device.create_descriptor_pool(&info, None).map_err(vk_lost("vkCreateDescriptorPool")) }.map_err(|_| refusal::DESCRIPTOR_SET_UNAVAILABLE)?;
                 self.pools.push(pool);
                 self.given.push(0);
             }
             let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pools[self.pool]).set_layouts(&layouts);
-            match unsafe { c.device.allocate_descriptor_sets(&info) } {
+            match unsafe { c.device.allocate_descriptor_sets(&info).map_err(vk_lost("vkAllocateDescriptorSets")) } {
                 Ok(mut sets) => {
                     self.given[self.pool] += 1;
                     return sets.pop().ok_or(refusal::DESCRIPTOR_SET_UNAVAILABLE);
@@ -60,7 +61,7 @@ impl SetPool {
         let c = crate::gpu::vk::ctx();
         for (pool, given) in self.pools.iter().zip(self.given.iter_mut()) {
             if *given > 0 {
-                let _ = unsafe { c.device.reset_descriptor_pool(*pool, vk::DescriptorPoolResetFlags::empty()) };
+                let _ = unsafe { c.device.reset_descriptor_pool(*pool, vk::DescriptorPoolResetFlags::empty()).map_err(vk_lost("vkResetDescriptorPool")) };
                 *given = 0;
             }
         }

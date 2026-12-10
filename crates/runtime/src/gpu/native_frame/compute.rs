@@ -18,6 +18,8 @@
 //! registry (the game's own object registrations, in the HLE port) and the guest's memory through
 //! `Host`.
 
+#[cfg(feature = "loop-watchdog")]
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::effects::Host;
 use super::bindless::{Key, Purpose};
 use super::guest::{Addr, Guest, Val, Why, covered};
@@ -3662,7 +3664,7 @@ impl CsGpu for VkGpu {
         unsafe {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
             let info = vk::BufferCreateInfo::default().size(WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES).usage(usage);
-            let buffer = c.device.create_buffer(&info, None).map_err(|_| refusal::WATCHDOG_UNAVAILABLE)?;
+            let buffer = c.device.create_buffer(&info, None).map_err(vk_lost("vkCreateBuffer")).map_err(|_| refusal::WATCHDOG_UNAVAILABLE)?;
             let memory = match c.alloc_buffer_mem(c.device.get_buffer_memory_requirements(buffer), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
                 Ok(m) => m,
                 Err(_) => {
@@ -3670,7 +3672,7 @@ impl CsGpu for VkGpu {
                     return Err(refusal::WATCHDOG_UNAVAILABLE);
                 }
             };
-            if c.device.bind_buffer_memory(buffer, memory, 0).is_err() {
+            if c.device.bind_buffer_memory(buffer, memory, 0).map_err(vk_lost("vkBindBufferMemory")).is_err() {
                 c.device.destroy_buffer(buffer, None);
                 c.device.free_memory(memory, None);
                 return Err(refusal::WATCHDOG_UNAVAILABLE);

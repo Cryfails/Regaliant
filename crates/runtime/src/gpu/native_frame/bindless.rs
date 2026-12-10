@@ -32,6 +32,7 @@
 //! ever read through a descriptor in a layout it is not in (Vulkan: a descriptor's image layout must match the image's layout
 //! at the access).
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::vk::ctx;
 use ash::vk;
 use parking_lot::{Mutex, MutexGuard};
@@ -923,7 +924,7 @@ impl Table {
                 .create_descriptor_set_layout(
                     &vk::DescriptorSetLayoutCreateInfo::default().flags(TABLE_LAYOUT_FLAGS).bindings(&bindings).push_next(&mut bf),
                     None,
-                )
+                ).map_err(vk_lost("vkCreateDescriptorSetLayout"))
                 .map_err(|e| format!("{UNAVAILABLE}: vkCreateDescriptorSetLayout: {e}"))?;
             let sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: samplers as u32 },
@@ -934,12 +935,12 @@ impl Table {
             ];
             let pool = c
                 .device
-                .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND).max_sets(1).pool_sizes(&sizes), None)
+                .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND).max_sets(1).pool_sizes(&sizes), None).map_err(vk_lost("vkCreateDescriptorPool"))
                 .map_err(|e| format!("{UNAVAILABLE}: vkCreateDescriptorPool: {e}"))?;
             let layouts = [layout];
             let set = c
                 .device
-                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts))
+                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)).map_err(vk_lost("vkAllocateDescriptorSets"))
                 .map_err(|e| format!("{UNAVAILABLE}: vkAllocateDescriptorSets: {e}"))?[0];
             // Slot 0 of the sampler array: a plain sampler (a sampler has no null form).
             let sci = vk::SamplerCreateInfo::default()
@@ -951,7 +952,7 @@ impl Table {
                 .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                 .max_lod(0.25)
                 .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
-            let null_sampler = c.device.create_sampler(&sci, None).map_err(|e| format!("{UNAVAILABLE}: vkCreateSampler: {e}"))?;
+            let null_sampler = c.device.create_sampler(&sci, None).map_err(vk_lost("vkCreateSampler")).map_err(|e| format!("{UNAVAILABLE}: vkCreateSampler: {e}"))?;
             // The key table: device memory with an address, zeroed by the stream's first flush (no live entry); its shadow is the CPU's.
             let bytes = u64::from(KEY_CAP) * (KEY_ENTRY_DWORDS as u64) * 4;
             let (key_buffer, key_mem, key_addr) = c
@@ -1278,7 +1279,7 @@ impl Table {
         if c.maintenance5 {
             info = info.push_next(&mut view_usage);
         }
-        let view = unsafe { c.device.create_buffer_view(&info, None) }.map_err(|_| WRITE_FAILED)?;
+        let view = unsafe { c.device.create_buffer_view(&info, None).map_err(vk_lost("vkCreateBufferView")) }.map_err(|_| WRITE_FAILED)?;
         let index = match self.slots[binding as usize].alloc(frame) {
             Some(i) => i,
             None => {

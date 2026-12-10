@@ -12,6 +12,7 @@
 //! arena over the mapped blocks, and the colour conversions of a few formats (BC1, BC3, BC4, BC5 are decoded here
 //! to be looked at; the other block formats show as a flat tile).
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::{Dim, NativeImages, TextureSpec, texture_spec_with, unread_field};
 use crate::gpu::images as old;
 use crate::gpu::native_frame::census::map_frame;
@@ -314,9 +315,9 @@ impl Rec {
     fn new() -> Result<Rec, String> {
         let c = ctx();
         unsafe {
-            let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).map_err(|e| format!("command pool: {e}"))?;
-            let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| format!("command buffer: {e}"))?[0];
-            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("fence: {e}"))?;
+            let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).map_err(vk_lost("vkCreateCommandPool")).map_err(|e| format!("command pool: {e}"))?;
+            let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(vk_lost("vkAllocateCommandBuffers")).map_err(|e| format!("command buffer: {e}"))?[0];
+            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vk_lost("vkCreateFence")).map_err(|e| format!("fence: {e}"))?;
             let mut r = Rec { pool, cmd, fence, layouts: HashMap::new() };
             r.begin()?;
             Ok(r)
@@ -324,7 +325,7 @@ impl Rec {
     }
 
     fn begin(&mut self) -> Result<(), String> {
-        unsafe { ctx().device.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }.map_err(|e| format!("begin: {e}"))
+        unsafe { ctx().device.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer")) }.map_err(|e| format!("begin: {e}"))
     }
 
     /// Submits what is recorded, waits for it, and opens the buffer again.
@@ -333,13 +334,13 @@ impl Rec {
         unsafe {
             let to_host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
             c.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[to_host], &[], &[]);
-            c.device.end_command_buffer(self.cmd).map_err(|e| format!("end: {e}"))?;
-            c.device.reset_fences(&[self.fence]).map_err(|e| format!("reset fence: {e}"))?;
+            c.device.end_command_buffer(self.cmd).map_err(vk_lost("vkEndCommandBuffer")).map_err(|e| format!("end: {e}"))?;
+            c.device.reset_fences(&[self.fence]).map_err(vk_lost("vkResetFences")).map_err(|e| format!("reset fence: {e}"))?;
         }
         c.submit(self.cmd, &[], &[], self.fence)?;
         unsafe {
-            c.device.wait_for_fences(&[self.fence], true, 60_000_000_000).map_err(|e| format!("the fence did not signal in 60 s: {e}"))?;
-            c.device.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty()).map_err(|e| format!("reset pool: {e}"))?;
+            c.device.wait_for_fences(&[self.fence], true, 60_000_000_000).map_err(vk_lost("vkWaitForFences")).map_err(|e| format!("the fence did not signal in 60 s: {e}"))?;
+            c.device.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty()).map_err(vk_lost("vkResetCommandPool")).map_err(|e| format!("reset pool: {e}"))?;
         }
         self.begin()
     }

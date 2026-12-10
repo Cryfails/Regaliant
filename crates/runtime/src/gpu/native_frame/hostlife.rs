@@ -23,11 +23,22 @@
 //!   spine's `device::VkBackend`, whose every Vulkan result goes through `device::map`), and the recorder's own
 //!   `issue::barrier::Recorder::submit_wait` (the walk's submit and its fence wait), through `stop_when_lost`.
 //!
+//! * Every Vulkan call that returns a `VkResult` ends in the funnel of `lost` (`vk_lost` on a `Result`, `lost_code` on a raw code):
+//!   by the code, not the text, and for the native engine only (`lost` has the rules and the cost). `audit` is the source test that
+//!   lists every such call in the native and shared Vulkan paths and fails on one that does not report.
+//!
 //! The exit and the message go through an injected `Sink` so the rules are tested without a process exit.
 //! Cost: nothing per frame or per command (one atomic load in a free path, a set-once swap in a failure path).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+mod lost;
+pub use lost::{is_lost as is_lost_code, lost_code, vk_lost, vk_lost_pair};
+#[cfg(test)]
+mod audit;
+#[cfg(test)]
+mod lost_tests;
 
 /// The owner's cutover word (G231/G232) has been given: a player install selects the native reader by default.
 /// Until then `native_frame::selected` is as before (only `DS_NATIVE_FRAME=1`).

@@ -3,6 +3,7 @@
 //! compute kernel (`rdna::kernels::sharpen`: each pixel moved away from its neighbours' mean,
 //! within its 3x3 neighbourhood's range) into a second one, and that is blitted to the window.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use super::ctx;
 use ash::vk;
@@ -41,18 +42,18 @@ impl Sharpen {
         let d = &c.device;
         unsafe {
             let bindings = [0, 1].map(|b| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE));
-            let dsl = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(|e| format!("sharpen set layout: {e}"))?;
+            let dsl = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(vk_lost("vkCreateDescriptorSetLayout")).map_err(|e| format!("sharpen set layout: {e}"))?;
             let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 12 }];
             let dsls = [dsl];
-            let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None).map_err(|e| format!("sharpen layout: {e}"))?;
+            let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("sharpen layout: {e}"))?;
             let code = rdna::kernels::sharpen();
             let module = d.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Sharpen).map_err(|e| format!("sharpen module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
             let pipeline = d.work_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None, Site::Sharpen).map_err(|(_, e)| format!("sharpen pipeline: {e}"))?[0];
             d.destroy_shader_module(module, None);
             let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 2 }];
-            let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|e| format!("sharpen pool: {e}"))?;
-            let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&dsls)).map_err(|e| format!("sharpen set: {e}"))?[0];
+            let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(vk_lost("vkCreateDescriptorPool")).map_err(|e| format!("sharpen pool: {e}"))?;
+            let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&dsls)).map_err(vk_lost("vkAllocateDescriptorSets")).map_err(|e| format!("sharpen set: {e}"))?[0];
             Ok(Sharpen { dsl, layout, pipeline, pool, set, imgs: None })
         }
     }
@@ -69,7 +70,7 @@ impl Sharpen {
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::STORAGE);
-            let image = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
+            let image = c.device.create_image(&ici, None).map_err(vk_lost("vkCreateImage")).map_err(|e| e.to_string())?;
             let memory = match c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
                 Ok(m) => m,
                 Err(e) => {
@@ -77,11 +78,11 @@ impl Sharpen {
                     return Err(e);
                 }
             };
-            c.device.bind_image_memory(image, memory, 0).map_err(|e| e.to_string())?;
+            c.device.bind_image_memory(image, memory, 0).map_err(vk_lost("vkBindImageMemory")).map_err(|e| e.to_string())?;
             let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
             let view = c
                 .device
-                .create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(FORMAT).subresource_range(range), None)
+                .create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(FORMAT).subresource_range(range), None).map_err(vk_lost("vkCreateImageView"))
                 .map_err(|e| e.to_string())?;
             Ok(Img { image, memory, view })
         }

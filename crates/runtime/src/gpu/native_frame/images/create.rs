@@ -1,3 +1,4 @@
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
 
 impl NativeImages {
@@ -55,7 +56,7 @@ impl NativeImages {
             Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
             None => ci,
         };
-        let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
+        let image = unsafe { c.device.create_image(&ci, None).map_err(vk_lost("vkCreateImage")) }.map_err(|e| {
             crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
             name::IMAGE_CREATE
         })?;
@@ -67,7 +68,7 @@ impl NativeImages {
                 return Err(name::IMAGE_CREATE);
             }
         };
-        if let Err(e) = unsafe { c.device.bind_image_memory(image, memory, 0) } {
+        if let Err(e) = unsafe { c.device.bind_image_memory(image, memory, 0).map_err(vk_lost("vkBindImageMemory")) } {
             crate::warn!("native images: bind image memory: {e}");
             unsafe {
                 c.device.destroy_image(image, None);

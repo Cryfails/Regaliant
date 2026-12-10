@@ -7,6 +7,7 @@
 //! 2:1 it skips texels (a 3840x2160 frame in a 1280x720 window was point
 //! sampled: aliased HUD text and edges).
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::{ctx, window};
 use ash::vk;
 use parking_lot::Mutex;
@@ -118,7 +119,7 @@ fn present_waiter(rx: std::sync::mpsc::Receiver<(u64, u64, u64, std::time::Insta
                 break;
             }
             use ash::vk::Handle;
-            let r = unsafe { pw.wait_for_present(vk::SwapchainKHR::from_raw(sc), id, 20_000_000) };
+            let r = unsafe { pw.wait_for_present(vk::SwapchainKHR::from_raw(sc), id, 20_000_000).map_err(vk_lost("vkWaitForPresent")) };
             drop(g);
             match r {
                 Ok(()) => {
@@ -237,7 +238,7 @@ unsafe fn ensure_box(fences: &[vk::Fence], slot: usize, boxed: &mut Option<TextB
     }
     unsafe {
         let others: Vec<vk::Fence> = fences.iter().enumerate().filter(|&(i, _)| i != slot).map(|(_, &f)| f).collect();
-        c.device.wait_for_fences(&others, true, u64::MAX).ok();
+        c.device.wait_for_fences(&others, true, u64::MAX).map_err(vk_lost("vkWaitForFences")).ok();
         if let Some(old) = boxed.take() {
             old.destroy();
         }
@@ -250,12 +251,12 @@ unsafe fn ensure_box(fences: &[vk::Fence], slot: usize, boxed: &mut Option<TextB
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
-        let Ok(image) = c.device.create_image(&ici, None) else { return false };
+        let Ok(image) = c.device.create_image(&ici, None).map_err(vk_lost("vkCreateImage")) else { return false };
         let Ok(memory) = c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
             c.device.destroy_image(image, None);
             return false;
         };
-        if c.device.bind_image_memory(image, memory, 0).is_err() {
+        if c.device.bind_image_memory(image, memory, 0).map_err(vk_lost("vkBindImageMemory")).is_err() {
             c.device.destroy_image(image, None);
             c.device.free_memory(memory, None);
             return false;
@@ -551,8 +552,8 @@ pub enum Source {
 unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
     let c = ctx();
     unsafe {
-        let caps = c.surface_i.get_physical_device_surface_capabilities(c.pdev, p.surface).map_err(|e| format!("surface caps: {e}"))?;
-        let formats = c.surface_i.get_physical_device_surface_formats(c.pdev, p.surface).map_err(|e| format!("surface formats: {e}"))?;
+        let caps = c.surface_i.get_physical_device_surface_capabilities(c.pdev, p.surface).map_err(vk_lost("vkGetPhysicalDeviceSurfaceCapabilities")).map_err(|e| format!("surface caps: {e}"))?;
+        let formats = c.surface_i.get_physical_device_surface_formats(c.pdev, p.surface).map_err(vk_lost("vkGetPhysicalDeviceSurfaceFormats")).map_err(|e| format!("surface formats: {e}"))?;
         {
             // (Once: the formats and color spaces the display offers; HDR10's appear while
             // Windows' HDR is on for it.)
@@ -639,15 +640,15 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
                 sci = sci.push_next(&mut fse_win);
             }
         }
-        let sc = c.swapchain_d.create_swapchain(&sci, None).map_err(|e| format!("create swapchain: {e}"))?;
+        let sc = c.swapchain_d.create_swapchain(&sci, None).map_err(vk_lost("vkCreateSwapchain")).map_err(|e| format!("create swapchain: {e}"))?;
         if old != vk::SwapchainKHR::null() {
             // The old swapchain's images are only the presenter's: its frames done and the queue
             // idle under the queue's lock (a device-wide idle wait touches the queue while the
             // GPU threads submit to it).
-            c.device.wait_for_fences(&p.fences, true, u64::MAX).ok();
+            c.device.wait_for_fences(&p.fences, true, u64::MAX).map_err(vk_lost("vkWaitForFences")).ok();
             {
                 let q = c.queue.lock();
-                c.device.queue_wait_idle(*q).ok();
+                c.device.queue_wait_idle(*q).map_err(vk_lost("vkQueueWaitIdle")).ok();
             }
             // (No present wait on it meanwhile, and none after: `present_waiter`.)
             let _pw = PW_LOCK.lock();
@@ -677,15 +678,15 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
                 m.set_hdr_metadata(&[sc], &[md]);
             }
         }
-        p.images = c.swapchain_d.get_swapchain_images(sc).map_err(|e| format!("swapchain images: {e}"))?;
+        p.images = c.swapchain_d.get_swapchain_images(sc).map_err(vk_lost("vkGetSwapchainImages")).map_err(|e| format!("swapchain images: {e}"))?;
         p.format = fmt.format;
         p.extent = extent;
         for _ in 0..p.images.len() {
-            p.done.push(c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?);
+            p.done.push(c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(vk_lost("vkCreateSemaphore")).map_err(|e| e.to_string())?);
         }
         p.exclusive = None;
         if let (Some(f), Some(mon)) = (c.fse.as_ref(), exclusive) {
-            match f.acquire_full_screen_exclusive_mode(sc) {
+            match f.acquire_full_screen_exclusive_mode(sc).map_err(vk_lost("vkAcquireFullScreenExclusiveMode")) {
                 Ok(()) => p.exclusive = Some(mon),
                 Err(e) => crate::warn!("present: exclusive fullscreen not acquired ({e}): shown as borderless"),
             }
@@ -752,14 +753,14 @@ unsafe fn hidden_make() -> Result<Hidden, String> {
     let (hwnd, hinstance) = window::create_hidden()?;
     unsafe {
         let sci = vk::Win32SurfaceCreateInfoKHR::default().hinstance(hinstance).hwnd(hwnd);
-        let surface = c.win32_i.create_win32_surface(&sci, None).map_err(|e| format!("create surface: {e}"))?;
-        if !c.surface_i.get_physical_device_surface_support(c.pdev, c.queue_family, surface).unwrap_or(false) {
+        let surface = c.win32_i.create_win32_surface(&sci, None).map_err(vk_lost("vkCreateWin32Surface")).map_err(|e| format!("create surface: {e}"))?;
+        if !c.surface_i.get_physical_device_surface_support(c.pdev, c.queue_family, surface).map_err(vk_lost("vkGetPhysicalDeviceSurfaceSupport")).unwrap_or(false) {
             return Err("queue family cannot present".into());
         }
-        let caps = c.surface_i.get_physical_device_surface_capabilities(c.pdev, surface).map_err(|e| format!("surface caps: {e}"))?;
-        let formats = c.surface_i.get_physical_device_surface_formats(c.pdev, surface).map_err(|e| format!("surface formats: {e}"))?;
+        let caps = c.surface_i.get_physical_device_surface_capabilities(c.pdev, surface).map_err(vk_lost("vkGetPhysicalDeviceSurfaceCapabilities")).map_err(|e| format!("surface caps: {e}"))?;
+        let formats = c.surface_i.get_physical_device_surface_formats(c.pdev, surface).map_err(vk_lost("vkGetPhysicalDeviceSurfaceFormats")).map_err(|e| format!("surface formats: {e}"))?;
         let fmt = formats.first().copied().ok_or("no surface format")?;
-        let modes = c.surface_i.get_physical_device_surface_present_modes(c.pdev, surface).unwrap_or_default();
+        let modes = c.surface_i.get_physical_device_surface_present_modes(c.pdev, surface).map_err(vk_lost("vkGetPhysicalDeviceSurfacePresentModes")).unwrap_or_default();
         // (Never held back by a display's refresh: the flips have their own clock.)
         let mode = [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX].into_iter().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);
         let extent = if caps.current_extent.width == u32::MAX || caps.current_extent.width == 0 { vk::Extent2D { width: 64, height: 64 } } else { caps.current_extent };
@@ -777,18 +778,18 @@ unsafe fn hidden_make() -> Result<Hidden, String> {
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
             .present_mode(mode)
             .clipped(true);
-        let swapchain = c.swapchain_d.create_swapchain(&sci, None).map_err(|e| format!("create swapchain: {e}"))?;
-        let images = c.swapchain_d.get_swapchain_images(swapchain).map_err(|e| format!("swapchain images: {e}"))?;
+        let swapchain = c.swapchain_d.create_swapchain(&sci, None).map_err(vk_lost("vkCreateSwapchain")).map_err(|e| format!("create swapchain: {e}"))?;
+        let images = c.swapchain_d.get_swapchain_images(swapchain).map_err(vk_lost("vkGetSwapchainImages")).map_err(|e| format!("swapchain images: {e}"))?;
         let pool = c
             .device
-            .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
+            .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(vk_lost("vkCreateCommandPool"))
             .map_err(|e| e.to_string())?;
-        let cmds = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(FRAMES as u32)).map_err(|e| e.to_string())?;
-        let sem = || c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string());
+        let cmds = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(FRAMES as u32)).map_err(vk_lost("vkAllocateCommandBuffers")).map_err(|e| e.to_string())?;
+        let sem = || c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(vk_lost("vkCreateSemaphore")).map_err(|e| e.to_string());
         let mut h = Hidden { swapchain, cmds, fences: Vec::new(), acquired: Vec::new(), done: Vec::new(), images, frame: 0, pending: None, last: None, presented: 0, skipped: 0, held: 0, waited: 0 };
         for _ in 0..FRAMES {
-            h.fences.push(c.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(|e| e.to_string())?);
-            h.acquired.push(c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?);
+            h.fences.push(c.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(vk_lost("vkCreateFence")).map_err(|e| e.to_string())?);
+            h.acquired.push(c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vk_lost("vkCreateFence")).map_err(|e| e.to_string())?);
         }
         // (A present's semaphore per image, as the window's presenter has them: an image
         // comes back only after its present let go of the semaphore.)
@@ -876,11 +877,11 @@ fn hidden_present_once() {
             Some(p) => p,
             None => {
                 let f = h.frame % FRAMES;
-                if c.device.get_fence_status(h.fences[f]) != Ok(true) {
+                if c.device.get_fence_status(h.fences[f]).map_err(vk_lost("vkGetFenceStatus")) != Ok(true) {
                     h.skipped += 1;
                     return;
                 }
-                match c.swapchain_d.acquire_next_image(h.swapchain, 0, vk::Semaphore::null(), h.acquired[f]) {
+                match c.swapchain_d.acquire_next_image(h.swapchain, 0, vk::Semaphore::null(), h.acquired[f]).map_err(vk_lost("vkAcquireNextImage")) {
                     Ok((i, _)) => {
                         h.pending = Some((i, f));
                         (i, f)
@@ -892,16 +893,16 @@ fn hidden_present_once() {
                 }
             }
         };
-        if c.device.get_fence_status(h.acquired[f]) != Ok(true) {
+        if c.device.get_fence_status(h.acquired[f]).map_err(vk_lost("vkGetFenceStatus")) != Ok(true) {
             h.waited += 1;
             return;
         }
         h.pending = None;
         h.frame += 1;
         let cmd = h.cmds[f];
-        c.device.reset_fences(&[h.fences[f], h.acquired[f]]).ok();
-        c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
-        c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+        c.device.reset_fences(&[h.fences[f], h.acquired[f]]).map_err(vk_lost("vkResetFences")).ok();
+        c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(vk_lost("vkResetCommandBuffer")).ok();
+        c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer")).ok();
         let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
         let to_present = vk::ImageMemoryBarrier::default()
             .image(h.images[idx as usize])
@@ -911,7 +912,7 @@ fn hidden_present_once() {
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .subresource_range(range);
         c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &[to_present]);
-        c.device.end_command_buffer(cmd).ok();
+        c.device.end_command_buffer(cmd).map_err(vk_lost("vkEndCommandBuffer")).ok();
         // (No wait: the image's fence said it is free.)
         let signal = [h.done[idx as usize]];
         let cmds = [cmd];
@@ -920,7 +921,7 @@ fn hidden_present_once() {
         let idxs = [idx];
         let pi = vk::PresentInfoKHR::default().wait_semaphores(&signal).swapchains(&scs).image_indices(&idxs);
         let q = pq.lock();
-        if c.device.queue_submit(*q, &[si], h.fences[f]).is_ok() {
+        if c.device.queue_submit(*q, &[si], h.fences[f]).map_err(vk_lost("vkQueueSubmit")).is_ok() {
             // (Through Streamline's present once DLSS runs, as a window's: it needs to see every
             // frame's present, `upscale::note_sl_present`.)
             match crate::gpu::upscale::present_hook() {
@@ -929,7 +930,7 @@ fn hidden_present_once() {
                     crate::gpu::upscale::note_sl_present();
                 }
                 None => {
-                    let _ = c.swapchain_d.queue_present(*q, &pi);
+                    let _ = c.swapchain_d.queue_present(*q, &pi).map_err(vk_lost("vkQueuePresent"));
                 }
             }
             h.presented += 1;
@@ -954,18 +955,18 @@ pub fn init(title: &str) -> Result<(), String> {
     let c = ctx();
     unsafe {
         let sci = vk::Win32SurfaceCreateInfoKHR::default().hinstance(w.hinstance).hwnd(w.hwnd);
-        let surface = c.win32_i.create_win32_surface(&sci, None).map_err(|e| format!("create surface: {e}"))?;
-        let supported = c.surface_i.get_physical_device_surface_support(c.pdev, c.queue_family, surface).unwrap_or(false);
+        let surface = c.win32_i.create_win32_surface(&sci, None).map_err(vk_lost("vkCreateWin32Surface")).map_err(|e| format!("create surface: {e}"))?;
+        let supported = c.surface_i.get_physical_device_surface_support(c.pdev, c.queue_family, surface).map_err(vk_lost("vkGetPhysicalDeviceSurfaceSupport")).unwrap_or(false);
         if !supported {
             return Err("queue family cannot present".into());
         }
         let pool = c
             .device
-            .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
+            .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(vk_lost("vkCreateCommandPool"))
             .map_err(|e| e.to_string())?;
         let cmds = c
             .device
-            .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(FRAMES as u32))
+            .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(FRAMES as u32)).map_err(vk_lost("vkAllocateCommandBuffers"))
             .map_err(|e| e.to_string())?;
         let mut p = Presenter {
             surface,
@@ -975,8 +976,8 @@ pub fn init(title: &str) -> Result<(), String> {
             extent: vk::Extent2D::default(),
             pool,
             cmds,
-            fences: (0..FRAMES).map(|_| c.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).unwrap()).collect(),
-            acquire: (0..FRAMES).map(|_| c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap()).collect(),
+            fences: (0..FRAMES).map(|_| c.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(vk_lost("vkCreateFence")).unwrap()).collect(),
+            acquire: (0..FRAMES).map(|_| c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(vk_lost("vkCreateSemaphore")).unwrap()).collect(),
             done: Vec::new(),
             frame: 0,
             staging: None,
@@ -1057,12 +1058,12 @@ pub fn present(src: Source) -> bool {
         }
         let f = p.frame % FRAMES;
         p.frame += 1;
-        c.device.wait_for_fences(&[p.fences[f]], true, u64::MAX).ok();
+        c.device.wait_for_fences(&[p.fences[f]], true, u64::MAX).map_err(vk_lost("vkWaitForFences")).ok();
         if let Some(w) = p.watch.as_mut() {
             w.collect(f);
         }
         let timed = TIMED.load(std::sync::atomic::Ordering::Relaxed).then(std::time::Instant::now);
-        let acquired = c.swapchain_d.acquire_next_image(p.swapchain, u64::MAX, p.acquire[f], vk::Fence::null());
+        let acquired = c.swapchain_d.acquire_next_image(p.swapchain, u64::MAX, p.acquire[f], vk::Fence::null()).map_err(vk_lost("vkAcquireNextImage"));
         note_time(0, timed);
         let (idx, _) = match acquired {
             Ok(r) => r,
@@ -1075,10 +1076,10 @@ pub fn present(src: Source) -> bool {
                 return false;
             }
         };
-        c.device.reset_fences(&[p.fences[f]]).ok();
+        c.device.reset_fences(&[p.fences[f]]).map_err(vk_lost("vkResetFences")).ok();
         let cmd = p.cmds[f];
-        c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
-        c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+        c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(vk_lost("vkResetCommandBuffer")).ok();
+        c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer")).ok();
         let dst = p.images[idx as usize];
         barrier(c, cmd, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         let (src_img, src_format, src_layout, sw, sh) = match src {
@@ -1093,7 +1094,7 @@ pub fn present(src: Source) -> bool {
                 Ok(img) => (img, vk::Format::B8G8R8A8_SRGB, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, width, height),
                 Err(e) => {
                     crate::error!("present upload: {e}");
-                    c.device.end_command_buffer(cmd).ok();
+                    c.device.end_command_buffer(cmd).map_err(vk_lost("vkEndCommandBuffer")).ok();
                     return false;
                 }
             },
@@ -1143,7 +1144,7 @@ pub fn present(src: Source) -> bool {
             let fences: Vec<vk::Fence> = p.fences.iter().enumerate().filter(|&(i, _)| i != f).map(|(_, &x)| x).collect();
             if let Some(s) = p.sharpen.as_mut() {
                 match s.ensure(rw, rh, || {
-                    c.device.wait_for_fences(&fences, true, u64::MAX).ok();
+                    c.device.wait_for_fences(&fences, true, u64::MAX).map_err(vk_lost("vkWaitForFences")).ok();
                 }) {
                     Ok((a, b, fresh)) => {
                         s.begin(cmd, fresh);
@@ -1217,14 +1218,14 @@ pub fn present(src: Source) -> bool {
             barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR);
             None
         };
-        c.device.end_command_buffer(cmd).ok();
+        c.device.end_command_buffer(cmd).map_err(vk_lost("vkEndCommandBuffer")).ok();
         let done = p.done[idx as usize];
         if let Err(e) = c.submit(cmd, &[(p.acquire[f], vk::PipelineStageFlags::TRANSFER)], &[done], p.fences[f]) {
             crate::error!("{e}");
             return false;
         }
         if let Some((buf, mem, ptr, w, h)) = shot {
-            c.device.wait_for_fences(&[p.fences[f]], true, 5_000_000_000).ok();
+            c.device.wait_for_fences(&[p.fences[f]], true, 5_000_000_000).map_err(vk_lost("vkWaitForFences")).ok();
             let raw = std::slice::from_raw_parts(ptr, (w * h * 4) as usize).to_vec();
             if let Some(rgba) = crate::gpu::images::to_rgba8(p.format, &raw) {
                 if let Some(dir) = crate::run_dir() {
@@ -1265,7 +1266,7 @@ pub fn present(src: Source) -> bool {
                     e => Err(e),
                 }
             }
-            None => c.swapchain_d.queue_present(*q, &pi),
+            None => c.swapchain_d.queue_present(*q, &pi).map_err(vk_lost("vkQueuePresent")),
         };
         drop(q);
         note_time(1, timed);
@@ -1375,7 +1376,7 @@ unsafe fn half_image(p: &mut Presenter, current: usize, level: usize, format: vk
     }
     unsafe {
         let others: Vec<vk::Fence> = p.fences.iter().enumerate().filter(|&(i, _)| i != current).map(|(_, &f)| f).collect();
-        c.device.wait_for_fences(&others, true, u64::MAX).ok();
+        c.device.wait_for_fences(&others, true, u64::MAX).map_err(vk_lost("vkWaitForFences")).ok();
         for old in p.halves.drain(level..) {
             c.device.destroy_image(old.image, None);
             c.device.free_memory(old.memory, None);
@@ -1389,7 +1390,7 @@ unsafe fn half_image(p: &mut Presenter, current: usize, level: usize, format: vk
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
-        let image = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
+        let image = c.device.create_image(&ici, None).map_err(vk_lost("vkCreateImage")).map_err(|e| e.to_string())?;
         let memory = match c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
             Ok(m) => m,
             Err(e) => {
@@ -1397,7 +1398,7 @@ unsafe fn half_image(p: &mut Presenter, current: usize, level: usize, format: vk
                 return Err(e);
             }
         };
-        c.device.bind_image_memory(image, memory, 0).map_err(|e| e.to_string())?;
+        c.device.bind_image_memory(image, memory, 0).map_err(vk_lost("vkBindImageMemory")).map_err(|e| e.to_string())?;
         p.halves.push(Half { image, memory, format, width: w, height: h });
         Ok(image)
     }
@@ -1421,9 +1422,9 @@ unsafe fn upload_pixels(p: &mut Presenter, cmd: vk::CommandBuffer, data: &[u8], 
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
-            let img = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
+            let img = c.device.create_image(&ici, None).map_err(vk_lost("vkCreateImage")).map_err(|e| e.to_string())?;
             let mem = c.alloc(c.device.get_image_memory_requirements(img), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-            c.device.bind_image_memory(img, mem, 0).map_err(|e| e.to_string())?;
+            c.device.bind_image_memory(img, mem, 0).map_err(vk_lost("vkBindImageMemory")).map_err(|e| e.to_string())?;
             p.upload = Some((img, mem, w, h));
         }
         let (sb, _, sp, _) = p.staging.unwrap();

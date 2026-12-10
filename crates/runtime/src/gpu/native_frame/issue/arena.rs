@@ -17,6 +17,7 @@
 //! (`desc_gpu_written_load`). A native command that stands on such a word never reads it on the CPU: the descriptor resolver
 //! kernel follows the chain on the device, through the device run table (`GpuArena::device_runs`, `resolve.rs`).
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::super::compute::{GuestRange, refusal};
 use super::super::file_host::{BLOCK_BYTES, FileHost};
 use super::super::savefmt::{CpuVer, SavedTexels};
@@ -1537,13 +1538,13 @@ fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save, 
                     // it once per staging chunk) must come from a pool created with RESET_COMMAND_BUFFER.
                     .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                 None,
-            )
+            ).map_err(vk_lost("vkCreateCommandPool"))
             .map_err(|e| format!("upload command pool: {e}"))?;
         let cmd = c
             .device
-            .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
+            .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(vk_lost("vkAllocateCommandBuffers"))
             .map_err(|e| format!("upload command buffer: {e}"))?[0];
-        let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("upload fence: {e}"))?;
+        let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vk_lost("vkCreateFence")).map_err(|e| format!("upload fence: {e}"))?;
         let result = (|| -> Result<(), String> {
             let mut i = 0usize;
             while i < distinct.len() {
@@ -1607,10 +1608,10 @@ fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save, 
                 if regions.is_empty() {
                     continue;
                 }
-                c.device.reset_fences(&[fence]).map_err(|e| format!("upload fence: {e}"))?;
-                c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("upload reset: {e}"))?;
+                c.device.reset_fences(&[fence]).map_err(vk_lost("vkResetFences")).map_err(|e| format!("upload fence: {e}"))?;
+                c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(vk_lost("vkResetCommandBuffer")).map_err(|e| format!("upload reset: {e}"))?;
                 c.device
-                    .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                    .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer"))
                     .map_err(|e| format!("upload begin: {e}"))?;
                 let mut k = 0usize;
                 while k < regions.len() {
@@ -1622,9 +1623,9 @@ fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save, 
                     }
                     c.device.cmd_copy_buffer(cmd, staging, runs[run].buffer, &copies);
                 }
-                c.device.end_command_buffer(cmd).map_err(|e| format!("upload end: {e}"))?;
+                c.device.end_command_buffer(cmd).map_err(vk_lost("vkEndCommandBuffer")).map_err(|e| format!("upload end: {e}"))?;
                 c.submit(cmd, &[], &[], fence)?;
-                c.device.wait_for_fences(&[fence], true, 60_000_000_000).map_err(|e| format!("the arena upload did not finish in 60 s: {e}"))?;
+                c.device.wait_for_fences(&[fence], true, 60_000_000_000).map_err(vk_lost("vkWaitForFences")).map_err(|e| format!("the arena upload did not finish in 60 s: {e}"))?;
             }
             Ok(())
         })();

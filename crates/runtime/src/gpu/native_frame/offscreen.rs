@@ -11,6 +11,7 @@
 //! values the display shows, so the conversion to the PNG is the format's own channel scaling and nothing else. Any
 //! other word is not proven here: the transfer is the hole `display_transfer`, not a guess.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::issue::barrier::VkRecorder;
 use super::issue::seam::Area;
 use crate::gpu::vk::ctx;
@@ -116,7 +117,7 @@ pub fn pattern_picture(rec: &mut VkRecorder, width: u32, height: u32, layout: Di
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
-        let image = c.device.create_image(&ici, None).map_err(|e| format!("create display image {width}x{height}: {e}"))?;
+        let image = c.device.create_image(&ici, None).map_err(vk_lost("vkCreateImage")).map_err(|e| format!("create display image {width}x{height}: {e}"))?;
         let memory = match c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
             Ok(m) => m,
             Err(e) => {
@@ -128,7 +129,7 @@ pub fn pattern_picture(rec: &mut VkRecorder, width: u32, height: u32, layout: Di
             c.device.destroy_image(image, None);
             c.device.free_memory(memory, None);
         };
-        if let Err(e) = c.device.bind_image_memory(image, memory, 0) {
+        if let Err(e) = c.device.bind_image_memory(image, memory, 0).map_err(vk_lost("vkBindImageMemory")) {
             free(image, memory);
             return Err(format!("bind display image: {e}"));
         }

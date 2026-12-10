@@ -27,7 +27,8 @@
 
 use super::*;
 use crate::gpu::native_frame::draw::{compare_view_type, refusal as draw_refusal};
-use crate::gpu::native_pass::rres_sampler::SampleUses;
+use crate::gpu::native_pass::rres_sampler;
+pub(super) use crate::gpu::native_pass::rres_sampler::SampleUses;
 use std::collections::HashMap;
 
 /// The lowering's name of the comparing binding of a sampler (`recipe::dispatch_slots`).
@@ -102,12 +103,55 @@ pub(super) fn sampler_rows(slots: &ComputeSlots, res: usize) -> Vec<Row> {
     slots.res.iter().filter(|s| s.res as usize == res).map(|s| Row { binding: s.binding, compare: is_compare_row(s) }).collect()
 }
 
-/// The sampler of an S# in its plain or comparing form, under the border mapping its image's view needs (`images::border_map`). The
+/// Whether the decode of the S# `words` reads what a dispatch proves of its images (`rres_sampler::reads_uses`: a z filter apart from the xy
+/// request, a secondary LOD bias). Cost: a few word tests.
+pub(super) fn reads_uses(words: [u32; 4]) -> bool {
+    rres_sampler::reads_uses(words)
+}
+
+/// What a dispatch proves of the views the sampler resource `res` samples, for the decode of its S# (`SampleUses`; only the two
+/// fields the decode reads of them, `non_volume` and `perf_mod`; the border mapping is the caller's). Every use of the sampler is an image
+/// resource whose T#s the CPU holds (a bound image, or the entries of a bound table), none is a volume (T# type 10) and none of the image's
+/// instructions names the 3D dimension (the MIMG dim of `analysed.mimg`, 2 is 3D): the same proof `draw.rs` `StageIo::uses_of` makes. The
+/// perf_mod is asked only when the S# has a secondary LOD bias (`lod_bias_sec_raw`). Cost: a pass over the program's sample instructions
+/// and the bound images once per dispatch, and only for an S# that `rres_sampler::reads_uses`.
+pub(super) fn sampler_uses(plan: &Plan, mimg: &BTreeMap<usize, tr::MimgFacts>, bound: &[Bound], res: usize, words: [u32; 4]) -> SampleUses {
+    let mut imgs: Vec<usize> = plan.inst_res.values().filter(|(_, smp)| *smp == Some(res)).map(|(img, _)| *img).collect();
+    imgs.sort_unstable();
+    imgs.dedup();
+    // The T#s of an image resource (None: a T# the CPU does not hold).
+    let ts_of = |img: usize| -> Vec<Option<[u32; 8]>> {
+        bound
+            .iter()
+            .find_map(|b| match b {
+                Bound::Image { res: r, words, .. } | Bound::Mips { res: r, words, .. } if *r == img => Some(vec![Some(*words)]),
+                Bound::Table { res: r, entries, .. } if *r == img => Some(entries.iter().map(|(_, t, _)| Some(*t)).collect()),
+                _ => None,
+            })
+            .unwrap_or_else(|| vec![None])
+    };
+    let non_volume = !imgs.is_empty()
+        && imgs.iter().all(|&img| {
+            let dims_ok = mimg.get(&img).is_some_and(|m| !m.dims.is_empty() && !m.dims.contains(&2));
+            let ts = ts_of(img);
+            dims_ok && !ts.is_empty() && ts.iter().all(|t| t.is_some_and(|t| (t[3] >> 28) != 10))
+        });
+    let perf_mod = if rres_sampler::lod_bias_sec_raw(words) != 0 {
+        let all: Vec<Option<[u32; 8]>> = imgs.iter().flat_map(|&img| ts_of(img)).collect();
+        rres_sampler::common_perf_mod(all.iter().map(|t| t.as_ref()))
+    } else {
+        None
+    };
+    SampleUses { non_volume, perf_mod, ..Default::default() }
+}
+
+/// The sampler of an S# in its plain or comparing form, under what the dispatch proved of its uses (`SampleUses`: the border mapping its
+/// image's view needs, `images::border_map`; the non-volume proof and the perf_mod of the views, `sampler_uses`). The
 /// plain form with no mapping is `ImageStore::sampler`, as the lane always made it; the comparing form is made with `compareEnable` and the
 /// S# DEPTH_COMPARE_FUNC (Table 46) as the `compareOp`.
-pub(super) fn sampler_of(images: &mut dyn ImageStore, words: &[u32; 4], compare: bool, map: Option<(u16, bool)>) -> Result<vk::Sampler, &'static str> {
-    if compare || map.is_some() {
-        images.sampler_compare(words, compare, SampleUses { border_dst_sel: map, ..Default::default() })
+pub(super) fn sampler_of(images: &mut dyn ImageStore, words: &[u32; 4], compare: bool, uses: SampleUses) -> Result<vk::Sampler, &'static str> {
+    if compare || uses != SampleUses::default() {
+        images.sampler_compare(words, compare, uses)
     } else {
         images.sampler(words)
     }

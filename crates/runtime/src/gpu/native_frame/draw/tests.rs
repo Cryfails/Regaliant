@@ -1180,6 +1180,38 @@ fn sampler_uses_prove_non_volume_when_every_use_is() {
     assert!(!table_io(&[None, None]).uses_of(1, false, true).unwrap().non_volume);
 }
 
+/// `perf_mod` (the scale of the S# secondary LOD bias, RDNA2 ISA Table 46 "lod bias sec ... scaled by T#.perf_modulation"; T# word 5 bits
+/// 22:20): asked of the resolved T#s only when the S# has a secondary bias; one value across every image of the sampler, else none; no
+/// use or an unresolved image gives none. A sampler without a secondary bias keeps `perf_mod` None whatever its images hold, so its memo
+/// entry is the one it always had (the must-change-nothing case).
+#[test]
+fn sampler_uses_carry_the_perf_mod_only_when_the_sampler_has_a_secondary_bias() {
+    let t = |k: u32| Tsharp::decode(&[0x1000, 0, 0, 9 << 28, 0, k << 20, 0, 0]);
+    let with_table = |sampler: [u32; 4], ks: &[Option<u32>]| {
+        let mut s = io(0xbb, vec![], vec![Resolved::ImageTable(ks.iter().map(|k| k.map(t)).collect()), Resolved::Sampler(sampler)]);
+        s.sample_uses = vec![(0, 1, true, 1)];
+        s
+    };
+    let (sec, none) = ([2u32, 0, 1 << 14, 0], [2u32, 0, 0, 0]);
+    let pm = |s: &StageIo| s.uses_of(1, false, true).unwrap().perf_mod;
+    assert_eq!(pm(&with_table(sec, &[Some(7)])), Some(7));
+    assert_eq!(pm(&with_table(sec, &[Some(0), None, Some(0)])), Some(0));
+    assert_eq!(pm(&with_table(sec, &[Some(7), Some(6)])), None);
+    assert_eq!(pm(&with_table(sec, &[None])), None);
+    // A single image resource: its own T#.
+    let mut one = io(0xbb, vec![], vec![Resolved::Image(t(5)), Resolved::Sampler(sec)]);
+    one.sample_uses = vec![(0, 1, true, 1)];
+    assert_eq!(pm(&one), Some(5));
+    // No use of the sampler: nothing known.
+    one.sample_uses = vec![];
+    assert_eq!(pm(&one), None);
+    // The same images under an S# without a secondary bias: None, and the rest of the uses are what they were.
+    assert_eq!(pm(&with_table(none, &[Some(7)])), None);
+    assert_eq!(pm(&with_table(none, &[Some(7), Some(6)])), None);
+    let u = with_table(none, &[Some(7)]).uses_of(1, false, true).unwrap();
+    assert!(u.non_volume && u.plain_2d_only == false);
+}
+
 /// One image (res 0) whose T# has `dst_sel` and one sampler (res 1) of this border type (S# word 3, bits 30 and 31), one plain sample.
 fn border_io(dst_sel: u32, border: u32) -> StageIo {
     let t = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, (9 << 28) | dst_sel, 0, 0, 0, 0]));

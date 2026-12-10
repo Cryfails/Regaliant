@@ -78,6 +78,8 @@ enum Made {
 struct CmpStore {
     depth_formats: Vec<vk::Format>,
     made: Vec<Made>,
+    /// The whole `SampleUses` of each `sampler_compare` call, in order.
+    uses: Vec<rs::SampleUses>,
     /// The T# of each image read and whether the program compares through it (`ImageUses::compared`).
     reads: Vec<([u32; 8], bool)>,
 }
@@ -149,6 +151,7 @@ impl ImageStore for CmpStore {
         Ok(self.make(Made::Plain(*s)))
     }
     fn sampler_compare(&mut self, s: &[u32; 4], compare: bool, uses: rs::SampleUses) -> Result<vk::Sampler, &'static str> {
+        self.uses.push(uses);
         Ok(self.make(Made::Compare(*s, compare, uses.border_dst_sel)))
     }
     fn depth_compare_format(&mut self, format: vk::Format) -> bool {
@@ -521,6 +524,36 @@ fn a_plain_sampling_dispatch_with_fixed_slots_binds_the_same_descriptors_as_befo
         assert_eq!(st.made, vec![Made::Plain(words)]);
         assert_eq!(pushed_samplers(&t, &st), vec![(rows.smp[0].0, Made::Plain(words), None)]);
         assert_eq!(st.reads, vec![(tsharp(0), false)]);
+    }
+}
+
+/// A z filter that is not the xy request, or a secondary LOD bias, makes the decode read what the dispatch proves of its images
+/// (`rres_sampler::reads_uses`): the sampler is made after every image is bound, through the used-sampler path, with the proof that no view is
+/// a volume (the z filter is then inert, `sampler_z_filter_inert`; without it `sampler_z_filter_as_xy`: the same sampler) and the perf_mod
+/// of the T#; an S# that reads neither is made as before (the test above). In both layouts, one sampler object per row.
+#[test]
+fn a_z_filter_apart_from_the_xy_request_or_a_secondary_bias_is_made_after_the_images_with_their_proof() {
+    // Linear xy and mip filters; z 1 (point) is not the xy request.
+    let z = [0, 2048 << 12, (2 << 26) | (1 << 24) | (1 << 22) | (1 << 20), 0];
+    // The same filters with a secondary LOD bias of +1.0 (16 sixteenths), no z filter.
+    let sec = [0, 2048 << 12, (2 << 26) | (16 << 14) | (1 << 22) | (1 << 20), 0];
+    for bindless in [false, true] {
+        let prog = build(&[(0, false)]);
+        for (words, perf_mod_of_t, want) in [(z, 0u32, None), (sec, 5, Some(5u8)), (sec, 0, Some(0)), (z, 7, None)] {
+            let (mut t, r) = setup(&prog, bindless, words);
+            let mut tt = tsharp(0);
+            tt[5] = perf_mod_of_t << 20;
+            put(&mut t.arena.bytes, DESC, &tt);
+            let mut st = CmpStore::device();
+            assert_eq!(go(&mut t, &mut st, prog.p, &r, None), Verdict::Done, "bindless {bindless}: {:?}", t.holes.0);
+            // One call, through the used path with the proof; the plain `sampler` of the store was not asked.
+            assert_eq!(st.uses, vec![rs::SampleUses { non_volume: true, perf_mod: want, ..Default::default() }], "bindless {bindless}");
+            assert!(st.plain_handles().is_empty(), "bindless {bindless}");
+            if !bindless {
+                let rows = rows(&prog, false);
+                assert_eq!(pushed_samplers(&t, &st), vec![(rows.smp[0].0, Made::Compare(words, false, None), None)]);
+            }
+        }
     }
 }
 

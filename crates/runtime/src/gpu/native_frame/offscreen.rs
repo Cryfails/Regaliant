@@ -10,6 +10,7 @@
 //! transfer decides whether the values are shown as they are, encoded by the output pass (a linear word: [`display_rgba8_with`]) or
 //! carried to an HDR colour space. A word outside the twelve is drawn by its image's own format and counted, not refused.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::images::SharedPlacer;
 use super::issue::barrier::VkRecorder;
 use super::issue::seam::Area;
@@ -186,7 +187,7 @@ pub fn pattern_picture(rec: &mut VkRecorder, width: u32, height: u32, layout: Di
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
-        let image = c.device.create_image(&ici, None).map_err(|e| format!("create display image {width}x{height}: {e}"))?;
+        let image = c.device.create_image(&ici, None).map_err(vk_lost("vkCreateImage")).map_err(|e| format!("create display image {width}x{height}: {e}"))?;
         // Device-local memory from the shared placer (a range of a block, or an allocation of its own where the device requires
         // one). The range goes back with the image; the block stays for the next picture and goes with the store's blocks
         // (`NativeImages::drop` frees every block no image is in).
@@ -202,7 +203,7 @@ pub fn pattern_picture(rec: &mut VkRecorder, width: u32, height: u32, layout: Di
             c.device.destroy_image(image, None);
             placer.release_on(c, image);
         };
-        if let Err(e) = c.device.bind_image_memory(image, placed.memory, placed.offset) {
+        if let Err(e) = c.device.bind_image_memory(image, placed.memory, placed.offset).map_err(vk_lost("vkBindImageMemory")) {
             free(image);
             return Err(format!("bind display image: {e}"));
         }

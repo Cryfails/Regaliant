@@ -1,3 +1,4 @@
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
 
 impl NativeImages {
@@ -28,7 +29,7 @@ impl NativeImages {
             None => ci,
         };
         let ci = if srgb_pair.is_some() { ci.push_next(&mut format_list) } else { ci };
-        let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
+        let image = unsafe { c.device.create_image(&ci, None).map_err(vk_lost("vkCreateImage")) }.map_err(|e| {
             crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", spec.format, spec.extent.width, spec.extent.height, spec.mip_levels, spec.array_layers);
             failure_name(CreateStage::Image)
         })?;

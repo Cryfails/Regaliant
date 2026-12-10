@@ -26,6 +26,7 @@
 //! `display_transfer` (a format not in `DisplayLayout`, a size that differs, or a word the live present cannot carry: named by the field, `display_transfer:<field>`, as
 //! `offscreen/display_word.rs` has it; a word outside the twelve public ones is not a refusal: it is drawn by the image's own format and counted `display_word_unlisted`), `present_ring_failed` (the images could not be made, or the sizes changed too often), `present_no_command_buffer`.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::effects::FlipInfo;
 use super::issue::seam::{Recorder, Surface, Use};
 use super::live_draw::RenderLeaf;
@@ -154,7 +155,7 @@ impl PresentOps for VkPresentOps {
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
             // (The ring lives as long as the process, as the engine's other long-lived images do not: no handle to free it with is kept.)
-            let image = unsafe { c.device.create_image(&ici, None) }.map_err(|e| format!("create present image {w}x{h}: {e}"))?;
+            let image = unsafe { c.device.create_image(&ici, None).map_err(vk_lost("vkCreateImage")) }.map_err(|e| format!("create present image {w}x{h}: {e}"))?;
             // Device-local memory from the shared image placer (a range of a block, or an allocation of its own where the device requires one).
             if let Err(e) = super::images::SharedPlacer::default().bind_on(c, image) {
                 unsafe { c.device.destroy_image(image, None) };

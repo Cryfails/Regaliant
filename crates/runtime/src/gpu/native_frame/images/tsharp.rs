@@ -1,3 +1,4 @@
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
 
 // The row pitch of a linear (SW_MODE 0) 2D T# (a file beside this one; declared here so no other file takes a `mod` line).
@@ -809,7 +810,7 @@ impl NativeImages {
         } else {
             ci
         };
-        let sampler = unsafe { c.device.create_sampler(&ci, None) }.map_err(|e| {
+        let sampler = unsafe { c.device.create_sampler(&ci, None).map_err(vk_lost("vkCreateSampler")) }.map_err(|e| {
             crate::warn!("native images: vkCreateSampler: {e}");
             name::IMAGE_CREATE
         })?;
@@ -841,7 +842,7 @@ impl NativeImages {
                 .flags(vk::ImageCreateFlags::MUTABLE_FORMAT | if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
                 .push_next(&mut list);
             let mut out = vk::ImageFormatProperties2::default();
-            unsafe { c.instance.get_physical_device_image_format_properties2(c.pdev, &info, &mut out) }
+            unsafe { c.instance.get_physical_device_image_format_properties2(c.pdev, &info, &mut out).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties2")) }
                 .ok()
                 .map(|_| (out.image_format_properties.max_extent.width.min(out.image_format_properties.max_extent.height), out.image_format_properties.max_array_layers, out.image_format_properties.max_mip_levels))
         });
@@ -881,7 +882,7 @@ impl NativeImages {
         // level index of the image (the T# MIN_LOD's space too, `view_min_lod`), so the T# value goes in with no BASE_LEVEL shift.
         let mut min_lod = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(key.min_lod as f32 / 256.0);
         let ci = if key.min_lod != 0 { ci.push_next(&mut min_lod) } else { ci };
-        let v = unsafe { ctx().device.create_image_view(&ci, None) }.map_err(|er| {
+        let v = unsafe { ctx().device.create_image_view(&ci, None).map_err(vk_lost("vkCreateImageView")) }.map_err(|er| {
             crate::warn!("native images: vkCreateImageView {key:?}: {er}");
             name::IMAGE_CREATE
         })?;

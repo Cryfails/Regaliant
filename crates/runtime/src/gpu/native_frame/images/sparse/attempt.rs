@@ -47,6 +47,7 @@ use super::units::{self, LevelGeom, LevelMask};
 use super::{Part, Residency, SparseId};
 use crate::gpu::native_frame::compute::GuestRange;
 use crate::gpu::native_frame::detile::{NativeLayout, SurfaceDesc};
+use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::images::{Io, NativeImages, Plan, ctx, is_compressed, layout_format, name};
 use ash::vk;
 
@@ -180,7 +181,7 @@ impl NativeImages {
             Some(f) => sci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
             None => sci,
         };
-        let image = match unsafe { c.device.create_image(&sci, None) } {
+        let image = match unsafe { c.device.create_image(&sci, None).map_err(vk_lost("vkCreateImage")) } {
             Ok(i) => i,
             Err(e) => {
                 crate::warn!("native images: sparse vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);

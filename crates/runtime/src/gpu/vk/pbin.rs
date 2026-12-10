@@ -19,6 +19,7 @@
 //! (`gpu::pcache`) and uses the binaries only when the current create info's key is the stored
 //! one; a different key means that one pipeline compiles and its binaries are captured again.
 
+use crate::gpu::native_frame::hostlife::lost_code;
 use ash::vk;
 use std::ffi::{CStr, c_void};
 
@@ -327,13 +328,13 @@ impl Fns {
     /// pipeline whose captured data is released after).
     fn binaries_of(&self, ci: &CreateInfo, release: Option<vk::Pipeline>, known: &dyn Fn(&[u8]) -> bool) -> Result<Vec<(Vec<u8>, Vec<u8>)>, vk::Result> {
         let mut hi = HandlesInfo { s_type: ST_HANDLES_INFO, p_next: std::ptr::null(), count: 0, p_binaries: std::ptr::null_mut() };
-        let r = unsafe { (self.create)(self.device, ci, std::ptr::null(), &mut hi) };
+        let r = lost_code(unsafe { (self.create)(self.device, ci, std::ptr::null(), &mut hi) }, "vkCreatePipelineBinariesKHR");
         let out = if r != vk::Result::SUCCESS || hi.count == 0 {
             Err(if r == vk::Result::SUCCESS { vk::Result::INCOMPLETE } else { r })
         } else {
             let mut handles = vec![0 as Binary; hi.count as usize];
             hi.p_binaries = handles.as_mut_ptr();
-            let r = unsafe { (self.create)(self.device, ci, std::ptr::null(), &mut hi) };
+            let r = lost_code(unsafe { (self.create)(self.device, ci, std::ptr::null(), &mut hi) }, "vkCreatePipelineBinariesKHR");
             let mut got = Vec::with_capacity(handles.len());
             let mut err = (r != vk::Result::SUCCESS).then_some(r);
             for &h in &handles {
@@ -344,7 +345,7 @@ impl Fns {
                 let di = DataInfo { s_type: ST_DATA_INFO, p_next: std::ptr::null_mut(), binary: h };
                 let mut k = Key::new();
                 let mut size = 0usize;
-                let r = unsafe { (self.data)(self.device, &di, &mut k, &mut size, std::ptr::null_mut()) };
+                let r = lost_code(unsafe { (self.data)(self.device, &di, &mut k, &mut size, std::ptr::null_mut()) }, "vkGetPipelineBinaryDataKHR");
                 if r != vk::Result::SUCCESS {
                     err = Some(r);
                     continue;
@@ -354,7 +355,7 @@ impl Fns {
                     continue;
                 }
                 let mut buf = vec![0u8; size];
-                let r = unsafe { (self.data)(self.device, &di, &mut k, &mut size, buf.as_mut_ptr() as *mut c_void) };
+                let r = lost_code(unsafe { (self.data)(self.device, &di, &mut k, &mut size, buf.as_mut_ptr() as *mut c_void) }, "vkGetPipelineBinaryDataKHR");
                 if r != vk::Result::SUCCESS {
                     err = Some(r);
                     continue;
@@ -372,7 +373,7 @@ impl Fns {
         };
         if let Some(pipeline) = release {
             let ri = ReleaseInfo { s_type: ST_RELEASE_INFO, p_next: std::ptr::null_mut(), pipeline };
-            let _ = unsafe { (self.release)(self.device, &ri, std::ptr::null()) };
+            let _ = lost_code(unsafe { (self.release)(self.device, &ri, std::ptr::null()) }, "vkReleaseCapturedPipelineDataKHR");
         }
         out
     }
@@ -425,7 +426,7 @@ impl Fns {
         let ci = CreateInfo { s_type: ST_CREATE_INFO, p_next: std::ptr::null(), p_keys_and_data: &kd, pipeline: vk::Pipeline::null(), p_pipeline_create_info: std::ptr::null() };
         let mut handles = vec![0 as Binary; stored.len()];
         let mut hi = HandlesInfo { s_type: ST_HANDLES_INFO, p_next: std::ptr::null(), count: handles.len() as u32, p_binaries: handles.as_mut_ptr() };
-        let r = unsafe { (self.create)(self.device, &ci, std::ptr::null(), &mut hi) };
+        let r = lost_code(unsafe { (self.create)(self.device, &ci, std::ptr::null(), &mut hi) }, "vkCreatePipelineBinariesKHR");
         if r != vk::Result::SUCCESS || handles.iter().any(|&h| h == 0) {
             for &h in handles.iter().filter(|&&h| h != 0) {
                 unsafe { (self.destroy)(self.device, h, std::ptr::null()) };

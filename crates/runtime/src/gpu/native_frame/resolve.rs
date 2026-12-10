@@ -27,6 +27,7 @@
 //! written while the command buffer is still being recorded are seen by a dispatch recorded earlier in it; `vkCmdDispatchIndirect`
 //! reads its group counts from the buffer when the dispatch executes (the buffer needs `INDIRECT_BUFFER` usage).
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::issue::arena::{DevRun, DeviceRuns};
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use crate::gpu::vk::ctx;
@@ -494,7 +495,7 @@ fn pipe() -> Result<&'static Pipe, &'static str> {
         }
         unsafe {
             let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::RESOLVE_PC_DWORDS }];
-            let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(|e| format!("desc resolve layout: {e}"))?;
+            let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("desc resolve layout: {e}"))?;
             let code = rdna::kernels::desc_resolve();
             let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("desc resolve module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");

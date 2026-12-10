@@ -19,6 +19,7 @@
 //! Patterns within 90 flips after a `press r3` control and 30 after a `stick` control (camera
 //! snaps and turn starts) are ignored (`guard`). Without the variable nothing of this runs.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::present::imgmem::ImgMem;
 use ash::vk;
 use std::collections::VecDeque;
@@ -218,7 +219,7 @@ impl Watch {
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
-            let image = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
+            let image = c.device.create_image(&ici, None).map_err(vk_lost("vkCreateImage")).map_err(|e| e.to_string())?;
             let mem = match ImgMem::bind(c, image) {
                 Ok(m) => m,
                 Err(e) => {
@@ -239,15 +240,15 @@ impl Watch {
             let spike = SPIKE.load(Relaxed);
             let (ring_w, ring_h, ring_n, read_n) = if spike { (SPK_W, SPK_H, SPK_RING, SPK_MAX_FRAMES) } else { (RW, RH, RING, 3) };
             if SAVE.load(Relaxed) || spike {
-                let p = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| e.to_string())?;
-                let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(p).command_buffer_count(1)).map_err(|e| e.to_string())?[0];
-                let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
+                let p = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(vk_lost("vkCreateCommandPool")).map_err(|e| e.to_string())?;
+                let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(p).command_buffer_count(1)).map_err(vk_lost("vkAllocateCommandBuffers")).map_err(|e| e.to_string())?[0];
+                let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vk_lost("vkCreateFence")).map_err(|e| e.to_string())?;
                 pool = Some(p);
                 one_shot = Some((cmd, fence));
                 ring_buf = Some(c.host_buffer(read_n as u64 * (ring_w * ring_h * 4) as u64, vk::BufferUsageFlags::TRANSFER_DST)?);
                 for _ in 0..ring_n {
                     let ici = ici.extent(vk::Extent3D { width: ring_w, height: ring_h, depth: 1 });
-                    let img = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
+                    let img = c.device.create_image(&ici, None).map_err(vk_lost("vkCreateImage")).map_err(|e| e.to_string())?;
                     let mem = match ImgMem::bind(c, img) {
                         Ok(m) => m,
                         Err(e) => {
@@ -410,10 +411,10 @@ impl Watch {
         let (w, h) = (self.ring_w, self.ring_h);
         let bytes = (w * h * 4) as u64;
         unsafe {
-            if c.device.reset_fences(&[fence]).is_err() || c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).is_err() {
+            if c.device.reset_fences(&[fence]).map_err(vk_lost("vkResetFences")).is_err() || c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(vk_lost("vkResetCommandBuffer")).is_err() {
                 return None;
             }
-            c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+            c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer")).ok();
             let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
             for (n, (img, _)) in found.iter().enumerate() {
                 let copy = vk::BufferImageCopy::default().buffer_offset(n as u64 * bytes).image_subresource(layers).image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
@@ -421,8 +422,8 @@ impl Watch {
             }
             let host = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
             c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[host], &[], &[]);
-            c.device.end_command_buffer(cmd).ok();
-            if c.submit(cmd, &[], &[], fence).is_err() || c.device.wait_for_fences(&[fence], true, 2_000_000_000).is_err() {
+            c.device.end_command_buffer(cmd).map_err(vk_lost("vkEndCommandBuffer")).ok();
+            if c.submit(cmd, &[], &[], fence).is_err() || c.device.wait_for_fences(&[fence], true, 2_000_000_000).map_err(vk_lost("vkWaitForFences")).is_err() {
                 crate::warn!("frame watch: the kept frames could not be read back");
                 return None;
             }
@@ -698,12 +699,12 @@ pub fn headless(image: vk::Image, layout: vk::ImageLayout, w: u32, h: u32) {
             unsafe {
                 let pool = c
                     .device
-                    .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
+                    .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(vk_lost("vkCreateCommandPool"))
                     .map_err(|e| e.to_string())?;
-                let cmds = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(2)).map_err(|e| e.to_string())?;
+                let cmds = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(2)).map_err(vk_lost("vkAllocateCommandBuffers")).map_err(|e| e.to_string())?;
                 let mut fences = Vec::new();
                 for _ in 0..2 {
-                    fences.push(c.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(|e| e.to_string())?);
+                    fences.push(c.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(vk_lost("vkCreateFence")).map_err(|e| e.to_string())?);
                 }
                 Ok(Headless { watch: Watch::new(2)?, pool, cmds, fences, n: 0 })
             }
@@ -724,20 +725,20 @@ pub fn headless(image: vk::Image, layout: vk::ImageLayout, w: u32, h: u32) {
     let slot = hd.n % 2;
     hd.n += 1;
     unsafe {
-        if c.device.wait_for_fences(&[hd.fences[slot]], true, 2_000_000_000).is_err() {
+        if c.device.wait_for_fences(&[hd.fences[slot]], true, 2_000_000_000).map_err(vk_lost("vkWaitForFences")).is_err() {
             return;
         }
         hd.watch.collect(slot);
         let cmd = hd.cmds[slot];
-        if c.device.reset_fences(&[hd.fences[slot]]).is_err() || c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).is_err() {
+        if c.device.reset_fences(&[hd.fences[slot]]).map_err(vk_lost("vkResetFences")).is_err() || c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(vk_lost("vkResetCommandBuffer")).is_err() {
             return;
         }
-        c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+        c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer")).ok();
         // The frame's writes (earlier on this queue) before the copy reads it.
         let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
         c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
         hd.watch.record(cmd, slot, image, layout, w, h);
-        c.device.end_command_buffer(cmd).ok();
+        c.device.end_command_buffer(cmd).map_err(vk_lost("vkEndCommandBuffer")).ok();
         if c.submit(cmd, &[], &[], hd.fences[slot]).is_err() {
             HEADLESS_FAILED.store(true, Relaxed);
         }

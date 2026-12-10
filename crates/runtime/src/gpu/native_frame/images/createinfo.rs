@@ -20,6 +20,7 @@
 //! The engine's own rules on top (the game's code in `create.rs` as it was written): no COLOR_ATTACHMENT for a volume (a render target
 //! is a 2D image or a layer of one) or for a block-compressed format.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
 
 /// What a create asks, from the plan alone.
@@ -285,7 +286,7 @@ impl NativeImages {
         let (format, cache) = (req.format, &mut self.cube_limits);
         decide(req, features, |usage| {
             let l = *cache.entry((format.as_raw(), usage.as_raw())).or_insert_with(|| {
-                unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::CUBE_COMPATIBLE) }
+                unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::CUBE_COMPATIBLE).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")) }
                     .ok()
                     .map(|f| (f.max_extent.width.min(f.max_extent.height), f.max_array_layers, f.max_mip_levels))
             });

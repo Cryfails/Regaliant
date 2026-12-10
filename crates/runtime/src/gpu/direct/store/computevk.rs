@@ -15,6 +15,7 @@
 //! push range (the native compute form takes a uniform SGPR block: `sgpr_pc` is false or the program is
 //! refused `compute_sgpr_push`).
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::compute::{self, Census, ComputeIndex, ComputeProgram, Lowered, Refusal, contract::ComputeObject};
 use super::tool::Folder;
 use super::vulkan::Aligned;
@@ -118,7 +119,7 @@ fn layouts(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Result<(vk::Descrip
     } else {
         unsafe { c.device.create_descriptor_set_layout(
             &vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None,
-        ) }.map_err(|e| Refusal::with(refusal::LAYOUT, format!("{e:?}")))?
+        ).map_err(vk_lost("vkCreateDescriptorSetLayout")) }.map_err(|e| Refusal::with(refusal::LAYOUT, format!("{e:?}")))?
     };
     let table = if bindless {
         match crate::gpu::native_frame::bindless::set_layout() {
@@ -136,7 +137,7 @@ fn layouts(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Result<(vk::Descrip
     let info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(if bindless { &both[..1] } else { &own })
         .push_constant_ranges(if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] });
-    match unsafe { c.device.create_pipeline_layout(&info, None) } {
+    match unsafe { c.device.create_pipeline_layout(&info, None).map_err(vk_lost("vkCreatePipelineLayout")) } {
         Ok(layout) => Ok((set_layout, layout)),
         Err(e) => {
             unsafe { c.device.destroy_descriptor_set_layout(set_layout, None) };

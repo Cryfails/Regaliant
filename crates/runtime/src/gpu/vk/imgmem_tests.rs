@@ -16,6 +16,9 @@ fn a_native_boot_takes_the_placer_and_any_other_boot_its_own_allocation() {
 enum Disposition {
     /// The shared placer, directly (`SharedPlacer`).
     Placer,
+    /// Sparse images use the sparse page pool (Vulkan Sparse Resources). Their memory requirements
+    /// supply the memory type bits and alignment, and the bind timeline gates page reuse.
+    SparsePagePool,
     /// Through `ImgMem` (the placer in a native boot, an allocation of its own outside one).
     ImgMem,
     /// Runs only in the old core's boot: the line named in `gate` keeps it out of a native boot.
@@ -30,6 +33,8 @@ enum Disposition {
 /// is not here has none of either.
 const SITES: &[(&str, usize, usize, Disposition)] = &[
     ("native_frame/images/memplace.rs", 1, 1, Disposition::Placer),
+    ("native_frame/images/sparse/attempt.rs", 0, 1, Disposition::SparsePagePool),
+    ("native_frame/submit/device.rs", 1, 0, Disposition::SparsePagePool),
     ("vk/imgmem.rs", 0, 1, Disposition::ImgMem),
     ("vk/mod.rs", 6, 0, Disposition::Helper),
     ("resident.rs", 2, 0, Disposition::NotAnImage),

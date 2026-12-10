@@ -25,6 +25,7 @@
 //! vkGetQueryPoolResults per queue with done entries (about 1 us of CPU each; about 15 batches a flip on the title). The pool holds
 //! `PER_QUEUE` batches per queue (two queries each).
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::submit::{MAX_QUEUES, Spine};
 use ash::vk;
 use parking_lot::Mutex;
@@ -278,7 +279,7 @@ fn make() -> Option<GpuTime> {
         return None;
     }
     let total = (MAX_QUEUES as u32) * PER_QUEUE as u32 * 2;
-    match unsafe { c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(total), None) } {
+    match unsafe { c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(total), None).map_err(vk_lost("vkCreateQueryPool")) } {
         Ok(pool) => Some(GpuTime { pool, timer: Mutex::new(Timer::new(masks, f64::from(c.limits.timestamp_period))) }),
         Err(e) => {
             *WHY_NOT.lock() = Some(format!("query_pool_{e:?}"));
@@ -327,7 +328,7 @@ fn drain_with(done: &dyn Fn(usize) -> u64, out: &mut Vec<FlipGpu>) {
     let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY;
     t.drain(done, &mut |first, buf| {
         // (NOT_READY is an answer, not a failure: the availability words say which queries hold a result.)
-        let got = unsafe { dev.get_query_pool_results(g.pool, first, buf, flags) };
+        let got = unsafe { dev.get_query_pool_results(g.pool, first, buf, flags).map_err(vk_lost("vkGetQueryPoolResults")) };
         got.is_ok() || got == Err(vk::Result::NOT_READY)
     });
     t.take_flips(super::flipstats::flip_no(), out);

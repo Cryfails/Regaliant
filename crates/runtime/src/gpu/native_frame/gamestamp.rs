@@ -48,6 +48,7 @@
 //! MAX_QUEUES * BLOCKS * PER_BLOCK timestamp queries. The conversion to the game's unit is exact integer math (`game_ticks`).
 
 use super::submit::MAX_QUEUES;
+use crate::gpu::native_frame::hostlife::vk_lost;
 use ash::vk;
 use parking_lot::Mutex;
 use std::sync::OnceLock;
@@ -396,7 +397,7 @@ fn make() -> Option<Dev> {
         return Some(Dev { pool: vk::QueryPool::null(), book });
     }
     let total = MAX_QUEUES as u32 * BLOCKS * PER_BLOCK;
-    match unsafe { c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(total), None) } {
+    match unsafe { c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(total), None).map_err(vk_lost("vkCreateQueryPool")) } {
         Ok(pool) => Some(Dev { pool, book }),
         Err(e) => {
             *WHY_NOT.lock() = Some(format!("query_pool_{e:?}"));
@@ -444,7 +445,7 @@ pub fn value(at: u64) -> Result<u64, &'static str> {
     let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY;
     d.book.lock().value(at, &mut |first, buf| {
         // (NOT_READY is an answer, not a failure: the availability words say which queries hold a result.)
-        let got = unsafe { dev.get_query_pool_results(d.pool, first, buf, flags) };
+        let got = unsafe { dev.get_query_pool_results(d.pool, first, buf, flags).map_err(vk_lost("vkGetQueryPoolResults")) };
         got.is_ok() || got == Err(vk::Result::NOT_READY)
     })
 }

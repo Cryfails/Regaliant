@@ -1,5 +1,6 @@
 //! Counts application-visible shader work at the translation and Vulkan boundaries.
 
+use crate::gpu::native_frame::hostlife::{vk_lost, vk_lost_pair};
 use ash::{ext::shader_object, vk};
 use std::fmt::{Arguments, Write};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}, fence};
@@ -112,17 +113,17 @@ pub(in crate::gpu) trait DeviceWork {
 impl DeviceWork for ash::Device {
     unsafe fn work_shader_module(&self, info: &vk::ShaderModuleCreateInfo<'_>,
         alloc: Option<&vk::AllocationCallbacks<'_>>, site: Site) -> Result<vk::ShaderModule, vk::Result> {
-        site.counters().create(Kind::Modules, 1, || unsafe { self.create_shader_module(info, alloc) })
+        site.counters().create(Kind::Modules, 1, || unsafe { self.create_shader_module(info, alloc).map_err(vk_lost("vkCreateShaderModule")) })
     }
 
     unsafe fn work_graphics_pipelines(&self, cache: vk::PipelineCache, infos: &[vk::GraphicsPipelineCreateInfo<'_>],
         alloc: Option<&vk::AllocationCallbacks<'_>>, site: Site) -> Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)> {
-        site.counters().create(Kind::Graphics, infos.len(), || unsafe { self.create_graphics_pipelines(cache, infos, alloc) })
+        site.counters().create(Kind::Graphics, infos.len(), || unsafe { self.create_graphics_pipelines(cache, infos, alloc).map_err(vk_lost_pair("vkCreateGraphicsPipelines")) })
     }
 
     unsafe fn work_compute_pipelines(&self, cache: vk::PipelineCache, infos: &[vk::ComputePipelineCreateInfo<'_>],
         alloc: Option<&vk::AllocationCallbacks<'_>>, site: Site) -> Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)> {
-        site.counters().create(Kind::Compute, infos.len(), || unsafe { self.create_compute_pipelines(cache, infos, alloc) })
+        site.counters().create(Kind::Compute, infos.len(), || unsafe { self.create_compute_pipelines(cache, infos, alloc).map_err(vk_lost_pair("vkCreateComputePipelines")) })
     }
 }
 
@@ -132,7 +133,7 @@ pub(in crate::gpu) unsafe fn shader_objects(
     alloc: Option<&vk::AllocationCallbacks<'_>>,
     site: Site,
 ) -> Result<Vec<vk::ShaderEXT>, (Vec<vk::ShaderEXT>, vk::Result)> {
-    site.counters().observe(infos.len(), || unsafe { loader.create_shaders(infos, alloc) }, |counters| {
+    site.counters().observe(infos.len(), || unsafe { loader.create_shaders(infos, alloc).map_err(vk_lost_pair("vkCreateShadersEXT")) }, |counters| {
         let binary = infos.iter().filter(|info| info.code_type == vk::ShaderCodeTypeEXT::BINARY).count();
         counters.add(Kind::Binary, binary);
         counters.add(Kind::Spirv, infos.len() - binary);

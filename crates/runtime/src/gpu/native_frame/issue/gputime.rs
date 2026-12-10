@@ -23,6 +23,7 @@
 //! The device facts enter only as what the device reports (`DeviceReport`, filled from the reported queue family properties and
 //! limits); nothing is keyed to a vendor, a device id or a name. The decision is the pure `plan`, tested with made-up reports.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use ash::vk;
 
 /// What the device reports about timestamps (the only device input of this tool).
@@ -174,7 +175,7 @@ impl Stamps {
         let mut pool = vk::QueryPool::null();
         if matches!(plan, Plan::Ready { .. }) {
             let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(MAX_SUBMISSIONS * 2);
-            pool = unsafe { crate::gpu::vk::ctx().device.create_query_pool(&info, None) }.map_err(|e| format!("gpu-time query pool: {e}"))?;
+            pool = unsafe { crate::gpu::vk::ctx().device.create_query_pool(&info, None).map_err(vk_lost("vkCreateQueryPool")) }.map_err(|e| format!("gpu-time query pool: {e}"))?;
         }
         Ok(Stamps { pool, slots: Slots::new(MAX_SUBMISSIONS * 2), queue: QueueTimes { name: "gfx".to_string(), family, plan, subs: Vec::new(), dropped: 0, unavailable: 0 }, open: None, closed: None })
     }
@@ -211,7 +212,7 @@ impl Stamps {
         let Plan::Ready { bits, period_ns } = self.queue.plan else { return };
         // Per query: the value and its availability word.
         let mut data = [[0u64; 2]; 2];
-        let r = unsafe { crate::gpu::vk::ctx().device.get_query_pool_results(self.pool, i, &mut data, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY) };
+        let r = unsafe { crate::gpu::vk::ctx().device.get_query_pool_results(self.pool, i, &mut data, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY).map_err(vk_lost("vkGetQueryPoolResults")) };
         match r {
             Ok(()) | Err(vk::Result::NOT_READY) if data[0][1] != 0 && data[1][1] != 0 => self.queue.subs.push(micros(data[0][0], data[1][0], bits, period_ns)),
             _ => self.queue.unavailable += 1,

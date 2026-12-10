@@ -12,7 +12,18 @@ use ash::vk;
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
 use rspirv::spirv;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+const OUTPUT_ROOT_ENV: &str = "DS_RLPROBE_OUT";
+const OUTPUT_ROOT_DEFAULT: &str = "m1-out/H-rlprobe";
+const ROUND4_OUTPUT_ROOT_DEFAULT: &str = "m1-out/H-rlprobe4";
+
+fn probe_output_root(default: &str, override_dir: Option<OsString>) -> PathBuf {
+    override_dir
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| PathBuf::from(default), PathBuf::from)
+}
 
 const NV: usize = 20; // descriptor slots per dispatch set (the first NVO are the round-1 variants)
 const NVO: usize = 14; // round-1 variants per texture
@@ -1762,7 +1773,7 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
 #[test]
 #[ignore]
 fn rl_probe() {
-    let root = PathBuf::from("m1-out/H-rlprobe");
+    let root = probe_output_root(OUTPUT_ROOT_DEFAULT, std::env::var_os(OUTPUT_ROOT_ENV));
     std::fs::create_dir_all(&root).unwrap();
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let mut runs: Vec<Vec<(String, TexOut)>> = Vec::new();
@@ -1807,6 +1818,27 @@ fn rl_probe() {
             println!("run0 vs run1 {n}: output hashes differ for {mism:?}");
         }
         println!("run0 vs run1 identical for every variant: {same}");
+    }
+}
+
+#[test]
+fn rl_probe_output_roots() {
+    for (default, expected) in [
+        (OUTPUT_ROOT_DEFAULT, Path::new("m1-out/H-rlprobe")),
+        (ROUND4_OUTPUT_ROOT_DEFAULT, Path::new("m1-out/H-rlprobe4")),
+    ] {
+        assert_eq!(probe_output_root(default, None), expected);
+        assert_eq!(probe_output_root(default, Some(OsString::new())), expected);
+    }
+
+    let absolute = std::env::current_dir().unwrap().join("probe-output");
+    for override_dir in [Path::new("probe output"), Path::new("."), absolute.as_path()] {
+        for default in [OUTPUT_ROOT_DEFAULT, ROUND4_OUTPUT_ROOT_DEFAULT] {
+            assert_eq!(
+                probe_output_root(default, Some(override_dir.as_os_str().to_owned())),
+                override_dir,
+            );
+        }
     }
 }
 

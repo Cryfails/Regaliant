@@ -10,6 +10,7 @@
 
 use super::family::{self, FALLBACK_NAME};
 use super::binds::{BindBatch, ChunkRef};
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::{Backend, BackendError, CmdId, MAX_QUEUES, RING, SubmitItem, name};
 use crate::gpu::vk::{Ctx, try_ctx};
 use ash::vk::{self, Handle};
@@ -77,17 +78,17 @@ impl VkBackend {
         let mut pools: Vec<Vec<Mutex<Pool>>> = Vec::new();
         for (slot, s) in sems.iter_mut().enumerate() {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-            *s = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None) }.map_err(|e| setup(e, "timeline semaphore"))?;
+            *s = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(vk_lost("vkCreateSemaphore")) }.map_err(|e| setup(e, "timeline semaphore"))?;
             let family = Self::family(ctx, slot);
             let mut ring = Vec::new();
             for _ in 0..RING {
-                let pool = unsafe { ctx.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None) }.map_err(|e| setup(e, "command pool"))?;
+                let pool = unsafe { ctx.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None).map_err(vk_lost("vkCreateCommandPool")) }.map_err(|e| setup(e, "command pool"))?;
                 ring.push(Mutex::new(Pool { pool, bufs: Vec::new(), next: 0 }));
             }
             pools.push(ring);
         }
         let mut btci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-        let bind_sem = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut btci), None) }.map_err(|e| setup(e, "bind timeline semaphore"))?;
+        let bind_sem = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut btci), None).map_err(vk_lost("vkCreateSemaphore")) }.map_err(|e| setup(e, "bind timeline semaphore"))?;
         crate::info!("native_frame submit: {MAX_QUEUES} timelines, {RING} command pools each; compute queues on {}", if ctx.compute.is_some() { "the compute family's queue" } else { "the main queue (fallback no_compute_family)" });
         Ok(VkBackend { ctx, sems, pools, bind_sem, chunks: Mutex::new(HashMap::new()) })
     }
@@ -247,12 +248,12 @@ impl Backend for VkBackend {
     }
 
     fn bind_value(&self) -> Result<u64, BackendError> {
-        unsafe { self.ctx.device.get_semaphore_counter_value(self.bind_sem) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue (bind)"))
+        unsafe { self.ctx.device.get_semaphore_counter_value(self.bind_sem).map_err(vk_lost("vkGetSemaphoreCounterValue")) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue (bind)"))
     }
 
     fn alloc_chunk(&self, type_index: u32, chunk: u32, bytes: u64) -> bool {
         let info = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(type_index);
-        match unsafe { self.ctx.device.allocate_memory(&info, None) } {
+        match unsafe { self.ctx.device.allocate_memory(&info, None).map_err(vk_lost("vkAllocateMemory")) } {
             Ok(m) => {
                 self.chunks.lock().insert(chunk, m);
                 true
@@ -272,6 +273,36 @@ impl Backend for VkBackend {
             Ok(()) => Ok(()),
             Err(vk::Result::TIMEOUT) => Ok(()),
             Err(e) => Err(map(e, "vkWaitSemaphores")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_map_lost_is_device_lost_every_other_result_is_failed() {
+        // Vulkan spec: VK_ERROR_DEVICE_LOST is the lost logical device (every later call may return it); the spine's `fail` reports it to hostlife.
+        assert_eq!(map(vk::Result::ERROR_DEVICE_LOST, "x"), BackendError::DeviceLost);
+        for r in [vk::Result::ERROR_OUT_OF_HOST_MEMORY, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, vk::Result::ERROR_INITIALIZATION_FAILED, vk::Result::ERROR_UNKNOWN, vk::Result::TIMEOUT, vk::Result::NOT_READY] {
+            assert_eq!(map(r, "x"), BackendError::Failed("x"), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn device_every_vulkan_result_of_the_backend_goes_through_map() {
+        // The backend's calls that can return a Vulkan result all end in `map` (so DeviceLost reaches `Spine::fail`): none returns a raw result to its caller.
+        let src = include_str!("device.rs");
+        let start = src.find("impl Backend for VkBackend").unwrap();
+        // The last `#[cfg(test)]` is this file's own unit tests (the one before the impl is the pure parts' test module).
+        let end = src.rfind("#[cfg(test)]").unwrap();
+        assert!(end > start, "the unit tests follow the backend impl");
+        let body = &src[start..end];
+        for call in ["reset_command_pool", "allocate_command_buffers", "begin_command_buffer", "end_command_buffer", "get_semaphore_counter_value", "wait_semaphores", "queue_submit2", "queue_bind_sparse"] {
+            let at = body.find(call).unwrap_or_else(|| panic!("{call}"));
+            let line = body[at..].lines().find(|l| l.contains("map(") ).unwrap_or_else(|| panic!("{call} has no map"));
+            assert!(line.contains("map(e, \"") || line.contains("map(e,"), "{call}: {line}");
         }
     }
 }

@@ -37,6 +37,7 @@ use super::host::{PendingMaps, SharedBinder};
 use super::offer::{self, FormatEntry, ImageKind, ReqEntry};
 use super::units::{self, LevelGeom, LevelMask, Place};
 use super::{FormatSparse, Part, Residency, SparseId, SparseOffer};
+use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::images::name;
 use crate::gpu::native_frame::images::tsharp::ViewFill;
 use ash::vk;
@@ -274,7 +275,7 @@ impl Probe for CtxProbe<'_> {
         let c = crate::gpu::vk::ctx();
         let ty = if ask.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D };
         let lim = *self.memo.entry((ask.format.as_raw(), ask.usage.as_raw(), ask.flags.as_raw(), ask.volume)).or_insert_with(|| {
-            let f = unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, ask.format, ty, vk::ImageTiling::OPTIMAL, ask.usage, ask.flags) }.ok()?;
+            let f = unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, ask.format, ty, vk::ImageTiling::OPTIMAL, ask.usage, ask.flags).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")) }.ok()?;
             Some(((f.max_extent.width.min(f.max_extent.height), f.max_extent.depth, f.max_array_layers, f.max_mip_levels), f.sample_counts))
         });
         match lim {

@@ -14,6 +14,7 @@
 //! creation, never per draw or dispatch. The state checks ([`Offer::viewport_refusal`], [`Offer::sample_count_offered`]) are a few
 //! integer compares per draw.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use ash::vk;
 use rspirv::spirv::Capability as C;
 use std::collections::BTreeSet;
@@ -221,6 +222,7 @@ impl Report {
             let name = std::ffi::CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
             let extensions: BTreeSet<String> = instance
                 .enumerate_device_extension_properties(pdev)
+                .map_err(vk_lost("vkEnumerateDeviceExtensionProperties"))
                 .unwrap_or_default()
                 .iter()
                 .map(|e| std::ffi::CStr::from_ptr(e.extension_name.as_ptr()).to_string_lossy().into_owned())

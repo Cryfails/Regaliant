@@ -26,6 +26,7 @@
 mod object;
 pub(in crate::gpu) use object::{ShaderState, bind_shaders, scissors_with_count, shader_state, vertex_input, viewports_with_count};
 
+use crate::gpu::native_frame::hostlife::lost_code;
 use ash::vk;
 use ash::vk::Handle;
 use parking_lot::Mutex;
@@ -1117,7 +1118,7 @@ unsafe fn light_barrier(cb: vk::CommandBuffer) {
 /// commands.
 pub fn end_fused(cb: vk::CommandBuffer) {
     unsafe {
-        let _ = (real().fp_v1_0().end_command_buffer)(cb);
+        let _ = lost_code((real().fp_v1_0().end_command_buffer)(cb), "vkEndCommandBuffer");
     }
 }
 
@@ -1160,7 +1161,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 Op::Begin(flags) => {
                     let ticket = l.w2_begin.take();
                     if skip & SKIP_BEGIN == 0 {
-                        let result = (f0.begin_command_buffer)(cb, &vk::CommandBufferBeginInfo::default().flags(flags));
+                        let result = lost_code((f0.begin_command_buffer)(cb, &vk::CommandBufferBeginInfo::default().flags(flags)), "vkBeginCommandBuffer");
                         if let Some(ticket) = ticket { ticket.played(cb.as_raw(), Some(result == vk::Result::SUCCESS)); }
                     } else if let Some(ticket) = ticket {
                         ticket.played(cb.as_raw(), None);
@@ -1168,7 +1169,7 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 }
                 Op::End => {
                     if skip & SKIP_END == 0 {
-                        let _ = (f0.end_command_buffer)(cb);
+                        let _ = lost_code((f0.end_command_buffer)(cb), "vkEndCommandBuffer");
                     }
                 }
                 Op::BindPipeline(bp, p) => (f0.cmd_bind_pipeline)(cb, bp, p),
@@ -1422,7 +1423,7 @@ unsafe extern "system" fn begin_command_buffer(cb: vk::CommandBuffer, info: *con
         return vk::Result::SUCCESS;
     }
     direct(cb);
-    unsafe { (real().fp_v1_0().begin_command_buffer)(cb, info) }
+    lost_code(unsafe { (real().fp_v1_0().begin_command_buffer)(cb, info) }, "vkBeginCommandBuffer")
 }
 
 unsafe extern "system" fn end_command_buffer(cb: vk::CommandBuffer) -> vk::Result {
@@ -1430,7 +1431,7 @@ unsafe extern "system" fn end_command_buffer(cb: vk::CommandBuffer) -> vk::Resul
         return vk::Result::SUCCESS;
     }
     direct(cb);
-    unsafe { (real().fp_v1_0().end_command_buffer)(cb) }
+    lost_code(unsafe { (real().fp_v1_0().end_command_buffer)(cb) }, "vkEndCommandBuffer")
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@
 //! view, about the image's bytes read and written once, two global barriers around the dispatches, and a device-local staging buffer
 //! the size of the image's bytes, held until the frame's fence.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use crate::gpu::vk::ctx;
 use ash::vk;
@@ -69,7 +70,7 @@ fn pipe_of(tile: bool) -> Result<&'static Pipe, &'static str> {
             }
             unsafe {
                 let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::DETILE_NATIVE_PC_WORDS as u32 }];
-                let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(|e| format!("device detile layout: {e}"))?;
+                let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("device detile layout: {e}"))?;
                 let code = if tile { rdna::kernels::tile_native() } else { rdna::kernels::detile_native() };
                 let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("device detile module: {e}"))?;
                 let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");

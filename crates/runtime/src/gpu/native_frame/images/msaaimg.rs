@@ -23,6 +23,7 @@
 //! does not read or write.
 
 use super::*;
+use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use std::sync::{Mutex, OnceLock};
 
@@ -138,7 +139,7 @@ pub(super) fn sample_counts(format: vk::Format, usage: vk::ImageUsageFlags, flag
     let c = ctx();
     let mut seen = SEEN.get_or_init(Default::default).lock().unwrap();
     *seen.entry((format.as_raw(), usage.as_raw(), flags.as_raw())).or_insert_with(|| {
-        unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, flags) }.map_or(vk::SampleCountFlags::empty(), |f| f.sample_counts)
+        unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, flags).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")) }.map_or(vk::SampleCountFlags::empty(), |f| f.sample_counts)
     })
 }
 
@@ -236,10 +237,10 @@ fn pipe_of(load: bool) -> Result<&'static Pipe, &'static str> {
             }
             unsafe {
                 let binding = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
-                let set = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&binding), None).map_err(|e| format!("msaa image set layout: {e}"))?;
+                let set = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&binding), None).map_err(vk_lost("vkCreateDescriptorSetLayout")).map_err(|e| format!("msaa image set layout: {e}"))?;
                 let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::MSAA_IMAGE_PC_WORDS as u32 }];
                 let sets = [set];
-                let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&ranges), None).map_err(|e| format!("msaa image layout: {e}"))?;
+                let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&ranges), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("msaa image layout: {e}"))?;
                 let code = if load { rdna::kernels::msaa_image_load() } else { rdna::kernels::msaa_image_store() };
                 let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("msaa image module: {e}"))?;
                 let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");

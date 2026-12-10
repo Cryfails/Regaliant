@@ -28,6 +28,7 @@
 //! `vkGetImageMemoryRequirements2`; per block, one `vkAllocateMemory` (at most 256 MiB each); per draw or dispatch, nothing. The shared placer takes one
 //! uncontended lock per image made or destroyed (never per draw); a block allocation holds it for the one `vkAllocateMemory`.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
 use ash::vk::Handle;
 use parking_lot::Mutex;
@@ -467,7 +468,7 @@ impl SharedPlacer {
     /// [`SharedPlacer::place_on`] and `vkBindImageMemory`. The memory handle is the block's or the dedicated allocation's.
     pub(crate) fn bind_on(&self, c: &crate::gpu::vk::Ctx, image: vk::Image) -> Result<vk::DeviceMemory, String> {
         let placed = self.place_on(c, image)?;
-        if let Err(e) = unsafe { c.device.bind_image_memory(image, placed.memory, placed.offset) } {
+        if let Err(e) = unsafe { c.device.bind_image_memory(image, placed.memory, placed.offset).map_err(vk_lost("vkBindImageMemory")) } {
             self.release_on(c, image);
             return Err(format!("bind image memory: {e}"));
         }
@@ -515,7 +516,7 @@ impl Device for CtxDevice<'_> {
             ai = ai.push_next(&mut di);
         }
         let t0 = std::time::Instant::now();
-        let r = unsafe { c.device.allocate_memory(&ai, None) }.map_err(|e| {
+        let r = unsafe { c.device.allocate_memory(&ai, None).map_err(vk_lost("vkAllocateMemory")) }.map_err(|e| {
             c.note_alloc_fail(ty, size);
             format!("vkAllocateMemory({size}): {e}")
         });

@@ -12,22 +12,28 @@
 //!    rules agree byte for byte (`high_terms` is empty); where it has, they differ and the
 //!    difference is named by `high_terms` and pinned in the tests.
 //! 2. The pipe count is an input (`Pipes`), never a global or an environment value. A mode that
-//!    depends on it (16..=27) refuses with `detile_pipes_unproven` when none is given. The
-//!    caller must only pass a count the proof lane has proven. `Pipes::RbPlus` selects the RB+
-//!    tables (`*_RBPLUS_PATINFO`, 15 groups of 5 rows) by group index; the mapping from the
-//!    GPU's pipe and packer counts to a group is NOT decided here (see `Pipes`).
+//!    depends on it (16..=27) refuses with `detile_pipes_unproven` when an explicit input names none
+//!    (`NativeLayout::new` with `Pipes::Unproven`); the console path (`for_game`) always names
+//!    `GAME_PIPES`. `Pipes::RbPlus` selects the RB+ tables (`*_RBPLUS_PATINFO`, 15 groups of 5
+//!    rows) by group index; the mapping from the GPU's pipe and packer counts to a group is NOT
+//!    decided here (see `Pipes`).
 //!
-//! Proof gates (G230, proven reads only): the public `NativeLayout::new` refuses
-//! `detile_tail_rule_unproven` (256 B modes, several mips) and `detile_xor_unproven` (every case
-//! where the two rules differ). The ungated layout stays as `new_evidence`, test only, so the
-//! divergence evidence and its tests remain.
+//! One pipe input for the whole chip (`GAME_PIPES`, `game_pipes`). AMD's address library picks ONE swizzle
+//! pattern table per device: `Gfx10Lib::GetSwizzlePatternInfo` takes the row `index = IsXor(swizzleMode) ?
+//! (m_colorBaseIndex + elemLog2) : elemLog2`, `m_colorBaseIndex` is set once from the device's pipe count
+//! (`HwlInitGlobalParams`: `m_colorBaseIndex += m_pipesLog2 * MaxNumOfBpp`, and for the RB+ family
+//! `m_settings.supportRbPlus` once), so the game's records for modes 24 and 27 (below) prove the input
+//! for every XOR mode and every element size. The full-coordinate rule is addrlib's
+//! `ComputeOffsetFromSwizzlePattern` for every mode. Nothing in `build` refuses a mode with a pattern
+//! table for the pipe input or for the full-coordinate rule any more. A surface whose (mode, element
+//! size) has no record of its own is counted, never refused (`pipes_chip_wide`, census row
+//! `detile_pipes_chip_wide`).
 //!
-//! Lifted for the console's own address library (`GAME_PIPES`, `game_record_proven`): the table
+//! The console's own address library (`GAME_PIPES`, `game_record_proven`): the table
 //! at eboot+0x2783780 holds a record for 2D single-sample mode 27 (1..16 B) and mode 24 (1..8 B),
 //! and each equals `Pipes::NonRbPlus { pipes_log2: 4 }` over address bits 0..15 with the
-//! full-coordinate rule. For exactly those cases the pipe input is `GAME_PIPES` (`for_game`),
-//! `detile_pipes_unproven` does not fire and the native full-coordinate result is the proven
-//! one (the old core's block-only result is the divergence, kept in `DIVERGENCE_AT_16_PIPES`).
+//! full-coordinate rule. The native full-coordinate result is the proven one for those cases
+//! (the old core's block-only result is the divergence, kept in `DIVERGENCE_AT_16_PIPES`).
 //! AMD AddrLib (`Gfx10Lib::HwlComputeSlicePipeBankXor`, `ComputeOffsetFromSwizzlePattern`) derives the slice
 //! contribution from the third field of the selected pattern. Address bit i XORs in the parity of
 //! `slice & mask_z[i]`. Thin mip tails have `mipTailCoordZ = 0` (`ComputeSurfaceInfoMacroTiled`). For the game's
@@ -35,8 +41,11 @@
 //! Other pattern rows supply their own masks. The contribution stays within the selected block and leaves
 //! slice size unchanged. Layouts using the sample field stay refused as `detile_slice_xor_unmodeled`.
 //!
-//! Unchanged from the old core: block sizes, the mip chain with its tail block (except the 256 B
-//! modes, `LAYOUT_DIVERGENCE_256B`) and the 4x4 block element rule for BCn. Thick 3D volumes are `NativeLayout::for_game_3d` (64 KiB S only). Not covered (refused or absent, see `Refusal`): the
+//! 256 B modes (1, 2) take AMD's `Gfx10Lib::ComputeSurfaceInfoMicroTiled`: no mip tail
+//! (`firstMipIdInTail = numMipLevels`), every mip its own blocks (pitch aligned to the block width, height to the block height),
+//! laid smallest first from offset 0 (`LAYOUT_DIVERGENCE_256B` names where this differs from the old core).
+//!
+//! Unchanged from the old core: block sizes, the mip chain with its tail block (the 4 KiB and 64 KiB modes) and the 4x4 block element rule for BCn. Thick 3D volumes are `NativeLayout::for_game_3d` (64 KiB S only). Not covered (refused or absent, see `Refusal`): the
 //! other thick modes, the
 //! modes without a pattern table (3, 4, 7, 8, 11, 12..=15, 16, 19, 20, 23, 28..), MSAA, any
 //! pipe-bank XOR from the T# (the old core ignores it too), DCC/HTILE/CMASK metadata.
@@ -52,7 +61,8 @@ pub enum Refusal {
     ModeUnmapped,
     /// The FORMAT is unknown, special, or its element size is not 1, 2, 4, 8 or 16 bytes.
     FormatUnmapped,
-    /// The mode's pattern depends on the pipe count and none was proven.
+    /// The mode's pattern depends on the pipe count and the caller's input names none (`Pipes::Unproven`): only an explicit
+    /// `NativeLayout::new` input can name that; the console path always takes `GAME_PIPES`.
     PipesUnproven,
     /// The pipe count or RB+ group is outside the tables.
     PipeIndexUnmapped,
@@ -64,13 +74,6 @@ pub enum Refusal {
     LinearLevels,
     /// A tiled buffer too short for the elements written.
     BufferShort,
-    /// 256 B mode with more than one mip: where the tail holds its mips is not proven (the old
-    /// core and addrlib-from-memory disagree). The evidence stays in the test-only path.
-    TailRuleUnproven,
-    /// The XOR bits above the 64 KiB (or 4 KiB) block change the address here (the native rule
-    /// differs from the old core's): which side matches the PS5 is not proven by a GPU-written
-    /// image yet.
-    XorUnproven,
     /// A pattern with a sample field (MSAA): the slice and sample parity terms are not modelled together. (The slice
     /// parity itself is: `NativeLayout::slice_xor`.)
     SliceXorUnmodeled,
@@ -90,8 +93,6 @@ impl Refusal {
             Refusal::LinearPitchShort => "detile_linear_pitch_short",
             Refusal::LinearLevels => "detile_linear_levels",
             Refusal::BufferShort => "detile_buffer_short",
-            Refusal::TailRuleUnproven => "detile_tail_rule_unproven",
-            Refusal::XorUnproven => "detile_xor_unproven",
             Refusal::SliceXorUnmodeled => "detile_slice_xor_unmodeled",
             Refusal::ThickUnmodeled => "detile_thick_unmodeled",
         }
@@ -123,11 +124,11 @@ pub enum Pipes {
 /// eboot+0x2783780 (record table, 108 records of 0xd4 bytes). Records 25..29 (mode 27, 1/2/4/8/16 B)
 /// and 65..68 (mode 24, 1/2/4/8 B) each equal this input and no other of the 22 inputs here, over
 /// address bits 0..15 and the full coordinates (RE-ADDRLIB-PASS.md section 4, independently
-/// re-read). Valid only where `game_record_proven` says so.
+/// re-read). It is the input for the whole chip (`game_pipes`).
 pub const GAME_PIPES: Pipes = Pipes::NonRbPlus { pipes_log2: 4 };
 
 /// Whether the game binary's record table (eboot+0x2783780) has a 2D single-sample record for
-/// this swizzle mode and element size: mode 27 at 1, 2, 4, 8, 16 B (records 25..29) and mode 24 at
+/// this swizzle mode and element size (kept to count the cases `pipes_chip_wide` names, not to gate): mode 27 at 1, 2, 4, 8, 16 B (records 25..29) and mode 24 at
 /// 1, 2, 4, 8 B (records 65..68). Mode 24 at 16 B, modes 21, 22, 25, 26 have none.
 pub fn game_record_proven(sw: u32, elem_log2: u32) -> bool {
     match sw {
@@ -137,14 +138,25 @@ pub fn game_record_proven(sw: u32, elem_log2: u32) -> bool {
     }
 }
 
-/// The pipe input for a (mode, element size): `GAME_PIPES` where the game's record exists,
-/// `Pipes::Unproven` everywhere else.
-pub fn game_pipes(sw: u32, elem_log2: u32) -> Pipes {
-    if game_record_proven(sw, elem_log2) {
-        GAME_PIPES
-    } else {
-        Pipes::Unproven
-    }
+/// The pipe input of the console's address library for any (mode, element size): `GAME_PIPES`. The library selects one
+/// table per device (`GetSwizzlePatternInfo`: `index = IsXor(swizzleMode) ? (m_colorBaseIndex + elemLog2) : elemLog2`, with
+/// `m_colorBaseIndex` and `supportRbPlus` set once from the device in `HwlInitGlobalParams`), so the records of modes 24 and
+/// 27 prove the input for every XOR mode and element size; a mode that is not XOR ignores it.
+pub fn game_pipes(_sw: u32, _elem_log2: u32) -> Pipes {
+    GAME_PIPES
+}
+
+/// Whether a layout of this (mode, element size) takes the chip-wide pipe input without a game record of its own: an XOR mode with
+/// a pattern table and an element size of 1 to 16 bytes that `game_record_proven` does not cover. Counted in the census
+/// (`detile_pipes_chip_wide`), never refused.
+pub fn pipes_chip_wide(sw: u32, elem_log2: u32) -> bool {
+    is_xor(sw) && tables(sw).is_some() && elem_log2 <= 4 && !game_record_proven(sw, elem_log2)
+}
+
+/// Whether the mode has a pattern table here (so `for_game` lays it out at every element size): the 14 modes of `MAPPED_MODES`
+/// and linear (0, which needs its pitch).
+pub fn has_layout(sw: u32) -> bool {
+    sw == 0 || tables(sw).is_some()
 }
 
 pub const MAX_PIPES_LOG2: u32 = 6;
@@ -294,7 +306,8 @@ pub const DIVERGENCE_AT_16_PIPES: &[(u32, u32, &[&str])] = &[
 ];
 
 /// The one layout difference from the old core: 256 B modes (1, 2) with more than one mip level
-/// keep at most one mip in the tail block (addrlib's rule). The old core keeps two, and the second
+/// take addrlib's micro-tiled chain (`ComputeSurfaceInfoMicroTiled`: no mip tail, every mip its own blocks,
+/// smallest first from offset 0). The old core keeps two mips in a tail block, and the second
 /// one is addressed into the block that holds the next mip (it overwrites it: a round trip fails).
 /// Every other mode has the same geometry as the old core. Asserted in the tests.
 pub const LAYOUT_DIVERGENCE_256B: &[u32] = &[1, 2];
@@ -407,23 +420,17 @@ impl NativeLayout {
         Some((m.offset, (m.pitch as u64 * m.padded_height as u64) << self.elem_log2))
     }
 
-    /// The layout of `desc` under the pipe input, or the refusal by name.
-    ///
-    /// Refuses `detile_tail_rule_unproven` (256 B modes with several mips) and
-    /// `detile_xor_unproven` (every case where the full-coordinate rule differs from the old
-    /// core's in-block rule, see `high_terms`) until a proof names a side. The game binary's
-    /// record proves it for the `game_record_proven` cases at `GAME_PIPES` (2D only).
+    /// The layout of `desc` under the pipe input, or the refusal by name. The full-coordinate rule (addrlib
+    /// `ComputeOffsetFromSwizzlePattern`) holds for every mode; the 256 B modes take addrlib's micro-tiled mip chain.
     pub fn new(desc: &SurfaceDesc, pipes: Pipes) -> Result<NativeLayout, Refusal> {
-        Self::build(desc, pipes, true)
+        Self::build(desc, pipes)
     }
 
-    /// The layout under the console's own pipe input: `GAME_PIPES` for the (mode, element size)
-    /// cases with a record in the game binary, `Pipes::Unproven` (so `detile_pipes_unproven` for
-    /// the XOR modes) for every other case. The records also prove the full-coordinate and
-    /// single-sample slice terms for those cases.
+    /// The layout under the console's own pipe input, `GAME_PIPES` for every mode and element size (`game_pipes`): the
+    /// library takes one pipe input for the chip, and the game's records for modes 24 and 27 prove it.
     pub fn for_game(desc: &SurfaceDesc) -> Result<NativeLayout, Refusal> {
         let (elem_log2, _) = format_elem(desc.format)?;
-        Self::build(desc, game_pipes(desc.sw_mode, elem_log2), true)
+        Self::build(desc, game_pipes(desc.sw_mode, elem_log2))
     }
 
     /// The layout of a thick 3D volume in the 64 KiB S mode (9): one level, a plain element of 1 to 16 bytes. `desc.slices`
@@ -496,13 +503,13 @@ impl NativeLayout {
         }
     }
 
-    /// The same layout without the two proof gates: test evidence only, never a public path.
+    /// [`NativeLayout::new`] (the proof gates it once had are gone): the name the tests of other modules keep.
     #[cfg(test)]
     pub(crate) fn new_evidence(desc: &SurfaceDesc, pipes: Pipes) -> Result<NativeLayout, Refusal> {
-        Self::build(desc, pipes, false)
+        Self::build(desc, pipes)
     }
 
-    fn build(desc: &SurfaceDesc, pipes: Pipes, gated: bool) -> Result<NativeLayout, Refusal> {
+    fn build(desc: &SurfaceDesc, pipes: Pipes) -> Result<NativeLayout, Refusal> {
         let (elem_log2, block) = format_elem(desc.format)?;
         let elems = |t: u32| if block { t.div_ceil(4) } else { t };
         let (width, height) = (elems(desc.width.max(1)), elems(desc.height.max(1)));
@@ -515,14 +522,6 @@ impl NativeLayout {
         }
         let block_log2 = block_log2(desc.sw_mode).ok_or(Refusal::ModeUnmapped)?;
         let p = pattern(desc.sw_mode, elem_log2, pipes)?;
-        if gated {
-            if LAYOUT_DIVERGENCE_256B.contains(&desc.sw_mode) && desc.levels > 1 {
-                return Err(Refusal::TailRuleUnproven);
-            }
-            if !(pipes == GAME_PIPES && game_record_proven(desc.sw_mode, elem_log2)) && !high_terms(desc.sw_mode, elem_log2, pipes)?.is_empty() {
-                return Err(Refusal::XorUnproven);
-            }
-        }
         // AddrLib evaluates the masks only for `blockBits` address bits.
         let mut z_masks = [0; 16];
         let block_pattern = &p[..block_log2 as usize];
@@ -538,16 +537,27 @@ impl NativeLayout {
         let levels = desc.levels.max(1);
         let mut mips: Vec<MipLayout> = Vec::new();
         let slice_size;
-        if levels > 1 {
+        if block_log2 == 8 {
+            // AMD `Gfx10Lib::ComputeSurfaceInfoMicroTiled` (256 B modes, `IsBlock256b`): no mip tail (`firstMipIdInTail =
+            // numMipLevels`), every mip its own blocks (`pitch = PowTwoAlign(mipWidth, blockWidth)`, `height =
+            // PowTwoAlign(mipHeight, blockHeight)`), `for (i = numMipLevels - 1; i >= 0; i--)` so the smallest mip is at offset 0 and
+            // each next one follows the sum of the smaller ones; `sliceSize` is that sum (`mipSliceSize`), one level included.
+            mips.resize(levels as usize, MipLayout { width: 0, height: 0, texel_w: 0, texel_h: 0, pitch: 0, padded_height: 0, offset: 0, tail: None });
+            let mut at = 0u64;
+            for i in (0..levels).rev() {
+                let (w, h) = (shift_ceil(width.max(1), i), shift_ceil(height.max(1), i));
+                let (pitch, ph) = (w.next_multiple_of(bw), h.next_multiple_of(bh));
+                let (lw_, lh_, tw, th) = logical(i);
+                mips[i as usize] = MipLayout { width: lw_, height: lh_, texel_w: tw, texel_h: th, pitch, padded_height: ph, offset: at, tail: None };
+                at += (pitch as u64 * ph as u64) << elem_log2;
+            }
+            slice_size = at;
+        } else if levels > 1 {
             // Mip tail: blocks of half the width (thin), the last mips stored at fixed offsets
             // inside one block at the start of the slice (same geometry as the old core).
             let (tail_w, tail_h) = (bw >> 1, bh);
-            // addrlib `GetMaxNumMipsInTail`: one mip for a 256 B block (the old core's formula gives
-            // two there, and its second tail mip lands on the next mip's block; named in
-            // `LAYOUT_DIVERGENCE_256B`).
-            let max_in_tail = if block_log2 <= 8 {
-                1
-            } else if block_log2 <= 11 {
+            // addrlib `GetMaxNumMipsInTail` for a thin block (the 256 B modes have no tail and took the branch above).
+            let max_in_tail = if block_log2 <= 11 {
                 1 + (1 << (block_log2 - 9))
             } else {
                 block_log2 - 4
@@ -1282,62 +1292,255 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tail_rule_refusal_fires_for_256b_multi_mip_only() {
-        let px = Pipes::NonRbPlus { pipes_log2: 4 };
-        for sw in LAYOUT_DIVERGENCE_256B {
-            for fmt in [56u16, 64, FMT_BC16] {
-                let e = NativeLayout::new(&desc(*sw, fmt, 300, 200, 9), px).unwrap_err();
-                assert_eq!(e.name(), "detile_tail_rule_unproven", "mode {sw} fmt {fmt}");
-                // The evidence path still lays it out.
-                assert!(NativeLayout::new_evidence(&desc(*sw, fmt, 300, 200, 9), px).is_ok());
-                // One mip: unchanged.
-                let one = NativeLayout::new(&desc(*sw, fmt, 300, 200, 1), px).unwrap();
-                let lin = noise(one.mips[0].width as usize * one.mips[0].height as usize * (1usize << one.elem_log2), 5);
-                let mut tiled = vec![0u8; one.size(1) as usize];
-                one.tile_mip(&lin, 0, 0, &mut tiled).unwrap();
-                assert_eq!(one.detile_mip(&tiled, 0, 0), lin);
+    /// The 256 B chain this file had before addrlib's micro-tiled rule (one mip at most in the tail block), rebuilt from its own text so the new loop
+    /// can be compared with it: the slice size and, per mip, (offset, in the tail block, pitch in elements). Its tail mip sits at tail coordinates
+    /// (0, 0) (`m = max_in_tail - 1 - 0 = 0`, so `mip_off = 0`), which are the mip's own.
+    fn one_in_tail_256b(el: u32, w0: u32, h0: u32, levels: u32) -> (u64, Vec<(u64, bool, u32)>) {
+        let (lw, lh) = thin_block(8, el);
+        let (bw, bh) = (1u32 << lw, 1u32 << lh);
+        let (tail_w, tail_h) = (bw >> 1, bh);
+        let mut first_tail = levels;
+        let mut sizes = vec![0u64; levels as usize];
+        let mut chain = 0u64;
+        let mut out: Vec<(u64, bool, u32)> = Vec::new();
+        for i in 0..levels {
+            let (w, h) = (shift_ceil(w0.max(1), i), shift_ceil(h0.max(1), i));
+            if w <= tail_w && h <= tail_h && levels - i <= 1 {
+                first_tail = i;
+                chain += 256;
+                break;
             }
+            let (pitch, ph) = (w.next_multiple_of(bw), h.next_multiple_of(bh));
+            sizes[i as usize] = (pitch as u64 * ph as u64) << el;
+            chain += sizes[i as usize];
+            out.push((0, false, pitch));
         }
+        let mut offset = if first_tail != levels { 256 } else { 0 };
+        for i in (0..first_tail).rev() {
+            out[i as usize].0 = offset;
+            offset += sizes[i as usize];
+        }
+        for _ in first_tail..levels {
+            out.push((0, true, tail_w));
+        }
+        (chain, out)
     }
 
+    /// addrlib `Gfx10Lib::ComputeSurfaceInfoMicroTiled` (PAL gfx10addrlib.cpp, `IsBlock256b` modes 1 and 2): no mip tail, every mip its own blocks, smallest mip
+    /// at offset 0. The expected values are written from the source text, per mip: `pitch = PowTwoAlign(mipWidth, blockWidth)`, `height =
+    /// PowTwoAlign(mipHeight, blockHeight)`, `offset` = the sum of the sizes of the smaller mips, `sliceSize` = the sum of all. And the same chain
+    /// as the layout this file had (one mip at most in the tail block): the same slice size, the same mip offsets and the same address of every
+    /// element of every mip, at every level count from 1 to 9 and every element size, texel and BCn. Cost: none per frame (a layout is built once
+    /// per surface and kept).
     #[test]
-    fn xor_refusal_fires_exactly_where_native_and_old_core_diverge() {
-        let p16 = Pipes::NonRbPlus { pipes_log2: 4 };
-        let (mut refused, mut allowed) = (0, 0);
-        let mut inputs: Vec<Pipes> = (0..=6).map(|g| Pipes::NonRbPlus { pipes_log2: g }).collect();
-        inputs.extend((0..15).map(|group| Pipes::RbPlus { group }));
-        for pipes in inputs {
-            for sw in MAPPED_MODES {
-                if LAYOUT_DIVERGENCE_256B.contains(&sw) {
-                    continue; // single-mip below, multi-mip refuses for the tail rule
-                }
-                for el in 0..5usize {
-                    // The game's own records lift the gate (see `lifted_game_cases_...`).
-                    let diverges = !high_terms(sw, el as u32, pipes).unwrap().is_empty() && !(pipes == GAME_PIPES && game_record_proven(sw, el as u32));
-                    let r = NativeLayout::new(&desc(sw, FMT_BY_LOG2[el], 1024, 1024, 3), pipes);
-                    if diverges {
-                        assert_eq!(r.unwrap_err().name(), "detile_xor_unproven", "{pipes:?} mode {sw} elem {el}");
-                        refused += 1;
-                    } else {
-                        assert!(r.is_ok(), "{pipes:?} mode {sw} elem {el}");
-                        allowed += 1;
+    fn micro_tiled_256b_chain_is_addrlibs_and_equals_the_old_one_in_tail_offsets() {
+        let (mut layouts, mut elements) = (0u32, 0u64);
+        for sw in [1u32, 2] {
+            for fmt in [1u16, 14, 56, 64, 77, FMT_BC8, FMT_BC16] {
+                let (el, block) = format_elem(fmt).unwrap();
+                let elems = |t: u32| if block { t.div_ceil(4) } else { t };
+                let (lw, lh) = thin_block(8, el);
+                let (bw, bh) = (1u32 << lw, 1u32 << lh);
+                for &(w0, h0) in &[(300u32, 200u32), (64, 64), (17, 5), (1, 1), (33, 129)] {
+                    let chain = 32 - w0.max(h0).leading_zeros();
+                    for levels in 1..=9u32.min(chain) {
+                        let why = format!("mode {sw} fmt {fmt} {w0}x{h0} levels {levels}");
+                        let l = NativeLayout::for_game(&desc(sw, fmt, w0, h0, levels)).unwrap_or_else(|e| panic!("{why}: {e}"));
+                        assert_eq!(l.mips.len() as u32, levels, "{why}");
+                        // The source's loop, from the largest mip down: every mip's aligned size, then each mip's offset is the sum of the smaller ones.
+                        let aligned: Vec<(u32, u32)> = (0..levels).map(|i| (shift_ceil(elems(w0).max(1), i).next_multiple_of(bw), shift_ceil(elems(h0).max(1), i).next_multiple_of(bh))).collect();
+                        let size = |i: usize| (aligned[i].0 as u64 * aligned[i].1 as u64) << el;
+                        assert_eq!(l.slice_size, (0..levels as usize).map(size).sum::<u64>(), "{why}: sliceSize");
+                        for i in 0..levels as usize {
+                            let m = &l.mips[i];
+                            assert_eq!((m.pitch, m.padded_height), aligned[i], "{why} mip {i}: pitch and height are aligned to the block");
+                            assert_eq!(m.offset, (i + 1..levels as usize).map(size).sum::<u64>(), "{why} mip {i}: smallest mip at offset 0");
+                            assert!(m.tail.is_none(), "{why} mip {i}: no mip tail (firstMipIdInTail = numMipLevels)");
+                            assert_eq!(l.level_bytes(i as u32), Some((m.offset, size(i))), "{why} mip {i}");
+                        }
+                        assert_eq!(l.mips[levels as usize - 1].offset, 0, "{why}");
+                        // The old chain: the same slice size and offsets, and the address of every element.
+                        let (old_size, old) = one_in_tail_256b(el, elems(w0), elems(h0), levels);
+                        assert_eq!(l.slice_size, old_size, "{why}");
+                        for (i, &(old_off, in_tail, old_pitch)) in old.iter().enumerate() {
+                            let m = &l.mips[i];
+                            assert_eq!(m.offset, old_off, "{why} mip {i}");
+                            // The old tail mip (one block, laid at the start) is the new last mip: the same block.
+                            if in_tail {
+                                assert_eq!((size(i), m.offset), (256, 0), "{why} mip {i}");
+                            }
+                            let pitch_blocks = (old_pitch / bw).max(1) as u64;
+                            for y in 0..m.height {
+                                for x in 0..m.width {
+                                    let want = old_off + ((((y >> lh) as u64 * pitch_blocks + (x >> lw) as u64) << 8) + (l.xs[x as usize] ^ l.ys[y as usize]) as u64);
+                                    assert_eq!(l.offset(i, 0, x, y), want, "{why} mip {i} ({x},{y})");
+                                    elements += 1;
+                                }
+                            }
+                        }
+                        // Tile every mip, then detile every mip: no mip overwrites another.
+                        let mut tiled = vec![0u8; l.size(1) as usize];
+                        let lin: Vec<Vec<u8>> = (0..l.mips.len()).map(|i| noise(l.mips[i].width as usize * l.mips[i].height as usize * (1usize << el), i * 5 + sw as usize)).collect();
+                        for (i, d) in lin.iter().enumerate() {
+                            l.tile_mip(d, i, 0, &mut tiled).unwrap();
+                        }
+                        for (i, d) in lin.iter().enumerate() {
+                            assert_eq!(&l.detile_mip(&tiled, i, 0), d, "{why} mip {i}: round trip");
+                        }
+                        layouts += 1;
                     }
                 }
             }
         }
-        // The documented 16-pipe list is exactly what refuses there.
-        for &(sw, bytes, _) in DIVERGENCE_AT_16_PIPES {
-            let el = bytes.trailing_zeros() as usize;
-            let r = NativeLayout::new(&desc(sw, FMT_BY_LOG2[el], 512, 512, 1), p16);
-            if game_record_proven(sw, el as u32) {
-                assert!(r.is_ok(), "mode {sw} elem {el}: lifted");
-            } else {
-                assert_eq!(r.unwrap_err(), Refusal::XorUnproven, "mode {sw} elem {el}");
+        println!("MICRO TILED 256 B: {layouts} chains equal the one-in-tail chain and addrlib's loop, {elements} element addresses compared");
+        assert!(layouts > 400 && elements > 1_000_000);
+    }
+
+    /// The case that must change nothing, pinned: the 256 B layouts of every (mode, element size, BCn) at six shapes and every address of them are
+    /// the ones the file gave before the micro-tiled loop (FNV-1a of the size, each mip's logical size and offset, and every element's address,
+    /// taken from the previous code).
+    const PINNED_256B: [(u32, u16, usize, u64); 84] = [
+        (1, 1, 0, 0x6049126a122605c3), (1, 1, 1, 0x280daf6d3404afed), (1, 1, 2, 0xb5e5a8178886c59c), (1, 1, 3, 0xe240ffcc4969c1ab), (1, 1, 4, 0x0ebba5f1bb4c34ad), (1, 1, 5, 0xca46dcc2720f1584),
+        (1, 14, 0, 0x1c55b3194e94a07a), (1, 14, 1, 0xa9d0f76e023c4ef8), (1, 14, 2, 0xeceec25bf4ab9ef7), (1, 14, 3, 0xe240ffcc4969c1ab), (1, 14, 4, 0x5891e56961455e96), (1, 14, 5, 0xaeb2e3e25fa36f49),
+        (1, 56, 0, 0x90e7870060ac0a35), (1, 56, 1, 0x519990ce5f94cb3e), (1, 56, 2, 0xe47b9468600e364a), (1, 56, 3, 0xe240ffcc4969c1ab), (1, 56, 4, 0x78457f04a5ba6e40), (1, 56, 5, 0x593cea05fb0f4922),
+        (1, 64, 0, 0xbd9afcb9da3524c3), (1, 64, 1, 0xd07c98686f599772), (1, 64, 2, 0xef8218b43c39ccac), (1, 64, 3, 0xe240ffcc4969c1ab), (1, 64, 4, 0xe79c9a2dc015915c), (1, 64, 5, 0x393e43edda945c39),
+        (1, 77, 0, 0xca41c381e79ab765), (1, 77, 1, 0x6237d5b7cf4120c7), (1, 77, 2, 0x80b2c5e99058fa93), (1, 77, 3, 0xe240ffcc4969c1ab), (1, 77, 4, 0x21655debfb1f0eb4), (1, 77, 5, 0x2d4b72e0a069f39c),
+        (1, 170, 0, 0xae773751528c7d32), (1, 170, 1, 0x23dfeafd45a4e410), (1, 170, 2, 0xf665622202593346), (1, 170, 3, 0xe240ffcc4969c1ab), (1, 170, 4, 0x516c654c88196e44), (1, 170, 5, 0xde0461408a3d3a92),
+        (1, 182, 0, 0x39df3809511d4727), (1, 182, 1, 0xf1fa934c183d065c), (1, 182, 2, 0xbe9c02a64ffb7903), (1, 182, 3, 0xe240ffcc4969c1ab), (1, 182, 4, 0x06d24d2bf7f44e8d), (1, 182, 5, 0xac7b84e82f30cc65),
+        (2, 1, 0, 0x2c97efa0a30c0ad3), (2, 1, 1, 0xc8baa705f7796fed), (2, 1, 2, 0x033d19b89a3157cc), (2, 1, 3, 0xe240ffcc4969c1ab), (2, 1, 4, 0x13496547e42128ad), (2, 1, 5, 0xd11db85d1cba0454),
+        (2, 14, 0, 0x1c55b3194e94a07a), (2, 14, 1, 0xa9d0f76e023c4ef8), (2, 14, 2, 0xeceec25bf4ab9ef7), (2, 14, 3, 0xe240ffcc4969c1ab), (2, 14, 4, 0x5891e56961455e96), (2, 14, 5, 0xaeb2e3e25fa36f49),
+        (2, 56, 0, 0x90e7870060ac0a35), (2, 56, 1, 0x519990ce5f94cb3e), (2, 56, 2, 0xe47b9468600e364a), (2, 56, 3, 0xe240ffcc4969c1ab), (2, 56, 4, 0x78457f04a5ba6e40), (2, 56, 5, 0x593cea05fb0f4922),
+        (2, 64, 0, 0xca7b8c20eeef7883), (2, 64, 1, 0x0598dc95687e1ab2), (2, 64, 2, 0x5b54efadd29a4a6c), (2, 64, 3, 0xe240ffcc4969c1ab), (2, 64, 4, 0x5e8eb0bf3ec21b5c), (2, 64, 5, 0x79da721306ba5839),
+        (2, 77, 0, 0x6bac06404606c955), (2, 77, 1, 0x643eeac4bbd6b0c7), (2, 77, 2, 0x30cb51f26e7712c3), (2, 77, 3, 0xe240ffcc4969c1ab), (2, 77, 4, 0x0b783af9193380b4), (2, 77, 5, 0x9bef0fa3ad2f966c),
+        (2, 170, 0, 0xc5cc0de4705f5ab2), (2, 170, 1, 0xc43b6837f3e187d0), (2, 170, 2, 0x15a27889179ff9c6), (2, 170, 3, 0xe240ffcc4969c1ab), (2, 170, 4, 0x873aa88ddc992844), (2, 170, 5, 0x6027f2023af51652),
+        (2, 182, 0, 0x5851f6615e839707), (2, 182, 1, 0xb4c78cc43f0fdc7c), (2, 182, 2, 0x267bea5ca80b91e3), (2, 182, 3, 0xe240ffcc4969c1ab), (2, 182, 4, 0x88075c7526dcae8d), (2, 182, 5, 0xd309dfbc4dab6935),
+    ];
+
+    #[test]
+    fn the_256b_layouts_are_byte_identical_to_the_ones_before_the_micro_tiled_loop() {
+        let mut at = 0;
+        for sw in [1u32, 2] {
+            for fmt in [1u16, 14, 56, 64, 77, FMT_BC8, FMT_BC16] {
+                for (k, &(w, h, lv)) in SHAPES_256B.iter().enumerate() {
+                    let l = NativeLayout::for_game(&desc(sw, fmt, w, h, lv)).unwrap();
+                    assert_eq!(PINNED_256B[at], (sw, fmt, k, fingerprint_addr(&l)), "mode {sw} fmt {fmt} shape {k}");
+                    at += 1;
+                }
             }
         }
-        assert!(refused > 0 && allowed > 0);
-        println!("XOR GATE: {refused} (pipe input, mode, element) cases refuse, {allowed} identical cases detile");
+        assert_eq!(at, PINNED_256B.len());
+    }
+
+    /// The case that must change nothing, pinned (G391): the game-record cases (modes 24 at 1 to 8 B and 27 at 1 to 16 B), 1920x1080 with six levels,
+    /// lay out as they did before the pipe input took every mode (FNV-1a of the sizes, each mip's geometry and tail, and a strided grid of
+    /// addresses of every mip, taken from the previous code), and still equal the game's own records (`lifted_game_cases_match_the_game_record_terms_over_several_blocks`).
+    const PINNED_GAME_RECORD_LAYOUTS: [(u32, u32, u64); 9] = [
+        (24, 0, 0xb2164aee0f794c55),
+        (24, 1, 0x2ac434a144078420),
+        (24, 2, 0x43445f964fcc5c48),
+        (24, 3, 0x5869ac85c54584e7),
+        (27, 0, 0x5cd59d665abddb33),
+        (27, 1, 0xb67597b95c334dcc),
+        (27, 2, 0xaa37e337dd612400),
+        (27, 3, 0x1ba070e582860467),
+        (27, 4, 0xe2174db327c0ef9a),
+    ];
+
+    #[test]
+    fn the_game_record_layouts_are_byte_identical_to_the_ones_before_every_mode_took_the_chip_wide_input() {
+        let mut seen = 0;
+        for sw in [24u32, 27] {
+            for el in 0..5u32 {
+                if !game_record_proven(sw, el) {
+                    continue;
+                }
+                let l = NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el as usize], 1920, 1080, 6)).unwrap();
+                assert_eq!(PINNED_GAME_RECORD_LAYOUTS[seen], (sw, el, fingerprint(&l)), "mode {sw} elem {el}");
+                // The explicit input the records name gives the same layout.
+                assert_eq!(fingerprint(&NativeLayout::new(&desc(sw, FMT_BY_LOG2[el as usize], 1920, 1080, 6), GAME_PIPES).unwrap()), fingerprint(&l));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 9);
+    }
+
+    /// addrlib `ComputeOffsetFromSwizzlePattern` evaluated on its own: address bit i is the parity of `x & mask_x[i]` and `y & mask_y[i]` over the
+    /// FULL coordinates (the third and fourth fields are slice and sample, none here).
+    fn addrlib_in_block(p: &[u64; 20], block_log2: u32, x: u32, y: u32) -> u64 {
+        let mut off = 0u64;
+        for (i, &b) in p.iter().take(block_log2 as usize).enumerate() {
+            let (mx, my) = ((b & 0xFFFF) as u32, ((b >> 16) & 0xFFFF) as u32);
+            if ((mx & x).count_ones() + (my & y).count_ones()) & 1 != 0 {
+                off |= 1 << i;
+            }
+        }
+        off
+    }
+
+    /// Every XOR swizzle mode with a pattern table (17, 18, 21, 22, 24 to 27) at every element size builds under `for_game`, with one mip and with
+    /// a chain, texel and BCn, at the one chip-wide pipe input: the same layout as the explicit `GAME_PIPES`, and the address of an element is
+    /// addrlib's full-coordinate rule in the block named by the block row and column (the two refusals that stood here, `detile_pipes_unproven`
+    /// for a case without a game record and `detile_xor_unproven` for a pattern bit above the block, are gone).
+    #[test]
+    fn every_xor_mode_and_element_size_builds_at_the_chip_wide_input() {
+        let mut built = 0;
+        for sw in MAPPED_MODES.into_iter().filter(|&m| is_xor(m)) {
+            for fmt in [1u16, 14, 56, 64, 77, FMT_BC8, FMT_BC16] {
+                let (el, _) = format_elem(fmt).unwrap();
+                let p = pattern(sw, el, GAME_PIPES).unwrap();
+                let bl = block_log2(sw).unwrap();
+                for (w, h, lv) in [(1920u32, 1080u32, 6u32), (300, 200, 9), (517, 129, 1)] {
+                    let why = format!("mode {sw} fmt {fmt} {w}x{h} x{lv}");
+                    let d = desc(sw, fmt, w, h, lv);
+                    let l = NativeLayout::for_game(&d).unwrap_or_else(|e| panic!("{why}: {e}"));
+                    assert_eq!(fingerprint(&l), fingerprint(&NativeLayout::new(&d, GAME_PIPES).unwrap()), "{why}");
+                    for (i, m) in l.mips.iter().enumerate().filter(|(_, m)| m.tail.is_none()) {
+                        let (lw, lh) = (l.block_w.trailing_zeros(), l.block_h.trailing_zeros());
+                        let pitch_blocks = (m.pitch / l.block_w) as u64;
+                        for y in (0..m.height).step_by(7).chain([m.height - 1]) {
+                            for x in (0..m.width).step_by(5).chain([m.width - 1]) {
+                                let want = m.offset + ((((y >> lh) as u64 * pitch_blocks + (x >> lw) as u64) << bl) + addrlib_in_block(&p, bl, x, y));
+                                assert_eq!(l.offset(i, 0, x, y), want, "{why} mip {i} ({x},{y})");
+                            }
+                        }
+                    }
+                    built += 1;
+                }
+            }
+        }
+        println!("XOR MODES AT THE CHIP-WIDE INPUT: {built} layouts built and equal to addrlib's rule");
+        assert_eq!(built, 8 * 7 * 3);
+    }
+
+    /// The old refusals lifted for every pipe input and mode: `new` lays out every mapped mode at every non-RB+ and RB+ input, with one mip and
+    /// several (256 B modes included), however many pattern bits lie above the block. The cases the old core's in-block rule gets wrong
+    /// (`DIVERGENCE_AT_16_PIPES`) are laid out by the full-coordinate rule: an element beyond the first block is not where the old rule puts it.
+    #[test]
+    fn no_pipe_input_or_xor_term_refuses_a_mapped_mode_any_longer() {
+        let mut inputs: Vec<Pipes> = (0..=6).map(|g| Pipes::NonRbPlus { pipes_log2: g }).collect();
+        inputs.extend((0..15).map(|group| Pipes::RbPlus { group }));
+        let mut built = 0;
+        for pipes in inputs {
+            for sw in MAPPED_MODES {
+                for el in 0..5usize {
+                    for levels in [1u32, 3, 6] {
+                        let r = NativeLayout::new(&desc(sw, FMT_BY_LOG2[el], 1024, 1024, levels), pipes);
+                        assert!(r.is_ok(), "{pipes:?} mode {sw} elem {el} levels {levels}: {:?}", r.err());
+                        built += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(built, 22 * 14 * 5 * 3);
+        for &(sw, bytes, _) in DIVERGENCE_AT_16_PIPES {
+            let el = bytes.trailing_zeros() as usize;
+            let l = NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el], 1024, 1024, 3)).unwrap();
+            let m = &l.mips[0];
+            assert!((0..m.height).any(|y| (0..m.width).any(|x| l.offset(0, 0, x, y) != l.legacy_offset(0, 0, x, y))), "mode {sw} {bytes} B: the full coordinates are used");
+        }
+        // The input is still an input: 32 pipes is another table, so another layout than the chip's.
+        let d = desc(27, 64, 512, 512, 1);
+        assert_ne!(fingerprint(&NativeLayout::new(&d, Pipes::NonRbPlus { pipes_log2: 5 }).unwrap()), fingerprint(&NativeLayout::for_game(&d).unwrap()));
     }
 
     /// The game's records, read from the game binary at eboot+0x2783780 (record = 0xd4 bytes;
@@ -1437,55 +1640,89 @@ mod tests {
         println!("GAME RECORDS: {} records, {checked} addresses equal the game's own term lists", GAME_RECORDS.len());
     }
 
+    /// One pipe input for the whole chip (`game_pipes`): the same `GAME_PIPES` for every mode and element size, so no (mode, element size) refuses
+    /// as `detile_pipes_unproven` on the console path; the game's nine records are the cases `game_record_proven` names, and every other XOR case with
+    /// a pattern table is the one the census counts (`pipes_chip_wide`, 31 cases), never refuses.
     #[test]
-    fn lifted_cases_are_exactly_the_proven_ones_and_lift_the_two_gates() {
-        let p16 = GAME_PIPES;
-        assert_eq!(p16, Pipes::NonRbPlus { pipes_log2: 4 });
-        let mut lifted = Vec::new();
-        for sw in MAPPED_MODES {
-            for el in 0..5u32 {
+    fn the_chip_has_one_pipe_input_and_the_census_counts_the_cases_without_a_game_record() {
+        assert_eq!(GAME_PIPES, Pipes::NonRbPlus { pipes_log2: 4 });
+        let (mut wide, mut recorded) = (Vec::new(), Vec::new());
+        for sw in 0..32u32 {
+            for el in 0..8u32 {
+                assert_eq!(game_pipes(sw, el), GAME_PIPES, "mode {sw} elem {el}");
+                let table = tables(sw).is_some();
+                match pattern(sw, el, game_pipes(sw, el)) {
+                    Ok(_) => assert!(table && el <= 4, "mode {sw} elem {el}"),
+                    Err(e) => assert_eq!(e, if !table { Refusal::ModeUnmapped } else { Refusal::FormatUnmapped }, "mode {sw} elem {el}"),
+                }
+                assert_eq!(has_layout(sw), sw == 0 || table, "mode {sw}");
                 if game_record_proven(sw, el) {
-                    lifted.push((sw, el));
-                    assert_eq!(game_pipes(sw, el), GAME_PIPES);
-                    // Neither detile_pipes_unproven nor detile_xor_unproven: the layout is built.
-                    assert!(NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el as usize], 1024, 1024, 3)).is_ok(), "mode {sw} elem {el}");
-                    assert!(NativeLayout::new(&desc(sw, FMT_BY_LOG2[el as usize], 1024, 1024, 3), p16).is_ok());
-                } else if is_xor(sw) {
-                    assert_eq!(game_pipes(sw, el), Pipes::Unproven);
-                    assert_eq!(NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el as usize], 1024, 1024, 1)).unwrap_err().name(), "detile_pipes_unproven", "mode {sw} elem {el}");
+                    recorded.push((sw, el));
+                }
+                if pipes_chip_wide(sw, el) {
+                    wide.push((sw, el));
+                    // A counted case builds: no refusal for the pipe input, the full-coordinate rule or the slice terms.
+                    assert!(NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el as usize], 512, 512, 3)).is_ok(), "mode {sw} elem {el}");
                 }
             }
         }
-        let want: Vec<(u32, u32)> = GAME_RECORDS.iter().map(|r| (r.1, r.2)).collect();
-        let mut lifted_sorted = lifted.clone();
-        lifted_sorted.sort();
-        let mut want_sorted = want.clone();
-        want_sorted.sort();
-        assert_eq!(lifted_sorted, want_sorted);
-        assert_eq!(lifted.len(), 9);
+        // The game's records (RE-ADDRLIB-PASS section 4): mode 27 at 1 to 16 B and mode 24 at 1 to 8 B.
+        let mut want: Vec<(u32, u32)> = GAME_RECORDS.iter().map(|r| (r.1, r.2)).collect();
+        want.sort();
+        assert_eq!(recorded, want);
+        assert_eq!(recorded.len(), 9);
+        // Counted: every XOR mode with a table at every size of 1 to 16 B that no record covers: 8 modes x 5 sizes - 9 records.
+        assert_eq!(wide.len(), 8 * 5 - 9);
+        for &(sw, el) in &wide {
+            assert!(is_xor(sw) && tables(sw).is_some() && !game_record_proven(sw, el) && el <= 4, "mode {sw} elem {el}");
+        }
+        for sw in [17u32, 18, 21, 22, 25, 26] {
+            assert!((0..5).all(|el| wide.contains(&(sw, el))), "mode {sw}");
+        }
+        assert!(wide.contains(&(24, 4)) && !wide.contains(&(24, 3)) && !wide.contains(&(27, 4)));
+        // Not counted: a mode that is not XOR (it ignores the input), linear, an unmapped mode, and a size past the tables.
+        for sw in [0u32, 1, 2, 5, 6, 9, 10, 3, 16, 19, 20, 23, 28, 31] {
+            assert!((0..8).all(|el| !pipes_chip_wide(sw, el)), "mode {sw}");
+        }
+        assert!(!pipes_chip_wide(25, 5));
+        // An explicit input that names none still refuses by name (only `new` takes one).
+        assert_eq!(NativeLayout::new(&desc(25, 56, 64, 64, 1), Pipes::Unproven).unwrap_err().name(), "detile_pipes_unproven");
+        // A mode with no table, an unknown format and a pipe index past the tables keep their own names.
+        assert_eq!(NativeLayout::for_game(&desc(23, 56, 64, 64, 1)).unwrap_err().name(), "detile_mode_unmapped");
+        assert_eq!(NativeLayout::for_game(&desc(25, 72, 64, 64, 1)).unwrap_err().name(), "detile_format_unmapped");
+        assert_eq!(NativeLayout::new(&desc(25, 56, 64, 64, 1), Pipes::NonRbPlus { pipes_log2: 7 }).unwrap_err().name(), "detile_pipe_index_unmapped");
     }
 
+    /// The cases without a record of their own detile and tile back byte for byte through `for_game`: modes 17, 18, 21, 22, 25, 26 at every element
+    /// size, one mip and a chain, an array of slices (the slice terms of their patterns) and a ragged edge.
     #[test]
-    fn game_cases_without_a_record_keep_refusing() {
-        // Mode 24 at 16 B has no record (records 65..68 end at 8 B): pipes unproven through the game
-        // path, and xor unproven through the explicit 16-pipe input (its term 10:X6 above the block).
-        let d = desc(24, FMT_BY_LOG2[4], 512, 512, 1);
-        assert_eq!(NativeLayout::for_game(&d).unwrap_err().name(), "detile_pipes_unproven");
-        assert_eq!(NativeLayout::new(&d, GAME_PIPES).unwrap_err().name(), "detile_xor_unproven");
-        // Modes 21, 22, 25, 26 have no record: all element sizes.
-        for sw in [21u32, 22, 25, 26] {
+    fn xor_cases_without_a_record_round_trip_through_for_game() {
+        let mut mips_done = 0;
+        for sw in [17u32, 18, 21, 22, 25, 26] {
             for el in 0..5usize {
-                assert_eq!(NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el], 512, 512, 1)).unwrap_err().name(), "detile_pipes_unproven", "mode {sw} elem {el}");
+                for (w, h, levels, slices) in [(300u32, 200u32, 6u32, 3u32), (517, 129, 1, 2)] {
+                    let mut d = desc(sw, FMT_BY_LOG2[el], w, h, levels);
+                    d.slices = slices;
+                    let l = NativeLayout::for_game(&d).unwrap_or_else(|e| panic!("mode {sw} elem {el}: {e}"));
+                    let mut tiled = vec![0u8; l.size(slices) as usize];
+                    let mut originals = Vec::new();
+                    for z in 0..slices {
+                        for mip in 0..l.mips.len() {
+                            let m = &l.mips[mip];
+                            let lin = noise(m.width as usize * m.height as usize * (1usize << el), mip * 7 + z as usize + sw as usize);
+                            l.tile_mip(&lin, mip, z, &mut tiled).unwrap();
+                            originals.push((mip, z, lin));
+                        }
+                    }
+                    for (mip, z, lin) in &originals {
+                        assert_eq!(&l.detile_mip(&tiled, *mip, *z), lin, "mode {sw} elem {el} {w}x{h} mip {mip} slice {z}");
+                        mips_done += 1;
+                    }
+                }
             }
         }
-        for sw in [21u32, 22] {
-            assert_eq!(NativeLayout::new(&desc(sw, 56, 512, 512, 1), GAME_PIPES).unwrap_err().name(), "detile_xor_unproven");
-        }
-        // Mode 17 (records 50..54 match but are not lifted here) still needs an input.
-        assert_eq!(NativeLayout::for_game(&desc(17, 56, 512, 512, 1)).unwrap_err().name(), "detile_pipes_unproven");
-        // Another pipe input does not get the lift: mode 27 8 B at 32 pipes.
-        assert_eq!(NativeLayout::new(&desc(27, 64, 512, 512, 1), Pipes::NonRbPlus { pipes_log2: 5 }).unwrap_err().name(), "detile_xor_unproven");
-        assert_eq!(NativeLayout::new(&desc(27, 64, 512, 512, 1), Pipes::RbPlus { group: 10 }).unwrap_err().name(), "detile_xor_unproven");
+        println!("XOR WITHOUT A RECORD: {mips_done} mips round trip");
+        assert!(mips_done > 200);
     }
 
     /// The game's own slice rule (RE-ADDRLIB-PASS section 4): slice bit 0 to address bit 11, 1 to 10, 2 to 9, 3 to 8, no other
@@ -1554,11 +1791,22 @@ mod tests {
     }
 
     #[test]
-    fn multi_mip_256b_still_refuses_through_the_game_path() {
+    fn multi_mip_256b_builds_through_the_game_path() {
         for sw in LAYOUT_DIVERGENCE_256B {
-            assert_eq!(NativeLayout::for_game(&desc(*sw, 56, 300, 200, 9)).unwrap_err().name(), "detile_tail_rule_unproven");
-            // One mip is unchanged (no pipe input needed for a non-XOR mode).
-            assert!(NativeLayout::for_game(&desc(*sw, 56, 300, 200, 1)).is_ok());
+            for fmt in [56u16, 64, FMT_BC16] {
+                // Several mips: laid out (it was `detile_tail_rule_unproven`), smallest first from offset 0.
+                let many = NativeLayout::for_game(&desc(*sw, fmt, 300, 200, 9)).unwrap();
+                assert_eq!(many.mips.len(), 9);
+                assert_eq!(many.mips[8].offset, 0);
+                assert!(many.mips.windows(2).all(|w| w[0].offset > w[1].offset));
+                // One mip: unchanged (no pipe input needed for a non-XOR mode).
+                let one = NativeLayout::for_game(&desc(*sw, fmt, 300, 200, 1)).unwrap();
+                let lin = noise(one.mips[0].width as usize * one.mips[0].height as usize * (1usize << one.elem_log2), 5);
+                let mut tiled = vec![0u8; one.size(1) as usize];
+                one.tile_mip(&lin, 0, 0, &mut tiled).unwrap();
+                assert_eq!(one.detile_mip(&tiled, 0, 0), lin);
+                assert_eq!(fingerprint_addr(&NativeLayout::new(&desc(*sw, fmt, 300, 200, 1), Pipes::Unproven).unwrap()), fingerprint_addr(&one));
+            }
         }
     }
 
@@ -1586,8 +1834,8 @@ mod tests {
     /// console's own layout path, at every element size. The expected answer is derived from the sources, not read back from the code:
     /// a mode has a pattern table only if Mesa's `gfx10SwizzlePattern.h` (the generated `swizzle_tables.rs`) holds one for it and its
     /// block size is fixed (modes 28 and 31, VAR_Z_X and VAR_R_X, have RB+ tables only and a block size that is chip configuration, not
-    /// in any source held for the console); a mode that depends on the pipe count (16 to 27, addrlib `IsXor`) is built only where the
-    /// game's own record table (eboot+0x2783780, modes 24 and 27) has a record. Cost: none per frame (pure address math, run once
+    /// in any source held for the console); a mode that depends on the pipe count (16 to 27, addrlib `IsXor`) is built at every element size
+    /// at the chip's one pipe input (`game_pipes`; the game's records of modes 24 and 27 prove it). Cost: none per frame (pure address math, run once
     /// per image spec; the table walk below is test-only).
     #[test]
     fn r16_every_value_of_the_swizzle_mode_field_is_handled_or_refused_by_name() {
@@ -1633,26 +1881,17 @@ mod tests {
                 let one = NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el], 512, 512, 1));
                 let many = NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el], 512, 512, 6));
                 let table = tables(sw).is_some();
-                let proven = game_record_proven(sw, el as u32);
                 let why = format!("mode {sw} elem {el}");
                 if !table {
                     // 3, 4, 7, 8, 11, 12..=16, 19, 20, 23 and 28..=31: no pattern table, so no layout.
                     assert_eq!(one.unwrap_err().name(), "detile_mode_unmapped", "{why}");
                     assert_eq!(many.unwrap_err().name(), "detile_mode_unmapped", "{why}");
-                } else if is_xor(sw) && !proven {
-                    // 17, 18, 21, 22, 25, 26 at every size and 24 at 16 B: the pipe input is not proven for the console.
-                    assert_eq!(one.unwrap_err().name(), "detile_pipes_unproven", "{why}");
-                    assert_eq!(many.unwrap_err().name(), "detile_pipes_unproven", "{why}");
                 } else {
-                    // 1, 2, 5, 6, 9, 10 (no pipe input) and 24 (1 to 8 B), 27 (1 to 16 B) with the game's record.
+                    // 1, 2, 5, 6, 9, 10 (no pipe input) and every XOR mode with a table (17, 18, 21, 22, 24 to 27) at every size: the console's one
+                    // pipe input (`game_pipes`), the full-coordinate rule, and for the 256 B modes addrlib's micro-tiled chain.
                     let one = one.unwrap_or_else(|e| panic!("{why}: {e}"));
                     assert!(!one.linear && one.block_log2 == block_log2(sw).unwrap(), "{why}");
-                    if LAYOUT_DIVERGENCE_256B.contains(&sw) {
-                        // 256 B modes with several mips: where the tail holds its mips is not proven.
-                        assert_eq!(many.unwrap_err().name(), "detile_tail_rule_unproven", "{why}");
-                    } else {
-                        assert!(many.unwrap().mips.len() > 1, "{why}");
-                    }
+                    assert!(many.unwrap().mips.len() > 1, "{why}");
                 }
             }
         }
@@ -1678,19 +1917,20 @@ mod tests {
         }
     }
 
-    /// R16 (mem 120, 121): the mip tail rule of a 256 B mode and the above-block XOR terms stay refused by name where the proof lacks
-    /// them, and a pattern that carries a sample field stays refused as `detile_slice_xor_unmodeled`.
+    /// R16 (mem 120, 121): the mip rule of a 256 B mode (addrlib's micro-tiled chain, no tail) and the above-block XOR terms are laid out, and a
+    /// pattern that carries a sample field stays refused as `detile_slice_xor_unmodeled`.
     #[test]
     fn r16_tail_xor_and_sample_rules_are_named() {
         let p16 = Pipes::NonRbPlus { pipes_log2: 4 };
         for sw in [1u32, 2] {
             for f in FMT_BY_LOG2 {
-                assert_eq!(NativeLayout::new(&desc(sw, f, 300, 200, 4), p16).unwrap_err().name(), "detile_tail_rule_unproven", "mode {sw} fmt {f}");
+                let l = NativeLayout::new(&desc(sw, f, 300, 200, 4), p16).unwrap_or_else(|e| panic!("mode {sw} fmt {f}: {e}"));
+                assert!(l.mips.iter().all(|m| m.tail.is_none()), "mode {sw} fmt {f}: no mip tail");
             }
         }
-        // Mode 21 at 4 B has high terms at 16 pipes (DIVERGENCE_AT_16_PIPES): refused unless the game's record proves it.
+        // Mode 21 at 4 B has high terms at 16 pipes (DIVERGENCE_AT_16_PIPES): laid out by the full-coordinate rule.
         assert!(!high_terms(21, 2, p16).unwrap().is_empty());
-        assert_eq!(NativeLayout::new(&desc(21, 56, 512, 512, 1), p16).unwrap_err().name(), "detile_xor_unproven");
+        assert!(NativeLayout::new(&desc(21, 56, 512, 512, 1), p16).is_ok());
         // The sample field: no 1xaa row of the generated tables has one at the sizes the game uses, so the refusal is reached only
         // by a table that does; the rows that are built never carry it.
         for sw in MAPPED_MODES {
@@ -1700,5 +1940,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// FNV-1a over a layout: sizes, every mip's geometry, and the offset of a strided grid of elements of every mip.
+    fn fingerprint(l: &NativeLayout) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            for b in v.to_le_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(l.slice_size);
+        mix(l.mips.len() as u64);
+        for (i, m) in l.mips.iter().enumerate() {
+            for v in [m.width, m.height, m.texel_w, m.texel_h, m.pitch, m.padded_height] {
+                mix(v as u64);
+            }
+            mix(m.offset);
+            let (tx, ty) = m.tail.map_or((u64::MAX, u64::MAX), |(a, b)| (a as u64, b as u64));
+            mix(tx);
+            mix(ty);
+            for y in (0..m.height).step_by(3).chain(std::iter::once(m.height - 1)) {
+                for x in (0..m.width).step_by(3).chain(std::iter::once(m.width - 1)) {
+                    mix(l.offset(i, 0, x, y));
+                }
+            }
+        }
+        h
+    }
+
+    const SHAPES_256B: [(u32, u32, u32); 6] = [(300, 200, 9), (64, 64, 7), (17, 5, 5), (1, 1, 1), (256, 256, 1), (33, 129, 8)];
+
+    /// FNV-1a over what an address reader sees of a layout: the size, each mip's logical size and offset, and the offset of every element.
+    fn fingerprint_addr(l: &NativeLayout) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            for b in v.to_le_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(l.slice_size);
+        mix(l.mips.len() as u64);
+        for (i, m) in l.mips.iter().enumerate() {
+            mix(m.width as u64);
+            mix(m.height as u64);
+            mix(m.offset);
+            for y in 0..m.height {
+                for x in 0..m.width {
+                    mix(l.offset(i, 0, x, y));
+                }
+            }
+        }
+        h
     }
 }

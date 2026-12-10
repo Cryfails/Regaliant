@@ -18,7 +18,8 @@ use rdna::translate::ImageDim;
 
 use super::rres_slot::WORDS_SHAPE;
 use crate::gpu::desc::Tsharp;
-use crate::gpu::{images, tiling};
+use crate::gpu::native_frame::detile;
+use crate::gpu::images;
 
 /// A nonzero T# bit that the decode does not map, or a value it cannot lay out. The row names the field.
 pub(in crate::gpu::native_pass) const WORDS_UNMAPPED: &str = "rres_texture_words_unmapped";
@@ -28,8 +29,6 @@ pub(in crate::gpu::native_pass) const MIN_LOD: &str = "rres_texture_min_lod";
 pub(in crate::gpu::native_pass) const TYPE: &str = "rres_texture_type";
 /// The T# format has no Vulkan format.
 pub(in crate::gpu::native_pass) const FORMAT: &str = "rres_texture_format";
-/// The swizzle mode is an XOR mode (16 to 27): its layout needs the pipe count, which is unproven for the PS5.
-pub(in crate::gpu::native_pass) const XOR_UNPROVEN: &str = "rres_texture_xor_unproven";
 
 /// One named refusal, with the field the row prints and, for unmapped words, the offending bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,11 +88,10 @@ pub(in crate::gpu::native_pass) fn decode(words: &[u32]) -> Result<TextureDecode
     }
     let dim = ImageDim::from_type(t.ty, t.depth).ok_or(TextureRefusal { name: TYPE, field: "type", bits: t.ty })?;
     let format = images::vk_format(t.format).ok_or(TextureRefusal { name: FORMAT, field: "format", bits: u32::from(t.format) })?;
-    if tiling::is_xor(t.sw_mode) {
-        return refuse(XOR_UNPROVEN, "sw_mode", t.sw_mode);
-    }
-    // Swizzle modes the layout code has no table for (12 to 15, 28 to 31) are not guessed.
-    if !matches!(t.sw_mode, 0..=11) {
+    // An XOR mode (16 to 27) takes the chip's one pipe input like every other (`detile::game_pipes`: addrlib selects one pattern table per
+    // device), so its layout is `NativeLayout::for_game`'s whenever the mode has a pattern table (17, 18, 21, 22, 24 to 27).
+    // Swizzle modes the layout code has no table for (12 to 15, 16, 19, 20, 23, 28 to 31) are not guessed.
+    if !(matches!(t.sw_mode, 0..=11) || (detile::is_xor(t.sw_mode) && detile::has_layout(t.sw_mode))) {
         return refuse(WORDS_UNMAPPED, "sw_mode", t.sw_mode);
     }
     if t.last_level < t.base_level {
@@ -178,13 +176,28 @@ mod tests {
     }
 
     #[test]
-    fn rres_texture_xor_unproven_refuses_modes_16_to_27() {
+    fn rres_texture_xor_modes_take_the_chip_wide_layout_and_unmapped_modes_stay_named() {
+        let at = |sw: u32| with(3, (good()[3] & !(0x1f << 20)) | (sw << 20));
+        // Every XOR mode with a pattern table is taken (it was `rres_texture_xor_unproven`), and the layout the decode names it for exists
+        // at every element size of the T# FORMAT table's 1 to 16 byte formats.
         for sw in 16u32..=27 {
-            assert_eq!(refusal(&with(3, (good()[3] & !(0x1f << 20)) | (sw << 20))), (XOR_UNPROVEN, "sw_mode"), "mode {sw}");
+            let has = detile::has_layout(sw);
+            assert_eq!(decode(&at(sw)).is_ok(), has, "mode {sw}");
+            if has {
+                for fmt in [1u16, 14, 56, 64, 77] {
+                    let d = detile::SurfaceDesc { sw_mode: sw, format: fmt, width: 64, height: 32, levels: 1, slices: 1, linear_pitch: None };
+                    assert!(detile::NativeLayout::for_game(&d).is_ok(), "mode {sw} format {fmt}");
+                }
+            } else {
+                assert_eq!(refusal(&at(sw)), (WORDS_UNMAPPED, "sw_mode"), "mode {sw}");
+            }
         }
-        // The layout code has no table for these: named, not guessed.
+        // The modes the old rule took stay taken (0 to 11), and the layout code has no table for these: named, not guessed.
+        for sw in 0u32..=11 {
+            assert!(decode(&at(sw)).is_ok(), "mode {sw}");
+        }
         for sw in [12u32, 13, 14, 15, 28, 29, 30, 31] {
-            assert_eq!(refusal(&with(3, (good()[3] & !(0x1f << 20)) | (sw << 20))), (WORDS_UNMAPPED, "sw_mode"), "mode {sw}");
+            assert_eq!(refusal(&at(sw)), (WORDS_UNMAPPED, "sw_mode"), "mode {sw}");
         }
     }
 

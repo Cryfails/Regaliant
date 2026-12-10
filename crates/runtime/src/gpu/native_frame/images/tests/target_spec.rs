@@ -119,8 +119,12 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     assert_eq!(NativeLayout::for_game(&four).unwrap().slice_size, NativeLayout::for_game(&one).unwrap().slice_size);
     let slice = NativeLayout::for_game(&one).unwrap().slice_size;
     assert_eq!(extent_bytes(&four), Ok(4 * slice));
-    // A mode whose pattern is not proven for the console has no extent here, by the layout's own name.
-    assert_eq!(extent_bytes(&SurfaceDesc { sw_mode: 25, ..one }), Err("detile_pipes_unproven"));
+    // Every XOR mode with a pattern table takes the chip's one pipe input (`detile::game_pipes`), so mode 25 (64 KiB S_X, no game record of its
+    // own) is sized by its layout like mode 27; a mode with no pattern table has no extent, by the layout's own name.
+    let s_x = SurfaceDesc { sw_mode: 25, ..one };
+    assert_eq!(extent_bytes(&s_x), NativeLayout::for_game(&s_x).map(|l| l.slice_size).map_err(|r| r.name()));
+    assert_eq!(extent_bytes(&s_x), Ok(slice));
+    assert_eq!(extent_bytes(&SurfaceDesc { sw_mode: 23, ..one }), Err("detile_mode_unmapped"));
     // A T# that is a volume has its own sizing (`a_volume_is_sized_by_the_thick_block_of_the_address_library`): 64x32 and
     // one slice round up to 64x32x16 elements of 4 bytes.
     assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (10 << 28))), Ok(GuestRange { base: 0x1000_0000, len: 64 * 32 * 16 * 4 }));

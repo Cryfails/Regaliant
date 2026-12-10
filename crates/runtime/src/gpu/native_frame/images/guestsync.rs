@@ -117,6 +117,10 @@ impl NativeImages {
     /// `HashMap::insert` of a surface, noted for the registry's index.
     pub(super) fn surf_insert(&mut self, base: u64, e: Entry) -> Option<Entry> {
         self.surf_epoch += 1;
+        // The census row `detile_pipes_chip_wide`: one flag test a surface when the census tool did not ask.
+        if self.counts.on() && e.layout.as_ref().is_ok_and(|l| crate::gpu::native_frame::detile::pipes_chip_wide(l.sw, l.elem_log2)) {
+            self.pipes_wide.insert(base);
+        }
         if self.ledger.log_on {
             self.ledger.log_removal(base, format!("surf_insert: image {:?} {}x{} pending {:?} created_holes {} incomplete {} native_made {} prior_shape_wrote {}", e.format, e.width, e.height, e.pending, e.created_holes, e.incomplete, e.native_made, e.prior_shape_wrote));
         }
@@ -726,6 +730,40 @@ mod tests {
         s.float_left.clear(); // (`begin_frame` does this with the other counts)
         assert_eq!(row(&s), Some(0));
         assert_eq!(name::FLOAT_DENORM32_DEVICE_CHOICE, "float_denorm32_device_choice");
+        done(s);
+    }
+
+    /// The census row `detile_pipes_chip_wide` (G391): the surfaces the frame put in the store whose layout takes the chip-wide pipe input without a
+    /// game record of its own, once each by base, only when the census tool asked, from zero each frame. Not counted: the cases the game's records
+    /// cover (modes 24 at 1 to 8 bytes and 27), a mode that is not XOR, and a linear surface.
+    #[test]
+    fn the_pipes_chip_wide_row_counts_surfaces_without_a_game_record_only_when_asked() {
+        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::DETILE_PIPES_CHIP_WIDE).map(|(_, c)| c);
+        let mut s = NativeImages::new();
+        s.counts.on = false;
+        let put = |s: &mut NativeImages, i: u64, sw: u32, fmt: u16| {
+            let base = 0x10_0000 * (i + 1);
+            s.surf_insert(base, entry(base, layout_of(sw, fmt, 64, 64, 1, 1), 1, 1));
+        };
+        put(&mut s, 0, 25, 56);
+        assert_eq!(row(&s), None, "nothing is kept or printed unless the census tool asked");
+        s.counts.on = true;
+        assert_eq!(row(&s), Some(0), "the row is always printed when asked, with its count; the surface made while off was not kept");
+        // (mode, FORMAT, counted): XOR modes with a table and no record of their own, then the covered and the unaffected cases.
+        let cases = [(25u32, 56u16, true), (26, 64, true), (17, 1, true), (18, 77, true), (21, 14, true), (22, 56, true), (24, 77, true), (27, 56, false), (27, 77, false), (24, 56, false), (24, 64, false), (9, 56, false), (10, 64, false), (1, 56, false), (0, 56, false)];
+        let mut want = 0;
+        for (i, &(sw, fmt, counted)) in cases.iter().enumerate() {
+            put(&mut s, i as u64 + 1, sw, fmt);
+            want += u64::from(counted);
+            assert_eq!(row(&s), Some(want), "mode {sw} format {fmt}");
+        }
+        // A surface put in again (a park and a take, a re-insert after a refused remake) is the same base: counted once.
+        put(&mut s, 1, 25, 56);
+        put(&mut s, 1, 25, 56);
+        assert_eq!(row(&s), Some(want));
+        s.pipes_wide.clear(); // (`begin_frame` does this with the other counts)
+        assert_eq!(row(&s), Some(0));
+        assert_eq!(name::DETILE_PIPES_CHIP_WIDE, "detile_pipes_chip_wide");
         done(s);
     }
 

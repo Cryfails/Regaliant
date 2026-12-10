@@ -533,6 +533,9 @@ impl NativeImages {
         // The image is written by the copies below: one use, after the kernel's barrier (`super::gpudetile::record`).
         io.rec.image_use(image, aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
+        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
+            return Err(why);
+        }
         for (buffer, regions) in device_stage.into_iter().chain(host_stage) {
             let copies: Vec<vk::BufferImageCopy> = regions
                 .iter()
@@ -544,6 +547,12 @@ impl NativeImages {
                 })
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+        }
+        if aspect == vk::ImageAspectFlags::COLOR {
+            for cell in &plan.cells {
+                self.ledger.initialize_cell((base, cell.level, cell.layer));
+                self.ledger.color_producer(base, (cell.level, cell.level), (cell.layer, 1), ColorStore::Transfer { recording: io.rec.recording() });
+            }
         }
         self.refill.counts[1] += plan.cells.len() as u64;
         self.refill.counts[2] += bytes;
@@ -669,10 +678,13 @@ impl NativeImages {
     /// See [`ImageStore::refill_owed`]. Cost: one emptiness test while nothing is marked; else, per use of the group, one T# decode and one
     /// lookup of the image's record.
     pub(super) fn refill_owed(&self, uses: &[RefillUse]) -> bool {
-        if self.refill.is_idle() {
+        let idle = self.refill.is_idle();
+        if idle && self.meta.is_empty() {
             return false;
         }
         uses.iter().any(|u| match *u {
+            RefillUse::ColorMeta { lo, hi } => self.meta.find(lo, hi) != metaclear::Found::None,
+            _ if idle => false,
             RefillUse::Texture { tsharp, write, uses } => match self.refill_texture_view(&tsharp, write, uses) {
                 Some(TextureUse::Cells(base, levels, layers)) => self.refill_view_owed(base, levels, layers),
                 Some(TextureUse::Plane(base)) => self.refill.stencil.contains(&base),

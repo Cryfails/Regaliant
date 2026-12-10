@@ -2656,6 +2656,49 @@ impl ImageStore for LockedImages {
         Self::fetched(&mut self.fetched, r)
     }
 
+    fn color_pass_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(super::images::CoverRect, u32)>)
+        -> Result<(Surface, Option<super::images::ColorClearJob>), &'static str>
+    {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        let (surface, clear) = g.0.color_pass_target(io, regs, slot, begin)?;
+        Self::fetched(&mut self.fetched, Ok(surface)).map(|surface| (surface, clear))
+    }
+
+    fn claim_attachment_clears(&mut self, colors: &[super::images::ColorClearJob], depth: Option<&super::images::DepthClearJob>)
+        -> Result<super::targets::DepthLoad, &'static str>
+    {
+        self.shared.lock_images().0.claim_attachment_clears(colors, depth)
+    }
+
+    fn begin_color_pass(
+        &mut self, loads: &[Option<super::draw::color_pass::Read>], area: super::images::CoverRect,
+        colors: &[super::images::ColorClearJob], depth: Option<&super::images::DepthClearJob>,
+        begin: &mut dyn FnMut(super::targets::DepthLoad),
+    ) -> Result<super::targets::DepthLoad, &'static str> {
+        self.shared.lock_images().0.begin_color_pass(loads, area, colors, depth, begin)
+    }
+
+    fn finish_color_clears(&mut self, clears: &[super::images::ColorClearJob], end: Option<&Arc<super::draw::color_pass::End>>) {
+        self.shared.lock_images().0.finish_color_clears(clears, end);
+    }
+
+    fn refuse_color_area(&mut self, base: u64, layers: (u32, u32), area: super::images::CoverRect) {
+        self.shared.lock_images().0.refuse_color_area(base, layers, area);
+    }
+
+    fn record_color_resolve(&mut self, surface: Surface, layer: u32, at: At) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.record_color_resolve(surface, layer, at);
+    }
+
+    fn record_color_stores(&mut self, writes: &[Option<super::draw::color_pass::Read>], end: &Arc<super::draw::color_pass::End>, at: At) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.record_color_stores(writes, end, at);
+    }
+
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
@@ -2700,6 +2743,10 @@ impl ImageStore for LockedImages {
 
     fn written(&self, base: u64) -> Option<Surface> {
         self.shared.lock_images().0.written(base)
+    }
+
+    fn display_source(&self, base: u64) -> Result<Option<Surface>, &'static str> {
+        self.shared.lock_images().0.display_source(base)
     }
 
     fn held(&self, base: u64) -> Option<Surface> {
@@ -2923,6 +2970,14 @@ impl ImageStore for LockedImages {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
         g.0.mark_written_cover(base, lo, hi, layers, must)
+    }
+
+    fn survey_color_target(&self, regs: &Regs, slot: u32, layers: u32, area: super::images::CoverRect) -> Option<Vec<Hole>> {
+        self.shared.lock_images().0.survey_color_target(regs, slot, layers, area)
+    }
+
+    fn color_pass_holes(&self, requests: &[Option<super::draw::color_pass::Read>], area: super::images::CoverRect) -> Vec<Vec<Hole>> {
+        self.shared.lock_images().0.color_pass_holes(requests, area)
     }
 
     fn color_load_holes(&self, surface: &Surface, layers: (u32, u32), rect: super::images::CoverRect) -> Vec<Hole> {
@@ -3240,8 +3295,15 @@ impl LiveCp for LiveQueue {
         }
         // A call of this queue like a consumer's: the surface it names is not freed before the copy is recorded (`Flight`).
         let _call = InCall::new(&self.shared.flight, self.slot);
-        let surface = self.shared.lock_images().0.written(info.address);
         let mut rec = self.rec.lock();
+        self.shared.leaf.close();
+        let surface = match self.shared.lock_images().0.display_source(info.address) {
+            Ok(surface) => surface,
+            Err(why) => {
+                self.holes.lock().note(why, 1);
+                return None;
+            }
+        };
         let t = self.present.lock().prepare(surface, info, &mut *rec, &self.shared.leaf);
         t.ok()
     }

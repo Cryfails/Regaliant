@@ -749,7 +749,7 @@ pub fn decode_resolve(regs: &Regs) -> Result<super::msaa::ResolvePair, &'static 
     {
         return Err(mr::RESOLVE_FORM);
     }
-    let mode = super::msaa::resolve_mode(super::drawstate::is_integer(source.format));
+    let mode = super::msaa::resolve_mode(super::drawstate::is_integer(source.format))?;
     Ok(super::msaa::ResolvePair { source, dest, samples: 1 << nf, mode })
 }
 
@@ -1047,7 +1047,7 @@ pub struct PassViews {
     pub layers: u32,
     pub colors: Vec<Option<(vk::ImageView, ColorLoad)>>,
     /// The view each colour attachment is resolved into when the instance ends, and the resolve mode (VkRenderingAttachmentInfo::resolveImageView,
-    /// `msaa::resolve_mode`: AVERAGE, or SAMPLE_ZERO for an integer format): empty for a draw, one entry for each attachment of a CB RESOLVE
+    /// `msaa::resolve_mode`: AVERAGE for the sourced noninteger form): empty for a draw, one entry for each attachment of a CB RESOLVE
     /// (`decode_resolve`).
     pub resolves: Vec<Option<(vk::ImageView, vk::ResolveModeFlags)>>,
     pub depth: Option<(vk::ImageView, bool, bool)>,
@@ -1060,8 +1060,8 @@ pub struct PassViews {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorLoad {
     Load,
-    /// The first draw proves every sample and channel will be written independently of the old values.
-    Overwrite,
+    /// The clear value's Vulkan union bits, decoded from an ordered game clear.
+    Clear([u32; 4]),
     /// Run-all's defined diagnostic contents. The pass and its outputs are tainted.
     Diagnostic,
 }
@@ -1072,12 +1072,14 @@ impl ColorLoad {
             Some((dst, mode)) => attachment_resolve(Some(view), Some(dst), mode, layout),
             None => attachment(Some(view), layout),
         };
-        // VkAttachmentLoadOp: LOAD preserves the previous contents within the render area.
-        // DONT_CARE leaves those contents poison until the proved overwrite. The diagnostic
-        // clear uses all-zero bits, which encode zero for float, signed and unsigned clear values.
+        // VkAttachmentLoadOp: “the contents within the render area will be cleared
+        // to a uniform value”. DONT_CARE has no sourced guest raster intent.
+        // The diagnostic path uses zero in each Vulkan clear-value type.
+        // VkAttachmentStoreOp: with STORE the contents generated within the
+        // render area are written to memory. No guest command requests a discard here.
         match self {
             Self::Load => info,
-            Self::Overwrite => info.load_op(vk::AttachmentLoadOp::DONT_CARE),
+            Self::Clear(bits) => info.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(vk::ClearValue { color: vk::ClearColorValue { uint32: bits } }),
             Self::Diagnostic => info.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(vk::ClearValue { color: vk::ClearColorValue { uint32: [0; 4] } }),
         }
     }
@@ -2885,20 +2887,23 @@ mod tests {
             edit(&mut r);
             assert_eq!(decode_resolve(&r), Err(name), "{what}");
         }
-        // The resolve mode follows the format: an integer one resolves by sample zero (the one mode Vulkan has for it), any other by the average.
+        // Vulkan provides SAMPLE_ZERO for these formats, but there is no sourced AMD CB result.
         let mut modes = Vec::new();
         for number in 0..8u32 {
             let mut r = resolve_regs();
             for n in 0..2u32 {
                 set(&mut r, 0x28C70 + 0x3C * n, (10 << 2) | (number << 8));
             }
-            if let Ok(p) = decode_resolve(&r) {
-                assert_eq!(p.mode, crate::gpu::native_frame::msaa::resolve_mode(crate::gpu::native_frame::drawstate::is_integer(p.source.format)), "number type {number}");
-                modes.push((number, p.mode));
+            let result = decode_resolve(&r);
+            if matches!(number, 4 | 5) {
+                assert_eq!(result, Err(mr::RESOLVE_FORM), "integer number type {number}");
+            }
+            if let Ok(pair) = result {
+                assert_eq!(pair.mode, vk::ResolveModeFlags::AVERAGE, "number type {number}");
+                modes.push(number);
             }
         }
-        assert!(modes.contains(&(4, vk::ResolveModeFlags::SAMPLE_ZERO)) && modes.contains(&(5, vk::ResolveModeFlags::SAMPLE_ZERO)), "UINT and SINT: {modes:?}");
-        assert!(modes.contains(&(0, vk::ResolveModeFlags::AVERAGE)), "UNORM: {modes:?}");
+        assert!(modes.contains(&0), "UNORM: {modes:?}");
         // Every other check is unchanged for an integer pair: a different size is still the form refusal.
         let mut r = resolve_regs();
         for n in 0..2u32 {

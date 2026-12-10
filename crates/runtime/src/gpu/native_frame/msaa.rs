@@ -86,15 +86,11 @@ pub struct ResolvePair {
     pub mode: ash::vk::ResolveModeFlags,
 }
 
-/// The Vulkan resolve mode of a colour format. Vulkan (VkResolveModeFlagBits, `VkRenderingAttachmentInfo::resolveMode`): a colour attachment of an
-/// integer format resolves only by `SAMPLE_ZERO` ("AVERAGE" is for the formats that are not integers: VUID-VkRenderingAttachmentInfo-imageView-06129
-/// and the resolve mode rules), every other colour format by `AVERAGE`, which is what the card's CB resolve computes for them. The game's resolve of
-/// an integer surface has no AMD text that defines the hardware's own result (radeonsi's `si_msaa_resolve_blit_via_CB` never asks CB_RESOLVE for a
-/// pure integer format), so the one resolve Vulkan defines for integers is the best-evidence reading (named in the rule, not a guess at the card).
-/// No device report decides it: Vulkan has no query for colour resolve modes, the format's own colour-attachment feature (the image lane's
-/// `msaaimg::shape`, which the multisampled image already needed) is the device's say.
-pub fn resolve_mode(integer: bool) -> ash::vk::ResolveModeFlags {
-    if integer { ash::vk::ResolveModeFlags::SAMPLE_ZERO } else { ash::vk::ResolveModeFlags::AVERAGE }
+/// Vulkan permits SAMPLE_ZERO for integer colour attachments. AMD's
+/// radeonsi si_msaa_resolve_blit_via_CB excludes pure integers from CB resolve,
+/// so the guest's result for that form is unproved. Noninteger CB resolve uses AVERAGE.
+pub fn resolve_mode(integer: bool) -> Result<ash::vk::ResolveModeFlags, &'static str> {
+    if integer { Err(refusal::RESOLVE_FORM) } else { Ok(ash::vk::ResolveModeFlags::AVERAGE) }
 }
 
 /// The samples of the rasterizer and where they are. `samples` is 1, 2, 4, 8 or 16 (16 only without an attachment).

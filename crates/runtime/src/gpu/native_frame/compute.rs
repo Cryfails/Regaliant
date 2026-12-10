@@ -3914,13 +3914,14 @@ impl SeamCompute {
         }
         // Recorded: only now do the images it writes count as written, level by level (the storage view's level). Every
         // image it read had its contents proven above, so what it wrote rests on proven contents all the way down.
+        let clean = !cx.unrun.tainted_now() && !device_ranged;
         for b in &bound {
             if let Bound::Image { res, written: true, words, surface, .. } = b {
                 let (level, layers) = (Tsharp::decode(words).base_level, super::images::texture_layers(words));
                 // The level and layers are recorded as touched; the texels the stores are proven to overwrite (`storeproof.rs`,
                 // for a direct launch of whole groups) are the ones the write proves.
                 cx.images.mark_written_cover(surface.base, level, level, layers, super::images::Must::Nothing);
-                if direct {
+                if direct && clean {
                     if let Some(Ok(shapes)) = analysed.stores.get(*res) {
                         // A plain storage view is the T#'s base level: a store at a mip level of it is not through this view.
                         for (layer, _, rect) in super::storeproof::dispatch_rects(shapes, &user, groups, local, whole_groups, layers).into_iter().filter(|r| r.1 == 0) {
@@ -3939,7 +3940,7 @@ impl SeamCompute {
                 for &level in levels.iter().filter(|&&l| t.base_level + l <= t.last_level) {
                     cx.images.mark_written_cover(surfaces[0].base, t.base_level + level, t.base_level + level, layers, super::images::Must::Nothing);
                 }
-                if direct {
+                if direct && clean {
                     if let Some(Ok(shapes)) = analysed.stores.get(*res) {
                         for (layer, level, rect) in super::storeproof::dispatch_rects(shapes, &user, groups, local, whole_groups, layers) {
                             if t.base_level + level <= t.last_level && levels.contains(&level) {
@@ -3957,7 +3958,7 @@ impl SeamCompute {
         // only memory effect is one formatted store at the linear thread index): its bytes are exactly `filled.range`, which is
         // as far as the launch reaches into the descriptor's range. (The proof is run once; the fill below uses its answer.)
         let filled = match &analysed.fill {
-            Ok(shape) if whole_groups => Some(super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)),
+            Ok(shape) if whole_groups && clean => Some(super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)),
             Ok(_) => None,
             Err(_) => None,
         };
@@ -3999,6 +4000,9 @@ impl SeamCompute {
         }
         // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are
         // that value (a clear), when the word is one repeated byte.
+        if !clean {
+            return Ok(());
+        }
         match (&analysed.fill, filled) {
             (Ok(_), Some(proof)) => match proof {
                 Ok(f) => {

@@ -1,0 +1,128 @@
+//! Colour load policy shared by raster and fixed-function resolve.
+
+use super::{At, ColorLoad, Ctx, Hole, Surface, refusal};
+use crate::gpu::native_frame::images::CoverRect;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_frame) struct Read {
+    pub surface: Surface,
+    pub layers: (u32, u32),
+    pub samples: u32,
+}
+
+/// Signaled by the recorder that ends rendering, including an external live close.
+pub(in crate::gpu::native_frame) struct End {
+    pub first: At,
+    pub recording: u64,
+    ended: AtomicBool,
+}
+
+impl End {
+    pub(in crate::gpu::native_frame) fn new(first: At, recording: u64) -> Self {
+        Self { first, recording, ended: AtomicBool::new(false) }
+    }
+
+    pub(in crate::gpu::native_frame) fn finish(&self) {
+        self.ended.store(true, Ordering::Release);
+    }
+
+    pub(in crate::gpu::native_frame) fn finished(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+}
+
+pub(super) struct Plan {
+    pub area: CoverRect,
+    pub colors: Vec<Option<(ash::vk::ImageView, ColorLoad)>>,
+}
+
+impl Plan {
+    /// Preserve the full common area when every loaded slot has proof for it.
+    /// A restricted render area is safe only if it contains every active scissor.
+    pub(super) fn open(
+        cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
+        clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect,
+    ) -> Result<Self, &'static str> {
+        let loads: [Option<Read>; 8] = std::array::from_fn(|i| {
+            reads.get(i).copied().flatten().filter(|_| clears[i].is_none())
+        });
+        let loads = &loads[..reads.len()];
+        if reads.is_empty() {
+            return Ok(Self { area: needed, colors: Vec::new() });
+        }
+        let (area, holes) = if needed == preferred {
+            (needed, cx.images.color_pass_holes(loads, needed))
+        } else {
+            let full = cx.images.color_pass_holes(loads, preferred);
+            if full.iter().all(Vec::is_empty) {
+                (preferred, full)
+            } else {
+                (needed, cx.images.color_pass_holes(loads, needed))
+            }
+        };
+        let mut refused = false;
+        let mut colors = Vec::with_capacity(reads.len());
+        for ((read, clear), holes) in reads.iter().zip(clears).zip(holes) {
+            let Some(read) = read else {
+                colors.push(None);
+                continue;
+            };
+            let load = if let Some(bits) = clear {
+                ColorLoad::Clear(*bits)
+            } else if holes.is_empty() {
+                ColorLoad::Load
+            } else {
+                name_holes(cx, named, *read, holes);
+                refused = true;
+                ColorLoad::Diagnostic
+            };
+            colors.push(Some((read.surface.view, load)));
+        }
+        if refused && !cx.unrun.run_all() {
+            return Err(refusal::COLOR_LOAD_UNPROVEN);
+        }
+        Ok(Self { area, colors })
+    }
+}
+
+fn name_holes(cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, read: Read, holes: Vec<Hole>) {
+    if cx.unrun.run_all() {
+        let roots = super::image_roots(cx, read.surface.base, None);
+        cx.unrun.taint_note(refusal::COLOR_LOAD_UNPROVEN, read.surface.base, &roots);
+    }
+    for h in holes {
+        if named.insert((h.addr, h.name.clone())) {
+            cx.io.holes.hole(h);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::{self, Handle};
+
+    #[test]
+    fn colour_attachment_ops_encode_load_and_the_exact_clear_union() {
+        let view = vk::ImageView::from_raw(7);
+        let layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        let load = ColorLoad::Load.attachment(view, layout, None);
+        assert_eq!(load.load_op, vk::AttachmentLoadOp::LOAD);
+        assert_eq!(load.store_op, vk::AttachmentStoreOp::STORE);
+        for bits in [
+            [0.5f32, -1.0, 0.25, 1.0].map(f32::to_bits),
+            [-128, -1, 4, 127].map(|x| x as u32),
+            [0, 1, 128, 255],
+        ] {
+            let clear = ColorLoad::Clear(bits).attachment(view, layout, None);
+            assert_eq!(clear.load_op, vk::AttachmentLoadOp::CLEAR);
+            assert_eq!(clear.store_op, vk::AttachmentStoreOp::STORE);
+            assert_eq!(unsafe { clear.clear_value.color.uint32 }, bits);
+        }
+        let diagnostic = ColorLoad::Diagnostic.attachment(view, layout, None);
+        assert_eq!(unsafe { diagnostic.clear_value.color.uint32 }, [0; 4]);
+        assert_eq!(super::super::targets::attachment(None, layout).image_view, vk::ImageView::null());
+    }
+}

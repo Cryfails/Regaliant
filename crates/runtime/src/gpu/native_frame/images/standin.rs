@@ -336,7 +336,7 @@ impl NativeImages {
                 samples: s.samples,
                 locations: false,
             };
-            let (entry, _, names) = self.build(io, &plan, false)?;
+            let (entry, _, names, _) = self.build(io, &plan, false)?;
             for n in names {
                 self.stand.notes.push((n, t.base));
             }

@@ -1473,6 +1473,17 @@ impl ImageStore for NativeImages {
             let (lo, hi) = if write { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
             self.name_deferred_holes(io, image, s.base, lo, hi, texture_layers(tsharp));
         }
+        // Replay inspects the shader's actual reach and preserves its reason roots.
+        // Live resolved views must also fail closed before a shader can read them.
+        if self.live_retire && s.aspect == vk::ImageAspectFlags::COLOR
+            && (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default()))
+        {
+            let v = Tsharp::decode(tsharp);
+            let hi = if write { v.base_level } else { v.last_level };
+            if let Some((why, _, _)) = self.unproven_view(image, s.base, v.base_level, hi, texture_layers(tsharp)) {
+                return Err(why);
+            }
+        }
         if !write && self.ledger.read_needs_name_of(image, s.base) {
             let (w, h) = self.surfaces.get(&image).map_or((s.extent.width, s.extent.height), |e| (e.width, e.height));
             let mut names = vec![hole::READ_BEFORE_WRITE.to_string()];
@@ -1488,14 +1499,60 @@ impl ImageStore for NativeImages {
     }
 
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
-        let t = color_target_spec(regs, slot)?;
-        let meta = if t.compressed && !self.meta.is_empty() { Some(dcc_bind(regs, slot, &t)) } else { None };
-        let (slice, count) = (t.slice, t.slice_count.max(1));
-        let s = self.target(io, t, Made::Color, meta, None)?;
-        self.note_compression(s.base, t.compressed);
-        // A draw writes some texels of a cell: a cell the arena holds newer bytes of is served before it.
-        self.refill_for_target(io, s.base, (slice, count))?;
-        Ok(s)
+        self.bind_color(io, regs, slot, None).map(|(surface, _)| surface)
+    }
+
+    fn color_pass_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>)
+        -> Result<(Surface, Option<ColorClearJob>), &'static str>
+    {
+        self.bind_color(io, regs, slot, begin)
+    }
+
+    fn claim_attachment_clears(&mut self, colors: &[ColorClearJob], depth: Option<&DepthClearJob>) -> Result<super::targets::DepthLoad, &'static str> {
+        self.validate_color_clears(colors)?;
+        if let Some(clear) = depth {
+            let (lo, hi) = clear.meta.void_range();
+            if colors.iter().any(|color| color.overlaps(lo, hi)) {
+                return Err("color_attachment_clear_changed_before_recording");
+            }
+        }
+        let depth = depth.map_or(Ok(Default::default()), |clear| self.claim_depth_clear(clear))?;
+        for clear in colors {
+            self.take_color_clear(clear);
+        }
+        Ok(depth)
+    }
+
+    fn finish_color_clears(&mut self, clears: &[ColorClearJob], end: Option<&Arc<super::draw::color_pass::End>>) {
+        for &clear in clears {
+            self.complete_color_clear(clear, end);
+        }
+    }
+
+    fn refuse_color_area(&mut self, base: u64, layers: (u32, u32), area: CoverRect) {
+        let base = self.canon(base);
+        let Some(e) = self.surfaces.get(&base) else { return };
+        let extent = (e.width, e.height);
+        let Some(area) = cover::clip(area, extent) else { return };
+        self.alias_write_extent(base, Some((0, 0, layers)));
+        self.ledger.refuse_color_area(base, layers, area, extent);
+    }
+
+    fn record_color_resolve(&mut self, surface: Surface, layer: u32, at: compute::At) {
+        if self.surfaces.get(&surface.base).is_some_and(|e| e.image == surface.image) {
+            self.mark_written_cover(surface.base, 0, 0, (layer, 1), Must::Whole);
+            self.ledger.color_producer(surface.base, (0, 0), (layer, 1), ColorStore::Resolve(at));
+        }
+    }
+
+    fn record_color_stores(&mut self, writes: &[Option<super::draw::color_pass::Read>], end: &Arc<super::draw::color_pass::End>, at: compute::At) {
+        for write in writes.iter().flatten() {
+            let base = write.surface.base;
+            if self.surfaces.get(&base).is_some_and(|e| e.image == write.surface.image) {
+                self.mark_written_cover(base, 0, 0, write.layers, Must::Nothing);
+                self.ledger.color_store(base, write.layers, end, at);
+            }
+        }
     }
 
     fn depth_preflight(&self, rec: &dyn Recorder, regs: &Regs, range: super::issue::barrier::Subresources, pattern: super::issue::barrier::Held, custom: bool, caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> {
@@ -1680,6 +1737,7 @@ impl ImageStore for NativeImages {
         self.fills.clear();
         self.meta = metaclear::Pending::default();
         self.invalidate_unknown_depth_writes();
+        self.invalidate_unknown_color_writes();
     }
 
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
@@ -1723,6 +1781,9 @@ impl ImageStore for NativeImages {
                 Ok(value) => {
                     io.rec.image_use(e.image, e.aspect, Use::TransferDst);
                     let cmd = io.rec.cmd();
+                    if cmd == vk::CommandBuffer::null() || io.rec.failed().is_some() {
+                        continue;
+                    }
                     unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(e.aspect, e.levels, e.layers)]) };
                     e.filled = (0, e.levels.saturating_sub(1));
                     e.pending.clear();
@@ -1732,6 +1793,10 @@ impl ImageStore for NativeImages {
                     e.incomplete = false;
                     let (levels, layers) = (e.levels, e.layers);
                     self.ledger.record_levels(base, 0, levels.saturating_sub(1), (0, layers));
+                    if e.aspect == vk::ImageAspectFlags::COLOR {
+                        self.ledger.color_producer(base, (0, levels.saturating_sub(1)), (0, layers),
+                            ColorStore::Transfer { recording: io.rec.recording() });
+                    }
                     // The clear is the image's own newest write of every cell: the arena's fill is not owed it.
                     self.refill_dropped(base);
                     cleared += 1;
@@ -1931,7 +1996,7 @@ impl ImageStore for NativeImages {
             levels: e.levels,
             layers: e.layers,
             volume_depth: if e.volume { e.depth } else { 0 },
-            unproven: self.ledger.unproven_of_why(base, base, level, level, (layer, 1), e.holes(), e.incomplete).map(|(n, _, refused)| (n, refused)),
+            unproven: self.unproven_view(base, base, level, level, (layer, 1)).map(|(n, _, refused)| (n, refused)),
             writers: self.ledger.writers.get(&key).map(|w| w.iter().copied().collect()).unwrap_or_default(),
             refused_writer: self.ledger.refused.contains(&key),
             first_refused: self.ledger.first_refused.get(&key).copied(),
@@ -1970,13 +2035,23 @@ impl ImageStore for NativeImages {
     fn unproven_contents(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
-        let which = if image == base { DsPlane::Depth } else { DsPlane::Stencil };
-        let plane_holes = e.holes_for_plane(which, layers);
-        if self.ledger.log_on {
-            let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, plane_holes, e.incomplete);
-            self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.alias_holes.len(), e.incomplete, r);
-        }
-        self.ledger.unproven_of(image, base, lo, hi, layers, plane_holes, e.incomplete)
+        let r = self.unproven_view(image, base, lo, hi, layers);
+        self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.alias_holes.len(), e.incomplete, r);
+        r.map(|(name, level, _)| (name, level))
+    }
+
+    fn survey_color_target(&self, regs: &Regs, slot: u32, layers: u32, area: CoverRect) -> Option<Vec<Hole>> {
+        self.survey_color_load(regs, slot, layers, area)
+    }
+
+    fn color_pass_holes(&self, requests: &[Option<super::draw::color_pass::Read>], area: CoverRect) -> Vec<Vec<Hole>> {
+        requests.iter().map(|request| request.map_or_else(Vec::new, |r| {
+            if self.surfaces.get(&self.canon(r.surface.base)).is_some_and(|e| e.samples == r.samples) {
+                self.color_load_holes(&r.surface, r.layers, area)
+            } else {
+                vec![Hole::new(hole::IMAGE_CONTENTS_UNPROVEN, r.surface.base)]
+            }
+        })).collect()
     }
 
     fn color_load_holes(&self, surface: &Surface, layers: (u32, u32), rect: CoverRect) -> Vec<Hole> {
@@ -1986,9 +2061,7 @@ impl ImageStore for NativeImages {
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
-        let which = if image == base { DsPlane::Depth } else { DsPlane::Stencil };
-        let plane_holes = e.holes_for_plane(which, layers);
-        let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, plane_holes, e.incomplete);
+        let r = self.unproven_view(image, base, lo, hi, layers);
         self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.alias_holes.len(), e.incomplete, r);
         r
     }
@@ -2058,6 +2131,12 @@ impl ImageStore for NativeImages {
         if let Some(refusal) = view_levels_check(e.filled, s.t.base_level, s.t.last_level, write, reads, |l| self.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| self.ledger.refused.contains(&(t.base, l, y)))) {
             return vec![refusal];
         }
+        if reads {
+            let hi = if write { t.base_level } else { t.last_level };
+            if let Some((why, _, _)) = self.unproven_view(t.base, t.base, t.base_level, hi, layers) {
+                return vec![why];
+            }
+        }
         Vec::new()
     }
 
@@ -2076,6 +2155,21 @@ impl ImageStore for NativeImages {
 
     fn written(&self, base: u64) -> Option<Surface> {
         self.surfaces.get(&base).filter(|_| self.ledger.is_recorded(base)).and_then(|e| e.last)
+    }
+
+    fn display_source(&self, base: u64) -> Result<Option<Surface>, &'static str> {
+        let Some(surface) = self.written(base) else { return Ok(None) };
+        if surface.aspect == vk::ImageAspectFlags::COLOR {
+            let area = (0, 0, surface.extent.width, surface.extent.height);
+            if let Some(hole) = self.color_load_holes(&surface, (0, 1), area).first() {
+                let reason = match hole.name.as_str() {
+                    hole::READ_BEFORE_WRITE => hole::READ_BEFORE_WRITE,
+                    _ => super::draw::refusal::COLOR_LOAD_UNPROVEN,
+                };
+                return Err(reason);
+            }
+        }
+        Ok(Some(surface))
     }
 
     fn held(&self, base: u64) -> Option<Surface> {

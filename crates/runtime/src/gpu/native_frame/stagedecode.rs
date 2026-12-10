@@ -1501,7 +1501,7 @@ pub struct NativeStages {
     translations: HashMap<(u64, u64), Vec<Arc<Translated>>>,
     /// A stage's whole-game form (`rt_form`) by its translation's key: a function of the stage's code and spec alone.
     rt_forms: HashMap<u64, Result<Option<Arc<Translated>>, &'static str>>,
-    /// Lazily created by the first overwrite candidate and kept across frames.
+    /// Lazily created by the first strict depth overwrite candidate and kept across frames.
     attachment_cover: Option<Box<AttachmentCover>>,
     /// The arena-reading part of the stage decodes of this frame, by everything it is a function of.
     memo: HashMap<MemoKey, Memo>,
@@ -2722,7 +2722,7 @@ impl Stages for NativeStages {
         self.prepare_stages(regs, mem).map(|(pair, ..)| pair)
     }
 
-    fn prepare_with_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
+    fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         let (mut pair, vs, ps) = self.prepare_stages(regs, mem)?;
         if let Some(vs) = vs.as_ref() {
             self.attachment_cover.get_or_insert_with(Box::default).attach(&mut pair, vs, ps.as_ref());
@@ -3337,7 +3337,7 @@ mod tests {
     }
 
     #[test]
-    fn colorload_stage_preparation_caches_exports_for_attachment_overwrite_candidates() {
+    fn strict_depth_stage_preparation_caches_coverage_only_when_requested() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (arena, registry) = (Mem::new(true), Arc::new(registered()));
         let fragment = PROGRAM + 0x100;
@@ -3354,7 +3354,7 @@ mod tests {
         assert!(matches!(live_pixel.cover, StageCover::Deferred));
         assert!(stages.attachment_cover.is_none());
 
-        let candidate = stages.prepare_with_cover(&regs, &mem).unwrap();
+        let candidate = stages.prepare_depth_cover(&regs, &mem).unwrap();
         let pixel = candidate.pixel.unwrap();
         assert_eq!(pixel.code_hash, live_pixel.code_hash);
         assert!(matches!(pixel.cover, StageCover::Pixel(Ok(p)) if p.covers_color(0, 9, 15, 15) && !p.covers_color(1, 9, 15, 15)));

@@ -314,6 +314,16 @@ fn register_value(num: Num, width: u32, words: [u32; 2]) -> Result<vk::ClearColo
     }
 }
 
+/// Number of colour words that contain the four packed components.
+pub(super) fn register_clear_words(format: vk::Format) -> Option<u32> {
+    let (_, width) = rgba(format)?;
+    match width * 4 {
+        1..=32 => Some(1),
+        33..=64 => Some(2),
+        _ => None,
+    }
+}
+
 /// The clear a DCC code asks for, on a colour target of `format`. `comp_swap`: CB_COLORn_INFO.COMP_SWAP; `words`:
 /// CB_COLORn_CLEAR_WORD0/1 (used by the register code only).
 pub fn dcc_clear(code: DccCode, format: vk::Format, comp_swap: u32, words: Option<[u32; 2]>) -> Result<vk::ClearColorValue, &'static str> {

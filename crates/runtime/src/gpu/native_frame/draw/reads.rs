@@ -1,61 +1,30 @@
-//! M1 lane B: which old contents of its targets a draw reads (pure).
-//!
-//! A target the draw renders into is made by the image store with the frame-start holes the save names (colour
-//! contents the GPU owns, DCC, depth, HTILE, stencil). Those holes matter only to a draw whose result depends on what
-//! the target held before it: the draw lane names them, and refuses the draw, when it does. A draw whose result does
-//! not depend on the old contents names nothing (the display buffer is first of them).
-//!
-//! STRICT: a draw reads the old contents of
-//! * a colour slot when blending is enabled for it (whatever the factors: a zero factor times an infinite or NaN
-//!   destination is not zero, so no factor is proven not to read), or when its write mask leaves a channel of the
-//!   format out (that channel keeps the old value);
-//! * the depth plane when the depth test is on with any compare other than ALWAYS (ALWAYS passes whatever the buffer
-//!   holds and writes), or the depth bounds test is on (it compares the stored depth);
-//! * the stencil plane when the stencil test is on, unless both faces compare with ALWAYS, every operation is ZERO or
-//!   REPLACE (neither reads the old value) and the write mask is all eight bits.
-//!
-//! Vulkan's blend, depth and stencil stages are what the native draw runs; the register decode that fills
-//! `EmitState` is the native part's (`emit::State::from_facts`).
+//! Depth and stencil read and overwrite facts for strict replay.
+//! Colour pass setup uses the attachment ledger in color_pass.
 
 use crate::gpu::native_frame::regs::Regs;
-use crate::gpu::native_frame::targets::{ColorSelect, Targets, ctx};
+use crate::gpu::native_frame::targets::{Targets, ctx};
 use crate::gpu::native_pass::direct::part::EmitState;
 use ash::vk;
 
 /// Why a draw reads a target's old contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
-    Blend,
-    /// The write mask leaves a channel of the format out.
-    PartialMask,
     DepthTest,
     DepthBounds,
     StencilTest,
 }
 
-impl Why {
-    pub fn name(self) -> &'static str {
-        match self {
-            Why::Blend => "blend",
-            Why::PartialMask => "partial_mask",
-            Why::DepthTest => "depth_test",
-            Why::DepthBounds => "depth_bounds",
-            Why::StencilTest => "stencil_test",
-        }
-    }
-}
-
 /// What a draw reads of each of its targets' old contents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Reads {
-    pub color: [Option<Why>; 8],
     pub depth: Option<Why>,
     pub stencil: Option<Why>,
 }
 
 impl Reads {
+    #[cfg(test)]
     pub fn any(&self) -> bool {
-        self.color.iter().any(Option::is_some) || self.depth.is_some() || self.stencil.is_some()
+        self.depth.is_some() || self.stencil.is_some()
     }
 }
 
@@ -74,21 +43,9 @@ fn face_overwrites(face: &((vk::StencilOp, vk::StencilOp, vk::StencilOp, vk::Com
     compare == vk::CompareOp::ALWAYS && blind(fail) && blind(pass) && blind(depth_fail) && write_mask & 0xFF == 0xFF
 }
 
-/// What the draw `state` (over targets `tgt` and the colour select `sel`) reads of the old contents.
-pub fn reads_of(state: &EmitState, tgt: &Targets, sel: ColorSelect) -> Reads {
+/// Which depth and stencil planes the fixed-function tests read.
+pub fn reads_of(state: &EmitState, tgt: &Targets) -> Reads {
     let mut r = Reads::default();
-    for (i, slot) in tgt.colors.iter().enumerate() {
-        let Some(t) = slot else { continue };
-        let blend = state.colors[i];
-        let all = format_channels(t.format);
-        r.color[i] = if blend.enable {
-            Some(Why::Blend)
-        } else if sel.mask(i) & all != all {
-            Some(Why::PartialMask)
-        } else {
-            None
-        };
-    }
     if let Some(d) = tgt.depth {
         if d.has_depth {
             r.depth = if state.depth_bounds_test {
@@ -125,12 +82,9 @@ pub fn plane_names(names: impl IntoIterator<Item = String>, stencil: bool) -> Ve
 // What the frame's recorded draws overwrote
 // ---------------------------------------------------------------------------------------------
 
-/// The planes a draw overwrites without reading their old contents (the colour slots it writes with every channel and
-/// no blending, the depth plane when it writes depth under an ALWAYS compare, the stencil plane when its operations
-/// write a value that does not come from the old one).
+/// Depth and stencil planes that can be written independently of their previous value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Overwrites {
-    pub color: [bool; 8],
     pub depth: bool,
     pub stencil: bool,
 }
@@ -146,13 +100,10 @@ fn can_discard(state: &EmitState, tgt: &Targets) -> bool {
         || (has_stencil && state.stencil_test && state.stencil_values().iter().any(|f| f.0.3 != vk::CompareOp::ALWAYS))
 }
 
-pub fn overwrites_of(state: &EmitState, tgt: &Targets, sel: ColorSelect, reads: &Reads) -> Overwrites {
+pub fn overwrites_of(state: &EmitState, tgt: &Targets, reads: &Reads) -> Overwrites {
     let mut o = Overwrites::default();
     if can_discard(state, tgt) {
         return o;
-    }
-    for (i, slot) in tgt.colors.iter().enumerate() {
-        o.color[i] = slot.is_some() && reads.color[i].is_none() && sel.mask(i) != 0;
     }
     if let Some(d) = tgt.depth {
         o.depth = d.has_depth && state.depth_test && state.depth_write && reads.depth.is_none();

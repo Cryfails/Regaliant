@@ -346,8 +346,10 @@ impl NativeImages {
             return Verdict::Refuse(name::IMAGE_MSAA_STORAGE);
         }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
-        if let Some((n, _)) = self.ledger.unproven(base, 0, e.levels.saturating_sub(1), (layer, 1), e.holes_for_plane(DsPlane::Depth, (layer, 1)), e.incomplete) {
-            return Verdict::Refuse(n);
+        if let Some((n, level, _)) = self.unproven_view(base, base, 0, e.levels.saturating_sub(1), (layer, 1)) {
+            let unfilled = !(e.filled.0..=e.filled.1).contains(&level)
+                && !e.holes_for_plane(DsPlane::Depth, (layer, 1)).at(level, layer);
+            return Verdict::Refuse(if n == hole::IMAGE_CONTENTS_UNPROVEN && unfilled { name::TEXTURE_VIEW_UNFILLED } else { n });
         }
         // A level no upload and no command filled holds nothing of the memory's: it is not synced, and so the memory is not the image's.
         let mips = layout.mips.len();
@@ -1214,7 +1216,12 @@ mod tests {
         done(s);
         // The contents the save holds of the image (stamp 0): the arena's bytes at the base are the save's older ones, so the image's are
         // newest until a buffer write covers the layer.
-        let (s, a, ss) = store(|e| e.saved_gpu = true);
+        let (mut s, a, ss) = store(|e| e.saved_gpu = true);
+        for level in 0..s.surfaces[&BASE].levels {
+            for layer in 0..2 {
+                s.ledger.initialize_cell((BASE, level, layer));
+            }
+        }
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
         a.w.add(BASE, BASE + 2 * ss);
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena; 2]);

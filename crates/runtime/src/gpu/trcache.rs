@@ -84,7 +84,7 @@ pub fn set_dir(base: PathBuf) {
     if std::fs::create_dir_all(&dir).is_err() || DIR.set(dir.clone()).is_err() {
         return;
     }
-    let _ = std::thread::Builder::new().name("trcache-prune".into()).spawn(move || prune(&base, &dir));
+    let _ = std::thread::Builder::new().name("trcache-write".into()).spawn(move || start_writer(&base, &dir));
 }
 
 /// Removes the stores of other translator versions and the temporary files of writes a run did
@@ -152,12 +152,15 @@ pub fn store(plan_key: u64, spec_hash: u64, out: &Output) {
         return;
     }
     let Some(p) = path(plan_key, spec_hash) else { return };
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("trcache-write".into()).spawn(writer);
-    });
     QUEUE.lock().push((p, encode(out, plan_key, spec_hash)));
     QUEUED.notify_one();
+}
+
+fn start_writer(base: &std::path::Path, dir: &std::path::Path) {
+    // Prune and publication share one worker. Entries can queue while pruning, but
+    // the worker cannot remove a temporary file from one of its own publications.
+    prune(base, dir);
+    writer();
 }
 
 fn writer() {
@@ -474,7 +477,10 @@ mod storero_tests {
     #[test]
     fn child() {
         let Some((ro, root)) = crate::gpu::storero::child() else { return };
-        set_dir(root.join("translations"));
+        let base = root.join("translations");
+        let stale = base.join(rdna::SOURCE_HASH).join("stale.tmp");
+        assert!(stale.exists(), "the parent fixture includes an interrupted publication");
+        set_dir(base);
         let Some(file) = path(1, 2) else { return };
         // (A miss is a miss in both: the translation is made in memory.)
         assert!(load(1, 2).is_none());
@@ -506,6 +512,7 @@ mod storero_tests {
         if ro {
             std::thread::sleep(std::time::Duration::from_millis(1500));
             assert!(!file.exists());
+            assert!(stale.exists());
             assert!(load(1, 2).is_none());
         } else {
             let t = std::time::Instant::now();
@@ -513,8 +520,8 @@ mod storero_tests {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             assert!(file.exists());
-            // (The prune thread: other versions and unfinished writes.)
-            std::thread::sleep(std::time::Duration::from_millis(1000));
+            // Startup pruning precedes the writer's first publication.
+            assert!(!stale.exists());
             assert!(load(1, 2).is_some());
         }
     }

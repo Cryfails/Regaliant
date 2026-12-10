@@ -488,6 +488,11 @@ pub fn run(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStor
         if let Some(d) = images.dump_facts(r.base, 0, 0) {
             hs.extend(d.start_holes);
         }
+        if let Some(f) = facts.as_ref().filter(|f| f.aspect == vk::ImageAspectFlags::COLOR) {
+            if let Some((why, _)) = images.unproven_contents(r.base, 0, f.levels.saturating_sub(1), (0, f.layers)) {
+                hs.insert(why.to_owned());
+            }
+        }
         row.holes = hs.into_iter().collect();
         // The pairing: the next frame's record of a written image; the frame's own start otherwise (and for a written image with no next record, as a hint).
         let pair = next_record(next, frame, r);

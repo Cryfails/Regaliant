@@ -21,6 +21,33 @@ pub(super) fn two_homes_among(surfaces: impl Iterator<Item = (u64, (u64, u64))>,
 /// made by the draw that renders into it, and that draw can still be refused afterwards (or refused before it got
 /// that far), so making a target proves nothing: only work that was recorded counts as a write.
 ///
+/// The last ordered operation that reached a colour cell. Its initialization
+/// extent is independent and stays in cover.
+#[derive(Clone)]
+pub(super) enum ColorStore {
+    Raster { end: Arc<super::super::draw::color_pass::End>, last: compute::At },
+    Dcc { end: Option<Arc<super::super::draw::color_pass::End>>, index: u32 },
+    Resolve(compute::At),
+    Transfer { recording: u64 },
+}
+
+impl ColorStore {
+    fn pending(&self) -> bool {
+        match self {
+            Self::Raster { end, .. } | Self::Dcc { end: Some(end), .. } => !end.finished(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn at(&self) -> Option<compute::At> {
+        match self {
+            Self::Raster { last, .. } | Self::Resolve(last) => Some(*last),
+            Self::Dcc { end: Some(end), .. } => Some(end.first),
+            _ => None,
+        }
+    }
+}
+
 /// What was recorded or refused is by (surface base, mip level, array layer): a write names the levels and the layers
 /// it wrote, so a layer of an array surface that nothing wrote is not proven by a write of another. `read_needs_name`,
 /// `is_recorded` and the `read_before_write` naming are surface-wide: any level, any layer.
@@ -39,6 +66,7 @@ pub(super) struct WriteLedger {
     /// whole level, so a (level, layer) is proven by a write only when this is the whole level. Colour covers can
     /// outlive a frame for the same image. They do not count as writes of the new frame.
     pub(super) cover: BTreeMap<(u64, u32, u32), Cover>,
+    color_stores: BTreeMap<(u64, u32, u32), ColorStore>,
     /// The stamp (`arena::write_stamp`, one clock for buffer and image writes in the order recorded) of the latest recorded write of
     /// each surface, any level or layer. 16 bytes per surface written, one map insert per recorded write.
     pub(super) latest: BTreeMap<u64, u64>,
@@ -121,6 +149,7 @@ pub(super) struct Rows {
     pub(super) named: bool,
     pub(super) writers: Vec<((u64, u32, u32), BTreeSet<u64>)>,
     pub(super) cover: Vec<((u64, u32, u32), Cover)>,
+    color_stores: Vec<((u64, u32, u32), ColorStore)>,
     pub(super) dropped: Vec<(u64, u32, u32)>,
 }
 
@@ -247,6 +276,7 @@ impl WriteLedger {
                 // What was proven before the refused writer is no longer known to be what the level holds: the writer may have
                 // changed any texel of it. Later writes prove their own texels again, and the mark clears when they are all.
                 self.cover.remove(&(base, l, y));
+                self.color_stores.remove(&(base, l, y));
                 self.refused.insert((base, l, y));
                 if self.log_on {
                     self.first_refused.entry((base, l, y)).or_insert(self.cmd);
@@ -309,6 +339,10 @@ impl WriteLedger {
         let refused: Vec<(u64, u32, u32)> = self.refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
         let writers: Vec<((u64, u32, u32), BTreeSet<u64>)> = self.writers.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(k, v)| (*k, v.clone())).collect();
         let cover: Vec<((u64, u32, u32), Cover)> = self.cover.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(k, v)| (*k, v.clone())).collect();
+        let color_stores: Vec<_> = self.color_stores.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(k, v)| (*k, v.clone())).collect();
+        for (k, _) in &color_stores {
+            self.color_stores.remove(k);
+        }
         let dropped: Vec<(u64, u32, u32)> = self.dropped.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
         for k in &dropped {
             self.dropped.remove(k);
@@ -328,7 +362,7 @@ impl WriteLedger {
         for (k, _) in &writers {
             self.writers.remove(k);
         }
-        Rows { attempted, recorded, refused, named: self.named.remove(&base), writers, cover, dropped }
+        Rows { attempted, recorded, refused, named: self.named.remove(&base), writers, cover, color_stores, dropped }
     }
 
     /// Puts the rows of a parked image back (it is the image at its base again).
@@ -341,6 +375,7 @@ impl WriteLedger {
         }
         self.writers.extend(r.writers);
         self.cover.extend(r.cover);
+        self.color_stores.extend(r.color_stores);
         self.dropped.extend(r.dropped);
     }
 
@@ -364,6 +399,58 @@ impl WriteLedger {
         self.cover.extend(kept);
     }
 
+    pub(super) fn refuse_color_area(&mut self, base: u64, layers: (u32, u32), rect: CoverRect, extent: (u32, u32)) {
+        self.note_span(Span { base, lo: 0, hi: 0, first: layers.0, count: layers.1 }, false);
+        self.attempted.insert((base, 0));
+        for y in layer_span(layers) {
+            let key = (base, 0, y);
+            if let Some(cover) = self.cover.remove(&key).and_then(|cover| cover.subtract(rect, extent)) {
+                self.cover.insert(key, cover);
+            }
+            self.refused.insert(key);
+            self.color_stores.remove(&key);
+            if self.log_on {
+                self.first_refused.entry(key).or_insert(self.cmd);
+            }
+        }
+    }
+
+    pub(super) fn color_store(&mut self, base: u64, layers: (u32, u32), end: &Arc<super::super::draw::color_pass::End>, last: compute::At) {
+        for layer in layer_span(layers) {
+            let writer = self.color_stores.entry((base, 0, layer)).or_insert_with(|| ColorStore::Raster { end: end.clone(), last });
+            if let ColorStore::Raster { end: held, last: recent } = writer
+                && Arc::ptr_eq(held, end)
+            {
+                *recent = last;
+            } else {
+                *writer = ColorStore::Raster { end: end.clone(), last };
+            }
+        }
+    }
+
+    pub(super) fn color_producer(&mut self, base: u64, levels: (u32, u32), layers: (u32, u32), producer: ColorStore) {
+        for level in levels.0..=levels.1 {
+            for layer in layer_span(layers) {
+                self.color_stores.insert((base, level, layer), producer.clone());
+            }
+        }
+    }
+
+    pub(super) fn pending_color_store(&self, key: (u64, u32, u32)) -> bool {
+        self.color_stores.get(&key).is_some_and(ColorStore::pending)
+    }
+
+    pub(super) fn last_color_store(&self, key: (u64, u32, u32)) -> Option<&ColorStore> {
+        self.color_stores.get(&key)
+    }
+
+    /// An upload or ordered refill initializes a cell without being a game write this frame.
+    pub(super) fn initialize_cell(&mut self, key: (u64, u32, u32)) {
+        self.cover.insert(key, Cover::Full);
+        self.color_stores.remove(&key);
+        self.refused.remove(&key);
+    }
+
     /// Whether recorded writes are proven to have overwritten every texel of the (level, layer) `k`.
     pub(super) fn cover_full(&self, k: &(u64, u32, u32)) -> bool {
         self.cover.get(k).is_some_and(Cover::is_full)
@@ -375,16 +462,23 @@ impl WriteLedger {
         for key in keys {
             self.cover.remove(&key);
         }
+        let stores: Vec<_> = self.color_stores.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(&key, _)| key).collect();
+        for key in stores {
+            self.color_stores.remove(&key);
+        }
     }
 
     /// The attachment read is bounded by a pixel rectangle in the actual rendered cell.
     /// Refused and alias writes remove the old cover before later writes can add proof again.
     pub(super) fn unproven_attachment(&self, k: (u64, u32, u32), rect: CoverRect, extent: (u32, u32), created: bool, incomplete: bool) -> Option<&'static str> {
         let refused = self.refused.contains(&k);
-        if !(refused || created || incomplete) || self.cover.get(&k).is_some_and(|c| c.covers(rect, extent)) {
+        if self.pending_color_store(k) {
+            return Some("color_attachment_store_pending");
+        }
+        if self.cover.get(&k).is_some_and(|c| c.covers(rect, extent)) {
             return None;
         }
-        unproven_name(false, refused, self.named.contains(&k.0), created, incomplete)
+        Some(unproven_name(false, refused, self.named.contains(&k.0), created, incomplete).unwrap_or(hole::IMAGE_CONTENTS_UNPROVEN))
     }
 
     /// A write through another alias, or a creation over written bytes, took the proof of the (level, layer) `k`: what recorded
@@ -394,6 +488,7 @@ impl WriteLedger {
             self.dropped.insert(*k);
         }
         self.cover.remove(k);
+        self.color_stores.remove(k);
     }
 
     /// The first (level, layer) of `lo..=hi` and `layers` (first, count) of `base` whose contents nothing proved, with
@@ -883,6 +978,15 @@ impl NativeImages {
         self.stencil_of.retain(|_, d| *d != base);
     }
 
+    pub(super) fn invalidate_unknown_color_writes(&mut self) {
+        let color = |base| self.surfaces.get(&base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR);
+        self.ledger.cover.retain(|(base, _, _), _| !color(*base));
+        self.ledger.color_stores.clear();
+        for p in self.parked.values_mut().flatten().filter(|p| p.e.aspect == vk::ImageAspectFlags::COLOR) {
+            p.shadowed = true;
+        }
+    }
+
     /// Rolls the ending frame's write ledger forward while its image ownership is still available.
     pub(super) fn begin_write_frame(&mut self, f: &FrameStart) {
         for (base, e) in self.surfaces.iter_mut() {
@@ -922,8 +1026,11 @@ impl NativeImages {
                     }
                 }
                 let mut cover = std::mem::take(&mut p.rows.cover);
-                cover.retain(|(key, _)| !p.shadowed && attachment::keeps_cover(&p.e, *key, f));
-                p.rows = Rows { cover, ..Rows::default() };
+                let mut color_stores = std::mem::take(&mut p.rows.color_stores);
+                cover.retain(|(key, _)| !p.shadowed && attachment::keeps_cover(&p.e, *key, f)
+                    && !color_stores.iter().any(|(k, store)| k == key && store.pending()));
+                color_stores.retain(|(key, store)| !store.pending() && !p.shadowed && attachment::keeps_cover(&p.e, *key, f));
+                p.rows = Rows { cover, color_stores, ..Rows::default() };
                 // The next frame's save says what the memory holds at its start; the image's own first touch checks it against that.
                 p.shadowed = false;
                 p.e.stale |= p.e.range.is_none() || p.e.backing_ranges().any(|(b, l)| meets_block(&f.changed, b, l));
@@ -947,8 +1054,11 @@ impl NativeImages {
         // `written()` and the final copy mean this frame's own writes. Content proof for the same
         // retained colour image survives independently of its write stamps and attempted writes.
         let mut cover = std::mem::take(&mut self.ledger.cover);
-        cover.retain(|key, _| self.surfaces.get(&key.0).is_some_and(|e| attachment::keeps_cover(e, *key, f)));
-        self.ledger = WriteLedger { cover, log_on: self.ledger.log_on, cmd: Unrun::NO_CMD, ..WriteLedger::default() };
+        let mut color_stores = std::mem::take(&mut self.ledger.color_stores);
+        cover.retain(|key, _| self.surfaces.get(&key.0).is_some_and(|e| attachment::keeps_cover(e, *key, f))
+            && !color_stores.get(key).is_some_and(ColorStore::pending));
+        color_stores.retain(|key, store| !store.pending() && cover.contains_key(key));
+        self.ledger = WriteLedger { cover, color_stores, log_on: self.ledger.log_on, cmd: Unrun::NO_CMD, ..WriteLedger::default() };
     }
 
     /// A surface made in an earlier frame of a session, asked for the first time in this one: kept, kept named, or

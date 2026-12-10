@@ -64,14 +64,30 @@ pub const MAX_USER_SGPRS: u32 = 16;
 ///   needs between one dispatch and the next is a Vulkan barrier (`issue/barrier.rs`), which makes the writes visible to the later reads.
 /// * CS_W32_EN (15): the wave size, in the program's id.
 ///
-/// ORDERED_APPEND_ENBL/MODE (3, 4), TUNNEL_ENABLE (13), RESTORE (14) and every bit above 15 stay refused `initiator_bits_unknown` with the
-/// bits as detail: no source in hand defines what they do to the results of a launch.
+/// * ORDERED_APPEND_ENBL (3), ORDERED_APPEND_MODE (4) (owner G391): Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name them and give them no meaning. The
+///   RDNA2 ISA names what they are for: the GDS block holds "domain launch ordered append/consume" (section 2.3, line 703 of the text) and
+///   DS_ORDERED_COUNT queues each wave's request in the GDS "ordered append module" until it is the oldest wave, the compute wave's launch-order id
+///   arriving in M0 (DS_ORDERED_COUNT, line 11369). The only way a program sees the launch order is through a DS_ORDERED_COUNT (or a GWS)
+///   instruction, which is GDS only; the store makes no program of one (`SRC_GDS`). So for a program with no such instruction the two bits change
+///   nothing it can read: no effect, counted (`dispatch_ordered_append_noop`). For a program that has one (`WaveOrder::Refused`) the order is the
+///   ISA's own and no unordered Vulkan dispatch gives it: refused `ordered_append_with_ordered_count`, on any queue.
+/// * TUNNEL_ENABLE (13) (owner G391): PAL (src/core/hw/gfxip/gfx9/gfx9CmdUtil.cpp) sets it on every dispatch of a queue created with
+///   `QueueCreateInfo::dispatchTunneling` ("This queue uses compute dispatch tunneling", palQueue.h; "Mask of QueuePrioritySupport flags indicating which queue
+///   priority levels support dispatch tunneling on this engine", palDevice.h): a property of how the queue is scheduled against others, which
+///   moves no data. Vulkan promises no order between queues' work beyond its barriers either. No effect, counted (`dispatch_tunnel_noop`).
+/// * RESTORE (14) and every bit above 15 (and 7 to 9, 12) stay refused `initiator_bits_unknown` with the bits as detail: Mesa and Linux name RESTORE, no
+///   source read defines what a dispatch with it does (its place beside the COMPUTE_WAVE_RESTORE_ADDR registers points at relaunching saved
+///   waves, which no title code does: the Agc dispatch writer keeps only the bits `0xA038`, bit 14 not among them), so there is nothing to carry out.
 pub const INITIATOR_USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 pub const INITIATOR_W32: u32 = 1 << 15;
 pub const INITIATOR_COMPUTE_SHADER_EN: u32 = 1;
 pub const INITIATOR_PARTIAL_TG_EN: u32 = 1 << 1;
 pub const INITIATOR_FORCE_START_AT_000: u32 = 1 << 2;
 pub const INITIATOR_ORDER_MODE: u32 = 1 << 6;
+pub const INITIATOR_ORDERED_APPEND_ENBL: u32 = 1 << 3;
+pub const INITIATOR_ORDERED_APPEND_MODE: u32 = 1 << 4;
+pub const INITIATOR_ORDERED_APPEND: u32 = INITIATOR_ORDERED_APPEND_ENBL | INITIATOR_ORDERED_APPEND_MODE;
+pub const INITIATOR_TUNNEL_ENABLE: u32 = 1 << 13;
 pub const INITIATOR_SCALAR_L1_INV_VOL: u32 = 1 << 10;
 pub const INITIATOR_VECTOR_L1_INV_VOL: u32 = 1 << 11;
 pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS
@@ -80,6 +96,8 @@ pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS
     | INITIATOR_ORDER_MODE
     | INITIATOR_PARTIAL_TG_EN
     | INITIATOR_FORCE_START_AT_000
+    | INITIATOR_ORDERED_APPEND
+    | INITIATOR_TUNNEL_ENABLE
     | INITIATOR_SCALAR_L1_INV_VOL
     | INITIATOR_VECTOR_L1_INV_VOL;
 
@@ -369,6 +387,18 @@ pub fn initiator_refusal(initiator: u32) -> Option<(&'static str, Option<u32>)> 
     (unknown != 0).then_some((refusal::INITIATOR_BITS_UNKNOWN, Some(unknown)))
 }
 
+/// The census rows of the initiator bits that change nothing a program can read (`ORDERED_APPEND_*` here is only called for a program that
+/// passed the ordered-count check): `dispatch_ordered_append_noop` once when either append bit is set, `dispatch_tunnel_noop` once when TUNNEL_ENABLE
+/// is. Cost: two bit tests per dispatch that runs; the notes themselves cost nothing unless the census tool asked.
+pub fn launch_rule_notes(initiator: u32, mut note: impl FnMut(&'static str)) {
+    if initiator & INITIATOR_ORDERED_APPEND != 0 {
+        note(super::images::name::DISPATCH_ORDERED_APPEND_NOOP);
+    }
+    if initiator & INITIATOR_TUNNEL_ENABLE != 0 {
+        note(super::images::name::DISPATCH_TUNNEL_NOOP);
+    }
+}
+
 /// COMPUTE_SHADER_EN clear: the dispatch launches no waves (the bit is the enable of the dispatch itself; Linux gc_10_3_0_sh_mask.h and
 /// Mesa gfx103.json name it). Only when no unknown bit is set: an unknown bit is refused first (`initiator_refusal`).
 pub fn shader_en_clear_noop(initiator: u32) -> bool {
@@ -470,6 +500,13 @@ pub mod refusal {
     /// no unordered launch gives their result) or an instruction of a memory encoding the decoder cannot name (`WaveOrder::Refused`). Every
     /// other program whose result can depend on the order of its waves runs as an ordinary dispatch (`WaveOrder::AnyValid`).
     pub const GFX_DISPATCH_ORDER_UNPROVEN: &str = "gfx_dispatch_order_unproven";
+    /// A dispatch with ORDERED_APPEND_ENBL or ORDERED_APPEND_MODE set whose program has a GWS or ordered-count instruction (or one of a memory encoding the
+    /// decoder cannot name, `WaveOrder::Refused`): the ISA gives those the launch order of the waves (lines 703 and 11369 of the RDNA2 ISA text) and Vulkan's
+    /// dispatch promises none. Any queue. Without such an instruction the two bits change nothing a program can read (`dispatch_ordered_append_noop`).
+    pub const ORDERED_APPEND_WITH_ORDERED_COUNT: &str = "ordered_append_with_ordered_count";
+    /// The consumer that has no program code to read (`ComputeConsumer`) takes ORDERED_APPEND_ENBL or ORDERED_APPEND_MODE as refused: whether the program
+    /// has an ordered-count instruction is not known to it (`SeamCompute` knows, and counts the dispatch instead).
+    pub const ORDERED_APPEND_PROGRAM_UNREAD: &str = "ordered_append_program_unread";
     pub const PGM_EMPTY: &str = "cs_pgm_empty";
     /// The registration changed twice while it was read.
     pub const PGM_REGISTRATION_MOVED: &str = "cs_pgm_registration_moved";
@@ -580,8 +617,18 @@ pub mod refusal {
     /// An indirect launch names a group count beyond the device's `maxComputeWorkGroupCount` (Vulkan's valid usage for
     /// vkCmdDispatchIndirect): the args job (`resolve.rs`) launches nothing and the device names it after the fence, never clamped.
     pub const INDIRECT_GROUPS_OVER_LIMIT: &str = "indirect_groups_over_limit";
-    /// An indirect dispatch with a start offset (COMPUTE_START_X/Y/Z not 0): Vulkan has no indirect form of vkCmdDispatchBase, so
-    /// the launch cannot be made without reading the arguments (a translator workgroup-base contract is the part that clears it).
+    /// An indirect dispatch with a start offset (COMPUTE_START_X/Y/Z not 0) and FORCE_START_AT_000 clear (owner G391: kept as a name, the sources read).
+    /// What the packet asks is `vkCmdDispatchBase(START, args - START)` with the arguments in memory: RADV (`radv_get_dispatch_params`) and PAL
+    /// (`BuildDispatchIndirectGfx`, `BuildDispatchIndirectMec`: FORCE_START_AT_000 = 1) both force the start to 0 on every indirect dispatch, and RADV says why:
+    /// "Indirect CS does not support offsets in the API. Must program this in case there have been preceding 1D RT dispatch or vkCmdDispatchBase", so a
+    /// stale start is honoured by the hardware on an indirect launch. The Vulkan specification has `vkCmdDispatchIndirect` (counts from memory, base 0) and
+    /// `vkCmdDispatchBase` (base given by the CPU, counts too): no call, and no token of VK_EXT_device_generated_commands (`VkDispatchIndirectCommand`),
+    /// takes both from the GPU. The one native route is a base the shader adds to its workgroup id, read from the dispatch's own SGPR block with the
+    /// arguments adjusted by one small GPU pass (a PC engine's push-constant base): that changes the SPIR-V prolog of every compute program and so
+    /// every stored program's key, which is the translator part's, not a launch rule (G274: no variant). The game never asks for it: no SET packet of any
+    /// saved frame (7 saves, `cmdscan` regs.tsv) writes COMPUTE_START_X/Y/Z, the Agc dispatch writer (`sceAgcCbDispatch`, `sceAgcAcbDispatchIndirect`)
+    /// has no start parameter, and its indirect initiators never carry FORCE_START_AT_000 off a zero start. Indirect with FORCE_START_AT_000 set or START
+    /// all zero launches by its arguments as before.
     pub const INDIRECT_DISPATCH_START_OFFSET: &str = "indirect_dispatch_start_offset";
     /// USE_THREAD_DIMENSIONS with a COMPUTE_START that is not a whole number of groups: RADV asserts it is (`params->start[i] /= block`) and no source
     /// defines what the hardware does otherwise.
@@ -1449,6 +1496,10 @@ impl ComputeConsumer {
             Some((n, Some(detail))) => return Err(Verdict::SkipDetail(n, detail)),
             Some((n, None)) => return Err(Verdict::Skip(n)),
             None => {}
+        }
+        // This consumer reads no program code: ORDERED_APPEND_* (no effect unless the program has an ordered-count instruction) is refused here.
+        if d.initiator & INITIATOR_ORDERED_APPEND != 0 {
+            return Err(Verdict::Skip(refusal::ORDERED_APPEND_PROGRAM_UNREAD));
         }
         // COMPUTE_SHADER_EN clear launches no waves.
         if shader_en_clear_noop(d.initiator) {
@@ -2678,8 +2729,11 @@ impl SeamCompute {
             WaveOrder::Free => {}
             WaveOrder::AnyValid => cx.images.note_compute_launch(super::images::name::DISPATCH_ORDER_ANY_VALID),
             WaveOrder::Refused if at.queue == crate::gpu::GFX => return Err(Why::at(refusal::GFX_DISPATCH_ORDER_UNPROVEN, code_base)),
+            WaveOrder::Refused if d.initiator & INITIATOR_ORDERED_APPEND != 0 => return Err(Why::at(refusal::ORDERED_APPEND_WITH_ORDERED_COUNT, code_base)),
             WaveOrder::Refused => {}
         }
+        // ORDERED_APPEND_* with no ordered-count instruction in the program, and TUNNEL_ENABLE: no effect, counted (`launch_rule_notes`).
+        launch_rule_notes(d.initiator, |row| cx.images.note_compute_launch(row));
         let same = plan.resources.len() == prog.bindings.len()
             && plan.resources.iter().zip(&prog.bindings).enumerate().all(|(i, (r, b))| {
                 let kind = match r.kind {

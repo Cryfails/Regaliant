@@ -162,6 +162,8 @@ impl SeamCompute {
         let plan = &analysed.plan;
         if at.queue == crate::gpu::GFX && analysed.order == WaveOrder::Refused {
             out.push(Reason::own(refusal::GFX_DISPATCH_ORDER_UNPROVEN));
+        } else if analysed.order == WaveOrder::Refused && d.initiator & INITIATOR_ORDERED_APPEND != 0 {
+            out.push(Reason::own(refusal::ORDERED_APPEND_WITH_ORDERED_COUNT));
         }
         let Some(prog) = prog else {
             out.push(Reason::unknown("store_slots"));

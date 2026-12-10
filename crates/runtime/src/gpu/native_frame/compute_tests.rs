@@ -494,7 +494,7 @@ fn cs_a_dispatch_with_an_image_binding_refuses_as_unproven_contents_before_any_b
 #[test]
 fn cs_unknown_initiator_bits_and_registers_that_differ_from_the_header_refuse_by_name() {
     let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 0);
-    let bits = (1 << 3) | (1 << 9);
+    let bits = (1 << 14) | (1 << 9);
     assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], bits | INITIATOR_W32), PROG, &regs()), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, bits));
     // NUM_THREAD high half set: partial groups.
     let mut r = regs();
@@ -533,18 +533,22 @@ fn plain() -> Parts {
 #[test]
 fn cs_every_initiator_bit_is_accepted_or_refused_by_name_one_at_a_time() {
     // Rows pm4 379 to 392 and sh 186 to 198: COMPUTE_DISPATCH_INITIATOR bit by bit. Mesa gfx103.json names bits 0 to 6, 10, 11, 13 to 15 and
-    // (RESERVED) 12. 0, 2, 5, 6, 10, 11 and 15 are acted on or have no effect (`INITIATOR_*` docs); 1 needs the partial counts; 3, 4, 13
-    // and 14 stay refused as unknown, as do 7 to 9 (named by nothing) and 16 to 31.
+    // (RESERVED) 12. 0, 2, 5, 6, 10, 11, 13 and 15 are acted on or have no effect (`INITIATOR_*` docs); 1 needs the partial counts; 3 and 4 have no
+    // effect on a program with no ordered-count instruction (this consumer reads no program: `ordered_append_program_unread`); 14 stays refused
+    // as unknown, as do 7 to 9 (named by nothing), 12 and 16 to 31.
     let known = INITIATOR_USE_THREAD_DIMENSIONS
         | INITIATOR_W32
         | INITIATOR_COMPUTE_SHADER_EN
         | INITIATOR_ORDER_MODE
         | INITIATOR_PARTIAL_TG_EN
         | INITIATOR_FORCE_START_AT_000
+        | INITIATOR_ORDERED_APPEND_ENBL
+        | INITIATOR_ORDERED_APPEND_MODE
+        | INITIATOR_TUNNEL_ENABLE
         | INITIATOR_SCALAR_L1_INV_VOL
         | INITIATOR_VECTOR_L1_INV_VOL;
     assert_eq!(INITIATOR_KNOWN, known);
-    assert_eq!(known, 0x8C67);
+    assert_eq!(known, 0xAC7F);
     for b in 0..32u32 {
         let mut c = plain();
         let mut d = direct_packet([1, 1, 1], 0);
@@ -554,6 +558,9 @@ fn cs_every_initiator_bit_is_accepted_or_refused_by_name_one_at_a_time() {
             // PARTIAL_TG_EN with no partial count in any NUM_THREAD register: no source defines it.
             assert_eq!(v, Verdict::Skip(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
             assert!(c.recorded.lock().is_empty());
+        } else if b == 3 || b == 4 {
+            assert_eq!(v, Verdict::Skip(refusal::ORDERED_APPEND_PROGRAM_UNREAD), "bit {b}");
+            assert!(c.recorded.lock().is_empty(), "bit {b}");
         } else if known & (1 << b) != 0 {
             assert_eq!(v, Verdict::Done, "bit {b}");
         } else {
@@ -562,7 +569,7 @@ fn cs_every_initiator_bit_is_accepted_or_refused_by_name_one_at_a_time() {
         }
     }
     // The named bits that stay unknown, and every undefined bit at once: all of them are the detail.
-    assert_eq!(!known & 0xFFFF, (1 << 3) | (1 << 4) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 12) | (1 << 13) | (1 << 14));
+    assert_eq!(!known & 0xFFFF, (1 << 7) | (1 << 8) | (1 << 9) | (1 << 12) | (1 << 14));
     let mut c = plain();
     let mut d = direct_packet([1, 1, 1], 0);
     d.initiator = u32::MAX;
@@ -597,8 +604,8 @@ fn cs_a_dispatch_with_compute_shader_en_clear_launches_nothing_and_with_it_set_r
     assert!(c.recorded.lock().is_empty());
     assert!(c.mem.lock().writes.is_empty());
     // An undefined bit is named before the enable (the bits are the detail).
-    d.initiator = 1 << 3;
-    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 3));
+    d.initiator = 1 << 14;
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 14));
     // Where it must change nothing: the initiators of the saved frames, 0x41 and 0x61 and the indirect 0x41.
     for init in [0x41, 0x61, 0x41 | INITIATOR_W32] {
         d.initiator = init;
@@ -606,7 +613,7 @@ fn cs_a_dispatch_with_compute_shader_en_clear_launches_nothing_and_with_it_set_r
     }
     assert_eq!(c.recorded.lock().len(), 3);
     assert_eq!(initiator_refusal(0x41), None);
-    assert!(shader_en_clear_noop(0) && shader_en_clear_noop(INITIATOR_W32) && !shader_en_clear_noop(1) && !shader_en_clear_noop(1 << 3));
+    assert!(shader_en_clear_noop(0) && shader_en_clear_noop(INITIATOR_W32) && !shader_en_clear_noop(1) && !shader_en_clear_noop(1 << 14) && shader_en_clear_noop(INITIATOR_TUNNEL_ENABLE));
 }
 
 #[test]
@@ -1898,8 +1905,8 @@ mod seam_consumer {
         assert!(t.gpu.lock().runs.is_empty() && t.holes.0.is_empty());
         assert_eq!(t.images.launch_notes, vec![crate::gpu::native_frame::images::name::COMPUTE_SHADER_EN_CLEAR_NOOP; 3]);
         // An unknown bit is refused first, even with the enable clear.
-        d.initiator = 1 << 3;
-        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 3));
+        d.initiator = 1 << 14;
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 14));
         // Must change nothing: the enable set runs.
         assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x41), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         assert_eq!(t.gpu.lock().runs.len(), 1);
@@ -1916,10 +1923,95 @@ mod seam_consumer {
         let d = direct_packet([4, 3, 1], 0x41 | INITIATOR_SCALAR_L1_INV_VOL | INITIATOR_VECTOR_L1_INV_VOL);
         assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         assert_eq!(t.gpu.lock().runs[0].1, Launch::Direct([4, 3, 1]));
-        // ORDERED_APPEND, TUNNEL and RESTORE stay unknown bits.
-        for b in [3, 4, 13, 14] {
-            assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x41 | 1 << b), p, &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << b), "bit {b}");
+        // RESTORE stays an unknown bit (no source defines what it does).
+        assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x41 | 1 << 14), p, &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 14));
+        assert_eq!(t.gpu.lock().runs.len(), 1);
+    }
+
+    #[test]
+    fn ordered_append_and_tunnel_bits_change_nothing_a_program_without_ordered_count_reads_and_are_counted() {
+        use crate::gpu::native_frame::images::name;
+        let p = hash_of(&READER);
+        // Each bit alone, and both append bits: the launch is the plain one and the census rows name the bit.
+        for (bits, rows) in [
+            (INITIATOR_ORDERED_APPEND_ENBL, vec![name::DISPATCH_ORDERED_APPEND_NOOP]),
+            (INITIATOR_ORDERED_APPEND_MODE, vec![name::DISPATCH_ORDERED_APPEND_NOOP]),
+            (INITIATOR_ORDERED_APPEND, vec![name::DISPATCH_ORDERED_APPEND_NOOP]),
+            (INITIATOR_TUNNEL_ENABLE, vec![name::DISPATCH_TUNNEL_NOOP]),
+            (INITIATOR_ORDERED_APPEND | INITIATOR_TUNNEL_ENABLE, vec![name::DISPATCH_ORDERED_APPEND_NOOP, name::DISPATCH_TUNNEL_NOOP]),
+        ] {
+            let mut t = rig(vec![]);
+            assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x41 | bits), p, &regs_for(READER_AT, TABLE)), Verdict::Done, "{bits:#x}");
+            assert_eq!(t.gpu.lock().runs[0].1, Launch::Direct([4, 3, 1]), "{bits:#x}");
+            assert_eq!(t.images.launch_notes, rows, "{bits:#x}");
+            assert!(t.holes.0.is_empty(), "{:?}", t.holes.0);
         }
+        // Must change nothing: the initiators of the saved frames (0x41, 0x61) count nothing and launch as before.
+        let mut t = rig(vec![]);
+        assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x41), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x61), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert!(t.images.launch_notes.is_empty());
+        // An indirect dispatch takes the bits the same way and still launches by its arguments.
+        let mut t = rig(vec![]);
+        t.ring = 0x9000;
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0x41 | INITIATOR_ORDERED_APPEND | INITIATOR_TUNNEL_ENABLE, predicated: false };
+        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert!(matches!(t.gpu.lock().runs[0].1, Launch::Indirect { .. }));
+        assert_eq!(t.images.launch_notes, vec![name::DISPATCH_ORDERED_APPEND_NOOP, name::DISPATCH_TUNNEL_NOOP]);
+        // With the enable clear nothing launches and the bits count nothing (the dispatch is the no-op).
+        let mut t = rig(vec![]);
+        let mut d = direct_packet([4, 3, 1], 0);
+        d.initiator = INITIATOR_ORDERED_APPEND | INITIATOR_TUNNEL_ENABLE;
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.images.launch_notes, vec![name::COMPUTE_SHADER_EN_CLEAR_NOOP]);
+        assert!(t.gpu.lock().runs.is_empty());
+    }
+
+    #[test]
+    fn ordered_append_with_a_gws_or_ordered_count_program_is_refused_on_any_queue_and_without_the_bits_runs_as_before() {
+        let gfx = At { queue: crate::gpu::GFX, ..at() };
+        let gws = [0xD800_0000 | 0x19 << 18 | 1 << 17, 0, 0xbf81_0000];
+        for bit in [INITIATOR_ORDERED_APPEND_ENBL, INITIATOR_ORDERED_APPEND_MODE, INITIATOR_ORDERED_APPEND] {
+            for (queue, name) in [(at(), refusal::ORDERED_APPEND_WITH_ORDERED_COUNT), (gfx, refusal::GFX_DISPATCH_ORDER_UNPROVEN)] {
+                let (mut t, p) = atomic_rig(&gws);
+                let v = t.dispatch_at(&queue, &direct_packet([1, 1, 1], 0x41 | bit), p, &regs_for(WRITER_AT, TABLE + 0x800));
+                assert_eq!(v, Verdict::Skip(name), "{bit:#x} queue {}", queue.queue);
+                assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), (name, WRITER_AT));
+                assert!(t.gpu.lock().runs.is_empty(), "nothing was recorded");
+                assert!(t.images.launch_notes.is_empty());
+            }
+        }
+        // Must change nothing: the same program on a compute queue without the bits is not refused by the new name (it goes on to the checks it always had;
+        // the store makes no program of a GWS instruction), and TUNNEL_ENABLE alone takes the same way and is counted.
+        let (mut t, p) = atomic_rig(&gws);
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0x41), p, &regs_for(WRITER_AT, TABLE + 0x800));
+        assert_ne!(v, Verdict::Skip(refusal::ORDERED_APPEND_WITH_ORDERED_COUNT));
+        assert!(t.images.launch_notes.is_empty());
+        let (mut t, p) = atomic_rig(&gws);
+        let v = t.dispatch(&direct_packet([1, 1, 1], 0x41 | INITIATOR_TUNNEL_ENABLE), p, &regs_for(WRITER_AT, TABLE + 0x800));
+        assert_ne!(v, Verdict::Skip(refusal::ORDERED_APPEND_WITH_ORDERED_COUNT));
+        assert_eq!(t.images.launch_notes, vec![crate::gpu::native_frame::images::name::DISPATCH_TUNNEL_NOOP]);
+    }
+
+    #[test]
+    fn an_indirect_dispatch_with_a_start_on_any_axis_stays_refused_by_name_and_with_the_start_forced_or_zero_launches_by_its_arguments() {
+        let p = hash_of(&READER);
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0x41, predicated: false };
+        let mut t = rig(vec![]);
+        t.ring = 0x9000;
+        for axis in 0..3u32 {
+            let mut r = regs_for(READER_AT, TABLE);
+            r.set(Space::Sh, REG_START_X + axis, 3);
+            assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET), "axis {axis}");
+            // FORCE_START_AT_000 (PAL and RADV write it on every indirect dispatch) takes the start as zero: launched by the arguments.
+            let forced = DispatchPacket { initiator: 0x41 | INITIATOR_FORCE_START_AT_000, ..indirect };
+            assert_eq!(t.dispatch(&forced, p, &r), Verdict::Done, "axis {axis}");
+        }
+        assert_eq!(t.gpu.lock().runs.len(), 3);
+        // Must change nothing: a zero start is the plain indirect launch.
+        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs.len(), 4);
+        assert!(t.gpu.lock().runs.iter().all(|r| matches!(r.1, Launch::Indirect { .. })));
     }
 
     #[test]

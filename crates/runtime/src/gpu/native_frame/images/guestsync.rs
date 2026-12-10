@@ -742,13 +742,14 @@ mod tests {
         for n in name::LAUNCH_ROWS {
             assert_eq!(row(&s, n), Some(0), "{n}: printed with a zero when nothing took the rule");
         }
-        for r in [name::DISPATCH_ORDER_ANY_VALID, name::DISPATCH_ORDER_ANY_VALID, name::COMPUTE_SHADER_EN_CLEAR_NOOP, name::DISPATCH_START_PAST_END, name::DISPATCH_ORDER_ANY_VALID] {
+        for r in [name::DISPATCH_ORDER_ANY_VALID, name::DISPATCH_ORDER_ANY_VALID, name::COMPUTE_SHADER_EN_CLEAR_NOOP, name::DISPATCH_START_PAST_END, name::DISPATCH_ORDER_ANY_VALID, name::DISPATCH_ORDERED_APPEND_NOOP, name::DISPATCH_TUNNEL_NOOP, name::DISPATCH_TUNNEL_NOOP] {
             s.note_compute_launch(r);
         }
         s.note_compute_launch("some_other_row");
-        assert_eq!([name::LAUNCH_ROWS[0], name::LAUNCH_ROWS[1], name::LAUNCH_ROWS[2]].map(|n| row(&s, n)), [Some(3), Some(1), Some(1)]);
+        assert_eq!(name::LAUNCH_ROWS.map(|n| row(&s, n)), [Some(3), Some(1), Some(1), Some(1), Some(2)]);
+        assert_eq!((name::DISPATCH_ORDERED_APPEND_NOOP, name::DISPATCH_TUNNEL_NOOP), ("dispatch_ordered_append_noop", "dispatch_tunnel_noop"));
         assert_eq!((name::DISPATCH_ORDER_ANY_VALID, name::COMPUTE_SHADER_EN_CLEAR_NOOP, name::DISPATCH_START_PAST_END), ("dispatch_order_any_valid", "compute_shader_en_clear_noop", "dispatch_start_past_end"));
-        s.launch_counts = [0; 3]; // (`begin_frame` does this with the other counts)
+        s.launch_counts = [0; 5]; // (`begin_frame` does this with the other counts)
         assert_eq!(row(&s, name::DISPATCH_ORDER_ANY_VALID), Some(0));
         done(s);
     }

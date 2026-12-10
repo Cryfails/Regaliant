@@ -1630,7 +1630,7 @@ pub trait ImageStore {
         let _ = handle;
     }
     /// A dispatch took one of the compute launch rules the census counts (`images::name::LAUNCH_ROWS`: `dispatch_order_any_valid`,
-    /// `compute_shader_en_clear_noop`, `dispatch_start_past_end`); counted once per dispatch, only when the census tool asked. Nothing by default.
+    /// `compute_shader_en_clear_noop`, `dispatch_start_past_end`, `dispatch_ordered_append_noop`, `dispatch_tunnel_noop`); counted once per dispatch, only when the census tool asked. Nothing by default.
     fn note_compute_launch(&mut self, row: &'static str) {
         let _ = row;
     }

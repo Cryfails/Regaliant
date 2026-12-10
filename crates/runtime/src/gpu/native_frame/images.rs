@@ -244,8 +244,12 @@ pub mod name {
     pub const DISPATCH_ORDER_ANY_VALID: &str = "dispatch_order_any_valid";
     pub const COMPUTE_SHADER_EN_CLEAR_NOOP: &str = "compute_shader_en_clear_noop";
     pub const DISPATCH_START_PAST_END: &str = "dispatch_start_past_end";
-    /// The three launch rows, in the order `launch_counts` keeps them.
-    pub const LAUNCH_ROWS: [&str; 3] = [DISPATCH_ORDER_ANY_VALID, COMPUTE_SHADER_EN_CLEAR_NOOP, DISPATCH_START_PAST_END];
+    /// Census counts of the dispatch initiator bits that change nothing a program can read (`compute::launch_rule_notes`; owner G391): ORDERED_APPEND_ENBL or
+    /// ORDERED_APPEND_MODE set on a program with no ordered-count instruction, and TUNNEL_ENABLE set.
+    pub const DISPATCH_ORDERED_APPEND_NOOP: &str = "dispatch_ordered_append_noop";
+    pub const DISPATCH_TUNNEL_NOOP: &str = "dispatch_tunnel_noop";
+    /// The launch rows, in the order `launch_counts` keeps them.
+    pub const LAUNCH_ROWS: [&str; 5] = [DISPATCH_ORDER_ANY_VALID, COMPUTE_SHADER_EN_CLEAR_NOOP, DISPATCH_START_PAST_END, DISPATCH_ORDERED_APPEND_NOOP, DISPATCH_TUNNEL_NOOP];
 }
 
 /// The census tool (`--native-replay`) asks every image store for its frame's guest-sync counts (`guestsync::Counts`); the game never calls this,
@@ -607,7 +611,7 @@ pub struct NativeImages {
     float_left: BTreeSet<u64>,
     /// The frame's census counts of the compute launch rows (`name::LAUNCH_ROWS`; `ImageStore::note_compute_launch`). Kept only when the census
     /// tool asked.
-    launch_counts: [u64; 3],
+    launch_counts: [u64; 5],
     /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
     /// Pushed by a reader that is kept, read by `early_readers_named` when an image is made over a save-named GPU base. No lock: one queue
     /// thread uses the store at a time.
@@ -891,7 +895,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), launch_counts: [0; 3], syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), launch_counts: [0; 5], syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
     }
 
 
@@ -1430,6 +1434,8 @@ impl ImageStore for NativeImages {
             (name::LAUNCH_ROWS[0], self.launch_counts[0]),
             (name::LAUNCH_ROWS[1], self.launch_counts[1]),
             (name::LAUNCH_ROWS[2], self.launch_counts[2]),
+            (name::LAUNCH_ROWS[3], self.launch_counts[3]),
+            (name::LAUNCH_ROWS[4], self.launch_counts[4]),
         ]
     }
 
@@ -1808,7 +1814,7 @@ impl ImageStore for NativeImages {
         self.rl_uses = Default::default();
         self.rl_cmds.get_mut().clear();
         self.float_left.clear();
-        self.launch_counts = [0; 3];
+        self.launch_counts = [0; 5];
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

@@ -85,7 +85,7 @@ fn out_prim_class(prim: u32) -> Option<u32> {
 }
 
 /// Whether the draw's registers describe what the engine draws (its refusal name when not). Pure, allocation-free.
-pub(super) fn gate(regs: &Regs) -> Result<(), &'static str> {
+pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
     if ctx(regs, 0x28B54) & STAGE_MASK != STAGE_OK {
         return Err(stage_name(ctx(regs, 0x28B54)));
     }
@@ -94,7 +94,17 @@ pub(super) fn gate(regs: &Regs) -> Result<(), &'static str> {
             return Err(OUT_PRIM_DIFFERS);
         }
     }
-    let mut left = 0u32;
+    // AMD gc_10_3_0_sh_mask.h defines only RESET_EN and MATCH_ALL_BITS in the context word.
+    // The indexed path supports RESET_EN; MATCH_ALL_BITS and all undefined bits refuse.
+    // Preserve the existing match-mode diagnostic for a known word on a non-indexed draw.
+    let unsupported_restart = if indexed {
+        ctx(regs, 0x28A94) & !1
+    } else if regs.proven_addr(0x28A94) {
+        ctx(regs, 0x28A94) & 2
+    } else {
+        0
+    };
+    let mut left = unsupported_restart;
     for &(a, m, _) in ZERO_CTX {
         left |= ctx(regs, a) & m;
     }
@@ -102,7 +112,7 @@ pub(super) fn gate(regs: &Regs) -> Result<(), &'static str> {
         left |= regs.get(Space::Uc, (a - 0x30000) / 4) & m;
     }
     if left != 0 {
-        return Err(zero_name(regs));
+        return Err(zero_name(regs, unsupported_restart != 0));
     }
     Ok(())
 }
@@ -115,12 +125,15 @@ fn stage_name(v: u32) -> &'static str {
 
 /// The first register of the zero tables that is not zero under its mask.
 #[cold]
-fn zero_name(regs: &Regs) -> &'static str {
+fn zero_name(regs: &Regs, unsupported_restart: bool) -> &'static str {
     ZERO_CTX
         .iter()
         .find(|&&(a, m, _)| ctx(regs, a) & m != 0)
-        .or_else(|| ZERO_UC.iter().find(|&&(a, m, _)| regs.get(Space::Uc, (a - 0x30000) / 4) & m != 0))
-        .map_or("vgt_state_unproven", |r| r.2)
+        .filter(|r| !unsupported_restart || r.0 < 0x28A94)
+        .map(|r| r.2)
+        .or(unsupported_restart.then_some("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN"))
+        .or_else(|| ZERO_UC.iter().find(|&&(a, m, _)| regs.get(Space::Uc, (a - 0x30000) / 4) & m != 0).map(|r| r.2))
+        .unwrap_or("vgt_state_unproven")
 }
 
 /// The `ANY_COUNTED` registers of the draw's registers that hold a nonzero value the draw takes without reading it, by name (the replay
@@ -169,14 +182,14 @@ fn initiator_name(v: u32, source: u32) -> &'static str {
 const ZERO_CTX: &[(u32, u32, &str)] = &[
     (0x28400, 0xFFFFFFFF, "vgt_state_unproven:VGT_MAX_VTX_INDX"),
     (0x28404, 0xFFFFFFFF, "vgt_state_unproven:VGT_MIN_VTX_INDX"),
-    (0x28A14, 0x00000003, "vgt_state_unproven:VGT_HOS_CNTL"),
+    // AMD gc_10_3_0_sh_mask.h defines TESS_MODE at bits 1:0; any nonzero reserved bit also refuses.
+    (0x28A14, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_CNTL"),
     (0x28A18, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_MAX_TESS_LEVEL"),
     (0x28A1C, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_MIN_TESS_LEVEL"),
     (0x28A40, 0x007FFFFF, "vgt_state_unproven:VGT_GS_MODE"),
     (0x28A6C, 0x8FFF3F00, "vgt_state_unproven:VGT_GS_OUT_PRIM_TYPE"),
     (0x28A84, 0x00000007, "vgt_state_unproven:VGT_PRIMITIVEID_EN"),
     (0x28A8C, 0xFFFFFFFF, "vgt_state_unproven:VGT_PRIMITIVEID_RESET"),
-    (0x28A94, 0x00000002, "vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN"),
     (0x28A98, 0x0000005A, "vgt_state_unproven:VGT_DRAW_PAYLOAD_CNTL"),
     (0x28AA0, 0xFFFFFFFF, "vgt_state_unproven:VGT_INSTANCE_STEP_RATE"),
     (0x28AA4, 0xFFFFFFFF, "vgt_state_unproven:VGT_INSTANCE_STEP_RATE"),
@@ -301,7 +314,14 @@ mod tests {
         (u32::MAX >> (31 - (hi - lo))) << lo
     }
 
+    fn gate(r: &Regs) -> Result<(), &'static str> {
+        super::gate(r, false)
+    }
+
     fn zero_name_of(space: Space, a: u32) -> &'static str {
+        if space == Space::Ctx && a == 0x28A94 {
+            return "vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN";
+        }
         let table = if space == Space::Ctx { ZERO_CTX } else { ZERO_UC };
         table.iter().find(|e| e.0 == a).expect("a Zero row's register is in the table").2
     }
@@ -470,6 +490,21 @@ mod tests {
             r.set(Space::Uc, (a - 0x30000) / 4, 1);
             assert_eq!(gate(&r), Err(name), "{a:#x}");
         }
+    }
+
+    #[test]
+    fn cp3resid_vgt_acceptance_tables_are_proof_inputs() {
+        use super::super::super::regs::regvalid::{DRAW_CTX, DRAW_UC, Gate};
+        for (rules, entries) in [(ZERO_CTX, DRAW_CTX), (ZERO_UC, DRAW_UC)] {
+            for &(addr, _, _) in rules {
+                assert!(entries.iter().any(|e| e.addr == addr && e.gate == Gate::Always), "proof for zero-only input {addr:#x}");
+            }
+        }
+        // VGT_ENHANCE already had an unconditional proof rule before the residual repair.
+        let counted_and_already_gated: Vec<_> = ANY_COUNTED.iter().filter(|&&(addr, _, _)| {
+            DRAW_CTX.iter().any(|e| e.addr == addr)
+        }).map(|&(addr, _, _)| addr).collect();
+        assert_eq!(counted_and_already_gated, [0x28A50]);
     }
 
     #[test]

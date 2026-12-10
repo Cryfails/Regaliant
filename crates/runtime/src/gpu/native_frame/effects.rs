@@ -873,11 +873,18 @@ impl Reader {
 
     /// WRITE_DATA: to memory (destination 1, 2, 5) or to a register address (0).
     pub(super) fn write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
+        // PAL PM4_{PFP,ME,MEC}_WRITE_DATA_SIZEDW__CORE is four dwords including the header.
+        // CmdUtil::BuildWriteDataInternal encodes the core plus the transfer count. The encoding alone
+        // gives no execution or confirmation rule for zero transfers. The AGC emitter sends no packet.
+        if n == 3 {
+            self.skips.note(name::WRITE_DATA_ZERO_TRANSFER_UNPROVEN);
+            return;
+        }
         let c = p(0);
         let dst = (c >> 8) & 0xF;
         let no_incr = (c >> 16) & 1 != 0;
         let a = addr64(p(1), p(2));
-        let count = n.saturating_sub(3);
+        let count = n - 3;
         self.counts.write_data += 1;
         // PAL `PM4_PFP_WRITE_DATA` / `PM4_ME_WRITE_DATA` ordinal2: wr_confirm 20 (0 or 1, both defined: the walk's own writes are in order and
         // an effect behind the queue's batch is read only after it has published), cache_policy 26:25 (lru, stream, noa, bypass: all four
@@ -894,12 +901,9 @@ impl Reader {
         }
         match dst {
             1 | 2 | 5 => {
-                let len = 4 * count.max(1);
+                let len = 4 * count;
                 if !self.host.mapped(a, len) {
                     self.skips.note(name::WRITE_DATA_OUTSIDE_MEMORY);
-                    return;
-                }
-                if count == 0 {
                     return;
                 }
                 if let Some((s, slot)) = self.spine.clone() {

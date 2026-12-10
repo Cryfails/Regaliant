@@ -13,7 +13,7 @@
 //!    state a CLEAR_STATE leaves, in the same order of sources: the console's values (proven as written, `ctx`), then for each other register of
 //!    Mesa's clear state Mesa's value, then AMD's reset value (`Proof::ctx_start`, proven apart); only a register no source names stays 0 and
 //!    unproven. A draw that applies one of the `ctx_start` registers the game has not written counts `register_queue_start_default:<NAME>` once
-//!    (`queue_start_reliance`), never a refusal. Evidence for the order: the game's own streams start every frame with CLEAR_STATE
+//!    (`DrawProof::note_defaults`), never a refusal. Evidence for the order: the game's own streams start every frame with CLEAR_STATE
 //!    (`sceAgcDcbResetQueue`: 18 of 18 saved frames hold exactly one, and none of 56,892 draws saw a register it had neither cleared nor
 //!    written) and the library's submit adds no preamble (`agcdriver.rs`), so the state before the first CLEAR_STATE is one the game does not
 //!    rely on; the library that would say what a console queue holds is not supplied (owner G391: best evidence, named). A CLEAR_STATE ends it.
@@ -29,14 +29,12 @@
 //!    that default and is proven as it; every other SH register is UNPROVEN (value unknown, not 0). A draw or dispatch that applies one the game has not
 //!    written since refuses `register_unset_after_acb_reset:<NAME>` (`Proof::sh_reset` tells it from `register_unwritten`); a register the game writes
 //!    after the reset is proven as usual. The context and UCONFIG files, a new queue and CLEAR_STATE are unchanged.
-//!  - A saved frame's registers (`Reader::seed`) and its context stack are proven: the save is the test input that defines the state at
-//!    the frame's start (it carries values, not proof).
+//!  - A saved frame and its context stack prove the register words actually present in the save (`Reader::seed`).
 //!
 //! Which registers a draw or dispatch applies is `DRAW_CTX`, `DRAW_SH`, `DRAW_UC` and `CS_SH` (the generated tables): every register the
 //! draw path or the compute path reads, with the condition under which it reads it (`Gate`). A register the game never reaches under
-//! a condition (the line width of a triangle draw, the colour registers of a depth-only draw) is not asked for. The context
-//! registers the draw path reads that Mesa does not list as GFX10.3 context state (`NOT_APPLIED_CTX`: the legacy `VGT_*` registers
-//! and `VGT_INDX_OFFSET`, which only the zero rules of `draw/vgt.rs` read) have no clear-state source and are not proof-gated.
+//! a condition (the line width of a triangle draw, the colour registers of a depth-only draw) is not asked for. The
+//! register proof includes the documented reset-only context words when geometry applies them.
 //!
 //! Cost (CPU only, the reader thread; no GPU work): one bit set per register written (about 0.3 ns, `plan-R13` measured +0.29 ns per
 //! write for one bit test), one 1 KiB bitmap copy, one 1 KiB zero fill (`ctx_start`) and about 230 constant stores per CLEAR_STATE, two 128 B bitmap copies and about 10 stores per ACB_RESET (the console-named SH registers proven, the others marked reset-unset), 1 KiB more per pushed context. Per draw: one bool test for the queue-start count (`Proof::start_live`, false on every queue after its first CLEAR_STATE; while true, a draw whose
@@ -64,6 +62,10 @@ pub const REGISTER_QUEUE_START_DEFAULT: &str = "register_queue_start_default";
 /// The reset proves only the SH registers the console's default table names (`regvalid_acbreset.rs`).
 pub const AFTER_ACB_RESET: &str = "register_unset_after_acb_reset";
 
+pub(in crate::gpu::native_frame) fn is_proof_refusal(name: &str) -> bool {
+    name.starts_with(REGISTER_UNWRITTEN) || name.starts_with(AFTER_ACB_RESET)
+}
+
 /// When a register is applied. `Slot(i)`, `PsIn(i)`, `GsUser(i)`, `PsUser(i)` and `CsUser(i)` are the i-th of a family whose count the
 /// draw's own registers give (see `Gates`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +89,16 @@ pub enum Gate {
     VportScissor,
     /// An indexed draw opcode.
     Indexed,
+    /// An indexed primitive with enabled restart, using the fixed sentinel.
+    Restart,
+    /// An active sample-location or centroid word at 2, 4, 8 or 16 samples.
+    Msaa,
+    /// The second sample-location word per pixel at 8 or 16 samples.
+    Msaa8,
+    /// The third and fourth sample-location words per pixel at 16 samples.
+    Msaa16,
+    /// CB_COLORn_INFO, read by pixel-stage setup or by the bound image's slot scan.
+    ColorInputs,
     /// Colour slot i may be written: its nibble of CB_TARGET_MASK & CB_SHADER_MASK and of SPI_SHADER_COL_FORMAT is not 0 (the
     /// slot's write mask, `targets::ColorSelect::mask`, before the pixel stage's own output mask).
     Slot(u8),
@@ -284,7 +296,7 @@ impl Proof {
 // ---------------------------------------------------------------------------------------------
 
 /// Gate classes that are one condition each (`Gate::Slot(i)` is class 8 + i).
-const CLASSES: usize = 16;
+const CLASSES: usize = 21;
 
 fn class_of(g: Gate) -> Option<usize> {
     Some(match g {
@@ -297,6 +309,11 @@ fn class_of(g: Gate) -> Option<usize> {
         Gate::VportScissor => 6,
         Gate::Indexed => 7,
         Gate::Slot(i) => 8 + (i & 7) as usize,
+        Gate::Restart => 16,
+        Gate::Msaa => 17,
+        Gate::Msaa8 => 18,
+        Gate::Msaa16 => 19,
+        Gate::ColorInputs => 20,
         _ => return None,
     })
 }
@@ -336,8 +353,7 @@ struct ResetEnt {
 }
 
 struct Table {
-    /// The applied registers AMD's reset value alone can prove, apart from the masks (empty while every applied context register is named by the
-    /// console or Mesa: the per-draw cost of the third source is then one emptiness test).
+    /// The applied registers AMD's reset value alone can prove, checked separately from the masks.
     reset: Vec<ResetEnt>,
     ctx: Masks,
     sh: Masks,
@@ -405,6 +421,75 @@ fn draw_table() -> &'static Table {
     T.get_or_init(|| compile(&[(Space::Ctx, DRAW_CTX), (Space::Sh, DRAW_SH), (Space::Uc, DRAW_UC)], &console::clear_state().reset))
 }
 
+struct ResolveTable {
+    always: Vec<Ent>,
+    masks: Vec<(u16, u64)>,
+    view: [Vec<Ent>; 8],
+    dcc: [Vec<Ent>; 8],
+}
+
+fn resolve_table() -> &'static ResolveTable {
+    use super::super::{images, targets};
+    fn entry(addr: u32) -> Ent {
+        let index = DRAW_CTX.binary_search_by_key(&addr, |e| e.addr).expect("CB resolve input needs an applied register");
+        DRAW_CTX[index]
+    }
+    static TABLE: OnceLock<ResolveTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut always = targets::resolve_inputs().map(entry).collect::<Vec<_>>();
+        always.sort_unstable_by_key(|e| e.addr);
+        let mut masks = Vec::new();
+        for e in &always {
+            Masks::add(&mut masks, index_of(Space::Ctx, e.addr));
+        }
+        ResolveTable {
+            always, masks,
+            view: std::array::from_fn(|i| images::color_view_inputs(i as u32).into_iter().map(entry).collect()),
+            dcc: std::array::from_fn(|i| targets::resolve_dcc_inputs(i as u32, i < 2).map(entry).collect()),
+        }
+    })
+}
+
+#[derive(Default)]
+struct ResolveInputs {
+    views: u8,
+    dcc: u8,
+}
+
+impl ResolveInputs {
+    fn entries(&self, t: &'static ResolveTable) -> impl Iterator<Item = &'static Ent> {
+        t.view.iter().enumerate().filter(|(i, _)| self.views & (1 << i) != 0).flat_map(|(_, es)| es)
+            .chain(t.dcc.iter().enumerate().filter(|(i, _)| self.dcc & (1 << i) != 0).flat_map(|(_, es)| es))
+    }
+}
+
+fn resolve_proof(regs: &Regs) -> Result<ResolveInputs, &'static str> {
+    let table = resolve_table();
+    if !Masks::ok(&table.masks, &regs.proof.ctx)
+        && let Some(e) = table.always.iter().find(|e| !regs.proven_addr(e.addr))
+    {
+        return Err(e.name);
+    }
+    let mut needed = ResolveInputs::default();
+    for i in 0..8 {
+        let info = ctx_word(regs, super::super::images::color_info_addr(i));
+        if (info >> 2) & 0x1f != 0 {
+            needed.views |= 1 << i;
+            if info & (1 << 28) != 0 {
+                needed.dcc |= 1 << i;
+            }
+        }
+    }
+    // A compressed source or destination can contribute to an image store's metadata operation.
+    if needed.dcc & 3 == 0 {
+        needed.dcc = 0;
+    }
+    if let Some(e) = needed.entries(table).find(|e| !regs.proven_addr(e.addr)) {
+        return Err(e.name);
+    }
+    Ok(needed)
+}
+
 fn cs_table() -> &'static Table {
     static T: OnceLock<Table> = OnceLock::new();
     T.get_or_init(|| compile(&[(Space::Sh, CS_SH)], &[0; CTX_WORDS]))
@@ -420,10 +505,18 @@ const GS_RSRC2: u32 = 0xB22C;
 const PS_RSRC2: u32 = 0xB02C;
 const CS_RSRC2: u32 = 0xB84C;
 const VGT_PRIMITIVE_TYPE: u32 = 0x30908;
+const RESTART_ENABLE: u32 = 0x28A94;
+
+pub(in crate::gpu::native_frame) fn indexed_geometry(opcode: u32) -> bool {
+    use crate::hle::libs::agc_cmd::op;
+    matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI)
+}
+
 
 /// The conditions of a draw or dispatch, read from registers the always-applied tables already proved written.
+#[derive(Default)]
 struct Gates {
-    classes: u16,
+    classes: u32,
     gs_user: u32,
     ps_user: u32,
     ps_in: u32,
@@ -448,15 +541,14 @@ fn stage_user_count(rsrc2: u32) -> u32 {
 
 impl Gates {
     fn of_draw(regs: &Regs, opcode: u32) -> Gates {
-        use crate::hle::libs::agc_cmd::op;
         let prim = regs.uc.get(((VGT_PRIMITIVE_TYPE - UC_BASE) / 4) as usize).copied().unwrap_or(0) & 0x3F;
         let poly = (ctx_word(regs, 0x28814) >> 3) & 3 != 0;
         let ps_on = sh_word(regs, PS_PGM_LO) != 0 || sh_word(regs, PS_PGM_HI) & 0xFF != 0;
         let masks = ctx_word(regs, 0x28238) & ctx_word(regs, 0x2823C);
         let col = ctx_word(regs, 0x28714);
         let slots = (0..8u32).fold(0u16, |m, i| m | u16::from((masks >> (4 * i)) & 0xF != 0 && (col >> (4 * i)) & 0xF != 0) << i);
-        let mut classes = 0u16;
-        let mut put = |c: usize, on: bool| classes |= u16::from(on) << c;
+        let mut classes = 0u32;
+        let mut put = |c: usize, on: bool| classes |= u32::from(on) << c;
         put(0, ps_on);
         put(1, matches!(prim, 2 | 3) || poly);
         put(2, prim == 1 || poly);
@@ -464,13 +556,23 @@ impl Gates {
         put(4, ctx_word(regs, 0x28040) & 3 != 0 || ctx_word(regs, 0x28044) & 1 != 0);
         put(5, ctx_word(regs, 0x28800) & (1 << 3) != 0);
         put(6, ctx_word(regs, 0x28A48) & 2 != 0);
-        put(7, matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI));
-        classes |= slots << 8;
+        let indexed = indexed_geometry(opcode);
+        put(7, indexed);
+        // AMD gc_10_3_0_sh_mask.h defines RESET_EN as bit 0; RADV enables restart only for indexed draws.
+        // The reset-index word is an input only for the primitive classes accepted by index_state_ok.
+        put(16, indexed && matches!(prim, 1..=6) && regs.proven_addr(RESTART_ENABLE) && ctx_word(regs, RESTART_ENABLE) == 1);
+        if let Ok(log2) = super::super::msaa::log2_samples(regs) {
+            put(17, log2 >= 1);
+            put(18, log2 >= 3);
+            put(19, log2 == 4);
+        }
+        put(20, ps_on || slots != 0);
+        classes |= u32::from(slots) << 8;
         Gates {
             classes,
             gs_user: stage_user_count(sh_word(regs, GS_RSRC2)),
-            ps_user: if ps_on { stage_user_count(sh_word(regs, PS_RSRC2)) } else { 0 },
-            ps_in: if ps_on { (ctx_word(regs, 0x286D8) & 0x3F).min(32) } else { 0 },
+            ps_user: if ps_on && regs.proven_addr(PS_RSRC2) { stage_user_count(sh_word(regs, PS_RSRC2)) } else { 0 },
+            ps_in: if ps_on && regs.proven_addr(0x286D8) { (ctx_word(regs, 0x286D8) & 0x3F).min(32) } else { 0 },
             cs_user: 0,
         }
     }
@@ -479,9 +581,12 @@ impl Gates {
         Gates { classes: 0, gs_user: 0, ps_user: 0, ps_in: 0, cs_user: (sh_word(regs, CS_RSRC2) >> 1) & 0x1F }
     }
 
-    /// Whether register `e` is applied.
     fn applies(&self, e: &Ent) -> bool {
-        match e.gate {
+        self.applies_gate(e.gate)
+    }
+
+    fn applies_gate(&self, gate: Gate) -> bool {
+        match gate {
             Gate::Always => true,
             Gate::PsIn(i) => u32::from(i) < self.ps_in,
             Gate::GsUser(i) => u32::from(i) < self.gs_user,
@@ -496,13 +601,10 @@ impl Gates {
 // The gates
 // ---------------------------------------------------------------------------------------------
 
-/// Whether every applied register of `space` under `gates` is written: the always words, the words of each condition that holds, and the
-/// counted families.
+/// Whether the conditional masks of a register file are proven. The unconditional
+/// masks were checked before selecting these conditions.
 #[inline]
-fn space_ok(m: &Masks, bits: &[u64], gates: &Gates) -> bool {
-    if !Masks::ok(&m.always, bits) {
-        return false;
-    }
+fn conditional_masks_ok(m: &Masks, bits: &[u64], gates: &Gates) -> bool {
     let mut c = gates.classes;
     while c != 0 {
         let k = c.trailing_zeros() as usize;
@@ -514,18 +616,45 @@ fn space_ok(m: &Masks, bits: &[u64], gates: &Gates) -> bool {
     true
 }
 
-/// A draw whose applied registers are not all written refuses with the first one's name, `register_unwritten:<NAME>`
-/// (UCONFIG, then SH, then context; each in address order). `opcode` is the draw packet's.
-///
-/// The order is the order the registers are needed in: the always-applied ones of every file first (the conditions read them), then the
-/// conditions' registers.
-#[inline]
-pub fn draw(regs: &Regs, opcode: u32) -> Result<(), &'static str> {
-    draw_in(draw_table(), regs, opcode)
+/// The active proof conditions of a draw, retained for the reset-source labels.
+pub struct DrawProof(DrawInputs);
+
+enum DrawInputs {
+    Geometry(Gates),
+    Resolve(ResolveInputs),
 }
 
+impl DrawProof {
+    pub fn indexed(&self) -> bool {
+        matches!(&self.0, DrawInputs::Geometry(g) if g.applies_gate(Gate::Indexed))
+    }
+
+    pub fn is_resolve(&self) -> bool {
+        matches!(&self.0, DrawInputs::Resolve(_))
+    }
+
+    pub fn note_defaults(&self, regs: &Regs, notes: &mut Vec<&'static str>) {
+        if let DrawInputs::Geometry(g) = &self.0 {
+            note_reset_defaults(draw_table(), regs, g, notes);
+        }
+        if regs.proof.start_live {
+            note_queue_start_defaults(regs, self, notes);
+        }
+    }
+}
+
+/// A draw whose applied registers are unproven refuses by register name before native issue.
 #[inline]
-fn draw_in(t: &Table, regs: &Regs, opcode: u32) -> Result<(), &'static str> {
+pub fn draw(regs: &Regs, opcode: u32) -> Result<DrawProof, &'static str> {
+    use super::super::targets;
+    // A CB resolve has its own surface inputs and never consumes geometry or shader state.
+    if regs.proven_addr(targets::CB_COLOR_CONTROL) && targets::cb_mode(regs) == targets::CB_MODE_RESOLVE {
+        return resolve_proof(regs).map(|r| DrawProof(DrawInputs::Resolve(r)));
+    }
+    geometry_proof(draw_table(), regs, opcode).map(|g| DrawProof(DrawInputs::Geometry(g)))
+}
+
+fn geometry_proof(t: &Table, regs: &Regs, opcode: u32) -> Result<Gates, &'static str> {
     let p = &regs.proof;
     let g = match draw_masks(t, regs, opcode, &p.ctx) {
         Some(g) => g,
@@ -551,7 +680,7 @@ fn draw_in(t: &Table, regs: &Regs, opcode: u32) -> Result<(), &'static str> {
             }
         }
     }
-    Ok(())
+    Ok(g)
 }
 
 /// The masks of a draw against the proof words of the context file `ctx`: the conditions when every applied register of every file is proven, else None.
@@ -563,9 +692,9 @@ fn draw_masks(t: &Table, regs: &Regs, opcode: u32, ctx: &[u64; CTX_WORDS]) -> Op
         return None;
     }
     let g = Gates::of_draw(regs, opcode);
-    if !(space_ok(&t.uc, &p.uc, &g)
-        && space_ok(&t.sh, &p.sh, &g)
-        && space_ok(&t.ctx, ctx, &g)
+    if !(conditional_masks_ok(&t.uc, &p.uc, &g)
+        && conditional_masks_ok(&t.sh, &p.sh, &g)
+        && conditional_masks_ok(&t.ctx, ctx, &g)
         && p.run_set(Space::Ctx, t.ps_in.first, g.ps_in)
         && p.run_set(Space::Sh, t.gs_user.first, g.gs_user)
         && p.run_set(Space::Sh, t.ps_user.first, g.ps_user))
@@ -575,56 +704,34 @@ fn draw_masks(t: &Table, regs: &Regs, opcode: u32, ctx: &[u64; CTX_WORDS]) -> Op
     Some(g)
 }
 
-/// The labels of a draw that went through: one `register_reset_default:<NAME>` for each applied context register it relied on AMD's reset value
-/// for (a CLEAR_STATE left it, nothing wrote it since). Empty (no allocation) when no applied register is one only the reset value proves, which
-/// is the case of every table today: the cost then is one emptiness test. `opcode` is the draw packet's.
-#[inline]
-pub fn reset_reliance(regs: &Regs, opcode: u32) -> Vec<&'static str> {
-    reset_reliance_in(draw_table(), regs, opcode)
-}
-
-#[inline]
-fn reset_reliance_in(t: &Table, regs: &Regs, opcode: u32) -> Vec<&'static str> {
-    if t.reset.is_empty() {
-        return Vec::new();
-    }
-    let g = Gates::of_draw(regs, opcode);
-    t.reset.iter().filter(|r| g.applies(&r.ent) && regs.proof.reset_test(index_of(Space::Ctx, r.ent.addr))).map(|r| r.label).collect()
-}
-
-/// The labels of a draw that went through on a queue that has had no CLEAR_STATE: one `register_queue_start_default:<NAME>` for each applied
-/// context register it relied on the queue-start default for (Mesa's clear-state value, else AMD's reset value; the game wrote nothing since the
-/// queue began). Empty with no allocation, after one bool test, on every queue that has cleared its state. `opcode` is the draw packet's.
-#[inline]
-pub fn queue_start_reliance(regs: &Regs, opcode: u32) -> Vec<&'static str> {
-    if !regs.proof.start_live {
-        return Vec::new();
-    }
-    queue_start_labels(regs, opcode)
+/// Reset-source labels are appended to the draw's existing notes using the original gate decision.
+fn note_reset_defaults(t: &Table, regs: &Regs, g: &Gates, out: &mut Vec<&'static str>) {
+    out.extend(t.reset.iter().filter(|r| g.applies(&r.ent) && regs.proof.reset_test(index_of(Space::Ctx, r.ent.addr))).map(|r| r.label));
 }
 
 #[cold]
-fn queue_start_labels(regs: &Regs, opcode: u32) -> Vec<&'static str> {
-    static M: OnceLock<std::collections::HashMap<&'static str, &'static str>> = OnceLock::new();
-    let m = M.get_or_init(|| {
-        let mut m = std::collections::HashMap::new();
+fn note_queue_start_defaults(regs: &Regs, proof: &DrawProof, out: &mut Vec<&'static str>) {
+    static LABELS: OnceLock<std::collections::HashMap<&'static str, &'static str>> = OnceLock::new();
+    let labels = LABELS.get_or_init(|| {
+        let mut labels = std::collections::HashMap::new();
         for e in DRAW_CTX {
             let tail = e.name.strip_prefix("register_unwritten:").unwrap_or(e.name);
-            m.entry(e.name).or_insert_with(|| &*Box::leak(format!("{REGISTER_QUEUE_START_DEFAULT}:{tail}").into_boxed_str()));
+            labels.insert(e.name, &*Box::leak(format!("{REGISTER_QUEUE_START_DEFAULT}:{tail}").into_boxed_str()));
         }
-        m
+        labels
     });
-    let g = Gates::of_draw(regs, opcode);
-    let mut out: Vec<&'static str> = Vec::new();
-    for e in DRAW_CTX {
-        if g.applies(e) && regs.proof.start_test(index_of(Space::Ctx, e.addr)) {
-            let label = m[e.name];
-            if !out.contains(&label) {
-                out.push(label);
-            }
+    let mut note = |e: &Ent| {
+        if regs.proof.start_test(index_of(Space::Ctx, e.addr)) {
+            out.push(labels[e.name]);
+        }
+    };
+    match &proof.0 {
+        DrawInputs::Geometry(g) => DRAW_CTX.iter().filter(|e| g.applies(e)).for_each(note),
+        DrawInputs::Resolve(inputs) => {
+            let table = resolve_table();
+            table.always.iter().chain(inputs.entries(table)).for_each(note);
         }
     }
-    out
 }
 
 /// A dispatch whose applied compute registers are not all written refuses with the first one's name.
@@ -679,14 +786,15 @@ pub fn dispatch_missing(regs: &Regs) -> Vec<&'static str> {
 
 #[cold]
 fn draw_name(regs: &Regs, opcode: u32) -> &'static str {
-    let g = Gates::of_draw(regs, opcode);
     let p = &regs.proof;
-    // The always-applied registers first, in the same file order as the check.
+    // Diagnose the selectors before interpreting any of their values.
+    let always = Gates::default();
     for (space, list) in [(Space::Uc, DRAW_UC), (Space::Sh, DRAW_SH), (Space::Ctx, DRAW_CTX)] {
-        if let Some(n) = first_missing(space, list, p, &g, true) {
+        if let Some(n) = first_missing(space, list, p, &always, true) {
             return n;
         }
     }
+    let g = Gates::of_draw(regs, opcode);
     for (space, list) in [(Space::Uc, DRAW_UC), (Space::Sh, DRAW_SH), (Space::Ctx, DRAW_CTX)] {
         if let Some(n) = first_missing(space, list, p, &g, false) {
             return n;
@@ -697,8 +805,10 @@ fn draw_name(regs: &Regs, opcode: u32) -> &'static str {
 
 #[cold]
 fn cs_name(regs: &Regs) -> &'static str {
-    let g = Gates::of_dispatch(regs);
-    first_missing(Space::Sh, CS_SH, &regs.proof, &g, false).unwrap_or("register_unwritten")
+    let proof = &regs.proof;
+    first_missing(Space::Sh, CS_SH, proof, &Gates::default(), true)
+        .or_else(|| first_missing(Space::Sh, CS_SH, proof, &Gates::of_dispatch(regs), false))
+        .unwrap_or(REGISTER_UNWRITTEN)
 }
 
 #[cfg(test)]

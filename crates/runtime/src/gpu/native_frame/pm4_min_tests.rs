@@ -69,6 +69,66 @@ impl Rig {
     }
 }
 
+#[test]
+fn cp3resid_write_data_requires_a_proven_transfer_before_any_effect() {
+    let register = 0x28408;
+    let target = BASE + 0x100000;
+    for compute in [false, true] {
+        let controls = (0..16).map(|dst| (dst << 8, if dst == 0 { register } else { target }))
+            .chain((0..4).map(|engine| (engine << 30 | 5 << 8, target)))
+            .chain((0..4).map(|policy| (policy << 25 | 5 << 8, target)))
+            .chain((0..=1).flat_map(|confirm| (0..=1).map(move |fixed| (confirm << 20 | fixed << 16 | 5 << 8, target))))
+            .chain([(5 << 8, target + 0x10000), (3 << 30 | 5 << 8, target + 1)]);
+        for (control, addr) in controls {
+            let mut rig = Rig::new();
+            rig.reader = Reader::new("cp3resid", 0x50, compute, rig.host.clone(), Arc::new(LabelBook::default()));
+            rig.reader.regs.unprove_addr(register as u32);
+            rig.host.set_limits(u64::MAX, target + 0x1000);
+            rig.host.put(target, &[71, 0]);
+            rig.run(&cat(&[
+                pkt(op::WRITE_DATA, &[5 << 8, target as u32]),
+                pkt(op::WRITE_DATA, &[control, addr as u32, (addr >> 32) as u32]),
+                pkt(op::WRITE_DATA, &[5 << 8, target as u32 + 4, (target >> 32) as u32, 0xabcd]),
+            ]));
+            assert_eq!(rig.named(), [
+                ("packet_payload_short:0x37".to_string(), 1),
+                ("write_data_zero_transfer_unproven".to_string(), 1),
+            ]);
+            assert_eq!(rig.reader.counts.write_data, 1);
+            assert_eq!(rig.reader.counts.labels, 1);
+            assert!(!rig.reader.regs.proven_addr(register as u32));
+            assert_eq!((rig.host.get(target), rig.host.get(target + 4)), (71, 0xabcd));
+        }
+    }
+}
+
+#[test]
+fn cp3resid_nonempty_write_data_keeps_register_and_memory_dispositions() {
+    let mut rig = Rig::new();
+    let addr = BASE + 0x100000;
+    rig.host.set_limits(u64::MAX, addr + 0x1000);
+    let register = 0x28408;
+    rig.reader.regs.unprove_addr(register);
+    rig.run(&cat(&[
+        pkt(op::WRITE_DATA, &[0, register, 0, 7]),
+        pkt(op::WRITE_DATA, &[5 << 8, addr as u32 | 1, (addr >> 32) as u32, 8]),
+        pkt(op::WRITE_DATA, &[3 << 30 | 5 << 8, addr as u32, (addr >> 32) as u32, 9]),
+        pkt(op::WRITE_DATA, &[4 << 8, addr as u32, (addr >> 32) as u32, 10]),
+        pkt(op::WRITE_DATA, &[5 << 8, addr as u32 + 0x10000, (addr >> 32) as u32, 11]),
+        pkt(op::WRITE_DATA, &[5 << 8 | 1 << 20, addr as u32, (addr >> 32) as u32, 12]),
+        pkt(op::INDEX_BUFFER_SIZE, &[0x1234]),
+    ]));
+    assert_eq!(rig.reader.regs.by_addr(register), 7);
+    assert!(rig.reader.regs.proven_addr(register));
+    assert_eq!(rig.skip(name::WRITE_DATA_ADDRESS_RESERVED_BITS), 1);
+    assert_eq!(rig.skip(name::WRITE_DATA_OUTSIDE_MEMORY), 1);
+    let named = rig.named();
+    assert!(named.iter().any(|(n, c)| n.starts_with(name::CP_ENGINE_SEL_UNDEFINED) && *c == 1));
+    assert!(named.iter().any(|(n, c)| n.starts_with(name::WRITE_DATA_DST_UNSUPPORTED) && *c == 1));
+    assert_eq!(rig.host.get(addr), 12);
+    assert_eq!(rig.reader.state().index_count, 0x1234);
+}
+
 /// Row cp1-0023: a packet whose payload passes the end of its range is named `packet_past_range_end:<op>` and not run, whatever the opcode and by
 /// how little (the old allowance of 0x4000 dwords is gone); the same packet ending exactly at the range end runs and names nothing.
 #[test]

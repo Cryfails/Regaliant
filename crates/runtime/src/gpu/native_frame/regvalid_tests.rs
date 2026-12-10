@@ -2,6 +2,27 @@
 //! a draw and a dispatch. No game, no GPU: a sparse memory, hand-built PM4 streams.
 
 use super::*;
+
+fn draw(regs: &Regs, opcode: u32) -> Result<(), &'static str> {
+    super::draw(regs, opcode).map(|_| ())
+}
+
+fn draw_in(t: &Table, regs: &Regs, opcode: u32) -> Result<(), &'static str> {
+    geometry_proof(t, regs, opcode).map(|_| ())
+}
+
+fn reset_reliance_in(t: &Table, regs: &Regs, opcode: u32) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    note_reset_defaults(t, regs, &Gates::of_draw(regs, opcode), &mut notes);
+    notes
+}
+
+fn queue_start_reliance(regs: &Regs, opcode: u32) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    super::draw(regs, opcode).unwrap().note_defaults(regs, &mut notes);
+    notes.retain(|n| n.starts_with(REGISTER_QUEUE_START_DEFAULT));
+    notes
+}
 use crate::gpu::native_frame::compute::{At, DispatchPacket, DispatchSink, Lookup, ProgramRegistry, Verdict};
 use crate::gpu::native_frame::effects::{LabelBook, SparseHost};
 use crate::gpu::native_frame::reader::Reader;
@@ -150,7 +171,31 @@ fn all_open() -> Regs {
     put(&mut r, 0x28A48, 2);
     put(&mut r, 0x286D8, 32);
     put(&mut r, 0xB84C, 31 << 1);
+    put(&mut r, 0x30908, 6);
+    put(&mut r, 0x28A94, 1);
+    put(&mut r, 0x28BE0, 4);
     r
+}
+
+#[test]
+fn cp3resid_indexed_geometry_requires_both_vgt_words() {
+    for opcode in [op::DRAW_INDEX_2, op::DRAW_INDEX_OFFSET_2, op::DRAW_INDEX_INDIRECT, op::DRAW_INDEX_INDIRECT_MULTI] {
+        for (addr, reason) in [
+            (0x28408, "register_unwritten:VGT_INDX_OFFSET"),
+            (0x28a94, "register_unwritten:VGT_MULTI_PRIM_IB_RESET_EN"),
+        ] {
+            let mut r = all_applied();
+            for stale in [0, 2] {
+                put(&mut r, addr, stale);
+                unprove(&mut r, addr);
+                assert_eq!(draw(&r, opcode), Err(reason));
+                assert_eq!(draw(&r, AUTO), Ok(()));
+                assert_eq!(draw(&r, op::DRAW_INDIRECT), Ok(()));
+            }
+            put(&mut r, addr, 0);
+            assert_eq!(draw(&r, opcode), Ok(()));
+        }
+    }
 }
 
 const INDEXED: u32 = op::DRAW_INDEX_2;
@@ -424,13 +469,19 @@ fn the_tables_hold_the_sources_counts_and_are_consistent() {
     let proven = bits(&r, Space::Ctx);
     assert!(want.iter().all(|i| proven.contains(i)));
     assert!(proven.len() > want.len());
-    // The applied tables: sorted, unique addresses and names, every name says so, every context register in the clear state's 645.
+    // Applied tables are sorted and identify each context register backed by a documented clear or reset source.
     for (list, space) in [(DRAW_CTX, Space::Ctx), (DRAW_SH, Space::Sh), (DRAW_UC, Space::Uc), (CS_SH, Space::Sh)] {
         assert!(list.windows(2).all(|w| w[0].addr < w[1].addr));
         assert!(list.iter().all(|e| e.name.starts_with("register_unwritten:") && e.name.len() > 19));
         assert!(list.iter().all(|e| index_of(space, e.addr) < file_len(space) && e.addr % 4 == 0));
         if space == Space::Ctx {
-            assert!(list.iter().all(|e| in_shadow(e.addr)), "{:?}", list.iter().find(|e| !in_shadow(e.addr)));
+            let mut reset_only = Vec::new();
+            for e in list.iter().filter(|e| !in_shadow(e.addr)) {
+                let i = ctx_index(e.addr);
+                assert!(r.proof.reset_test(i), "{:#x} {}", e.addr, e.name);
+                reset_only.push(e.addr);
+            }
+            assert_eq!(reset_only, [0x28400, 0x28404, 0x28408, 0x28a14, 0x28a94]);
         }
     }
     let mut names: Vec<&str> = DRAW_CTX.iter().chain(DRAW_SH).chain(DRAW_UC).map(|e| e.name).collect();
@@ -453,99 +504,82 @@ fn the_tables_hold_the_sources_counts_and_are_consistent() {
         let e = CS_SH.iter().find(|e| e.gate == Gate::CsUser(i)).unwrap();
         assert_eq!(index_of(Space::Sh, e.addr), cs_table().cs_user.first + i as u32);
     }
-    // The registers the draw path reads outside the clear state's 645 are not applied.
-    assert!(NOT_APPLIED_CTX.iter().all(|&(a, _)| !DRAW_CTX.iter().any(|e| e.addr == a)));
 }
 
-/// Drift guard: every context register address the draw path's production text names (outside the rows of the tables that say a field is
-/// not read) is applied (`DRAW_CTX`) or one of the named registers outside the clear state (`NOT_APPLIED_CTX`). A new read that lands in a
-/// merge shows up here.
 #[test]
-fn every_context_address_the_draw_path_names_is_applied_or_named_not_applied() {
-    let files: [(&str, &str); 8] = [
-        ("draw.rs", include_str!("draw.rs")),
-        ("drawstate.rs", include_str!("drawstate.rs")),
-        ("targets.rs", include_str!("targets.rs")),
-        ("stagedecode.rs", include_str!("stagedecode.rs")),
-        ("draw/vgt.rs", include_str!("draw/vgt.rs")),
-        ("draw/reads.rs", include_str!("draw/reads.rs")),
-        ("draw/survey.rs", include_str!("draw/survey.rs")),
-        ("images/target_spec.rs", include_str!("images/target_spec.rs")),
-    ];
-    let mut missing = Vec::new();
-    for (file, text) in files {
-        // (A checkout may hold CRLF line ends.)
-        let text = text.replace("\r\n", "\n");
-        let production = text.split("#[cfg(test)]\nmod tests").next().unwrap();
-        for (n, line) in production.lines().enumerate() {
-            let code = strip_comment(line);
-            // The rows of the tables that say a field is not read (`Disp::Inert`, `Kind::Free`, `Kind::Gated`, the stage interface's rows).
-            if ["Disp::Inert", "Kind::Free", "Kind::Gated", "Fld {"].iter().any(|t| code.contains(t)) {
-                continue;
-            }
-            for lit in hex_literals(&code) {
-                let applied = DRAW_CTX.iter().any(|e| e.addr == lit) || NOT_APPLIED_CTX.iter().any(|&(a, _)| a == lit);
-                if (0x28000..0x30000).contains(&lit) && !applied {
-                    missing.push(format!("{file}:{} {lit:#x}", n + 1));
-                }
-            }
+fn cp3resid_issue_input_tables_match_their_register_proof_conditions() {
+    use super::super::super::{compute, drawstate, targets};
+    let has = |list: &[Ent], addr: u32, gate: Gate| {
+        assert!(list.iter().any(|e| (e.addr, e.gate) == (addr, gate)), "{addr:#x} {gate:?}");
+    };
+    for f in drawstate::FIELDS.iter().filter(|f| matches!(f.kind, drawstate::Kind::Is(_) | drawstate::Kind::Mode)) {
+        let gate = match f.when {
+            drawstate::Need::Always => Gate::Always,
+            drawstate::Need::Lines => Gate::Lines,
+            drawstate::Need::Points => Gate::Points,
+        };
+        for i in 0..f.count {
+            has(DRAW_CTX, f.addr + i * f.stride, gate);
         }
     }
-    assert!(missing.is_empty(), "context registers read by the draw path and not in regvalid's tables: {missing:#?}");
-    // The call site of the gate is in the draw lane's `run`, before the hardware-stage gate (`vgt::gate`).
-    let draw_rs = include_str!("draw.rs");
-    let at = draw_rs.find("super::regs::regvalid::draw(c.regs, c.opcode)?;").expect("the draw lane asks for the proof");
-    assert!(at < draw_rs.find("vgt::gate(c.regs)?;").unwrap());
-}
-
-fn strip_comment(line: &str) -> String {
-    let mut out = String::new();
-    let mut in_str = false;
-    let mut prev = ' ';
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '"' && prev != '\\' {
-            in_str = !in_str;
-        }
-        if !in_str && c == '/' && chars.peek() == Some(&'/') {
-            break;
-        }
-        out.push(c);
-        prev = c;
+    for f in compute::FIELDS.iter().filter(|f| !matches!(f.rule,
+        compute::FieldRule::WaveOnly | compute::FieldRule::NoEffect | compute::FieldRule::Open)) {
+        has(CS_SH, f.address(), Gate::Always);
     }
-    out
-}
-
-/// The hexadecimal literals of five digits (a register byte address) of a line.
-fn hex_literals(code: &str) -> Vec<u32> {
-    let b = code.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 1 < b.len() {
-        if b[i] == b'0' && b[i + 1] == b'x' && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
-            let mut j = i + 2;
-            while j < b.len() && (b[j].is_ascii_hexdigit() || b[j] == b'_') {
-                j += 1;
-            }
-            let digits: String = code[i + 2..j].chars().filter(|c| *c != '_').collect();
-            let boundary = j >= b.len() || !b[j].is_ascii_alphanumeric();
-            if digits.len() == 5 && boundary {
-                if let Ok(v) = u32::from_str_radix(&digits, 16) {
-                    out.push(v);
-                }
-            }
-            i = j;
-        } else {
-            i += 1;
+    for f in targets::FIELDS.iter().filter(|f| matches!(f.disp, targets::Disp::Applied(_) | targets::Disp::Refused(_))) {
+        for n in 0..f.count {
+            let addr = f.addr + n * f.stride;
+            assert!(DRAW_CTX.iter().any(|e| e.addr == addr), "{} {addr:#x}", f.name);
         }
     }
-    out
+    // The fully expanded target view and slot inputs are required even when the graphics masks and shader are off.
+    let mut r = all_applied();
+    put(&mut r, targets::CB_COLOR_CONTROL, targets::CB_MODE_RESOLVE << 4);
+    for addr in targets::resolve_inputs().filter(|a| *a != targets::CB_COLOR_CONTROL) {
+        let e = DRAW_CTX.iter().find(|e| e.addr == addr).unwrap();
+        let mut missing = r.clone();
+        unprove(&mut missing, addr);
+        assert_eq!(draw(&missing, INDEXED), Err(e.name));
+    }
+    for slot in 0..8 {
+        let info = super::super::super::images::color_info_addr(slot);
+        let views = super::super::super::images::color_view_inputs(slot);
+        for addr in views {
+            let mut missing = r.clone();
+            unprove(&mut missing, addr);
+            assert_eq!(draw(&missing, INDEXED), Ok(()), "inactive view {addr:#x}");
+            put(&mut missing, info, 10 << 2);
+            let e = DRAW_CTX.iter().find(|e| e.addr == addr).unwrap();
+            assert_eq!(draw(&missing, INDEXED), Err(e.name), "active view {addr:#x}");
+        }
+    }
+    for addr in [0x28408, 0x28a94, 0xB020, 0x30908] {
+        unprove(&mut r, addr);
+    }
+    assert!(super::draw(&r, INDEXED).unwrap().is_resolve());
 }
 
-// ---------------------------------------------------------------------------------------------
-// The write paths
-// ---------------------------------------------------------------------------------------------
+#[test]
+fn cp3resid_msaa_proves_only_the_active_location_and_centroid_words() {
+    use super::super::super::msaa;
+    for log2 in 0..=7 {
+        let mut r = all_applied();
+        put(&mut r, 0x28be0, log2);
+        for (addr, active) in [0x28bd4, 0x28bd8].map(|a| (a, (1..=4).contains(&log2))).into_iter()
+            .chain(msaa::LOCATION_BASES.into_iter().flat_map(|base| (0..4).map(move |word| {
+                (base + 4 * word, (1..=4).contains(&log2) && word < (1u32 << log2).div_ceil(4))
+            })))
+        {
+            let mut missing = r.clone();
+            unprove(&mut missing, addr);
+            let e = DRAW_CTX.iter().find(|e| e.addr == addr).unwrap();
+            assert_eq!(draw(&missing, AUTO), if active { Err(e.name) } else { Ok(()) }, "log2 {log2}, {addr:#x}");
+        }
+        assert_eq!(draw(&r, AUTO), Ok(()));
+    }
+}
 
+/// SET continues to prove only the range it actually wrote.
 #[test]
 fn a_set_register_run_sets_exactly_the_bits_of_its_registers() {
     let mut rig = Rig::new();
@@ -798,14 +832,14 @@ fn a_new_queue_holds_the_console_defaults() {
     let mut after = r.clone();
     after.clear_context();
     assert_eq!((after.sh.clone(), after.uc.clone(), after.proof.sh, after.proof.uc), (r.sh.clone(), r.uc.clone(), r.proof.sh, r.proof.uc));
-    // Must change nothing: a seeded reader holds its save, every register proven, a short save leaves the rest 0 (not the console's values).
+    // A short seed replaces seeded values and proves only the supplied words.
     let mut rig = Rig::new();
     rig.reader.regs = Regs::fresh();
     rig.reader.seed(&RegSeed { ctx: vec![7; 16], sh: vec![8; 4], uc: vec![9; 2], num_instances: 1, ..Default::default() });
     assert_eq!((rig.reader.reg(Space::Ctx, 15), rig.reader.reg(Space::Ctx, 16), rig.reader.reg(Space::Ctx, 0x2B)), (7, 0, 0));
     assert_eq!((rig.reader.reg(Space::Sh, 3), rig.reader.reg(Space::Sh, 4), rig.reader.reg(Space::Sh, 0x204), rig.reader.reg(Space::Sh, 0x107)), (8, 0, 0, 0));
     assert_eq!(rig.reader.reg(Space::Uc, 0x383), 0);
-    assert_eq!((rig.bits(Space::Ctx).len(), rig.bits(Space::Sh).len(), rig.bits(Space::Uc).len()), (CTX_DWORDS, SH_DWORDS, UC_DWORDS));
+    assert_eq!((rig.bits(Space::Ctx).len(), rig.bits(Space::Sh).len(), rig.bits(Space::Uc).len()), (16, 4, 2));
 }
 
 /// The SH registers the console's default table names with one value (the set `Regs::fresh` proves), and the value each takes.
@@ -986,11 +1020,18 @@ fn a_seeded_file_and_its_context_stack_are_proven() {
     };
     rig.reader.seed(&seed);
     assert_eq!((rig.bits(Space::Ctx).len(), rig.bits(Space::Sh).len(), rig.bits(Space::Uc).len()), (CTX_DWORDS, SH_DWORDS, UC_DWORDS));
-    // The pushed file is proven too, a register beyond its saved words as well (they are 0 words of a saved file).
+    // The short stack entry proves only its first ten words.
     rig.run(&private(pop::CONTEXT_STATE, &[2]));
     assert_eq!(rig.reader.reg(Space::Ctx, 0), 1);
-    assert_eq!(rig.bits(Space::Ctx).len(), CTX_DWORDS);
-    // A draw of the seeded state is not refused for a register it never wrote.
+    assert_eq!(rig.bits(Space::Ctx), (0..10).collect::<Vec<_>>());
+    assert_eq!(draw(&rig.reader.regs, AUTO), Err("register_unwritten:PA_SC_SCREEN_SCISSOR_TL"));
+    // Reseeding with shorter files cannot keep proof or values from the longer seed.
+    rig.reader.seed(&RegSeed { ctx: vec![1; 65], sh: vec![2; 64], uc: vec![3], ..Default::default() });
+    for (space, supplied) in [(Space::Ctx, 65), (Space::Sh, 64), (Space::Uc, 1)] {
+        assert_eq!(rig.bits(space), (0..supplied).collect::<Vec<_>>());
+        assert_eq!(rig.reader.reg(space, supplied), 0);
+    }
+    rig.reader.seed(&seed);
     assert_eq!(draw(&rig.reader.regs, AUTO), Ok(()));
     // `Reader::new` (no seed) starts unproven in the shipping build; in this build `Regs::new` is the proven file the other tests use.
     assert!(Regs::unwritten().proof == Proof::none());
@@ -1170,6 +1211,109 @@ impl DispatchSink for Sink {
     }
 }
 
+#[test]
+fn cp3resid_dispatch_resource_proof_precedes_shader_identification_and_issue() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct SpyRegistry {
+        address: u64,
+        lookups: AtomicUsize,
+    }
+    impl ProgramRegistry for SpyRegistry {
+        fn epoch(&self) -> u64 { 1 }
+        fn lookup(&self, addr: u64) -> Lookup {
+            self.lookups.fetch_add(1, Ordering::Relaxed);
+            if addr == self.address { Lookup::Registered { number: 1, size: 4 } } else { Lookup::Absent }
+        }
+    }
+    let program = BASE + 0x10_0000;
+    for (compute, command) in [
+        (true, pkt(op::DISPATCH_DIRECT, &[4, 1, 1, 1])),
+        (true, pkt(op::DISPATCH_INDIRECT, &[0x100, 0, 1])),
+        (false, pkt(op::DISPATCH_INDIRECT, &[0x100, 1])),
+    ] {
+        for (address, name) in [
+            (0xb830, "register_unwritten:COMPUTE_PGM_LO"),
+            (0xb834, "register_unwritten:COMPUTE_PGM_HI"),
+            (0xb848, "register_unwritten:COMPUTE_PGM_RSRC1"),
+            (0xb8a0, "register_unwritten:COMPUTE_PGM_RSRC3"),
+        ] {
+            let mut rig = Rig::new();
+            rig.reader = Reader::new("cp3resid", 0x50, compute, rig.host.clone(), Arc::new(LabelBook::default()));
+            rig.reader.regs = all_applied();
+            put(&mut rig.reader.regs, 0xb830, (program >> 8) as u32);
+            unprove(&mut rig.reader.regs, address);
+            rig.host.put(program, &[0xBF81_0000]);
+            let registry = Arc::new(SpyRegistry { address: program, lookups: AtomicUsize::new(0) });
+            rig.reader.enable_compute(registry.clone());
+            rig.reader.cs.as_mut().unwrap().sink = Some(Box::new(Sink));
+            rig.run(&command);
+            let c = &rig.reader.cs.as_ref().unwrap().pending;
+            assert_eq!(c.refused.keys().map(|k| k.0).collect::<Vec<_>>(), [name]);
+            assert_eq!((c.recorded, registry.lookups.load(Ordering::Relaxed)), (0, 0));
+            put(&mut rig.reader.regs, address, if address == 0xb830 { (program >> 8) as u32 } else { 0 });
+            unprove(&mut rig.reader.regs, 0xb854); // wave-only COMPUTE_RESOURCE_LIMITS
+            unprove(&mut rig.reader.regs, 0xb904); // no user SGPRs requested
+            rig.run(&command);
+            assert_eq!(rig.reader.cs.as_ref().unwrap().pending.recorded, 1);
+            assert_eq!(registry.lookups.load(Ordering::Relaxed), 1);
+        }
+    }
+}
+
+#[test]
+fn cp3resid_vgt_proof_follows_clear_set_predication_and_context_restore() {
+    let mut rig = Rig::new();
+    rig.reader.regs = fresh_with_sh_and_uc_written();
+    let added = [0x28400, 0x28404, 0x28408, 0x28a14, 0x28a94];
+    for addr in added {
+        assert_eq!(rig.reader.regs.by_addr(addr), 0);
+        assert!(rig.reader.regs.proof.start_test(ctx_index(addr)));
+    }
+    let mut notes = Vec::new();
+    super::draw(&rig.reader.regs, INDEXED).unwrap().note_defaults(&rig.reader.regs, &mut notes);
+    assert!(notes.contains(&"register_queue_start_default:VGT_INDX_OFFSET"));
+    assert!(notes.contains(&"register_queue_start_default:VGT_MULTI_PRIM_IB_RESET_EN"));
+    rig.run(&pkt(op::CLEAR_STATE, &[0]));
+    for addr in added {
+        assert_eq!(rig.reader.regs.by_addr(addr), 0);
+        assert!(rig.reader.regs.proof.reset_test(ctx_index(addr)));
+    }
+    let mut notes = Vec::new();
+    super::draw(&rig.reader.regs, INDEXED).unwrap().note_defaults(&rig.reader.regs, &mut notes);
+    assert!(notes.contains(&"register_reset_default:VGT_INDX_OFFSET"));
+    assert!(notes.contains(&"register_reset_default:VGT_MULTI_PRIM_IB_RESET_EN"));
+    rig.run(&private(pop::CONTEXT_STATE, &[1]));
+    let pred_addr = BASE + 0x100;
+    rig.run(&cat(&[
+        pkt(op::SET_PREDICATION, &[(1 << 16) | (1 << 8), lo(pred_addr), hi(pred_addr)]),
+        predicated(pkt(op::SET_CONTEXT_REG, &[0x102, 2])),
+    ]));
+    assert_eq!(rig.reader.regs.by_addr(0x28408), 2);
+    assert_eq!(draw(&rig.reader.regs, INDEXED), Err("register_unwritten:VGT_INDX_OFFSET"));
+    rig.run(&private(pop::CONTEXT_STATE, &[2]));
+    assert!(rig.reader.regs.proof.reset_test(0x102));
+    assert_eq!(draw(&rig.reader.regs, INDEXED), Ok(()));
+    rig.run(&pkt(op::SET_CONTEXT_REG, &[0x102, 0]));
+    assert!(rig.reader.regs.proof.written(Space::Ctx, 0x102));
+    assert!(!rig.reader.regs.proof.reset_test(0x102));
+    let name = "register_unwritten:VGT_INDX_OFFSET";
+    let copy_zero = pkt(op::COPY_DATA, &[0, 0x28408, 0, 0x28a94, 0]);
+    let register_write = pkt(op::WRITE_DATA, &[0, 0x28408, 0, 0]);
+    let dma_register = pkt(op::DMA_DATA, &[2 << 29, 0, 0, 0x28408, 0, 1 << 27 | 4]);
+    rig.run(&copy_zero);
+    assert!(rig.reader.regs.proof.written(Space::Ctx, 0x2a5));
+    rig.run(&dma_register);
+    assert_eq!(draw(&rig.reader.regs, INDEXED), Err(name));
+    rig.run(&register_write);
+    assert_eq!(draw(&rig.reader.regs, INDEXED), Ok(()));
+    rig.run(&dma_register);
+    rig.run(&copy_zero);
+    assert!(!rig.reader.regs.proven_addr(0x28a94));
+    let pairs = rig.place(&[0x102, 0, 0x2a5, 0]);
+    rig.run(&pkt(op::LOAD_CONTEXT_REG_INDEX, &[lo(pairs), hi(pairs), 2]));
+    assert_eq!(draw(&rig.reader.regs, INDEXED), Ok(()));
+}
+
 /// The dispatch of a compute queue: with every compute register the dispatch applies written it reaches the consumer; with one unwritten
 /// it is refused by that register's name (once its program is known), and after an ACB_RESET the registers are written (0) again.
 #[test]
@@ -1193,7 +1337,7 @@ fn a_dispatch_whose_compute_registers_are_not_all_written_is_refused_by_the_regi
     assert_eq!(refused(&rig), ["register_unwritten:COMPUTE_START_X"]);
     assert_eq!(recorded(&rig), 0);
     // The start and thread-count registers written, not RSRC2: refused by RSRC2.
-    rig.run(&cat(&[groups(), go()]));
+    rig.run(&cat(&[groups(), pkt(op::SET_SH_REG, &[0x212, 0]), pkt(op::SET_SH_REG, &[0x228, 0]), go()]));
     assert!(refused(&rig).contains(&"register_unwritten:COMPUTE_PGM_RSRC2"), "{:?}", refused(&rig));
     assert_eq!(recorded(&rig), 0);
     // RSRC2 written (no user data): the dispatch reaches the consumer.
@@ -1294,12 +1438,16 @@ fn a_new_queue_and_clear_state_are_unchanged_and_never_take_the_reset_name() {
     r.clear_context();
     assert_eq!((r.proof.sh, r.proof.sh_reset), (sh, mark));
     assert_eq!(r.proof.ctx, console::clear_state().proof);
-    // A saved frame's registers are all proven and none is reset-unset.
+    // Neither a complete nor a short seed carries an ACB_RESET mark into the saved frame.
     let mut rig = Rig::new();
     rig.reader.regs = Regs::fresh();
-    rig.reader.seed(&RegSeed { ctx: vec![7; 16], sh: vec![8; 4], uc: vec![9; 2], num_instances: 1, ..Default::default() });
+    rig.reader.regs.clear_sh();
+    rig.reader.seed(&RegSeed { ctx: vec![7; 16], sh: vec![8; SH_DWORDS], uc: vec![9; 2], num_instances: 1, ..Default::default() });
     assert_eq!(rig.reader.regs.proof.sh_reset, [0; SH_DWORDS / 64]);
     assert!(dispatch_missing(&rig.reader.regs).is_empty());
+    rig.reader.seed(&RegSeed { sh: vec![8; 4], ..Default::default() });
+    assert_eq!(rig.reader.regs.proof.sh_reset, [0; SH_DWORDS / 64]);
+    assert_eq!(dispatch(&rig.reader.regs), Err("register_unwritten:COMPUTE_START_X"));
     // The draw path names an SH register after a reset by the reset (one queue, one proof), and a draw that wrote them again runs.
     let mut d = all_applied();
     assert_eq!(draw(&d, op::DRAW_INDEX_AUTO), Ok(()));
@@ -1422,8 +1570,8 @@ fn a_write_or_a_lost_proof_ends_the_reset_value_and_a_pushed_context_carries_it(
     assert!(!r.proof.reset_test(i));
     r.restore_context(saved);
     assert_eq!((r.get(Space::Ctx, i), r.proof.reset_test(i), r.proven(Space::Ctx, i)), (0, true, true));
-    // A saved frame's context stack proves every register as written: none is a reset value.
-    r.restore_context(ContextState::from_words(vec![3; 16]));
+    // A full saved context has written proof for all words and retains no reset defaults.
+    r.restore_context(ContextState::from_words(vec![3; CTX_DWORDS]));
     assert!(r.proof.ctx_reset.iter().all(|&w| w == 0) && r.proof.ctx.iter().all(|&w| w == !0));
 }
 
@@ -1437,8 +1585,11 @@ fn table_with(extra: Ent) -> Table {
 /// The first context register only AMD's reset value proves, as an applied register of every draw.
 fn amd_only_ent(gate: Gate) -> Ent {
     let r = console::clear_state();
-    let i = (0..CTX_DWORDS as u32).find(|&i| r.reset[(i >> 6) as usize] >> (i & 63) & 1 != 0).unwrap();
-    let name = RESET_CTX.iter().find(|e| u32::from(e.0) == i).unwrap().2;
+    let &(i, _, name) = RESET_CTX.iter().find(|&&(i, _, _)| {
+        let index = usize::from(i);
+        r.reset[index >> 6] >> (index & 63) & 1 != 0 && !DRAW_CTX.iter().any(|e| e.addr == CTX_BASE + 4 * index as u32)
+    }).unwrap();
+    let i = u32::from(i);
     Ent { addr: CTX_BASE + 4 * i, gate, name: Box::leak(format!("register_unwritten:{name}").into_boxed_str()) }
 }
 
@@ -1457,19 +1608,26 @@ fn a_draw_that_applies_a_register_only_the_reset_table_covers_draws_with_its_val
     // Draws with the reset value, one label each, whatever the draw count.
     for _ in 0..3 {
         assert_eq!(draw_in(&t, &r, AUTO), Ok(()));
-        assert_eq!(reset_reliance_in(&t, &r, AUTO), [label.as_str()]);
+        assert!(reset_reliance_in(&t, &r, AUTO).contains(&label.as_str()));
         assert_eq!(draw_in(&t, &r, INDEXED), Ok(()));
     }
-    // The real table applies no such register: nothing counted, nothing changed.
+    // The real table now has three reset-only inputs on a non-indexed draw. The synthetic row remains outside it.
     assert_eq!(draw(&r, AUTO), Ok(()));
-    assert!(reset_reliance(&r, AUTO).is_empty());
+    let mut labels = Vec::new();
+    super::draw(&r, AUTO).unwrap().note_defaults(&r, &mut labels);
+    assert_eq!(labels, [
+        "register_reset_default:VGT_MAX_VTX_INDX",
+        "register_reset_default:VGT_MIN_VTX_INDX",
+        "register_reset_default:VGT_HOS_CNTL",
+    ]);
     // Written by the game: its own value, no label.
     r.set(Space::Ctx, i, 0x55);
     assert_eq!((draw_in(&t, &r, AUTO), r.get(Space::Ctx, i)), (Ok(()), 0x55));
-    assert!(reset_reliance_in(&t, &r, AUTO).is_empty());
+    assert!(!reset_reliance_in(&t, &r, AUTO).contains(&label.as_str()));
     // The next clear returns the register to the reset value, and the count with it.
     r.clear_context();
-    assert_eq!((r.get(Space::Ctx, i), reset_reliance_in(&t, &r, AUTO).len()), (0, 1));
+    assert_eq!(r.get(Space::Ctx, i), 0);
+    assert!(reset_reliance_in(&t, &r, AUTO).contains(&label.as_str()));
     // A file no clear reached refuses by the register's name, as before.
     let mut w = all_applied();
     assert_eq!(draw_in(&t, &w, AUTO), Err(e.name));
@@ -1480,15 +1638,15 @@ fn a_draw_that_applies_a_register_only_the_reset_table_covers_draws_with_its_val
     m.clear_context();
     m.set(Space::Ctx, i, 1);
     assert_eq!(draw_in(&t, &m, AUTO), Ok(()));
-    assert!(reset_reliance_in(&t, &m, AUTO).is_empty());
+    assert!(!reset_reliance_in(&t, &m, AUTO).contains(&label.as_str()));
     // A gated register: applied (and counted) only while its condition holds.
     let g = amd_only_ent(Gate::Points);
     let tg = table_with(g);
     let mut p = all_applied();
     p.clear_context();
-    assert!(reset_reliance_in(&tg, &p, AUTO).is_empty());
+    assert!(!reset_reliance_in(&tg, &p, AUTO).contains(&label.as_str()));
     p.set(Space::Ctx, ctx_index(0x28814), 1 << 3);
-    assert_eq!(reset_reliance_in(&tg, &p, AUTO).len(), 1);
+    assert!(reset_reliance_in(&tg, &p, AUTO).contains(&label.as_str()));
     // The refusal of an unproven gated register: only where it is applied.
     let mut q = all_applied();
     assert_eq!(draw_in(&tg, &q, AUTO), Ok(()));
@@ -1580,7 +1738,7 @@ fn a_draw_on_a_new_queue_runs_on_the_queue_start_default_and_counts_one_label_fo
         assert_eq!(draw(&r, AUTO), Ok(()));
     }
     // The reset-default label is the other path's: nothing is counted there for the queue-start state.
-    assert!(reset_reliance(&r, AUTO).is_empty());
+    assert!(reset_reliance_in(draw_table(), &r, AUTO).is_empty());
     // A register the game writes is the game's value from then on: its label goes, the others stay (a register no condition reads, so the gates
     // stay as they were).
     let gate_regs = [0x28814u32, 0x28238, 0x2823C, 0x28714, 0x28040, 0x28044, 0x28800, 0x28A48, 0x286D8];
@@ -1628,7 +1786,7 @@ fn a_draw_on_a_new_queue_runs_on_the_queue_start_default_and_counts_one_label_fo
 
 /// The queue-start default ends exactly as the reset value does: a write, an unproven write, a pair table (written and unwritten), a lost proof
 /// of a run, of one register and of the file each end it for the registers they touch; a pushed new queue carries it and a pop of a saved frame's
-/// context brings none; a seeded file has none (every register proven as written); the fast path of a cleared queue is untouched.
+/// context brings none; a seeded file has none (its supplied words are proven as written); the fast path of a cleared queue is untouched.
 #[test]
 fn a_write_or_a_lost_proof_ends_the_queue_start_default_and_a_pushed_context_carries_it() {
     let pick = |r: &Regs| (0..CTX_DWORDS as u32).find(|&i| r.proof.start_test(i) && r.get(Space::Ctx, i) == 0).unwrap();
@@ -1669,9 +1827,10 @@ fn a_write_or_a_lost_proof_ends_the_queue_start_default_and_a_pushed_context_car
     assert!(!r.proof.start_test(i));
     r.restore_context(saved);
     assert_eq!((r.get(Space::Ctx, i), r.proof.start_test(i), r.proven(Space::Ctx, i), r.proof.start_live), (0, true, true, true));
-    // A saved frame's context stack proves every register as written: no queue-start default stands, the flag is down.
+    // A short saved context proves the supplied prefix and carries no queue-start defaults.
     r.restore_context(ContextState::from_words(vec![3; 16]));
-    assert!(r.proof.ctx_start.iter().all(|&w| w == 0) && !r.proof.start_live && r.proof.ctx.iter().all(|&w| w == !0));
+    assert!(r.proof.ctx_start.iter().all(|&w| w == 0) && !r.proof.start_live);
+    assert_eq!(bits(&r, Space::Ctx), (0..16).collect::<Vec<_>>());
     // Must change nothing: a seeded reader started from a new queue holds its save, every register written, none a start default; and a pop
     // after a CLEAR_STATE brings the cleared state, not a queue start.
     let mut rig = Rig::new();

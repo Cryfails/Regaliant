@@ -446,6 +446,7 @@ pub mod name {
     /// A LOAD packet whose address word has a nonzero PAL `index` (bits 1:0 of dword 1: 1 offset, 2 indirect_addr): the address is not a direct one, nothing is
     /// loaded. The detail is the index.
     pub const LOAD_PACKET_INDEX_UNMODELLED: &str = "load_packet_index_unmodelled";
+    pub const WRITE_DATA_ZERO_TRANSFER_UNPROVEN: &str = "write_data_zero_transfer_unproven";
     pub const WRITE_DATA_OUTSIDE_MEMORY: &str = "write_data_outside_memory";
     pub const WRITE_DATA_DST_UNSUPPORTED: &str = "write_data_dst_";
     pub const COPY_DATA_SRC_UNREADABLE: &str = "copy_data_src_unreadable";

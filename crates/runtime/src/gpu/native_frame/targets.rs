@@ -435,6 +435,29 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
 
 /// CB_COLOR_CONTROL.MODE of a CB RESOLVE draw (the register database's CB_RESOLVE).
 pub const CB_MODE_RESOLVE: u32 = 3;
+pub(super) const CB_COLOR_CONTROL: u32 = 0x28808;
+
+pub(super) fn cb_mode(regs: &Regs) -> u32 {
+    (ctx(regs, CB_COLOR_CONTROL) >> 4) & 7
+}
+
+/// Inputs of resolve setup before selecting view and metadata fields. The image
+/// layout scan in images/target_spec.rs reads every slot's format, including unused MRTs.
+pub(super) fn resolve_inputs() -> impl Iterator<Item = u32> {
+    let control = [CB_COLOR_CONTROL, 0x28040, 0x28044, 0x28238, 0x28758, 0x28784];
+    let colors = (0..2).flat_map(|slot| {
+        let base = 0x28C60 + 0x3C * slot;
+        [base + 4, base + 8, base + 0x14, base + 0x1C, base + 0x24,
+            0x28760 + 4 * slot, 0x28E60 + 4 * slot, 0x28E80 + 4 * slot, 0x28EC0 + 4 * slot]
+    });
+    control.into_iter().chain(colors).chain((0..MAX_COLOR as u32).map(super::images::color_info_addr))
+}
+
+pub(super) fn resolve_dcc_inputs(slot: u32, primary: bool) -> impl Iterator<Item = u32> {
+    let [lo, hi] = super::images::color_dcc_inputs(slot);
+    let base = 0x28C60 + 0x3C * slot;
+    [lo, hi].into_iter().chain([base + 0x18, base + 0x2C, base + 0x30].into_iter().filter(move |_| primary))
+}
 
 /// The surfaces of a CB RESOLVE draw (`msaa::ResolvePair`), from the one form of registers radeonsi writes for it (`si_do_CB_resolve`: two
 /// colour buffers, the multisampled source in slot 0 and the one-sample destination in slot 1, the surface's full size, no blending, no depth plane).
@@ -472,7 +495,7 @@ pub fn decode_resolve(regs: &Regs) -> Result<super::msaa::ResolvePair, &'static 
 /// written.
 fn colors_of(regs: &Regs, sel: ColorSelect, log2: u32) -> Result<[Option<ColorTarget>; MAX_COLOR], &'static str> {
     let mut out = [None; MAX_COLOR];
-    let cb_mode = (ctx(regs, 0x28808) >> 4) & 7;
+    let cb_mode = cb_mode(regs);
     if cb_mode > 1 {
         return Err(refusal::CB_MODE_UNSUPPORTED);
     }

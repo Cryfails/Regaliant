@@ -65,22 +65,37 @@ pub struct ContextState {
 }
 
 impl ContextState {
-    /// A saved register file from its words (a saved frame's context stack): every register proven, as a seeded file is
-    /// (`Reader::seed`).
+    /// A saved context stack entry proves the words present in the save.
     pub fn from_words(mut words: Vec<u32>) -> ContextState {
+        let supplied = words.len().min(CTX_DWORDS);
         words.resize(CTX_DWORDS, 0);
+        let mut proof = [0; CTX_DWORDS / 64];
+        prove_prefix(&mut proof, supplied);
         ContextState {
             words,
-            proof: [!0; CTX_DWORDS / 64],
+            proof,
             reset: [0; CTX_DWORDS / 64],
             start: [0; CTX_DWORDS / 64],
             #[cfg(test)]
-            wstat: vec![2; CTX_DWORDS],
+            wstat: {
+                let mut status = vec![0; CTX_DWORDS];
+                status[..supplied].fill(2);
+                status
+            },
         }
     }
 
     pub fn words(&self) -> &[u32] {
         &self.words
+    }
+}
+
+// Only words present in a saved register file are evidence for its state.
+fn prove_prefix(bits: &mut [u64], words: usize) {
+    let (full, tail) = (words / 64, words % 64);
+    bits[..full].fill(!0);
+    if let Some(last) = bits.get_mut(full) {
+        *last = (1u64 << tail) - 1;
     }
 }
 
@@ -165,7 +180,21 @@ impl Regs {
         }
     }
 
-    /// Every register of the three files proven (a saved frame's state is the test input that defines the frame's start).
+    pub(super) fn seed_words(&mut self, ctx: &[u32], sh: &[u32], uc: &[u32]) {
+        self.proof = Proof::none();
+        for (dst, src, bits) in [
+            (&mut self.ctx, ctx, self.proof.ctx.as_mut_slice()),
+            (&mut self.sh, sh, self.proof.sh.as_mut_slice()),
+            (&mut self.uc, uc, self.proof.uc.as_mut_slice()),
+        ] {
+            let supplied = dst.len().min(src.len());
+            dst[..supplied].copy_from_slice(&src[..supplied]);
+            dst[supplied..].fill(0);
+            prove_prefix(bits, supplied);
+        }
+    }
+
+    #[cfg(test)]
     pub fn prove_all(&mut self) {
         self.proof = Proof::all();
     }

@@ -1097,11 +1097,11 @@ pub trait DispatchSink: Send {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict;
     /// A dispatch the book skipped before the sink (the program is not identified, or the packet is short): `addr` is
     /// the program's address, `why` the book's name. The sink notes what the dispatch may have written.
-    fn skipped(&mut self, _at: &At, _addr: u64, _regs: &Regs, _why: &'static str) {}
+    fn skipped(&mut self, _at: &At, _addr: Option<u64>, _regs: &Regs, _why: &'static str) {}
     /// `skipped` for a dispatch whose program identified (`program`: the registered content hash) and whose packet did not
     /// decode: the sink names it (it has no verdict of its own).
     fn packet_refused(&mut self, at: &At, addr: u64, _program: u64, regs: &Regs, why: &'static str) {
-        self.skipped(at, addr, regs, why);
+        self.skipped(at, Some(addr), regs, why);
     }
 }
 
@@ -1180,6 +1180,16 @@ impl ComputeBook {
         }
     }
 
+    /// A register proof failure precedes shader identification. The refusal-side consumer
+    /// must treat the dispatch's write set as unknown and never inspect an unproven address.
+    pub fn register_refused(&mut self, at: &At, regs: &Regs, indirect: bool, why: &'static str) -> Option<Verdict> {
+        self.pending.note(Err(why), indirect);
+        self.sink.as_mut()?.skipped(at, None, regs, why);
+        let verdict = Verdict::Skip(why);
+        self.pending.verdict(verdict);
+        Some(verdict)
+    }
+
     /// Counts one dispatch under its program, and offers it to the consumer. The consumer's verdict (None: no consumer).
     pub fn dispatch(&mut self, host: &dyn Host, at: &At, packet: Result<DispatchPacket, &'static str>, addr: u64, regs: &Regs, indirect: bool) -> Option<Verdict> {
         let id = self.identify(host, addr);
@@ -1187,7 +1197,7 @@ impl ComputeBook {
         let sink = self.sink.as_mut()?;
         let verdict = match (id, packet) {
             (Err(n), _) => {
-                sink.skipped(at, addr, regs, n);
+                sink.skipped(at, Some(addr), regs, n);
                 Verdict::Skip(n)
             }
             (Ok(h), Err(n)) => {

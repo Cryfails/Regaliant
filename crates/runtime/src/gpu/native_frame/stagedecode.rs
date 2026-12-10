@@ -79,10 +79,13 @@ pub(crate) fn vertex_addr(regs: &Regs) -> u64 {
     program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI))
 }
 
-/// The vertex stage's user data words as the game's registers hold them (`GS_USER_DATA` and the 31 after): what the cover proof's
-/// evaluator reads as user SGPR `n` (SGPR `NGG_USER_BASE + n`). These are the registers' own words, not the resolved SGPR block.
-pub(crate) fn vertex_user(regs: &Regs) -> [u32; 32] {
-    std::array::from_fn(|i| sh(regs, GS_USER_DATA + i as u32))
+/// The vertex inputs used by the cover evaluator (SGPR `NGG_USER_BASE + n`), within the register run the stage declares.
+pub(crate) fn vertex_user(regs: &Regs) -> &[u32] {
+    stage_user(regs, GS_USER_DATA, user_count(sh(regs, GS_RSRC2)))
+}
+
+fn stage_user(regs: &Regs, base: u32, count: u16) -> &[u32] {
+    &regs.sh[base as usize..base as usize + usize::from(count)]
 }
 
 /// The address of the draw's pixel program from the registers (`PS_PGM_LO`/`HI`), 0 when none is set.
@@ -658,6 +661,37 @@ fn folded() -> &'static Folded {
         }
         out
     })
+}
+
+#[cfg(test)]
+#[test]
+fn cp3resid_stage_pins_and_choices_are_proof_inputs() {
+    use super::regs::regvalid::{DRAW_CTX, DRAW_SH, Gate};
+    let folded = folded();
+    for (pins, choices, gate) in [
+        (&folded.vertex, &folded.vertex_choices, Gate::Always),
+        (&folded.pixel, &folded.pixel_choices, Gate::PsOn),
+    ] {
+        for (space, addr) in pins.iter().map(|p| (p.sp, p.addr)).chain(choices.iter().map(|p| (p.sp, p.addr))) {
+            let table = match space { Sp::Ctx => DRAW_CTX, Sp::Sh => DRAW_SH };
+            assert!(table.iter().any(|e| e.addr == addr && (e.gate == gate || e.gate == Gate::Always)),
+                "proof for stage input {addr:#x} ({gate:?})");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cp3resid_user_data_reads_the_declared_run_only() {
+    use super::regs::Space;
+
+    let mut regs = Regs::new();
+    regs.set(Space::Sh, GS_USER_DATA, 42);
+    regs.set(Space::Sh, GS_USER_DATA + 1, 99);
+    regs.unprove_range(Space::Sh, GS_USER_DATA + 1, 31);
+    assert!(vertex_user(&regs).is_empty());
+    regs.set(Space::Sh, GS_RSRC2, 1 << 1);
+    assert_eq!(vertex_user(&regs), [42]);
 }
 
 /// The first register of `pins` and `choices` whose value is not the one the decode takes, as its refusal name.
@@ -1362,7 +1396,7 @@ impl Book {
         let unset = |v: u32| if v == super::census::UNSET { 0 } else { v };
         let ctx = |index: u32| unset(regs.ctx.get(index as usize).copied().unwrap_or(0));
         let prim = regs.uc.get(VGT_PRIMITIVE_TYPE).copied().unwrap_or(0);
-        let in_control = ctx(0x1b6);
+        let in_control = ps.map_or(0, |_| ctx(0x1b6));
         let inputs = KeyInputs {
             rect_list: prim & 0x3F == 0x11,
             instance_slot,
@@ -2093,10 +2127,10 @@ impl NativeStages {
             StageKind::Vertex => (self.vertex_spec(regs, base_instance)?, GS_USER_DATA),
             _ => (self.pixel_spec(regs)?, PS_USER_DATA),
         };
-        let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
+        let user = stage_user(regs, user_data, spec.user_sgprs);
         let code = self.program(mem, addr)?;
         let planned = self.plan(&code, spec.user_sgprs, spec.user_base)?;
-        let facts = self.facts(mem, &code, &planned, &user, addr, (spec.user_sgprs, spec.user_base))?;
+        let facts = self.facts(mem, &code, &planned, user, addr, (spec.user_sgprs, spec.user_base))?;
         self.stand_now.extend(facts.stood.iter().copied());
         spec.resources = facts.spec_resources.clone();
         Self::depth_views(mem, &planned, &facts.resources, &mut spec);
@@ -2177,8 +2211,8 @@ impl NativeStages {
         }
         let code = self.program(mem, addr)?;
         let planned = self.plan(&code, user_sgprs as u16, 0)?;
-        let user: [u32; 32] = std::array::from_fn(|i| if (i as u32) < user_sgprs { sh(regs, compute::REG_USER_DATA + i as u32) } else { 0 });
-        let facts = self.facts(mem, &code, &planned, &user, addr, (user_sgprs as u16, 0))?;
+        let user = stage_user(regs, compute::REG_USER_DATA, user_sgprs as u16);
+        let facts = self.facts(mem, &code, &planned, user, addr, (user_sgprs as u16, 0))?;
         if !facts.gpu.is_empty() {
             return Err(failed("desc_gpu_written"));
         }
@@ -2188,8 +2222,10 @@ impl NativeStages {
     /// The descriptors, the scalar loads and the ranges read for a stage of this program and user data: found by
     /// everything they are a function of ([`MemoKey`]) while no page of the ranges the earlier decode tried changed since
     /// (the arena's own stamps; an arena with none is read every time). The reads go through [`Guest`] as before, logged.
-    fn facts(&mut self, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32; 32], addr: u64, counts: (u16, u16)) -> Result<Arc<Facts>, Refuse> {
-        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: *user, sub: mem.sub };
+    fn facts(&mut self, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32], addr: u64, counts: (u16, u16)) -> Result<Arc<Facts>, Refuse> {
+        let mut key_user = [0; 32];
+        key_user[..user.len()].copy_from_slice(user);
+        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: key_user, sub: mem.sub };
         if let Some(m) = self.memo.get(&key) {
             if mem.arena.unchanged_since(&m.tried, m.stamp) {
                 return m.out.clone();
@@ -2237,7 +2273,7 @@ impl NativeStages {
     }
 
     /// The descriptors of the plan's resources, read through the arena, and their specs.
-    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32; 32], addr: u64, _stood: &RefCell<Vec<StandIn>>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
+    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32], addr: u64, _stood: &RefCell<Vec<StandIn>>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
         let plan = &planned.plan;
         let mut resources = Vec::with_capacity(plan.resources.len());
         let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
@@ -2393,7 +2429,7 @@ impl NativeStages {
 
     /// The stage's SGPR data block: the user data, the scalar loads as read, the resource info blocks (their index
     /// range unchecked until the draw places them), the program's address.
-    fn sgpr_block(guest: &Guest<'_>, plan: &Plan, user: &[u32; 32], addr: u64) -> Result<SgprBlock, Refuse> {
+    fn sgpr_block(guest: &Guest<'_>, plan: &Plan, user: &[u32], addr: u64) -> Result<SgprBlock, Refuse> {
         let mut data = Vec::with_capacity((translate::sgpr_data_dwords(plan) as usize).max(translate::SGPR_DATA_USER as usize));
         let mut loads = Vec::new();
         data.extend_from_slice(user);
@@ -2625,9 +2661,9 @@ impl Stages for NativeStages {
                 continue;
             }
             let planned = self.plan(&code, user_sgprs, user_base).map_err(|r| r.detail)?;
-            let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
+            let user = stage_user(regs, user_data, user_sgprs);
             for res in planned.plan.resources.iter().filter(|r| r.written) {
-                stores.push(CodeStore { kind: res.kind, proven_extent: res.proven_extent, dwords: res.dwords.clone(), user, code_base: addr });
+                stores.push(CodeStore { kind: res.kind, proven_extent: res.proven_extent, dwords: res.dwords.clone(), user: user.to_vec(), code_base: addr });
             }
         }
         Ok(stores)

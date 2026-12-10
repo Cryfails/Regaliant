@@ -11,14 +11,14 @@
 //!    (`CLEAR_UNPROVEN`, the device's value); every context register neither names takes AMD's reset value (`RESET_CTX`, Linux
 //!    `gc_10_3_0_default.h` block `gc_gfxdec0`, `mm<REG>_DEFAULT`: 0 but for PA_SC_RASTER_CONFIG, PA_SC_MODE_CNTL_1 and IA_MULTI_VGT_PARAM, which
 //!    Mesa names) and is proven by it: a CLEAR_STATE sets only the registers it lists, and a register it does not set keeps its reset value
-//!    (`Proof::ctx_reset`; a draw that applies one counts `register_reset_default:<NAME>`, `regvalid::reset_reliance`). PA_SC_TILE_STEERING_OVERRIDE
+//!    (`Proof::ctx_reset`; a draw that applies one counts `register_reset_default:<NAME>`). PA_SC_TILE_STEERING_OVERRIDE
 //!    is among them: its value is the device's, Vulkan has no such state, and the drawn result does not depend on it (`regdisp`:
 //!    `NoEffect::DeviceTuning`, label `register_device_tuning`); the rest of the file, named by no source, is 0 and unproven (none known).
 //!  - A queue at creation (`Regs::fresh`): the registers the console names, in all three files, hold their console values and are proven
 //!    (`Proof::ctx`, `sh`, `uc`): exactly the registers the game sees on the console before it writes any. The context registers it does not
 //!    name take the CLEAR_STATE state's other two tiers, in the same order: Mesa's clear-state value, then AMD's reset value (`Proof::ctx_start`,
 //!    not `ctx_reset`), and a draw that applies one the game has not written counts `register_queue_start_default:<NAME>`
-//!    (`regvalid::queue_start_reliance`). The evidence for that order: the game's own command streams start every frame with CLEAR_STATE
+//!    (`regvalid::DrawProof::note_defaults`). The evidence for that order: the game's own command streams start every frame with CLEAR_STATE
 //!    (`sceAgcDcbResetQueue`; 18 of 18 saved frames hold exactly one, and no draw of 56,892 sees a register it neither cleared nor wrote), and
 //!    the library's submit emits no preamble (`agcdriver.rs` forwards the stream as written), so a draw before the first CLEAR_STATE is a state the
 //!    game never relies on; the library that would say what the console's queue holds then is not supplied, so the owner's rule (G391) takes the
@@ -30,8 +30,8 @@
 //! Cost: the tables are built once (`OnceLock`, about 1,700 table reads). A reset copies one proof bitmap (two of 1 KiB for CLEAR_STATE, 128 B for
 //! ACB_RESET (two, SH only), 3.2 KB for a new queue) and stores the non-zero values (about 230 context words for CLEAR_STATE, about 160 for a new queue): less
 //! than the 645 stores it replaces; the third source adds a second 1 KiB bitmap copy and no store (the three non-zero AMD values are Mesa's). No GPU
-//! work. Per draw or dispatch: one emptiness test of the reset list (`regvalid::reset_reliance`; the list is empty while Mesa and the console name
-//! every context register a draw applies); the registers it would hold are tested apart, so the word tests of the other registers are unchanged.
+//! work. The draw gate tests the reset-only words separately, then successful draws emit any labels
+//! from the same gate decision. Dispatch uses the SH file's usual mask check.
 
 use super::{CLEAR_103, CLEAR_UNPROVEN, CTX_BASE, CTX_DWORDS, CTX_WORDS, Proof, RESET_CTX, SH_DWORDS, SH_WORDS, UC_DWORDS};
 use crate::hle::libs::agc_defaults::{INTERNAL, PUBLIC};

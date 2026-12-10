@@ -68,21 +68,28 @@ enum Call {
 struct Probe {
     mem: SparseHost,
     calls: Mutex<Vec<Call>>,
+    watched_io: Mutex<Vec<&'static str>>,
     /// The table the notes are events of, when the test wants the verdicts too (what `LiveHost` does with its own).
     table: Option<&'static Freshness>,
 }
 
 impl Probe {
     fn new() -> Arc<Probe> {
-        Arc::new(Probe { mem: SparseHost::new(), calls: Mutex::new(Vec::new()), table: None })
+        Arc::new(Probe { mem: SparseHost::new(), calls: Mutex::new(Vec::new()), watched_io: Mutex::new(Vec::new()), table: None })
     }
 
     fn over(t: &'static Freshness) -> Arc<Probe> {
-        Arc::new(Probe { mem: SparseHost::new(), calls: Mutex::new(Vec::new()), table: Some(t) })
+        Arc::new(Probe { mem: SparseHost::new(), calls: Mutex::new(Vec::new()), watched_io: Mutex::new(Vec::new()), table: Some(t) })
     }
 
     fn calls(&self) -> Vec<Call> {
         self.calls.lock().clone()
+    }
+
+    fn watch_destination(&self, addr: u64, op: &'static str) {
+        if (DST..DST + 8).contains(&addr) {
+            self.watched_io.lock().push(op);
+        }
     }
 }
 
@@ -91,18 +98,23 @@ impl Host for Probe {
         self.mem.valid(a, len)
     }
     fn mapped(&self, a: u64, len: u64) -> bool {
+        self.watch_destination(a, "mapped");
         self.mem.mapped(a, len)
     }
     fn rd32(&self, a: u64) -> u32 {
+        self.watch_destination(a, "rd32");
         self.mem.rd32(a)
     }
     fn rd64(&self, a: u64) -> u64 {
+        self.watch_destination(a, "rd64");
         self.mem.rd64(a)
     }
     fn wr32(&self, a: u64, v: u32) {
+        self.watch_destination(a, "wr32");
         self.mem.wr32(a, v)
     }
     fn wr64(&self, a: u64, v: u64) {
+        self.watch_destination(a, "wr64");
         self.mem.wr64(a, v)
     }
     fn fill32(&self, a: u64, v: u32, dwords: u64) {
@@ -221,8 +233,10 @@ fn a_label_class_write_data_is_told_as_a_label_and_not_as_a_bulk_run() {
         assert_eq!(rig.host.mem.get(DST), 7);
     }
     // No data words at all.
-    let (calls, _) = run(write_data(5, false, DST, &[]));
+    let (calls, rig) = run(write_data(5, false, DST, &[]));
     assert_eq!(calls, vec![]);
+    assert!(rig.host.watched_io.lock().is_empty());
+    assert_eq!(rig.reader.skips.count(super::name::WRITE_DATA_ZERO_TRANSFER_UNPROVEN), 1);
 }
 
 #[test]
@@ -365,6 +379,38 @@ impl SpineRig {
     fn finish(&self) {
         self.spine.end_submission(self.slot, 1, true).unwrap();
         self.spine.step(Instant::now());
+    }
+}
+
+#[test]
+fn cp3resid_empty_write_never_kicks_the_spine_and_data_forms_keep_their_effects() {
+    for pending in [false, true] {
+        for (fixed, data, expected) in [
+            (false, vec![13], Call::Label(DST, 4)),
+            (false, vec![13, 17], Call::Label(DST, 8)),
+            (true, vec![13, 17], Call::Note(DST, 4)),
+        ] {
+            let mut r = SpineRig::new();
+            if pending {
+                r.pend();
+            }
+            r.run(&write_data(5, fixed, DST, &[]));
+            assert!(r.calls().is_empty() && r.host.watched_io.lock().is_empty());
+            assert_eq!(r.reader.counts.write_data, 0);
+            assert_eq!(r.reader.skips.count(super::name::WRITE_DATA_ZERO_TRANSFER_UNPROVEN), 1);
+            if pending {
+                assert_eq!(r.host.mem.get(PEND), 0);
+            }
+            r.run(&write_data(5, fixed, DST, &data));
+            if pending {
+                assert!(r.calls().is_empty());
+                r.finish();
+            }
+            assert_eq!(r.calls(), [expected]);
+            assert_eq!(r.host.mem.get(DST), if fixed { 17 } else { 13 });
+            assert_eq!(r.host.mem.get(DST + 4), if !fixed && data.len() == 2 { 17 } else { 0 });
+            assert_eq!(r.reader.counts.write_data, 1);
+        }
     }
 }
 

@@ -394,15 +394,7 @@ impl Reader {
     /// arrays, the fields earlier frames set, the context stack and the predicate. Call before the first
     /// submission. (The predicate is kept but not applied, as everywhere here; the save names it open.)
     pub fn seed(&mut self, s: &RegSeed) {
-        fn put(dst: &mut [u32], src: &[u32]) {
-            let n = dst.len().min(src.len());
-            dst[..n].copy_from_slice(&src[..n]);
-            // A save shorter than the file leaves the rest 0, as a queue without the console defaults did.
-            dst[n..].fill(0);
-        }
-        put(&mut self.regs.ctx, &s.ctx);
-        put(&mut self.regs.sh, &s.sh);
-        put(&mut self.regs.uc, &s.uc);
+        self.regs.seed_words(&s.ctx, &s.sh, &s.uc);
         self.ctx_stack = s.stack.iter().map(|w| super::regs::ContextState::from_words(w.clone())).collect();
         self.index_base = s.index_base;
         self.index_count = s.index_count;
@@ -423,8 +415,6 @@ impl Reader {
                 self.bases_unknown = 0;
             }
         }
-        // The saved state is the test input that defines the frame's start: every register of it is proven (the save carries values, not proof).
-        self.regs.prove_all();
         regdisp::seed_pass(&mut self.regs);
     }
 
@@ -1177,10 +1167,11 @@ impl Reader {
         };
         let at = At { queue: self.queue, submit: self.counts.submits, packet: self.cur_packet, seq: self.counts.packets };
         // The compute registers the dispatch applies must have been written (`regvalid`): else the dispatch is refused by the register's name.
-        let packet = packet.and_then(|d| super::regs::regvalid::dispatch(&self.regs).map(|()| d));
-        let addr = super::compute::program_address(&self.regs);
         let cs = self.cs.as_mut()?;
-        cs.dispatch(&*self.host, &at, packet, addr, &self.regs, indirect)
+        if let Err(why) = super::regs::regvalid::dispatch(&self.regs) {
+            return cs.register_refused(&at, &self.regs, indirect, why);
+        }
+        cs.dispatch(&*self.host, &at, packet, super::compute::program_address(&self.regs), &self.regs, indirect)
     }
 
     /// Lane S: a draw or dispatch was decoded and not run (nothing runs yet): `complete_writes` stays below this submission.

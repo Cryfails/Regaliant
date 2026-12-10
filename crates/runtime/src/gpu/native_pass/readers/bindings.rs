@@ -1033,6 +1033,8 @@ mod tests {
     #[test]
     fn off_costs_one_load_unarmed_two_and_neither_reads() {
         let _serial = streams::serial();
+        // (The stamp epoch it reads is written by the tests that hold the engine MEM lock for a body.)
+        let _body = crate::mem::test_state::MEM_BODY.lock();
         let reads = std::cell::Cell::new(0u32);
         let producers = std::cell::Cell::new(0u32);
         let calls = std::cell::Cell::new(0u32);

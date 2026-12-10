@@ -50,7 +50,7 @@ use super::coverproof::{self, StageCover};
 use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
 use super::forms::{self, FormKey, FormRequest};
 use super::issue::taint;
-use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, Surface, Use, hole};
+use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, RefillUse, Surface, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::resolve::{self, GpuRes, Job};
@@ -2495,6 +2495,9 @@ struct Group {
     index: Option<(vk::Buffer, u64, vk::IndexType)>,
     /// The attachment-to-Location map last recorded in this instance (None: the identity one a rendering begins with).
     locations: Option<Vec<u32>>,
+    /// The image uses (textures, storage views, targets) the group's resolve asked the image store to serve: a draw that would join the
+    /// group asks the store whether a write since left one of them owed (`ImageStore::refill_owed`).
+    refill: Vec<RefillUse>,
 }
 
 /// The draw consumer.
@@ -2521,6 +2524,8 @@ pub struct DrawLane {
     vin: Option<(vk::CommandBuffer, super::vtxin::VertexInput)>,
     /// `--run-all`: the stand-ins this draw took (`instance_slot_from_packet`, `stage_stand_ins`); they taint it when it is recorded.
     stood: Vec<taint::StandIn>,
+    /// This frame's draws that did not join the open group only because a use of it owed a refill (the group ended before the copy).
+    refill_breaks: u64,
 }
 
 /// The loop watchdog's slots of the frame: the buffer is zeroed once, at the first draw that needs one, and each
@@ -3088,7 +3093,7 @@ fn indirect_slot(pair: &StagePair, start_loc: u32) -> Result<bool, &'static str>
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new() }
+        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new(), refill_breaks: 0 }
     }
 
     /// The real lane: the process's Vulkan device and the native stage decode, which finds the shader objects of its stages through
@@ -3166,6 +3171,11 @@ impl DrawLane {
     /// Whether a draw group is open (a rendering instance, when it has begun one): it draws into its surfaces after the call that began it.
     pub fn is_open(&self) -> bool {
         self.group.is_some()
+    }
+
+    /// The draws of this frame that ended the open group because a use of it owed a refill (the cost line of `images/refill.rs`).
+    pub fn refill_breaks(&self) -> u64 {
+        self.refill_breaks
     }
 
     /// Ends the rendering instance of the open group and keeps the group (its targets and declared uses): `open_group` begins
@@ -3991,7 +4001,7 @@ impl DrawLane {
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.records_uses())
         });
-        let same = self.group.as_ref().is_some_and(|g| {
+        let joins = self.group.as_ref().is_some_and(|g| {
             (job_count == 0 || joinable) && g.rendering && g.cb == cb && g.rec == rec0 && self.dev.rendering_open(cb)
                 && !(image_jobs && cx.io.rec.would_sync_unbounded_images(storage_jobs))
                 && g.targets == *tgt
@@ -4004,6 +4014,13 @@ impl DrawLane {
                 && !needs.iter().any(|n| matches!(n, UseKey::Texture(t) if g.copied.contains(t)))
                 && uses.iter().all(|(k, b, u)| g.declared.contains(k) || !cx.io.rec.would_barrier(*b, *u))
         });
+        // A write since the group began (a buffer write over the memory of an image it holds) left a cell of one of its views owed a
+        // refill. A copy cannot be recorded inside a rendering instance (Vulkan, vkCmdCopyBufferToImage: "This command must only be
+        // called outside of a render pass instance"), so a draw that would join ends the group; the next one resolves its resources
+        // again and serves the cell before it begins (`begin_group`). One emptiness test per joining draw while nothing is marked.
+        let owed = joins && self.group.as_ref().is_some_and(|g| cx.images.refill_owed(&g.refill));
+        self.refill_breaks += u64::from(owed);
+        let same = joins && !owed;
         if same {
             if let Some(g) = self.group.as_mut() {
                 for (k, b, u) in &uses {
@@ -4840,6 +4857,8 @@ impl DrawLane {
         pair: &StagePair, v_items: &[Item], p_items: &[Item], no_jobs: bool, open: bool, bindless: bool,
     ) -> Result<vk::CommandBuffer, &'static str> {
         let (cb, rec0) = seen;
+        // The image uses this resolve asks for are kept with the group (`Group::refill`).
+        cx.images.refill_watch_begin();
         let mut colors: Vec<Option<Surface>> = Vec::new();
         for slot in 0..tgt.color_count() {
             colors.push(match tgt.colors[slot] {
@@ -4852,7 +4871,7 @@ impl DrawLane {
             None => None,
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, rec: rec0, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None };
+        let mut g = Group { cb, rec: rec0, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -5001,6 +5020,7 @@ impl DrawLane {
                 }
             }
         }
+        g.refill = cx.images.refill_watch_end();
         // Uses, before the rendering begins, and before the command buffer is taken: an image use may have to wait for another queue's
         // batch, which closes this queue's open one (`Recorder::image_use`), and a draw recorded into the closed buffer would be recorded
         // into an ended command buffer (Vulkan, vkEndCommandBuffer: it is ended when the batch is submitted). The barriers and layouts
@@ -5419,6 +5439,7 @@ impl DrawConsumer for DrawLane {
 
     fn begin_frame(&mut self) {
         self.end_group();
+        self.refill_breaks = 0;
         self.last = None;
         self.bindless_in = None;
         self.named.clear();

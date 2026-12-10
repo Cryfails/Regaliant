@@ -516,6 +516,10 @@ mod tests {
     /// (`DS_VK_VALIDATION=1`) the layer reports nothing. A machine with no Vulkan device skips it (it prints why).
     #[test]
     fn device_200_batches_on_each_family_are_timed_with_no_loss_and_no_validation_error() {
+        // One device test at a time: the validation error count and the GPU timer are the process's.
+        let _device = crate::mem::test_state::DEVICE.lock();
+        // The process clock the stamps read is made by `time::init` (any test may have made it first, or none: it is made here).
+        crate::hle::kernel::time::init();
         if let Err(e) = crate::gpu::vk::init() {
             eprintln!("gputime device test skipped: no Vulkan device ({e})");
             return;

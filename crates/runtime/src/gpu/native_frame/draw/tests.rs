@@ -332,6 +332,11 @@ struct Imgs {
     start: Vec<(u64, &'static str)>,
     /// Surfaces whose contents nothing proved: (base, the refusal name).
     unproven: Vec<(u64, &'static str)>,
+    /// The image uses the lane's group resolve asked for while it watched (`ImageStore::refill_watch_begin`).
+    watch: Option<Vec<seam::RefillUse>>,
+    /// T# words 0 and target bases whose cells a write left owed a refill: the next resolve of one serves it (logged as `refill`).
+    owed_words: Vec<u32>,
+    owed_targets: Vec<u64>,
 }
 
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
@@ -350,8 +355,16 @@ fn surface(base: u64, format: vk::Format, aspect: vk::ImageAspectFlags) -> Surfa
 }
 
 impl seam::ImageStore for Imgs {
-    fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], _write: bool) -> Result<Surface, &'static str> {
+    fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
         self.log.borrow_mut().push(format!("texture {:#x}", t[0]));
+        if let Some(w) = self.watch.as_mut() {
+            w.push(seam::RefillUse::Texture { tsharp: *t, write, uses: seam::ImageUses::default() });
+        }
+        // A resolve serves what its use owes (the real store records the copy here, outside any rendering instance).
+        if let Some(i) = self.owed_words.iter().position(|w| *w == t[0]) {
+            self.owed_words.remove(i);
+            self.log.borrow_mut().push(format!("refill texture {:#x}", t[0]));
+        }
         if let Some(n) = self.fail_texture {
             return Err(n);
         }
@@ -376,6 +389,13 @@ impl seam::ImageStore for Imgs {
     fn color_target(&mut self, _io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
         let base = ((targets::ctx(regs, 0x28C60 + 0x3C * slot) as u64) << 8) | ((targets::ctx(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
         self.log.borrow_mut().push(format!("color_target {slot} {base:#x}"));
+        if let Some(w) = self.watch.as_mut() {
+            w.push(seam::RefillUse::Target { base, layers: (0, 1) });
+        }
+        if let Some(i) = self.owed_targets.iter().position(|b| *b == base) {
+            self.owed_targets.remove(i);
+            self.log.borrow_mut().push(format!("refill target {base:#x}"));
+        }
         Ok(surface(base, vk::Format::R16G16_SFLOAT, vk::ImageAspectFlags::COLOR))
     }
     fn depth_target(&mut self, _io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
@@ -405,6 +425,18 @@ impl seam::ImageStore for Imgs {
     }
     fn unproven_contents(&self, base: u64, lo: u32, _hi: u32, _layers: (u32, u32)) -> Option<(&'static str, u32)> {
         self.unproven.iter().find(|(b, _)| *b == base).map(|(_, n)| (*n, lo))
+    }
+    fn refill_watch_begin(&mut self) {
+        self.watch = Some(Vec::new());
+    }
+    fn refill_watch_end(&mut self) -> Vec<seam::RefillUse> {
+        self.watch.take().unwrap_or_default()
+    }
+    fn refill_owed(&self, uses: &[seam::RefillUse]) -> bool {
+        uses.iter().any(|u| match u {
+            seam::RefillUse::Texture { tsharp, .. } => self.owed_words.contains(&tsharp[0]),
+            seam::RefillUse::Target { base, .. } => self.owed_targets.contains(base),
+        })
     }
     fn start_holes(&self, base: u64) -> Vec<Hole> {
         let area = Some(Area { surface: base, x: 0, y: 0, w: 3840, h: 2160 });
@@ -545,7 +577,7 @@ fn rig() -> Rig {
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), start: Vec::new(), unproven: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new() },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -1110,6 +1142,8 @@ fn border_io(dst_sel: u32, border: u32) -> StageIo {
 /// DST_SEL, need nothing.
 #[test]
 fn an_opaque_black_border_under_a_swizzled_view_needs_the_border_mapping() {
+    // A device that reads the view's own mapping needs none from the sampler: the report is made up false for this test.
+    let _device = crate::mem::test_state::device_report::set_border_from_image(false);
     const IDENTITY: u32 = 0xfac;
     for compare in [false, true] {
         assert_eq!(border_io(0x1a4, 1).uses_of(1, compare, true).unwrap().border_dst_sel, Some((0x1a4, false)));
@@ -1136,6 +1170,8 @@ fn pair_io(border: u32) -> StageIo {
 /// its entries, and none for an entry with no T#. A border that is not opaque black needs the unmapped sampler alone.
 #[test]
 fn a_sampler_held_per_pair_takes_the_mapping_of_each_use() {
+    // A device that reads the view's own mapping needs none from the sampler: the report is made up false for this test.
+    let _device = crate::mem::test_state::device_report::set_border_from_image(false);
     let io = pair_io(1);
     assert!(io.paired(true, 3) && !io.paired(true, 0) && !io.paired(false, 3));
     // Not a bind row's: every S# border mapping comes from its pair.
@@ -1170,6 +1206,8 @@ fn a_border_mapping_for_an_image_the_device_reads_is_the_named_refusal() {
 /// images that agree, or one image, take the one mapping.
 #[test]
 fn a_fixed_layout_sampler_whose_images_need_different_mappings_is_refused() {
+    // A device that reads the view's own mapping needs none from the sampler: the report is made up false for this test.
+    let _device = crate::mem::test_state::device_report::set_border_from_image(false);
     let mut io = pair_io(1);
     io.pairs.clear();
     io.sample_uses = vec![(0, 3, true, 1), (1, 3, true, 1)];
@@ -4463,3 +4501,5 @@ fn a_draw_under_stage_registers_the_engine_has_no_form_for_refuses_by_name() {
     // A packet without its initiator word is no draw of the form.
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3], 1, false), Verdict::Skip(refusal::DRAW_OPCODE_UNSUPPORTED));
 }
+
+mod refill;

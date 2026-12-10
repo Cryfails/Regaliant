@@ -1227,6 +1227,9 @@ mod tests {
     /// `DEPTH_STENCIL_READ_ONLY_OPTIMAL`; an image in `GENERAL` (every color descriptor names it) or in the depth read layout is not.
     #[test]
     fn the_watch_set_of_an_image_follows_the_layouts_its_descriptors_can_name() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::the_watch_set_of_an_image_follows_the_layouts_its_descriptors_can_name")) {
+            return;
+        }
         use vk::ImageLayout as L;
         let (color, depth, both) = (vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
         for l in [L::COLOR_ATTACHMENT_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, L::TRANSFER_DST_OPTIMAL, L::UNDEFINED] {

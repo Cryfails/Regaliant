@@ -333,6 +333,7 @@ mod tests {
 
     #[test]
     fn a_full_ring_makes_every_later_range_unreadable() {
+        let _whole = crate::mem::test_state::whole();
         RING_FULL.store(false, Relaxed);
         let mut ring = Ring { entries: Vec::new() };
         for i in 0..RING_CAP as u64 { ring.push((i, 0xf_0000, 0xf_0010)); }
@@ -367,7 +368,7 @@ mod tests {
 
     #[test]
     fn try_lock_failure_is_unreadable_lock_and_is_not_memoised() {
-        let held = crate::mem::MEM.lock();
+        let held = crate::mem::test_state::mem_body();
         assert_eq!(crate::mem::gpu_write_class(0x1_0000, 0x1_0100, 0), C::UnreadableLock);
         let mem = |lo: u64, hi: u64, flip: u64| crate::mem::gpu_write_class(lo, hi, flip);
         let ring = Ring { entries: Vec::new() };
@@ -464,6 +465,7 @@ mod tests {
 
     #[test]
     fn off_runs_nothing_and_prints_nothing() {
+        let _whole = crate::mem::test_state::whole();
         assert!(!armed(), "no test arms the census");
         let calls = CALLS.load(Relaxed);
         let win = SealWindow { epoch: 1, producer: 2, bind_serial: 3, cb: 4, bind: 0x1000, close: 0x1100 };

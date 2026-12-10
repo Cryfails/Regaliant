@@ -204,13 +204,13 @@ fn reset_counts() {
 /// The counters and the slice list are process-wide: every test that reads them, or renders their rows, takes this lock
 /// (the whole.rs tests through `gate`, the c2w.rs row tests through `quiet`), so they run one at a time.
 #[cfg(test)]
-pub(in crate::gpu) static WHOLE_TEST: Mutex<()> = Mutex::new(());
+pub(in crate::gpu) use crate::mem::test_state::WHOLE as WHOLE_TEST;
 
 /// The lock, with the counters and the slice list empty: a test that compares the whole `render` output starts here, so
 /// no earlier test's counts show up as a `WHOLE_SPOT` row.
 #[cfg(test)]
-pub(in crate::gpu) fn quiet() -> parking_lot::MutexGuard<'static, ()> {
-    let guard = WHOLE_TEST.lock();
+pub(in crate::gpu) fn quiet() -> Vec<crate::mem::test_state::GroupGuard> {
+    let guard = crate::mem::test_state::whole();
     reset_counts();
     guard
 }
@@ -2193,8 +2193,8 @@ mod tests {
         trace
     }
 
-    fn gate() -> parking_lot::MutexGuard<'static, ()> {
-        let guard = WHOLE_TEST.lock();
+    fn gate() -> Vec<crate::mem::test_state::GroupGuard> {
+        let guard = crate::mem::test_state::whole();
         reset_counts();
         let _ = sw_feed::log::take();
         CLOSES.with_borrow_mut(Vec::clear);

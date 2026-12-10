@@ -934,6 +934,7 @@ mod tests {
 
     #[test]
     fn every_unproven_fact_of_the_lifetimes_refuses_by_a_name_and_asks_nothing_further() {
+        let _whole = crate::mem::test_state::whole();
         let memory = guest();
         let read = |at: u64| memory.get(&at).copied();
         let name_of = |lives: &SevenLives<'_>, fake: &Fake, win: &SealWindow, capture: &SpotPassCapture| {

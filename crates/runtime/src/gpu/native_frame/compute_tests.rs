@@ -859,10 +859,13 @@ fn cs_a_pointer_with_bits_63_to_48_set_is_refused_and_one_below_them_is_taken_as
     use super::guest::pointer_address;
     assert_eq!(pointer_address(0x0000_FFFF_FFFF_FFFF).map_err(|w| w.verdict), Ok(0x0000_FFFF_FFFF_FFFF));
     assert_eq!(pointer_address(0).map_err(|w| w.verdict), Ok(0));
-    for v in [1u64 << 48, 0x8000_0000_0000_0000, u64::MAX] {
+    for v in [1u64 << 48, 0x8000_0000_0000_0000, 0x0010_0000_0000_1000, 0xFFFF_0000_0000_1000, 0xFFFE_8000_0000_1000] {
         let e = pointer_address(v).unwrap_err();
         assert_eq!((e.verdict, e.addr), (refusal::POINTER_HIGH_BITS, Some(v)));
     }
+    // The canonical form (bits 63:48 all set, bit 47 set: amdgpu's sign-extended 48-bit GPU VA) is the address in bits 47:0.
+    assert_eq!(pointer_address(0xFFFF_8000_0000_1000).map_err(|w| w.verdict), Ok(0x8000_0000_1000));
+    assert_eq!(pointer_address(u64::MAX).map_err(|w| w.verdict), Ok(0xFFFF_FFFF_FFFF));
 }
 
 #[test]

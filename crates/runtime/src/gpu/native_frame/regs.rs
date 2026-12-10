@@ -228,6 +228,7 @@ impl Regs {
             Space::Sh => (&mut self.sh[..], &mut self.proof.sh[..]),
             Space::Uc => (&mut self.uc[..], &mut self.proof.uc[..]),
         };
+        let reset = &mut self.proof.sh_reset;
         for i in 0..n {
             let o = (word(2 * i) & 0xFFFF) as usize;
             if let Some(slot) = arr.get_mut(o) {
@@ -237,6 +238,10 @@ impl Regs {
                     bits[w] |= b;
                 } else {
                     bits[w] &= !b;
+                    // An SH register that loses its proof here is no longer one the reset left (`Proof::sh_reset`).
+                    if space == Space::Sh {
+                        reset[w] &= !b;
+                    }
                 }
             }
         }
@@ -311,12 +316,14 @@ impl Regs {
         self.wstat.fill(0);
     }
 
-    /// ACB_RESET: the SH registers back to zero and every one of them proven at 0. The value has a source: `Cp::private`'s ACB_RESET (`cp.rs`, the
-    /// arm `pop::ACB_RESET`) fills the SH file with 0 and marks all of it written (`mark_written(Space::Sh, 0, SH_DWORDS)`), and `core2_walk_acb_reset`
-    /// clears it the same way. A register a sourced reset sets to a known value is proven at it; the other files are untouched.
+    /// ACB_RESET: no primary source says what it does to the SH registers (`regvalid_console.rs`), so every SH register is unproven afterwards (value
+    /// unknown, not 0 and not the console default) and a draw or dispatch that needs one refuses `register_unset_after_acb_reset:<NAME>` until the game
+    /// writes it. The array is filled with 0 only as the file's placeholder for an unwritten register (every applied read is proof-gated, as for any
+    /// register nothing wrote); the other two files and the context stack are untouched.
     pub fn clear_sh(&mut self) {
         self.sh.fill(0);
         self.proof.sh = regvalid::console::ACB_RESET_PROOF;
+        self.proof.sh_reset = regvalid::console::ACB_RESET_UNSET;
     }
 }
 

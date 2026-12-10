@@ -16,8 +16,11 @@
 //!    14 ranges as its `Gfx103ContextShadowRange`) takes Mesa's value and is proven, except PA_SC_TILE_STEERING_OVERRIDE (0x2835C), whose
 //!    value Mesa takes from the device (`info->pa_sc_tile_steering_override`) unless the console names it; every register in neither is 0
 //!    and unproven. The SH and UCONFIG files are not touched (Mesa emulates context registers only).
-//!  - ACB_RESET (the private packet; `Cp::private` fills the SH registers with 0 and marks them all written): every SH register is 0 and
-//!    proven at 0, a sourced reset value.
+//!  - ACB_RESET (the private packet `pop::ACB_RESET`, what `sceAgcAcbResetQueue` emits): no primary source says what it does to the SH registers
+//!    (AMD's public register headers and PAL/Mesa have no such packet; the old core's fill with 0 cites nothing), so every SH register is
+//!    UNPROVEN after it: value unknown, not 0 and not the console default. A draw or dispatch that applies one the game has not written since
+//!    refuses `register_unset_after_acb_reset:<NAME>` (`Proof::sh_reset` tells it from `register_unwritten`); a register the game writes after the
+//!    reset is proven as usual. The context and UCONFIG files, a new queue and CLEAR_STATE are unchanged.
 //!  - A saved frame's registers (`Reader::seed`) and its context stack are proven: the save is the test input that defines the state at
 //!    the frame's start (it carries values, not proof).
 //!
@@ -28,7 +31,7 @@
 //! and `VGT_INDX_OFFSET`, which only the zero rules of `draw/vgt.rs` read) have no clear-state source and are not proof-gated.
 //!
 //! Cost (CPU only, the reader thread; no GPU work): one bit set per register written (about 0.3 ns, `plan-R13` measured +0.29 ns per
-//! write for one bit test), one 1 KiB bitmap copy plus about 230 constant stores per CLEAR_STATE, one 128 B bitmap copy per ACB_RESET, 1 KiB more per pushed context. Per draw: about
+//! write for one bit test), one 1 KiB bitmap copy plus about 230 constant stores per CLEAR_STATE, two 128 B bitmap stores per ACB_RESET (nothing proven, every SH register marked reset-unset), 1 KiB more per pushed context. Per draw: about
 //! 60 word tests (`always`) and the gated ones the draw's state asks for, and three run tests (a user-data or interpolant count
 //! of up to 32 bits is at most two word tests): about 50 to 150 ns, an estimate from the counts, not measured. Per dispatch about 5
 //! word tests. Memory 3,200 bytes a queue.
@@ -38,6 +41,10 @@ use std::sync::OnceLock;
 
 /// The refusal of a draw or dispatch, and the name of a skipped register read (detail: the register's byte address).
 pub const REGISTER_UNWRITTEN: &str = "register_unwritten";
+
+/// The refusal of a draw or dispatch that applies an SH register no packet has written since the queue's last ACB_RESET, followed by `:<NAME>`.
+/// The reset's effect on the SH registers has no primary source (`regvalid_console.rs`), so none of them is proven by it.
+pub const AFTER_ACB_RESET: &str = "register_unset_after_acb_reset";
 
 /// When a register is applied. `Slot(i)`, `PsIn(i)`, `GsUser(i)`, `PsUser(i)` and `CsUser(i)` are the i-th of a family whose count the
 /// draw's own registers give (see `Gates`).
@@ -94,17 +101,22 @@ pub struct Proof {
     pub ctx: [u64; CTX_WORDS],
     pub sh: [u64; SH_WORDS],
     pub uc: [u64; UC_WORDS],
+    /// The SH registers an ACB_RESET left unproven that nothing has written or lost the proof of since (one bit per register, 128 B). Meaningful only
+    /// where the `sh` bit is clear: such a register refuses by `register_unset_after_acb_reset:<NAME>` instead of `register_unwritten:<NAME>`.
+    /// Set by `Regs::clear_sh` only; every later loss of an SH proof bit (`unset`, `unset_run`, `unset_all`, a pair table's unproven write) clears it,
+    /// so a register unproven for another reason keeps the plain name.
+    pub sh_reset: [u64; SH_WORDS],
 }
 
 impl Proof {
     /// No register written.
     pub const fn none() -> Proof {
-        Proof { ctx: [0; CTX_WORDS], sh: [0; SH_WORDS], uc: [0; UC_WORDS] }
+        Proof { ctx: [0; CTX_WORDS], sh: [0; SH_WORDS], uc: [0; UC_WORDS], sh_reset: [0; SH_WORDS] }
     }
 
     /// Every register proven (a saved frame's state; a test's).
     pub const fn all() -> Proof {
-        Proof { ctx: [!0; CTX_WORDS], sh: [!0; SH_WORDS], uc: [!0; UC_WORDS] }
+        Proof { ctx: [!0; CTX_WORDS], sh: [!0; SH_WORDS], uc: [!0; UC_WORDS], sh_reset: [0; SH_WORDS] }
     }
 
     #[inline]
@@ -143,6 +155,9 @@ impl Proof {
         if let Some(w) = self.words_mut(space).get_mut((index >> 6) as usize) {
             *w &= !(1 << (index & 63));
         }
+        if space == Space::Sh && let Some(w) = self.sh_reset.get_mut((index >> 6) as usize) {
+            *w &= !(1 << (index & 63));
+        }
     }
 
     /// Clears the bits of registers `first .. first + n` of `space` (the part inside the file).
@@ -152,11 +167,25 @@ impl Proof {
         for i in first..end.max(first) {
             words[(i >> 6) as usize] &= !(1 << (i & 63));
         }
+        if space == Space::Sh {
+            for i in first..end.max(first) {
+                self.sh_reset[(i >> 6) as usize] &= !(1 << (i & 63));
+            }
+        }
     }
 
     /// Clears every bit of `space`.
     pub fn unset_all(&mut self, space: Space) {
         self.words_mut(space).fill(0);
+        if space == Space::Sh {
+            self.sh_reset.fill(0);
+        }
+    }
+
+    /// SH register `index` is unproven because an ACB_RESET left it so (see `sh_reset`).
+    #[inline]
+    pub fn sh_reset_test(&self, index: u32) -> bool {
+        !self.test(Space::Sh, index) && self.sh_reset.get((index >> 6) as usize).is_some_and(|w| w >> (index & 63) & 1 != 0)
     }
 
     /// Whether registers `first .. first + n` of `space` are all written (n at most 64).
@@ -428,11 +457,39 @@ pub fn dispatch(regs: &Regs) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The refusal name of an unproven register `e` of `space`: `register_unset_after_acb_reset:<NAME>` for an SH register the queue's last ACB_RESET
+/// left unproven and nothing has written since (`Proof::sh_reset`), else the entry's own `register_unwritten:<NAME>`.
+fn missing_name(space: Space, e: &Ent, bits: &Proof) -> &'static str {
+    if space == Space::Sh && bits.sh_reset_test(index_of(space, e.addr)) { after_reset_name(e.name) } else { e.name }
+}
+
+/// `register_unset_after_acb_reset:<NAME>` for an entry named `register_unwritten:<NAME>` (built once, leaked: a few hundred short strings;
+/// only the refusal path asks).
+fn after_reset_name(name: &'static str) -> &'static str {
+    static M: OnceLock<std::collections::HashMap<&'static str, &'static str>> = OnceLock::new();
+    let m = M.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        for e in DRAW_SH.iter().chain(CS_SH) {
+            let tail = e.name.strip_prefix("register_unwritten:").unwrap_or(e.name);
+            m.entry(e.name).or_insert_with(|| &*Box::leak(format!("{AFTER_ACB_RESET}:{tail}").into_boxed_str()));
+        }
+        m
+    });
+    m.get(name).copied().unwrap_or(AFTER_ACB_RESET)
+}
+
 /// The first applied register of `list` under `g` whose bit in `bits` is clear.
 fn first_missing(space: Space, list: &'static [Ent], bits: &Proof, g: &Gates, always_only: bool) -> Option<&'static str> {
     list.iter()
         .find(|e| (!always_only || e.gate == Gate::Always) && g.applies(e) && !bits.test(space, index_of(space, e.addr)))
-        .map(|e| e.name)
+        .map(|e| missing_name(space, e, bits))
+}
+
+/// Every applied compute register of a dispatch whose bit is clear, by refusal name (the counting scan's view; the gate itself stops at the first).
+#[cfg(test)]
+pub fn dispatch_missing(regs: &Regs) -> Vec<&'static str> {
+    let g = Gates::of_dispatch(regs);
+    CS_SH.iter().filter(|e| g.applies(e) && !regs.proof.test(Space::Sh, index_of(Space::Sh, e.addr))).map(|e| missing_name(Space::Sh, e, &regs.proof)).collect()
 }
 
 #[cold]

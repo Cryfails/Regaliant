@@ -852,6 +852,23 @@ impl Entry {
 /// The canonical record of one variant of a pair: the stages' specs of the game files, made canonical as a draw's are
 /// (`tool::canonical_program`), then translated for the hashes, write bits and layout the record carries. `Err`: the
 /// refusal's name; `Ok((record, Some(name)))` is a record the translation refuses by name (`relayout`).
+/// The input words (`Spec::ps_words`) of a pixel stage of the game's own shader file: the draw's rule (`stagedecode::ps_words_of`) over the
+/// registers the shader object itself carries (SPI_BARYC_CNTL, and the raw SPI_PS_INPUT_CNTL_n of its interpolants; an absent pair is the
+/// register's reset value, `store_id::recorded_baryc`), so the whole-game key equals the key of a draw whose registers hold the same
+/// words, the default words included (a stage with none keeps its key). A wrapped channel on a device without per-vertex values is refused
+/// by name, as the draw refuses it. Cost: a few shifts per program, in the offline build; nothing per frame.
+pub(crate) fn file_ps_words(
+    device: &crate::gpu::native_frame::stagedecode::DeviceFacts, header: &[u8], input_addr: u32,
+) -> Result<rdna::translate::PsWords, &'static str> {
+    let baryc = super::super::store_id::recorded_baryc(header).map_err(|()| super::tool::PIXEL_INPUT_DIFFERS)?;
+    let controls = super::super::store_id::recorded_ps_input_words(header);
+    let words = crate::gpu::native_frame::stagedecode::ps_words_of(baryc, input_addr, &controls);
+    if !words.cyl_wrap.is_empty() && !device.barycentric {
+        return Err(rdna::translate::CYL_WRAP_UNOFFERED);
+    }
+    Ok(words)
+}
+
 pub(super) fn build_program(
     device: &crate::gpu::native_frame::stagedecode::DeviceFacts, push_fits: super::fromsave::PushFits, vs: &Entry, form: Option<u8>,
     vs_resources: &[ResSpec], ps: Option<(&Entry, &MrtClasses, &[ResSpec])>,
@@ -877,6 +894,7 @@ pub(super) fn build_program(
             spec.float_mode = Some(entry.stage.view.float_mode);
             spec.vgprs = Some(rdna::vgprs::Allocation::of_field(u32::from(entry.stage.view.vgprs), spec.wave64));
             spec.resources = resources.to_vec();
+            spec.ps_words = file_ps_words(device, &entry.stage.view.header, px.input_addr)?;
             Some((record(&entry.stage, &spec), entry.stage.clone()))
         }
         None => None,

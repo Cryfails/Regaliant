@@ -307,7 +307,7 @@ fn cp_forms_write_data_hands_the_spine_the_word_list_and_the_label_of_each_form(
         let e = q.closed.back().and_then(|b| b.effects.last()).unwrap_or_else(|| panic!("{what}: no effect"));
         let want_words: Vec<(u64, u32)> = words.iter().map(|&(off, v)| (at + off, v)).collect();
         let want_label = label.map(|(v, wide)| (at, v, wide));
-        assert_eq!(e, &Effect::Words { words: want_words, label: want_label, gpu: false }, "{what}");
+        assert_eq!(e, &Effect::Words { words: want_words, label: want_label, gpu: false, note: want_label.is_none() }, "{what}");
         drop(q);
         assert_eq!(rig.host.get(at), 0, "{what}: nothing is written before the batch completes");
     }

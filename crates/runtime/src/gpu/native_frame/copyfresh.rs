@@ -45,6 +45,9 @@ use std::sync::{Mutex, OnceLock};
 
 mod mapchange;
 pub use mapchange::Pruned;
+#[path = "copyfresh_label.rs"]
+mod label;
+pub use label::MISSES_MAX;
 
 /// The named refusal: the copy's ranges have no event source that proves a rewrite would be seen.
 pub const UNPROVEN: &str = "live_copy_freshness_unproven";
@@ -152,6 +155,9 @@ struct Copy {
     ranges: Box<[(u64, u64)]>,
     stamp: u64,
     basis: Basis,
+    /// A label-class write the table skipped (no held copy covered it then) may have touched it between its stamp and its
+    /// registration (`label.rs`): it is stale from the start.
+    gap: bool,
 }
 
 #[derive(Default)]
@@ -190,6 +196,8 @@ struct Inner {
     n: Counts,
     /// The holders of copies and what the prune has removed (`mapchange`).
     prune: mapchange::Prune,
+    /// The granules held copies cover and the label writes that missed them (`label.rs`).
+    holds: label::Holds,
 }
 
 /// The table of copies and the events that invalidate them.
@@ -275,7 +283,7 @@ impl Freshness {
     }
 
     pub fn with_limit(limit: usize) -> Self {
-        Freshness { inner: Mutex::new(Inner { wired: 0, seq: 0, floor: 0, map: BTreeMap::new(), limit: limit.max(1), log: VecDeque::new(), log_floor: 0, copies: HashMap::new(), next_id: 1, n: Counts::default(), prune: Default::default() }), latest: AtomicU64::new(0) }
+        Freshness { inner: Mutex::new(Inner { wired: 0, seq: 0, floor: 0, map: BTreeMap::new(), limit: limit.max(1), log: VecDeque::new(), log_floor: 0, copies: HashMap::new(), next_id: 1, n: Counts::default(), prune: Default::default(), holds: label::Holds::default() }), latest: AtomicU64::new(0) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -303,6 +311,11 @@ impl Freshness {
             return;
         }
         let mut g = self.lock();
+        self.event_locked(&mut g, base, len, event);
+    }
+
+    /// The event itself, with the lock held (`invalidate`, and a label write that hit a held copy).
+    fn event_locked(&self, g: &mut Inner, base: u64, len: u64, event: Event) {
         g.seq += 1;
         let seq = g.seq;
         g.n.events += 1;
@@ -359,18 +372,17 @@ impl Freshness {
     }
 
     /// Records a copy made of `ranges` after `stamp` was taken.
+    /// The copy is held: label-class CPU writes over it are events too (`hold` says at once whether one already missed it).
     pub fn insert_copy(&self, ranges: &[(u64, u64)], stamp: u64, basis: Basis) -> CopyId {
-        let mut g = self.lock();
-        let id = g.next_id;
-        g.next_id += 1;
-        g.n.copies_made += 1;
-        g.copies.insert(id, Copy { ranges: ranges.iter().copied().filter(|r| r.1 > 0).collect(), stamp, basis });
-        CopyId(id)
+        self.hold(ranges, stamp, basis).0
     }
 
     /// Forgets a copy (it was freed or replaced).
     pub fn release(&self, id: CopyId) {
-        self.lock().copies.remove(&id.0);
+        let mut g = self.lock();
+        if let Some(c) = g.copies.remove(&id.0) {
+            g.holds.remove(&c.ranges);
+        }
     }
 
     pub fn held(&self) -> usize {
@@ -385,7 +397,13 @@ impl Freshness {
             g.n.lookups += 1;
             return Verdict::Rebuild(Cause::NoCopy);
         };
-        let (ranges, stamp, basis) = (c.ranges.clone(), c.stamp, c.basis);
+        let (ranges, stamp, basis, gap) = (c.ranges.clone(), c.stamp, c.basis, c.gap);
+        if gap {
+            // A label write the table skipped may have touched it before it was held: the safe side (never fresh).
+            g.n.lookups += 1;
+            g.n.rebuilt_event += 1;
+            return Verdict::Rebuild(Cause::Event);
+        }
         g.verdict(&ranges, stamp, basis, still_read_only)
     }
 
@@ -399,7 +417,7 @@ impl Freshness {
         let g = self.lock();
         let n = &g.n;
         format!(
-            "copy_fresh_events={} copy_fresh_port_writes={} copy_fresh_protection_changes={} copy_fresh_stream_chunks={} copy_fresh_inserts={} copy_fresh_lookups={} copy_fresh_reused={} copy_fresh_rebuilt_event={} copy_fresh_rebuilt_dropped={} copy_fresh_rebuilt_protection={} {UNPROVEN}={} copy_fresh_drops={} copy_fresh_copies_made={} copy_fresh_copies_held={} copy_fresh_intervals={} {}",
+            "copy_fresh_events={} copy_fresh_port_writes={} copy_fresh_protection_changes={} copy_fresh_stream_chunks={} copy_fresh_inserts={} copy_fresh_lookups={} copy_fresh_reused={} copy_fresh_rebuilt_event={} copy_fresh_rebuilt_dropped={} copy_fresh_rebuilt_protection={} {UNPROVEN}={} copy_fresh_drops={} copy_fresh_copies_made={} copy_fresh_copies_held={} copy_fresh_intervals={} {} copy_fresh_label_hits={} copy_fresh_label_skipped={}",
             n.events,
             n.port_writes,
             n.protection_changes,
@@ -415,7 +433,9 @@ impl Freshness {
             n.copies_made,
             g.copies.len(),
             g.map.len(),
-            g.prune.row()
+            g.prune.row(),
+            g.holds.hits,
+            g.holds.skipped
         )
     }
 

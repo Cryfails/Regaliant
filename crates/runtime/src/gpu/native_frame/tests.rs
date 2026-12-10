@@ -233,8 +233,9 @@ fn native_frame_every_opcode_class_is_counted() {
     assert_eq!(c.flips, 1);
     assert_eq!(rig.host.flips.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(c.packets, stream_packets(&stream));
-    // The private multi-instanced draw, which no consumer draws (`draw_multi_instanced_unmodelled`), and the one GPU clock stamp (`gpu_clock_unit_unproven`).
-    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_unmodelled".to_string(), 1), ("gpu_clock_unit_unproven".to_string(), 1)]);
+    // The private multi-instanced draw, which no consumer draws (`draw_multi_instanced_unmodelled`), and the one GPU clock stamp, which no device
+    // stream measures in this rig (`gpu_stamp_not_measured`, not written).
+    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_unmodelled".to_string(), 1), ("gpu_stamp_not_measured".to_string(), 1)]);
     // Effects: the registers, the labels, the copy and the fill.
     assert_eq!(rig.reader.reg(Space::Ctx, 0x10), 0xAAAA);
     assert_eq!(rig.reader.reg(Space::Ctx, 0x11), 0xBBBB);
@@ -243,7 +244,7 @@ fn native_frame_every_opcode_class_is_counted() {
     assert_eq!(rig.reader.reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE), 1);
     assert_eq!(rig.host.get(label), 7);
     assert_eq!(rig.host.get(label + 8), 9);
-    assert_ne!(rig.host.rd64(label + 16), 0, "the timestamp is the clock");
+    assert_eq!(rig.host.rd64(label + 16), 0, "no device stream measures the timestamp in this rig: no made-up clock is written");
     assert_eq!(rig.host.get(dst), 1);
     assert_eq!(rig.host.get(dst + 0x100 + 12), 4);
     assert_eq!(rig.host.get(dst + 0x200), 0xAB);
@@ -1716,9 +1717,12 @@ fn r12_copy_data_selectors_and_hints() {
             // src is a register address: outside the windows here.
             assert_eq!(named_skips(&rig), vec![("reg_beyond_file:3".to_string(), 1)]);
             assert_eq!(rig.host.get(dst), 0);
+        } else if s == 9 {
+            // Source 9 (the GPU clock count) is a device timestamp: no device stream measures it in this rig, named and not written.
+            assert_eq!(named_skips(&rig), vec![("gpu_stamp_not_measured".to_string(), 1)], "src {s}");
+            assert_eq!(rig.host.get(dst), 0, "src {s}");
         } else if ok {
-            // Source 9 (the GPU clock count) is written and named for its unit; the others name nothing.
-            assert_eq!(named_skips(&rig), if s == 9 { vec![("gpu_clock_unit_unproven".to_string(), 1)] } else { vec![] }, "src {s}");
+            assert_eq!(named_skips(&rig), vec![], "src {s}");
             assert_ne!(rig.host.get(dst), 0, "src {s}");
         } else {
             assert_eq!(named_skips(&rig), vec![(format!("copy_data_src_{s}"), 1)], "src {s}");
@@ -1825,17 +1829,18 @@ fn r12_release_mem_selectors() {
     for data_sel in 0u32..8 {
         let rig = run(data_sel, 0, 1);
         let wrote = rig.host.rd64(at) != 0;
-        assert_eq!(wrote, matches!(data_sel, 1..=3), "data_sel {data_sel}");
+        // data_sel 3 is a device timestamp: no device stream measures it in this rig, named and not written.
+        assert_eq!(wrote, matches!(data_sel, 1..=2), "data_sel {data_sel}");
         match data_sel {
-            3 => assert_eq!(named_skips(&rig), vec![("gpu_clock_unit_unproven".to_string(), 1)]),
+            3 => assert_eq!(named_skips(&rig), vec![("gpu_stamp_not_measured".to_string(), 1)]),
             4 => assert_eq!(named_skips(&rig), vec![("release_mem_system_clock_unproven".to_string(), 1)]),
             5..=7 => assert_eq!(named_skips(&rig), vec![("release_mem_gds_data".to_string(), 1)], "data_sel {data_sel}"),
             _ => assert!(rig.reader.skips.is_empty()),
         }
     }
-    // The clock written for data_sel 3 is the host's one counter.
+    // No made-up clock: data_sel 3 with dst_sel 0 writes nothing here either.
     let rig = run(3, 0, 0);
-    assert_eq!(rig.host.rd64(at), 1);
+    assert_eq!(rig.host.rd64(at), 0);
     for int_sel in 0u32..8 {
         let rig = run(1, int_sel, 0);
         let sent = rig.host.eops.load(std::sync::atomic::Ordering::Relaxed);

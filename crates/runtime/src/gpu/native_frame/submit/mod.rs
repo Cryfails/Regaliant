@@ -34,6 +34,8 @@ mod tests;
 #[cfg(test)]
 mod pending_tests;
 #[cfg(test)]
+mod wide_wait_tests;
+#[cfg(test)]
 mod shutdown_tests;
 
 use super::effects::{Host, compare};

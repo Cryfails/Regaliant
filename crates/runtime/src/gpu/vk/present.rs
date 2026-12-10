@@ -1424,7 +1424,7 @@ unsafe fn output_image(p: &mut Presenter, sw: u32, sh: u32) -> Result<(vk::Image
         }
         let fences = p.fences.clone();
         let r = p.output.as_mut().unwrap().ensure(rw, rh, || {
-            c.device.wait_for_fences(&fences, true, u64::MAX).ok();
+            c.device.wait_for_fences(&fences, true, u64::MAX).map_err(vk_lost("vkWaitForFences")).ok();
         });
         if r.is_err() {
             p.output_failed = true;

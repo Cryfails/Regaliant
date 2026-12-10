@@ -373,6 +373,32 @@ fn hostlife_audit_covers_the_frame_path_calls_by_name() {
 }
 
 #[test]
+fn hostlife_audit_output_pass_start_up_and_image_calls_report() {
+    // The live present's output pass (`gpu/vk/output.rs`) makes its layouts, pool, set, image and view with Vulkan result calls whose
+    // error can be VK_ERROR_DEVICE_LOST (Vulkan spec, Return Codes: "VK_ERROR_DEVICE_LOST The logical or physical device has been
+    // lost."): each is a site of the audit and reports, and the present's wait for the frames in flight before a size change does too.
+    let sites = all_sites();
+    for call in ["create_descriptor_set_layout", "create_pipeline_layout", "create_descriptor_pool", "allocate_descriptor_sets", "create_image", "create_image_view"] {
+        let of: Vec<&Site> = sites.iter().filter(|s| s.call == call && s.file == "gpu/vk/output.rs").collect();
+        assert!(!of.is_empty(), "the audit never saw {call} in the output pass");
+        assert!(of.iter().all(|s| s.reported && s.form == Form::Method), "{call} in the output pass does not report: {of:?}");
+    }
+    let waits: Vec<&Site> = sites.iter().filter(|s| s.call == "wait_for_fences" && s.file == "gpu/vk/present.rs").collect();
+    assert!(!waits.is_empty() && waits.iter().all(|s| s.reported), "a fence wait of the present does not report: {waits:?}");
+    // The same calls bare are flagged and routed are accepted (the must-change-nothing case: the error value is the call's own).
+    let bare = sites_of("x.rs", &code_of("fn f() {
+    d.create_image_view(&i, None).map_err(|e| e.to_string())?;
+}
+"));
+    let routed = sites_of("x.rs", &code_of("fn f() {
+    d.create_image_view(&i, None).map_err(vk_lost(\"vkCreateImageView\")).map_err(|e| e.to_string())?;
+}
+"));
+    assert_eq!((bare.len(), bare[0].reported), (1, false), "{bare:?}");
+    assert_eq!((routed.len(), routed[0].reported), (1, true), "{routed:?}");
+}
+
+#[test]
 fn hostlife_audit_raw_host_pointer_query_of_the_live_window_host_reports() {
     // The raw `vkGetMemoryHostPointerPropertiesEXT` call of the live-window host seam (`winhost.rs`, `import_heaps`) is a site of the
     // audit and reports; a copy of it without `lost_code(` in front is flagged (the same text, once routed, once not).

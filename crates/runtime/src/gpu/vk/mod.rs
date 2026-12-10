@@ -3,6 +3,7 @@
 pub mod defer;
 pub mod framewatch;
 pub mod import_type;
+pub mod output;
 pub mod pbin;
 pub mod present;
 pub mod sharpen;
@@ -404,6 +405,11 @@ pub fn border_color_swizzle() -> bool {
 
 /// Whether `borderColorSwizzleFromImage` is enabled too (a sampler needs no mapping: the implementation reads the view's).
 pub fn border_color_swizzle_from_image() -> bool {
+    // (Tests only: a made-up device report of the calling thread, so no test depends on which device another test opened.)
+    #[cfg(test)]
+    if let Some(report) = crate::mem::test_state::device_report::border_from_image() {
+        return report;
+    }
     BORDER_COLOR_SWIZZLE_FROM_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
 }
 

@@ -247,7 +247,7 @@ pub fn graphics_items() -> Vec<Item> {
         Item {
             id: s("HdrOutput"),
             label: s("HDR"),
-            tooltip: s("HDR when Windows' HDR is on. Display Adjustment sets its brightness."),
+            tooltip: s("Automatic: HDR when Windows' HDR is on for this monitor and the display offers it. Off: SDR. Display Adjustment sets its brightness."),
             kind: ItemKind::Choice(vec![s("Automatic"), s("Off")], 0),
         },
         Item {
@@ -483,10 +483,17 @@ pub fn aa_list() -> &'static [(u32, &'static str)] {
     })
 }
 
-/// HDR output allowed (the PC tab's HDR: Automatic): the title is told the output is HDR while
-/// Windows' HDR is on for the window's monitor.
+/// HDR output allowed (the PC tab's HDR, Graphics & Display, `Setting_PC_HdrOutput`: Automatic is 0 and the default, Off is 1): with
+/// Automatic the title is told the output is HDR while Windows' HDR is on for the window's monitor and the device offers the HDR10
+/// swapchain colour space (`hle::libs::videoout::range`); with Off it is told SDR.
 pub fn hdr_allowed() -> bool {
-    store::value("Setting_PC_HdrOutput").unwrap_or(0) == 0
+    hdr_allowed_for(store::value("Setting_PC_HdrOutput"))
+}
+
+/// The HDR setting's stored value as the answer: Automatic (0) allows, and so does a setting not stored yet (Automatic is the default);
+/// Off (1) and any other value do not.
+pub fn hdr_allowed_for(stored: Option<u32>) -> bool {
+    stored.unwrap_or(0) == 0
 }
 
 /// The menu and HUD size factor (the PC tab's Menu & HUD Size; 1.0: the original's).
@@ -1490,4 +1497,29 @@ fn text(orig: &[u8]) -> Vec<u8> {
         out.extend_from_slice(format!("{k}:{:X}={v}\n", cgpr::fnv1a(k.as_bytes())).as_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+
+    #[test]
+    fn the_hdr_setting_is_automatic_by_default_and_off_reports_sdr() {
+        let item = graphics_items().into_iter().find(|i| i.id == "HdrOutput").expect("the PC tab's HDR item");
+        match &item.kind {
+            ItemKind::Choice(options, default) => {
+                assert_eq!(options, &["Automatic".to_string(), "Off".to_string()]);
+                assert_eq!(*default, 0, "Automatic is the default");
+            }
+            _ => panic!("HDR is a choice"),
+        }
+        assert_eq!(item.def().default, 0);
+        assert_eq!(item.key(), "Setting_PC_HdrOutput");
+        assert!(item.tooltip.contains("Automatic") && !item.tooltip.contains("the default"), "the tooltip does not call Off the default");
+        // Not stored yet: Automatic. Stored Automatic asks, stored Off does not (and nothing else asks).
+        assert!(hdr_allowed_for(None));
+        assert!(hdr_allowed_for(Some(0)));
+        assert!(!hdr_allowed_for(Some(1)));
+        assert!(!hdr_allowed_for(Some(2)));
+    }
 }

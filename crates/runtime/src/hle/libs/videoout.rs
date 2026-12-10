@@ -26,10 +26,8 @@ const ERR_RESOURCE_BUSY: i32 = 0x8029_0009u32 as i32;
 const ERR_INVALID_HANDLE: i32 = 0x8029_000Bu32 as i32;
 pub const ERR_FLIP_QUEUE_FULL: i32 = 0x8029_0012u32 as i32;
 
-/// Output reported to the title: 1080p SDR at 59.94 Hz (resolution 1 = 1080p,
-/// 2 = 2160p; dynamic range 1 = SDR). A lower output keeps GPU emulation cost
-/// down during bring-up; it is a choice of this port, not a console default.
-const OUTPUT_RESOLUTION: u32 = 1;
+// (The output status codes follow the PC output: `range::output_codes`. 1080p at 59.94 Hz, the PC tab's lower output, is the default
+// where no window or display mode is known; it keeps GPU emulation cost down and is a choice of this port.)
 /// The vblank rate while the frame rate is uncapped (`tune uncapped`, the PC tab's Frame Rate
 /// Limit): well above what the title renders at, so a frame is shown as soon as it is done.
 /// Only with `tune uncapped_hz` 0 (on the display's grid); otherwise that switch's rate (1000) on the
@@ -42,7 +40,6 @@ mod range;
 mod tests;
 
 pub use range::dynamic_range;
-const REFRESH_59_94HZ: u64 = 3;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BufferAttr {

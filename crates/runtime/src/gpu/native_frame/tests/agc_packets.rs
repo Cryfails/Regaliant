@@ -157,14 +157,19 @@ fn r12_dma_data_saic_and_daic_bits_every_combination() {
         assert_eq!(dst_words(&rig), [lo(src), 0, 0, 0, 0], "fill daic saic {saic}");
         assert!(rig.reader.skips.is_empty());
     }
-    // A register source (sas) with the register file's value: a fill of every dword, with daic the one dword (the named GDS/register-source skip is the
-    // same in both).
+    // A register source (sas) with the register file's value and no increment (`saic` 1): a fill of every dword, with daic the one dword (the named
+    // GDS/register-source skip is the same in both). With `saic` 0 (increment) and several dwords no source gives the register address step: named
+    // (`dma_data_src_register_increment_unmodelled`), nothing written; the one rule is `effects_dma::refuse_form`, shared by every path.
     for daic in [false, true] {
         let mut rig = Rig::new();
         let reg_addr = 0x30000 + 4 * 0xC1;
-        rig.run(&cat(&[pkt(op::SET_UCONFIG_REG, &[0xC1, 9]), pkt(op::DMA_DATA, &[0, reg_addr, 0, lo(dst), hi(dst), 16 | 1 << 26 | ((daic as u32) << 29)])]));
+        rig.run(&cat(&[pkt(op::SET_UCONFIG_REG, &[0xC1, 9]), pkt(op::DMA_DATA, &[0, reg_addr, 0, lo(dst), hi(dst), 16 | 1 << 26 | 1 << 28 | ((daic as u32) << 29)])]));
         assert_eq!(dst_words(&rig), if daic { [9, 0, 0, 0, 0] } else { [9, 9, 9, 9, 0] }, "register source daic {daic}");
         assert_eq!(named_skips(&rig), vec![(name::DMA_DATA_SRC_REGISTER_OR_GDS.to_string(), 1)]);
+        let mut rig = Rig::new();
+        rig.run(&cat(&[pkt(op::SET_UCONFIG_REG, &[0xC1, 9]), pkt(op::DMA_DATA, &[0, reg_addr, 0, lo(dst), hi(dst), 16 | 1 << 26 | ((daic as u32) << 29)])]));
+        assert_eq!(dst_words(&rig), [0; 5], "register source with increment daic {daic}");
+        assert_eq!(named_skips(&rig), vec![("dma_data_src_register_increment_unmodelled".to_string(), 1)]);
     }
 }
 
@@ -407,9 +412,11 @@ fn fuagcbranch_write_data_every_dst_sel_value_is_carried_out_or_named() {
 
 /// DMA_DATA `src_sel` (dword 1 bits 30:29, PAL `ME_DMA_DATA_src_sel_enum`: 0 src_addr_using_sas, 1 gds, 2 data, 3 src_addr_using_l2) with `sas` (dword 6
 /// bit 26: 0 memory, 1 register), and `dst_sel` (bits 21:20, `ME_DMA_DATA_dst_sel_enum`: 0 dst_addr_using_das, 1 gds, 2 dst_nowhere, 3 dst_addr_using_l2)
-/// with `das` (bit 27). Carried out: src_sel 0 (memory or, with sas, the register file), 2 and 3 (memory); dst_sel 0 and 3 (memory), 2 (nowhere).
-/// Named: gds (src_sel 1, dst_sel 1) and a register destination (das); `sas` with src_sel 1 or 3 is a combination no source defines and is named
-/// `dma_data_src_sel_sas_unmodelled:<src_sel>`, with nothing written (it used to write the register file's value).
+/// with `das` (bit 27). Carried out: src_sel 0 (memory or, with sas, the register file: `saic` 1 or one dword), 2 and 3 (memory); dst_sel 0 and 3
+/// (memory), 2 (nowhere). Named: gds (src_sel 1, dst_sel 1) and a register destination (das); `sas` with src_sel 1 or 3 is a combination no source
+/// defines and is named `dma_data_src_sel_sas_unmodelled:<src_sel>`, with nothing written (it used to write the register file's value); `sas` with
+/// src_sel 2 (data) is named `dma_data_sas_with_src_sel_data`; a register source over several dwords with `saic` 0 (increment) is named
+/// `dma_data_src_register_increment_unmodelled`. One rule for every path (`effects_dma::refuse_form`).
 #[test]
 fn fuagcbranch_dma_data_every_src_sel_and_dst_sel_value_is_carried_out_or_named() {
     let (src, dst) = (BASE + 0x9_0000, BASE + 0x9_1000);
@@ -437,12 +444,19 @@ fn fuagcbranch_dma_data_every_src_sel_and_dst_sel_value_is_carried_out_or_named(
                     assert!(rig.reader.skips.is_empty(), "{ctx}: {:?}", rig.reader.skips);
                 }
                 (0, true) => {
-                    assert_eq!(words(&rig), [9; 4], "{ctx}: the register file's value");
-                    assert_eq!(named_skips(&rig), vec![gds_or_register.clone()], "{ctx}");
+                    // 16 bytes with `saic` 0 (`saic__me_dma_data__increment`): the registers after the first would be read and no source
+                    // gives the register address step, so the one rule (`effects_dma::refuse_form`, the same for every path) names it.
+                    assert_eq!(words(&rig), [0; 4], "{ctx}: increment over several registers is not carried out");
+                    assert_eq!(named_skips(&rig), vec![("dma_data_src_register_increment_unmodelled".to_string(), 1)], "{ctx}");
                 }
-                (2, _) => {
+                (2, false) => {
                     assert_eq!(words(&rig), [0xAB; 4], "{ctx}: the immediate fill");
                     assert!(rig.reader.skips.is_empty(), "{ctx}: {:?}", rig.reader.skips);
+                }
+                (2, true) => {
+                    // PAL ties `sas` to src_addr_using_sas only; no source says what it does with `data`: named, nothing written.
+                    assert_eq!(words(&rig), [0; 4], "{ctx}: nothing written");
+                    assert_eq!(named_skips(&rig), vec![("dma_data_sas_with_src_sel_data".to_string(), 1)], "{ctx}");
                 }
                 (1, false) => {
                     assert_eq!(words(&rig), [0; 4], "{ctx}: gds has no value");
@@ -455,6 +469,32 @@ fn fuagcbranch_dma_data_every_src_sel_and_dst_sel_value_is_carried_out_or_named(
                 _ => unreachable!(),
             }
         }
+    }
+    // The register source the one rule carries out (src_sel 0, sas 1): `saic` 1 (no increment) fills the range with the register file's value, and one
+    // dword needs no increment; `daic` 1 writes the one dword. The register is read from the file at this packet (9 after the SET_UCONFIG_REG).
+    let run_reg = |bytes: u32, saic: bool, daic: bool| {
+        let mut rig = Rig::new();
+        let c6 = bytes | 1 << 26 | ((saic as u32) << 28) | ((daic as u32) << 29);
+        rig.run(&cat(&[pkt(op::SET_UCONFIG_REG, &[0xC1, 9]), pkt(op::DMA_DATA, &[0, reg_addr, 0, lo(dst), hi(dst), c6])]));
+        rig
+    };
+    for (bytes, saic, daic, want) in [
+        (16u32, true, false, [9u32, 9, 9, 9]),
+        (16, true, true, [9, 0, 0, 0]),
+        (4, false, false, [9, 0, 0, 0]),
+        (4, false, true, [9, 0, 0, 0]),
+        (4, true, false, [9, 0, 0, 0]),
+    ] {
+        let rig = run_reg(bytes, saic, daic);
+        let ctx = format!("register source bytes {bytes} saic {saic} daic {daic}");
+        assert_eq!(words(&rig), want, "{ctx}");
+        assert_eq!(named_skips(&rig), vec![gds_or_register.clone()], "{ctx}");
+    }
+    for (bytes, saic, daic) in [(16u32, false, false), (16, false, true), (8, false, false)] {
+        let rig = run_reg(bytes, saic, daic);
+        let ctx = format!("register source bytes {bytes} saic {saic} daic {daic}");
+        assert_eq!(words(&rig), [0; 4], "{ctx}: refused");
+        assert_eq!(named_skips(&rig), vec![("dma_data_src_register_increment_unmodelled".to_string(), 1)], "{ctx}");
     }
     for dst_sel in 0u32..4 {
         for das in [false, true] {

@@ -601,9 +601,15 @@ fn copy_data(src: u32, dst: u32, wide: bool, src_v: u64, dst_a: u64) -> Vec<u32>
     pkt(op::COPY_DATA, &[src | (dst << 8) | ((wide as u32) << 16), lo(src_v), hi(src_v), lo(dst_a), hi(dst_a)])
 }
 
-/// RELEASE_MEM: the data select (1 a 32-bit label, 2 a 64-bit label, 3 and 4 the GPU clock) with no interrupt.
+/// RELEASE_MEM: the data select (1 a 32-bit label, 2 a 64-bit label, 3 the GPU clock, 4 the system clock: no write) with no interrupt, event_index
+/// 5 `end_of_pipe` (PAL `PM4_ME_RELEASE_MEM` ordinal2 bits 11:8; the reader carries out only 5 and 6).
 fn release_mem(data_sel: u32, a: u64, data: u64) -> Vec<u32> {
-    pkt(op::RELEASE_MEM, &[0, data_sel << 29, lo(a), hi(a), lo(data), hi(data), 0])
+    release_mem_at(5, data_sel, a, data)
+}
+
+/// RELEASE_MEM with a given event_index (ordinal2 bits 11:8).
+fn release_mem_at(event_index: u32, data_sel: u32, a: u64, data: u64) -> Vec<u32> {
+    pkt(op::RELEASE_MEM, &[event_index << 8, data_sel << 29, lo(a), hi(a), lo(data), hi(data), 0])
 }
 
 /// Every label form a CP effect writes on the CPU with no spine: the packet, and the guest bytes it writes.
@@ -618,10 +624,12 @@ fn label_forms() -> Vec<(&'static str, Vec<u32>, (u64, u64))> {
         ("dma_data copy by dword, constant destination", dma(0, SRC, d, 16 | DAIC), (d, 4)),
         ("dma_data copy, constant source and destination", dma(0, SRC, d, 16 | SAIC | DAIC), (d, 4)),
         ("dma_data fill, constant destination", dma(FILL, 0xAB, d, 64 | DAIC), (d, 4)),
-        ("dma_data register source, constant destination", dma(1 << 29, 0, d, 16 | DAIC), (d, 4)),
+        // A register source (PAL `src_addr_using_sas` 0 with `sas` 1: the source address is a register): its register file value is written; the
+        // register is one of the file's windows.
+        ("dma_data register source, constant destination", dma(0, REG_SRC, d, 16 | DAIC | SAS), (d, 4)),
     ];
     // COPY_DATA of every source the executor runs (register 0, memory 1 and 2, immediate 5, the clock 9), 32 and 64 bits, to memory 1, 2, 5.
-    for (name, src, src_v) in [("register", 0u32, 0x1234u64), ("memory 1", 1, SRC), ("memory 2", 2, SRC), ("immediate", 5, 0x77), ("clock", 9, 0)] {
+    for (name, src, src_v) in [("register", 0u32, REG_SRC), ("memory 1", 1, SRC), ("memory 2", 2, SRC), ("immediate", 5, 0x77), ("clock", 9, 0)] {
         for (wide, bytes) in [(false, 4u64), (true, 8)] {
             for dst in [1u32, 2, 5] {
                 let n: &'static str = Box::leak(format!("copy_data {name} -> destination {dst}, {} bits", bytes * 8).into_boxed_str());
@@ -629,13 +637,16 @@ fn label_forms() -> Vec<(&'static str, Vec<u32>, (u64, u64))> {
             }
         }
     }
-    // RELEASE_MEM: the 32-bit label, the 64-bit label, and the GPU clock written as data selects 3 and 4.
-    for (sel, bytes) in [(1u32, 4u64), (2, 8), (3, 8), (4, 8)] {
+    // RELEASE_MEM: the 32-bit label, the 64-bit label, and the GPU clock (data select 3; select 4, the system clock, writes nothing).
+    for (sel, bytes) in [(1u32, 4u64), (2, 8), (3, 8)] {
         let n: &'static str = Box::leak(format!("release_mem data select {sel}").into_boxed_str());
         v.push((n, release_mem(sel, d, 0xCAFE_F00D), (d, bytes)));
     }
     v
 }
+
+/// A register address inside the context window of the register file (a COPY_DATA register source or a DMA_DATA register source).
+const REG_SRC: u64 = 0x28000;
 
 /// A held copy over the page `DST` is in, and one far away.
 fn held(t: &Freshness) -> (copyfresh::CopyId, copyfresh::CopyId) {
@@ -688,7 +699,6 @@ fn each_label_form_a_queue_writes_is_an_event_over_a_held_copy_and_none_elsewher
         ("release_mem 32-bit label", release_mem(1, DST, 5), (DST, 4)),
         ("release_mem 64-bit label", release_mem(2, DST, 5), (DST, 8)),
         ("release_mem clock, select 3", release_mem(3, DST, 0), (DST, 8)),
-        ("release_mem clock, select 4", release_mem(4, DST, 0), (DST, 8)),
     ];
     for pend in [false, true] {
         for (name, packet, (a, bytes)) in &forms {
@@ -751,6 +761,13 @@ fn a_label_form_that_writes_no_guest_memory_tells_nothing() {
     rig.run(&release_mem(5, DST, 1));
     rig.run(&release_mem(6, DST, 1));
     rig.run(&write_data(0, false, DST, &[1]));
+    // The system clock (data select 4: no source separates its value), an event_index the reader does not carry out (PAL: 5 end_of_pipe and 6
+    // shader_done are; 0 and 7 have no layout here), and a DMA_DATA GDS source (`src_sel` 1, no `sas`: no value) write nothing.
+    rig.run(&release_mem(4, DST, 1));
+    rig.run(&release_mem_at(0, 1, DST, 1));
+    rig.run(&release_mem_at(7, 2, DST, 1));
+    rig.run(&dma(1 << 29, REG_SRC, DST, 16 | DAIC));
+    rig.run(&dma(0, 0xFFFF_0000, DST, 16 | DAIC | SAS));
     assert_eq!(rig.host.calls(), vec![]);
     let mut rig = Rig::new();
     rig.host.mem.set_limits(u64::MAX, BASE + 0x1000_0000);

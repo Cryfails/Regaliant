@@ -724,6 +724,9 @@ mod tests {
     /// is not wired until the memory map calls it, so a shipped read-only copy is unproven (and says so).
     #[test]
     fn the_port_write_site_feeds_the_engine_table_with_the_probe_off() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::the_port_write_site_feeds_the_engine_table_with_the_probe_off")) {
+            return;
+        }
         let g = global();
         assert!(g.is_wired(Source::PortWrites));
         // A made-up range far from anything a real boot uses.

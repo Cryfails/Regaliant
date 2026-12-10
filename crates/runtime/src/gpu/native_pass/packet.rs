@@ -7054,6 +7054,7 @@ mod tests {
 
     #[test]
     fn lane_7b_clip_change_between_members_survives_close_and_refuses_native() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         let pool = Pool::new();
         let tag = 29;
         let encoder = 0x6000;
@@ -8264,6 +8265,7 @@ mod tests {
 
     #[test]
     fn c3_t9_retained_claims_and_old_clear_settle_on_original_window() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         use crate::gpu::native_pass::witness::{Batch as WitnessBatch, BatchDisposition};
         let pool = Arc::new(Pool::new());
         let score = Arc::new(c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native));
@@ -8335,6 +8337,7 @@ mod tests {
 
     #[test]
     fn c3_discarded_native_draw_retries_once_through_the_old_core() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         use crate::gpu::native_pass::witness::{Batch as WitnessBatch, BatchDisposition};
         let pool = Arc::new(Pool::new());
         let score = Arc::new(c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native));
@@ -8385,6 +8388,7 @@ mod tests {
 
     #[test]
     fn c3_retry_respects_receipt_cap_without_losing_the_old_draw() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         use crate::gpu::native_pass::witness::{Batch as WitnessBatch, BatchDisposition};
         let pool = Arc::new(Pool::new());
         let score = Arc::new(c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native));
@@ -8497,6 +8501,7 @@ mod tests {
 
     #[test]
     fn c3_t3_post_split_end_and_recording_incarnation_follow_the_recorder() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         let pool = Arc::new(Pool::new());
         let score = Arc::new(c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native));
         let mut pending = PendingBatch { c3: Some(score), ..Default::default() };
@@ -8970,6 +8975,7 @@ mod tests {
 
     #[test]
     fn rres_main_cp_share_uses_member_zero_and_all_matched_members() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         let pool = Arc::new(Pool::new());
         assert!(pool.w_parts(FIXTURE_EPOCH).is_none());
         pool.arm_w_parts(FIXTURE_EPOCH);
@@ -9073,6 +9079,7 @@ mod tests {
 
     #[test]
     fn packet_draw_hint_rejects_reused_identity_and_falls_back() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         let pool = Arc::new(Pool::new());
         let mut pending = PendingBatch::default();
         let at = 0x1000;
@@ -9138,6 +9145,7 @@ mod tests {
 
     #[test]
     fn worker_hash_mismatch_overrides_a_concurrent_success() {
+        let _body = crate::mem::test_state::MEM_BODY.lock();
         let pool = Arc::new(Pool::new());
         let mut pending = PendingBatch::default();
         let id = add_worker_walk(&pool, &mut pending, 211, 0x4000, 1);
@@ -9205,6 +9213,7 @@ mod tests {
 
     #[test]
     fn missing_old_comparison_preserves_readability_but_prevents_verification() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         let counts = FieldCounts::new();
         let expected = Ok(Value::Scalar(4));
         let missing = counts.compare(expected, Err(Gap::Lower), false, true);
@@ -9270,6 +9279,7 @@ mod tests {
 
     #[test]
     fn walk_requires_every_member_to_be_readable_and_verified() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         let totals = Totals::default();
         let member = |flags| MaybeUninit::new(fixture_member(1, flags));
         let good = MEMBER_CLAIMED | MEMBER_READABLE | MEMBER_VERIFIED;
@@ -9301,6 +9311,7 @@ mod tests {
 
     #[test]
     fn empty_walk_is_a_distinct_ledger_outcome() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         let pool = Pool::new();
         pool.producer(1, true, |index, state| {
             let id = pool.reserve(index, state, Walk { caller_rva: SPOT, ..Default::default() }).unwrap();
@@ -10682,6 +10693,7 @@ mod tests {
 
     #[test]
     fn np12_empty_caller_refusal() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         let pool = Pool::new();
         let memory = Memory::fixture(&|_, bytes| { bytes.fill(0); Some(()) });
         pool.producer(99, true, |producer, state| {
@@ -10789,6 +10801,7 @@ mod tests {
 
     #[test]
     fn packet_merged_frame_and_run_words_match_original_reads() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         let pool = Pool::new();
         let frame = 0x3000;
         let walk = Walk { encoder: 0x1000, cb: 0x2000, section: 0x4000, ..Default::default() };
@@ -10819,6 +10832,7 @@ mod tests {
 
     #[test]
     fn k2_and_legacy_reads_agree_on_a_complete_fixture_walk() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         let mut bytes = [0; 0x8000];
         let frame = 0x3000;
         for (at, value) in [
@@ -10932,6 +10946,7 @@ mod tests {
 
     #[test]
     fn round_11_review_old_depth_coverage_and_first_shader_gap() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         use super::super::readers::PacketHeader;
         let pool = Pool::new();
         let rva = SPOT;
@@ -11506,6 +11521,7 @@ mod tests {
 
     #[test]
     fn round_12_all_equal_walks_leave_out_only_the_read_not_compared_fields() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         assert!(read_not_compared(35, true) && read_not_compared(35, false));
         assert!(!read_not_compared(1, true) && read_not_compared(1, false));
         assert!(!(0..FIELD_NAMES.len()).any(|field| field != 1 && field != 35 && read_not_compared(field, false)));
@@ -11658,6 +11674,7 @@ mod tests {
 
     #[test]
     fn packet_match_failures_leave_next_packet_matchable() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         let pool = Pool::new();
         let copy = |at, bytes: &mut [u8]| {
             match (at, bytes.len()) {

@@ -1164,8 +1164,10 @@ mod rres_try_tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    // Serialize tests that touch IMAGES, including checks made with it unlocked.
-    static IMAGES_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    // Serialize tests that touch IMAGES, including checks made with it unlocked. (The groups are in `mem::test_state`; the
+    // engine MEM lock's body group comes with them, because `commit` and `publish_native_depth` try MEM and answer Busy
+    // while another test holds it for a body.)
+    use crate::mem::test_state;
 
     fn depth_surface_fixture() -> Surface {
         Surface {
@@ -1177,7 +1179,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_target_try_reads_only_the_current_memo() {
-        let _test = IMAGES_TESTS.lock();
+        let _test = test_state::images();
         check_target_try(|| {});
     }
 
@@ -1204,7 +1206,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_view_try_checks_generation_and_refuses_a_busy_cache() {
-        let _test = IMAGES_TESTS.lock();
+        let _test = test_state::images();
         use std::sync::atomic::Ordering::Acquire;
         let t = Tsharp::decode(&[1; 8]);
         let shared = SHARED_VIEWS.write();
@@ -1234,7 +1236,7 @@ mod rres_try_tests {
     }
 
     fn check_sampler_try(before_empty_check: impl FnOnce()) {
-        let _test = IMAGES_TESTS.lock();
+        let _test = test_state::images();
         let words = [1, 2, 3, 4];
         let images = IMAGES.lock();
         assert!(images.is_none());
@@ -1270,7 +1272,7 @@ mod rres_try_tests {
             let (finish, sampler_finished) = mpsc::channel::<()>();
             let target = scope.spawn(move || {
                 if start_target.recv().is_err() { return; }
-                if let Some(_test) = IMAGES_TESTS.try_lock() {
+                if let Some(_test) = test_state::try_images() {
                     // Exercise the target fixture with IMAGES held through the empty check.
                     check_target_try(|| {
                         attempted.send(()).unwrap();
@@ -1292,7 +1294,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_depth_growth_requires_a_current_no_growth_entry() {
-        let _test = IMAGES_TESTS.lock();
+        let _test = test_state::images();
         let surface = depth_surface_fixture();
         let old = ImageKey {
             base: surface.base, format: surface.format, width: 32, height: 64,
@@ -1347,7 +1349,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_backing_one_proven_stamp_validates() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let (mut im, key) = (images(true), depth_key(0x4000, 1));
         add(&mut im, key, 1, 2);
         let first = im.backing_incarnation(&proven(key)).unwrap();
@@ -1392,7 +1394,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_write_gen_of_reads_the_stored_generation_and_moves_nothing() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let (mut im, key) = (images(true), depth_key(0x4000, 1));
         add(&mut im, key, 1, 2);
         // A known key: the stored field, 0 before any storage binding, then the bump of a write.
@@ -1422,7 +1424,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_backing_unknown_views_and_unchecked_planes_refuse_by_name() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let (mut im, key) = (images(true), depth_key(0x4000, 2));
         add(&mut im, key, 1, 2);
         let mut t = proven(key);
@@ -1452,7 +1454,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_checked_view_key_is_the_claims_rule() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let f = vk::Format::D32_SFLOAT;
         // In range: the plain attachment view of the mip and layer.
         let key = ImageKey { levels: 3, ..depth_key(0x4000, 2) };
@@ -1604,7 +1606,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_backing_alias_a_to_b_to_a_refuses_the_old_stamp() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let mut im = images(true);
         let (a, b) = (depth_key(0x4000, 1), depth_key(0x8000, 1));
         add(&mut im, a, 1, 2);
@@ -1641,7 +1643,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_backing_depth_growth_refuses_the_old_stamp_and_mints_a_new_one() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let mut im = images(true);
         let (old, grown) = (depth_key(0x4000, 1), depth_key(0x4000, 4));
         add(&mut im, old, 1, 2);
@@ -1658,7 +1660,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_backing_same_key_replacement_with_a_reused_handle_refuses_the_old_stamp() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let (mut im, key) = (images(true), depth_key(0x4000, 1));
         add(&mut im, key, 1, 2);
         let stamp = im.backing_incarnation(&proven(key)).unwrap();
@@ -1672,7 +1674,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_backing_drop_refuses_the_old_stamp() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let (mut im, key) = (images(true), depth_key(0x4000, 1));
         add(&mut im, key, 1, 2);
         let stamp = im.backing_incarnation(&proven(key)).unwrap();
@@ -1705,7 +1707,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_backing_off_touches_no_counter_and_looks_nothing_up() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let (mut im, key) = (images(false), depth_key(0x4000, 1));
         let before = counter();
         add(&mut im, key, 1, 2);
@@ -1820,7 +1822,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_handback_a_fully_proved_record_publishes_and_a_lookup_selects_the_claimed_image() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let key = depth_key(0x4000, 1);
         let (mut im, mut rec, mut done) = claimed(key);
         // The setup clear's fast-clear entry (metadata at the HTILE, the fill's word 0): the pass's own.
@@ -1848,7 +1850,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_handback_each_unproved_or_absent_field_refuses_by_its_own_name_and_changes_nothing() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let key = depth_key(0x4000, 1);
         let (mut im, rec, done) = claimed(key);
         let cases = vec![
@@ -1882,7 +1884,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_handback_a_partial_setup_clear_refuses_setup_clear_partial() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let key = depth_key(0x4000, 1);
         let (mut im, mut rec, mut done) = claimed(key);
         im.pending_clears.insert(key, (META, Some(0), None, 0));
@@ -1898,7 +1900,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_handback_pending_clears_and_overwrites_it_cannot_order_refuse() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let key = depth_key(0x4000, 1);
         let other = depth_key(0x8000, 1);
         // A clear pending on the HTILE under another image.
@@ -1927,7 +1929,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_handback_an_alias_or_a_changed_image_refuses() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let key = depth_key(0x4000, 1);
         // Another GPU-owned depth image answers for the address (same size, another format).
         let (mut im, rec, done) = claimed_with(key, |im| add(im, ImageKey { format: vk::Format::D32_SFLOAT_S8_UINT, ..key }, 5, 6));
@@ -1940,7 +1942,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_handback_a_depth_feed_is_published_only_as_the_generation_the_pass_consumed() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let key = depth_key(0x4000, 1);
         let feed_key = ImageKey { format: vk::Format::R32_SFLOAT, ..key };
         let with_feed = |write_gen: u64| {
@@ -1971,7 +1973,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_handback_off_publishes_nothing_and_touches_no_counter() {
-        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let _locks = test_state::images_backing();
         let key = depth_key(0x4000, 1);
         let (mut armed, rec, done) = claimed(key);
         let mut im = images(false);

@@ -2635,6 +2635,10 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.note_float_module(handle)
     }
 
+    fn note_arena_runs(&mut self, n: u32) {
+        self.shared.lock_images().0.note_arena_runs(n)
+    }
+
     fn log_read(&self, base: u64, line: &dyn Fn() -> String) {
         self.shared.lock_images().0.log_read(base, line)
     }

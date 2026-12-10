@@ -2794,6 +2794,10 @@ impl SeamCompute {
                         return Err(Why::at(name, base));
                     }
                     let placed = self.place_capped(cx.io.arena, base, size, cap)?;
+                    if by_address {
+                        // (The census row `buffer_unbounded_arena_run`: this buffer is bound by the run behind its base; the ring names the lanes past it.)
+                        cx.images.note_arena_runs(1);
+                    }
                     if res.written && placed.range.len > 0 && crate::heapprobe::on() {
                         // (`DS_HEAP_PROBE`, research: the descriptor this written range came from, with where its words came from.)
                         crate::heapprobe::note_desc(probe_desc(&guest, &res.dwords, i as u32, slot.binding, &user, code_base, placed.range, &w));

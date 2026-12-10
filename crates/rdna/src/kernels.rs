@@ -1696,6 +1696,24 @@ mod tests {
         }
     }
 
+    /// The display output kernel: it assembles, its push constants and flags are the ones the present sets, and the constants of the sRGB
+    /// transfer function (IEC 61966-2-1: 12.92, 1.055, 0.055, 1/2.4, the knee 0.0031308) are the module's own words.
+    #[test]
+    fn display_output_kernel_assembles_with_the_srgb_constants_and_the_flags_the_present_sets() {
+        let w = super::display_output();
+        assert_eq!(w[0], 0x0723_0203);
+        assert_eq!((super::DISPLAY_OUTPUT_ENCODE_SRGB, super::DISPLAY_OUTPUT_SWAP_RB, super::DISPLAY_OUTPUT_LOCAL), (1, 2, 8));
+        for c in [12.92f32, 1.055, 0.055, 1.0 / 2.4, 0.003_130_8] {
+            assert!(w.contains(&c.to_bits()), "{c}");
+        }
+        // The kernel is a pure function of the pixel: the reference of what it computes, checked at the transfer's own anchor points.
+        let encode = |l: f32| if l <= 0.003_130_8 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+        assert_eq!(encode(0.0), 0.0);
+        assert!((encode(1.0) - 1.0).abs() < 1e-6);
+        assert!((encode(0.003_130_8) - 0.040_449_9).abs() < 1e-5, "continuous at the knee");
+        assert!((encode(0.214_041_14) - 0.5).abs() < 1e-4, "the 50 % anchor of the transfer: 0.2140 linear is 0.5 encoded");
+    }
+
     #[test]
     fn detile_native_kernel_assembles() {
         let w = super::detile_native();
@@ -1785,12 +1803,10 @@ mod tests {
             ("mirror_scatter_split", super::mirror_scatter_split()),
             ("mirror_scatter_held", super::mirror_scatter_held()),
         ];
-        for (name, w) in all {
+        // (No RDNA_KERNEL_DUMP here: each of these five has its own `scatter_*_kernel_assembles` test, which dumps the file of that name.
+        // A dump name is written by one test only, so two threads never write one file at once.)
+        for (_name, w) in all {
             assert_eq!(w[0], 0x0723_0203);
-            if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
-                let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
-                std::fs::write(std::path::Path::new(&dir).join(format!("{name}.spv")), bytes).unwrap();
-            }
         }
     }
 
@@ -2048,6 +2064,7 @@ mod tests {
             ("exposure_copy", super::exposure_copy()),
             ("upscale_mask", super::upscale_mask()),
             ("sharpen", super::sharpen()),
+            ("display_output", super::display_output()),
             ("latency_test", super::latency_test(0)),
         ];
         for (name, w) in &kernels {
@@ -3314,6 +3331,125 @@ fn build_sharpen() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [SHARPEN_LOCAL, SHARPEN_LOCAL, 1]);
+    Ok(finish(b))
+}
+
+
+/// Workgroup size (each axis) of `display_output`. (A `static`: a `const` line of this file is part of the translator source hash.)
+pub static DISPLAY_OUTPUT_LOCAL: u32 = 8;
+/// `display_output` flags (push constant dword 2). (`static`s: see `DISPLAY_OUTPUT_LOCAL`.)
+pub static DISPLAY_OUTPUT_ENCODE_SRGB: u32 = 1;
+pub static DISPLAY_OUTPUT_SWAP_RB: u32 = 2;
+
+/// The live present's output pass (`vk::output`): binding 0 is the frame, an `Rgba16f` storage image, read and written in place (each
+/// invocation owns its pixel). Push constants `{width, height, flags}`. With `DISPLAY_OUTPUT_SWAP_RB` the red and blue channels
+/// trade places (a B-first float display word, whose image is the R-first format); with `DISPLAY_OUTPUT_ENCODE_SRGB` the red, green
+/// and blue channels are clamped to [0, 1] (NaN is 0) and encoded with the sRGB transfer function (IEC 61966-2-1: `12.92 l` up to
+/// `0.0031308`, else `1.055 l^(1/2.4) - 0.055`); alpha is left as it is. The swap is made before the encode, and neither is made
+/// when its flag is clear.
+pub fn display_output() -> Vec<u32> {
+    build_display_output().expect("display output kernel")
+}
+
+fn build_display_output() -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::{Dim, GlslStd450Op as G, ImageFormat};
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v3u = b.type_vector(u32t, 3);
+    let v2i = b.type_vector(i32t, 2);
+    let v4f = b.type_vector(f32t, 4);
+    let img = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::Rgba16f, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
+    let pc = b.type_struct([u32t, u32t, u32t]);
+    b.decorate(pc, Decoration::Block, []);
+    for i in 0..3u32 {
+        b.member_decorate(pc, i, Decoration::Offset, [lit(4 * i)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let frame = global(&mut b, p_img, StorageClass::UniformConstant);
+    b.decorate(frame, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(frame, Decoration::Binding, [lit(0)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let (u0, u1, u2) = (b.constant_bit32(u32t, 0), b.constant_bit32(u32t, 1), b.constant_bit32(u32t, 2));
+    let (u_encode, u_swap) = (u1, u2);
+    let f0 = b.constant_bit32(f32t, 0.0f32.to_bits());
+    let f1 = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let f_knee = b.constant_bit32(f32t, 0.003_130_8f32.to_bits());
+    let f_lin = b.constant_bit32(f32t, 12.92f32.to_bits());
+    let f_a = b.constant_bit32(f32t, 1.055f32.to_bits());
+    let f_off = b.constant_bit32(f32t, 0.055f32.to_bits());
+    let f_inv = b.constant_bit32(f32t, (1.0f32 / 2.4).to_bits());
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let g = b.load(v3u, None, gid, None, [])?;
+    let gx = b.composite_extract(u32t, None, g, [0])?;
+    let gy = b.composite_extract(u32t, None, g, [1])?;
+    let p_w = b.access_chain(p_pcu, None, pcv, [u0])?;
+    let w = b.load(u32t, None, p_w, None, [])?;
+    let p_h = b.access_chain(p_pcu, None, pcv, [u1])?;
+    let h = b.load(u32t, None, p_h, None, [])?;
+    let p_f = b.access_chain(p_pcu, None, pcv, [u2])?;
+    let flags = b.load(u32t, None, p_f, None, [])?;
+    let in_x = b.u_less_than(bool_, None, gx, w)?;
+    let in_y = b.u_less_than(bool_, None, gy, h)?;
+    let inside = b.logical_and(bool_, None, in_x, in_y)?;
+    let (l_body, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    let x = b.bitcast(i32t, None, gx)?;
+    let y = b.bitcast(i32t, None, gy)?;
+    let at = b.composite_construct(v2i, None, [x, y])?;
+    let si = b.load(img, None, frame, None, [])?;
+    let t = b.image_read(v4f, None, si, at, None, [])?;
+    let r = b.composite_extract(f32t, None, t, [0])?;
+    let gr = b.composite_extract(f32t, None, t, [1])?;
+    let bl = b.composite_extract(f32t, None, t, [2])?;
+    let a = b.composite_extract(f32t, None, t, [3])?;
+    // The swap, made before the encode.
+    let swap_bits = b.bitwise_and(u32t, None, flags, u_swap)?;
+    let swap = b.i_not_equal(bool_, None, swap_bits, u0)?;
+    let r2 = b.select(f32t, None, swap, bl, r)?;
+    let b2 = b.select(f32t, None, swap, r, bl)?;
+    let enc_bits = b.bitwise_and(u32t, None, flags, u_encode)?;
+    let encode = b.i_not_equal(bool_, None, enc_bits, u0)?;
+    let mut out = [r2, gr, b2];
+    for c in out.iter_mut() {
+        // NaN is 0, then clamped to [0, 1]; the encode is `12.92 l` at or below the knee, else `1.055 l^(1/2.4) - 0.055`.
+        let nan = b.is_nan(bool_, None, *c)?;
+        let v = b.select(f32t, None, nan, f0, *c)?;
+        let v = b.ext_inst(f32t, None, glsl, G::FClamp as u32, [Operand::IdRef(v), Operand::IdRef(f0), Operand::IdRef(f1)])?;
+        let low = b.f_mul(f32t, None, v, f_lin)?;
+        let pw = b.ext_inst(f32t, None, glsl, G::Pow as u32, [Operand::IdRef(v), Operand::IdRef(f_inv)])?;
+        let hi = b.f_mul(f32t, None, pw, f_a)?;
+        let hi = b.f_sub(f32t, None, hi, f_off)?;
+        let at_knee = b.f_ord_less_than_equal(bool_, None, v, f_knee)?;
+        let enc = b.select(f32t, None, at_knee, low, hi)?;
+        *c = b.select(f32t, None, encode, enc, *c)?;
+    }
+    let res = b.composite_construct(v4f, None, [out[0], out[1], out[2], a])?;
+    let di = b.load(img, None, frame, None, [])?;
+    b.image_write(di, at, res, None, [])?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [DISPLAY_OUTPUT_LOCAL, DISPLAY_OUTPUT_LOCAL, 1]);
     Ok(finish(b))
 }
 

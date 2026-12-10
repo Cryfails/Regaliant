@@ -1039,6 +1039,8 @@ mod tests {
 
     #[test]
     fn rres_handback_off_runs_nothing() {
+        // The tests that look at the engine image table (and try the MEM lock) hold these, so none sees this test's lock.
+        let _tests = crate::mem::test_state::images_backing();
         // Unarmed (the tests' process never arms it): every entry refuses before it takes a lock
         // or looks anything up. Held here, the cache's lock would turn a try-lock into `backing_busy`.
         assert!(!images::backing_armed());

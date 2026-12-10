@@ -141,6 +141,33 @@ fn a_write_to_an_applied_gated_or_no_effect_register_names_nothing() {
     }
 }
 
+/// PA_SC_TILE_STEERING_OVERRIDE (0x2835C) is the card's own layout: NoEffect, label `register_device_tuning`. Any value written, before or after a
+/// CLEAR_STATE, names nothing and changes nothing the draw proof reads (no draw applies it); the registers beside it keep their class.
+#[test]
+fn the_tile_steering_override_is_no_effect_device_tuning_and_a_write_changes_nothing() {
+    assert_eq!(disp_of_addr(0x2835C), Disp::NoEffect(NoEffect::DeviceTuning));
+    assert_eq!(NoEffect::DeviceTuning.label(), Some("register_device_tuning"));
+    assert_eq!(NoEffect::Chksum.label(), None);
+    // Its neighbours are as they were: PA_SC_SCREEN_EXTENT_CONTROL applied, the unnamed registers after it refused.
+    assert_eq!(disp_of_addr(0x28358), Disp::Applied("R7"));
+    assert_eq!(disp_of_addr(0x28360), Disp::Refused(Class::NotCommandState));
+    for v in [0, 1, 0x2A00_126A, 0xFFFF_FFFF] {
+        assert!(write(0x2835C, v).1.is_empty(), "{v:#x}");
+        // After a CLEAR_STATE it holds AMD's reset value (0) and is proven by it; written, the game's value; either way the proof of every other
+        // register is as it was, and no draw applies it (it is in no `DRAW_CTX` entry).
+        let i = (0x2835C - CTX_BASE) / 4;
+        let mut r = Regs::new();
+        r.clear_context();
+        let mut ctx = r.proof.ctx;
+        assert_eq!((r.get(Space::Ctx, i), r.proven(Space::Ctx, i), r.proof.reset_test(i)), (0, true, true));
+        r.set(Space::Ctx, i, v);
+        assert_eq!((r.get(Space::Ctx, i), r.proven(Space::Ctx, i), r.proof.reset_test(i)), (v, true, false));
+        ctx[(i / 64) as usize] |= 1 << (i % 64);
+        assert_eq!((r.proof.ctx, r.proof.written(Space::Ctx, i)), (ctx, true));
+        assert!(super::super::regvalid::DRAW_CTX.iter().all(|e| e.addr != 0x2835C));
+    }
+}
+
 /// A LOAD_*_REG pair table goes through the same test: the same names as the SET path, an index past the file counted and dropped.
 #[test]
 fn a_pair_table_names_its_refused_registers_and_counts_an_index_past_the_file() {
@@ -225,16 +252,20 @@ fn clear_context_names_the_refused_registers_among_its_defaults() {
     fold(&mut r.pending, &mut skips);
     let got = lines(&skips);
     let mut want = BTreeMap::new();
-    for &(i, _) in super::super::context_defaults().iter().filter(|d| (d.0 as usize) < CTX_DWORDS) {
+    for &(i, _) in &super::super::regvalid::console::clear_state().words {
+        let i = u32::from(i);
         if let Some(c) = class_of_addr(CTX_BASE + 4 * i) {
             *want.entry(name_of(c, CTX_BASE + 4 * i).to_string()).or_insert(0) += 1;
         }
     }
     assert_eq!(got, want);
-    // The nonzero defaults the table names: the reserved register 0x2836C (0x2000) and the unnamed pair 0x283AC and 0x283B0.
-    for n in ["reg_reserved_0x2836C", "reg_unlisted_0x283AC", "reg_unlisted_0x283B0"] {
+    // The nonzero defaults the table names: the unnamed pair 0x283AC and 0x283B0.
+    for n in ["reg_unlisted_0x283AC", "reg_unlisted_0x283B0"] {
         assert!(got.contains_key(n), "{n} in {got:?}");
     }
+    // The reserved register 0x2836C is named by the console's default tables with two values (0 and 0x2000): it has no one console value
+    // (`regvalid_console.rs`), the clear stores none and so counts none.
+    assert!(!got.contains_key("reg_reserved_0x2836C"), "{got:?}");
     assert_eq!(CLEAR_STATE_VALUES_UNSOURCED, "clear_state_values_unsourced");
 }
 

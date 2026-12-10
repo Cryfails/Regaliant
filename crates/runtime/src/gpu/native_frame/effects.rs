@@ -816,6 +816,15 @@ impl Reader {
                 return;
             }
         }
+        // A register nothing wrote has no value to copy: nothing is written, and a register destination is no longer proven (its value is
+        // not known either).
+        if src == 0 && !self.regs.proven_addr(src_v as u32) {
+            self.skips.note_detail(super::regs::regvalid::REGISTER_UNWRITTEN, src_v as u32);
+            if dst == 0 {
+                self.regs.unprove_addr(dst_a as u32);
+            }
+            return;
+        }
         let live = self.live_recording();
         if let Some(l) = &live {
             // Memory to memory behind recorded GPU work: a copy in the stream, in its place among them (the CPU would run it
@@ -908,6 +917,17 @@ impl Reader {
         }
         if dst_sel == 1 || das {
             self.skips.note(name::DMA_DATA_DST_REGISTER_OR_GDS);
+            if das && dst_sel != 1 {
+                // PAL `PM4_ME_DMA_DATA` ordinal7 `das` 1 is a register destination (`daic` holds its address): the write is not carried out, so
+                // the registers it names (a byte address or an MMIO dword offset, as `write_by_addr` takes them) are no longer proven.
+                let dwords = if daic { 1 } else { (bytes / 4).max(1) };
+                for i in 0..dwords as u32 {
+                    self.regs.unprove_addr((dst as u32).wrapping_add(4 * i));
+                    if dst <= 0xFFFF {
+                        self.regs.unprove_addr((dst as u32).wrapping_add(i));
+                    }
+                }
+            }
             return;
         }
         // PAL `ME_DMA_DATA_dst_sel_enum` 2 `dst_nowhere`: the data goes nowhere.
@@ -991,6 +1011,10 @@ impl Reader {
                 }
                 if !reg_in_windows(src as u32) {
                     self.skips.note_detail(name::REG_BEYOND_FILE, 3);
+                    return;
+                }
+                if !self.regs.proven_addr(src as u32) {
+                    self.skips.note_detail(super::regs::regvalid::REGISTER_UNWRITTEN, src as u32);
                     return;
                 }
                 let v = self.regs.by_addr(src as u32);
@@ -1183,6 +1207,11 @@ impl Reader {
             }
             if !reg_in_windows(a as u32) {
                 self.skips.note_detail(name::REG_BEYOND_FILE, 3);
+                return Flow::Next;
+            }
+            if !self.regs.proven_addr(a as u32) {
+                // A register nothing wrote has no value to compare.
+                self.skips.note_detail(super::regs::regvalid::REGISTER_UNWRITTEN, a as u32);
                 return Flow::Next;
             }
             let v = self.regs.by_addr(a as u32) as u64;

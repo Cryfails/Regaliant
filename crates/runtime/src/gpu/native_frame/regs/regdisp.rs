@@ -110,7 +110,26 @@ pub enum Gate {
 pub enum NoEffect {
     /// SPI_SHADER_PGM_CHKSUM_{PS,VS,GS,HS} and COMPUTE_SHADER_CHKSUM: shader profiling for power (PAL `supportSpp`), see the module doc.
     Chksum,
+    /// PA_SC_TILE_STEERING_OVERRIDE (ENABLE, NUM_SE, NUM_RB_PER_SE, NUM_SC, NUM_RB_PER_SC, NUM_PACKER_PER_SC: Mesa `gfx103.json`): how the card spreads
+    /// raster work over its render backends, the device's own layout. Mesa's CLEAR_STATE emulation (`ac_shadowed_regs.c`) writes the value from
+    /// the device's properties (`info->pa_sc_tile_steering_override`), not from the game. Vulkan has no such state, and the drawn result is defined
+    /// in rasterization order whatever the card's layout is (`drawstate.rs`, `Kind::Free`: the layout of the card): the written value changes
+    /// nothing. Label `REGISTER_DEVICE_TUNING`.
+    DeviceTuning,
 }
+
+impl NoEffect {
+    /// The label of the reason, where the owner's rows name one (a write names nothing either way).
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            NoEffect::Chksum => None,
+            NoEffect::DeviceTuning => Some(REGISTER_DEVICE_TUNING),
+        }
+    }
+}
+
+/// The label of a register that tunes the card (`NoEffect::DeviceTuning`): PA_SC_TILE_STEERING_OVERRIDE. Never a refusal, never counted per write.
+pub const REGISTER_DEVICE_TUNING: &str = "register_device_tuning";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Disp {
@@ -292,27 +311,7 @@ pub fn count(skips: &Skips, class: Class) -> u64 {
 /// (the caller names it `reg_beyond_file`, detail `BEYOND_FILE_PAIR_DETAIL`).
 #[inline]
 pub fn apply_pairs(regs: &mut Regs, space: Space, n: usize, pair: impl Fn(usize) -> (u32, u32)) -> usize {
-    let bits = bits(space);
-    let (arr, pending) = match space {
-        Space::Ctx => (&mut regs.ctx, &mut regs.pending),
-        Space::Sh => (&mut regs.sh, &mut regs.pending),
-        Space::Uc => (&mut regs.uc, &mut regs.pending),
-    };
-    let mut beyond = 0;
-    for i in 0..n {
-        let (o, v) = pair(i);
-        let index = (o & 0xFFFF) as usize;
-        match arr.get_mut(index) {
-            Some(slot) => {
-                *slot = v;
-                if bit(bits, index) {
-                    pending.note(space, index as u32);
-                }
-            }
-            None => beyond += 1,
-        }
-    }
-    beyond
+    regs.apply_pairs(space, n, |k| if k & 1 == 0 { pair(k / 2).0 } else { pair(k / 2).1 })
 }
 
 /// The seed pass: a register file seeded from a saved frame (`Reader::seed`) holds values no write in the frame set ("written 0, in

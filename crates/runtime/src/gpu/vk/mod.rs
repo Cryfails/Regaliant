@@ -82,10 +82,8 @@ pub struct Ctx {
     /// [minSubgroupSize, maxSubgroupSize], compute among `requiredSubgroupSizeStages`): what the translation's lane
     /// identity needs (`Spec::lane_identity`). Without it the native store refuses those programs, `lane_identity_device`.
     pub compute_full32: bool,
-    /// What the device was created with, as bytes: the application info, the instance layers and extensions, the device
-    /// extensions and every enabled feature structure (`device_digest`). The store tools' driver input key holds it
-    /// (`store::reuse`). None: the creation chain held a structure this function does not know the size of, so no key can
-    /// state the device and nothing is reused.
+    /// Canonical enabled device extensions and features, captured at device creation for the
+    /// native shader store. None when a creation structure is unknown to the store.
     pub device_digest: Option<Vec<u8>>,
     /// What the vertex stage's outputs get from the device (`rdna::translate::posexport::Offer`): clip and cull distances, the layer and
     /// the viewport index, with the limits. Reported features and limits only, enabled as the device offers them.
@@ -594,82 +592,98 @@ mod vs_out_offer_tests {
     }
 }
 
-/// What a device was created with, as bytes (the store tools' key of the driver's input, `store::reuse`): the application info, the
-/// instance layers and extensions, the device extensions, the queue families, the enabled core features and every structure of the
-/// creation chain (its fields after the type and next pointers, in chain order). None when the chain holds a structure type this
-/// function has no size for: the creation then cannot be stated, and a store build reuses nothing. Read once, at device creation.
-unsafe fn device_digest(app: &vk::ApplicationInfo<'_>, layers: &[*const c_char], exts: &[*const c_char], dci: &vk::DeviceCreateInfo<'_>) -> Option<Vec<u8>> {
-    fn put(out: &mut Vec<u8>, bytes: &[u8]) {
-        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(bytes);
+/// The native store uses only the logical device's enabled extensions and features here.
+/// Vulkan's "Binary Shader Compatibility" allows binaries to be used on a "different logical
+/// and/or physical device". Queue allocation, application info and instance layers are outside this key.
+unsafe fn device_digest(dci: &vk::DeviceCreateInfo<'_>) -> Option<Vec<u8>> {
+    use std::mem::{offset_of, size_of};
+
+    let mut out = b"DSA7V002".to_vec();
+    let mut extensions = Vec::with_capacity(dci.enabled_extension_count as usize);
+    for i in 0..dci.enabled_extension_count as usize {
+        extensions.push(unsafe { CStr::from_ptr(*dci.pp_enabled_extension_names.add(i)) }.to_bytes());
     }
-    unsafe fn names(out: &mut Vec<u8>, list: *const *const c_char, n: u32) {
-        out.extend_from_slice(&n.to_le_bytes());
-        for i in 0..n as usize {
-            put(out, unsafe { CStr::from_ptr(*list.add(i)) }.to_bytes());
-        }
+    extensions.sort_unstable();
+    out.extend_from_slice(&dci.enabled_extension_count.to_le_bytes());
+    for ext in extensions {
+        out.extend_from_slice(&(ext.len() as u32).to_le_bytes());
+        out.extend_from_slice(ext);
     }
-    let mut out = b"DSA7V001".to_vec();
-    unsafe {
-        put(&mut out, CStr::from_ptr(app.p_application_name).to_bytes());
-        put(&mut out, CStr::from_ptr(app.p_engine_name).to_bytes());
-        out.extend_from_slice(&app.application_version.to_le_bytes());
-        out.extend_from_slice(&app.engine_version.to_le_bytes());
-        out.extend_from_slice(&app.api_version.to_le_bytes());
-        names(&mut out, layers.as_ptr(), layers.len() as u32);
-        names(&mut out, exts.as_ptr(), exts.len() as u32);
-        names(&mut out, dci.pp_enabled_extension_names, dci.enabled_extension_count);
-        out.extend_from_slice(&dci.queue_create_info_count.to_le_bytes());
-        for i in 0..dci.queue_create_info_count as usize {
-            let q = &*dci.p_queue_create_infos.add(i);
-            out.extend_from_slice(&q.queue_family_index.to_le_bytes());
-            out.extend_from_slice(&q.queue_count.to_le_bytes());
+
+    // VkPhysicalDeviceFeatures is a C structure of VkBool32 fields with no header.
+    let core_size = size_of::<vk::PhysicalDeviceFeatures>();
+    if dci.p_enabled_features.is_null() {
+        out.resize(out.len() + core_size, 0);
+    } else {
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(dci.p_enabled_features.cast::<u8>(), core_size) });
+    }
+
+    // These creation structs contain VkBool32 fields after the common header. Stop at the last
+    // field, since trailing C layout padding is unspecified and may differ between identical reports.
+    const HEADER: usize = size_of::<vk::BaseInStructure<'static>>();
+    const BOOL: usize = size_of::<vk::Bool32>();
+    macro_rules! body_size {
+        ($s:expr; $($t:ty => $last:ident),* $(,)?) => {
+            $(if $s == <$t as vk::TaggedStructure>::STRUCTURE_TYPE {
+                Some(offset_of!($t, $last) + BOOL - HEADER)
+            } else)* { None }
+        };
+    }
+    let mut features = Vec::new();
+    let mut node = dci.p_next.cast::<vk::BaseInStructure>();
+    while !node.is_null() {
+        let s = unsafe { (*node).s_type };
+        let size = body_size!(s;
+            vk::PhysicalDeviceVulkan11Features<'static> => shader_draw_parameters,
+            vk::PhysicalDeviceVulkan12Features<'static> => subgroup_broadcast_dynamic_id,
+            vk::PhysicalDeviceVulkan13Features<'static> => maintenance4,
+            vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT<'static> => mutable_descriptor_type,
+            vk::PhysicalDeviceRobustness2FeaturesEXT<'static> => null_descriptor,
+            vk::PhysicalDevicePresentIdFeaturesKHR<'static> => present_id,
+            vk::PhysicalDevicePresentWaitFeaturesKHR<'static> => present_wait,
+            vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR<'static> => fragment_shader_barycentric,
+            vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR<'static> => shader_maximal_reconvergence,
+            vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR<'static> => shader_subgroup_uniform_control_flow,
+            vk::PhysicalDeviceFaultFeaturesEXT<'static> => device_fault_vendor_binary,
+            vk::PhysicalDeviceImageViewMinLodFeaturesEXT<'static> => min_lod,
+            vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static> => dynamic_rendering_local_read,
+            vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT<'static> => non_seamless_cube_map,
+            vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static> => border_color_swizzle_from_image,
+            vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR<'static> => pipeline_executable_info,
+            vk::PhysicalDeviceMaintenance5FeaturesKHR<'static> => maintenance5,
+            vk::PhysicalDeviceShaderObjectFeaturesEXT<'static> => shader_object,
+            vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static> => extended_dynamic_state,
+            vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static> => extended_dynamic_state2_patch_control_points,
+            vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static> => extended_dynamic_state3_shading_rate_image_enable,
+            vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static> => vertex_input_dynamic_state,
+            vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static> => depth_clip_enable,
+            vk::PhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD<'static> => shader_early_and_late_fragment_tests,
+            vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT<'static> => fragment_shader_shading_rate_interlock,
+            vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static> => depth_clip_control,
+            vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static> => transform_feedback_preserves_provoking_vertex,
+            vk::PhysicalDeviceLineRasterizationFeaturesEXT<'static> => stippled_smooth_lines,
+            vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static> => primitive_topology_patch_list_restart,
+            vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static> => depth_bias_exact,
+        ).or_else(|| match s.as_raw() {
+            // These local declarations each have one VkBool32 after the common header.
+            1_000_582_000 => Some(BOOL),
+            x if x == <direct::LegacyVertexAttributesFeatures as vk::TaggedStructure>::STRUCTURE_TYPE.as_raw() => Some(BOOL),
+            pbin::ST_FEATURES => Some(BOOL),
+            pbin::ST_CACHE_CONTROL => Some(0),
+            _ => None,
+        })?;
+        if size != 0 {
+            let body = unsafe { std::slice::from_raw_parts(node.cast::<u8>().add(HEADER), size) };
+            if body.iter().any(|&byte| byte != 0) {
+                features.push((s.as_raw(), body));
+            }
         }
-        // The core features (all Bool32): the structure's bytes.
-        if dci.p_enabled_features.is_null() {
-            out.push(0);
-        } else {
-            out.push(1);
-            out.extend_from_slice(std::slice::from_raw_parts(dci.p_enabled_features.cast::<u8>(), std::mem::size_of::<vk::PhysicalDeviceFeatures>()));
-        }
-        // The chain: each structure's fields after `sType` and `pNext` (16 bytes on a 64-bit target), its size by its type.
-        let mut node = dci.p_next.cast::<vk::BaseInStructure>();
-        macro_rules! sized {
-            ($s:expr, $($t:ty),* $(,)?) => {{
-                let s = $s;
-                $(if s == <$t as vk::TaggedStructure>::STRUCTURE_TYPE { Some(std::mem::size_of::<$t>()) } else)* { None }
-            }};
-        }
-        while !node.is_null() {
-            let s = (*node).s_type;
-            let size = sized!(s,
-                vk::PhysicalDeviceVulkan11Features<'static>, vk::PhysicalDeviceVulkan12Features<'static>, vk::PhysicalDeviceVulkan13Features<'static>,
-                vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT<'static>, vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
-                vk::PhysicalDevicePresentIdFeaturesKHR<'static>, vk::PhysicalDevicePresentWaitFeaturesKHR<'static>,
-                vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR<'static>, vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR<'static>,
-                vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR<'static>, vk::PhysicalDeviceFaultFeaturesEXT<'static>,
-                vk::PhysicalDeviceImageViewMinLodFeaturesEXT<'static>, vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>,
-                vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT<'static>, vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static>,
-                vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR<'static>, vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
-                vk::PhysicalDeviceShaderObjectFeaturesEXT<'static>, vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
-                vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>, vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
-                vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>, vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
-                vk::PhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD<'static>, vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT<'static>,
-                vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static>, vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
-                vk::PhysicalDeviceLineRasterizationFeaturesEXT<'static>,
-                vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static>, vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
-                direct::LegacyVertexAttributesFeatures,
-            ).or_else(|| match s.as_raw() {
-                // The two structures of the depth clamp control and pipeline binary extensions this port declares itself (no ash binding).
-                1_000_582_000 => Some(std::mem::size_of::<direct::DepthClampControlFeatures>()),
-                x if x == pbin::ST_FEATURES => Some(std::mem::size_of::<pbin::Features>()),
-                x if x == pbin::ST_CACHE_CONTROL => Some(std::mem::size_of::<pbin::CacheControl>()),
-                _ => None,
-            })?;
-            out.extend_from_slice(&s.as_raw().to_le_bytes());
-            out.extend_from_slice(std::slice::from_raw_parts(node.cast::<u8>().add(16), size - 16));
-            node = (*node).p_next;
-        }
+        node = unsafe { (*node).p_next };
+    }
+    features.sort_unstable_by_key(|(ty, _)| *ty);
+    for (ty, body) in features {
+        out.extend_from_slice(&ty.to_le_bytes());
+        out.extend_from_slice(body);
     }
     Some(out)
 }
@@ -1482,7 +1496,7 @@ fn init_inner() -> Result<(), String> {
                 direct: direct_features.as_mut(),
             },
         );
-        let device_digest = device_digest(&app, &layers, &exts, &dci);
+        let device_digest = device_digest(&dci);
         init_stage(3);
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
         crate::gpu::offer::set_shader_offer(offer, &features, &f12, |name| {

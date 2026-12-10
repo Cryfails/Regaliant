@@ -1141,7 +1141,7 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
         runtime_vk::init()?;
         let c = runtime_vk::ctx();
         let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
-        let id = Identity::query(c);
+        let id = Identity::query(c)?;
         println!("A7 DRIVER uuid={} version={} modes={:016x}", id.uuid_hex(), id.binary_version, id.modes);
         if let Some(name) = &request.shared {
             return if request.lax { super::sharedtool::run_lax(c, d, &id, &input, &store, name) } else { super::sharedtool::run(c, d, &id, &input, &store, name) };
@@ -2474,7 +2474,7 @@ mod tests {
             run(Request { build, prepare: false, compute: false, shared: None, whole: None, lax: false, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
         }
 
-        let identity = Identity::query(runtime_vk::ctx());
+        let identity = Identity::query(runtime_vk::ctx()).unwrap();
         let old = Folder::new(&reference, &identity).unwrap();
         let new = Folder::new(&output, &identity).unwrap();
         let baseline_words = output.join("b004-words");
@@ -2527,7 +2527,7 @@ mod tests {
 
     fn identity() -> Identity {
         Identity {
-            device_uuid: [0x2b; 16], uuid: [0x1a; 16], binary_version: 11, pipeline_cache_uuid: [0; 16], modes: 0,
+            uuid: [0x1a; 16], binary_version: 11, pipeline_cache_uuid: [0; 16], modes: 0,
         }
     }
 
@@ -2594,7 +2594,7 @@ mod tests {
         new_driver.pipeline_cache_uuid[0] ^= 1;
         let old = Folder::new(&root.0, &old_driver).unwrap();
         let new = Folder::new(&root.0, &new_driver).unwrap();
-        assert_eq!(old.dir, new.dir);
+        assert_ne!(old.dir, new.dir);
         let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32, ps_facts: PsFacts::default() };
         let headers = Headers { vs: head, fs: None };
         old.write_pair(1, headers, binary(31)).unwrap();

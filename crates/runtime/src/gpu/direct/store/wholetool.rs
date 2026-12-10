@@ -1184,7 +1184,7 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     tool::set_bindless_records(true);
     let c = runtime_vk::ctx();
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
-    let identity = Identity::query(c);
+    let identity = Identity::query(c)?;
     super::reuse::install(c, &identity, &root, true)?;
     let cap = pair_cap();
     let heaps_before = c.heap_report();
@@ -1464,7 +1464,7 @@ mod tests {
         assert_eq!(parse_record_text(old.as_bytes(), "driver"), None);
         // No record on disk, or none for a folder: named, never read as valid.
         let identity = super::super::vulkan::Identity {
-            device_uuid: [0xcd; 16], uuid: [0xab; 16], binary_version: 27, pipeline_cache_uuid: [0; 16], modes: 0,
+            uuid: [0xab; 16], binary_version: 27, pipeline_cache_uuid: [0; 16], modes: 0,
         };
         assert_eq!(trusted_record(Path::new("no-such-store-root-for-the-test"), &identity), Err("complete_set_missing"));
     }

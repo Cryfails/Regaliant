@@ -33,15 +33,16 @@ impl Fnv {
 
 /// The native binary store identity includes declarations the device can accept even when they do not
 /// change translation modes (for example, SampleRateShading). Guest program ids stay device independent.
-pub(super) fn device_key(modes: u64, offer: &crate::gpu::offer::Offer) -> u64 {
+pub(super) fn device_key(modes: u64, offer: &crate::gpu::offer::Offer, enabled: &[u8]) -> u64 {
     let (capabilities, subgroup_operations, subgroup_stages, quad_all_stages) = offer.shader_capability_key();
     let mut hash = Fnv::new();
-    hash.bytes(b"native shader offer v1");
+    hash.bytes(b"native shader offer v2");
     hash.u64(modes);
     hash.u64(capabilities);
     hash.u32(subgroup_operations);
     hash.u32(subgroup_stages);
     hash.u32(u32::from(quad_all_stages));
+    hash.bytes(enabled);
     hash.finish()
 }
 
@@ -470,7 +471,7 @@ mod tests {
         use ash::vk;
 
         let report = Report::everything();
-        let key = |r| super::device_key(31, &Offer::from_report(r));
+        let key = |r| super::device_key(31, &Offer::from_report(r), b"enabled");
         let original = key(report.clone());
         let changes: &[fn(&mut Report)] = &[
             |r| r.features.sample_rate_shading = false,

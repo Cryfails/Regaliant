@@ -11,32 +11,42 @@ use ash::vk;
 use std::time::Instant;
 
 pub(in crate::gpu::native_pass::direct) struct Identity {
-    pub device_uuid: [u8; vk::UUID_SIZE],
     pub uuid: [u8; vk::UUID_SIZE],
     pub binary_version: u32,
     pub pipeline_cache_uuid: [u8; vk::UUID_SIZE],
-    /// Translation modes and the native device's SPIR-V capability offer (`store_id::device_key`).
+    /// Translation modes, enabled device features and the SPIR-V capability offer.
     pub modes: u64,
 }
 
 impl Identity {
-    pub fn query(c: &runtime_vk::Ctx) -> Self {
+    pub fn query(c: &runtime_vk::Ctx) -> Result<Self, &'static str> {
+        let enabled = c.device_digest.as_deref().ok_or("store_device_features_unreadable")?;
+        let offer = crate::gpu::offer::shader_current().ok_or("store_shader_offer_unavailable")?;
         let mut object = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
-        let mut card = vk::PhysicalDeviceIDProperties::default();
-        let props = {
-            let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut object).push_next(&mut card);
-            unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut all) };
-            all.properties
-        };
+        let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut object);
+        unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut all) };
+        let props = all.properties;
+        if object.shader_binary_uuid == [0; vk::UUID_SIZE] {
+            return Err("store_shader_binary_uuid_unavailable");
+        }
+        Ok(Self::from_properties(&props, &object, crate::gpu::offer_modes::current().digest_bits(), offer, enabled))
+    }
+
+    fn from_properties(
+        props: &vk::PhysicalDeviceProperties,
+        object: &vk::PhysicalDeviceShaderObjectPropertiesEXT<'_>,
+        modes: u64,
+        offer: &crate::gpu::offer::Offer,
+        enabled: &[u8],
+    ) -> Self {
+        // Vulkan "Binary Shader Compatibility": "the same shaderBinaryUUID and the same or
+        // higher shaderBinaryVersion". The store deliberately namespaces exact versions.
+        // VkPipelineCacheHeaderVersionOne uses the implementation's pipelineCacheUUID.
         Self {
-            device_uuid: card.device_uuid,
             uuid: object.shader_binary_uuid,
             binary_version: object.shader_binary_version,
             pipeline_cache_uuid: props.pipeline_cache_uuid,
-            modes: super::super::store_id::device_key(
-                crate::gpu::offer_modes::current().digest_bits(),
-                crate::gpu::offer::shader_current().expect("logical device has a shader offer"),
-            ),
+            modes: super::super::store_id::device_key(modes, offer, enabled),
         }
     }
 
@@ -44,9 +54,9 @@ impl Identity {
         hex(&self.uuid)
     }
 
-    /// The store's folder: the shader binary id and version, and the modes' digest (two offers never share a folder).
+    /// Namespaces the store by Vulkan compatibility and the enabled device and translation modes.
     pub fn folder_name(&self) -> String {
-        format!("{}-{}-{:016x}", self.uuid_hex(), self.binary_version, self.modes)
+        format!("{}-{}-{:016x}-{}", self.uuid_hex(), self.binary_version, self.modes, hex(&self.pipeline_cache_uuid))
     }
 
     pub fn text(&self) -> String {
@@ -58,21 +68,15 @@ impl Identity {
 }
 
 impl Identity {
-    /// The driver key file (`DSA7K001`): the card id, the cache ids and the modes' digest, one `name=value` per line.
-    /// None when the card id or the shader binary id reads all zero, so the key proves nothing.
+    /// The readiness key also prefixes every reusable shader input. An all-zero shader binary
+    /// UUID keeps the existing live_identity_unreadable / reuse_key_unavailable refusal.
     pub fn key_text(&self) -> Option<String> {
-        if self.device_uuid == [0; vk::UUID_SIZE] || self.uuid == [0; vk::UUID_SIZE] {
+        if self.uuid == [0; vk::UUID_SIZE] {
             return None;
         }
         Some(format!(
-            "DSA7K001
-deviceUUID={}
-pipelineCacheUUID={}
-shaderBinaryUUID={}
-shaderBinaryVersion={}
-modes={:016x}
-",
-            hex(&self.device_uuid), hex(&self.pipeline_cache_uuid), self.uuid_hex(), self.binary_version, self.modes,
+            "{}\npipelineCacheUUID={}\nshaderBinaryUUID={}\nshaderBinaryVersion={}\nmodes={:016x}\n",
+            super::ready::KEY_MAGIC, hex(&self.pipeline_cache_uuid), self.uuid_hex(), self.binary_version, self.modes,
         ))
     }
 }
@@ -536,7 +540,7 @@ mod tests {
 
     pub(super) fn identity() -> Identity {
         Identity {
-            device_uuid: [0xcd; 16], uuid: [0xab; 16], binary_version: 27, pipeline_cache_uuid: [0; 16], modes: 0,
+            uuid: [0xab; 16], binary_version: 27, pipeline_cache_uuid: [0; 16], modes: 0,
         }
     }
 
@@ -575,40 +579,68 @@ mod tests {
     }
 
     #[test]
-    fn binary_uuid_and_version_name_the_folder() {
-        let id = identity();
-        assert_eq!(id.folder_name(), "abababababababababababababababab-27-0000000000000000");
-        // Another offer, another folder.
-        let mut other = identity();
-        other.modes = 0x5a;
-        assert_eq!(other.folder_name(), "abababababababababababababababab-27-000000000000005a");
+    fn readiness_and_reuse_keys_follow_binary_compatibility_and_enabled_capabilities() {
+        use crate::gpu::offer::{Offer, Report};
+
+        let props = vk::PhysicalDeviceProperties {
+            vendor_id: 11,
+            device_id: 31,
+            driver_version: 8,
+            pipeline_cache_uuid: [0x11; vk::UUID_SIZE],
+            ..Default::default()
+        };
+        let object = vk::PhysicalDeviceShaderObjectPropertiesEXT::default()
+            .shader_binary_uuid([0xab; vk::UUID_SIZE]).shader_binary_version(27);
+        let card = vk::PhysicalDeviceIDProperties::default()
+            .device_uuid([0x12; vk::UUID_SIZE]).driver_uuid([0x34; vk::UUID_SIZE]);
+        let report = Report::everything();
+        let enabled = b"enabled features";
+        let make_keys = |props, card: vk::PhysicalDeviceIDProperties<'_>, object: vk::PhysicalDeviceShaderObjectPropertiesEXT<'_>, report, enabled: &[u8]| {
+            let mut card = card;
+            let mut object = object;
+            let queried = vk::PhysicalDeviceProperties2::default()
+                .properties(props).push_next(&mut card).push_next(&mut object).properties;
+            let id = Identity::from_properties(&queried, &object, 17, &Offer::from_report(report), enabled);
+            (id.folder_name(), id.key_text().unwrap(), super::super::reuse::compatibility_prefix(&id, enabled).unwrap())
+        };
+        let base = make_keys(props, card, object, report.clone(), enabled);
+        let mut other_props = props;
+        other_props.vendor_id = 22;
+        other_props.device_id = 32;
+        other_props.driver_version = 9;
+        let mut other_report = report.clone();
+        other_report.name = "another card".into();
+        let other_card = card.device_uuid([0x56; vk::UUID_SIZE]).driver_uuid([0x78; vk::UUID_SIZE]);
+        assert_eq!(base, make_keys(other_props, other_card, object, other_report, enabled));
+
+        other_props.pipeline_cache_uuid[0] ^= 1;
+        let mut other_report = report.clone();
+        other_report.features.sample_rate_shading = false;
+        for changed in [
+            make_keys(props, card, object.shader_binary_uuid([0xcd; vk::UUID_SIZE]), report.clone(), enabled),
+            make_keys(props, card, object.shader_binary_version(28), report.clone(), enabled),
+            make_keys(other_props, other_card, object, report.clone(), enabled),
+            make_keys(props, card, object, other_report, enabled),
+            make_keys(props, card, object, report, b"changed features"),
+        ] {
+            assert_ne!(base.0, changed.0, "folder");
+            assert_ne!(base.1, changed.1, "readiness");
+            assert_ne!(base.2, changed.2, "reuse");
+        }
     }
 
     #[test]
-    fn key_text_has_the_card_id_the_cache_ids_and_the_modes_and_no_vendor_device_or_driver_version() {
+    fn readiness_key_schema_and_missing_shader_uuid() {
         let mut id = identity();
-        id.pipeline_cache_uuid = [0x11; 16];
+        id.pipeline_cache_uuid = [0x11; vk::UUID_SIZE];
         id.modes = 0xabc;
+        assert_eq!(id.folder_name(), format!("{}-27-0000000000000abc-{}", "ab".repeat(16), "11".repeat(16)));
         assert_eq!(id.key_text().unwrap(), format!(
-            "DSA7K001
-deviceUUID={}
-pipelineCacheUUID={}
-shaderBinaryUUID={}
-shaderBinaryVersion=27
-modes=0000000000000abc
-",
-            "cd".repeat(16), "11".repeat(16), "ab".repeat(16)));
-        let text = id.text();
-        for gone in ["vendorID", "deviceID", "driverVersion", "driverID", "driverInfo"] {
-            assert!(!text.contains(gone) && !id.key_text().unwrap().contains(gone), "{gone}");
-        }
-        // The old identity text and with it every file name stay as they were.
-        assert!(!text.contains("deviceUUID"));
-        id.device_uuid = [0; 16];
+            "DSA7K002\npipelineCacheUUID={}\nshaderBinaryUUID={}\nshaderBinaryVersion=27\nmodes=0000000000000abc\n",
+            "11".repeat(16), "ab".repeat(16)));
+        id.uuid = [0; vk::UUID_SIZE];
         assert_eq!(id.key_text(), None);
-        id.device_uuid = [1; 16];
-        id.uuid = [0; 16];
-        assert_eq!(id.key_text(), None);
+        assert_eq!(super::super::reuse::compatibility_prefix(&id, b"features"), None);
     }
 
     #[test]

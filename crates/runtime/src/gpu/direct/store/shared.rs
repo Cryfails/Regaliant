@@ -625,7 +625,7 @@ mod tests {
 
     pub(super) fn identity() -> Identity {
         Identity {
-            device_uuid: [0xcd; 16], uuid: [0xab; 16], binary_version: 27, pipeline_cache_uuid: [0; 16], modes: 0,
+            uuid: [0xab; 16], binary_version: 27, pipeline_cache_uuid: [0; 16], modes: 0,
         }
     }
 

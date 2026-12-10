@@ -67,7 +67,7 @@ pub(in crate::gpu) fn enabled() -> bool {
 pub(in crate::gpu) fn load_saved_compute(c: &runtime_vk::Ctx) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
     let paths = PATHS.get().ok_or("native store not configured")?;
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
-    let folder = Folder::new(&paths.store, &Identity::query(c))?;
+    let folder = Folder::new(&paths.store, &Identity::query(c)?)?;
     super::computevk::load(c, d, &folder, &paths.store)
 }
 
@@ -77,18 +77,18 @@ pub(in crate::gpu) fn load_shared_compute(
 ) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
     let opened = Instant::now();
-    let root = super::shared::SharedRoot::open(shared_root, &Identity::query(c), false)?;
+    let root = super::shared::SharedRoot::open(shared_root, &Identity::query(c)?, false)?;
     let root_us = opened.elapsed().as_micros();
     let (index, mut report) = super::computevk::load_shared(c, d, &root, &keys.compute, trusted)?;
     report.root_us = root_us;
     Ok((index, report))
 }
 
-/// The whole-game set's completion record under `shared_root` for this card and driver (`wholetool::trusted_record`): the build
+/// The whole-game set's completion record under `shared_root` for this compatible device offer (`wholetool::trusted_record`): the build
 /// writes it only after every record and binary of the set was lowered, made and read back, so a valid one means the load does not
 /// lower again.
 pub(in crate::gpu) fn whole_set_record(c: &runtime_vk::Ctx, shared_root: &Path) -> Result<super::wholetool::SetRecord, &'static str> {
-    super::wholetool::trusted_record(shared_root, &Identity::query(c))
+    super::wholetool::trusted_record(shared_root, &Identity::query(c)?)
 }
 
 /// What the graphics half of a shared load spent, in ms, for the live store line: [key lists read, store root and conflicts, threaded
@@ -105,7 +105,7 @@ pub(in crate::gpu) fn load_lax_compute(
     c: &runtime_vk::Ctx, lax_root: &Path, keys: &super::shared::KeyList,
 ) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport, std::collections::BTreeMap<u64, Vec<&'static str>>), String> {
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
-    let root = super::shared::SharedRoot::open(lax_root, &Identity::query(c), false)?;
+    let root = super::shared::SharedRoot::open(lax_root, &Identity::query(c)?, false)?;
     let (index, report) = super::computevk::load_shared(c, d, &root, &keys.compute, false)?;
     let mut forms = std::collections::BTreeMap::new();
     for &k in &keys.compute {
@@ -432,8 +432,9 @@ impl NativeStore {
         let (mut incompatible, mut missing) = (0, 0);
         match c.direct.as_ref() {
             Some(d) => {
-                let identity = Identity::query(c);
-                let result = store.load_records(c, d, paths, &identity, &mut incompatible, &mut missing);
+                let result = Identity::query(c).map_err(str::to_owned).and_then(|identity| {
+                    store.load_records(c, d, paths, &identity, &mut incompatible, &mut missing)
+                });
                 match result {
                     Ok(()) => store.p7 = P7StoreLoad::validated(super::BINARY_MAGIC, &store.lowered),
                     Err(error) => crate::warn!("native shader object store: {error}"),
@@ -765,7 +766,7 @@ impl NativeStore {
         use super::shared::SharedRoot;
         let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
         let start = Instant::now();
-        let root = SharedRoot::open(shared_root, &Identity::query(c), false)?;
+        let root = SharedRoot::open(shared_root, &Identity::query(c)?, false)?;
         let mut store = Self::default();
         store.cap = Some(SHARED_MAX_PROGRAMS);
         store.note_conflicts(root.conflict_keys()?);

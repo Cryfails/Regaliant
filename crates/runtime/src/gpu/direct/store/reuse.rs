@@ -7,8 +7,8 @@
 //! entry served silently, so no whole entry is ever reused.
 //!
 //! The key is the whole input of `vkCreateShadersEXT`, compared byte for byte, never by hash alone. Each build writes, for each stage,
-//! a `.dri` file (magic `DSA7D001`, then the fields below, sealed): the device's key (`Identity::key_text`: the card id, the cache ids and the modes' digest), the
-//! device as created (`Ctx::device_digest`: extensions, features, application info), and the create info of the stage (stage,
+//! a `.dri` file (magic `DSA7D002`, then the fields below, sealed): Vulkan compatibility and translation modes
+//! (`Identity::key_text`), the enabled extensions and features, and the create info of the stage (stage,
 //! next stage, flags, code type, entry point name, required subgroup size, every set layout's create info in full, the push
 //! constant ranges, the specialization info, which is none). Compute programs also write their SPIR-V as `.spv` (graphics entries
 //! have one). A hit needs the old `.dri` bytes equal to the fresh ones and the old `.spv` bytes equal to the fresh SPIR-V, and
@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const MAGIC: &[u8; 8] = b"DSA7D001";
+const MAGIC: &[u8; 8] = b"DSA7D002";
 
 /// One set layout's create info: its flags, then each binding as (binding, descriptor type, count, stage flags, binding flags).
 /// The binding flags are `Some` when the layout's create info chains `VkDescriptorSetLayoutBindingFlagsCreateInfo`.
@@ -62,23 +62,23 @@ pub(super) struct StageInput<'a> {
     pub push: &'a [vk::PushConstantRange],
 }
 
-/// The driver and device part of every key, made once per process: `None` when the device cannot be stated (no digest, or the
-/// driver's card and binary ids read zero), so no key proves anything and nothing is written or reused.
+/// The compatibility and features shared by every stage, built once per process.
 fn prefix(c: &runtime_vk::Ctx) -> Option<&'static [u8]> {
     static PREFIX: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     PREFIX.get_or_init(|| {
-        let digest = c.device_digest.as_deref()?;
-        let id = Identity::query(c);
-        let key = id.key_text()?;
-        let mut out = Vec::new();
-        // (The key text holds the card id, the cache ids and the modes' digest: what the device offers, never its vendor, id or driver.)
-        put_bytes(&mut out, key.as_bytes());
-        put_bytes(&mut out, digest);
-        Some(out)
+        compatibility_prefix(&Identity::query(c).ok()?, c.device_digest.as_deref()?)
     }).as_deref()
 }
 
-/// The `.dri` bytes of a stage: the canonical form of everything the driver is given. None when the device cannot be stated.
+pub(super) fn compatibility_prefix(id: &Identity, enabled: &[u8]) -> Option<Vec<u8>> {
+    let key = id.key_text()?;
+    let mut out = Vec::new();
+    put_bytes(&mut out, key.as_bytes());
+    put_bytes(&mut out, enabled);
+    Some(out)
+}
+
+/// The `.dri` bytes of a stage: the canonical form of everything the driver is given.
 pub(super) fn dri(c: &runtime_vk::Ctx, input: &StageInput<'_>) -> Option<Vec<u8>> {
     Some(encode(prefix(c)?, input))
 }
@@ -359,7 +359,7 @@ mod tests {
     #[test]
     fn a_store_with_records_of_an_old_words_token_opens_and_is_reused_only_by_equal_driver_input() {
         let root = temp("oldtoken");
-        let identity = Identity { device_uuid: [1; 16], uuid: [2; 16], binary_version: 3, pipeline_cache_uuid: [4; 16], modes: 5 };
+        let identity = Identity { uuid: [2; 16], binary_version: 3, pipeline_cache_uuid: [4; 16], modes: 5 };
         let driver = identity.folder_name();
         let set = SetShape { flags: 2, bindings: vec![(0, 7, 1, 1, None)] };
         let (dri_old, dri_new) = (input_bytes(std::slice::from_ref(&set), &[], Some(32), false), input_bytes(&[], &[], None, false));
@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(again.stages, 3);
         assert_eq!(again.payload(&dri_old, &spv_old).as_deref(), Some(&[1u8, 1, 1][..]));
         // Another driver's folder is not this device's: nothing found.
-        let other = Identity { device_uuid: [1; 16], uuid: [2; 16], binary_version: 4, pipeline_cache_uuid: [4; 16], modes: 5 };
+        let other = Identity { uuid: [2; 16], binary_version: 4, pipeline_cache_uuid: [4; 16], modes: 5 };
         assert_eq!(Source::open(&root, &other, false).unwrap().stages, 0);
         let _ = std::fs::remove_dir_all(&root);
     }

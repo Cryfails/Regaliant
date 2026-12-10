@@ -3,7 +3,7 @@
 //!
 //! `build` lowers every shape of an input folder's `compute` directory (`compute::ComputeShape`), writes the
 //! program record beside the store (`compute/<id>.a7cp`), has the driver create the program's compute shader
-//! object from the SPIR-V, saves the driver's binary in the card's folder (`<id>-cs-<driver>.bin`, the
+//! object from the SPIR-V, saves the driver's binary in the compatible device's folder (`<id>-cs-<driver>.bin`, the
 //! graphics binary envelope with the recipe rows), and proves it: the binary is read back, its recipe is
 //! checked against the record, and the driver creates the object again from the binary alone. A shape the
 //! lowering, the record or the driver cannot take is a named refusal; nothing is guessed.
@@ -292,22 +292,6 @@ pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowe
     let span = super::timer::begin();
     let reused = super::reuse::source().zip(input.as_deref()).and_then(|(source, dri)| source.payload(dri, spirv));
     span.end(super::timer::Phase::Reused);
-    super::timer::note_payloads(true, reused.is_some(), 1);
-    let (binary, create_us) = match reused {
-        Some(binary) => (binary, 0),
-        None => {
-            let start = Instant::now();
-            let span = super::timer::begin();
-            let object = create(c, d, program, vk::ShaderCodeTypeEXT::SPIRV, spirv)?;
-            let create_us = start.elapsed().as_micros();
-            span.end(super::timer::Phase::CmpDriver);
-            let span = super::timer::begin();
-            let binary = binary_of(c, d, object.shader);
-            span.end_more(super::timer::Phase::CmpDriver);
-            destroy(c, d, object);
-            (binary.map_err(|e| Refusal::with(refusal::BINARY, format!("{e:?}")))?, create_us)
-        }
-    };
     let path = folder.binary_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY, e))?;
     std::fs::create_dir_all(&folder.dir).map_err(|e| Refusal::with(refusal::BINARY, e.to_string()))?;
     // Every binary has a SPIR-V witness for load. The optional driver input also lets a later build reuse the payload.
@@ -316,13 +300,61 @@ pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowe
     if let Some(dri) = &input {
         folder.write_dri(program.id(), "cs", dri).map_err(|e| Refusal::with(refusal::BINARY, format!("dri: {e}")))?;
     }
-    write_binary(&path, &folder.identity, header(c, program), program.id(), &lowered.recipe, &binary)
-        .map_err(|e| Refusal::with(refusal::BINARY, e))?;
+    let write = |binary: &[u8]| {
+        write_binary(&path, &folder.identity, header(c, program), program.id(), &lowered.recipe, binary)
+            .map_err(|e| Refusal::with(refusal::BINARY, e))
+    };
+    let verify = || {
+        let span = super::timer::begin();
+        let again = reload(c, d, folder, program);
+        span.end(super::timer::Phase::CmpVerify);
+        again.map(|object| destroy(c, d, object))
+    };
+    if let Some(binary) = reused {
+        write(&binary)?;
+        if verify_reused(verify())? {
+            super::timer::note_payloads(true, true, 1);
+            return Ok(0);
+        }
+    }
+
+    super::timer::note_payloads(true, false, 1);
+    let start = Instant::now();
     let span = super::timer::begin();
-    let again = reload(c, d, folder, program).map_err(|r| Refusal::with(refusal::RELOAD, r.to_string()))?;
-    span.end(super::timer::Phase::CmpVerify);
-    destroy(c, d, again);
+    let object = create(c, d, program, vk::ShaderCodeTypeEXT::SPIRV, spirv)?;
+    let create_us = start.elapsed().as_micros();
+    span.end(super::timer::Phase::CmpDriver);
+    let span = super::timer::begin();
+    let binary = binary_of(c, d, object.shader);
+    span.end_more(super::timer::Phase::CmpDriver);
+    destroy(c, d, object);
+    write(&binary.map_err(|e| Refusal::with(refusal::BINARY, format!("{e:?}")))?)?;
+    verify().map_err(|r| Refusal::with(refusal::RELOAD, r.to_string()))?;
     Ok(create_us)
+}
+
+/// Vulkan's "Binary Shader Compatibility": an unusable binary returns
+/// `VK_INCOMPATIBLE_SHADER_BINARY_EXT`. Only that rejection retries from SPIR-V.
+fn verify_reused(result: Result<(), Refusal>) -> Result<bool, Refusal> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(r) if r.name == refusal::CREATE && r.detail == format!("{:?}", vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT) => Ok(false),
+        Err(r) => Err(Refusal::with(refusal::RELOAD, r.to_string())),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reused_compute_shader_rebuilds_only_after_binary_incompatibility() {
+    assert!(verify_reused(Ok(())).unwrap());
+    let incompatible = Refusal::with(refusal::CREATE, format!("{:?}", vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT));
+    assert!(!verify_reused(Err(incompatible)).unwrap());
+    for error in [
+        Refusal::with(refusal::CREATE, format!("{:?}", vk::Result::ERROR_DEVICE_LOST)),
+        Refusal::new(refusal::RECIPE_DIFFERS),
+    ] {
+        assert_eq!(verify_reused(Err(error)).unwrap_err().name, refusal::RELOAD);
+    }
 }
 
 /// The object of a stored program from its saved binary (checked against the record).

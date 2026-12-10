@@ -414,23 +414,36 @@ fn the_sampler_memo_makes_one_vksampler_per_distinct_state() {
     assert!(u64::from(gvk::ctx().limits.max_sampler_allocation_count) > states as u64);
 }
 
-/// The memo holds what the decode reads of the uses: a sampler made under the proof that every use is a non-volume view (the z filter of
-/// an aniso S# is then inert) is not handed to a use without the proof, and the proof does not change the other samplers.
+/// The memo holds what the decode reads of the uses (the non-volume proof and the perf_mod): a sampler made under the proof that every use is
+/// a non-volume view is not handed to a use without it (the count by name differs), and no use makes a second Vulkan sampler (the state
+/// is the xy filters either way, `sampler_states`); an S# with a secondary LOD bias refuses without a perf_mod, and one made under
+/// another perf_mod is another sampler.
 #[test]
 fn the_sampler_memo_keeps_the_non_volume_proof_apart() {
     let Some(_rig) = rig("the_sampler_memo_keeps_the_non_volume_proof_apart") else { return };
     let mut store = NativeImages::new();
-    // Aniso-linear min and mag filters with z filter 1 (point): not the xy request, so it needs the proof; ratio 4:1 asks for the device's feature.
+    // Aniso-linear min and mag filters with z filter 1 (point): not the xy request; ratio 4:1 asks for the device's feature.
     let words: [u32; 4] = [4 << 9, 2048 << 12, (1 << 24) | (2 << 26) | (3 << 22) | (3 << 20), 0];
     let proof = rres_sampler::SampleUses { non_volume: true, ..Default::default() };
     let none = rres_sampler::SampleUses::default();
-    assert_eq!(store.sampler_inner(&words, false, none), Err("rres_sampler_bits_unmapped:z_filter_with_aniso_filter_unproven"));
-    assert!(store.samplers.is_empty());
-    let made = store.sampler_inner(&words, false, proof).unwrap_or_else(|e| panic!("sampler: {e}"));
-    assert_eq!(store.sampler_inner(&words, false, proof).unwrap(), made);
+    // No refusal without the proof: the xy filters on every axis; one memo entry for each use, one Vulkan sampler for both.
+    let made = store.sampler_inner(&words, false, none).unwrap_or_else(|e| panic!("sampler: {e}"));
     assert_eq!(store.samplers.len(), 1);
-    // Without the proof it still refuses, whatever the memo holds.
-    assert_eq!(store.sampler_inner(&words, false, none), Err("rres_sampler_bits_unmapped:z_filter_with_aniso_filter_unproven"));
+    assert_eq!(store.sampler_inner(&words, false, proof).unwrap(), made);
+    assert_eq!((store.samplers.len(), store.sampler_states.len()), (2, 1));
+    assert_eq!(store.sampler_inner(&words, false, proof).unwrap(), made);
+    assert_eq!(store.samplers.len(), 2);
+    // The secondary LOD bias: no perf_mod known refuses by name; a perf_mod makes the sampler, another perf_mod another one (its LOD bias differs).
+    let sec: [u32; 4] = [0, 2048 << 12, (2 << 26) | (1 << 22) | (1 << 20) | (16 << 14), 0];
+    let k = |k: u8| rres_sampler::SampleUses { perf_mod: Some(k), ..Default::default() };
+    assert_eq!(store.sampler_inner(&sec, false, none), Err("rres_sampler_bits_unmapped:lod_bias_sec"));
+    let full = store.sampler_inner(&sec, false, k(7)).unwrap();
+    let half = store.sampler_inner(&sec, false, k(3)).unwrap();
+    assert_ne!(full, half);
+    assert_eq!(store.sampler_inner(&sec, false, k(7)).unwrap(), full);
+    // perf_mod 0 adds nothing: the very sampler of the S# with no secondary bias.
+    let zero = [sec[0], sec[1], sec[2] & !(0x3f << 14), sec[3]];
+    assert_eq!(store.sampler_inner(&sec, false, k(0)).unwrap(), store.sampler_inner(&zero, false, none).unwrap());
     // A sampler that needs no proof is the same object with or without it (the decoded state is one state).
     let plain: [u32; 4] = [0, 2048 << 12, (2 << 26) | (1 << 22) | (1 << 20), 0];
     let a = store.sampler_inner(&plain, false, none).unwrap();

@@ -618,9 +618,9 @@ impl NativeImages {
 
     pub(super) fn sampler_inner(&mut self, s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
         let border = uses.border_dst_sel;
-        // The memo key holds what the decode reads of the uses (the border mapping and `non_volume`): a sampler made under the proof of
-        // non-volume views is not handed to a use without it.
-        let key = (*s, compare, border, uses.non_volume);
+        // The memo key holds what the decode reads of the uses (the border mapping, `non_volume` and `perf_mod`): a sampler made under the
+        // proof of non-volume views, or under one perf_mod, is not handed to a use without it (the count by name and the secondary bias differ).
+        let key = (*s, compare, border, uses.non_volume, uses.perf_mod);
         if let Some(&v) = self.samplers.get(&key) {
             return Ok(v);
         }

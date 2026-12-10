@@ -1945,7 +1945,17 @@ impl StageIo {
                 _ => return Err(refusal::SAMPLER_BORDER_FIXED_LAYOUT),
             }
         }
-        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume })
+        // The perf_mod the S#'s secondary LOD bias is scaled by (RDNA2 ISA Table 46, "lod bias sec ... scaled by T#.perf_modulation"): asked of
+        // the resolved T#s only when the S# has a secondary bias, so a sampler without one keeps one memo entry. One pass over the S#'s
+        // images, once per stage build of the draw; None (unknown or mixed) makes the decode refuse `lod_bias_sec` by name.
+        let perf_mod = match self.resources.get(smp) {
+            Some(Resolved::Sampler(s)) if crate::gpu::native_pass::rres_sampler::lod_bias_sec_raw(*s) != 0 => {
+                let ts = self.sampled_with(smp);
+                crate::gpu::native_pass::rres_sampler::common_perf_mod(ts.iter().map(|t| t.as_ref()))
+            }
+            _ => None,
+        };
+        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume, perf_mod })
     }
 
     /// The sampler uses of one pair row, each as the (S# words, uses) key of `group.samplers` and the border mapping it carries: for
@@ -4340,7 +4350,7 @@ impl DrawLane {
                         let s = (words, io.uses_of(res, false, program.bindless)?);
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, false)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, false, s.1.border_dst_sel)), None)?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp_perf(&s.0, false, s.1.border_dst_sel, s.1.perf_mod)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
@@ -4354,7 +4364,7 @@ impl DrawLane {
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, true)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
                             // The comparing sampler's index is the bind row's second dword (`Translator::sampler_value`).
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, true, s.1.border_dst_sel)), None)?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp_perf(&s.0, true, s.1.border_dst_sel, s.1.perf_mod)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
@@ -4449,7 +4459,7 @@ impl DrawLane {
                         let mut slot_of = |map: Option<(u16, bool)>| -> Result<u32, &'static str> {
                             let (_, u) = uses.iter().find(|(m, _)| *m == map).ok_or(refusal::BINDING_MISMATCH)?;
                             let (_, smp) = group.samplers.iter().find(|(k, _)| *k == ((words, *u), compare)).ok_or(refusal::BINDING_MISMATCH)?;
-                            bindless_index(program, stage, p.smp, Bound::Sampler(*smp, super::bindless::Key::ssharp(&words, compare, map)), None)
+                            bindless_index(program, stage, p.smp, Bound::Sampler(*smp, super::bindless::Key::ssharp_perf(&words, compare, map, u.perf_mod)), None)
                         };
                         if p.table {
                             let at = p.at + kind * tr::IMAGE_TABLE_LEN as usize;

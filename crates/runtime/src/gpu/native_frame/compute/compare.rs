@@ -102,12 +102,13 @@ pub(super) fn sampler_rows(slots: &ComputeSlots, res: usize) -> Vec<Row> {
     slots.res.iter().filter(|s| s.res as usize == res).map(|s| Row { binding: s.binding, compare: is_compare_row(s) }).collect()
 }
 
-/// The sampler of an S# in its plain or comparing form, under the border mapping its image's view needs (`images::border_map`). The
+/// The sampler of an S# in its plain or comparing form, under what the dispatch proved of its uses (`SampleUses`: the border mapping its
+/// image's view needs, `images::border_map`; the non-volume proof and the perf_mod of the views, `sampler_uses`). The
 /// plain form with no mapping is `ImageStore::sampler`, as the lane always made it; the comparing form is made with `compareEnable` and the
 /// S# DEPTH_COMPARE_FUNC (Table 46) as the `compareOp`.
-pub(super) fn sampler_of(images: &mut dyn ImageStore, words: &[u32; 4], compare: bool, map: Option<(u16, bool)>) -> Result<vk::Sampler, &'static str> {
-    if compare || map.is_some() {
-        images.sampler_compare(words, compare, SampleUses { border_dst_sel: map, ..Default::default() })
+pub(super) fn sampler_of(images: &mut dyn ImageStore, words: &[u32; 4], compare: bool, uses: SampleUses) -> Result<vk::Sampler, &'static str> {
+    if compare || uses != SampleUses::default() {
+        images.sampler_compare(words, compare, uses)
     } else {
         images.sampler(words)
     }

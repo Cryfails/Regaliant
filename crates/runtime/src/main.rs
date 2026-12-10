@@ -2666,6 +2666,15 @@ fn main() {
             log::flush();
             std::process::exit(code);
         }
+        // The live replay (`gpu::native_frame::lr`): the live engine plays a saved frame with a player in the game's place. Its own selector
+        // and store environment are set inside, before any thread of ours starts.
+        if first.as_deref() == Some(std::ffi::OsStr::new("--live-replay")) {
+            let rest: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+            gpu::native_frame::replay_cli::headless_setup();
+            let code = gpu::native_frame::lr::cli::main(&rest);
+            log::flush();
+            std::process::exit(code);
+        }
         if first.as_deref() == Some(std::ffi::OsStr::new("--native-compare")) {
             let rest: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
             std::process::exit(gpu::native_frame::replay_cli::compare_main(&rest));

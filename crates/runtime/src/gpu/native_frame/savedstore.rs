@@ -290,6 +290,12 @@ impl SavedStore {
         Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: Mutex::new(BTreeMap::new()), lax: None, misses: None, forms: super::forms::FormService::vulkan(true) })
     }
 
+    /// Whether a draw waits for its second form (a replay: the census does not depend on compile timing) or is held back while it builds
+    /// (live play). An existing mode of the form service (`FormService::set_waits`); the no-game live replay sets it before its first draw.
+    pub fn set_form_waits(&self, waits: bool) {
+        self.forms.set_waits(waits);
+    }
+
     /// The session's second forms: (built, refused, draws held back while pending).
     pub fn form_counts(&self) -> (u64, u64, u64) {
         self.forms.counts()

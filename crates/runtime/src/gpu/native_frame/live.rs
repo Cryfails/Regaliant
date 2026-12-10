@@ -3660,6 +3660,12 @@ pub fn ensure_built() -> Result<(), String> {
     GLOBAL.get_or_init(|| build(&spine, &root)).clone().map(|_| ())
 }
 
+/// Makes the live store's draws wait for their second forms (`true`, a replay) or hold back while they build (`false`, live play), once the
+/// store is loaded (`ensure_built`). False: no store is loaded yet. The no-game live replay sets it before its first draw.
+pub fn set_form_waits(waits: bool) -> bool {
+    STORE.get().map(|s| s.set_form_waits(waits)).is_some()
+}
+
 fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, String> {
     let store = Arc::new(super::savedstore::SavedStore::open_live(root)?);
     let _ = STORE.set(store.clone());

@@ -1,0 +1,500 @@
+//! Register proof bits: which registers of a queue's context, SH and UCONFIG files the command stream (or a saved frame) wrote.
+//!
+//! The register file holds 32-bit words. A register nothing wrote reads 0, and a draw or dispatch that applies it would take that 0
+//! for the game's value. The proof is one bit per register of the three files (context 0x2000, SH 0x400, UCONFIG 0x4000 registers:
+//! 128 + 16 + 256 words of 64 bits, 3,200 bytes a queue), set by every write path (`Regs::set`, a LOAD pair table, a register-form
+//! WRITE_DATA, COPY_DATA or DMA_DATA through `Regs::write_by_addr`), cleared by the writes the walk does not carry out, and carried
+//! with the values by the context push and pop. A draw or dispatch whose applied register has a clear bit refuses by that register's
+//! name: `register_unwritten:<name>`, no value applied.
+//!
+//! What the bits start as, and what CLEAR_STATE leaves, comes from AMD's own text, not from the Agc library table
+//! (`agc_defaults.rs` hands the game what `sceAgcGetRegisterDefaults2` returns; it is a research table, not the command
+//! processor's):
+//!  - A new queue (`Regs::fresh`) has no register written: the live path starts here.
+//!  - CLEAR_STATE (PAL `PFP_CLEAR_STATE_cmd_enum` 0, the private CONTEXT_STATE 0, and the clear of 3) sets the context registers to the
+//!    values Mesa's `gfx103_emulate_clear_state` (`src/amd/common/ac_shadowed_regs.c`, AMD copyright, "Set context registers same as
+//!    CLEAR_STATE to initialize shadow memory") gives, and proves exactly those 645 registers (the same 14 ranges as its
+//!    `Gfx103ContextShadowRange`), except PA_SC_TILE_STEERING_OVERRIDE (0x2835C), whose value Mesa takes from the device
+//!    (`info->pa_sc_tile_steering_override`): its bit stays clear. Every other context word is 0 and unproven. The SH and
+//!    UCONFIG files are not touched (Mesa emulates context registers only).
+//!  - A saved frame's registers (`Reader::seed`) and its context stack are proven: the save is the test input that defines the state at
+//!    the frame's start (it carries values, not proof).
+//!
+//! Which registers a draw or dispatch applies is `DRAW_CTX`, `DRAW_SH`, `DRAW_UC` and `CS_SH` (the generated tables): every register the
+//! draw path or the compute path reads, with the condition under which it reads it (`Gate`). A register the game never reaches under
+//! a condition (the line width of a triangle draw, the colour registers of a depth-only draw) is not asked for. The context
+//! registers the draw path reads that Mesa does not list as GFX10.3 context state (`NOT_APPLIED_CTX`: the legacy `VGT_*` registers
+//! and `VGT_INDX_OFFSET`, which only the zero rules of `draw/vgt.rs` read) have no clear-state source and are not proof-gated.
+//!
+//! Cost (CPU only, the reader thread; no GPU work): one bit set per register written (about 0.3 ns, `plan-R13` measured +0.29 ns per
+//! write for one bit test), one 1 KiB bitmap copy plus 645 constant stores per CLEAR_STATE, 1 KiB more per pushed context. Per draw: about
+//! 60 word tests (`always`) and the gated ones the draw's state asks for, and three run tests (a user-data or interpolant count
+//! of up to 32 bits is at most two word tests): about 50 to 150 ns, an estimate from the counts, not measured. Per dispatch about 5
+//! word tests. Memory 3,200 bytes a queue.
+
+use super::{CTX_BASE, CTX_DWORDS, SH_BASE, SH_DWORDS, Space, UC_BASE, UC_DWORDS, Regs};
+use std::sync::OnceLock;
+
+/// The refusal of a draw or dispatch, and the name of a skipped register read (detail: the register's byte address).
+pub const REGISTER_UNWRITTEN: &str = "register_unwritten";
+
+/// When a register is applied. `Slot(i)`, `PsIn(i)`, `GsUser(i)`, `PsUser(i)` and `CsUser(i)` are the i-th of a family whose count the
+/// draw's own registers give (see `Gates`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// Every draw (or dispatch).
+    Always,
+    /// The pixel stage runs: its program address (SPI_SHADER_PGM_LO/HI_PS, `stagedecode::pixel_addr`) is not 0.
+    PsOn,
+    /// A line draw: a line primitive type (VGT_DI_PRIM_TYPE 2, 3), or the polygon mode on (PA_SU_SC_MODE_CNTL.POLY_MODE, bits 4:3, the
+    /// faces may then be lines).
+    Lines,
+    /// A point draw: the point list (1) or the polygon mode on (the faces may then be points).
+    Points,
+    /// A colour slot may be written: some slot is `Slot`.
+    ColorAny,
+    /// A depth or stencil plane is bound: DB_Z_INFO.FORMAT (bits 1:0) not 0 or DB_STENCIL_INFO.FORMAT (bit 0) set.
+    DepthBound,
+    /// DB_DEPTH_CONTROL.DEPTH_BOUNDS_ENABLE (bit 3).
+    DepthBoundsEn,
+    /// PA_SC_MODE_CNTL_0.VPORT_SCISSOR_ENABLE (bit 1, `targets::scissor_words`).
+    VportScissor,
+    /// An indexed draw opcode.
+    Indexed,
+    /// Colour slot i may be written: its nibble of CB_TARGET_MASK & CB_SHADER_MASK and of SPI_SHADER_COL_FORMAT is not 0 (the
+    /// slot's write mask, `targets::ColorSelect::mask`, before the pixel stage's own output mask).
+    Slot(u8),
+    /// SPI_PS_INPUT_CNTL_i with i below the interpolant count (SPI_PS_IN_CONTROL.NUM_INTERP, bits 5:0, at most 32), when the pixel stage runs.
+    PsIn(u8),
+    /// SPI_SHADER_USER_DATA_GS_i (the vertex stage) with i below its user SGPR count (SPI_SHADER_PGM_RSRC2_GS: bits 5:1 and 27).
+    GsUser(u8),
+    /// SPI_SHADER_USER_DATA_PS_i with i below the pixel stage's count, when it runs.
+    PsUser(u8),
+    /// COMPUTE_USER_DATA_i with i below COMPUTE_PGM_RSRC2.USER_SGPR (bits 5:1).
+    CsUser(u8),
+}
+
+include!("regvalid_tables.rs");
+
+// ---------------------------------------------------------------------------------------------
+// The proof bits
+// ---------------------------------------------------------------------------------------------
+
+const CTX_WORDS: usize = CTX_DWORDS / 64;
+const SH_WORDS: usize = SH_DWORDS / 64;
+const UC_WORDS: usize = UC_DWORDS / 64;
+
+/// The context bits CLEAR_STATE proves: the 645 registers of `CLEAR_103` except the device's (`CLEAR_UNPROVEN`).
+const CLEAR_CTX: [u64; CTX_WORDS] = clear_bits();
+
+const fn clear_bits() -> [u64; CTX_WORDS] {
+    let mut w = [0u64; CTX_WORDS];
+    let mut k = 0;
+    while k < CLEAR_103.len() {
+        let i = CLEAR_103[k].0 as usize;
+        w[i >> 6] |= 1 << (i & 63);
+        k += 1;
+    }
+    let mut k = 0;
+    while k < CLEAR_UNPROVEN.len() {
+        let i = ((CLEAR_UNPROVEN[k] - CTX_BASE) / 4) as usize;
+        w[i >> 6] &= !(1 << (i & 63));
+        k += 1;
+    }
+    w
+}
+
+/// The proof bits of the three register files (3,200 bytes).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Proof {
+    pub ctx: [u64; CTX_WORDS],
+    pub sh: [u64; SH_WORDS],
+    pub uc: [u64; UC_WORDS],
+}
+
+impl Proof {
+    /// No register written.
+    pub const fn none() -> Proof {
+        Proof { ctx: [0; CTX_WORDS], sh: [0; SH_WORDS], uc: [0; UC_WORDS] }
+    }
+
+    /// Every register proven (a saved frame's state; a test's).
+    pub const fn all() -> Proof {
+        Proof { ctx: [!0; CTX_WORDS], sh: [!0; SH_WORDS], uc: [!0; UC_WORDS] }
+    }
+
+    /// The bits CLEAR_STATE leaves of the context file (the SH and UCONFIG bits are not changed by it).
+    #[inline]
+    pub fn clear_state(&mut self) {
+        self.ctx = CLEAR_CTX;
+    }
+
+    #[inline]
+    pub fn words(&self, space: Space) -> &[u64] {
+        match space {
+            Space::Ctx => &self.ctx,
+            Space::Sh => &self.sh,
+            Space::Uc => &self.uc,
+        }
+    }
+
+    #[inline]
+    pub fn words_mut(&mut self, space: Space) -> &mut [u64] {
+        match space {
+            Space::Ctx => &mut self.ctx,
+            Space::Sh => &mut self.sh,
+            Space::Uc => &mut self.uc,
+        }
+    }
+
+    /// Register `index` of `space` is written (an index past the file is not).
+    #[inline]
+    pub fn test(&self, space: Space, index: u32) -> bool {
+        self.words(space).get((index >> 6) as usize).is_some_and(|w| w >> (index & 63) & 1 != 0)
+    }
+
+    #[inline]
+    pub fn set(&mut self, space: Space, index: u32) {
+        if let Some(w) = self.words_mut(space).get_mut((index >> 6) as usize) {
+            *w |= 1 << (index & 63);
+        }
+    }
+
+    #[inline]
+    pub fn unset(&mut self, space: Space, index: u32) {
+        if let Some(w) = self.words_mut(space).get_mut((index >> 6) as usize) {
+            *w &= !(1 << (index & 63));
+        }
+    }
+
+    /// Clears the bits of registers `first .. first + n` of `space` (the part inside the file).
+    pub fn unset_run(&mut self, space: Space, first: u32, n: u32) {
+        let words = self.words_mut(space);
+        let end = (first as u64 + n as u64).min(words.len() as u64 * 64) as u32;
+        for i in first..end.max(first) {
+            words[(i >> 6) as usize] &= !(1 << (i & 63));
+        }
+    }
+
+    /// Clears every bit of `space`.
+    pub fn unset_all(&mut self, space: Space) {
+        self.words_mut(space).fill(0);
+    }
+
+    /// Whether registers `first .. first + n` of `space` are all written (n at most 64).
+    #[inline]
+    fn run_set(&self, space: Space, first: u32, n: u32) -> bool {
+        if n == 0 {
+            return true;
+        }
+        let words = self.words(space);
+        let (w, o) = ((first >> 6) as usize, first & 63);
+        let need = if n >= 64 { !0u64 } else { (1u64 << n) - 1 };
+        let lo = words.get(w).copied().unwrap_or(0) >> o;
+        let hi = if o == 0 { 0 } else { words.get(w + 1).copied().unwrap_or(0) << (64 - o) };
+        (lo | hi) & need == need
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The applied tables, compiled once into word masks
+// ---------------------------------------------------------------------------------------------
+
+/// Gate classes that are one condition each (`Gate::Slot(i)` is class 8 + i).
+const CLASSES: usize = 16;
+
+fn class_of(g: Gate) -> Option<usize> {
+    Some(match g {
+        Gate::PsOn => 0,
+        Gate::Lines => 1,
+        Gate::Points => 2,
+        Gate::ColorAny => 3,
+        Gate::DepthBound => 4,
+        Gate::DepthBoundsEn => 5,
+        Gate::VportScissor => 6,
+        Gate::Indexed => 7,
+        Gate::Slot(i) => 8 + (i & 7) as usize,
+        _ => return None,
+    })
+}
+
+/// One file's masks: the words the draw always needs, and the words each gate class needs.
+#[derive(Default)]
+struct Masks {
+    always: Vec<(u16, u64)>,
+    gated: [Vec<(u16, u64)>; CLASSES],
+}
+
+impl Masks {
+    fn add(list: &mut Vec<(u16, u64)>, index: u32) {
+        let (w, bit) = ((index >> 6) as u16, 1u64 << (index & 63));
+        match list.iter_mut().find(|e| e.0 == w) {
+            Some(e) => e.1 |= bit,
+            None => list.push((w, bit)),
+        }
+    }
+
+    fn ok(list: &[(u16, u64)], bits: &[u64]) -> bool {
+        list.iter().all(|&(w, m)| bits[w as usize] & m == m)
+    }
+}
+
+/// A counted family: `first` is the register index of the family's element 0 (the elements are consecutive registers).
+#[derive(Clone, Copy)]
+struct Run {
+    first: u32,
+}
+
+struct Table {
+    ctx: Masks,
+    sh: Masks,
+    uc: Masks,
+    ps_in: Run,
+    gs_user: Run,
+    ps_user: Run,
+    cs_user: Run,
+}
+
+fn index_of(space: Space, addr: u32) -> u32 {
+    match space {
+        Space::Ctx => (addr - CTX_BASE) / 4,
+        Space::Sh => (addr - SH_BASE) / 4,
+        Space::Uc => (addr - UC_BASE) / 4,
+    }
+}
+
+fn compile(ents: &[(Space, &[Ent])]) -> Table {
+    let mut t = Table {
+        ctx: Masks::default(),
+        sh: Masks::default(),
+        uc: Masks::default(),
+        ps_in: Run { first: 0 },
+        gs_user: Run { first: 0 },
+        ps_user: Run { first: 0 },
+        cs_user: Run { first: 0 },
+    };
+    for &(space, list) in ents {
+        for e in list {
+            let i = index_of(space, e.addr);
+            let masks = match space {
+                Space::Ctx => &mut t.ctx,
+                Space::Sh => &mut t.sh,
+                Space::Uc => &mut t.uc,
+            };
+            match e.gate {
+                Gate::Always => Masks::add(&mut masks.always, i),
+                Gate::PsIn(0) => t.ps_in = Run { first: i },
+                Gate::GsUser(0) => t.gs_user = Run { first: i },
+                Gate::PsUser(0) => t.ps_user = Run { first: i },
+                Gate::CsUser(0) => t.cs_user = Run { first: i },
+                Gate::PsIn(_) | Gate::GsUser(_) | Gate::PsUser(_) | Gate::CsUser(_) => {}
+                g => Masks::add(&mut masks.gated[class_of(g).unwrap()], i),
+            }
+        }
+    }
+    t
+}
+
+fn draw_table() -> &'static Table {
+    static T: OnceLock<Table> = OnceLock::new();
+    T.get_or_init(|| compile(&[(Space::Ctx, DRAW_CTX), (Space::Sh, DRAW_SH), (Space::Uc, DRAW_UC)]))
+}
+
+fn cs_table() -> &'static Table {
+    static T: OnceLock<Table> = OnceLock::new();
+    T.get_or_init(|| compile(&[(Space::Sh, CS_SH)]))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The conditions
+// ---------------------------------------------------------------------------------------------
+
+const PS_PGM_LO: u32 = 0xB020;
+const PS_PGM_HI: u32 = 0xB024;
+const GS_RSRC2: u32 = 0xB22C;
+const PS_RSRC2: u32 = 0xB02C;
+const CS_RSRC2: u32 = 0xB84C;
+const VGT_PRIMITIVE_TYPE: u32 = 0x30908;
+
+/// The conditions of a draw or dispatch, read from registers the always-applied tables already proved written.
+struct Gates {
+    classes: u16,
+    gs_user: u32,
+    ps_user: u32,
+    ps_in: u32,
+    cs_user: u32,
+}
+
+#[inline]
+fn ctx_word(regs: &Regs, addr: u32) -> u32 {
+    regs.ctx.get(((addr - CTX_BASE) / 4) as usize).copied().unwrap_or(0)
+}
+
+#[inline]
+fn sh_word(regs: &Regs, addr: u32) -> u32 {
+    regs.sh.get(((addr - SH_BASE) / 4) as usize).copied().unwrap_or(0)
+}
+
+/// SPI_SHADER_PGM_RSRC2_{GS,PS}.USER_SGPR: bits 5:1, the MSB bit 27 above them (`stagedecode::user_count`), at most 32.
+#[inline]
+fn stage_user_count(rsrc2: u32) -> u32 {
+    (((rsrc2 >> 1) & 0x1F) | (((rsrc2 >> 27) & 1) << 5)).min(32)
+}
+
+impl Gates {
+    fn of_draw(regs: &Regs, opcode: u32) -> Gates {
+        use crate::hle::libs::agc_cmd::op;
+        let prim = regs.uc.get(((VGT_PRIMITIVE_TYPE - UC_BASE) / 4) as usize).copied().unwrap_or(0) & 0x3F;
+        let poly = (ctx_word(regs, 0x28814) >> 3) & 3 != 0;
+        let ps_on = sh_word(regs, PS_PGM_LO) != 0 || sh_word(regs, PS_PGM_HI) & 0xFF != 0;
+        let masks = ctx_word(regs, 0x28238) & ctx_word(regs, 0x2823C);
+        let col = ctx_word(regs, 0x28714);
+        let slots = (0..8u32).fold(0u16, |m, i| m | u16::from((masks >> (4 * i)) & 0xF != 0 && (col >> (4 * i)) & 0xF != 0) << i);
+        let mut classes = 0u16;
+        let mut put = |c: usize, on: bool| classes |= u16::from(on) << c;
+        put(0, ps_on);
+        put(1, matches!(prim, 2 | 3) || poly);
+        put(2, prim == 1 || poly);
+        put(3, slots != 0);
+        put(4, ctx_word(regs, 0x28040) & 3 != 0 || ctx_word(regs, 0x28044) & 1 != 0);
+        put(5, ctx_word(regs, 0x28800) & (1 << 3) != 0);
+        put(6, ctx_word(regs, 0x28A48) & 2 != 0);
+        put(7, matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI));
+        classes |= slots << 8;
+        Gates {
+            classes,
+            gs_user: stage_user_count(sh_word(regs, GS_RSRC2)),
+            ps_user: if ps_on { stage_user_count(sh_word(regs, PS_RSRC2)) } else { 0 },
+            ps_in: if ps_on { (ctx_word(regs, 0x286D8) & 0x3F).min(32) } else { 0 },
+            cs_user: 0,
+        }
+    }
+
+    fn of_dispatch(regs: &Regs) -> Gates {
+        Gates { classes: 0, gs_user: 0, ps_user: 0, ps_in: 0, cs_user: (sh_word(regs, CS_RSRC2) >> 1) & 0x1F }
+    }
+
+    /// Whether register `e` is applied.
+    fn applies(&self, e: &Ent) -> bool {
+        match e.gate {
+            Gate::Always => true,
+            Gate::PsIn(i) => u32::from(i) < self.ps_in,
+            Gate::GsUser(i) => u32::from(i) < self.gs_user,
+            Gate::PsUser(i) => u32::from(i) < self.ps_user,
+            Gate::CsUser(i) => u32::from(i) < self.cs_user,
+            g => self.classes >> class_of(g).unwrap() & 1 != 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The gates
+// ---------------------------------------------------------------------------------------------
+
+/// Whether every applied register of `space` under `gates` is written: the always words, the words of each condition that holds, and the
+/// counted families.
+#[inline]
+fn space_ok(m: &Masks, bits: &[u64], gates: &Gates) -> bool {
+    if !Masks::ok(&m.always, bits) {
+        return false;
+    }
+    let mut c = gates.classes;
+    while c != 0 {
+        let k = c.trailing_zeros() as usize;
+        c &= c - 1;
+        if !Masks::ok(&m.gated[k], bits) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A draw whose applied registers are not all written refuses with the first one's name, `register_unwritten:<NAME>`
+/// (UCONFIG, then SH, then context; each in address order). `opcode` is the draw packet's.
+///
+/// The order is the order the registers are needed in: the always-applied ones of every file first (the conditions read them), then the
+/// conditions' registers.
+#[inline]
+pub fn draw(regs: &Regs, opcode: u32) -> Result<(), &'static str> {
+    let t = draw_table();
+    let p = &regs.proof;
+    // The registers every draw applies (the conditions below read some of them).
+    if !(Masks::ok(&t.uc.always, &p.uc) && Masks::ok(&t.sh.always, &p.sh) && Masks::ok(&t.ctx.always, &p.ctx)) {
+        return Err(draw_name(regs, opcode));
+    }
+    let g = Gates::of_draw(regs, opcode);
+    if !(space_ok(&t.uc, &p.uc, &g)
+        && space_ok(&t.sh, &p.sh, &g)
+        && space_ok(&t.ctx, &p.ctx, &g)
+        && p.run_set(Space::Ctx, t.ps_in.first, g.ps_in)
+        && p.run_set(Space::Sh, t.gs_user.first, g.gs_user)
+        && p.run_set(Space::Sh, t.ps_user.first, g.ps_user))
+    {
+        return Err(draw_name(regs, opcode));
+    }
+    Ok(())
+}
+
+/// A dispatch whose applied compute registers are not all written refuses with the first one's name.
+#[inline]
+pub fn dispatch(regs: &Regs) -> Result<(), &'static str> {
+    let t = cs_table();
+    let p = &regs.proof;
+    if !Masks::ok(&t.sh.always, &p.sh) {
+        return Err(cs_name(regs));
+    }
+    let g = Gates::of_dispatch(regs);
+    if !p.run_set(Space::Sh, t.cs_user.first, g.cs_user) {
+        return Err(cs_name(regs));
+    }
+    Ok(())
+}
+
+/// The first applied register of `list` under `g` whose bit in `bits` is clear.
+fn first_missing(space: Space, list: &'static [Ent], bits: &Proof, g: &Gates, always_only: bool) -> Option<&'static str> {
+    list.iter()
+        .find(|e| (!always_only || e.gate == Gate::Always) && g.applies(e) && !bits.test(space, index_of(space, e.addr)))
+        .map(|e| e.name)
+}
+
+#[cold]
+fn draw_name(regs: &Regs, opcode: u32) -> &'static str {
+    let g = Gates::of_draw(regs, opcode);
+    let p = &regs.proof;
+    // The always-applied registers first, in the same file order as the check.
+    for (space, list) in [(Space::Uc, DRAW_UC), (Space::Sh, DRAW_SH), (Space::Ctx, DRAW_CTX)] {
+        if let Some(n) = first_missing(space, list, p, &g, true) {
+            return n;
+        }
+    }
+    for (space, list) in [(Space::Uc, DRAW_UC), (Space::Sh, DRAW_SH), (Space::Ctx, DRAW_CTX)] {
+        if let Some(n) = first_missing(space, list, p, &g, false) {
+            return n;
+        }
+    }
+    "register_unwritten"
+}
+
+#[cold]
+fn cs_name(regs: &Regs) -> &'static str {
+    let g = Gates::of_dispatch(regs);
+    first_missing(Space::Sh, CS_SH, &regs.proof, &g, false).unwrap_or("register_unwritten")
+}
+
+// ---------------------------------------------------------------------------------------------
+// The clear state
+// ---------------------------------------------------------------------------------------------
+
+/// Applies CLEAR_STATE to the context file's words: every word 0, then the values of `CLEAR_103`.
+pub fn clear_context_words(ctx: &mut [u32]) {
+    ctx.fill(0);
+    for &(i, v) in CLEAR_103.iter() {
+        if let Some(slot) = ctx.get_mut(i as usize) {
+            *slot = v;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "regvalid_tests.rs"]
+mod tests;

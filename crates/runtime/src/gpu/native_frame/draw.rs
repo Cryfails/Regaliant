@@ -3567,6 +3567,9 @@ impl DrawLane {
         if c.predicated {
             return Err(Skip::of(refusal::DRAW_PREDICATED));
         }
+        // Every register the draw applies must have been written (`regvalid`): else the draw is refused by the register's name, and no
+        // register is read as 0 for a value the game never gave.
+        super::regs::regvalid::draw(c.regs, c.opcode)?;
         // The hardware stages and input assembly the registers describe (`vgt`): refused by name when not the form the engine draws.
         vgt::gate(c.regs)?;
         let planned = match c.opcode {

@@ -38,6 +38,7 @@ mod envelope;
 mod guestsync;
 mod ledger;
 mod planes;
+mod refill;
 mod sheet;
 mod standin;
 mod target_spec;
@@ -167,6 +168,10 @@ pub mod name {
     pub const IMAGE_GUEST_DEPTH_UNSERVED: &str = "image_guest_depth_unserved";
     /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).
     pub const IMAGE_GUEST_FORMAT: &str = "image_guest_format_unserved";
+    /// A buffer, CP, DMA or fill write over the memory of an image cell the engine cannot apply to the image: the cell's guest bytes are not given by
+    /// its layout (no layout or layer stride), or its bytes could not be read to be refilled (`images/refill.rs`). Vulkan does not mirror a buffer write into an
+    /// optimal-tiling image; the use that would read or write the cell is refused by this name.
+    pub const IMAGE_MEMORY_WRITE_NOT_APPLIED: &str = "image_memory_write_not_applied";
     /// A buffer reader of this frame read memory above the base of a save-named GPU image (`gpu_image_contents`, a target's contents) before the
     /// store held that image, so no surface said how far the image reaches (the save carries no extent): the arena's bytes it read are the save's
     /// stale ones of memory the image owns. Named when the image is made and its range shows the read inside it; a surface-level hole
@@ -576,6 +581,8 @@ pub struct NativeImages {
     /// What the device offers the transfers between images (`TransferCaps`); None: asked of the device at the first decision. Set by tests
     /// with a made-up device report.
     transfer_caps: Option<TransferCaps>,
+    /// The (level, layer) cells a buffer, CP, DMA or fill write left the arena newer bytes of, and the refill that serves them (`images/refill.rs`).
+    refill: refill::Refill,
 }
 
 impl Default for NativeImages {
@@ -819,7 +826,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), float_left: BTreeSet::new(), readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3], transfer_caps: None }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), float_left: BTreeSet::new(), readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
     }
 
 
@@ -1035,6 +1042,8 @@ impl ImageStore for NativeImages {
     }
 
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
+        // Cells a buffer write left the arena newer bytes of are served before the use (outside any rendering instance).
+        self.refill_for_texture(io, tsharp, write, uses)?;
         let s = self.texture_surface(io, tsharp, write, uses)?;
         // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
         // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
@@ -1074,7 +1083,11 @@ impl ImageStore for NativeImages {
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
         let t = color_target_spec(regs, slot)?;
         let meta = if t.compressed && !self.meta.is_empty() { Some(dcc_bind(regs, slot, &t)) } else { None };
-        self.target(io, t, Made::Color, meta, None)
+        let (slice, count) = (t.slice, t.slice_count.max(1));
+        let s = self.target(io, t, Made::Color, meta, None)?;
+        // A draw writes some texels of a cell: a cell the arena holds newer bytes of is served before it.
+        self.refill_view(io, s.base, (0, 0), (slice, count))?;
+        Ok(s)
     }
 
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
@@ -1090,7 +1103,10 @@ impl ImageStore for NativeImages {
         }
         let meta = meta.filter(|_| t.compressed);
         let stencil = if t.stencil && t.stencil_base != 0 { stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base).ok() } else { None };
-        self.target(io, t, Made::Depth, meta, stencil)
+        let (slice, count) = (t.slice, t.slice_count.max(1));
+        let s = self.target(io, t, Made::Depth, meta, stencil)?;
+        self.refill_view(io, s.base, (0, 0), (slice, count))?;
+        Ok(s)
     }
 
     fn depth_planned(&self, regs: &Regs) -> bool {
@@ -1157,6 +1173,8 @@ impl ImageStore for NativeImages {
         self.voided.remove(r.base, r.base.saturating_add(r.len));
         self.void_memory(r, true);
         self.homes_memory_written(r);
+        // The cells of the images over those bytes hold older ones: refilled from the arena where they are read or written next.
+        self.refill_mark(r);
     }
 
     fn memory_write_unknown(&mut self) {
@@ -1217,18 +1235,16 @@ impl ImageStore for NativeImages {
                     e.incomplete = false;
                     let (levels, layers) = (e.levels, e.layers);
                     self.ledger.record_levels(base, 0, levels.saturating_sub(1), (0, layers));
+                    // The clear is the image's own newest write of every cell: the arena's fill is not owed it.
+                    self.refill_dropped(base);
                     cleared += 1;
                 }
                 Err(why) => {
                     refused += 1;
-                    // The memory of the surface was rewritten and the image was not: what the image holds is no longer what
-                    // the game's memory holds. It is named `why` for the commands that read it (a target's `pending`, and
-                    // `created_holes` for every kind of surface).
-                    if !e.pending.iter().any(|n| n == why) {
-                        e.pending.push(why.to_string());
-                    }
-                    e.created_holes = true;
-                    let line = format!("fill {lo:#x}+{:#x} byte {byte:#04x}: surface {base:#x} {:?} not cleared ({why})", hi - lo, e.format);
+                    // The fill is a buffer write like any other (`memory_written` marked every cell it reached): its bytes move into the
+                    // image from the arena where a cell is read or written next (`images/refill.rs`), whatever the format and the value
+                    // (mem-0046 to mem-0048: no clear value is needed, nothing is converted). The image is not made unproven by it.
+                    let line = format!("fill {lo:#x}+{:#x} byte {byte:#04x}: surface {base:#x} {:?} not cleared ({why}); its cells are refilled from the arena where they are read or written", hi - lo, e.format);
                     self.fill_line(line);
                 }
             }
@@ -1249,7 +1265,7 @@ impl ImageStore for NativeImages {
 
     fn fill_notes(&self) -> Vec<String> {
         let rl = self.counts.on().then(|| format!("t_resource_level_0 commands (desc-0158; sequence numbers as `set_command`): {}", self.rl_cmds.borrow().iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ")));
-        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(self.counts.on().then(|| self.sync_line())).chain(rl).collect()
+        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(self.counts.on().then(|| self.sync_line())).chain(self.counts.on().then(|| self.refill.line())).chain(rl).collect()
     }
 
     fn census_names(&self) -> Vec<(&'static str, u64)> {
@@ -1318,6 +1334,10 @@ impl ImageStore for NativeImages {
             m => m,
         };
         self.ledger.record_levels_must(base, lo, hi, layers, &must);
+        // A clear or a fill of exactly these cells wrote every texel: the arena's older bytes are not owed them.
+        if must == Must::Whole {
+            self.refill_cleared(base, lo, hi, layers);
+        }
         // The same rule as `mark_written`, over the bytes of the levels and layers recorded.
         self.fills_subtract_written(base, Some((lo, hi, layers)));
     }
@@ -1501,6 +1521,7 @@ impl ImageStore for NativeImages {
     fn begin_frame(&mut self, f: &FrameStart) {
         self.touches = [0; 3];
         self.touches_native = [0; 3];
+        self.refill.new_frame();
         // The uploads of the frame that ended completed with its final submit.
         self.release_staging();
         self.stand_begin_frame();

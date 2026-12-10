@@ -81,6 +81,15 @@ pub fn header(op: u32, payload: u32, compute: bool) -> u32 {
     (3 << 30) | ((payload.max(1) - 1) << 16) | (op << 8) | ((compute as u32) << 1)
 }
 
+/// The memory address a WAIT_REG_MEM (`wide`: WAIT_REG_MEM64) polls, from its
+/// address dwords: the GPU polls the dword (qword) its address's upper bits
+/// name, the low bits not part of it (POLL_ADDRESS_LO[31:2]). One title wait
+/// on queue 0x50 named a flag's address plus one: taken as written, no write
+/// ever met it and the game stood still (run 20261210-133045).
+pub fn wait_addr(lo: u32, hi: u32, wide: bool) -> u64 {
+    (lo & if wide { !7 } else { !3 }) as u64 | (hi as u64) << 32
+}
+
 /// Walks a command buffer's packets. Malformed input ends the walk with an
 /// error naming where.
 pub struct Walk<'a> {
@@ -567,5 +576,12 @@ mod tests {
             apply(&p.unwrap(), &mut regs, &mut ds, &mut |_, _| false).unwrap();
         }
         assert_eq!((ds.index_type, regs.get(Space::Uconfig, VGT_INDEX_TYPE)), (1, 1));
+    }
+
+    #[test]
+    fn wait_addr_drops_low_bits() {
+        assert_eq!(wait_addr(0x852f_f101, 0x14, false), 0x14_852f_f100);
+        assert_eq!(wait_addr(0x852f_f100, 0x14, false), 0x14_852f_f100);
+        assert_eq!(wait_addr(0x852f_f10c, 0x14, true), 0x14_852f_f108);
     }
 }

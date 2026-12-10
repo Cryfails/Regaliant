@@ -392,6 +392,8 @@ static GIVEN_AT: std::sync::Mutex<Option<std::collections::HashMap<u64, std::tim
 /// The mirror's pages claimed and bound: those given back before, by the time since (under
 /// 0.25 s, 1 s, 4 s, 30 s, longer), and those never given back.
 pub static RECLAIMS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// `RECLAIMS`' pages given back before, by the line of exec.rs that claimed them again.
+pub static RECLAIM_SITES: std::sync::Mutex<Option<std::collections::HashMap<u32, u64>>> = std::sync::Mutex::new(None);
 
 pub struct Mirror {
     pub buffer: vk::Buffer,
@@ -704,6 +706,7 @@ impl Mirror {
     }
 
     /// Claims the pages of [guest, guest + len): bound at the next `bind`.
+    #[track_caller]
     pub fn claim(&mut self, gpu: &Gpu, guest: u64, len: u64) -> Result<(), String> {
         if !self.contains(guest, len) {
             return Err(format!("{guest:#x}+{len:#x} is outside the mirror"));
@@ -750,6 +753,11 @@ impl Mirror {
                     if e < 0.25 { 0 } else if e < 1.0 { 1 } else if e < 4.0 { 2 } else if e < 30.0 { 3 } else { 4 }
                 });
                 RECLAIMS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if k < 5 {
+                    if let Ok(mut g) = RECLAIM_SITES.lock() {
+                        *g.get_or_insert_with(std::collections::HashMap::new).entry(std::panic::Location::caller().line()).or_insert(0) += 1;
+                    }
+                }
             }
             self.slot.insert(p, (bi, off));
             self.live[bi as usize] += 1;

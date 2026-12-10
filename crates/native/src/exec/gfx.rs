@@ -424,8 +424,13 @@ impl GfxLibs {
     }
 
     /// The vertex stage's library (with a rect list's geometry stage), made at its first use.
-    pub fn vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, rect: bool, depth_clamp: bool) -> Result<vk::Pipeline, String> {
-        let gs = rect.then(|| rdna::translate::gs::rect_list_gs(vo.param_mask, vo.param_mask));
+    /// `ps_in`: the pixel stage's input locations (`Output::in_mask`), which a rect list's
+    /// geometry stage outputs too, zeros where the vertex stage writes none, as the whole
+    /// pipeline's does (`build_gfx`). With the vertex stage's alone, a pixel stage reading a
+    /// location it does not write read an undefined value: the validation layer's
+    /// VUID-RuntimeSpirv-OpEntryPoint-08743, 1,000 to 1,999 times in a walk (run -141706).
+    pub fn vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, rect: bool, depth_clamp: bool, ps_in: u32) -> Result<vk::Pipeline, String> {
+        let gs = rect.then(|| rdna::translate::gs::rect_list_gs(vo.param_mask, vo.param_mask | ps_in));
         let key = Self::vertex_key(vo, gs.as_deref(), depth_clamp);
         self.lib(b'v', key, &|| self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key))
     }
@@ -536,7 +541,7 @@ impl GfxLibs {
             let info = vk::GraphicsPipelineCreateInfo::default().flags(vk::PipelineCreateFlags::LIBRARY_KHR).vertex_input_state(&vis).input_assembly_state(&ia).dynamic_state(&dy).push_next(&mut lib);
             create_one(dev, vk::PipelineCache::null(), info).map_err(|e| format!("vertex input library: {e:?}"))
         })?;
-        let pr = self.vertex(f, vo, d.rect, d.depth_clamp)?;
+        let pr = self.vertex(f, vo, d.rect, d.depth_clamp, po.map_or(0, |p| p.in_mask))?;
         let fs = self.pixel(f, po)?;
         // (The fragment output: the targets' formats, blending and write masks.)
         let okey = {

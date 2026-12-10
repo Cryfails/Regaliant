@@ -1143,7 +1143,7 @@ fn rec_thread(worker: usize) {
                         }
                         pm4::op::WAIT_REG_MEM | pm4::op::WAIT_REG_MEM64 => {
                             let r = rec_wait_at(*op, payload, &gpu_labels);
-                            let la = a64(w(1), w(2));
+                            let la = pm4::wait_addr(w(1), w(2), *op == pm4::op::WAIT_REG_MEM64);
                             if r == 1 && !gpu_labels.contains(&la) {
                                 REC_WAITS[3].fetch_add(1, Ordering::Relaxed);
                                 // (In the same flip: another waiter of the same flag, set already. In an
@@ -1177,7 +1177,7 @@ fn rec_thread(worker: usize) {
                                 if pending.len() < 1 << 16 {
                                     let wide = *op == pm4::op::WAIT_REG_MEM64;
                                     let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
-                                    pending.entry(a64(w(1), w(2))).or_insert(Pend { flip: ps.flips, at: hand_clock_ns(), wide, func: w(0) & 7, reference, mask, met: None });
+                                    pending.entry(la).or_insert(Pend { flip: ps.flips, at: hand_clock_ns(), wide, func: w(0) & 7, reference, mask, met: None });
                                 }
                             }
                         }
@@ -1316,7 +1316,7 @@ fn rec_wait_at(op: u32, p: &[u32], gpu_labels: &std::collections::HashSet<u64>) 
     let wide = op == pm4::op::WAIT_REG_MEM64;
     let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
     let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
-    let addr = a64(w(1), w(2));
+    let addr = pm4::wait_addr(w(1), w(2), wide);
     let value = || -> Option<u64> {
         if !crate::gpu::cp::guest_readable(addr, if wide { 8 } else { 4 }) {
             return None;

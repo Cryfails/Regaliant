@@ -72,8 +72,9 @@ pub mod gs;
 mod mem;
 pub mod lodfeed;
 /// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
-pub use mem::NGG_WAVE_INFO;
+pub use mem::{mrtz_alpha, NGG_WAVE_INFO};
 pub mod native;
+pub mod posexport;
 pub mod semantic;
 mod waveor;
 mod wlane;
@@ -936,7 +937,9 @@ pub struct Spec {
     /// position's z) and `ClipDistance[1]` (the far plane, its w minus z) and the draw says, in the dword at
     /// [`clip_info_offset`] of the SGPR data (bit 0 the near plane, bit 1 the far plane), which of them clip: the one
     /// stage serves every combination of PA_CL_CLIP_CNTL's two Z clip disables (a plane that does not clip writes 1.0,
-    /// which no primitive is clipped by). Part of the spec's words and hash only when set.
+    /// which no primitive is clipped by). The same dword carries the draw's point size: bits 16..31 are PA_SU_POINT_SIZE's size after
+    /// PA_SU_POINT_MINMAX in 12.4 fixed point of the half size, so the stage writes `PointSize` = those bits / 8 (8 is one pixel; 0, which no draw
+    /// writes for a point, is Vulkan's default 1.0). Part of the spec's words and hash only when set.
     pub clip_planes: bool,
     /// Vertex stage: the semantic of each parameter the stage exports, `(parameter, semantic)` (`semantic::out_semantics`).
     /// When it is not empty a parameter is written at the Location of its semantic (`semantic::out_location`) and one with no
@@ -1005,6 +1008,11 @@ pub struct Spec {
     /// The pixel stage's input words (`PsWords`): the position corner and the wrapped interpolant channels. Part of the spec's words and
     /// hash only when not the default.
     pub ps_words: PsWords,
+    /// Vertex stage: the layout of the position exports after POS0 (`posexport`): PA_CL_VS_OUT_CNTL under `posexport::MASK`. The
+    /// exports to POS1 to POS3 land in the built-ins the word names (point size, layer, viewport index, clip and cull distances); None:
+    /// no layout is known and such an export is the named refusal `export_pos_channels_undefined`. A program that exports nothing after POS0
+    /// has None (`posexport::spec_word`), so its translation is the same for every word. Part of the spec's words and hash only when set.
+    pub vs_out: Option<u32>,
 }
 
 /// The execution mode a pixel stage declares for its depth and stencil tests beyond `Spec::early_tests` (`Spec::tests_declare`).
@@ -1208,7 +1216,9 @@ impl std::hash::Hash for Spec {
             0x424E_444Cu32.hash(state);
         }
         if self.clip_planes {
-            0x434C_4950u32.hash(state);
+            // (The form's control dword also carries the point size and the stage writes `PointSize` from it: another form than the one
+            // `CLIP` stood for, so another key.)
+            0x434C_5053u32.hash(state);
         }
         if !self.out_semantics.is_empty() {
             0x4F53_454Du32.hash(state);
@@ -1245,6 +1255,10 @@ impl std::hash::Hash for Spec {
         if !self.ps_words.is_default() {
             0x5053_5744u32.hash(state);
             self.ps_words.hash(state);
+        }
+        if let Some(w) = self.vs_out {
+            0x5653_4F54u32.hash(state);
+            w.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -2333,8 +2347,18 @@ pub(crate) struct T<'a> {
     pub out_mrt_split: HashMap<u32, [(Word, Word); 3]>,
     /// The colour slots the program exports (`mrt_exports`) and their first Locations (`mrt_locations`).
     pub mrt_at: [u32; 8],
-    /// The stage's ClipDistance output (`Spec::clip_planes`).
+    /// The stage's ClipDistance output (`Spec::clip_planes` and the clip distances of `Spec::vs_out`).
     pub clip_var: Option<Word>,
+    /// The stage's CullDistance, PointSize, Layer and ViewportIndex outputs (`Spec::vs_out`, `posexport`), made at their first export. The one
+    /// `PointSize` variable has one writer: the program's export where PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE is set, else the draw's size
+    /// (`Spec::clip_planes`, `mem::point_size`).
+    pub cull_var: Option<Word>,
+    pub out_psize: Option<Word>,
+    pub out_layer: Option<Word>,
+    pub out_viewport: Option<Word>,
+    /// The outputs of `Spec::vs_out` an export wrote (`mem::Seen`): the end of the translation names one the layout enables and no
+    /// export wrote.
+    pub pos_seen: u32,
     pub out_depth: Option<Word>,
     /// The fragment's stencil reference (`FragStencilRefEXT`) and sample mask (`SampleMask`) outputs: an export to the Z target.
     pub out_stencil: Option<Word>,
@@ -4396,6 +4420,11 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         out_mrt_split: HashMap::default(),
         mrt_at: mrt_locations(&spec.mrt, mrt_exports(code)),
         clip_var: None,
+        cull_var: None,
+        out_psize: None,
+        out_layer: None,
+        out_viewport: None,
+        pos_seen: 0,
         out_depth: None,
         out_stencil: None,
         stencil_dropped: false,
@@ -5262,6 +5291,8 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         }
     }
     ok(tr.b.end_function())?;
+    // An output the position layout enables that no export wrote is a named refusal (`posexport`).
+    posexport::finish(&mut tr);
 
     let model = match spec.stage {
         Stage::Vertex => ExecutionModel::Vertex,
@@ -6522,6 +6553,15 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
 /// batched programs' address variants, LOD-statistics variants or every buffer-format mix, and a
 /// store the compute step made again left ~330 compute pipelines to first sessions). Both take
 /// every field by name: a field added to `Spec` fails to compile here until it is written too.
+/// The version token that starts a spec's words (`Spec::to_words`, read by `Spec::from_words`, part of every stored stage's key through its
+/// words). `s1` (the words of a build before the spec words were joined: flags up to bit 35, trailing words `o a m g`) is not read: its `g`
+/// word was `g<small>.<large>` (the two granule readings of the VGPRS field, `large` twice `small`), and the same text now reads
+/// `g<encoded>.<allocated>` (the encoded count and the count rounded up to the allocation granule), so an old word read with the new meaning
+/// would give a program an allocation it does not have. `s2`: the flags `stencil_dropped` bit 36, `lane_pad` bit 37 and `pops_interlock`
+/// bit 38 and the trailing words `o a m g t p v` in that one order. A word of another token is `None` (a named "can't decode spec" at the
+/// store), never read by the other grammar. Bump it whenever a word changes meaning or position.
+pub const WORDS_TOKEN: &str = "s2";
+
 impl Spec {
     /// The spec with no write-back marks: the written-bit map and every variant of it off. A native engine's stage
     /// translation is of this form by construction (the map is the old core's way of writing GPU results back to guest
@@ -6608,6 +6648,7 @@ impl Spec {
             tests_declare,
             pops_interlock,
             ps_words,
+            vs_out,
         } = self;
         let flags = [
             *wave64,
@@ -6653,7 +6694,7 @@ impl Spec {
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
         let mut w: Vec<String> = vec![
-            "s1".into(),
+            WORDS_TOKEN.into(),
             match stage {
                 Stage::Vertex => "v",
                 Stage::Fragment => "f",
@@ -6735,12 +6776,15 @@ impl Spec {
             // The first digit is the flags: bit 0 POS_FLOAT_ULC, bit 1 FRONT_FACE_ALL_BITS (a word of an earlier form has 0 or 1).
             w.push(format!("p{}.{cyl}", ps_words.pos_ulc as u8 | (ps_words.front_all_bits as u8) << 1));
         }
+        if let Some(v) = vs_out {
+            w.push(format!("v{v:x}"));
+        }
         w.join(" ")
     }
 
     pub fn from_words(line: &str) -> Option<Spec> {
         let mut t = line.split_whitespace();
-        if t.next()? != "s1" {
+        if t.next()? != WORDS_TOKEN {
             return None;
         }
         let stage = match t.next()? {
@@ -6934,6 +6978,11 @@ impl Spec {
             }
             rest = t.next();
         }
+        let mut vs_out = None;
+        if let Some(w) = rest.and_then(|w| w.strip_prefix('v')) {
+            vs_out = Some(u32::from_str_radix(w, 16).ok()?);
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -7002,6 +7051,7 @@ impl Spec {
             tests_declare,
             pops_interlock: f(38),
             ps_words,
+            vs_out,
         })
     }
 }
@@ -7168,7 +7218,7 @@ mod tests {
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
         let d = cs_spec([8, 8, 1]);
         assert_eq!(Spec::from_words(&d.to_words()).as_ref(), Some(&d));
-        assert!(Spec::from_words("s1 c 2").is_none());
+        assert!(Spec::from_words("s2 c 2").is_none());
         assert!(Spec::from_words(&format!("{w} extra")).is_none());
     }
 
@@ -7650,6 +7700,7 @@ mod tests {
             tests_declare: TestsDeclare::Nothing,
             pops_interlock: false,
             ps_words: PsWords::default(),
+            vs_out: None,
         }
     }
 
@@ -9452,7 +9503,7 @@ mod tests {
         let words = [0xF800_0000 | (12 << 4) | 0xF | (1 << 11), 0x0302_0100, 0xBF81_0000];
         let code = crate::decode_program(&words).unwrap();
         let plan = crate::analysis::analyze(&code, 2, 0);
-        let count = |clip: bool| {
+        let count = |clip: bool, builtin: spirv::BuiltIn| {
             let mut spec = cs_spec([1, 1, 1]);
             spec.stage = Stage::Vertex;
             spec.clip_planes = clip;
@@ -9460,14 +9511,16 @@ mod tests {
             let mut loader = rspirv::dr::Loader::new();
             rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
             loader.module().annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate
-                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(spirv::BuiltIn::ClipDistance)))).count()
+                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(b) if *b == builtin))).count()
         };
-        assert_eq!((count(false), count(true)), (0, 1));
+        assert_eq!((count(false, spirv::BuiltIn::ClipDistance), count(true, spirv::BuiltIn::ClipDistance)), (0, 1));
+        // The same form writes PointSize (from the control dword's size bits); a stage without the form writes none (the module is as it was).
+        assert_eq!((count(false, spirv::BuiltIn::PointSize), count(true, spirv::BuiltIn::PointSize)), (0, 1));
     }
 
     /// The Z export (target 8) of a pixel stage: depth to FragDepth, the stencil to FragStencilRefEXT (capability StencilExportEXT),
     /// the sample mask to SampleMask; a compressed export takes the stencil from X[23:16] and the mask from Y[15:0] (Mesa
-    /// `ac_export_mrt_z`). The alpha channel and an invalid compressed EN stay warnings.
+    /// `ac_export_mrt_z`). The alpha channel is ignored (`mrtz_alpha` counts it); an invalid compressed EN stays a warning.
     #[test]
     fn mrtz_export_forms() {
         let run = |en: u32, compr: bool| {
@@ -9491,8 +9544,14 @@ mod tests {
         assert_eq!((d, s, m, cap, w.is_empty()), (0, 1, 0, true, true));
         let (d, s, m, cap, w) = run(0xF, true);
         assert_eq!((d, s, m, cap, w.is_empty()), (0, 1, 1, true, true));
-        let (_, _, _, _, w) = run(0x8, false);
-        assert!(w.iter().any(|x| x.contains("mrtz alpha export")), "{w:?}");
+        // The alpha channel has no consumer on this hardware: ignored, no warning (a draw counts it, `mrtz_alpha`). With every channel
+        // on, the depth, the stencil and the mask are exported and nothing else changes.
+        let (d, s, m, cap, w) = run(0x8, false);
+        assert_eq!((d, s, m, cap, w.is_empty()), (0, 0, 0, false, true), "{w:?}");
+        let (d, s, m, cap, w) = run(0xF, false);
+        assert_eq!((d, s, m, cap, w.is_empty()), (1, 1, 1, true, true), "{w:?}");
+        let (d4, s4, m4, cap4, _) = run(0x7, false);
+        assert_eq!((d, s, m, cap), (d4, s4, m4, cap4), "alpha adds nothing to the exports");
         let (_, _, _, _, w) = run(0x1, true);
         assert!(w.iter().any(|x| x.contains("mrtz compressed export with EN")), "{w:?}");
     }
@@ -9680,6 +9739,21 @@ mod tests {
         assert_eq!(ma ^ mb, 1 << 36);
         // The hash of a spec with it clear is the one before the field existed: it adds no word (the same spec twice, and a clone).
         assert_eq!(hash(&off), hash(&off.clone()));
+    }
+
+    /// `mrtz_alpha`: the programs a draw counts `mrtz_alpha_ignored` for: an uncompressed export to the Z target that enables bit 0x8.
+    #[test]
+    fn mrtz_alpha_is_counted_for_an_uncompressed_z_export_with_the_alpha_channel() {
+        let alpha = |target: u32, en: u32, compr: bool| {
+            let words = [0xF800_0000 | (target << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+            mrtz_alpha(&crate::decode_program(&words).unwrap())
+        };
+        for en in 0..16u32 {
+            assert_eq!(alpha(8, en, false), en & 8 != 0, "EN {en:#x}");
+            // A compressed export has no alpha channel (its bit 3 is the second half of VSRC1), and another target is not the Z target.
+            assert!(!alpha(8, en, true), "compressed EN {en:#x}");
+            assert!(!alpha(0, en, false), "mrt0 EN {en:#x}");
+        }
     }
 
     /// The colour outputs (Location, Index, component type) of a pixel stage that exports slots 0, 1 and 2, under `mrt`: a form

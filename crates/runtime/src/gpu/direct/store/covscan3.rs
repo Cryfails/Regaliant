@@ -407,7 +407,7 @@ fn pair_tags(
 fn device_variants() -> [(&'static str, DeviceFacts); 2] {
     [
         ("dev_off", DeviceFacts::default()),
-        ("dev_on", DeviceFacts { barycentric: true, bary_gs: true, robust2_null: true, subgroup_partitioned: true, max_push: 128, early_and_late: false, pixel_interlock: false }),
+        ("dev_on", DeviceFacts { barycentric: true, bary_gs: true, robust2_null: true, subgroup_partitioned: true, max_push: 128, early_and_late: false, pixel_interlock: false, vs_out: rdna::translate::posexport::Offer { clip_distance: true, cull_distance: true, output_layer: true, output_viewport_index: true, viewport_index_layer_ext: true, multi_viewport: true, max_clip: 8, max_cull: 8, max_combined: 8, max_viewports: 16, max_framebuffer_layers: 256 } }),
     ]
 }
 

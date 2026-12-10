@@ -179,11 +179,10 @@ pub enum Plane {
 /// A pixel rectangle: x0, y0, x1, y1 (the far edges are outside).
 pub type Rect = (i64, i64, i64, i64);
 
-/// The draw's scissor as a rectangle.
+/// The draw's scissor as a rectangle (the bounding box of the scissors of its viewports).
 pub fn rect_of(state: &EmitState) -> Rect {
-    let s = state.scissor;
-    let (x0, y0) = (s.offset.x.max(0) as i64, s.offset.y.max(0) as i64);
-    (x0, y0, x0 + s.extent.width as i64, y0 + s.extent.height as i64)
+    // (A draw that writes a viewport index has sixteen scissors: the box of them, which a read check covers.)
+    state.scissor_bounds()
 }
 
 /// The register word that names which slices of a surface a target views (CB_COLORn_VIEW, DB_RENDER_VIEW): two draws

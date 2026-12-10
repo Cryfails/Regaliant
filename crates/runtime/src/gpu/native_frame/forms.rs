@@ -458,7 +458,7 @@ pub(crate) mod tests {
         spec.mrt = mrt;
         let out = translate::translate(&insts, &plan, &spec).unwrap();
         let tr = Arc::new(super::super::stagedecode::translated(&insts, out, &plan, 0, 0, spec));
-        FormSource { code: Arc::new(Code { hash: 7, writes_memory: translate::writes_memory(&insts), words, insts }), tr }
+        FormSource { code: Arc::new(Code { hash: 7, writes_memory: translate::writes_memory(&insts), words, insts, mrtz_alpha: false }), tr }
     }
 
     fn source() -> FormSource {

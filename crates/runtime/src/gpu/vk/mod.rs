@@ -77,6 +77,9 @@ pub struct Ctx {
     /// (`store::reuse`). None: the creation chain held a structure this function does not know the size of, so no key can
     /// state the device and nothing is reused.
     pub device_digest: Option<Vec<u8>>,
+    /// What the vertex stage's outputs get from the device (`rdna::translate::posexport::Offer`): clip and cull distances, the layer and
+    /// the viewport index, with the limits. Reported features and limits only, enabled as the device offers them.
+    pub vs_out: rdna::translate::posexport::Offer,
     /// VK_EXT_calibrated_timestamps with the device and performance-counter
     /// time domains (`gpu::timeline`: GPU timestamps on the CPU clock).
     pub calibrated: Option<ash::ext::calibrated_timestamps::Device>,
@@ -345,6 +348,10 @@ pub fn try_ctx() -> Option<&'static Ctx> {
 /// Error messages the validation layer reported (`DS_VK_VALIDATION=1`): a device test checks it did not grow.
 pub static VALIDATION_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The Khronos validation layer is loaded with a message callback (`DS_VK_VALIDATION`): false where the layer was not found, so a device test
+/// that counts `VALIDATION_ERRORS` can tell "no error" from "no layer".
+pub static VALIDATION_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 unsafe extern "system" fn debug_cb(
     sev: vk::DebugUtilsMessageSeverityFlagsEXT,
     _ty: vk::DebugUtilsMessageTypeFlagsEXT,
@@ -400,6 +407,61 @@ pub fn init() -> Result<(), String> {
     let r = init_inner();
     init_stage(INIT_STAGES.len() as u8 - 1);
     r
+}
+
+/// What the vertex stage's outputs get from a device (`rdna::translate::posexport::Offer`), from what it reports and nothing else: the
+/// core features `core`, the two Vulkan 1.2 features, whether it has VK_EXT_shader_viewport_index_layer, and its limits. Each flag is
+/// the device's own report, so a feature the device lacks is never enabled (the creation chain asks for exactly these flags, and the
+/// layer and viewport index need all of `shaderOutputLayer`, `shaderOutputViewportIndex`, the extension and `multiViewport`). No card,
+/// vendor or driver is read (owner G372).
+fn vs_out_offer(core: &vk::PhysicalDeviceFeatures, shader_output_layer: bool, shader_output_viewport_index: bool, has_ext: bool, limits: &vk::PhysicalDeviceLimits) -> rdna::translate::posexport::Offer {
+    let vpl_ok = shader_output_layer && shader_output_viewport_index && has_ext;
+    rdna::translate::posexport::Offer {
+        clip_distance: core.shader_clip_distance != 0,
+        cull_distance: core.shader_cull_distance != 0,
+        output_layer: vpl_ok,
+        output_viewport_index: vpl_ok,
+        viewport_index_layer_ext: vpl_ok,
+        multi_viewport: core.multi_viewport != 0,
+        max_clip: limits.max_clip_distances,
+        max_cull: limits.max_cull_distances,
+        max_combined: limits.max_combined_clip_and_cull_distances,
+        max_viewports: limits.max_viewports,
+        max_framebuffer_layers: limits.max_framebuffer_layers,
+    }
+}
+
+#[cfg(test)]
+mod vs_out_offer_tests {
+    use super::*;
+
+    /// A made-up device report with nothing: the offer is nothing, and the creation chain asks for no feature the report lacks
+    /// (`multiViewport`, `shaderClipDistance`, `shaderCullDistance` stay off; the layer and viewport index need all four of the report's items).
+    #[test]
+    fn a_device_without_the_features_offers_nothing_and_enables_nothing() {
+        let none = vs_out_offer(&vk::PhysicalDeviceFeatures::default(), false, false, false, &vk::PhysicalDeviceLimits::default());
+        assert_eq!(none, rdna::translate::posexport::Offer::default());
+        // Every feature on the report but the extension, then the extension but only one of the two Vulkan 1.2 features: no layer, no index.
+        let core = vk::PhysicalDeviceFeatures::default().multi_viewport(true).shader_clip_distance(true).shader_cull_distance(true);
+        let limits = vk::PhysicalDeviceLimits { max_viewports: 16, max_framebuffer_layers: 256, max_clip_distances: 8, max_cull_distances: 8, max_combined_clip_and_cull_distances: 8, ..Default::default() };
+        for (layer, index, ext) in [(true, true, false), (true, false, true), (false, true, true), (false, false, true)] {
+            let o = vs_out_offer(&core, layer, index, ext, &limits);
+            assert!(!o.output_layer && !o.output_viewport_index && !o.viewport_index_layer_ext, "{layer} {index} {ext}");
+            assert!(o.multi_viewport && o.clip_distance && o.cull_distance, "the core features follow the report alone");
+        }
+        // multiViewport off while the rest is on: the layer and the index are offered by the Vulkan 1.2 report but `multi_viewport` is not.
+        let no_mv = vs_out_offer(&vk::PhysicalDeviceFeatures::default().shader_clip_distance(true), true, true, true, &limits);
+        assert!(no_mv.output_layer && no_mv.output_viewport_index && !no_mv.multi_viewport);
+        use rdna::translate::posexport::{refusal, Layout};
+        assert_eq!(Layout::of(1 << 21 | 1 << 18).check_offer(&no_mv, 2), Err(refusal::DEVICE_MULTI_VIEWPORT));
+        let all = vs_out_offer(&core, true, true, true, &limits);
+        assert_eq!((all.max_viewports, all.max_framebuffer_layers), (16, 256));
+        assert_eq!(Layout::of(1 << 21 | 3 << 18).check_offer(&all, 2), Ok(()));
+        // The made-up device that reports 8 viewports takes the layer and not the index.
+        let eight = vs_out_offer(&core, true, true, true, &vk::PhysicalDeviceLimits { max_viewports: 8, ..limits });
+        assert_eq!(Layout::of(1 << 21 | 1 << 18).check_offer(&eight, 2), Ok(()));
+        assert_eq!(Layout::of(1 << 21 | 1 << 19).check_offer(&eight, 2), Err(refusal::DEVICE_MAX_VIEWPORTS));
+    }
 }
 
 /// What a device was created with, as bytes (the store tools' key of the driver's input, `store::reuse`): the application info, the
@@ -566,7 +628,9 @@ fn init_inner() -> Result<(), String> {
                 .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING)
                 .message_type(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION | vk::DebugUtilsMessageTypeFlagsEXT::GENERAL)
                 .pfn_user_callback(Some(debug_cb));
-            let _ = du.create_debug_utils_messenger(&mci, None);
+            if du.create_debug_utils_messenger(&mci, None).is_ok() {
+                VALIDATION_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         // Pick a device (`offer::pick`, decided only by what each device reports): one that lacks nothing the engine needs
         // (`Offer::lacks`: Vulkan 1.3, the queue, the extensions and features it always enables or declares) before one that lacks
@@ -1050,6 +1114,9 @@ fn init_inner() -> Result<(), String> {
             .dual_src_blend(core.dual_src_blend != 0)
             .logic_op(core.logic_op != 0)
             .fill_mode_non_solid(core.fill_mode_non_solid != 0)
+            // Points of another size than 1.0 (Vulkan, largePoints: "If this feature is not enabled, only a point size of 1.0 written by a
+            // shader is supported"): enabled where the device offers it, so `Capabilities::large_points` is an enabled feature.
+            .large_points(core.large_points != 0)
             .depth_clamp(core.depth_clamp != 0)
             .depth_bias_clamp(core.depth_bias_clamp != 0)
             .sampler_anisotropy(core.sampler_anisotropy != 0)
@@ -1074,6 +1141,11 @@ fn init_inner() -> Result<(), String> {
             .fragment_stores_and_atomics(core.fragment_stores_and_atomics != 0)
             .multi_draw_indirect(core.multi_draw_indirect != 0)
             .sample_rate_shading(core.sample_rate_shading != 0)
+            // The vertex stage's clip and cull distances (`rdna::translate::posexport`, PA_CL_VS_OUT_CNTL).
+            .shader_clip_distance(core.shader_clip_distance != 0)
+            .shader_cull_distance(core.shader_cull_distance != 0)
+            // The vertex stage's layer and viewport index outputs declare the MultiViewport capability (`vs_out_offer`): only where reported.
+            .multi_viewport(core.multi_viewport != 0)
             .sparse_binding(sparse_buffers)
             .sparse_residency_buffer(sparse_buffers);
         // Image tables are indexed per invocation (non-uniform indexing).
@@ -1082,6 +1154,13 @@ fn init_inner() -> Result<(), String> {
         {
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_supported).push_next(&mut f11_supported);
             instance.get_physical_device_features2(pdev, &mut f2);
+        }
+        // The vertex stage's layer and viewport index outputs are written with the `ShaderViewportIndexLayerEXT` capability (the modules are
+        // SPIR-V 1.3): the device offers both features and the extension (`posexport::Offer`).
+        let vs_out_offer = vs_out_offer(&core, f12_supported.shader_output_layer != 0, f12_supported.shader_output_viewport_index != 0, dev_has(c"VK_EXT_shader_viewport_index_layer"), &props.limits);
+        let vpl_ok = vs_out_offer.viewport_index_layer_ext;
+        if vpl_ok {
+            dexts.push(c"VK_EXT_shader_viewport_index_layer".as_ptr());
         }
         let draw_parameters = f11_supported.shader_draw_parameters != 0;
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(draw_parameters);
@@ -1139,7 +1218,10 @@ fn init_inner() -> Result<(), String> {
             .shader_float16(optional.shader_float16)
             .storage_buffer8_bit_access(true)
             .uniform_and_storage_buffer8_bit_access(true)
-            .shader_int8(offer.report.features.shader_int8);
+            .shader_int8(offer.report.features.shader_int8)
+            // The vertex stage's layer and viewport index outputs (`posexport`): with VK_EXT_shader_viewport_index_layer (below).
+            .shader_output_layer(vpl_ok)
+            .shader_output_viewport_index(vpl_ok);
         // Private data slots (Vulkan 1.3's privateData) where the device has them: NVIDIA's DLSS
         // library makes one at its start (the validation layer reported the feature missing,
         // 2026-11-11).
@@ -1402,6 +1484,7 @@ fn init_inner() -> Result<(), String> {
             subgroup32,
             compute_full32,
             device_digest,
+            vs_out: vs_out_offer,
         };
         crate::info!("Vulkan device: {} (queue family {qf}, validation {}; {driver_desc})", ctx.device_name, validation);
         {

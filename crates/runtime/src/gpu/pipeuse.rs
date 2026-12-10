@@ -345,7 +345,7 @@ mod tests {
     use super::*;
 
     fn spec() -> Spec {
-        let words = "s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4";
+        let words = "s2 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4";
         Spec::from_words(words).expect("words read")
     }
 

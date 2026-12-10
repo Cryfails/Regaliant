@@ -142,8 +142,9 @@ fn a_spec_with_none_of_the_late_flags_keeps_its_words_and_hash_and_each_is_its_o
 }
 
 /// A spec with every trailing word set: the words after the resources, in the one order the words are written and read: the output
-/// semantics `o`, the vertex input limit `a`, the float mode `m`, the VGPR allocation `g`, the declared tests `t` and the pixel input words `p`.
-const TAIL_ORDER: [char; 6] = ['o', 'a', 'm', 'g', 't', 'p'];
+/// semantics `o`, the vertex input limit `a`, the float mode `m`, the VGPR allocation `g`, the declared tests `t`, the pixel input words `p` and the
+/// vertex stage's output layout `v` (`Spec::vs_out`, `posexport`).
+const TAIL_ORDER: [char; 7] = ['o', 'a', 'm', 'g', 't', 'p', 'v'];
 
 /// Sets the trailing words named by the bits of `which` (bit k is `TAIL_ORDER[k]`), clears the others.
 fn with_tail(base: &Spec, which: u32) -> Spec {
@@ -154,6 +155,7 @@ fn with_tail(base: &Spec, which: u32) -> Spec {
     s.vgprs = (which & 8 != 0).then_some(crate::vgprs::Allocation { encoded: 20, allocated: 32 });
     s.tests_declare = if which & 16 != 0 { TestsDeclare::EarlyAndLateFragmentTests } else { TestsDeclare::Nothing };
     s.ps_words = if which & 32 != 0 { PsWords { pos_ulc: true, front_all_bits: true, cyl_wrap: vec![1, 0, 15] } } else { PsWords::default() };
+    s.vs_out = (which & 64 != 0).then_some(0x00a5_0f3c);
     s
 }
 
@@ -163,7 +165,7 @@ fn tail_of(words: &str) -> Vec<String> {
 }
 
 /// Every flag and every trailing word set at once: the words read back as the same spec, the flag mask is every bit 0..N and nothing else,
-/// the trailing words are written in `TAIL_ORDER` and no other, and each combination of the six trailing words (all 64) has words and a hash
+/// the trailing words are written in `TAIL_ORDER` and no other, and each combination of the seven trailing words (all 128) has words and a hash
 /// of its own and reads back as itself. Two trailing words in another order are not read (one parse order); a trailing word twice is not read.
 #[test]
 fn every_flag_and_every_trailing_word_set_at_once_round_trip_in_one_order() {
@@ -176,17 +178,17 @@ fn every_flag_and_every_trailing_word_set_at_once_round_trip_in_one_order() {
     }
     assert_eq!(mask_of(&on.to_words()), (1u64 << FLAGS.len()) - 1);
     assert_eq!(FLAGS.len(), 39, "bits 0..=38");
-    let all = with_tail(&on, 63);
+    let all = with_tail(&on, 127);
     let words = all.to_words();
     assert_eq!(Spec::from_words(&words).as_ref(), Some(&all), "{words}");
     assert_eq!(mask_of(&words), (1u64 << FLAGS.len()) - 1);
     let tail = tail_of(&words);
     assert_eq!(tail.iter().map(|w| w.chars().next().unwrap()).collect::<Vec<_>>(), TAIL_ORDER, "{words}");
-    assert_eq!(tail, ["o1.4,2.9", "a32", "m7ff", "g20.32", "t2", "p3.10f"], "{words}");
+    assert_eq!(tail, ["o1.4,2.9", "a32", "m7ff", "g20.32", "t2", "p3.10f", "va50f3c"], "{words}");
     // Every combination of the trailing words, from the spec with every flag clear and from the one with every flag set.
     for flags in [&base, &on] {
         let (mut words_seen, mut hashes_seen) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-        for which in 0..64u32 {
+        for which in 0..128u32 {
             let s = with_tail(flags, which);
             let w = s.to_words();
             let letters: Vec<char> = tail_of(&w).iter().map(|x| x.chars().next().unwrap()).collect();
@@ -208,7 +210,7 @@ fn every_flag_and_every_trailing_word_set_at_once_round_trip_in_one_order() {
                 }
             }
         }
-        assert_eq!(words_seen.len(), 64);
+        assert_eq!(words_seen.len(), 128);
     }
     // A spec with no trailing word has the words it always had (must change nothing): nothing after the resources word.
     assert!(tail_of(&base.to_words()).is_empty());
@@ -217,4 +219,33 @@ fn every_flag_and_every_trailing_word_set_at_once_round_trip_in_one_order() {
     assert!(g(" g20.32").is_some());
     assert!(g(" g20.20").is_some());
     assert!(g(" g32.20").is_none());
+}
+
+/// The version token: words start with `WORDS_TOKEN` (`s2`), the words of the earlier grammar (`s1`: flags to bit 35, `g<small>.<large>`) are
+/// not read by this one in any form, and nothing else changes (must change nothing: the words after the token are those of the spec).
+#[test]
+fn the_words_token_names_the_grammar_and_an_old_word_is_never_read_with_the_new_meaning() {
+    assert_eq!(WORDS_TOKEN, "s2");
+    let base = cs_spec([20, 1, 1]);
+    let words = base.to_words();
+    assert_eq!(words.split(' ').next(), Some(WORDS_TOKEN));
+    for with_g in [false, true] {
+        let mut s = base.clone();
+        s.vgprs = with_g.then_some(crate::vgprs::Allocation { encoded: 16, allocated: 16 });
+        let w = s.to_words();
+        assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
+        // The same words under the old token: refused (an `s1` word of a build before this grammar, `g16.32` there being the two readings).
+        let old = w.replacen(WORDS_TOKEN, "s1", 1);
+        assert!(Spec::from_words(&old).is_none(), "{old}");
+    }
+    // The old build's word with its `g<small>.<large>` is a word of the old token: refused, where the new token would have read it as an
+    // allocation of 32 for a program whose field encodes 16 and allocates 16.
+    assert!(Spec::from_words(&(words.replacen(WORDS_TOKEN, "s1", 1) + " g16.32")).is_none());
+    assert!(Spec::from_words(&(words.clone() + " g16.32")).is_some(), "the same text under the new token is an allocation (encoded 16, allocated 32)");
+    // Other tokens: none is read.
+    for token in ["s0", "s3", "S2", "2", ""] {
+        assert!(Spec::from_words(&words.replacen(WORDS_TOKEN, token, 1)).is_none(), "{token:?}");
+    }
+    // Only the token differs between the words of a spec and their form under another token: everything after it is the spec's own.
+    assert_eq!(words.split_once(' ').unwrap().1, words.replacen(WORDS_TOKEN, "s1", 1).split_once(' ').unwrap().1);
 }

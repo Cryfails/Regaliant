@@ -6123,19 +6123,14 @@ fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, 
 /// near, bit 1 far) says which plane clips; one that does not writes 1.0, positive everywhere, so no primitive is clipped by
 /// it. Vulkan (chapters/clipping.adoc, Primitive Clipping): a primitive is clipped to the half-space where each clip distance
 /// is not negative, and the interpolated distance is linear in clip space, as the hardware clips against its plane.
+///
+/// With the stage's own clip distances (`Spec::vs_out`, `posexport`) the array is longer (the two planes are its first two elements) and
+/// the planes are stored as elements; without them it is the two-element array stored whole, as it always was.
 fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
     let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
     let two = tr.u(2);
     let arr_ty = tr.b.type_array(f, two);
-    let var = match tr.clip_var {
-        Some(v) => v,
-        None => {
-            tr.b.capability(spirv::Capability::ClipDistance);
-            let v = tr.output(arr_ty, Some(BuiltIn::ClipDistance), None);
-            tr.clip_var = Some(v);
-            v
-        }
-    };
+    let (var, len) = super::posexport::clip_var(tr);
     let info = tr.sgpr_data(super::clip_info_offset(&tr.plan, tr.spec.bindless))?;
     let zero = tr.u(0);
     let one_f = tr.f(1.0);
@@ -6147,7 +6142,44 @@ fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
         let clips = e(tr.b.i_not_equal(bt, None, on, zero))?;
         d.push(e(tr.b.select(f, None, clips, plane, one_f))?);
     }
-    let v = e(tr.b.composite_construct(arr_ty, None, d))?;
+    if len == 2 {
+        let v = e(tr.b.composite_construct(arr_ty, None, d))?;
+        return ok(tr.b.store(var, v, None, []));
+    }
+    let p = tr.b.type_pointer(None, StorageClass::Output, f);
+    for (k, plane) in d.into_iter().enumerate() {
+        let at = tr.u(k as u32);
+        let elem = e(tr.b.access_chain(p, None, var, [at]))?;
+        ok(tr.b.store(elem, plane, None, []))?;
+    }
+    Ok(())
+}
+
+/// The point size of the draw (`Spec::clip_planes`): `PointSize` is the size the draw's control dword (`clip_info_offset`, bits 16..31) holds in
+/// 12.4 fixed point of the half size (PA_SU_POINT_SIZE after PA_SU_POINT_MINMAX; radeonsi `si_state.c`: "HEIGHT = WIDTH = size * 8" for a size of
+/// `size` pixels), i.e. bits / 8 pixels. A word of 0 is Vulkan's default (Built-in Variables, PointSize: "If PointSize is not written, a default
+/// value of 1.0 is used"). Vulkan clamps the written value to pointSizeRange and supports a size other than 1.0 only with largePoints; the draw
+/// refuses (`point_size_unoffered`) a size the device does not offer. Per vertex: one load of the dword, a shift, a convert, a divide and a select.
+///
+/// The stage has one `PointSize` variable (`posexport::point_size_var`) and one writer of it: where PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE is set the
+/// program's own export is the size (the hardware reads it from the position export, `posexport`) and the draw's dword is not read, else this
+/// is (`posexport::program_sets_point_size`).
+fn point_size(tr: &mut T) -> R<()> {
+    if super::posexport::program_sets_point_size(tr.spec.vs_out) {
+        return Ok(());
+    }
+    let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
+    let var = super::posexport::point_size_var(tr);
+    let info = tr.sgpr_data(super::clip_info_offset(&tr.plan, tr.spec.bindless))?;
+    let sixteen = tr.u(16);
+    let half = e(tr.b.shift_right_logical(u, None, info, sixteen))?;
+    let zero = tr.u(0);
+    let unset = e(tr.b.i_equal(bt, None, half, zero))?;
+    let x = e(tr.b.convert_u_to_f(f, None, half))?;
+    let eight = tr.f(8.0);
+    let size = e(tr.b.f_div(f, None, x, eight))?;
+    let one = tr.f(1.0);
+    let v = e(tr.b.select(f, None, unset, one, size))?;
     ok(tr.b.store(var, v, None, []))
 }
 
@@ -6159,7 +6191,8 @@ fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
 /// sample mask in `out[2]` (0x4); the `V_028710_SPI_SHADER_UINT16_ABGR` format (COMPR 1, stencil and sample mask only): stencil in
 /// X[23:16] ("Stencil should be in X[23:16]", `out[0]`, enabled channels 0x3) and the sample mask in Y[15:0] ("SampleMask should be
 /// in Y[15:0]", `out[1]`, 0xc), X and Y being the two dwords (VSRC0 and VSRC1) of a compressed export. The alpha channel (0x8) is
-/// Mesa's GFX11 alpha-to-coverage route only; no source here defines it for this hardware: it stays a warning (a refusal).
+/// Mesa's GFX11 alpha-to-coverage route only; no DB field of this hardware reads it (`gfx103.json` DB_SHADER_CONTROL), so it is
+/// ignored and counted (`mrtz_alpha`).
 ///
 /// The stencil is Vulkan's `FragStencilRefEXT` (VK_EXT_shader_stencil_export, `StencilExportEXT`, SPV_EXT_shader_stencil_export)
 /// and the mask its `SampleMask` output, each a value for all samples of the fragment: Vulkan (chapters/builtins, FragStencilRefEXT):
@@ -6215,9 +6248,11 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
         if en & 4 != 0 {
             mask = Some(tr.to_u(vals[2])?);
         }
-        if en & 8 != 0 {
-            tr.warn(format!("{:#x}: mrtz alpha export (no source for this hardware)", ins.pc));
-        }
+        // The alpha channel (0x8) has no consumer on this hardware: no DB register field takes an alpha from the Z export (Mesa
+        // `gfx103.json` DB_SHADER_CONTROL: Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE, STENCIL_OP_VAL_EXPORT_ENABLE and
+        // MASK_EXPORT_ENABLE are the Z exports; Mesa routes alpha to coverage through the Z export on GFX11 only). It is ignored,
+        // and a draw whose pixel stage exports it counts `mrtz_alpha_ignored` (`mrtz_alpha`).
+
     }
     if let Some(d) = depth {
         let var = match tr.out_depth {
@@ -6263,6 +6298,12 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
         })?;
     }
     Ok(())
+}
+
+/// Whether the program exports the alpha channel (enabled-channels bit 0x8 of an uncompressed export) to the Z target: the draw counts
+/// `mrtz_alpha_ignored` for it (`mrtz`: no DB field of this hardware reads it).
+pub fn mrtz_alpha(insts: &[Inst]) -> bool {
+    insts.iter().any(|i| i.enc == Enc::Exp && i.exp_target() == 8 && !i.exp_compr() && i.exp_en() & 8 != 0)
 }
 
 pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
@@ -6499,12 +6540,18 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             ok(tr.b.store(var, p, None, []))?;
             if tr.spec.clip_planes {
                 clip_distances(tr, cs[2], cs[3])?;
+                point_size(tr)?;
             }
         }
-        // The guide's target list has "12-16 Position 0..4" (Table 56) and says what only POS0 carries (x, y, z, w); what the channels
-        // of POS1 to POS4 hold (point size, layer, viewport index, clip distances ...) is in no source this port holds, so the export
-        // is a named refusal: `export_pos_channels_undefined`.
-        13..=16 => tr.warn(format!("export to pos{} ignored: export_pos_channels_undefined (the guide defines the target, not its channels)", tgt - 12)),
+        // The guide's target list has "12-16 Position 0..4" (Table 56) and says what only POS0 carries (x, y, z, w). What POS1 to POS3
+        // carry is the vertex stage's export ABI, laid out by PA_CL_VS_OUT_CNTL (`posexport`: the misc vector, then the clip and cull
+        // distances): with the layout (`Spec::vs_out`) each lands in its Vulkan built-in. Without one, and for POS4 (no vector of
+        // PA_CL_VS_OUT_CNTL lands there), the export is a named refusal: `export_pos_channels_undefined`.
+        13..=15 if tr.spec.vs_out.is_some() => {
+            let w = tr.spec.vs_out.unwrap_or_default();
+            super::posexport::export(tr, ins, w, &vals)?;
+        }
+        13..=16 => tr.warn(format!("export to pos{} ignored: export_pos_channels_undefined (no layout of PA_CL_VS_OUT_CNTL gives the target a vector)", tgt - 12)),
         32..=63 => {
             let p = tgt - 32;
             // The interface by semantic: a parameter is written at its semantic's Location, and one no semantic names is not.

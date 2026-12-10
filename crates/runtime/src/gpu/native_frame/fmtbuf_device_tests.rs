@@ -209,6 +209,7 @@ fn base_spec(vertex: bool, resources: Vec<ResSpec>) -> Spec {
         tests_declare: rdna::translate::TestsDeclare::Nothing,
         pops_interlock: false,
         ps_words: rdna::translate::PsWords::default(),
+        vs_out: None,
     }
 }
 

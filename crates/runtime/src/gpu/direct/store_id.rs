@@ -203,6 +203,8 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 }
 
 const DB_SHADER_CONTROL_PAIR: u32 = 0x203;
+/// PA_CL_VS_OUT_CNTL (0x2881C), as a pair id: (address - 0x28000) / 4.
+const PA_CL_VS_OUT_CNTL_PAIR: u32 = 0x207;
 const SPI_PS_IN_CONTROL_PAIR: u32 = 0x1b6;
 const SPI_BARYC_CNTL_PAIR: u32 = 0x1b8;
 const SPI_PS_INPUT_CNTL_0_PAIR: u32 = 0x191;
@@ -234,6 +236,12 @@ fn recorded_pairs(header: &[u8]) -> Option<&[u8]> {
 /// Read the CX pairs saved by Header::snapshot after the 0x40..0x5e prefix.
 pub(super) fn recorded_shader_control(header: &[u8]) -> Option<u32> {
     unique_register(recorded_pairs(header)?, DB_SHADER_CONTROL_PAIR)
+}
+
+/// The vertex stage's PA_CL_VS_OUT_CNTL as its header records it (the layout of its position exports, `rdna::translate::posexport`);
+/// `None` when the header has no such pair or two.
+pub(super) fn recorded_vs_out(header: &[u8]) -> Option<u32> {
+    unique_register(recorded_pairs(header)?, PA_CL_VS_OUT_CNTL_PAIR)
 }
 
 pub(super) fn recorded_pixel_inputs(header: &[u8]) -> Option<PixelInputs> {

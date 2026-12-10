@@ -1867,7 +1867,7 @@ mod tests {
     #[test]
     fn exact_lines_round_trip() {
         // (Words as a session of 2026-11-21 recorded them.)
-        let words = "s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4";
+        let words = "s2 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4";
         let spec = Spec::from_words(words).expect("words read");
         let (h, sh) = (0x6825_ea61_efbc_0222u64, 0x475a_b4e0_6b9f_07cfu64);
         let line = exact_line(h, sh, &spec);

@@ -385,6 +385,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         tests_declare: rdna::translate::TestsDeclare::Nothing,
         pops_interlock: false,
         ps_words: rdna::translate::PsWords::default(),
+        vs_out: None,
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
@@ -2313,8 +2314,8 @@ mod tests {
             for entry in std::fs::read_dir(dir.join("programs")).into_iter().flatten().flatten() {
                 a7p += 1;
                 let bytes = std::fs::read(entry.path()).unwrap();
-                // A canonical compute spec starts "s1 c ".
-                a7p_compute_spec += u64::from(bytes.windows(5).any(|w| w == b"s1 c "));
+                // A canonical compute spec starts "s2 c ".
+                a7p_compute_spec += u64::from(bytes.windows(5).any(|w| w == b"s2 c "));
             }
             for entry in std::fs::read_dir(dir.join("compute")).into_iter().flatten().flatten() {
                 a7cc += 1;

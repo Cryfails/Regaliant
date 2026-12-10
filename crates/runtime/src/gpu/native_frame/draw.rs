@@ -59,7 +59,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use crate::gpu::native_pass::direct::device::Capabilities;
 use crate::gpu::native_pass::direct::part::{
-    DsFacts, EmitState, RasterEmission, RasterFacts, Seven, scissor_of,
+    DsFacts, EmitState, EmitViewport as Viewport, RasterEmission, RasterFacts, Seven, scissor_of, POINT_SIZE_ONE,
 };
 use crate::gpu::native_pass::direct::shaders::GraphicsShaders;
 use crate::gpu::native_pass::tables;
@@ -400,6 +400,9 @@ pub struct StageIo {
     pub lod_forms: std::sync::Arc<[super::lodfeed::ResForm]>,
     /// Dword offset of the image tables' LOD information (`rdna::translate::lod_info_offset`).
     pub lod_info_at: usize,
+    /// The program exports the alpha channel to the Z target (`rdna::translate::mrtz_alpha`): the draw counts `mrtz_alpha_ignored`
+    /// (no depth-block field of this hardware reads it, `gfx103.json` `DB_SHADER_CONTROL`).
+    pub mrtz_alpha: bool,
 }
 
 /// What the stage's fetches of each of its image resources depend on (`StageIo::fetch`): from the stage's own code, made on the first
@@ -511,6 +514,7 @@ impl StageIo {
             lod_on: false,
             lod_forms: std::sync::Arc::from([]),
             lod_info_at: tr::lod_info_offset(plan) as usize,
+            mrtz_alpha: false,
         }
     }
 
@@ -608,6 +612,7 @@ impl StageIo {
                 std::sync::Arc::from([])
             },
             lod_info_at: tr::lod_info_offset(&tr.plan) as usize,
+            mrtz_alpha: tr::mrtz_alpha(insts),
         }
     }
 }
@@ -1304,7 +1309,9 @@ impl DrawDevice for VkDraw {
         let depth = views.depth.map(|(v, d, s)| (targets::attachment(Some(v), depth_layout), d, s));
         let mut ri = vk::RenderingInfo::default()
             .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: views.area.0, height: views.area.1 } })
-            .layer_count(1)
+            // One layer, or the slice count every attachment view has when the vertex stage writes `Layer` (`Targets::layered`: Vulkan's layer
+            // is an index from each view's first layer, so the views, made over exactly the slice range, take layers 0 to count - 1).
+            .layer_count(views.layers.max(1))
             .color_attachments(&colors);
         if let Some((info, has_depth, has_stencil)) = &depth {
             if *has_depth {
@@ -1566,18 +1573,22 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     };
     let polygon = ds::polygon_mode(mode, false)?;
     let lines = matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE;
-    ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
+    let point_size = ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
     ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)?;
+    // The vertex stage's edge flag output (`posexport`): inert in fill mode, a named refusal in any other (`drawstate::vs_out_outputs`). Its layer
+    // output is the rendering's layer count (`Targets::layered`, decoded with the targets) and its viewport index output the draw's sixteen
+    // viewports and scissors (`viewport_set`, below).
+    ds::vs_out_outputs(ctx(regs, 0x2881C), polygon == vk::PolygonMode::FILL)?;
     ds::shader_control(ctx(regs, 0x2880C))?;
     ds::raster_registers(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT)?;
     let dctl = ctx(regs, 0x28800);
-    let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
+    let restart = ds::restart(ctx(regs, 0x28A94), indexed);
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
     // reject, over the planes bound (`targets::tests_can_reject`). The bounds bit is read only where a depth plane is bound.
     let rejects = targets::tests_can_reject(dctl, t);
     let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(rejects.bounds) << 3);
     let stencil = ds::stencil(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
-    let (bias_on, bias, _) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
+    let (bias_on, bias, _, bias_unit) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
     let raster = RasterFacts {
         cull: match (mode & 1 != 0, mode & 2 != 0) {
             (false, false) => vk::CullModeFlags::NONE,
@@ -1603,6 +1614,32 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
             return Err(ds::refusal::CLAMP_RANGE);
         }
     }
+    // The viewports 1 to 15 of a draw whose vertex stage writes the viewport index (`drawstate::vs_out_viewports`): each from its own transform
+    // words and viewport scissor, and its depth clamp the one Vulkan clamps it to. A slot never programmed (all six words zero) is no viewport:
+    // it gets viewport 0's values and an empty scissor, a hole the draw names (`refusal::VS_OUT_VIEWPORT_SLOT`). Cost, for such a draw only:
+    // fifteen times the work of viewport 0's transform and scissor (about forty register loads and a few dozen f32 operations), one small
+    // allocation; nothing for any other draw.
+    let mut extra: Vec<(Viewport, vk::Rect2D)> = Vec::new();
+    if ds::vs_out_viewports(ctx(regs, 0x2881C)) {
+        extra.reserve_exact(ds::VIEWPORTS - 1);
+        for n in 1..ds::VIEWPORTS as u32 {
+            let words = ds::viewport_words(regs, n);
+            if ds::viewport_unprogrammed(words) {
+                extra.push((Viewport(viewport), vk::Rect2D::default()));
+                continue;
+            }
+            let v = ds::viewport(ctx(regs, 0x28818), words, range_free, negative_one)?;
+            if !ds::viewport_clamp_matches(ctx(regs, 0x28810), ctx(regs, 0x282D0 + 8 * n), ctx(regs, 0x282D4 + 8 * n), [v[4], v[5]], clamp_range) {
+                return Err(ds::refusal::VS_OUT_VIEWPORT_CLAMP);
+            }
+            let (rects, vport) = targets::scissor_words_at(regs, n);
+            let s = scissor_of(rects, vport, area);
+            extra.push((
+                Viewport(v),
+                vk::Rect2D { offset: vk::Offset2D { x: s.0, y: s.1 }, extent: vk::Extent2D { width: (s.2 - s.0).max(0) as u32, height: (s.3 - s.1).max(0) as u32 } },
+            ));
+        }
+    }
     // The seven fields: what the registers prove, or a refusal.
     let (bounds_on, depth_bounds) = ds::depth_bounds(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024))?;
     let rop3 = (ctx(regs, 0x28808) >> 16) & 0xFF;
@@ -1624,9 +1661,14 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
         samples: vk::SampleCountFlags::TYPE_1,
     };
     let mut state = EmitState::from_facts(topology, viewport, scissor, &raster, facts, depth_clamp, &seven, emission);
+    state.extra = extra;
     state.clip_negative_one = negative_one;
     state.provoking_last = ds::provoking_last(mode);
     state.clamp_range = clamp_range;
+    state.bias_unit = bias_unit;
+    state.point_size = point_size;
+    // (PA_SU_POINT_MINMAX of a point whose size the vertex stage's program gives: `State::validate` compares it with the device's pointSizeRange.)
+    state.point_limits = ((ctx(regs, 0x28A04) & 0xFFFF) as u16, (ctx(regs, 0x28A04) >> 16) as u16);
     let count = t.color_count();
     state.color_count = count as u8;
     // The logic op (one for the draw in Vulkan) applies to the slots whose CB_BLENDn_CONTROL.DISABLE_ROP3 (bit 31) is clear:
@@ -2738,7 +2780,9 @@ fn index_state_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
         return Err(refusal::INDEX_OFFSET_UNSUPPORTED);
     }
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
-    if ctx(regs, 0x28A94) & 1 != 0 && matches!(prim, 3 | 5 | 6) {
+    // Vulkan's restart index is fixed (all ones of the index width) for every topology that has the restart: the strips and fans, and the lists
+    // where the device offers primitiveTopologyListRestart (`State::validate` names the device that does not).
+    if ctx(regs, 0x28A94) & 1 != 0 && matches!(prim, 1..=6) {
         let all_ones = if width == 2 { 0xFFFF } else { 0xFFFF_FFFF };
         if ctx(regs, 0x2840C) != all_ones {
             return Err(refusal::RESTART_INDEX_UNSUPPORTED);
@@ -2752,7 +2796,9 @@ fn area_of(regs: &Regs, tgt: &Targets, facts: &DsFacts, sel: ColorSelect, indexe
     let mut a = tgt.first_base().zip(tgt.area()).map(|(surface, (w, h))| Area { surface, x: 0, y: 0, w, h })?;
     // The scissor of the draw is the area it would have touched.
     if let Ok(s) = state_of_any(regs, tgt, facts, sel, indexed) {
-        (a.x, a.y, a.w, a.h) = (s.scissor.offset.x.max(0) as u32, s.scissor.offset.y.max(0) as u32, s.scissor.extent.width, s.scissor.extent.height);
+        // (One viewport's scissor, or the box of the sixteen of a draw that writes a viewport index.)
+        let (x0, y0, x1, y1) = s.scissor_bounds();
+        (a.x, a.y, a.w, a.h) = (x0 as u32, y0 as u32, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32);
     }
     Some(a)
 }
@@ -3767,8 +3813,23 @@ impl DrawLane {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);
                 }
                 // The scissor reaches outside the viewport: the console's guard band may keep geometry Vulkan's clip volume removes there.
-                if tgt.area().is_some_and(|a| super::drawstate::scissor_beyond_viewport(regs, a)) {
+                // (Each of the sixteen viewports of a draw that writes a viewport index, `drawstate::vs_out_viewports`: one viewport otherwise.)
+                let viewports = if super::drawstate::vs_out_viewports(targets::ctx(regs, 0x2881C)) { super::drawstate::VIEWPORTS as u32 } else { 1 };
+                if tgt.area().is_some_and(|a| (0..viewports).any(|n| super::drawstate::scissor_beyond_viewport_n(regs, a, n))) {
                     notes.push(super::drawstate::refusal::SCISSOR_BEYOND_VIEWPORT);
+                }
+                // A viewport slot never programmed, which a primitive's index can still name: the draw gives it an empty scissor (`state_of_faces`).
+                if (1..viewports).any(|n| super::drawstate::viewport_unprogrammed(super::drawstate::viewport_words(regs, n))) {
+                    notes.push(super::drawstate::refusal::VS_OUT_VIEWPORT_SLOT);
+                }
+                // The pixel stage exports the alpha channel to the Z target: no field of this hardware's depth block reads it, so the
+                // export is dropped (`rdna::translate::mrtz_alpha`); counted, not refused.
+                if pair.pixel.as_ref().is_some_and(|p| p.mrtz_alpha) {
+                    notes.push(super::drawstate::refusal::MRTZ_ALPHA_IGNORED);
+                }
+                // A register the console's layout (gfx103) does not have holds a value: counted, not refused (`drawstate::gfx10_only_register`).
+                if let Some(name) = super::drawstate::gfx10_only_register(regs) {
+                    notes.push(name);
                 }
                 // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`): not a hole
                 // when the draw was made once for each face (`Recorded::Split`).
@@ -3831,8 +3892,8 @@ impl DrawLane {
         } else {
             (state_of(regs, tgt, facts, sel, issue.indexed())?, None)
         };
-        if state.scissor.extent.width == 0 || state.scissor.extent.height == 0 {
-            // Nothing of the draw is inside the scissor: it draws no pixel.
+        if state.scissors_empty() {
+            // Nothing of the draw is inside the scissor (of any viewport it can use): it draws no pixel.
             return Ok(Recorded::Nothing);
         }
         // A rendering instance with no attachment has the render area of the scissors, which the device bounds
@@ -4136,6 +4197,9 @@ impl DrawLane {
         }
         let reads = reads::reads_of(&state, tgt, sel);
         let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
+        // A draw whose primitives choose their layer (`Targets::layered`) or their viewport (`EmitState::extra`) covers, in the layer or the
+        // viewport the data picks, a part of the geometry's rectangle that no register proves: it overwrites nothing and proves no cover.
+        let over = if tgt.layered.is_some() || !state.extra.is_empty() { reads::Overwrites::default() } else { over };
         // The pixels this draw is proved to cover (`coverproof`), replay only and only when some plane is overwritten at all: what the
         // ledger's cover and `Wrote` may record. Every outcome is counted by name.
         let proved = if cx.unrun.is_replay() && (over.color.iter().any(|&b| b) || over.depth || over.stencil) {
@@ -4209,7 +4273,9 @@ impl DrawLane {
                 if data.len() <= at {
                     data.resize(at + 1, 0);
                 }
-                data[at] = super::drawstate::clip_plane_bits(targets::ctx(regs, 0x28810));
+                // Bits 0..1 the clip planes, bits 16..31 the point size (`Spec::clip_planes`); a split draw's faces have one size between them.
+                let point = std::iter::once(&state).chain(back.as_ref()).map(|s| s.point_size).find(|&p| p != POINT_SIZE_ONE).unwrap_or(POINT_SIZE_ONE);
+                data[at] = super::drawstate::clip_plane_bits(targets::ctx(regs, 0x28810)) | u32::from(point) << 16;
             }
             // The presence word of a pixel stage (`StagePair::presence`): in the same place, after the same blocks.
             if let Some(at) = io.presence_at {
@@ -4786,7 +4852,7 @@ impl DrawLane {
                 let layers = super::images::color_target_spec(regs, i as u32).map_or((0, 1), |t| (t.slice, t.slice_count));
                 // What the draw's geometry covers is proved only for a draw `coverproof` proved, over a slot it overwrites (no blend,
                 // every channel): the write is recorded as touching the layers and proves the proved rectangle of the view's first
-                // layer (a draw writes no other layer: VS_OUT_LAYER is refused). Else it proves none of their texels.
+                // layer (a draw with a layer or viewport index output overwrites nothing and proves none, above). Else it proves none of their texels.
                 mark_cover(&mut *cx.images, s.base, layers, proved.filter(|_| over.color[i]));
             }
         }
@@ -5197,6 +5263,7 @@ impl DrawLane {
         let tgt = &g.targets;
         let views = PassViews {
             area: tgt.area().ok_or(targets::refusal::TARGET_SIZE)?,
+            layers: tgt.layered.unwrap_or(1),
             colors: g.colors.iter().map(|s| s.map(|s| s.view)).collect(),
             depth: match (&g.depth, tgt.depth) {
                 (Some(s), Some(d)) => Some((s.view, d.has_depth, d.has_stencil)),

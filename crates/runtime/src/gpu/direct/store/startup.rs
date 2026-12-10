@@ -1448,7 +1448,7 @@ mod tests {
         let mut pixel = capture.vs.clone();
         pixel.code = instructions.to_vec();
         pixel.code_hash = crate::gpu::shaders::hash_words(instructions);
-        pixel.spec = pixel.spec.replacen("s1 v ", "s1 f ", 1);
+        pixel.spec = pixel.spec.replacen("s2 v ", "s2 f ", 1);
         pixel.header.truncate(0x1e);
         pixel.header[0x1b] = 5;
         for (reg, value) in [(0x203u32, 0), (0x1b6, 1 << 15), (0x1b4, 0), (0x1c5, u32::from(export)), (0x1c4, 0)] {
@@ -1543,7 +1543,7 @@ mod tests {
         spec.resources = vec![rdna::translate::ResSpec::Buffer { format: 0, dst_sel: 0 }];
         program.vs.spec = spec.to_words();
         let mut ps = super::super::tests::sample().vs;
-        ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
+        ps.spec = ps.spec.replacen("s2 v ", "s2 f ", 1);
         ps.spec = {
             let mut spec = ps.key_spec().unwrap();
             spec.sgpr_pc = Some(4);

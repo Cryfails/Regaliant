@@ -163,7 +163,7 @@ impl DrawLane {
             out.push(Reason::unknown("draw_state"));
         }
         if let Some(s) = &state {
-            if s.scissor.extent.width == 0 || s.scissor.extent.height == 0 {
+            if s.scissors_empty() {
                 // Nothing of it is inside the scissor: it draws no pixel, and nothing below applies.
                 return;
             }

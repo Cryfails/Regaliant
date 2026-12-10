@@ -21,7 +21,7 @@ impl Drop for Temp {
 
 pub(in crate::gpu::native_pass::direct) fn sample() -> Program {
     let code = vec![0xbf810000];
-    let spec = "s1 v 0 0 0 0 0 1,1,1 0 0 - - - - 0 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - -";
+    let spec = "s2 v 0 0 0 0 0 1,1,1 0 0 - - - - 0 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - -";
     Program {
         vs: StageRecord {
             header: vec![0; 0x1e],
@@ -49,7 +49,7 @@ fn codec_round_trip_and_bad_checksum() {
         ResourceWriteBits { written: true, global: Some(true) },
     ]);
     let mut ps = sample().vs;
-    ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
+    ps.spec = ps.spec.replacen("s2 v ", "s2 f ", 1);
     ps.write_bits = Some(vec![ResourceWriteBits { written: true, global: None }]);
     pair.ps = Some(ps);
     pair.bindings.push(Binding { slot: 1, kind: 7, count: 2, stages: 1 });

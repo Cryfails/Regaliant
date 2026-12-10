@@ -155,6 +155,7 @@ fn spec(resources: Vec<ResSpec>, by_address: bool, cs_rsrc2: u32) -> Spec {
         float_mode: None,
         vgprs: None,
         ps_words: rdna::translate::PsWords::default(),
+        vs_out: None,
     }
 }
 

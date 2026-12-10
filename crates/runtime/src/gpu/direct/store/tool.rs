@@ -7,7 +7,7 @@ use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::native_pass::direct::store_id::{
     recorded_pixel_inputs, recorded_ps_input_controls, recorded_ps_input_raw_controls,
-    recorded_semantics, semantic_ps_input_controls,
+    recorded_semantics, recorded_vs_out, semantic_ps_input_controls,
 };
 use rdna::translate::MrtSpec;
 use crate::gpu::{spirv_code, trcache, vk as runtime_vk};
@@ -468,7 +468,7 @@ fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes)
     // The one form of the vertex stage, whether or not its record names the stage's inputs (`stagedecode`).
     {
         let mut spec = program.vs.key_spec()?;
-        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&program.vs.code, &mut spec, true, modes)?;
+        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&program.vs.code, &mut spec, true, modes, recorded_vs_out(&program.vs.header))?;
         spec.out_semantics = out_semantics;
         program.vs.spec = spec.to_words();
     }
@@ -481,7 +481,7 @@ fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes)
         if code.iter().any(|inst| inst.enc == rdna::Enc::Vintrp && inst.intrp_attr() as usize >= spec.ps_inputs.len()) {
             return Err(PIXEL_INPUT_CONTROL.into());
         }
-        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&stage.code, &mut spec, false, modes)?;
+        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&stage.code, &mut spec, false, modes, None)?;
         spec.early_tests = inputs.early_tests;
         spec.early_ok = false;
         // The order of the tests against a program that writes memory (`targets::tests_declare_of`): from the header's own DB_SHADER_CONTROL,
@@ -1391,7 +1391,7 @@ mod tests {
         ps.code_hash = crate::gpu::shaders::hash_words(&code);
         ps.code = code;
         pixel_header(&mut ps, control, exports);
-        ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
+        ps.spec = ps.spec.replacen("s2 v ", "s2 f ", 1);
         let mut spec = ps.key_spec().unwrap();
         spec.wave64 = false;
         spec.early_tests = control & (1 << 12) != 0;
@@ -1547,7 +1547,7 @@ mod tests {
         // No call of the tool asks the process's device for the offer.
         let production = include_str!("tool.rs").split("mod tests {").next().unwrap().to_string();
         assert_eq!(production.matches("one_form_recorded_spec(").count(), 2);
-        assert!(production.contains("(&program.vs.code, &mut spec, true, modes)?;") && production.contains("(&stage.code, &mut spec, false, modes)?;"));
+        assert!(production.contains("(&program.vs.code, &mut spec, true, modes, recorded_vs_out(&program.vs.header))?;") && production.contains("(&stage.code, &mut spec, false, modes, None)?;"));
         assert!(!production.contains("DeviceFacts"));
     }
 
@@ -1923,7 +1923,7 @@ mod tests {
         let folder = Folder::new(&root.0.join("native"), &identity()).unwrap();
         let mut program = super::super::tests::sample();
         let mut ps = super::super::tests::sample().vs;
-        ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
+        ps.spec = ps.spec.replacen("s2 v ", "s2 f ", 1);
         pixel_header(&mut ps, 0x10, 0);
         // Resolve a V# and a scalar through the same user pointer.
         program.vs.code = vec![0xf4080100, 0xfa000000, 0xf4000200, 0xfa000010, 0xbf8cc07f,

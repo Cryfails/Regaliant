@@ -46,6 +46,7 @@ const FLAGS: &[(&str, fn(&mut Spec))] = &[
     ("lane_identity", |s| s.lane_identity = !s.lane_identity),
     ("stencil_dropped", |s| s.stencil_dropped = !s.stencil_dropped),
     ("lane_pad", |s| s.lane_pad = !s.lane_pad),
+    ("pops_interlock", |s| s.pops_interlock = !s.pops_interlock),
 ];
 
 fn hash(s: &Spec) -> u64 {
@@ -117,25 +118,103 @@ fn the_flag_table_names_every_bit_the_words_carry() {
     assert_eq!(mask_of(&all.to_words()), (1u64 << FLAGS.len()) - 1);
 }
 
-/// A spec with neither of the two flags that took bit 36 and 37 (`stencil_dropped`, `lane_pad`) has the words and the hash it had before
-/// them: the flag mask carries no bit above 35, and the hash adds nothing. With one set alone, the other is unaffected.
+/// A spec with none of the three flags that took bit 36, 37 and 38 (`stencil_dropped`, `lane_pad`, `pops_interlock`) has the words and the hash
+/// it had before them: the flag mask carries no bit above 35, and the hash adds nothing. With one set alone, the others are unaffected, in
+/// every combination of the three. (`pops_interlock` was bit 36 on one branch before the three met: a spec with it set has another mask word
+/// now, so its stored key is another; no other spec's words or hash change.)
 #[test]
-fn a_spec_with_neither_late_flag_keeps_its_words_and_hash_and_each_alone_is_its_own_bit() {
+fn a_spec_with_none_of_the_late_flags_keeps_its_words_and_hash_and_each_is_its_own_bit() {
     let base = cs_spec([20, 1, 1]);
-    assert!(!base.stencil_dropped && !base.lane_pad);
+    assert!(!base.stencil_dropped && !base.lane_pad && !base.pops_interlock);
     assert_eq!(mask_of(&base.to_words()) >> 36, 0);
-    let (mut sd, mut lp, mut both) = (base.clone(), base.clone(), base.clone());
-    sd.stencil_dropped = true;
-    lp.lane_pad = true;
-    both.stencil_dropped = true;
-    both.lane_pad = true;
-    assert_eq!(mask_of(&sd.to_words()) >> 36, 0b01);
-    assert_eq!(mask_of(&lp.to_words()) >> 36, 0b10);
-    assert_eq!(mask_of(&both.to_words()) >> 36, 0b11);
-    assert_ne!(hash(&sd), hash(&lp));
-    assert_ne!(hash(&both), hash(&sd));
-    assert_ne!(hash(&both), hash(&lp));
-    assert_eq!(Spec::from_words(&both.to_words()).as_ref(), Some(&both));
-    assert_eq!(Spec::from_words(&sd.to_words()).map(|s| (s.stencil_dropped, s.lane_pad)), Some((true, false)));
-    assert_eq!(Spec::from_words(&lp.to_words()).map(|s| (s.stencil_dropped, s.lane_pad)), Some((false, true)));
+    let mut seen = std::collections::HashSet::new();
+    for bits in 0..8u64 {
+        let mut s = base.clone();
+        (s.stencil_dropped, s.lane_pad, s.pops_interlock) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+        assert_eq!(mask_of(&s.to_words()) >> 36, bits, "stencil_dropped is bit 36, lane_pad bit 37, pops_interlock bit 38");
+        assert_eq!(mask_of(&s.to_words()) & ((1 << 36) - 1), mask_of(&base.to_words()), "the 36 flags before them keep their places");
+        assert!(seen.insert((s.to_words(), hash(&s))), "{bits}: words and hash of another combination");
+        assert_eq!(Spec::from_words(&s.to_words()).as_ref(), Some(&s), "{bits}");
+    }
+    assert_eq!(seen.len(), 8);
+    // The words are the ones of the spec without the three flags when none is set: no word of its own, only the mask.
+    assert_eq!(base.to_words().split(' ').count(), cs_spec([20, 1, 1]).to_words().split(' ').count());
+}
+
+/// A spec with every trailing word set: the words after the resources, in the one order the words are written and read: the output
+/// semantics `o`, the vertex input limit `a`, the float mode `m`, the VGPR allocation `g`, the declared tests `t` and the pixel input words `p`.
+const TAIL_ORDER: [char; 6] = ['o', 'a', 'm', 'g', 't', 'p'];
+
+/// Sets the trailing words named by the bits of `which` (bit k is `TAIL_ORDER[k]`), clears the others.
+fn with_tail(base: &Spec, which: u32) -> Spec {
+    let mut s = base.clone();
+    s.out_semantics = if which & 1 != 0 { vec![(1, 4), (2, 9)] } else { Vec::new() };
+    s.vertex_input_limit = (which & 2 != 0).then_some(32);
+    s.float_mode = (which & 4 != 0).then(|| floatmode::FloatMode::from_word(0x7ff).unwrap());
+    s.vgprs = (which & 8 != 0).then_some(crate::vgprs::Allocation { encoded: 20, allocated: 32 });
+    s.tests_declare = if which & 16 != 0 { TestsDeclare::EarlyAndLateFragmentTests } else { TestsDeclare::Nothing };
+    s.ps_words = if which & 32 != 0 { PsWords { pos_ulc: true, front_all_bits: true, cyl_wrap: vec![1, 0, 15] } } else { PsWords::default() };
+    s
+}
+
+/// The words after the resources word (the fixed words end at index 20 for a spec whose probe, dump and the rest are as `cs_spec` has them).
+fn tail_of(words: &str) -> Vec<String> {
+    words.split(' ').skip(21).map(String::from).collect()
+}
+
+/// Every flag and every trailing word set at once: the words read back as the same spec, the flag mask is every bit 0..N and nothing else,
+/// the trailing words are written in `TAIL_ORDER` and no other, and each combination of the six trailing words (all 64) has words and a hash
+/// of its own and reads back as itself. Two trailing words in another order are not read (one parse order); a trailing word twice is not read.
+#[test]
+fn every_flag_and_every_trailing_word_set_at_once_round_trip_in_one_order() {
+    let base = cs_spec([20, 1, 1]);
+    let mut on = base.clone();
+    for (n, (_, toggle)) in FLAGS.iter().enumerate() {
+        if mask_of(&on.to_words()) >> n & 1 == 0 {
+            toggle(&mut on);
+        }
+    }
+    assert_eq!(mask_of(&on.to_words()), (1u64 << FLAGS.len()) - 1);
+    assert_eq!(FLAGS.len(), 39, "bits 0..=38");
+    let all = with_tail(&on, 63);
+    let words = all.to_words();
+    assert_eq!(Spec::from_words(&words).as_ref(), Some(&all), "{words}");
+    assert_eq!(mask_of(&words), (1u64 << FLAGS.len()) - 1);
+    let tail = tail_of(&words);
+    assert_eq!(tail.iter().map(|w| w.chars().next().unwrap()).collect::<Vec<_>>(), TAIL_ORDER, "{words}");
+    assert_eq!(tail, ["o1.4,2.9", "a32", "m7ff", "g20.32", "t2", "p3.10f"], "{words}");
+    // Every combination of the trailing words, from the spec with every flag clear and from the one with every flag set.
+    for flags in [&base, &on] {
+        let (mut words_seen, mut hashes_seen) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        for which in 0..64u32 {
+            let s = with_tail(flags, which);
+            let w = s.to_words();
+            let letters: Vec<char> = tail_of(&w).iter().map(|x| x.chars().next().unwrap()).collect();
+            let want: Vec<char> = TAIL_ORDER.iter().enumerate().filter(|(k, _)| which >> k & 1 != 0).map(|(_, &c)| c).collect();
+            assert_eq!(letters, want, "{which:#b}: {w}");
+            assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{which:#b}: {w}");
+            assert!(words_seen.insert(w.clone()), "{which:#b}: words of another combination");
+            assert!(hashes_seen.insert(hash(&s)), "{which:#b}: hash of another combination");
+            // Any two trailing words swapped, or one written twice, are not a spec's words.
+            let parts: Vec<&str> = w.split(' ').collect();
+            for i in 21..parts.len() {
+                let mut twice = parts.clone();
+                twice.insert(i, parts[i]);
+                assert!(Spec::from_words(&twice.join(" ")).is_none(), "{which:#b}: {} twice", parts[i]);
+                if i + 1 < parts.len() {
+                    let mut swapped = parts.clone();
+                    swapped.swap(i, i + 1);
+                    assert!(Spec::from_words(&swapped.join(" ")).is_none(), "{which:#b}: {} and {} swapped", parts[i], parts[i + 1]);
+                }
+            }
+        }
+        assert_eq!(words_seen.len(), 64);
+    }
+    // A spec with no trailing word has the words it always had (must change nothing): nothing after the resources word.
+    assert!(tail_of(&base.to_words()).is_empty());
+    // The allocation word is read only as encoded.allocated with the allocation at least the encoded count.
+    let g = |a: &str| Spec::from_words(&(base.to_words() + a));
+    assert!(g(" g20.32").is_some());
+    assert!(g(" g20.20").is_some());
+    assert!(g(" g32.20").is_none());
 }

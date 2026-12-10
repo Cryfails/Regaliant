@@ -9392,12 +9392,13 @@ mod tests {
             assert!(!d_modes.contains(&STENCIL_REF_REPLACING), "{d_modes:?}");
             assert_eq!(d_modes.contains(&DEPTH_REPLACING), depth == 1);
             assert_ne!(kept, dropped, "the module differs: EN {en:#x} compr {compr}");
-            // The early-fragment-test decision is the one it was: a program with a stencil export never declares the mode, whatever the
-            // bit and the state say, and the other modes are the kept ones less StencilRefReplacing.
+            // The early-fragment-test decision is the same with the bit on and off (the dropped export still counts as an export): the
+            // game's own DEPTH_BEFORE_SHADER keeps the mode beside the export (cgshdpsorderjoin), the title-state hint `early_ok` does
+            // not, and the other modes are the kept ones less StencilRefReplacing.
             for (early, early_ok) in [(true, false), (false, true), (true, true)] {
                 let (_, _, _, _, _, _, k) = z_export(en, compr, false, early, early_ok);
                 let (_, _, _, _, _, _, d) = z_export(en, compr, true, early, early_ok);
-                assert!(!k.contains(&EARLY_FRAGMENT_TESTS) && !d.contains(&EARLY_FRAGMENT_TESTS), "EN {en:#x} compr {compr} early {early} ok {early_ok}");
+                assert!(k.contains(&EARLY_FRAGMENT_TESTS) == early && d.contains(&EARLY_FRAGMENT_TESTS) == early, "EN {en:#x} compr {compr} early {early} ok {early_ok}");
                 assert_eq!(d, k.iter().copied().filter(|&m| m != STENCIL_REF_REPLACING).collect::<Vec<_>>());
             }
         }

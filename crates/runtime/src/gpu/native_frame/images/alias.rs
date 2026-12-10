@@ -1045,6 +1045,79 @@ mod tests {
         done(s);
     }
 
+    fn covpairs_binding(s: &NativeImages, base: u64) -> Surface {
+        let e = &s.surfaces[&base];
+        Surface {
+            base, image: e.image, view: vk::ImageView::null(), format: e.format,
+            extent: vk::Extent3D { width: e.width, height: e.height, depth: 1 },
+            aspect: e.aspect, image_aspect: e.aspect,
+        }
+    }
+
+    #[test]
+    fn covpairs_an_alias_write_takes_the_cover_and_each_cell_keeps_its_own_reason() {
+        let (s, a, b) = pair();
+        let mut s = std::mem::ManuallyDrop::new(s);
+        s.surfaces.get_mut(&b).unwrap().made = Made::Color;
+        let target = covpairs_binding(&s, b);
+        let read = |s: &NativeImages, layer, r| s.color_attachment_holes(&target, layer, r).into_iter().map(|h| h.name).collect::<Vec<_>>();
+        let (left, right, whole) = ((0, 0, 256, 512), (256, 0, 512, 512), (0, 0, 512, 512));
+        let alias = [hole::IMAGE_CONTENTS_UNPROVEN];
+        s.mark_written_levels(a, 0, 0, (1, 2));
+        assert_eq!(read(&s, 0, whole), alias);
+        assert_eq!(read(&s, 1, whole), alias);
+        s.mark_written_cover(b, 0, 0, (0, 1), Must::Rect { rect: left, extent: (0, 0) });
+        assert!(read(&s, 0, left).is_empty());
+        assert_eq!(read(&s, 0, whole), alias);
+        s.mark_written_cover(b, 0, 0, (0, 1), Must::Rect { rect: right, extent: (0, 0) });
+        assert!(read(&s, 0, whole).is_empty());
+        assert_eq!(unproven(&s, b, 0, 0), None);
+        assert_eq!(read(&s, 1, whole), alias);
+        assert!(s.surfaces[&b].pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN));
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        assert_eq!(read(&s, 0, left), alias);
+
+        s.refused_write_levels(b, 0, 0, (0, 1));
+        assert_eq!(read(&s, 0, left), [hole::READ_BEFORE_WRITE, hole::IMAGE_CONTENTS_UNPROVEN]);
+        s.mark_written_cover(b, 0, 0, (0, 1), Must::Rect { rect: left, extent: (0, 0) });
+        assert!(read(&s, 0, left).is_empty());
+        assert_eq!(read(&s, 0, whole).first().map(String::as_str), Some(hole::READ_BEFORE_WRITE));
+        assert_eq!(unproven(&s, b, 0, 0), Some((hole::READ_BEFORE_WRITE, 0)));
+        s.surfaces.get_mut(&b).unwrap().device_value = vec![(1, 2)];
+        assert!(read(&s, 1, whole).is_empty(), "the sparse device-value layer keeps its exemption");
+        assert!(read(&s, 0, (512, 0, 600, 100)).is_empty(), "an empty clipped scissor reads nothing");
+        done(std::mem::ManuallyDrop::into_inner(s));
+    }
+
+    #[test]
+    fn covpairs_a_different_shape_cannot_use_the_parked_images_cover() {
+        use super::super::ledger::{AskedShape, family_of};
+        let mut s = std::mem::ManuallyDrop::new(NativeImages::new());
+        let a = entry(A, layout_of(27, 512, 512, 1, 1), 1, 1, Made::Color);
+        let mut b = entry(A, layout_of(27, 256, 512, 1, 1), 1, 1, Made::Color);
+        b.width = 256;
+        b.created_holes = true;
+        let shape_a = AskedShape { family: family_of(&a), stencil: false, plane_of_held: false, write: true };
+        let shape_b = AskedShape { family: family_of(&b), ..shape_a };
+        s.surf_insert(A, a);
+        let rect = (0, 0, 128, 512);
+        let target_a = covpairs_binding(&s, A);
+        s.apply_marks(A, Marks::Cells([(0, 0)].into_iter().collect()));
+        s.mark_written_cover(A, 0, 0, (0, 1), Must::Rect { rect, extent: (0, 0) });
+        assert!(s.color_attachment_holes(&target_a, 0, rect).is_empty());
+        assert_eq!(s.reshape(A, &shape_b), Ok(Some(true)));
+        assert_eq!(s.color_attachment_holes(&target_a, 0, rect)[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        s.surf_insert(A, b);
+        let target_b = covpairs_binding(&s, A);
+        assert_eq!(s.color_attachment_holes(&target_b, 0, rect)[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        assert_eq!(s.reshape(A, &shape_a), Ok(None));
+        assert!(s.color_attachment_holes(&target_a, 0, rect).is_empty());
+        assert_eq!(s.color_attachment_holes(&target_a, 0, (0, 0, 512, 512))[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        assert_eq!(s.color_attachment_holes(&target_b, 0, rect)[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        s.parked.clear();
+        done(std::mem::ManuallyDrop::into_inner(s));
+    }
+
     /// The homes table after a write: the pieces over `[lo, hi)`.
     fn homes_over(s: &NativeImages, lo: u64, hi: u64) -> Vec<(u64, u64, Home, u64)> {
         s.ledger.homes.pieces(lo, hi)

@@ -32,7 +32,10 @@
 #![allow(dead_code)]
 
 mod alias;
+mod attachment;
 mod cover;
+#[cfg(test)]
+pub(super) use cover::Cover as TestCover;
 mod create;
 mod createinfo;
 mod dccflag;
@@ -1934,6 +1937,10 @@ impl ImageStore for NativeImages {
             self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.alias_holes.len(), e.incomplete, r);
         }
         self.ledger.unproven_of(image, base, lo, hi, layers, e.holes(), e.incomplete)
+    }
+
+    fn color_attachment_holes(&self, surface: &Surface, layer: u32, rect: CoverRect) -> Vec<Hole> {
+        attachment::holes(self, surface, layer, rect)
     }
 
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {

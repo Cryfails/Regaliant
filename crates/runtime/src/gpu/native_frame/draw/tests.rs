@@ -459,8 +459,25 @@ impl seam::ImageStore for Imgs {
         self.covers.push((base, layers, must));
         self.writes.push(("written", base));
     }
-    fn unproven_contents(&self, base: u64, lo: u32, _hi: u32, _layers: (u32, u32)) -> Option<(&'static str, u32)> {
-        self.unproven.iter().find(|(b, _)| *b == base).map(|(_, n)| (*n, lo))
+    fn unproven_contents(&self, base: u64, lo: u32, _hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {
+        self.unproven.iter().find(|(b, _)| *b == base).map(|(_, n)| (*n, lo)).or_else(|| {
+            if lo == 0 && (layers.0..layers.0.saturating_add(layers.1.max(1))).all(|layer| self.color_cover(base, layer).is_some_and(|c| c.is_full())) {
+                return None;
+            }
+            self.start.iter().find(|(b, _)| *b == base).map(|(_, n)| (*n, lo))
+        })
+    }
+    fn color_attachment_holes(&self, s: &Surface, layer: u32, rect: super::super::images::CoverRect) -> Vec<Hole> {
+        let extent = (3840, 2160); // The draw rig's attachment size (`regs_with`).
+        let rect = (rect.0, rect.1, rect.2.min(extent.0), rect.3.min(extent.1));
+        if rect.2 <= rect.0 || rect.3 <= rect.1 || self.color_cover(s.base, layer).is_some_and(|c| c.covers(rect, extent)) {
+            return Vec::new();
+        }
+        let start = self.start_holes(s.base);
+        if !start.is_empty() {
+            return start;
+        }
+        self.unproven.iter().filter(|(b, _)| *b == s.base).map(|(b, n)| Hole::new(*n, *b)).collect()
     }
     fn refill_watch_begin(&mut self) {
         self.watch = Some(Vec::new());
@@ -492,6 +509,19 @@ impl seam::ImageStore for Imgs {
     fn start_holes(&self, base: u64) -> Vec<Hole> {
         let area = Some(Area { surface: base, x: 0, y: 0, w: 3840, h: 2160 });
         self.start.iter().filter(|(b, _)| *b == base).map(|(b, n)| Hole { name: n.to_string(), addr: *b, at: None, area, detail: None, span: None }).collect()
+    }
+}
+
+impl Imgs {
+    fn color_cover(&self, base: u64, layer: u32) -> Option<super::super::images::TestCover> {
+        use super::super::images::{Must, TestCover};
+        self.covers.iter().filter(|(b, (first, count), _)| *b == base && (*first..first.saturating_add(*count)).contains(&layer)).fold(None, |cover, (_, _, must)| {
+            let must = match *must {
+                Must::Rect { rect, .. } => Must::Rect { rect, extent: (3840, 2160) },
+                other => other,
+            };
+            TestCover::with(cover, &must)
+        })
     }
 }
 
@@ -584,6 +614,8 @@ struct Rig {
     unrun: Unrun,
     /// Draw through the live context (no unrun book) instead of the replay's.
     live: bool,
+    /// Draw through the running game's shared-book context.
+    live_book: Option<seam::LiveBook>,
     /// The vertex stage's start-instance slot the fake stages report.
     instance: Rc<Cell<Instance>>,
     /// What the recorder's `would_barrier` answers.
@@ -646,6 +678,7 @@ fn rig() -> Rig {
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
+        live_book: None,
         instance,
         barrier,
         indirect,
@@ -694,7 +727,13 @@ impl Rig {
             instance_ids,
         };
         let io = Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes };
-        let mut cx = if self.live { Ctx::live(io, &mut self.imgs, &self.store) } else { Ctx::replay(io, &mut self.imgs, &self.store, &mut self.unrun) };
+        let mut cx = if let Some(book) = &self.live_book {
+            Ctx::live_call(io, &mut self.imgs, &self.store, seam::UnrunBook::live_call(book, &mut self.unrun))
+        } else if self.live {
+            Ctx::live(io, &mut self.imgs, &self.store)
+        } else {
+            Ctx::replay(io, &mut self.imgs, &self.store, &mut self.unrun)
+        };
         cx.ring = self.ring;
         self.lane.draw(&at, &c, &mut cx)
     }
@@ -849,7 +888,7 @@ fn textured(texture_word: u32, buffer_at: u64) -> (StageIo, Option<StageIo>, Vec
     // The draw cover proof (`coverproof`) of the stand-in stages: the big triangle of three vertices over the viewport, and a pixel
     // stage that kills nothing, so a draw of the rig covers what its scissor and viewport bound (a stage with no proof is `Deferred`).
     vs.cover = StageCover::Vertex(Ok(Arc::new(coverproof::tests::big_triangle())));
-    ps.cover = StageCover::Pixel(Ok(()));
+    ps.cover = StageCover::Pixel(Ok(coverproof::Pixel::test_mrt0()));
     let named = vec![named(GfxStage::Vertex, 0, BindKind::Buffer), named(GfxStage::Pixel, 0, BindKind::Image), named(GfxStage::Pixel, 1, BindKind::Sampler)];
     (vs, Some(ps), named)
 }
@@ -4300,9 +4339,205 @@ fn a_reading_draw_inside_what_an_earlier_draw_overwrote_is_not_refused() {
     assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
 }
 
+#[test]
+fn covpairs_layered_blend_requires_prior_validity_on_each_rendering_layer() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x10d0980000;
+    let mut plain = regs_with(base);
+    set(&mut plain, 0x28C6C, (3 << 13) | 1);
+    blend_on(&mut plain);
+    let mut layered = plain.clone();
+    set(&mut layered, 0x2881C, 1 << 21 | 1 << 18);
+    for missing in [None, Some(1), Some(2), Some(3)] {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        r.imgs.start = vec![(base, hole::IMAGE_CONTENTS_UNPROVEN)];
+        for layer in (1..=3).filter(|&layer| Some(layer) != missing) {
+            let mut writer = regs_with(base);
+            set(&mut writer, 0x28C6C, (layer << 13) | layer);
+            assert_eq!(r.auto(&writer), Verdict::Done);
+        }
+        if missing != Some(1) {
+            assert_eq!(r.auto(&plain), Verdict::Done, "one-layer pass reads only the view's first slice");
+        }
+        let expected = if missing.is_none() { Verdict::Done } else { Verdict::Skip(refusal::TARGET_READ) };
+        assert_eq!(r.auto(&layered), expected, "missing layer: {missing:?}");
+    }
+}
+
+#[test]
+fn covpairs_a_full_scissor_with_failed_geometry_cannot_prove_a_blend() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x10d0980000;
+    let mut r = rig();
+    let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+    vs.cover = StageCover::Vertex(Err(coverproof::name::VS_LOAD));
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.store = Store(Ok(program(named, true)));
+    r.imgs.start = vec![(base, hole::IMAGE_CONTENTS_UNPROVEN)];
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), crate::gpu::native_frame::images::Must::Nothing)]);
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(start_names(&r, base), [hole::IMAGE_CONTENTS_UNPROVEN]);
+}
+
+fn covpairs_scissor(regs: &mut Regs, (x0, y0, x1, y1): (u32, u32, u32, u32)) {
+    set(regs, 0x28204, y0 << 16 | x0);
+    set(regs, 0x28208, y1 << 16 | x1);
+}
+
+#[test]
+fn covpairs_two_halves_make_the_whole_for_a_blend_and_a_sampled_read() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x10d0980000;
+    for (right, full) in [(Some((1920, 0, 3840, 2160)), true), (Some((1920, 0, 3840, 2159)), false), (None, false)] {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        r.imgs.start = vec![(base, hole::IMAGE_CONTENTS_UNPROVEN)];
+        let mut left = regs_with(base);
+        covpairs_scissor(&mut left, (0, 0, 1920, 2160));
+        assert_eq!(r.auto(&left), Verdict::Done);
+        assert_eq!(r.auto(&left), Verdict::Done, "a duplicate does not add area");
+        let mut inside = regs_with(base);
+        blend_on(&mut inside);
+        covpairs_scissor(&mut inside, (100, 100, 200, 200));
+        assert_eq!(r.auto(&inside), Verdict::Done, "a blend inside the proved half can read it");
+        if let Some(rect) = right {
+            let mut regs = regs_with(base);
+            covpairs_scissor(&mut regs, rect);
+            assert_eq!(r.auto(&regs), Verdict::Done);
+        }
+        script_textured(&mut r, (base >> 8) as u32, 0x10_0100);
+        assert_eq!(r.auto(&regs_with(base + 0x1000)), if full { Verdict::Done } else { Verdict::Skip(hole::IMAGE_CONTENTS_UNPROVEN) });
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        let mut blend = regs_with(base);
+        blend_on(&mut blend);
+        assert_eq!(r.auto(&blend), if full { Verdict::Done } else { Verdict::Skip(refusal::TARGET_READ) });
+        assert_eq!(start_names(&r, base).contains(&hole::IMAGE_CONTENTS_UNPROVEN.to_owned()), !full);
+    }
+}
+
+#[test]
+fn covpairs_one_disabled_sample_or_missing_export_leaves_the_alias_unproved() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    use super::super::images::Must;
+    let base = 0x10d0980000;
+    for (fixed_mask, ps_mask, exports) in [(false, false, true), (true, true, true), (true, false, false)] {
+        let mut r = rig();
+        r.imgs.start = vec![(base, hole::IMAGE_CONTENTS_UNPROVEN)];
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        let mut left = regs_with(base);
+        covpairs_scissor(&mut left, (0, 0, 1920, 2160));
+        assert_eq!(r.auto(&left), Verdict::Done);
+        let (vs, mut ps, named) = textured(0x1000, 0x10_0100);
+        let p = ps.as_mut().unwrap();
+        p.writes_sample_mask = ps_mask;
+        if !exports {
+            p.cover = StageCover::Pixel(Ok(coverproof::Pixel::default()));
+        }
+        *r.script.borrow_mut() = Some(Ok((vs, ps)));
+        r.store = Store(Ok(program(named, true)));
+        let mut regs = regs_with(base);
+        covpairs_scissor(&mut regs, (1920, 0, 3840, 2160));
+        if !fixed_mask {
+            set(&mut regs, 0x28C38, 0xfffe_fffe);
+            set(&mut regs, 0x28C3C, 0xfffe_fffe);
+        }
+        if ps_mask {
+            set(&mut regs, 0x2880C, 1 << 8);
+        }
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        assert_eq!(proved_covers(&r, base), [((0, 1), Must::Rect { rect: (0, 0, 1920, 2160), extent: (0, 0) }), ((0, 1), Must::Nothing)]);
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        let mut blend = regs_with(base);
+        blend_on(&mut blend);
+        assert_eq!(r.auto(&blend), Verdict::Skip(refusal::TARGET_READ));
+    }
+}
+
+#[test]
+fn covpairs_every_enabled_blend_equation_uses_prior_contents() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x10d0980000;
+    // CB_BLEND0_CONTROL's color/alpha combine functions and SEPARATE_ALPHA_BLEND, including their reserved codes.
+    for enabled in [false, true] {
+        for separate in [false, true] {
+            for color in 0..8u32 {
+                for alpha in 0..8u32 {
+                    let mut regs = regs_with(base);
+                    set(&mut regs, 0x28780, (u32::from(enabled) << 30) | (u32::from(separate) << 29) | (alpha << 21) | (1 << 16) | (color << 5) | 1);
+                    let sel = ColorSelect::of(&regs, 1);
+                    let (tgt, facts) = targets::decode(&regs, sel).unwrap();
+                    let state = state_of(&regs, &tgt, &facts, sel, false);
+                    if enabled && (color > 4 || separate && alpha > 4) {
+                        assert_eq!(state.unwrap_err(), refusal::BLEND_UNSUPPORTED);
+                    } else {
+                        let state = state.unwrap();
+                        let reads = reads::reads_of(&state, &tgt, sel);
+                        assert_eq!(reads.color[0], enabled.then_some(reads::Why::Blend));
+                        assert_eq!(reads::overwrites_of(&state, &tgt, sel, &reads).color[0], !enabled);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn covpairs_a_partial_blend_uses_valid_prior_contents_and_never_extends_cover() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x10d0980000;
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    set(&mut regs, 0x28238, 1);
+    covpairs_scissor(&mut regs, (100, 100, 200, 200));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), crate::gpu::native_frame::images::Must::Nothing)]);
+    assert!(r.holes.0.is_empty());
+    // A mask naming only an absent format channel neither reads nor writes the attachment.
+    r.imgs.unproven.push((base, hole::IMAGE_CONTENTS_UNPROVEN));
+    set(&mut regs, 0x28238, 8);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(proved_covers(&r, base).len(), 1);
+    // An invalid cell can need its alias name even when the image has no pending start names.
+    set(&mut regs, 0x28238, 1);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(start_names(&r, base), [hole::IMAGE_CONTENTS_UNPROVEN]);
+}
+
 /// What a draw told the image store it proved (`coverproof`), by the first layer of its view.
 fn proved_covers(r: &Rig, base: u64) -> Vec<((u32, u32), crate::gpu::native_frame::images::Must)> {
     r.imgs.covers.iter().filter(|(b, _, _)| *b == base).map(|(_, l, m)| (*l, *m)).collect()
+}
+
+#[test]
+fn covpairs_live_draw_records_the_write_without_replay_coverage() {
+    use crate::gpu::native_frame::images::Must;
+
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x10d0980000;
+    let regs = regs_with(base);
+    for live in [true, false] {
+        let mut r = rig();
+        if live {
+            r.live_book = Some(seam::LiveBook::default());
+        }
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        let written = proved_covers(&r, base);
+        assert_eq!(written.len(), 1);
+        assert_eq!(matches!(written[0].1, Must::Nothing), live);
+
+        // With prior contents known, both contexts can blend into the same Vulkan attachment.
+        let mut blend = regs_with(base);
+        blend_on(&mut blend);
+        assert_eq!(r.auto(&blend), Verdict::Done);
+        assert_eq!(proved_covers(&r, base)[1].1, Must::Nothing);
+    }
 }
 
 #[test]
@@ -4394,6 +4629,7 @@ fn the_frame_start_clears_what_was_overwritten_and_named() {
     r.holes.0.clear();
     assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
     r.lane.begin_frame();
+    r.imgs.covers.clear(); // The real image store starts a fresh write ledger with each frame.
     assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
 }
 

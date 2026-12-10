@@ -50,7 +50,7 @@ use super::coverproof::{self, StageCover};
 use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
 use super::forms::{self, FormKey, FormRequest};
 use super::issue::taint;
-use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, RefillUse, Surface, Use, hole};
+use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, RefillUse, StrictReplay, Surface, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::resolve::{self, GpuRes, Job};
@@ -398,8 +398,7 @@ pub struct StageIo {
     /// What the stage's formatted buffers are to the card's own units (`rdna::translate::fmtplan`): its vertex input attributes
     /// and texel buffer accesses.
     pub fmt: std::sync::Arc<rdna::translate::fmtplan::FormatPlan>,
-    /// What the stage's draw coverage proof made (`coverproof`), once per program by its code hash: the vertex stage's position, the
-    /// pixel stage's no-kill proof. A stage known only by its analysis has none (`cover_stage_deferred`).
+    /// Strict replay's position or unconditional pixel export evidence. Ordinary stage preparation leaves it deferred.
     pub cover: StageCover,
     /// The stage's program writes memory (`rdna::translate::writes_memory`, made once with the program: `stagedecode::Code`): the order of
     /// the depth and stencil tests against a pixel program matters only to one that does (`targets::ps_order`). None: not known (a stage
@@ -936,6 +935,10 @@ pub struct CodeStore {
 pub trait Stages {
     /// The draw's two stages from its registers; `mem` is what the lane reads guest words and the frame's surfaces from.
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str>;
+    /// Prepare stages with the evidence used by strict attachment coverage checks.
+    fn prepare_strict(&mut self, regs: &Regs, mem: &StageMem<'_>, _replay: StrictReplay) -> Result<StagePair, &'static str> {
+        self.prepare(regs, mem)
+    }
     /// The detail of the last refusal of `prepare`, when the lane keeps one.
     fn last_refusal(&self) -> Option<&'static str> {
         None
@@ -2790,9 +2793,8 @@ enum Issue {
 
 /// The rectangle of its target a replayed draw is proved to cover (`coverproof::must_rect`), or the name of why not. Only an auto
 /// draw of at most six vertices is asked: an indexed or an indirect one has no proof, and nothing is guessed from the size of its
-/// issue. `split`: a draw made once for each face has the state of one face only. `mem`: the save's bytes for a position fetched from a
-/// vertex buffer (`coverproof::SaveBytes`, a strict replay's only; None: such a draw stays `cover_vs_load`).
-fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state: &EmitState, tgt: &Targets, split: bool, mem: Option<&dyn coverproof::FetchMem>) -> Result<reads::Rect, &'static str> {
+/// issue. `split`: a draw made once for each face has the state of one face only. `mem`: the strict replay's saved vertex bytes.
+fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state: &EmitState, tgt: &Targets, split: bool, mem: &dyn coverproof::FetchMem) -> Result<reads::Rect, &'static str> {
     let Issue::Auto(vertices) = issue else { return Err(coverproof::name::DRAW_KIND) };
     if split {
         return Err(coverproof::name::STATE);
@@ -2803,16 +2805,45 @@ fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state:
         _ => return Err(coverproof::name::DEFERRED),
     };
     match pair.pixel.as_ref().map(|p| &p.cover) {
-        None | Some(StageCover::Pixel(Ok(()))) => {}
+        None | Some(StageCover::Pixel(Ok(_))) => {}
         Some(StageCover::Pixel(Err(e))) => return Err(e),
         Some(_) => return Err(coverproof::name::DEFERRED),
+    }
+    // Vulkan Fragment Operations, Sample Mask: a fragment shader's SampleMask output can turn off
+    // covered samples even when the fixed-function mask is full.
+    if pair.pixel.as_ref().is_some_and(|p| p.writes_sample_mask) {
+        return Err(coverproof::name::STATE);
     }
     let area = tgt.area().ok_or(coverproof::name::STATE)?;
     let raster = coverproof::Raster::of(state, area);
     let user = super::stagedecode::vertex_user(regs);
     // DB_SHADER_CONTROL.KILL_ENABLE (bit 6).
     let kill_enable = targets::ctx(regs, 0x2880C) & (1 << 6) != 0;
-    coverproof::must_rect(&coverproof::Draw { vs, user: &user, vertices: *vertices, instances, raster: &raster, kill_enable, mem })
+    coverproof::must_rect(&coverproof::Draw { vs, user: &user, vertices: *vertices, instances, raster: &raster, kill_enable, mem: Some(mem) })
+}
+
+fn color_enabled(mask: u8, surface: &Surface) -> bool {
+    mask & reads::format_channels(surface.format) != 0
+}
+
+/// The blend and fixed-function gates already selected independent writes. Require evidence of
+/// every stored channel in the selected translation before asking for the geometry of those writes.
+fn cover_color_exports(pair: &StagePair, tgt: &Targets, sel: ColorSelect, over: &mut reads::Overwrites) {
+    let pixel = match pair.pixel.as_ref().map(|p| &p.cover) {
+        Some(StageCover::Pixel(Ok(pixel))) => Some(pixel),
+        Some(_) => return, // cover_of preserves the existing PS proof refusal.
+        None => None,
+    };
+    let mut rejected = false;
+    for (i, (slot, writes)) in tgt.colors.iter().zip(&mut over.color).enumerate() {
+        let Some(slot) = slot.filter(|_| *writes) else { continue };
+        let format = ((sel.col_format >> (4 * i)) & 0xF) as u8;
+        *writes = pixel.is_some_and(|p| p.covers_color(i, format, sel.mask(i), reads::format_channels(slot.format)));
+        rejected |= !*writes;
+    }
+    if rejected {
+        coverproof::note(coverproof::name::PS_EXPORT_MASK);
+    }
 }
 
 /// Records a draw's write of a target: the layers are touched; the proved rectangle (when there is one) is proved of the first layer
@@ -3347,7 +3378,6 @@ impl DrawLane {
         self.at_rec = None;
         self.vin = None;
         self.named.clear();
-        self.wrote.clear();
         self.stages.begin_frame();
         self.dev.flipped();
     }
@@ -3830,7 +3860,11 @@ impl DrawLane {
         self.stored.clear();
         let run_all = cx.unrun.run_all();
         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
-        let made = match self.stages.prepare(regs, &mem) {
+        let stages = match cx.unrun.strict_replay() {
+            Some(replay) => self.stages.prepare_strict(regs, &mem, replay),
+            None => self.stages.prepare(regs, &mem),
+        };
+        let made = match stages {
             Ok(p) => Ok(p),
             Err(e) => {
                 // A draw whose registers write nothing and whose stages' code stores nothing is a metadata draw whatever the
@@ -4468,31 +4502,33 @@ impl DrawLane {
             }
         }
         let reads = reads::reads_of(&state, tgt, sel);
-        let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
-        // A draw whose primitives choose their layer (`Targets::layered`) or their viewport (`EmitState::extra`) covers, in the layer or the
-        // viewport the data picks, a part of the geometry's rectangle that no register proves: it overwrites nothing and proves no cover.
-        let over = if tgt.layered.is_some() || !state.extra.is_empty() { reads::Overwrites::default() } else { over };
-        // The pixels this draw is proved to cover (`coverproof`), replay only and only when some plane is overwritten at all: what the
-        // ledger's cover and `Wrote` may record. Every outcome is counted by name.
-        let proved = if cx.unrun.is_replay() && (over.color.iter().any(|&b| b) || over.depth || over.stencil) {
-            // A position fetched from a vertex buffer is read from the save's bytes in a strict replay only (not `--run-all`, whose reads are
-            // stand-ins, and not a live call): at most six fetches of at most 16 bytes, once per asked draw.
-            let r = {
-                let (arena, images, unrun) = (cx.io.arena, &*cx.images, &cx.unrun);
-                let (unrun_has, image_newer) = (|r: GuestRange| unrun.covers(r), |r: GuestRange| images.guest_sync_owed(arena, r));
-                let save = coverproof::SaveBytes { arena, unrun: &unrun_has, image_newer: &image_newer };
-                let strict = cx.unrun.records_uses() && !cx.unrun.run_all();
-                cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some(), if strict { Some(&save) } else { None })
-            };
+        let strict = cx.unrun.strict_replay().is_some();
+        // A shader-selected layer or viewport does not prove an overwrite from register state.
+        let mut overwrites = cx.unrun.records_uses().then(|| {
+            if tgt.layered.is_some() || !state.extra.is_empty() {
+                reads::Overwrites::default()
+            } else {
+                reads::overwrites_of(&state, tgt, sel, &reads)
+            }
+        });
+        let rect = overwrites.as_ref().map(|_| reads::rect_of(&state));
+        let rasterizer_discard = state.rasterizer_discard;
+        let proved = overwrites.as_mut().filter(|_| strict).and_then(|over| {
+            cover_color_exports(pair, tgt, sel, over);
+            if !(over.color.iter().any(|&b| b) || over.depth || over.stencil) {
+                return None;
+            }
+            let (arena, images, unrun) = (cx.io.arena, &*cx.images, &cx.unrun);
+            let (unrun_has, image_newer) = (|r: GuestRange| unrun.covers(r), |r: GuestRange| images.guest_sync_owed(arena, r));
+            let save = coverproof::SaveBytes { arena, unrun: &unrun_has, image_newer: &image_newer };
+            let r = cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some(), &save);
             coverproof::note(match &r {
                 Ok(_) => coverproof::name::PROVED,
                 Err(e) => *e,
             });
             r.ok()
-        } else {
-            None
-        };
-        self.refuse_old_reads(cx, regs, &reads, rect)?;
+        });
+        self.refuse_old_reads(cx, regs, &reads, rect, strict.then_some(&state))?;
         // `--run-all`: the image store's stand-ins this draw's fetches made are reasons it is tainted.
         if cx.unrun.run_all() {
             for (kind, addr) in cx.images.take_stand_ins() {
@@ -5188,25 +5224,37 @@ impl DrawLane {
         // The draw is recorded: only now do its targets count as written (a draw refused above wrote nothing).
         let group = self.group.as_ref().expect("a group is open");
         for (i, color) in group.colors.iter().enumerate() {
-            if let Some(s) = color.filter(|_| sel.mask(i) != 0) {
-                let layers = super::images::color_target_spec(regs, i as u32).map_or((0, 1), |t| (t.slice, t.slice_count));
+            if let Some(s) = color.filter(|s| {
+                if strict { !rasterizer_discard && color_enabled(sel.mask(i), s) } else { sel.mask(i) != 0 }
+            }) {
+                let layers = if strict {
+                    let (first, last) = tgt.colors[i].expect("a bound colour slot has decoded target state").slices;
+                    (first, last - first + 1)
+                } else {
+                    super::images::color_target_spec(regs, i as u32).map_or((0, 1), |t| (t.slice, t.slice_count))
+                };
                 // What the draw's geometry covers is proved only for a draw `coverproof` proved, over a slot it overwrites (no blend,
                 // every channel): the write is recorded as touching the layers and proves the proved rectangle of the view's first
                 // layer (a draw with a layer or viewport index output overwrites nothing and proves none, above). Else it proves none of their texels.
-                mark_cover(&mut *cx.images, s.base, layers, proved.filter(|_| over.color[i]));
+                let cover = proved.filter(|_| overwrites.as_ref().is_some_and(|over| over.color[i]));
+                mark_cover(&mut *cx.images, s.base, layers, cover);
             }
         }
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
             let layers = super::images::depth_target_spec(regs).map_or((0, 1), |t| (t.slice, t.slice_count));
             // The ledger's cover is per image, not per plane: every plane the image holds must be overwritten. A depth clear draw
             // (`cover_depth_clear`) proves nothing.
-            let (has_depth, has_stencil) = tgt.depth.map_or((false, false), |d| (d.has_depth, d.has_stencil));
-            let planes = (has_depth || has_stencil) && (!has_depth || over.depth) && (!has_stencil || over.stencil);
-            let clear = facts.clear_z || facts.clear_s;
-            if clear && proved.is_some() {
-                coverproof::note(coverproof::name::DEPTH_CLEAR);
-            }
-            mark_cover(&mut *cx.images, d.base, layers, proved.filter(|_| planes && !clear));
+            let cover = proved.filter(|_| {
+                if facts.clear_z || facts.clear_s {
+                    coverproof::note(coverproof::name::DEPTH_CLEAR);
+                    return false;
+                }
+                let (has_depth, has_stencil) = tgt.depth.map_or((false, false), |d| (d.has_depth, d.has_stencil));
+                overwrites.as_ref().is_some_and(|over| {
+                    (has_depth || has_stencil) && (!has_depth || over.depth) && (!has_stencil || over.stencil)
+                })
+            });
+            mark_cover(&mut *cx.images, d.base, layers, cover);
         }
         for item in &p_items {
             if let Item::StorageImage { res, .. } = *item {
@@ -5224,9 +5272,8 @@ impl DrawLane {
             cx.unrun.device_ranged(super::compute::refusal::DESC_GPU_WRITTEN_STORE);
             self.end_group();
         }
-        // Only `refuse_old_reads` reads what this notes: a replay's.
-        if cx.unrun.is_replay() {
-            self.note_overwrites(regs, &over, rect);
+        if let (Some(over), Some(rect)) = (overwrites.as_ref(), rect) {
+            self.note_overwrites(regs, over, rect, !strict);
             // `--run-all`: a draw that ran on data nothing proved. What it wrote is tainted for every later reader, as the
             // book keeps what a skipped draw would have written (the same ranges and surfaces, from the same registers).
             if cx.unrun.tainted_now() {
@@ -5280,45 +5327,64 @@ impl DrawLane {
     }
 
     /// A draw that reads the old contents of a target (see `reads`) whose frame-start contents the save does not prove
-    /// names those holes (each once per frame, with the surface's whole area) and is refused, unless this frame's
-    /// recorded draws already overwrote the draw's scissor of that plane of the surface. A draw that only overwrites
-    /// names nothing.
-    fn refuse_old_reads(&mut self, cx: &mut Ctx<'_>, regs: &Regs, reads: &reads::Reads, rect: reads::Rect) -> Result<(), &'static str> {
-        // The frame-start contents the save does not prove exist only in a replay.
-        if !cx.unrun.is_replay() || !reads.any() {
+    /// names those holes once per frame. Strict colour reads need proof of the scissored region of each rendering layer.
+    fn refuse_old_reads(&mut self, cx: &mut Ctx<'_>, regs: &Regs, reads: &reads::Reads, rect: Option<reads::Rect>, strict_color: Option<&EmitState>) -> Result<(), &'static str> {
+        // Live calls can have unresolved image hazards in the shared store, but have no replay proof to discharge them.
+        // Vulkan Fragment Operations, Logical Operations: these four operations are independent of d.
+        let logic_reads = strict_color.and_then(|state| state.logic_op).is_some_and(|op| {
+            !matches!(op, vk::LogicOp::CLEAR | vk::LogicOp::COPY | vk::LogicOp::COPY_INVERTED | vk::LogicOp::SET)
+        });
+        if !cx.unrun.is_replay() || !(reads.any() || logic_reads) {
             return Ok(());
         }
         let group = self.group.as_ref().expect("a group is open");
         let mut refused = false;
         let mut refused_bases: Vec<u64> = Vec::new();
-        let mut name = |cx: &mut Ctx<'_>, base: u64, names: &[String]| {
+        let name = |named: &mut BTreeSet<(u64, String)>, cx: &mut Ctx<'_>, base: u64, names: &[String]| {
             for n in names {
-                if self.named.insert((base, n.clone())) {
+                if named.insert((base, n.clone())) {
                     let area = cx.images.start_holes(base).into_iter().find(|h| &h.name == n).and_then(|h| h.area);
                     cx.io.holes.hole(Hole { name: n.clone(), addr: base, at: None, area, detail: None, span: None });
                 }
             }
         };
         for (i, why) in reads.color.iter().enumerate() {
-            let (Some(_), Some(Some(s))) = (why, group.colors.get(i)) else { continue };
-            let names: Vec<String> = cx.images.start_holes(s.base).into_iter().map(|h| h.name).collect();
-            if names.is_empty() || self.wrote.covers(s.base, reads::Plane::Color, reads::view_word(regs, reads::Plane::Color, i as u32), rect) {
-                continue;
+            let Some(Some(s)) = group.colors.get(i) else { continue };
+            if let Some(state) = strict_color {
+                if state.rasterizer_discard || !color_enabled(state.colors[i].write_mask.as_raw() as u8, s) || !(why.is_some() || logic_reads) {
+                    continue;
+                }
+                // VkRenderingInfo::layerCount bounds which layers a primitive may choose.
+                let first = group.targets.colors[i].expect("a bound colour slot has decoded target state").slices.0;
+                let rect = rect_to_taint(rect.expect("strict replay has a read bound"));
+                for layer in first..first + group.targets.layered.unwrap_or(1) {
+                    for h in cx.images.color_attachment_holes(s, layer, rect) {
+                        refused = true;
+                        if self.named.insert((s.base, h.name.clone())) {
+                            cx.io.holes.hole(h);
+                        }
+                    }
+                }
+            } else if why.is_some() {
+                let names: Vec<String> = cx.images.start_holes(s.base).into_iter().map(|h| h.name).collect();
+                if names.is_empty() || rect.is_some_and(|r| self.wrote.covers(s.base, reads::Plane::Color, reads::view_word(regs, reads::Plane::Color, i as u32), r)) {
+                    continue;
+                }
+                refused = true;
+                refused_bases.push(s.base);
+                name(&mut self.named, cx, s.base, &names);
             }
-            refused = true;
-            refused_bases.push(s.base);
-            name(cx, s.base, &names);
         }
         if let Some(d) = &group.depth {
             let all: Vec<String> = cx.images.start_holes(d.base).into_iter().map(|h| h.name).collect();
             for (why, plane) in [(reads.depth, reads::Plane::Depth), (reads.stencil, reads::Plane::Stencil)] {
                 let names = reads::plane_names(all.clone(), plane == reads::Plane::Stencil);
-                if why.is_none() || names.is_empty() || self.wrote.covers(d.base, plane, reads::view_word(regs, plane, 0), rect) {
+                if why.is_none() || names.is_empty() || rect.is_some_and(|r| self.wrote.covers(d.base, plane, reads::view_word(regs, plane, 0), r)) {
                     continue;
                 }
                 refused = true;
                 refused_bases.push(d.base);
-                name(cx, d.base, &names);
+                name(&mut self.named, cx, d.base, &names);
             }
         }
         if !refused {
@@ -5335,13 +5401,14 @@ impl DrawLane {
         Err(refusal::TARGET_READ)
     }
 
-    /// The draw was recorded: the planes it wrote without reading their old contents are overwritten over its scissor
-    /// (what a later reading draw of the same surface and view may rely on).
-    fn note_overwrites(&mut self, regs: &Regs, over: &reads::Overwrites, rect: reads::Rect) {
+    /// The legacy scissor ledger for depth/stencil and non-strict colour bookkeeping.
+    fn note_overwrites(&mut self, regs: &Regs, over: &reads::Overwrites, rect: reads::Rect, color_scissors: bool) {
         let Some(group) = self.group.as_ref() else { return };
-        for (i, s) in group.colors.iter().enumerate() {
-            if let (Some(s), true) = (s, over.color[i]) {
-                self.wrote.add(s.base, reads::Plane::Color, reads::view_word(regs, reads::Plane::Color, i as u32), rect);
+        if color_scissors {
+            for (i, s) in group.colors.iter().enumerate() {
+                if let (Some(s), true) = (s, over.color[i]) {
+                    self.wrote.add(s.base, reads::Plane::Color, reads::view_word(regs, reads::Plane::Color, i as u32), rect);
+                }
             }
         }
         if let Some(d) = &group.depth {
@@ -5958,7 +6025,7 @@ impl DrawConsumer for DrawLane {
                     },
                 };
                 // Report only, before this command's own unknown writes are booked: every other reason it fails for.
-                let reasons = (cx.unrun.is_replay() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, pair, prepare_err, s.name));
+                let reasons = (cx.unrun.records_uses() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, pair, prepare_err, s.name));
                 // (No stages: they were just tried, so the notes need not try again.)
                 self.note_skipped_writes(at, c, cx, pair, if pair.is_none() { refusal::STAGE_PREPARE_FAILED } else { s.name }, area_to_taint(s.area));
                 for t in std::mem::take(&mut self.stored) {

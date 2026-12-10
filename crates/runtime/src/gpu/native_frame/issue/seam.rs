@@ -875,6 +875,9 @@ enum Kind<'a> {
     Live(&'a LiveBook, &'a mut Unrun),
 }
 
+/// Permission to ask for strict coverage evidence, issued only by the strict replay's book.
+pub struct StrictReplay(());
+
 /// The unrun book as a consumer sees it. In a replay it is the walk's book, where commands are skipped and a later reader of what they
 /// may have written cannot be proven. A live call holds its own delta: its notes go there, and a query asks the shared book (a short read
 /// lock, none while the book is clear) and the delta. [`UnrunBook::live`] is no book (`covers*` are false, `unknown` is 0).
@@ -994,6 +997,13 @@ impl<'a> UnrunBook<'a> {
     /// (`resolve::strict_check`): a replay only. A live call has no such check, and its entries would only fill the refusal ring.
     pub fn records_uses(&self) -> bool {
         matches!(self.0, Kind::Replay(_))
+    }
+
+    pub fn strict_replay(&self) -> Option<StrictReplay> {
+        match &self.0 {
+            Kind::Replay(u) if !u.run_all => Some(StrictReplay(())),
+            _ => None,
+        }
     }
 
     /// Skipped commands that may have written anywhere (0 without a book).
@@ -1586,7 +1596,7 @@ pub trait ImageStore {
     /// The depth (and stencil) target from the DB registers.
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str>;
     /// Read-only admission before binding any target of a multisampled draw.
-    fn depth_preflight(&self, _rec: &dyn Recorder, _regs: &Regs, _range: Subresources, _pattern: super::barrier::Held, _custom: bool, _caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> { Ok(()) }
+    fn depth_preflight(&self, _rec: &dyn Recorder, _regs: &Regs, _range: super::barrier::Subresources, _pattern: super::barrier::Held, _custom: bool, _caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> { Ok(()) }
     fn depth_target_draw(&mut self, io: &mut Io<'_>, regs: &Regs, _pattern: Option<(super::barrier::Held, bool)>, _defer: bool) -> Result<(Surface, Option<super::super::images::DepthClearJob>), &'static str> {
         self.depth_target(io, regs).map(|surface| (surface, None))
     }
@@ -1756,6 +1766,12 @@ pub trait ImageStore {
     fn unproven_contents(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {
         let _ = (base, lo, hi, layers);
         None
+    }
+    /// Strict colour destination read of the selected layer of mip zero. The scissor bounds what it may read.
+    /// Stores without attachment contents evidence fail closed.
+    fn color_attachment_holes(&self, surface: &Surface, layer: u32, rect: super::super::images::CoverRect) -> Vec<Hole> {
+        let _ = (layer, rect);
+        vec![Hole::new(hole::IMAGE_CONTENTS_UNPROVEN, surface.base)]
     }
     /// Report only (the replay's `also:` list): the refusals a read of this T# would meet that need no new surface, as far
     /// as the store can tell without making or changing anything. A texture whose surface the store would first have to make

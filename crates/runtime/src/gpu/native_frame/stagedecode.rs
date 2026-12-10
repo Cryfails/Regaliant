@@ -11,7 +11,8 @@
 use super::compute::{self, AgcRegistry, GuestRange, Lookup, ProgramRegistry, content_hash, program_extent, refusal as cs_refusal};
 use super::draw::{CodeStore, Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
 use super::guest::{Addr, Guest, Val, Why};
-use super::issue::seam::{Arena, BufRef, Unrun};
+use super::coverproof::{self, StageCover};
+use super::issue::seam::{Arena, BufRef, StrictReplay, Unrun};
 use super::issue::taint::{StandIn, stand_in_of_lax};
 use super::regs::Regs;
 use super::resolve::{Chain, GpuRes, Job, Kind, Src};
@@ -1466,10 +1467,8 @@ pub struct NativeStages {
     translations: HashMap<(u64, u64), Vec<Arc<Translated>>>,
     /// A stage's whole-game form (`rt_form`) by its translation's key: a function of the stage's code and spec alone.
     rt_forms: HashMap<u64, Result<Option<Arc<Translated>>, &'static str>>,
-    /// The draw coverage proofs (`coverproof`): a vertex stage's position by its code, user data count and base, a pixel stage's no-kill
-    /// proof by its code. Functions of the code alone, so kept across frames.
-    cover_vs: HashMap<(u64, u16, u16), Result<Arc<super::coverproof::VsPos>, &'static str>>,
-    cover_ps: HashMap<u64, Result<(), &'static str>>,
+    /// Lazily created by strict replay and kept across its frames.
+    replay_cover: Option<Box<ReplayCover>>,
     /// The arena-reading part of the stage decodes of this frame, by everything it is a function of.
     memo: HashMap<MemoKey, Memo>,
     /// Whether the code of a program (by its hash) is closed and stores nothing (`Stages::stores_nothing`).
@@ -1488,6 +1487,24 @@ pub struct NativeStages {
     stand_now: Vec<StandIn>,
     /// The detail of the last refusal.
     pub last_error: Option<&'static str>,
+}
+
+#[derive(Default)]
+struct ReplayCover {
+    vertex: HashMap<(u64, u16, u16), Result<Arc<coverproof::VsPos>, &'static str>>,
+    pixel: HashMap<u64, Result<coverproof::Pixel, &'static str>>,
+}
+
+impl ReplayCover {
+    fn attach(&mut self, pair: &mut StagePair, vs: &NativeStage, ps: Option<&NativeStage>) {
+        let key = (vs.code.hash, vs.tr.spec.user_sgprs, vs.tr.spec.user_base);
+        let vertex = self.vertex.entry(key).or_insert_with(|| coverproof::prove_vertex(&vs.code.insts, key.1, key.2).map(Arc::new));
+        pair.vertex.cover = StageCover::Vertex(vertex.clone());
+        if let (Some(io), Some(ps)) = (pair.pixel.as_mut(), ps) {
+            let pixel = self.pixel.entry(ps.code.hash).or_insert_with(|| coverproof::prove_pixel(&ps.code.insts));
+            io.cover = StageCover::Pixel(*pixel);
+        }
+    }
 }
 
 /// The fields every graphics stage's spec has from the engine's options and the device alone.
@@ -1912,8 +1929,7 @@ impl NativeStages {
             plans: HashMap::new(),
             translations: HashMap::new(),
             rt_forms: HashMap::new(),
-            cover_vs: HashMap::new(),
-            cover_ps: HashMap::new(),
+            replay_cover: None,
             memo: HashMap::new(),
             store_free: HashMap::new(),
             log: RefCell::new(Vec::new()),
@@ -2206,19 +2222,6 @@ impl NativeStages {
         let tr = self.translation(&code, &planned.plan, spec)?;
         let SgprBlock { words: sgpr_data, loads } = facts.sgpr.clone()?;
         Ok(NativeStage { code, tr, resources: facts.resources.clone(), reads: facts.reads.clone(), sgpr_data, loads, gpu: facts.gpu.clone() })
-    }
-
-    /// The vertex stage's position proof, once per program (`coverproof::prove_vertex`).
-    fn cover_vertex(&mut self, vs: &NativeStage) -> super::coverproof::StageCover {
-        let key = (vs.code.hash, vs.tr.spec.user_sgprs, vs.tr.spec.user_base);
-        let proof = self.cover_vs.entry(key).or_insert_with(|| super::coverproof::prove_vertex(&vs.code.insts, key.1, key.2).map(Arc::new));
-        super::coverproof::StageCover::Vertex(proof.clone())
-    }
-
-    /// The pixel stage's no-kill proof, once per program (`coverproof::prove_pixel`).
-    fn cover_pixel(&mut self, ps: &NativeStage) -> super::coverproof::StageCover {
-        let proof = self.cover_ps.entry(ps.code.hash).or_insert_with(|| super::coverproof::prove_pixel(&ps.code.insts));
-        super::coverproof::StageCover::Pixel(*proof)
     }
 
     /// The draw's two stages (`slot`: a draw whose vertex object names a start-instance slot).
@@ -2673,11 +2676,7 @@ impl NativeStages {
             (None, None)
         };
         let presence = if ps.is_some() { self.book.presence(&*self.objects, vs_header, ps_header) } else { u32::MAX };
-        let mut pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), slot_check, key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence, pixel_off: None };
-        pair.vertex.cover = self.cover_vertex(&vs);
-        if let (Some(io), Some(p)) = (pair.pixel.as_mut(), ps.as_ref()) {
-            io.cover = self.cover_pixel(p);
-        }
+        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), slot_check, key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence, pixel_off: None };
         Ok((pair, Some(vs), ps))
     }
 }
@@ -2685,6 +2684,14 @@ impl NativeStages {
 impl Stages for NativeStages {
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare_stages(regs, mem).map(|(pair, ..)| pair)
+    }
+
+    fn prepare_strict(&mut self, regs: &Regs, mem: &StageMem<'_>, _replay: StrictReplay) -> Result<StagePair, &'static str> {
+        let (mut pair, vs, ps) = self.prepare_stages(regs, mem)?;
+        if let Some(vs) = vs.as_ref() {
+            self.replay_cover.get_or_insert_with(Box::default).attach(&mut pair, vs, ps.as_ref());
+        }
+        Ok(pair)
     }
 
     fn last_refusal(&self) -> Option<&'static str> {
@@ -3298,6 +3305,43 @@ mod tests {
         regs.sh[GS_USER_DATA as usize] = table as u32;
         regs.sh[GS_USER_DATA as usize + 1] = (table >> 32) as u32;
         regs
+    }
+
+    #[test]
+    fn covpairs_stage_preparation_caches_exports_only_in_strict_replay() {
+        use super::super::issue::seam::{LiveBook, UnrunBook};
+
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let (arena, registry) = (Mem::new(true), Arc::new(registered()));
+        let fragment = PROGRAM + 0x100;
+        // v_mov_b32 v0, 0; exp mrt0 v0, v0, v0, v0 done; s_endpgm (RDNA 2 ISA §11.1).
+        arena.put(fragment, &[0x7e00_0280, 0xf800_080f, 0, END_PGM]);
+        let mut regs = draw_regs(TABLE);
+        regs.sh[PS_PGM_LO as usize] = (fragment >> 8) as u32;
+        regs.ctx[((SPI_SHADER_COL_FORMAT - 0x28000) / 4) as usize] = 9; // 32_ABGR
+        let mem = StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None };
+        let mut stages = lane(&registry);
+        let live = stages.prepare(&regs, &mem).unwrap_or_else(|e| panic!("{e}: {:?}", stages.last_error));
+        let live_pixel = live.pixel.unwrap();
+        assert!(matches!(live.vertex.cover, StageCover::Deferred));
+        assert!(matches!(live_pixel.cover, StageCover::Deferred));
+        assert!(stages.replay_cover.is_none());
+
+        let live_book = LiveBook::default();
+        let mut book = Unrun::default();
+        assert!(UnrunBook::live().strict_replay().is_none());
+        assert!(UnrunBook::live_call(&live_book, &mut book).strict_replay().is_none());
+        book.run_all = true;
+        assert!(UnrunBook::replay(&mut book).strict_replay().is_none());
+        book.run_all = false;
+        let strict = UnrunBook::replay(&mut book).strict_replay().unwrap();
+        let replay = stages.prepare_strict(&regs, &mem, strict).unwrap();
+        let pixel = replay.pixel.unwrap();
+        assert_eq!(pixel.code_hash, live_pixel.code_hash);
+        assert!(matches!(pixel.cover, StageCover::Pixel(Ok(p)) if p.covers_color(0, 9, 15, 15) && !p.covers_color(1, 9, 15, 15)));
+        let cache = stages.replay_cover.as_ref().unwrap();
+        assert_eq!((cache.vertex.len(), cache.pixel.len()), (1, 1));
+        assert!(matches!(stages.prepare(&regs, &mem).unwrap().pixel.unwrap().cover, StageCover::Deferred));
     }
 
     fn decode(lane: &mut NativeStages, mem: &Mem, regs: &Regs) -> Result<NativeStage, &'static str> {

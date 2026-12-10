@@ -493,11 +493,7 @@ impl NativeImages {
             made: old.made,
             layout: old.layout.clone(),
             slice_extent: old.slice_extent,
-            start_hole: (old.metadata && !dcc_saved).then_some(match old.made {
-                Made::Depth => name::TARGET_HTILE,
-                Made::Color => name::TARGET_DCC,
-                Made::Texture => name::TEXTURE_DCC,
-            }),
+            start_hole: old.grow_start_hole(dcc_saved),
             // A new layer's stencil was not cleared by the fill: it stays a named hole.
             stencil_hole: old.stencil_hole || old.stencil_fill.is_some(),
             stencil_base: 0,
@@ -548,6 +544,7 @@ impl NativeImages {
         new.native_made = old.native_made;
         new.stale = old.stale;
         new.incomplete = old.incomplete;
+        new.keep_compression_of(&old);
         // The old bound stencil range covers only the copied layers. A bind with the new extent must prove a new range.
         new.stencil = None;
         new.touched = self.frame_no;
@@ -701,7 +698,7 @@ impl NativeImages {
     /// A metadata clear establishes whole-image provenance only when it proves every aspect. The level ledger has no planes.
     /// `cleared`: None, the clear did not cover every aspect; Some((0, 0)), it wrote every byte of the image; Some((first,
     /// count)), it wrote every byte of those layers (the other layers keep what they held and their names).
-    fn after_meta_clear(&mut self, base: u64, cleared: Option<(u32, u32)>) {
+    pub(super) fn after_meta_clear(&mut self, base: u64, cleared: Option<(u32, u32)>) {
         let Some(e) = self.surfaces.get_mut(&base) else { return };
         let range = e.range;
         match cleared {

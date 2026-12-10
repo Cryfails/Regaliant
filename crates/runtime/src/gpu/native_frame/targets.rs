@@ -1806,6 +1806,68 @@ mod tests {
         assert_eq!(decode(&r, all_sel(&r)).unwrap().0.colors[0].unwrap().slices, (0, 5));
     }
 
+    /// FMASK, CMASK and multisampled surfaces have no native image (the image store holds single-sample images with no fragment-mask metadata, so a
+    /// buffer reader never meets one's guest bytes as an image's): every value of each field that makes a written slot or the depth plane one is
+    /// refused by its name, on every slot, and the zero values change nothing. Values (Mesa `gfx103.json`): CB_COLORn_ATTRIB NUM_SAMPLES 3 bits and
+    /// NUM_FRAGMENTS 2 bits, DB_Z_INFO NUM_SAMPLES 2 bits, PA_SC_AA_CONFIG MSAA_NUM_SAMPLES 3 bits (`msaa_unsupported`); CB_COLORn_INFO
+    /// FAST_CLEAR and COMPRESSION, the CMASK and FMASK bases and their high bytes (`target_cmask_fmask_unmodeled`).
+    #[test]
+    fn fmask_cmask_and_msaa_fields_refuse_by_their_names_on_every_slot() {
+        let base = all_targets();
+        assert!(decode(&base, all_sel(&base)).is_ok(), "zero values change nothing");
+        for n in 0..8u32 {
+            let attrib = 0x28C74 + 0x3C * n;
+            let info = 0x28C70 + 0x3C * n;
+            // Each sample count and each fragment count above one.
+            for v in 1..8u32 {
+                let mut r = all_targets();
+                or_bits(&mut r, attrib, v << 12);
+                assert_eq!(decode(&r, all_sel(&r)), Err(refusal::MSAA_UNSUPPORTED), "slot {n} NUM_SAMPLES {v}");
+            }
+            for v in 1..4u32 {
+                let mut r = all_targets();
+                or_bits(&mut r, attrib, v << 15);
+                assert_eq!(decode(&r, all_sel(&r)), Err(refusal::MSAA_UNSUPPORTED), "slot {n} NUM_FRAGMENTS {v}");
+            }
+            // The fast-clear and compression flags, the CMASK and FMASK bases and their high bytes (any non-zero value of a byte).
+            for (what, a, bits) in [
+                ("FAST_CLEAR", info, 1u32 << 13),
+                ("COMPRESSION", info, 1 << 14),
+                ("CMASK_BASE", 0x28C7C + 0x3C * n, 1),
+                ("CMASK_BASE high", 0x28C7C + 0x3C * n, 0x8000_0000),
+                ("FMASK_BASE", 0x28C84 + 0x3C * n, 1),
+                ("FMASK_BASE high", 0x28C84 + 0x3C * n, 0x8000_0000),
+                ("CMASK_BASE_EXT", 0x28E60 + 4 * n, 1),
+                ("CMASK_BASE_EXT top bit of the byte", 0x28E60 + 4 * n, 0x80),
+                ("FMASK_BASE_EXT", 0x28E80 + 4 * n, 1),
+                ("FMASK_BASE_EXT top bit of the byte", 0x28E80 + 4 * n, 0x80),
+            ] {
+                let mut r = all_targets();
+                or_bits(&mut r, a, bits);
+                assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_CMASK_FMASK_UNMODELED), "slot {n} {what}");
+                // A slot the draw does not write: the field changes nothing.
+                let others: u32 = 0xFF & !(1 << n);
+                assert!(decode(&r, ColorSelect::of(&r, others)).is_ok(), "slot {n} {what}: unwritten");
+            }
+            // A bit above the high byte of an EXT register is no field of the address: nothing changes.
+            let mut r = all_targets();
+            or_bits(&mut r, 0x28E60 + 4 * n, 0x100);
+            or_bits(&mut r, 0x28E80 + 4 * n, 0x100);
+            assert!(decode(&r, all_sel(&r)).is_ok(), "slot {n}: bits above the EXT byte");
+        }
+        // The depth plane's sample count (DB_Z_INFO bits 3:2) and the draw's (PA_SC_AA_CONFIG bits 2:0).
+        for v in 1..4u32 {
+            let mut r = all_targets();
+            set(&mut r, 0x28040, 3 | (v << 2));
+            assert_eq!(decode(&r, all_sel(&r)), Err(refusal::MSAA_UNSUPPORTED), "DB_Z_INFO NUM_SAMPLES {v}");
+        }
+        for v in 1..8u32 {
+            let mut r = all_targets();
+            set(&mut r, 0x28BE0, v);
+            assert_eq!(decode(&r, all_sel(&r)), Err(refusal::MSAA_UNSUPPORTED), "PA_SC_AA_CONFIG MSAA_NUM_SAMPLES {v}");
+        }
+    }
+
     /// The conditions the gates have: a field acts only on the surface or slot the draw uses.
     #[test]
     fn the_gates_look_only_at_what_the_draw_uses() {

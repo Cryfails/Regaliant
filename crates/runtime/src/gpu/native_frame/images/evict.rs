@@ -277,7 +277,7 @@ pub(super) fn evictable(e: &Entry, f: &Facts) -> Result<(), &'static str> {
     if e.bound_writer.is_some() {
         return Err("evict_bound_writer");
     }
-    if e.metadata {
+    if e.compressed() {
         return Err("evict_metadata");
     }
     if e.saved_gpu {

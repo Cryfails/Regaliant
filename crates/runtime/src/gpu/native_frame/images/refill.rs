@@ -219,7 +219,7 @@ impl NativeImages {
         let mut marked = self.refill_mark_stencil(r);
         for base in self.refill_over(r.base, end) {
             let Some(e) = self.surfaces.get(&base) else { continue };
-            let compressed = e.metadata || e.dcc;
+            let compressed = e.compressed();
             let cells = e.cells_meeting(&[(r.base, end)]);
             if cells.as_ref().is_some_and(|c| c.is_empty()) {
                 continue;
@@ -373,7 +373,10 @@ impl NativeImages {
         }
         // What the cell's bytes are and where they lie: a layout and a layer stride, or the write cannot be applied. A surface whose compression is on (the
         // frame-start hole `metadata`, or `dcc`, which a proven or saved start does not clear) holds the console's compressed bytes, not texels.
-        if e.metadata || e.dcc {
+        // This is the write direction (the game's bytes into the image), which stays refused by name: bytes the game wrote over compressed memory
+        // are of unknown provenance and the DCC encoding is not public. The read direction (the image's bytes to a buffer reader) is given as plain
+        // bytes (`guestsync.rs`, `image_guest_bytes_compressed_as_plain`).
+        if e.compressed() {
             return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
         }
         let (Ok(layout), Some((lo, _)), Some(slice)) = (&e.layout, e.range, e.slice) else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };

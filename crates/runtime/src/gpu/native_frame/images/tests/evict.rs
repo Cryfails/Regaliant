@@ -376,6 +376,7 @@ fn a_clean_texture_may_go_and_each_thing_that_makes_its_contents_more_than_the_g
     assert_eq!(with(&|e| e.prior_shape_wrote = true), Err("evict_prior_shape_wrote"));
     assert_eq!(with(&|e| e.bound_writer = Some((1, 2))), Err("evict_bound_writer"));
     assert_eq!(with(&|e| e.metadata = true), Err("evict_metadata"));
+    assert_eq!(with(&|e| e.dcc = true), Err("evict_metadata"));
     assert_eq!(with(&|e| e.saved_gpu = true), Err("evict_saved_gpu"));
     assert_eq!(with(&|e| e.created_holes = true), Err("evict_created_holes"));
     assert_eq!(with(&|e| e.alias_holes = AliasHoles::of([(0, 0)])), Err("evict_alias_holes"));

@@ -35,6 +35,7 @@ mod alias;
 mod cover;
 mod create;
 mod createinfo;
+mod dccflag;
 mod envelope;
 mod evict;
 mod fresh;
@@ -170,14 +171,28 @@ pub mod name {
     /// write over it, with no order between them (the arena's written set holds no stamps and the arena holds no image writes), so the
     /// device's copy of the memory is not the one true contents.
     pub const IMAGE_TWO_HOMES: &str = "image_two_homes";
-    /// A buffer reader meets memory whose newest bytes are an image's, and the image's guest-layout bytes cannot be given exactly: the
-    /// memory is DCC, HTILE, FMASK/CMASK or MSAA-metadata compressed and no recorded decompress made it plain (the console's compressor
-    /// produced those bytes; the engine cannot reproduce them).
+    /// A buffer reader meets memory whose newest bytes cannot be given as the image's plain guest-layout bytes: FMASK/CMASK or DCC/HTILE
+    /// memory the save holds with no image of the store over it (no image, so no plain contents), or bytes the game wrote over a compressed
+    /// surface that a use would take as texels (`refill.rs`: the console's compressed bytes, which the engine does not decode). (A layer of a
+    /// compressed surface whose bytes are in part newer buffer writes is given merged: `IMAGE_GUEST_BYTES_COMPRESSED_MERGED`.)
     pub const IMAGE_GUEST_BYTES_COMPRESSED: &str = "image_guest_bytes_compressed";
+    /// A buffer reader meets a DCC or HTILE surface whose newest bytes are the engine's own image: the engine keeps no compression, so the
+    /// image's plain guest-layout bytes are given as for an uncompressed surface (census row: layers served; best evidence, G391: PAL and
+    /// Mesa decompress before a raw access, the DCC encoding is not public).
+    pub const IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN: &str = "image_guest_bytes_compressed_as_plain";
+    /// A buffer reader meets a DCC or HTILE surface whose layer is in part newer buffer writes: the layer is given merged, the image's plain
+    /// bytes outside the written parts and the buffer's inside them, as an uncompressed surface's (census row: layers merged).
+    pub const IMAGE_GUEST_BYTES_COMPRESSED_MERGED: &str = "image_guest_bytes_compressed_merged";
+    /// A buffer reader meets a depth surface (HTILE or not) whose newest bytes are the engine's image: the depth plane's guest bytes are given in its
+    /// swizzle layout, Z_16 or Z_32_FLOAT texels unconverted (census row: layers served).
+    pub const IMAGE_GUEST_DEPTH_PLANE_SERVED: &str = "image_guest_depth_plane_served";
     /// A buffer reader meets memory the save names GPU-image memory (`gpu_image_contents`, a target's contents) at a base no image of the
     /// store covers yet, so no layout (swizzle, pitch, mip chain) says where its texels lie: the save's `gimg` lines carry none.
     pub const IMAGE_GUEST_LAYOUT_UNKNOWN: &str = "image_guest_layout_unknown";
-    /// A buffer reader meets a depth or stencil image's memory: the engine gives guest bytes of colour images only.
+    /// A buffer reader meets a depth image's stencil plane, or an image of a depth format with no console layout (a packed 24-bit depth, a
+    /// stencil-only image): the engine gives guest bytes of colour images and of the depth plane of Z_16 and Z_32_FLOAT images
+    /// (`IMAGE_GUEST_DEPTH_PLANE_SERVED`). The stencil plane's newest bytes are not proven: no write of the stencil aspect is recorded apart from
+    /// the depth image's (`WriteLedger` has no planes).
     pub const IMAGE_GUEST_DEPTH_UNSERVED: &str = "image_guest_depth_unserved";
     /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).
     pub const IMAGE_GUEST_FORMAT: &str = "image_guest_format_unserved";
@@ -1200,7 +1215,9 @@ impl ImageStore for NativeImages {
     }
 
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
-        // Cells a buffer write left the arena newer bytes of are served before the use (outside any rendering instance).
+        // The T#'s compression flag is set before the first check of the use (`dccflag.rs`), then the cells a buffer write left the arena
+        // newer bytes of are served before it (outside any rendering instance).
+        self.note_texture_compression(tsharp);
         self.refill_for_texture(io, tsharp, write, uses)?;
         let s = self.texture_surface(io, tsharp, write, uses)?;
         self.note_compression(s.base, tsharp[6] & DCC_ENABLE != 0);
@@ -1403,8 +1420,8 @@ impl ImageStore for NativeImages {
         let (lo, hi) = (r.base, r.base.saturating_add(r.len));
         self.shadow_parked(lo, hi);
         self.fills_add(lo, hi, byte);
-        // The surfaces this frame has used whose whole memory the fill covers.
-        let bases: Vec<u64> = self.surfaces.iter().filter(|(_, e)| e.touched == self.frame_no && !e.metadata && e.range.is_some_and(|(b, l)| lo <= b && b + l <= hi)).map(|(b, _)| *b).collect();
+        // The surfaces this frame has used whose whole memory the fill covers and whose bytes are texels (`dccflag.rs`).
+        let bases = self.fill_clear_bases(lo, hi);
         let (mut cleared, mut refused) = (0u32, 0u32);
         for base in bases {
             let Some(e) = self.surfaces.get_mut(&base) else { continue };
@@ -1435,12 +1452,16 @@ impl ImageStore for NativeImages {
                 }
             }
         }
-        // The depth images this frame has used whose stencil plane the fill covers whole: their stencil aspect is that byte.
-        let planes: Vec<u64> = self.surfaces.iter().filter(|(_, e)| e.touched == self.frame_no && e.stencil.is_some_and(|(b, l)| lo <= b && b.saturating_add(l) <= hi)).map(|(b, _)| *b).collect();
+        // The depth images this frame has used whose stencil plane the fill covers whole: their stencil aspect is that byte, unless the
+        // surface is compressed (`dccflag.rs`: the plane's bytes are not taken for texels; a read of the plane is refused by its own stop).
+        let (planes, compressed_planes) = self.fill_stencil_planes(lo, hi);
         for base in planes {
-            if self.surfaces.get(&base).is_some_and(|e| !e.stencil_tiled) {
-                self.clear_stencil_plane(io, base, byte);
-            }
+            self.clear_stencil_plane(io, base, byte);
+        }
+        for base in compressed_planes {
+            refused += 1;
+            let line = format!("fill {lo:#x}+{:#x} byte {byte:#04x}: depth surface {base:#x} stencil plane not cleared ({}); a read of the plane is refused {}", hi - lo, name::IMAGE_GUEST_BYTES_COMPRESSED, name::IMAGE_PLANE_BUFFER_WRITE);
+            self.fill_line(line);
         }
         self.fill_line(format!("fill {lo:#x}+{:#x} byte {byte:#04x}: accepted by the proof, {cleared} surfaces cleared, {refused} refused", hi - lo));
     }
@@ -1463,6 +1484,9 @@ impl ImageStore for NativeImages {
             (name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS, self.rl_cmds.borrow().len() as u64),
             (name::NOTED_T_USES, self.rl_uses[1].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.float_left.len() as u64),
+            (name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN, self.counts.plain()),
+            (name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED, self.counts.merged()),
+            (name::IMAGE_GUEST_DEPTH_PLANE_SERVED, self.counts.depth()),
         ]
     }
 

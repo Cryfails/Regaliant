@@ -112,6 +112,13 @@ pub enum Provenance {
         read_position: u64,
         operands: Vec<WriterInput>,
     },
+    /// The image consumer read a range held in the executed-write index.
+    /// Positions are ordered on the frame clock, including across queues.
+    OrderedImageWriter {
+        writer: Occurrence,
+        bytes: Range<u64>,
+        read_position: u64,
+    },
     Varied {
         domain: &'static str,
         representative: &'static str,
@@ -135,7 +142,7 @@ impl Provenance {
             Self::Exact { .. } | Self::CommandOperand { .. } | Self::TextureDescriptor { .. }
             | Self::TableLookup { partition: None, .. } => InputKind::Exact,
             Self::Premise { .. } => InputKind::Premise,
-            Self::Tainted(_) | Self::OrderedWriter { .. } | Self::OrderedWriters { .. }
+            Self::Tainted(_) | Self::OrderedWriter { .. } | Self::OrderedWriters { .. } | Self::OrderedImageWriter { .. }
             | Self::TextureBinding { writer: Some(_), .. }
             | Self::DispatchIndirect { writer: Some(_), .. } => InputKind::Tainted,
             Self::TextureBinding { writer: None, .. } => InputKind::Exact,

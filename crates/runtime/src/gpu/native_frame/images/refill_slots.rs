@@ -120,7 +120,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             if self.refill_will_serve(v.base) {
                 let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
-                if let Some(plan) = self.refill_plan(io.arena, v.base, (v.levels.0, hi), v.layers, self.transfer_caps(), &crate::gpu::native_frame::images::gpudetile::available)? {
+                if let Some(plan) = self.refill_plan_at(io.arena, v.base, (v.levels.0, hi), v.layers, self.transfer_caps(), &crate::gpu::native_frame::images::gpudetile::available, false, Some(&*io.rec))? {
                     plans.push((v.base, plan));
                 }
             }

@@ -213,6 +213,11 @@ fn provenance_valid(input: &Input) -> bool {
                     && operand.writer.generation == *frame && operand.writer.version < *read_position
             })
         }
+        Provenance::OrderedImageWriter { writer, bytes, read_position } => {
+            bytes.start < bytes.end && writer.generation != 0
+                && writer.generation == input.occurrence.generation
+                && writer.version < *read_position
+        }
         Provenance::Varied {
             domain,
             representative,

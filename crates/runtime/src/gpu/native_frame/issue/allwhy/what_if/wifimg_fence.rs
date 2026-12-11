@@ -461,7 +461,7 @@ impl Witnesses {
     fn record_visits(&mut self, rule: Rule, visits: &[super::Visit]) {
         // Refill estimates cannot establish the command-time writer identity.
         // The shared seal audit owns these obligations.
-        if matches!(rule, REFILL_NEWER | REFILL_ROUTE | REFILL_SYNC) {
+        if matches!(rule, REFILL_NEWER | REFILL_ROUTE | REFILL_SYNC | HTILE_FILL | SINGLE_SAMPLE_INGEST | REFUSED_REGIONS) {
             return;
         }
         let record = self.0.entry(rule.id).or_default();
@@ -550,9 +550,10 @@ fn wifimg_fence_witness_audit() {
 
     let owned: std::collections::BTreeSet<_> = OWNED.iter().copied()
         .filter(|rule| !matches!(*rule, REPLAY_BACKING | REPLAY_ALIAS | REPLAY_RESIDENCY | REPLAY_DENSE | TABLE_NOTE | TABLE_FORM | FOLD_DUPLICATE | PICTURE_JOBS | WRITER_PREFIX | OBSERVED_SLOT | STENCIL_SPAN | GLOBAL_TAINT | SPARSE_HOST | STENCIL_GEOMETRY | CARRY_UNITS | DEPTH_FEED | REMAP_COPIES | DENSE_QUEUE | PICTURE_BEGIN | PICTURE_RECORD | PICTURE_WAIT | PICTURE_ENTRIES | DENSE_DEPTH | DENSE_MSAA | REMAP_LAYOUT
-            | REFILL_NEWER | REFILL_ROUTE | REFILL_SYNC))
+            | REFILL_NEWER | REFILL_ROUTE | REFILL_SYNC | HTILE_FILL | SINGLE_SAMPLE_INGEST | REFUSED_REGIONS))
         .map(|rule| rule.id).collect();
-    assert_eq!(owned.len(), 3);
+    // Every image rule of this catalogue now stands on the shared seal audit (writer-log witnesses); none is left to the old shadow credit.
+    assert!(owned.is_empty(), "{owned:?}");
     let mut missing = Vec::new();
     let mut found = std::collections::BTreeSet::new();
     for line in super::CATALOGUE.lines().skip(1) {

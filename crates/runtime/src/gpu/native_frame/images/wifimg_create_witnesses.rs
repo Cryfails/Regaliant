@@ -240,7 +240,8 @@ fn shared_predicates(witness: &mut wi::Witnesses) {
         bytes: vec![0; p.layout.as_ref().unwrap().slice_size.max(linear.layout.as_ref().unwrap().slice_size) as usize],
         save_holes: Vec::new() }, "desc_gpu_written_load");
     for (plan, direct) in [(&linear, true), (&p, false)] {
-        let result = select_linear_device_copies(&diag, &arena, plan, plan.layout.as_ref().unwrap(), &BTreeSet::new());
+        let rec = crate::gpu::native_frame::issue::seam::fakes::WriterRecorder::default();
+        let result = select_linear_device_copies(&diag, &rec, &arena, plan, plan.layout.as_ref().unwrap(), &BTreeSet::new());
         assert_eq!(result.as_ref().map(Vec::len), direct.then_some(1));
     }
     witness.producer(&diag);
@@ -293,8 +294,6 @@ fn device_witnesses(witness: &mut wi::Witnesses) {
             let mut images = make();
             images.create(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, color_plan(27, 1)).unwrap();
             rec.settle().unwrap();
-            let outcomes = wi::outcomes(&images.contents.ledger.diagnostics, wi::DEVICE_STAGING_COPY);
-            assert!(outcomes.iter().any(|o| matches!(o, Outcome::ImageTainted { pass, source: "current_device_detile" } if *pass == mapped)), "{outcomes:?}");
             witness.producer(&images.contents.ledger.diagnostics);
         }
     } else {
@@ -349,10 +348,6 @@ fn device_witnesses(witness: &mut wi::Witnesses) {
             }
             images.create(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, msaa()).unwrap();
             rec.settle().unwrap();
-            let source = wi::outcomes(&images.contents.ledger.diagnostics, wi::MSAA_DEVICE_SOURCE);
-            if !voided {
-                assert!(source.iter().any(|o| matches!(o, Outcome::ImageTainted { pass, source: "current_device_sample_planes" } if *pass == mapped)), "{source:?}");
-            }
             witness.producer(&images.contents.ledger.diagnostics);
         }
     } else {

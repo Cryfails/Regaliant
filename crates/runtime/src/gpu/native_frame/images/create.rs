@@ -85,13 +85,94 @@ pub(super) struct ActiveImages {
     pub(super) create_offer: Option<crate::gpu::offer::Offer>,
 }
 
-fn select_linear_device_copies<D: ImageDiagnostics>(diag: &D, arena: &dyn Arena, p: &Plan, layout: &NativeLayout,
-    done: &BTreeSet<u32>,
+use crate::gpu::native_frame::issue::allwhy::writer_log::{ReadVersion, Resource};
+
+pub(super) const FILL_VOIDED_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill", check: "image.fill.route", part: "2",
+    prerequisite: "known layout and current writer span", ..w::HOST_STAGING_ROW
+};
+pub(super) const MSAA_VOIDED_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill_msaa", check: "image.create.msaa_voided_source", part: "0",
+    prerequisite: "MSAA layout and source writer", ..FILL_VOIDED_ROW
+};
+pub(super) const MSAA_DEVICE_INPUT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    owner: "images/create.rs::fill_msaa", check: "image.create.msaa_device_source", part: "0",
+    prerequisite: "GPU-written source", ..FILL_VOIDED_ROW
+};
+pub(super) const DEVICE_ROUTE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    check: "image.create.device_source_route", part: "0", prerequisite: "current version device-written", ..FILL_VOIDED_ROW
+};
+
+pub(super) const DEVICE_STAGE_COPY_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    check: "image.create.device_staging_copy", part: "0", prerequisite: "nonempty device-detiled copy regions", ..FILL_VOIDED_ROW
+};
+
+#[inline(always)]
+fn decide_device_stage_copy<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    stage: Option<&'a (vk::Buffer, Vec<Region>)>,
+) -> Option<&'a (vk::Buffer, Vec<Region>)> {
+    match stage {
+        Some(copy) => rdna::decide!(P, evaluation, "image.fill.device_stage_copy.ready", Some(copy)),
+        None => rdna::decide!(P, evaluation, "image.fill.device_stage_copy.no_regions", None),
+    }
+}
+
+#[inline(always)]
+fn take_device_stage_copy<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    stage: Option<&'a (vk::Buffer, Vec<Region>)>,
+) -> Option<&'a (vk::Buffer, Vec<Region>)> {
+    let copy = decide_device_stage_copy(evaluation, stage);
+    rdna::consume_decision!(P, evaluation, "image.fill.device_stage_copy.consume", copy)
+}
+
+/// The device-detiled copy regions the fill records, taken where the executed-write index names the writer of the source bytes.
+#[inline(always)]
+pub(super) fn select_device_stage_copy<'a, D: ImageDiagnostics>(diag: &D, rec: &dyn Recorder,
+    source: Option<GuestRange>, stage: Option<&'a (vk::Buffer, Vec<Region>)>,
+) -> Option<&'a (vk::Buffer, Vec<Region>)> {
+    match source {
+        Some(source) if D::WHAT_IF => w::with_image_writer(diag, Some(rec), DEVICE_STAGE_COPY_ROW, source,
+            ReadVersion::Ordered(Resource::Buffer), |evaluation| match evaluation {
+                Some(evaluation) => take_device_stage_copy(evaluation, stage),
+                None => stage,
+            }),
+        _ => stage,
+    }
+}
+
+#[inline(always)]
+pub(super) fn select_linear_device_copies<D: ImageDiagnostics>(diag: &D, rec: &dyn Recorder, arena: &dyn Arena, p: &Plan,
+    layout: &NativeLayout, done: &BTreeSet<u32>,
 ) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
-    let linear = linear_device_copies(arena, p, layout, done);
-    diag.what_if(|v| wi::tainted(v, CreateProof(()), wi::DEVICE_SOURCE_ROUTE, 0,
-        "command_time_device_writer_ranges_and_placement", linear.is_some(), p.base, None));
-    linear
+    if !D::WHAT_IF {
+        return take_linear_device_copies(&mut Evaluation::<SealOff>::off(), arena, p, layout, done);
+    }
+    // The native direct route uses every missing layer. A witness using one
+    // uniform writer must cover that entire range, including holes between layers.
+    let range = GuestRange { base: p.base, len: layout.slice_size.saturating_mul(u64::from(p.layers)) };
+    w::with_image_writer(diag, Some(rec), DEVICE_ROUTE_ROW, range, ReadVersion::Ordered(Resource::Buffer),
+        |evaluation| match evaluation {
+            Some(evaluation) => take_linear_device_copies(evaluation, arena, p, layout, done),
+            None => take_linear_device_copies(&mut Evaluation::<SealOff>::off(), arena, p, layout, done),
+        })
+}
+
+#[inline(always)]
+fn decide_linear_device_copies<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena, p: &Plan,
+    layout: &NativeLayout, done: &BTreeSet<u32>,
+) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
+    match linear_device_copies(arena, p, layout, done) {
+        Some(copies) => rdna::decide!(P, evaluation, "image.fill.device_route.direct", Some(copies)),
+        None => rdna::decide!(P, evaluation, "image.fill.device_route.detile", None),
+    }
+}
+
+#[inline(always)]
+fn take_linear_device_copies<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena, p: &Plan,
+    layout: &NativeLayout, done: &BTreeSet<u32>,
+) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
+    let copies = decide_linear_device_copies(evaluation, arena, p, layout, done);
+    rdna::consume_decision!(P, evaluation, "image.fill.device_route.consume", copies)
 }
 
 fn initial_region(p: &Plan, image: vk::Image, aspect: vk::ImageAspectFlags) -> super::super::issue::allwhy::ImageRegion {
@@ -1032,11 +1113,16 @@ fn msaa_source_layout<'a, D: ImageDiagnostics>(diag: &D, p: &'a Plan, layout: &'
     source
 }
 
-fn msaa_source_voided<D: ImageDiagnostics>(images: &NativeImages<D>, arena: &dyn Arena, p: &Plan, layout: &NativeLayout) -> bool {
-    let voided = images.voided_over(arena, p.base, layout.slice_size.saturating_mul(u64::from(p.layers)));
-    images.contents.ledger.diagnostics.what_if(|v| wi::tainted(v, CreateProof(()), wi::MSAA_VOIDED_SOURCE, 0,
-        "command_time_arena_source_coverage", !voided, p.base, voided.then_some(hole::READ_BEFORE_WRITE)));
-    voided
+#[inline(always)]
+pub(super) fn source_voided<D: ImageDiagnostics>(images: &NativeImages<D>, io: &Io<'_>, p: &Plan, layout: &NativeLayout,
+    row: rdna::seal::RowKey<'static>,
+) -> bool {
+    let range = GuestRange { base: p.base, len: layout.slice_size.saturating_mul(u64::from(p.layers)) };
+    w::with_image_writer(&images.contents.ledger.diagnostics, Some(&*io.rec), row, range,
+        ReadVersion::Ordered(Resource::Buffer), |evaluation| match evaluation {
+            Some(evaluation) => images.take_voided_source(evaluation, io.arena, range),
+            None => images.take_voided_source(&mut Evaluation::<SealOff>::off(), io.arena, range),
+        })
 }
 
 fn msaa_pattern<D: ImageDiagnostics>(diag: &D, whole: bool, format: vk::Format, base: u64) -> bool {
@@ -1048,7 +1134,7 @@ fn msaa_pattern<D: ImageDiagnostics>(diag: &D, whole: bool, format: vk::Format, 
     needed
 }
 
-const TARGET_CREATE_ATTEMPT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+pub(in crate::gpu::native_frame::images) const TARGET_CREATE_ATTEMPT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     family: "wifdraw", owner: "images/target_spec.rs::observe_target_bind", check: "draw.target.create_attempt",
     part: "slot or 8", prerequisite: "target requires allocation and binding",
 };
@@ -1291,7 +1377,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // placer bind, its resident units' memory is bound from the sparse page pool. Where the device or the image cannot (one of the named fallbacks,
         // `sparse::dense::FALLBACKS`) it is made dense with the zero bytes under every non-resident span (route C, `sparse/dense.rs`); every other image
         // is made as it always was.
-        let (sparse_made, route) = match self.sparse_try(io, p, &ci, aspect) {
+        let sparse = if MARK && let Some((part, visit)) = target.as_mut() {
+            let sparse = if let Some(mut evaluation) = visit.evaluation(TARGET_CREATE_ATTEMPT_ROW,
+                "target_create", super::target_spec::target_slot(*part),
+                rdna::seal::Provenance::Device { offer: target_offer, observation: "native sparse image allocation and initial residency" },
+                target_offer, "draw_target") {
+                self.admit_sparse_target(&mut evaluation, io, p, &ci, aspect)
+            } else {
+                self.admit_sparse_target(&mut Evaluation::off(), io, p, &ci, aspect)
+            };
+            match &sparse {
+                sparse::attempt::Made::Sparse(_) => visit.named(super::target_spec::CREATE, *part, Outcome::Exact(true), Some(p.base), "-"),
+                sparse::attempt::Made::Refused(why) => visit.named(super::target_spec::CREATE, *part, Outcome::Exact(false), Some(p.base), why),
+                sparse::attempt::Made::Dense(_) | sparse::attempt::Made::Plain => {}
+            }
+            sparse
+        } else {
+            self.sparse_try(&mut Evaluation::off(), io, p, &ci, aspect)
+        };
+        let (sparse_made, route) = match sparse {
             sparse::attempt::Made::Sparse(m) => (Some(m), sparse::dense::Route::Normal),
             sparse::attempt::Made::Dense(n) => (None, sparse::dense::route_of(Some(n))),
             sparse::attempt::Made::Plain => (None, sparse::dense::Route::Normal),
@@ -1642,6 +1746,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut device_value: Vec<(u32, u32)> = Vec::new();
         let mut device_copies: Vec<(BufRef, vk::BufferImageCopy)> = Vec::new();
         let mut device_stage: Option<(vk::Buffer, Vec<Region>)> = None;
+        let mut detile_source = None;
         let start_hole = w::with_image_evaluation(&self.contents.ledger.diagnostics, FILL_START_ROW, FILL_START_ROW.prerequisite,
             |evaluation| take_start_bytes(evaluation, start_hole),
             || take_start_bytes(&mut Evaluation::<SealOff>::off(), start_hole));
@@ -1669,9 +1774,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 });
                 names.insert(r.name().to_string());
             }
-            (None, Ok(layout)) if self.voided_over(io.arena, p.base, layout.slice_size.saturating_mul(p.layers as u64)) => {
+            (None, Ok(layout)) if source_voided(self, io, p, layout, FILL_VOIDED_ROW) => {
                 self.contents.ledger.diagnostics.what_if(|v| {
-                    v.check(w::FILL_ROUTE, 2, Outcome::Unresolved("replay_writer_output_provenance_unrecorded"), Some(p.base), Some(hole::READ_BEFORE_WRITE));
                     v.check(w::FILL_BYTES, 0, Outcome::Unresolved("current_image_writer_bytes"), Some(p.base), None);
                 });
                 // Every byte a recorded command wrote here a skipped command wrote after it: nothing the arena holds is the contents.
@@ -1680,7 +1784,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             (None, Ok(layout)) => {
                 self.contents.ledger.diagnostics.what_if(|v| {
                     for part in 0..2 { v.check(w::FILL_ROUTE, part, Outcome::Exact(true), Some(p.base), None); }
-                    v.check(w::FILL_ROUTE, 2, Outcome::Unresolved("replay_writer_output_provenance_unrecorded"), Some(p.base), None);
                 });
                 // A sparse image (`mask` Some) skips the units that hold no memory (the device gives their value); a dense image (route C, the named
                 // fallback) uploads the arena's zero bytes under every non-resident span, which is the value a strict device gives (owner G391).
@@ -1709,34 +1812,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         if depth && depth_aspect_texel(p.format) == Some(4) {
                             d32_stand_in(v, caps.depth_range_unrestricted, p.base, None);
                         }
-                        if !range_ok || prt_queue.is_err() {
-                            let direct = linear_device_copies(io.arena, p, layout, &done);
-                            wi::tainted(v, CreateProof(()), wi::DEVICE_SOURCE_ROUTE, 0, "command_time_device_writer_ranges_and_placement",
-                                direct.is_some(), p.base, None);
-                            if direct.is_some() {
-                                wi::na(v, &[wi::DEVICE_STAGING_COPY], "direct_device_copy");
-                            } else {
-                                for layer in (p.skip_layers..p.layers).filter(|l| !done.contains(l)) {
-                                    let (lo, hi) = p.view.as_ref().map_or((0, layout.slice_size), |v| (v.lo, v.hi));
-                                    let start = p.base + u64::from(layer) * layout.slice_size;
-                                    let range = GuestRange { base: start + lo, len: hi - lo };
-                                    if !io.arena.gpu_written(range) { continue }
-                                    let placement = device_layer(io.arena, p.base, layout, p.view.as_ref(), layer);
-                                    let reason = placement.as_ref().err().copied().or_else(|| {
-                                        self.two_homes(io.arena, p.base, start + lo, start + hi).then_some(name::IMAGE_TWO_HOMES)
-                                    });
-                                    wi::tainted(v, CreateProof(()), wi::DEVICE_STAGING_COPY, 0, "command_time_detile_source_placement",
-                                        reason.is_none(), range.base, reason);
-                                }
-                                wi::blocked(v, &[wi::DEVICE_STAGING_COPY], "unattempted_device_detile_and_staging");
-                            }
-                        }
                     });
                     if !range_ok {
                         return Err(IMAGE_REFILL_DEPTH_RANGE);
                     }
                     require_prt_queue(&self.contents.ledger.diagnostics)?;
-                    let linear = select_linear_device_copies(&self.contents.ledger.diagnostics, io.arena, p, layout, &done);
+                    let linear = select_linear_device_copies(&self.contents.ledger.diagnostics, &*io.rec, io.arena, p, layout, &done);
                     match linear {
                         Some(copies) => {
                             self.contents.ledger.diagnostics.what_if(|v| wi::na(v, &[wi::DEVICE_STAGING_COPY], "direct_device_copy"));
@@ -1746,14 +1827,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                             }
                         }
                         None => {
-                            let staged = self.device_layers(io, p, layout, &mut done, &mut names);
-                            self.contents.ledger.diagnostics.what_if(|v| match &staged {
-                                Ok(Some(_)) => {}
-                                Ok(None) => wi::tainted(v, CreateProof(()), wi::DEVICE_STAGING_COPY, 0,
-                                    "current_device_detile", false, p.base, Some("device_detiled_regions")),
-                                Err(why) => wi::tainted(v, CreateProof(()), wi::DEVICE_STAGING_COPY, 0, "current_device_detile", false, p.base, Some(*why)),
-                            });
-                            device_stage = staged?;
+                            device_stage = self.device_layers(io, p, layout, &mut done, &mut names)?;
+                            if D::WHAT_IF {
+                                detile_source = Some(GuestRange { base: p.base,
+                                    len: layout.slice_size.saturating_mul(u64::from(p.layers)) });
+                            }
                         }
                     }
                 }
@@ -1921,7 +1999,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     + u64::from(!stencil_regions.is_empty() && stencil.is_some_and(|p| p.from_consumer));
             }
         }
-        if let Some((buffer, regions)) = &device_stage {
+        let stage = select_device_stage_copy(&self.contents.ledger.diagnostics, &*io.rec, detile_source, device_stage.as_ref());
+        if let Some((buffer, regions)) = stage {
             // The layers the device put in the image's order (`device_layers`): the same regions, from the device's staging buffer.
             let copy_aspect = if depth { vk::ImageAspectFlags::DEPTH } else { aspect };
             let copies: Vec<vk::BufferImageCopy> = regions
@@ -1934,7 +2013,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 })
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), *buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
-            self.contents.ledger.diagnostics.what_if(|v| wi::tainted(v, CreateProof(()), wi::DEVICE_STAGING_COPY, 0, "current_device_detile", !copies.is_empty(), copies.len() as u64, None));
         }
         Ok((names.into_iter().collect(), uploaded, device_value))
     }
@@ -1960,27 +2038,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let layout = p.layout.as_ref().map_err(|r| r.name());
             v.result(w::FILL_MSAA, 1, &layout, Some(p.base));
         });
-        self.contents.ledger.diagnostics.what_if(|v| {
-            if p.start_hole.is_some() {
-                if let Ok(layout) = &p.layout {
-                    if let Some(ms) = layout.msaa.as_deref() {
-                        for layer in p.skip_layers..p.layers {
-                            let start = p.base + u64::from(layer) * layout.slice_size;
-                            let range = GuestRange { base: start, len: layout.slice_size };
-                            if !io.arena.gpu_written(range) { continue }
-                            let source = self.msaa_device_input(io.arena, p, layout, ms, layer);
-                            wi::tainted(v, CreateProof(()), wi::MSAA_DEVICE_SOURCE, 0, "command_time_msaa_device_placement",
-                                source.is_ok(), start, source.as_ref().err().copied());
-                        }
-                    } else {
-                        wi::blocked(v, &[wi::MSAA_DEVICE_SOURCE], "msaa_fragment_layout");
-                    }
-                } else {
-                    wi::blocked(v, &[wi::MSAA_VOIDED_SOURCE, wi::MSAA_DEVICE_SOURCE], "msaa_source_layout");
-                }
-                record_stage(v, wi::MSAA_HOST_STAGING, 0, None);
-            }
-        });
         let start_hole = w::with_image_evaluation(&self.contents.ledger.diagnostics, MSAA_START_ROW, MSAA_START_ROW.prerequisite,
             |evaluation| take_start_bytes(evaluation, p.start_hole),
             || take_start_bytes(&mut Evaluation::<SealOff>::off(), p.start_hole));
@@ -1992,21 +2049,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             p.layout.as_ref()
         };
         match (&start_hole, layout) {
-            (Some(n), layout) => {
-                if D::WHAT_IF {
-                    if let Ok(layout) = layout {
-                        msaa_source_voided(self, io.arena, p, layout);
-                    }
-                    // Do not initialise a utility pipeline for a source native never reached.
-                    self.contents.ledger.diagnostics.what_if(|v| wi::blocked(v, &[wi::MSAA_START_HOLE],
-                        "unattempted_msaa_source_utility_pipelines"));
-                }
+            (Some(n), _) => {
+                self.contents.ledger.diagnostics.what_if(|v| wi::blocked(v, &[wi::MSAA_START_HOLE],
+                    "unattempted_msaa_source_utility_pipelines"));
                 names.insert(n.to_string());
             }
             (None, Err(r)) => {
                 names.insert(r.name().to_string());
             }
-            (None, Ok(layout)) if msaa_source_voided(self, io.arena, p, layout) => {
+            (None, Ok(layout)) if source_voided(self, io, p, layout, MSAA_VOIDED_ROW) => {
                 names.insert(hole::READ_BEFORE_WRITE.to_string());
             }
             (None, Ok(layout)) => {
@@ -2019,14 +2070,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         device_value = device_value_layers(p.skip_layers, p.base, p.layers, layout, None, &done, io.arena);
                         // Memory the GPU wrote as a buffer: put in the fragment planes on the device (`gpudetile`, one dispatch per sample plane).
                         let device = if take_pending_write_name(&mut names) {
-                            let device = self.device_layers_msaa(io, p, layout, ms, &mut done, &mut names);
-                            self.contents.ledger.diagnostics.what_if(|v| match &device {
-                                Ok(fills) => wi::tainted(v, CreateProof(()), wi::MSAA_DEVICE_SOURCE, 0, "current_device_sample_planes",
-                                    fills.is_some(), p.base, None),
-                                Err(why) => wi::tainted(v, CreateProof(()), wi::MSAA_DEVICE_SOURCE, 0, "current_device_sample_planes",
-                                    false, p.base, Some(*why)),
-                            });
-                            device?
+                            self.device_layers_msaa(io, p, layout, ms, &mut done, &mut names)?
                         } else { None };
                         if !regions.is_empty() {
                             let staged = host_stage(&self.contents.ledger.diagnostics, c, staging.len(), vk::BufferUsageFlags::STORAGE_BUFFER, true);
@@ -2065,19 +2109,63 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// device: one `gpudetile` dispatch per (sample, layer) (`MsaaLayout::plane_words`: the sample and the slice are the kernel's one constant) into one
     /// device staging buffer, the planes `plane_stride` apart. Returns where each layer's first plane lies. A layer the rule cannot serve is named by
     /// its reason and stays out of `done`.
-    fn msaa_device_input(&self, arena: &dyn Arena, p: &Plan, layout: &NativeLayout, ms: &detile::MsaaLayout,
+    #[inline(always)]
+    fn decide_voided_source<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        arena: &dyn Arena, range: GuestRange,
+    ) -> bool {
+        if self.voided_over(arena, range.base, range.len) {
+            rdna::decide!(P, evaluation, "image.fill.voided_source.voided", true)
+        } else {
+            rdna::decide!(P, evaluation, "image.fill.voided_source.current", false)
+        }
+    }
+
+    #[inline(always)]
+    fn take_voided_source<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        arena: &dyn Arena, range: GuestRange,
+    ) -> bool {
+        let voided = self.decide_voided_source(evaluation, arena, range);
+        rdna::consume_decision!(P, evaluation, "image.fill.voided_source.consume", voided)
+    }
+
+    #[inline(always)]
+    pub(super) fn msaa_device_input(&self, io: &Io<'_>, p: &Plan, ms: &detile::MsaaLayout, range: GuestRange,
         layer: u32,
     ) -> Result<(BufRef, Vec<[u32; 28]>), &'static str> {
-        let start = p.base + u64::from(layer) * layout.slice_size;
-        let range = GuestRange { base: start, len: layout.slice_size };
-        if self.two_homes(arena, p.base, start, start + layout.slice_size) { return Err(name::IMAGE_TWO_HOMES) }
-        if arena.non_resident(range) { return Err(name::IMAGE_GPU_WRITTEN_NONRESIDENT) }
-        let src = arena.locate(range).map_err(|_| name::IMAGE_GPU_WRITTEN_RANGE)?;
-        let words: Option<Vec<_>> = (0..ms.frags).map(|s| ms.plane_words(s, layer, 0, layout.slice_size)).collect();
-        match words {
-            Some(words) if src.offset % 4 == 0 => Ok((src, words)),
-            _ => Err(name::IMAGE_GPU_WRITTEN_RANGE),
+        w::with_image_writer(&self.contents.ledger.diagnostics, Some(&*io.rec), MSAA_DEVICE_INPUT_ROW,
+            range, ReadVersion::Ordered(Resource::Buffer), |evaluation| match evaluation {
+                Some(evaluation) => self.take_msaa_device_input(evaluation, io.arena, p.base, ms, range, layer),
+                None => self.take_msaa_device_input(&mut Evaluation::<SealOff>::off(), io.arena, p.base, ms, range, layer),
+            })
+    }
+
+    #[inline(always)]
+    fn decide_msaa_device_input<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        arena: &dyn Arena, base: u64, ms: &detile::MsaaLayout, range: GuestRange, layer: u32,
+    ) -> Result<(BufRef, Vec<[u32; 28]>), &'static str> {
+        if self.two_homes(arena, base, range.base, range.base + range.len) {
+            return rdna::decide!(P, evaluation, "image.msaa.device_input.two_homes", Err(name::IMAGE_TWO_HOMES));
         }
+        if arena.non_resident(range) {
+            return rdna::decide!(P, evaluation, "image.msaa.device_input.nonresident", Err(name::IMAGE_GPU_WRITTEN_NONRESIDENT));
+        }
+        let src = match arena.locate(range) {
+            Ok(src) => src,
+            Err(_) => return rdna::decide!(P, evaluation, "image.msaa.device_input.unmapped", Err(name::IMAGE_GPU_WRITTEN_RANGE)),
+        };
+        let words: Option<Vec<_>> = (0..ms.frags).map(|s| ms.plane_words(s, layer, 0, range.len)).collect();
+        match words {
+            Some(words) if src.offset % 4 == 0 => rdna::decide!(P, evaluation, "image.msaa.device_input.placed", Ok((src, words))),
+            _ => rdna::decide!(P, evaluation, "image.msaa.device_input.geometry", Err(name::IMAGE_GPU_WRITTEN_RANGE)),
+        }
+    }
+
+    #[inline(always)]
+    fn take_msaa_device_input<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        arena: &dyn Arena, base: u64, ms: &detile::MsaaLayout, range: GuestRange, layer: u32,
+    ) -> Result<(BufRef, Vec<[u32; 28]>), &'static str> {
+        let source = self.decide_msaa_device_input(evaluation, arena, base, ms, range, layer);
+        rdna::consume_decision!(P, evaluation, "image.msaa.device_input.consume", source)
     }
 
     fn device_layers_msaa(&mut self, io: &mut Io<'_>, p: &Plan, layout: &NativeLayout, ms: &detile::MsaaLayout, done: &mut BTreeSet<u32>, names: &mut BTreeSet<String>) -> Result<Option<Vec<msaaimg::Fill>>, &'static str> {
@@ -2092,9 +2180,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 names.insert(name::IMAGE_GPU_DETILE_UNAVAILABLE.to_string());
                 continue;
             }
-            let input = self.msaa_device_input(io.arena, p, layout, ms, layer);
-            self.contents.ledger.diagnostics.what_if(|v| wi::tainted(v, CreateProof(()), wi::MSAA_DEVICE_SOURCE, 0,
-                "command_time_msaa_device_placement", input.is_ok(), start, input.as_ref().err().copied()));
+            let input = self.msaa_device_input(io, p, ms, range, layer);
             match input {
                 Ok((src, words)) => layers.push((layer, src, words)),
                 Err(why) => { names.insert(why.to_string()); }
@@ -2431,4 +2517,4 @@ pub(in crate::gpu::native_frame) use witnesses::wifimg_create_witnesses;
 #[path = "fiximga_witnesses.rs"]
 mod fiximga;
 #[cfg(test)]
-pub(crate) use fiximga::{cube_extent_domains, fiximga_domains, fiximga_witnesses};
+pub(crate) use fiximga::{cube_extent_domains, fiximga_domains, fiximga_witnesses, fixm2a2_writer_batches};

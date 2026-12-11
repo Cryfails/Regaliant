@@ -611,10 +611,9 @@ pub(crate) fn target_refill_plans() -> WitnessBatch {
         let row = RowKey { family: "wifdraw", owner: "images/refill.rs::observe_refill_view_with",
             check: "draw.target.refill_plan", part: "color slot or depth plane",
             prerequisite: "applicable target bind descendant" };
-        let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(row, "assume_target_refill", class, "draw_target_refill",
-            Provenance::Premise { missing: "the requested target reaches refill",
-                preserved: "held image incarnation, requested subresources, refill ledger and arena versions" }));
-        let result = rig.0.admit_refill_plan(&mut evaluation, arena, base, (0, 0), layers, caps, &|| detile).map(|plan| plan.is_some());
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(row, "adopted_target_refill", class, "draw_target_refill",
+            Provenance::Exact { facts: "held target, requested subresources, refill ledger and command-time arena" }));
+        let result = rig.0.admit_refill_plan(&mut evaluation, arena, base, (0, 0), layers, caps, &|| detile, None).map(|plan| plan.is_some());
         assert_eq!(result, expected);
         assert_eq!(rig.0.refill_plan(arena, base, (0, 0), layers, caps, &|| detile).map(|plan| plan.is_some()), expected);
     };
@@ -921,6 +920,51 @@ pub(crate) fn target_materialization_routes() -> Vec<WitnessBatch> {
             images.bind_depth_with::<true, false>(&mut io, &regs, false, Some(&mut visit)).err()
         });
         assert_eq!(refusal, Some(name::IMAGE_UPLOAD));
+    }
+    scope.take_target_sealed()
+}
+
+use super::super::super::fixm2a2_writers::PrtApron;
+
+/// The sparse target allocation (`draw.target.create_attempt.sparse_*`): a target over a PRT aperture, the sparse binder attached, on the machine's device.
+pub(crate) fn target_sparse_allocation() -> Vec<WitnessBatch> {
+    let _device = crate::mem::test_state::DEVICE.lock();
+    crate::gpu::vk::init().expect("the sparse target fixture needs the Vulkan test device");
+    let c = crate::gpu::vk::ctx();
+    assert!(c.sparse.usable() && c.sparse.image2d, "this device offers no usable sparse 2D residency: {:?}", c.sparse);
+    let mut scope = Scope::seal_fixture();
+    for variant in 0..11u32 {
+        // 0..=7 the color slots, 8 the plain depth target, 9 depth with a stencil plane, 10 depth with HTILE.
+        let part = variant.min(8);
+        let mut regs = if part == 8 { depth_regs(variant == 9, variant == 10) } else { Regs::new() };
+        let base = if part == 8 {
+            if variant == 8 {
+                let z = (ctx_reg(&regs, 0x28040) & !3) | 1;
+                write(&mut regs, 0x28040, z);
+                write(&mut regs, 0x28008, 1 << 13);
+            }
+            DEPTH
+        } else {
+            write(&mut regs, 0x28c60 + 0x3c * part, (COLOR >> 8) as u32);
+            write(&mut regs, 0x28c70 + 0x3c * part, 10 << 2);
+            write(&mut regs, 0x28c6c + 0x3c * part, 1 << 13);
+            write(&mut regs, 0x28ec0 + 4 * part, ((SIDE - 1) << 14) | (SIDE - 1));
+            write(&mut regs, 0x28ee0 + 4 * part, (27 << 14) | (1 << 24) | (1 << 30));
+            COLOR
+        };
+        let arena = PrtApron { lo: base - 0x1_0000, hi: base + 0x10_0000 };
+        let mut images = NativeImages::new();
+        super::super::super::fixm2a2_writers::attach_test_sparse(&mut images);
+        let mut rec = super::super::planes::fast_clear::Rec::new();
+        let mut holes = HoleList::default();
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        let mut visit = Visit { at: AT, scope: &mut scope };
+        let made = if part == 8 {
+            images.bind_depth_with::<true, false>(&mut io, &regs, false, Some(&mut visit)).map(|_| ())
+        } else {
+            images.bind_color_with::<true>(&mut io, &regs, part, None, Some(&mut visit)).map(|_| ())
+        };
+        assert!(made.is_ok(), "variant {variant}: {made:?}");
     }
     scope.take_target_sealed()
 }

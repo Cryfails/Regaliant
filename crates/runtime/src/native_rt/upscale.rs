@@ -40,12 +40,13 @@ use ::native::exec::{Exec, ImageDesc, NImage};
 use ::native::upscale::dlss::{Dlss, Sl};
 use ::native::upscale::fsr::Fsr;
 use ::native::upscale::kernels::{MERGE_PC_DWORDS, Merge};
+use ::native::upscale::xess::{Xess, XessLib};
 use ::native::upscale::{Eval, Img, Mode};
 use ash::vk;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-/// The upscaler native renders with: `native set fsr 0|1|3` while a test sets it, else the PC
+/// The upscaler native renders with: `native set fsr 0|1|3|4` while a test sets it, else the PC
 /// menu's Anti-Aliasing choice (or `DS_UPSCALER`: `gpu::upscale::choice`) where native has that
 /// upscaler (NATIVE-UPSCALERS.md "The build"); else none, the title's TAA.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,6 +54,7 @@ pub enum Choice {
     Off = 0,
     Fsr = 1,
     Dlss = 2,
+    Xess = 3,
 }
 
 impl Choice {
@@ -61,6 +63,7 @@ impl Choice {
             Choice::Off => "the title's TAA",
             Choice::Fsr => "FSR",
             Choice::Dlss => "DLSS",
+            Choice::Xess => "XeSS",
         }
     }
 }
@@ -70,24 +73,41 @@ pub fn choice() -> Choice {
         0 => Choice::Off,
         1 => Choice::Fsr,
         3 => Choice::Dlss,
+        4 => Choice::Xess,
         _ => match crate::gpu::upscale::choice() {
             crate::gpu::upscale::Kind::Fsr => Choice::Fsr,
             crate::gpu::upscale::Kind::Dlss => Choice::Dlss,
-            _ => Choice::Off,
+            crate::gpu::upscale::Kind::Xess => Choice::Xess,
+            crate::gpu::upscale::Kind::Off => Choice::Off,
         },
     }
 }
 
 /// Whether native offers upscaler `k` on this PC (the PC menu's choices while native renders,
-/// `gpu::upscale::choices`): FSR unless it failed, DLSS where the device took its additions
-/// (`make_device`) and it has not failed; XeSS not yet.
+/// `gpu::upscale::choices`): FSR unless it failed, DLSS and XeSS where the device took their
+/// additions (`make_device`) and they have not failed.
 pub fn offers(k: crate::gpu::upscale::Kind) -> bool {
     use crate::gpu::upscale::Kind;
     match k {
         Kind::Fsr => !FAILED[Choice::Fsr as usize].load(Relaxed),
         Kind::Dlss => SL_DEVICE.load(Relaxed) && !FAILED[Choice::Dlss as usize].load(Relaxed),
-        _ => false,
+        Kind::Xess => XESS_DEVICE.load(Relaxed) && !FAILED[Choice::Xess as usize].load(Relaxed),
+        Kind::Off => false,
     }
+}
+
+/// The Upscaling modes in the PC tab's order (`dispmode::UPSCALE_MODE`).
+const MODES: [Mode; 5] = [Mode::NativeAa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance];
+
+/// The render size's factor for Upscaling mode `mode` where the upscaler running has ratios of
+/// its own (`dispmode::upscale_factor`): XeSS's, asked of its library when the device was made
+/// (`xess_factors`); None: the shared table's.
+pub fn own_factor(mode: u32) -> Option<u32> {
+    if choice() != Choice::Xess || !active() {
+        return None;
+    }
+    let f = XESS_FACTORS.get(mode as usize)?.load(Relaxed);
+    (f != 0).then_some(f)
 }
 
 /// The upscalers' texture bias on the title's surface textures (`Reg::samplers_follow`), in
@@ -105,6 +125,7 @@ pub fn mip_bias16() -> i32 {
     }
     let less = match choice() {
         Choice::Fsr | Choice::Dlss => 1.0,
+        Choice::Xess => 0.0,
         Choice::Off => return 0,
     };
     (((r.1 as f32 / o.1 as f32).log2() - less) * 16.0).round() as i32
@@ -163,14 +184,133 @@ pub static AB_FSR_JIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8
 
 /// Each upscaler that could not run (said once; the title's TAA then while it is chosen, and the
 /// display mode's sizes the title's again), by `Choice`.
-static FAILED: [std::sync::atomic::AtomicBool; 3] = [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+static FAILED: [std::sync::atomic::AtomicBool; 4] = [const { std::sync::atomic::AtomicBool::new(false) }; 4];
 
 /// Whether native runs an upscaler in the TAA's place (`gpu::upscale::active` while native
 /// renders: the display mode then renders below the screen by the Upscaling mode and the
 /// upscaler writes the screen's size, `dispmode::upscale_output`).
 pub fn active() -> bool {
     let c = choice();
-    c != Choice::Off && !FAILED[c as usize].load(Relaxed) && (c != Choice::Dlss || SL_DEVICE.load(Relaxed))
+    c != Choice::Off && !FAILED[c as usize].load(Relaxed) && (c != Choice::Dlss || SL_DEVICE.load(Relaxed)) && (c != Choice::Xess || XESS_DEVICE.load(Relaxed))
+}
+
+// ---- XeSS (NATIVE-UPSCALERS.md "XeSS") ----
+
+/// XeSS's library, loaded before the executor's device where the upscalers' folder has it
+/// (`make_device`), kept for the run.
+static XESS_LIB: OnceLock<Arc<XessLib>> = OnceLock::new();
+/// The device took XeSS's additions and XeSS made a context on it (`xess_factors`).
+static XESS_DEVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// XeSS's render-size factors for the Upscaling modes (`MODES`' order; output over render per
+/// side, x100; 0: not known), from its library's optimal render sizes at 3840x2160.
+static XESS_FACTORS: [std::sync::atomic::AtomicU32; 5] = [const { std::sync::atomic::AtomicU32::new(0) }; 5];
+/// Flips a render size outside the chosen mode's range is held before another mode's context is
+/// made for it (`xess_run`): a change of mode reaches the display mode's size a few flips later,
+/// and those flips take the title's TAA rather than a context made for them alone.
+const XESS_SETTLE: u64 = 30;
+/// XeSS's log lines logged (its warnings and errors, the first `XESS_LINES`).
+static XESS_LOGGED: AtomicU64 = AtomicU64::new(0);
+const XESS_LINES: u64 = 200;
+
+/// XeSS made at the device's start with its pipelines built ahead on its own threads where it is
+/// the choice then (`xess_factors`), taken by its first use (`Up::ready`).
+static XESS_WARM: Mutex<Option<Xess>> = Mutex::new(None);
+
+/// XeSS's log lines into the run's log.
+fn xess_messages() {
+    for m in ::native::upscale::xess::take_messages() {
+        let n = XESS_LOGGED.fetch_add(1, Relaxed);
+        if n < XESS_LINES {
+            crate::info!("native upscaler: XeSS says {m}");
+        } else if n == XESS_LINES {
+            crate::info!("native upscaler: XeSS's further lines not logged");
+        }
+    }
+}
+
+/// XeSS's library from the upscalers' folder and the instance extensions it asks for, where it
+/// is there, signed by Intel and asks for at most Vulkan 1.3 (`DS_NATIVE_XESS=0`: never).
+fn xess_load(dir: &std::path::Path) -> Option<(Arc<XessLib>, Vec<std::ffi::CString>)> {
+    if std::env::var("DS_NATIVE_XESS").ok().as_deref() == Some("0") {
+        crate::info!("native upscaler: XeSS not offered: DS_NATIVE_XESS=0");
+        return None;
+    }
+    if !dir.join("libxess.dll").is_file() {
+        crate::info!("native upscaler: XeSS not offered: libxess.dll is not in {}", dir.display());
+        return None;
+    }
+    let lib = match XessLib::load(dir) {
+        Ok(l) => l,
+        Err(e) => {
+            crate::warn!("native upscaler: XeSS not offered: {e}");
+            return None;
+        }
+    };
+    match lib.instance_needs() {
+        Ok((exts, api)) if api <= vk::API_VERSION_1_3 => {
+            crate::info!(
+                "native upscaler: XeSS {} from {} (signed by {}); it asks for Vulkan {}.{} and the instance extensions [{}]",
+                lib.version(),
+                dir.display(),
+                lib.signer,
+                vk::api_version_major(api),
+                vk::api_version_minor(api),
+                exts.iter().map(|c| c.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ")
+            );
+            Some((Arc::new(lib), exts))
+        }
+        Ok((_, api)) => {
+            crate::warn!("native upscaler: XeSS not offered: it asks for Vulkan {}.{}, native's instance is 1.3", vk::api_version_major(api), vk::api_version_minor(api));
+            None
+        }
+        Err(e) => {
+            crate::warn!("native upscaler: XeSS not offered: {e}");
+            None
+        }
+    }
+}
+
+/// Once the device took XeSS's additions: a context made and its render sizes for each mode at
+/// 3840x2160 asked (the Upscaling modes' factors while XeSS runs, `own_factor`); XeSS is offered
+/// where that works.
+fn xess_factors(g: &::native::gpu::Gpu, lib: &Arc<XessLib>) -> bool {
+    let t = Instant::now();
+    let mut x = Xess::new(lib.clone(), g.instance.handle(), g.pdev, g.device.handle());
+    let mut said = Vec::new();
+    let mut any = false;
+    for (i, m) in MODES.iter().enumerate() {
+        match x.render_sizes((3840, 2160), *m) {
+            Ok((best, lo, hi)) => {
+                let f = (2160.0 * 100.0 / best.1.max(1) as f32).round() as u32;
+                XESS_FACTORS[i].store(f.clamp(100, 400), Relaxed);
+                said.push(format!("{m:?} {}x{} ({:.2}x; from {}x{} to {}x{})", best.0, best.1, f as f32 / 100.0, lo.0, lo.1, hi.0, hi.1));
+                any = true;
+            }
+            Err(e) => said.push(format!("{m:?}: {e}")),
+        }
+    }
+    x.drop_context();
+    xess_messages();
+    crate::info!("native upscaler: XeSS's render sizes at 3840x2160: {} (asked in {:.1} ms)", said.join(", "), t.elapsed().as_secs_f64() * 1000.0);
+    // (Chosen at the start: its pipelines built while the game starts, for the title's exposure
+    // and the responsive mask, as it runs.)
+    if any && choice() == Choice::Xess {
+        let t = Instant::now();
+        match x.prebuild(false, true, vk::PipelineCache::null()) {
+            Ok(()) => {
+                crate::info!("native upscaler: XeSS's pipelines being built ahead (started in {:.1} ms)", t.elapsed().as_secs_f64() * 1000.0);
+                *XESS_WARM.lock().unwrap_or_else(|e| e.into_inner()) = Some(x);
+            }
+            Err(e) => crate::warn!("native upscaler: XeSS's pipelines not built ahead: {e}"),
+        }
+        xess_messages();
+    }
+    any
+}
+
+/// The Upscaling mode chosen (`dispmode::UPSCALE_MODE`).
+fn chosen_mode() -> Mode {
+    MODES[(crate::dispmode::UPSCALE_MODE.load(Relaxed) as usize).min(MODES.len() - 1)]
 }
 
 // ---- DLSS through Streamline (NATIVE-UPSCALERS.md "DLSS") ----
@@ -240,21 +380,50 @@ impl Drop for NoForeignLayers {
     }
 }
 
-/// The executor's device: with DLSS's additions where the upscalers' folder has its files and
-/// the card is NVIDIA's (Streamline started first, its manual hooking: native makes the instance
-/// and the device with what DLSS asks for, tells Streamline, and presents through its proxies),
-/// else as native makes it. `DS_NATIVE_DLSS=0`: never.
+/// The executor's device: with XeSS's additions where the upscalers' folder has its library and
+/// the device takes them (asked once the card is picked, `gpu::Ask`), and with DLSS's where the
+/// folder has its files and the card is NVIDIA's (`make_device_dlss`); else as native makes it.
 pub fn make_device() -> Result<::native::gpu::Gpu, String> {
     let dir = lib_dir();
+    let xess = xess_load(&dir);
+    let needs = |i: vk::Instance, p: vk::PhysicalDevice| match &xess {
+        Some((lib, _)) => lib.device_needs(i, p),
+        None => Err("XeSS's library is not loaded".to_string()),
+    };
+    let asks: Vec<::native::gpu::Ask> = xess.as_ref().map(|(_, exts)| ::native::gpu::Ask { name: "XeSS", instance_exts: exts.clone(), device: &needs }).into_iter().collect();
+    let g = make_device_dlss(&dir, &asks)?;
+    for s in &g.asks_said {
+        crate::info!("native upscaler: the device's additions for {s}");
+    }
+    xess_messages();
+    if let Some((lib, _)) = &xess
+        && g.asks_on.contains(&"XeSS")
+    {
+        if xess_factors(&g, lib) {
+            let _ = XESS_LIB.set(lib.clone());
+            XESS_DEVICE.store(true, Relaxed);
+        } else {
+            crate::warn!("native upscaler: XeSS not offered: it gave no render size on this device");
+        }
+    }
+    Ok(g)
+}
+
+/// The device, with DLSS's additions where the upscalers' folder has its files and the card is
+/// NVIDIA's (Streamline started first, its manual hooking: native makes the instance and the
+/// device with what DLSS asks for, tells Streamline, and presents through its proxies), and the
+/// asking SDKs' (`asks`). `DS_NATIVE_DLSS=0`: never DLSS's.
+fn make_device_dlss(dir: &std::path::Path, asks: &[::native::gpu::Ask]) -> Result<::native::gpu::Gpu, String> {
+    let dir = dir.to_path_buf();
     let off = std::env::var("DS_NATIVE_DLSS").ok().as_deref() == Some("0");
     if let Some(why) = if off { Some("DS_NATIVE_DLSS=0".to_string()) } else { DLSS_FILES.iter().find(|f| !dir.join(f).is_file()).map(|f| format!("{f} is not in {}", dir.display())) } {
         crate::info!("native upscaler: DLSS not offered: {why}");
-        return ::native::gpu::Gpu::new();
+        return ::native::gpu::Gpu::new_asking(None, asks);
     }
     // (Its crash safety: `dlss_check`.)
     if let Err(why) = super::dlss_check::may_load(&dir) {
         crate::warn!("native upscaler: DLSS not offered: {why}");
-        return ::native::gpu::Gpu::new();
+        return ::native::gpu::Gpu::new_asking(None, asks);
     }
     let started = {
         let _t = super::dlss_check::trial("Streamline's load");
@@ -267,7 +436,7 @@ pub fn make_device() -> Result<::native::gpu::Gpu, String> {
         Ok(x) => x,
         Err(e) => {
             crate::warn!("native upscaler: DLSS not offered: Streamline could not be started: {e}");
-            return ::native::gpu::Gpu::new();
+            return ::native::gpu::Gpu::new_asking(None, asks);
         }
     };
     let names = |v: &[std::ffi::CString]| v.iter().map(|c| c.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ");
@@ -308,7 +477,7 @@ pub fn make_device() -> Result<::native::gpu::Gpu, String> {
         made: &made,
         proxies: (sl.get_instance_proc_addr(), sl.get_device_proc_addr()),
     };
-    let g = ::native::gpu::Gpu::new_with(Some(&x));
+    let g = ::native::gpu::Gpu::new_asking(Some(&x), asks);
     sl_messages();
     let g = g?;
     crate::info!("native upscaler: DLSS's additions to the device {}{}", g.extras_said, if g.extras_on { "; the window's surface and the swapchain through Streamline's proxies" } else { "" });
@@ -403,14 +572,19 @@ const VIEW_HOLD: u64 = 120;
 pub struct Up {
     fsr: Option<Arc<Mutex<Fsr>>>,
     dlss: Option<Arc<Mutex<Dlss>>>,
+    xess: Option<Arc<Mutex<Xess>>>,
     /// Why each upscaler is not used (said once; then the title's TAA alone while it is chosen),
     /// by `Choice`.
-    failed: [Option<String>; 3],
+    failed: [Option<String>; 4],
     /// The upscaler of the last evaluation (a change: a new history).
     last_choice: Choice,
     /// DLSS's mode, render and output sizes last checked against its range (`render_sizes`) and
     /// whether the render size was in it.
     dlss_range: Option<(Mode, (u32, u32), (u32, u32), bool)>,
+    /// XeSS's mode chosen, the render and output sizes last checked against its ranges, the flip
+    /// they were first met at, whether the chosen mode's range holds the render size, and
+    /// another mode whose range does (`xess_mode`).
+    xess_range: Option<(Mode, (u32, u32), (u32, u32), u64, bool, Option<Mode>)>,
     merge: Option<Merge>,
     /// The upscaler's output and its storage view (own), at the output size.
     out: Option<(NImage, vk::ImageView)>,
@@ -491,9 +665,34 @@ fn lib_dir() -> std::path::PathBuf {
     }
 }
 
+/// Sampled views of an evaluation's inputs for the SDKs that take views (DLSS, XeSS): the
+/// colour's, the depth's of its depth aspect, the motion vectors', the reactive mask's; the
+/// output's storage view `out_view`. Each view made is pushed to `views` (retired with the frame).
+fn input_views(dev: &ash::Device, e: &mut Eval, views: &mut Vec<vk::ImageView>, out_view: vk::ImageView) -> Result<(), String> {
+    let view = |i: &Img, aspect: vk::ImageAspectFlags| -> Result<vk::ImageView, String> {
+        let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
+        let ci = vk::ImageViewCreateInfo::default().image(i.image).view_type(vk::ImageViewType::TYPE_2D).format(i.format).subresource_range(range).push_next(&mut usage);
+        // SAFETY: a view of a live image of the executor's, retired with the frame.
+        unsafe { dev.create_image_view(&ci, None) }.map_err(|err| format!("a view of an image the upscaler reads ({:?}): {err}", i.format))
+    };
+    e.color.view = view(&e.color, vk::ImageAspectFlags::COLOR)?;
+    views.push(e.color.view);
+    e.depth.view = view(&e.depth, vk::ImageAspectFlags::DEPTH)?;
+    views.push(e.depth.view);
+    e.motion.view = view(&e.motion, vk::ImageAspectFlags::COLOR)?;
+    views.push(e.motion.view);
+    if let Some(r) = e.reactive.as_mut() {
+        r.view = view(r, vk::ImageAspectFlags::COLOR)?;
+        views.push(r.view);
+    }
+    e.output.view = out_view;
+    Ok(())
+}
+
 impl Up {
     fn new() -> Up {
-        Up { fsr: None, dlss: None, failed: [None, None, None], last_choice: Choice::Off, dlss_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, last_cam: None, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None }
+        Up { fsr: None, dlss: None, xess: None, failed: [None, None, None, None], last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, last_cam: None, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None }
     }
 
     /// Upscaler `c` cannot run: said once, the title's TAA from now on while it is chosen.
@@ -565,7 +764,19 @@ impl Up {
                     }
                 }
             }
-            Choice::Fsr => {}
+            Choice::Xess if self.xess.is_none() => {
+                let Some(lib) = XESS_LIB.get().filter(|_| XESS_DEVICE.load(Relaxed)) else {
+                    let e = "XeSS is not offered on this PC".to_string();
+                    self.fail(c, e.clone());
+                    return Err(e);
+                };
+                let g = &ex.gpu;
+                let warm = XESS_WARM.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let ahead = warm.is_some();
+                self.xess = Some(Arc::new(Mutex::new(warm.unwrap_or_else(|| Xess::new(lib.clone(), g.instance.handle(), g.pdev, g.device.handle())))));
+                crate::info!("native upscaler: XeSS's functions from its library (signed by {}){}", lib.signer, if ahead { ", its pipelines built ahead" } else { "" });
+            }
+            Choice::Fsr | Choice::Xess => {}
         }
         if self.merge.is_none() {
             let device = ex.gpu.device.clone();
@@ -1038,28 +1249,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
                 give_up(ex, views);
                 return;
             }
-            let dev = ex.gpu.device.clone();
-            let view = |i: &Img, aspect: vk::ImageAspectFlags| -> Result<vk::ImageView, String> {
-                let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-                let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
-                let ci = vk::ImageViewCreateInfo::default().image(i.image).view_type(vk::ImageViewType::TYPE_2D).format(i.format).subresource_range(range).push_next(&mut usage);
-                unsafe { dev.create_image_view(&ci, None) }.map_err(|e| format!("a view of an image DLSS reads ({:?}): {e}", i.format))
-            };
-            let mut made = || -> Result<(), String> {
-                deval.color.view = view(&deval.color, vk::ImageAspectFlags::COLOR)?;
-                views.push(deval.color.view);
-                deval.depth.view = view(&deval.depth, vk::ImageAspectFlags::DEPTH)?;
-                views.push(deval.depth.view);
-                deval.motion.view = view(&deval.motion, vk::ImageAspectFlags::COLOR)?;
-                views.push(deval.motion.view);
-                if let Some(r) = deval.reactive.as_mut() {
-                    r.view = view(r, vk::ImageAspectFlags::COLOR)?;
-                    views.push(r.view);
-                }
-                deval.output.view = out_view;
-                Ok(())
-            };
-            if let Err(e) = made() {
+            if let Err(e) = input_views(&ex.gpu.device, &mut deval, &mut views, out_view) {
                 up.fail(ch, e);
                 give_up(ex, views);
                 return;
@@ -1080,7 +1270,87 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         }
         _ => None,
     };
-    if fsr_run.is_none() && dlss_run.is_none() {
+    // (XeSS: the mode chosen where its range holds the render size; else the title's TAA while
+    // the display mode's size follows the mode (a few flips), and once the size has held
+    // `XESS_SETTLE` flips the next mode whose range holds it (a window's odd size at Native AA);
+    // checked once per size. Its context for the output size, the mode and the inputs' kinds,
+    // made here (XeSS initializes it then), one of another kind destroyed once the GPU is past
+    // this frame; sampled views of its inputs as DLSS's.)
+    let xess_run = match (ch, up.xess.clone()) {
+        (Choice::Xess, Some(x)) => {
+            let want = chosen_mode();
+            if up.xess_range.is_none_or(|r| (r.0, r.1, r.2) != (want, render, size)) {
+                let mut tried = Vec::new();
+                let (mut own, mut other) = (false, None);
+                let order = [want, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance];
+                for (i, m) in order.into_iter().enumerate().filter(|&(i, m)| i == 0 || m != want) {
+                    let sizes = x.lock().map_err(|_| "XeSS's lock was poisoned".to_string()).and_then(|mut x| x.render_sizes(size, m));
+                    match sizes {
+                        Ok((best, lo, hi)) => {
+                            tried.push(format!("{m:?} {}x{} (from {}x{} to {}x{})", best.0, best.1, lo.0, lo.1, hi.0, hi.1));
+                            if render.0 >= lo.0 && render.1 >= lo.1 && render.0 <= hi.0 && render.1 <= hi.1 {
+                                if i == 0 {
+                                    own = true;
+                                } else {
+                                    other = Some(m);
+                                }
+                                break;
+                            }
+                        }
+                        Err(e) => tried.push(format!("{m:?}: {e}")),
+                    }
+                }
+                xess_messages();
+                crate::info!(
+                    "native upscaler: XeSS at {}x{} from {}x{}, {want:?} chosen: its render sizes {}; {}",
+                    size.0, size.1, render.0, render.1, tried.join(", "),
+                    if own { "its range holds this one".to_string() } else { other.map_or("none holds this one: the title's TAA at this size".to_string(), |m| format!("{m:?}'s range holds it (used once the size has held {XESS_SETTLE} flips, the title's TAA until then)")) }
+                );
+                up.xess_range = Some((want, render, size, flip, own, other));
+            }
+            let mode = match up.xess_range {
+                Some((want, _, _, _, true, _)) => Some(want),
+                Some((_, _, _, since, false, other)) if flip >= since + XESS_SETTLE => other,
+                _ => None,
+            };
+            let Some(mode) = mode else {
+                give_up(ex, views);
+                return;
+            };
+            let t0 = Instant::now();
+            let made = x.lock().map_err(|_| "XeSS's lock was poisoned".to_string()).and_then(|mut x| x.ensure(size, mode, expo.is_none(), reactive.is_some(), vk::PipelineCache::null()).map(|stale| (stale, x.driver_said.clone())));
+            xess_messages();
+            match made {
+                Ok((stale, driver)) => {
+                    if let Some(old) = stale {
+                        let x2 = x.clone();
+                        ex.retire_fn(Box::new(move || {
+                            if let Ok(mut x) = x2.lock() {
+                                x.destroy(old);
+                            }
+                        }));
+                    }
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if ms > 1.0 {
+                        crate::info!("native upscaler: XeSS's context for {mode:?} at {}x{} made in {ms:.1} ms ({}, {}){}", size.0, size.1, if expo.is_none() { "its own exposure" } else { "the title's exposure" }, if reactive.is_some() { "the responsive mask" } else { "no responsive mask" }, driver.map_or(String::new(), |d| format!("; {d}")));
+                    }
+                }
+                Err(e) => {
+                    up.fail(ch, e);
+                    give_up(ex, views);
+                    return;
+                }
+            }
+            if let Err(e) = input_views(&ex.gpu.device, &mut deval, &mut views, out_view) {
+                up.fail(ch, e);
+                give_up(ex, views);
+                return;
+            }
+            Some(x)
+        }
+        _ => None,
+    };
+    if fsr_run.is_none() && dlss_run.is_none() && xess_run.is_none() {
         give_up(ex, views);
         return;
     }
@@ -1144,9 +1414,10 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
                     device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]);
                 }
             }
-            match (&fsr_run, &dlss_run) {
-                (Some((fsr, ctx)), _) => fsr.lock().map_err(|_| "FSR's lock was poisoned".to_string()).and_then(|mut f| f.record(*ctx, cb, &eval)),
-                (None, Some((d, mode, auto, camera))) => match (SL.get(), d.lock()) {
+            match (&fsr_run, &dlss_run, &xess_run) {
+                (Some((fsr, ctx)), _, _) => fsr.lock().map_err(|_| "FSR's lock was poisoned".to_string()).and_then(|mut f| f.record(*ctx, cb, &eval)),
+                (None, None, Some(x)) => x.lock().map_err(|_| "XeSS's lock was poisoned".to_string()).and_then(|mut x| x.record(&device, cb, &deval)),
+                (None, Some((d, mode, auto, camera)), _) => match (SL.get(), d.lock()) {
                     (Some(sl), Ok(mut d)) => {
                         let r = match d.prepare(*mode, size, *auto) {
                             Ok(Some(old)) => {
@@ -1170,6 +1441,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
             crate::info!("native upscaler: FSR says {m}");
         }
         sl_messages();
+        xess_messages();
         match r {
             Ok(()) => {
                 // (FSR's writes of its output before the merge reads it.)

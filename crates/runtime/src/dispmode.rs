@@ -67,6 +67,20 @@ pub static SCALE_PCT: AtomicU32 = AtomicU32::new(0);
 /// (`upscale::active`): the screen's size over the render size per side, x100
 /// (`pcsettings::UPSCALE_FACTORS`; 150 Quality).
 pub static UPSCALE_FACTOR: AtomicU32 = AtomicU32::new(150);
+/// The Upscaling mode itself (0 Native AA to 4 Ultra Performance), for the upscalers whose own
+/// ratios differ from the shared table's (`upscale_factor`).
+pub static UPSCALE_MODE: AtomicU32 = AtomicU32::new(1);
+
+/// The Upscaling mode's factor for the upscaler that runs: while native runs XeSS its library's
+/// own ratio for the mode (`native_rt::upscale::own_factor`: Quality 1.7x in XeSS 1.3 and
+/// later), else the shared table's (`UPSCALE_FACTOR`).
+pub fn upscale_factor() -> u32 {
+    let shared = UPSCALE_FACTOR.load(Ordering::Relaxed);
+    if crate::native_rt::own() {
+        return crate::native_rt::upscale::own_factor(UPSCALE_MODE.load(Ordering::Relaxed)).unwrap_or(shared);
+    }
+    shared
+}
 /// The upscaler's output size while an upscaler runs (width << 32 | height; 0: none): the screen's
 /// size at the output's shape, at most the title's output. Above the render size the title's
 /// composite is drawn again at that size from it (`gpu::upcomp`); at the render size (Native AA)
@@ -126,7 +140,7 @@ fn upscaling_sizes(area: Option<(u32, u32)>) -> ((u32, u32), (u32, u32)) {
         Some((w, h)) => scaled_for(w, h, 100, ow, oh),
         None => (ow, oh),
     };
-    let f = UPSCALE_FACTOR.load(Ordering::Relaxed).clamp(100, 400) as u64;
+    let f = upscale_factor().clamp(100, 400) as u64;
     let lines = (uh as u64 * 100).div_ceil(f).div_ceil(4) * 4;
     let rh = lines.clamp(360, uh.max(360) as u64) as u32;
     let rw = ((rh as u64 * ow as u64 / oh as u64 + 2) / 4 * 4).min(7680) as u32;
@@ -448,7 +462,7 @@ pub fn tick() {
             }
             if cur == 0 || OUT_TICKS.fetch_add(1, Ordering::Relaxed) >= 20 {
                 UPSCALE_OUT.store(out, Ordering::Relaxed);
-                crate::info!("upscaler: output {uw}x{uh} for the screen, render {rw}x{rh} (Upscaling at {:.2}x)", UPSCALE_FACTOR.load(Ordering::Relaxed) as f32 / 100.0);
+                crate::info!("upscaler: output {uw}x{uh} for the screen, render {rw}x{rh} (Upscaling at {:.2}x)", upscale_factor() as f32 / 100.0);
             }
         }
         // (The title's own size needs no pulse while the port holds none.)

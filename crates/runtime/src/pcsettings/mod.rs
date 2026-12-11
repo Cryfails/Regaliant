@@ -435,8 +435,10 @@ pub fn apply() {
     // Until 2026-11-26 evening only Render Scale set it, by default the title's 1440 lines: at a
     // 1440p or 1080p screen the upscalers only anti-aliased, at a cost (players' "DLSS gives no
     // frames").
-    let factor = UPSCALE_FACTORS.get(get("UpscaleMode").unwrap_or(1) as usize).copied().unwrap_or(150);
+    let mode = get("UpscaleMode").unwrap_or(1).min(UPSCALE_FACTORS.len() as u32 - 1);
+    let factor = UPSCALE_FACTORS[mode as usize];
     crate::dispmode::UPSCALE_FACTOR.store(factor, std::sync::atomic::Ordering::Relaxed);
+    crate::dispmode::UPSCALE_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
     // Frame Generation (`upscale::framegen`): Off or the multiplier (the card's largest at most).
     if crate::gpu::upscale::framegen::enabled() {
         crate::gpu::upscale::framegen::set_player_choice(get("FrameGeneration").unwrap_or(0) + 1);

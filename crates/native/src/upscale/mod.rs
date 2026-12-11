@@ -1,13 +1,14 @@
 //! Native's upscalers (docs/NATIVE-UPSCALERS.md): each vendor's SDK through its C interface, its
 //! library loaded at run time from the upscalers folder once its signature names its vendor
-//! (`lib`). FSR (`fsr`), DLSS through Streamline (`dlss`); XeSS follows. The executor's side (which images, when,
-//! the merge into the title's TAA output) is the runtime's (`native_rt::upscale`); the kernels
-//! of native's own are in `kernels`.
+//! (`lib`). FSR (`fsr`), DLSS through Streamline (`dlss`), XeSS (`xess`). The executor's side
+//! (which images, when, the merge into the title's TAA output) is the runtime's
+//! (`native_rt::upscale`); the kernels of native's own are in `kernels`.
 
 pub mod dlss;
 pub mod fsr;
 pub mod kernels;
 pub mod lib;
+pub mod xess;
 
 use ash::vk;
 

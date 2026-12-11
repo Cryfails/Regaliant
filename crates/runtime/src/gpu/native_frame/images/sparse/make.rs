@@ -218,6 +218,14 @@ pub struct State {
 }
 
 impl State {
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::images) fn assert_cold(&self) {
+        let Self { host, lane, pending, records, next, notes, carry, memo, made, retiring, discarded } = self;
+        assert!(host.is_none() && lane.is_none() && pending.is_none() && carry.is_none() && notes.is_empty());
+        assert_eq!((records.capacity(), memo.capacity(), retiring.capacity(), discarded.capacity()), (0, 0, 0, 0));
+        assert_eq!((*next, *made), (0, 0));
+    }
+
     /// The binder is attached: an image can be made sparse. (A device that offers nothing sparse never reaches the probe: [`check_offer`] names it.)
     pub fn attached(&self) -> bool {
         self.host.is_some()

@@ -39,7 +39,7 @@ fn rgba8_usable(what: &str) -> bool {
 }
 
 fn key_with(store: &NativeImages, base: u64, purpose: Purpose) -> Vec<ViewKey> {
-    store.surfaces[&base].views.keys().filter(|k| k.purpose == purpose).copied().collect()
+    store.active.surfaces[&base].views.keys().filter(|k| k.purpose == purpose).copied().collect()
 }
 
 #[test]
@@ -65,26 +65,26 @@ fn a_storage_view_is_the_identity_mapping_on_one_level() {
         let stored = store.texture(&mut rig.io(&mut sink), &stored_t, true).unwrap_or_else(|e| panic!("storage level {base_level}: {e}"));
         assert_eq!(stored.image, sampled.image, "one image");
         assert_ne!(stored.view, sampled.view, "a storage view is not the sampled view");
-        let key = *store.surfaces[&A].views.iter().find(|(_, v)| **v == stored.view).map(|(k, _)| k).expect("the storage key");
+        let key = *store.active.surfaces[&A].views.iter().find(|(_, v)| **v == stored.view).map(|(k, _)| k).expect("the storage key");
         assert_eq!(key.purpose, Purpose::Storage);
         assert_eq!(key.comps, IDENTITY_RAW, "level {base_level}: identity mapping");
         assert_eq!(key.levels, (base_level, 1), "level {base_level}: one level");
         assert_eq!(key.ty, vk::ImageViewType::TYPE_2D.as_raw());
     }
     // Four views: the sampled one and one storage view for each of the three levels.
-    assert_eq!(store.surfaces[&A].views.len(), 4, "{:?}", views_of(&store, A));
+    assert_eq!(store.active.surfaces[&A].views.len(), 4, "{:?}", views_of(&store, A));
     // Must change nothing: the same T# bound again, sampled or stored, makes no view and gives the same handles.
-    let before = store.surfaces[&A].views.len();
+    let before = store.active.surfaces[&A].views.len();
     for _ in 0..3 {
         next_command(&mut store);
         assert_eq!(store.texture(&mut rig.io(&mut sink), &sampled_t, false).unwrap().view, sampled.view);
-        assert_eq!(store.texture(&mut rig.io(&mut sink), &t_sharp(A, 3, 1, 2, SWAPPED_DST), true).unwrap().view, store.surfaces[&A].views.iter().find(|(k, _)| k.purpose == Purpose::Storage && k.levels == (1, 1)).map(|(_, v)| *v).unwrap());
+        assert_eq!(store.texture(&mut rig.io(&mut sink), &t_sharp(A, 3, 1, 2, SWAPPED_DST), true).unwrap().view, store.active.surfaces[&A].views.iter().find(|(k, _)| k.purpose == Purpose::Storage && k.levels == (1, 1)).map(|(_, v)| *v).unwrap());
     }
-    assert_eq!(store.surfaces[&A].views.len(), before);
+    assert_eq!(store.active.surfaces[&A].views.len(), before);
     // The T#'s selects are still checked: a DST_SEL the decode does not map is refused by name for a store too (no view made).
     let bad = t_sharp(A, 3, 0, 2, 3 | (4 << 3) | (6 << 6) | (7 << 9));
     assert_eq!(store.texture(&mut rig.io(&mut sink), &bad, true), Err(crate::gpu::native_frame::images::name::TEXTURE_DST_SEL));
-    assert_eq!(store.surfaces[&A].views.len(), before);
+    assert_eq!(store.active.surfaces[&A].views.len(), before);
     rig.flush(&mut store);
 }
 
@@ -139,7 +139,7 @@ fn every_t_sharp_form_has_its_sampled_and_its_storage_view_type() {
             assert_eq!(store.texture(&mut rig.io(&mut sink), &words, false).unwrap().view, sampled.view, "{form}");
             assert_eq!(store.texture(&mut rig.io(&mut sink), &words, true).unwrap().view, stored.view, "{form}");
         }
-        assert_eq!(store.surfaces[&A].views.len(), 2, "{form}: a second bind of the same T# makes no new view");
+        assert_eq!(store.active.surfaces[&A].views.len(), 2, "{form}: a second bind of the same T# makes no new view");
         rig.flush(&mut store);
     }
 }
@@ -163,7 +163,7 @@ fn a_stored_cube_is_a_2d_array_view_of_its_faces() {
             return;
         }
     };
-    let e = &store.surfaces[&A];
+    let e = &store.active.surfaces[&A];
     assert_eq!((e.layers, e.cube_ok), (6, true), "six faces, cube compatible");
     let key = *e.views.iter().find(|(_, v)| **v == stored.view).map(|(k, _)| k).expect("the storage key");
     assert_eq!((key.purpose, key.ty, key.layers, key.levels), (Purpose::Storage, vk::ImageViewType::TYPE_2D_ARRAY.as_raw(), (0, 6), (0, 1)));
@@ -171,12 +171,12 @@ fn a_stored_cube_is_a_2d_array_view_of_its_faces() {
     let read = store.texture(&mut rig.io(&mut sink), &cube, false).unwrap_or_else(|e| panic!("cube read: {e}"));
     assert_eq!(read.image, stored.image);
     assert_ne!(read.view, stored.view);
-    let rk = *store.surfaces[&A].views.iter().find(|(_, v)| **v == read.view).map(|(k, _)| k).expect("the sampled key");
+    let rk = *store.active.surfaces[&A].views.iter().find(|(_, v)| **v == read.view).map(|(k, _)| k).expect("the sampled key");
     assert_eq!((rk.purpose, rk.ty, rk.layers), (Purpose::Sampled, vk::ImageViewType::CUBE_ARRAY.as_raw(), (0, 6)));
-    assert_eq!(store.surfaces[&A].views.len(), 2);
+    assert_eq!(store.active.surfaces[&A].views.len(), 2);
     // The store form is made once.
     assert_eq!(store.texture(&mut rig.io(&mut sink), &cube, true).unwrap().view, stored.view);
-    assert_eq!(store.surfaces[&A].views.len(), 2);
+    assert_eq!(store.active.surfaces[&A].views.len(), 2);
     rig.flush(&mut store);
 }
 
@@ -199,23 +199,23 @@ fn a_target_reuses_a_texture_entry_of_the_same_family() {
     let mut words = form_words(A, 9, 0, IDENTITY_DST);
     words[3] = (words[3] & !(0x1f << 20)) | (27 << 20);
     let texture = store.texture(&mut rig.io(&mut sink), &words, false).unwrap_or_else(|e| panic!("texture: {e}"));
-    assert_eq!(store.surfaces[&A].made, Made::Texture);
-    let (graves, staged) = (store.graveyard.len(), store.staging.len());
+    assert_eq!(store.active.surfaces[&A].made, Made::Texture);
+    let (graves, staged) = (store.retirement.graveyard.len(), store.transfers.staging.len());
     next_command(&mut store);
     // The same memory bound as a colour target of that family: the same image (found, not made again), no upload, nothing buried; its
     // attachment view is a new view of the image, the texture's view stays.
     let spec = colour_target(A, 1, 0, 1);
     let target = store.target(&mut rig.io(&mut sink), spec, Made::Color, None, None).unwrap_or_else(|e| panic!("target over the texture: {e}"));
     assert_eq!(target.image, texture.image, "the texture's image is the target's");
-    assert_eq!((store.surfaces.len(), store.graveyard.len(), store.staging.len()), (1, graves, staged));
+    assert_eq!((store.active.surfaces.len(), store.retirement.graveyard.len(), store.transfers.staging.len()), (1, graves, staged));
     assert_ne!(target.view, texture.view);
     assert_eq!(key_with(&store, A, Purpose::Color).len(), 1);
-    assert_eq!(store.surfaces[&A].views.len(), 2);
+    assert_eq!(store.active.surfaces[&A].views.len(), 2);
     // Once: the target bound again, and the texture read again, find the same image and views.
     next_command(&mut store);
     assert_eq!(store.target(&mut rig.io(&mut sink), spec, Made::Color, None, None).unwrap(), target);
     assert_eq!(store.texture(&mut rig.io(&mut sink), &words, false).unwrap().view, texture.view);
-    assert_eq!((store.surfaces.len(), store.surfaces[&A].views.len(), store.graveyard.len()), (1, 2, graves));
+    assert_eq!((store.active.surfaces.len(), store.active.surfaces[&A].views.len(), store.retirement.graveyard.len()), (1, 2, graves));
     // A target of another family over the texture (another size) is not the same image: it is not found by the reuse rule (the entry is
     // parked or refused, never silently the texture's image).
     next_command(&mut store);
@@ -243,11 +243,11 @@ fn a_made_textures_staging_copy_is_recorded_before_a_read_of_it() {
     let (tiled, mips) = tiled_slice(layout, 0);
     let at = (A - ARENA) as usize;
     rig.arena.bytes[at..at + tiled.len()].copy_from_slice(&tiled);
-    assert!(store.staging.is_empty());
+    assert!(store.transfers.staging.is_empty());
     let made = store.texture(&mut rig.io(&mut sink), &words, false).unwrap_or_else(|e| panic!("texture: {e}"));
     // The upload's staging buffer is held until the frame's fence (the copy is in the recorded stream, not done by the CPU).
-    assert!(!store.staging.is_empty(), "the made texture recorded a copy from a staging buffer");
-    let staged = store.staging.len();
+    assert!(!store.transfers.staging.is_empty(), "the made texture recorded a copy from a staging buffer");
+    let staged = store.transfers.staging.len();
     // The first command recorded after the texture's creation is the read: a copy of the image to a buffer, submitted with the stream.
     // It sees the texture's bytes only if the staging copy was recorded before it (no other write to the image exists).
     let got = rig.rec.read_image_regions(made.image, made.image_aspect, vk::ImageAspectFlags::COLOR, &[(0, 0, 64, 64, 0)], 64 * 64 * 4).expect("read back");
@@ -255,9 +255,9 @@ fn a_made_textures_staging_copy_is_recorded_before_a_read_of_it() {
     // Must change nothing: the T# bound again records no second copy and makes no second staging buffer.
     next_command(&mut store);
     assert_eq!(store.texture(&mut rig.io(&mut sink), &words, false).unwrap(), made);
-    assert_eq!(store.staging.len(), staged);
+    assert_eq!(store.transfers.staging.len(), staged);
     rig.flush(&mut store);
-    assert!(store.staging.is_empty(), "the staging buffers are freed after the submit");
+    assert!(store.transfers.staging.is_empty(), "the staging buffers are freed after the submit");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -279,7 +279,7 @@ fn retire_leaves_no_view_bindless_slot_or_stencil_link() {
     let a_sampled = store.texture(&mut rig.io(&mut sink), &words_a, false).unwrap();
     let a_storage = store.texture(&mut rig.io(&mut sink), &words_a, true).unwrap();
     let b_sampled = store.texture(&mut rig.io(&mut sink), &t_sharp(B, 1, 0, 0, IDENTITY_DST), false).unwrap();
-    assert_eq!((store.surfaces[&A].views.len(), store.surfaces[&B].views.len()), (2, 1));
+    assert_eq!((store.active.surfaces[&A].views.len(), store.active.surfaces[&B].views.len()), (2, 1));
     let depth_format = vk::Format::D32_SFLOAT_S8_UINT;
     let c = gvk::ctx();
     let need = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE;
@@ -289,7 +289,7 @@ fn retire_leaves_no_view_bindless_slot_or_stencil_link() {
         let spec = TargetSpec { stencil: true, stencil_base: plane, stencil_sw_mode: 5, ..depth_target(C, depth_format) };
         let stencil = stencil_bytes(&spec, spec.stencil_sw_mode << 4, plane).expect("stencil extent");
         match store.target(&mut rig.io(&mut sink), spec, Made::Depth, None, Some(stencil)) {
-            Ok(_) => stencil_made = store.stencil_of.get(&plane) == Some(&C),
+            Ok(_) => stencil_made = store.depth_bindings.stencil_of.get(&plane) == Some(&C),
             // The device offers the format, so the bind is the engine's to make: a refusal here is a failure, not a skip.
             Err(e) => panic!("{what}: the stencil target was not made: {e}"),
         }
@@ -314,21 +314,21 @@ fn retire_leaves_no_view_bindless_slot_or_stencil_link() {
             Err(e) => eprintln!("{what}: no bindless table ({e}); its slots are not tested"),
         }
     }
-    let old_a = store.surfaces[&A].image;
-    let graves = store.graveyard.len();
-    let link_before = store.stencil_of.clone();
+    let old_a = store.active.surfaces[&A].image;
+    let graves = store.retirement.graveyard.len();
+    let link_before = store.depth_bindings.stencil_of.clone();
     // Retire of a base nothing holds: nothing changes.
     store.retire(ARENA + 0x30_0000);
-    assert_eq!((store.surfaces.len(), store.graveyard.len(), store.stencil_of.clone()), (store.surfaces.len(), graves, link_before.clone()));
+    assert_eq!((store.active.surfaces.len(), store.retirement.graveyard.len(), store.depth_bindings.stencil_of.clone()), (store.active.surfaces.len(), graves, link_before.clone()));
     // Retire of B (no stencil link of its own): the other links stay.
     store.retire(B);
-    assert!(!store.surfaces.contains_key(&B));
-    assert_eq!(store.stencil_of, link_before, "a retired image without a link leaves the others");
+    assert!(!store.active.surfaces.contains_key(&B));
+    assert_eq!(store.depth_bindings.stencil_of, link_before, "a retired image without a link leaves the others");
     // Retire of A: no surface, its views are in the graveyard's entry, its slots are gone from the table, B's retired earlier too.
     store.retire(A);
-    assert!(!store.surfaces.contains_key(&A));
-    assert_eq!(store.graveyard.len(), graves + 2, "both images are kept for the recorder");
-    let buried = store.graveyard.iter().find(|e| e.image == old_a).expect("A's entry is buried");
+    assert!(!store.active.surfaces.contains_key(&A));
+    assert_eq!(store.retirement.graveyard.len(), graves + 2, "both images are kept for the recorder");
+    let buried = store.retirement.graveyard.iter().find(|e| e.image == old_a).expect("A's entry is buried");
     assert_eq!(buried.views.len(), 2);
     if slots {
         let table = bindless::table().expect("the table");
@@ -338,13 +338,13 @@ fn retire_leaves_no_view_bindless_slot_or_stencil_link() {
     let again = store.texture(&mut rig.io(&mut sink), &words_a, false).unwrap();
     assert_ne!(again.image, old_a);
     assert_ne!(again.view, a_sampled.view);
-    assert_eq!(store.surfaces[&A].views.len(), 1);
+    assert_eq!(store.active.surfaces[&A].views.len(), 1);
     // Retire of the depth image: its stencil link goes, and no link names it.
     if stencil_made {
-        assert_eq!(store.stencil_of.get(&plane), Some(&C));
+        assert_eq!(store.depth_bindings.stencil_of.get(&plane), Some(&C));
         store.retire(C);
-        assert!(!store.surfaces.contains_key(&C));
-        assert!(store.stencil_of.values().all(|d| *d != C) && !store.stencil_of.contains_key(&plane), "{:?}", store.stencil_of);
+        assert!(!store.active.surfaces.contains_key(&C));
+        assert!(store.depth_bindings.stencil_of.values().all(|d| *d != C) && !store.depth_bindings.stencil_of.contains_key(&plane), "{:?}", store.depth_bindings.stencil_of);
     }
     rig.flush(&mut store);
 }
@@ -367,12 +367,12 @@ fn the_sampler_memo_makes_one_vksampler_per_distinct_state() {
     let plain: [u32; 4] = [0, 2048 << 12, (2 << 26) | (1 << 22) | (1 << 20), 0];
     let one = store.sampler_cmp(&plain, false).unwrap_or_else(|e| panic!("sampler: {e}"));
     assert_ne!(one, vk::Sampler::null());
-    assert_eq!((store.samplers.len(), store.sampler_states.len()), (1, 1));
+    assert_eq!((store.sampler_cache.samplers.len(), store.sampler_cache.sampler_states.len()), (1, 1));
     // The same words used again, many times: the same object, no new entry (must change nothing).
     for _ in 0..5 {
         assert_eq!(store.sampler_cmp(&plain, false).unwrap(), one);
     }
-    assert_eq!((store.samplers.len(), store.sampler_states.len()), (1, 1));
+    assert_eq!((store.sampler_cache.samplers.len(), store.sampler_cache.sampler_states.len()), (1, 1));
     // Another state each: the compare flag, the address mode, the border colour, the max LOD.
     let variants: [([u32; 4], bool); 4] = [(plain, true), ([1, plain[1], plain[2], 0], false), ([0, plain[1], plain[2], 1 << 30], false), ([0, 1024 << 12, plain[2], 0], false)];
     let mut handles = vec![one];
@@ -382,7 +382,7 @@ fn the_sampler_memo_makes_one_vksampler_per_distinct_state() {
         assert_eq!(store.sampler_cmp(&words, compare).unwrap(), s);
         handles.push(s);
     }
-    assert_eq!((store.samplers.len(), store.sampler_states.len()), (5, 5));
+    assert_eq!((store.sampler_cache.samplers.len(), store.sampler_cache.sampler_states.len()), (5, 5));
     // Another word set that decodes to one of the states (a bit the decode does not read, and the device accepts) is a memo entry of its own
     // that shares the object: one VkSampler per decoded state, not per word set.
     let caps = device_caps();
@@ -399,18 +399,18 @@ fn the_sampler_memo_makes_one_vksampler_per_distinct_state() {
     }
     match twin {
         Some(words) => {
-            let before = store.sampler_states.len();
+            let before = store.sampler_cache.sampler_states.len();
             assert_eq!(store.sampler_cmp(&words, false).unwrap(), one, "a word set of the same decoded state");
-            assert_eq!(store.sampler_states.len(), before, "no new object");
-            assert_eq!(store.samplers.len(), 6, "its own memo entry");
+            assert_eq!(store.sampler_cache.sampler_states.len(), before, "no new object");
+            assert_eq!(store.sampler_cache.samplers.len(), 6, "its own memo entry");
         }
         None => eprintln!("{what}: no unread S# bit gives a word set of the same state on this device; the shared object is not tested"),
     }
     // An S# the decode refuses (the unnormalized-coordinates bit, S# word 0 bit 15) makes no object and no entry.
-    let (memo, states) = (store.samplers.len(), store.sampler_states.len());
+    let (memo, states) = (store.sampler_cache.samplers.len(), store.sampler_cache.sampler_states.len());
     let bad = [plain[0] | (1 << 15), plain[1], plain[2], plain[3]];
     assert_eq!(store.sampler_cmp(&bad, false), Err(crate::gpu::native_pass::rres_sampler::refusal_name(rres_sampler::decode_for(bad, false, caps, rres_sampler::SampleUses::default()).unwrap_err())));
-    assert_eq!((store.samplers.len(), store.sampler_states.len()), (memo, states));
+    assert_eq!((store.sampler_cache.samplers.len(), store.sampler_cache.sampler_states.len()), (memo, states));
     // The cap: the count of objects made is what the cap reads, and the device's own limit is far above it.
     assert!(u64::from(gvk::ctx().limits.max_sampler_allocation_count) > states as u64);
 }
@@ -429,11 +429,11 @@ fn the_sampler_memo_keeps_the_non_volume_proof_apart() {
     let none = rres_sampler::SampleUses::default();
     // No refusal without the proof: the xy filters on every axis; one memo entry for each use, one Vulkan sampler for both.
     let made = store.sampler_inner(&words, false, none).unwrap_or_else(|e| panic!("sampler: {e}"));
-    assert_eq!(store.samplers.len(), 1);
+    assert_eq!(store.sampler_cache.samplers.len(), 1);
     assert_eq!(store.sampler_inner(&words, false, proof).unwrap(), made);
-    assert_eq!((store.samplers.len(), store.sampler_states.len()), (2, 1));
+    assert_eq!((store.sampler_cache.samplers.len(), store.sampler_cache.sampler_states.len()), (2, 1));
     assert_eq!(store.sampler_inner(&words, false, proof).unwrap(), made);
-    assert_eq!(store.samplers.len(), 2);
+    assert_eq!(store.sampler_cache.samplers.len(), 2);
     // The secondary LOD bias: no perf_mod known refuses by name; a perf_mod makes the sampler, another perf_mod another one (its LOD bias differs).
     let sec: [u32; 4] = [0, 2048 << 12, (2 << 26) | (1 << 22) | (1 << 20) | (16 << 14), 0];
     let k = |k: u8| rres_sampler::SampleUses { perf_mod: Some(k), ..Default::default() };
@@ -454,11 +454,11 @@ fn the_sampler_memo_keeps_the_non_volume_proof_apart() {
     let set = [plain[0] | (1 << 20), plain[1], plain[2], plain[3]];
     let degamma = rres_sampler::SampleUses { degamma_view: true, ..Default::default() };
     assert_eq!(store.sampler_inner(&set, false, none), Err("rres_sampler_bits_unmapped:force_degamma"));
-    let (memo, states) = (store.samplers.len(), store.sampler_states.len());
+    let (memo, states) = (store.sampler_cache.samplers.len(), store.sampler_cache.sampler_states.len());
     assert_eq!(store.sampler_inner(&set, false, degamma).unwrap(), a);
-    assert_eq!((store.samplers.len(), store.sampler_states.len()), (memo + 1, states));
+    assert_eq!((store.sampler_cache.samplers.len(), store.sampler_cache.sampler_states.len()), (memo + 1, states));
     assert_eq!(store.sampler_inner(&plain, false, degamma).unwrap(), a);
-    assert_eq!(store.sampler_states.len(), states);
+    assert_eq!(store.sampler_cache.sampler_states.len(), states);
 }
 
 /// `force_degamma` on a real image (S# word 0 bit 20, RDNA2 ISA Table 46: "force format to srgb if data_format allows"). Vulkan spec,
@@ -482,14 +482,14 @@ fn a_force_degamma_use_reads_the_image_through_its_srgb_twin() {
     let degamma = ImageUses { degamma: true, ..sample };
     let usage = NativeImages::<NoDiag>::usage_of(vk::Format::R8G8B8A8_UNORM, false);
     if store.srgb_pair_for(vk::Format::R8G8B8A8_UNORM, usage, false, false, (256, 256, 1, 1)).is_none() {
-        eprintln!("{what} skipped: the device makes no RGBA8 image viewable as its sRGB twin ({:?})", store.srgb_limits);
+        eprintln!("{what} skipped: the device makes no RGBA8 image viewable as its sRGB twin ({:?})", store.srgb_views.srgb_limits);
         return;
     }
     // A plain use makes a plain image: no flag, no list, nothing remembered (the must-change-nothing case: no force-degamma sampler reads it).
     let plain = store.texture_used(&mut rig.io(&mut sink), &t, false, sample).unwrap_or_else(|e| panic!("plain: {e}"));
-    assert_eq!(store.surfaces[&A].srgb_pair, None);
-    assert!(store.srgb_family.is_empty());
-    assert_eq!(store.surfaces[&A].format, vk::Format::R8G8B8A8_UNORM);
+    assert_eq!(store.active.surfaces[&A].srgb_pair, None);
+    assert!(store.srgb_views.srgb_family.is_empty());
+    assert_eq!(store.active.surfaces[&A].format, vk::Format::R8G8B8A8_UNORM);
     let formats = |store: &NativeImages| {
         let mut f: Vec<(i32, Purpose)> = views_of(store, A).iter().map(|k| (k.format, k.purpose)).collect();
         f.sort_by_key(|k| k.0);
@@ -500,16 +500,16 @@ fn a_force_degamma_use_reads_the_image_through_its_srgb_twin() {
         next_command(&mut store);
         assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, false, sample).unwrap().view, plain.view);
     }
-    assert_eq!((store.srgb_remade, store.surfaces[&A].image), (0, plain.image), "plain uses change nothing");
+    assert_eq!((store.srgb_views.srgb_remade, store.active.surfaces[&A].image), (0, plain.image), "plain uses change nothing");
     // The first force-degamma use: the image is made again viewable as the twin (one new image, copied over), the old one retired; the use
     // gets the sRGB view of the new image, a view of its own, the image's own format kept in the surface.
     next_command(&mut store);
     let srgb = store.texture_used(&mut rig.io(&mut sink), &t, false, degamma).unwrap_or_else(|e| panic!("degamma: {e}"));
-    assert_eq!(store.srgb_remade, 1);
+    assert_eq!(store.srgb_views.srgb_remade, 1);
     assert_ne!(srgb.image, plain.image, "a new image");
-    assert_eq!(srgb.image, store.surfaces[&A].image);
-    assert_eq!(store.surfaces[&A].srgb_pair, Some(vk::Format::R8G8B8A8_SRGB));
-    assert!(store.srgb_family.contains(&A));
+    assert_eq!(srgb.image, store.active.surfaces[&A].image);
+    assert_eq!(store.active.surfaces[&A].srgb_pair, Some(vk::Format::R8G8B8A8_SRGB));
+    assert!(store.srgb_views.srgb_family.contains(&A));
     assert_eq!(srgb.format, vk::Format::R8G8B8A8_UNORM);
     assert_eq!(formats(&store), vec![(vk::Format::R8G8B8A8_UNORM.as_raw(), Purpose::Sampled), (vk::Format::R8G8B8A8_SRGB.as_raw(), Purpose::Sampled)]);
     // The representative surface of the base points at the new image (the display read back uses it, never the retired one).
@@ -517,12 +517,12 @@ fn a_force_degamma_use_reads_the_image_through_its_srgb_twin() {
     // A second use does not make it again; the view is made once.
     next_command(&mut store);
     assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, false, degamma).unwrap().view, srgb.view);
-    assert_eq!(store.srgb_remade, 1);
+    assert_eq!(store.srgb_views.srgb_remade, 1);
     // The plain use after it reads the new image through its UNORM view (made again on it).
     let again = store.texture_used(&mut rig.io(&mut sink), &t, false, sample).unwrap();
     assert_eq!((again.image, again.format), (srgb.image, vk::Format::R8G8B8A8_UNORM));
     assert_ne!(again.view, srgb.view);
-    assert_eq!(store.surfaces[&A].views.len(), 2);
+    assert_eq!(store.active.surfaces[&A].views.len(), 2);
     // A use that is also read another way, or a store through the view: one view cannot be both.
     assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, false, ImageUses { no_degamma: true, ..degamma }), Err(name::TEXTURE_DEGAMMA_MIXED));
     assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, true, degamma), Err(name::TEXTURE_DEGAMMA_MIXED));
@@ -531,30 +531,30 @@ fn a_force_degamma_use_reads_the_image_through_its_srgb_twin() {
     store.retire(A);
     next_command(&mut store);
     let third = store.texture_used(&mut rig.io(&mut sink), &t, false, sample).unwrap_or_else(|e| panic!("after retire: {e}"));
-    assert_eq!(store.surfaces[&A].srgb_pair, Some(vk::Format::R8G8B8A8_SRGB));
+    assert_eq!(store.active.surfaces[&A].srgb_pair, Some(vk::Format::R8G8B8A8_SRGB));
     assert_ne!(third.image, srgb.image);
     assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, false, degamma).map(|s| s.image), Ok(third.image));
-    assert_eq!(store.srgb_remade, 1);
+    assert_eq!(store.srgb_views.srgb_remade, 1);
     // A guest that gave the memory back takes the flag with it.
-    if let Some(range) = store.surfaces[&A].range {
+    if let Some(range) = store.active.surfaces[&A].range {
         store.retire_gone(&[(range.0, range.0 + range.1)]);
-        assert!(!store.srgb_family.contains(&A));
+        assert!(!store.srgb_views.srgb_family.contains(&A));
     }
     // A format with no sRGB twin (RGBA16F, T# format 71): refused by name before any image is made.
     let mut float = t_sharp(B, 1, 0, 0, IDENTITY_DST);
     float[1] = (float[1] & !(0x1ff << 20)) | (71 << 20);
     assert_eq!(store.texture_used(&mut rig.io(&mut sink), &float, false, degamma), Err(name::TEXTURE_DEGAMMA_NO_PAIR));
-    assert!(!store.surfaces.contains_key(&B));
-    assert!(!store.srgb_family.contains(&B));
+    assert!(!store.active.surfaces.contains_key(&B));
+    assert!(!store.srgb_views.srgb_family.contains(&B));
     // A device without image format lists makes the image as before (no flag, no pair): the force-degamma use is refused by its name and
     // makes nothing again; the plain use of the same image is exactly what it was.
     let _none = crate::mem::test_state::device_report::set_image_format_list(false);
     let t2 = t_sharp(C, 1, 0, 0, IDENTITY_DST);
     let p2 = store.texture_used(&mut rig.io(&mut sink), &t2, false, sample).unwrap_or_else(|e| panic!("plain, no lists: {e}"));
-    assert_eq!(store.surfaces[&C].srgb_pair, None);
+    assert_eq!(store.active.surfaces[&C].srgb_pair, None);
     assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t2, false, degamma), Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT));
-    assert_eq!((store.srgb_remade, store.surfaces[&C].image), (1, p2.image));
+    assert_eq!((store.srgb_views.srgb_remade, store.active.surfaces[&C].image), (1, p2.image));
     assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t2, false, sample).unwrap().view, p2.view);
-    assert_eq!(store.surfaces[&C].views.len(), 1);
+    assert_eq!(store.active.surfaces[&C].views.len(), 1);
     rig.flush(&mut store);
 }

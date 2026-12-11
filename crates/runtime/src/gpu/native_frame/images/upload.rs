@@ -1,5 +1,5 @@
-use super::sparse::units::LevelMask;
-use super::*;
+use crate::gpu::native_frame::images::sparse::units::LevelMask;
+use crate::gpu::native_frame::images::*;
 
 /// One buffer to image copy of an upload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,7 +15,7 @@ pub struct Region {
 }
 
 /// Alignment of each copy's start in the staging buffer (a multiple of every texel and block size, and of 4).
-pub(super) const STAGE_ALIGN: usize = 16;
+pub(in crate::gpu::native_frame::images) const STAGE_ALIGN: usize = 16;
 
 /// Detiles array slice `layer` of the resource (`slice` holds its whole mip chain, tiled) into `staging` at its
 /// end: one packed region per mip, in mip order.
@@ -41,7 +41,7 @@ pub fn detile_slice_levels(layout: &NativeLayout, slice: &[u8], layer: u32, mips
 pub fn detile_slice_msaa(ms: &detile::MsaaLayout, slice: &[u8], layer: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
     let (w, h, frags) = (ms.width as usize, ms.height as usize, ms.frags as usize);
     let plane = (w * h) << ms.elem_log2;
-    let stride = super::msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2) as usize;
+    let stride = crate::gpu::native_frame::images::msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2) as usize;
     let at = staging.len().next_multiple_of(STAGE_ALIGN);
     staging.resize(at + stride * frags, 0);
     let mut tight = vec![0u8; plane * frags];
@@ -70,7 +70,7 @@ pub fn compressed_hole_mips(width: u32, height: u32, mips: impl IntoIterator<Ite
 }
 
 /// The save hole kind a GPU-written texture's base carries; the save tool reads such an image back when it can (`gimg-<i>.bin`).
-pub(super) const GPU_IMAGE_HOLE: &str = "gpu_image_contents";
+pub(in crate::gpu::native_frame::images) const GPU_IMAGE_HOLE: &str = "gpu_image_contents";
 
 /// Whether the saved texels are the contents of a native image of this spec: native's own format, size and layer count, the
 /// texel size that format has, and levels that reach `last_level` (the last level the view reads). Nothing is converted.
@@ -111,7 +111,7 @@ pub fn upload_saved_layers_in(t: &SavedTexels, mips: std::ops::RangeInclusive<u3
                 continue;
             }
             let Some((off, w, h)) = t.region(mip, layer) else { continue };
-            let depth = super::savefmt::level_extent3(t.width, t.height, mip, t.depth).2;
+            let depth = crate::gpu::native_frame::images::savefmt::level_extent3(t.width, t.height, mip, t.depth).2;
             // (A block-compressed record's level is `ceil(w/4) x ceil(h/4)` blocks of the format's own size: `level_len`; its region
             // extent is the level's size in texels, which at the edge of the subresource need not be a whole number of blocks.)
             let Some(bytes) = t.level_len(mip).map(|n| n as usize) else { continue };
@@ -141,7 +141,7 @@ pub fn saved_block_fits(t: &SavedTexels, format: vk::Format, width: u32, height:
         && t.texel_bytes() == Some(bb)
         && (0..=last_level).all(|m| {
             let (w, h) = ((width >> m).max(1), (height >> m).max(1));
-            super::savefmt::level_extent(t.width, t.height, m) == (w.div_ceil(4), h.div_ceil(4))
+            crate::gpu::native_frame::images::savefmt::level_extent(t.width, t.height, m) == (w.div_ceil(4), h.div_ceil(4))
         })
 }
 
@@ -174,7 +174,7 @@ pub fn upload_saved_blocks_in(t: &SavedTexels, width: u32, height: u32, mips: st
 /// when it has DCC (`color_dcc`; its DCC bytes are never decoded: the native image is plain and holds the saved values)
 /// and the save names `gpu_image_contents` or `target_contents` at its base.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn saved_whole<'a>(arena: &'a dyn Arena, made: Made, color_dcc: bool, base: u64, format: vk::Format, width: u32, height: u32, layers: u32, depth: u32, levels: u32) -> Option<&'a SavedTexels> {
+pub(in crate::gpu::native_frame::images) fn saved_whole<'a>(arena: &'a dyn Arena, made: Made, color_dcc: bool, base: u64, format: vk::Format, width: u32, height: u32, layers: u32, depth: u32, levels: u32) -> Option<&'a SavedTexels> {
     let kind_ok = match (made, arena.save_hole_at(base)) {
         (Made::Texture, k) => saved_kind_ok(k, &["target_contents"]),
         (Made::Color, k) => color_dcc && saved_kind_ok(k, &["target_contents"]),
@@ -194,7 +194,7 @@ pub(super) fn saved_whole<'a>(arena: &'a dyn Arena, made: Made, color_dcc: bool,
 /// lists them in the order its walk met them, and either one names the one image the old core's record is of, so a texture takes
 /// `target_contents` as well and the first listed does not decide. Any other kind is a real hole in
 /// the bytes (`texture_unmapped`, `cpu_rewrote_between_reads`, ...) and the texels are not taken over it.
-pub(super) fn saved_kind_ok(kind: Option<&str>, also: &[&str]) -> bool {
+pub(in crate::gpu::native_frame::images) fn saved_kind_ok(kind: Option<&str>, also: &[&str]) -> bool {
     kind.is_none_or(|k| k == GPU_IMAGE_HOLE || also.contains(&k))
 }
 
@@ -204,13 +204,13 @@ pub(super) fn saved_kind_ok(kind: Option<&str>, also: &[&str]) -> bool {
 /// frame-start contents are the GPU image's, which the save holds as texels (`gpu_image`) or names as the hole it lists
 /// (`hole_name_of_save_kind`, `read_before_write`). `texture_dcc` names bytes of memory that are the game's own and carry DCC
 /// compression that native does not decode; it is not a second name for the same missing GPU contents.
-pub(super) fn gpu_produced(kind: Option<&str>) -> bool {
+pub(in crate::gpu::native_frame::images) fn gpu_produced(kind: Option<&str>) -> bool {
     matches!(kind, Some(GPU_IMAGE_HOLE | "target_contents"))
 }
 
 /// The save hole kinds at a depth target's base that name its frame-start depth as GPU contents the save could not hold
 /// (`save.rs`: `target_depth` for the bound depth target, `gpu_image_contents` for the image the old core holds there).
-pub(super) fn depth_hole_kind(kind: Option<&str>) -> bool {
+pub(in crate::gpu::native_frame::images) fn depth_hole_kind(kind: Option<&str>) -> bool {
     matches!(kind, Some(GPU_IMAGE_HOLE | "target_depth"))
 }
 
@@ -234,21 +234,21 @@ pub fn saved_depth_fits(t: &SavedTexels, format: vk::Format, width: u32, height:
 /// (`saved_texels_fit`: nothing converted, no hole named); else, and for every other texture, what the save proves read
 /// from the arena and detiled (`upload_layers`), the holes named, and for saved texels that are not this spec also
 /// `gpu_image_saved_spec_differs`. Returns the layers uploaded.
-pub(super) fn first_upload(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
+pub(in crate::gpu::native_frame::images) fn first_upload(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
     first_upload_range(p, layout, arena, names, staging, regions).0
 }
 
 /// [`first_upload`] and the level range the saved texels filled: every level of the image when the saved image holds all
 /// its levels (the saved image is the whole chain), else the view's levels. None when nothing was taken from the save's
 /// texels.
-pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
+pub(in crate::gpu::native_frame::images) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
     first_upload_range_masked(p, layout, arena, None, names, staging, regions)
 }
 
 /// [`first_upload_range`] for a sparse image (`mask` Some): a layer or level that holds no memory is not read, detiled or staged and names nothing (a
 /// read of it gives the device's value for a non-resident region, `residencyNonResidentStrict`); such a layer counts as done (no hole pattern is
 /// written under it). With no mask exactly [`first_upload_range`]. Cost: one mask lookup per (layer, level) of the upload.
-pub(super) fn first_upload_range_masked(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, mask: Option<&LevelMask>, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
+pub(in crate::gpu::native_frame::images) fn first_upload_range_masked(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, mask: Option<&LevelMask>, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
     let kind = arena.save_hole_at(p.base);
     let uint_route = arena.uint_block_route();
     let color = vkformat::image_aspects(p.format) == vk::ImageAspectFlags::COLOR;
@@ -306,7 +306,7 @@ pub(super) fn first_upload_range_masked(p: &Plan, layout: &NativeLayout, arena: 
 
 /// A depth upload uses the chosen packed record, or the actual arena bytes.
 /// A saved record can replace the arena only when every attempted range is a gap.
-pub(super) fn first_depth_upload<'a>(
+pub(in crate::gpu::native_frame::images) fn first_depth_upload<'a>(
     p: &Plan, layout: &NativeLayout, arena: &'a dyn Arena, mask: Option<&LevelMask>, picked: &mut Option<depth_layout::SavedPlane<'a>>,
     priority_checked: bool, caps: TransferCaps, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>,
 ) -> Result<(BTreeSet<u32>, Option<(u32, u32)>), &'static str> {
@@ -358,7 +358,7 @@ fn depth_twin_fits(p: &Plan, t: &SavedTexels, last: u32) -> bool {
 /// image holds all the levels the plan has, every level is uploaded, so no view of this image reads a level nothing filled, else
 /// the view's levels. Returns the layers uploaded and the level range, None when the record is not this plan's spec.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, uint_route: bool, mask: Option<&LevelMask>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
+pub(in crate::gpu::native_frame::images) fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, uint_route: bool, mask: Option<&LevelMask>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
     // A depth image takes level 0 of every layer of the saved depth plane (it has one level).
     if p.made == Made::Depth {
         if !saved_depth_fits(t, p.format, p.width, p.height, p.layers) {
@@ -407,12 +407,12 @@ pub fn upload_layers(base: u64, layers: u32, layout: &NativeLayout, view: Option
 /// missing layer can be copied (a 2D surface of one level, mapped, with no save hole in it). A block-compressed surface is copied too:
 /// its layout counts blocks (`pitch` blocks a row), the copy's row length is in texels (`pitch * 4`: "bufferRowLength must be a multiple of
 /// the compressed texel block width"), and `bufferOffset` is a multiple of the block size (`texel` here is the block's bytes).
-pub(super) fn linear_device_copies(arena: &dyn Arena, p: &Plan, layout: &NativeLayout, done: &BTreeSet<u32>) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
+pub(in crate::gpu::native_frame::images) fn linear_device_copies(arena: &dyn Arena, p: &Plan, layout: &NativeLayout, done: &BTreeSet<u32>) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
     linear_copies(arena, p.base, p.layers, p.format, p.depth > 1 || p.made == Made::Depth, layout, done)
 }
 
 /// [`linear_device_copies`] on the plan's facts: `not_2d_colour` for a volume or a depth image.
-pub(super) fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: vk::Format, not_2d_colour: bool, layout: &NativeLayout, done: &BTreeSet<u32>) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
+pub(in crate::gpu::native_frame::images) fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: vk::Format, not_2d_colour: bool, layout: &NativeLayout, done: &BTreeSet<u32>) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
     // A repacked layout (10_10_10_2) is not a copy of the guest's rows: the texels are rotated on the way in (`image_repack_device_unmapped`).
     if !layout.linear || layout.mips.len() != 1 || layout.thick.is_some() || layout.repack || not_2d_colour {
         return None;
@@ -452,18 +452,18 @@ pub(super) fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: v
 /// One layer of an image over GPU-written memory, ready for the device detiler: its source in the arena and, for each mip of the view,
 /// the region to copy and the kernel's words.
 #[derive(Debug)]
-pub(super) struct DeviceLayer {
-    pub(super) layer: u32,
-    pub(super) src: BufRef,
+pub(in crate::gpu::native_frame::images) struct DeviceLayer {
+    pub(in crate::gpu::native_frame::images) layer: u32,
+    pub(in crate::gpu::native_frame::images) src: BufRef,
     /// The first byte of the layer the kernel may read (the view's interval; the layer's byte 0 is `lo` before `src.offset`).
-    pub(super) lo: u64,
-    pub(super) mips: Vec<(Region, [u32; 28])>,
+    pub(in crate::gpu::native_frame::images) lo: u64,
+    pub(in crate::gpu::native_frame::images) mips: Vec<(Region, [u32; 28])>,
 }
 
 /// The plan of [`DeviceLayer`] for `layer`, or the name of the reason the device rule cannot serve it: the layer's bytes (the view's
 /// interval, as the CPU path reads) are not on the device in one buffer, the layout is past the kernel's arithmetic (`device_words`), the
 /// layer's address is not a multiple of 4 (the kernel loads dwords), or a part of it is non-resident. Nothing is converted.
-pub(super) fn device_layer(arena: &dyn Arena, base: u64, layout: &NativeLayout, view: Option<&ViewFill>, layer: u32) -> Result<DeviceLayer, &'static str> {
+pub(in crate::gpu::native_frame::images) fn device_layer(arena: &dyn Arena, base: u64, layout: &NativeLayout, view: Option<&ViewFill>, layer: u32) -> Result<DeviceLayer, &'static str> {
     let (lo, hi, mips) = match view {
         Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
         None => (0, layout.slice_size, 0..layout.mips.len()),
@@ -501,7 +501,7 @@ pub fn device_value_layers(first: u32, base: u64, layers: u32, layout: &NativeLa
         return Vec::new();
     }
     let (lo, hi) = view.map_or((0, layout.slice_size), |v| (v.lo, v.hi));
-    super::ledger::runs_of((first..layers).filter(|l| done.contains(l) && arena.non_resident(GuestRange { base: base + *l as u64 * layout.slice_size + lo, len: hi - lo })))
+    crate::gpu::native_frame::images::ledger::runs_of((first..layers).filter(|l| done.contains(l) && arena.non_resident(GuestRange { base: base + *l as u64 * layout.slice_size + lo, len: hi - lo })))
 }
 
 /// [`upload_layers`] for the layers from `first` on: the layers before it are counted done and nothing is read for them (a
@@ -580,30 +580,30 @@ pub fn upload_layers_masked(first: u32, base: u64, layers: u32, layout: &NativeL
 /// "Copying Data Between Buffers and Images": "If any region accesses a depth aspect in dstImage and the VK_EXT_depth_range_unrestricted
 /// extension is not enabled, values copied from srcBuffer outside of the range [0,1] will be written as poison". The bytes of a
 /// float depth plane are not known on the CPU (nothing reads GPU memory to decide), so none is proven to lie in [0,1].
-pub(super) const IMAGE_REFILL_DEPTH_RANGE: &str = "image_refill_depth_range";
+pub(in crate::gpu::native_frame::images) const IMAGE_REFILL_DEPTH_RANGE: &str = "image_refill_depth_range";
 /// A depth packing `depth_aspect_texel` does not take (a 24-bit one): no buffer copy of its plane is defined here.
-pub(super) const IMAGE_REFILL_DEPTH_PACKING: &str = "image_refill_depth_packing";
+pub(in crate::gpu::native_frame::images) const IMAGE_REFILL_DEPTH_PACKING: &str = "image_refill_depth_packing";
 
 /// What the device gives the transfers: `VK_KHR_maintenance8` (depth-stencil aspects size-compatible with single-component colour
 /// formats for bitwise copies), and `VK_EXT_depth_range_unrestricted`.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct TransferCaps {
-    pub(super) maintenance8: bool,
-    pub(super) depth_range_unrestricted: bool,
+pub(in crate::gpu::native_frame::images) struct TransferCaps {
+    pub(in crate::gpu::native_frame::images) maintenance8: bool,
+    pub(in crate::gpu::native_frame::images) depth_range_unrestricted: bool,
 }
 
 impl TransferCaps {
     /// What a device that reports `depth_range_unrestricted` (`VK_EXT_depth_range_unrestricted` enabled) offers the transfers. Nothing is
     /// keyed to a card, a vendor or a driver: only the report. `VK_KHR_maintenance8` is not enabled by the device, so it is not offered
     /// (the fallback is the buffer route of `ViaArena`).
-    pub(super) fn of_device(depth_range_unrestricted: bool) -> TransferCaps {
+    pub(in crate::gpu::native_frame::images) fn of_device(depth_range_unrestricted: bool) -> TransferCaps {
         TransferCaps { maintenance8: false, depth_range_unrestricted }
     }
 }
 
 /// How the newest bytes of one cell reach another cell of the same guest span.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Transfer {
+pub(in crate::gpu::native_frame::images) enum Transfer {
     /// `vkCmdCopyImage` between the two cells, outside a rendering instance (Vulkan, "Copying Data Between Images": the formats must be
     /// size-compatible; the levels "need not have the same index"). Same addressing: the bytes of the guest span are in the same places.
     Direct,
@@ -616,7 +616,7 @@ pub(super) enum Transfer {
 
 /// Whether two layouts put the bytes of a guest span in the same places: the same swizzle mode, level and layer extents, and the same
 /// element size, compressed or not. (A copy between them then moves bytes as the guest memory has them.)
-pub(super) fn same_addressing(a: &Family, b: &Family) -> bool {
+pub(in crate::gpu::native_frame::images) fn same_addressing(a: &Family, b: &Family) -> bool {
     let same_block = match (format_table::color(a.format), format_table::color(b.format)) {
         (Some(a), Some(b)) => a.block == b.block,
         (None, None) => a.format == b.format && matches!(a.format,
@@ -641,7 +641,7 @@ fn colour_matches_depth(color: format_table::Color, depth: vk::Format) -> bool {
 /// formats (`A8_UNORM`); an image of one block extent is represented in another at the ratio of the extents; and, "Each depth/stencil format
 /// is only compatible with itself" except the maintenance8 list: 32-bit depth with `R32_{SFLOAT,SINT,UINT}`, 16-bit depth with
 /// `R16_{SFLOAT,UNORM,SNORM,UINT,SINT}`. Block extents here are 4x4 for every compressed format the engine makes and 1x1 for the rest.
-pub(super) fn size_compatible(a: vk::Format, b: vk::Format, caps: TransferCaps) -> bool {
+pub(in crate::gpu::native_frame::images) fn size_compatible(a: vk::Format, b: vk::Format, caps: TransferCaps) -> bool {
     let (da, db) = (vkformat::is_depth_stencil(a), vkformat::is_depth_stencil(b));
     match (da, db) {
         (true, true) => a == b,
@@ -662,7 +662,7 @@ pub(super) fn size_compatible(a: vk::Format, b: vk::Format, caps: TransferCaps) 
 /// share addressing and their formats are size-compatible; else through the arena, and a refill of a depth cell is refused where Vulkan
 /// leaves the copied values undefined (`IMAGE_REFILL_DEPTH_RANGE`) or no packing is defined (`IMAGE_REFILL_DEPTH_PACKING`). Cost: a few
 /// comparisons, once per stale cell read.
-pub(super) fn transfer_between(src: &Family, dst: &Family, caps: TransferCaps) -> Transfer {
+pub(in crate::gpu::native_frame::images) fn transfer_between(src: &Family, dst: &Family, caps: TransferCaps) -> Transfer {
     if same_addressing(src, dst) && size_compatible(src.format, dst.format, caps) {
         return Transfer::Direct;
     }

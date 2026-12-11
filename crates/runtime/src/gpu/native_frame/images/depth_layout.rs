@@ -1,6 +1,22 @@
 //! Guest allocation identity for Vulkan's depth and stencil aspects.
 use super::*;
 
+#[path = "depth_restore.rs"]
+pub(in crate::gpu) mod depth_restore;
+#[path = "planes.rs"]
+pub(super) mod planes;
+#[path = "msaaimg.rs"]
+pub(super) mod msaaimg;
+
+#[derive(Default)]
+pub(super) struct DepthBindings {
+    /// Sample positions of the draw whose depth target is being acquired.
+    pub(super) depth_pattern: Option<(issue::barrier::Held, bool)>,
+    pub(super) depth_moves: sparse::depth_remap::DepthMoves,
+    /// The guest base of each depth image's stencil plane, to the depth image's base.
+    pub(super) stencil_of: HashMap<u64, u64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum DsPlane {
     Depth,
@@ -449,22 +465,22 @@ impl DepthLayout {
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn invalidate_unknown_depth_writes(&mut self) {
-        let bases: Vec<_> = self.surfaces.iter().filter_map(|(b, e)| e.depth_layout.is_some().then_some(*b)).collect();
+        let bases: Vec<_> = self.active.surfaces.iter().filter_map(|(b, e)| e.depth_layout.is_some().then_some(*b)).collect();
         for base in bases {
             self.take_from_partner(base, super::alias::Marks::Whole);
         }
-        for p in self.parked.values_mut().flatten() {
+        for p in self.contents.parked.values_mut().flatten() {
             p.shadowed |= p.e.depth_layout.is_some();
         }
     }
 
     pub(super) fn preflight_growth(&self, base: u64, layers: u32, locations: bool, rec: &dyn Recorder) -> Result<Option<DepthLayout>, &'static str> {
-        self.preflight_growth_with(base, layers, locations, rec, || self.depth_pattern.is_some_and(|(_, custom)| custom))
+        self.preflight_growth_with(base, layers, locations, rec, || self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom))
     }
 
     pub(super) fn preflight_growth_with(&self, base: u64, layers: u32, locations: bool, rec: &dyn Recorder,
         has_pattern: impl FnOnce() -> bool) -> Result<Option<DepthLayout>, &'static str> {
-        let Some(e) = self.surfaces.get(&base) else { return Ok(None) };
+        let Some(e) = self.active.surfaces.get(&base) else { return Ok(None) };
         if !e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
             return Ok(None);
         }
@@ -489,9 +505,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     fn texture_plane_owner(&self, base: u64) -> Option<(DsPlane, u64)> {
-        if let Some(&owner) = self.stencil_of.get(&base) {
+        if let Some(&owner) = self.depth_bindings.stencil_of.get(&base) {
             Some((DsPlane::Stencil, owner))
-        } else if self.surfaces.get(&base).is_some_and(|e| e.aspect.contains(vk::ImageAspectFlags::DEPTH)) {
+        } else if self.active.surfaces.get(&base).is_some_and(|e| e.aspect.contains(vk::ImageAspectFlags::DEPTH)) {
             Some((DsPlane::Depth, base))
         } else {
             None
@@ -501,12 +517,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn preflight_texture_planes(&self, arena: &dyn Arena, words: &[u32; 8], write: bool, uses: ImageUses) -> Result<Option<TextureSpec>, &'static str> {
         let base = Tsharp::decode(words).base;
         let Some((which, owner)) = self.texture_plane_owner(base) else { return Ok(None); };
-        let e = self.surfaces.get(&owner).ok_or(which.layout_error())?;
+        let e = self.active.surfaces.get(&owner).ok_or(which.layout_error())?;
         if plain_stencil_conflict(which, e, words) {
             return Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE);
         }
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
-        let s = texture_spec_view(words, self.lax_unread, uses, write)?;
+        let s = texture_spec_view(words, self.texture_decode.lax_unread, uses, write)?;
         if which == DsPlane::Depth {
             // Same-base colour aliases are decided by reshape and its writer history.
             if !self.facts(base).is_some_and(|f| reads_depth_plane(&f, &s)) {
@@ -523,7 +539,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn observe_texture_planes(&self, arena: &dyn Arena, words: &[u32; 8], write: bool, spec: Option<&TextureSpec>, evidence: &mut super::super::issue::allwhy::Evidence) {
         let base = Tsharp::decode(words).base;
         let Some((which, owner)) = self.texture_plane_owner(base) else { return; };
-        let Some(e) = self.surfaces.get(&owner) else {
+        let Some(e) = self.active.surfaces.get(&owner) else {
             evidence.failure(which.layout_error());
             evidence.unevaluated("texture_plane_view:held_image");
             return;
@@ -571,23 +587,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// `range` is the layout-checked guest data range for these subresources.
     pub(super) fn check_held_depth_texels(&self, e: &Entry, base: u64, range: GuestRange, (level, levels): (u32, u32), layers: (u32, u32)) -> Result<(), &'static str> {
-        if e.touched != self.frame_no {
+        if e.touched != self.contents.frame_no {
             return Err(name::CARRY_INCOMPLETE);
         }
         let last_level = level + levels - 1;
         let proof = e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
         let meta = proof.depth.htile_layers(layers).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
-        if self.meta.find(meta.base, meta.base + meta.len) != metaclear::Found::None
+        if self.refills.meta.find(meta.base, meta.base + meta.len) != metaclear::Found::None
             || self.refill_view_owed(base, (level, last_level), layers)
         {
             return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
         }
-        if self.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
-            || self.ledger.homes.has_skipped_writer(meta.base, meta.base + meta.len)
+        if self.contents.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
+            || self.contents.ledger.homes.has_skipped_writer(meta.base, meta.base + meta.len)
         {
             return Err(hole::READ_BEFORE_WRITE);
         }
-        if let Some((why, _)) = self.ledger.unproven(base, level, last_level, layers, e.holes_for_plane(DsPlane::Depth, layers), e.incomplete) {
+        if let Some((why, _)) = self.contents.ledger.unproven(base, level, last_level, layers, e.holes_for_plane(DsPlane::Depth, layers), e.incomplete) {
             return Err(why);
         }
         Ok(())

@@ -111,7 +111,7 @@ fn a_device_without_image_format_lists_makes_no_srgb_pair() {
         for (unorm, _) in PAIRS {
             assert_eq!(store.srgb_pair_for(unorm, vk::ImageUsageFlags::SAMPLED, false, false, (16, 16, 1, 1)), None, "{unorm:?}");
         }
-        assert!(store.srgb_limits.is_empty(), "no driver call without lists");
+        assert!(store.srgb_views.srgb_limits.is_empty(), "no driver call without lists");
     }
     assert!(crate::gpu::vk::image_format_list(), "the guard restores the earlier report");
 }
@@ -217,13 +217,13 @@ fn an_image_is_made_again_only_where_the_twin_is_missing() {
 #[test]
 fn only_a_guest_image_a_force_degamma_sampler_read_is_made_viewable_as_its_twin() {
     let mut store = NativeImages::new();
-    assert!(store.srgb_family.is_empty() && store.srgb_remade == 0, "a new store holds no flag");
+    assert!(store.srgb_views.srgb_family.is_empty() && store.srgb_views.srgb_remade == 0, "a new store holds no flag");
     // No device call is needed for the decision when the device reports no image format lists.
     let _none = crate::mem::test_state::device_report::set_image_format_list(false);
-    store.srgb_family.insert(0x1000);
+    store.srgb_views.srgb_family.insert(0x1000);
     for (unorm, _) in PAIRS {
         assert_eq!(store.srgb_pair_for(unorm, vk::ImageUsageFlags::SAMPLED, false, false, (16, 16, 1, 1)), None, "{unorm:?}");
     }
-    assert!(store.srgb_limits.is_empty(), "no driver call without lists");
-    assert_eq!(store.srgb_remade, 0);
+    assert!(store.srgb_views.srgb_limits.is_empty(), "no driver call without lists");
+    assert_eq!(store.srgb_views.srgb_remade, 0);
 }

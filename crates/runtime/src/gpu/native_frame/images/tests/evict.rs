@@ -186,17 +186,17 @@ fn base_of(n: u64) -> u64 {
 /// A live store over its own placer on `dev`.
 fn store() -> NativeImages {
     let mut s = NativeImages::new();
-    s.live_retire = true;
-    s.placer = SharedPlacer::new();
+    s.retirement.live_retire = true;
+    s.active.placer = SharedPlacer::new();
     s
 }
 
 /// Image `n` (guest base `base_of(n)`, handle `n`): placed as `r` in memory type `ty`, last handed out at flip `flip`.
 fn add(s: &mut NativeImages, dev: &Dev, n: u64, ty: u32, r: Req, flip: u64) {
     let mut d = dev.clone();
-    s.placer.place(&mut d, img(n), ty, r).expect("the made-up device has room");
+    s.active.placer.place(&mut d, img(n), ty, r).expect("the made-up device has room");
     s.surf_insert(base_of(n), entry(base_of(n), n));
-    s.evict.uses.insert(base_of(n), Used { flip, tick: 0 });
+    s.retirement.evict.uses.insert(base_of(n), Used { flip, tick: 0 });
 }
 
 /// What the free the reaper ran was given: (thread, handles, the idle rule), and the made-up device the free ran on.
@@ -205,8 +205,8 @@ type Freed = (std::thread::ThreadId, Vec<u64>, Idle);
 /// Makes the reaper's free a real one on the made-up device (`free_batch`), reporting each batch.
 fn reaper_on(s: &mut NativeImages, dev: &Dev) -> mpsc::Receiver<Freed> {
     let (tx, rx) = mpsc::channel::<Freed>();
-    let (placer, mut d) = (s.placer.clone(), dev.clone());
-    s.evict.free_override = Some(Box::new(move |dead, idle| {
+    let (placer, mut d) = (s.active.placer.clone(), dev.clone());
+    s.retirement.evict.free_override = Some(Box::new(move |dead, idle| {
         let images: Vec<u64> = dead.iter().map(|x| x.image.as_raw()).collect();
         free_batch(&placer, &mut d, &dead, idle, &mut |_| {});
         let _ = tx.send((std::thread::current().id(), images, idle));
@@ -216,15 +216,15 @@ fn reaper_on(s: &mut NativeImages, dev: &Dev) -> mpsc::Receiver<Freed> {
 
 /// Ends the store without a device: the reaper's thread ends having freed everything it was handed, the books are emptied.
 fn finish(mut s: NativeImages, dev: &Dev) {
-    if let Some(Reaper::Thread { tx, join }) = s.evict.reaper.take() {
+    if let Some(Reaper::Thread { tx, join }) = s.retirement.evict.reaper.take() {
         drop(tx);
         join.join().expect("the reaper ends cleanly");
     }
-    s.evict.ready.clear();
-    s.surfaces.clear();
-    s.doomed.clear();
+    s.retirement.evict.ready.clear();
+    s.active.surfaces.clear();
+    s.retirement.doomed.clear();
     let mut d = dev.clone();
-    s.placer.free_all(&mut d);
+    s.active.placer.free_all(&mut d);
 }
 
 fn recv(rx: &mpsc::Receiver<Freed>) -> Freed {
@@ -232,7 +232,7 @@ fn recv(rx: &mpsc::Receiver<Freed>) -> Freed {
 }
 
 fn room_of(s: &NativeImages) -> u64 {
-    s.placer.survey(&[]).room.iter().map(|r| r.1).sum()
+    s.active.placer.survey(&[]).room.iter().map(|r| r.1).sum()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -436,7 +436,7 @@ fn under_budget_nothing_is_evicted_and_nothing_is_handed_to_a_reaper() {
     for n in 1..=6 {
         add(&mut s, &dev, n, 0, req(MIB), n);
     }
-    s.reaps = 20;
+    s.retirement.reaps = 20;
     // 50 % of the budget in use, net of the room: three flips.
     let room = room_of(&s);
     let r = Rep::one(room + 20 * MIB, 40 * MIB);
@@ -445,10 +445,10 @@ fn under_budget_nothing_is_evicted_and_nothing_is_handed_to_a_reaper() {
         let p = s.reap_with(&gate, &r);
         assert_eq!(p, Pass::default());
     }
-    assert_eq!(s.surfaces.len(), 6);
-    assert!(s.doomed.is_empty() && s.evict.ready.is_empty());
-    assert!(s.evict.reaper.is_none(), "no thread was made");
-    assert_eq!(s.evict.uses.len(), 6);
+    assert_eq!(s.active.surfaces.len(), 6);
+    assert!(s.retirement.doomed.is_empty() && s.retirement.evict.ready.is_empty());
+    assert!(s.retirement.evict.reaper.is_none(), "no thread was made");
+    assert_eq!(s.retirement.evict.uses.len(), 6);
     finish(s, &dev);
 }
 
@@ -456,39 +456,39 @@ fn under_budget_nothing_is_evicted_and_nothing_is_handed_to_a_reaper() {
 fn a_replay_store_never_evicts() {
     let dev = Dev::new(4096, 64 * MIB);
     let mut s = store();
-    s.live_retire = false;
+    s.retirement.live_retire = false;
     for n in 1..=6 {
         add(&mut s, &dev, n, 0, req(MIB), 0);
     }
-    s.reaps = 20;
+    s.retirement.reaps = 20;
     let room = room_of(&s);
     // Far over budget: nothing is picked, nothing is made.
     let p = s.reap_with(&Gate::open(), &Rep::one(room + 400 * MIB, 40 * MIB));
     assert_eq!(p, Pass::default());
-    assert_eq!(s.surfaces.len(), 6);
-    assert!(s.doomed.is_empty() && s.evict.reaper.is_none());
+    assert_eq!(s.active.surfaces.len(), 6);
+    assert!(s.retirement.doomed.is_empty() && s.retirement.evict.reaper.is_none());
     // A replay store keeps no stamps either.
     s.stamp_use(base_of(1));
-    assert_eq!(s.evict.uses.len(), 6, "the stamps were those the test made");
-    s.evict.uses.clear();
+    assert_eq!(s.retirement.evict.uses.len(), 6, "the stamps were those the test made");
+    s.retirement.evict.uses.clear();
     s.stamp_use(base_of(1));
-    assert!(s.evict.uses.is_empty());
+    assert!(s.retirement.evict.uses.is_empty());
     finish(s, &dev);
 }
 
 #[test]
 fn a_live_store_stamps_the_flip_and_the_tick_of_each_hand_out() {
     let mut s = store();
-    s.reaps = 7;
+    s.retirement.reaps = 7;
     s.stamp_use(0x40);
-    assert_eq!(s.evict.uses[&0x40], Used { flip: 7, tick: 0 });
+    assert_eq!(s.retirement.evict.uses[&0x40], Used { flip: 7, tick: 0 });
     let f = Arc::new(Flight::default());
     f.enter(0);
-    s.flight = Some(f.clone());
-    s.reaps = 9;
+    s.retirement.flight = Some(f.clone());
+    s.retirement.reaps = 9;
     s.stamp_use(0x40);
-    assert_eq!(s.evict.uses[&0x40], Used { flip: 9, tick: f.now() });
-    assert_eq!(s.evict.uses.len(), 1);
+    assert_eq!(s.retirement.evict.uses[&0x40], Used { flip: 9, tick: f.now() });
+    assert_eq!(s.retirement.evict.uses.len(), 1);
 }
 
 #[test]
@@ -499,7 +499,7 @@ fn over_budget_the_least_recently_used_cold_textures_are_retired_to_the_target_a
     for n in [3, 1, 6, 4, 2, 5] {
         add(&mut s, &dev, n, 0, req(MIB), n);
     }
-    s.reaps = 20;
+    s.retirement.reaps = 20;
     let room = room_of(&s);
     assert_eq!(room, 10 * MIB, "a 16 MiB block holds six 1 MiB images");
     // 35 of 40 MiB net: over the high mark (34), down to the low mark (30) is 5 MiB.
@@ -508,11 +508,11 @@ fn over_budget_the_least_recently_used_cold_textures_are_retired_to_the_target_a
     assert_eq!(p.pressure.bytes, vec![(0, 5 * MIB)]);
     assert_eq!(p.picked, (1..=5).map(base_of).collect::<Vec<_>>(), "stamps 1 to 5, the least recently used first");
     assert!(!p.nothing_cold);
-    assert_eq!(s.surfaces.keys().copied().collect::<Vec<_>>(), vec![base_of(6)]);
-    assert_eq!(s.doomed.len(), 5, "the images wait for the gate like any retired image");
-    assert_eq!(s.evict.uses.keys().copied().collect::<Vec<_>>(), vec![base_of(6)], "the stamps of what went are gone");
+    assert_eq!(s.active.surfaces.keys().copied().collect::<Vec<_>>(), vec![base_of(6)]);
+    assert_eq!(s.retirement.doomed.len(), 5, "the images wait for the gate like any retired image");
+    assert_eq!(s.retirement.evict.uses.keys().copied().collect::<Vec<_>>(), vec![base_of(6)], "the stamps of what went are gone");
     assert_eq!(p.sent, 0);
-    assert!(s.evict.reaper.is_none(), "nothing was handed to a reaper in the flip that picked");
+    assert!(s.retirement.evict.reaper.is_none(), "nothing was handed to a reaper in the flip that picked");
     assert_eq!(dev.allocations(), 1);
     finish(s, &dev);
 }
@@ -524,7 +524,7 @@ fn the_picks_already_on_their_way_back_are_not_picked_again() {
     for n in 1..=6 {
         add(&mut s, &dev, n, 0, req(MIB), n);
     }
-    s.reaps = 20;
+    s.retirement.reaps = 20;
     let room = room_of(&s);
     let r = Rep::one(room + 35 * MIB, 40 * MIB);
     let gate = Gate::open();
@@ -533,7 +533,7 @@ fn the_picks_already_on_their_way_back_are_not_picked_again() {
     let p = s.reap_with(&gate, &r);
     assert!(!p.pressure.any(), "the retired images' 5 MiB is already on its way: {p:?}");
     assert!(p.picked.is_empty());
-    assert_eq!(s.surfaces.len(), 1);
+    assert_eq!(s.active.surfaces.len(), 1);
     finish(s, &dev);
 }
 
@@ -544,24 +544,24 @@ fn an_image_an_incomplete_epoch_uses_is_never_released_and_a_hot_one_neither() {
     for n in 1..=6 {
         add(&mut s, &dev, n, 0, req(MIB), n);
     }
-    s.reaps = 20;
+    s.retirement.reaps = 20;
     let room = room_of(&s);
     let r = Rep::one(room + 35 * MIB, 40 * MIB);
     // Image 1 (the oldest) is still in a queue's batch; image 2 was handed out in the last flip; image 3 was handed out by a call that still runs.
     let gate = Gate::open();
     gate.closed.borrow_mut().insert(1);
-    s.evict.uses.get_mut(&base_of(2)).unwrap().flip = 20;
+    s.retirement.evict.uses.get_mut(&base_of(2)).unwrap().flip = 20;
     let f = Arc::new(Flight::default());
     f.enter(0);
-    s.evict.uses.get_mut(&base_of(3)).unwrap().tick = f.now();
-    s.flight = Some(f.clone());
+    s.retirement.evict.uses.get_mut(&base_of(3)).unwrap().tick = f.now();
+    s.retirement.flight = Some(f.clone());
     let p = s.reap_with(&gate, &r);
     assert!(!p.picked.contains(&base_of(1)), "its epoch is incomplete");
     assert!(!p.picked.contains(&base_of(2)), "handed out in the last flip");
     assert!(!p.picked.contains(&base_of(3)), "a call that began before the hand-out is still running");
     assert_eq!(p.picked, vec![base_of(4), base_of(5), base_of(6)], "everything else cold, short of the target (the rest is held)");
-    assert_eq!(s.evict.kept["evict_hot"], 2);
-    assert_eq!(s.evict.kept["evict_in_use_by_a_queue"], 1);
+    assert_eq!(s.retirement.evict.kept["evict_hot"], 2);
+    assert_eq!(s.retirement.evict.kept["evict_in_use_by_a_queue"], 1);
     finish(s, &dev);
 }
 
@@ -572,21 +572,21 @@ fn images_that_hold_more_than_the_guest_bytes_are_kept_and_named_when_the_device
     for n in 1..=6 {
         add(&mut s, &dev, n, 0, req(MIB), n);
     }
-    s.surfaces.get_mut(&base_of(1)).unwrap().native_made = true;
-    s.surfaces.get_mut(&base_of(2)).unwrap().created_holes = true;
+    s.active.surfaces.get_mut(&base_of(1)).unwrap().native_made = true;
+    s.active.surfaces.get_mut(&base_of(2)).unwrap().created_holes = true;
     // A recorded write also books the fetch for writing (the ledger's attempted set).
-    s.ledger.record_levels(base_of(3), 0, 0, (0, 1));
-    s.ledger.recorded.insert((base_of(4), 0, 0));
-    s.ledger.refused.insert((base_of(5), 0, 0));
-    s.reaps = 20;
+    s.contents.ledger.record_levels(base_of(3), 0, 0, (0, 1));
+    s.contents.ledger.recorded.insert((base_of(4), 0, 0));
+    s.contents.ledger.refused.insert((base_of(5), 0, 0));
+    s.retirement.reaps = 20;
     let room = room_of(&s);
     let p = s.reap_with(&Gate::open(), &Rep::one(room + 38 * MIB, 40 * MIB));
     assert_eq!(p.picked, vec![base_of(6)], "the only clean texture");
-    assert_eq!(s.evict.kept["evict_native_made"], 1);
-    assert_eq!(s.evict.kept["evict_created_holes"], 1);
-    assert_eq!(s.evict.kept["evict_fetched_for_writing"], 1);
-    assert_eq!(s.evict.kept["evict_write_recorded"], 1);
-    assert_eq!(s.evict.kept["evict_writer_refused"], 1);
+    assert_eq!(s.retirement.evict.kept["evict_native_made"], 1);
+    assert_eq!(s.retirement.evict.kept["evict_created_holes"], 1);
+    assert_eq!(s.retirement.evict.kept["evict_fetched_for_writing"], 1);
+    assert_eq!(s.retirement.evict.kept["evict_write_recorded"], 1);
+    assert_eq!(s.retirement.evict.kept["evict_writer_refused"], 1);
     finish(s, &dev);
 }
 
@@ -597,11 +597,11 @@ fn pressure_with_nothing_cold_is_counted_and_image_creation_keeps_its_own_stop()
     for n in 1..=3 {
         add(&mut s, &dev, n, 0, req(MIB), 20);
     }
-    s.reaps = 20;
+    s.retirement.reaps = 20;
     let room = room_of(&s);
     let p = s.reap_with(&Gate::open(), &Rep::one(room + 39 * MIB, 40 * MIB));
     assert!(p.pressure.any() && p.picked.is_empty() && p.nothing_cold);
-    assert_eq!(s.surfaces.len(), 3);
+    assert_eq!(s.active.surfaces.len(), 3);
     finish(s, &dev);
 }
 
@@ -617,13 +617,13 @@ fn the_count_rule_releases_only_images_with_their_own_allocation_down_to_three_q
         add(&mut s, &dev, n, 0, own(MIB), n);
     }
     assert_eq!(dev.allocations(), 29);
-    s.reaps = 50;
+    s.retirement.reaps = 50;
     let r = Rep { heaps: Some(vec![(GIB, 40 * GIB)]), ty_heap: vec![0], max: Some(64) };
     let p = s.reap_with(&Gate::open(), &r);
     assert_eq!(p.pressure.count, 5);
     assert!(p.pressure.bytes.is_empty());
     assert_eq!(p.picked, (1..=5).map(base_of).collect::<Vec<_>>());
-    assert!(s.surfaces.contains_key(&base_of(100)) && s.surfaces.contains_key(&base_of(101)), "a range of a block frees no allocation");
+    assert!(s.active.surfaces.contains_key(&base_of(100)) && s.active.surfaces.contains_key(&base_of(101)), "a range of a block frees no allocation");
     finish(s, &dev);
 }
 
@@ -636,7 +636,7 @@ fn with_no_budget_report_the_count_rule_alone_runs_and_the_fallback_is_named() {
             add(&mut s, &dev, n, 0, own(MIB), n);
         }
         add(&mut s, &dev, 100, 0, req(MIB), 0);
-        s.reaps = 50;
+        s.retirement.reaps = 50;
         let p = s.reap_with(&Gate::open(), &Rep { heaps, ty_heap: vec![0], max: Some(64) });
         assert!(p.pressure.unreported && p.pressure.bytes.is_empty());
         assert_eq!(p.pressure.count, 5);
@@ -646,7 +646,7 @@ fn with_no_budget_report_the_count_rule_alone_runs_and_the_fallback_is_named() {
     // No pressure and no report: unreported is named, nothing happens.
     let mut s = store();
     add(&mut s, &dev, 1, 0, own(MIB), 1);
-    s.reaps = 50;
+    s.retirement.reaps = 50;
     let p = s.reap_with(&Gate::open(), &Rep { heaps: None, ty_heap: vec![0], max: Some(64) });
     assert!(p.pressure.unreported && p.picked.is_empty() && p.sent == 0);
     finish(s, &dev);
@@ -660,7 +660,7 @@ fn an_evicted_image_is_freed_only_after_its_epoch_completes_and_on_the_reaper() 
         add(&mut s, &dev, n, 0, req(MIB), n);
     }
     let rx = reaper_on(&mut s, &dev);
-    s.reaps = 20;
+    s.retirement.reaps = 20;
     let room = room_of(&s);
     let gate = Gate::open();
     let p = s.reap_with(&gate, &Rep::one(room + 35 * MIB, 40 * MIB));
@@ -673,8 +673,8 @@ fn an_evicted_image_is_freed_only_after_its_epoch_completes_and_on_the_reaper() 
     gate.all.set(false);
     let p = s.reap_with(&gate, &calm);
     assert_eq!(p.sent, 0);
-    assert_eq!(s.doomed.len(), 5);
-    assert!(s.evict.reaper.is_none(), "no job, no thread");
+    assert_eq!(s.retirement.doomed.len(), 5);
+    assert!(s.retirement.evict.reaper.is_none(), "no job, no thread");
     assert_eq!(dev.allocations(), 1);
     // The epoch completes: the gate forgets them and they go to the reaper, and the free runs on its thread.
     gate.all.set(true);
@@ -689,7 +689,7 @@ fn an_evicted_image_is_freed_only_after_its_epoch_completes_and_on_the_reaper() 
     let mut forgot = gate.forgot.borrow().clone();
     forgot.sort_unstable();
     assert_eq!(forgot, vec![1, 2, 3, 4, 5], "the gate forgot each image before it went");
-    assert!(s.doomed.is_empty());
+    assert!(s.retirement.doomed.is_empty());
     finish(s, &dev);
     assert_eq!(dev.allocations(), 0, "the block went back with its last image");
 }
@@ -702,23 +702,23 @@ fn a_flip_hands_the_reaper_at_most_256_mib_and_one_larger_image_goes_alone() {
     // Four retired 100 MiB images (their own allocations), all past their grace and done.
     for n in 1..=4 {
         let mut d = dev.clone();
-        s.placer.place(&mut d, img(n), 0, own(100 * MIB)).unwrap();
-        s.doomed.push((entry(base_of(n), n), 0, false));
+        s.active.placer.place(&mut d, img(n), 0, own(100 * MIB)).unwrap();
+        s.retirement.doomed.push((entry(base_of(n), n), 0, false));
     }
-    s.reaps = 9;
+    s.retirement.reaps = 9;
     let gate = Gate::open();
     let calm = Rep::one(0, 40 * GIB);
     assert_eq!(s.reap_with(&gate, &calm).sent, 2, "200 MiB; a third would pass 256");
     assert_eq!(recv(&rx).1.len(), 2);
-    assert_eq!(s.evict.ready.len(), 2);
+    assert_eq!(s.retirement.evict.ready.len(), 2);
     assert_eq!(s.reap_with(&gate, &calm).sent, 2, "the rest next flip");
     assert_eq!(recv(&rx).1.len(), 2);
-    assert!(s.evict.ready.is_empty());
+    assert!(s.retirement.evict.ready.is_empty());
     // One image larger than the cap goes alone, with the next waiting.
     for (n, size) in [(5, 300 * MIB), (6, 10 * MIB)] {
         let mut d = dev.clone();
-        s.placer.place(&mut d, img(n), 0, own(size)).unwrap();
-        s.doomed.push((entry(base_of(n), n), 0, false));
+        s.active.placer.place(&mut d, img(n), 0, own(size)).unwrap();
+        s.retirement.doomed.push((entry(base_of(n), n), 0, false));
     }
     assert_eq!(s.reap_with(&gate, &calm).sent, 1);
     assert_eq!(recv(&rx).1, vec![5]);
@@ -735,25 +735,25 @@ fn ending_the_store_drains_every_batch_the_reaper_was_handed_before_it_returns()
     let rx = reaper_on(&mut s, &dev);
     for n in 1..=6 {
         let mut d = dev.clone();
-        s.placer.place(&mut d, img(n), 0, own(150 * MIB)).unwrap();
-        s.doomed.push((entry(base_of(n), n), 0, false));
+        s.active.placer.place(&mut d, img(n), 0, own(150 * MIB)).unwrap();
+        s.retirement.doomed.push((entry(base_of(n), n), 0, false));
     }
-    s.reaps = 9;
+    s.retirement.reaps = 9;
     let gate = Gate::open();
     let calm = Rep::one(0, 40 * GIB);
     for _ in 0..6 {
         s.reap_with(&gate, &calm);
     }
     // Every batch is handed over; the thread has not necessarily run them. The end joins it: all six are freed by then.
-    let reaper = s.evict.reaper.take();
+    let reaper = s.retirement.evict.reaper.take();
     let Some(Reaper::Thread { tx, join }) = reaper else { panic!("a thread was made") };
     drop(tx);
     join.join().unwrap();
     let freed: usize = rx.try_iter().map(|f| f.1.len()).sum();
     assert_eq!(freed, 6);
     assert_eq!(dev.allocations(), 0);
-    assert_eq!(s.evict.pending.dedicated.load(Ordering::Relaxed), 0, "what the reaper freed is no longer pending");
-    assert!(s.evict.pending.bytes.iter().all(|b| b.load(Ordering::Relaxed) == 0));
+    assert_eq!(s.retirement.evict.pending.dedicated.load(Ordering::Relaxed), 0, "what the reaper freed is no longer pending");
+    assert!(s.retirement.evict.pending.bytes.iter().all(|b| b.load(Ordering::Relaxed) == 0));
     finish(s, &dev);
 }
 
@@ -765,11 +765,11 @@ fn the_stamps_of_images_that_left_by_other_ways_are_dropped() {
         add(&mut s, &dev, n, 0, req(MIB), n);
     }
     for n in 100..300 {
-        s.evict.uses.insert(base_of(n), Used { flip: 1, tick: 0 });
+        s.retirement.evict.uses.insert(base_of(n), Used { flip: 1, tick: 0 });
     }
-    s.reaps = 20;
+    s.retirement.reaps = 20;
     s.reap_with(&Gate::open(), &Rep::one(0, 40 * MIB));
-    assert_eq!(s.evict.uses.len(), 3, "more stamps than surfaces and a margin: the dead ones go");
+    assert_eq!(s.retirement.evict.uses.len(), 3, "more stamps than surfaces and a margin: the dead ones go");
     finish(s, &dev);
 }
 
@@ -962,11 +962,11 @@ fn a_retired_sparse_image_is_handed_to_the_reaper_only_after_its_unbinds_have_pa
     // Image 7 is sparse and retired; image 8 is a plain image retired with it (both past their grace and passed by the gate).
     let mut e = entry(base_of(7), 7);
     e.sparse = Some(id);
-    s.doomed.push((e, 0, false));
+    s.retirement.doomed.push((e, 0, false));
     let mut d = dev.clone();
-    s.placer.place(&mut d, img(8), 0, own(MIB)).unwrap();
-    s.doomed.push((entry(base_of(8), 8), 0, false));
-    s.reaps = 9;
+    s.active.placer.place(&mut d, img(8), 0, own(MIB)).unwrap();
+    s.retirement.doomed.push((entry(base_of(8), 8), 0, false));
+    s.retirement.reaps = 9;
     let gate = Gate::open();
     let calm = Rep::one(0, 40 * GIB);
     assert!(!s.sparse_unbind_pending(img(8)), "a plain image is never held");
@@ -974,7 +974,7 @@ fn a_retired_sparse_image_is_handed_to_the_reaper_only_after_its_unbinds_have_pa
     assert_eq!(recv(&rx).1, vec![8]);
     let v = *s.sparse.retiring.get(&sparse_img).expect("the unbinds were queued at a value");
     assert!(v > 0 && s.sparse_unbind_pending(img(7)), "the timeline has not passed {v}");
-    assert_eq!(s.evict.ready.len(), 1, "the sparse image waits in the ready list");
+    assert_eq!(s.retirement.evict.ready.len(), 1, "the sparse image waits in the ready list");
     // The timeline reaches the value one short: still waiting. A flip hands nothing.
     t.done.store(v - 1, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(s.reap_with(&gate, &calm).sent, 0);
@@ -1011,13 +1011,13 @@ fn a_waiting_sparse_image_does_not_hold_the_plain_images_behind_it() {
     s.sparse.host = Some(shared);
     let mut e = entry(base_of(7), 7);
     e.sparse = Some(id);
-    s.doomed.push((e, 0, false));
+    s.retirement.doomed.push((e, 0, false));
     for n in [8u64, 9] {
         let mut d = dev.clone();
-        s.placer.place(&mut d, img(n), 0, own(MIB)).unwrap();
-        s.doomed.push((entry(base_of(n), n), 0, false));
+        s.active.placer.place(&mut d, img(n), 0, own(MIB)).unwrap();
+        s.retirement.doomed.push((entry(base_of(n), n), 0, false));
     }
-    s.reaps = 9;
+    s.retirement.reaps = 9;
     let sent = s.reap_with(&Gate::open(), &Rep::one(0, 40 * GIB)).sent;
     assert_eq!(sent, 2, "both plain images go this flip");
     let mut got = recv(&rx).1;

@@ -127,6 +127,16 @@ impl Cursor {
         Cursor { table, seen: table.latest(), pending: Vec::new(), lost: false, born: Default::default(), pulls: 0, hold: None, source: source_present, absent_retired: 0, held: Default::default() }
     }
 
+    #[cfg(test)]
+    pub(super) fn assert_initial_global(&self, watermark: std::ops::RangeInclusive<u64>) {
+        assert!(std::ptr::eq(self.table, copyfresh::global()));
+        assert!(watermark.contains(&self.seen));
+        assert_eq!((self.pending.capacity(), self.born.capacity(), self.held.borrow().capacity()), (0, 0, 0));
+        assert!(!self.lost && self.hold.is_none());
+        assert_eq!((self.pulls, self.absent_retired), (0, 0));
+        assert!(std::ptr::fn_addr_eq(self.source, source_present as fn() -> bool));
+    }
+
     /// The cursor with its own answer to "is the stream-chunk source installed" (a unit test's made-up source).
     pub fn with_source(mut self, source: fn() -> bool) -> Cursor {
         self.source = source;

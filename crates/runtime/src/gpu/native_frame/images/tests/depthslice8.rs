@@ -104,12 +104,12 @@ fn depthslice9_d16_integer_round_trip_and_endpoint_fallback() {
     }
     depth_restore::prepare();
     let mut images = NativeImages::new();
-    images.depth_pattern = Some((msaa::depth_pattern(samples, &msaa::Locations::Standard).unwrap(), false));
+    images.depth_bindings.depth_pattern = Some((msaa::depth_pattern(samples, &msaa::Locations::Standard).unwrap(), false));
     let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
     let mut holes = HoleList::default();
     let mut io = Io { arena: &arena, rec: &mut recorder, holes: &mut holes };
     images.create(&mut io, plan(t, d)).unwrap();
-    let e = &images.surfaces[&base];
+    let e = &images.active.surfaces[&base];
     let contents = e.depth_contents.as_ref().unwrap();
     assert!(!contents.missing(DsPlane::Depth, (0, 1)));
     assert_eq!(contents.missing(DsPlane::Depth, (1, 1)), !exact, "{:?}", e.pending);
@@ -174,7 +174,7 @@ fn depthslice9_d16_integer_round_trip_and_endpoint_fallback() {
     if let Some((bits, probe)) = readback {
         drop(probe);
         unsafe { c.device.destroy_image(bits, None); }
-        images.placer.release_on(c, bits);
+        images.active.placer.release_on(c, bits);
     }
 }
 
@@ -278,7 +278,7 @@ fn depthslice8_live_sparse_relocates_samples_and_keeps_guards() {
     let mut store = NativeImages::new();
     ImageStore::set_live_retire(&mut store);
     let pattern = msaa::depth_pattern(count, &msaa::Locations::Standard).unwrap();
-    store.depth_pattern = Some((pattern, false));
+    store.depth_bindings.depth_pattern = Some((pattern, false));
     let store = Arc::new(parking_lot::Mutex::new(store));
     let live = DepthTestLive::new(Box::new(TestDepthStore(store.clone())), true);
     depth_restore::prepare();
@@ -290,7 +290,7 @@ fn depthslice8_live_sparse_relocates_samples_and_keeps_guards() {
         let mut store = store.lock();
         for &(t, d) in &specs {
             store.create(io, plan(t, d)).unwrap();
-            let e = &store.surfaces[&t.base];
+            let e = &store.active.surfaces[&t.base];
             assert!(e.sparse.is_some(), "reported sparse shape fell back to {:?}", e.dense.as_ref().map(|d| d.fallback));
             assert!(!e.created_holes, "{:?}", e.pending);
         }
@@ -327,7 +327,7 @@ fn depthslice8_live_sparse_relocates_samples_and_keeps_guards() {
     assert!(live.finish() > unbound);
     let check = |relocated| {
         for (plane, _) in planes {
-            let image = store.lock().surfaces[&DST].image;
+            let image = store.lock().active.surfaces[&DST].image;
             let aspects = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
             let aspect = if plane == DsPlane::Depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::STENCIL };
             let probe = Probe::of(image, FORMAT, aspect, (W, H), 2, count);
@@ -352,7 +352,7 @@ fn depthslice8_live_sparse_relocates_samples_and_keeps_guards() {
     };
     check(true);
     live.reap();
-    assert_eq!(store.lock().depth_moves.retired_count(), 0);
+    assert_eq!(store.lock().depth_bindings.depth_moves.retired_count(), 0);
     for (source, target) in outgoing.iter().step_by(2).zip(old_dest.iter().step_by(2)) {
         mapping::unmap(target.0, target.1);
         mapping::release(source.2, source.1);
@@ -417,14 +417,14 @@ fn depthslice8_live_dense_partial_unmap_and_replacement() {
     depth_restore::prepare();
     let mut images = NativeImages::new();
     ImageStore::set_live_retire(&mut images);
-    images.depth_pattern = Some((msaa::depth_pattern(count, &msaa::Locations::Standard).unwrap(), false));
+    images.depth_bindings.depth_pattern = Some((msaa::depth_pattern(count, &msaa::Locations::Standard).unwrap(), false));
     let store = Arc::new(parking_lot::Mutex::new(images));
     let live = DepthTestLive::new(Box::new(TestDepthStore(store.clone())), false);
     live.with_io(|io| {
         let mut store = store.lock();
         store.create(io, plan(t, d)).unwrap();
-        assert!(store.surfaces[&BASE].dense.is_some());
-        assert!(!store.surfaces[&BASE].created_holes);
+        assert!(store.active.surfaces[&BASE].dense.is_some());
+        assert!(!store.active.surfaces[&BASE].created_holes);
         let rect = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: W, height: H } };
         for (plane, elem) in [(DsPlane::Depth, 4), (DsPlane::Stencil, 1)] {
             let stride = ((W * H * elem) as u32).next_multiple_of(16);
@@ -451,7 +451,7 @@ fn depthslice8_live_dense_partial_unmap_and_replacement() {
         }
         live.new_submission();
         live.with_io(|io| store.lock().apply_map_work(io).unwrap());
-        let image = store.lock().surfaces[&BASE].image;
+        let image = store.lock().active.surfaces[&BASE].image;
         let aspects = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
         let depth = Probe::of(image, FORMAT, vk::ImageAspectFlags::DEPTH, (W, H), 2, count);
         let st = Probe::of(image, FORMAT, vk::ImageAspectFlags::STENCIL, (W, H), 2, count);
@@ -500,7 +500,7 @@ fn depthslice8_live_dense_partial_unmap_and_replacement() {
     live.with_io(|io| {
         let mut images = store.lock();
         images.create(io, plan(from, proof(&from, &regs))).unwrap();
-        assert!(images.surfaces[&SOURCE].dense.is_some());
+        assert!(images.active.surfaces[&SOURCE].dense.is_some());
         let stride = (4 * W * H).next_multiple_of(16);
         let mut bytes = vec![0; (stride * count) as usize];
         for sample in 0..count {
@@ -524,7 +524,7 @@ fn depthslice8_live_dense_partial_unmap_and_replacement() {
     mapping::map(BASE, ms.slice_size, moved);
     live.new_submission();
     let aspects = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
-    let image = store.lock().surfaces[&BASE].image;
+    let image = store.lock().active.surfaces[&BASE].image;
     let depth = Probe::of(image, FORMAT, vk::ImageAspectFlags::DEPTH, (W, H), 2, count);
     let stencil = Probe::of(image, FORMAT, vk::ImageAspectFlags::STENCIL, (W, H), 2, count);
     live.with_io(|io| {

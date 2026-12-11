@@ -13,7 +13,7 @@
 //! to be looked at; the other block formats show as a flat tile).
 
 use crate::gpu::native_frame::hostlife::vk_lost;
-use super::{Dim, NativeImages, TextureSpec, format_table, texture_spec_with, unread_field};
+use crate::gpu::native_frame::images::{Dim, NativeImages, TextureSpec, format_table, texture_spec_with, unread_field};
 use crate::gpu::native_frame::census::map_frame;
 use crate::gpu::native_frame::compute::GuestRange;
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook};
@@ -434,7 +434,7 @@ fn run(dir: &Path, frame: usize, out: &Path) -> Result<(), String> {
 
     let arena = MappedArena { holes: save.meta.holes[frame].clone() };
     let (mut holes, mut rec, mut images) = (Holes::default(), Rec::new()?, NativeImages::new());
-    images.lax_unread = true;
+    images.texture_decode.lax_unread = true;
     let mut text = String::new();
     let _ = writeln!(text, "# native textures, save {} frame {frame} (screen {}); {blocks} blocks, {:.1} MiB mapped; {} draws", dir.display().to_string().rsplit(['/', '\\']).next().unwrap_or(""), save.meta.screen, bytes as f64 / 1048576.0, found.draws);
     for p in &problems {
@@ -550,14 +550,14 @@ fn run(dir: &Path, frame: usize, out: &Path) -> Result<(), String> {
         match images.sampler_cmp(s, false) {
             Ok(_) => sampler_ok += 1,
             Err(e) => {
-                let field = images.last_sampler_field;
+                let field = images.sampler_cache.last_sampler_field;
                 // What the decode would say next if that one field were mapped (information for the owner; nothing is made from it).
                 let next = if field == "trunc_coord" {
                     let mut m = *s;
                     m[0] &= !(1 << 27);
                     match images.sampler_cmp(&m, false) {
                         Ok(_) => " (with trunc_coord clear: would decode)".to_string(),
-                        Err(e2) => format!(" (with trunc_coord clear: {e2} field {})", images.last_sampler_field),
+                        Err(e2) => format!(" (with trunc_coord clear: {e2} field {})", images.sampler_cache.last_sampler_field),
                     }
                 } else {
                     String::new()
@@ -580,12 +580,12 @@ fn run(dir: &Path, frame: usize, out: &Path) -> Result<(), String> {
         let (image, format, aspect) = images.image_at(it.base).ok_or("a surface is gone")?;
         let (w, h) = ((it.width).max(1), (it.height).max(1));
         let copy_aspect = if aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { aspect };
-        let width = format_table::aspect_bytes(format, copy_aspect).ok_or(super::name::IMAGE_GUEST_FORMAT)?;
+        let width = format_table::aspect_bytes(format, copy_aspect).ok_or(crate::gpu::native_frame::images::name::IMAGE_GUEST_FORMAT)?;
         let block = format_table::color(format).map_or(
             format_table::Block { width: 1, height: 1, bytes: width },
             |c| c.block,
         );
-        let size = block.area_bytes(w, h).ok_or(super::name::IMAGE_GUEST_FORMAT)?;
+        let size = block.area_bytes(w, h).ok_or(crate::gpu::native_frame::images::name::IMAGE_GUEST_FORMAT)?;
         let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
         rec.image_use(image, aspect, Use::TransferSrc);
         let region = vk::BufferImageCopy::default()
@@ -693,7 +693,7 @@ fn to_rgba(format: vk::Format, raw: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
                 })
                 .collect(),
         ),
-        _ => super::tool_rgba8(format, raw).filter(|v| v.len() == w as usize * h as usize * 4),
+        _ => crate::gpu::native_frame::images::tool_rgba8(format, raw).filter(|v| v.len() == w as usize * h as usize * 4),
     }
 }
 

@@ -195,7 +195,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The queue that binds may be in a family of its own (a device whose graphics family lacks `VK_QUEUE_SPARSE_BINDING_BIT`, prtb8queue): then the
         // image is `CONCURRENT` over the families in use and that one (`imagelife::sparse_sharing_families`); otherwise it is made as the dense image is.
         let mut in_use = vec![c.queue_family];
-        if self.live_retire {
+        if self.retirement.live_retire {
             in_use.extend(c.compute.as_ref().map(|k| k.family));
         }
         let sharing = crate::gpu::native_frame::imagelife::sparse_sharing_families(&in_use, offer.queue_family);

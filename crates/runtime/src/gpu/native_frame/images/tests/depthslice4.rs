@@ -61,10 +61,10 @@ fn retained(t: TargetSpec, proof: DepthLayout) -> Entry {
 
 fn store_for(t: TargetSpec, proof: DepthLayout) -> NativeImages {
     let mut images = NativeImages::new();
-    images.transfer_caps = Some(TransferCaps::default());
+    images.refills.transfer_caps = Some(TransferCaps::default());
     images.surf_insert(t.base, retained(t, proof));
     if t.stencil {
-        images.stencil_of.insert(t.stencil_base, t.base);
+        images.depth_bindings.stencil_of.insert(t.stencil_base, t.base);
     }
     images
 }
@@ -164,7 +164,7 @@ fn depthslice4_target_rebind_d16_control_and_depth_only_htile() {
             }
         }
     }
-    images.surfaces.clear();
+    images.active.surfaces.clear();
 }
 
 #[test]
@@ -181,31 +181,31 @@ fn depthslice4_msaa_htile_clear_requires_layout_before_claiming_the_fill() {
             let meta = htile_bind(&regs, &t);
             let stride = meta.size.unwrap() / u64::from(t.layers);
             let mut images = store_for(t, proof);
-            let e = images.surfaces.get_mut(&t.base).unwrap();
+            let e = images.active.surfaces.get_mut(&t.base).unwrap();
             e.depth_contents = DepthContents::initial(&target_plan(t, proof), true, true);
             let held_stencil = e.stencil;
-            images.meta.add(meta.base + stride, meta.base + 2 * stride, metaclear::htile_word(0.375, !stencil_plain));
-            let (fill, slices, value) = meta.depth_clear(&images.meta, &t, 2).unwrap();
+            images.refills.meta.add(meta.base + stride, meta.base + 2 * stride, metaclear::htile_word(0.375, !stencil_plain));
+            let (fill, slices, value) = meta.depth_clear(&images.refills.meta, &t, 2).unwrap();
             assert_eq!(slices, (1, 1));
             assert_eq!(value.stencil, (!stencil_plain).then_some(0x5a));
             let make_job = || DepthClearJob { image: vk::Image::null(), target: t, meta, fill, slices, value };
 
             if !stencil_plain {
-                images.surfaces.get_mut(&t.base).unwrap().stencil = None;
+                images.active.surfaces.get_mut(&t.base).unwrap().stencil = None;
                 assert!(matches!(images.claim_depth_clear(&make_job()), Err(name::TARGET_STENCIL_LAYOUT_CHANGED)));
-                assert_eq!(images.meta.len(), 1);
-                images.surfaces.get_mut(&t.base).unwrap().stencil = held_stencil;
+                assert_eq!(images.refills.meta.len(), 1);
+                images.active.surfaces.get_mut(&t.base).unwrap().stencil = held_stencil;
             }
 
             assert!(images.claim_depth_clear(&make_job()).is_ok());
-            assert!(images.meta.is_empty());
+            assert!(images.refills.meta.is_empty());
             images.finish_depth_clear(make_job());
-            let contents = images.surfaces[&t.base].depth_contents.as_ref().unwrap();
+            let contents = images.active.surfaces[&t.base].depth_contents.as_ref().unwrap();
             assert!(!contents.missing(DsPlane::Depth, (1, 1)));
             assert_eq!(contents.missing(DsPlane::Stencil, (1, 1)), stencil_plain);
             assert!(contents.missing(DsPlane::Depth, (0, 1)));
             assert!(contents.missing(DsPlane::Stencil, (0, 1)));
-            images.surfaces.clear();
+            images.active.surfaces.clear();
         }
     }
 }
@@ -222,7 +222,7 @@ fn depthslice4_growth_checks_prefix_and_all_destination_ranges() {
         assert_eq!(bigger.htile_range().map(|m| m.len), d.htile_range().map(|m| 3 * m.len));
         assert!(d.check_rebind(bigger).is_ok());
         assert_eq!(images.preflight_growth(t.base, 0, false, &rec), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
-        images.surfaces.clear();
+        images.active.surfaces.clear();
     }
 
     let (mut t, _) = attachment(&db(3, true, false, false)).unwrap();
@@ -234,11 +234,11 @@ fn depthslice4_growth_checks_prefix_and_all_destination_ranges() {
     let mut rec = NoteRecorder::default();
     let mut holes = HoleList::default();
     assert_eq!(images.regrow(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, t.base, 2, false), Err(name::TARGET_STENCIL_LAYOUT_CHANGED));
-    assert_eq!(images.surfaces[&t.base].depth_layout, Some(d));
+    assert_eq!(images.active.surfaces[&t.base].depth_layout, Some(d));
     assert!(rec.0.is_empty());
     t.base = u64::MAX - 255;
     assert_eq!(DepthLayout::for_target(&t, None, Some(s)), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
-    images.surfaces.clear();
+    images.active.surfaces.clear();
 
     use crate::gpu::native_frame::msaa;
     for log in 1..=3 {
@@ -250,12 +250,12 @@ fn depthslice4_growth_checks_prefix_and_all_destination_ranges() {
         assert!(images.preflight_growth(t.base, 2, false, &rec).is_ok());
         assert_eq!(images.preflight_growth(t.base, 2, true, &rec), Err(name::IMAGE_DEPTH_LOCATIONS));
         let pattern = msaa::depth_pattern(t.samples, &msaa::Locations::Standard).unwrap();
-        images.depth_pattern = Some((pattern, true));
+        images.depth_bindings.depth_pattern = Some((pattern, true));
         assert!(images.preflight_growth(t.base, 2, true, &rec).is_ok());
-        images.surfaces.get_mut(&t.base).unwrap().locations = true;
+        images.active.surfaces.get_mut(&t.base).unwrap().locations = true;
         assert_eq!(images.preflight_growth(t.base, 2, false, &rec), Err(name::IMAGE_DEPTH_LOCATIONS));
         assert!(rec.0.is_empty());
-        images.surfaces.clear();
+        images.active.surfaces.clear();
     }
 }
 
@@ -309,8 +309,8 @@ fn depthslice4_sampled_planes_match_addressing_independent_of_component_mapping(
 fn depthslice4_bindless_checks_second_slot_before_consuming_the_first() {
     let (t, d) = attachment(&db(3, true, true, true)).unwrap();
     let mut im = store_for(t, d);
-    im.surfaces.get_mut(&t.base).unwrap().note_stencil_fill(0x2f);
-    im.refill.stencil.insert(STENCIL);
+    im.active.surfaces.get_mut(&t.base).unwrap().note_stencil_fill(0x2f);
+    im.refills.refill.stencil.insert(STENCIL);
     let s = ViewInfo { base: DEPTH, image: vk::Image::null(), levels: (0, 1), layers: (0, 1), aspect: vk::ImageAspectFlags::STENCIL.as_raw() };
     let replaced = ViewInfo { image: vk::Image::from_raw(19), ..s };
     let arena = empty();
@@ -318,11 +318,11 @@ fn depthslice4_bindless_checks_second_slot_before_consuming_the_first() {
     let mut holes = HoleList::default();
     let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
     assert_eq!(im.refill_for_views(&mut io, &[s, replaced]), Err(name::TARGET_STENCIL_LAYOUT_CHANGED));
-    assert!(im.refill.stencil.contains(&STENCIL));
+    assert!(im.refills.refill.stencil.contains(&STENCIL));
     assert_eq!(im.refill_for_views(&mut io, &[s]), Ok(()));
-    assert!(im.refill.stencil.is_empty());
+    assert!(im.refills.refill.stencil.is_empty());
     assert!(rec.0.is_empty());
-    im.surfaces.clear();
+    im.active.surfaces.clear();
 }
 
 #[test]
@@ -336,7 +336,7 @@ fn depthslice4_depth_refill_cannot_consume_a_mark_for_an_unproved_view() {
     assert!(im.refill_plan(&arena, DEPTH, (0, 0), (0, 1), caps, &|| true).is_ok());
     assert_eq!(im.refill_plan(&arena, DEPTH, (0, 0), (0, 2), caps, &|| true).err(), Some(name::TARGET_DEPTH_LAYOUT_CHANGED));
     assert!(im.refill_will_serve(DEPTH));
-    im.surfaces.clear();
+    im.active.surfaces.clear();
 }
 
 struct Packed {
@@ -558,12 +558,12 @@ fn depthslice4_plane_handoff_matches_the_written_layout_and_the_destination() {
     let mut source = refill::entry(DEPTH, tex.layout.unwrap(), vk::Format::R16_UNORM, Made::Texture, 1, 1);
     (source.width, source.height, source.native_made) = (64, 64, true);
     let mut im = NativeImages::new();
-    im.transfer_caps = Some(TransferCaps::default());
+    im.refills.transfer_caps = Some(TransferCaps::default());
     im.surf_insert(DEPTH, source);
     assert_eq!(im.preflight_imports(&t, d), Ok(()));
-    im.surfaces.get_mut(&DEPTH).unwrap().slice = Some(d.depth.slice_stride() / 2);
+    im.active.surfaces.get_mut(&DEPTH).unwrap().slice = Some(d.depth.slice_stride() / 2);
     assert_eq!(im.preflight_imports(&t, d), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
-    im.surfaces.clear();
+    im.active.surfaces.clear();
 }
 
 #[test]
@@ -580,7 +580,7 @@ fn depthslice4_predraw_snapshot_requires_the_whole_proved_source() {
     bigger.desc.slices = 2;
     assert_eq!(im.preflight_side_plane(&arena, &bigger).err(), Some(name::TARGET_DEPTH_LAYOUT_CHANGED));
     assert!(im.stand.side.is_empty());
-    im.surfaces.clear();
+    im.active.surfaces.clear();
 }
 
 #[test]
@@ -625,7 +625,7 @@ fn depthfix_plain_htile_view_requires_the_latest_texels_of_each_requested_layer(
             let copied_after_repair = images.preflight_side_plane(&arena, &spec).err();
             images.refused_write_levels(t.base, 0, 0, (1, 1));
             let skipped_layer = images.survey_texture(&last, false, uses);
-            images.surfaces.clear();
+            images.active.surfaces.clear();
 
             assert!(whole_ok.is_empty(), "{whole_ok:?}, z={z}, samples={}", t.samples);
             if log == 0 {
@@ -663,7 +663,7 @@ fn depthslice4_device_features_and_malformed_saved_layouts() {
     let depth = vk::Format::D16_UNORM;
     for supported in [true, false] {
         let mut im = NativeImages::new();
-        im.compare_formats.insert(depth, supported);
+        im.sampler_cache.compare_formats.insert(depth, supported);
         assert_eq!(im.depth_compare_format(depth), supported);
         let counts = |_: vk::ImageUsageFlags, _: vk::ImageCreateFlags| {
             if supported { vk::SampleCountFlags::TYPE_4 } else { vk::SampleCountFlags::TYPE_1 }
@@ -696,13 +696,13 @@ fn depthslice4_auxiliary_buffers_and_neighboring_ranges() {
     assert_eq!(im.guest_sync_refusal_of(&arena, stencil), Some(name::IMAGE_GUEST_DEPTH_UNSERVED));
     assert_eq!(im.guest_sync_refusal_of(&arena, neighbor), None);
     im.mark_depth_cover(DEPTH, (0, 1), vk::ImageAspectFlags::STENCIL, Must::Nothing);
-    assert!(!im.ledger.latest_layer.contains_key(&(DEPTH, 0)));
-    assert_eq!(im.surfaces[&DEPTH].cells_meeting(&[(meta.base, meta.base + meta.len)]).unwrap(), BTreeSet::from([(0, 0)]));
+    assert!(!im.contents.ledger.latest_layer.contains_key(&(DEPTH, 0)));
+    assert_eq!(im.active.surfaces[&DEPTH].cells_meeting(&[(meta.base, meta.base + meta.len)]).unwrap(), BTreeSet::from([(0, 0)]));
     im.refill_mark(neighbor);
     assert!(!im.refill_will_serve(DEPTH));
     im.refill_mark(meta);
     assert!(im.refill_will_serve(DEPTH));
-    im.surfaces.clear();
+    im.active.surfaces.clear();
 }
 
 

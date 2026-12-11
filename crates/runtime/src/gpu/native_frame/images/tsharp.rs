@@ -1,6 +1,11 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
 
+#[path = "envelope.rs"]
+pub(super) mod envelope;
+#[path = "srgbpair.rs"]
+pub(super) mod srgbpair;
+
 /// The hardware LOD counter of a T#: `Some(bank)` when LOD_HDW_CNT_EN (word 5 bit 25) is set, with COUNTER_BANK_ID (word 6 bits 7:0), else
 /// None. Mesa `gfx10-rsrc.json` names both fields; the RDNA2 ISA's Table 45 does not list them; the game's own test of the enable is
 /// eboot 0xac91d5 and its `bextr` of the bank 0xac91e9. One decode for the feedback (`lodfeed`), every other bit of either word leaves it
@@ -17,6 +22,12 @@ mod linearpitch;
 pub mod vkformat;
 #[path = "format_table.rs"]
 pub(crate) mod format_table;
+
+#[derive(Default)]
+pub(super) struct DecodeState {
+    /// Test tool only (`--textures`): textures with unread T# bits are made instead of refused. Off in the store.
+    pub(super) lax_unread: bool,
+}
 
 /// Whether this T# is a linear block-compressed 2D one with a custom pitch (the census row `texture_linear_bc_pitch_texels`).
 pub(super) fn linear_bc_custom_pitch(t: &Tsharp) -> bool {
@@ -849,7 +860,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(super) fn observed_texture_format(&self, s: &TextureSpec, write: bool, uses: ImageUses) -> vk::Format {
         Self::texture_compare_candidate(s, write, uses)
-            .filter(|format| self.compare_formats.get(format).copied().unwrap_or_else(|| Self::depth_compare_offer(*format)))
+            .filter(|format| self.sampler_cache.compare_formats.get(format).copied().unwrap_or_else(|| Self::depth_compare_offer(*format)))
             .unwrap_or(s.format)
     }
 
@@ -865,23 +876,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // secondary bias differ), and the S# bit `force_degamma` makes a sampler only under the proof of the sRGB views (else it is refused).
         // The Vulkan sampler of a force-degamma S# is the one of the same words with the bit clear (`sampler_states`): the view is what differs.
         let key = (*s, compare, border, uses.non_volume, uses.perf_mod, uses.degamma_view);
-        if let Some(&v) = self.samplers.get(&key) {
+        if let Some(&v) = self.sampler_cache.samplers.get(&key) {
             return Ok(v);
         }
         let c = ctx();
         let caps = SamplerCaps { mirror_once: crate::gpu::vk::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias, max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: crate::gpu::vk::sampler_anisotropy(), non_seamless: crate::gpu::vk::non_seamless_cube() };
         let spec = rres_sampler::decode_for(*s, compare, caps, uses).map_err(|r| {
-            self.last_sampler_field = r.field;
+            self.sampler_cache.last_sampler_field = r.field;
             rres_sampler::refusal_name(r)
         })?;
         // A state made before (another word set, the same Vulkan sampler): no new object.
-        if let Some(&v) = self.sampler_states.get(&(spec, border)) {
-            self.samplers.insert(key, v);
+        if let Some(&v) = self.sampler_cache.sampler_states.get(&(spec, border)) {
+            self.sampler_cache.samplers.insert(key, v);
             return Ok(v);
         }
         // Vulkan spec, `VkPhysicalDeviceLimits::maxSamplerAllocationCount`: "the maximum number of sampler objects, as created by
         // vkCreateSampler, which can simultaneously exist on a device". A state past it is refused by name, never given a near sampler.
-        if let Some(why) = super::samplercap::sampler_allocation_refusal(self.sampler_states.len(), c.limits.max_sampler_allocation_count) {
+        if let Some(why) = super::samplercap::sampler_allocation_refusal(self.sampler_cache.sampler_states.len(), c.limits.max_sampler_allocation_count) {
             return Err(why);
         }
         let mut ci = rres_sampler::create_info(&spec);
@@ -916,8 +927,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             crate::warn!("native images: vkCreateSampler: {e}");
             name::IMAGE_CREATE
         })?;
-        self.sampler_states.insert((spec, border), sampler);
-        self.samplers.insert(key, sampler);
+        self.sampler_cache.sampler_states.insert((spec, border), sampler);
+        self.sampler_cache.samplers.insert(key, sampler);
         Ok(sampler)
     }
 
@@ -933,7 +944,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return None;
         }
         let c = ctx();
-        let limits = *self.srgb_limits.entry((format.as_raw(), usage.as_raw(), cube_ok)).or_insert_with(|| {
+        let limits = *self.srgb_views.srgb_limits.entry((format.as_raw(), usage.as_raw(), cube_ok)).or_insert_with(|| {
             let formats = [format, twin];
             let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
             let info = vk::PhysicalDeviceImageFormatInfo2::default()
@@ -953,15 +964,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(super) fn view(&mut self, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {
         use super::super::issue::allwhy::{ImageResult, ImageStage};
-        let Some(e) = self.surfaces.get_mut(&base) else {
-            self.ledger.diagnostics.record(|out| {
+        let Some(e) = self.active.surfaces.get_mut(&base) else {
+            self.contents.ledger.diagnostics.record(|out| {
                 let region = Some(view_region(base, vk::Image::null(), key));
                 out.image_finding(ImageStage::ViewImage, region, ImageResult::Failed(name::IMAGE_CREATE));
                 out.image_finding(ImageStage::CreateView, region, ImageResult::Blocked(ImageStage::ViewImage));
             });
             return Err(name::IMAGE_CREATE);
         };
-        Self::view_recorded(e, base, key, &mut self.ledger.diagnostics)
+        Self::view_recorded(e, base, key, &mut self.contents.ledger.diagnostics)
     }
 
     pub(super) fn view_recorded(e: &mut Entry, base: u64, key: ViewKey, diagnostics: &mut D) -> Result<vk::ImageView, &'static str> {
@@ -1075,13 +1086,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // The guest image is read through an sRGB view: from now on every image made of it is viewable as the twin (`srgb_family`), so an
             // image made for this use has the pair at once and one held plain is made again by `srgb_remake`.
             if srgb_twin(s.format).is_some() {
-                self.srgb_family.insert(t.base);
+                self.srgb_views.srgb_family.insert(t.base);
             }
         }
         // The view's minimum LOD (the T# MIN_LOD field): a clamp on the sampled view, or a named refusal.
         let min_lod = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod())?;
         // The stencil plane of a depth image: the T# at its base reads the image's stencil aspect.
-        if let Some(&dbase) = self.stencil_of.get(&t.base) {
+        if let Some(&dbase) = self.depth_bindings.stencil_of.get(&t.base) {
             if uses.degamma {
                 return Err(name::TEXTURE_DEGAMMA_NO_PAIR);
             }
@@ -1107,7 +1118,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // save's, so the depth image made from the same save replaces it (the earlier reads used the old image, still alive).
         if twin.is_some()
             && self.facts(t.base).is_some_and(|f| f.made == Made::Texture && f.format == s.format && !f.written && !f.volume && (f.width, f.height, f.sw_mode, f.levels, f.layers) == (t.width, t.height, t.sw_mode, s.levels, s.layers))
-            && self.surfaces.get(&t.base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR && e.stencil.is_none())
+            && self.active.surfaces.get(&t.base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR && e.stencil.is_none())
         {
             self.retire(t.base);
         }
@@ -1118,7 +1129,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let plane_of_held = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));
         let stencil = vkformat::image_aspects(s.format).contains(vk::ImageAspectFlags::STENCIL);
         let unproven = self.reshape(t.base, &AskedShape { family, stencil, plane_of_held, write })?;
-        let same = self.surfaces.get(&t.base).is_some_and(|e| {
+        let same = self.active.surfaces.get(&t.base).is_some_and(|e| {
             if plane_of_held {
                 e.levels >= s.levels && (e.layers >= s.layers || e.made == Made::Depth)
             } else {
@@ -1135,7 +1146,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(name::SURFACE_ALIAS);
         }
         // A read or a store of more layers than the depth target's image has (a bind of one slice came first): the image grows.
-        if depth_read && self.surfaces.get(&t.base).is_some_and(|e| e.made == Made::Depth && e.levels >= s.levels && e.layers < s.layers) {
+        if depth_read && self.active.surfaces.get(&t.base).is_some_and(|e| e.made == Made::Depth && e.levels >= s.levels && e.layers < s.layers) {
             self.grow(io, t.base, s.layers)?;
         }
         // A T# of the held colour image's own shape (format, size, levels, tiling) naming more array layers than the image has: the
@@ -1144,19 +1155,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // and growth, never in a frame that asks the layers it has.
         if !depth_read
             && matches!(s.dim, Dim::D2 | Dim::D2Array)
-            && self.surfaces.get(&t.base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR && !e.volume && e.stencil.is_none() && family_of(e) == family && e.layers < s.layers)
+            && self.active.surfaces.get(&t.base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR && !e.volume && e.stencil.is_none() && family_of(e) == family && e.layers < s.layers)
         {
             self.grow(io, t.base, s.layers)?;
         }
         // A DCC texture's metadata fills (one rule, `texture_dcc_clear`, with addrlib's extent `texture_dcc_meta`): a shader write
         // through the T# can change the DCC state, so a later sample cannot use a fill from before it (the fill is dropped); an
         // image already made with this T#'s shape is cleared by the whole fill that followed it. Cost: only when a fill is held.
-        if s.dcc && !self.meta.is_empty() {
+        if s.dcc && !self.refills.meta.is_empty() {
             if write {
                 if let Some((first, end)) = texture_dcc_write_void(&t.raw, Some(&s)) {
-                    self.meta.take(first, end);
+                    self.refills.meta.take(first, end);
                 }
-            } else if self.surfaces.get(&t.base).is_some_and(|e| {
+            } else if self.active.surfaces.get(&t.base).is_some_and(|e| {
                 e.aspect == vk::ImageAspectFlags::COLOR && (e.volume, e.depth) == (s.dim == Dim::D3, s.depth) && (e.format, e.width, e.height, e.levels, e.layers) == (s.format, t.width, t.height, s.levels, s.layers)
                     && family_of(e).repack == family_of_spec(&s).repack
             }) {
@@ -1173,7 +1184,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else {
             depth_read
         };
-        if let Some(e) = self.surfaces.get(&t.base) {
+        if let Some(e) = self.active.surfaces.get(&t.base) {
             // A depth target sampled as a float texture (R32 over D32, R16 over D16): the view is of the depth plane.
             if depth_read {
                 if write || e.levels < s.levels || e.layers < s.layers {
@@ -1194,7 +1205,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // Only the creating T#'s view interval was filled: a view of other levels would read the hole pattern as data.
             // A level a command that ran wrote this frame holds data too (the ledger is the one record of that).
             let layers = (s.base_layer, s.view_layers);
-            if let Some(refusal) = view_levels_check(e.filled, s.t.base_level, s.t.last_level, write, reads, |l| self.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| self.ledger.refused.contains(&(t.base, l, y)))) {
+            if let Some(refusal) = view_levels_check(e.filled, s.t.base_level, s.t.last_level, write, reads, |l| self.contents.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| self.contents.ledger.refused.contains(&(t.base, l, y)))) {
                 // `--run-all`: the view reads the hole pattern the levels hold, and the command is tainted by the refusal's name.
                 if !self.stand.on {
                     return Err(refusal);
@@ -1242,13 +1253,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 locations: false,
             };
             // A store-only view reads nothing (`view_levels_check`): the DCC start hole of the image it makes is not its own.
-            self.store_only_maker = write && !reads;
+            self.active.store_only_maker = write && !reads;
             let made = self.create_reshaped(io, plan, unproven);
-            self.store_only_maker = false;
+            self.active.store_only_maker = false;
             made?;
-            if self.stand.on && write && s.dcc && self.target_lines.len() < 96 {
+            if self.stand.on && write && s.dcc && self.frame_census.target_lines.len() < 96 {
                 // The frame's text names the decode of the program's own uses of every DCC image a storage view makes (what the store-only rule rests on).
-                self.target_lines.push(format!("storage view made {:#x} {:?} {}x{} lv{}: uses sample {} gather {} fetch {} other {} store {}, store-only {}", t.base, s.format, t.width, t.height, s.levels, uses.sample, uses.gather, uses.fetch, uses.other, uses.store, !reads));
+                self.frame_census.target_lines.push(format!("storage view made {:#x} {:?} {}x{} lv{}: uses sample {} gather {} fetch {} other {} store {}, store-only {}", t.base, s.format, t.width, t.height, s.levels, uses.sample, uses.gather, uses.fetch, uses.other, uses.store, !reads));
             }
             if twin.is_some() {
                 // The image just made is the depth image of the T#'s bytes: it is read through its depth aspect.
@@ -1274,14 +1285,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Dim::D3 => vk::ImageViewType::TYPE_3D,
         };
         let (comps, levels) = if write { (IDENTITY, (s.base_level, 1)) } else { (s.swizzle, (s.base_level, s.view_levels)) };
-        let aspect = self.surfaces[&t.base].aspect;
+        let aspect = self.active.surfaces[&t.base].aspect;
         // The sRGB view of a force-degamma sampler: the twin of the T#'s format, which the image must have been declared with.
         let view_format = if uses.degamma {
             // An image made plain is made again viewable as the twin, once, the first time a force-degamma sampler reads it (`srgb_remake`).
-            if self.surfaces.get(&t.base).is_some_and(|e| needs_srgb_pair(s.format, e.format, e.srgb_pair)) {
+            if self.active.surfaces.get(&t.base).is_some_and(|e| needs_srgb_pair(s.format, e.format, e.srgb_pair)) {
                 self.srgb_remake(io, t.base)?;
             }
-            let e = &self.surfaces[&t.base];
+            let e = &self.active.surfaces[&t.base];
             degamma_view_format(s.format, e.format, e.srgb_pair)?
         } else {
             s.format
@@ -1297,7 +1308,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             purpose: if write { Purpose::Storage } else { Purpose::Sampled },
         };
         let view = self.view(t.base, key)?;
-        let image = self.surfaces[&t.base].image;
+        let image = self.active.surfaces[&t.base].image;
         let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: s.depth };
         let surface = Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect };
         // (The sRGB view of a force-degamma use is no image's representative view: `remember` keeps the first plain one.)
@@ -1313,13 +1324,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// `prt_zero_exact`, `prt_view_ok`), `:tfe` (a fetch with TFE or LWE set), `:write` (a store). Never a refusal (owner G391). Cost: nothing for an
     /// image with no such layer (one empty-slice test); else a pass over its few runs and one map update, per read.
     fn count_device_value(&mut self, base: u64, s: &TextureSpec, write: bool, uses: ImageUses) {
-        let Some(e) = self.surfaces.get(&base) else { return };
+        let Some(e) = self.active.surfaces.get(&base) else { return };
         if e.device_value.is_empty() {
             return;
         }
         let format = e.format;
         if let Some((bits, met)) = device_value_census(&e.device_value, format, (s.base_layer, s.view_layers), &s.swizzle, write, uses) {
-            self.ledger.note_device_value(format, bits, met);
+            self.contents.ledger.note_device_value(format, bits, met);
         }
     }
 
@@ -1327,7 +1338,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// format and its depth aspect, the T#'s swizzle, levels and layers.
     fn depth_plane_surface(&mut self, base: u64, s: &TextureSpec, min_lod: u32) -> Result<Surface, &'static str> {
         let t = &s.t;
-        let e = self.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
+        let e = self.active.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
         self.check_sampled_depth(e, s)?;
         let (image, format, image_aspect) = (e.image, e.format, e.aspect);
         let ty = match s.dim {
@@ -1358,7 +1369,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !stencil_fits(f, s, write) {
             return Err(name::SURFACE_ALIAS);
         }
-        let e = &self.surfaces[&dbase];
+        let e = &self.active.surfaces[&dbase];
         e.check_texture_plane(DsPlane::Stencil, s, write)?;
         e.check_stencil_read(io.arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))?;
         let (image, format, image_aspect) = (e.image, e.format, e.aspect);

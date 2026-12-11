@@ -26,11 +26,27 @@
 //! or dispatch beyond that load. A wait happens only when more than the budget is waiting.
 
 use super::super::submit::{MAX_QUEUES, Spine};
+use super::Staging;
 use ash::vk;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+#[path = "upload.rs"]
+pub(super) mod upload;
+
+#[derive(Default)]
+pub(super) struct TransferStaging {
+    pub(super) staging: Vec<Staging>,
+    /// Bytes of `staging`: what `held_bytes` says.
+    pub(super) staging_bytes: u64,
+    /// A live engine's upload queue (`stagingretire`, `set_live_staging`): the staging a call held goes to it, tied to its queue's timeline, and is
+    /// freed once the queue has passed it. None (a replay): held until a settle or the store goes.
+    pub(super) live_staging: Option<Arc<StagingBook>>,
+    /// The device buffer plane copies go through: one, as large as the largest copy so far, reused (`scratch_for`).
+    pub(super) scratch: Option<(vk::Buffer, vk::DeviceMemory, u64)>,
+}
 
 /// The name of the refusal of a command that had to wait for the oldest staging and the wait did not end in the spine's stall time.
 pub const WAIT_TIMEOUT: &str = "live_staging_wait_timeout";
@@ -333,7 +349,7 @@ impl<D: super::ImageDiagnostics> super::NativeImages<D> {
     /// A live engine's store ties each upload's staging to its queue's timeline and hands it to `book` (`stamp_staging`) instead of holding
     /// it until the store goes. Called once before the first frame (`live::build`). A replay never calls it and is as it was.
     pub fn set_live_staging(&mut self, book: Arc<StagingBook>) {
-        self.live_staging = Some(book);
+        self.transfers.live_staging = Some(book);
     }
 
     /// Hands the staging held since the last call to the line, each tied to the queue that recorded it (`ledger.slot`, set by `live_caller` at
@@ -341,13 +357,13 @@ impl<D: super::ImageDiagnostics> super::NativeImages<D> {
     /// has ended, so the copies are recorded and the stamp (`StagingBook::push`) is not below the batch they are in. Cost without staging:
     /// one length test.
     pub(super) fn stamp_staging(&mut self) {
-        if self.staging.is_empty() {
+        if self.transfers.staging.is_empty() {
             return;
         }
-        let Some(book) = &self.live_staging else { return };
-        for s in self.staging.drain(..) {
+        let Some(book) = &self.transfers.live_staging else { return };
+        for s in self.transfers.staging.drain(..) {
             book.push(s.slot, Held { buffer: s.buffer, memory: s.memory, bytes: s.bytes });
         }
-        self.staging_bytes = 0;
+        self.transfers.staging_bytes = 0;
     }
 }

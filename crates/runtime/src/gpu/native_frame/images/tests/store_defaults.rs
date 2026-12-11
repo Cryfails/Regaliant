@@ -1,0 +1,117 @@
+use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::{copyfresh, prtpics::policy::{Off, Record}};
+
+pub(in crate::gpu::native_frame::images) fn assert_defaults() {
+    let reads = assert_store(NativeImages::new, false, false);
+    assert_off(&reads);
+
+    assert_policies::<NoDiag>(false, false);
+    assert_policies::<ImageCensusOnly>(true, false);
+    assert_policies::<ImageAllWhyOnly>(false, true);
+    assert_policies::<ImageDiagnosticsOn>(true, true);
+}
+
+fn assert_off(reads: &<Off as PicturePolicy>::Reads) {
+    assert_eq!(std::mem::size_of_val(reads), 0);
+    Off::note(reads, || panic!("evaluated a disabled picture read"));
+}
+
+fn assert_policies<D: ImageDiagnostics>(census: bool, allwhy: bool) {
+    let reads = assert_store(NativeImages::<WithPictures<D, Off>>::with_diagnostics, census, allwhy);
+    assert_off(&reads);
+    let reads = assert_store(NativeImages::<WithPictures<D, Record>>::with_diagnostics, census, allwhy);
+    let reads = reads.into_inner();
+    assert!(reads.bases.is_empty());
+    assert!(!reads.resolver);
+}
+
+fn assert_store<D: ImageDiagnostics>(
+    make: impl FnOnce() -> NativeImages<D>,
+    census: bool,
+    allwhy: bool,
+) -> <D::Pictures as PicturePolicy>::Reads {
+    // Other tests can publish events while this store is being constructed.
+    let table = copyfresh::global();
+    let before = table.latest();
+    let mut store = make();
+    let after = table.latest();
+    assert_eq!(D::CENSUS, census);
+    assert_eq!(D::ENABLED, allwhy);
+    assert_eq!(store.census_on(), census);
+    assert_eq!(std::mem::align_of::<NativeImages<D>>(), std::mem::align_of::<u64>());
+
+    // The image store's initial values come from the flat constructor at 787a7196.
+    let NativeImages {
+        active, texture_decode, sampler_cache, srgb_views, depth_bindings, contents, aliases,
+        retirement, freshness, transfers, refills, guest_reads, recorders, frame_census, sparse, stand,
+    } = &mut store;
+    let create::ActiveImages { store_only_maker, surfaces, placer, cube_limits } = active;
+    assert!(!*store_only_maker);
+    assert_eq!((surfaces.capacity(), cube_limits.capacity()), (0, 0));
+    placer.assert_device_default();
+    let tsharp::DecodeState { lax_unread } = texture_decode;
+    assert!(!*lax_unread);
+    let samplercap::SamplerCache { last_sampler_field, samplers, sampler_states, compare_formats } = sampler_cache;
+    assert_eq!(*last_sampler_field, "");
+    assert_eq!((samplers.capacity(), sampler_states.capacity(), compare_formats.capacity()), (0, 0, 0));
+    let srgbpair::ViewFamily { srgb_limits, srgb_family, srgb_remade } = srgb_views;
+    assert_eq!((srgb_limits.capacity(), *srgb_remade), (0, 0));
+    assert!(srgb_family.is_empty());
+
+    let depth_layout::DepthBindings { depth_pattern, depth_moves, stencil_of } = depth_bindings;
+    assert!(depth_pattern.is_none());
+    assert_eq!(stencil_of.capacity(), 0);
+    depth_moves.assert_cold();
+    let ledger::Contents { parked, grown, ledger, frame_no, session_written, session_written_ranges } = contents;
+    assert_eq!((parked.capacity(), *grown, *frame_no), (0, 0, 0));
+    assert!(session_written.is_empty());
+    assert_eq!(session_written_ranges.len(), 0);
+    ledger.assert_cold();
+    let alias::Overlaps { overlap, alias_last } = aliases;
+    assert_eq!(overlap.capacity(), 0);
+    assert_eq!(*alias_last, (0, None));
+
+    let evict::Retirement { graveyard, doomed, flight, life, live_retire, reaps, evict } = retirement;
+    assert_eq!((graveyard.capacity(), doomed.capacity(), *reaps), (0, 0, 0));
+    assert!(flight.is_none() && life.is_none() && !*live_retire);
+    evict.assert_cold();
+    let fresh::Freshness { fresh } = freshness;
+    fresh.assert_initial_global(before..=after);
+    let stagingretire::TransferStaging { staging, staging_bytes, live_staging, scratch } = transfers;
+    assert_eq!((staging.capacity(), *staging_bytes), (0, 0));
+    assert!(live_staging.is_none() && scratch.is_none());
+
+    let refill::RefillState { voided, fills, meta, transfer_caps, refill } = refills;
+    assert_eq!((voided.len(), fills.capacity()), (0, 0));
+    assert!(meta.is_empty() && transfer_caps.is_none());
+    meta.add(4, 8, 0x0102_0304);
+    assert_eq!(meta.find(4, 8), metaclear::Found::Whole(metaclear::MetaFill {
+        lo: 4, hi: 8, word: 0x0102_0304, index: 0,
+    }));
+    refill.assert_cold();
+    let guestsync::GuestReads { surf_epoch, homes, readers, syncs } = guest_reads;
+    assert_eq!((*surf_epoch, readers.get_mut().capacity()), (0, 0));
+    assert_eq!(*syncs, [0; 3]);
+    homes.get_mut().assert_cold();
+    sparse.assert_cold();
+    let standin::State { on, notes, epoch, side, predraw } = stand;
+    assert!(!*on);
+    assert_eq!((notes.capacity(), *epoch, side.capacity(), *predraw), (0, 0, 0, 0));
+
+    let diagnostics::FrameCensus {
+        touches, touches_native, fill_lines, target_lines, saved_layout_from_consumer, rl_uses,
+        rl_cmds, float_left, dcc_view_clears, dcc_reversed_clears, dcc_partial, pipes_wide,
+        arena_runs, bc_pitch_texels, launch_counts, ps_order_rows,
+    } = frame_census;
+    assert_eq!((*touches, *touches_native), ([0; 3], [0; 3]));
+    assert_eq!((fill_lines.capacity(), target_lines.capacity()), (0, 0));
+    assert_eq!((*saved_layout_from_consumer, *dcc_view_clears, *dcc_reversed_clears, *arena_runs), (0, 0, 0, 0));
+    assert_eq!([rl_uses[0].get(), rl_uses[1].get()], [0; 2]);
+    assert!(rl_cmds.get_mut().is_empty() && float_left.is_empty() && dcc_partial.is_empty());
+    assert!(pipes_wide.is_empty() && bc_pitch_texels.get_mut().is_empty());
+    assert_eq!(*launch_counts, [0; 5]);
+    assert_eq!(*ps_order_rows, [0; 23]);
+    let diagnostics::RecorderState { counts, prt_reads } = recorders;
+    counts.assert_cold(census);
+    std::mem::take(prt_reads)
+}

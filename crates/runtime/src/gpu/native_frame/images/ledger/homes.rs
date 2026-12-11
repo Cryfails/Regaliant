@@ -49,6 +49,13 @@ pub(in crate::gpu::native_frame::images) struct WriteHomes {
 }
 
 impl WriteHomes {
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::images) fn assert_cold(&self) {
+        let Self { map, last, puts, unplaced } = self;
+        assert!(map.is_empty() && last.is_none());
+        assert_eq!((*puts, *unplaced), (0, 0));
+    }
+
     /// Whether `key` is the image write put last with no other write put since.
     pub(in crate::gpu::native_frame::images) fn is_repeat(&self, key: (u64, Extent)) -> bool {
         self.last == Some(key)

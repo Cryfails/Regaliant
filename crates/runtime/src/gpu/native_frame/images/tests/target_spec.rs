@@ -305,14 +305,14 @@ fn a_draw_that_was_not_recorded_voids_the_pending_metadata_fills_of_the_targets_
     // The colour target: its DCC fill is gone, the HTILE fill and a fill just past the DCC stay.
     let mut s = filled();
     ImageStore::unrun_target_write(&mut s, &r, Some(slot));
-    assert_eq!(s.meta.find(dlo, dlo + dsize), metaclear::Found::None);
-    assert_ne!(s.meta.find(hlo, hlo + hsize), metaclear::Found::None);
-    assert_ne!(s.meta.find(dlo + dsize, dlo + dsize + 0x100), metaclear::Found::None);
+    assert_eq!(s.refills.meta.find(dlo, dlo + dsize), metaclear::Found::None);
+    assert_ne!(s.refills.meta.find(hlo, hlo + hsize), metaclear::Found::None);
+    assert_ne!(s.refills.meta.find(dlo + dsize, dlo + dsize + 0x100), metaclear::Found::None);
     // The depth target: its HTILE fill is gone, the DCC fill stays.
     let mut s = filled();
     ImageStore::unrun_target_write(&mut s, &r, None);
-    assert_eq!(s.meta.find(hlo, hlo + hsize), metaclear::Found::None);
-    assert_ne!(s.meta.find(dlo, dlo + dsize), metaclear::Found::None);
+    assert_eq!(s.refills.meta.find(hlo, hlo + hsize), metaclear::Found::None);
+    assert_ne!(s.refills.meta.find(dlo, dlo + dsize), metaclear::Found::None);
     // A target whose spec the registers do not prove (a 3D view): voided from its metadata base on, as far as any fill goes (the HTILE fill lies above it).
     let mut bad = r.clone();
     set(&mut bad, 0x28EC0 + 4 * slot, (3839 << 14) | 2159 | (1 << 28));
@@ -320,8 +320,8 @@ fn a_draw_that_was_not_recorded_voids_the_pending_metadata_fills_of_the_targets_
     assert_eq!(color_meta_write_void(&bad, slot), Some((dlo, u64::MAX)));
     let mut s = filled();
     ImageStore::unrun_target_write(&mut s, &bad, Some(slot));
-    assert_eq!(s.meta.find(dlo, dlo + dsize + 0x100), metaclear::Found::None);
-    assert_eq!(s.meta.find(hlo, hlo + hsize), metaclear::Found::None);
+    assert_eq!(s.refills.meta.find(dlo, dlo + dsize + 0x100), metaclear::Found::None);
+    assert_eq!(s.refills.meta.find(hlo, hlo + hsize), metaclear::Found::None);
     // Where it must change nothing: a slot with no target, a target without DCC or HTILE, and no pending fill.
     assert_eq!(color_meta_write_void(&r, 0), None);
     let mut plain = r.clone();
@@ -332,11 +332,11 @@ fn a_draw_that_was_not_recorded_voids_the_pending_metadata_fills_of_the_targets_
     ImageStore::unrun_target_write(&mut s, &plain, Some(slot));
     ImageStore::unrun_target_write(&mut s, &plain, None);
     ImageStore::unrun_target_write(&mut s, &r, Some(0));
-    assert_ne!(s.meta.find(dlo, dlo + dsize), metaclear::Found::None);
-    assert_ne!(s.meta.find(hlo, hlo + hsize), metaclear::Found::None);
+    assert_ne!(s.refills.meta.find(dlo, dlo + dsize), metaclear::Found::None);
+    assert_ne!(s.refills.meta.find(hlo, hlo + hsize), metaclear::Found::None);
     let mut s = NativeImages::new();
     ImageStore::unrun_target_write(&mut s, &r, Some(slot));
-    assert!(s.meta.is_empty());
+    assert!(s.refills.meta.is_empty());
 }
 
 

@@ -8,15 +8,27 @@
 //!
 //! Only a live engine (`set_live_retire`) does this; a saved-frame run has no such events and is not changed.
 
-use super::*;
+use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::streamnote::Cursor;
+
+pub(in crate::gpu::native_frame::images) struct Freshness {
+    /// This store's place in the held-copy table's event log (`streamnote`): the events that rewrote memory under a surface it holds.
+    pub(in crate::gpu::native_frame::images) fresh: Cursor,
+}
+
+impl Default for Freshness {
+    fn default() -> Self {
+        Self { fresh: Cursor::global() }
+    }
+}
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// A surface that is only a copy of the bytes it was made from: a texture, made from the guest's memory, that no recorded
     /// command wrote, that native did not make, that no command of an earlier frame wrote and that no writer tried to write. Its
     /// contents are the guest's bytes of then and nothing else, so an event naming its memory makes it stale and rebuilding it is
     /// always right. A surface that holds GPU-made contents is not one.
-    pub(super) fn is_pure_copy(&self, base: u64, e: &Entry) -> bool {
-        e.made == Made::Texture && !e.saved_gpu && !self.wrote(base, e) && !self.ledger.is_recorded(base) && !self.session_written.contains(&base)
+    pub(in crate::gpu::native_frame::images) fn is_pure_copy(&self, base: u64, e: &Entry) -> bool {
+        e.made == Made::Texture && !e.saved_gpu && !self.wrote(base, e) && !self.contents.ledger.is_recorded(base) && !self.contents.session_written.contains(&base)
     }
 
     /// The guest ranges a surface's contents were read from, `(start, len)`: its memory and a depth image's stencil plane.
@@ -27,36 +39,36 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Whether an event named the memory a pure copy was made of since its stamp (a copy of unknown extent is named by any event
     /// after its stamp: nothing proves otherwise).
     fn fresh_stale(&self, base: u64, e: &Entry) -> bool {
-        let stamp = self.fresh.born_of(base);
+        let stamp = self.freshness.fresh.born_of(base);
         let ranges = Self::fresh_ranges(e);
         if ranges.is_empty() {
-            return self.fresh.stamp() != stamp;
+            return self.freshness.fresh.stamp() != stamp;
         }
         // Held by the table: a label-class CPU write over it is an event; one the table skipped before it was held makes it stale.
-        self.fresh.hold_copy(base, &ranges) || self.fresh.changed_since(&ranges, stamp)
+        self.freshness.fresh.hold_copy(base, &ranges) || self.freshness.fresh.changed_since(&ranges, stamp)
     }
 
     /// A use of the surface at `base` (the texture path). Held and a pure copy that an event named since its stamp: retired now, and
     /// the use makes it again from the current bytes. Not held: the stamp of the copy about to be made is taken now, before its
     /// bytes are read. Cost: nothing for a surface that is not a pure copy; one atomic load when no event came since its stamp; else
     /// one lock and one range lookup.
-    pub(super) fn fresh_use(&mut self, base: u64) {
-        if !self.live_retire {
+    pub(in crate::gpu::native_frame::images) fn fresh_use(&mut self, base: u64) {
+        if !self.retirement.live_retire {
             return;
         }
         // (A holder of copies in the table before the stamp of the copy about to be made is taken: `streamnote::Cursor::hold`.)
-        self.fresh.hold();
-        let stale = match self.surfaces.get(&base) {
+        self.freshness.fresh.hold();
+        let stale = match self.active.surfaces.get(&base) {
             Some(e) => self.is_pure_copy(base, e) && self.fresh_stale(base, e),
             None => {
-                self.fresh.born_now(base);
+                self.freshness.fresh.born_now(base);
                 return;
             }
         };
         if stale {
             self.retire(base);
-            self.fresh.born_now(base);
-            super::super::streamnote::RETIRED_USE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.freshness.fresh.born_now(base);
+            crate::gpu::native_frame::streamnote::RETIRED_USE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -66,24 +78,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// event over them: the hole `live_copy_freshness_unproven`. Cost: nothing without news but one pass over the surfaces for the
     /// count; with news one sort and join of the new events and one binary search per held surface. Returns the surfaces and parked
     /// images retired and the pure copies kept.
-    pub(super) fn fresh_flip(&mut self) -> (u64, u64) {
-        if !self.live_retire {
+    pub(in crate::gpu::native_frame::images) fn fresh_flip(&mut self) -> (u64, u64) {
+        if !self.retirement.live_retire {
             return (0, 0);
         }
         // The event number before the copies are judged: a copy no event named is as fresh as of it (`flip_prune`).
-        let now = self.fresh.now();
-        self.fresh.pull();
-        let (gone, lost) = self.fresh.take();
+        let now = self.freshness.fresh.now();
+        self.freshness.fresh.pull();
+        let (gone, lost) = self.freshness.fresh.take();
         if lost {
-            super::super::streamnote::LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::gpu::native_frame::streamnote::LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let mut n = 0;
         let mut copies = 0u64;
         // The title's stream-chunk source is not installed: no event can come from its streaming code, so no pure copy is held across
         // a flip (it is made again at its next use). The copies are held under the named refusal; the row says so.
-        let absent = self.fresh.source_absent();
+        let absent = self.freshness.fresh.source_absent();
         let mut absent_copies = 0u64;
-        let bases: Vec<u64> = self
+        let bases: Vec<u64> = self.active
             .surfaces
             .iter()
             .filter(|(b, e)| {
@@ -107,16 +119,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             n += self.retire_parked_meeting(&gone);
         }
         if n > 0 {
-            super::super::streamnote::RETIRED_FLIP.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            crate::gpu::native_frame::streamnote::RETIRED_FLIP.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         }
-        super::super::streamnote::HOOK_ABSENT.store(u64::from(absent), std::sync::atomic::Ordering::Relaxed);
+        crate::gpu::native_frame::streamnote::HOOK_ABSENT.store(u64::from(absent), std::sync::atomic::Ordering::Relaxed);
         if absent_copies > 0 {
-            self.fresh.absent_retired += absent_copies;
-            super::super::streamnote::HOOK_ABSENT_RETIRED.fetch_add(absent_copies, std::sync::atomic::Ordering::Relaxed);
+            self.freshness.fresh.absent_retired += absent_copies;
+            crate::gpu::native_frame::streamnote::HOOK_ABSENT_RETIRED.fetch_add(absent_copies, std::sync::atomic::Ordering::Relaxed);
         }
-        super::super::streamnote::FRESH_UNPROVEN.store(copies + absent_copies, std::sync::atomic::Ordering::Relaxed);
-        let surfaces = &self.surfaces;
-        self.fresh.prune(&|b| surfaces.contains_key(&b));
+        crate::gpu::native_frame::streamnote::FRESH_UNPROVEN.store(copies + absent_copies, std::sync::atomic::Ordering::Relaxed);
+        let surfaces = &self.active.surfaces;
+        self.freshness.fresh.prune(&|b| surfaces.contains_key(&b));
         self.flip_prune(now);
         (n, copies)
     }
@@ -127,20 +139,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// named does not hold the prune back until the table drops whole. Cost: one pass over the surfaces for the oldest stamp (the
     /// pass the count already makes), one lock for the publish; under pressure one more pass with a map write per held copy.
     fn flip_prune(&mut self, now: u64) {
-        let held = |this: &Self| -> Vec<u64> { this.surfaces.iter().filter(|(b, e)| this.is_pure_copy(**b, e)).map(|(b, _)| *b).collect() };
-        if self.fresh.under_pressure() {
+        let held = |this: &Self| -> Vec<u64> { this.active.surfaces.iter().filter(|(b, e)| this.is_pure_copy(**b, e)).map(|(b, _)| *b).collect() };
+        if self.freshness.fresh.under_pressure() {
             for b in held(self) {
-                self.fresh.restamp(b, now);
+                self.freshness.fresh.restamp(b, now);
             }
         }
         let (mut oldest, mut unseen) = (None::<u64>, 0u64);
-        for (b, e) in &self.surfaces {
+        for (b, e) in &self.active.surfaces {
             if self.is_pure_copy(*b, e) {
-                let st = self.fresh.born_of(*b);
+                let st = self.freshness.fresh.born_of(*b);
                 oldest = Some(oldest.map_or(st, |o| o.min(st)));
                 unseen += u64::from(st == 0);
             }
         }
-        self.fresh.publish(oldest, unseen);
+        self.freshness.fresh.publish(oldest, unseen);
     }
 }

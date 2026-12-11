@@ -18,7 +18,7 @@
 //! * a write through another description takes the surface out and makes it again as the writer describes it, with the old
 //!   bytes copied over in the same way.
 
-use super::*;
+use crate::gpu::native_frame::images::*;
 
 /// The plane a draw samples and writes cannot be copied (the copy goes through a buffer, which needs the same texel size on both sides).
 pub const PLANE_COPY_UNAVAILABLE: &str = "texture_is_target:depth_written:plane_copy_unavailable";
@@ -27,7 +27,7 @@ pub const PREDRAW_COPY: &str = "texture_is_target:predraw_copy";
 
 /// The state of the stand-ins: off unless `--run-all`.
 #[derive(Default)]
-pub(super) struct State {
+pub(in crate::gpu::native_frame::images) struct State {
     pub on: bool,
     /// (kind, address): `stand_in:<name>` and the hole it covers, drained by the consumer after each command.
     pub notes: Vec<(String, u64)>,
@@ -41,7 +41,7 @@ pub(super) struct State {
 
 /// A reader's own image of a surface: what the reader describes, at the surface's base.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct SideKey {
+pub(in crate::gpu::native_frame::images) struct SideKey {
     base: u64,
     format: i32,
     width: u32,
@@ -55,7 +55,7 @@ pub(super) struct SideKey {
     plane_swizzle: Option<u32>,
 }
 
-pub(super) struct Side {
+pub(in crate::gpu::native_frame::images) struct Side {
     pub entry: Entry,
     /// The epoch it was last filled at (`u64::MAX`: never copied).
     epoch: u64,
@@ -64,7 +64,7 @@ pub(super) struct Side {
 
 /// What a copy needs of an image.
 #[derive(Clone, Copy)]
-pub(super) struct Img {
+pub(in crate::gpu::native_frame::images) struct Img {
     image: vk::Image,
     aspect: vk::ImageAspectFlags,
     format: vk::Format,
@@ -103,14 +103,14 @@ fn plane(format: vk::Format, stencil: bool) -> (vk::ImageAspectFlags, u32) {
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// A stand-in was made: `stand_in:<name>` and the hole it covers, both about `addr`.
-    pub(super) fn stand_note(&mut self, name: &str, addr: u64, hole: &str) {
+    pub(in crate::gpu::native_frame::images) fn stand_note(&mut self, name: &str, addr: u64, hole: &str) {
         self.push_stand_note(format!("stand_in:{name}"), addr);
         self.push_stand_note(hole.to_string(), addr);
     }
 
     fn push_stand_note(&mut self, kind: String, addr: u64) {
         if D::ENABLED {
-            self.ledger.diagnostics.record(|out| out.taints.push(kind.clone()));
+            self.contents.ledger.diagnostics.record(|out| out.taints.push(kind.clone()));
         }
         self.stand.notes.push((kind, addr));
     }
@@ -118,8 +118,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The T# spec of a fetch. A T# word the strict decode refuses as not proven (a bit the decode does not read, a mip range
     /// past the resource's chain) is, with the stand-ins on, taken at face value: the decode's own fields. Every other refusal
     /// (a type, format or mip range the decode cannot lay out) stands.
-    pub(super) fn spec_face(&mut self, tsharp: &[u32; 8], uses: ImageUses, write: bool) -> Result<TextureSpec, &'static str> {
-        let strict = texture_spec_view(tsharp, self.lax_unread, uses, write);
+    pub(in crate::gpu::native_frame::images) fn spec_face(&mut self, tsharp: &[u32; 8], uses: ImageUses, write: bool) -> Result<TextureSpec, &'static str> {
+        let strict = texture_spec_view(tsharp, self.texture_decode.lax_unread, uses, write);
         let Err(n) = strict else { return strict };
         if !self.stand.on || !(n == name::TEXTURE_WORDS || n == name::TEXTURE_MIPS) {
             return Err(n);
@@ -152,7 +152,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// `--run-all`: a read of a surface the command renders into. The reader gets its own image (`side_texture`), copied from the
     /// plane at the time of the fetch.
-    pub(super) fn copy_for_target_read(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+    pub(in crate::gpu::native_frame::images) fn copy_for_target_read(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         if !self.stand.on {
             return Err("image_unresolved");
         }
@@ -170,12 +170,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// cache and has none; owner G391). A plane the copy cannot hold (the texel sizes differ, so `copy_plane` copied nothing) is refused:
     /// an image made from the arena would not be the plane. One census count (`PREDRAW_COPY`) per copy; the copy is one `vkCmdCopyImageToBuffer`
     /// and one `vkCmdCopyBufferToImage` over the plane's levels and layers, with one barrier between them.
-    pub(super) fn pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+    pub(in crate::gpu::native_frame::images) fn pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         // (A copy has no sRGB view: a force-degamma use of it is refused, `texture_force_degamma_no_view_format`.)
         if uses.degamma {
             return Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT);
         }
-        let s = texture_spec_view(tsharp, self.lax_unread, uses, false)?;
+        let s = texture_spec_view(tsharp, self.texture_decode.lax_unread, uses, false)?;
         let (surface, copied) = self.side_image(io, &s, true)?;
         if !copied {
             return Err(PLANE_COPY_UNAVAILABLE);
@@ -230,8 +230,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The surface at `base` was taken out (`old`) and made again as a writer describes it: the old bytes are copied over the
     /// new image where the texel sizes allow, and the old image goes to the graveyard (a fetch that spans this sees the image
     /// it holds was replaced, as for `grow`).
-    pub(super) fn stand_replaced(&mut self, io: &mut Io<'_>, old: Entry, base: u64, what: &str) {
-        let new = self.surfaces.get(&base).map(Img::of);
+    pub(in crate::gpu::native_frame::images) fn stand_replaced(&mut self, io: &mut Io<'_>, old: Entry, base: u64, what: &str) {
+        let new = self.active.surfaces.get(&base).map(Img::of);
         let copied = match new {
             Some(n) => {
                 let o = Img::of(&old);
@@ -240,14 +240,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None => false,
         };
         self.bury(old);
-        self.grown += 1;
+        self.contents.grown += 1;
         self.stand_note(&format!("{what}_{}", if copied { "copy" } else { "arena" }), base, name::SURFACE_ALIAS);
     }
 
     /// The 8-bit image a read made of a depth image's stencil plane memory was taken out: its bytes go to the depth image's
     /// stencil plane (one byte a texel on both sides).
-    pub(super) fn stand_stencil_plane(&mut self, io: &mut Io<'_>, old: Entry, depth_base: u64, stencil_base: u64) {
-        let new = self.surfaces.get(&depth_base).map(Img::of);
+    pub(in crate::gpu::native_frame::images) fn stand_stencil_plane(&mut self, io: &mut Io<'_>, old: Entry, depth_base: u64, stencil_base: u64) {
+        let new = self.active.surfaces.get(&depth_base).map(Img::of);
         let copied = match new {
             Some(n) => {
                 let o = Img::of(&old);
@@ -256,7 +256,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None => false,
         };
         self.bury(old);
-        self.grown += 1;
+        self.contents.grown += 1;
         self.stand_note(&format!("stencil_plane_{}", if copied { "copy" } else { "arena" }), stencil_base, name::SURFACE_ALIAS);
     }
 
@@ -264,15 +264,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// for the frame (by what it describes), filled from the surface's plane through a buffer where the texel sizes allow
     /// (again whenever something was written since), else from the arena bytes at the reader's address as a new surface is.
     /// `why`: the refusal it stands in for.
-    pub(super) fn side_texture(&mut self, io: &mut Io<'_>, s: &TextureSpec, why: &'static str) -> Result<Surface, &'static str> {
+    pub(in crate::gpu::native_frame::images) fn side_texture(&mut self, io: &mut Io<'_>, s: &TextureSpec, why: &'static str) -> Result<Surface, &'static str> {
         let (surface, copied) = self.side_image(io, s, false)?;
         self.stand_note(if copied { "alias_copy" } else { "alias_arena" }, s.t.base, why);
         Ok(surface)
     }
 
-    pub(super) fn preflight_side_plane(&self, arena: &dyn Arena, s: &TextureSpec) -> Result<(Img, (vk::ImageAspectFlags, u32)), &'static str> {
+    pub(in crate::gpu::native_frame::images) fn preflight_side_plane(&self, arena: &dyn Arena, s: &TextureSpec) -> Result<(Img, (vk::ImageAspectFlags, u32)), &'static str> {
         let owner = self.canon(s.t.base);
-        let e = self.surfaces.get(&owner).ok_or(PLANE_COPY_UNAVAILABLE)?;
+        let e = self.active.surfaces.get(&owner).ok_or(PLANE_COPY_UNAVAILABLE)?;
         let which = if owner == s.t.base { DsPlane::Depth } else { DsPlane::Stencil };
         if e.samples != 1 {
             return Err(name::IMAGE_MSAA_COPY);
@@ -298,7 +298,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else if e.depth_layout.is_some_and(|d| arena.gpu_written(d.depth.range())) {
             return Err(name::IMAGE_PLANE_BUFFER_WRITE);
         }
-        if let Some((why, _)) = self.ledger.unproven_of(owner, s.t.base, 0, s.levels - 1, (0, s.layers), e.holes_for_plane(which, (0, s.layers)), e.incomplete) {
+        if let Some((why, _)) = self.contents.ledger.unproven_of(owner, s.t.base, 0, s.levels - 1, (0, s.layers), e.holes_for_plane(which, (0, s.layers)), e.incomplete) {
             return Err(why);
         }
         let src_plane = plane(e.format, which == DsPlane::Stencil);
@@ -322,7 +322,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             proven_source: strict_source.map(|s| s.0.image), plane_swizzle: strict_source.map(|_| t.sw_mode),
         };
         let epoch = self.stand.epoch;
-        let src = strict_source.or_else(|| self.surfaces.get(&image_base).map(|e| (Img::of(e), plane(e.format, image_base != t.base))));
+        let src = strict_source.or_else(|| self.active.surfaces.get(&image_base).map(|e| (Img::of(e), plane(e.format, image_base != t.base))));
         if src.is_some_and(|(image, _)| image.samples > 1) {
             // This path copies a rectangular plane through a buffer. Neither Vulkan buffer-copy
             // command accepts multisampled images, and a partial plane has no replacement history.
@@ -402,7 +402,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// A new frame: the images readers were given are of the last frame's memory; they are retired with the other images the
     /// recorder still knows.
-    pub(super) fn stand_begin_frame(&mut self) {
+    pub(in crate::gpu::native_frame::images) fn stand_begin_frame(&mut self) {
         let side: Vec<Side> = self.stand.side.drain().map(|(_, sd)| sd).collect();
         for sd in side {
             self.bury(sd.entry);

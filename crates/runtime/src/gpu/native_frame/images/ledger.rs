@@ -1,7 +1,30 @@
 use super::*;
 
+#[path = "alias.rs"]
+pub(super) mod alias;
+#[path = "cover.rs"]
+pub(super) mod cover;
+#[path = "attachment.rs"]
+pub(super) mod attachment;
 pub(super) mod homes;
 pub(super) use homes::{Home, WriteHomes, CELL_LIMIT};
+
+#[derive(Default)]
+pub(super) struct Contents<D: ImageDiagnostics> {
+    /// Images of a base whose memory a later shape took (see [`reshape_of`]): a native engine gives each use of a memory
+    /// block its own image.
+    pub(super) parked: HashMap<u64, Vec<Parked<D>>>,
+    /// Images made larger in layers (`grow`) so far: a fetch that spans one may hold the image it replaced.
+    pub(super) grown: u64,
+    pub(super) ledger: Ledger<D>,
+    /// The frame of a session the store is in (0 for the first).
+    pub(super) frame_no: u64,
+    /// The surfaces (guest base) a command of an earlier frame wrote, tried to write, or a refused or skipped one would have
+    /// written: the save's GPU texels (`Arena::gpu_image`) are not their contents any more.
+    pub(super) session_written: BTreeSet<u64>,
+    /// The guest memory of those surfaces: another surface that shares it holds what they wrote.
+    pub(super) session_written_ranges: RangeSet,
+}
 
 /// [`NativeImages::two_homes`] on the other surfaces' (base, memory range), the ledger's recorded writes and the stamp of each
 /// surface's latest one (a surface with rows and no stamp counts as the newest), and `buffer_newer(start, end, stamp)`: whether buffer
@@ -141,7 +164,44 @@ pub(crate) struct Observed {
     pub(super) format_features: BTreeMap<i32, vk::FormatFeatureFlags>,
 }
 
+#[cfg(test)]
+impl<D: ImageDiagnostics> Ledger<D> {
+    pub(super) fn assert_cold(&self) {
+        let Self {
+            attempted, recorded, dropped, cover, color_stores, latest, latest_layer, homes,
+            refused, named, log_on, cmd, writers, first_refused, diagnostics, removals,
+            checks, prt_device, read_fields, named_by_image, reads, track, fresh, wrote, slot,
+        } = self;
+        assert!(attempted.is_empty() && recorded.is_empty() && dropped.is_empty() && cover.is_empty());
+        assert!(color_stores.is_empty() && latest.is_empty() && latest_layer.is_empty());
+        homes.assert_cold();
+        assert!(refused.is_empty() && named.is_empty() && writers.is_empty() && first_refused.is_empty());
+        assert!(!log_on && !track && removals.is_empty() && prt_device.is_empty() && reads.is_empty());
+        assert!(checks.borrow().is_empty() && read_fields.borrow().is_empty() && named_by_image.borrow().is_empty());
+        assert_eq!((*cmd, fresh.capacity(), wrote.capacity(), *slot), (0, 0, 0, 0));
+        assert_eq!(diagnostics.state().is_some(), D::ENABLED);
+        if let Some(observed) = diagnostics.state() {
+            observed.assert_cold();
+        }
+    }
+}
+
 impl Observed {
+    #[cfg(test)]
+    fn assert_cold(&self) {
+        let Self {
+            frame, cells, carry, pending, completed, taints, image_owner, image_occurrence,
+            image_findings, image_boundary_findings, unowned_image_holes, deferred_contents, format_features,
+        } = self;
+        assert_eq!((*frame, *image_occurrence), (0, 0));
+        assert!(cells.is_empty() && carry.is_empty() && image_owner.is_none() && unowned_image_holes.is_empty());
+        assert!(deferred_contents.is_empty() && format_features.is_empty());
+        assert_eq!(
+            (pending.capacity(), completed.capacity(), taints.capacity(), image_findings.capacity(), image_boundary_findings.capacity()),
+            (0, 0, 0, 0, 0),
+        );
+    }
+
     pub(super) fn image_finding(&mut self, stage: ImageStage, region: Option<ImageRegion>, result: ImageResult) {
         self.image_finding_at(self.image_owner, stage, region, result);
     }
@@ -1066,11 +1126,11 @@ pub fn meets_block(changed: &Arc<BTreeSet<u64>>, start: u64, len: u64) -> bool {
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
     pub(super) fn fills_subtract(&mut self, lo: u64, hi: u64) {
-        if self.fills.is_empty() {
+        if self.refills.fills.is_empty() {
             return;
         }
-        let mut out = Vec::with_capacity(self.fills.len() + 1);
-        for &(a, b, v) in &self.fills {
+        let mut out = Vec::with_capacity(self.refills.fills.len() + 1);
+        for &(a, b, v) in &self.refills.fills {
             if b <= lo || a >= hi {
                 out.push((a, b, v));
                 continue;
@@ -1082,7 +1142,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 out.push((hi, b, v));
             }
         }
-        self.fills = out;
+        self.refills.fills = out;
     }
 
     /// A recorded write through the surface at `base` of `extent` (levels and layers; None: not named) leaves a proven fill of
@@ -1091,10 +1151,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// never less than the write reached). A surface with no range or none held: nothing. Cost: nothing while no fill is held,
     /// else one span per layer written and one pass over the held fills for each.
     pub(super) fn fills_subtract_written(&mut self, base: u64, extent: Extent) {
-        if self.fills.is_empty() {
+        if self.refills.fills.is_empty() {
             return;
         }
-        let Some(e) = self.surfaces.get(&base) else { return };
+        let Some(e) = self.active.surfaces.get(&base) else { return };
         let Some((b, l)) = e.range else { return };
         match e.reach(extent) {
             Reach::Unknown => self.fills_subtract(b, b + l),
@@ -1109,43 +1169,43 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Notes `lo..hi` filled with `byte` (over whatever was proven there before).
     pub(super) fn fills_add(&mut self, lo: u64, hi: u64, byte: u8) {
         self.fills_subtract(lo, hi);
-        self.fills.push((lo, hi, byte));
-        self.fills.sort();
-        let mut merged: Vec<(u64, u64, u8)> = Vec::with_capacity(self.fills.len());
-        for &f in &self.fills {
+        self.refills.fills.push((lo, hi, byte));
+        self.refills.fills.sort();
+        let mut merged: Vec<(u64, u64, u8)> = Vec::with_capacity(self.refills.fills.len());
+        for &f in &self.refills.fills {
             match merged.last_mut() {
                 Some(l) if l.2 == f.2 && f.0 <= l.1 => l.1 = l.1.max(f.1),
                 _ => merged.push(f),
             }
         }
-        self.fills = merged;
+        self.refills.fills = merged;
     }
 
     /// The byte a proven fill still holds over all of `lo..hi`.
     pub(super) fn fill_over(&self, lo: u64, hi: u64) -> Option<u8> {
-        fill_in(&self.fills, lo, hi)
+        fill_in(&self.refills.fills, lo, hi)
     }
 
     pub(super) fn fill_line(&mut self, line: String) {
-        if self.fill_lines.len() < 96 && !self.fill_lines.contains(&line) {
-            self.fill_lines.push(line);
+        if self.frame_census.fill_lines.len() < 96 && !self.frame_census.fill_lines.contains(&line) {
+            self.frame_census.fill_lines.push(line);
         }
     }
 
     /// Every layer of the surface at `base` (first, count): one when the store holds none.
     pub(super) fn whole_layers(&self, base: u64) -> (u32, u32) {
-        (0, self.surfaces.get(&base).map_or(1, |e| e.layers))
+        (0, self.active.surfaces.get(&base).map_or(1, |e| e.layers))
     }
 
     pub(super) fn facts(&self, base: u64) -> Option<SurfaceFacts> {
-        let e = self.surfaces.get(&base)?;
+        let e = self.active.surfaces.get(&base)?;
         Some(SurfaceFacts { made: e.made, format: e.format, width: e.width, height: e.height, levels: e.levels, layers: e.layers, sw_mode: e.sw_mode, samples: e.samples, volume: e.volume, written: self.wrote(base, e) })
     }
 
     /// The base of the image whose memory `base` is: the depth image's own base for its stencil plane, else `base`.
     pub(super) fn canon(&self, base: u64) -> u64 {
-        match self.stencil_of.get(&base) {
-            Some(d) if self.surfaces.contains_key(d) => *d,
+        match self.depth_bindings.stencil_of.get(&base) {
+            Some(d) if self.active.surfaces.contains_key(d) => *d,
             _ => base,
         }
     }
@@ -1154,34 +1214,34 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// recorded work of an earlier frame wrote it (the save of a later frame is the authority on the rest: a parked image
     /// that comes back goes through `touch`, which keeps it only when the save still proves its bytes).
     pub(super) fn wrote(&self, base: u64, e: &Entry) -> bool {
-        any_level(&self.ledger.attempted, base) || e.native_made || e.prior_shape_wrote
+        any_level(&self.contents.ledger.attempted, base) || e.native_made || e.prior_shape_wrote
     }
 
     /// What the device offers the transfers between images: the device's own report (Vulkan features and extensions it enabled), or the
     /// report a test gave. `VK_EXT_depth_range_unrestricted` as the device enabled it; `VK_KHR_maintenance8` is not enabled, so a depth
     /// cell is never copied to a colour cell directly (the buffer route is used). Cost: one field read.
     pub(super) fn transfer_caps(&self) -> TransferCaps {
-        self.transfer_caps.unwrap_or_else(|| TransferCaps::of_device(crate::gpu::vk::ctx().direct.as_ref().is_some_and(|d| d.capabilities.depth_range_unrestricted)))
+        self.refills.transfer_caps.unwrap_or_else(|| TransferCaps::of_device(crate::gpu::vk::ctx().direct.as_ref().is_some_and(|d| d.capabilities.depth_range_unrestricted)))
     }
 
     /// The family and parked facts [`reshape_of`] decides on for `base`; None when no image is held there.
     pub(super) fn reshape_facts(&self, base: u64) -> Option<(HeldShape, Vec<(Family, bool)>)> {
-        let e = self.surfaces.get(&base)?;
+        let e = self.active.surfaces.get(&base)?;
         // `recorded`: the latest writers of the held shape ran. A refused or skipped writer since the last recorded write (the
         // ledger's `refused` rows, which a recorded write clears) left bytes nobody proves, whatever shape it wrote: a read of
         // another shape then is of unproven contents, which that writer's refusal names (`reshape_of`), not a cross-format read
         // of recorded bytes.
-        let held = HeldShape { family: family_of(e), stencil: e.aspect.contains(vk::ImageAspectFlags::STENCIL), wrote: self.wrote(base, e), recorded: held_recorded(any_layer(&self.ledger.recorded, base), e.native_made, any_layer(&self.ledger.refused, base)) };
-        let parked = self.parked.get(&base).map(|v| v.iter().map(|p| (family_of(&p.e), p.shadowed)).collect()).unwrap_or_default();
+        let held = HeldShape { family: family_of(e), stencil: e.aspect.contains(vk::ImageAspectFlags::STENCIL), wrote: self.wrote(base, e), recorded: held_recorded(any_layer(&self.contents.ledger.recorded, base), e.native_made, any_layer(&self.contents.ledger.refused, base)) };
+        let parked = self.contents.parked.get(&base).map(|v| v.iter().map(|p| (family_of(&p.e), p.shadowed)).collect()).unwrap_or_default();
         Some((held, parked))
     }
 
     /// Parks the image at `base` with its ledger rows. A writer of it overwrote the memory of every image parked before.
     fn park_current(&mut self, base: u64) {
-        let wrote = self.surfaces.get(&base).is_some_and(|e| self.wrote(base, e));
+        let wrote = self.active.surfaces.get(&base).is_some_and(|e| self.wrote(base, e));
         let Some(cur) = self.surf_remove(&base) else { return };
-        let rows = self.ledger.take_rows(base);
-        let list = self.parked.entry(base).or_default();
+        let rows = self.contents.ledger.take_rows(base);
+        let list = self.contents.parked.entry(base).or_default();
         if wrote {
             for p in list.iter_mut() {
                 p.shadowed = true;
@@ -1193,8 +1253,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Makes the base hold the image the request needs (see [`reshape_of`]): `Ok(Some(unproven))` when a new image is to be
     /// made now (the base holds none; the caller makes it and calls [`NativeImages::unprove`] when `unproven`).
     pub(super) fn reshape(&mut self, base: u64, ask: &AskedShape) -> Result<Option<bool>, &'static str> {
-        let Some(e) = self.surfaces.get(&base) else {
-            if self.parked.get(&base).is_some_and(|parked| parked.iter().any(|p| p.shadowed || p.e.native_made || p.e.prior_shape_wrote || !p.rows.attempted.is_empty())) {
+        let Some(e) = self.active.surfaces.get(&base) else {
+            if self.contents.parked.get(&base).is_some_and(|parked| parked.iter().any(|p| p.shadowed || p.e.native_made || p.e.prior_shape_wrote || !p.rows.attempted.is_empty())) {
                 return Err(name::SURFACE_ALIAS);
             }
             return Ok(None);
@@ -1203,7 +1263,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Ok(None);
         }
         // Two shapes bound for writing by one command would both report their writes to the same ledger row.
-        if ask.write && e.bound_writer == Some((self.frame_no, self.ledger.cmd)) {
+        if ask.write && e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd)) {
             return Err(name::SURFACE_ALIAS);
         }
         let Some((held, parked)) = self.reshape_facts(base) else { return Ok(None) };
@@ -1212,23 +1272,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Reshape::Keep => Ok(None),
             Reshape::Refuse => Err(reshape_refusal(&held.family, &ask.family, self.transfer_caps())),
             Reshape::Restore(i) => {
-                let p = self.parked.get_mut(&base).map(|v| v.remove(i)).ok_or(name::SURFACE_ALIAS)?;
-                self.ledger.log_removal(base, "reshape Restore: park_current took the held image's rows, the parked image's rows put back".to_string());
+                let p = self.contents.parked.get_mut(&base).map(|v| v.remove(i)).ok_or(name::SURFACE_ALIAS)?;
+                self.contents.ledger.log_removal(base, "reshape Restore: park_current took the held image's rows, the parked image's rows put back".to_string());
                 self.park_current(base);
-                self.ledger.put_rows(base, p.rows);
+                self.contents.ledger.put_rows(base, p.rows);
                 self.surf_insert(base, p.e);
                 Ok(None)
             }
             Reshape::Replace(i) => {
-                if let Some(p) = self.parked.get_mut(&base).map(|v| v.remove(i)) {
+                if let Some(p) = self.contents.parked.get_mut(&base).map(|v| v.remove(i)) {
                     self.bury(p.e);
                 }
-                self.ledger.log_removal(base, "reshape Replace: park_current took the held image's rows (the new image is unproven)".to_string());
+                self.contents.ledger.log_removal(base, "reshape Replace: park_current took the held image's rows (the new image is unproven)".to_string());
                 self.park_current(base);
                 Ok(Some(true))
             }
             Reshape::New { unproven } => {
-                self.ledger.log_removal(base, format!("reshape New (unproven {unproven}): park_current took the held image's rows"));
+                self.contents.ledger.log_removal(base, format!("reshape New (unproven {unproven}): park_current took the held image's rows"));
                 self.park_current(base);
                 Ok(Some(unproven))
             }
@@ -1240,8 +1300,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let base = plan.base;
         if let Err(why) = self.create(io, plan) {
             if reshaped.is_some() {
-                if let Some(p) = self.parked.get_mut(&base).and_then(Vec::pop) {
-                    self.ledger.put_rows(base, p.rows);
+                if let Some(p) = self.contents.parked.get_mut(&base).and_then(Vec::pop) {
+                    self.contents.ledger.put_rows(base, p.rows);
                     self.surf_insert(base, p.e);
                 }
             }
@@ -1249,10 +1309,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         if reshaped == Some(true) {
             // A fill during creation cannot certify bytes after the preceding shape's writer.
-            self.ledger.log_removal(base, "create_reshaped(Replace): take_rows after the creation, the new image unproven".to_string());
-            self.ledger.take_rows(base);
+            self.contents.ledger.log_removal(base, "create_reshaped(Replace): take_rows after the creation, the new image unproven".to_string());
+            self.contents.ledger.take_rows(base);
             self.unprove(base);
-        } else if !self.ledger.is_recorded(base) {
+        } else if !self.contents.ledger.is_recorded(base) {
             // Made from the save over bytes another surface's writer wrote: the save does not hold them (the subresources those
             // writers reached; every one where a writer's extent is not known).
             if let Some(marks) = self.marks_at_creation(base) {
@@ -1267,7 +1327,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// unproven (a read of it is `image_contents_unproven`, a draw's destination read names it).
     fn unprove(&mut self, base: u64) {
         let mut pushed = false;
-        if let Some(e) = self.surfaces.get_mut(&base) {
+        if let Some(e) = self.active.surfaces.get_mut(&base) {
             e.created_holes = true;
             e.prior_shape_wrote = true;
             if e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
@@ -1275,15 +1335,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 pushed = true;
             }
         }
-        if self.ledger.log_on {
-            let m = self.surfaces.get(&base).map(|e| e.made);
-            self.ledger.log_removal(base, format!("unprove (new shape over written memory): made {m:?} pending image_contents_unproven added {pushed}; created_holes now true"));
+        if self.contents.ledger.log_on {
+            let m = self.active.surfaces.get(&base).map(|e| e.made);
+            self.contents.ledger.log_removal(base, format!("unprove (new shape over written memory): made {m:?} pending image_contents_unproven added {pushed}; created_holes now true"));
         }
     }
 
     /// A recorded write or fill of `lo..hi` happened: the memory of every parked image over it is no longer theirs.
     pub(super) fn shadow_parked(&mut self, lo: u64, hi: u64) {
-        for p in self.parked.values_mut().flatten() {
+        for p in self.contents.parked.values_mut().flatten() {
             if p.e.backing_ranges().any(|(b, l)| b < hi && lo < b.saturating_add(l)) {
                 p.shadowed = true;
             }
@@ -1294,7 +1354,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn retire(&mut self, base: u64) {
         if let Some(old) = self.surf_remove(&base) {
             if old.aspect == vk::ImageAspectFlags::COLOR {
-                self.ledger.discard_cover(base);
+                self.contents.ledger.discard_cover(base);
             }
             // The surface's views take their table slots (and keys) out: a slot is handed out again only after the
             // fence of the last frame that used it (`bindless::Slots`).
@@ -1305,41 +1365,41 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             self.bury(old);
         }
-        self.stencil_of.retain(|_, d| *d != base);
+        self.depth_bindings.stencil_of.retain(|_, d| *d != base);
     }
 
     pub(super) fn invalidate_unknown_color_writes(&mut self) {
-        let color = |base| self.surfaces.get(&base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR);
-        self.ledger.cover.retain(|(base, _, _), _| !color(*base));
-        self.ledger.color_stores.clear();
-        for p in self.parked.values_mut().flatten().filter(|p| p.e.aspect == vk::ImageAspectFlags::COLOR) {
+        let color = |base| self.active.surfaces.get(&base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR);
+        self.contents.ledger.cover.retain(|(base, _, _), _| !color(*base));
+        self.contents.ledger.color_stores.clear();
+        for p in self.contents.parked.values_mut().flatten().filter(|p| p.e.aspect == vk::ImageAspectFlags::COLOR) {
             p.shadowed = true;
         }
     }
 
     /// Rolls the ending frame's write ledger forward while its image ownership is still available.
     pub(super) fn begin_write_frame(&mut self, f: &FrameStart) {
-        for (base, e) in self.surfaces.iter_mut() {
+        for (base, e) in self.active.surfaces.iter_mut() {
             // The frame's fills end with it: the stencil aspect no longer holds a fill's byte as a proof.
             e.stencil_fill = None;
             e.stencil_absorbed = false;
-            if self.ledger.is_recorded(*base) {
+            if self.contents.ledger.is_recorded(*base) {
                 e.native_made = true;
             }
             // What native holds of a surface is complete only where every command that may have written it ran.
-            if e.native_made && carried_incomplete(&f.prev, *base, e.range, e.stencil, any_layer(&self.ledger.refused, *base) || e.metadata_range().is_some_and(|(b, l)| f.prev.ranges.overlaps(b, b.saturating_add(l)))) {
+            if e.native_made && carried_incomplete(&f.prev, *base, e.range, e.stencil, any_layer(&self.contents.ledger.refused, *base) || e.metadata_range().is_some_and(|(b, l)| f.prev.ranges.overlaps(b, b.saturating_add(l)))) {
                 e.incomplete = true;
             }
             // A surface made from the save's GPU texels that no command recorded a write to: the device holds those texels, unless
             // a command of the frame that did not run (or one that was fetched for writing and not recorded) may have written it.
-            if e.saved_gpu && !e.native_made && carried_incomplete(&f.prev, *base, e.range, e.stencil, any_layer(&self.ledger.refused, *base) || e.metadata_range().is_some_and(|(b, l)| f.prev.ranges.overlaps(b, b.saturating_add(l))) || any_level(&self.ledger.attempted, *base)) {
+            if e.saved_gpu && !e.native_made && carried_incomplete(&f.prev, *base, e.range, e.stencil, any_layer(&self.contents.ledger.refused, *base) || e.metadata_range().is_some_and(|(b, l)| f.prev.ranges.overlaps(b, b.saturating_add(l))) || any_level(&self.contents.ledger.attempted, *base)) {
                 e.incomplete = true;
             }
             // Memory something other than a recorded image write changed since the session started (a shader, copy or DMA write to a
             // buffer over it, a CPU write, a block whose bytes changed, another surface's write over the same memory): the save's
             // texels are not what it holds.
             if e.saved_gpu && !e.native_made && !e.incomplete {
-                let meets = |(start, len): (u64, u64)| f.memory.overlaps(start, start.saturating_add(len)) || self.session_written_ranges.overlaps(start, start.saturating_add(len));
+                let meets = |(start, len): (u64, u64)| f.memory.overlaps(start, start.saturating_add(len)) || self.contents.session_written_ranges.overlaps(start, start.saturating_add(len));
                 if e.range.is_none() && f.memory.len() > 0 || e.backing_ranges().any(meets) {
                     e.incomplete = true;
                 }
@@ -1347,10 +1407,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             e.stale |= e.range.is_none() || e.backing_ranges().any(|(b, l)| meets_block(&f.changed, b, l));
         }
         // The surfaces this frame wrote or tried to write no longer hold the save's texels.
-        let l = &self.ledger;
+        let l = &self.contents.ledger;
         let mut now: BTreeSet<u64> = l.attempted.iter().map(|k| k.0).chain(l.recorded.iter().map(|k| k.0)).chain(l.refused.iter().map(|k| k.0)).collect();
         // The frame's write rows expire, but a parked image can keep the contents it proved.
-        for (base, list) in self.parked.iter_mut() {
+        for (base, list) in self.contents.parked.iter_mut() {
             for p in list.iter_mut() {
                 if !p.rows.attempted.is_empty() || !p.rows.recorded.is_empty() || !p.rows.refused.is_empty() {
                     now.insert(*base);
@@ -1369,7 +1429,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let mut rows = Rows { cover, color_stores, ..Rows::default() };
                 if D::ENABLED && !p.shadowed {
                     rows.diagnostics = std::mem::take(&mut p.rows.diagnostics);
-                    self.ledger.diagnostics.advance_parked(&mut rows.diagnostics, *base, p.e.image);
+                    self.contents.ledger.diagnostics.advance_parked(&mut rows.diagnostics, *base, p.e.image);
                 }
                 p.rows = rows;
                 // The next frame's save says what the memory holds at its start; the image's own first touch checks it against that.
@@ -1378,25 +1438,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         for b in &now {
-            let shapes = self.surfaces.get(b).into_iter().chain(self.parked.get(b).into_iter().flatten().map(|p| &p.e));
+            let shapes = self.active.surfaces.get(b).into_iter().chain(self.contents.parked.get(b).into_iter().flatten().map(|p| &p.e));
             for (start, len) in shapes.flat_map(Entry::backing_ranges) {
-                self.session_written_ranges.add(start, start.saturating_add(len));
+                self.contents.session_written_ranges.add(start, start.saturating_add(len));
             }
         }
-        self.session_written.extend(now);
+        self.contents.session_written.extend(now);
         // `written()` and the final copy mean this frame's own writes. Content proof for the same
         // retained colour image survives independently of its write stamps and attempted writes.
-        let mut cover = std::mem::take(&mut self.ledger.cover);
-        let mut color_stores = std::mem::take(&mut self.ledger.color_stores);
-        cover.retain(|key, _| self.surfaces.get(&key.0).is_some_and(|e| attachment::keeps_cover(e, *key, f))
+        let mut cover = std::mem::take(&mut self.contents.ledger.cover);
+        let mut color_stores = std::mem::take(&mut self.contents.ledger.color_stores);
+        cover.retain(|key, _| self.active.surfaces.get(&key.0).is_some_and(|e| attachment::keeps_cover(e, *key, f))
             && !color_stores.get(key).is_some_and(ColorStore::pending));
         color_stores.retain(|key, store| !store.pending() && cover.contains_key(key));
-        let mut next = Ledger { cover, color_stores, log_on: self.ledger.log_on, cmd: Unrun::NO_CMD, ..Ledger::default() };
+        let mut next = Ledger { cover, color_stores, log_on: self.contents.ledger.log_on, cmd: Unrun::NO_CMD, ..Ledger::default() };
         if D::ENABLED {
-            next.diagnostics = std::mem::take(&mut self.ledger.diagnostics);
-            next.diagnostics.record(|out| out.next_frame(&self.surfaces));
+            next.diagnostics = std::mem::take(&mut self.contents.ledger.diagnostics);
+            next.diagnostics.record(|out| out.next_frame(&self.active.surfaces));
         }
-        self.ledger = next;
+        self.contents.ledger = next;
     }
 
     /// A surface made in an earlier frame of a session, asked for the first time in this one: kept, kept named, or
@@ -1404,8 +1464,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// are DCC or HTILE compressed, which native does not use (the save cannot give them either); a surface that is compressed by its
     /// own entry ([`Entry::compressed`]) is treated the same, whatever this use says (`dccflag.rs`).
     pub(super) fn touch(&mut self, io: &mut Io<'_>, base: u64, same_spec: bool, use_compressed: bool) {
-        let Some(e) = self.surfaces.get(&base) else { return };
-        if e.touched == self.frame_no {
+        let Some(e) = self.active.surfaces.get(&base) else { return };
+        if e.touched == self.contents.frame_no {
             return;
         }
         // A surface of an earlier frame whose whole memory a recorded dispatch filled since: made again (cleared).
@@ -1418,15 +1478,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Touch::KeepNamed => 1,
             Touch::Replace => 2,
         };
-        self.touches[slot] += 1;
+        self.frame_census.touches[slot] += 1;
         if facts.native_made {
-            self.touches_native[slot] += 1;
+            self.frame_census.touches_native[slot] += 1;
         }
         match verdict {
             Touch::Replace => self.retire(base),
             t => {
-                let frame_no = self.frame_no;
-                let Some(e) = self.surfaces.get_mut(&base) else { return };
+                let frame_no = self.contents.frame_no;
+                let Some(e) = self.active.surfaces.get_mut(&base) else { return };
                 e.touched = frame_no;
                 e.pending.clear();
                 e.deferred.clear();
@@ -1441,24 +1501,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// surface that another shape's bytes lie in is not the base of those bytes' image. Cost: once per image made, one
     /// pass over the surfaces.
     pub(super) fn link_overlaps(&mut self, base: u64) {
-        if let Some(old) = self.overlap.remove(&base) {
+        if let Some(old) = self.aliases.overlap.remove(&base) {
             for b in old {
-                if let Some(v) = self.overlap.get_mut(&b) {
+                if let Some(v) = self.aliases.overlap.get_mut(&b) {
                     v.retain(|x| *x != base);
                 }
             }
         }
-        let Some(current) = self.surfaces.get(&base) else { return };
-        let partners: Vec<u64> = self.surfaces.iter().filter(|(b, e)| {
+        let Some(current) = self.active.surfaces.get(&base) else { return };
+        let partners: Vec<u64> = self.active.surfaces.iter().filter(|(b, e)| {
             **b != base && current.backing_ranges().any(|(lo, len)| {
                 e.backing_ranges().any(|(rb, rl)| rb < lo.saturating_add(len) && lo < rb.saturating_add(rl))
             })
         }).map(|(b, _)| *b).collect();
         for b in &partners {
-            self.overlap.entry(*b).or_default().push(base);
+            self.aliases.overlap.entry(*b).or_default().push(base);
         }
         if !partners.is_empty() {
-            self.overlap.insert(base, partners);
+            self.aliases.overlap.insert(base, partners);
         }
     }
 
@@ -1467,17 +1527,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// base's reshape rule still sees the image as it was.
     pub(super) fn unprove_shared(&mut self, base: u64) {
         let mut pushed = false;
-        if let Some(e) = self.surfaces.get_mut(&base) {
+        if let Some(e) = self.active.surfaces.get_mut(&base) {
             e.created_holes = true;
             if e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
                 e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
                 pushed = true;
             }
         }
-        if self.ledger.log_on {
-            let m = self.surfaces.get(&base).map(|e| e.made);
-            let partners: Vec<String> = self.overlap.get(&base).map(|ps| ps.iter().map(|b| format!("{b:#x}(wrote {})", self.surfaces.get(b).is_some_and(|e| self.wrote(*b, e)))).collect()).unwrap_or_default();
-            self.ledger.log_removal(base, format!("unprove_shared: made {m:?} pending image_contents_unproven added {pushed}; created_holes now true (whole image); overlap partners {partners:?}"));
+        if self.contents.ledger.log_on {
+            let m = self.active.surfaces.get(&base).map(|e| e.made);
+            let partners: Vec<String> = self.aliases.overlap.get(&base).map(|ps| ps.iter().map(|b| format!("{b:#x}(wrote {})", self.active.surfaces.get(b).is_some_and(|e| self.wrote(*b, e)))).collect()).unwrap_or_default();
+            self.contents.ledger.log_removal(base, format!("unprove_shared: made {m:?} pending image_contents_unproven added {pushed}; created_holes now true (whole image); overlap partners {partners:?}"));
         }
     }
 
@@ -1485,6 +1545,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// command (`voided`).
     pub(super) fn voided_over(&self, arena: &dyn Arena, base: u64, len: u64) -> bool {
         let pieces = arena.gpu_written_pieces(GuestRange { base, len });
-        !pieces.is_empty() && pieces.iter().all(|&(a, b)| self.voided.covers(a, b))
+        !pieces.is_empty() && pieces.iter().all(|&(a, b)| self.refills.voided.covers(a, b))
     }
 }

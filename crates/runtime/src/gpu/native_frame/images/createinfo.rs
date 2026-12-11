@@ -21,12 +21,12 @@
 //! is a 2D image or a layer of one) or for a block-compressed format.
 
 use crate::gpu::native_frame::hostlife::vk_lost;
-use super::*;
-use super::super::issue::allwhy::Evidence;
+use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::issue::allwhy::Evidence;
 
 /// What a create asks, from the plan alone.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Request {
+pub(in crate::gpu::native_frame::images) struct Request {
     pub format: vk::Format,
     /// A `TYPE_3D` image of `depth` slices.
     pub volume: bool,
@@ -40,15 +40,15 @@ pub(super) struct Request {
 }
 
 impl Request {
-    pub(super) fn of(p: &Plan) -> Request {
+    pub(in crate::gpu::native_frame::images) fn of(p: &Plan) -> Request {
         Request { format: p.format, volume: p.volume, cube: p.cube, width: p.width, height: p.height, depth: p.depth, levels: p.levels, layers: p.layers }
     }
 
-    pub(super) fn kind(&self) -> vk::ImageType {
+    pub(in crate::gpu::native_frame::images) fn kind(&self) -> vk::ImageType {
         if self.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D }
     }
 
-    pub(super) fn extent_fits(&self, offer: &crate::gpu::offer::Offer, cube: bool) -> bool {
+    pub(in crate::gpu::native_frame::images) fn extent_fits(&self, offer: &crate::gpu::offer::Offer, cube: bool) -> bool {
         offer.image_extent_fits(self.kind(), cube, [self.width, self.height, self.depth], self.layers)
     }
 }
@@ -56,7 +56,7 @@ impl Request {
 /// What the device says of cube compatible 2D optimal images of one (format, usage): `maxExtent` (the smaller side),
 /// `maxArrayLayers`, `maxMipLevels` of `vkGetPhysicalDeviceImageFormatProperties` with `CUBE_COMPATIBLE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CubeLimits {
+pub(in crate::gpu::native_frame::images) struct CubeLimits {
     pub extent: u32,
     pub layers: u32,
     pub mips: u32,
@@ -65,14 +65,14 @@ pub(super) struct CubeLimits {
 impl CubeLimits {
     /// Vulkan, `vkGetPhysicalDeviceImageFormatProperties`: the image is within `maxExtent`, `maxArrayLayers`, `maxMipLevels`
     /// (VkImageCreateInfo valid usage: extent, arrayLayers and mipLevels must not exceed them for the flags used).
-    pub(super) fn fits(&self, width: u32, height: u32, layers: u32, levels: u32) -> bool {
+    pub(in crate::gpu::native_frame::images) fn fits(&self, width: u32, height: u32, layers: u32, levels: u32) -> bool {
         width <= self.extent && height <= self.extent && layers <= self.layers && levels <= self.mips
     }
 }
 
 /// The create info, as plain values (the `VkImageCreateInfo` is built from it by [`CreateSpec::info`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct CreateSpec {
+pub(in crate::gpu::native_frame::images) struct CreateSpec {
     pub flags: vk::ImageCreateFlags,
     pub image_type: vk::ImageType,
     pub format: vk::Format,
@@ -88,7 +88,7 @@ pub(super) struct CreateSpec {
 }
 
 impl CreateSpec {
-    pub(super) fn info(&self) -> vk::ImageCreateInfo<'static> {
+    pub(in crate::gpu::native_frame::images) fn info(&self) -> vk::ImageCreateInfo<'static> {
         vk::ImageCreateInfo::default()
             .flags(self.flags)
             .image_type(self.image_type)
@@ -105,7 +105,7 @@ impl CreateSpec {
 
 /// Whether an image is made cube compatible by its shape: a cube T# made it, or it is a 2D image of at least six layers whose width
 /// and height are equal (see `cube_compatible`, `tsharp.rs`, for why every such array is made so).
-pub(super) fn cube_shape(cube: bool, volume: bool, depth: u32, layers: u32, width: u32, height: u32) -> bool {
+pub(in crate::gpu::native_frame::images) fn cube_shape(cube: bool, volume: bool, depth: u32, layers: u32, width: u32, height: u32) -> bool {
     cube || (!volume && depth == 1 && layers >= 6 && width == height)
 }
 
@@ -113,7 +113,7 @@ pub(super) fn cube_shape(cube: bool, volume: bool, depth: u32, layers: u32, widt
 /// engine reads, uploads, clears and copies every image); a depth or stencil format adds DEPTH_STENCIL_ATTACHMENT; a colour format
 /// adds STORAGE where the device offers `STORAGE_IMAGE` and COLOR_ATTACHMENT where it offers `COLOR_ATTACHMENT`, never for a
 /// block-compressed format; a volume never has COLOR_ATTACHMENT.
-pub(super) fn usage_by_features(features: vk::FormatFeatureFlags, format: vk::Format, volume: bool) -> vk::ImageUsageFlags {
+pub(in crate::gpu::native_frame::images) fn usage_by_features(features: vk::FormatFeatureFlags, format: vk::Format, volume: bool) -> vk::ImageUsageFlags {
     let mut u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
     if vkformat::is_depth_stencil(format) {
         u |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
@@ -133,7 +133,7 @@ pub(super) fn usage_by_features(features: vk::FormatFeatureFlags, format: vk::Fo
 /// cannot make cube compatible is refused by name (`image_cube_compatible_unsupported`); a square array that only could be read as a
 /// cube is made without the flag (a cube view of it is refused by the same name, `view_in`). One sample, OPTIMAL tiling and UNDEFINED
 /// initial layout for every format and shape.
-pub(super) fn decide(req: &Request, features: vk::FormatFeatureFlags, cube_limits: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>) -> Result<CreateSpec, &'static str> {
+pub(in crate::gpu::native_frame::images) fn decide(req: &Request, features: vk::FormatFeatureFlags, cube_limits: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>) -> Result<CreateSpec, &'static str> {
     format_table::aspects(req.format).ok_or(name::IMAGE_FORMAT_USAGE)?;
     let usage = usage_by_features(features, req.format, req.volume);
     let cube_ok = cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height)
@@ -156,7 +156,7 @@ pub(super) fn decide(req: &Request, features: vk::FormatFeatureFlags, cube_limit
     })
 }
 
-pub(super) fn observe_request(req: &Request, features: vk::FormatFeatureFlags, cube_limits: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>,
+pub(in crate::gpu::native_frame::images) fn observe_request(req: &Request, features: vk::FormatFeatureFlags, cube_limits: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>,
     extent_fits: impl FnOnce(bool) -> Option<bool>, msaa: Option<Result<msaaimg::Shape, &'static str>>, evidence: &mut Evidence) {
     let usage = match msaa {
         Some(Ok(shape)) => Some((shape.usage, false)),
@@ -180,14 +180,14 @@ pub(super) fn observe_request(req: &Request, features: vk::FormatFeatureFlags, c
     }
 }
 
-pub(super) fn observe_usage_and_extent(usage: Option<vk::ImageUsageFlags>, features: vk::FormatFeatureFlags, extent_fits: Option<bool>, evidence: &mut Evidence) {
+pub(in crate::gpu::native_frame::images) fn observe_usage_and_extent(usage: Option<vk::ImageUsageFlags>, features: vk::FormatFeatureFlags, extent_fits: Option<bool>, evidence: &mut Evidence) {
     if let Some(why) = usage.and_then(|usage| crate::gpu::offer::Offer::image_usage_refusal(usage, features)) {
         evidence.failure(why);
     }
     observe_extent(extent_fits, evidence);
 }
 
-pub(super) fn observe_extent(extent_fits: Option<bool>, evidence: &mut Evidence) {
+pub(in crate::gpu::native_frame::images) fn observe_extent(extent_fits: Option<bool>, evidence: &mut Evidence) {
     match extent_fits {
         Some(false) => evidence.failure(name::IMAGE_OVER_LIMIT),
         None => evidence.unevaluated("image_create:device_extent_limits"),
@@ -198,7 +198,7 @@ pub(super) fn observe_extent(extent_fits: Option<bool>, evidence: &mut Evidence)
 /// The create info of a multisampled image: the plan's shape with the `usage`, `flags` and sample count the device listed for it
 /// (`msaaimg::shape`), never cube compatible (Vulkan VUID-VkImageCreateInfo-samples-02257: samples above one need `TYPE_2D`, one level and no
 /// `CUBE_COMPATIBLE`). Pure; the device's list was asked by the caller.
-pub(super) fn decide_msaa(req: &Request, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags, samples: vk::SampleCountFlags) -> CreateSpec {
+pub(in crate::gpu::native_frame::images) fn decide_msaa(req: &Request, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags, samples: vk::SampleCountFlags) -> CreateSpec {
     CreateSpec {
         flags,
         image_type: vk::ImageType::TYPE_2D,
@@ -216,7 +216,7 @@ pub(super) fn decide_msaa(req: &Request, usage: vk::ImageUsageFlags, flags: vk::
 
 /// The first Vulkan valid-usage rule (above) a create info breaks, as text; None when it breaks none. Not on the create path (the
 /// engine's plans are checked where they are decoded); the tests hold every spec `decide` makes to it.
-pub(super) fn valid_usage_violation(s: &CreateSpec) -> Option<&'static str> {
+pub(in crate::gpu::native_frame::images) fn valid_usage_violation(s: &CreateSpec) -> Option<&'static str> {
     if s.extent.width == 0 || s.extent.height == 0 || s.extent.depth == 0 || s.mip_levels == 0 || s.array_layers == 0 {
         return Some("an extent, mipLevels or arrayLayers is 0");
     }
@@ -244,7 +244,7 @@ pub(super) fn valid_usage_violation(s: &CreateSpec) -> Option<&'static str> {
 
 /// Where a create can fail after the request was accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CreateStage {
+pub(in crate::gpu::native_frame::images) enum CreateStage {
     /// `vkCreateImage` returned an error.
     Image,
     /// The memory for the image was not allocated: the driver refused, or the refusal window (`vk::gate_refuses`: video memory ran
@@ -257,13 +257,13 @@ pub(super) enum CreateStage {
 
 /// The name a failed create is given: the same `image_create_failed` at every stage (the consumer that skips the command names the
 /// hole). The cube refusal is another name (`decide`), and happens before any stage.
-pub(super) fn failure_name(_stage: CreateStage) -> &'static str {
+pub(in crate::gpu::native_frame::images) fn failure_name(_stage: CreateStage) -> &'static str {
     name::IMAGE_CREATE
 }
 
 /// The hole pattern a new image starts with under what is not proven.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum HolePattern {
+pub(in crate::gpu::native_frame::images) enum HolePattern {
     /// A depth or stencil image: depth cleared to 0.5 and stencil to 0 (`images.rs`, "The hole pattern").
     Depth { depth: f32, stencil: u32 },
     /// A colour image: (1, 0, 1, 1) as floats.
@@ -276,7 +276,7 @@ pub(super) enum HolePattern {
 
 impl HolePattern {
     /// The clear value of a colour pattern (None for the others).
-    pub(super) fn color_value(&self) -> Option<vk::ClearColorValue> {
+    pub(in crate::gpu::native_frame::images) fn color_value(&self) -> Option<vk::ClearColorValue> {
         match self {
             HolePattern::ColorFloat => Some(vk::ClearColorValue { float32: [1.0, 0.0, 1.0, 1.0] }),
             HolePattern::ColorInt => Some(vk::ClearColorValue { uint32: [1, 0, 1, 1] }),
@@ -285,7 +285,7 @@ impl HolePattern {
     }
 
     /// Whether a clear command writes it (every pattern but the compressed one).
-    pub(super) fn is_clear(&self) -> bool {
+    pub(in crate::gpu::native_frame::images) fn is_clear(&self) -> bool {
         !matches!(self, HolePattern::CompressedBytes)
     }
 }
@@ -296,7 +296,7 @@ impl HolePattern {
 /// named hole (`target_stencil`). Never a zero stand-in: the only starts are the upload and the pattern. The pattern's holes are named
 /// where they come from (`start_hole`, the layout's refusal, `read_before_write`, the unproven layers `first_upload_range` names, the
 /// open stencil); the levels outside the view are the pattern with no name because no view reads them.
-pub(super) fn start_pattern(format: vk::Format, whole: bool, partial: bool, stencil_open: bool) -> Option<HolePattern> {
+pub(in crate::gpu::native_frame::images) fn start_pattern(format: vk::Format, whole: bool, partial: bool, stencil_open: bool) -> Option<HolePattern> {
     let depth = vkformat::is_depth_stencil(format);
     if depth && (!whole || partial || stencil_open) {
         Some(HolePattern::Depth { depth: 0.5, stencil: 0 })
@@ -318,7 +318,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// driver call). `depth` is whether the format is a depth or stencil format (`vkformat::is_depth_stencil`), as the callers hold it. For the tests of
     /// what a view may ask of an image, and for the sRGB twin copy of a held image (`srgb_remake`, which has no plan to ask `create_spec` with); the
     /// create path asks through `create_spec`.
-    pub(super) fn usage_of(format: vk::Format, depth: bool) -> vk::ImageUsageFlags {
+    pub(in crate::gpu::native_frame::images) fn usage_of(format: vk::Format, depth: bool) -> vk::ImageUsageFlags {
         debug_assert_eq!(depth, vkformat::is_depth_stencil(format));
         let c = ctx();
         let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features;
@@ -329,10 +329,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// of a (format, usage) pair not asked before, the device's cube limits (one driver call, kept). Vulkan spec,
     /// `vkGetPhysicalDeviceImageFormatProperties`: it returns `VK_ERROR_FORMAT_NOT_SUPPORTED` "if the combination of parameters is not
     /// supported by the implementation for use in vkCreateImage", and its `maxExtent` and `maxArrayLayers` bound the image.
-    pub(super) fn create_spec(&mut self, req: &Request) -> Result<CreateSpec, &'static str> {
+    pub(in crate::gpu::native_frame::images) fn create_spec(&mut self, req: &Request) -> Result<CreateSpec, &'static str> {
         let c = ctx();
         let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, req.format) }.optimal_tiling_features;
-        let (format, cache) = (req.format, &mut self.cube_limits);
+        let (format, cache) = (req.format, &mut self.active.cube_limits);
         decide(req, features, |usage| {
             let l = *cache.entry((format.as_raw(), usage.as_raw())).or_insert_with(|| {
                 unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::CUBE_COMPATIBLE).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")) }

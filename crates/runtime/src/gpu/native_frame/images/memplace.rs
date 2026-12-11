@@ -29,13 +29,13 @@
 //! uncontended lock per image made or destroyed (never per draw); a block allocation holds it for the one `vkAllocateMemory`.
 
 use crate::gpu::native_frame::hostlife::vk_lost;
-use super::*;
+use crate::gpu::native_frame::images::*;
 use ash::vk::Handle;
 use parking_lot::Mutex;
 use std::sync::LazyLock;
 
 /// The most a block holds, bytes ("about 256 MiB"): the block is smaller where the heap is (`Policy`).
-pub(super) const BLOCK_CAP: u64 = 256 << 20;
+pub(in crate::gpu::native_frame::images) const BLOCK_CAP: u64 = 256 << 20;
 /// The images' share of the device's allocation count, as a divisor: the rest is left to the buffers, rings and mirrors that
 /// draw on the same device-wide `maxMemoryAllocationCount`.
 const SHARE_DIV: u32 = 2;
@@ -45,7 +45,7 @@ const LARGE_DIV: u64 = 8;
 
 /// What the device report says that decides the placement of images of one memory type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Policy {
+pub(in crate::gpu::native_frame::images) struct Policy {
     /// Bytes of one block: the smaller of `BLOCK_CAP` and a quarter of the heap, and not less than the heap divided by the
     /// image budget (so a device with a small `maxMemoryAllocationCount` still reaches all its heap).
     pub block: u64,
@@ -54,7 +54,7 @@ pub(super) struct Policy {
 }
 
 impl Policy {
-    pub(super) fn new(max_allocations: u32, heap_size: u64) -> Policy {
+    pub(in crate::gpu::native_frame::images) fn new(max_allocations: u32, heap_size: u64) -> Policy {
         let budget = (max_allocations / SHARE_DIV).max(1);
         let base = BLOCK_CAP.min(heap_size / 4);
         let reach = heap_size.div_ceil(budget as u64);
@@ -69,7 +69,7 @@ impl Policy {
 
 /// An image's memory requirements and dedicated need, as the device reported them.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Req {
+pub(in crate::gpu::native_frame::images) struct Req {
     pub size: u64,
     pub alignment: u64,
     /// `VkMemoryDedicatedRequirements`: the image must have its own allocation / would do better with one.
@@ -78,7 +78,7 @@ pub(super) struct Req {
 }
 
 /// What the placer needs of the device: its allocation count limit, a heap's size, and allocating and freeing memory.
-pub(super) trait Device {
+pub(in crate::gpu::native_frame::images) trait Device {
     fn max_allocations(&self) -> u32;
     fn heap_size(&self, ty: u32) -> u64;
     /// One `vkAllocateMemory` of `size` bytes in type `ty`, with a `VkMemoryDedicatedAllocateInfo` naming `dedicated` if given.
@@ -88,7 +88,7 @@ pub(super) trait Device {
 
 /// Why no memory was given: both are the named stop `image_create_failed`.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Refusal {
+pub(in crate::gpu::native_frame::images) enum Refusal {
     /// The images' share of the allocation count is spent.
     CountSpent,
     /// The device has no room (the driver or the video-memory gate refused the allocation).
@@ -174,13 +174,13 @@ enum Owned {
 
 /// An image's range or allocation taken out of the placer's books but not given back yet (`Placer::detach`): the image's handle is
 /// free to be placed again, the range stays reserved until [`Placer::give_back`].
-pub(super) struct Held(Owned);
+pub(in crate::gpu::native_frame::images) struct Held(Owned);
 
 /// What the placer holds of one placed image (`Placer::placed`): the memory type, the bytes it takes (its `VkMemoryRequirements::size`),
 /// and whether its memory is an allocation of its own (freeing it frees one allocation of the count at once; a range of a block
 /// frees none until the block is idle).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PlacedInfo {
+pub(in crate::gpu::native_frame::images) struct PlacedInfo {
     pub ty: u32,
     pub size: u64,
     pub dedicated: bool,
@@ -189,7 +189,7 @@ pub(super) struct PlacedInfo {
 /// What the placer holds now, taken under one lock (`Placer::survey`): the allocations alive, the memory types it holds anything in
 /// (bit `ty`), the bytes free inside the blocks of each type, the blocks no image is in, and what each asked image takes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Survey {
+pub(in crate::gpu::native_frame::images) struct Survey {
     pub allocations: u32,
     pub held_types: u32,
     /// (type, free bytes inside its blocks), only types that have blocks.
@@ -201,13 +201,13 @@ pub(super) struct Survey {
 }
 
 /// The images' share of the device's allocation count (`Policy::budget`): the number the count rule of the store's eviction measures.
-pub(super) fn image_allocation_cap(max_allocations: u32) -> u32 {
+pub(in crate::gpu::native_frame::images) fn image_allocation_cap(max_allocations: u32) -> u32 {
     (max_allocations / SHARE_DIV).max(1)
 }
 
 /// The device memory of the store's images.
 #[derive(Default)]
-pub(super) struct Placer {
+pub(in crate::gpu::native_frame::images) struct Placer {
     blocks: HashMap<u32, Vec<Block>>,
     owned: HashMap<u64, Owned>,
     /// Allocations alive now (blocks and dedicated ones).
@@ -216,7 +216,7 @@ pub(super) struct Placer {
 
 impl Placer {
     /// Memory for `image` (raw handle `image`) in type `ty`: a range of a block of the type, or an allocation of its own.
-    pub(super) fn place(&mut self, dev: &mut dyn Device, image: vk::Image, ty: u32, req: Req) -> Result<Placed, Refusal> {
+    pub(in crate::gpu::native_frame::images) fn place(&mut self, dev: &mut dyn Device, image: vk::Image, ty: u32, req: Req) -> Result<Placed, Refusal> {
         let pol = Policy::new(dev.max_allocations(), dev.heap_size(ty));
         if pol.dedicated(req.size, req.requires_dedicated, req.prefers_dedicated) {
             if self.count >= pol.budget {
@@ -253,7 +253,7 @@ impl Placer {
 
     /// Returns `image`'s memory (call after `vkDestroyImage`): a range goes back to its block's free list, a dedicated
     /// allocation is freed. False when the placer did not place the image.
-    pub(super) fn release(&mut self, dev: &mut dyn Device, image: vk::Image) -> bool {
+    pub(in crate::gpu::native_frame::images) fn release(&mut self, dev: &mut dyn Device, image: vk::Image) -> bool {
         match self.detach(image) {
             Some(h) => {
                 self.give_back(dev, h);
@@ -267,12 +267,12 @@ impl Placer {
     /// one) and keeps its range or allocation reserved. Call before `vkDestroyImage`, and [`Placer::give_back`] after it: a store whose
     /// frees run on another thread than the one that makes images (`images/evict.rs`) cannot have the new image's entry taken by the
     /// old one's release.
-    pub(super) fn detach(&mut self, image: vk::Image) -> Option<Held> {
+    pub(in crate::gpu::native_frame::images) fn detach(&mut self, image: vk::Image) -> Option<Held> {
         self.owned.remove(&image.as_raw()).map(Held)
     }
 
     /// Gives a detached range back to its block's free list, or frees a detached allocation.
-    pub(super) fn give_back(&mut self, dev: &mut dyn Device, held: Held) {
+    pub(in crate::gpu::native_frame::images) fn give_back(&mut self, dev: &mut dyn Device, held: Held) {
         match held.0 {
             Owned::Range { ty, memory, offset, size } => {
                 let blocks = self.blocks.get_mut(&ty).expect("a placed range's type has blocks");
@@ -287,7 +287,7 @@ impl Placer {
 
     /// Frees every block and dedicated allocation still held (the images are destroyed first).
     #[cfg(test)]
-    pub(super) fn free_all(&mut self, dev: &mut dyn Device) {
+    pub(in crate::gpu::native_frame::images) fn free_all(&mut self, dev: &mut dyn Device) {
         for (_, o) in self.owned.drain() {
             if let Owned::Dedicated { memory, .. } = o {
                 dev.free(memory);
@@ -303,13 +303,13 @@ impl Placer {
 
     /// Frees every block that has no image in it (one `vkFreeMemory` each). Blocks that still hold an image stay, so the
     /// placer can be shared: whoever drops its images calls this and the memory nobody uses goes back to the device.
-    pub(super) fn free_idle(&mut self, dev: &mut dyn Device) {
+    pub(in crate::gpu::native_frame::images) fn free_idle(&mut self, dev: &mut dyn Device) {
         self.free_idle_keep(dev, 0);
     }
 
     /// [`Placer::free_idle`], but of the idle blocks of each memory type the `keep` first stay (the store's reaper keeps one per type
     /// while nothing presses, so images that come and go do not allocate and free a block each time; under pressure it keeps none).
-    pub(super) fn free_idle_keep(&mut self, dev: &mut dyn Device, keep: usize) {
+    pub(in crate::gpu::native_frame::images) fn free_idle_keep(&mut self, dev: &mut dyn Device, keep: usize) {
         let mut freed = 0;
         for bs in self.blocks.values_mut() {
             let mut kept = 0;
@@ -332,7 +332,7 @@ impl Placer {
 
     /// What the placer holds of each of `images` and in total, under the one lock the caller took: the store's per-flip read for its
     /// memory budget rule (`images/evict.rs`). Cost: one pass over the blocks and one lookup per image asked.
-    pub(super) fn survey(&self, images: &[vk::Image]) -> Survey {
+    pub(in crate::gpu::native_frame::images) fn survey(&self, images: &[vk::Image]) -> Survey {
         let mut held_types = 0u32;
         let mut room = Vec::new();
         let mut idle_blocks = 0;
@@ -355,7 +355,7 @@ impl Placer {
     }
 
     /// What `image` takes of the placer, None when the placer did not place it.
-    pub(super) fn placed(&self, image: vk::Image) -> Option<PlacedInfo> {
+    pub(in crate::gpu::native_frame::images) fn placed(&self, image: vk::Image) -> Option<PlacedInfo> {
         match self.owned.get(&image.as_raw())? {
             Owned::Range { ty, size, .. } => Some(PlacedInfo { ty: *ty, size: *size, dedicated: false }),
             Owned::Dedicated { ty, size, .. } => Some(PlacedInfo { ty: *ty, size: *size, dedicated: true }),
@@ -363,12 +363,12 @@ impl Placer {
     }
 
     /// Whether the placer holds nothing.
-    pub(super) fn is_empty(&self) -> bool {
+    pub(in crate::gpu::native_frame::images) fn is_empty(&self) -> bool {
         self.owned.is_empty() && self.blocks.is_empty()
     }
 
     /// Allocations alive now.
-    pub(super) fn allocations(&self) -> u32 {
+    pub(in crate::gpu::native_frame::images) fn allocations(&self) -> u32 {
         self.count
     }
 }
@@ -388,33 +388,38 @@ impl Default for SharedPlacer {
 }
 
 impl SharedPlacer {
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::images) fn assert_device_default(&self) {
+        assert!(Arc::ptr_eq(&self.0, &DEVICE_PLACER.0));
+    }
+
     /// A placer of its own (the device's is `default()`).
-    pub(super) fn new() -> SharedPlacer {
+    pub(in crate::gpu::native_frame::images) fn new() -> SharedPlacer {
         SharedPlacer(Arc::new(Mutex::new(Placer::default())))
     }
 
     /// [`Placer::place`] under the lock.
-    pub(super) fn place(&self, dev: &mut dyn Device, image: vk::Image, ty: u32, req: Req) -> Result<Placed, Refusal> {
+    pub(in crate::gpu::native_frame::images) fn place(&self, dev: &mut dyn Device, image: vk::Image, ty: u32, req: Req) -> Result<Placed, Refusal> {
         self.0.lock().place(dev, image, ty, req)
     }
 
     /// [`Placer::detach`] under the lock.
-    pub(super) fn detach(&self, image: vk::Image) -> Option<Held> {
+    pub(in crate::gpu::native_frame::images) fn detach(&self, image: vk::Image) -> Option<Held> {
         self.0.lock().detach(image)
     }
 
     /// [`Placer::give_back`] under the lock.
-    pub(super) fn give_back(&self, dev: &mut dyn Device, held: Held) {
+    pub(in crate::gpu::native_frame::images) fn give_back(&self, dev: &mut dyn Device, held: Held) {
         self.0.lock().give_back(dev, held)
     }
 
     /// [`Placer::release`] under the lock.
-    pub(super) fn release(&self, dev: &mut dyn Device, image: vk::Image) -> bool {
+    pub(in crate::gpu::native_frame::images) fn release(&self, dev: &mut dyn Device, image: vk::Image) -> bool {
         self.0.lock().release(dev, image)
     }
 
     /// [`Placer::free_idle`] under the lock.
-    pub(super) fn free_idle(&self, dev: &mut dyn Device) {
+    pub(in crate::gpu::native_frame::images) fn free_idle(&self, dev: &mut dyn Device) {
         self.0.lock().free_idle(dev)
     }
 
@@ -424,29 +429,29 @@ impl SharedPlacer {
     }
 
     /// Allocations alive now.
-    pub(super) fn allocations(&self) -> u32 {
+    pub(in crate::gpu::native_frame::images) fn allocations(&self) -> u32 {
         self.0.lock().allocations()
     }
 
     /// [`Placer::survey`] under the lock.
-    pub(super) fn survey(&self, images: &[vk::Image]) -> Survey {
+    pub(in crate::gpu::native_frame::images) fn survey(&self, images: &[vk::Image]) -> Survey {
         self.0.lock().survey(images)
     }
 
     /// [`Placer::placed`] for each of `images` under one lock.
-    pub(super) fn placed_of(&self, images: &[vk::Image]) -> Vec<Option<PlacedInfo>> {
+    pub(in crate::gpu::native_frame::images) fn placed_of(&self, images: &[vk::Image]) -> Vec<Option<PlacedInfo>> {
         let p = self.0.lock();
         images.iter().map(|i| p.placed(*i)).collect()
     }
 
     /// [`Placer::free_all`] under the lock (tests: the images are gone and the made-up device is given everything back).
     #[cfg(test)]
-    pub(super) fn free_all(&self, dev: &mut dyn Device) {
+    pub(in crate::gpu::native_frame::images) fn free_all(&self, dev: &mut dyn Device) {
         self.0.lock().free_all(dev)
     }
 
     /// [`Placer::free_idle_keep`] under the lock.
-    pub(super) fn free_idle_keep(&self, dev: &mut dyn Device, keep: usize) {
+    pub(in crate::gpu::native_frame::images) fn free_idle_keep(&self, dev: &mut dyn Device, keep: usize) {
         self.0.lock().free_idle_keep(dev, keep)
     }
 
@@ -470,7 +475,7 @@ impl SharedPlacer {
         self.bind_on_with(c, image, |_| {})
     }
 
-    pub(super) fn bind_on_with(&self, c: &crate::gpu::vk::Ctx, image: vk::Image, mut failure: impl FnMut(super::createinfo::CreateStage)) -> Result<vk::DeviceMemory, String> {
+    pub(in crate::gpu::native_frame::images) fn bind_on_with(&self, c: &crate::gpu::vk::Ctx, image: vk::Image, mut failure: impl FnMut(super::createinfo::CreateStage)) -> Result<vk::DeviceMemory, String> {
         use super::createinfo::CreateStage;
         let placed = self.place_on(c, image).inspect_err(|_| failure(CreateStage::Memory))?;
         if let Err(e) = unsafe { c.device.bind_image_memory(image, placed.memory, placed.offset).map_err(vk_lost("vkBindImageMemory")) } {
@@ -492,13 +497,13 @@ impl SharedPlacer {
     }
 
     /// [`SharedPlacer::free_idle_keep`] on the real device.
-    pub(super) fn free_idle_keep_on(&self, c: &crate::gpu::vk::Ctx, keep: usize) {
+    pub(in crate::gpu::native_frame::images) fn free_idle_keep_on(&self, c: &crate::gpu::vk::Ctx, keep: usize) {
         self.free_idle_keep(&mut CtxDevice(c), keep);
     }
 }
 
 /// The real device: the context's limits and heaps, allocations through its gate (`Ctx::refuse_alloc`, `note_alloc_fail`).
-pub(super) struct CtxDevice<'a>(pub(super) &'a crate::gpu::vk::Ctx);
+pub(in crate::gpu::native_frame::images) struct CtxDevice<'a>(pub(in crate::gpu::native_frame::images) &'a crate::gpu::vk::Ctx);
 
 impl Device for CtxDevice<'_> {
     fn max_allocations(&self) -> u32 {

@@ -454,6 +454,13 @@ pub(in crate::gpu::native_frame::images) struct MetadataCache {
 
 impl DepthMoves {
     #[cfg(test)]
+    pub(in crate::gpu::native_frame::images) fn assert_cold(&self) {
+        let Self { saved, retired, uint_retired, clear_producers, lost, bytes } = self;
+        assert_eq!((saved.capacity(), retired.capacity(), uint_retired.capacity()), (0, 0, 0));
+        assert_eq!((clear_producers.capacity(), lost.capacity(), *bytes), (0, 0, 0));
+    }
+
+    #[cfg(test)]
     pub(in crate::gpu::native_frame::images) fn retired_count(&self) -> usize {
         self.retired.len()
     }
@@ -571,11 +578,11 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     ) {
         // A previously recorded word alone survives neither a later
         // writer nor a different allocation behind the same VA.
-        let Some(e) = self.surfaces.get(&base) else { return };
+        let Some(e) = self.active.surfaces.get(&base) else { return };
         let Some(layout) = e.depth_layout else { return };
         let writer = self.stand.epoch;
         let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
-        self.depth_moves.clear_producers.retain(|p| p.writer == writer);
+        self.depth_bindings.depth_moves.clear_producers.retain(|p| p.writer == writer);
         for (which, value) in [(DsPlane::Depth, Some(clear.depth.to_bits())), (DsPlane::Stencil, clear.stencil)] {
             let (Ok(p), Some(value)) = (layout.plane(which), value) else { continue };
             for layer in layers.0..layers.0 + layers.1 {
@@ -584,7 +591,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                 let Some(data) = current_backing(data) else { continue };
                 let Some(htile) = current_backing(htile) else { continue };
                 if crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) != generation { return }
-                self.depth_moves.clear_producers.push(ClearProducer {
+                self.depth_bindings.depth_moves.clear_producers.push(ClearProducer {
                     data, htile, plane: which, format: e.format, layout: p, layer, generation, writer,
                     word: fill.word, value,
                 });
@@ -603,7 +610,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         let matches = |s: &ClearProducer| s.plane == which && s.format == format && s.layer == layer
             && s.layout == p && s.writer == self.stand.epoch && s.generation <= generation;
         let mut payload = None;
-        for s in self.depth_moves.clear_producers.iter().filter(|s| matches(s)) {
+        for s in self.depth_bindings.depth_moves.clear_producers.iter().filter(|s| matches(s)) {
             if current_backing(range).is_some_and(|now| now == s.htile || same_allocation(s.htile, now))
                 && p.layer_range(layer).and_then(current_backing).is_some_and(|now| now == s.data || same_allocation(s.data, now))
                 && crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) == generation
@@ -621,7 +628,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             return Ok(vec![(rect, classify_tile(word, which, tiled_stencil, Some((word, value))))]);
         }
         let bytes = cache.layers.entry((range.base, range.len)).or_insert_with(|| {
-            if self.meta.find(range.base, range.base + range.len) != metaclear::Found::None {
+            if self.refills.meta.find(range.base, range.base + range.len) != metaclear::Found::None {
                 return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
             }
             self.raw_source_check(arena, range).map_err(|_| name::IMAGE_GUEST_BYTES_COMPRESSED)?;
@@ -654,7 +661,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                     // and slice coverage. Frame-start ingestion only handles already
                     // proved producers or raw words without a pending fill.
                     if let Some((range, _)) = plane.raw_metadata(layer)? {
-                        if self.meta.find(range.base, range.base + range.len) != metaclear::Found::None {
+                        if self.refills.meta.find(range.base, range.base + range.len) != metaclear::Found::None {
                             return Ok(());
                         }
                     }
@@ -669,7 +676,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             }
         }
         use crate::gpu::native_frame::issue::allwhy::{ImageResult, ImageStage};
-        self.ledger.diagnostics.record(|out| {
+        self.contents.ledger.diagnostics.record(|out| {
             for &(region, why) in &upload.refused {
                 out.image_finding(ImageStage::DepthRestoreSource, Some(depth_restore::depth_region(p, e, region)), ImageResult::Failed(why));
             }
@@ -681,7 +688,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                 });
                 if let Err(why) = result {
                     if D::ENABLED { self.observe_clear_inputs(p, e, &upload.clears); }
-                    self.ledger.diagnostics.record(|out| {
+                    self.contents.ledger.diagnostics.record(|out| {
                         let region = Some(depth_restore::depth_batch_region(p, e));
                         out.image_finding(ImageStage::DepthRestoreCpu, region, ImageResult::Failed(why));
                         if !upload.clears.is_empty() {
@@ -717,14 +724,14 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     }
 
     pub(in crate::gpu::native_frame) fn preserve_depth_remap(&mut self, io: &mut Io<'_>, change: &ImageChange) -> bool {
-        self.depth_moves.expire();
-        let Some(base) = self.surfaces.iter().find_map(|(&base, e)| (e.sparse == Some(change.id) && e.image == change.image).then_some(base)) else {
+        self.depth_bindings.depth_moves.expire();
+        let Some(base) = self.active.surfaces.iter().find_map(|(&base, e)| (e.sparse == Some(change.id) && e.image == change.image).then_some(base)) else {
             return false;
         };
         let mut saved = false;
         for delta in &change.depth {
             let setup = (|| {
-                let e = self.surfaces.get(&base).ok_or(SOURCE_UNPROVEN)?;
+                let e = self.active.surfaces.get(&base).ok_or(SOURCE_UNPROVEN)?;
                 let r = self.sparse.records.get(&change.id).ok_or(SOURCE_UNPROVEN)?;
                 let primary = DsPlane::of_aspect(super::dense::copy_aspect(e.format, e.aspect)).ok_or(SOURCE_UNPROVEN)?;
                 Ok::<_, &'static str>((primary, part_rectangles(r, delta.part, primary)?))
@@ -739,7 +746,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                     continue;
                 }
                 let prepared = (|| {
-                    let e = &self.surfaces[&base];
+                    let e = &self.active.surfaces[&base];
                     let plane = e.checked_plane(r.plane, e.image, (r.level, 1), (r.layer, 1))?;
                     let rec = self.sparse.records.get(&change.id).ok_or(SOURCE_UNPROVEN)?;
                     let addressing = sparse_addressing(e, rec, delta.part, primary, r, plane)?;
@@ -749,7 +756,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                     self.preserve_rectangle(io, base, old, htile, r, addressing, (Some(change.id), change.generation))
                 });
                 if let Err(why) = result {
-                    self.depth_moves.lost.push((r.plane, old));
+                    self.depth_bindings.depth_moves.lost.push((r.plane, old));
                     if why == SCRATCH_FULL {
                         io.holes.hole(Hole::new(why, base));
                     }
@@ -765,7 +772,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         &mut self, io: &mut Io<'_>, base: u64, backing: DirectBacking, htile: Option<DirectBacking>, region: Rectangle,
         addressing: Addressing, transaction: (Option<super::SparseId>, u64),
     ) -> Result<(), &'static str> {
-        let e = &self.surfaces[&base];
+        let e = &self.active.surfaces[&base];
         let plane = e.checked_plane(region.plane, e.image, (region.level, 1), (region.layer, 1))?;
         if !plane.is_plain() && !htile.is_some_and(direct_backing_survived) {
             return Err(SOURCE_UNPROVEN);
@@ -773,7 +780,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         let range = plane.layer_range(region.layer).ok_or(region.plane.layout_error())?;
         let sub = (region.layer, 1);
         if e.stale || io.arena.gpu_written(range) || self.refill_view_owed(base, (region.level, region.level), sub)
-            || self.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
+            || self.contents.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
             || e.depth_contents.as_ref().is_some_and(|c| c.missing(region.plane, sub))
         {
             return Err(SOURCE_UNPROVEN);
@@ -785,13 +792,13 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                 e.check_stencil_read(io.arena, e.image, (region.level, 1), sub)?;
             }
             if let Some(meta) = plane.htile_layers(sub) {
-                if io.arena.gpu_written(meta) || self.meta.find(meta.base, meta.base + meta.len) != metaclear::Found::None
-                    || self.ledger.homes.has_skipped_writer(meta.base, meta.base + meta.len)
+                if io.arena.gpu_written(meta) || self.refills.meta.find(meta.base, meta.base + meta.len) != metaclear::Found::None
+                    || self.contents.ledger.homes.has_skipped_writer(meta.base, meta.base + meta.len)
                 {
                     return Err(SOURCE_UNPROVEN);
                 }
             }
-            if self.ledger.unproven_of(base, range.base, region.level, region.level, sub, e.holes_for_plane(region.plane, sub), e.incomplete).is_some() {
+            if self.contents.ledger.unproven_of(base, range.base, region.level, region.level, sub, e.holes_for_plane(region.plane, sub), e.incomplete).is_some() {
                 return Err(SOURCE_UNPROVEN);
             }
         }
@@ -811,14 +818,14 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         let logical_bytes: u64 = [vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL]
             .into_iter().filter_map(|a| format_table::aspect_bytes(format, a)).map(u64::from).sum();
         let bytes = (u64::from(spec.extent.width) * u64::from(spec.extent.height) * u64::from(samples) * logical_bytes).next_multiple_of(65536);
-        self.depth_moves.check_scratch_budget(bytes)?;
+        self.depth_bindings.depth_moves.check_scratch_budget(bytes)?;
         let sharing = self.sharing_for_new_image();
         let (image, memory) = self.make_image(&spec, None, &sharing)?;
-        let bytes = self.placer.placed_of(&[image])[0].expect("make_image placed scratch").size;
+        let bytes = self.active.placer.placed_of(&[image])[0].expect("make_image placed scratch").size;
         let scratch = Scratch { image, memory, bytes, backing, htile, region, format, aspects, samples,
             addressing, pattern, source: transaction, confirmed: transaction.0.is_none() };
-        if self.depth_moves.bytes.checked_add(bytes).is_none_or(|total| total > SCRATCH_BUDGET) {
-            scratch.free(&self.placer);
+        if self.depth_bindings.depth_moves.bytes.checked_add(bytes).is_none_or(|total| total > SCRATCH_BUDGET) {
+            scratch.free(&self.active.placer);
             return Err(SCRATCH_FULL);
         }
         let dst = Subresources { mip: 0, levels: 1, layer: 0, layers: 1 };
@@ -831,9 +838,9 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         io.rec.image_use(source, aspects, Use::TransferSrc);
         io.rec.image_use(image, aspects, Use::TransferDst);
         let cmd = io.rec.cmd();
-        self.depth_moves.bytes += bytes;
+        self.depth_bindings.depth_moves.bytes += bytes;
         if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(SOURCE_UNPROVEN)) {
-            self.depth_moves.retired.push(scratch);
+            self.depth_bindings.depth_moves.retired.push(scratch);
             return Err(why);
         }
         unsafe { ctx().device.cmd_copy_image(cmd, source, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -841,19 +848,19 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         if let Some(p) = pattern {
             io.rec.depth_image_rendered(image, dst, p, region.layers(true).aspect_mask);
         }
-        self.depth_moves.saved.push(scratch);
+        self.depth_bindings.depth_moves.saved.push(scratch);
         Ok(())
     }
 
     pub(in crate::gpu::native_frame) fn abandon_unsubmitted_depth_remaps(&mut self) {
-        self.depth_moves.retired.append(&mut self.depth_moves.saved);
+        self.depth_bindings.depth_moves.retired.append(&mut self.depth_bindings.depth_moves.saved);
     }
 
     pub(super) fn remap_depth(&mut self, io: &mut Io<'_>, base: u64, change: &ImageChange) -> Result<(), &'static str> {
         if let Some(why) = change.refusal {
             return Err(why);
         }
-        let e = self.surfaces.get(&base).ok_or(SOURCE_UNPROVEN)?;
+        let e = self.active.surfaces.get(&base).ok_or(SOURCE_UNPROVEN)?;
         let primary = DsPlane::of_aspect(super::dense::copy_aspect(e.format, e.aspect)).ok_or(SOURCE_UNPROVEN)?;
         let rec = self.sparse.records.get(&change.id).ok_or(SOURCE_UNPROVEN)?;
         if e.image != change.image || (change.depth.is_empty() && change.generation != 0 && change.mapped.is_empty() && change.unmapped.is_empty()) {
@@ -918,7 +925,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     ) -> Result<Option<usize>, &'static str> {
         let mut exists = false;
         let mut candidate = None;
-        for (i, src) in self.depth_moves.saved.iter().enumerate() {
+        for (i, src) in self.depth_bindings.depth_moves.saved.iter().enumerate() {
             if src.region.plane != r.plane || !same_allocation(src.backing, data) { continue }
             exists = true;
             let meta_matches = match (src.htile, htile) {
@@ -941,13 +948,13 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             let plane = e.checked_plane(r.plane, e.image, (r.level, 1), (r.layer, 1))?;
             let range = plane.layer_range(r.layer).ok_or(r.plane.layout_error())?;
             if !direct_backing_current(data) || io.arena.gpu_written(range)
-                || self.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
+                || self.contents.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
             {
                 return Err(SOURCE_UNPROVEN);
             }
             return Ok(Some(i));
         }
-        if exists || self.depth_moves.lost.iter().any(|&(p, old)| p == r.plane && same_allocation(old, data)) {
+        if exists || self.depth_bindings.depth_moves.lost.iter().any(|&(p, old)| p == r.plane && same_allocation(old, data)) {
             return Err(SOURCE_UNPROVEN);
         }
         Ok(None)
@@ -956,12 +963,12 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     pub(super) fn preserve_dense_departures(&mut self, io: &mut Io<'_>, bases: &[u64], events: &[super::MapEvent]) {
         let Some(generation) = events.last().map(|e| e.map_gen) else { return };
         if bases.is_empty() { return }
-        self.depth_moves.expire();
+        self.depth_bindings.depth_moves.expire();
         let mut changed = RangeSet::default();
         for event in events { changed.add(event.start, event.end) }
         for &base in bases {
             let prepared = (|| {
-                let e = &self.surfaces[&base];
+                let e = &self.active.surfaces[&base];
                 let d = e.dense.as_ref().ok_or(SOURCE_UNPROVEN)?;
                 let old = d.depth_runs.as_deref().ok_or(SOURCE_UNPROVEN)?;
                 let incoming = depth_runs(e.depth_layout.ok_or(SOURCE_UNPROVEN)?, generation).ok_or(SOURCE_UNPROVEN)?;
@@ -999,7 +1006,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             let Ok(jobs) = prepared else { continue };
             for (r, backing, meta, addressing) in jobs {
                 if let Err(why) = self.preserve_rectangle(io, base, backing, meta, r, addressing, (None, generation)) {
-                    self.depth_moves.lost.push((r.plane, backing));
+                    self.depth_bindings.depth_moves.lost.push((r.plane, backing));
                     if why == SCRATCH_FULL { io.holes.hole(Hole::new(why, base)); }
                 }
             }
@@ -1009,7 +1016,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     /// A dense image is updated only at samples corresponding to changed
     /// guest components. Padding never becomes a Vulkan write.
     pub(super) fn dense_depth_remap(&mut self, io: &mut Io<'_>, base: u64, events: &[super::MapEvent]) -> Result<(u32, u32), &'static str> {
-        let e = self.surfaces.get(&base).ok_or(SOURCE_UNPROVEN)?;
+        let e = self.active.surfaces.get(&base).ok_or(SOURCE_UNPROVEN)?;
         let d = e.dense.as_ref().ok_or(SOURCE_UNPROVEN)?;
         let proof = e.depth_layout.ok_or(SOURCE_UNPROVEN)?;
         if e.volume { return Err(DsPlane::Depth.layout_error()) }
@@ -1080,7 +1087,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         let now = io.arena.non_resident_spans(d.range());
         self.apply_incoming(io, base, image, aspects, upload)?;
         self.copy_preserved_rectangles(io, image, aspects, &copies)?;
-        if let Some(e) = self.surfaces.get_mut(&base) {
+        if let Some(e) = self.active.surfaces.get_mut(&base) {
             if let Some(d) = &mut e.dense {
                 d.spans = now;
                 d.depth_runs = Some(incoming);
@@ -1163,7 +1170,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         for (r, why) in upload.refused {
             io.holes.hole(Hole { name: why.into(), addr: base, at: None, detail: None, span: None,
                 area: Some(Area { surface: base, x: r.rect.offset.x as u32, y: r.rect.offset.y as u32, w: r.rect.extent.width, h: r.rect.extent.height }) });
-            if let Some(e) = self.surfaces.get_mut(&base) {
+            if let Some(e) = self.active.surfaces.get_mut(&base) {
                 let contents = e.depth_contents.get_or_insert_with(Default::default);
                 let range = if r.plane == DsPlane::Depth { &mut contents.depth } else { &mut contents.stencil };
                 range.add(u64::from(r.layer), u64::from(r.layer) + 1);
@@ -1196,7 +1203,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         &mut self, io: &mut Io<'_>, image: vk::Image, aspects: vk::ImageAspectFlags, copies: &[(usize, Rectangle)],
     ) -> Result<(), &'static str> {
         for &(index, rect) in copies {
-            let old = &self.depth_moves.saved[index];
+            let old = &self.depth_bindings.depth_moves.saved[index];
             io.rec.image_use(old.image, aspects, Use::TransferSrc);
             io.rec.image_use(image, aspects, Use::TransferDst);
             let cmd = io.rec.cmd();
@@ -1213,7 +1220,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         used.sort_unstable();
         used.dedup();
         for i in used.into_iter().rev() {
-            self.depth_moves.retired.push(self.depth_moves.saved.swap_remove(i));
+            self.depth_bindings.depth_moves.retired.push(self.depth_bindings.depth_moves.saved.swap_remove(i));
         }
         Ok(())
     }
@@ -1229,7 +1236,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         rec.mask = units::LevelMask::of_planes(&rec.units, rec.layers, rec.levels, &rec.fs, &rec.extra);
         // A move publishes the new writes only after commands have been
         // recorded. Leave any older incomplete layer proof in place.
-        if let Some(e) = self.surfaces.get_mut(&base) {
+        if let Some(e) = self.active.surfaces.get_mut(&base) {
             if let Ok(layout) = &e.layout {
                 let all = (0..rec.layers).collect::<BTreeSet<_>>();
                 e.device_value = device_value_layers(0, base, rec.layers, layout, rec.view.as_ref(), &all, arena);

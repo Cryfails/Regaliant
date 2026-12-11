@@ -40,12 +40,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The units of `changes` that became resident are read again from the arena and copied into their image; every change updates the image's record.
     pub(in crate::gpu::native_frame::images) fn sparse_remap(&mut self, io: &mut Io<'_>, changes: &[ImageChange]) -> Result<(), &'static str> {
-        self.depth_moves.finish(changes);
+        self.depth_bindings.depth_moves.finish(changes);
         for ch in changes {
             let generations = || (ch.generation, ch.generation);
-            let Some(base) = self.surfaces.iter().find(|(_, e)| e.sparse == Some(ch.id)).map(|(b, _)| *b) else { continue };
+            let Some(base) = self.active.surfaces.iter().find(|(_, e)| e.sparse == Some(ch.id)).map(|(b, _)| *b) else { continue };
             let Some(rec) = self.sparse.records.get(&ch.id) else { continue };
-            let e = &self.surfaces[&base];
+            let e = &self.active.surfaces[&base];
             let color = e.aspect == vk::ImageAspectFlags::COLOR;
             if color && e.image != ch.image {
                 continue;
@@ -56,7 +56,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if color {
                 for (&layer, &(first, last)) in &mapped {
                     for level in first..=last {
-                        self.ledger.unprove_cell(&(base, level, layer));
+                        self.contents.ledger.unprove_cell(&(base, level, layer));
                     }
                 }
             }
@@ -123,14 +123,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if color {
                 for (layer, (first, last)) in mapped_layers(&fs, levels, layers, ch.unmapped.iter().copied()) {
                     for level in (first..=last).filter(|&level| !mask.resident(layer, level)) {
-                        self.ledger.initialize_cell((base, level, layer));
+                        self.contents.ledger.initialize_cell((base, level, layer));
                     }
                 }
             }
             let per_layer = mapped;
             let mut upload = RemapUpload::default();
             // A multisampled image whose bytes the kernels cannot write: nothing is read for it.
-            let refused = if layout.msaa.is_some() { msaaimg::store_refusal(&self.surfaces[&base]) } else { None };
+            let refused = if layout.msaa.is_some() { msaaimg::store_refusal(&self.active.surfaces[&base]) } else { None };
             if let Some(why) = refused {
                 if !per_layer.is_empty() {
                     upload.primary_names.insert(why.to_string());
@@ -143,12 +143,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 upload.stage_stencil(s, &ch.mapped, &per_layer, layers, io.arena, mask);
                 s.base
             });
-            let format = self.surfaces[&base].format;
+            let format = self.active.surfaces[&base].format;
             if let Err(why) = check_copy_depth_range(format, aspect, &upload.bytes[..primary_bytes], &|| self.transfer_caps()) {
                 self.refuse_map_copy(io, base, why, generations);
                 continue;
             }
-            let Some(e) = self.surfaces.get_mut(&base) else { continue };
+            let Some(e) = self.active.surfaces.get_mut(&base) else { continue };
             e.device_value = dv;
             // Name each unread plane at its own guest base.
             let area = Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height });
@@ -202,11 +202,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     fn record_remapped_color_cells(&mut self, base: u64, regions: &[Region], recording: u64) {
-        let Some(e) = self.surfaces.get(&base) else { return };
+        let Some(e) = self.active.surfaces.get(&base) else { return };
         for r in regions {
             if r.width == (e.width >> r.mip).max(1) && r.height == (e.height >> r.mip).max(1) && r.depth == (e.depth >> r.mip).max(1) {
-                self.ledger.initialize_cell((base, r.mip, r.layer));
-                self.ledger.color_producer(base, (r.mip, r.mip), (r.layer, 1), ColorStore::Transfer { recording });
+                self.contents.ledger.initialize_cell((base, r.mip, r.layer));
+                self.contents.ledger.color_producer(base, (r.mip, r.mip), (r.layer, 1), ColorStore::Transfer { recording });
             }
         }
     }

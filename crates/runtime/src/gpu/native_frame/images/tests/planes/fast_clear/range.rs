@@ -73,7 +73,7 @@ fn depthfix_short_htile_bind_requires_a_fill_and_preserves_uncovered_layers() {
     assert_eq!(rebind(&mut r, GuestRange { base: slice2, len: stride }), 1);
     assert!(all_f32(&depth_of(&mut r, 2), after));
     assert!(all_f32(&depth_of(&mut r, 3), before));
-    assert!(matches!(r.im.meta.find(slice3, slice3 + stride), metaclear::Found::Whole(_)));
+    assert!(matches!(r.im.refills.meta.find(slice3, slice3 + stride), metaclear::Found::Whole(_)));
     // A fill of the whole shorter prefix still reaches only layers 0..3.
     assert_eq!(rebind(&mut r, GuestRange { base: DEPTH_HTILE, len: 3 * stride }), 1);
     assert!(all_f32(&depth_of(&mut r, 0), after));
@@ -193,7 +193,7 @@ fn an_htile_fill_clears_every_layer_or_only_the_bound_slices() {
     let size = htile_size_of(&t);
     let mut r = bind(t, Made::Depth, &[(DEPTH_HTILE, size, f(value, false))], Some(htile_bind_of(&t, value, 0, true)));
     r.assert_clear_before_the_first_draw();
-    assert!(!r.cleared_lines()[0].contains("slices"), "the whole-image clear names no slices: {:?}", r.im.fill_lines);
+    assert!(!r.cleared_lines()[0].contains("slices"), "the whole-image clear names no slices: {:?}", r.im.frame_census.fill_lines);
     assert_depth_layers(&mut r, LAYERS, 0..LAYERS, value);
     // Slice forms: one slice (first, middle, last), and a run of two. Each is one clear, of those layers.
     let per = size / u64::from(LAYERS);
@@ -202,7 +202,7 @@ fn an_htile_fill_clears_every_layer_or_only_the_bound_slices() {
         let fill = (DEPTH_HTILE + u64::from(slice) * per, u64::from(count) * per);
         let mut r = bind(t, Made::Depth, &[(fill.0, fill.1, f(value, false))], Some(htile_bind_of(&t, value, 0, true)));
         r.assert_clear_before_the_first_draw();
-        assert!(r.cleared_lines()[0].contains(&format!("(slices {}..{})", slice, slice + count)), "slices {slice}+{count}: {:?}", r.im.fill_lines);
+        assert!(r.cleared_lines()[0].contains(&format!("(slices {}..{})", slice, slice + count)), "slices {slice}+{count}: {:?}", r.im.frame_census.fill_lines);
         assert_depth_layers(&mut r, LAYERS, slice..slice + count, value);
     }
     // A fill wider than the bound run holds it: slices 1..3 of the four take a fill of runs 0..3, and clear their own layers only.
@@ -243,7 +243,7 @@ fn a_dcc_fill_clears_every_layer_or_only_the_bound_slices() {
     let t = TargetSpec { slice: 0, slice_count: LAYERS, ..spec };
     let mut r = bind(t, Made::Color, &[(COLOR_DCC, 0x1000, 0)], Some(dcc_bind_of(0, [0, 0], false)));
     r.assert_clear_before_the_first_draw();
-    assert!(!r.cleared_lines()[0].contains("slices"), "{:?}", r.im.fill_lines);
+    assert!(!r.cleared_lines()[0].contains("slices"), "{:?}", r.im.frame_census.fill_lines);
     for layer in 0..LAYERS {
         assert!(color_of(&mut r, layer).chunks_exact(4).all(|c| c == zero), "whole image, layer {layer}");
     }
@@ -252,7 +252,7 @@ fn a_dcc_fill_clears_every_layer_or_only_the_bound_slices() {
         let t = TargetSpec { slice, slice_count: count, ..spec };
         let mut r = bind(t, Made::Color, &[(COLOR_DCC + u64::from(slice) * per, u64::from(count) * per, 0)], Some(dcc_bind_of(0, [0, 0], false)));
         r.assert_clear_before_the_first_draw();
-        assert!(r.cleared_lines()[0].contains(&format!("(slices {}..{})", slice, slice + count)), "slices {slice}+{count}: {:?}", r.im.fill_lines);
+        assert!(r.cleared_lines()[0].contains(&format!("(slices {}..{})", slice, slice + count)), "slices {slice}+{count}: {:?}", r.im.frame_census.fill_lines);
         for layer in 0..LAYERS {
             let want = if (slice..slice + count).contains(&layer) { zero } else { PATTERN_COLOR };
             assert!(color_of(&mut r, layer).chunks_exact(4).all(|c| c == want), "slices {slice}+{count}, layer {layer}");
@@ -274,7 +274,7 @@ fn the_clear_is_ordered_before_the_first_draw_and_the_readers_after_it() {
     let clear = r.clear_index();
     // A sampled read after the draw: its use comes after the clear's use and command in the log, so the barrier it asks for is
     // recorded after the clear (the use logged before the command is what orders the transfer write).
-    let aspect = r.im.surfaces[&DEPTH_BASE].aspect;
+    let aspect = r.im.active.surfaces[&DEPTH_BASE].aspect;
     r.rec.image_use(image, aspect, Use::Read);
     let at = |ev: &Ev| r.rec.events.iter().position(|e| e == ev).unwrap();
     let dst = at(&Ev::Use(image.as_raw(), "TransferDst".to_string()));
@@ -309,14 +309,14 @@ fn a_slice_bind_whose_run_is_not_filled_whole_records_no_clear() {
     for (what, mut r) in cases {
         assert_eq!(r.rec.dst_uses(), plain_dst, "{what}: no clear recorded");
         assert_eq!(r.rec.shape(), plain_shape, "{what}");
-        assert!(r.cleared_lines().is_empty(), "{what}: {:?}", r.im.fill_lines);
-        assert_eq!(r.im.fill_lines.len(), 1, "{what}: {:?}", r.im.fill_lines);
-        assert!(r.im.fill_lines[0].contains("not cleared"), "{what}: {:?}", r.im.fill_lines);
+        assert!(r.cleared_lines().is_empty(), "{what}: {:?}", r.im.frame_census.fill_lines);
+        assert_eq!(r.im.frame_census.fill_lines.len(), 1, "{what}: {:?}", r.im.frame_census.fill_lines);
+        assert!(r.im.frame_census.fill_lines[0].contains("not cleared"), "{what}: {:?}", r.im.frame_census.fill_lines);
         assert_depth_layers(&mut r, LAYERS, 0..0, 0.25);
     }
     // No fill pending at all, the array bound by slice: the same commands as the plain bind, every layer the pattern.
     let mut r = bind(t, Made::Depth, &[], Some(htile_bind_of(&t, 0.25, 0, true)));
     assert_eq!(r.rec.shape(), plain_shape);
-    assert!(r.im.fill_lines.is_empty());
+    assert!(r.im.frame_census.fill_lines.is_empty());
     assert_depth_layers(&mut r, LAYERS, 0..0, 0.25);
 }

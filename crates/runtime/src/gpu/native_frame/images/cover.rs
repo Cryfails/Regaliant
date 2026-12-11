@@ -40,7 +40,7 @@ fn area(r: Rect) -> u64 {
     u64::from(r.2.saturating_sub(r.0)) * u64::from(r.3.saturating_sub(r.1))
 }
 
-pub(super) fn clip(r: Rect, extent: (u32, u32)) -> Option<Rect> {
+pub(in crate::gpu::native_frame::images) fn clip(r: Rect, extent: (u32, u32)) -> Option<Rect> {
     let c = (r.0, r.1, r.2.min(extent.0), r.3.min(extent.1));
     (c.0 < c.2 && c.1 < c.3).then_some(c)
 }
@@ -96,7 +96,7 @@ impl Cover {
     }
 
     /// Proof held by two independent histories of the same level.
-    pub(super) fn intersection(self, other: Self) -> Option<Self> {
+    pub(in crate::gpu::native_frame::images) fn intersection(self, other: Self) -> Option<Self> {
         match (self, other) {
             (Self::Full, proof) | (proof, Self::Full) => Some(proof),
             (Self::Rects { extent, rects }, Self::Rects { extent: other_extent, rects: other }) if extent == other_extent => {
@@ -110,7 +110,7 @@ impl Cover {
     }
 
     /// Remove texels overwritten by an unproved operation, leaving disjoint proof.
-    pub(super) fn subtract(self, cut: Rect, extent: (u32, u32)) -> Option<Self> {
+    pub(in crate::gpu::native_frame::images) fn subtract(self, cut: Rect, extent: (u32, u32)) -> Option<Self> {
         let source = match self {
             Self::Full => vec![(0, 0, extent.0, extent.1)],
             Self::Rects { extent: held, rects } if held == extent => rects,

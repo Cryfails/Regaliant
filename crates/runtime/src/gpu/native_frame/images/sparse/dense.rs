@@ -347,9 +347,9 @@ pub(super) fn copy_of(r: &Region, aspect: vk::ImageAspectFlags) -> vk::BufferIma
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn observe_map_failure(&mut self, base: u64, aspect: Option<vk::ImageAspectFlags>, why: &'static str, generations: impl FnOnce() -> (u64, u64)) {
         use crate::gpu::native_frame::issue::allwhy::{ImageRegion, ImageResult, ImageStage};
-        self.ledger.diagnostics.record(|out| {
+        self.contents.ledger.diagnostics.record(|out| {
             let (first_generation, last_generation) = generations();
-            let region = self.surfaces.get(&base).map(|e| ImageRegion { base, image: e.image,
+            let region = self.active.surfaces.get(&base).map(|e| ImageRegion { base, image: e.image,
                 aspect: aspect.unwrap_or(e.aspect).as_raw(), levels: (0, e.levels), layers: (0, e.layers), rect: None, samples: None });
             // A map-feed interval has no guest packet. The next command only discovers it.
             out.image_finding_at(None, ImageStage::MapCopy { first_generation, last_generation }, region, ImageResult::Failed(why));
@@ -358,8 +358,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(super) fn refuse_map_copy(&mut self, io: &mut Io<'_>, base: u64, why: &'static str, generations: impl FnOnce() -> (u64, u64)) {
         self.observe_map_failure(base, None, why, generations);
-        self.ledger.diagnostics.record(|out| { out.unowned_image_holes.insert(io.holes.emitted()); });
-        let e = &self.surfaces[&base];
+        self.contents.ledger.diagnostics.record(|out| { out.unowned_image_holes.insert(io.holes.emitted()); });
+        let e = &self.active.surfaces[&base];
         io.holes.hole(Hole {
             name: why.into(), addr: base, at: None,
             area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }),
@@ -402,7 +402,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut jobs: Vec<Job> = Vec::new();
         let mut refused = Vec::new();
         let mut depth = Vec::new();
-        for (base, e) in self.surfaces.iter() {
+        for (base, e) in self.active.surfaces.iter() {
             let Some(d) = &e.dense else { continue };
             if e.depth_layout.is_some() {
                 if super::depth_remap::depth_meets(e, events) {
@@ -538,7 +538,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             done.zeroed += j.zeroed;
             done.refilled += j.refilled;
-            if let Some(d) = self.surfaces.get_mut(&j.base).and_then(|e| e.dense.as_mut()) {
+            if let Some(d) = self.active.surfaces.get_mut(&j.base).and_then(|e| e.dense.as_mut()) {
                 d.spans = j.spans;
             }
         }

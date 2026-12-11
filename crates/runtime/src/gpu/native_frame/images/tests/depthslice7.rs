@@ -143,12 +143,12 @@ fn depthslice7_restore_samples_on_device() {
     let d = proof(&t, &regs);
     let arena = sample_arena(d, samples);
     let mut images = NativeImages::new();
-    images.depth_pattern = Some((msaa::depth_pattern(samples, &msaa::Locations::Standard).unwrap(), false));
+    images.depth_bindings.depth_pattern = Some((msaa::depth_pattern(samples, &msaa::Locations::Standard).unwrap(), false));
     let mut holes = HoleList::default();
     let mut rec = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
     let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
     images.create(&mut io, plan(t, d)).unwrap();
-    let e = &images.surfaces[&BASE];
+    let e = &images.active.surfaces[&BASE];
     assert!(!e.created_holes, "{:?}", e.pending);
     let patch_rect = vk::Rect2D { offset: vk::Offset2D { x: 63, y: 63 }, extent: vk::Extent2D { width: 2, height: 2 } };
     let mut patch = vec![0; (16 * samples) as usize];
@@ -161,7 +161,7 @@ fn depthslice7_restore_samples_on_device() {
     images.restore_samples_to_held(&mut io, BASE, &patch, &[depth_restore::Samples {
         plane: DsPlane::Depth, layer: 0, rect: patch_rect, offset: 0, stride: 16, mask: None,
     }]).unwrap();
-    let image = images.surfaces[&BASE].image;
+    let image = images.active.surfaces[&BASE].image;
     io.rec.image_use(image, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL, Use::Read);
     for plane in [DsPlane::Depth, DsPlane::Stencil] {
         let read = Probe::new(image, plane, samples);

@@ -31,6 +31,24 @@
 
 use super::*;
 
+#[path = "fresh.rs"]
+pub(super) mod fresh;
+
+#[derive(Default)]
+pub(super) struct GuestReads {
+    /// A number that changes whenever a surface is inserted or taken out (`surf_insert`, `surf_remove`) or made larger: the sorted index of
+    /// the surfaces' guest ranges (`guestsync::Homes`) is built again when it differs.
+    pub(super) surf_epoch: u64,
+    /// The sorted index of the surfaces' guest ranges, for the buffer readers' queries (`guestsync`).
+    pub(super) homes: parking_lot::Mutex<Homes>,
+    /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
+    /// Pushed by a reader that is kept, read by `early_readers_named` when an image is made over a save-named GPU base. No lock: one queue
+    /// thread uses the store at a time.
+    pub(super) readers: std::cell::RefCell<Vec<(u64, u64)>>,
+    /// This frame's syncs of image bytes into the arena (`guestsync`): images, layers, guest bytes written.
+    pub(super) syncs: [u64; 3],
+}
+
 /// The sorted index of the surfaces' guest ranges.
 #[derive(Default)]
 pub(super) struct Homes {
@@ -42,6 +60,16 @@ pub(super) struct Homes {
     reach: Vec<u64>,
     aux: Vec<(u64, u64, bool)>,
     aux_reach: Vec<u64>,
+}
+
+#[cfg(test)]
+impl Homes {
+    pub(super) fn assert_cold(&self) {
+        let Self { epoch, built, spans, reach, aux, aux_reach } = self;
+        assert_eq!(*epoch, 0);
+        assert!(!built);
+        assert_eq!((spans.capacity(), reach.capacity(), aux.capacity(), aux_reach.capacity()), (0, 0, 0, 0));
+    }
 }
 
 /// Guest synchronization counters owned by an issue replay image store.
@@ -65,6 +93,16 @@ pub(super) struct Counts {
 }
 
 impl Counts {
+    #[cfg(test)]
+    pub(super) fn assert_cold(&self, census: bool) {
+        let Self { on, queries, verdicts, plain, merged, depth, scaled_modules } = self;
+        assert_eq!(*on, census);
+        assert_eq!(Self::get(queries), [0; 3]);
+        assert_eq!(Self::get(verdicts), [0; 3]);
+        assert_eq!((plain.get(), merged.get(), depth.get()), (0, 0, 0));
+        assert!(scaled_modules.borrow().is_empty());
+    }
+
     pub(super) fn new(on: bool) -> Self { Self { on, ..Self::default() } }
 
     fn bump(c: &[std::cell::Cell<u64>; 3], i: usize) {
@@ -187,32 +225,32 @@ fn geometry(e: &Entry) -> Option<(u64, u64, u32)> {
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// `HashMap::insert` of a surface, noted for the registry's index.
     pub(super) fn surf_insert(&mut self, base: u64, e: Entry) -> Option<Entry> {
-        self.surf_epoch += 1;
+        self.guest_reads.surf_epoch += 1;
         // The census row `detile_pipes_chip_wide`: one flag test a surface when the census tool did not ask.
         if self.census_on() && e.layout.as_ref().is_ok_and(|l| crate::gpu::native_frame::detile::pipes_chip_wide(l.sw, l.elem_log2)) {
-            self.pipes_wide.insert(base);
+            self.frame_census.pipes_wide.insert(base);
         }
-        if self.ledger.log_on {
-            self.ledger.log_removal(base, format!("surf_insert: image {:?} {}x{} pending {:?} created_holes {} incomplete {} native_made {} prior_shape_wrote {}", e.format, e.width, e.height, e.pending, e.created_holes, e.incomplete, e.native_made, e.prior_shape_wrote));
+        if self.contents.ledger.log_on {
+            self.contents.ledger.log_removal(base, format!("surf_insert: image {:?} {}x{} pending {:?} created_holes {} incomplete {} native_made {} prior_shape_wrote {}", e.format, e.width, e.height, e.pending, e.created_holes, e.incomplete, e.native_made, e.prior_shape_wrote));
         }
-        self.surfaces.insert(base, e)
+        self.active.surfaces.insert(base, e)
     }
 
     /// `HashMap::remove` of a surface, noted for the registry's index.
     pub(super) fn surf_remove(&mut self, base: &u64) -> Option<Entry> {
-        self.surf_epoch += 1;
-        if self.ledger.log_on && self.surfaces.contains_key(base) {
-            self.ledger.log_removal(*base, "surf_remove: the image leaves the store (park, retire or take)".to_string());
+        self.guest_reads.surf_epoch += 1;
+        if self.contents.ledger.log_on && self.active.surfaces.contains_key(base) {
+            self.contents.ledger.log_removal(*base, "surf_remove: the image leaves the store (park, retire or take)".to_string());
         }
-        self.surfaces.remove(base)
+        self.active.surfaces.remove(base)
     }
 
     /// The index of the surfaces' guest ranges, built again when a surface came, went or grew.
     fn index(&self) -> parking_lot::MutexGuard<'_, Homes> {
-        let mut h = self.homes.lock();
-        let epoch = self.surf_epoch.wrapping_add(self.grown.wrapping_mul(1 << 32));
+        let mut h = self.guest_reads.homes.lock();
+        let epoch = self.guest_reads.surf_epoch.wrapping_add(self.contents.grown.wrapping_mul(1 << 32));
         if !h.built || h.epoch != epoch {
-            let mut spans: Vec<(u64, u64, u64)> = self.surfaces.iter().filter_map(|(base, e)| e.range.map(|(lo, len)| (lo, lo.saturating_add(len), *base))).collect();
+            let mut spans: Vec<(u64, u64, u64)> = self.active.surfaces.iter().filter_map(|(base, e)| e.range.map(|(lo, len)| (lo, lo.saturating_add(len), *base))).collect();
             spans.sort_unstable();
             let mut m = 0u64;
             h.reach = spans.iter().map(|s| {
@@ -220,7 +258,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 m
             }).collect();
             h.spans = spans;
-            let mut aux: Vec<_> = self.surfaces.values().flat_map(|e| {
+            let mut aux: Vec<_> = self.active.surfaces.values().flat_map(|e| {
                 e.stencil.map(|(b, l)| (b, b.saturating_add(l), false))
                     .into_iter().chain(e.metadata_range().map(|(b, l)| (b, b.saturating_add(l), true)))
             }).collect();
@@ -263,9 +301,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The stamp of the latest recorded write of layer `layer` of the surface at `base` (0: none this frame; a volume is one layer).
     fn layer_stamp(&self, base: u64, e: &Entry, layer: u32) -> u64 {
         if e.volume {
-            self.ledger.latest.get(&base).copied().unwrap_or(0)
+            self.contents.ledger.latest.get(&base).copied().unwrap_or(0)
         } else {
-            self.ledger.latest_layer.get(&(base, layer)).copied().unwrap_or(0)
+            self.contents.ledger.latest_layer.get(&(base, layer)).copied().unwrap_or(0)
         }
     }
 
@@ -273,7 +311,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn layer_verdict(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32) -> Verdict {
         let v = self.layer_verdict_of(arena, base, e, layer);
         if self.census_on() {
-            Counts::bump(&self.counts.verdicts, match v {
+            Counts::bump(&self.recorders.counts.verdicts, match v {
                 Verdict::Arena => 0,
                 Verdict::Image => 1,
                 Verdict::Refuse(_) => 2,
@@ -294,7 +332,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The image holds anything the arena's device copy lacks only if a command of this frame wrote it, or it holds the texels the save
         // took from the old core's GPU image, or what a command of an earlier frame wrote. An image made from the arena's own bytes and
         // never written is the arena's bytes.
-        if !(self.ledger.is_recorded(base) || e.saved_gpu || e.native_made) {
+        if !(self.contents.ledger.is_recorded(base) || e.saved_gpu || e.native_made) {
             return Verdict::Arena;
         }
         let lr = GuestRange { base: lo + u64::from(layer) * ss, len: ss };
@@ -347,7 +385,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // A level no upload and no command filled holds nothing of the memory's: it is not synced, and so the memory is not the image's.
         let mips = layout.mips.len();
-        if mips > e.levels as usize || (0..mips as u32).any(|l| !(l >= e.filled.0 && l <= e.filled.1 || self.ledger.level_recorded(base, l, (layer, 1)))) {
+        if mips > e.levels as usize || (0..mips as u32).any(|l| !(l >= e.filled.0 && l <= e.filled.1 || self.contents.ledger.level_recorded(base, l, (layer, 1)))) {
             return Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED);
         }
         Verdict::Image
@@ -355,7 +393,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The first layer of the surface at `base` that overlaps `r` and is not the arena's, with its verdict.
     fn first_owed(&self, arena: &dyn Arena, base: u64, r: GuestRange) -> Option<(u32, Verdict)> {
-        let e = self.surfaces.get(&base)?;
+        let e = self.active.surfaces.get(&base)?;
         let (lo, ss, layers) = geometry(e)?;
         let end = r.base.saturating_add(r.len);
         let first = (r.base.max(lo) - lo) / ss;
@@ -389,7 +427,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn uncovered_name(&self, arena: &dyn Arena, b: u64) -> &'static str {
         match arena.save_hole_at(b) {
             Some("target_dcc" | "target_htile") => name::IMAGE_GUEST_BYTES_COMPRESSED,
-            _ if self.stencil_of.contains_key(&b) => name::IMAGE_GUEST_DEPTH_UNSERVED,
+            _ if self.depth_bindings.stencil_of.contains_key(&b) => name::IMAGE_GUEST_DEPTH_UNSERVED,
             _ => name::IMAGE_GUEST_LAYOUT_UNKNOWN,
         }
     }
@@ -401,7 +439,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // newest bytes are an image's is where the arena's bytes stop being the memory's.
         let mut best = self.auxiliary_meeting(GuestRange { base, len: end - base }).map(|(at, _)| at);
         for b in self.over(base.saturating_add(1), end) {
-            let Some(e) = self.surfaces.get(&b) else { continue };
+            let Some(e) = self.active.surfaces.get(&b) else { continue };
             let Some((elo, ss, layers)) = geometry(e) else { continue };
             for l in 0..layers {
                 let at = elo + u64::from(l) * ss;
@@ -452,19 +490,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // hold yet may own: kept for when one is made (`early_readers_named`).
         let keep = !met && !owed && !arena.gpu_written_newer(r, 0);
         if self.census_on() {
-            Counts::bump(&self.counts.queries, 0);
+            Counts::bump(&self.recorders.counts.queries, 0);
             if met {
-                Counts::bump(&self.counts.queries, 1);
+                Counts::bump(&self.recorders.counts.queries, 1);
             }
             if owed {
-                Counts::bump(&self.counts.queries, 2);
+                Counts::bump(&self.recorders.counts.queries, 2);
             }
         }
         // Kept without a cap: one (u64, u64) per buffer reader of the frame that met no surface and no write, so the list is as long as the
         // frame's own reader count (about 20 thousand: 320 KiB) and is emptied with the frame's end. One owner at a time (the store is used by
         // one queue thread at a time, the walk's baton): a plain push, no lock.
         if keep {
-            self.readers.borrow_mut().push((r.base, end));
+            self.guest_reads.readers.borrow_mut().push((r.base, end));
         }
         owed
     }
@@ -474,13 +512,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// (a reader that contains the base was refused by `uncovered_hole`). Cost: one pass over the frame's kept readers per image made over a
     /// save-named GPU base.
     pub(super) fn early_readers_named(&mut self, io: &mut Io<'_>, base: u64) {
-        let Some(e) = self.surfaces.get(&base) else { return };
+        let Some(e) = self.active.surfaces.get(&base) else { return };
         let Some((lo, len)) = e.range else { return };
         if !io.arena.save_hole_at(base).is_some_and(is_gpu_kind) {
             return;
         }
         let hi = lo.saturating_add(len);
-        let n = self.readers.borrow().iter().filter(|&&(a, b)| a > lo && a < hi && b > lo).count();
+        let n = self.guest_reads.readers.borrow().iter().filter(|&&(a, b)| a > lo && a < hi && b > lo).count();
         if n > 0 {
             io.holes.hole(Hole { name: name::IMAGE_GUEST_READ_BEFORE_REGISTERED.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: Some(n.min(u32::MAX as usize) as u32), span: None });
         }
@@ -493,7 +531,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let end = r.base.saturating_add(r.len);
         for base in self.over(r.base, end) {
-            let Some(e) = self.surfaces.get(&base) else { continue };
+            let Some(e) = self.active.surfaces.get(&base) else { continue };
             let Some((lo, ss, layers)) = geometry(e) else { continue };
             let first = (r.base.max(lo) - lo) / ss;
             let last = ((end.min(lo + ss * u64::from(layers)).saturating_sub(1)).saturating_sub(lo) / ss).min(u64::from(layers) - 1);
@@ -512,7 +550,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let end = r.base.saturating_add(r.len);
         for base in self.over(r.base, end) {
-            let Some(e) = self.surfaces.get(&base) else { continue };
+            let Some(e) = self.active.surfaces.get(&base) else { continue };
             let Some((lo, ss, layers)) = geometry(e) else { continue };
             let first = (r.base.max(lo) - lo) / ss;
             let last = ((end.min(lo + ss * u64::from(layers)).saturating_sub(1)).saturating_sub(lo) / ss).min(u64::from(layers) - 1);
@@ -552,7 +590,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // holds newest is left alone). A layer that cannot be given refuses the reader by its reason.
         let mut plan: Vec<(u64, Vec<u32>)> = Vec::new();
         for base in self.over(r.base, end) {
-            let Some(e) = self.surfaces.get(&base) else { continue };
+            let Some(e) = self.active.surfaces.get(&base) else { continue };
             let Some((lo, ss, layers)) = geometry(e) else { continue };
             let first = (r.base.max(lo) - lo) / ss;
             let last = ((end.min(lo + ss * u64::from(layers)).saturating_sub(1)).saturating_sub(lo) / ss).min(u64::from(layers) - 1);
@@ -597,12 +635,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The storage views the multisampled images' kernel binds (made once each).
         let mut ms_views: HashMap<u64, vk::ImageView> = HashMap::new();
         for (base, _) in &plan {
-            if self.surfaces[base].samples > 1 {
+            if self.active.surfaces[base].samples > 1 {
                 ms_views.insert(*base, self.msaa_storage_view(*base)?);
             }
         }
         for (base, owed) in &plan {
-            let e = &self.surfaces[base];
+            let e = &self.active.surfaces[base];
             let (lo, ss, _) = geometry(e).expect("a surface with a layer owed has a geometry");
             let Ok(layout) = &e.layout else { continue };
             // The write back moves bytes (the tile kernel never converts) and a repacked 10_10_10_2 image holds its texels rotated: no
@@ -727,9 +765,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 io.arena.note_synced(cp.base);
             }
         }
-        self.syncs[0] += copies.len() as u64;
-        self.syncs[1] += n_layers;
-        self.syncs[2] += bytes;
+        self.guest_reads.syncs[0] += copies.len() as u64;
+        self.guest_reads.syncs[1] += n_layers;
+        self.guest_reads.syncs[2] += bytes;
         Ok(copies.len() as u32)
     }
 
@@ -740,23 +778,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !self.census_on() {
             return;
         }
-        let Some(e) = self.surfaces.get(&base) else { return };
+        let Some(e) = self.active.surfaces.get(&base) else { return };
         let add = |c: &std::cell::Cell<u64>, n: u64| c.set(c.get() + n);
         if e.compressed() {
-            add(&self.counts.plain, layers);
-            add(&self.counts.merged, merged);
+            add(&self.recorders.counts.plain, layers);
+            add(&self.recorders.counts.merged, merged);
         }
         if guest_plane(e).is_some_and(|p| p.0 == vk::ImageAspectFlags::DEPTH) {
-            add(&self.counts.depth, layers);
+            add(&self.recorders.counts.depth, layers);
         }
     }
 
     /// The frame's sync line for the census (`ImageStore::fill_notes`).
     pub(super) fn sync_line(&self) -> String {
-        let (q, v) = (Counts::get(&self.counts.queries), Counts::get(&self.counts.verdicts));
+        let (q, v) = (Counts::get(&self.recorders.counts.queries), Counts::get(&self.recorders.counts.verdicts));
         format!(
             "guest_syncs: {} images, {} layers, {} guest bytes; buffer readers asked {}, over a registered surface {}, owing {}; layers judged: arena's {}, image's {}, refused {}",
-            self.syncs[0], self.syncs[1], self.syncs[2], q[0], q[1], q[2], v[0], v[1], v[2]
+            self.guest_reads.syncs[0], self.guest_reads.syncs[1], self.guest_reads.syncs[2], q[0], q[1], q[2], v[0], v[1], v[2]
         )
     }
 }
@@ -893,13 +931,13 @@ mod tests {
     }
 
     fn verdicts(s: &CensusImages, a: &Stamped, _ss: u64) -> Vec<Verdict> {
-        let e = &s.surfaces[&BASE];
+        let e = &s.active.surfaces[&BASE];
         (0..2).map(|l| s.layer_verdict(a, BASE, e, l)).collect()
     }
 
     /// Without any device (the surfaces are made of null handles), a store drops without freeing.
     fn done(mut s: CensusImages) {
-        s.surfaces.clear();
+        s.active.surfaces.clear();
     }
 
     // These fixtures own guest bookkeeping only. They must dispose of their
@@ -918,7 +956,7 @@ mod tests {
 
     impl Drop for GuestDepthFixture {
         fn drop(&mut self) {
-            self.0.surfaces.clear();
+            self.0.active.surfaces.clear();
         }
     }
 
@@ -980,26 +1018,26 @@ mod tests {
     #[test]
     fn the_census_counts_only_when_asked() {
         let (mut s, a, ss) = store(|_| {});
-        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
         let over = GuestRange { base: BASE, len: 2 * ss };
         let off = GuestRange { base: 0x4000_0000, len: 64 };
-        s.counts.on = false; // (a test of the replay tool in this process may have asked)
-        assert!(!s.counts.on() && s.fill_notes().iter().all(|l| !l.starts_with("guest_syncs")), "off by default: no sync line");
+        s.recorders.counts.on = false; // (a test of the replay tool in this process may have asked)
+        assert!(!s.recorders.counts.on() && s.fill_notes().iter().all(|l| !l.starts_with("guest_syncs")), "off by default: no sync line");
         assert!(s.guest_sync_owed_of(&a, over) && !s.guest_sync_owed_of(&a, off));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
-        assert_eq!((Counts::get(&s.counts.queries), Counts::get(&s.counts.verdicts)), ([0; 3], [0; 3]), "nothing counted when not asked");
-        assert_eq!(s.readers.borrow().as_slice(), &[(off.base, off.base + 64)], "the unmet reader is kept all the same");
-        s.counts.on = true;
+        assert_eq!((Counts::get(&s.recorders.counts.queries), Counts::get(&s.recorders.counts.verdicts)), ([0; 3], [0; 3]), "nothing counted when not asked");
+        assert_eq!(s.guest_reads.readers.borrow().as_slice(), &[(off.base, off.base + 64)], "the unmet reader is kept all the same");
+        s.recorders.counts.on = true;
         assert!(s.guest_sync_owed_of(&a, over) && !s.guest_sync_owed_of(&a, off));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
-        assert_eq!(Counts::get(&s.counts.queries), [2, 1, 1]);
+        assert_eq!(Counts::get(&s.recorders.counts.queries), [2, 1, 1]);
         // Two layers judged by `verdicts`, and the owed query judged its layers too.
-        assert!(Counts::get(&s.counts.verdicts)[1] >= 2 && Counts::get(&s.counts.verdicts)[0] == 0);
+        assert!(Counts::get(&s.recorders.counts.verdicts)[1] >= 2 && Counts::get(&s.recorders.counts.verdicts)[0] == 0);
         // (The sync line is found by its name: `fill_notes` ends with the t_resource_level_0 commands line when the counts are on.)
         let line = s.fill_notes().into_iter().find(|l| l.starts_with("guest_syncs")).unwrap();
         assert!(line.contains("buffer readers asked 2, over a registered surface 1, owing 1;"), "{line}");
-        s.counts.new_frame();
-        assert_eq!(Counts::get(&s.counts.queries), [0; 3]);
+        s.recorders.counts.new_frame();
+        assert_eq!(Counts::get(&s.recorders.counts.queries), [0; 3]);
         done(s);
     }
 
@@ -1009,16 +1047,16 @@ mod tests {
     fn the_float_denorm32_row_counts_each_module_once_a_frame_and_only_when_asked() {
         let row = |s: &CensusImages| s.census_names().into_iter().find(|(n, _)| *n == name::FLOAT_DENORM32_DEVICE_CHOICE).map(|(_, c)| c);
         let (mut s, _a, _ss) = store(|_| {});
-        s.counts.on = false;
+        s.recorders.counts.on = false;
         s.note_float_module(7);
         assert_eq!(row(&s), None, "nothing is kept or printed unless the census tool asked");
-        s.counts.on = true;
+        s.recorders.counts.on = true;
         assert_eq!(row(&s), Some(0), "the row is always printed when asked, with its count");
         for h in [7, 7, 9, 7, 9] {
             s.note_float_module(h);
         }
         assert_eq!(row(&s), Some(2), "two modules, however many commands ran them");
-        s.float_left.clear(); // (`begin_frame` does this with the other counts)
+        s.frame_census.float_left.clear(); // (`begin_frame` does this with the other counts)
         assert_eq!(row(&s), Some(0));
         assert_eq!(name::FLOAT_DENORM32_DEVICE_CHOICE, "float_denorm32_device_choice");
         done(s);
@@ -1031,14 +1069,14 @@ mod tests {
     fn the_pipes_chip_wide_row_counts_surfaces_without_a_game_record_only_when_asked() {
         let row = |s: &CensusImages| s.census_names().into_iter().find(|(n, _)| *n == name::DETILE_PIPES_CHIP_WIDE).map(|(_, c)| c);
         let mut s = CensusImages::with_diagnostics();
-        s.counts.on = false;
+        s.recorders.counts.on = false;
         let put = |s: &mut CensusImages, i: u64, sw: u32, fmt: u16| {
             let base = 0x10_0000 * (i + 1);
             s.surf_insert(base, entry(base, layout_of(sw, fmt, 64, 64, 1, 1), 1, 1));
         };
         put(&mut s, 0, 25, 56);
         assert_eq!(row(&s), None, "nothing is kept or printed unless the census tool asked");
-        s.counts.on = true;
+        s.recorders.counts.on = true;
         assert_eq!(row(&s), Some(0), "the row is always printed when asked, with its count; the surface made while off was not kept");
         // (mode, FORMAT, counted): XOR modes with a table and no record of their own, then the covered and the unaffected cases.
         let cases = [(25u32, 56u16, true), (26, 64, true), (17, 1, true), (18, 77, true), (21, 14, true), (22, 56, true), (24, 77, true), (27, 56, false), (27, 77, false), (24, 56, false), (24, 64, false), (9, 56, false), (10, 64, false), (1, 56, false), (0, 56, false)];
@@ -1052,7 +1090,7 @@ mod tests {
         put(&mut s, 1, 25, 56);
         put(&mut s, 1, 25, 56);
         assert_eq!(row(&s), Some(want));
-        s.pipes_wide.clear(); // (`begin_frame` does this with the other counts)
+        s.frame_census.pipes_wide.clear(); // (`begin_frame` does this with the other counts)
         assert_eq!(row(&s), Some(0));
         assert_eq!(name::DETILE_PIPES_CHIP_WIDE, "detile_pipes_chip_wide");
         done(s);
@@ -1064,16 +1102,16 @@ mod tests {
     fn the_arena_run_row_sums_the_buffers_of_a_frame_and_only_when_asked() {
         let row = |s: &CensusImages| s.census_names().into_iter().find(|(n, _)| *n == name::BUFFER_UNBOUNDED_ARENA_RUN).map(|(_, c)| c);
         let (mut s, _a, _ss) = store(|_| {});
-        s.counts.on = false;
+        s.recorders.counts.on = false;
         s.note_arena_runs(3);
         assert_eq!(row(&s), None, "nothing is kept or printed unless the census tool asked");
-        s.counts.on = true;
+        s.recorders.counts.on = true;
         assert_eq!(row(&s), Some(0), "the row is printed when asked, 0 in a frame with no such buffer");
         for n in [1, 2, 1] {
             s.note_arena_runs(n);
         }
         assert_eq!(row(&s), Some(4));
-        s.arena_runs = 0; // (`begin_frame` does this with the other counts)
+        s.frame_census.arena_runs = 0; // (`begin_frame` does this with the other counts)
         assert_eq!(row(&s), Some(0));
         assert_eq!(name::BUFFER_UNBOUNDED_ARENA_RUN, "buffer_unbounded_arena_run");
         done(s);
@@ -1088,16 +1126,16 @@ mod tests {
         let words = |base: u32, fmt: u32, w4: u32| [base, (fmt << 20) | (200 - 1 & 3) << 30, ((200 - 1) >> 2) | (39 << 14) | (1 << 31), (4 | (5 << 3) | (6 << 6) | (7 << 9)) | (9 << 28), w4, 0, 0, 0];
         let (custom, natural, plain, other) = (words(0x0010_0000, 181, 255), words(0x0010_0000, 181, 0), words(0x0010_0000, 22, 255), words(0x0020_0000, 181, 255));
         let (mut s, _a, _ss) = store(|_| {});
-        s.counts.on = false;
+        s.recorders.counts.on = false;
         s.survey_texture(&custom, false, ImageUses::default());
         assert_eq!(row(&s), None, "nothing is kept or printed unless the census tool asked");
-        s.counts.on = true;
+        s.recorders.counts.on = true;
         assert_eq!(row(&s), Some(0), "the row is always printed when asked, with its count");
         for w in [custom, custom, natural, plain, other] {
             s.survey_texture(&w, false, ImageUses::default());
         }
         assert_eq!(row(&s), Some(2), "two surfaces, however many uses");
-        s.bc_pitch_texels.get_mut().clear(); // (`begin_frame` does this with the other counts)
+        s.frame_census.bc_pitch_texels.get_mut().clear(); // (`begin_frame` does this with the other counts)
         assert_eq!(row(&s), Some(0));
         assert_eq!(name::TEXTURE_LINEAR_BC_PITCH_TEXELS, "texture_linear_bc_pitch_texels");
         done(s);
@@ -1109,17 +1147,17 @@ mod tests {
     fn the_scaled_store_row_counts_each_module_once_a_frame_and_only_when_asked() {
         let row = |s: &CensusImages| s.census_names().into_iter().find(|(n, _)| *n == name::TEXEL_SCALED_STORE_CVT_RULE).map(|(_, c)| c);
         let (mut s, _a, _ss) = store(|_| {});
-        s.counts.on = false;
+        s.recorders.counts.on = false;
         s.note_scaled_store_module(7);
         assert_eq!(row(&s), None, "nothing is kept or printed unless the census tool asked");
-        s.counts.on = true;
+        s.recorders.counts.on = true;
         assert_eq!(row(&s), Some(0), "the row is always printed when asked, with its count");
         for h in [7, 7, 9, 7, 9] {
             s.note_scaled_store_module(h);
         }
         assert_eq!(row(&s), Some(2), "two modules, however many commands ran them");
-        s.counts.new_frame(); // (`begin_frame` does this)
-        s.counts.on = true;
+        s.recorders.counts.new_frame(); // (`begin_frame` does this)
+        s.recorders.counts.on = true;
         assert_eq!(row(&s), Some(0));
         assert_eq!(name::TEXEL_SCALED_STORE_CVT_RULE, "texel_scaled_store_cvt_rule");
         done(s);
@@ -1131,10 +1169,10 @@ mod tests {
     fn the_compute_launch_rows_count_each_dispatch_and_only_when_asked() {
         let row = |s: &CensusImages, n: &str| s.census_names().into_iter().find(|(r, _)| *r == n).map(|(_, c)| c);
         let (mut s, _a, _ss) = store(|_| {});
-        s.counts.on = false;
+        s.recorders.counts.on = false;
         s.note_compute_launch(name::DISPATCH_ORDER_ANY_VALID);
         assert_eq!(row(&s, name::DISPATCH_ORDER_ANY_VALID), None, "nothing is kept or printed unless the census tool asked");
-        s.counts.on = true;
+        s.recorders.counts.on = true;
         for n in name::LAUNCH_ROWS {
             assert_eq!(row(&s, n), Some(0), "{n}: printed with a zero when nothing took the rule");
         }
@@ -1145,7 +1183,7 @@ mod tests {
         assert_eq!(name::LAUNCH_ROWS.map(|n| row(&s, n)), [Some(3), Some(1), Some(1), Some(1), Some(2)]);
         assert_eq!((name::DISPATCH_ORDERED_APPEND_NOOP, name::DISPATCH_TUNNEL_NOOP), ("dispatch_ordered_append_noop", "dispatch_tunnel_noop"));
         assert_eq!((name::DISPATCH_ORDER_ANY_VALID, name::COMPUTE_SHADER_EN_CLEAR_NOOP, name::DISPATCH_START_PAST_END), ("dispatch_order_any_valid", "compute_shader_en_clear_noop", "dispatch_start_past_end"));
-        s.launch_counts = [0; 5]; // (`begin_frame` does this with the other counts)
+        s.frame_census.launch_counts = [0; 5]; // (`begin_frame` does this with the other counts)
         assert_eq!(row(&s, name::DISPATCH_ORDER_ANY_VALID), Some(0));
         done(s);
     }
@@ -1160,14 +1198,14 @@ mod tests {
         const N: u64 = 20_000;
         const ROUNDS: u32 = 50;
         let (mut s, a, ss) = store(|_| {});
-        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
         // Half the queries over the surface (owing), half over nothing (kept).
         let qs: Vec<GuestRange> = (0..N).map(|i| if i % 2 == 0 { GuestRange { base: BASE + (i % 64) * 16, len: 16 } } else { GuestRange { base: 0x4000_0000 + i * 64, len: 64 } }).collect();
         let run = |s: &mut CensusImages, on: bool| {
             let mut best = f64::MAX;
             for _ in 0..ROUNDS {
-                s.counts.on = on;
-                s.readers.get_mut().clear();
+                s.recorders.counts.on = on;
+                s.guest_reads.readers.get_mut().clear();
                 let t = Instant::now();
                 let mut owed = 0u64;
                 for q in &qs {
@@ -1217,7 +1255,7 @@ mod tests {
     fn the_stamps_decide_which_copy_is_newest() {
         let (mut s, a, ss) = store(|_| {});
         let all = GuestRange { base: BASE, len: 2 * ss };
-        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
         assert!(s.guest_sync_owed_of(&a, all));
         // A read of the second layer alone owes the second layer.
@@ -1226,17 +1264,17 @@ mod tests {
         a.w.add(BASE, BASE + ss);
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena, Verdict::Image]);
         // The image newer again.
-        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
         // A buffer write over half of layer 1 that is older than the image's write: the image's.
         let b = Stamped::new(BASE, 4 * ss as usize, Vec::new());
         b.w.add(BASE + ss, BASE + ss + ss / 2);
-        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
         assert_eq!(verdicts(&s, &b, ss), vec![Verdict::Image; 2]);
         // A buffer write over half of layer 1, newer than the image's: ordered, and served in the parts the image owns (`owned_parts`).
         b.w.add(BASE + ss, BASE + ss + ss / 2);
         assert_eq!(verdicts(&s, &b, ss), vec![Verdict::Image; 2]);
-        assert_eq!(b.w.newer_pieces(BASE + ss, BASE + 2 * ss, s.layer_stamp(BASE, &s.surfaces[&BASE], 1)), Some(vec![(BASE + ss, BASE + ss + ss / 2)]));
+        assert_eq!(b.w.newer_pieces(BASE + ss, BASE + 2 * ss, s.layer_stamp(BASE, &s.active.surfaces[&BASE], 1)), Some(vec![(BASE + ss, BASE + ss + ss / 2)]));
         // A write of unknown extent has no stamp: no order either, and it never makes the arena newest.
         let c = Stamped::new(BASE, 4 * ss as usize, Vec::new());
         c.w.add_unbounded(BASE, BASE + 4 * ss);
@@ -1245,9 +1283,9 @@ mod tests {
         // The contents the save holds of the image (stamp 0): the arena's bytes at the base are the save's older ones, so the image's are
         // newest until a buffer write covers the layer.
         let (mut s, a, ss) = store(|e| e.saved_gpu = true);
-        for level in 0..s.surfaces[&BASE].levels {
+        for level in 0..s.active.surfaces[&BASE].levels {
             for layer in 0..2 {
-                s.ledger.initialize_cell((BASE, level, layer));
+                s.contents.ledger.initialize_cell((BASE, level, layer));
             }
         }
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
@@ -1261,22 +1299,22 @@ mod tests {
     #[test]
     fn what_cannot_be_given_exactly_is_refused_by_name() {
         let (mut s, a, ss) = store(|e| e.aspect = vk::ImageAspectFlags::DEPTH);
-        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED); 2]);
         done(s);
         // A format the engine converted (the texel is not the layout's element).
         let (mut s, a, ss) = store(|e| e.format = vk::Format::R8_UNORM);
-        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_FORMAT); 2]);
         done(s);
         // Only some levels written, the rest never filled: the memory is partly the image's and partly nobody's.
         let (mut s, a, ss) = store(|e| e.filled = (0, 0));
-        s.ledger.record_levels(BASE, 0, 0, (0, 2));
+        s.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED); 2]);
         done(s);
         // Made with holes and written in part: the unwritten part is the hole pattern, not bytes.
         let (mut s, a, ss) = store(|e| e.created_holes = true);
-        s.ledger.record_levels(BASE, 0, 1, (0, 2));
+        s.contents.ledger.record_levels(BASE, 0, 1, (0, 2));
         assert!(matches!(verdicts(&s, &a, ss)[0], Verdict::Refuse(_)));
         done(s);
     }
@@ -1302,8 +1340,8 @@ mod tests {
         ];
         for (what, edit) in forms {
             let (mut s, a, ss) = store(edit);
-            assert!(s.surfaces[&BASE].compressed(), "{what}");
-            s.ledger.record_levels(BASE, 0, 2, (0, 2));
+            assert!(s.active.surfaces[&BASE].compressed(), "{what}");
+            s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
             assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2], "{what}");
             let all = GuestRange { base: BASE, len: 2 * ss };
             assert_eq!(s.guest_sync_refusal_of(&a, all), None, "{what}");
@@ -1359,14 +1397,14 @@ mod tests {
             e.metadata = true;
             e.created_holes = true;
         });
-        s.ledger.record_levels(BASE, 0, 1, (0, 2));
+        s.contents.ledger.record_levels(BASE, 0, 1, (0, 2));
         assert!(matches!(verdicts(&s, &a, ss)[0], Verdict::Refuse(n) if n != name::IMAGE_GUEST_BYTES_COMPRESSED));
         // Levels never filled.
         let (mut s2, a2, ss2) = store(|e| {
             e.dcc = true;
             e.filled = (0, 0);
         });
-        s2.ledger.record_levels(BASE, 0, 0, (0, 2));
+        s2.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
         assert_eq!(verdicts(&s2, &a2, ss2), vec![Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED); 2]);
         done(s);
         done(s2);
@@ -1377,7 +1415,7 @@ mod tests {
                 e.dcc = flag == 1;
                 e.metadata = flag == 2;
             });
-            s.ledger.record_levels(BASE, 0, 2, (0, 2));
+            s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
             a.w.add(BASE + ss / 4, BASE + ss / 2);
             let v = verdicts(&s, &a, ss);
             assert_eq!(v[0], Verdict::Image, "flag {flag}");
@@ -1385,7 +1423,7 @@ mod tests {
             let all = GuestRange { base: BASE, len: 2 * ss };
             assert_eq!(s.guest_sync_refusal_of(&a, all), None, "flag {flag}");
             // The parts the sync writes (`sync_to_arena_of`): the layer less the written part, the same parts for every flag.
-            let stamp = s.layer_stamp(BASE, &s.surfaces[&BASE], 0);
+            let stamp = s.layer_stamp(BASE, &s.active.surfaces[&BASE], 0);
             let theirs = a.gpu_written_newer_pieces(GuestRange { base: BASE, len: ss }, stamp).unwrap();
             assert_eq!(owned_parts(GuestRange { base: BASE, len: ss }, &theirs), vec![(0, ss / 4), (ss / 2, ss)], "flag {flag}");
             // A write over the whole layer is the arena's; a write of unknown extent leaves no order (two homes), for a compressed surface too.
@@ -1394,7 +1432,7 @@ mod tests {
             assert_eq!(verdicts(&s, &a, ss)[0], Verdict::Arena, "flag {flag}");
             done(s);
             let (mut s, _, ss) = store(|e| e.dcc = flag != 0);
-            s.ledger.record_levels(BASE, 0, 2, (0, 2));
+            s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
             let c = Stamped::new(BASE, 4 * ss as usize, Vec::new());
             c.w.add_unbounded(BASE, BASE + 4 * ss);
             assert_eq!(verdicts(&s, &c, ss), vec![Verdict::Refuse(name::IMAGE_TWO_HOMES); 2], "flag {flag}");
@@ -1408,7 +1446,7 @@ mod tests {
         assert_eq!(s.guest_sync_refusal_of(&a, GuestRange { base: BASE + 0x40000, len: 0x1000 }), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
         // Neither flag (must change nothing): the layers are the image's, the sync is owed and not refused.
         let (mut s, a, ss) = store(|_| {});
-        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
         assert_eq!(s.guest_sync_refusal_of(&a, GuestRange { base: BASE, len: 2 * ss }), None);
         done(s);
@@ -1421,22 +1459,22 @@ mod tests {
         let row = |s: &CensusImages| s.census_names().into_iter().find(|(n, _)| *n == name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN).map(|(_, c)| c);
         assert_eq!(name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN, "image_guest_bytes_compressed_as_plain");
         let (mut s, _a, _ss) = store(|e| e.dcc = true);
-        s.counts.on = false;
+        s.recorders.counts.on = false;
         assert_eq!(row(&s), None, "not asked: no row");
         s.note_synced_rows(BASE, 2, 0);
-        assert_eq!(s.counts.plain(), 0, "not asked: nothing is added");
-        s.counts.on = true;
+        assert_eq!(s.recorders.counts.plain(), 0, "not asked: nothing is added");
+        s.recorders.counts.on = true;
         assert_eq!(row(&s), Some(0), "asked: the row is printed with its count");
         s.note_synced_rows(BASE, 2, 0);
         s.note_synced_rows(BASE, 1, 0);
         assert_eq!(row(&s), Some(3));
-        s.counts.new_frame();
-        s.counts.on = true;
+        s.recorders.counts.new_frame();
+        s.recorders.counts.on = true;
         assert_eq!(row(&s), Some(0), "from zero each frame");
         done(s);
         // A plain surface adds nothing.
         let (mut s, _a, _ss) = store(|_| {});
-        s.counts.on = true;
+        s.recorders.counts.on = true;
         s.note_synced_rows(BASE, 2, 0);
         assert_eq!(row(&s), Some(0));
         done(s);
@@ -1450,17 +1488,17 @@ mod tests {
         assert_eq!(name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED, "image_guest_bytes_compressed_merged");
         assert_eq!(name::IMAGE_GUEST_DEPTH_PLANE_SERVED, "image_guest_depth_plane_served");
         let (mut s, _a, _ss) = store(|e| e.dcc = true);
-        s.counts.on = false;
+        s.recorders.counts.on = false;
         s.note_synced_rows(BASE, 2, 1);
-        assert_eq!((s.counts.merged(), s.counts.depth()), (0, 0), "not asked: nothing is added");
+        assert_eq!((s.recorders.counts.merged(), s.recorders.counts.depth()), (0, 0), "not asked: nothing is added");
         assert_eq!(row(&s, name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED), None);
-        s.counts.on = true;
+        s.recorders.counts.on = true;
         s.note_synced_rows(BASE, 2, 1);
         s.note_synced_rows(BASE, 1, 1);
         assert_eq!((row(&s, name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED), row(&s, name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN), row(&s, name::IMAGE_GUEST_DEPTH_PLANE_SERVED)), (Some(2), Some(3), Some(0)));
-        s.counts.new_frame();
-        s.counts.on = true;
-        assert_eq!((s.counts.merged(), s.counts.plain()), (0, 0), "from zero each frame");
+        s.recorders.counts.new_frame();
+        s.recorders.counts.on = true;
+        assert_eq!((s.recorders.counts.merged(), s.recorders.counts.plain()), (0, 0), "from zero each frame");
         done(s);
         // A depth surface, compressed or not: its layers are counted as depth; merged only when it is compressed.
         for compressed in [false, true] {
@@ -1470,16 +1508,16 @@ mod tests {
                 e.format = vk::Format::D32_SFLOAT;
                 e.metadata = compressed;
             });
-            s.counts.on = true;
+            s.recorders.counts.on = true;
             s.note_synced_rows(BASE, 2, 1);
-            assert_eq!((s.counts.depth(), s.counts.merged(), s.counts.plain()), (2, u64::from(compressed), if compressed { 2 } else { 0 }), "compressed {compressed}");
+            assert_eq!((s.recorders.counts.depth(), s.recorders.counts.merged(), s.recorders.counts.plain()), (2, u64::from(compressed), if compressed { 2 } else { 0 }), "compressed {compressed}");
             done(s);
         }
         // A plain colour surface adds nothing.
         let (mut s, _a, _ss) = store(|_| {});
-        s.counts.on = true;
+        s.recorders.counts.on = true;
         s.note_synced_rows(BASE, 2, 0);
-        assert_eq!((s.counts.depth(), s.counts.merged(), s.counts.plain()), (0, 0, 0));
+        assert_eq!((s.recorders.counts.depth(), s.recorders.counts.merged(), s.recorders.counts.plain()), (0, 0, 0));
         done(s);
     }
 
@@ -1489,7 +1527,7 @@ mod tests {
     #[test]
     fn the_guest_plane_of_each_form_of_surface() {
         let (s, _, _) = store(|_| {});
-        assert_eq!(guest_plane(&s.surfaces[&BASE]), Some((vk::ImageAspectFlags::COLOR, 4)));
+        assert_eq!(guest_plane(&s.active.surfaces[&BASE]), Some((vk::ImageAspectFlags::COLOR, 4)));
         done(s);
         let all = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
         let forms = [
@@ -1512,7 +1550,7 @@ mod tests {
                 e.aspect = aspect;
                 e.made = made;
             });
-            assert_eq!(guest_plane(&s.surfaces[&BASE]).map(|p| (p.0, p.1)), want.map(|b| (vk::ImageAspectFlags::DEPTH, b)), "{format:?} {aspect:?} {made:?}");
+            assert_eq!(guest_plane(&s.active.surfaces[&BASE]).map(|p| (p.0, p.1)), want.map(|b| (vk::ImageAspectFlags::DEPTH, b)), "{format:?} {aspect:?} {made:?}");
             done(s);
         }
     }
@@ -1533,7 +1571,7 @@ mod tests {
             ("d32 texture twin", F::D32_SFLOAT, false, false),
         ] {
             let (mut s, a, ss) = GuestDepthFixture::target(format, stencil, htile);
-            let e = s.surfaces.get_mut(&BASE).unwrap();
+            let e = s.active.surfaces.get_mut(&BASE).unwrap();
             if what == "d32 with the use's flag" {
                 e.dcc = true;
                 e.saved_gpu = true;
@@ -1541,7 +1579,7 @@ mod tests {
             if what == "d32 texture twin" {
                 e.made = Made::Texture;
             }
-            s.ledger.record_levels(BASE, 0, 0, (0, 2));
+            s.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
             assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2], "{what}");
             let all = GuestRange { base: BASE, len: 2 * ss };
             assert_eq!(s.guest_sync_refusal_of(&a, all), None, "{what}");
@@ -1555,8 +1593,8 @@ mod tests {
         // Z_16: a 16-bit layout (`layout_format(2)`) under D16, and the same layout under D32 is a format the engine does not give (the texel is not the element).
         for (format, want) in [(F::D16_UNORM, Verdict::Image), (F::D16_UNORM_S8_UINT, Verdict::Image), (F::D32_SFLOAT, Verdict::Refuse(name::IMAGE_GUEST_FORMAT))] {
             let (mut s, a, ss16) = GuestDepthFixture::target(F::D16_UNORM, false, false);
-            s.surfaces.get_mut(&BASE).unwrap().format = format;
-            s.ledger.record_levels(BASE, 0, 0, (0, 2));
+            s.active.surfaces.get_mut(&BASE).unwrap().format = format;
+            s.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
             assert_eq!(verdicts(&s, &a, ss16), vec![want; 2], "{format:?}");
         }
         // What stays refused, each by name: a format with no console depth layout, a stencil-only image, a depth made image with no depth aspect.
@@ -1579,13 +1617,13 @@ mod tests {
         ] {
             let (s, a, ss) = store(edit);
             let mut s = GuestDepthFixture(s);
-            s.ledger.record_levels(BASE, 0, 2, (0, 2));
+            s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
             assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED); 2], "{what}");
             assert_eq!(s.guest_sync_refusal_of(&a, GuestRange { base: BASE, len: 2 * ss }), Some(name::IMAGE_GUEST_DEPTH_UNSERVED), "{what}");
         }
         // Contents nothing proved (the surface was made with a hole and no command wrote it): the hole's own name, as for a colour surface.
         let (mut s, a, ss) = GuestDepthFixture::target(F::D32_SFLOAT_S8_UINT, true, true);
-        let e = s.surfaces.get_mut(&BASE).unwrap();
+        let e = s.active.surfaces.get_mut(&BASE).unwrap();
         e.created_holes = true;
         e.pending.push(name::TARGET_HTILE.into());
         e.saved_gpu = true;
@@ -1603,7 +1641,7 @@ mod tests {
         let r = |at: u64| GuestRange { base: at, len: 0x1000 };
         let mut s = CensusImages::with_diagnostics();
         assert_eq!(s.guest_sync_refusal_of(&a, r(stencil)), Some(name::IMAGE_GUEST_LAYOUT_UNKNOWN), "no depth image holds a plane there: as before");
-        s.stencil_of.insert(stencil, BASE);
+        s.depth_bindings.stencil_of.insert(stencil, BASE);
         assert_eq!(s.guest_sync_refusal_of(&a, r(stencil)), Some(name::IMAGE_GUEST_DEPTH_UNSERVED));
         assert_eq!(s.guest_sync_refusal_of(&a, r(BASE + 0x80000)), Some(name::IMAGE_GUEST_LAYOUT_UNKNOWN), "another GPU base keeps its name");
         done(s);
@@ -1622,11 +1660,11 @@ mod tests {
         let (mut s, _, _) = store(|_| {});
         s.note_texture_compression(&tsharp(BASE, false)).unwrap();
         s.note_texture_compression(&tsharp(BASE + 0x1000_0000, true)).unwrap();
-        assert!(!s.surfaces[&BASE].dcc && !s.surfaces[&BASE].compressed(), "no bit, or another surface: nothing is marked");
+        assert!(!s.active.surfaces[&BASE].dcc && !s.active.surfaces[&BASE].compressed(), "no bit, or another surface: nothing is marked");
         s.note_texture_compression(&tsharp(BASE, true)).unwrap();
-        assert!(s.surfaces[&BASE].dcc && !s.surfaces[&BASE].metadata && s.surfaces[&BASE].compressed());
+        assert!(s.active.surfaces[&BASE].dcc && !s.active.surfaces[&BASE].metadata && s.active.surfaces[&BASE].compressed());
         s.note_texture_compression(&tsharp(BASE, false)).unwrap();
-        assert!(s.surfaces[&BASE].dcc);
+        assert!(s.active.surfaces[&BASE].dcc);
         done(s);
     }
 
@@ -1658,7 +1696,7 @@ mod tests {
     fn a_pointer_is_cut_at_the_first_image_layer_above_it_from_the_registry() {
         let (mut s, a, ss) = store(|_| {});
         assert_eq!(s.guest_cut_of(&a, BASE - 0x1000), None);
-        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
         assert_eq!(s.guest_cut_of(&a, BASE - 0x1000), Some(BASE));
         // A pointer inside layer 0 is served by the sync of layer 0; layer 1 above it cuts.
         assert_eq!(s.guest_cut_of(&a, BASE + 0x100), Some(BASE + ss));
@@ -1705,10 +1743,10 @@ mod tests {
         let (mut s, a, ss) = store(|e| e.saved_gpu = true);
         // The buffer writes layer 0, then the image writes layer 1 only: layer 0's newest bytes are the buffer's.
         a.w.add(BASE, BASE + ss);
-        s.ledger.record_levels(BASE, 0, 2, (1, 1));
+        s.contents.ledger.record_levels(BASE, 0, 2, (1, 1));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena, Verdict::Image]);
         // The image then writes layer 0: its bytes are the newest.
-        s.ledger.record_levels(BASE, 0, 2, (0, 1));
+        s.contents.ledger.record_levels(BASE, 0, 2, (0, 1));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
         done(s);
     }
@@ -1921,10 +1959,10 @@ mod tests {
                 e.saved_gpu = source == 1;
                 e.dcc = flag == 1;
                 e.metadata = flag == 2;
-                s.counts.on = flag != 0 || depth;
+                s.recorders.counts.on = flag != 0 || depth;
                 s.surf_insert(BASE, e);
                 if source == 0 {
-                    s.ledger.record_levels(BASE, 0, mips - 1, (0, layers));
+                    s.contents.ledger.record_levels(BASE, 0, mips - 1, (0, layers));
                 }
                 let all = GuestRange { base: BASE, len: total };
                 // A buffer write newer than the image's over the middle of layer 0 (a recorded image write only): the sync leaves those bytes alone.
@@ -1950,11 +1988,11 @@ mod tests {
                 assert_eq!(dev.synced.lock().as_slice(), &[BASE], "{name}: the hole at the base is cleared once the first layer is the image's");
                 assert!(dev.save_hole(all).is_none());
                 assert!(!s.guest_sync_owed_of(&dev, all), "{name} source {source}: the arena holds the newer bytes now: no second sync");
-                assert_eq!(s.syncs, [1, u64::from(layers), total]);
-                assert_eq!(s.counts.plain(), if flag != 0 { u64::from(layers) } else { 0 }, "{name} source {source} flag {flag}: the plain count");
-                assert_eq!(s.counts.merged(), u64::from(flag != 0 && kept.is_some()), "{name} source {source} flag {flag}: the merged count (layer 0 only)");
-                assert_eq!(s.counts.depth(), if depth { u64::from(layers) } else { 0 }, "{name} source {source} flag {flag}: the depth count");
-                s.surfaces.clear();
+                assert_eq!(s.guest_reads.syncs, [1, u64::from(layers), total]);
+                assert_eq!(s.recorders.counts.plain(), if flag != 0 { u64::from(layers) } else { 0 }, "{name} source {source} flag {flag}: the plain count");
+                assert_eq!(s.recorders.counts.merged(), u64::from(flag != 0 && kept.is_some()), "{name} source {source} flag {flag}: the merged count (layer 0 only)");
+                assert_eq!(s.recorders.counts.depth(), if depth { u64::from(layers) } else { 0 }, "{name} source {source} flag {flag}: the depth count");
+                s.active.surfaces.clear();
                 unsafe {
                     c.wait_idle();
                     c.device.destroy_image(image, None);

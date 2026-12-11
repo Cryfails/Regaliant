@@ -264,7 +264,7 @@ impl Rig {
     fn read_planes(&mut self) -> Vec<Vec<u8>> {
         let c = ctx();
         let ms = self.layout.msaa.as_deref().expect("a multisampled layout").clone();
-        let (image, aspect) = self.s.surfaces.get(&BASE).map(|e| (e.image, e.aspect)).expect("the image is in the store");
+        let (image, aspect) = self.s.active.surfaces.get(&BASE).map(|e| (e.image, e.aspect)).expect("the image is in the store");
         let view = self.s.msaa_storage_view(BASE).expect("the storage view");
         let stride = msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2);
         let per = stride * u64::from(ms.frags);
@@ -333,7 +333,7 @@ impl Rig {
     fn read_back(&mut self) -> BTreeMap<(u32, u32), Vec<u8>> {
         let c = ctx();
         let elem = 1usize << self.layout.elem_log2;
-        let (image, aspect) = self.s.surfaces.get(&BASE).map(|e| (e.image, e.aspect)).expect("the image is in the store");
+        let (image, aspect) = self.s.active.surfaces.get(&BASE).map(|e| (e.image, e.aspect)).expect("the image is in the store");
         let mut at: Vec<((u32, u32), usize, usize)> = Vec::new();
         let mut total = 0usize;
         for layer in 0..self.shape.layers {
@@ -372,7 +372,7 @@ impl Rig {
     /// Reads back the whole volume (tightly packed x, y, z): the work recorded so far runs first, then one copy out.
     fn read_back_volume(&mut self) -> Vec<u8> {
         let c = ctx();
-        let (image, aspect) = self.s.surfaces.get(&BASE).map(|e| (e.image, e.aspect)).expect("the image is in the store");
+        let (image, aspect) = self.s.active.surfaces.get(&BASE).map(|e| (e.image, e.aspect)).expect("the image is in the store");
         let len = self.shape.w as usize * self.shape.h as usize * self.depth as usize * 4;
         let (buf, _mem, ptr) = c.host_buffer(len as u64 + 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
         self.rec.image_use(image, aspect, Use::TransferSrc);
@@ -404,7 +404,7 @@ impl Rig {
     /// Retires the image as the store's reaper does and destroys it once the real timeline has passed its unbinds.
     fn end(mut self) {
         let c = ctx();
-        if let Some(mut e) = self.s.surfaces.remove(&self.arena.base) {
+        if let Some(mut e) = self.s.active.surfaces.remove(&self.arena.base) {
             self.s.sparse_unfollow(&e);
             for (_, v) in e.views.drain() {
                 unsafe { c.device.destroy_image_view(v, None) };
@@ -417,7 +417,7 @@ impl Rig {
                 c.device.destroy_image(e.image, None);
             }
             if e.sparse.is_none() {
-                self.s.placer.release_on(c, e.image);
+                self.s.active.placer.release_on(c, e.image);
             }
         }
     }
@@ -510,7 +510,7 @@ fn depth_map_copy(sparse: bool) {
     }
     let bytes = 0.25f32.to_le_bytes().repeat(layout.size(layers) as usize / 4);
     let mut r = Rig::assemble_at(base, Shape { w, h, layers, levels: 1 }, layout, bytes, 1, sparse);
-    r.s.transfer_caps = Some(TransferCaps::of_device(false));
+    r.s.refills.transfer_caps = Some(TransferCaps::of_device(false));
     let mut p = r.plan();
     p.format = t.format;
     p.made = Made::Depth;
@@ -570,11 +570,11 @@ fn depth_map_copy(sparse: bool) {
     r.rec.submit_wait().unwrap();
     r.s.release_staging();
     let wrong = NativeLayout::for_game(&SurfaceDesc { sw_mode: 27, ..desc }).unwrap();
-    r.s.surfaces.get_mut(&base).unwrap().layout = Ok(wrong);
+    r.s.active.surfaces.get_mut(&base).unwrap().layout = Ok(wrong);
     let refused = change(&mut r, true);
     r.settle();
     assert_eq!(refused, [name::TARGET_DEPTH_LAYOUT_CHANGED]);
-    assert!(r.s.staging.is_empty() && !r.s.surfaces.contains_key(&base));
+    assert!(r.s.transfers.staging.is_empty() && !r.s.active.surfaces.contains_key(&base));
     r.end();
 }
 
@@ -591,7 +591,7 @@ fn a_fully_resident_prt_image_is_made_sparse_and_follows_a_late_unmap_and_a_rema
         let desc = format!("{}x{} lv{} x{}", shape.w, shape.h, shape.levels, shape.layers);
         let mut r = Rig::new(shape, true);
         r.make();
-        let e = &r.s.surfaces[&BASE];
+        let e = &r.s.active.surfaces[&BASE];
         let id = e.sparse.unwrap_or_else(|| panic!("{desc}: made sparse (route B), not dense or plain: dense {:?}, notes {:?}", e.dense.as_ref().map(|d| d.fallback), r.s.sparse.notes));
         assert!(e.dense.is_none() && e.memory == vk::DeviceMemory::null(), "{desc}: a sparse image has no memory of its own");
         let rec = r.s.sparse.record(id).unwrap();
@@ -613,7 +613,7 @@ fn a_fully_resident_prt_image_is_made_sparse_and_follows_a_late_unmap_and_a_rema
         r.settle();
         let rec = r.s.sparse.record(id).unwrap();
         assert!(rec.resident_count() > 0 && rec.resident_count() < rec.units.len(), "{desc}: layer 1's units are non-resident, the others resident");
-        assert!(!r.s.surfaces[&BASE].device_value.is_empty(), "{desc}: the layer is marked as holding the device's value");
+        assert!(!r.s.active.surfaces[&BASE].device_value.is_empty(), "{desc}: the layer is marked as holding the device's value");
         check(&r.read_back(), &want0, &[1], &format!("{desc}: layer 1 unmapped"));
         // The game maps it again, with new texels: the units that became resident are read again from the arena and copied in.
         let bytes = r.restream(1);
@@ -621,7 +621,7 @@ fn a_fully_resident_prt_image_is_made_sparse_and_follows_a_late_unmap_and_a_rema
         r.settle();
         let want1 = expected(&r.layout, layers, &bytes);
         assert_eq!(r.s.sparse.record(id).unwrap().resident_count(), r.s.sparse.record(id).unwrap().units.len(), "{desc}: resident again");
-        assert!(r.s.surfaces[&BASE].device_value.is_empty(), "{desc}: no layer holds the device's value now");
+        assert!(r.s.active.surfaces[&BASE].device_value.is_empty(), "{desc}: no layer holds the device's value now");
         check(&r.read_back(), &want1, &[], &format!("{desc}: layer 1 mapped again"));
         assert!(want1[&(0, 1)] != want0[&(0, 1)], "{desc}: the new texels differ from the old");
         r.end();
@@ -638,7 +638,7 @@ fn a_fully_resident_prt_image_made_dense_follows_a_late_unmap_on_the_device() {
         let desc = format!("{}x{} lv{} x{}", shape.w, shape.h, shape.levels, shape.layers);
         let mut r = Rig::new(shape, false);
         r.make();
-        let e = &r.s.surfaces[&BASE];
+        let e = &r.s.active.surfaces[&BASE];
         let d = e.dense.as_ref().unwrap_or_else(|| panic!("{desc}: made dense (route C), not plain: it lies in a PRT aperture"));
         assert_eq!(d.fallback, "prt_sparse_unsupported");
         assert!(d.spans.is_empty() && e.sparse.is_none());
@@ -648,7 +648,7 @@ fn a_fully_resident_prt_image_made_dense_follows_a_late_unmap_on_the_device() {
         let span1 = r.layer_span(1);
         r.game_changes(vec![span1], span1);
         check(&r.read_back(), &want0, &[1], &format!("{desc}: layer 1 unmapped"));
-        assert_eq!(r.s.surfaces[&BASE].dense.as_ref().unwrap().spans, vec![span1]);
+        assert_eq!(r.s.active.surfaces[&BASE].dense.as_ref().unwrap().spans, vec![span1]);
         let bytes = r.restream(1);
         r.game_changes(Vec::new(), span1);
         let want1 = expected(&r.layout, layers, &bytes);
@@ -668,7 +668,7 @@ fn an_image_outside_every_aperture_is_made_plain_on_the_device() {
     let arena = Arc::new(DevArena { base: BASE, bytes: Mutex::new(r.arena_bytes()), nonres: Mutex::new(Vec::new()), aperture: (BASE + 0x100_0000, BASE + 0x200_0000) });
     r.arena = arena;
     r.make();
-    let e = &r.s.surfaces[&BASE];
+    let e = &r.s.active.surfaces[&BASE];
     assert!(e.sparse.is_none() && e.dense.is_none() && e.memory != vk::DeviceMemory::null(), "plain: memory of its own, no record");
     assert_eq!(r.lane.with(|f, _| f.image_count()), 0, "the feed follows nothing");
     let want = expected(&r.layout, 2, &r.arena_bytes());
@@ -687,7 +687,7 @@ fn a_sub_block_image_is_made_sparse_by_its_own_flags_on_the_device() {
     }
     let mut r = Rig::new(Shape { w: 40, h: 24, levels: 3, layers: 3 }, true);
     r.make();
-    let e = &r.s.surfaces[&BASE];
+    let e = &r.s.active.surfaces[&BASE];
     let id = e.sparse.unwrap_or_else(|| panic!("made sparse (route B), not dense or plain: dense {:?}, notes {:?}", e.dense.as_ref().map(|d| d.fallback), r.s.sparse.notes));
     let rec = r.s.sparse.record(id).unwrap();
     assert!(rec.units.iter().all(|u| matches!(u.0, Part::Tail(_))), "wholly in the tail: {:?}", rec.units);
@@ -708,11 +708,11 @@ fn a_retired_sparse_image_is_held_until_the_real_bind_timeline_passes_its_unbind
     }
     let mut r = Rig::new(Shape { w: 512, h: 256, levels: 4, layers: 2 }, true);
     r.make();
-    let id = r.s.surfaces[&BASE].sparse.unwrap_or_else(|| panic!("made sparse: notes {:?}", r.s.sparse.notes));
+    let id = r.s.active.surfaces[&BASE].sparse.unwrap_or_else(|| panic!("made sparse: notes {:?}", r.s.sparse.notes));
     r.settle();
     let c = ctx();
     // Retire it: the unbinds are queued, not yet submitted to the queue, so the timeline has not passed them.
-    let e = r.s.surfaces.remove(&BASE).unwrap();
+    let e = r.s.active.surfaces.remove(&BASE).unwrap();
     r.s.sparse_unfollow(&e);
     r.s.sparse_release_of(e.image, Some(id));
     let v = *r.s.sparse.retiring.get(&e.image).expect("the unbinds were queued at a value");
@@ -948,7 +948,7 @@ fn a_volume_takes_the_masked_upload_into_its_newly_mapped_3d_units_on_the_device
         let hole = if case == 0 { top } else { (BASE, BASE + ss) };
         *r.arena.nonres.lock() = vec![hole];
         r.make();
-        let e = &r.s.surfaces[&BASE];
+        let e = &r.s.active.surfaces[&BASE];
         let id = e.sparse.unwrap_or_else(|| panic!("case {case}: made sparse (route B): dense {:?}, notes {:?}", e.dense.as_ref().map(|d| d.fallback), r.s.sparse.notes));
         r.settle();
         let plane = w as usize * h as usize * 4;
@@ -1001,7 +1001,7 @@ fn a_multisampled_prt_image_follows_the_report_and_moves_its_planes_through_the_
                 eprintln!("{desc}: not made on this device ({why}): skipped");
                 continue;
             }
-            let e = &r.s.surfaces[&BASE];
+            let e = &r.s.active.surfaces[&BASE];
             assert_eq!(e.samples, frags, "{desc}");
             let feature = match frags {
                 2 => c.sparse.samples2,

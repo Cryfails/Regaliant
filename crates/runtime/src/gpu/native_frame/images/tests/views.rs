@@ -40,7 +40,7 @@ impl crate::gpu::native_frame::issue::allwhy::ParityFixture for ImageParity {
         use ash::vk::Handle as _;
         use crate::gpu::native_frame::compute::{At, Verdict};
         let mut store = NativeImages::<WithPictures<D::Images, P>>::with_diagnostics();
-        store.lax_unread = run_all;
+        store.texture_decode.lax_unread = run_all;
         if P::ENABLED { store.log_writers(); }
         let layout = super::refill::layout_of(0, 56, 16, 16, 1, 6);
         let mut e = super::refill::entry(A, layout, vk::Format::R8G8B8A8_UNORM, Made::Texture, 1, 6);
@@ -50,7 +50,7 @@ impl crate::gpu::native_frame::issue::allwhy::ParityFixture for ImageParity {
         let good = ViewKey { ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), layers: (0, 1), ..bad };
         let view = vk::ImageView::from_raw(2);
         e.views.insert(good, view);
-        store.surfaces.insert(A, e);
+        store.active.surfaces.insert(A, e);
         let at = At { queue: 1, submit: 2, packet: 0x2000, seq: 3 };
         store.set_command(at.cmd());
         let mut totals = D::Totals::default();
@@ -75,8 +75,8 @@ impl crate::gpu::native_frame::issue::allwhy::ParityFixture for ImageParity {
             frame.finish(at, opcode, Verdict::Skip(name::IMAGE_CUBE_UNSUPPORTED), Some(name::IMAGE_CUBE_UNSUPPORTED.into()), false, false);
         }
         assert_eq!(D::finish(frame, &mut totals).is_some(), D::ENABLED);
-        let views = store.surfaces[&A].views.len();
-        store.surfaces.clear();
+        let views = store.active.surfaces[&A].views.len();
+        store.active.surfaces.clear();
         (missed, hit, views)
     }
 }
@@ -146,7 +146,7 @@ fn t_sharp(base: u64, levels: u32, first: u32, last: u32, dst: u32) -> [u32; 8] 
 const IDENTITY_DST: u32 = 4 | (5 << 3) | (6 << 6) | (7 << 9);
 
 fn views_of(store: &NativeImages, base: u64) -> Vec<ViewKey> {
-    store.surfaces[&base].views.keys().copied().collect()
+    store.active.surfaces[&base].views.keys().copied().collect()
 }
 
 fn colour_target(base: u64, layers: u32, slice: u32, slice_count: u32) -> TargetSpec {
@@ -168,7 +168,7 @@ fn usage_of_purpose(p: Purpose) -> vk::ImageUsageFlags {
 }
 
 fn next_command<D: ImageDiagnostics>(store: &mut NativeImages<D>) {
-    store.ledger.cmd += 1;
+    store.contents.ledger.cmd += 1;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -190,26 +190,26 @@ fn one_t_sharp_gives_one_view() {
         let again = store.texture(&mut rig.io(&mut sink), &all, false).unwrap();
         assert_eq!(again, first);
     }
-    assert_eq!(store.surfaces.len(), 1);
-    assert_eq!(store.surfaces[&A].views.len(), 1, "{:?}", views_of(&store, A));
+    assert_eq!(store.active.surfaces.len(), 1);
+    assert_eq!(store.active.surfaces[&A].views.len(), 1, "{:?}", views_of(&store, A));
     // A flush and a second use: the submit changes nothing about the table.
     rig.flush(&mut store);
     assert_eq!(store.texture(&mut rig.io(&mut sink), &all, false).unwrap().view, first.view);
-    assert_eq!(store.surfaces[&A].views.len(), 1);
+    assert_eq!(store.active.surfaces[&A].views.len(), 1);
     // A T# of another swizzle (DST_SEL X and Y swapped, ISA Table 45 word 3 bits 11:0) is another view of the same image, made once.
     let swapped = t_sharp(A, 3, 0, 2, 5 | (4 << 3) | (6 << 6) | (7 << 9));
     let s1 = store.texture(&mut rig.io(&mut sink), &swapped, false).unwrap();
     assert_eq!(s1.image, first.image);
     assert_ne!(s1.view, first.view);
-    assert_eq!(store.surfaces[&A].views.len(), 2);
+    assert_eq!(store.active.surfaces[&A].views.len(), 2);
     assert_eq!(store.texture(&mut rig.io(&mut sink), &swapped, false).unwrap(), s1);
-    assert_eq!(store.surfaces[&A].views.len(), 2);
+    assert_eq!(store.active.surfaces[&A].views.len(), 2);
     // A T# of another level interval inside what the image was filled for (BASE_LEVEL 1, LAST_LEVEL 2, Table 45) is a third view.
     let upper = t_sharp(A, 3, 1, 2, IDENTITY_DST);
     let s2 = store.texture(&mut rig.io(&mut sink), &upper, false).unwrap();
     assert_eq!(s2.image, first.image);
     assert!(s2.view != first.view && s2.view != s1.view);
-    assert_eq!(store.surfaces[&A].views.len(), 3);
+    assert_eq!(store.active.surfaces[&A].views.len(), 3);
     let levels: Vec<(u32, u32)> = { let mut v: Vec<_> = views_of(&store, A).iter().map(|k| k.levels).collect(); v.sort(); v };
     assert_eq!(levels, [(0, 3), (0, 3), (1, 2)], "the interval is the view's level range");
     // The first T# again still finds its own view, not the last one made.
@@ -218,8 +218,8 @@ fn one_t_sharp_gives_one_view() {
     let other = store.texture(&mut rig.io(&mut sink), &t_sharp(B, 3, 0, 2, IDENTITY_DST), false).unwrap();
     assert_ne!(other.image, first.image);
     assert!(other.view != first.view && other.view != s1.view && other.view != s2.view);
-    assert_eq!(store.surfaces[&B].views.len(), 1);
-    assert_eq!(store.surfaces[&A].views.len(), 3, "a use of another image changes nothing here");
+    assert_eq!(store.active.surfaces[&B].views.len(), 1);
+    assert_eq!(store.active.surfaces[&A].views.len(), 3, "a use of another image changes nothing here");
     rig.flush(&mut store);
 }
 
@@ -239,9 +239,9 @@ fn a_view_of_one_purpose_is_not_the_view_of_another() {
     let storage = store.texture(&mut rig.io(&mut sink), &t, true).unwrap();
     assert_eq!(sampled.image, storage.image, "one image");
     assert_ne!(sampled.view, storage.view, "a sampled view is not the storage view");
-    assert_eq!(store.surfaces[&A].views.len(), 2);
+    assert_eq!(store.active.surfaces[&A].views.len(), 2);
     // The same description of every field but the purpose: each purpose has its own view, each made once.
-    let sampled_key = *store.surfaces[&A].views.keys().find(|k| k.purpose == Purpose::Sampled).expect("the sampled key");
+    let sampled_key = *store.active.surfaces[&A].views.keys().find(|k| k.purpose == Purpose::Sampled).expect("the sampled key");
     let mut handles = vec![sampled.view, storage.view];
     for p in [Purpose::Color, Purpose::Storage, Purpose::Sampled] {
         let key = ViewKey { purpose: p, ..sampled_key };
@@ -255,7 +255,7 @@ fn a_view_of_one_purpose_is_not_the_view_of_another() {
         }
     }
     // sampled (R,G,B,A swizzle), storage (identity swizzle, one level), colour (derived), storage (derived): four.
-    assert_eq!(store.surfaces[&A].views.len(), 4, "{:?}", views_of(&store, A));
+    assert_eq!(store.active.surfaces[&A].views.len(), 4, "{:?}", views_of(&store, A));
     // Every view's usage is a subset of its image's usage (VkImageViewUsageCreateInfo valid usage).
     for k in views_of(&store, A) {
         assert!(usage.contains(usage_of_purpose(k.purpose)), "{:?} is not in the image's usage {usage:?}", k.purpose);
@@ -263,14 +263,14 @@ fn a_view_of_one_purpose_is_not_the_view_of_another() {
     // A depth image: its depth-attachment view and a sampled view of the same description are two views.
     let depth_usage = NativeImages::<NoDiag>::usage_of(vk::Format::D32_SFLOAT, true);
     let depth = store.target(&mut rig.io(&mut sink), depth_target(B, vk::Format::D32_SFLOAT), Made::Depth, None, None).unwrap();
-    let attach_key = *store.surfaces[&B].views.keys().next().expect("the attachment key");
+    let attach_key = *store.active.surfaces[&B].views.keys().next().expect("the attachment key");
     assert_eq!(attach_key.purpose, Purpose::Depth);
     let sample_key = ViewKey { purpose: Purpose::Sampled, ..attach_key };
     let depth_sampled = store.view(B, sample_key).unwrap();
     assert_ne!(depth_sampled, depth.view);
     assert_eq!(store.view(B, sample_key).unwrap(), depth_sampled);
     assert_eq!(store.view(B, attach_key).unwrap(), depth.view);
-    assert_eq!(store.surfaces[&B].views.len(), 2);
+    assert_eq!(store.active.surfaces[&B].views.len(), 2);
     for k in views_of(&store, B) {
         assert!(depth_usage.contains(usage_of_purpose(k.purpose)), "{:?} is not in the depth image's usage", k.purpose);
     }
@@ -288,35 +288,35 @@ fn a_bound_target_is_made_once_and_found_again() {
     let mut sink = Sink;
     // Not held: the first bind makes the image and its attachment view.
     let spec = colour_target(A, 1, 0, 1);
-    assert!(store.surfaces.is_empty());
+    assert!(store.active.surfaces.is_empty());
     let made = store.target(&mut rig.io(&mut sink), spec, Made::Color, None, None).unwrap_or_else(|e| panic!("target: {e}"));
     assert_eq!((made.base, made.format, made.extent.width, made.extent.height), (A, vk::Format::R8G8B8A8_UNORM, 64, 64));
-    assert_eq!(store.surfaces.len(), 1);
-    assert_eq!(store.surfaces[&A].made, Made::Color);
-    assert_eq!(store.surfaces[&A].image, made.image);
-    let (staged, graves) = (store.staging.len(), store.graveyard.len());
-    assert_eq!(store.surfaces[&A].views.len(), 1);
+    assert_eq!(store.active.surfaces.len(), 1);
+    assert_eq!(store.active.surfaces[&A].made, Made::Color);
+    assert_eq!(store.active.surfaces[&A].image, made.image);
+    let (staged, graves) = (store.transfers.staging.len(), store.retirement.graveyard.len());
+    assert_eq!(store.active.surfaces[&A].views.len(), 1);
     // The same spec again, many times: the stored surface, no second image, no upload, nothing buried, one view.
     for _ in 0..4 {
         let again = store.target(&mut rig.io(&mut sink), spec, Made::Color, None, None).unwrap();
         assert_eq!(again, made);
     }
-    assert_eq!((store.surfaces.len(), store.staging.len(), store.graveyard.len(), store.surfaces[&A].views.len()), (1, staged, graves, 1));
+    assert_eq!((store.active.surfaces.len(), store.transfers.staging.len(), store.retirement.graveyard.len(), store.active.surfaces[&A].views.len()), (1, staged, graves, 1));
     rig.flush(&mut store);
     assert_eq!(store.target(&mut rig.io(&mut sink), spec, Made::Color, None, None).unwrap(), made, "after a submit too");
     // A depth bind is made once the same way (its view is the depth attachment's).
     let dspec = depth_target(B, vk::Format::D32_SFLOAT);
     let depth = store.target(&mut rig.io(&mut sink), dspec, Made::Depth, None, None).unwrap_or_else(|e| panic!("depth target: {e}"));
-    assert_eq!(store.surfaces[&B].aspect, vk::ImageAspectFlags::DEPTH);
-    assert_eq!(store.surfaces[&B].views.keys().map(|k| k.purpose).collect::<Vec<_>>(), [Purpose::Depth]);
-    let staged = store.staging.len();
+    assert_eq!(store.active.surfaces[&B].aspect, vk::ImageAspectFlags::DEPTH);
+    assert_eq!(store.active.surfaces[&B].views.keys().map(|k| k.purpose).collect::<Vec<_>>(), [Purpose::Depth]);
+    let staged = store.transfers.staging.len();
     assert_eq!(store.target(&mut rig.io(&mut sink), dspec, Made::Depth, None, None).unwrap(), depth);
-    assert_eq!((store.surfaces.len(), store.staging.len()), (2, staged));
+    assert_eq!((store.active.surfaces.len(), store.transfers.staging.len()), (2, staged));
     // Another base is another image and another view; the first is untouched.
     assert!(depth.image != made.image && depth.view != made.view);
     let third = store.target(&mut rig.io(&mut sink), colour_target(C, 1, 0, 1), Made::Color, None, None).unwrap();
     assert!(third.image != made.image && third.view != made.view);
-    assert_eq!(store.surfaces.len(), 3);
+    assert_eq!(store.active.surfaces.len(), 3);
     assert_eq!(store.target(&mut rig.io(&mut sink), spec, Made::Color, None, None).unwrap(), made);
     rig.flush(&mut store);
 }
@@ -333,18 +333,18 @@ fn the_attachment_view_has_the_slice_run() {
         let s = store.target(&mut rig.io(&mut sink), colour_target(A, 4, slice, count), Made::Color, None, None).unwrap_or_else(|e| panic!("run {slice}+{count}: {e}"));
         made.push(s);
     }
-    assert_eq!(store.surfaces.len(), 1, "one image holds every run");
-    assert_eq!(store.surfaces[&A].layers, 4);
+    assert_eq!(store.active.surfaces.len(), 1, "one image holds every run");
+    assert_eq!(store.active.surfaces[&A].layers, 4);
     assert!(made.iter().all(|s| s.image == made[0].image));
     // Each run is its own attachment view: type 2D for one slice, 2D array for more, the run's first layer and count, one level,
     // the identity swizzle (an attachment's), the colour purpose; inside the image's layers.
-    assert_eq!(store.surfaces[&A].views.len(), runs.len(), "{:?}", views_of(&store, A));
+    assert_eq!(store.active.surfaces[&A].views.len(), runs.len(), "{:?}", views_of(&store, A));
     for ((slice, count), s) in runs.iter().zip(&made) {
-        let key = store.surfaces[&A].views.iter().find(|(k, v)| k.layers == (*slice, *count) && **v == s.view).map(|(k, _)| *k).unwrap_or_else(|| panic!("no view with layers {slice}+{count} is the surface's view"));
+        let key = store.active.surfaces[&A].views.iter().find(|(k, v)| k.layers == (*slice, *count) && **v == s.view).map(|(k, _)| *k).unwrap_or_else(|| panic!("no view with layers {slice}+{count} is the surface's view"));
         let want_ty = if *count == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
         assert_eq!(key.ty, want_ty.as_raw(), "run {slice}+{count}");
         assert_eq!((key.levels, key.comps, key.purpose, key.aspect, key.min_lod), ((0, 1), [0; 4], Purpose::Color, vk::ImageAspectFlags::COLOR.as_raw(), 0));
-        assert!(key.layers.0 + key.layers.1 <= store.surfaces[&A].layers);
+        assert!(key.layers.0 + key.layers.1 <= store.active.surfaces[&A].layers);
     }
     let distinct: BTreeSet<u64> = made.iter().map(|s| vk::Handle::as_raw(s.view)).collect();
     assert_eq!(distinct.len(), runs.len(), "a run is not another run's view");
@@ -353,8 +353,8 @@ fn the_attachment_view_has_the_slice_run() {
         let again = store.target(&mut rig.io(&mut sink), colour_target(A, 4, *slice, *count), Made::Color, None, None).unwrap();
         assert_eq!(again, made[i]);
     }
-    assert_eq!(store.surfaces[&A].views.len(), runs.len());
-    assert_eq!(store.surfaces.len(), 1);
+    assert_eq!(store.active.surfaces[&A].views.len(), runs.len());
+    assert_eq!(store.active.surfaces.len(), 1);
     rig.flush(&mut store);
 }
 
@@ -424,7 +424,7 @@ fn plane_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32
     next_command(&mut store);
     let read = store.texture(&mut rig.io(&mut sink), &plane_words(B, code), false).unwrap_or_else(|e| panic!("{what}: plane read: {e}"));
     assert_eq!((read.image, read.aspect), (surface.image, vk::ImageAspectFlags::DEPTH), "{what}: a read keeps the depth image");
-    assert_eq!((store.surfaces[&B].made, store.graveyard.len()), (Made::Depth, 0));
+    assert_eq!((store.active.surfaces[&B].made, store.retirement.graveyard.len()), (Made::Depth, 0));
     // A swap that does not fit is refused by name and leaves the depth image as it was: another texel size, two layers.
     let words = plane_words(B, code);
     let s = texture_spec(&words).unwrap_or_else(|e| panic!("{what}: T# decode: {e}"));
@@ -432,20 +432,20 @@ fn plane_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32
     let wrong_texel = TextureSpec { format: if texel == 4 { vk::Format::R16_UNORM } else { vk::Format::R32_SFLOAT }, ..s.clone() };
     assert_eq!(store.depth_plane_to_colour(&mut rig.io(&mut sink), &wrong_texel), Err(crate::gpu::native_frame::images::name::SURFACE_ALIAS));
     assert_eq!(store.depth_plane_to_colour(&mut rig.io(&mut sink), &TextureSpec { layers: 2, ..s.clone() }), Err(crate::gpu::native_frame::images::name::SURFACE_ALIAS));
-    assert_eq!((store.surfaces[&B].image, store.surfaces[&B].made, store.graveyard.len()), (surface.image, Made::Depth, 0), "{what}: a refused swap changes nothing");
+    assert_eq!((store.active.surfaces[&B].image, store.active.surfaces[&B].made, store.retirement.graveyard.len()), (surface.image, Made::Depth, 0), "{what}: a refused swap changes nothing");
     // The swap.
     next_command(&mut store);
     if direct {
         store.depth_plane_to_colour(&mut rig.io(&mut sink), &s).unwrap_or_else(|e| panic!("{what}: swap: {e}"));
-        store.ledger.record_levels(B, 0, 0, (0, 1));
+        store.contents.ledger.record_levels(B, 0, 0, (0, 1));
     } else {
         let stored = store.texture(&mut rig.io(&mut sink), &words, true).unwrap_or_else(|e| panic!("{what}: store through the plane T#: {e}"));
         assert_eq!(stored.format, colour);
     }
-    let e = &store.surfaces[&B];
+    let e = &store.active.surfaces[&B];
     assert_eq!((e.made, e.format, e.aspect, e.levels, e.layers), (Made::Texture, colour, vk::ImageAspectFlags::COLOR, 1, 1), "{what}: the colour image of the T#");
     assert_ne!(e.image, surface.image);
-    assert_eq!(store.graveyard.len(), 1, "{what}: the depth image is kept for the recorder");
+    assert_eq!(store.retirement.graveyard.len(), 1, "{what}: the depth image is kept for the recorder");
     let colour_image = e.image;
     let got = read_plane(&mut rig, colour_image, vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::COLOR, texel);
     assert_eq!(first_difference(&got, &pat), None, "{what}: the colour image holds the depth plane's bytes");
@@ -457,14 +457,14 @@ fn plane_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32
         // The test knows the float values are in range. The engine sees only
         // a written colour image, and needs the device's unrestricted copy offer.
         assert_eq!(back.unwrap_err(), IMAGE_REFILL_DEPTH_RANGE, "{what}: depth bind without a range proof");
-        let e = &store.surfaces[&B];
-        assert_eq!((e.image, e.made, store.graveyard.len()), (colour_image, Made::Texture, 1));
+        let e = &store.active.surfaces[&B];
+        assert_eq!((e.image, e.made, store.retirement.graveyard.len()), (colour_image, Made::Texture, 1));
         rig.flush(&mut store);
         eprintln!("{what}: tested the outbound copy and the named inbound range refusal");
         return;
     }
     let back = back.unwrap_or_else(|e| panic!("{what}: depth bind after the swap: {e}"));
-    let e = &store.surfaces[&B];
+    let e = &store.active.surfaces[&B];
     assert_eq!((e.made, e.format, e.aspect), (Made::Depth, depth, vk::ImageAspectFlags::DEPTH), "{what}: a depth image again");
     assert_ne!(back.image, colour_image);
     let got = read_plane(&mut rig, back.image, back.image_aspect, vk::ImageAspectFlags::DEPTH, texel);
@@ -507,12 +507,12 @@ fn a_pre_draw_copy_of_the_depth_plane_holds_the_planes_bytes_and_is_counted() {
     put_plane(&mut rig, &mut store, depth.image, depth.image_aspect, vk::ImageAspectFlags::DEPTH, &pat);
     let words = plane_words(B, 22);
     // The census tool did not ask: the copy is made and nothing is kept or printed.
-    store.counts.set_on(false);
+    store.recorders.counts.set_on(false);
     next_command(&mut store);
     let copy = store.pre_draw_copy(&mut rig.io(&mut sink), &words, ImageUses::default()).unwrap_or_else(|e| panic!("{what}: copy: {e}"));
     assert_eq!((store.stand.predraw, row(&store)), (0, None));
     // Asked: a plain read of the plane is the depth image and no copy (nothing counted).
-    store.counts.set_on(true);
+    store.recorders.counts.set_on(true);
     next_command(&mut store);
     let plain = store.texture(&mut rig.io(&mut sink), &words, false).unwrap_or_else(|e| panic!("{what}: plain read: {e}"));
     assert_eq!((plain.image, row(&store)), (depth.image, Some(0)));

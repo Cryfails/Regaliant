@@ -38,6 +38,32 @@ use super::*;
 use super::super::issue::allwhy::{Evidence, ImageCheck, ImageRegion, ImageResult, ImageStage, ImageWork};
 use ash::vk::Handle;
 
+#[path = "refill_overwrite.rs"]
+pub(super) mod refill_overwrite;
+#[path = "refill_slots.rs"]
+pub(super) mod refill_slots;
+#[path = "dccflag.rs"]
+pub(super) mod dccflag;
+
+#[derive(Default)]
+pub(super) struct RefillState {
+    /// Guest memory a recorded buffer write wrote and a skipped command wrote after it (`ImageStore::skipped_wrote`): its bytes
+    /// are the skipped command's, so an image made over it is named by that writer (`read_before_write`) and not read from the
+    /// arena. Reset with the frame.
+    pub(super) voided: RangeSet,
+    /// Guest ranges (start, end, byte) a recorded dispatch proved filled with one byte this frame, with no later write
+    /// recorded over them: a surface made from such memory is cleared, not uploaded.
+    pub(super) fills: Vec<(u64, u64, u8)>,
+    /// Metadata (DCC, HTILE) ranges a proven fill wrote that no target has bound yet (`metaclear.rs`). A clear still
+    /// pending at a frame's end carries over to the next frame.
+    pub(super) meta: metaclear::Pending,
+    /// What the device offers the transfers between images (`TransferCaps`); None: asked of the device at the first decision. Set by tests
+    /// with a made-up device report.
+    pub(super) transfer_caps: Option<TransferCaps>,
+    /// The (level, layer) cells a buffer, CP, DMA or fill write left the arena newer bytes of, and the refill that serves them (`images/refill.rs`).
+    pub(super) refill: Refill,
+}
+
 /// The cells of one image whose newest bytes are the arena's.
 #[derive(Debug)]
 pub(super) struct Record {
@@ -99,6 +125,16 @@ pub(super) struct Refill {
 }
 
 impl Refill {
+    #[cfg(test)]
+    pub(super) fn assert_cold(&self) {
+        let Self { stale, index: Index { epoch: index_epoch, spans, reach },
+            counts, watch, stencil, epoch, slots, armed, skip } = self;
+        assert_eq!((stale.capacity(), spans.capacity(), reach.capacity()), (0, 0, 0));
+        assert_eq!(*counts, [0; 5]);
+        assert!(index_epoch.is_none() && watch.is_none() && slots.get().is_none() && stencil.is_empty());
+        assert_eq!((*epoch, armed.capacity(), skip.capacity()), (0, 0, 0));
+    }
+
     pub(super) fn is_idle(&self) -> bool {
         self.stale.is_empty() && self.stencil.is_empty()
     }
@@ -180,9 +216,9 @@ pub(super) fn depth_refusal(format: vk::Format, elem_log2: u32, caps: TransferCa
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// The surfaces (by base) whose guest range meets `[a, b)`, from the index built again when a surface came, went or grew.
     pub(super) fn refill_over(&mut self, a: u64, b: u64) -> Vec<u64> {
-        let epoch = self.surf_epoch.wrapping_add(self.grown.wrapping_mul(1 << 32));
-        if self.refill.index.epoch != Some(epoch) {
-            let mut spans: Vec<(u64, u64, u64)> = self.surfaces.iter().flat_map(|(base, e)| {
+        let epoch = self.guest_reads.surf_epoch.wrapping_add(self.contents.grown.wrapping_mul(1 << 32));
+        if self.refills.refill.index.epoch != Some(epoch) {
+            let mut spans: Vec<(u64, u64, u64)> = self.active.surfaces.iter().flat_map(|(base, e)| {
                 e.range.into_iter().chain(e.metadata_range()).map(|(lo, len)| (lo, lo.saturating_add(len), *base))
             }).collect();
             spans.sort_unstable();
@@ -191,9 +227,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 m = m.max(s.1);
                 m
             }).collect();
-            self.refill.index = Index { epoch: Some(epoch), spans, reach };
+            self.refills.refill.index = Index { epoch: Some(epoch), spans, reach };
         }
-        let h = &self.refill.index;
+        let h = &self.refills.refill.index;
         let mut out = Vec::new();
         let mut i = h.spans.partition_point(|s| s.0 < b);
         while i > 0 && h.reach[i - 1] > a {
@@ -218,7 +254,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         let end = r.base.saturating_add(r.len);
-        let grown = self.grown;
+        let grown = self.contents.grown;
         let mut marked = self.refill_mark_stencil(r);
         let mut bases = self.refill_over(r.base, end);
         if bases.len() > 1 {
@@ -226,14 +262,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             bases.dedup();
         }
         for base in bases {
-            let Some(e) = self.surfaces.get(&base) else { continue };
+            let Some(e) = self.active.surfaces.get(&base) else { continue };
             let compressed = e.compressed();
             let cells = e.cells_meeting(&[(r.base, end)]);
             if cells.as_ref().is_some_and(|c| c.is_empty()) {
                 continue;
             }
             let image = e.image.as_raw();
-            let rec = self.refill.stale.entry(base).or_insert_with(|| Record { image, grown, all: false, cells: BTreeSet::new() });
+            let rec = self.refills.refill.stale.entry(base).or_insert_with(|| Record { image, grown, all: false, cells: BTreeSet::new() });
             if rec.image != image {
                 if rec.grown == grown || e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
                     *rec = Record { image, grown, all: false, cells: BTreeSet::new() };
@@ -245,22 +281,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             marked = true;
             match cells {
                 Some(c) => {
-                    self.refill.counts[0] += c.len() as u64;
-                    self.refill.counts[4] += if compressed { c.len() as u64 } else { 0 };
+                    self.refills.refill.counts[0] += c.len() as u64;
+                    self.refills.refill.counts[4] += if compressed { c.len() as u64 } else { 0 };
                     rec.cells.extend(c);
                 }
                 None => {
                     rec.all = true;
-                    self.refill.counts[4] += u64::from(compressed);
+                    self.refills.refill.counts[4] += u64::from(compressed);
                 }
             }
         }
-        self.refill.epoch += u64::from(marked);
+        self.refills.refill.epoch += u64::from(marked);
     }
 
     /// Every cell of the surface at `base` (levels, layers).
     fn refill_all_cells(&self, base: u64) -> BTreeSet<(u32, u32)> {
-        let Some(e) = self.surfaces.get(&base) else { return BTreeSet::new() };
+        let Some(e) = self.active.surfaces.get(&base) else { return BTreeSet::new() };
         let layers = if e.volume { 1 } else { e.layers.max(1) };
         (0..layers).flat_map(|y| (0..e.levels.max(1)).map(move |l| (l, y))).collect()
     }
@@ -268,26 +304,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The image at `base` was written whole in the levels `lo..=hi` and `layers` (a clear or a fill of exactly them): those cells
     /// hold the image's bytes, the arena's older ones are not owed.
     pub(super) fn refill_cleared(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
-        if !self.refill.stale.contains_key(&base) {
+        if !self.refills.refill.stale.contains_key(&base) {
             return;
         }
-        if self.refill.stale.get(&base).is_some_and(|r| r.all) {
+        if self.refills.refill.stale.get(&base).is_some_and(|r| r.all) {
             let all = self.refill_all_cells(base);
-            if let Some(r) = self.refill.stale.get_mut(&base) {
+            if let Some(r) = self.refills.refill.stale.get_mut(&base) {
                 r.all = false;
                 r.cells = all;
             }
         }
-        let Some(rec) = self.refill.stale.get_mut(&base) else { return };
+        let Some(rec) = self.refills.refill.stale.get_mut(&base) else { return };
         rec.cells.retain(|&(l, y)| !(l >= lo && l <= hi && y >= layers.0 && y < layers.0.saturating_add(layers.1.max(1))));
         if rec.cells.is_empty() {
-            self.refill.stale.remove(&base);
+            self.refills.refill.stale.remove(&base);
         }
     }
 
     /// The whole image at `base` was cleared: nothing is owed it.
     pub(super) fn refill_dropped(&mut self, base: u64) {
-        self.refill.stale.remove(&base);
+        self.refills.refill.stale.remove(&base);
     }
 
     /// The frame's start: a record of an image the store no longer holds is dropped (the image was replaced by one made again from the
@@ -296,14 +332,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// while nothing is marked.
     pub(super) fn refill_prune(&mut self) {
         // (A plane of a depth image the store no longer holds a stencil plane of is not asked for again.)
-        let planes = &self.stencil_of;
-        self.refill.stencil.retain(|p| planes.contains_key(p));
-        if self.refill.stale.is_empty() {
+        let planes = &self.depth_bindings.stencil_of;
+        self.refills.refill.stencil.retain(|p| planes.contains_key(p));
+        if self.refills.refill.stale.is_empty() {
             return;
         }
-        let grown = self.grown;
-        let (surfaces, parked) = (&self.surfaces, &self.parked);
-        self.refill.stale.retain(|base, rec| match surfaces.get(base) {
+        let grown = self.contents.grown;
+        let (surfaces, parked) = (&self.active.surfaces, &self.contents.parked);
+        self.refills.refill.stale.retain(|base, rec| match surfaces.get(base) {
             Some(e) => {
                 let raw = e.image.as_raw();
                 if rec.image == raw {
@@ -325,29 +361,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// parked and made anew) was made from the arena's bytes, which hold the write: its record is dropped. An image grown since carried
     /// its old layers over: the record is kept for the new image.
     pub(super) fn refill_will_serve(&self, base: u64) -> bool {
-        let (Some(rec), Some(e)) = (self.refill.stale.get(&base), self.surfaces.get(&base)) else { return false };
-        rec.image == e.image.as_raw() || (!e.aspect.contains(vk::ImageAspectFlags::DEPTH) && rec.grown != self.grown)
+        let (Some(rec), Some(e)) = (self.refills.refill.stale.get(&base), self.active.surfaces.get(&base)) else { return false };
+        rec.image == e.image.as_raw() || (!e.aspect.contains(vk::ImageAspectFlags::DEPTH) && rec.grown != self.contents.grown)
     }
 
     pub(super) fn refill_carry_growth(&mut self, base: u64, old: vk::Image, new: vk::Image) {
-        if let Some(mark) = self.refill.stale.get_mut(&base).filter(|mark| mark.image == old.as_raw()) {
+        if let Some(mark) = self.refills.refill.stale.get_mut(&base).filter(|mark| mark.image == old.as_raw()) {
             mark.image = new.as_raw();
-            mark.grown = self.grown;
+            mark.grown = self.contents.grown;
         }
     }
 
     pub(super) fn refill_current(&mut self, base: u64) -> bool {
-        let Some(rec) = self.refill.stale.get(&base) else { return false };
-        let Some(e) = self.surfaces.get(&base) else { return false };
+        let Some(rec) = self.refills.refill.stale.get(&base) else { return false };
+        let Some(e) = self.active.surfaces.get(&base) else { return false };
         if rec.image == e.image.as_raw() {
             return true;
         }
-        if rec.grown == self.grown || e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
-            self.refill.stale.remove(&base);
+        if rec.grown == self.contents.grown || e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+            self.refills.refill.stale.remove(&base);
             return false;
         }
-        let (image, grown) = (e.image.as_raw(), self.grown);
-        if let Some(rec) = self.refill.stale.get_mut(&base) {
+        let (image, grown) = (e.image.as_raw(), self.contents.grown);
+        if let Some(rec) = self.refills.refill.stale.get_mut(&base) {
             rec.image = image;
             rec.grown = grown;
         }
@@ -358,7 +394,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// the command reads or writes, a target it renders into): the cells the arena holds newer bytes of are refilled first, recorded
     /// outside any rendering instance. Err: the use is refused by the name of what cannot be given. Cost: see the module text.
     pub(super) fn refill_view(&mut self, io: &mut Io<'_>, base: u64, levels: (u32, u32), layers: (u32, u32)) -> Result<(), &'static str> {
-        if self.refill.is_idle() || !self.refill_current(base) {
+        if self.refills.refill.is_idle() || !self.refill_current(base) {
             return Ok(());
         }
         let caps = self.transfer_caps();
@@ -379,7 +415,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if write && self.refill_view_owed(base, levels, layers) {
             // The store proof that arms the overwrite exceptions may not have run for this binding.
             // The multisample gate precedes the exception, so it is still decidable.
-            if self.surfaces.get(&base).is_some_and(|e| e.samples > 1) {
+            if self.active.surfaces.get(&base).is_some_and(|e| e.samples > 1) {
                 evidence.failure(name::IMAGE_MSAA_COPY);
             }
             return;
@@ -403,10 +439,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         match self.refill_use_of_spec(s, write) {
             TextureUse::Cells(base, levels, layers) => self.observe_refill_view(arena, base, levels, layers, write, evidence),
             TextureUse::Plane(base) => {
-                if self.refill.is_idle() {
+                if self.refills.refill.is_idle() {
                     return;
                 }
-                let result = self.stencil_of.get(&base).and_then(|depth| self.surfaces.get(depth)).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)
+                let result = self.depth_bindings.stencil_of.get(&base).and_then(|depth| self.active.surfaces.get(depth)).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)
                     .and_then(|e| e.check_stencil_read(arena, e.image, (0, 1), (0, 1)));
                 if let Err(name) = result {
                     evidence.failure(name);
@@ -417,7 +453,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     fn refill_plan_with<const OBSERVE: bool>(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps,
         detile_ok: &dyn Fn() -> bool, mut evidence: Option<&mut Evidence>) -> Result<Option<Plan>, &'static str> {
-        let (Some(rec), Some(e)) = (self.refill.stale.get(&base), self.surfaces.get(&base)) else { return Ok(None) };
+        let (Some(rec), Some(e)) = (self.refills.refill.stale.get(&base), self.active.surfaces.get(&base)) else { return Ok(None) };
         let (layer_count, level_count) = (if e.volume { 1 } else { e.layers.max(1) }, e.levels.max(1));
         let (l_lo, l_hi) = (levels.0.min(level_count - 1), levels.1.min(level_count - 1).max(levels.0.min(level_count - 1)));
         let (y_lo, y_hi) = (layers.0.min(layer_count - 1), layers.0.saturating_add(layers.1.max(1)).min(layer_count));
@@ -437,8 +473,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(name::IMAGE_MSAA_COPY);
         }
         // The cells a dispatch is proven to overwrite whole need no bytes of the arena (`refill_overwrite.rs`).
-        if !self.refill.skip.is_empty() {
-            want.retain(|&(l, y)| !self.refill.skip.contains(&(base, l, y)));
+        if !self.refills.refill.skip.is_empty() {
+            want.retain(|&(l, y)| !self.refills.refill.skip.contains(&(base, l, y)));
             if want.is_empty() {
                 return Ok(None);
             }
@@ -492,7 +528,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let abs = GuestRange { base: layer_base + window.0, len: window.1 - window.0 };
             // The arena holds every byte of the cell when its writes cover it whole and are newer than the image's own last write of
             // the layer; else the image may hold bytes the arena lacks: the layer's own newer bytes go to the arena first.
-            let stamp = (if e.volume { self.ledger.latest.get(&base) } else { self.ledger.latest_layer.get(&(base, layer)) }).copied().unwrap_or(0);
+            let stamp = (if e.volume { self.contents.ledger.latest.get(&base) } else { self.contents.ledger.latest_layer.get(&(base, layer)) }).copied().unwrap_or(0);
             if !arena.gpu_written_newer(abs, stamp) {
                 sync_layers.insert(layer);
             }
@@ -535,13 +571,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let synced = self.sync_to_arena_of(io, *r);
             self.observe_image_result(ImageStage::RefillSync, &synced, || None);
             synced?;
-            self.refill.counts[3] += 1;
+            self.refills.refill.counts[3] += 1;
         }
         // The sources, as the arena stands now (a sync may have made a cell device-written).
         let mut device: Vec<DeviceLayer> = Vec::new();
         let (mut staging, mut cpu_regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
         let (image, aspect, copy_aspect) = {
-            let Some(e) = self.surfaces.get(&base) else { return Ok(()) };
+            let Some(e) = self.active.surfaces.get(&base) else { return Ok(()) };
             let Ok(layout) = &e.layout else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
             let Some((lo, _)) = e.range else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
             let copy_aspect = if e.aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { e.aspect };
@@ -552,11 +588,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     layers: (c.layer, 1), rect: None, samples: None };
                 if io.arena.gpu_written(abs) {
                     if !super::gpudetile::available() {
-                        self.ledger.diagnostics.record(|out| out.image_finding(ImageStage::RefillDetile, Some(region()), ImageResult::Failed(name::IMAGE_GPU_DETILE_UNAVAILABLE)));
+                        self.contents.ledger.diagnostics.record(|out| out.image_finding(ImageStage::RefillDetile, Some(region()), ImageResult::Failed(name::IMAGE_GPU_DETILE_UNAVAILABLE)));
                         return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
                     }
                     let source = device_layer(io.arena, base, layout, Some(&view), c.layer);
-                    self.ledger.diagnostics.record(|out| {
+                    self.contents.ledger.diagnostics.record(|out| {
                         if let Err(why) = source.as_ref() {
                             out.image_finding(ImageStage::RefillSource, Some(region()), ImageResult::Failed(why));
                         }
@@ -566,7 +602,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     let mut names = BTreeSet::new();
                     let done = upload_layers_from(c.layer, base, c.layer + 1, layout, Some(&view), io.arena, &mut names, &mut staging, &mut cpu_regions);
                     if !done.contains(&c.layer) {
-                        self.ledger.diagnostics.record(|out| {
+                        self.contents.ledger.diagnostics.record(|out| {
                             out.image_finding(ImageStage::RefillSource, Some(region()), ImageResult::Failed(name::IMAGE_MEMORY_WRITE_NOT_APPLIED));
                         });
                         // The reasons the bytes could not be read are the holes of this use.
@@ -609,7 +645,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let recorded = super::gpudetile::record(io.rec.cmd(), &jobs);
             self.observe_image_result(ImageStage::RefillDetile, &recorded, || None);
             recorded?;
-            self.ledger.diagnostics.record(|out| {
+            self.contents.ledger.diagnostics.record(|out| {
                 out.completed.extend(regions.iter().map(|r| (ImageWork::Refill(base, r.mip, r.layer), ImageCheck::RefillDeviceDetile)));
             });
             bytes += at;
@@ -632,7 +668,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         io.rec.image_use(image, aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
         if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
-            self.ledger.diagnostics.record(|out| out.image_finding(ImageStage::RefillRecord, None, ImageResult::Failed(why)));
+            self.contents.ledger.diagnostics.record(|out| out.image_finding(ImageStage::RefillRecord, None, ImageResult::Failed(why)));
             return Err(why);
         }
         for (buffer, regions) in device_stage.into_iter().chain(host_stage) {
@@ -649,20 +685,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         if aspect == vk::ImageAspectFlags::COLOR {
             for cell in &plan.cells {
-                self.ledger.initialize_cell((base, cell.level, cell.layer));
-                self.ledger.color_producer(base, (cell.level, cell.level), (cell.layer, 1), ColorStore::Transfer { recording: io.rec.recording() });
+                self.contents.ledger.initialize_cell((base, cell.level, cell.layer));
+                self.contents.ledger.color_producer(base, (cell.level, cell.level), (cell.layer, 1), ColorStore::Transfer { recording: io.rec.recording() });
             }
         }
-        self.refill.counts[1] += plan.cells.len() as u64;
+        self.refills.refill.counts[1] += plan.cells.len() as u64;
         if D::ENABLED {
             self.note_refill(base, || plan.cells.iter().map(|cell| (cell.level, cell.layer)));
         }
-        self.refill.counts[2] += bytes;
+        self.refills.refill.counts[2] += bytes;
         self.stand.epoch += 1;
         // The cells are the arena's bytes now: nothing is owed them.
-        let all = self.refill.stale.get(&base).is_some_and(|r| r.all);
+        let all = self.refills.refill.stale.get(&base).is_some_and(|r| r.all);
         let cells: BTreeSet<(u32, u32)> = if all { self.refill_all_cells(base) } else { BTreeSet::new() };
-        if let Some(rec) = self.refill.stale.get_mut(&base) {
+        if let Some(rec) = self.refills.refill.stale.get_mut(&base) {
             if all {
                 rec.all = false;
                 rec.cells = cells;
@@ -671,7 +707,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 rec.cells.remove(&(c.level, c.layer));
             }
             if rec.cells.is_empty() {
-                self.refill.stale.remove(&base);
+                self.refills.refill.stale.remove(&base);
             }
         }
         Ok(())
@@ -681,12 +717,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// proves it or refuses it by `image_plane_buffer_write`). None: the T# does not decode; that is left to the resolver.
     pub(super) fn refill_texture_view(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Option<TextureUse> {
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
-        let s = texture_spec_view(tsharp, self.lax_unread, uses, write).ok()?;
+        let s = texture_spec_view(tsharp, self.texture_decode.lax_unread, uses, write).ok()?;
         Some(self.refill_use_of_spec(&s, write))
     }
 
     fn refill_use_of_spec(&self, s: &TextureSpec, write: bool) -> TextureUse {
-        if self.stencil_of.contains_key(&s.t.base) {
+        if self.depth_bindings.stencil_of.contains_key(&s.t.base) {
             return TextureUse::Plane(s.t.base);
         }
         let last = if write { s.base_level } else { s.base_level.saturating_add(s.view_levels.max(1) - 1) };
@@ -698,19 +734,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// decode refuses, a stencil plane (`image_plane_buffer_write` names it) and a base no image is held at are left to the resolver.
     /// The use is noted for the draw lane's group while it watches (`ImageStore::refill_watch_begin`).
     pub(super) fn refill_for_texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<&TextureSpec>) -> Result<(), &'static str> {
-        if let Some(w) = self.refill.watch.as_mut() {
+        if let Some(w) = self.refills.refill.watch.as_mut() {
             w.push(RefillUse::Texture { tsharp: *tsharp, write, uses });
         }
         // The cells a dispatch is proven to overwrite whole, armed for this one bind of its storage view (`ImageStore::refill_overwrite`).
-        let skip = std::mem::take(&mut self.refill.armed);
-        if self.refill.is_idle() {
+        let skip = std::mem::take(&mut self.refills.refill.armed);
+        if self.refills.refill.is_idle() {
             return Ok(());
         }
         if write {
-            self.refill.skip = skip;
+            self.refills.refill.skip = skip;
         }
         let served = self.refill_for_texture_view(io, tsharp, write, uses, checked);
-        self.refill.skip.clear();
+        self.refills.refill.skip.clear();
         served
     }
 
@@ -720,7 +756,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Some(TextureUse::Cells(base, levels, mut layers)) => {
                 // The caller proved both allocations before a growth; only
                 // the existing prefix can owe a refill before it is copied.
-                if let Some(e) = self.surfaces.get(&base).filter(|_| checked.is_some()) {
+                if let Some(e) = self.active.surfaces.get(&base).filter(|_| checked.is_some()) {
                     layers.1 = layers.1.min(e.layers.saturating_sub(layers.0));
                     if layers.1 == 0 {
                         return Ok(());
@@ -729,9 +765,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.refill_view(io, base, levels, layers)
             }
             Some(TextureUse::Plane(base)) => {
-                let e = self.stencil_of.get(&base).and_then(|d| self.surfaces.get(d)).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
+                let e = self.depth_bindings.stencil_of.get(&base).and_then(|d| self.active.surfaces.get(d)).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
                 e.check_stencil_read(io.arena, e.image, (0, 1), (0, 1))?;
-                self.refill.stencil.remove(&base);
+                self.refills.refill.stencil.remove(&base);
                 Ok(())
             }
             None => Ok(()),
@@ -741,7 +777,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The target bound at `base` over `layers` (first slice, count) is used: noted for the draw lane's group while it watches, and its
     /// cells served first (`refill_view`).
     pub(super) fn refill_for_target(&mut self, io: &mut Io<'_>, base: u64, layers: (u32, u32)) -> Result<(), &'static str> {
-        if let Some(w) = self.refill.watch.as_mut() {
+        if let Some(w) = self.refills.refill.watch.as_mut() {
             w.push(RefillUse::Target { base, layers });
         }
         self.refill_view(io, base, (0, 0), layers)
@@ -750,10 +786,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Whether the cells of the view `levels`, `layers` of the image at `base` are owed (a pure test of what `refill_plan` would
     /// serve: a marked cell of the view, whatever route or refusal serving it meets). Cost: one lookup.
     pub(super) fn refill_view_owed(&self, base: u64, levels: (u32, u32), layers: (u32, u32)) -> bool {
-        let (Some(rec), Some(e)) = (self.refill.stale.get(&base), self.surfaces.get(&base)) else { return false };
+        let (Some(rec), Some(e)) = (self.refills.refill.stale.get(&base), self.active.surfaces.get(&base)) else { return false };
         // A record of another image than the one held is dropped where it is next met (`refill_current`); it owes nothing to this one,
         // unless the image grew since (its old layers were carried over).
-        if rec.image != e.image.as_raw() && rec.grown == self.grown {
+        if rec.image != e.image.as_raw() && rec.grown == self.contents.grown {
             return false;
         }
         if rec.all {
@@ -769,7 +805,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 impl<D: ImageDiagnostics> NativeImages<D> {
     #[inline(always)]
     pub(super) fn note_refill<I: Iterator<Item = (u32, u32)>>(&mut self, base: u64, copied: impl FnOnce() -> I) {
-        self.ledger.diagnostics.record(|out| {
+        self.contents.ledger.diagnostics.record(|out| {
             for (level, layer) in copied() {
                 let work = ImageWork::Refill(base, level, layer);
                 out.completed.extend([ImageCheck::RefillSource, ImageCheck::RefillStaging, ImageCheck::RefillUpload].map(|check| (work, check)));
@@ -779,31 +815,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// See [`ImageStore::refill_watch_begin`].
     pub(super) fn refill_watch_begin(&mut self) {
-        self.refill.watch = Some(Vec::new());
+        self.refills.refill.watch = Some(Vec::new());
     }
 
     /// See [`ImageStore::refill_watch_end`].
     pub(super) fn refill_watch_end(&mut self) -> Vec<RefillUse> {
-        self.refill.watch.take().unwrap_or_default()
+        self.refills.refill.watch.take().unwrap_or_default()
     }
 
     /// See [`ImageStore::refill_owed`]. Cost: one emptiness test while nothing is marked; else, per use of the group, one T# decode and one
     /// lookup of the image's record.
     pub(super) fn refill_owed(&self, uses: &[RefillUse]) -> bool {
-        let idle = self.refill.is_idle();
-        if idle && self.meta.is_empty() {
+        let idle = self.refills.refill.is_idle();
+        if idle && self.refills.meta.is_empty() {
             return false;
         }
         uses.iter().any(|u| match *u {
-            RefillUse::ColorMeta { lo, hi } => self.meta.find(lo, hi) != metaclear::Found::None,
+            RefillUse::ColorMeta { lo, hi } => self.refills.meta.find(lo, hi) != metaclear::Found::None,
             _ if idle => false,
             RefillUse::Texture { tsharp, write, uses } => match self.refill_texture_view(&tsharp, write, uses) {
                 Some(TextureUse::Cells(base, levels, layers)) => self.refill_view_owed(base, levels, layers),
-                Some(TextureUse::Plane(base)) => self.refill.stencil.contains(&base),
+                Some(TextureUse::Plane(base)) => self.refills.refill.stencil.contains(&base),
                 None => false,
             },
             RefillUse::Target { base, layers } => self.refill_view_owed(base, (0, 0), layers)
-                || self.surfaces.get(&base).and_then(|e| e.stencil).is_some_and(|(plane, _)| self.refill.stencil.contains(&plane)),
+                || self.active.surfaces.get(&base).and_then(|e| e.stencil).is_some_and(|(plane, _)| self.refills.refill.stencil.contains(&plane)),
             RefillUse::Slots { epoch } => self.refill_slots_owed(epoch),
         })
     }

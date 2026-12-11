@@ -3481,7 +3481,7 @@
 1	native_frame/images.rs	claim_depth_clear	return	Err("msaa_depth_clear_changed_before_recording")
 1	native_frame/images.rs	claim_depth_clear	return	ok_or("msaa_depth_clear_changed_before_recording")
 1	native_frame/images.rs	color_pass_holes	hole	new(hole::IMAGE_CONTENTS_UNPROVEN,r.surface.base)
-1	native_frame/images.rs	compare_facts	propagation	=self.surfaces.get(&base)?
+1	native_frame/images.rs	compare_facts	propagation	=self.active.surfaces.get(&base)?
 1	native_frame/images.rs	depth_preflight	propagation	,t.stencil_base)).transpose()?
 1	native_frame/images.rs	depth_preflight	propagation	::ClearEvidence;lett=depth_target_spec(regs)?
 1	native_frame/images.rs	depth_preflight	propagation	TARGET_DEPTH_LAYOUT_CHANGED)?;held.check_rebind(layout)?
@@ -3492,7 +3492,7 @@
 1	native_frame/images.rs	depth_preflight	return	ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)
 1	native_frame/images.rs	display_source	optional	Some(hole)
 1	native_frame/images.rs	display_source	return	Err(reason)
-1	native_frame/images.rs	dump_facts	propagation	=self.surfaces.get(&base)?
+1	native_frame/images.rs	dump_facts	propagation	=self.active.surfaces.get(&base)?
 1	native_frame/images.rs	fill_clear_value	propagation	()).ok_or(name::FILL_FORMAT)?
 1	native_frame/images.rs	fill_clear_value	propagation	(format).ok_or(name::FILL_VALUE_UNPROVEN)?
 1	native_frame/images.rs	fill_clear_value	return	Err(name::FILL_CLEAR_INEXACT)
@@ -3515,8 +3515,8 @@
 1	native_frame/images.rs	texture_used	propagation	io.arena,tsharp,write,uses)?
 1	native_frame/images.rs	texture_used	propagation	write,uses,checked.as_ref())?
 1	native_frame/images.rs	texture_used	return	Err(why)
-1	native_frame/images.rs	unproven_contents	propagation	=self.surfaces.get(&image)?
-1	native_frame/images.rs	unproven_contents_why	propagation	=self.surfaces.get(&image)?
+1	native_frame/images.rs	unproven_contents	propagation	=self.active.surfaces.get(&image)?
+1	native_frame/images.rs	unproven_contents_why	propagation	=self.active.surfaces.get(&image)?
 1	native_frame/images/alias.rs	cell_span	propagation	(layer).checked_mul(slice)?)?
 1	native_frame/images/alias.rs	cell_span	propagation	::from(layer).checked_mul(slice)?
 1	native_frame/images/alias.rs	cell_span	propagation	=(self.range?,self.slice?
@@ -3526,10 +3526,10 @@
 1	native_frame/images/alias.rs	cells_meeting	propagation	=(self.range?,self.slice?
 1	native_frame/images/alias.rs	cells_meeting	propagation	len),slice)=(self.range?
 1	native_frame/images/alias.rs	cells_meeting	propagation	self.cell_span(l,yasu32)?
-1	native_frame/images/alias.rs	marks_at_creation	propagation	=self.surfaces.get(&base)?
-1	native_frame/images/attachment.rs	holes	hole	Hole{name:n.to_owned(),addr:surface.base,at:images.ledger.last_color_store((base,0,layer)).and_then(super::ColorStore::at),area:Some(Area{surface:surface.base,x:rect.0,y:rect.1,w:rect.2-rect.0,h:rect.3-rect.1}),detail:Some(layer),span:Some(super::Span{base,lo:0,hi:0,first:layer,count:1}),}
+1	native_frame/images/alias.rs	marks_at_creation	propagation	=self.active.surfaces.get(&base)?
+1	native_frame/images/attachment.rs	holes	hole	Hole{name:n.to_owned(),addr:surface.base,at:images.contents.ledger.last_color_store((base,0,layer)).and_then(crate::gpu::native_frame::images::ColorStore::at),area:Some(Area{surface:surface.base,x:rect.0,y:rect.1,w:rect.2-rect.0,h:rect.3-rect.1}),detail:Some(layer),span:Some(crate::gpu::native_frame::images::Span{base,lo:0,hi:0,first:layer,count:1}),}
 1	native_frame/images/attachment.rs	holes	hole	new(hole::IMAGE_CONTENTS_UNPROVEN,surface.base)
-1	native_frame/images/attachment.rs	unproven_view	propagation	=self.surfaces.get(&image)?
+1	native_frame/images/attachment.rs	unproven_view	propagation	=self.active.surfaces.get(&image)?
 1	native_frame/images/colorproof.rs	<module>	name	TARGET_BASE_UNPROVEN_COLOUR="target_base_unproven:colour"
 1	native_frame/images/colorproof.rs	<module>	name	TARGET_BASE_UNPROVEN_DCC="target_base_unproven:dcc"
 1	native_frame/images/colorproof.rs	decide	optional	Some(name)
@@ -3575,8 +3575,8 @@
 1	native_frame/images/create.rs	make_image	return	Err(failure_name(CreateStage::Memory))
 1	native_frame/images/create.rs	name_deferred_holes	hole	Hole{name:n,addr:image,at:None,area:Some(Area{surface:image,x:0,y:0,w,h}),detail:None,span:None}
 1	native_frame/images/create.rs	name_deferred_holes	hole	hole(Hole{name:n,addr:image,at:None,area:Some(Area{surface:image,x:0,y:0,w,h}),detail:None,span:None})
-1	native_frame/images/create.rs	take_deferred_holes	propagation	=self.surfaces.get(&image)?
-1	native_frame/images/create.rs	take_deferred_holes	propagation	=self.surfaces.get_mut(&image)?
+1	native_frame/images/create.rs	take_deferred_holes	propagation	=self.active.surfaces.get(&image)?
+1	native_frame/images/create.rs	take_deferred_holes	propagation	=self.active.surfaces.get_mut(&image)?
 1	native_frame/images/createinfo.rs	decide	propagation	.format).ok_or(name::IMAGE_FORMAT_USAGE)?
 1	native_frame/images/createinfo.rs	decide	return	Err(name::IMAGE_CUBE_UNSUPPORTED)
 1	native_frame/images/createinfo.rs	decide	return	ok_or(name::IMAGE_FORMAT_USAGE)
@@ -3703,7 +3703,7 @@
 1	native_frame/images/depth_layout.rs	preflight_texture_planes	propagation	).ok_or(which.layout_error())?
 1	native_frame/images/depth_layout.rs	preflight_texture_planes	propagation	.check_texture_plane(which,&s,write)?
 1	native_frame/images/depth_layout.rs	preflight_texture_planes	propagation	e.native_only_depth_read(&s,write))?
-1	native_frame/images/depth_layout.rs	preflight_texture_planes	propagation	words,self.lax_unread,uses,write)?
+1	native_frame/images/depth_layout.rs	preflight_texture_planes	propagation	words,self.texture_decode.lax_unread,uses,write)?
 1	native_frame/images/depth_layout.rs	preflight_texture_planes	return	Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE)
 1	native_frame/images/depth_layout.rs	preflight_texture_planes	return	ok_or(which.layout_error())
 1	native_frame/images/depth_layout.rs	proof	propagation	p=self.layout.plane(which)?
@@ -3779,7 +3779,7 @@
 1	native_frame/images/guestsync.rs	early_readers_named	hole	Hole{name:name::IMAGE_GUEST_READ_BEFORE_REGISTERED.to_string(),addr:base,at:None,area:Some(Area{surface:base,x:0,y:0,w:e.width,h:e.height}),detail:Some(n.min(u32::MAXasusize)asu32),span:None}
 1	native_frame/images/guestsync.rs	early_readers_named	hole	hole(Hole{name:name::IMAGE_GUEST_READ_BEFORE_REGISTERED.to_string(),addr:base,at:None,area:Some(Area{surface:base,x:0,y:0,w:e.width,h:e.height}),detail:Some(n.min(u32::MAXasusize)asu32),span:None})
 1	native_frame/images/guestsync.rs	first_owed	propagation	,ss,layers)=geometry(e)?
-1	native_frame/images/guestsync.rs	first_owed	propagation	=self.surfaces.get(&base)?
+1	native_frame/images/guestsync.rs	first_owed	propagation	=self.active.surfaces.get(&base)?
 1	native_frame/images/guestsync.rs	geometry	propagation	let(lo,len)=e.range?
 1	native_frame/images/guestsync.rs	observe_guest_sync	optional	Some(name)
 1	native_frame/images/guestsync.rs	sync_to_arena_of	propagation	!("native images: guest sync staging {staged} bytes: {e}");name::IMAGE_UPLOAD})?
@@ -3799,13 +3799,13 @@
 1	native_frame/images/guestsync.rs	uncovered_hole	propagation	;}from=b.checked_add(1)?
 1	native_frame/images/guestsync.rs	uncovered_name	optional	Some("target_dcc"|"target_htile")
 1	native_frame/images/ledger.rs	create_reshaped	return	Err(why)
-1	native_frame/images/ledger.rs	facts	propagation	=self.surfaces.get(&base)?
+1	native_frame/images/ledger.rs	facts	propagation	=self.active.surfaces.get(&base)?
 1	native_frame/images/ledger.rs	observe_image_reads	optional	Some(name)
 1	native_frame/images/ledger.rs	reshape	propagation	i)).ok_or(name::SURFACE_ALIAS)?
 2	native_frame/images/ledger.rs	reshape	return	Err(name::SURFACE_ALIAS)
 1	native_frame/images/ledger.rs	reshape	return	Err(reshape_refusal(&held.family,&ask.family,self.transfer_caps()))
 1	native_frame/images/ledger.rs	reshape	return	ok_or(name::SURFACE_ALIAS)
-1	native_frame/images/ledger.rs	reshape_facts	propagation	=self.surfaces.get(&base)?
+1	native_frame/images/ledger.rs	reshape_facts	propagation	=self.active.surfaces.get(&base)?
 1	native_frame/images/ledger.rs	unproven_attachment	optional	Some("color_attachment_store_pending")
 1	native_frame/images/linearpitch.rs	<module>	name	BC_UNALIGNED="texture_linear_bc_pitch_unaligned"
 1	native_frame/images/linearpitch.rs	<module>	name	UNALIGNED="texture_linear_pitch_unaligned"
@@ -3922,13 +3922,13 @@
 1	native_frame/images/refill.rs	refill_texture_view	propagation	lax_unread,uses,write).ok()?
 1	native_frame/images/refill.rs	refill_view	propagation	,caps,&super::gpudetile::available)?
 1	native_frame/images/refill_overwrite.rs	note_texture_compression	return	Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE)
-1	native_frame/images/refill_overwrite.rs	refill_overwrite_extent	propagation	=self.surfaces.get(&base)?
+1	native_frame/images/refill_overwrite.rs	refill_overwrite_extent	propagation	=self.active.surfaces.get(&base)?
 1	native_frame/images/refill_slots.rs	refill_check_plane	propagation	){e.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?
 1	native_frame/images/refill_slots.rs	refill_check_plane	propagation	e=e.ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?
 1	native_frame/images/refill_slots.rs	refill_check_plane	propagation	image,v.levels,v.layers)?
 1	native_frame/images/refill_slots.rs	refill_check_plane	return	ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)
 1	native_frame/images/refill_slots.rs	refill_check_plane	return	ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)
-1	native_frame/images/refill_slots.rs	refill_for_views	propagation	(),&super::gpudetile::available)?
+1	native_frame/images/refill_slots.rs	refill_for_views	propagation	(),&crate::gpu::native_frame::images::gpudetile::available)?
 1	native_frame/images/refill_slots.rs	refill_for_views	propagation	self.refill_check_plane(io.arena,v)?
 1	native_frame/images/refill_slots.rs	refill_for_views	propagation	self.refill_run(io,base,plan)?
 1	native_frame/images/sheet.rs	<module>	name	USAGE="usage: dsport --native-replay <save dir> --frame <i> --textures [--out <dir>]"
@@ -3956,7 +3956,7 @@
 1	native_frame/images/sheet.rs	run	propagation	(|e|format!("Vulkan: {e}"))?
 1	native_frame/images/sheet.rs	run	propagation	(|e|format!("trace: {e}"))?
 1	native_frame/images/sheet.rs	run	propagation	))?;host.reset(frame)?
-2	native_frame/images/sheet.rs	run	propagation	).ok_or(super::name::IMAGE_GUEST_FORMAT)?
+2	native_frame/images/sheet.rs	run	propagation	).ok_or(crate::gpu::native_frame::images::name::IMAGE_GUEST_FORMAT)?
 1	native_frame/images/sheet.rs	run	propagation	::default(),Rec::new()?
 1	native_frame/images/sheet.rs	run	propagation	;letseeds=save.regs(frame)?
 1	native_frame/images/sheet.rs	run	propagation	;}}}}rec.flush()?
@@ -3967,7 +3967,7 @@
 1	native_frame/images/sheet.rs	run	propagation	region])};rec.flush()?
 1	native_frame/images/sheet.rs	run	return	Err(format!("frame {frame} is not in this save ({} frames)",save.meta.frames))
 1	native_frame/images/sheet.rs	run	return	ok_or("a surface is gone")
-2	native_frame/images/sheet.rs	run	return	ok_or(super::name::IMAGE_GUEST_FORMAT)
+2	native_frame/images/sheet.rs	run	return	ok_or(crate::gpu::native_frame::images::name::IMAGE_GUEST_FORMAT)
 1	native_frame/images/sheet.rs	run_args	propagation	(&save,frame.ok_or(USAGE)?
 1	native_frame/images/sheet.rs	run_args	propagation	.ok()).ok_or(USAGE)?
 1	native_frame/images/sheet.rs	run_args	propagation	it.next().ok_or(USAGE)?
@@ -4086,7 +4086,7 @@
 1	native_frame/images/standin.rs	copy_for_target_read	return	Err("image_unresolved")
 1	native_frame/images/standin.rs	copy_for_target_read	return	Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT)
 1	native_frame/images/standin.rs	pre_draw_copy	propagation	.side_image(io,&s,true)?
-1	native_frame/images/standin.rs	pre_draw_copy	propagation	tsharp,self.lax_unread,uses,false)?
+1	native_frame/images/standin.rs	pre_draw_copy	propagation	tsharp,self.texture_decode.lax_unread,uses,false)?
 1	native_frame/images/standin.rs	pre_draw_copy	return	Err(PLANE_COPY_UNAVAILABLE)
 1	native_frame/images/standin.rs	pre_draw_copy	return	Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT)
 1	native_frame/images/standin.rs	preflight_side_plane	propagation	),(0,s.layers))?
@@ -4257,7 +4257,7 @@
 1	native_frame/images/tsharp.rs	texture_surface_of	propagation	self.spec_face(tsharp,uses,write)?
 1	native_frame/images/tsharp.rs	texture_surface_of	propagation	self.srgb_remake(io,t.base)?
 1	native_frame/images/tsharp.rs	texture_surface_of	propagation	self.view(t.base,key)?
-1	native_frame/images/tsharp.rs	texture_surface_of	propagation	unproven);self.store_only_maker=false;made?
+1	native_frame/images/tsharp.rs	texture_surface_of	propagation	unproven);self.active.store_only_maker=false;made?
 1	native_frame/images/tsharp.rs	texture_surface_of	propagation	{family,stencil,plane_of_held,write})?
 1	native_frame/images/tsharp.rs	texture_surface_of	propagation	{self.depth_plane_to_colour(io,&s)?
 1	native_frame/images/tsharp.rs	texture_surface_of	return	Err(name::IMAGE_PLANE_BUFFER_WRITE)

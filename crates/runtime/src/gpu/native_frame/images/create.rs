@@ -1,6 +1,24 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
 
+#[path = "createinfo.rs"]
+pub(super) mod createinfo;
+#[path = "memplace.rs"]
+pub(super) mod memplace;
+
+#[derive(Default)]
+pub(super) struct ActiveImages {
+    /// The image being made is made by a store-only view (a view that reads nothing): the holes of its old bytes are not holes of
+    /// the storing command, only of a later read of what the store did not write (`defer_start_holes`).
+    pub(super) store_only_maker: bool,
+    pub(super) surfaces: HashMap<u64, Entry>,
+    /// Where the images' device memory is (`memplace`): blocks with free lists, dedicated allocations where the device asks. The
+    /// one placer of the process, shared with the worker's and the picture's images (the allocation count is the device's).
+    pub(super) placer: SharedPlacer,
+    /// What the device allows of a cube-compatible 2D image by (format, usage): (largest side, array layers, mip levels), or none.
+    pub(super) cube_limits: HashMap<(i32, u32), Option<(u32, u32, u32)>>,
+}
+
 fn initial_region(p: &Plan, image: vk::Image, aspect: vk::ImageAspectFlags) -> super::super::issue::allwhy::ImageRegion {
     super::super::issue::allwhy::ImageRegion { base: p.base, image, aspect: aspect.as_raw(), levels: (0, p.levels),
         layers: (p.skip_layers, p.layers.saturating_sub(p.skip_layers)), rect: None, samples: None }
@@ -14,7 +32,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let c = ctx();
         let mut families = vec![c.queue_family];
         families.extend(c.compute.as_ref().map(|k| k.family));
-        let sharing = super::imagelife::sharing_families(self.live_retire, &families);
+        let sharing = super::imagelife::sharing_families(self.retirement.live_retire, &families);
         super::imagelife::note_made(&sharing);
         sharing
     }
@@ -41,10 +59,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let ci = if srgb_pair.is_some() { ci.push_next(&mut format_list) } else { ci };
         let image = unsafe { c.device.create_image(&ci, None).map_err(vk_lost("vkCreateImage")) }.map_err(|e| {
             crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", spec.format, spec.extent.width, spec.extent.height, spec.mip_levels, spec.array_layers);
-            failure(&mut self.ledger.diagnostics, CreateStage::Image, vk::Image::null());
+            failure(&mut self.contents.ledger.diagnostics, CreateStage::Image, vk::Image::null());
             failure_name(CreateStage::Image)
         })?;
-        match self.placer.bind_on_with(c, image, |stage| failure(&mut self.ledger.diagnostics, stage, image)) {
+        match self.active.placer.bind_on_with(c, image, |stage| failure(&mut self.contents.ledger.diagnostics, stage, image)) {
             Ok(m) => Ok((image, m)),
             Err(e) => {
                 crate::warn!("native images: image memory: {e}");
@@ -66,12 +84,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.surf_insert(p.base, entry);
         if cleared {
             // Grow's old layers are initialized by its copy, outside this creation.
-            self.ledger.record_levels(p.base, 0, p.levels.saturating_sub(1), (p.skip_layers, p.layers - p.skip_layers));
+            self.contents.ledger.record_levels(p.base, 0, p.levels.saturating_sub(1), (p.skip_layers, p.layers - p.skip_layers));
         }
         let recording = io.rec.recording();
         for (level, layer) in uploaded {
-            self.ledger.initialize_cell((p.base, level, layer));
-            self.ledger.color_producer(p.base, (level, level), (layer, 1), ColorStore::Transfer { recording });
+            self.contents.ledger.initialize_cell((p.base, level, layer));
+            self.contents.ledger.color_producer(p.base, (level, level), (layer, 1), ColorStore::Transfer { recording });
         }
         self.link_overlaps(p.base);
         Ok(())
@@ -109,7 +127,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         let start_hole = if saved_depth.is_some() { None } else { p.start_hole };
         let c = ctx();
-        let store_only = std::mem::take(&mut self.store_only_maker);
+        let store_only = std::mem::take(&mut self.active.store_only_maker);
         let aspect = format_table::aspects(p.format).ok_or(name::IMAGE_FORMAT_USAGE)?;
         let depth = aspect != vk::ImageAspectFlags::COLOR;
         let caps = if depth { self.transfer_caps() } else { TransferCaps::default() };
@@ -121,7 +139,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // VUID-VkImageCreateInfo-samples-02257: samples above one need `TYPE_2D`, one level, no `CUBE_COMPATIBLE`).
         let ms = if p.samples > 1 {
             let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, p.format) }.optimal_tiling_features;
-            self.ledger.diagnostics.record(|out| { out.format_features.insert(p.format.as_raw(), features); });
+            self.contents.ledger.diagnostics.record(|out| { out.format_features.insert(p.format.as_raw(), features); });
             let attach = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(p.format);
             let uint = format_table::color(p.format).filter(|f| !f.compressed()).and_then(|f| msaaimg::uint_format(f.block.bytes)).is_some();
             Some(msaaimg::shape(p.samples, depth, p.locations, attach, c.storage_image_multisample, uint, |u, f| msaaimg::sample_counts(p.format, u, f))?)
@@ -147,7 +165,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // sampled usage every image asks for.
         {
             let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, p.format) }.optimal_tiling_features;
-            self.ledger.diagnostics.record(|out| { out.format_features.insert(p.format.as_raw(), features); });
+            self.contents.ledger.diagnostics.record(|out| { out.format_features.insert(p.format.as_raw(), features); });
             if let Some(refusal) = crate::gpu::offer::Offer::image_usage_refusal(spec.usage, features) {
                 crate::warn!("native images: {:?} lacks a feature of the usage {:?}", p.format, spec.usage);
                 debug_assert_eq!(refusal, name::IMAGE_FORMAT_USAGE);
@@ -157,7 +175,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // An image of a format with an sRGB twin is made viewable as the twin only when the guest image has been read through a force-degamma
         // sampler (`srgb_family`, `srgbpair.rs`); every other image is made plain, as it always was. A depth image, a multisampled one and a
         // sparse one (made below without a format list) have no twin.
-        let srgb_pair = if depth || ms.is_some() || !self.srgb_family.contains(&p.base) { None } else { self.srgb_pair_for(p.format, spec.usage, cube_ok, p.volume, (p.width, p.height, p.layers, p.levels)) };
+        let srgb_pair = if depth || ms.is_some() || !self.srgb_views.srgb_family.contains(&p.base) { None } else { self.srgb_pair_for(p.format, spec.usage, cube_ok, p.volume, (p.width, p.height, p.layers, p.levels)) };
         // The live engine runs its compute queues on a family of their own where the device has one: an image used by queues of more than one
         // family is `CONCURRENT` over exactly those families (`imagelife::sharing_families`); the replay's one queue keeps `EXCLUSIVE`.
         let sharing = self.sharing_for_new_image();
@@ -200,7 +218,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         if depth && p.samples > 1 {
             let range = issue::barrier::Subresources { mip: 0, levels: p.levels, layer: 0, layers: p.layers };
-            let pattern = self.depth_pattern.map(|(pattern, _)| pattern);
+            let pattern = self.depth_bindings.depth_pattern.map(|(pattern, _)| pattern);
             io.rec.depth_image_created(image, range, p.locations, pattern);
         }
         // The extent of a layout that refused only as `detile_slice_xor_unmodeled`: enough to say whether one byte fills
@@ -238,7 +256,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         Some(m) => self.sparse_discard(m),
                         None => {
                             unsafe { c.device.destroy_image(image, None) };
-                            self.placer.release_on(c, image);
+                            self.active.placer.release_on(c, image);
                         }
                     }
                     return Err(why);
@@ -273,7 +291,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         unsafe {
                             c.device.destroy_image(image, None);
                         }
-                        self.placer.release_on(c, image);
+                        self.active.placer.release_on(c, image);
                     }
                 }
                 return Err(e);
@@ -313,7 +331,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let (now, held) = defer_start_holes(names, store_only, layout_name);
                 deferred = held;
                 if read_before_write {
-                    self.ledger.named.insert(p.base);
+                    self.contents.ledger.named.insert(p.base);
                 }
                 for n in now {
                     io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }), detail: None, span: None });
@@ -354,7 +372,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 filled,
                 metadata: start_hole.is_some(),
                 dcc: start_hole.is_some(),
-                touched: self.frame_no,
+                touched: self.contents.frame_no,
                 native_made: false,
                 cube_ok,
                 device_value,
@@ -404,7 +422,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     Some(m) => self.sparse_discard(m),
                     None => {
                         unsafe { c.device.destroy_image(image, None) };
-                        self.placer.release_on(c, image);
+                        self.active.placer.release_on(c, image);
                     }
                 }
                 return Err(why);
@@ -427,7 +445,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if carry_dirty {
             uploaded_cells.clear();
         }
-        self.ledger.diagnostics.record(|out| {
+        self.contents.ledger.diagnostics.record(|out| {
             out.note_initial_contents(image, &entry.deferred);
             if name_holes && let sparse::dense::Route::Dense(why) = route {
                 out.image_finding(ImageStage::ResidencyRoute, Some(initial_region(p, image, aspect)), ImageResult::Fallback(why));
@@ -451,12 +469,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The deferred holes `name_deferred_holes` names (taken: each is named once) and the image's size, or None when the read
     /// reaches only what the ledger proves or the image has none.
     pub(super) fn take_deferred_holes(&mut self, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(Vec<String>, u32, u32)> {
-        let e = self.surfaces.get(&image)?;
+        let e = self.active.surfaces.get(&image)?;
         if e.deferred.is_empty() || self.unproven_view(image, key, lo, hi, layers).is_none() {
             return None;
         }
-        let e = self.surfaces.get_mut(&image)?;
-        self.ledger.diagnostics.record(|out| {
+        let e = self.active.surfaces.get_mut(&image)?;
+        self.contents.ledger.diagnostics.record(|out| {
             let region = super::super::issue::allwhy::ImageRegion { base: key, image: e.image, aspect: e.aspect.as_raw(),
                 levels: (lo, hi.saturating_sub(lo).saturating_add(1)), layers, rect: None, samples: None };
             out.use_initial_contents(region, &e.deferred);
@@ -656,7 +674,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
             if self.census_on() {
-                self.saved_layout_from_consumer += u64::from(uploaded.is_some() && !regions.is_empty() && saved_depth.is_some_and(|p| p.from_consumer))
+                self.frame_census.saved_layout_from_consumer += u64::from(uploaded.is_some() && !regions.is_empty() && saved_depth.is_some_and(|p| p.from_consumer))
                     + u64::from(!stencil_regions.is_empty() && stencil.is_some_and(|p| p.from_consumer));
             }
         }
@@ -812,7 +830,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Cost: one pass over the surfaces, and for each that meets the range one walk of the arena's stamped writes inside the overlap,
     /// once per image made over written memory.
     pub(super) fn two_homes(&self, arena: &dyn Arena, base: u64, lo: u64, hi: u64) -> bool {
-        two_homes_among(self.surfaces.iter().filter_map(|(b, e)| e.range.map(|r| (*b, r))), &self.ledger.recorded, &self.ledger.latest, &|a, b, stamp| arena.gpu_written_newer(GuestRange { base: a, len: b - a }, stamp), base, lo, hi)
+        two_homes_among(self.active.surfaces.iter().filter_map(|(b, e)| e.range.map(|r| (*b, r))), &self.contents.ledger.recorded, &self.contents.ledger.latest, &|a, b, stamp| arena.gpu_written_newer(GuestRange { base: a, len: b - a }, stamp), base, lo, hi)
     }
 
     /// The layers of an image over memory the GPU wrote as a buffer that `done` lacks, put in the image's order on the device: one
@@ -879,7 +897,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn observe_create_request(&self, req: &Request, samples: u32, locations: bool, work: super::super::issue::allwhy::ImageWork,
         evidence: &mut super::super::issue::allwhy::Evidence) {
         let extent_fits = |cube| crate::gpu::offer::current().map(|offer| req.extent_fits(offer, cube));
-        let Some(features) = self.ledger.diagnostics.state().and_then(|out| out.format_features.get(&req.format.as_raw())).copied() else {
+        let Some(features) = self.contents.ledger.diagnostics.state().and_then(|out| out.format_features.get(&req.format.as_raw())).copied() else {
             let plain = extent_fits(false);
             let cube = extent_fits(true);
             let extent = if req.cube { cube } else if samples > 1 || !createinfo::cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height) || plain == cube { plain } else { None };
@@ -908,7 +926,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut cube_limits = None;
         if ms.is_none() && createinfo::cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height) {
             let usage = createinfo::usage_by_features(features, req.format, req.volume);
-            let Some(limits) = self.cube_limits.get(&(req.format.as_raw(), usage.as_raw())).copied() else {
+            let Some(limits) = self.active.cube_limits.get(&(req.format.as_raw(), usage.as_raw())).copied() else {
                 evidence.image_pending(work, super::super::issue::allwhy::ImageCheck::CubeOffer);
                 let (plain, cube) = (extent_fits(false), extent_fits(true));
                 let known = if req.cube || plain == cube { cube } else { None };

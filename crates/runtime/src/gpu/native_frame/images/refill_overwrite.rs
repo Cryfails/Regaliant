@@ -28,8 +28,8 @@
 //! flag they are refused by `image_guest_bytes_compressed` unless P1 drops them (rule P2: bytes of a compressed surface are never taken for its
 //! texels without a proof that its keys are plain, and none is made here).
 
-use super::refill::TextureUse;
-use super::*;
+use super::TextureUse;
+use crate::gpu::native_frame::images::*;
 
 /// The layers of `rects` (layer, rectangle in texels of one level of `extent`) that cover their whole level, in order of layer.
 pub fn covered_layers(extent: (u32, u32), rects: &[(u32, CoverRect)]) -> Vec<u32> {
@@ -51,15 +51,15 @@ pub fn covered_layers(extent: (u32, u32), rects: &[(u32, CoverRect)]) -> Vec<u32
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// The level extent of the cells of the image at `base` a dispatch can overwrite whole: None for a volume, a depth or stencil image or a level the
     /// image does not have (their cells are served or refused as before).
-    pub(super) fn refill_overwrite_extent(&self, base: u64, level: u32) -> Option<(u32, u32)> {
-        let e = self.surfaces.get(&base)?;
+    pub(in crate::gpu::native_frame::images) fn refill_overwrite_extent(&self, base: u64, level: u32) -> Option<(u32, u32)> {
+        let e = self.active.surfaces.get(&base)?;
         (!e.volume && !vkformat::is_depth_stencil(e.format) && level < e.levels).then(|| ((e.width >> level).max(1), (e.height >> level).max(1)))
     }
 
     /// See [`ImageStore::refill_overwrite`].
-    pub(super) fn refill_overwrite(&mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
-        self.refill.armed.clear();
-        if self.refill.is_idle() {
+    pub(in crate::gpu::native_frame::images) fn refill_overwrite(&mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
+        self.refills.refill.armed.clear();
+        if self.refills.refill.is_idle() {
             return;
         }
         let Some(TextureUse::Cells(base, (lo, hi), layers)) = self.refill_texture_view(tsharp, true, ImageUses::default()) else { return };
@@ -69,12 +69,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let Some(extent) = self.refill_overwrite_extent(base, lo) else { return };
         let (first, count) = (layers.0, layers.1.max(1));
         let cells: Vec<(u64, u32, u32)> = covered_layers(extent, &rects()).into_iter().filter(|&y| y >= first && y - first < count).map(|y| (base, lo, y)).collect();
-        self.refill.armed = cells;
+        self.refills.refill.armed = cells;
     }
 
     /// See [`ImageStore::refill_overwritten`].
-    pub(super) fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
-        if self.refill.stale.is_empty() || !self.refill.stale.contains_key(&base) {
+    pub(in crate::gpu::native_frame::images) fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
+        if self.refills.refill.stale.is_empty() || !self.refills.refill.stale.contains_key(&base) {
             return;
         }
         let Some(extent) = self.refill_overwrite_extent(base, level) else { return };
@@ -85,11 +85,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// A use of the surface at `base` with its compression on (or not: a flag already set stays) is noted for the surface's life
     /// (`Entry::dcc`). Cost: one lookup per image bind.
-    pub(super) fn note_compression(&mut self, base: u64, on: bool) {
+    pub(in crate::gpu::native_frame::images) fn note_compression(&mut self, base: u64, on: bool) {
         if !on {
             return;
         }
-        if let Some(e) = self.surfaces.get_mut(&base) {
+        if let Some(e) = self.active.surfaces.get_mut(&base) {
             e.dcc = true;
         }
     }
@@ -97,12 +97,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Validate a stencil-plane T# and note compression of other held textures before their first refill check.
     /// Mesa gfx10-rsrc.json, SQ_IMG_RSRC_WORD6_gfx103, names bit 21 "COMPRESSION_EN". The target bind already tracks which
     /// aspects HTILE carries. A stencil descriptor cannot set the colour or depth entry's compression flag.
-    pub(super) fn note_texture_compression(&mut self, tsharp: &[u32; 8]) -> Result<(), &'static str> {
+    pub(in crate::gpu::native_frame::images) fn note_texture_compression(&mut self, tsharp: &[u32; 8]) -> Result<(), &'static str> {
         if tsharp[6] & DCC_ENABLE == 0 {
             return Ok(());
         }
         let base = Tsharp::decode(tsharp).base;
-        if let Some(e) = self.stencil_of.get(&base).and_then(|depth| self.surfaces.get(depth)) {
+        if let Some(e) = self.depth_bindings.stencil_of.get(&base).and_then(|depth| self.active.surfaces.get(depth)) {
             return if e.stencil_tiled { Ok(()) } else { Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE) };
         }
         self.note_compression(base, true);

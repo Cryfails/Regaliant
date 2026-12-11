@@ -32,6 +32,7 @@ mod late;
 mod devsparse;
 mod msaasparse;
 mod joinall;
+pub(super) mod store_defaults;
 
 /// A 2D RGBA8 UNORM T#, 64x32, one mip, 64 KiB S swizzle (9), identity selectors (4 5 6 7).
 fn good() -> [u32; 8] {
@@ -591,15 +592,15 @@ fn bytes_a_skipped_command_wrote_after_a_recorded_write_are_not_the_arenas() {
     let mut s = NativeImages::new();
     let r = GuestRange { base: 0x1000, len: 0x100 };
     ImageStore::skipped_wrote(&mut s, r, true, &[(0x1000, 0x1100)]);
-    assert!(s.voided.covers(0x1000, 0x1100), "the recorded bytes the skipped command overwrote");
+    assert!(s.refills.voided.covers(0x1000, 0x1100), "the recorded bytes the skipped command overwrote");
     // A recorded write after it makes its own bytes.
     ImageStore::memory_written(&mut s, GuestRange { base: 0x1040, len: 0x10 });
-    assert!(!s.voided.covers(0x1000, 0x1100));
-    assert!(s.voided.covers(0x1000, 0x1040) && s.voided.covers(0x1050, 0x1100));
+    assert!(!s.refills.voided.covers(0x1000, 0x1100));
+    assert!(s.refills.voided.covers(0x1000, 0x1040) && s.refills.voided.covers(0x1050, 0x1100));
     // A skipped write over memory no recorded command wrote voids nothing.
     let mut t = NativeImages::new();
     ImageStore::skipped_wrote(&mut t, r, false, &[]);
-    assert!(!t.voided.overlaps(0x1000, 0x1100));
+    assert!(!t.refills.voided.overlaps(0x1000, 0x1100));
 }
 
 /// A run whose bytes the GPU wrote: the arena refuses to read them, and holds them at a device place.

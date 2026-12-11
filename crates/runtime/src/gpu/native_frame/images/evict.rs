@@ -51,6 +51,26 @@ use super::*;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 
+#[derive(Default)]
+pub(super) struct Retirement {
+    /// Surfaces a later frame replaced: kept until the store goes (the recorder still knows their handles' layouts).
+    pub(super) graveyard: Vec<Entry>,
+    /// A live engine's retired surfaces (`bury`), each with when it was retired (a `Flight` tick, else the reap count) and whether a wait
+    /// for an in-flight call was counted for it; freed by `reap_retired`.
+    pub(super) doomed: Vec<(Entry, u64, bool)>,
+    /// A live engine's in-flight calls (`ImageStore::set_live_flight`): a retired image waits for every call that began before it.
+    pub(super) flight: Option<Arc<crate::gpu::native_frame::lockstat::Flight>>,
+    /// A live engine's images across queues (`ImageStore::set_live_life`): an image a reshape replaces is buried there (every later use of it
+    /// is refused by name, `surface_used_after_reshape`) and freed by the epoch rule.
+    pub(super) life: Option<Arc<crate::gpu::native_frame::imagelife::ImageLife>>,
+    /// Retired surfaces are freed (a live engine) instead of kept until the store goes.
+    pub(super) live_retire: bool,
+    /// How many times `reap_retired` has run (a live engine's flips).
+    pub(super) reaps: u64,
+    /// The memory budget rule's and the reaper's state (`images/evict.rs`).
+    pub(super) evict: State,
+}
+
 /// A heap is under pressure when its use (net of the room free inside the images' blocks and of what is already on its way back)
 /// is above this percent of its budget. Engine policy; the old core's `vram_high` is a hint, never read.
 pub(super) const IMG_HIGH_PCT: u64 = 85;
@@ -401,6 +421,15 @@ pub(super) struct State {
 }
 
 impl State {
+    #[cfg(test)]
+    pub(super) fn assert_cold(&self) {
+        let Self { uses, ready, reaper, pending, free_override, kept } = self;
+        assert_eq!((uses.capacity(), ready.capacity(), Arc::strong_count(pending)), (0, 0, 1));
+        assert!(reaper.is_none() && free_override.is_none() && kept.is_empty());
+        assert_eq!(pending.dedicated.load(Ordering::Relaxed), 0);
+        assert!(pending.bytes.iter().all(|count| count.load(Ordering::Relaxed) == 0));
+    }
+
     /// Whether the store must wait for the device and stop the reaper before it goes.
     pub(super) fn busy(&self) -> bool {
         self.reaper.is_some() || !self.ready.is_empty()
@@ -463,9 +492,9 @@ fn device_free(placer: SharedPlacer) -> FreeFn {
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// A texture was handed out (`texture_used`): it is the most recently used. A live store only.
     pub(super) fn stamp_use(&mut self, base: u64) {
-        if self.live_retire {
-            let tick = self.flight.as_ref().map_or(0, |f| f.now());
-            self.evict.uses.insert(base, Used { flip: self.reaps, tick });
+        if self.retirement.live_retire {
+            let tick = self.retirement.flight.as_ref().map_or(0, |f| f.now());
+            self.retirement.evict.uses.insert(base, Used { flip: self.retirement.reaps, tick });
         }
     }
 
@@ -482,18 +511,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut pass = Pass::default();
         self.sparse_reap_discards();
         let batch = self.reap_retired(gate);
-        if !self.live_retire {
+        if !self.retirement.live_retire {
             debug_assert!(batch.is_empty());
             return pass;
         }
         // One look at the placer: what it holds, and what the images retired or just freed take of it.
         let nb = batch.len();
-        let images: Vec<vk::Image> = batch.iter().map(|e| e.image).chain(self.doomed.iter().map(|d| d.0.image)).collect();
-        let sv = self.placer.survey(&images);
+        let images: Vec<vk::Image> = batch.iter().map(|e| e.image).chain(self.retirement.doomed.iter().map(|d| d.0.image)).collect();
+        let sv = self.active.placer.survey(&images);
         for (e, info) in batch.into_iter().zip(sv.images.iter()) {
             // A sparse image's pages go back to the pool: the retire gate has passed, no submission uses the image any more.
             self.sparse_release_of(e.image, e.sparse);
-            self.evict.ready.push(Dead::of(e, *info));
+            self.retirement.evict.ready.push(Dead::of(e, *info));
         }
         let heap_of = |ty: u32| (report.heap_of(ty) as usize).min(SLOTS);
         let (mut held, mut room, mut coming) = (0u32, [0u64; SLOTS], [0u64; SLOTS]);
@@ -507,21 +536,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 room[heap_of(ty)] += free;
             }
         }
-        let mut coming_ded = self.evict.pending.dedicated.load(Ordering::Relaxed);
+        let mut coming_ded = self.retirement.evict.pending.dedicated.load(Ordering::Relaxed);
         for info in sv.images[nb..].iter().flatten() {
             if heap_of(info.ty) < SLOTS {
                 coming[heap_of(info.ty)] += info.size;
             }
             coming_ded += u32::from(info.dedicated);
         }
-        for d in &self.evict.ready {
+        for d in &self.retirement.evict.ready {
             if heap_of(d.ty) < SLOTS {
                 coming[heap_of(d.ty)] += d.bytes;
             }
             coming_ded += u32::from(d.dedicated);
         }
         for ty in 0..SLOTS as u32 {
-            let b = self.evict.pending.bytes[ty as usize].load(Ordering::Relaxed);
+            let b = self.retirement.evict.pending.bytes[ty as usize].load(Ordering::Relaxed);
             if b > 0 && heap_of(ty) < SLOTS {
                 coming[heap_of(ty)] += b;
             }
@@ -543,9 +572,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 EVICT_NOTHING_COLD.fetch_add(1, Ordering::Relaxed);
             }
         }
-        if self.evict.uses.len() > self.surfaces.len() + 64 {
-            let surfaces = &self.surfaces;
-            self.evict.uses.retain(|b, _| surfaces.contains_key(b));
+        if self.retirement.evict.uses.len() > self.active.surfaces.len() + 64 {
+            let surfaces = &self.active.surfaces;
+            self.retirement.evict.uses.retain(|b, _| surfaces.contains_key(b));
         }
         pass
     }
@@ -557,14 +586,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // it goes after the ready ones. Cost: nothing when no sparse image is retiring.
         let mut waiting: std::collections::HashSet<vk::Image> = std::collections::HashSet::new();
         if !self.sparse.retiring.is_empty() {
-            let images: Vec<vk::Image> = self.evict.ready.iter().map(|d| d.image).collect();
+            let images: Vec<vk::Image> = self.retirement.evict.ready.iter().map(|d| d.image).collect();
             waiting = images.into_iter().filter(|i| self.sparse_unbind_pending(*i)).collect();
             if !waiting.is_empty() {
-                self.evict.ready.sort_by_key(|d| waiting.contains(&d.image));
+                self.retirement.evict.ready.sort_by_key(|d| waiting.contains(&d.image));
             }
         }
         let (mut take, mut bytes) = (0, 0u64);
-        for d in &self.evict.ready {
+        for d in &self.retirement.evict.ready {
             if waiting.contains(&d.image) {
                 break;
             }
@@ -577,17 +606,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if take == 0 && !idle_due {
             return 0;
         }
-        let dead: Vec<Dead> = self.evict.ready.drain(..take).collect();
-        self.evict.pending.add(&dead);
+        let dead: Vec<Dead> = self.retirement.evict.ready.drain(..take).collect();
+        self.retirement.evict.pending.add(&dead);
         *sent_idle = Some(idle);
         self.send(Job { dead, idle });
         take
     }
 
     fn send(&mut self, job: Job) {
-        if self.evict.reaper.is_none() {
-            let free = self.evict.free_override.take().unwrap_or_else(|| device_free(self.placer.clone()));
-            let pending = self.evict.pending.clone();
+        if self.retirement.evict.reaper.is_none() {
+            let free = self.retirement.evict.free_override.take().unwrap_or_else(|| device_free(self.active.placer.clone()));
+            let pending = self.retirement.evict.pending.clone();
             let (tx, rx) = mpsc::channel::<Job>();
             let spawned = std::thread::Builder::new().name("img-reaper".into()).spawn(move || {
                 let mut free = free;
@@ -600,12 +629,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             });
             // Where the thread cannot be made, the frees run in place (a slower flip, never a wrong one).
-            self.evict.reaper = Some(match spawned {
+            self.retirement.evict.reaper = Some(match spawned {
                 Ok(join) => Reaper::Thread { tx, join },
-                Err(_) => Reaper::Inline(device_free(self.placer.clone())),
+                Err(_) => Reaper::Inline(device_free(self.active.placer.clone())),
             });
         }
-        match self.evict.reaper.as_mut() {
+        match self.retirement.evict.reaper.as_mut() {
             Some(Reaper::Thread { tx, .. }) => {
                 let _ = tx.send(job);
             }
@@ -613,7 +642,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let gone: Vec<(u32, u64, bool)> = job.dead.iter().map(|d| (d.ty, d.bytes, d.dedicated)).collect();
                 let n = job.dead.len() as u64;
                 f(job.dead, job.idle);
-                self.evict.pending.sub(&gone);
+                self.retirement.evict.pending.sub(&gone);
                 REAPER_FREED.fetch_add(n, Ordering::Relaxed);
             }
             None => {}
@@ -623,25 +652,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Under pressure: picks the cold images to release and retires them (`retire`: their views leave the table, the image waits in
     /// `doomed` for the gate and then the reaper). The bases picked.
     fn evict_cold(&mut self, gate: &dyn super::issue::seam::RetireGate, report: &dyn Report, p: &Pressure) -> Vec<u64> {
-        let stencil_homes: BTreeSet<u64> = self.stencil_of.values().copied().collect();
+        let stencil_homes: BTreeSet<u64> = self.depth_bindings.stencil_of.values().copied().collect();
         let (mut kept, mut cands, mut images) = (BTreeMap::<&'static str, u64>::new(), Vec::new(), Vec::new());
-        let flight = self.flight.as_deref();
-        for (&base, e) in &self.surfaces {
+        let flight = self.retirement.flight.as_deref();
+        for (&base, e) in &self.active.surfaces {
             let f = Facts {
-                attempted: any_level(&self.ledger.attempted, base),
-                recorded: self.ledger.is_recorded(base),
-                refused: any_layer(&self.ledger.refused, base),
-                stencil_linked: self.stencil_of.contains_key(&base) || stencil_homes.contains(&base),
-                overlapped: self.overlap.get(&base).is_some_and(|v| !v.is_empty()),
-                parked: self.parked.get(&base).is_some_and(|v| !v.is_empty()),
-                stamp: self.evict.uses.get(&base).copied(),
+                attempted: any_level(&self.contents.ledger.attempted, base),
+                recorded: self.contents.ledger.is_recorded(base),
+                refused: any_layer(&self.contents.ledger.refused, base),
+                stencil_linked: self.depth_bindings.stencil_of.contains_key(&base) || stencil_homes.contains(&base),
+                overlapped: self.aliases.overlap.get(&base).is_some_and(|v| !v.is_empty()),
+                parked: self.contents.parked.get(&base).is_some_and(|v| !v.is_empty()),
+                stamp: self.retirement.evict.uses.get(&base).copied(),
             };
             if let Err(name) = evictable(e, &f) {
                 *kept.entry(name).or_default() += 1;
                 continue;
             }
             let used = f.stamp.expect("evictable names a missing stamp");
-            if !cold(used, self.reaps, flight) {
+            if !cold(used, self.retirement.reaps, flight) {
                 *kept.entry("evict_hot").or_default() += 1;
                 continue;
             }
@@ -652,7 +681,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             images.push(e.image);
             cands.push((base, used.flip));
         }
-        let placed = self.placer.placed_of(&images);
+        let placed = self.active.placer.placed_of(&images);
         let mut list = Vec::new();
         for ((base, flip), info) in cands.into_iter().zip(placed) {
             match info {
@@ -661,11 +690,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         for (name, n) in kept {
-            *self.evict.kept.entry(name).or_default() += n;
+            *self.retirement.evict.kept.entry(name).or_default() += n;
         }
         let picked = pick_cold(list, p);
         for &base in &picked {
-            self.evict.uses.remove(&base);
+            self.retirement.evict.uses.remove(&base);
             self.retire(base);
         }
         EVICTED.fetch_add(picked.len() as u64, Ordering::Relaxed);
@@ -674,21 +703,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The store goes: waits for the device, ends the reaper (it frees what it was handed first) and frees what was ready.
     pub(super) fn stop_reaper(&mut self) {
-        if !self.evict.busy() {
+        if !self.retirement.evict.busy() {
             return;
         }
         let c = ctx();
         c.wait_idle();
-        match self.evict.reaper.take() {
+        match self.retirement.evict.reaper.take() {
             Some(Reaper::Thread { tx, join }) => {
                 drop(tx);
                 let _ = join.join();
             }
             Some(Reaper::Inline(_)) | None => {}
         }
-        let dead: Vec<Dead> = self.evict.ready.drain(..).collect();
+        let dead: Vec<Dead> = self.retirement.evict.ready.drain(..).collect();
         if !dead.is_empty() {
-            free_batch(&self.placer, &mut super::memplace::CtxDevice(c), &dead, Idle::KeepOne, &mut |d| destroy_handles(c, d));
+            free_batch(&self.active.placer, &mut super::memplace::CtxDevice(c), &dead, Idle::KeepOne, &mut |d| destroy_handles(c, d));
         }
     }
 }

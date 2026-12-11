@@ -15,7 +15,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         read_base: u64,
     ) -> Option<ImageKey> {
         let base = self.canon(read_base);
-        let entry = self.surfaces.get(&base)?;
+        let entry = self.active.surfaces.get(&base)?;
         if !is_prt(arena, base, entry) {
             return None;
         }
@@ -63,14 +63,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         base: u64,
         image: u64,
     ) -> Option<(&Entry, Option<&super::super::Parked<D>>)> {
-        if let Some(entry) = self
+        if let Some(entry) = self.active
             .surfaces
             .get(&base)
             .filter(|e| e.image.as_raw() == image)
         {
             return Some((entry, None));
         }
-        let parked = self
+        let parked = self.contents
             .parked
             .get(&base)?
             .iter()
@@ -166,12 +166,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             .filter(|&mip| {
                 !stencil
                     && parked.is_none()
-                    && self.ledger.level_recorded(base, mip, (0, entry.layers))
+                    && self.contents.ledger.level_recorded(base, mip, (0, entry.layers))
             })
             .collect();
         let image_written = match parked {
             Some(p) => !p.rows.writers.is_empty(),
-            None => self.ledger.is_recorded(base),
+            None => self.contents.ledger.is_recorded(base),
         };
         Some(Facts {
             format: entry.format,

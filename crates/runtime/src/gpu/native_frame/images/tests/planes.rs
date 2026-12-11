@@ -89,13 +89,13 @@ fn a_fill_over_a_dcc_textures_metadata_comes_after_the_saved_image() {
     let s = texture_spec(&words).unwrap();
     let mut im = NativeImages::new();
     assert!(!im.dcc_meta_touched(&s), "no fill held");
-    im.meta.add(0x10ea_7000_00, 0x10ea_7100_00, 0);
+    im.refills.meta.add(0x10ea_7000_00, 0x10ea_7100_00, 0);
     assert!(!im.dcc_meta_touched(&s), "a fill elsewhere");
     // The whole extent (0x10ea7f8000 + 0x48000) and a part of it.
-    im.meta.add(0x10ea_7f80_00, 0x10ea_7f80_00 + 0x48000, 0);
+    im.refills.meta.add(0x10ea_7f80_00, 0x10ea_7f80_00 + 0x48000, 0);
     assert!(im.dcc_meta_touched(&s));
     let mut part = NativeImages::new();
-    part.meta.add(0x10ea_7f80_00 + 0x1000, 0x10ea_7f80_00 + 0x2000, 0);
+    part.refills.meta.add(0x10ea_7f80_00 + 0x1000, 0x10ea_7f80_00 + 0x2000, 0);
     assert!(part.dcc_meta_touched(&s), "a partial fill replaced part of the record too");
     // A T# without compression names no metadata.
     let mut plain = words;
@@ -121,17 +121,17 @@ fn dcc_texture_fill(format: u32, extra: u32, span: impl Fn(u64, u64) -> (u64, u6
     let s = texture_spec(&words).unwrap();
     let (lo, size) = texture_dcc_meta(&s).unwrap();
     let mut im = NativeImages::<ImageCensusOnly>::with_diagnostics();
-    im.counts.set_on(on_census);
+    im.recorders.counts.set_on(on_census);
     let (a, b) = span(lo, size);
-    im.meta.add(a, b, u32::from_ne_bytes([code; 4]));
+    im.refills.meta.add(a, b, u32::from_ne_bytes([code; 4]));
     let got = im.texture_dcc_clear(&s);
     if got.is_none() {
         // A second look at the same texture (a later draw of the frame) adds nothing to the count.
         im.texture_dcc_clear(&s);
     }
-    let held = !matches!(im.meta.find(lo, lo + size), metaclear::Found::None);
+    let held = !matches!(im.refills.meta.find(lo, lo + size), metaclear::Found::None);
     let partial = im.census_names().into_iter().find(|(n, _)| *n == name::TEXTURE_DCC_FILL_PARTIAL).map_or(0, |(_, c)| c);
-    ((got, held, im.fill_lines.clone()), partial)
+    ((got, held, im.frame_census.fill_lines.clone()), partial)
 }
 
 /// A DCC texture whose metadata a proven fill holds with the code 0x40, 0x80 or 0xC0 is cleared to the code's value in the T#'s own format and number
@@ -233,10 +233,10 @@ fn a_dcc_texture_with_a_reversed_swap_has_its_alpha_on_channel_zero() {
         let s = texture_spec(&words).unwrap();
         let (lo, size) = texture_dcc_meta(&s).unwrap();
         let mut im = NativeImages::<ImageCensusOnly>::with_diagnostics();
-        im.meta.add(lo, lo + size, u32::from_ne_bytes([code; 4]));
+        im.refills.meta.add(lo, lo + size, u32::from_ne_bytes([code; 4]));
         assert!(im.texture_dcc_clear(&s).is_some());
         let row = |n: &str| im.census_names().into_iter().find(|(m, _)| *m == n).unwrap().1;
-        (row(name::TEXTURE_DCC_CLEAR_VIEW_FORMAT), row(name::TEXTURE_DCC_CLEAR_REVERSED_SWAP), im.fill_lines.clone())
+        (row(name::TEXTURE_DCC_CLEAR_VIEW_FORMAT), row(name::TEXTURE_DCC_CLEAR_REVERSED_SWAP), im.frame_census.fill_lines.clone())
     };
     let (view, rev, lines) = count(0, 0x40);
     assert_eq!((view, rev), (1, 1));
@@ -339,9 +339,9 @@ fn a_partial_fill_of_a_dcc_textures_metadata_is_counted_and_stays_pending() {
     assert_eq!(partial, 0);
     // The count restarts with the frame.
     let mut im = NativeImages::<ImageCensusOnly>::with_diagnostics();
-    im.dcc_partial.insert(0x1000);
+    im.frame_census.dcc_partial.insert(0x1000);
     assert_eq!(im.census_names().into_iter().find(|(n, _)| *n == name::TEXTURE_DCC_FILL_PARTIAL).unwrap().1, 1);
-    im.dcc_partial.clear();
+    im.frame_census.dcc_partial.clear();
     assert_eq!(im.census_names().into_iter().find(|(n, _)| *n == name::TEXTURE_DCC_FILL_PARTIAL).unwrap().1, 0);
 }
 
@@ -589,7 +589,7 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
             }
         }
         assert!(refused.contains(&"detile_msaa_unmodeled"));
-        assert!(images.surfaces.is_empty());
+        assert!(images.active.surfaces.is_empty());
         assert!(rec.0.is_empty());
     }
 
@@ -668,7 +668,7 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
             let mut holes = HoleList::default();
             let mut images = NativeImages::new();
             assert_eq!(images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &regs), Err(why), "captured {captured:?}");
-            assert!(images.surfaces.is_empty());
+            assert!(images.active.surfaces.is_empty());
             assert!(rec.0.is_empty());
         }
     }
@@ -683,7 +683,7 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
             let mut holes = HoleList::default();
             let mut images = NativeImages::new();
             let surface = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &regs).unwrap();
-            assert!(!images.surfaces[&DEPTH_BASE].stencil_hole);
+            assert!(!images.active.surfaces[&DEPTH_BASE].stencil_hole);
             assert_eq!(rec.read(surface.image, surface.aspect, vk::ImageAspectFlags::STENCIL, 0, (SIDE, SIDE), (SIDE * SIDE) as usize), arena.records[1].0.data);
         }
     }
@@ -708,7 +708,7 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
             let mut holes = HoleList::default();
             let mut images = NativeImages::<ImageCensusOnly>::with_diagnostics();
             let surface = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &regs).unwrap();
-            assert!(!images.surfaces.contains_key(&unconsumed));
+            assert!(!images.active.surfaces.contains_key(&unconsumed));
             assert!(images.depth_start_holes(DEPTH_BASE, (0, 1), false).is_empty());
             assert!(images.depth_start_holes(DEPTH_BASE, (0, 1), true).is_empty());
             assert!(images.census_names().contains(&(name::SAVED_LAYOUT_FROM_CONSUMER, 2)));
@@ -736,13 +736,13 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
             let before = rec.events.len();
             assert_eq!(images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &moved), Err(name::TARGET_STENCIL_LAYOUT_CHANGED));
             assert_eq!(rec.events.len(), before);
-            images.ledger.cmd = 1;
+            images.contents.ledger.cmd = 1;
             let large = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &grow).unwrap();
             assert_ne!(small.image, large.image);
-            assert_eq!(images.surfaces[&DEPTH_BASE].stencil, Some((STENCIL_BASE, 2 * u64::from(SIDE * SIDE))));
+            assert_eq!(images.active.surfaces[&DEPTH_BASE].stencil, Some((STENCIL_BASE, 2 * u64::from(SIDE * SIDE))));
             let narrowed = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &first).unwrap();
             assert_eq!(narrowed.image, large.image);
-            assert_eq!(images.surfaces[&DEPTH_BASE].stencil, Some((STENCIL_BASE, 2 * u64::from(SIDE * SIDE))));
+            assert_eq!(images.active.surfaces[&DEPTH_BASE].stencil, Some((STENCIL_BASE, 2 * u64::from(SIDE * SIDE))));
             assert_eq!(rec.read(large.image, large.aspect, vk::ImageAspectFlags::STENCIL, 0, (SIDE, SIDE), (SIDE * SIDE) as usize), arena.records[0].0.data);
         }
     }
@@ -764,7 +764,7 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
             let recorded = rec.events.len();
             let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
             assert_eq!(images.depth_target(&mut io, &new), Err(name::TARGET_STENCIL_STORAGE_CHANGED));
-            assert_eq!(images.surfaces[&DEPTH_BASE].stencil_tiled, before.0 && !before.1);
+            assert_eq!(images.active.surfaces[&DEPTH_BASE].stencil_tiled, before.0 && !before.1);
             assert_eq!(images.depth_target(&mut io, &old), Ok(first));
             assert_eq!(rec.events.len(), recorded);
         }
@@ -787,11 +787,11 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
         let recorded = rec.events.len();
         assert_eq!(images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &new), Err(name::TARGET_STENCIL_LAYOUT_CHANGED));
         assert_eq!(rec.events.len(), recorded);
-        assert_eq!(images.surfaces[&DEPTH_BASE].stencil_sw_mode, 24);
+        assert_eq!(images.active.surfaces[&DEPTH_BASE].stencil_sw_mode, 24);
 
         let mut fresh = NativeImages::new();
         fresh.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &new).unwrap();
-        let e = &fresh.surfaces[&DEPTH_BASE];
+        let e = &fresh.active.surfaces[&DEPTH_BASE];
         assert_eq!((e.stencil, e.stencil_sw_mode), (Some((plane.base, plane.len)), 27));
     }
 
@@ -906,7 +906,7 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
         }
 
         fn cleared_lines(&self) -> Vec<&String> {
-            self.im.fill_lines.iter().filter(|l| l.contains(" cleared to ")).collect()
+            self.im.frame_census.fill_lines.iter().filter(|l| l.contains(" cleared to ")).collect()
         }
 
         /// The events of the bind that are the clear: the `TransferDst` use of the image and the `cmd()` after it.
@@ -934,13 +934,13 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
             // Vulkan: a clear command takes the layout the image is in, TRANSFER_DST_OPTIMAL here (the recorder made it so with the use).
             assert!(self.rec.layout_at.iter().any(|&(n, i, l)| n == clear && i == image && l == vk::ImageLayout::TRANSFER_DST_OPTIMAL), "the clear's command sees the image in TRANSFER_DST_OPTIMAL");
             // The recorder never began a rendering instance: nothing but `cmd()` handouts and uses were asked of it.
-            assert_eq!(self.cleared_lines().len(), 1, "one clear line in the frame's text: {:?}", self.im.fill_lines);
+            assert_eq!(self.cleared_lines().len(), 1, "one clear line in the frame's text: {:?}", self.im.frame_census.fill_lines);
         }
     }
 
     fn depth_plane(r: &mut Run, aspect: vk::ImageAspectFlags, layer: u32, texel: usize) -> Vec<u8> {
         let image = r.image();
-        let barrier = r.im.surfaces[&DEPTH_BASE].aspect;
+        let barrier = r.im.active.surfaces[&DEPTH_BASE].aspect;
         r.rec.read(image, barrier, aspect, layer, (SIDE, SIDE), (SIDE * SIDE) as usize * texel)
     }
 
@@ -960,7 +960,7 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
         let t = depth_spec(vk::Format::D32_SFLOAT, 1, 0, 1);
         let mut r = bind(t, Made::Depth, &[(DEPTH_HTILE, whole(&t), 0)], Some(htile_bind_of(&t, 0.0, 0, true)));
         r.assert_clear_before_the_first_draw();
-        assert!(r.cleared_lines()[0].contains("meta fill #0 htile") && r.cleared_lines()[0].contains("word 0x00000000") && r.cleared_lines()[0].contains("cleared to depth 0 stencil None"), "{:?}", r.im.fill_lines);
+        assert!(r.cleared_lines()[0].contains("meta fill #0 htile") && r.cleared_lines()[0].contains("word 0x00000000") && r.cleared_lines()[0].contains("cleared to depth 0 stencil None"), "{:?}", r.im.frame_census.fill_lines);
         assert!(all_f32(&depth_plane(&mut r, vk::ImageAspectFlags::DEPTH, 0, 4), 0.0));
         // Another depth than the one the image started with, so the readback shows the clear and not a zero image.
         let mut r = bind(t, Made::Depth, &[(DEPTH_HTILE, whole(&t), f(0.5, false))], Some(htile_bind_of(&t, 0.5, 0, true)));
@@ -978,7 +978,7 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
         let ts = depth_spec(vk::Format::D32_SFLOAT_S8_UINT, 1, 0, 1);
         let mut r = bind(ts, Made::Depth, &[(DEPTH_HTILE, whole(&ts), f(0.5, true))], Some(htile_bind_of(&ts, 0.5, 0x15A, false)));
         r.assert_clear_before_the_first_draw();
-        assert!(r.cleared_lines()[0].contains("depth 0.5 stencil Some(90)"), "{:?}", r.im.fill_lines);
+        assert!(r.cleared_lines()[0].contains("depth 0.5 stencil Some(90)"), "{:?}", r.im.frame_census.fill_lines);
         assert!(all_f32(&depth_plane(&mut r, vk::ImageAspectFlags::DEPTH, 0, 4), 0.5));
         assert!(depth_plane(&mut r, vk::ImageAspectFlags::STENCIL, 0, 1).iter().all(|&b| b == 0x5A), "DB_STENCIL_CLEAR is its low 8 bits");
         // A target bound to one slice of an array takes the fill of that slice's HTILE run, and clears that slice.
@@ -986,7 +986,7 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
         let per = whole(&ta) / 2;
         let mut r = bind(ta, Made::Depth, &[(DEPTH_HTILE + per, per, f(0.5, false))], Some(htile_bind_of(&ta, 0.5, 0, true)));
         r.assert_clear_before_the_first_draw();
-        assert!(r.cleared_lines()[0].contains("(slices 1..2)"), "{:?}", r.im.fill_lines);
+        assert!(r.cleared_lines()[0].contains("(slices 1..2)"), "{:?}", r.im.frame_census.fill_lines);
         assert!(all_f32(&depth_plane(&mut r, vk::ImageAspectFlags::DEPTH, 1, 4), 0.5));
     }
 
@@ -1022,12 +1022,12 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
         let size = metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, true).unwrap();
         let mut r = bind(t, Made::Depth, &[(DEPTH_HTILE, size, f(1.0, false)), (DEPTH_HTILE, size, f(0.5, false))], Some(htile_bind_of(&t, 0.5, 0, true)));
         r.assert_clear_before_the_first_draw();
-        assert!(r.cleared_lines()[0].starts_with("meta fill #1 htile"), "the second fill's number: {:?}", r.im.fill_lines);
+        assert!(r.cleared_lines()[0].starts_with("meta fill #1 htile"), "the second fill's number: {:?}", r.im.frame_census.fill_lines);
         assert!(all_f32(&depth_plane(&mut r, vk::ImageAspectFlags::DEPTH, 0, 4), 0.5));
         // The first fill alone would not have cleared to 0.5 (it is the word of 1.0 against a depth clear of 0.5): replaced, it is gone.
         let r = bind(t, Made::Depth, &[(DEPTH_HTILE, size, f(0.5, false)), (DEPTH_HTILE, size, f(1.0, false))], Some(htile_bind_of(&t, 0.5, 0, true)));
         assert_eq!(r.rec.dst_uses(), bind(t, Made::Depth, &[], None).rec.dst_uses(), "the replacing fill is not the clear word of the register: no clear");
-        assert!(r.im.fill_lines.iter().any(|l| l.contains("meta fill #1") && l.contains("not cleared (target_htile)")), "{:?}", r.im.fill_lines);
+        assert!(r.im.frame_census.fill_lines.iter().any(|l| l.contains("meta fill #1") && l.contains("not cleared (target_htile)")), "{:?}", r.im.frame_census.fill_lines);
     }
 
     /// Must change nothing: a bind with no pending fill, a bind whose metadata is not the fill's, a second bind of metadata a target
@@ -1047,13 +1047,13 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
         let none_cleared = |r: &Run, what: &str| {
             let plain_dst = if r.made == Made::Color { plain_dst_c } else { plain_dst };
             assert_eq!(r.rec.dst_uses(), plain_dst, "{what}: no clear recorded");
-            assert!(r.cleared_lines().is_empty(), "{what}: {:?}", r.im.fill_lines);
+            assert!(r.cleared_lines().is_empty(), "{what}: {:?}", r.im.frame_census.fill_lines);
         };
         // No fill pending, metadata bound.
         let r = bind(td, Made::Depth, &[], Some(htile_bind_of(&td, 0.5, 0, true)));
         none_cleared(&r, "no fill pending");
         assert_eq!(r.rec.shape(), plain_depth);
-        assert!(r.im.fill_lines.is_empty());
+        assert!(r.im.frame_census.fill_lines.is_empty());
         // A fill of other memory.
         let r = bind(td, Made::Depth, &[(DEPTH_HTILE + 0x10_0000, size, f(0.5, false))], Some(htile_bind_of(&td, 0.5, 0, true)));
         none_cleared(&r, "a fill elsewhere");
@@ -1069,8 +1069,8 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
         for (what, r) in &refused {
             none_cleared(r, what);
             assert_eq!(r.rec.shape(), plain_depth, "{what}");
-            assert_eq!(r.im.fill_lines.len(), 1, "{what}: one line of the frame's text: {:?}", r.im.fill_lines);
-            assert!(r.im.fill_lines[0].contains("not cleared"), "{what}: {:?}", r.im.fill_lines);
+            assert_eq!(r.im.frame_census.fill_lines.len(), 1, "{what}: one line of the frame's text: {:?}", r.im.frame_census.fill_lines);
+            assert!(r.im.frame_census.fill_lines[0].contains("not cleared"), "{what}: {:?}", r.im.frame_census.fill_lines);
         }
         // DCC fills that are no colour: a byte that is no code, bytes that differ, "comp to single", "uncompressed", a shared block,
         // a "1" code whose alpha is not proven, a register clear of a swap that is not proven.
@@ -1087,8 +1087,8 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
         for (what, r) in &dcc {
             none_cleared(r, what);
             assert_eq!(r.rec.shape(), plain_color, "{what}");
-            assert_eq!(r.im.fill_lines.len(), 1, "{what}: {:?}", r.im.fill_lines);
-            assert!(r.im.fill_lines[0].contains("not cleared"), "{what}: {:?}", r.im.fill_lines);
+            assert_eq!(r.im.frame_census.fill_lines.len(), 1, "{what}: {:?}", r.im.frame_census.fill_lines);
+            assert!(r.im.frame_census.fill_lines[0].contains("not cleared"), "{what}: {:?}", r.im.frame_census.fill_lines);
         }
         // A second bind of the metadata a target already took: the fill is gone, no second clear.
         let mut r = bind(td, Made::Depth, &[(DEPTH_HTILE, size, f(0.5, false))], Some(htile_bind_of(&td, 0.5, 0, true)));

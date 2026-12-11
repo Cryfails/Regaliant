@@ -468,16 +468,16 @@ fn a_store_through_a_dcc_t_sharp_voids_the_pending_metadata_fills_over_its_metad
     assert_eq!(texture_dcc_write_void(&w(false), None), None);
     // A store that was not recorded (`unrun_texture_write`): the fill over the metadata is gone, one just past it stays.
     let mut s = filled(&[(lo + size, 0x100)]);
-    assert_eq!(s.meta.find(lo, lo + size), metaclear::Found::Whole(metaclear::MetaFill { lo, hi: lo + size, word: 0x1234_5678, index: 0 }));
+    assert_eq!(s.refills.meta.find(lo, lo + size), metaclear::Found::Whole(metaclear::MetaFill { lo, hi: lo + size, word: 0x1234_5678, index: 0 }));
     ImageStore::unrun_texture_write(&mut s, &w(true));
-    assert_eq!(s.meta.find(lo, lo + size), metaclear::Found::None);
-    assert_ne!(s.meta.find(lo + size, lo + size + 0x100), metaclear::Found::None);
+    assert_eq!(s.refills.meta.find(lo, lo + size), metaclear::Found::None);
+    assert_ne!(s.refills.meta.find(lo + size, lo + size + 0x100), metaclear::Found::None);
     // Where it must change nothing: a T# without compression, and a fill below the metadata.
     let mut s = filled(&[(lo - 0x1000, 0x100)]);
     ImageStore::unrun_texture_write(&mut s, &w(false));
-    assert_ne!(s.meta.find(lo, lo + size), metaclear::Found::None);
+    assert_ne!(s.refills.meta.find(lo, lo + size), metaclear::Found::None);
     ImageStore::unrun_texture_write(&mut s, &w(true));
-    assert_ne!(s.meta.find(lo - 0x1000, lo - 0xf00), metaclear::Found::None);
+    assert_ne!(s.refills.meta.find(lo - 0x1000, lo - 0xf00), metaclear::Found::None);
 }
 
 #[test]

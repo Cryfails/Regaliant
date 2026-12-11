@@ -8,7 +8,20 @@
 //!
 //! Cost per frame: none (one integer compare, only when a sampler state is made for the first time).
 
-use super::name;
+use super::{name, rres_sampler};
+use ash::vk;
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(super) struct SamplerCache {
+    /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
+    pub(super) last_sampler_field: &'static str,
+    pub(super) samplers: HashMap<([u32; 4], bool, Option<(u16, bool)>, bool, Option<u8>, bool), vk::Sampler>,
+    /// One VkSampler for each distinct Vulkan state (`rres_sampler::SamplerSpec`, which `create_info` is a function of), shared by every S# word
+    /// set that decodes to it: `samplers` maps words to these, `sampler_states` owns them.
+    pub(super) sampler_states: HashMap<(rres_sampler::SamplerSpec, Option<(u16, bool)>), vk::Sampler>,
+    pub(super) compare_formats: HashMap<vk::Format, bool>,
+}
 
 /// The refusal for a new sampler state when `made` objects exist and the device reports `limit` as its
 /// `maxSamplerAllocationCount`: the state would be object number `made + 1`, which the limit does not allow once `made >= limit`.

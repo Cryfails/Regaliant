@@ -1,7 +1,7 @@
 //! Restore distinct saved DB samples through ordinary Vulkan attachment operations.
 
-use super::*;
-use super::super::issue::allwhy::{ImageRegion, ImageResult, ImageStage};
+use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::issue::allwhy::{ImageRegion, ImageResult, ImageStage};
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_pass::direct::{device::set_sample_locations, work::{DeviceWork, Site}};
 use crate::gpu::native_frame::issue::barrier::{ClearEvidence, Held, LocChain, Subresources};
@@ -268,7 +268,7 @@ fn validate_values(output: Output, offer: Offer, bytes: &[u8]) -> Result<(), &'s
     }
 }
 
-pub(super) fn check_sample_region(e: &Entry, plane: DsPlane, bytes: &[u8]) -> Result<(), &'static str> {
+pub(in crate::gpu::native_frame::images) fn check_sample_region(e: &Entry, plane: DsPlane, bytes: &[u8]) -> Result<(), &'static str> {
     let cache = PIPELINES.get().ok_or(PIPELINE)?.as_ref().map_err(|&why| why)?;
     cache.output(e, plane, Some(bytes)).map(|_| ())
 }
@@ -294,7 +294,7 @@ impl Pipelines {
 
 /// Logical upload data for a full layer, or a clipped sparse unit rectangle.
 #[derive(Clone, Copy)]
-pub(super) struct Samples {
+pub(in crate::gpu::native_frame::images) struct Samples {
     pub plane: DsPlane,
     pub layer: u32,
     pub rect: vk::Rect2D,
@@ -305,7 +305,7 @@ pub(super) struct Samples {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ClearRegion {
+pub(in crate::gpu::native_frame::images) struct ClearRegion {
     pub region: Rectangle,
     pub value: u32,
 }
@@ -317,15 +317,15 @@ struct Draws {
     pipes: Vec<(u32, vk::Pipeline)>,
 }
 
-pub(super) struct UintScratch {
-    pub(super) image: vk::Image,
-    pub(super) bytes: u64,
+pub(in crate::gpu::native_frame::images) struct UintScratch {
+    pub(in crate::gpu::native_frame::images) image: vk::Image,
+    pub(in crate::gpu::native_frame::images) bytes: u64,
     view: vk::ImageView,
     extent: vk::Extent3D,
 }
 
 impl UintScratch {
-    pub(super) fn free(self, placer: &memplace::SharedPlacer) {
+    pub(in crate::gpu::native_frame::images) fn free(self, placer: &memplace::SharedPlacer) {
         let c = ctx();
         unsafe {
             c.device.destroy_image_view(self.view, None);
@@ -401,7 +401,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(PRECISION);
         }
         let estimate = u64::from(extent.width) * u64::from(extent.height) * u64::from(pattern.0) * 2;
-        self.depth_moves.check_scratch_budget(estimate)?;
+        self.depth_bindings.depth_moves.check_scratch_budget(estimate)?;
         let spec = createinfo::CreateSpec {
             flags: vk::ImageCreateFlags::empty(), image_type: vk::ImageType::TYPE_2D, format: UINT_FORMAT,
             extent, mip_levels: 1, array_layers: 1, samples: vk::SampleCountFlags::from_raw(pattern.0),
@@ -409,8 +409,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         let (image, _) = self.make_image(&spec, None, &None)?;
         let c = ctx();
-        let bytes = self.placer.placed_of(&[image])[0].expect("make_image placed scratch").size;
-        let view = self.depth_moves.check_scratch_budget(bytes).and_then(|()| {
+        let bytes = self.active.placer.placed_of(&[image])[0].expect("make_image placed scratch").size;
+        let view = self.depth_bindings.depth_moves.check_scratch_budget(bytes).and_then(|()| {
             let sr = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
             let vi = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D)
                 .format(UINT_FORMAT).subresource_range(sr);
@@ -420,7 +420,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Ok(view) => Ok(Some(UintScratch { image, bytes, view, extent })),
             Err(why) => {
                 unsafe { c.device.destroy_image(image, None) };
-                self.placer.release_on(c, image);
+                self.active.placer.release_on(c, image);
                 Err(why)
             }
         }
@@ -429,12 +429,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn record_depth_draws(&mut self, rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, addr: u64, jobs: &[Draws]) -> Result<(), &'static str> {
         let scratch = self.uint_scratch(cache, pattern, jobs)?;
         let result = record(rec, e, cache, pattern, addr, jobs, scratch.as_ref());
-        if let Some(scratch) = scratch { self.depth_moves.retire_uint(scratch); }
+        if let Some(scratch) = scratch { self.depth_bindings.depth_moves.retire_uint(scratch); }
         result
     }
 
     fn finish_msaa_restore(&mut self, cpu: Result<(), &'static str>, clear: Result<(), &'static str>, region: impl FnOnce() -> ImageRegion) -> Result<(), &'static str> {
-        self.ledger.diagnostics.record(|out| {
+        self.contents.ledger.diagnostics.record(|out| {
             if cpu.is_err() || clear.is_err() {
                 let region = region();
                 for (stage, result) in [(ImageStage::DepthRestoreCpu, cpu), (ImageStage::DepthRestoreClear, clear)] {
@@ -449,7 +449,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// Make each aspect independently. Missing bytes in one aspect never
     /// overwrite the independently restored aspect or the grown image's prefix.
-    pub(super) fn restore_saved_depth(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
+    pub(in crate::gpu::native_frame::images) fn restore_saved_depth(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
         if e.samples == 1 {
             self.restore_single_sample_htile(io, p, e);
             return;
@@ -467,7 +467,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let guard = || {
             if !io.rec.graphics_queue() { return Err(GRAPHICS_QUEUE) }
             let cache = PIPELINES.get().ok_or(PIPELINE)?.as_ref().map_err(|&why| why)?;
-            let pattern = selected_pattern(e, io.rec, self.depth_pattern.map(|(pattern, _)| pattern))?;
+            let pattern = selected_pattern(e, io.rec, self.depth_bindings.depth_pattern.map(|(pattern, _)| pattern))?;
             Ok((cache, pattern))
         };
         match guard() {
@@ -607,7 +607,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
             Err(why) => {
-                self.ledger.diagnostics.record(|out| {
+                self.contents.ledger.diagnostics.record(|out| {
                     let region = Some(depth_batch_region(p, e));
                     out.image_finding(ImageStage::DepthRestoreSetup, region, ImageResult::Failed(why));
                     for stage in [ImageStage::DepthRestoreCpu, ImageStage::DepthRestoreDevice, ImageStage::DepthRestoreClear] {
@@ -630,8 +630,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         e.pending = names.into_iter().map(str::to_string).collect();
     }
 
-    pub(super) fn observe_clear_inputs(&mut self, p: &Plan, e: &Entry, clears: &[ClearRegion]) {
-        self.ledger.diagnostics.record(|out| {
+    pub(in crate::gpu::native_frame::images) fn observe_clear_inputs(&mut self, p: &Plan, e: &Entry, clears: &[ClearRegion]) {
+        self.contents.ledger.diagnostics.record(|out| {
             for &ClearRegion { region, value } in clears {
                 if let Err(why) = clear_value(e.format, region.plane, value) {
                     out.image_finding(ImageStage::DepthRestoreClear, Some(depth_region(p, e, region)), ImageResult::Failed(why));
@@ -640,13 +640,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         });
     }
 
-    pub(super) fn raw_source_check(&self, arena: &dyn Arena, range: GuestRange) -> Result<(), &'static str> {
+    pub(in crate::gpu::native_frame::images) fn raw_source_check(&self, arena: &dyn Arena, range: GuestRange) -> Result<(), &'static str> {
         let end = range.base + range.len;
-        if self.ledger.homes.has_skipped_writer(range.base, end) || self.voided.overlaps(range.base, end) {
+        if self.contents.ledger.homes.has_skipped_writer(range.base, end) || self.refills.voided.overlaps(range.base, end) {
             return Err(hole::READ_BEFORE_WRITE);
         }
         if arena.gpu_written(range) || arena.gpu_image_dirty(range)
-            || self.session_written_ranges.overlaps(range.base, end)
+            || self.contents.session_written_ranges.overlaps(range.base, end)
         {
             return Err(name::IMAGE_MSAA_DEPTH);
         }
@@ -658,7 +658,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     fn device_source(&self, arena: &dyn Arena, base: u64, r: GuestRange) -> Result<BufRef, &'static str> {
         let end = r.base + r.len;
-        if self.voided.overlaps(r.base, end) || self.ledger.homes.has_skipped_writer(r.base, end)
+        if self.refills.voided.overlaps(r.base, end) || self.contents.ledger.homes.has_skipped_writer(r.base, end)
             || arena.gpu_image_dirty(r) || arena.non_resident(r) || self.two_homes(arena, base, r.base, end)
         {
             return Err(name::IMAGE_TWO_HOMES);
@@ -710,11 +710,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(draws.iter().map(|d| (d.job.layer, aspect(d.job.plane))).collect())
     }
 
-    pub(super) fn restore_samples_to_held(&mut self, io: &mut Io<'_>, base: u64, bytes: &[u8], jobs: &[Samples]) -> Result<(), &'static str> {
+    pub(in crate::gpu::native_frame::images) fn restore_samples_to_held(&mut self, io: &mut Io<'_>, base: u64, bytes: &[u8], jobs: &[Samples]) -> Result<(), &'static str> {
         if jobs.is_empty() { return Ok(()) }
         if !io.rec.graphics_queue() { return Err(GRAPHICS_QUEUE) }
         let cache = PIPELINES.get().ok_or(PIPELINE)?.as_ref().map_err(|&n| n)?;
-        let e = self.surfaces.get_mut(&base).ok_or(name::IMAGE_MSAA_DEPTH)?;
+        let e = self.active.surfaces.get_mut(&base).ok_or(name::IMAGE_MSAA_DEPTH)?;
         let pattern = selected_pattern(e, io.rec, None)?;
         let mut planned = Vec::with_capacity(jobs.len());
         for &job in jobs {
@@ -726,26 +726,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let addr = self.msaa_stage(bytes)?;
         let scratch = self.uint_scratch(cache, pattern, &planned)?;
-        let e = self.surfaces.get(&base).ok_or(name::IMAGE_MSAA_DEPTH)?;
+        let e = self.active.surfaces.get(&base).ok_or(name::IMAGE_MSAA_DEPTH)?;
         let result = record(io.rec, e, cache, pattern, addr, &planned, scratch.as_ref());
-        if let Some(scratch) = scratch { self.depth_moves.retire_uint(scratch); }
+        if let Some(scratch) = scratch { self.depth_bindings.depth_moves.retire_uint(scratch); }
         result
     }
 
-    pub(super) fn clear_regions_to_held(&mut self, io: &mut Io<'_>, base: u64, jobs: &[ClearRegion]) -> Result<(), &'static str> {
+    pub(in crate::gpu::native_frame::images) fn clear_regions_to_held(&mut self, io: &mut Io<'_>, base: u64, jobs: &[ClearRegion]) -> Result<(), &'static str> {
         if jobs.is_empty() { return Ok(()) }
-        let e = self.surfaces.get_mut(&base).ok_or(name::IMAGE_MSAA_DEPTH)?;
+        let e = self.active.surfaces.get_mut(&base).ok_or(name::IMAGE_MSAA_DEPTH)?;
         let pattern = (e.samples > 1).then(|| selected_pattern(e, io.rec, None)).transpose()?;
         record_clear_regions(io.rec, e, base, jobs, pattern)
     }
 }
 
-pub(super) fn depth_batch_region(p: &Plan, e: &Entry) -> ImageRegion {
+pub(in crate::gpu::native_frame::images) fn depth_batch_region(p: &Plan, e: &Entry) -> ImageRegion {
     ImageRegion { base: p.base, image: e.image, aspect: e.aspect.as_raw(), levels: (0, p.levels),
         layers: (p.skip_layers, p.layers.saturating_sub(p.skip_layers)), rect: None, samples: None }
 }
 
-pub(super) fn depth_region(p: &Plan, e: &Entry, region: Rectangle) -> ImageRegion {
+pub(in crate::gpu::native_frame::images) fn depth_region(p: &Plan, e: &Entry, region: Rectangle) -> ImageRegion {
     ImageRegion { aspect: aspect(region.plane).as_raw(), levels: (region.level, 1), layers: (region.layer, 1),
         rect: Some((region.rect.offset.x, region.rect.offset.y, region.rect.extent.width, region.rect.extent.height)),
         ..depth_batch_region(p, e) }
@@ -768,7 +768,7 @@ fn clear_value(format: vk::Format, plane: DsPlane, value: u32) -> Result<vk::Cle
     }
 }
 
-pub(super) fn record_clear_regions(
+pub(in crate::gpu::native_frame::images) fn record_clear_regions(
     rec: &mut dyn Recorder, e: &mut Entry, base: u64, jobs: &[ClearRegion], pattern: Option<Held>,
 ) -> Result<(), &'static str> {
     if jobs.is_empty() { return Ok(()) }

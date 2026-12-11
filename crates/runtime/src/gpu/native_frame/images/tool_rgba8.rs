@@ -21,7 +21,7 @@ pub(crate) fn tool_rgba8(format: vk::Format, raw: &[u8]) -> Option<Vec<u8>> {
         F::R16G16B16A16_SFLOAT => raw
             .chunks_exact(8)
             .flat_map(|p| {
-                let h = |i: usize| super::super::dump::half(u16::from_le_bytes([p[2 * i], p[2 * i + 1]]));
+                let h = |i: usize| crate::gpu::native_frame::dump::half(u16::from_le_bytes([p[2 * i], p[2 * i + 1]]));
                 [unit(h(0)), unit(h(1)), unit(h(2)), unit(h(3))]
             })
             .collect(),
@@ -35,7 +35,7 @@ pub(crate) fn tool_rgba8(format: vk::Format, raw: &[u8]) -> Option<Vec<u8>> {
             .collect(),
         F::R16G16_SFLOAT => raw
             .chunks_exact(4)
-            .flat_map(|p| [unit(super::super::dump::half(u16::from_le_bytes([p[0], p[1]]))), unit(super::super::dump::half(u16::from_le_bytes([p[2], p[3]]))), 0, 255])
+            .flat_map(|p| [unit(crate::gpu::native_frame::dump::half(u16::from_le_bytes([p[0], p[1]]))), unit(crate::gpu::native_frame::dump::half(u16::from_le_bytes([p[2], p[3]]))), 0, 255])
             .collect(),
         F::R32_UINT => raw.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
         F::R8_UINT => raw.iter().flat_map(|&v| [v, v, v, 255]).collect(),
@@ -43,7 +43,7 @@ pub(crate) fn tool_rgba8(format: vk::Format, raw: &[u8]) -> Option<Vec<u8>> {
         F::R16_SFLOAT => raw
             .chunks_exact(2)
             .flat_map(|p| {
-                let v = unit(super::super::dump::half(u16::from_le_bytes([p[0], p[1]])));
+                let v = unit(crate::gpu::native_frame::dump::half(u16::from_le_bytes([p[0], p[1]])));
                 [v, v, v, 255]
             })
             .collect(),

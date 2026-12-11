@@ -21,14 +21,14 @@ fn a_decommit_then_recommit_then_rewrite_inside_one_flip_retires_the_held_copy_a
     t.map_changed(A, A + ss());
     t.invalidate(A + 0x40, 0x100, Event::PortWrite);
     // No flip has run: the store has not even read the log.
-    assert_eq!(s.fresh.pulls, 0);
+    assert_eq!(s.freshness.fresh.pulls, 0);
     s.fresh_use(B);
     assert_eq!(image_of(&s, B), Some(0x22), "a range no map change touched is reused as it is");
     s.fresh_use(A);
     assert!(!held(&s, A), "retired at the use, before any flip");
-    assert_eq!(s.doomed.len(), 1);
-    assert_eq!(s.doomed[0].0.image, vk::Image::from_raw(0x11));
-    assert_eq!(s.fresh.pulls, 0, "still no flip");
+    assert_eq!(s.retirement.doomed.len(), 1);
+    assert_eq!(s.retirement.doomed[0].0.image, vk::Image::from_raw(0x11));
+    assert_eq!(s.freshness.fresh.pulls, 0, "still no flip");
     // The use makes it again from the current bytes; the flip then judges the new copy by its stamp and leaves it.
     s.surf_insert(A, entry(A, 0x33));
     s.fresh_use(A);
@@ -68,7 +68,7 @@ fn a_map_change_alone_a_decommit_alone_and_a_protect_alone_each_retire_and_edges
 fn a_map_change_over_a_surface_a_command_wrote_is_applied_at_the_flip_not_at_a_use() {
     let t = table();
     let mut s = store(t, &[(A, 0x11)]);
-    s.surfaces.get_mut(&A).unwrap().native_made = true;
+    s.active.surfaces.get_mut(&A).unwrap().native_made = true;
     t.map_changed(A, A + ss());
     s.fresh_use(A);
     assert!(held(&s, A), "not under a command that may be recording into it");
@@ -85,7 +85,7 @@ fn the_flip_prunes_what_no_held_copy_can_be_named_by_and_keeps_every_interval_ne
     t.map_changed(0x4000_0000, 0x4000_1000);
     t.map_changed(0x4001_0000, 0x4001_1000);
     let mut s = store(t, &[(A, 0x11)]);
-    assert_eq!(s.fresh.born_of(A), 2);
+    assert_eq!(s.freshness.fresh.born_of(A), 2);
     t.map_changed(0x4002_0000, 0x4002_1000);
     t.map_changed(0x4003_0000, 0x4003_1000);
     assert_eq!(t.intervals(), 4);
@@ -107,7 +107,7 @@ fn a_copy_with_stamp_zero_blocks_the_prune_and_is_counted_and_the_prune_goes_on_
     let mut s = store(t, &[(A, 0x11)]);
     // C is a copy no use of the store saw made: it has no stamp.
     s.surf_insert(C, entry(C, 0x33));
-    assert_eq!(s.fresh.born_of(C), 0);
+    assert_eq!(s.freshness.fresh.born_of(C), 0);
     for i in 0..5u64 {
         t.map_changed(0x4000_0000 + i * 0x1_0000, 0x4000_1000 + i * 0x1_0000);
     }
@@ -131,13 +131,13 @@ fn a_store_that_holds_nothing_cannot_prune_past_another_stores_copy_and_a_droppe
     let t = table();
     t.map_changed(0x4000_0000, 0x4000_1000);
     let mut x = store(t, &[(A, 0x11)]);
-    let stamp = x.fresh.born_of(A);
+    let stamp = x.freshness.fresh.born_of(A);
     for i in 0..6u64 {
         t.map_changed(0x4001_0000 + i * 0x1_0000, 0x4001_1000 + i * 0x1_0000);
     }
     // Y holds nothing and flips: the table keeps what X's copy needs.
     let mut y = store(t, &[]);
-    y.fresh.hold();
+    y.freshness.fresh.hold();
     y.fresh_flip();
     x.fresh_flip();
     assert_eq!(t.pruned_to(), stamp);
@@ -154,11 +154,11 @@ fn a_store_that_holds_nothing_cannot_prune_past_another_stores_copy_and_a_droppe
 fn a_store_that_is_not_a_live_engines_is_never_a_holder() {
     let t = table();
     let mut s = store(t, &[(A, 0x11)]);
-    s.live_retire = false;
+    s.retirement.live_retire = false;
     let before = t.row();
     assert!(before.contains("copy_fresh_holders=1"), "the live store above registered at its first use");
     let mut cold = NativeImages::new();
-    cold.fresh = Cursor::over(t);
+    cold.freshness.fresh = Cursor::over(t);
     cold.fresh_use(A);
     cold.fresh_flip();
     assert!(t.row().contains("copy_fresh_holders=1"), "the replay store registered nothing: {}", t.row());
@@ -171,7 +171,7 @@ fn a_table_half_full_re_stamps_the_copies_no_event_named_so_the_prune_reaches_th
     let t: &'static Freshness = Box::leak(Box::new(Freshness::with_limit(8)));
     t.map_changed(0x4000_0000, 0x4000_1000);
     let mut s = store(t, &[(A, 0x11), (B, 0x22)]);
-    assert_eq!(s.fresh.born_of(A), 1);
+    assert_eq!(s.freshness.fresh.born_of(A), 1);
     // Four distinct changes elsewhere and one over B: the map is half full.
     for i in 0..4u64 {
         t.map_changed(0x4001_0000 + i * 0x1_0000, 0x4001_1000 + i * 0x1_0000);
@@ -182,7 +182,7 @@ fn a_table_half_full_re_stamps_the_copies_no_event_named_so_the_prune_reaches_th
     let (retired, _) = s.fresh_flip();
     assert_eq!(retired, 1, "B was named");
     assert!(held(&s, A) && !held(&s, B));
-    assert_eq!(s.fresh.born_of(A), now, "A: judged unnamed as of the flip");
+    assert_eq!(s.freshness.fresh.born_of(A), now, "A: judged unnamed as of the flip");
     assert_eq!(t.pruned_to(), now);
     assert_eq!(t.intervals(), 0, "every interval is at or below the oldest stamp now");
     assert_eq!(t.drops(), 0, "nothing was dropped whole");
@@ -203,7 +203,7 @@ fn a_table_under_half_full_leaves_the_stamps_as_they_are() {
     }
     assert!(!t.under_pressure());
     s.fresh_flip();
-    assert_eq!(s.fresh.born_of(A), 1, "no re-stamp without pressure");
+    assert_eq!(s.freshness.fresh.born_of(A), 1, "no re-stamp without pressure");
     assert_eq!(t.pruned_to(), 1);
     assert_eq!(t.intervals(), 4);
     finish(s);

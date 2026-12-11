@@ -1,9 +1,9 @@
-use super::{Area, CoverRect, Entry, FrameStart, Hole, ImageDiagnostics, NativeImages, Surface, cover, hole, name};
+use crate::gpu::native_frame::images::{Area, CoverRect, Entry, FrameStart, Hole, ImageDiagnostics, NativeImages, Surface, cover, hole, name};
 use ash::vk;
 
 #[cfg(test)]
 impl NativeImages {
-    pub(super) fn color_attachment_holes(&self, surface: &Surface, layer: u32, rect: CoverRect) -> Vec<Hole> {
+    pub(in crate::gpu::native_frame::images) fn color_attachment_holes(&self, surface: &Surface, layer: u32, rect: CoverRect) -> Vec<Hole> {
         holes(self, surface, (layer, 1), rect)
     }
 }
@@ -12,10 +12,10 @@ impl NativeImages {
 /// render area will be preserved as the initial values.” LOAD preserves the bound image; it cannot
 /// recover the result of a newer write through another image at overlapping guest addresses.
 /// https://docs.vulkan.org/refpages/latest/refpages/source/VkAttachmentLoadOp.html
-pub(super) fn holes<D: ImageDiagnostics>(images: &NativeImages<D>, surface: &Surface, (first, count): (u32, u32), rect: CoverRect) -> Vec<Hole> {
+pub(in crate::gpu::native_frame::images) fn holes<D: ImageDiagnostics>(images: &NativeImages<D>, surface: &Surface, (first, count): (u32, u32), rect: CoverRect) -> Vec<Hole> {
     let unproven = || vec![Hole::new(hole::IMAGE_CONTENTS_UNPROVEN, surface.base)];
     let base = images.canon(surface.base);
-    let Some(e) = images.surfaces.get(&base) else { return unproven() };
+    let Some(e) = images.active.surfaces.get(&base) else { return unproven() };
     let extent = (surface.extent.width, surface.extent.height);
     let Some(end) = first.checked_add(count) else { return unproven() };
     if e.image != surface.image || e.format != surface.format || (e.width, e.height) != extent || extent.0 == 0 || extent.1 == 0
@@ -30,8 +30,8 @@ pub(super) fn holes<D: ImageDiagnostics>(images: &NativeImages<D>, surface: &Sur
         return unproven();
     }
     let make = |n: &str, layer| Hole {
-        name: n.to_owned(), addr: surface.base, at: images.ledger.last_color_store((base, 0, layer)).and_then(super::ColorStore::at),
-        area: Some(Area { surface: surface.base, x: rect.0, y: rect.1, w: rect.2 - rect.0, h: rect.3 - rect.1 }), detail: Some(layer), span: Some(super::Span { base, lo: 0, hi: 0, first: layer, count: 1 }),
+        name: n.to_owned(), addr: surface.base, at: images.contents.ledger.last_color_store((base, 0, layer)).and_then(crate::gpu::native_frame::images::ColorStore::at),
+        area: Some(Area { surface: surface.base, x: rect.0, y: rect.1, w: rect.2 - rect.0, h: rect.3 - rect.1 }), detail: Some(layer), span: Some(crate::gpu::native_frame::images::Span { base, lo: 0, hi: 0, first: layer, count: 1 }),
     };
     let mut holes = Vec::new();
     for layer in first..end {
@@ -42,7 +42,7 @@ pub(super) fn holes<D: ImageDiagnostics>(images: &NativeImages<D>, surface: &Sur
         let reason = if owed {
             name::IMAGE_MEMORY_WRITE_NOT_APPLIED
         } else {
-            let Some(reason) = images.ledger.unproven_attachment((base, 0, layer), rect, extent, created, e.incomplete) else { continue };
+            let Some(reason) = images.contents.ledger.unproven_attachment((base, 0, layer), rect, extent, created, e.incomplete) else { continue };
             reason
         };
         let prior = holes.len();
@@ -69,7 +69,7 @@ pub(super) fn holes<D: ImageDiagnostics>(images: &NativeImages<D>, surface: &Sur
 
 /// A cover belongs to the retained image. The next capture can invalidate it through a changed
 /// backing block or a previous-frame writer the image ledger could not account for.
-pub(super) fn keeps_cover(e: &Entry, (base, level, layer): (u64, u32, u32), f: &FrameStart) -> bool {
+pub(in crate::gpu::native_frame::images) fn keeps_cover(e: &Entry, (base, level, layer): (u64, u32, u32), f: &FrameStart) -> bool {
     if e.aspect != vk::ImageAspectFlags::COLOR || e.volume || level >= e.levels || layer >= e.layers {
         return false;
     }
@@ -81,18 +81,18 @@ pub(super) fn keeps_cover(e: &Entry, (base, level, layer): (u64, u32, u32), f: &
     }
     let bytes = e.cell_span(level, layer).map(|(start, end)| (start, end - start)).or(e.range);
     bytes.is_some_and(|(b, l)| {
-        !f.prev.ranges.overlaps(b, b.saturating_add(l)) && !super::ledger::meets_block(&f.changed, b, l)
+        !f.prev.ranges.overlaps(b, b.saturating_add(l)) && !crate::gpu::native_frame::images::ledger::meets_block(&f.changed, b, l)
     })
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// Full subresources share the attachment ledger. A read of a view can reach
     /// every texel, sample and channel in the subresources it names.
-    pub(super) fn unproven_view(&self, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
-        let e = self.surfaces.get(&image)?;
+    pub(in crate::gpu::native_frame::images) fn unproven_view(&self, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
+        let e = self.active.surfaces.get(&image)?;
         if e.aspect != vk::ImageAspectFlags::COLOR {
-            let plane = if image == key { super::DsPlane::Depth } else { super::DsPlane::Stencil };
-            return self.ledger.unproven_of_why(image, key, lo, hi, layers, e.holes_for_plane(plane, layers), e.incomplete);
+            let plane = if image == key { crate::gpu::native_frame::images::DsPlane::Depth } else { crate::gpu::native_frame::images::DsPlane::Stencil };
+            return self.contents.ledger.unproven_of_why(image, key, lo, hi, layers, e.holes_for_plane(plane, layers), e.incomplete);
         }
         let (first, count) = layers;
         let Some(end) = first.checked_add(count).filter(|&end| end <= e.layers && count != 0) else {
@@ -107,8 +107,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             (first..end).find_map(|layer| {
                 let k = (image, mip, layer);
                 let created = e.holes().at(mip, layer);
-                self.ledger.unproven_attachment(k, rect, extent, created, e.incomplete)
-                    .map(|why| (why, mip, self.ledger.refused.contains(&k)))
+                self.contents.ledger.unproven_attachment(k, rect, extent, created, e.incomplete)
+                    .map(|why| (why, mip, self.contents.ledger.refused.contains(&k)))
             })
         })
     }

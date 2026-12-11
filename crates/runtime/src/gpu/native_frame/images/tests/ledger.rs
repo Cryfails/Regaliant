@@ -320,10 +320,10 @@ fn a_whole_plane_one_byte_fill_is_a_stencil_clear_and_anything_less_stays_a_name
     // A whole-plane fill, then a partial write on the plane: the write drops the fill's proof.
     let mut s = NativeImages::new();
     s.fills_add(plane.0, plane.0 + 0x870000, 0);
-    assert_eq!(stencil_plane_fill(&s.fills, plane, false), Some(0));
+    assert_eq!(stencil_plane_fill(&s.refills.fills, plane, false), Some(0));
     ImageStore::memory_written(&mut s, GuestRange { base: plane.0 + 4096, len: 4 });
-    assert_eq!(stencil_plane_fill(&s.fills, plane, false), None);
-    assert!(!stencil_plane_in_image(&s.fills, plane, false, Some(0)));
+    assert_eq!(stencil_plane_fill(&s.refills.fills, plane, false), None);
+    assert!(!stencil_plane_in_image(&s.refills.fills, plane, false, Some(0)));
 }
 
 #[test]

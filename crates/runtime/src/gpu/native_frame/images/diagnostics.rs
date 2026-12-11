@@ -2,6 +2,95 @@
 
 use super::super::prtpics::policy::{Off, Policy};
 use super::ledger::{Observed, ObservedRows};
+use super::{ImageDiagnostics, targets};
+use std::collections::BTreeSet;
+
+#[path = "sheet.rs"]
+pub(super) mod sheet;
+#[path = "standin.rs"]
+pub(super) mod standin;
+#[path = "tool_rgba8.rs"]
+pub(super) mod tool_rgba8;
+
+#[derive(Default)]
+pub(super) struct FrameCensus {
+    /// This frame's first touches of surfaces of earlier frames: kept, kept named, replaced; and of those, by whether
+    /// native had written the surface.
+    pub(super) touches: [u32; 3],
+    pub(super) touches_native: [u32; 3],
+    /// What the frame's fills did (for the frame's text), without repeats.
+    pub(super) fill_lines: Vec<String>,
+    /// Replay text of `--run-all` only: why a target with DCC or HTILE metadata kept its start hole (`target_meta_why`) and what a DCC
+    /// storage view's program uses, one line each.
+    pub(super) target_lines: Vec<String>,
+    /// Saved planes uploaded with layout taken from the bind that requested them.
+    pub(super) saved_layout_from_consumer: u64,
+    /// The frame's census count of the T# uses the survey met, by RESOURCE_LEVEL (w2 bit 31): [0, all] (desc-0158; `census_names`). Kept only when
+    /// the census tool asked (`counts.on()`): a store of the game adds nothing but that one flag test per use.
+    pub(super) rl_uses: [std::cell::Cell<u64>; 2],
+    /// The commands (their `set_command` sequence numbers) of this frame with at least one RESOURCE_LEVEL 0 T# use, for the census text only.
+    pub(super) rl_cmds: std::cell::RefCell<BTreeSet<u64>>,
+    /// The shader objects (by handle) the frame's draws and dispatches ran whose f32 denormals the device decides (`ImageStore::note_float_module`):
+    /// the census row `float_denorm32_device_choice`. Kept only when the census tool asked.
+    pub(super) float_left: BTreeSet<u64>,
+    /// The frame's census count of the DCC textures cleared by a nonzero code in the T#'s own format (`name::TEXTURE_DCC_CLEAR_VIEW_FORMAT`): counted only when the census tool asked.
+    pub(super) dcc_view_clears: u64,
+    /// The part of `dcc_view_clears` whose mixed code was read with the swap bit clear (`name::TEXTURE_DCC_CLEAR_REVERSED_SWAP`).
+    pub(super) dcc_reversed_clears: u64,
+    /// The frame's DCC textures whose metadata a fill covers in part only (`name::TEXTURE_DCC_FILL_PARTIAL`), by the first byte of the metadata range:
+    /// the census count is the number of ranges, so a texture met by several draws counts once. Kept only when the census tool asked.
+    pub(super) dcc_partial: BTreeSet<u64>,
+    /// The bases of the surfaces the frame put in the store whose layout took the chip-wide pipe input without a game record
+    /// (`surf_insert`): the census row `detile_pipes_chip_wide`. Kept only when the census tool asked.
+    pub(super) pipes_wide: BTreeSet<u64>,
+    /// The frame's count of the buffers its draws and dispatches bound by an arena run (`ImageStore::note_arena_runs`): the census row
+    /// `buffer_unbounded_arena_run`. Kept only when the census tool asked.
+    pub(super) arena_runs: u64,
+    /// The T# bases of the frame's uses of a linear block-compressed T# with a custom pitch (`linearpitch::custom_bc_pitch`): the census row
+    /// `texture_linear_bc_pitch_texels`. Kept only when the census tool asked.
+    pub(super) bc_pitch_texels: std::cell::RefCell<BTreeSet<u64>>,
+    /// The frame's census counts of the compute launch rows (`name::LAUNCH_ROWS`; `ImageStore::note_compute_launch`). Kept only when the census
+    /// tool asked.
+    pub(super) launch_counts: [u64; 5],
+    /// The frame's census counts of the pixel order (`targets::ps_rows`, `ImageStore::note_ps_order`). Kept only when the census tool asked.
+    pub(super) ps_order_rows: [u64; targets::ps_rows::COUNT],
+}
+
+impl FrameCensus {
+    #[inline]
+    pub(super) fn reset(&mut self, counts: &mut super::guestsync::Counts, predraw: &mut u64) {
+        counts.new_frame();
+        self.saved_layout_from_consumer = 0;
+        self.rl_uses = Default::default();
+        self.dcc_view_clears = 0;
+        self.dcc_reversed_clears = 0;
+        self.dcc_partial.clear();
+        self.rl_cmds.get_mut().clear();
+        self.float_left.clear();
+        self.pipes_wide.clear();
+        self.arena_runs = 0;
+        self.bc_pitch_texels.get_mut().clear();
+        *predraw = 0;
+        self.launch_counts = [0; 5];
+        self.ps_order_rows = [0; targets::ps_rows::COUNT];
+    }
+}
+
+pub(super) struct RecorderState<D: ImageDiagnostics> {
+    /// Pending statically resolved reads for the current saved-replay command.
+    pub(super) prt_reads: <D::Pictures as Policy>::Reads,
+    /// The frame's census counts of the buffer readers' queries (`guestsync::Counts`): kept only when the census tool asked, else untouched.
+    pub(super) counts: super::guestsync::Counts,
+}
+
+impl<D: ImageDiagnostics> Default for RecorderState<D> {
+    fn default() -> Self {
+        Self {
+            prt_reads: Default::default(),
+            counts: super::guestsync::Counts::new(D::CENSUS),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct WithoutAllWhy<const CENSUS: bool>;
@@ -128,6 +217,7 @@ mod tests {
 
     #[test]
     fn ordinary_diagnostics_have_no_payload_and_do_not_evaluate_bind_or_copy_operands() {
+        super::super::tests::store_defaults::assert_defaults();
         assert_eq!(size_of::<NoDiag>(), 0);
         assert_eq!(size_of::<<NoDiag as Diagnostics>::Parked>(), 0);
         assert_eq!(size_of::<<NoDiag as ReplayDiagnostics>::Frame>(), 0);
@@ -135,8 +225,8 @@ mod tests {
         assert_eq!(size_of::<<NoDiag as ReplayDiagnostics>::ReaderPacket>(), 0);
         let mut live = NativeImages::new();
         let strict = NativeImages::<<StrictCensus as ReplayDiagnostics>::Images>::with_diagnostics();
-        assert_eq!(size_of_val(&live.ledger.diagnostics), 0);
-        assert_eq!(size_of_val(&strict.ledger.diagnostics), 0);
+        assert_eq!(size_of_val(&live.contents.ledger.diagnostics), 0);
+        assert_eq!(size_of_val(&strict.contents.ledger.diagnostics), 0);
         assert_eq!(size_of::<<<NoDiag as ReplayDiagnostics>::Census as Census>::Tables>(), 0);
         assert_eq!(size_of::<<<StrictCensus as ReplayDiagnostics>::Census as Census>::Tables>(), 4 * size_of::<u64>());
         assert!(!live.census_on() && strict.census_on());
@@ -149,6 +239,6 @@ mod tests {
         let mut replay = NativeImages::<<Collect as ReplayDiagnostics>::Images>::with_diagnostics();
         replay.note_bind(0, || true, || ImageWork::Target(None));
         replay.note_refill(0, || [(1, 2)].into_iter());
-        assert_eq!(replay.ledger.diagnostics.completed.len(), 4);
+        assert_eq!(replay.contents.ledger.diagnostics.completed.len(), 4);
     }
 }

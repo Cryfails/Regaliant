@@ -17,8 +17,8 @@
 //!    while no cell and no plane is marked (one emptiness test); else one lock of the table and one pass over its slots per group that has such
 //!    a descriptor, and one pass per mark epoch for the joins of that group.
 
-use super::*;
-use super::super::bindless::ViewInfo;
+use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::bindless::ViewInfo;
 use std::collections::HashSet;
 
 /// The views of the slots of the bindless table (every image a descriptor a shader wrote can name); none when the process has no table.
@@ -28,44 +28,44 @@ fn bindless_views() -> Vec<ViewInfo> {
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// A recorded write `r` over the memory of a stencil plane a depth image holds: the plane is marked. True when one was.
-    pub(super) fn refill_mark_stencil(&mut self, r: GuestRange) -> bool {
-        if self.stencil_of.is_empty() {
+    pub(in crate::gpu::native_frame::images) fn refill_mark_stencil(&mut self, r: GuestRange) -> bool {
+        if self.depth_bindings.stencil_of.is_empty() {
             return false;
         }
         let end = r.base.saturating_add(r.len);
-        let hit: Vec<u64> = self
+        let hit: Vec<u64> = self.depth_bindings
             .stencil_of
             .iter()
-            .filter(|&(plane, depth)| self.surfaces.get(depth).and_then(|e| e.stencil).is_some_and(|(b, l)| b == *plane && b < end && r.base < b.saturating_add(l)))
+            .filter(|&(plane, depth)| self.active.surfaces.get(depth).and_then(|e| e.stencil).is_some_and(|(b, l)| b == *plane && b < end && r.base < b.saturating_add(l)))
             .map(|(plane, _)| *plane)
             .collect();
         let any = !hit.is_empty();
-        self.refill.stencil.extend(hit);
+        self.refills.refill.stencil.extend(hit);
         any
     }
 
     /// Whether a use of the view `v` of a bindless slot owes a refill: a marked cell of its levels and layers, or its stencil plane marked.
     fn refill_slot_owed(&self, v: &ViewInfo) -> bool {
         if v.aspect == vk::ImageAspectFlags::STENCIL.as_raw() {
-            return self.surfaces.get(&v.base).is_none_or(|e| e.image != v.image || e.stencil.is_none_or(|(plane, _)| self.refill.stencil.contains(&plane)));
+            return self.active.surfaces.get(&v.base).is_none_or(|e| e.image != v.image || e.stencil.is_none_or(|(plane, _)| self.refills.refill.stencil.contains(&plane)));
         }
         let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
         self.refill_view_owed(v.base, (v.levels.0, hi), v.layers)
     }
 
     /// See [`ImageStore::refill_for_slots`]. Cost: see the module text.
-    pub(super) fn refill_for_slots(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
-        if self.refill.is_idle() {
-            if let Some(w) = self.refill.watch.as_mut() {
-                w.push(RefillUse::Slots { epoch: self.refill.epoch });
+    pub(in crate::gpu::native_frame::images) fn refill_for_slots(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
+        if self.refills.refill.is_idle() {
+            if let Some(w) = self.refills.refill.watch.as_mut() {
+                w.push(RefillUse::Slots { epoch: self.refills.refill.epoch });
             }
             return Ok(());
         }
         self.refill_for_views(io, &bindless_views())
     }
 
-    pub(super) fn observe_slot_refills(&self, arena: &dyn Arena, evidence: &mut super::super::issue::allwhy::Evidence) {
-        if self.refill.is_idle() {
+    pub(in crate::gpu::native_frame::images) fn observe_slot_refills(&self, arena: &dyn Arena, evidence: &mut crate::gpu::native_frame::issue::allwhy::Evidence) {
+        if self.refills.refill.is_idle() {
             return;
         }
         let mut seen = HashSet::new();
@@ -88,7 +88,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     fn refill_check_plane(&self, arena: &dyn Arena, v: &ViewInfo) -> Result<Option<u64>, &'static str> {
-        let e = self.surfaces.get(&v.base);
+        let e = self.active.surfaces.get(&v.base);
         if v.aspect == vk::ImageAspectFlags::STENCIL.as_raw() {
             let e = e.ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
             return e.check_stencil_read(arena, v.image, v.levels, v.layers).map(Some);
@@ -101,12 +101,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// Test: whether any of `views` owes a refill.
     #[cfg(test)]
-    pub(super) fn refill_views_owed_for_test(&self, views: &[ViewInfo]) -> bool {
+    pub(in crate::gpu::native_frame::images) fn refill_views_owed_for_test(&self, views: &[ViewInfo]) -> bool {
         views.iter().any(|v| self.refill_slot_owed(v))
     }
 
     /// [`NativeImages::refill_for_slots`] over the views `views` (the slots' views; a test gives its own).
-    pub(super) fn refill_for_views(&mut self, io: &mut Io<'_>, views: &[ViewInfo]) -> Result<(), &'static str> {
+    pub(in crate::gpu::native_frame::images) fn refill_for_views(&mut self, io: &mut Io<'_>, views: &[ViewInfo]) -> Result<(), &'static str> {
         let mut seen = HashSet::new();
         let mut plans = Vec::new();
         let mut served_stencil = Vec::new();
@@ -120,7 +120,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             if self.refill_will_serve(v.base) {
                 let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
-                if let Some(plan) = self.refill_plan(io.arena, v.base, (v.levels.0, hi), v.layers, self.transfer_caps(), &super::gpudetile::available)? {
+                if let Some(plan) = self.refill_plan(io.arena, v.base, (v.levels.0, hi), v.layers, self.transfer_caps(), &crate::gpu::native_frame::images::gpudetile::available)? {
                     plans.push((v.base, plan));
                 }
             }
@@ -129,31 +129,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.refill_run(io, base, plan)?;
         }
         for base in served_stencil {
-            self.refill.stencil.remove(&base);
+            self.refills.refill.stencil.remove(&base);
         }
-        if let Some(w) = self.refill.watch.as_mut() {
-            w.push(RefillUse::Slots { epoch: self.refill.epoch });
+        if let Some(w) = self.refills.refill.watch.as_mut() {
+            w.push(RefillUse::Slots { epoch: self.refills.refill.epoch });
         }
         Ok(())
     }
 
     /// Whether a write since the group's resolve (at `epoch`) left a cell or a plane owed in the view of some slot of the bindless table.
     /// Cost: one comparison when nothing was marked since; else one walk of the table per epoch (the answer is kept).
-    pub(super) fn refill_slots_owed(&self, epoch: u64) -> bool {
+    pub(in crate::gpu::native_frame::images) fn refill_slots_owed(&self, epoch: u64) -> bool {
         self.refill_slots_owed_of(epoch, &bindless_views)
     }
 
-    pub(super) fn refill_slots_owed_of(&self, epoch: u64, views: &dyn Fn() -> Vec<ViewInfo>) -> bool {
-        if self.refill.epoch == epoch {
+    pub(in crate::gpu::native_frame::images) fn refill_slots_owed_of(&self, epoch: u64, views: &dyn Fn() -> Vec<ViewInfo>) -> bool {
+        if self.refills.refill.epoch == epoch {
             return false;
         }
-        if let Some((at, owed)) = self.refill.slots.get() {
-            if at == self.refill.epoch {
+        if let Some((at, owed)) = self.refills.refill.slots.get() {
+            if at == self.refills.refill.epoch {
                 return owed;
             }
         }
         let owed = views().iter().any(|v| self.refill_slot_owed(v));
-        self.refill.slots.set(Some((self.refill.epoch, owed)));
+        self.refills.refill.slots.set(Some((self.refills.refill.epoch, owed)));
         owed
     }
 }

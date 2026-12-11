@@ -27,11 +27,11 @@
 //! Cost: the stencil fill uses the existing pass over surfaces and one clear per covered plane. A target bind with a fill drops
 //! the depth compression checks. A texture bind with Compression Enable set checks the existing stencil alias once before refill.
 
-use super::*;
+use crate::gpu::native_frame::images::*;
 
 impl Entry {
     /// The surface's data bytes are the console's compressed bytes, not texels: its frame-start hole says so, or a use did.
-    pub(super) fn compressed(&self) -> bool {
+    pub(in crate::gpu::native_frame::images) fn compressed(&self) -> bool {
         self.metadata || self.dcc
     }
 }
@@ -39,14 +39,14 @@ impl Entry {
 impl Entry {
     /// A grown surface (`grow`: the same surface made with more layers) keeps its compression flag: the flag lasts the surface life, and the
     /// surface's new image is made from a plan whose start hole may be none (`dcc_saved`: the target's whole save was taken as texels).
-    pub(super) fn keep_compression_of(&mut self, old: &Entry) {
+    pub(in crate::gpu::native_frame::images) fn keep_compression_of(&mut self, old: &Entry) {
         self.dcc |= old.dcc;
     }
 
     /// The start hole the new layers of this surface get when it is grown (`grow`): named when the surface is compressed ([`Entry::compressed`],
     /// either flag) and its whole save was not taken as texels (`dcc_saved`: no compressed byte is decoded, the target is made from the saved
     /// values), else none. The hole is the kind of the surface (HTILE for depth, DCC for colour and for a texture).
-    pub(super) fn grow_start_hole(&self, dcc_saved: bool) -> Option<&'static str> {
+    pub(in crate::gpu::native_frame::images) fn grow_start_hole(&self, dcc_saved: bool) -> Option<&'static str> {
         (self.compressed() && !dcc_saved).then_some(match self.made {
             Made::Depth => name::TARGET_HTILE,
             Made::Color => name::TARGET_DCC,
@@ -59,23 +59,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The surfaces a fill of the guest memory `lo..hi` clears as texels: used this frame, held whole inside the fill, and not compressed
     /// (a compressed surface's memory holds the console's compressed bytes, which a fill byte is not the texels of). One pass over the
     /// surfaces per fill, as before.
-    pub(super) fn fill_clear_bases(&self, lo: u64, hi: u64) -> Vec<u64> {
-        self.surfaces.iter().filter(|(_, e)| e.touched == self.frame_no && !e.compressed() && e.range.is_some_and(|(b, l)| lo <= b && b + l <= hi)).map(|(b, _)| *b).collect()
+    pub(in crate::gpu::native_frame::images) fn fill_clear_bases(&self, lo: u64, hi: u64) -> Vec<u64> {
+        self.active.surfaces.iter().filter(|(_, e)| e.touched == self.contents.frame_no && !e.compressed() && e.range.is_some_and(|(b, l)| lo <= b && b + l <= hi)).map(|(b, _)| *b).collect()
     }
 
     /// A surface of an earlier frame whose whole memory a recorded dispatch filled since, with a byte its format can be cleared to, and
     /// whose bytes are texels (neither this use nor the surface says compression is on): made again, cleared.
-    pub(super) fn touch_refilled(&self, e: &Entry, use_compressed: bool) -> bool {
+    pub(in crate::gpu::native_frame::images) fn touch_refilled(&self, e: &Entry, use_compressed: bool) -> bool {
         !use_compressed && !e.compressed() && e.range.is_some_and(|(b, l)| self.fill_over(b, b + l).is_some_and(|byte| fill_clear_value(e.format, byte).is_ok()))
     }
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// Depth images touched this frame with a plain stencil plane wholly inside `lo..hi`.
-    pub(super) fn fill_stencil_planes(&self, lo: u64, hi: u64) -> Vec<u64> {
-        self.surfaces
+    pub(in crate::gpu::native_frame::images) fn fill_stencil_planes(&self, lo: u64, hi: u64) -> Vec<u64> {
+        self.active.surfaces
             .iter()
-            .filter(|(_, e)| e.touched == self.frame_no && !e.stencil_tiled && e.stencil.is_some_and(|(base, len)| len != 0 && lo <= base && base.saturating_add(len) <= hi))
+            .filter(|(_, e)| e.touched == self.contents.frame_no && !e.stencil_tiled && e.stencil.is_some_and(|(base, len)| len != 0 && lo <= base && base.saturating_add(len) <= hi))
             .map(|(base, _)| *base)
             .collect()
     }
@@ -85,7 +85,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// the save's bytes there are the console's compressed bytes, not texels, so they never prove the layer and never win over the image.
     /// Any other surface's layer is classified from the save as before (`classify_layer`). Cost: one pass over the layers, no save lookup
     /// for a compressed surface.
-    pub(super) fn touch_layers(&self, arena: &dyn Arena, base: u64, e: &Entry, use_compressed: bool) -> Vec<Layer> {
+    pub(in crate::gpu::native_frame::images) fn touch_layers(&self, arena: &dyn Arena, base: u64, e: &Entry, use_compressed: bool) -> Vec<Layer> {
         let slice = if use_compressed || e.compressed() { None } else { e.slice };
         (0..e.layers as u64)
             .map(|l| match slice {
@@ -178,7 +178,7 @@ mod tests {
     }
 
     fn done(mut s: NativeImages) {
-        s.surfaces.clear();
+        s.active.surfaces.clear();
     }
 
     fn sorted(mut v: Vec<u64>) -> Vec<u64> {
@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn a_whole_memory_fill_clears_a_plain_surface_and_no_compressed_one() {
         let mut s = store();
-        s.surfaces.get_mut(&(BASE + STEP)).unwrap().made = Made::Color;
+        s.active.surfaces.get_mut(&(BASE + STEP)).unwrap().made = Made::Color;
         let all = (BASE, BASE + 4 * STEP);
         assert_eq!(sorted(s.fill_clear_bases(all.0, all.1)), vec![BASE], "only (metadata false, dcc false) is plain");
         assert!(s.fill_clear_bases(BASE + STEP, BASE + 2 * STEP).is_empty(), "the dcc surface with a proven start is not cleared as plain");
@@ -202,7 +202,7 @@ mod tests {
         assert!(s.fill_clear_bases(BASE, BASE + 0x1000).is_empty(), "a fill short of the surface's whole memory clears none");
         done(s);
         let mut s = store();
-        s.frame_no = 1;
+        s.contents.frame_no = 1;
         assert!(s.fill_clear_bases(BASE, BASE + 4 * STEP).is_empty(), "a surface not used this frame is not cleared");
         done(s);
     }
@@ -214,12 +214,12 @@ mod tests {
         let mut s = store();
         let at = |i: u64| BASE + i * STEP;
         for i in 0..4 {
-            assert!(!s.touch_refilled(&s.surfaces[&at(i)], false), "no fill recorded");
+            assert!(!s.touch_refilled(&s.active.surfaces[&at(i)], false), "no fill recorded");
         }
         s.fills_add(BASE, BASE + 4 * STEP, 0);
-        let got: Vec<bool> = (0..4).map(|i| s.touch_refilled(&s.surfaces[&at(i)], false)).collect();
+        let got: Vec<bool> = (0..4).map(|i| s.touch_refilled(&s.active.surfaces[&at(i)], false)).collect();
         assert_eq!(got, vec![true, false, false, false], "plain, dcc with a proven start, metadata, both");
-        assert!(!s.touch_refilled(&s.surfaces[&at(0)], true), "this use says compressed");
+        assert!(!s.touch_refilled(&s.active.surfaces[&at(0)], true), "this use says compressed");
         done(s);
     }
 
@@ -314,7 +314,7 @@ mod tests {
     fn store_with_planes(tiled: bool) -> NativeImages {
         let mut s = store();
         for i in 0..4u64 {
-            let e = s.surfaces.get_mut(&(BASE + i * STEP)).expect("surface");
+            let e = s.active.surfaces.get_mut(&(BASE + i * STEP)).expect("surface");
             e.made = Made::Depth;
             e.format = vk::Format::D32_SFLOAT_S8_UINT;
             e.aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
@@ -336,7 +336,7 @@ mod tests {
             assert_eq!(s.fill_stencil_planes(at, at + PLANE_LEN), vec![BASE + i * STEP]);
             assert!(s.fill_stencil_planes(at, at + PLANE_LEN - 1).is_empty());
         }
-        s.frame_no = 1;
+        s.contents.frame_no = 1;
         assert!(s.fill_stencil_planes(all.0, all.1).is_empty(), "a surface unused this frame is skipped");
         done(s);
         let s = store_with_planes(true);
@@ -366,7 +366,7 @@ mod tests {
         let at = |i: u64| BASE + i * STEP;
         // Each surface gets an arena that holds its whole memory and names no save hole (a plain surface's layers are `Proven`).
         let layers = |i: u64, use_compressed: bool| {
-            let e = &s.surfaces[&at(i)];
+            let e = &s.active.surfaces[&at(i)];
             let arena = crate::gpu::native_frame::issue::seam::fakes::OneRun { base: at(i), bytes: vec![0; (e.slice.expect("slice") * 2) as usize], save_holes: Vec::new() };
             s.touch_layers(&arena, at(i), e, use_compressed)
         };
@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(facts(&layers(0, false)), Touch::Replace, "plain: the save wins");
         assert_eq!(facts(&layers(1, false)), Touch::Keep, "dcc with a proven start: native's own drawing stays");
         // A plain surface keeps the save's own classification: a gpu hole kind, and bytes the arena does not hold.
-        let e = &s.surfaces[&at(0)];
+        let e = &s.active.surfaces[&at(0)];
         let ss = e.slice.expect("slice");
         let holed = crate::gpu::native_frame::issue::seam::fakes::OneRun { base: at(0), bytes: vec![0; (ss * 2) as usize], save_holes: vec![(GuestRange { base: at(0) + ss, len: ss }, "gpu_image_contents".to_string())] };
         assert_eq!(s.touch_layers(&holed, at(0), e, false), vec![Layer::Proven, Layer::Gpu], "a hole on layer 1 only");
@@ -418,15 +418,15 @@ mod tests {
         ("refill_overwrite.rs", "e.dcc = true;", Dcc::Set),
         ("dccflag.rs", "self.dcc |= old.dcc;", Dcc::Set),
         ("planes.rs", "|| s.dcc", Dcc::Use),
-        ("planes.rs", "if !s.dcc || self.meta.is_empty() {", Dcc::Use),
+        ("planes.rs", "if !s.dcc || self.refills.meta.is_empty() {", Dcc::Use),
         ("planes.rs", "let first = if s.dcc { ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8 } else { 0 };", Dcc::Use),
         ("tsharp.rs", "if !s.dcc || s.dim == Dim::D3 || t.base_level != 0 || is_compressed(s.format) || vkformat::is_depth_stencil(s.format) {", Dcc::Use),
         ("tsharp.rs", "if uses.compared && !write && !s.dcc && matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::Cube | Dim::CubeArray) {", Dcc::Use),
         ("tsharp.rs", "self.touch(io, t.base, same, s.dcc);", Dcc::Use),
-        ("tsharp.rs", "if s.dcc && !self.meta.is_empty() {", Dcc::Use),
+        ("tsharp.rs", "if s.dcc && !self.refills.meta.is_empty() {", Dcc::Use),
         ("tsharp.rs", "let no_data_fill = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none());", Dcc::Use),
         ("tsharp.rs", "start_hole: (s.dcc && !dcc_saved && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC),", Dcc::Use),
-        ("tsharp.rs", "if self.stand.on && write && s.dcc && self.target_lines.len() < 96 {", Dcc::Use),
+        ("tsharp.rs", "if self.stand.on && write && s.dcc && self.frame_census.target_lines.len() < 96 {", Dcc::Use),
     ];
 
     /// Whether the code part of `line` has a `.dcc` field access (not `.dcc_saved`, `.dcc_clear` or any longer name).
@@ -459,7 +459,7 @@ mod tests {
         // A T# bit is read through the spec `s`, never an entry.
         assert!(DCC_SITES.iter().filter(|s| s.2 == Dcc::Use).all(|s| s.1.contains("s.dcc")));
         // The detector sees what it must: made-up stray lines, and none of the names that only start with `dcc`.
-        assert!(names_dcc_field("if e.dcc {") && names_dcc_field("let x = !self.surfaces[&b].dcc && y;") && names_dcc_field("e.dcc") && names_dcc_field("(e.metadata, e.dcc) = (a, b)"));
+        assert!(names_dcc_field("if e.dcc {") && names_dcc_field("let x = !self.active.surfaces[&b].dcc && y;") && names_dcc_field("e.dcc") && names_dcc_field("(e.metadata, e.dcc) = (a, b)"));
         assert!(!names_dcc_field("// e.dcc is the flag") && !names_dcc_field("let a = p.dcc_saved;") && !names_dcc_field("dcc: false,") && !names_dcc_field("let b = e.dccx;"));
     }
 
@@ -501,7 +501,7 @@ mod tests {
         let sources = sources();
         let (_, text) = sources.iter().find(|(f, _)| f == "planes.rs").expect("planes.rs");
         let from = text.find("fn grow(").expect("grow");
-        let body = &text[from..from + text[from..].find("self.grown += 1;").expect("end of grow")];
+        let body = &text[from..from + text[from..].find("self.contents.grown += 1;").expect("end of grow")];
         assert!(body.contains("start_hole: old.grow_start_hole(dcc_saved),"), "the start hole comes from the one rule");
         assert!(body.contains("new.keep_compression_of(&old);"), "the flag is kept through the one method");
         assert!(!body.contains(".metadata") && !body.contains(".dcc"), "grow tests no flag itself: {body}");
@@ -510,7 +510,7 @@ mod tests {
     #[test]
     fn a_target_bind_clears_only_plain_stencil_independent_of_depth_compression() {
         let s = store_with_planes(false);
-        for (base, entry) in &s.surfaces {
+        for (base, entry) in &s.active.surfaces {
             let (plane_base, len) = entry.stencil.unwrap();
             let plane = GuestRange { base: plane_base, len };
             let mut regs = Regs::new();
@@ -543,11 +543,11 @@ mod tests {
         // The whole file: `target_spec.rs` has a test module before `target`, where `sources()` cuts.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/native_frame/images/target_spec.rs");
         let text = std::fs::read_to_string(path).expect("read target_spec.rs");
-        assert_eq!(text.matches("t.stencil_fill(&self.fills").count(), 2);
+        assert_eq!(text.matches("t.stencil_fill(&self.refills.fills").count(), 2);
         assert_eq!(text.matches("self.clear_stencil_plane(").count(), 2);
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("if let Some(b) = t.stencil_fill(&self.fills, stencil, self.surfaces[&t.base].layers) { self.clear_stencil_plane(io, t.base, b);"));
-        assert!(flat.contains("let plane_fill = t.stencil_fill(&self.fills, stencil, layers);"));
+        assert!(flat.contains("if let Some(b) = t.stencil_fill(&self.refills.fills, stencil, self.active.surfaces[&t.base].layers) { self.clear_stencil_plane(io, t.base, b);"));
+        assert!(flat.contains("let plane_fill = t.stencil_fill(&self.refills.fills, stencil, layers);"));
         assert!(flat.contains("if let Some(b) = plane_fill { self.clear_stencil_plane(io, t.base, b);"));
     }
 }

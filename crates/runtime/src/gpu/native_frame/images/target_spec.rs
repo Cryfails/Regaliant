@@ -464,7 +464,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn observe_target_bind(&self, arena: &dyn Arena, rec: &dyn Recorder, regs: &Regs, slot: Option<u32>, locations: Option<bool>, evidence: &mut Evidence) {
         let Ok(t) = observe_target_spec(regs, slot, evidence) else { return; };
         let layers = (t.slice, t.slice_count.max(1));
-        let held = self.surfaces.get(&t.base);
+        let held = self.active.surfaces.get(&t.base);
         self.observe_refill_view(arena, t.base, (0, 0), layers, false, evidence);
         if slot.is_none() {
             let stencil = t.stencil.then(|| stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base)).transpose();
@@ -569,7 +569,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut deferred = None;
         if target.compressed {
             let meta = dcc_bind(regs, slot, &target);
-            if let Some(watch) = &mut self.refill.watch {
+            if let Some(watch) = &mut self.refills.refill.watch {
                 let (lo, hi) = meta.void_range();
                 watch.push(RefillUse::ColorMeta { lo, hi });
             }
@@ -589,7 +589,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     {
                         deferred = Some(clear);
                     } else {
-                        let e = &self.surfaces[&target.base];
+                        let e = &self.active.surfaces[&target.base];
                         let range = vk::ImageSubresourceRange { aspect_mask: e.aspect, base_mip_level: 0, level_count: e.levels,
                             base_array_layer: clear.layers.0, layer_count: clear.layers.1 };
                         io.rec.image_use(e.image, e.aspect, Use::TransferDst);
@@ -607,13 +607,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Ok(None) => {}
                 Err(why) => {
                     let (lo, hi) = meta.void_range();
-                    self.meta.take(lo, hi);
-                    let e = self.surfaces.get_mut(&target.base).expect("bound colour target");
+                    self.refills.meta.take(lo, hi);
+                    let e = self.active.surfaces.get_mut(&target.base).expect("bound colour target");
                     e.created_holes = true;
                     if !e.pending.iter().any(|n| n == why) {
                         e.pending.push(why.to_string());
                     }
-                    self.ledger.discard_cover(target.base);
+                    self.contents.ledger.discard_cover(target.base);
                 }
             }
         }
@@ -626,14 +626,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(super) fn color_clear_job(&self, regs: &Regs, slot: u32, target: TargetSpec, image: vk::Image, meta: MetaBind) -> Result<Option<ColorClearJob>, &'static str> {
         let (lo, hi) = meta.void_range();
-        if self.meta.find(lo, hi) == metaclear::Found::None {
+        if self.refills.meta.find(lo, hi) == metaclear::Found::None {
             return Ok(None);
         }
         let size = meta.size?;
-        if lo.checked_add(size) != Some(hi) || self.surfaces[&target.base].layers != target.layers {
+        if lo.checked_add(size) != Some(hi) || self.active.surfaces[&target.base].layers != target.layers {
             return Err(metaclear::name::EXTENT_UNPROVEN);
         }
-        let (found, slices) = super::planes::find_fill(&self.meta, lo, size, target.layers, target.slice, target.slice_count);
+        let (found, slices) = super::planes::find_fill(&self.refills.meta, lo, size, target.layers, target.slice, target.slice_count);
         let fill = match found {
             metaclear::Found::Whole(fill) => fill,
             metaclear::Found::Partial(_) => return Err(metaclear::name::FILL_PARTIAL),
@@ -663,12 +663,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(super) fn survey_color_load(&self, regs: &Regs, slot: u32, layers: u32, area: CoverRect) -> Option<Vec<Hole>> {
         let t = color_target_spec(regs, slot).ok()?;
-        let e = self.surfaces.get(&t.base)?;
+        let e = self.active.surfaces.get(&t.base)?;
         if (e.format, e.width, e.height, e.samples) != (t.format, t.width, t.height, t.samples) {
             return None;
         }
         let surface = e.last?;
-        if t.compressed && !self.meta.is_empty() {
+        if t.compressed && !self.refills.meta.is_empty() {
             match self.color_clear_job(regs, slot, t, e.image, dcc_bind(regs, slot, &t)) {
                 Ok(Some(job)) if t.slice.checked_add(layers)? <= job.layers.0.checked_add(job.layers.1)? && t.slice >= job.layers.0 => {
                     return Some(Vec::new());
@@ -686,11 +686,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     fn check_color_clears(&self, clears: &[ColorClearJob], mut failure: impl FnMut(ImageStage, &ColorClearJob) -> Result<(), &'static str>) -> Result<(), &'static str> {
         for (i, clear) in clears.iter().enumerate() {
-            let same_image = self.surfaces.get(&clear.target.base).is_some_and(|e| e.image == clear.image);
+            let same_image = self.active.surfaces.get(&clear.target.base).is_some_and(|e| e.image == clear.image);
             if !same_image {
                 failure(ImageStage::ColorClearImage, clear)?;
             }
-            if self.meta.find(clear.range.0, clear.range.1) != metaclear::Found::Whole(clear.fill) {
+            if self.refills.meta.find(clear.range.0, clear.range.1) != metaclear::Found::Whole(clear.fill) {
                 failure(ImageStage::ColorClearFill, clear)?;
             }
             if same_image && self.refill_view_owed(clear.target.base, (0, 0), clear.layers) {
@@ -720,7 +720,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 failed.push((ImageStage::DepthClearClaim, clear.region(), name));
             }
         }
-        self.ledger.diagnostics.record(|out| {
+        self.contents.ledger.diagnostics.record(|out| {
             for (stage, region, name) in failed {
                 out.image_finding(stage, Some(region), ImageResult::Failed(name));
                 if stage == ImageStage::ColorClearImage {
@@ -731,28 +731,28 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(super) fn validate_depth_clear_claim(&self, clear: &DepthClearJob) -> Result<(), &'static str> {
-        let e = self.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image)
+        let e = self.active.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image)
             .ok_or("msaa_depth_clear_changed_before_recording")?;
-        if clear.meta.depth_clear(&self.meta, &clear.target, e.layers) != Some((clear.fill, clear.slices, clear.value)) {
+        if clear.meta.depth_clear(&self.refills.meta, &clear.target, e.layers) != Some((clear.fill, clear.slices, clear.value)) {
             return Err("msaa_depth_clear_changed_before_recording");
         }
         e.check_htile_clear(clear.meta, &clear.target, clear.slices, clear.value)
     }
 
     pub(super) fn take_color_clear(&mut self, clear: &ColorClearJob) {
-        self.meta.take(clear.range.0, clear.range.1);
+        self.refills.meta.take(clear.range.0, clear.range.1);
     }
 
     pub(super) fn complete_color_clear(&mut self, clear: ColorClearJob, end: Option<&Arc<super::super::draw::color_pass::End>>) {
         let base = clear.target.base;
-        let Some(e) = self.surfaces.get_mut(&base).filter(|e| e.image == clear.image) else { return };
+        let Some(e) = self.active.surfaces.get_mut(&base).filter(|e| e.image == clear.image) else { return };
         let all = clear.layers == (0, e.layers);
         if all {
             e.pending = super::planes::pending_after_meta_clear(&e.pending, &[name::TARGET_DCC, name::TEXTURE_DCC], true);
         }
         self.alias_write_extent(base, Some((0, 0, clear.layers)));
         self.after_meta_clear(base, Some(if all { (0, 0) } else { clear.layers }));
-        self.ledger.color_producer(base, (0, 0), clear.layers, ColorStore::Dcc { end: end.cloned(), index: clear.fill.index });
+        self.contents.ledger.color_producer(base, (0, 0), clear.layers, ColorStore::Dcc { end: end.cloned(), index: clear.fill.index });
         self.refill_cleared(base, 0, 0, clear.layers);
     }
 }
@@ -761,11 +761,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn bind_depth(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let t = depth_target_spec(regs)?;
         let stencil = t.stencil.then(|| stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base)).transpose()?;
-        let fills_pending = !self.meta.is_empty();
+        let fills_pending = !self.refills.meta.is_empty();
         let meta = (t.compressed || fills_pending).then(|| htile_bind(regs, &t));
         if let Some(m) = meta.as_ref().filter(|_| fills_pending) {
-            if !t.compressed || self.meta.find(m.base, m.base.saturating_add(1)) == metaclear::Found::None {
-                let line = format!("meta htile: depth target {:#x} {:?}, TILE_SURFACE_ENABLE {}, htile base {:#x}: no pending fill holds it ({} pending)", t.base, t.format, t.compressed as u8, m.base, self.meta.len());
+            if !t.compressed || self.refills.meta.find(m.base, m.base.saturating_add(1)) == metaclear::Found::None {
+                let line = format!("meta htile: depth target {:#x} {:?}, TILE_SURFACE_ENABLE {}, htile base {:#x}: no pending fill holds it ({} pending)", t.base, t.format, t.compressed as u8, m.base, self.refills.meta.len());
                 self.fill_line(line);
             }
         }
@@ -936,13 +936,13 @@ pub(super) fn stencil_desc(t: &TargetSpec) -> SurfaceDesc {
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn remember(&mut self, s: Surface, written: bool) -> Surface {
-        if let Some(e) = self.surfaces.get_mut(&s.base) {
+        if let Some(e) = self.active.surfaces.get_mut(&s.base) {
             if written {
                 // Fetched for writing: not yet a write (`mark_written` is, once the work is recorded).
-                if self.ledger.cmd != Unrun::NO_CMD {
-                    e.bound_writer = Some((self.frame_no, self.ledger.cmd));
+                if self.contents.ledger.cmd != Unrun::NO_CMD {
+                    e.bound_writer = Some((self.contents.frame_no, self.contents.ledger.cmd));
                 }
-                self.ledger.attempt(s.base);
+                self.contents.ledger.attempt(s.base);
             }
             if written || e.last.is_none() {
                 e.last = Some(s);
@@ -959,7 +959,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let depth = made == Made::Depth;
         let mut depth_layout = depth.then(|| DepthLayout::for_target(&t, meta.as_ref(), stencil)).transpose()?;
         if let Some(asked) = depth_layout {
-            if let Some(e) = self.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {
+            if let Some(e) = self.active.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {
                 let held = e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
                 held.check_rebind(asked)?;
                 e.checked_plane(DsPlane::Depth, e.image, (0, 1), (0, e.layers))?;
@@ -970,16 +970,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let layers = self.facts(t.base).filter(|f| holds_depth_plane(f, &t)).map_or(t.layers, |f| t.layers.max(f.layers));
             depth_layout = Some(asked.resized(layers)?);
             self.preflight_imports(&t, depth_layout.expect("target proof"))?;
-            if let Some(e) = self.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {
-                let remake = self.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
+            if let Some(e) = self.active.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {
+                let remake = self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
                 if e.layers < t.layers || remake {
                     self.preflight_growth(t.base, t.layers.max(e.layers), remake, io.rec)?;
                 }
                 if let Some(s) = e.depth_layout.and_then(|d| d.stencil) {
                     let r = s.range();
                     let held = TargetSpec { layers: e.layers, ..t };
-                    if self.refill.stencil.contains(&r.base) && !e.stencil_absorbed
-                        && held.stencil_fill(&self.fills, Some(r), e.layers).is_none()
+                    if self.refills.refill.stencil.contains(&r.base) && !e.stencil_absorbed
+                        && held.stencil_fill(&self.refills.fills, Some(r), e.layers).is_none()
                     {
                         return Err(name::IMAGE_PLANE_BUFFER_WRITE);
                     }
@@ -1000,7 +1000,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.touch(io, t.base, true, false);
             }
             if let Some(f) = self.facts(t.base).filter(|f| holds_depth_plane(f, &t)) {
-                if self.surfaces.get(&t.base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
+                if self.active.surfaces.get(&t.base).is_some_and(|e| e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd))) {
                     return Err(name::SURFACE_ALIAS);
                 }
                 layers = layers.max(f.layers);
@@ -1019,19 +1019,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         // A target's image that has fewer layers than this bind names is made larger below (`grow`), so its first touch
         // of a later frame keeps it as it keeps any other image of the spec.
-        let same = self.surfaces.get(&t.base).is_some_and(|e| family_of(e) == family && (e.layers >= t.layers || e.made == made));
+        let same = self.active.surfaces.get(&t.base).is_some_and(|e| family_of(e) == family && (e.layers >= t.layers || e.made == made));
         // An image of an earlier frame this frame meets for the first time: a whole-plane fill of its stencil plane that came
         // before this bind (a fill after it clears the image in `memory_filled`).
-        let first_use = self.surfaces.get(&t.base).is_some_and(|e| e.touched != self.frame_no);
+        let first_use = self.active.surfaces.get(&t.base).is_some_and(|e| e.touched != self.contents.frame_no);
         self.touch(io, t.base, same, t.compressed);
-        if depth && t.stencil_base != 0 && t.stencil_base != t.base && self.stencil_of.get(&t.stencil_base) != Some(&t.base) {
+        if depth && t.stencil_base != 0 && t.stencil_base != t.base && self.depth_bindings.stencil_of.get(&t.stencil_base) != Some(&t.base) {
             if self.facts(t.stencil_base).is_some_and(|f| holds_stencil_plane(&f, &t)) {
                 self.touch(io, t.stencil_base, true, false);
             }
             match self.facts(t.stencil_base) {
                 Some(f) if holds_stencil_plane(&f, &t) => {
-                    let e = &self.surfaces[&t.stencil_base];
-                    if e.bound_writer == Some((self.frame_no, self.ledger.cmd)) {
+                    let e = &self.active.surfaces[&t.stencil_base];
+                    if e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd)) {
                         return Err(self.put_back_planes(planes, name::SURFACE_ALIAS));
                     }
                     if self.wrote(t.stencil_base, e) {
@@ -1054,7 +1054,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 None => {}
             }
         }
-        if let Some(e) = self.surfaces.get(&t.base) {
+        if let Some(e) = self.active.surfaces.get(&t.base) {
             // The same base, format, size and level count with more layers than the image has: the image grows. A texture's
             // image does not (its layers are what its T# named); anything else is a real reinterpretation.
             if family_of(e) != family || (e.layers < t.layers && e.made != made) {
@@ -1062,7 +1062,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             // A multisampled depth image rendered under custom sample locations has the flag for them (`msaaimg::create_flags`): one made without it
             // is made again, with its layers and contents (`regrow`), the first time it is so rendered.
-            let remake = depth && self.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
+            let remake = depth && self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
             if e.layers < t.layers || remake {
                 if let Err(why) = self.regrow(io, t.base, t.layers.max(e.layers), remake) {
                     return Err(self.put_back_planes(planes, why));
@@ -1070,10 +1070,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             // A whole-plane fill on first touch applies only to the checked allocation.
             if first_use {
-                let e = &self.surfaces[&t.base];
+                let e = &self.active.surfaces[&t.base];
                 let stencil = e.depth_layout.and_then(|d| d.stencil).map(|s| s.range());
                 let t = TargetSpec { layers: e.layers, ..t };
-                if let Some(b) = t.stencil_fill(&self.fills, stencil, self.surfaces[&t.base].layers) {
+                if let Some(b) = t.stencil_fill(&self.refills.fills, stencil, self.active.surfaces[&t.base].layers) {
                     self.clear_stencil_plane(io, t.base, b);
                 }
             }
@@ -1085,7 +1085,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // after the image is made, so the plane is no hole.
             let stencil = depth_layout.and_then(|d| d.stencil).map(|p| p.range());
             let t = TargetSpec { layers, ..t };
-            let plane_fill = t.stencil_fill(&self.fills, stencil, layers);
+            let plane_fill = t.stencil_fill(&self.refills.fills, stencil, layers);
             let slice_extent = slice_extent(&layout, &desc);
             // A colour target with DCC whose old-core image the save holds whole: the native image is plain and takes
             // the saved values; no DCC byte is decoded. Else the DCC start hole stays. A recorded one-byte fill over its
@@ -1095,9 +1095,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let no_fill = layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * layers as u64).is_none());
             let dcc_saved = !depth && no_fill && saved_whole(io.arena, made, true, t.base, t.format, t.width, t.height, layers, 1, 1).is_some();
             // Replay text only (`--run-all`): the live game builds no line.
-            if self.stand.on && t.compressed && !dcc_saved && self.target_lines.len() < 96 {
+            if self.stand.on && t.compressed && !dcc_saved && self.frame_census.target_lines.len() < 96 {
                 let why = self.target_meta_why(io.arena, &t, depth, layers, no_fill);
-                self.target_lines.push(why);
+                self.frame_census.target_lines.push(why);
             }
             let plan = Plan {
                 base: t.base,
@@ -1122,7 +1122,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 dcc_clear: None,
                 skip_layers: 0,
                 samples: t.samples,
-                locations: self.depth_pattern.is_some_and(|(_, custom)| custom),
+                locations: self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom),
             };
             // The rows the ledger kept for the imported depth plane (what the read image's writers did) outlive the new image's
             // own creation records, as `grow` keeps them.
@@ -1140,12 +1140,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.import_planes(io, &t, planes)?;
         // The stencil plane of a depth image is the image's stencil aspect: the T# at its base reads through it.
         if depth && t.stencil {
-            self.stencil_of.insert(t.stencil_base, t.base);
+            self.depth_bindings.stencil_of.insert(t.stencil_base, t.base);
         }
-        let clear = meta.filter(|_| !self.meta.is_empty()).and_then(|m| {
-            let e = &self.surfaces[&t.base];
+        let clear = meta.filter(|_| !self.refills.meta.is_empty()).and_then(|m| {
+            let e = &self.active.surfaces[&t.base];
             if defer_clear && e.samples > 1 && e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
-                if let Some((fill, slices, value)) = m.depth_clear(&self.meta, &t, e.layers).filter(|(_, slices, value)| {
+                if let Some((fill, slices, value)) = m.depth_clear(&self.refills.meta, &t, e.layers).filter(|(_, slices, value)| {
                     *slices == (t.slice, 1)
                         && e.check_htile_clear(m, &t, *slices, *value).is_ok()
                         && !self.refill_view_owed(t.base, (0, 0), *slices)
@@ -1156,13 +1156,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.meta_clear(io, &t, m);
             None
         });
-        let aspect = self.surfaces[&t.base].aspect;
+        let aspect = self.active.surfaces[&t.base].aspect;
         let ty = if t.slice_count == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
         let view = self.view(
             t.base,
             ViewKey { ty: ty.as_raw(), format: t.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (t.slice, t.slice_count), min_lod: 0, purpose: if depth { Purpose::Depth } else { Purpose::Color } },
         )?;
-        let image = self.surfaces[&t.base].image;
+        let image = self.active.surfaces[&t.base].image;
         let surface = self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect, image_aspect: aspect }, true);
         Ok((surface, clear))
     }

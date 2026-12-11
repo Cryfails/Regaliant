@@ -113,7 +113,7 @@ pub(in crate::gpu::native_frame) fn carried_cover_absent_input(key: (u64, u32, u
         class: CARRIED_ABSENT.class,
         occurrence: carried_cell_occurrence(key),
         run,
-        provenance: Provenance::Absent { operand: CARRIED_ABSENT.operand, stop: CARRIED_ABSENT.stop },
+        provenance: Provenance::Absent { operand: CARRIED_ABSENT.operand, stop: CARRIED_ABSENT.stop, bytes: None },
         device_offer: 0,
         specialization: "carried_cover",
     }

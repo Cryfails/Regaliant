@@ -46,6 +46,7 @@ mod fixm2a2_writers;
 mod fixm3b3_guestsync;
 #[cfg(test)]
 pub(crate) use fixm3b3_guestsync::sync_cases as fixm3b3_sync_cases;
+#[cfg(test)]
 mod fixm3b1_attachments;
 #[cfg(test)]
 pub(crate) use fixm3b1_attachments::{AttachmentRig as Fixm3b1AttachmentRig, carried_cover_writers as fixm3b1_carried_cover_writers};

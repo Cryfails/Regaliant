@@ -23,6 +23,8 @@ pub mod capture;
 pub mod emu;
 pub mod format;
 pub mod kernels;
+#[cfg(test)]
+mod off_spirv_base;
 mod lanes;
 pub mod translate;
 pub mod tables;

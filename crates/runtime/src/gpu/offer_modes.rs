@@ -560,6 +560,9 @@ fn nothing_float() -> FloatFacts {
 }
 
 #[cfg(test)]
+mod off_spirv_base;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::gpu::spirv_code::Independence;

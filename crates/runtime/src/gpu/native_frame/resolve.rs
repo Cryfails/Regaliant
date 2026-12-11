@@ -854,9 +854,20 @@ impl Resolver {
     /// is used once in a frame, so no earlier command reads what a later job writes. The offset is a multiple of 16 (Vulkan
     /// needs 4 for an indirect offset and a count offset).
     pub fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        self.args_alloc_for::<false>(bytes)
+    }
+
+    /// A replay recorder selects this form for its whole lifetime. The
+    /// frame-owned argument ranges are immutable after the resolver writes.
+    pub(super) fn args_alloc_for<const READBACK: bool>(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
         if self.args.is_none() {
             let c = ctx();
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+            let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+            // Vulkan VUID-vkCmdCopyBuffer-srcBuffer-00118: srcBuffer "must
+            // have been created with VK_BUFFER_USAGE_TRANSFER_SRC_BIT".
+            if READBACK {
+                usage |= vk::BufferUsageFlags::TRANSFER_SRC;
+            }
             let (b, m, a) = c.device_buffer_addressed(ARGS_RING_BYTES, usage).map_err(|_| refusal::ARGS_RING_FULL)?;
             if a == 0 {
                 free((b, m, 0));
@@ -969,11 +980,11 @@ impl Resolver {
     /// `ring` is the refusal ring's device address; `uses`: the kernel appends USE entries (replay and test builds).
     #[allow(clippy::too_many_arguments)]
     pub fn record(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<bool, &'static str> {
-        self.record_variant::<false, false, false>(cb, jobs, stamp, seq, queue, ring, runs, uses, 0, &[], None, None)
+        self.record_variant::<false, false, false>(cb, jobs, stamp, seq, queue, ring, runs, uses, 0, &[], None, 0, None)
     }
 
     pub(super) fn record_pictures(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, picture_ring: u64) -> Result<bool, &'static str> {
-        self.record_variant::<true, false, false>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring, &[], None, None)
+        self.record_variant::<true, false, false>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring, &[], None, 0, None)
     }
 
     #[inline(always)]
@@ -982,12 +993,12 @@ impl Resolver {
         ring: u64, runs: &DeviceRuns, picture_ring: u64, evidence: Option<PictureJobEvidence<'_>>,
     ) -> Result<bool, &'static str> {
         self.record_picture_variant::<false>(cb, jobs, stamp, seq, queue, ring, runs,
-            picture_ring, &[], None, evidence)
+            picture_ring, &[], 0, None, evidence)
     }
 
     fn record_picture_variant<const PROBE: bool>(
         &mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32,
-        ring: u64, runs: &DeviceRuns, picture_ring: u64, probe: &[(usize, u64)],
+        ring: u64, runs: &DeviceRuns, picture_ring: u64, probe: &[(usize, u64)], dispatch_marker: u64,
         publication: Option<&mut Option<TexturePublication>>, evidence: Option<PictureJobEvidence<'_>>,
     ) -> Result<bool, &'static str> {
         let Some((mut evidence, mut input)) = evidence.and_then(|evidence| {
@@ -995,7 +1006,7 @@ impl Resolver {
             Some((evidence, input))
         }) else {
             return self.record_variant::<true, PROBE, false>(cb, jobs, stamp, seq, queue, ring,
-                runs, true, picture_ring, probe, None, publication);
+                runs, true, picture_ring, probe, None, dispatch_marker, publication);
         };
         input.class = "native_record";
         let run = input.run;
@@ -1003,7 +1014,7 @@ impl Resolver {
         let recorded = self.take_picture_record(
             &mut Evaluation::<rdna::seal::On>::begin(&mut batch, || input),
             |resolver| resolver.record_variant::<true, PROBE, true>(cb, jobs, stamp, seq, queue, ring,
-                runs, true, picture_ring, probe, Some(&mut evidence), publication),
+                runs, true, picture_ring, probe, Some(&mut evidence), dispatch_marker, publication),
         );
         evidence.visits.push_image_batch(batch);
         if recorded == Ok(true) {
@@ -1035,23 +1046,25 @@ impl Resolver {
         rdna::consume_decision!(P, evaluation, "image.picture.record.consume", result)
     }
 
+    /// A probed batch always records its own dispatch when nonempty.
+    /// Its output addresses belong to individual jobs in this batch.
     pub(super) fn record_table_probe(
         &mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32,
-        ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, probe: &[(usize, u64)],
+        ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, probe: &[(usize, u64)], dispatch_marker: u64,
         evidence: Option<PictureJobEvidence<'_>>,
     ) -> Result<(bool, Option<TexturePublication>), &'static str> {
         let mut publication = None;
         let recorded = if let Some(pictures) = picture_ring {
             if pipe::<true, true>().is_ok() {
                 self.record_picture_variant::<true>(cb, jobs, stamp, seq, queue, ring, runs,
-                    pictures, probe, Some(&mut publication), evidence)
+                    pictures, probe, dispatch_marker, Some(&mut publication), evidence)
             } else {
                 // An unavailable diagnostic shader leaves the native picture route.
                 self.record_pictures_with(cb, jobs, stamp, seq, queue, ring, runs, pictures, evidence)
             }
         } else if pipe::<false, true>().is_ok() {
             self.record_variant::<false, true, false>(cb, jobs, stamp, seq, queue, ring, runs, uses,
-                0, probe, None, Some(&mut publication))
+                0, probe, None, dispatch_marker, Some(&mut publication))
         } else {
             self.record(cb, jobs, stamp, seq, queue, ring, runs, uses)
         }?;
@@ -1062,7 +1075,7 @@ impl Resolver {
         &mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32,
         ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: u64, probe: &[(usize, u64)],
         mut evidence: Option<&mut PictureJobEvidence<'_>>,
-        publication: Option<&mut Option<TexturePublication>>,
+        dispatch_marker: u64, publication: Option<&mut Option<TexturePublication>>,
     ) -> Result<bool, &'static str> {
         if jobs.is_empty() {
             return Ok(false);
@@ -1099,7 +1112,8 @@ impl Resolver {
         let (buffer, base, ptr) = self.job_area()?;
         let joined = !PICTURES && !TABLE_PROBE && self.joins(cb, stamp, jobs.len(), ring, runs, uses);
         let header_words = if PICTURES { rdna::kernels::RESOLVE_PICTURE_HEADER_DWORDS } else { rdna::kernels::RESOLVE_HEADER_DWORDS };
-        let header_bytes = 4 * u64::from(header_words);
+        let probe_words = if TABLE_PROBE { rdna::kernels::RESOLVE_PROBE_HEADER_DWORDS } else { 0 };
+        let header_bytes = 4 * u64::from(header_words + probe_words);
         if joined {
             let b = self.batch.as_mut().expect("joins says there is one");
             let at = self.at;
@@ -1144,7 +1158,7 @@ impl Resolver {
                 t.flush_keys(cb);
             }
             let (k, cap) = t.key_table();
-            if TABLE_PROBE && let Some(publication) = publication && let Some(seal) = pipe.texture_probe {
+            if TABLE_PROBE && !probe.is_empty() && let Some(publication) = publication && let Some(seal) = pipe.texture_probe {
                 // Captured under the same lock as the exact publication
                 // this resolver dispatch reads. Rebinds later in the
                 // command stream cannot replace these view identities.
@@ -1173,6 +1187,10 @@ impl Resolver {
             if PICTURES {
                 hp.add(4).write(picture_ring as u32);
                 hp.add(5).write((picture_ring >> 32) as u32);
+            }
+            if TABLE_PROBE {
+                hp.add(header_words as usize).write(dispatch_marker as u32);
+                hp.add(header_words as usize + 1).write((dispatch_marker >> 32) as u32);
             }
             std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr.add((header + header_bytes) as usize), bytes as usize);
         }
@@ -1214,7 +1232,10 @@ impl Resolver {
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
         }
         self.at = header + header_bytes + bytes;
-        self.batch = (!PICTURES && !TABLE_PROBE).then_some(Batch {
+        // Marker-only batches may still take additional ordinary jobs.
+        // Their job records use zero observation addresses and extending
+        // the count leaves the dispatch's own marker address untouched.
+        self.batch = (!PICTURES && (!TABLE_PROBE || probe.is_empty())).then_some(Batch {
             cb,
             recording: stamp.recording,
             epoch: stamp.now,

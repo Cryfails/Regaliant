@@ -1405,6 +1405,15 @@ impl Scope {
                 .chain(&self.cp_seal_batches),
             self.compute_run(), text,
         );
+        if let Some((capture, _)) = self.range_replay_identity() {
+            text.push_str("# Range seal replay audit\n");
+            match wifrange::audit_replay(capture, &self.range_expected,
+                std::iter::once(&self.sealed).chain(&self.range_call_batches), self.shader_probe.seal_gaps())
+            {
+                Ok(audit) => text.push_str(&audit.report()),
+                Err(name) => { let _ = writeln!(text, "range seal audit failed: {name}"); }
+            }
+        }
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();

@@ -2085,6 +2085,20 @@ mod tests {
         assert!(errors[0].contains("op 166 %5"), "{errors:?}");
     }
 
+    #[test]
+    fn resolver_probe_leaves_ordinary_spirv_unchanged() {
+        let ordinary = super::desc_resolve();
+        let pictures = super::desc_resolve_pictures();
+        let (probe, _) = super::desc_resolve_table_probe::<false>();
+        let (picture_probe, _) = super::desc_resolve_table_probe::<true>();
+        assert_eq!(super::desc_resolve(), ordinary);
+        assert_eq!(super::desc_resolve_pictures(), pictures);
+        assert_ne!(probe, ordinary);
+        assert_ne!(picture_probe, pictures);
+        assert!(logic_errors(&probe).is_empty());
+        assert!(logic_errors(&picture_probe).is_empty());
+    }
+
     /// Every kernel the runtime builds passes the logical-instruction type rules, the descriptor resolver (whose class-tagged slot
     /// was an OpLogicalOr of two integers) included.
     #[test]
@@ -3923,6 +3937,13 @@ pub fn desc_resolve() -> Vec<u32> {
 
 /// Replay-only output. The extra address is in the host-written batch header.
 pub const RESOLVE_PICTURE_HEADER_DWORDS: u32 = 6;
+/// The WhatIf resolver header appends one device address for the dispatch.
+pub const RESOLVE_PROBE_HEADER_DWORDS: u32 = 2;
+/// Written by the first invocation after finishing its native resolver job.
+pub const RESOLVE_PROBE_COMPLETED: u32 = 1;
+/// The readback consumer fills this word with its lookup result after fencing.
+/// The resolver uses it first to distinguish an absent output from status zero.
+pub const RESOLVE_PROBE_JOB_COMPLETION_BYTE: u64 = 8;
 
 pub fn desc_resolve_pictures() -> Vec<u32> {
     build_desc_resolve::<true, false, false>(None).expect("descriptor resolver picture kernel")
@@ -4918,7 +4939,8 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
     let inside = k.b.u_less_than(k.bool_, None, gx, njobs)?;
     k.if_(inside, |k| {
         let header_words = if PICTURES { RESOLVE_PICTURE_HEADER_DWORDS } else { RESOLVE_HEADER_DWORDS };
-        let jobs = k.at(header, u64::from(header_words) * 4)?;
+        let probe_words = if TABLE_PROBE { RESOLVE_PROBE_HEADER_DWORDS } else { 0 };
+        let jobs = k.at(header, u64::from(header_words + probe_words) * 4)?;
         let gx64 = k.b.u_convert(k.u64t, None, gx)?;
         let jb = k.k64(u64::from(RESOLVE_JOB_DWORDS) * 4);
         let off = k.b.i_mul(k.u64t, None, gx64, jb)?;
@@ -5501,7 +5523,27 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
                 let dst = k.at(record, 16)?;
                 k.st(dst, slot)?;
                 let status = k.at(record, 20)?;
-                k.st(status, fcode)
+                k.st(status, fcode)?;
+                let completed = k.at(record, RESOLVE_PROBE_JOB_COMPLETION_BYTE)?;
+                let marker = k.c(RESOLVE_PROBE_COMPLETED);
+                k.st(completed, marker)
+            })?;
+        }
+        if TABLE_PROBE {
+            // GlobalInvocationId identifies exactly one invocation at x=0
+            // for this dispatch (the resolver always dispatches y=z=1).
+            // Mark completion independently of its image job outputs.
+            let first = k.eq(gx, zero)?;
+            k.if_(first, |k| {
+                let offset = 4 * u64::from(header_words);
+                let (lo, hi) = (k.ld_at(header, offset)?, k.ld_at(header, offset + 4)?);
+                let address = k.join(lo, hi)?;
+                let zero = k.k64(0);
+                let enabled = k.b.i_not_equal(k.bool_, None, address, zero)?;
+                k.if_(enabled, |k| {
+                    let complete = k.c(RESOLVE_PROBE_COMPLETED);
+                    k.st(address, complete)
+                })
             })?;
         }
         Ok(())

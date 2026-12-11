@@ -1832,10 +1832,11 @@ pub(crate) enum ComputeLookup<'a> {
     Specs(&'a DispatchSpecs, bool),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct ReplayTableShader {
     pub(crate) shader: vk::ShaderEXT,
     pub(crate) seal: rdna::seal::TableProbeSeal,
+    pub(crate) sites: std::sync::Arc<[tr::TableLookupSite]>,
 }
 
 pub trait ComputeStore: Send + Sync {
@@ -2529,9 +2530,11 @@ pub trait CsGpu {
     fn resolve_pictures(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _picture_ring: u64, _evidence: Option<super::resolve::PictureJobEvidence<'_>>) -> Result<bool, &'static str> {
         unreachable!("picture resolution requires the replay compute device")
     }
-    fn resolve_table_probe(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _uses: bool, _picture_ring: Option<u64>, _outputs: &[(usize, u64)], _evidence: Option<super::resolve::PictureJobEvidence<'_>>) -> Result<(bool, Option<super::resolve::TexturePublication>), &'static str> {
+    fn resolve_table_probe(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _uses: bool, _picture_ring: Option<u64>, _outputs: &[(usize, u64)], _marker: u64, _evidence: Option<super::resolve::PictureJobEvidence<'_>>) -> Result<(bool, Option<super::resolve::TexturePublication>), &'static str> {
         Err("table_probe_resolver_unavailable")
     }
+
+    fn resolve_joins(&self, _cb: vk::CommandBuffer, _stamp: super::resolve::Stamp, _jobs: usize, _ring: u64, _runs: &DeviceRuns, _uses: bool) -> bool { false }
 
     fn push_table_probe(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, _address: u64) {}
     /// Like `upload`, for a block the resolver kernel completes: in host-visible memory, written by the CPU before the submit and
@@ -2610,6 +2613,9 @@ pub trait CsGpu {
     /// A place for `bytes` of indirect arguments in the frame's ring (`Resolver::args_alloc`): (buffer, offset, device address).
     fn args_alloc(&mut self, _bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
         Err(super::resolve::refusal::RESOLVER_UNAVAILABLE)
+    }
+    fn args_alloc_readback(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        self.args_alloc(bytes)
     }
     /// `maxComputeWorkGroupCount`: the most groups one dispatch may launch in each dimension. A stand-in device without a
     /// limit says so (no limit).
@@ -4365,18 +4371,6 @@ fn table_jobs(row: TableRow, binding: u32, spec: ResSpec, entries: Vec<[Src; 8]>
         })
 }
 
-pub(super) fn adopt_table_probe(
-    observation: &super::issue::allwhy::what_if::table_readback::FencedSelection,
-    predicate: &'static str,
-    evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
-) {
-    let (seal, mask) = observation.marker();
-    // The observation can only originate from the assigned command region
-    // read after the probe dispatch was recorded and its fence completed.
-    unsafe { rdna::seal::stage_table_probe_readback(seal, evaluation, mask, predicate) };
-    rdna::consume_decision!(rdna::seal::On, evaluation, "range.shader_table.use", ())
-}
-
 fn table_probe_requests<const WHAT_IF: bool>(
     trace: &mut ShadowTrace<'_, WHAT_IF>, requests: &mut Vec<shader_probe::Request>, capacity: usize,
     table: usize, entries: usize, first_job: Option<usize>, known_base: Option<u64>, block_word: impl Fn(usize) -> usize,
@@ -5074,6 +5068,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // below). Counted: `compute_shader_en_clear_noop`.
         if !compute_decision!(trace, epoch0, ENABLE, execute_shader(d.initiator)) {
             if C::ENABLED { cx.images.note_compute_launch(super::images::name::COMPUTE_SHADER_EN_CLEAR_NOOP); }
+            if WHAT_IF && run_all && let Some(scope) = trace.scope() {
+                scope.shader_probe.no_work(*at, 0, tr::Stage::Compute, "compute_shader_en_clear_noop");
+            }
             return Ok(());
         }
         if ALL_WHY && d.groups.is_none_or(|groups| !groups.contains(&0)) {
@@ -5315,10 +5312,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             if past_end {
                 // DIM is below START: the launch is empty (`dispatch_start_past_end`).
                 if C::ENABLED { cx.images.note_compute_launch(super::images::name::DISPATCH_START_PAST_END); }
+                if WHAT_IF && run_all && let Some(scope) = trace.scope() {
+                    scope.shader_probe.no_work(*at, 0, tr::Stage::Compute, "dispatch_start_past_end");
+                }
                 return Ok(());
             }
             if !compute_decision!(trace, epoch0, ZERO_WORK, direct_count_nonzero(count)) {
                 // Nothing to run (the old core counts a no-op too).
+                if WHAT_IF && run_all && let Some(scope) = trace.scope() {
+                    scope.shader_probe.no_work(*at, 0, tr::Stage::Compute, "group_count");
+                }
                 return Ok(());
             }
         }
@@ -6485,7 +6488,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             cx.io.rec.buffer_use(a, Use::Indirect);
             // The arguments are copied to the engine's indirect ring by the resolver kernel, just before this dispatch.
             let guest = d.indirect.map_or(0, |r| r.base);
-            let (rb, ro, _) = self.gpu.args_alloc(12).map_err(|n| Why::at(n, guest))?;
+            let (rb, ro, _) = if WHAT_IF { self.gpu.args_alloc_readback(12) } else { self.gpu.args_alloc(12) }
+                .map_err(|n| Why::at(n, guest))?;
             let src = self.gpu.address_of(a.buffer).map_err(|n| Why::at(n, guest))? + a.offset;
             let job = super::resolve::ArgsJob {
                 src,
@@ -6553,13 +6557,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         for j in jobs.iter_mut().filter(|j| j.kind != super::resolve::Kind::Args) {
             j.block = (ring, ring_at);
         }
-        let (mut probe_ticket, probe_shader) = if WHAT_IF && run_all
-            && (indirect_probe.is_some() || bindless && (has_table || !device_probe_requests.is_empty()))
-            && let Some(scope) = trace.scope()
+        let launch = match launch_args {
+            Some((buffer, offset)) => Launch::Indirect { buffer, offset },
+            None if start != [0, 0, 0] => Launch::Base { start, count },
+            None => Launch::Direct(groups),
+        };
+        let (mut probe_ticket, probe_shader, shader_gap, resolver_output_gap) = if WHAT_IF && run_all
+            && (indirect_probe.is_some() || has_table || !device_probe_requests.is_empty()) && let Some(scope) = trace.scope()
         {
-            // Table ordinals in this directory are the translator's order.
-            // Every native table entry has an addressed branch record,
-            // independent of the bounded resolver-word capture requests.
+            // Extents come from the command's bound block. Lookup sites
+            // come from the exact instrumented module selected below.
             let lookups: Vec<_> = plan.resources.iter().enumerate()
                 .filter(|(_, resource)| bindless && resource.kind == ResKind::ImageTable)
                 .map(|(table, _)| {
@@ -6567,27 +6574,40 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     let entries = TableExtent::read(&block, layout.bind).len;
                     shader_probe::Lookup { table, entries }
                 }).collect();
-            match scope.shader_probe.begin(*at, cb, probe_requests, &block, cx.io.rec.write_epoch(), &lookups, device_probe_requests, indirect_probe) {
-                Ok(mut ticket) => {
-                    let shader = (bindless && has_table).then(|| {
-                        let shader = scope.shader_probe.shader(prog.object.shader, || {
-                            let insts = Self::decode_program(cx.io.arena, program, code_base)?;
-                            cx.shaders.what_if_table_shader(&id, prog.object.shader, &insts)
-                        });
-                        ticket.selection(shader.map(|shader| shader.seal));
-                        shader.ok()
-                    }).flatten();
-                    (Some(ticket), shader)
-                }
+            let shader = if has_table && !bindless {
+                Err("table_probe_layout_unavailable")
+            } else if has_table {
+                scope.shader_probe.shader(prog.object.shader, || {
+                    let insts = Self::decode_program(cx.io.arena, program, code_base)?;
+                    cx.shaders.what_if_table_shader(&id, prog.object.shader, &insts)
+                })
+            } else {
+                Err("table_probe_no_shader_lookup")
+            };
+            let shader = shader.and_then(|shader| {
+                if shader.sites.is_empty() { Err("table_probe_shader_sites_unavailable") } else { Ok(shader) }
+            });
+            let selection = shader.as_ref().map(|shader| (shader.sites.as_ref(), shader.seal)).map_err(|&name| name);
+            let want_outputs = indirect_probe.is_some() || !device_probe_requests.is_empty()
+                || probe_requests.iter().any(|request| request.resolver_job.is_some());
+            let prepared = if selection.is_err() && probe_requests.is_empty() && !want_outputs {
+                Err(selection.err().expect("failed probe selection"))
+            } else {
+                scope.shader_probe.begin(*at, cb, probe_requests, &block, cx.io.rec.write_epoch(), &lookups,
+                device_probe_requests, indirect_probe, launch.into(), selection)
+            };
+            match prepared {
+                Ok(ticket) => (Some(ticket), shader.clone().ok(), if has_table { shader.err() } else { None }, None),
                 Err(name) => {
                     for check in [ShadowCheck::TableAddress, ShadowCheck::TableWords, ShadowCheck::TableSelection] {
                         scope.check(*at, check.rule(), 0, ShadowOutcome::Unresolved(name), None);
                     }
-                    (None, None)
+                    (None, None, if has_table { shader.err().or(Some(name)) } else { None }, want_outputs.then_some(name))
                 }
             }
-        } else { (None, None) };
+        } else { (None, None, None, None) };
         let probe_outputs = probe_ticket.as_ref().map_or_else(Vec::new, shader_probe::Ticket::resolver_outputs);
+        let mut resolver_launches = 0;
         if let Some(runs) = &runs {
             let uses = cx.unrun.records_uses();
             let picture_limit = if P::ENABLED && uses && jobs.iter().any(|job| job.kind == super::resolve::Kind::Image) {
@@ -6600,31 +6620,59 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 cx.images.note_prt_resolver_reads();
                 let ring = cx.ring;
                 let mut first = 0;
-                super::resolve::record_picture_batches::<W>(cx.io.rec, limit, &jobs, epoch0, cx.images, |cb, chunk, stamp, picture_ring, evidence| {
-                    if WHAT_IF && !probe_outputs.is_empty() {
+                super::resolve::record_picture_batches::<W>(cx.io.rec, limit, &jobs, epoch0, cx.images, |cb, chunk, stamp, picture_ring, mut evidence| {
+                    if WHAT_IF && run_all && let Some(scope) = trace.scope() {
                         let end = first + chunk.len();
                         let outputs: Vec<_> = probe_outputs.iter().filter(|&&(i, _)| (first..end).contains(&i))
                             .map(|&(i, addr)| (i - first, addr)).collect();
                         first = end;
-                        if !outputs.is_empty() {
-                            let (recorded, publication) = self.gpu.resolve_table_probe(cb, chunk, stamp, at.seq as u32,
-                                at.queue, ring, runs, uses, Some(picture_ring), &outputs, evidence)?;
-                            if let (Some(ticket), Some(publication)) = (probe_ticket.as_mut(), publication) {
-                                ticket.publish_texture_views(&outputs, publication);
+                        let ordinal = resolver_launches;
+                        let emitter = shader_probe::Emitter::ComputeResolver;
+                        let (recorded, publication) = scope.shader_probe.record_resolver(cb, *at, &mut resolver_launches, emitter, |marker| {
+                            if let Some(marker) = marker {
+                                self.gpu.resolve_table_probe(cb, chunk, stamp, at.seq as u32, at.queue, ring, runs, uses,
+                                    Some(picture_ring), &outputs, marker, evidence.take())
+                            } else {
+                                self.gpu.resolve_pictures(cb, chunk, stamp, at.seq as u32, at.queue, ring, runs, picture_ring, evidence.take())
+                                    .map(|recorded| (recorded, None))
                             }
-                            return Ok(recorded);
+                        })?;
+                        if let (true, Some(ticket), Some(publication)) = (recorded, &mut probe_ticket, publication) {
+                            ticket.resolver_recorded(ordinal, &outputs, publication);
                         }
+                        if recorded && chunk.iter().any(|job| job.kind == super::resolve::Kind::Image)
+                            && let Some(reason) = resolver_output_gap
+                        {
+                            scope.shader_probe.resolver_output_unavailable(*at, ordinal, emitter, reason);
+                        }
+                        return Ok(recorded);
                     }
                     self.gpu.resolve_pictures(cb, chunk, stamp, at.seq as u32, at.queue, ring, runs, picture_ring, evidence)
                 }).map_err(Why::new)?;
                 cb = cx.io.rec.cmd();
             } else {
                 let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
-                if WHAT_IF && !probe_outputs.is_empty() {
-                    let (_, publication) = self.gpu.resolve_table_probe(cb, &jobs, stamp, at.seq as u32,
-                        at.queue, cx.ring, runs, uses, None, &probe_outputs, None).map_err(Why::new)?;
-                    if let (Some(ticket), Some(publication)) = (probe_ticket.as_mut(), publication) {
-                        ticket.publish_texture_views(&probe_outputs, publication);
+                if WHAT_IF && run_all
+                    && (!probe_outputs.is_empty() || resolver_output_gap.is_some()
+                        || !self.gpu.resolve_joins(cb, stamp, jobs.len(), cx.ring, runs, uses))
+                    && let Some(scope) = trace.scope()
+                {
+                    let ordinal = resolver_launches;
+                    let emitter = shader_probe::Emitter::ComputeResolver;
+                    let (recorded, publication) = scope.shader_probe.record_resolver(cb, *at, &mut resolver_launches, emitter, |marker| {
+                        if let Some(marker) = marker {
+                            self.gpu.resolve_table_probe(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses, None, &probe_outputs, marker, None)
+                        } else {
+                            self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map(|recorded| (recorded, None))
+                        }
+                    }).map_err(Why::new)?;
+                    if let (true, Some(ticket), Some(publication)) = (recorded, &mut probe_ticket, publication) {
+                        ticket.resolver_recorded(ordinal, &probe_outputs, publication);
+                    }
+                    if let Some(reason) = resolver_output_gap {
+                        scope.shader_probe.resolver_output_unavailable(*at, ordinal, emitter, reason);
+                    } else if !recorded && !probe_outputs.is_empty() {
+                        scope.shader_probe.resolver_output_unavailable(*at, ordinal, emitter, "table_probe_resolver_batch_joined_without_outputs");
                     }
                 } else {
                     self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
@@ -6695,11 +6743,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             descs.push(Desc::Storage { binding, buffer: slot.buffer, offset: slot.offset, range: slot.len });
         }
         let direct = launch_args.is_none();
-        let launch = match launch_args {
-            Some((buffer, offset)) => Launch::Indirect { buffer, offset },
-            None if start != [0, 0, 0] => Launch::Base { start, count },
-            None => Launch::Direct(groups),
-        };
         if bindless {
             if !descs.is_empty() {
                 return Err(Why::new("layout_fixed_descriptor"));
@@ -6741,9 +6784,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             };
             allwhy::what_if::translation_seal::admitted_compute(scope, *at, cx.shaders, &id,
                 lookup, substitute, prog.object.shader);
-        }
-        if WHAT_IF && let (Some(ticket), Some(scope)) = (probe_ticket, trace.scope()) {
-            scope.shader_probe.queue(ticket);
+            if let Some(reason) = shader_gap {
+                scope.shader_probe.queue_unavailable(*at, resolver_launches, tr::Stage::Compute, launch.into(), reason);
+            }
+            if let Some(ticket) = probe_ticket {
+                scope.shader_probe.queue_compute(ticket, resolver_launches);
+            }
         }
         if ALL_WHY {
             evidence.as_deref_mut().expect("run-all evidence").evaluated("dispatch_recording:descriptor_and_launch_record");
@@ -7748,12 +7794,16 @@ impl CsGpu for VkGpu {
         Ok(recorded)
     }
 
-    fn resolve_table_probe(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, outputs: &[(usize, u64)], evidence: Option<super::resolve::PictureJobEvidence<'_>>) -> Result<(bool, Option<super::resolve::TexturePublication>), &'static str> {
-        let (recorded, publication) = self.resolver.record_table_probe(cb, jobs, stamp, seq, queue, ring, runs, uses, picture_ring, outputs, evidence)?;
+    fn resolve_table_probe(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, outputs: &[(usize, u64)], marker: u64, evidence: Option<super::resolve::PictureJobEvidence<'_>>) -> Result<(bool, Option<super::resolve::TexturePublication>), &'static str> {
+        let (recorded, publication) = self.resolver.record_table_probe(cb, jobs, stamp, seq, queue, ring, runs, uses, picture_ring, outputs, marker, evidence)?;
         if recorded {
             self.table_in = None;
         }
         Ok((recorded, publication))
+    }
+
+    fn resolve_joins(&self, cb: vk::CommandBuffer, stamp: super::resolve::Stamp, jobs: usize, ring: u64, runs: &DeviceRuns, uses: bool) -> bool {
+        self.resolver.joins(cb, stamp, jobs, ring, runs, uses)
     }
 
     fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
@@ -7762,6 +7812,10 @@ impl CsGpu for VkGpu {
 
     fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
         self.resolver.args_alloc(bytes)
+    }
+
+    fn args_alloc_readback(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        self.resolver.args_alloc_for::<true>(bytes)
     }
 
     fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {

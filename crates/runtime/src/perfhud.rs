@@ -140,6 +140,16 @@ fn rates(now: u64, times: &Mutex<VecDeque<u64>>) -> Option<(f64, f64, f64)> {
     Some((fps, low(0.01), low(0.001)))
 }
 
+/// The frames shown below frame generation's present (`SHOWN`): their rate and lows (`rates`)
+/// while they come (the newest within the last second), else None. The check's lock is let go
+/// before `rates` takes it again: parking_lot's locks are not reentrant, and the presenter's
+/// hook (`note_shown`) waits on it (taken twice in one statement, it stood the game still at the
+/// overlay's first sample on every PC with Streamline loaded, 2026-12-11).
+fn shown_rates(now: u64) -> Option<(f64, f64, f64)> {
+    let fresh = SHOWN.lock().back().is_some_and(|&t| t + RATE_US >= now);
+    if fresh { rates(now, &SHOWN) } else { None }
+}
+
 /// NVIDIA's NVML (nvml.dll, the driver's): the GPU's use, clock and memory. Interface facts from
 /// NVIDIA's NVML documentation.
 struct Nvml {
@@ -273,9 +283,8 @@ impl Sampler {
         let v = |s: String| (s, true);
         let l = |s: &str| (s.to_string(), false);
         let mut out = Vec::new();
-        // (Frame generation's frames shown while it presents: its presents within the last second.)
         let game = rates(now, &FLIPS);
-        let shown = SHOWN.lock().back().is_some_and(|&t| t + RATE_US >= now).then(|| rates(now, &SHOWN)).flatten();
+        let shown = shown_rates(now);
         out.push(match (shown, game) {
             (Some((fps, low1, low01)), Some((g, _, _))) if fps > g * 1.1 => {
                 vec![l("FPS "), v(format!("{fps:.0}")), l("   game "), v(format!("{g:.0}")), l("   1% low "), v(format!("{low1:.0}")), l("   0.1% low "), v(format!("{low01:.0}"))]
@@ -337,6 +346,7 @@ fn sampler() {
     let mut s = Sampler { nvml: None, threads: None };
     let mut generation = 0u64;
     let mut last: Option<(Vec<Line>, u32)> = None;
+    let mut logged: Option<std::time::Instant> = None;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
         let mode = MODE.load(Relaxed);
@@ -347,6 +357,11 @@ fn sampler() {
             continue;
         }
         let lines = s.lines(mode);
+        // (Its first line in the log every 10 s while it shows: what the player saw.)
+        if logged.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10)) {
+            logged = Some(std::time::Instant::now());
+            crate::info!("performance overlay: {}", lines.first().map(|l| l.iter().map(|(t, _)| t.as_str()).collect::<String>()).unwrap_or_default());
+        }
         // (Drawn again only when a figure or the frame changed.)
         if last.as_ref().is_some_and(|(l, f)| *l == lines && *f == frame) {
             continue;
@@ -477,6 +492,28 @@ mod tests {
         let want = 10.0 * 1e6 / (100_000.0 + 9.0 * 16_667.0);
         assert!((low1 - want).abs() < 0.01, "{low1} {want}");
         FLIPS.lock().clear();
+    }
+
+    #[test]
+    fn shown_frames_give_their_rate() {
+        // 120 frames shown a second for 2 s: their rate, read on a thread of its own and given
+        // 10 s (`shown_rates` once took its lock twice and never returned).
+        {
+            let mut q = SHOWN.lock();
+            q.clear();
+            for i in 0..240u64 {
+                q.push_back(1_000_000 + i * 8_333);
+            }
+        }
+        let now = 1_000_000 + 239 * 8_333;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(shown_rates(now)).ok());
+        let r = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("shown_rates returned");
+        let (fps, _, _) = r.expect("frames within the last second");
+        assert!((fps - 120.0).abs() < 0.5, "{fps}");
+        // (None once the newest is older than a second.)
+        assert!(shown_rates(now + 2_000_000).is_none());
+        SHOWN.lock().clear();
     }
 
     #[test]

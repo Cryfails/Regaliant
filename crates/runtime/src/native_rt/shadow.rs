@@ -2024,11 +2024,28 @@ fn take_ahead(key: (u64, u8, u16)) -> Option<(&'static Prog, &'static Writer<'st
     Some(keep(p))
 }
 
-/// The program at `addr` for this stage, decoded and laid out once.
 /// The post chain's programs by their code's addresses in 01.007.000 (main's pass map, FINDINGS.md
-/// 2026-11-26): the TAA, the scene's composite and the output pass.
-const POST_PROGS: [(u64, &str); 3] = [(0x10_0893_aa00, "TAA"), (0x10_0889_0d00, "scene's composite"), (0x10_0888_d100, "output pass")];
+/// 2026-11-26), each with its place in the chain (`upscale::POST_NAMES`): the TAA, the scene's
+/// composite and the output pass. With HDR10 output the title draws the composite with the same
+/// program from another address and the output pass with a program of its own (the same
+/// resources and constants, one more constant for its encoding: NATIVE-FINDINGS.md 2026-12-11
+/// ~17:30); without them the upscalers' stage B, the HUD-less picture and Menu & HUD Size found
+/// no pass under HDR10.
+const POST_PROGS: [(u64, &str, usize); super::upscale::POST_SLOTS] = [
+    (0x10_0893_aa00, "TAA", 0),
+    (0x10_0889_0d00, "scene's composite", 1),
+    (0x10_0889_5d00, "scene's composite (HDR10)", 1),
+    (0x10_0888_d100, "output pass", 2),
+    (0x10_0888_d900, "output pass (HDR10)", 2),
+];
 
+/// `DS_NATIVE_PROG_ADDRS=1` (diagnosis): pixel programs' addresses logged as they are made.
+fn prog_addrs() -> bool {
+    static F: OnceLock<bool> = OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_NATIVE_PROG_ADDRS").ok().as_deref() == Some("1"))
+}
+
+/// The program at `addr` for this stage, decoded and laid out once.
 fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'static Prog, &'static Writer<'static>)> {
     if let Some(p) = st.progs.get(&(addr, kind, user_sgprs)) {
         return *p;
@@ -2048,11 +2065,16 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
     }
     if let Ok((p, _)) = &made {
         note_made(kind, p.id);
+        // (`DS_NATIVE_PROG_ADDRS=1` (diagnosis): each pixel program's code address as it is made,
+        // to name a pass found by its draws' hashes by its address, as `POST_PROGS` does.)
+        if kind == 1 && prog_addrs() {
+            crate::info!("native shadow: pixel program {:016x} at {addr:#x} ({} instructions, {user_sgprs} user dwords)", p.hash, p.insts.len());
+        }
         // (The post chain's programs the upscalers take the place of or draw again, named by their
         // code's addresses in 01.007.000 (main's pass map): their hashes, NATIVE-UPSCALERS.md.)
         if let Some(i) = POST_PROGS.iter().position(|x| x.0 == addr) {
             crate::info!("native shadow: the {} is stage {kind}'s program at {addr:#x}: {:016x} ({} instructions, {} user dwords)", POST_PROGS[i].1, p.hash, p.insts.len(), user_sgprs);
-            super::upscale::note_post(i, p.hash);
+            super::upscale::note_post(i, POST_PROGS[i].2, p.hash);
         }
     }
     let made = match made {

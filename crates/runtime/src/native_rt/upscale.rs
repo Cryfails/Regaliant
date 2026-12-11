@@ -5,26 +5,31 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// The post chain's programs' hashes as the shadow first made them (0: not met yet), in
-/// `shadow::POST_PROGS`' order: the TAA, the scene's composite, the output pass.
-pub static POST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The post chain's known programs (`shadow::POST_PROGS`: SDR's and HDR10's).
+pub const POST_SLOTS: usize = 5;
 
-/// Names for the log, in `POST`'s order.
+/// The post chain's programs' hashes as the shadow first made them (0: not met yet), in
+/// `shadow::POST_PROGS`' order, and each one's place in the chain (`POST_NAMES`).
+pub static POST: [(AtomicU64, AtomicU64); POST_SLOTS] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; POST_SLOTS];
+
+/// Names for the log, by the place in the chain.
 pub const POST_NAMES: [&str; 3] = ["TAA", "scene's composite", "output pass"];
 
-/// The shadow made program `hash` for the post chain's program `i`.
-pub fn note_post(i: usize, hash: u64) {
-    if let Some(p) = POST.get(i) {
-        p.store(hash, Relaxed);
+/// The shadow made program `hash` for the post chain's known program `slot`, at `place` in the
+/// chain.
+pub fn note_post(slot: usize, place: usize, hash: u64) {
+    if let Some(p) = POST.get(slot) {
+        p.1.store(place as u64, Relaxed);
+        p.0.store(hash, Relaxed);
     }
 }
 
-/// Which of the post chain's programs `hash` is.
+/// Which of the post chain's programs `hash` is: its place in the chain.
 pub fn post_index(hash: u64) -> Option<usize> {
     if hash == 0 {
         return None;
     }
-    POST.iter().position(|p| p.load(Relaxed) == hash)
+    POST.iter().find(|p| p.0.load(Relaxed) == hash).map(|p| p.1.load(Relaxed) as usize)
 }
 
 /// The post chain's programs' dispatches logged (`Front::post_seen`): how many times, and the
@@ -2240,7 +2245,30 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         ex.retire_fn(Box::new(move || Merge::free_sets(&device, mpool, &[mset])));
     }
     if let Some(i) = up_index {
-        *PLAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Plan { flip, taa_base: t.output.0.base, r: render, o: size, up_index: i });
+        let mut g = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+        // (The frame before's plan still here: its composite was not drawn again.)
+        if g.as_ref().is_some_and(|p| p.flip != flip) {
+            plan_missed(flip);
+        }
+        *g = Some(Plan { flip, taa_base: t.output.0.base, r: render, o: size, up_index: i });
+    }
+}
+
+/// Plans for the composite left untaken in a row (`plan_missed`, reset by `take_plan`).
+static PLANS_MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// A frame's plan for its composite left untaken: the scene's composite was not drawn again from
+/// the upscaled image. Said after 600 frames in a row (menus and loads may go without the
+/// composite for a while): the program not known (`shadow::POST_PROGS`, as HDR10's were not
+/// before 2026-12-11), the upscaler's picture unused and the title's own at the render size
+/// shown instead.
+fn plan_missed(flip: u64) {
+    let n = PLANS_MISSED.fetch_add(1, Relaxed) + 1;
+    if n == 600 {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 4 {
+            crate::warn!("native upscaler: the scene's composite not drawn again from the upscaled image for {n} frames in a row (to flip {flip}): the upscaler's picture is not shown, the title's own at the render size is (its composite's program not known?)");
+        }
     }
 }
 
@@ -2395,7 +2423,11 @@ pub fn plan_for(flip: u64) -> bool {
 
 /// This frame's plan, taken once (an older frame's is dropped).
 pub fn take_plan(flip: u64) -> Option<Plan> {
-    PLAN.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|p| p.flip == flip)
+    let p = PLAN.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|p| p.flip == flip);
+    if p.is_some() {
+        PLANS_MISSED.store(0, Relaxed);
+    }
+    p
 }
 
 /// Whether this frame's composite was drawn again (`Run::draw` reads the output pass's buffers

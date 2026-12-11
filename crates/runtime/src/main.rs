@@ -968,6 +968,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         }
                         _ => Err("usage: native cmpprog <hex hash>".into()),
                     },
+                    // (`native cmplog`: the compare log armed again from the next flip, each
+                    // program and resource logged once more, diagnosis.)
+                    (Some("cmplog"), _) => {
+                        native_rt::exec::request_cmp_log();
+                        Ok(())
+                    }
                     // (`native replay <hex hash>+...`: each program's next dispatch checked whole
                     // against the interpreter on the GPU's data, diagnosis.)
                     (Some("replay"), _) => {

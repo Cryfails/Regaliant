@@ -2682,6 +2682,17 @@ unsafe fn own_fg_inputs(o: &mut Own, cmd: vk::CommandBuffer, current: usize, slo
         (b.hudless.0, b.hudless.2, b.ui.0, b.ui.2, b.size, b.formats.0)
     };
     let from = o.fg_slots.as_ref().filter(|_| has).and_then(|s| Some((*s.0.get(slot)?, *s.1.get(slot)?)));
+    // (Pictures in a row without the HUD-less picture: said after 3600, a minute at 60, as frame
+    // generation then moves the HUD with the scene; menus and loads go without it for a while.)
+    {
+        static WITHOUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if from.is_some() {
+            WITHOUT.store(0, std::sync::atomic::Ordering::Relaxed);
+        } else if WITHOUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == 3600 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            crate::warn!("native present: 3600 pictures in a row without frame generation's HUD-less picture ({}): its generated frames take the HUD as part of the scene (the output pass's program not known?)", if o.fg_slots.is_none() { "the executor made none" } else { "none for these pictures" });
+        }
+    }
     let d = o.device.clone();
     let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
     let full = (0, 0, ew, eh);

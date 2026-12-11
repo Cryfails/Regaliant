@@ -7792,6 +7792,23 @@ pub static AB_DEPTHCMP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 static DEPTHCMP_COMMANDS: AtomicU64 = AtomicU64::new(0);
 
 static CMP_LOG: OnceLock<u64> = OnceLock::new();
+/// The title flip `native cmplog` armed the compare log from, and how many times it has.
+static CMP_LOG_AGAIN: AtomicU64 = AtomicU64::new(u64::MAX);
+static CMP_LOG_ROUND: AtomicU64 = AtomicU64::new(0);
+
+/// `native cmplog` (control; diagnosis): the compare log (`Run::cmp_log`) armed from the title's
+/// next flip, each program and resource it meets logged once more (the point lights' shadow
+/// cubes after each reload, 2026-12-11).
+pub fn request_cmp_log() {
+    CMP_LOG_ROUND.fetch_add(1, Ordering::Relaxed);
+    CMP_LOG_AGAIN.store(crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+/// Whether the compare log is due: from title flip `DS_NATIVE_CMP_LOG` on, or `native cmplog`'s.
+fn cmp_log_due() -> bool {
+    let f = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed);
+    f >= *CMP_LOG.get_or_init(|| std::env::var("DS_NATIVE_CMP_LOG").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(u64::MAX)) || f >= CMP_LOG_AGAIN.load(Ordering::Relaxed)
+}
 
 fn depthcmp_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -21142,7 +21159,7 @@ impl Lister {
             if matches!(h.kind, H::Sampled { dim: D::D1 | D::D1Array | D::D2 | D::D2Array, depth: false, .. }) && h.resource < 64 && prog.cmp_images >> h.resource & 1 != 0 && rec.get(h.at as usize).is_some_and(|&i| self.img.view_is_depth(i)) {
                 classes.push((DEPTH_TAG | h.resource, rdna::translate::NumClass::Float));
                 any = true;
-            } else if prog.cmp_images >> h.resource.min(63) & 1 != 0 && crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) >= *CMP_LOG.get_or_init(|| std::env::var("DS_NATIVE_CMP_LOG").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(u64::MAX)) {
+            } else if prog.cmp_images >> h.resource.min(63) & 1 != 0 && cmp_log_due() {
                 self.cmp_log(prog, h, rec);
             }
         }
@@ -21154,8 +21171,9 @@ impl Lister {
     /// images at its base.
     #[cold]
     fn cmp_log(&self, prog: &Prog, h: &rdna::translate::native::Handle, rec: &[u32]) {
-        static SEEN: std::sync::Mutex<Option<HashSet<(u64, usize)>>> = std::sync::Mutex::new(None);
-        if !SEEN.lock().map(|mut g| g.get_or_insert_with(HashSet::default).insert((prog.hash, h.resource))).unwrap_or(false) {
+        static SEEN: std::sync::Mutex<Option<HashSet<(u64, usize, u64)>>> = std::sync::Mutex::new(None);
+        let round = CMP_LOG_ROUND.load(Ordering::Relaxed);
+        if !SEEN.lock().map(|mut g| g.get_or_insert_with(HashSet::default).insert((prog.hash, h.resource, round))).unwrap_or(false) {
             return;
         }
         let i = rec.get(h.at as usize).copied().unwrap_or(0);

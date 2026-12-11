@@ -10,7 +10,8 @@ use crate::{Enc, Inst};
 use std::sync::OnceLock;
 
 mod shadow;
-pub use shadow::{EmissionInputs, emission_inputs};
+pub use shadow::{EmissionInputs, emission_inputs, emission_inputs_with_builder};
+pub(in crate::translate) const SHADOW_FINISHED: &str = "what_if_private_builder_finished";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NativeEmissionMode {
@@ -28,22 +29,46 @@ pub enum NativeEmissionMode {
 /// Evidence produced with the same operands and predicate as the native rule.
 /// Its private field keeps the report consumer from constructing evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct NativeEmission(NativeEmissionMode, [Option<&'static str>; 3]);
+pub struct NativeEmission(
+    NativeEmissionMode,
+    [Option<&'static str>; 4],
+    NativeDecision,
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NativeDecision {
+    pub predicate: &'static str,
+    pub pass: bool,
+}
 
 impl NativeEmission {
     pub fn mode(self) -> NativeEmissionMode {
         self.0
     }
 
-    pub fn prerequisites(self) -> [Option<&'static str>; 3] {
+    pub fn prerequisites(self) -> [Option<&'static str>; 4] {
         self.1
+    }
+
+    pub fn decision(self) -> NativeDecision {
+        self.2
     }
 }
 
 /// Statically select emission instrumentation at the translation entry point.
 pub(crate) trait EmissionHook {
     const ACTIVE: bool;
+    const SHADOW: bool = false;
     fn visit(&mut self, row: Visit);
+
+    fn skip_instruction(&self, _: u32) -> bool {
+        false
+    }
+    fn instruction_refused(&mut self, _: u32) {}
+    fn missing_builder_input(&mut self, _: &'static str) {}
+    fn builder_inputs_missing(&self) -> bool {
+        false
+    }
 
     #[cfg(test)]
     fn before_body(_: &mut translate::T<'_, Self>) -> R<()>
@@ -131,19 +156,35 @@ impl Proof {
         value: Option<T>,
         visit: &mut impl FnMut(Visit),
     ) -> Result<T, &'static str> {
+        match value {
+            Some(value) => {
+                self.decision(operand, true, visit);
+                Ok(value)
+            }
+            None => {
+                self.decision(operand, false, visit);
+                Err(self.site.refusal)
+            }
+        }
+    }
+
+    fn decision(&'static self, operand: u32, pass: bool, visit: &mut impl FnMut(Visit)) {
         visit(Visit {
             site: &self.site,
             operand: Some(u64::from(operand)),
             verdict: Verdict::NativeEmission(NativeEmission(
                 NativeEmissionMode::AssumeProof {
-                    pass: value.is_some(),
+                    pass,
                     proof: self.assumption,
                     advisory: self.advisory,
                 },
-                [None; 3],
+                [None; 4],
+                NativeDecision {
+                    predicate: self.site.id,
+                    pass,
+                },
             )),
         });
-        value.ok_or(self.site.refusal)
     }
 }
 
@@ -715,6 +756,83 @@ pub(in crate::translate) fn fixed_binding<'a>(
     refusal
 }
 
+/// An omitted declaration can only add binding kinds to the builder's list.
+/// The native rule rejects on existence of a forbidden kind. Therefore the
+/// unchanged list and that list with one forbidden kind cover all additions.
+pub(in crate::translate) fn shadow_fixed_bindings(
+    bindings: &[Binding],
+    hook: &mut impl EmissionHook,
+) {
+    if !hook.builder_inputs_missing() {
+        fixed_binding(bindings, hook);
+        return;
+    }
+    let rejected = fixed_binding(bindings, &mut NoEmissionVisits).is_some();
+    if rejected {
+        fixed_binding(bindings, hook);
+        return;
+    }
+    let mut passed = ReportEmission(|row| {
+        hook.visit(shadow::conditional(
+            row,
+            "omitted declarations add no forbidden binding kind (fixed_binding)",
+        ));
+    });
+    fixed_binding(bindings, &mut passed);
+    let mut failed = ReportEmission(|row| {
+        hook.visit(shadow::conditional(
+            row,
+            "at least one omitted declaration adds a forbidden binding kind (fixed_binding)",
+        ));
+    });
+    let mut with_forbidden = bindings.to_vec();
+    with_forbidden.push(Binding {
+        binding: 0,
+        kind: BindingKind::SgprUniform,
+    });
+    fixed_binding(&with_forbidden, &mut failed);
+}
+
+#[inline(always)]
+pub(in crate::translate) fn partial_subgroup(
+    unproven_identity: bool,
+    uses_subgroup: bool,
+    hook: &mut impl EmissionHook,
+) -> bool {
+    !PARTIAL_SUBGROUP.accepts(0, !(unproven_identity && uses_subgroup), hook)
+}
+
+pub(in crate::translate) fn shadow_partial_subgroup(
+    unproven_identity: bool,
+    uses_subgroup: bool,
+    hook: &mut impl EmissionHook,
+) {
+    if !hook.builder_inputs_missing() || !unproven_identity || uses_subgroup {
+        partial_subgroup(unproven_identity, uses_subgroup, hook);
+        return;
+    }
+    // T::uses_subgroup_ops is an existence test. The omitted instructions
+    // either add a GroupNonUniform capability or add none.
+    for (uses_subgroup, premise) in [
+        (
+            false,
+            "omitted instructions add no GroupNonUniform capability (T::uses_subgroup_ops)",
+        ),
+        (
+            true,
+            "an omitted instruction adds a GroupNonUniform capability (T::uses_subgroup_ops)",
+        ),
+    ] {
+        partial_subgroup(
+            unproven_identity,
+            uses_subgroup,
+            &mut ReportEmission(|row| {
+                hook.visit(shadow::conditional(row, premise));
+            }),
+        );
+    }
+}
+
 #[inline]
 pub(in crate::translate) fn image_sample_type(
     class: NumClass,
@@ -794,7 +912,11 @@ impl Field {
                     actual_pass: pass,
                     domain,
                 },
-                [None; 3],
+                [None; 4],
+                NativeDecision {
+                    predicate: self.site.id,
+                    pass,
+                },
             )),
         });
     }
@@ -1422,6 +1544,8 @@ pub fn emission(
                 spec_assumption: None,
             },
             &mut observed,
+            frame,
+            subgroup_lanes,
         );
     } else if !observed.iter().any(|row| row.site == &APPEND_STAGE.site)
         && (spec.stage == Stage::Compute || translate::has_append(code))

@@ -4577,20 +4577,34 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
     if preflight::empty_program(code) {
         return Err("empty program".into());
     }
-    if preflight::missing_device_addresses(spec) {
+    // The diagnostic instantiation builds only to visit native predicates.
+    // Policy refusals that leave the lowering operands intact need not stop
+    // its private builder. It can never return a shader.
+    if preflight::missing_device_addresses(spec) && !H::SHADOW {
         return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
     }
     if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| {
         !emit::RESOLVED_RESOURCE.accepts(r as u32, !preflight::bad_resolved_resource(plan, spec, r), &mut emission)
-    }) {
+    }) && !H::SHADOW {
         return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
     }
-    let pops_region = if strict_pops { pops::prepare(code, spec)? } else { None };
-    if !emit::POPS_ORDER.accepts(0, !preflight::pops_memory_order_bad(pops_region, code, plan, spec), &mut emission) {
+    let (pops_region, shadow_pops_missing) = if strict_pops {
+        match pops::prepare(code, spec) {
+            Ok(region) => (region, false),
+            Err(_) if H::SHADOW => {
+                emission.missing_builder_input("pops_protocol_region_unproved");
+                (None, true)
+            }
+            Err(why) => return Err(why),
+        }
+    } else {
+        (None, false)
+    };
+    if !shadow_pops_missing && !emit::POPS_ORDER.accepts(0, !preflight::pops_memory_order_bad(pops_region, code, plan, spec), &mut emission) && !H::SHADOW {
         return Err(pops::WAIT_SEQUENCE.into());
     }
     let needs_pops_memory = pops_region.is_some_and(pops::Region::uses_memory);
-    if !emit::POPS_MEMORY.accepts(0, !preflight::pops_memory_unoffered(needs_pops_memory, pops_memory_model), &mut emission) {
+    if !shadow_pops_missing && !emit::POPS_MEMORY.accepts(0, !preflight::pops_memory_unoffered(needs_pops_memory, pops_memory_model), &mut emission) && !H::SHADOW {
         return Err(pops::MEMORY_UNOFFERED.into());
     }
     let lowered = pops_region.map(|r| r.body(code));
@@ -4615,11 +4629,11 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
     // (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): which V# that is is known only when the command runs.
     let ring_writes = emission_ring_writes(plan, spec);
     // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
-    if !emit::RING_BATCHED.accepts(0, !preflight::ring_batched(ring_writes, spec), &mut emission) {
+    if !emit::RING_BATCHED.accepts(0, !preflight::ring_batched(ring_writes, spec), &mut emission) && !H::SHADOW {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
     }
     // The fixed layout (`Spec::bindless`): the SGPR data is read by its device address from the push constants.
-    if !emit::FIXED_BATCHED.accepts(0, !preflight::fixed_batched(spec), &mut emission) {
+    if !emit::FIXED_BATCHED.accepts(0, !preflight::fixed_batched(spec), &mut emission) && !H::SHADOW {
         return Err("layout_fixed_unsupported:batched".into());
     }
     if spec.addresses || ring_writes || spec.bindless {
@@ -4675,7 +4689,7 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
     let EmissionModes { sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why } = emission_modes(code, spec, &mut emission);
     // A wrapped interpolant channel (`PsWords::cyl_wrap`) is interpolated from the per-vertex values, which the device offers with
     // VK_KHR_fragment_shader_barycentric only (`Spec::barycentric`): a spec that asks for one without it is refused by name.
-    if !emit::CYL_WRAP.accepts(0, !preflight::wrap_unoffered(spec), &mut emission) {
+    if !emit::CYL_WRAP.accepts(0, !preflight::wrap_unoffered(spec), &mut emission) && !H::SHADOW {
         return Err(CYL_WRAP_UNOFFERED.to_string());
     }
     let pv_locs = if (spec.barycentric || spec.bary_gs) && spec.stage == Stage::Fragment { per_vertex_locations(code, spec) } else { BTreeSet::new() };
@@ -4878,7 +4892,7 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
     if spec.bindless {
         // A binding of the old per-program set has no place in the fixed layout: refused by name, never bound as a guess.
         let refusal = emit::fixed_inputs(code, spec, plan, &mut tr.emission);
-        if let Some(why) = refusal {
+        if let Some(why) = refusal && !H::SHADOW {
             return Err(format!("layout_fixed_unsupported:{why}"));
         }
     }
@@ -4950,6 +4964,10 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
             (ResKind::Image, Some(ResSpec::Image { dim: ImageDim::D3OrD2, class, depth })) if !r.written => {
                 let (class, depth) = (*class, *depth);
                 if preflight::runtime_image_without_class(class) {
+                    if H::SHADOW {
+                        tr.emission.missing_builder_input("runtime_image_number_class_unproved");
+                        continue;
+                    }
                     return Err(format!("image resource {i}: a class-agnostic spec on a run-time dimension"));
                 }
                 let sampled_ty = match class {
@@ -4985,6 +5003,10 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
                 let (dim, class, depth) = (*dim, *class, *depth);
                 let any = class == NumClass::Any;
                 if !emit::IMAGE_CLASS.accepts(i as u32, !preflight::image_class_unusable(class, dim, || agnostic.contains(&i)), &mut tr.emission) {
+                    if H::SHADOW {
+                        tr.emission.missing_builder_input("image_number_class_unproved");
+                        continue;
+                    }
                     return Err(format!("image resource {i}: a class-agnostic spec on an image the code samples, or a run-time dimension"));
                 }
                 // 1D images are 2D images of height 1 on the host (so they can
@@ -5072,10 +5094,18 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
             }
             (ResKind::ImageTable, Some(ResSpec::Image { dim, class, .. })) => {
                 if preflight::table_written(r) {
+                    if H::SHADOW {
+                        tr.emission.missing_builder_input("storage_image_table_unsupported");
+                        continue;
+                    }
                     return Err(format!("image table {i} is written (storage tables unsupported)"));
                 }
                 let (dim, class) = (*dim, *class);
                 if preflight::table_class_unusable(class, tr.spec.bindless) {
+                    if H::SHADOW {
+                        tr.emission.missing_builder_input("image_table_class_unproved_for_binding_form");
+                        continue;
+                    }
                     return Err(format!("image table {i}: a class-agnostic spec on a table (not in the bindless form)"));
                 }
                 let sampled_ty = match class {
@@ -5099,6 +5129,10 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
                     // The entries are indices into the bindless table's array of this view kind (the table block holds
                     // one per entry); the array is the same one a plain image of the kind is an element of.
                     if !emit::TABLE_DIMENSION.accepts(i as u32, !preflight::table_dimension_unusable(dim, tr.spec.bindless), &mut tr.emission) {
+                        if H::SHADOW {
+                            tr.emission.missing_builder_input("image_table_dimension_unproved_for_binding_form");
+                            continue;
+                        }
                         return Err(format!("image table {i} is a 3D-or-2D view (not in the bindless form)"));
                     }
                     let ms = u32::from(matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray));
@@ -5122,7 +5156,14 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
                     if made.len() == 3 {
                         tr.image_class_alts.insert(i, [made[1], made[2]]);
                     }
-                    let load = emit::TABLE_LOAD_FIXED.get(i as u32, preflight::table_load(r).ok(), &mut tr.emission)?;
+                    let load = emit::TABLE_LOAD_FIXED.get(i as u32, preflight::table_load(r).ok(), &mut tr.emission);
+                    if H::SHADOW && load.is_err() {
+                        tr.images.remove(&i);
+                        tr.image_class_alts.remove(&i);
+                        tr.emission.missing_builder_input("image_table_load_origin_unproved");
+                        continue;
+                    }
+                    let load = load?;
                     tr.image_tables.insert(i, load);
                     continue;
                 }
@@ -5134,8 +5175,16 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
                 let bnd = tr.alloc_binding(BindingKind::ImageArray(i));
                 tr.decorate_binding(v, bnd);
                 tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false, bind: None });
-                let load = emit::TABLE_LOAD_PUSH.get(i as u32, preflight::table_load(r).ok(), &mut tr.emission)?;
-                tr.image_tables.insert(i, load);
+                let load = emit::TABLE_LOAD_PUSH.get(i as u32, preflight::table_load(r).ok(), &mut tr.emission);
+                if H::SHADOW && load.is_err() {
+                    tr.images.remove(&i);
+                    tr.emission.missing_builder_input("image_table_load_origin_unproved");
+                    continue;
+                }
+                tr.image_tables.insert(i, load?);
+            }
+            (ResKind::Image | ResKind::ImageTable, _) if H::SHADOW => {
+                tr.emission.missing_builder_input("image_specialization_unobserved");
             }
             (ResKind::Image | ResKind::ImageTable, _) => return Err(format!("image resource {i} has no specialization")),
         }
@@ -5221,11 +5270,22 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
         tr.b.module_mut().types_global_values.push(inst);
         tr.fmt_table = Some(id);
     }
-    if tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
-        let fp = fmtplan::format_plan(code, plan, tr.spec.stage == Stage::Vertex).map_err(str::to_string)?;
+    let format_plan = if tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
+        match fmtplan::format_plan(code, plan, tr.spec.stage == Stage::Vertex) {
+            Ok(form) => Some(form),
+            Err(why) if H::SHADOW => {
+                tr.emission.missing_builder_input(why);
+                None
+            }
+            Err(why) => return Err(why.to_string()),
+        }
+    } else {
+        None
+    };
+    if let Some(fp) = format_plan {
         // A texel access whose byte offset has a register part has only the raw side by byte position, which reads by device address: a
         // translation with no address block has no form for it (the view side cannot show it).
-        if !emit::TEXEL_OFFSET.accepts(0, !preflight::dynamic_texel_unaddressable(&fp, tr.spec), &mut tr.emission) {
+        if !emit::TEXEL_OFFSET.accepts(0, !preflight::dynamic_texel_unaddressable(&fp, tr.spec), &mut tr.emission) && !H::SHADOW {
             return Err(fmtplan::refusal::TEXEL_OFFSET_NOT_ELEMENT.to_string());
         }
         // Each vertex attribute is an input of the class the code uses its value as (Vulkan: the variable's numeric type must
@@ -5234,7 +5294,7 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
             // An attribute past the device's vertex input Locations (`Spec::vertex_input_limit`) has no input variable: its load reads the
             // element by device address only (`mem::native_formatted`), so the stage needs the address block and the bind block.
             let past = tr.spec.vertex_input_limit.is_some_and(|limit| a.past(limit));
-            if !emit::VERTEX_LIMIT.accepts(a.pc, !past || tr.spec.bindless && tr.spec.addresses, &mut tr.emission) {
+            if !emit::VERTEX_LIMIT.accepts(a.pc, !past || tr.spec.bindless && tr.spec.addresses, &mut tr.emission) && !H::SHADOW {
                 return Err(fmtplan::refusal::VERTEX_INPUT_OVER_LIMIT.to_string());
             }
             if past {
@@ -5268,7 +5328,12 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
             if form != fmtplan::Form::Texel {
                 continue;
             }
-            let (class, storage) = emit::texel_access(&fp, res, &mut tr.emission)?;
+            let access = emit::texel_access(&fp, res, &mut tr.emission);
+            if H::SHADOW && access.is_err() {
+                tr.emission.missing_builder_input("formatted_buffer_texel_access_unproved");
+                continue;
+            }
+            let (class, storage) = access?;
             // A class the code does not say (`NumClass::Any`): one variable of each class, each on its own class's array, and the
             // draw gives the view the array of the V#'s own format's class (the card's unit gives that class's value).
             let classes: &[NumClass] = if class == NumClass::Any { &[NumClass::Float, NumClass::Sint, NumClass::Uint] } else { std::slice::from_ref(&class) };
@@ -5397,7 +5462,7 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
         // A batched draw's pixel stage: its SGPR data offset from the
         // vertex stage (not when one of its own inputs is that location:
         // the runtime then prepares the pair unbatched).
-        if !emit::BATCH_INPUT.accepts(0, emit::batch_input_ok(spec), &mut tr.emission) {
+        if !emit::BATCH_INPUT.accepts(0, emit::batch_input_ok(spec), &mut tr.emission) && !H::SHADOW {
             return Err(format!("a batched pixel stage reads parameter {BATCH_VARYING}, the batched draw's varying"));
         }
         let v = tr.input(tr.t.u32, None, Some(BATCH_VARYING));
@@ -5585,9 +5650,24 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
     // Body.
     #[cfg(test)]
     H::before_body(&mut tr)?;
-    emit_body(&mut tr, code)?;
+    if shadow_pops_missing {
+        // The entry and its declarations are available even though the
+        // ordered region needed to emit the body has no proof.
+        ok(tr.b.ret())?;
+    } else {
+        emit_body(&mut tr, code)?;
+    }
     ok(tr.b.end_function())?;
     tr.place_sgpr_hoist()?;
+    if H::SHADOW {
+        emit::shadow_partial_subgroup(tr.identity_unproven, tr.uses_subgroup_ops(), &mut tr.emission);
+        if spec.bindless {
+            emit::shadow_fixed_bindings(&tr.bindings, &mut tr.emission);
+        }
+        // This builder may describe independent branches behind a refusal.
+        // Its partial module must never be assembled or supplied to Vulkan.
+        return Err(emit::SHADOW_FINISHED.into());
+    }
     // An output the position layout enables that no export wrote is a named refusal (`posexport`).
     posexport::finish(&mut tr);
 
@@ -5679,8 +5759,8 @@ fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, 
     // its partial subgroup holds. A program of it that uses subgroup operations is not proven that way: it is said to need the padding (the
     // runtime translates it again with `lane_pad`, where the subgroups are whole), and a caller that does not pad gets the warning. A
     // program with no subgroup operation (a lane read by the workgroup exchange included) is as it was.
-    let pad_needed = tr.identity_unproven && tr.uses_subgroup_ops();
-    if !emit::PARTIAL_SUBGROUP.accepts(0, !pad_needed, &mut tr.emission) {
+    let pad_needed = emit::partial_subgroup(tr.identity_unproven, tr.identity_unproven && tr.uses_subgroup_ops(), &mut tr.emission);
+    if pad_needed {
         tr.warn(format!(
             "lane identity: a group of {} threads is not a whole number of {}-lane subgroups, and Vulkan does not say which invocations its partial subgroup holds: subgroup operations here are not proven",
             spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>(),
@@ -6686,6 +6766,28 @@ fn emit_dispatch_loop<H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts:
 }
 
 fn translate_inst<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
+    if H::SHADOW {
+        if tr.emission.skip_instruction(ins.pc) {
+            return Ok(());
+        }
+        if ins.enc == Enc::Mimg
+            && let Some((res, _)) = preflight::resource(tr.plan, ins)
+            && !tr.images.contains_key(&res)
+        {
+            tr.emission.missing_builder_input("image_instruction_specialization_unobserved");
+            return Ok(());
+        }
+        let result = translate_inst_body(tr, ins);
+        if result.is_err() {
+            tr.emission.instruction_refused(ins.pc);
+        }
+        return result;
+    }
+    translate_inst_body(tr, ins)
+}
+
+#[inline]
+fn translate_inst_body<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     tr.cur_pc = ins.pc;
     translate_one(tr, ins)?;
     if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, tr.probe_var) {

@@ -42,6 +42,13 @@ impl Witnesses {
                 actual_pass
             }
         };
+        assert_eq!(
+            checked.decision(),
+            NativeDecision {
+                predicate: row.site.id,
+                pass
+            }
+        );
         *self.by_site.entry(row.site.id).or_default() |= if pass { 1 } else { 2 };
     }
 }
@@ -781,6 +788,7 @@ fn flat_segment_domain_preserves_the_legacy_decoder_and_refuses_three_natively()
                 domain,
             },
             _,
+            _,
         )) = rule.verdict
         else {
             panic!("{rule:?}")
@@ -1069,6 +1077,138 @@ fn graphics_and_compute_report_three_failures_behind_the_same_first_refusal() {
                 checked.prerequisites()[0].is_some(),
                 proof.site != RESOLVED_RESOURCE.site
             );
+        }
+    }
+}
+
+#[test]
+fn shadow_fixed_binding_reaches_both_deciding_branches_behind_preflight() {
+    let code = decode(&[END]);
+    let global = decode(&[
+        0xf408_0c00,
+        0xfa00_0008,
+        0x7e02_0280,
+        0xdc30_800c,
+        0x0130_0001,
+        END,
+    ]);
+    let mut spec = cs_spec([32, 1, 1]);
+    let plan = plan(&global, &spec);
+    assert_eq!(plan.resources[0].kind, ResKind::Global);
+    spec.resources.push(ResSpec::Global);
+    spec.bindless = true;
+    for addresses in [false, true] {
+        spec.addresses = addresses;
+        spec.gpu_res = u64::from(addresses);
+        let mut rows = Vec::new();
+        let strict =
+            translate::translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false);
+        let observed = emission(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+            rows.push(row)
+        });
+        assert!(strict.is_err());
+        assert_eq!(observed.err(), strict.err());
+        assert!(rows.iter().any(|row| {
+            row.site == &FIXED_BINDINGS.site
+                && matches!(row.verdict, Verdict::NativeEmission(proof)
+                    if proof.decision() == (NativeDecision { predicate: FIXED_BINDINGS.site.id, pass: addresses })
+                    && proof.prerequisites().contains(&Some(shadow::AFTER_REFUSAL)))
+        }), "{addresses}: {rows:?}");
+    }
+}
+
+#[test]
+fn shadow_restarts_past_a_refused_instruction_and_uses_native_hoist_state() {
+    let bad = decode(&[sop1("s_mov_b32", 0, 170), 0xc803_0000, 0x7e10_0501, END]);
+    let mut compute = cs_spec([64, 1, 1]);
+    compute.user_sgprs = 4;
+    compute.batched = true;
+    compute.sgpr_ubo = 3;
+    let plan = plan(&bad, &compute);
+    let mut rows = Vec::new();
+    let native = translate::translate_for_stage(&bad, &plan, &compute, SgFrame::Exact32, 32, false);
+    let checked = emission(&bad, &plan, &compute, SgFrame::Exact32, 32, false, |row| {
+        rows.push(row)
+    });
+    assert!(native.is_err());
+    assert_eq!(checked.err(), native.err());
+    for rule in [
+        SGPR_HOIST_FUNCTION,
+        SGPR_LOAD_BLOCK,
+        SGPR_HOIST_TABLE,
+        SGPR_ENTRY_BLOCK,
+        SGPR_ENTRY_OFFSET,
+    ] {
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row.verdict, Verdict::NativeEmission(proof)
+            if proof.decision() == (NativeDecision { predicate: rule.site.id, pass: true }))),
+            "{}: {rows:?}",
+            rule.site.id
+        );
+    }
+    assert!(
+        rows.iter()
+            .any(|row| matches!(row.verdict, Verdict::NativeEmission(proof)
+        if proof.decision() == (NativeDecision { predicate: SGPR_ENTRY_OFFSET.site.id, pass: true })
+        && proof.prerequisites().contains(&Some(shadow::AFTER_REFUSAL))))
+    );
+
+    let good = decode(&[sop1("s_mov_b32", 0, 128), 0x7e10_0501, END]);
+    let mut witnesses = Witnesses::default();
+    compare_translation(
+        &good,
+        &analysis::analyze(&good, 4, 0),
+        &compute,
+        false,
+        &mut witnesses,
+    );
+}
+
+#[test]
+fn shadow_writer_partitions_visit_the_same_fixed_and_subgroup_predicates() {
+    struct MissingDeclarations<'a>(&'a mut Vec<Visit>);
+    impl EmissionHook for MissingDeclarations<'_> {
+        const ACTIVE: bool = true;
+        fn visit(&mut self, row: Visit) {
+            self.0.push(row);
+        }
+        fn builder_inputs_missing(&self) -> bool {
+            true
+        }
+    }
+    let mut rows = Vec::new();
+    let permitted = Binding {
+        binding: 0,
+        kind: BindingKind::Address(0),
+    };
+    shadow_fixed_bindings(&[permitted], &mut MissingDeclarations(&mut rows));
+    shadow_partial_subgroup(true, false, &mut MissingDeclarations(&mut rows));
+    for rule in [FIXED_BINDINGS, PARTIAL_SUBGROUP] {
+        for pass in [true, false] {
+            assert!(
+                rows.iter()
+                    .any(|row| matches!(row.verdict, Verdict::NativeEmission(proof)
+                if proof.decision() == (NativeDecision { predicate: rule.site.id, pass })
+                && proof.prerequisites()[0].is_some())),
+                "{} {pass}: {rows:?}",
+                rule.site.id
+            );
+        }
+    }
+    // If either known operand already decides the subgroup predicate, no
+    // hypothetical capability is needed. Exercise the entire Boolean domain.
+    for unproven in [false, true] {
+        for uses_subgroup in [false, true] {
+            let mut direct = Vec::new();
+            let mut hook = ReportEmission(|row| direct.push(row));
+            assert_eq!(
+                partial_subgroup(unproven, uses_subgroup, &mut hook),
+                unproven && uses_subgroup
+            );
+            assert!(matches!(direct[0].verdict, Verdict::NativeEmission(proof)
+                if proof.decision() == (NativeDecision { predicate: PARTIAL_SUBGROUP.site.id, pass: !(unproven && uses_subgroup) })
+                && proof.prerequisites()[0].is_none()));
         }
     }
 }

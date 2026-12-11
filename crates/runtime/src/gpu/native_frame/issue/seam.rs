@@ -2401,6 +2401,9 @@ pub trait DispatchConsumer {
     fn take_table_census(&mut self) -> Option<super::super::compute::TableExtentCounts> { None }
     /// Used only by the setup-selected diagnostic replay.
     fn what_if_group_limits(&self) -> Option<[u32; 3]> { None }
+    fn what_if_resource_specs(&self, _at: &At, _regs: &Regs, _cx: &Ctx<'_>, plan: &rdna::analysis::Plan) -> Vec<super::super::compute::ReplayResourceSpec> {
+        vec![super::super::compute::ReplayResourceSpec::Missing("compute_descriptor_reader_unavailable"); plan.resources.len()]
+    }
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict;
     fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.dispatch(at, d, program, regs, cx)

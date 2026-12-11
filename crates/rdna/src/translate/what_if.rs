@@ -18,7 +18,7 @@ pub use resource_checks::resource_layout;
 mod preflight_checks;
 pub use preflight_checks::{formatted_accesses, instruction, program_input};
 pub(super) mod emit_checks;
-pub use emit_checks::{EmissionInputs, NativeEmission, NativeEmissionMode, append_proofs, emission, emission_candidate, emission_inputs, memory_segment};
+pub use emit_checks::{EmissionInputs, NativeDecision, NativeEmission, NativeEmissionMode, append_proofs, emission, emission_candidate, emission_inputs, emission_inputs_with_builder, memory_segment};
 
 use super::posexport::{self, Layout, Offer, OfferCheck};
 

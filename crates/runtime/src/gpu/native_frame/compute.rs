@@ -2200,10 +2200,55 @@ pub(super) fn image_num_class(format: u16) -> Result<NumClass, &'static str> {
 /// the card's own units (`FORMAT_NATIVE`, `rdna::translate::fmtplan`: a texel buffer view the dispatch gives the V#'s format).
 /// One spec for every V# of a program (no variants), and no shader decodes a format or a swizzle.
 pub fn buffer_spec(formatted: bool, _v: &Vsharp) -> ResSpec {
+    buffer_shader_spec(formatted)
+}
+
+#[inline]
+fn buffer_shader_spec(formatted: bool) -> ResSpec {
     if formatted {
         ResSpec::Buffer { format: rdna::translate::FORMAT_NATIVE, dst_sel: 0 }
     } else {
         ResSpec::Buffer { format: 0, dst_sel: 0 }
+    }
+}
+
+/// AMD RDNA2 ISA §8.2.6, Table 45, "Image Resource Definition". The
+/// replay and dispatch lookup read the same descriptor before specializing
+/// its TYPE and format. A device-owned word cannot prove a CPU spec.
+#[inline]
+fn dispatch_descriptor<const OBSERVE: bool>(
+    guest: &super::guest::GuestReader<'_, OBSERVE>,
+    resource: &rdna::analysis::Resource,
+    user: &[u32],
+    code_base: u64,
+) -> Result<Option<[u32; 8]>, Why> {
+    let mut words = [0; 8];
+    let mut gpu = false;
+    for (word, prov) in words.iter_mut().zip(&resource.dwords) {
+        match guest.chain_prov(prov, user, code_base)? {
+            Val::Known(value) => *word = value,
+            Val::Gpu(_) => gpu = true,
+        }
+    }
+    Ok((!gpu).then_some(words))
+}
+
+/// Only the proof of a user word can supply a descriptor operand. Follow
+/// the same provenance tree as GuestReader, including both pointer halves.
+fn descriptor_user_proved(prov: &rdna::analysis::Prov, mask: u32) -> bool {
+    use rdna::analysis::{Prov, Ptr};
+    fn ptr_proved(ptr: &Ptr, mask: u32) -> bool {
+        match ptr {
+            Ptr::User(i) => mask.checked_shr(u32::from(*i)).is_some_and(|bits| bits & 3 == 3),
+            Ptr::Mem(ptr, _) => ptr_proved(ptr, mask),
+            Ptr::Buffer(desc, _) => desc.iter().all(|prov| descriptor_user_proved(prov, mask)),
+            Ptr::Pc(_) => true,
+        }
+    }
+    match prov {
+        Prov::User(i) => mask.checked_shr(u32::from(*i)).is_some_and(|bits| bits & 1 == 1),
+        Prov::Mem(ptr, _) | Prov::PtrLo(ptr, _) | Prov::PtrHi(ptr, _) => ptr_proved(ptr, mask),
+        Prov::Unknown | Prov::Const(_) | Prov::Table(..) => true,
     }
 }
 
@@ -2221,6 +2266,68 @@ pub fn image_spec(t: &Tsharp) -> Result<ResSpec, &'static str> {
 pub fn table_spec(entries: &[Option<Tsharp>]) -> Option<ResSpec> {
     let t = entries.iter().flatten().next()?;
     Some(ResSpec::Image { dim: ImageDim::from_type(t.ty, t.depth)?, class: image_num_class(t.format).ok()?, depth: false })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayResourceSpec {
+    Known(ResSpec),
+    Missing(&'static str),
+    Refused(&'static str),
+}
+
+fn replay_resource_specs(
+    guest: &super::guest::GuestReader<'_, true>, plan: &Plan, user: &[u32], known: u32, code_base: u64,
+) -> Vec<ReplayResourceSpec> {
+    use ReplayResourceSpec::{Known, Missing, Refused};
+    use std::borrow::Cow;
+
+    // A missing SGPR cannot contribute a table's source or an independent
+    // V# that bounds it. Keep the other captured descriptors available.
+    let missing: Vec<_> = plan.resources.iter().map(|r| {
+        matches!(r.kind, ResKind::Buffer | ResKind::Image | ResKind::ImageTable)
+            && !r.dwords.iter().all(|p| descriptor_user_proved(p, known))
+    }).collect();
+    let mut readable = Cow::Borrowed(plan);
+    if missing.iter().any(|&m| m) && plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
+        for (resource, &missing) in readable.to_mut().resources.iter_mut().zip(&missing) {
+            if missing {
+                resource.dwords.fill(rdna::analysis::Prov::Unknown);
+            }
+        }
+    }
+    let bindings = super::ranges::RecordedBindings::new(&readable);
+    plan.resources.iter().enumerate().map(|(i, res)| match res.kind {
+        // No descriptor bits enter these shader specializations. Binding
+        // validity and the concrete V# format remain dispatch checks.
+        ResKind::Buffer => Known(buffer_shader_spec(res.formatted)),
+        ResKind::Global => Known(ResSpec::Global),
+        ResKind::Sampler => Known(ResSpec::Sampler),
+        _ if missing[i] => Missing("compute_descriptor_user_sgpr_unproved"),
+        ResKind::Image => {
+            if res.dwords.len() != 8 {
+                return Missing("compute_image_descriptor_extent_unproved");
+            }
+            match dispatch_descriptor(guest, res, user, code_base) {
+                Ok(Some(words)) => image_spec(&Tsharp::decode(&words)).map_or_else(Refused, Known),
+                Ok(None) => Missing(refusal::DESC_GPU_WRITTEN_LOAD),
+                Err(why) => Missing(why.verdict),
+            }
+        }
+        ResKind::ImageTable => {
+            let source = prove_table_source::<true, ()>(guest, &readable, i, &bindings, user, code_base);
+            match source.and_then(|source| read_table(guest, source, false)) {
+                Ok(TableRead::Device(_)) => Missing(refusal::DESC_GPU_WRITTEN_LOAD),
+                Ok(TableRead::Cpu(entries, unread)) => {
+                    let first = entries.iter().position(Option::is_some).unwrap_or(entries.len());
+                    if let Some(&(_, why)) = unread.iter().find(|&&(slot, _)| (slot as usize) < first) {
+                        return Missing(why);
+                    }
+                    table_spec(&entries).map_or(Missing("compute_image_table_no_specializing_entry"), Known)
+                }
+                Err(why) => Missing(why.verdict),
+            }
+        }
+    }).collect()
 }
 
 /// A buffer resource placed on the device.
@@ -3033,19 +3140,11 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     TableRead::Device(_) => None,
                 });
             }
-            let mut w = [0u32; 8];
-            let mut gpu = false;
-            for (k, p) in res.dwords.iter().take(8).enumerate() {
-                match guest.chain_prov(p, &user, code_base)? {
-                    Val::Known(v) => w[k] = v,
-                    Val::Gpu(_) => gpu = true,
-                }
-            }
-            if gpu {
+            let Some(w) = dispatch_descriptor(&guest, res, &user, code_base)? else {
                 // A descriptor a shader of the frame wrote: its spec is the stored variant's, never decoded here.
                 addresses |= res.kind == ResKind::Buffer;
                 return Ok(None);
-            }
+            };
             if res.kind == ResKind::Buffer {
                 return Ok(Some(buffer_spec(res.formatted, &Vsharp::decode(&w))));
             }
@@ -3053,6 +3152,27 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             image_spec(&t).map(Some).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))
         }).collect::<Result<Vec<_>, Why>>()?;
         Ok((specs, addresses))
+    }
+
+    fn what_if_specs(&self, at: &At, regs: &Regs, cx: &Ctx<'_>, plan: &Plan) -> Vec<ReplayResourceSpec> {
+        if plan.resources.is_empty() {
+            return Vec::new();
+        }
+        let count = ((regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1f).min(MAX_USER_SGPRS);
+        let mut mask = 0;
+        let mut user = [0; MAX_USER_SGPRS as usize];
+        for i in 0..count {
+            let reg = REG_USER_DATA + i;
+            if regs.proven(Space::Sh, reg) {
+                user[i as usize] = regs.get(Space::Sh, reg);
+                mask |= 1 << i;
+            }
+        }
+        let guest = super::guest::GuestReader::<true> {
+            arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(),
+            blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None,
+        };
+        replay_resource_specs(&guest, plan, &user[..count as usize], mask, program_address(regs))
     }
 
     fn run_observation<const ALL_WHY: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>, mut evidence: Option<&mut allwhy::Evidence>) -> Result<(), Why> {
@@ -4711,6 +4831,10 @@ impl<C: allwhy::Census, P: PicturePolicy> DispatchConsumer for SeamCompute<C, P>
     fn take_table_census(&mut self) -> Option<TableExtentCounts> { self.table_census.take() }
 
     fn what_if_group_limits(&self) -> Option<[u32; 3]> { Some(self.gpu.max_group_count()) }
+
+    fn what_if_resource_specs(&self, at: &At, regs: &Regs, cx: &Ctx<'_>, plan: &Plan) -> Vec<ReplayResourceSpec> {
+        self.what_if_specs(at, regs, cx, plan)
+    }
 
     fn begin_frame(&mut self) {
         self.new_frame();

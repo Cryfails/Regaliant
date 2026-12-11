@@ -58,15 +58,17 @@ pub(crate) fn translate_emission(
 }
 
 pub(super) fn describe_emission(check: NativeEmission, reason: &str) -> String {
+    let decision = check.decision();
+    let branch = if decision.pass { "pass" } else { "fail" };
     match check.mode() {
         NativeEmissionMode::AssumeProof { pass, proof, advisory } => {
             let result = if pass { "PASS" } else { "FAIL" };
             let prerequisite: String = check.prerequisites().into_iter().flatten().map(|p| format!(" prerequisite={p:?}")).collect();
-            format!("mode=ASSUMED({proof:?}) outcome={result} predicate=native advisory={advisory}{prerequisite} reason={reason}")
+            format!("mode=ASSUMED({proof:?}) outcome={result} predicate=native branch={}:{branch} advisory={advisory}{prerequisite} reason={reason}", decision.predicate)
         }
         NativeEmissionMode::Encodings { actual_pass, domain } => {
             let result = describe_projection(domain, reason);
-            format!("{result} predicate=native actual_pass={actual_pass}")
+            format!("{result} predicate=native branch={}:{branch} actual_pass={actual_pass}", decision.predicate)
         }
     }
 }
@@ -97,7 +99,7 @@ struct Program {
 #[derive(PartialEq, Eq)]
 enum EmissionCacheKind {
     Graphics(Option<(u16, u16)>),
-    Compute,
+    Compute(Option<(u16, rdna::analysis::Seeds)>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -150,16 +152,17 @@ pub(crate) fn compute_emission(
     part: u8,
     words: &[u32],
     insts: &[rdna::Inst],
+    plan_key: Option<(u16, rdna::analysis::Seeds)>,
     inputs: EmissionInputs<'_>,
 ) {
-    cached_emission(scope, at, part, words, insts, EmissionCacheKind::Compute, inputs);
+    cached_emission(scope, at, part, words, insts, EmissionCacheKind::Compute(plan_key), inputs);
 }
 
 fn cached_emission(
     scope: &mut Scope, at: At, part: u8, words: &[u32], insts: &[rdna::Inst], kind: EmissionCacheKind, inputs: EmissionInputs<'_>,
 ) {
     let program = scope.rdna_programs.program(words);
-    let compute = kind == EmissionCacheKind::Compute;
+    let compute = matches!(kind, EmissionCacheKind::Compute(_));
     let key = EmissionCacheKey { kind, stage: inputs.stage, spec: inputs.spec.cloned(), wave64: inputs.wave64, local: inputs.local,
         usable_plan: inputs.plan.is_some(), pops_memory_model: inputs.pops_memory_model, prefix_only: inputs.prefix_only, assumption: inputs.spec_assumption };
     let rows = if let Some((_, rows)) = program.emission.iter().find(|(cached, _)| *cached == key) {
@@ -167,14 +170,20 @@ fn cached_emission(
     } else {
         let mut rows = Vec::new();
         if compute && !inputs.prefix_only && let (Some(plan), Some(spec), Some(proof)) = (inputs.plan, inputs.spec, inputs.spec_assumption)
-            && spec.resources.len() == plan.resources.len()
+            && plan.errors.is_empty() && spec.resources.len() == plan.resources.len()
         {
             let modes = crate::gpu::offer_modes::current();
             let stage = ash::vk::ShaderStageFlags::COMPUTE;
             what_if::emission_candidate(insts, plan, spec, modes.frame(stage), modes.stage_lanes(stage),
                 inputs.pops_memory_model, proof, |row| rows.push(row));
         } else {
-            what_if::emission_inputs(insts, inputs, |row| rows.push(row));
+            let modes = crate::gpu::offer_modes::current();
+            let stage = match inputs.stage {
+                Stage::Vertex => ash::vk::ShaderStageFlags::VERTEX,
+                Stage::Fragment => ash::vk::ShaderStageFlags::FRAGMENT,
+                Stage::Compute => ash::vk::ShaderStageFlags::COMPUTE,
+            };
+            what_if::emission_inputs_with_builder(insts, inputs, modes.frame(stage), modes.stage_lanes(stage), |row| rows.push(row));
         }
         let rows: Arc<[Visit]> = rows.into();
         program.emission.push((key, Arc::clone(&rows)));
@@ -496,7 +505,7 @@ mod tests {
             let inputs = EmissionInputs { stage, spec: None, plan: None, wave64: None, local: None,
                 pops_memory_model: false, prefix_only: true, spec_assumption: None };
             if stage == Stage::Compute {
-                compute_emission(&mut scope, at, part, &words, &instructions, inputs);
+                compute_emission(&mut scope, at, part, &words, &instructions, None, inputs);
             } else {
                 graphics_emission(&mut scope, at, part, &words, &instructions, None, inputs);
             }

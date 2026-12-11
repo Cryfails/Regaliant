@@ -22,32 +22,40 @@ pub struct EmissionInputs<'a> {
     pub spec_assumption: Option<&'static str>,
 }
 
-const AFTER_REFUSAL: &str =
+pub(super) const AFTER_REFUSAL: &str =
     "earlier lowering refusals are repaired without changing this rule's inputs";
 const NEED_SPEC: &str = "stage_or_binding_specialization_unproved";
 const NEED_RESOURCES: &str = "resource_plan_or_image_specialization_unproved";
-const NEED_EMISSION: &str = "native_builder_state_unavailable_after_refusal";
 const NEED_POPS: &str = "pops_protocol_region_unproved";
+const OMITTED_BODY: &str =
+    "the refused instructions leave this builder predicate's inputs unchanged";
 
 pub(super) fn conditional(mut row: Visit, premise: &'static str) -> Visit {
     if let Verdict::NativeEmission(NativeEmission(
         mode @ NativeEmissionMode::AssumeProof { .. },
         mut premises,
+        decision,
     )) = row.verdict
     {
         if let Some(slot) = premises.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(premise);
         }
-        row.verdict = Verdict::NativeEmission(NativeEmission(mode, premises));
+        row.verdict = Verdict::NativeEmission(NativeEmission(mode, premises, decision));
     }
     row
 }
 
-pub(super) fn after_refusal(code: &[Inst], inputs: EmissionInputs<'_>, seen: &mut Vec<Visit>) {
+pub(super) fn after_refusal(
+    code: &[Inst],
+    inputs: EmissionInputs<'_>,
+    seen: &mut Vec<Visit>,
+    frame: SgFrame,
+    subgroup_lanes: u32,
+) {
     // Keep the actual result and every occurrence reached by the native
     // builder. The independent evaluator never writes to that builder.
     let mut visited: BTreeSet<_> = seen.iter().filter_map(key).collect();
-    inspect(code, &inputs, |row| {
+    independent(code, &inputs, Some((frame, subgroup_lanes)), |row| {
         if key(&row).is_none_or(|key| visited.insert(key)) {
             seen.push(conditional(row, AFTER_REFUSAL));
         }
@@ -65,13 +73,162 @@ fn key(row: &Visit) -> Option<(&'static str, Option<u64>, NativeEmissionMode)> {
 /// available. A decoded field can still be checked exactly. An unknown
 /// layout or builder value is left open with the reason it cannot be read.
 pub fn emission_inputs(code: &[Inst], inputs: EmissionInputs<'_>, mut visit: impl FnMut(Visit)) {
-    inspect(code, &inputs, |row| {
+    independent(code, &inputs, None, |row| {
         visit(
             inputs
                 .spec_assumption
                 .map_or(row, |premise| conditional(row, premise)),
         );
     });
+}
+
+/// Replay can know the subgroup offer and a partial stage/resource spec even
+/// when strict translation cannot produce an output from them.
+pub fn emission_inputs_with_builder(
+    code: &[Inst],
+    inputs: EmissionInputs<'_>,
+    frame: SgFrame,
+    subgroup_lanes: u32,
+    mut visit: impl FnMut(Visit),
+) {
+    independent(code, &inputs, Some((frame, subgroup_lanes)), |row| {
+        visit(inputs.spec_assumption.map_or(row, |p| conditional(row, p)));
+    });
+}
+
+fn independent(
+    code: &[Inst],
+    inputs: &EmissionInputs<'_>,
+    frame: Option<(SgFrame, u32)>,
+    mut visit: impl FnMut(Visit),
+) {
+    if code.is_empty() {
+        return;
+    }
+    let mut decided = BTreeSet::new();
+    let mut report = |row: Visit| {
+        if let Verdict::NativeEmission(evidence) = row.verdict {
+            decided.insert(evidence.decision().predicate);
+        }
+        visit(row);
+    };
+    let missing = match (inputs.plan, inputs.spec, frame, inputs.prefix_only) {
+        (_, _, _, true) => Some("native_instruction_stream_refused"),
+        (Some(plan), Some(spec), Some((frame, lanes)), false) => builder(
+            code,
+            plan,
+            spec,
+            frame,
+            lanes,
+            inputs.pops_memory_model,
+            &mut report,
+        ),
+        (_, None, _, false) => Some(NEED_SPEC),
+        (None, _, _, false) => Some("native_builder_resource_plan_unproved"),
+        (_, _, None, false) => Some("native_builder_subgroup_frame_unproved"),
+    };
+    inspect(code, inputs, &mut report);
+    if let Some(missing) = missing {
+        builder_residuals(
+            inputs,
+            &mut ReportEmission(|row: Visit| {
+                if !decided.contains(row.site.id) {
+                    visit(row);
+                }
+            }),
+            missing,
+        );
+    }
+}
+
+struct ShadowBuilder<'a> {
+    visit: &'a mut dyn FnMut(Visit),
+    skipped: &'a BTreeSet<u32>,
+    refused: &'a mut Option<u32>,
+    missing: &'a mut Option<&'static str>,
+}
+
+impl EmissionHook for ShadowBuilder<'_> {
+    const ACTIVE: bool = true;
+    const SHADOW: bool = true;
+
+    fn visit(&mut self, row: Visit) {
+        // A rebuilt attempt includes the same program and CFG. Only the
+        // refused instruction fragments were omitted from the private body.
+        let row = if (!self.skipped.is_empty() || self.missing.is_some())
+            && row.site != &FIXED_BINDINGS.site
+            && row.site != &PARTIAL_SUBGROUP.site
+        {
+            conditional(row, OMITTED_BODY)
+        } else {
+            row
+        };
+        (self.visit)(row);
+    }
+
+    fn skip_instruction(&self, pc: u32) -> bool {
+        self.skipped.contains(&pc)
+    }
+
+    fn instruction_refused(&mut self, pc: u32) {
+        *self.refused = Some(pc);
+    }
+
+    fn missing_builder_input(&mut self, reason: &'static str) {
+        self.missing.get_or_insert(reason);
+    }
+
+    fn builder_inputs_missing(&self) -> bool {
+        !self.skipped.is_empty() || self.missing.is_some()
+    }
+}
+
+fn builder(
+    code: &[Inst],
+    plan: &Plan,
+    spec: &Spec,
+    frame: SgFrame,
+    lanes: u32,
+    pops_memory_model: bool,
+    visit: &mut dyn FnMut(Visit),
+) -> Option<&'static str> {
+    let mut skipped = BTreeSet::new();
+    loop {
+        let mut refused = None;
+        let mut missing = None;
+        let hook = ShadowBuilder {
+            visit,
+            skipped: &skipped,
+            refused: &mut refused,
+            missing: &mut missing,
+        };
+        let result = translate::translate_emission(
+            code,
+            plan,
+            spec,
+            frame,
+            lanes,
+            true,
+            pops_memory_model,
+            hook,
+        );
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|reason| reason == SHADOW_FINISHED)
+        {
+            return missing.or_else(|| {
+                (!skipped.is_empty()).then_some("refused_instruction_builder_operands_unavailable")
+            });
+        }
+        // Restart with a clean builder. A refused instruction may have
+        // inserted blocks, values and caches before returning its error.
+        // Omitting it only at emission preserves the program analysis,
+        // including block boundaries and all branch targets.
+        if !refused.is_some_and(|pc| skipped.insert(pc)) {
+            return Some(missing.unwrap_or("native_builder_entry_or_control_flow_unproved"));
+        }
+    }
 }
 
 fn residual(proofs: &[&'static Proof], reason: &'static str, hook: &mut impl EmissionHook) {
@@ -119,7 +276,6 @@ fn inspect(code: &[Inst], inputs: &EmissionInputs<'_>, visit: impl FnMut(Visit))
             "native_instruction_stream_refused",
             &mut hook,
         );
-        builder_residuals(inputs, &mut hook);
         return;
     }
     let spec = inputs.spec;
@@ -234,7 +390,6 @@ fn inspect(code: &[Inst], inputs: &EmissionInputs<'_>, visit: impl FnMut(Visit))
     stage_rules(body, inputs, &mut hook);
     resource_rules(body, spec, plan, &mut hook);
     control_flow(body, inputs.stage, spec, modes.as_ref(), &mut hook);
-    builder_residuals(inputs, &mut hook);
 }
 
 pub(in crate::translate) fn instruction_fields(ins: &Inst, hook: &mut impl EmissionHook) {
@@ -356,8 +511,6 @@ fn resource_rules(
                         }),
                         hook,
                     );
-                    // The native declaration expands Any to three concrete number classes.
-                    IMAGE_EMIT_CLASS.accepts(index as u32, true, hook);
                 }
             }
             ResKind::ImageTable => {
@@ -536,7 +689,11 @@ fn normalized_sources(inst: &Inst, name: &str) -> [Option<u16>; 3] {
     }
 }
 
-fn builder_residuals(inputs: &EmissionInputs<'_>, hook: &mut impl EmissionHook) {
+fn builder_residuals(
+    inputs: &EmissionInputs<'_>,
+    hook: &mut impl EmissionHook,
+    missing: &'static str,
+) {
     residual(
         &[
             LABEL_BLOCK,
@@ -546,7 +703,7 @@ fn builder_residuals(inputs: &EmissionInputs<'_>, hook: &mut impl EmissionHook) 
             WARN_UNIQUE,
             SGPR_INDEX_OFFSET,
         ],
-        NEED_EMISSION,
+        missing,
         hook,
     );
     if inputs.spec.is_none_or(|spec| spec.batched) {
@@ -560,23 +717,19 @@ fn builder_residuals(inputs: &EmissionInputs<'_>, hook: &mut impl EmissionHook) 
                 SGPR_SPLIT_OFFSET,
                 SGPR_HOIST_FUNCTION,
             ],
-            NEED_EMISSION,
+            missing,
             hook,
         );
     }
     if inputs.spec.is_none_or(|spec| spec.bindless) {
-        residual(&[FIXED_BINDINGS], NEED_EMISSION, hook);
+        residual(&[FIXED_BINDINGS], missing, hook);
     }
     if inputs.spec.is_none_or(|spec| spec.sg_appends) {
-        residual(&[LEADER_READ, LEADER_WRITE], NEED_EMISSION, hook);
+        residual(&[LEADER_READ, LEADER_WRITE], missing, hook);
     }
-    residual(&[FIRST_LANE], NEED_EMISSION, hook);
+    residual(&[FIRST_LANE], missing, hook);
     if inputs.stage == Stage::Compute {
-        residual(
-            &[WAVE_BALLOT, WAVE_ANY, PARTIAL_SUBGROUP],
-            NEED_EMISSION,
-            hook,
-        );
+        residual(&[WAVE_BALLOT, WAVE_ANY, PARTIAL_SUBGROUP], missing, hook);
         if inputs.spec.is_none() {
             residual(&[LANE_EXCHANGE, LDS_ORDER, SCC_DEFINITION], NEED_SPEC, hook);
         }

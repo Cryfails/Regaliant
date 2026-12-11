@@ -2740,9 +2740,7 @@ impl<C: Census> NativeStages<C> {
         let out = (|| -> Result<Arc<Facts>, Refuse> {
             let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(super::issue::seam::BookRef::Plain(&self.none)), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
             let mut stood = Vec::new();
-            let (spec_resources, resources, gpu) = translation_decision!(Resources,
-                self.resolve(&guest, planned, user, addr, &mut table_extents, &mut stood, None),
-                Result::is_ok)?;
+            let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, &mut table_extents, &mut stood, None)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr, None);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
             // `--run-all`: what the reads took in place of a refusal (words in an arena gap read as zero, an unbounded pointer
@@ -2801,7 +2799,11 @@ impl<C: Census> NativeStages<C> {
                         stood.push(compute::empty_image_table(e.addr.unwrap_or(addr), e.verdict));
                         Ok(None)
                     }
-                    Err(e) => return Err(refused(e)),
+                    Err(e) => {
+                        #[cfg(test)]
+                        translation_checks::observe(translation_checks::Decision::Resources, false);
+                        return Err(refused(e));
+                    }
                 };
                 if let Ok(Some(source)) = &source {
                     source.include_backing(&mut table_backings, plan, i);
@@ -2949,9 +2951,15 @@ impl<C: Census> NativeStages<C> {
                     stage_failure(error, format_args!("{stage}:resource:{i}"), evidence);
                     evidence.unevaluated(format!("{stage}_stage_resource:{i}:dependent_binding"));
                 }
-            } else {
-                result?;
+            } else if let Err(error) = result {
+                #[cfg(test)]
+                translation_checks::observe(translation_checks::Decision::Resources, false);
+                return Err(error);
             }
+        }
+        #[cfg(test)]
+        if !OBSERVE {
+            translation_checks::observe(translation_checks::Decision::Resources, true);
         }
         Ok((specs, resources, gpu))
     }

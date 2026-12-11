@@ -2297,6 +2297,28 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.active.surfaces.get(&base).and_then(|e| e.last)
     }
 
+    fn what_if_color_source(&self, spec: &TextureSpec) -> Option<Result<vk::Image, &'static str>> {
+        let base = spec.t.base;
+        let entry = self.active.surfaces.get(&base)?;
+        let mips = (spec.base_level, spec.t.last_level);
+        let layers = (spec.base_layer, spec.view_layers);
+        Some(if entry.aspect != vk::ImageAspectFlags::COLOR || family_of(entry) != family_of_spec(spec)
+            || entry.layers < spec.layers || entry.samples != 1 || entry.sparse.is_some() || !entry.device_value.is_empty()
+        {
+            Err("probe_held_image_copy_shape_unproved")
+        } else if entry.stale || spec.dcc && self.dcc_meta_touched(spec)
+            || self.refill_view_owed(base, mips, layers) || self.unproven_view(base, base, mips.0, mips.1, layers).is_some()
+        {
+            Err("probe_held_image_copy_contents_unproved")
+        } else {
+            Ok(entry.image)
+        })
+    }
+
+    fn what_if_buffer_readable(&self, arena: &dyn Arena, range: GuestRange) -> bool {
+        !self.guest_sync_state(arena, range).1
+    }
+
     fn held_ranges(&self) -> Vec<(u64, u64)> {
         self.active.surfaces.values().flat_map(Entry::backing_ranges).collect()
     }

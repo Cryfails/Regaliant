@@ -4496,12 +4496,19 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
 pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
-    translate_inner::<false>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None)
+    translate_inner::<false>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, &[])
 }
 
 /// Translates the same guest program to a private pipeline that binds its own
 /// result buffer. The probe configuration never enters `Spec` or store keys.
 pub fn translate_private_probe(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, probe: PrivateProbe) -> R<Output> {
+    translate_private_probe_with_texels(code, plan, spec, frame, subgroup_lanes, probe, &[])
+}
+
+/// The private set already has a view of one known numeric class. Use that
+/// class for its texel variable, leaving the regular translator's bind word
+/// and plain interface discovery unchanged.
+pub fn translate_private_probe_with_texels(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, probe: PrivateProbe, texel_classes: &[Option<NumClass>]) -> R<Output> {
     if spec.bindless || spec.batched || spec.addresses || spec.dump.is_some()
         || spec.pops_interlock || spec.outlier.is_some() || spec.probe.is_some()
         || !(1..=PRIVATE_PROBE_MAX_SLOTS).contains(&probe.slots)
@@ -4509,10 +4516,10 @@ pub fn translate_private_probe(code: &[Inst], plan: &Plan, spec: &Spec, frame: S
     {
         return Err("private_probe_configuration_unproved".into());
     }
-    translate_inner::<true>(code, plan, spec, frame, subgroup_lanes, true, false, Some(probe))
+    translate_inner::<true>(code, plan, spec, frame, subgroup_lanes, true, false, Some(probe), texel_classes)
 }
 
-fn translate_inner<const PRIVATE_PROBE: bool>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool, private_probe: Option<PrivateProbe>) -> R<Output> {
+fn translate_inner<const PRIVATE_PROBE: bool>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool, private_probe: Option<PrivateProbe>, texel_classes: &[Option<NumClass>]) -> R<Output> {
     if preflight::empty_program(code) {
         return Err("empty program".into());
     }
@@ -5253,6 +5260,15 @@ fn translate_inner<const PRIVATE_PROBE: bool>(code: &[Inst], plan: &Plan, spec: 
                 continue;
             }
             let (class, storage) = fp.texel_of(res).ok_or("a texel resource without accesses")?;
+            let class = if PRIVATE_PROBE {
+                let declared = texel_classes.get(res).copied().flatten().ok_or("private_texel_view_class_unproved")?;
+                if declared == NumClass::Any || (class != NumClass::Any && class != declared) {
+                    return Err("private_texel_view_class_mismatch".into());
+                }
+                declared
+            } else {
+                class
+            };
             // A class the code does not say (`NumClass::Any`): one variable of each class, each on its own class's array, and the
             // draw gives the view the array of the V#'s own format's class (the card's unit gives that class's value).
             let classes: &[NumClass] = if class == NumClass::Any { &[NumClass::Float, NumClass::Sint, NumClass::Uint] } else { std::slice::from_ref(&class) };
@@ -5569,6 +5585,23 @@ fn translate_inner<const PRIVATE_PROBE: bool>(code: &[Inst], plan: &Plan, spec: 
     // Body.
     if PRIVATE_PROBE {
         reserve_private_probe_slot(&mut tr, private_probe.expect("private probe translation"))?;
+        if spec.stage != Stage::Compute && plan.resources.iter().any(|r| r.written || r.atomic) {
+            // Vulkan Shader Memory Access Ordering permits repeated vertex
+            // and fragment invocations. Execute a writable diagnostic body
+            // only for the invocation whose atomic reservation got slot 0.
+            // The runtime admits only lane-local code for this experiment.
+            let slot = tr.private_probe_slot.unwrap();
+            let first = e(tr.b.load(tr.t.u32, None, slot, None, []))?;
+            let one = tr.u(1);
+            let leave = e(tr.b.i_not_equal(tr.t.bool_, None, first, one))?;
+            let ret = tr.b.id();
+            let body = tr.b.id();
+            ok(tr.b.selection_merge(body, spirv::SelectionControl::NONE))?;
+            ok(tr.b.branch_conditional(leave, ret, body, []))?;
+            e(tr.b.begin_block(Some(ret)))?;
+            ok(tr.b.ret())?;
+            e(tr.b.begin_block(Some(body)))?;
+        }
     }
     emit_body::<PRIVATE_PROBE>(&mut tr, code)?;
     ok(tr.b.end_function())?;

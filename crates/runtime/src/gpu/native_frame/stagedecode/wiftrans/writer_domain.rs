@@ -12,6 +12,7 @@ struct Words<'a> {
     words: BTreeMap<u64, u32>,
 }
 
+#[derive(Clone, Copy)]
 struct Word {
     value: u32,
     known: u32,
@@ -46,7 +47,7 @@ fn word(guest: &Guest<'_>, mem: &StageMem<'_>, at: u64) -> Option<Word> {
     let range = GuestRange { base: at, len: 4 };
     if guest.gpu_written_raw_probe(at)
         || mem.arena.gpu_image_dirty(range)
-        || mem.images.guest_sync_owed(mem.arena, range)
+        || !mem.images.what_if_buffer_readable(mem.arena, range)
     {
         return None;
     }
@@ -149,7 +150,55 @@ pub(super) fn scalar_payload<C: Census>(
     })
 }
 
-pub(super) fn buffer_resources<C: Census>(
+#[derive(Clone, Copy)]
+enum DescriptorField {
+    Buffer,
+    ImageFormat,
+    ImageType,
+}
+
+impl DescriptorField {
+    fn of(kind: ResKind, word: usize) -> Option<Self> {
+        match (kind, word) {
+            (ResKind::Buffer, 3) => Some(Self::Buffer),
+            (ResKind::Image, 1) => Some(Self::ImageFormat),
+            (ResKind::Image, 3) => Some(Self::ImageType),
+            _ => None,
+        }
+    }
+
+    fn mask(self) -> u32 {
+        match self {
+            Self::Buffer => (3 << 30) | crate::gpu::desc::V_UNMAPPED_WORD3,
+            Self::ImageFormat => 0x1ff << 20,
+            Self::ImageType => 0xf << 28,
+        }
+    }
+
+    fn accepts(self, value: u32) -> bool {
+        match self {
+            Self::Buffer => crate::gpu::native_frame::fmtbuf::v_sharp_fields(&Vsharp::decode(&[0, 0, 0, value])).is_ok(),
+            Self::ImageFormat => compute::image_num_class(Tsharp::decode(&[0, value, 0, 0, 0, 0, 0, 0]).format).is_ok(),
+            Self::ImageType => ImageDim::from_type(value >> 28, 1).is_some(),
+        }
+    }
+
+    fn representatives(self, word: Word) -> (Option<u32>, Option<u32>) {
+        let mask = self.mask();
+        let unknown = mask & !word.known;
+        let fixed = word.value & mask;
+        let mut subset = unknown;
+        let mut cases = (None, None);
+        loop {
+            let value = fixed | subset;
+            if self.accepts(value) { cases.0 = Some(value); } else { cases.1 = Some(value); }
+            if subset == 0 || cases.0.is_some() && cases.1.is_some() { return cases; }
+            subset = subset.wrapping_sub(1) & unknown;
+        }
+    }
+}
+
+pub(super) fn descriptor_resources<C: Census>(
     stages: &NativeStages<C>,
     guest: &Guest<'_>,
     mem: &StageMem<'_>,
@@ -158,11 +207,16 @@ pub(super) fn buffer_resources<C: Census>(
     addr: u64,
 ) -> Option<Outcome> {
     let mut words = BTreeMap::new();
-    let mut selector = None;
+    let mut projections: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut reject = None;
     let mut missing = false;
-    const CHECKED_VSHARP_BITS: u32 = (3 << 30) | crate::gpu::desc::V_UNMAPPED_WORD3;
     for res in &planned.plan.resources {
-        if res.kind != ResKind::Buffer || res.dwords.len() != 4 {
+        let width = match res.kind {
+            ResKind::Buffer | ResKind::Sampler => 4,
+            ResKind::Image => 8,
+            _ => return None,
+        };
+        if res.dwords.len() != width {
             return None;
         }
         for (i, prov) in res.dwords.iter().enumerate() {
@@ -177,15 +231,25 @@ pub(super) fn buffer_resources<C: Census>(
                         .ok()?
                         .checked_add(u64::from(*offset))?;
                     at.checked_add(4)?;
+                    // Distinct aligned dwords cannot share individual bytes.
+                    // A partial overlap would need a joint field domain.
+                    if at % 4 != 0 { return None; }
                     let value = word(guest, mem, at)?;
-                    if value.known != u32::MAX {
-                        missing = true;
-                        let free = CHECKED_VSHARP_BITS & !value.known;
-                        if i == 3 && free != 0 {
-                            selector = Some((at, 1 << free.trailing_zeros()));
+                    missing |= value.known != u32::MAX;
+                    let selected = words.entry(at).or_insert(value.value);
+                    if let Some(field) = DescriptorField::of(res.kind, i) {
+                        let mask = field.mask();
+                        let unknown = mask & !value.known;
+                        if unknown == 0 { continue; }
+                        let occupied = projections.entry(at).or_default();
+                        if *occupied & unknown != 0 { return None; }
+                        *occupied |= unknown;
+                        let (accept, fail) = field.representatives(value);
+                        if let Some(accept) = accept {
+                            *selected = (*selected & !mask) | accept;
                         }
+                        if let Some(fail) = fail { reject = Some((at, mask, fail)); }
                     }
-                    words.insert(at, value.value);
                 }
                 _ => return None,
             }
@@ -195,11 +259,15 @@ pub(super) fn buffer_resources<C: Census>(
         return None;
     }
 
-    // RDNA2 ISA 8.1.8/Table 37: TYPE selects a buffer only at zero.
-    // resolve checks only TYPE and V_UNMAPPED_WORD3 for a complete V#.
-    // All other bits flow into the result. Clear the unknown checking bits
-    // to represent the conjunction, then set a free checked bit in word 3 to
-    // represent its complement. A known bad word already fixes rejection.
+    // RDNA2 ISA Tables 37, 45 and 46 name the V#, T# and S# fields.
+    // Native resolve checks only TYPE/unmapped bits for V#, and TYPE and
+    // FORMAT for T#. T# DEPTH splits cube and cube-array but changes no
+    // acceptance result. S# words are carried intact to sampler binding.
+    // All other bits only change outputs. Each unknown field is enumerated
+    // against its known bits. Disjoint projections make the accepted
+    // combinations a conjunction of independent choices, its complement
+    // any rejected field. Fixed bad bits can make the conjunction empty.
+    // This is a domain of the resolve decision, not an executable resource.
     let native = |arena: &Words<'_>| {
         let inputs = Guest {
             arena,
@@ -207,12 +275,10 @@ pub(super) fn buffer_resources<C: Census>(
             lax: None,
             ..*guest
         };
-        translation_decision!(
-            Resources,
+        translation_input!(Resources,
             stages.resolve(&inputs, planned, user, addr, &mut (), &mut Vec::new(), None),
-            Result::is_ok
-        )
-        .is_ok()
+            |_| Some(translation_checks::Input::Values("graphics_descriptor_checked_fields_domain")))
+            .is_ok()
     };
     let mut arena = Words {
         arena: guest.arena,
@@ -220,8 +286,9 @@ pub(super) fn buffer_resources<C: Census>(
     };
     let pass = native(&arena);
     let mut fail = !pass;
-    if let Some((at, bit)) = selector.filter(|_| pass) {
-        *arena.words.get_mut(&at).unwrap() |= bit;
+    if let Some((at, mask, bits)) = reject.filter(|_| pass) {
+        let word = arena.words.get_mut(&at).unwrap();
+        *word = (*word & !mask) | bits;
         fail = !native(&arena);
     }
     Some(Outcome::InterfaceDomain {
@@ -257,4 +324,40 @@ pub(super) fn single_program_word<C: Census>(
         success_possible: native(0xbf81_0000).is_ok(),
         failure_possible: native(0xd400_0000).is_err(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_field_partitions_match_all_fixed_and_partial_values() {
+        for field in [DescriptorField::Buffer, DescriptorField::ImageFormat, DescriptorField::ImageType] {
+            let mask = field.mask();
+            let mut all = Vec::new();
+            let mut subset = mask;
+            loop {
+                all.push(subset);
+                if subset == 0 { break; }
+                subset = subset.wrapping_sub(1) & mask;
+            }
+            for known in [mask, 0, mask & 0x0fff_ffff, mask & 0xff00_0000, mask & 0x5555_5555] {
+                for &raw in &all {
+                    let word = Word { known, value: raw & known };
+                    let (accept, refuse) = field.representatives(word);
+                    let possible = || all.iter().copied().filter(|&v| v & known == word.value);
+                    assert_eq!(accept.is_some(), possible().any(|v| field.accepts(v)));
+                    assert_eq!(refuse.is_some(), possible().any(|v| !field.accepts(v)));
+                    assert!(accept.is_none_or(|v| v & known == word.value && field.accepts(v)));
+                    assert!(refuse.is_none_or(|v| v & known == word.value && !field.accepts(v)));
+                    // Bits outside this projection cannot change its class.
+                    assert_eq!(field.accepts(raw), field.accepts(raw | !mask));
+                }
+            }
+        }
+        assert!(DescriptorField::of(ResKind::Sampler, 0).is_none());
+        assert!(DescriptorField::of(ResKind::Sampler, 1).is_none());
+        assert!(DescriptorField::of(ResKind::Sampler, 2).is_none());
+        assert!(DescriptorField::of(ResKind::Sampler, 3).is_none());
+    }
 }

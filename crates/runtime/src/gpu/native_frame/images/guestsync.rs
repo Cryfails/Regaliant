@@ -477,15 +477,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         best
     }
 
-    /// See [`ImageStore::guest_sync_owed`].
-    pub(super) fn guest_sync_owed_of(&self, arena: &dyn Arena, r: GuestRange) -> bool {
+    #[inline]
+    pub(super) fn guest_sync_state(&self, arena: &dyn Arena, r: GuestRange) -> (bool, bool) {
         if r.len == 0 {
-            return false;
+            return (false, false);
         }
         let end = r.base.saturating_add(r.len);
         let over = self.over(r.base, end);
         let met = !over.is_empty();
         let owed = over.into_iter().any(|b| self.first_owed(arena, b, r).is_some()) || self.auxiliary_meeting(r).is_some() || self.uncovered_hole(arena, r).is_some();
+        (met, owed)
+    }
+
+    /// See [`ImageStore::guest_sync_owed`].
+    pub(super) fn guest_sync_owed_of(&self, arena: &dyn Arena, r: GuestRange) -> bool {
+        if r.len == 0 { return false; }
+        let (met, owed) = self.guest_sync_state(arena, r);
+        let end = r.base.saturating_add(r.len);
         // A reader that met no surface and read memory no recorded write covered read the arena's bytes of memory some image the store does not
         // hold yet may own: kept for when one is made (`early_readers_named`).
         let keep = !met && !owed && !arena.gpu_written_newer(r, 0);

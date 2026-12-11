@@ -117,7 +117,20 @@ pub(super) struct RecordPixel<F> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Guard { Mode, Count, Control(u32), Wrap }
+pub(super) enum Guard {
+    Mode,
+    Interface,
+    SamplePosition,
+    SampleCoverage,
+    Layout,
+    Count,
+    Export(u32),
+    Control(u32),
+    HeldControl(u32),
+    Wrap,
+    Pops,
+    Accept,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Inputs {

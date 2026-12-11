@@ -51,7 +51,7 @@ impl RegisterAdoption<'_> {
             specialization: class,
         });
         if vertex {
-            stages.adopt_vertex_registers(regs, instance, &mut evaluation, super::native_pixel_interface)
+            stages.adopt_vertex_registers(regs, instance, &mut evaluation, super::vertex_legacy_stages, super::native_pixel_interface)
         } else {
             let mut state = ();
             let mut exports = Evaluation::<Off>::begin(&mut state, || unreachable!());

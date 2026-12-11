@@ -59,6 +59,7 @@ macro_rules! translation_input {
 #[cfg(test)]
 pub(crate) mod translation_checks;
 mod wiftrans;
+mod stage_prepare;
 mod predicate;
 mod offer_seal;
 mod register_seal;
@@ -861,18 +862,6 @@ fn pixel_input_wrap(control: u32) -> u8 {
     if control & 0x3f == 0x20 || (control >> 10) & 1 != 0 { 0 } else { ((control >> 13) & 0xf) as u8 }
 }
 
-fn observe_stage_rule(detail: &str, field: impl std::fmt::Display, failed: Option<bool>, evidence: &mut Evidence) {
-    let name = format!("{}:{detail}", refusal::STAGE_PREPARE_FAILED);
-    match failed {
-        Some(true) => {
-            evidence.failure(&name);
-            evidence.detail(&name, field.to_string());
-        }
-        Some(false) => {}
-        None => evidence.unevaluated(format!("{name}:{field}:register_proof")),
-    }
-}
-
 fn stage_failure(error: Refuse, field: impl std::fmt::Display, evidence: &mut Evidence) {
     if let Some(input) = error.detail.strip_prefix("unknown:") {
         evidence.unevaluated(format!("{field}:{input}"));
@@ -896,19 +885,7 @@ fn stage_failure(error: Refuse, field: impl std::fmt::Display, evidence: &mut Ev
     }
 }
 
-fn observe_interface(regs: &Regs, pins: &[Pin], choices: &[Choice], mode: Option<bool>, evidence: &mut Evidence) {
-    for pin in pins {
-        let depends_on_mode = pixel_free_fields(true).iter().any(|&(addr, mask)| addr == pin.addr && pin.mask & mask != 0);
-        let known = regs.proven_addr(pin.addr) && (mode.is_some() || !depends_on_mode);
-        observe_stage_rule(pin.refusal, format_args!("{:#x}", pin.addr),
-            known.then(|| pin_refused(regs, pin, pixel_free_fields(mode.unwrap_or(false)))), evidence);
-    }
-    for choice in choices {
-        observe_stage_rule(choice.refusal, format_args!("{:#x}", choice.addr),
-            regs.proven_addr(choice.addr).then(|| choice_refused(regs, choice)), evidence);
-    }
-}
-
+#[cfg(test)]
 fn survey_sample_mode(regs: &Regs) -> Option<bool> {
     match regs.proven_addr(0x28be0).then(|| super::msaa::log2_samples(regs)) {
         Some(Ok(0) | Err(_)) => Some(false),
@@ -916,70 +893,6 @@ fn survey_sample_mode(regs: &Regs) -> Option<bool> {
         None => None,
     }
 }
-
-fn observe_stage_registers(regs: &Regs, barycentric: bool, evidence: &mut Evidence) {
-    let f = folded();
-    let ctx = |addr| close_seal::adopt_context(&mut rdna::seal::Evaluation::off(), regs, addr);
-    observe_stage_rule(LEGACY_STAGE_ENABLED, "vgt_shader_stages_en", ctx(VGT_SHADER_STAGES_EN).map(vertex_legacy_stages), evidence);
-    observe_interface(regs, &f.vertex, &f.vertex_choices, Some(false), evidence);
-    if !predicate::program_proof(regs, PS_PGM_LO).passes() {
-        evidence.unevaluated("pixel_stage:program_enable");
-        return;
-    }
-    if !predicate::pixel_enable(pixel_addr(regs)).passes() {
-        return;
-    }
-
-    let addr = ctx(SPI_PS_INPUT_ADDR);
-    let per_sample = survey_sample_mode(regs);
-    observe_interface(regs, &f.pixel, &f.pixel_choices, per_sample, evidence);
-    if predicate::survey_sample_applies(per_sample).passes() {
-        let position = per_sample.zip(ctx(SPI_BARYC_CNTL)).map(|(_, word)| sample_position_bad(word));
-        let cover = per_sample.zip(addr).map(|(_, word)| sample_coverage_bad(word));
-        observe_stage_rule("ps_per_sample_pos_float_location", "spi_baryc_cntl", position, evidence);
-        observe_stage_rule("ps_per_sample_coverage", "spi_ps_input_addr", cover, evidence);
-    }
-    observe_stage_rule("ps_input_ena", "spi_ps_input_ena", ctx(SPI_PS_INPUT_ENA).zip(addr).map(|(a, b)| a != b), evidence);
-    for slot in 0..8 {
-        observe_stage_rule("spi_col_format", slot, ctx(SPI_SHADER_COL_FORMAT).map(|col| pixel_export_bad(col, slot)), evidence);
-    }
-    let control = ctx(SPI_PS_IN_CONTROL);
-    observe_stage_rule("ps_in_control_count", "spi_ps_in_control", control.map(|word| pixel_input_count(word).is_none()), evidence);
-    let Some(count) = control.and_then(pixel_input_count) else {
-        evidence.unevaluated("pixel_input_controls:interpolant_count");
-        return;
-    };
-    for slot in 0..count {
-        let word = ctx(SPI_PS_INPUT_CNTL_0 + 4 * slot);
-        observe_stage_rule("ps_input_control_bits", slot, word.map(|v| v & f.cntl_mask != 0), evidence);
-        observe_stage_rule("ps_input_offset", slot, word.map(pixel_input_offset_bad), evidence);
-        if predicate::survey_barycentric(barycentric).passes() {
-            observe_stage_rule(translate::CYL_WRAP_UNOFFERED, slot,
-                word.and_then(|word| predicate::survey_wrap(word, f.cntl_mask)).map(|pass| !pass), evidence);
-        }
-    }
-}
-
-#[test]
-fn allwhy_keeps_pixel_register_checks_when_vertex_and_earlier_interpolants_fail() {
-    use super::regs::Space;
-    let mut regs = Regs::new().proven_for_test();
-    regs.set(Space::Sh, PS_PGM_LO, 1);
-    regs.set(Space::Ctx, (SPI_PS_IN_CONTROL - 0x28000) / 4, 3);
-    regs.set(Space::Ctx, (SPI_PS_INPUT_CNTL_0 - 0x28000) / 4, 0x3f);
-    regs.set(Space::Ctx, (SPI_PS_INPUT_CNTL_0 - 0x28000) / 4 + 1, 1 << 13);
-    regs.set(Space::Ctx, (SPI_SHADER_COL_FORMAT - 0x28000) / 4, 0xf);
-    for (active, barycentric) in [(true, false), (true, true), (false, false)] {
-        regs.set(Space::Sh, PS_PGM_LO, u32::from(active));
-        let mut evidence = Evidence::default();
-        observe_stage_registers(&regs, barycentric, &mut evidence);
-        assert!(evidence.contains("stage_prepare_failed:legacy_stage_enabled"));
-        assert_eq!(evidence.contains("stage_prepare_failed:spi_col_format"), active);
-        assert_eq!(evidence.contains("stage_prepare_failed:ps_input_offset"), active);
-        assert_eq!(evidence.contains(&format!("stage_prepare_failed:{}", translate::CYL_WRAP_UNOFFERED)), active && !barycentric);
-    }
-}
-
 
 #[cfg(test)]
 const END_PGM: u32 = 0xBF81_0000;
@@ -1282,6 +1195,13 @@ fn pops_translation_refusal(error: &str) -> Option<Refuse> {
     Some(Refuse { name, detail: name, addr: None })
 }
 
+fn named_lowering_refusal(error: &str) -> Option<Refuse> {
+    use translate::fmtplan::refusal as fr;
+    pops_translation_refusal(error).or_else(|| {
+        [fr::LDS_TFE, fr::D16, fr::TEXEL_OFFSET_NOT_ELEMENT].into_iter().find(|name| *name == error).map(failed)
+    })
+}
+
 fn failed(detail: &'static str) -> Refuse {
     Refuse { name: refusal::STAGE_PREPARE_FAILED, detail, addr: None }
 }
@@ -1339,11 +1259,11 @@ fn refused(w: Why) -> Refuse {
 }
 
 /// A stage prepared as far as its spec: everything but the translation.
-struct Pre {
+struct Pre<F = Arc<Facts>> {
     code: Arc<Code>,
     planned: Arc<Planned>,
     spec: Spec,
-    facts: Arc<Facts>,
+    facts: F,
 }
 
 /// One prepared stage.
@@ -1588,6 +1508,32 @@ struct ProgramRead {
     seen: Option<(u64, Vec<(u64, u64)>)>,
 }
 
+enum ProgramSource<'a> {
+    Cached(&'a ProgramRead),
+    Read {
+        lookup: Lookup,
+        stamp: Option<u64>,
+        tried: Vec<(u64, u64)>,
+        words: Result<Vec<u32>, &'static str>,
+    },
+}
+
+impl ProgramSource<'_> {
+    fn ranges(&self) -> &[(u64, u64)] {
+        match self {
+            Self::Cached(read) => read.seen.as_ref().map_or(&[], |(_, ranges)| ranges),
+            Self::Read { tried, .. } => tried,
+        }
+    }
+
+    fn has_input(&self) -> bool {
+        match self {
+            Self::Cached(read) => read.result.is_ok(),
+            Self::Read { words, .. } => words.is_ok(),
+        }
+    }
+}
+
 /// What a stage's decode takes from the arena and the registers, besides its program: the descriptors of the plan's
 /// resources (and the translator's spec of each, before the depth views are decided: those come from the image
 /// store), the scalar loads' data block (its refusal is kept: it is asked only once the translation is made, as before)
@@ -1725,10 +1671,15 @@ struct Registered {
 /// The shader object of the stage at `addr` (a stage address 0 has none): its header and the start-instance decisions. A header the
 /// memory could not be read for is the named hole.
 fn register(objects: &dyn StageObjects, addr: u64) -> Result<Registered, &'static str> {
+    register_with(addr, |addr| outcome_seal::adopt_object(&mut rdna::seal::Evaluation::off(), objects.object(addr)))
+}
+
+#[inline]
+fn register_with(addr: u64, inspect: impl FnOnce(u64) -> Result<Registered, &'static str>) -> Result<Registered, &'static str> {
     if addr == 0 {
         return Ok(Registered { instance: Instance::Unread, header: None, slot_check: None });
     }
-    outcome_seal::adopt_object(&mut rdna::seal::Evaluation::off(), objects.object(addr))
+    inspect(addr)
 }
 
 /// The program register a stage's header record is normalised for (the vertex stage is the NGG stage, the pixel stage the PS).
@@ -1758,11 +1709,20 @@ impl Book {
         &mut self, addr: u64, hash: u64, evaluation: &mut rdna::seal::Evaluation<'_, P>,
     ) -> Result<(), &'static str> {
         let seen = self.seen.get(&addr).copied();
-        if !field_seal::adopt_field(evaluation, field_seal::Field::ProgramStable { seen, hash, frame: self.frame }) {
-            return Err(refusal::STAGE_CODE_CHANGED);
-        }
+        self.check_code(seen, hash, |field| field_seal::adopt_field(evaluation, field))?;
         self.seen.entry(addr).or_insert((hash, self.frame));
         Ok(())
+    }
+
+    #[inline]
+    fn check_code(
+        &self, seen: Option<(u64, u64)>, hash: u64, stable: impl FnOnce(field_seal::Field<'_>) -> bool,
+    ) -> Result<(), &'static str> {
+        if stable(field_seal::Field::ProgramStable { seen, hash, frame: self.frame }) {
+            Ok(())
+        } else {
+            Err(refusal::STAGE_CODE_CHANGED)
+        }
     }
 
     /// The draw's shared key, from the stages it prepared and the shader objects found beside their code.
@@ -2398,26 +2358,44 @@ impl<C: Census> NativeStages<C> {
     /// The program at `addr`, read through the arena: the registered size's words, cut at the last decoded
     /// instruction (`program_extent`).
     fn program(&mut self, mem: &StageMem<'_>, addr: u64) -> Result<Arc<Code>, Refuse> {
-        if let Some(found) = self.code.get(&addr) {
-            let holds = match &found.seen {
-                None => true,
-                Some((stamp, tried)) => self.registry.lookup(addr) == found.lookup && mem.arena.unchanged_since(tried, *stamp),
-            };
-            if holds {
-                return found.result.clone().map_err(failed);
-            }
-        }
-        let stamp = mem.arena.content_stamp();
-        let lookup = self.registry.lookup(addr);
-        let tried = Tried::new(mem.arena);
-        let made = self.read_program(&tried, addr, lookup);
-        let seen = stamp.map(|s| (s, tried.ranges.take()));
+        let (lookup, stamp, tried, words) = match self.program_source(mem, addr, || self.registry.lookup(addr)) {
+            ProgramSource::Cached(found) => return found.result.clone().map_err(failed),
+            ProgramSource::Read { lookup, stamp, tried, words } => (lookup, stamp, tried, words),
+        };
+        let made = words.and_then(|words| self.decode_program(words));
+        let seen = stamp.map(|stamp| (stamp, tried));
         self.code.insert(addr, ProgramRead { result: made.clone(), lookup, seen });
         made.map_err(failed)
     }
 
+    #[inline]
+    fn program_source(&self, mem: &StageMem<'_>, addr: u64, mut lookup: impl FnMut() -> Lookup) -> ProgramSource<'_> {
+        if let Some(found) = self.cached_program(mem, addr, &mut lookup) {
+            return ProgramSource::Cached(found);
+        }
+        let stamp = mem.arena.content_stamp();
+        let lookup = lookup();
+        let tried = Tried::new(mem.arena);
+        let words = Self::program_words(&tried, addr, lookup);
+        ProgramSource::Read { lookup, stamp, tried: tried.ranges.into_inner(), words }
+    }
+
+    #[inline]
+    fn cached_program(&self, mem: &StageMem<'_>, addr: u64, lookup: impl FnOnce() -> Lookup) -> Option<&ProgramRead> {
+        self.code.get(&addr).filter(|found| {
+            found.seen.as_ref().is_none_or(|(stamp, tried)| {
+                lookup() == found.lookup && mem.arena.unchanged_since(tried, *stamp)
+            })
+        })
+    }
+
+    #[cfg(test)]
     fn read_program(&mut self, arena: &dyn Arena, addr: u64, lookup: Lookup) -> Result<Arc<Code>, &'static str> {
         let words = Self::program_words(arena, addr, lookup)?;
+        self.decode_program(words)
+    }
+
+    fn decode_program(&mut self, words: Vec<u32>) -> Result<Arc<Code>, &'static str> {
         let hash = content_hash(&words);
         if let Some(known) = self.decoded.get(&hash) {
             return Ok(known.clone());
@@ -2504,12 +2482,17 @@ impl<C: Census> NativeStages<C> {
 
     fn plan(&mut self, code: &Code, user_sgprs: u16, user_base: u16) -> Result<Arc<Planned>, Refuse> {
         let key = (code.hash, user_sgprs, user_base);
-        if let Some(found) = self.plans.get(&key) {
+        if let Some(found) = self.cached_plan(key) {
             return found.clone().map_err(failed);
         }
         let made = Self::make_plan(code, user_sgprs, user_base);
         self.plans.insert(key, made.clone());
         made.map_err(failed)
+    }
+
+    #[inline]
+    fn cached_plan(&self, key: (u64, u16, u16)) -> Option<&Result<Arc<Planned>, &'static str>> {
+        self.plans.get(&key)
     }
 
     #[inline]
@@ -2600,25 +2583,27 @@ impl<C: Census> NativeStages<C> {
     fn vertex_spec_impl(&self, regs: &Regs, base_instance: Option<u16>) -> Result<Spec, Refuse> {
         let mut state = ();
         let mut evaluation = rdna::seal::Evaluation::<rdna::seal::Off>::begin(&mut state, || unreachable!());
-        self.adopt_vertex_registers(regs, base_instance, &mut evaluation, native_pixel_interface)
+        self.adopt_vertex_registers(regs, base_instance, &mut evaluation, vertex_legacy_stages, native_pixel_interface)
     }
 
     #[inline]
     fn adopt_vertex_registers<P: rdna::seal::EvaluationPolicy>(
         &self, regs: &Regs, base_instance: Option<u16>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        legacy: impl FnOnce(u32) -> bool,
         interface: impl FnOnce(&Regs, &[Pin], &[Choice], &[(u32, u32)]) -> Option<&'static str>,
     ) -> Result<Spec, Refuse> {
-        let result = self.check_vertex_registers(regs, base_instance, evaluation, interface);
+        let result = self.check_vertex_registers(regs, base_instance, evaluation, legacy, interface);
         rdna::consume_decision!(P, evaluation, "translation.stage.registers.vertex.consume", result)
     }
 
     fn check_vertex_registers<P: rdna::seal::EvaluationPolicy>(
         &self, regs: &Regs, base_instance: Option<u16>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        legacy: impl FnOnce(u32) -> bool,
         interface: impl FnOnce(&Regs, &[Pin], &[Choice], &[(u32, u32)]) -> Option<&'static str>,
     ) -> Result<Spec, Refuse> {
         let stages = targets::ctx(regs, VGT_SHADER_STAGES_EN);
         // The NGG stage only: no LS, HS, ES, GS or legacy VS stage on and NGG primitive generation on (`FIELDS`, `Gated`).
-        if vertex_legacy_stages(stages) {
+        if legacy(stages) {
             return rdna::decide!(P, evaluation, "translation.stage.registers.vertex.legacy", Err(failed(LEGACY_STAGE_ENABLED)));
         }
         let f = folded();
@@ -2809,43 +2794,11 @@ impl<C: Census> NativeStages<C> {
 
     /// One stage up to its spec: its program, plan, the descriptors the CPU can read and their specs.
     fn stage_pre(&mut self, kind: StageKind, regs: &Regs, mem: &StageMem<'_>, addr: u64, base_instance: Option<u16>) -> Result<Pre, Refuse> {
-        use super::issue::allwhy::what_if::wiftrans_stage as site;
-
-        let (mut spec, user_data) = if predicate::vertex(kind).passes() {
-            (predicate::initial_spec(self.vertex_spec(regs, base_instance), true).0?, GS_USER_DATA)
-        } else {
-            (predicate::initial_spec(self.pixel_spec(regs), false).0?, PS_USER_DATA)
-        };
-        let user = stage_user(regs, user_data, spec.user_sgprs);
-        let code = stage_program_sealed(self.program(mem, addr))?;
-        // The order of the depth and stencil tests against a program that writes memory (DB_SHADER_CONTROL's Z_ORDER and EXEC_ON_HIER_FAIL,
-        // `targets::ps_order`): the declaration is part of the program's form, so of its store key (`Spec::tests_declare`). A word and a bool
-        // test per pixel stage; what depends on the draw is the draw's own (`targets::ps_draw_of`).
-        self.declare_stage(regs, &code, &mut spec);
-        let preserve_pops = |error| close_seal::preserve_pops(
-            &mut rdna::seal::Evaluation::off(), &code.insts, &spec, error,
-        );
-        let planned = self.plan(&code, spec.user_sgprs, spec.user_base).map_err(preserve_pops)?;
-        let facts = predicate::result(
-            translation_decision!(Resources, self.facts(mem, &code, &planned, user, addr, (spec.user_sgprs, spec.user_base)), Result::is_ok),
-            site::PRE_FACTS,
-        ).0.map_err(preserve_pops)?;
-        self.stand_now.extend(facts.stood.iter().copied());
-        spec.resources = facts.spec_resources.clone();
-        // The count check and the null descriptor are part of the bindless form.
-        if uses_empty_table(&facts.stood) {
-            spec.bindless = true;
-        }
-        Self::depth_views(mem, &planned, &facts.resources, &mut spec);
-        stage_resource_spec(&planned, &facts, &mut spec)?;
-        self.finish_stage_spec(regs, &code, &planned, &mut spec)?;
-        Ok(Pre { code, planned, spec, facts })
+        stage_prepare::pre(self, kind, regs, mem, addr, base_instance)
     }
 
-    fn declare_stage(&self, regs: &Regs, code: &Code, spec: &mut Spec) {
-        self.declare_stage_with(regs, code, spec, field_seal::native_field);
-    }
-
+    // Early depth/stencil declaration depends on the program's writes and
+    // the device offer. It is part of the stage's form and shader-store key.
     #[inline]
     fn declare_stage_with(&self, regs: &Regs, code: &Code, spec: &mut Spec, field: impl FnOnce(field_seal::Field<'_>) -> bool) {
         if field(field_seal::Field::StageFragment(spec.stage)) {
@@ -2916,25 +2869,12 @@ impl<C: Census> NativeStages<C> {
     /// The stage's translation and SGPR data block. One form for every draw of the program: its spec does not depend on what a
     /// draw binds, so no pair of stages is searched for (no variants).
     fn stage_post(&mut self, pre: Pre) -> Result<NativeStage, Refuse> {
-        let Pre { code, planned, spec, facts } = pre;
-        let tr = translation_input!(Lowered, translation_decision!(PostTranslation,
-            self.translation(&code, &planned.plan, spec), Result::is_ok), |_| {
-                Some(translation_checks::Input::Premise(translation_checks::LOWERING_PREMISE))
-            })?;
-        let SgprBlock { words: sgpr_data, loads } = stage_payload(facts.sgpr.clone())?;
-        Ok(NativeStage { table_layouts: planned.table_layouts.clone(), code, tr, resources: facts.resources.clone(), reads: facts.reads.clone(), sgpr_data, loads, gpu: facts.gpu.clone() })
+        stage_prepare::post(self, pre)
     }
 
-    /// The draw's two stages (`slot`: a draw whose vertex object names a start-instance slot).
+    /// The draw's two stages in native preparation order.
     fn stages(&mut self, regs: &Regs, mem: &StageMem<'_>, vs_addr: u64, ps_addr: u64, slot: Option<u8>) -> Result<(NativeStage, Option<NativeStage>), Refuse> {
-        let vs = self.stage_pre(StageKind::Vertex, regs, mem, vs_addr, slot.map(u16::from))?;
-        let ps = if ps_addr != 0 { Some(self.stage_pre(StageKind::Fragment, regs, mem, ps_addr, None)?) } else { None };
-        let vs = self.stage_post(vs)?;
-        let ps = match ps {
-            Some(p) => Some(self.stage_post(p)?),
-            None => None,
-        };
-        Ok((vs, ps))
+        stage_prepare::pair(self, regs, mem, vs_addr, ps_addr, slot.map(u16::from))
     }
 
     /// The draw's vertex stage in the vertex form `slot` (None: the plain form; Some: the base-instance form, user SGPR
@@ -3012,15 +2952,16 @@ impl<C: Census> NativeStages<C> {
         let out = (|| -> Result<Arc<Facts>, Refuse> {
             let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(super::issue::seam::BookRef::Plain(&self.none)), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch), watch: () };
             let mut stood = Vec::new();
-            let (spec_resources, resources, gpu) = translation_decision!(Resources,
+            let mut facts = stage_prepare::read_facts(|| translation_decision!(Resources,
                 close_seal::adopt_resources(&mut rdna::seal::Evaluation::off(), self, &guest, planned, user, addr, &mut table_extents, &mut stood, |_, _| (None, true)).0,
-                Result::is_ok)?;
-            let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr, None);
-            let reads = std::mem::take(&mut *self.log.borrow_mut());
-            // `--run-all`: what the reads took in place of a refusal (words in an arena gap read as zero, an unbounded pointer
-            // given an extent).
+                Result::is_ok),
+                || Self::sgpr_block(&guest, &planned.plan, user, addr, None),
+            )?;
+            facts.reads = std::mem::take(&mut *self.log.borrow_mut());
+            // Run-all records the words it stood in for and the unbounded tables it replaced.
             stood.extend(self.lax_scratch.borrow().iter().filter(|(_, k)| *k == "arena_gap").map(|&(a, k)| StandIn { addr: a, ..stand_in_of_lax(k).unwrap() }));
-            Ok(Arc::new(Facts { spec_resources, resources, gpu, sgpr, reads, stood }))
+            facts.stood = stood;
+            Ok(Arc::new(facts))
         })();
         if C::ENABLED {
             self.table_census.add(table_extents);
@@ -3377,12 +3318,8 @@ impl<C: Census> NativeStages<C> {
             };
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
-            use translate::fmtplan::refusal as fr;
-            if let Some(refused) = pops_translation_refusal(&e) {
+            if let Some(refused) = named_lowering_refusal(&e) {
                 return refused;
-            }
-            if let Some(name) = [fr::LDS_TFE, fr::D16, fr::TEXEL_OFFSET_NOT_ELEMENT].into_iter().find(|n| *n == e) {
-                return failed(name);
             }
             static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
             if let Ok(mut seen) = SEEN.lock() {
@@ -3635,10 +3572,9 @@ impl<C: Census> NativeStages<C> {
         self.last_error = None;
         self.last_addr = None;
         self.stand_now.clear();
-        let vs_addr = program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI));
-        let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
-        let Registered { instance, header: vs_header, slot_check } = register(&*self.objects, vs_addr)?;
-        let ps_header = register(&*self.objects, ps_addr)?.header;
+        let (vs_addr, ps_addr) = stage_prepare::addresses(regs);
+        let (Registered { instance, header: vs_header, slot_check }, Registered { header: ps_header, .. }) =
+            stage_prepare::register_pair(vs_addr, ps_addr, |_, addr| register(&*self.objects, addr))?;
         let fail = |this: &mut Self, r: Refuse| {
             this.last_error = Some(r.detail);
             this.last_addr = r.addr;
@@ -3650,10 +3586,8 @@ impl<C: Census> NativeStages<C> {
             _ => None,
         };
         let (vs, ps) = self.stages(regs, mem, vs_addr, ps_addr, one_slot).map_err(|r| fail(self, r))?;
-        self.book.note_code(vs_addr, vs.code.hash)?;
-        if let Some(p) = &ps {
-            self.book.note_code(ps_addr, p.code.hash)?;
-        }
+        stage_prepare::note_pair((vs_addr, vs.code.hash), ps.as_ref().map(|pixel| (ps_addr, pixel.code.hash)),
+            |_, (addr, hash), _| self.book.note_code(addr, hash))?;
         let mut key_rt = None;
         let mut key_rt_indirect = None;
         let (key, key_indirect) = if self.shared_keys {
@@ -3689,114 +3623,6 @@ impl<C: Census> NativeStages<C> {
     }
 }
 
-impl<C: Census> NativeStages<C> {
-    fn observe_unprepared_with(&self, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, evidence: &mut Evidence, watch: impl Watch) {
-        use super::regs::Space;
-        // Registration precedes either program read in prepare_stages.
-        // A refusal of the pixel object also blocks the vertex survey.
-        let mut registered = [None; 2];
-        for (index, (stage, pgm, rsrc, data, base)) in [
-            ("vertex", ES_PGM_LO, GS_RSRC2, GS_USER_DATA, NGG_USER_BASE),
-            ("pixel", PS_PGM_LO, PS_RSRC2, PS_USER_DATA, 0),
-        ].into_iter().enumerate() {
-            watch.stage(stage);
-            if !predicate::program_proof(regs, pgm).passes() {
-                watch.unknown(R::ResourcePlan, "stage_program_address_unproved");
-                evidence.unevaluated(format!("{stage}_stage_program:register_address"));
-                // The range survey can inspect a supplied independent
-                // stage's operands. No registration result was returned.
-                if watch.enabled() { continue; }
-                return;
-            }
-            let addr = program_addr(sh(regs, pgm), sh(regs, pgm + 1));
-            if stage == "pixel" && !predicate::pixel_enable(addr).passes() {
-                watch.record(R::ResourcePlan, 0, RangeOutcome::NotApplicable("pixel_stage_disabled"), None, None);
-                continue;
-            }
-            let inspection = if addr == 0 { Some((StageObject::Absent, None)) }
-                else { self.inspect_object(addr).map(|(object, lookup)| (object, Some(lookup))) };
-            let Some((object, lookup)) = inspection else {
-                watch.unknown(R::ResourcePlan, "stage_program_registration_unproved");
-                evidence.unevaluated(format!("{stage}_stage_program:shader_registration"));
-                return;
-            };
-            let instance = match outcome_seal::adopt_object(&mut rdna::seal::Evaluation::off(), object) {
-                Ok(registered) => match registered.instance { Instance::Slot(slot) => Some(u16::from(slot)), _ => None },
-                Err(name) => {
-                    evidence.failure(name);
-                    evidence.detail(name, format!("{stage}:shader_object"));
-                    return;
-                }
-            };
-            registered[index] = Some((stage, addr, lookup, instance, rsrc, data, base));
-        }
-        for (stage, addr, lookup, instance, rsrc, data, base) in registered.into_iter().flatten() {
-            watch.stage(stage);
-            let sh_proof = |reg| regs.proven(Space::Sh, reg);
-            if !watch.enabled() {
-                let spec = if stage == "vertex" {
-                    self.vertex_spec(regs, instance)
-                } else {
-                    self.pixel_spec_impl::<false>(regs, crate::gpu::offer_modes::current())
-                };
-                if let Err(error) = spec {
-                    stage_failure(error, stage, evidence);
-                    return;
-                }
-            }
-            let lookup = lookup.unwrap_or_else(|| self.registry.lookup(addr));
-            let code = match stage_program_sealed(self.observe_program(mem, addr, lookup).map_err(failed)) {
-                Ok(code) => code,
-                Err(error) => {
-                    let name = error.detail;
-                    watch.predicate("NativeStages::program_words").assumed(R::ResourcePlan, 0, false,
-                        "prepared_stage_program_registration", Some(addr), Some(name));
-                    stage_failure(failed(name), stage, evidence);
-                    for check in ["shader_plan", "descriptor_words", "scalar_loads", "translation_key"] {
-                        evidence.unevaluated(format!("{stage}_{check}:program"));
-                    }
-                    return;
-                }
-            };
-            if !predicate::user_count_proof(regs, rsrc).passes() {
-                watch.unknown(R::ResourcePlan, "stage_sgpr_count_unproved");
-                evidence.unevaluated(format!("{stage}_shader_plan:user_sgpr_count"));
-                return;
-            }
-            let count = user_count(sh(regs, rsrc));
-            let key = (code.hash, count, base);
-            let result = self.plans.get(&key).cloned().unwrap_or_else(|| Self::make_plan(&code, count, base));
-            watch.predicate("NativeStages::make_plan").assumed(R::ResourcePlan, 0, result.is_ok(),
-                "stage_program_and_user_sgpr_count_are_proven", Some(u64::from(count)), result.as_ref().err().copied());
-            let planned = match result {
-                Ok(planned) => planned,
-                Err(name) => {
-                    watch.unknown(R::ResourcePlan, name);
-                    stage_failure(failed(name), stage, evidence);
-                    evidence.unevaluated(format!("{stage}_descriptors_and_scalar_loads:shader_plan"));
-                    return;
-                }
-            };
-            if let Some(name) = observed_format_refusal(&planned) {
-                stage_failure(failed(name), format_args!("{stage}:formatted_buffers"), evidence);
-            }
-            if watch.enabled() {
-                let mask = (0..u32::from(count)).filter(|&i| sh_proof(data + i)).fold(0, |mask, i| mask | (1 << i));
-                watch.user_mask(mask);
-            }
-            if !watch.enabled() && !predicate::user_words(regs, data, count).passes() {
-                evidence.unevaluated(format!("{stage}_descriptors_and_scalar_loads:user_sgprs"));
-                return;
-            }
-            let user = stage_user(regs, data, count);
-            let guest = super::guest::GuestReader::<true, _> { arena: mem.arena, stale: &Default::default(), unrun, blanket: false, log: None, sub: mem.sub, lax: None, watch };
-            let _ = self.resolve(&guest, &planned, user, addr, &mut (), &mut Vec::new(), Some((stage, evidence)), Some((mem.images, &super::images::fetches(&code.insts, &planned.plan))));
-            let _ = Self::sgpr_block(&guest, &planned.plan, user, addr, Some((stage, evidence)));
-            evidence.unevaluated(format!("{stage}_translation_key:prepared_stage_spec"));
-        }
-    }
-}
-
 #[cfg(test)]
 pub(super) fn descriptor_witness_regs(program: u64, user: &[u32]) -> Regs {
     use super::regs::Space::Sh;
@@ -3822,16 +3648,8 @@ impl<C: Census> Stages for NativeStages<C> {
     fn take_table_census(&mut self) -> Option<compute::TableExtentCounts> { self.table_census.take() }
     fn take_census_rows(&mut self) -> CensusRows { C::take(&mut self.census) }
 
-    fn observe_registers(&self, regs: &Regs, evidence: &mut Evidence) {
-        observe_stage_registers(regs, self.device.barycentric, evidence);
-    }
-
-    fn observe_unprepared(&self, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, evidence: &mut Evidence) {
-        self.observe_unprepared_with(regs, mem, unrun, evidence, ());
-    }
-
     fn observe_binding_ranges(&self, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, capture: &super::issue::allwhy::what_if::wifrange::Capture<'_>) {
-        self.observe_unprepared_with(regs, mem, unrun, &mut Evidence::default(), capture);
+        stage_prepare::study_binding_ranges(self, regs, mem, unrun, capture);
     }
 
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {

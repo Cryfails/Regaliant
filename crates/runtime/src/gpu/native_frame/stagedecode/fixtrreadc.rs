@@ -223,7 +223,7 @@ pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
                     |evaluation| adopt_interface(evaluation, regs, pins, choices, free))
             };
             let got = if vertex {
-                stages.adopt_vertex_registers(regs, None, &mut Evaluation::off(), interface)
+                stages.adopt_vertex_registers(regs, None, &mut Evaluation::off(), vertex_legacy_stages, interface)
             } else {
                 stages.adopt_pixel_registers::<false, false, _, _>(
                     regs, modes, &mut Evaluation::off(), &mut Evaluation::off(),

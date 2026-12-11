@@ -50,6 +50,7 @@ fn record_site(
     record(scope, at, Check::Site(exit), part, outcome, value, reason);
 }
 
+#[cfg(test)]
 fn visit_source(
     scope: &mut Scope,
     at: At,
@@ -68,11 +69,11 @@ fn context(regs: &Regs, addr: u32) -> Option<u32> {
 
 pub(super) fn seal_pixel_partitions<C: Census>(
     stages: &NativeStages<C>, regs: &Regs, at: At, run: rdna::seal::Run, batch: &mut rdna::seal::WitnessBatch,
-) {
+) -> Outcome {
     let mut record = |trial: &Regs, inputs| {
         // Each partition is a hypothetical register-plan consumption. It
         // can stop at an earlier native guard and never enters translation.
-        let _ = stages.adopt_pixel_registers::<false, false, _, _>(
+        stages.adopt_pixel_registers::<false, false, _, _>(
             trial, crate::gpu::offer_modes::current(),
             &mut rdna::seal::Evaluation::off(), &mut rdna::seal::Evaluation::off(),
             pixel_seal::RecordPixel {
@@ -81,17 +82,25 @@ pub(super) fn seal_pixel_partitions<C: Census>(
                 barycentric: stages.device.barycentric, next_control: 0,
             },
             native_pixel_interface, |_, info| native_mrt_class(info), pixel_pops, |_, _, _| {}, || false,
-        );
+        )
     };
     let exact = spec_domain::exact_pixel_prefix(regs);
     if matches!(exact, pixel_seal::Inputs::ExactPrefix { mode: true, .. }) {
-        record(regs, exact);
+        let _ = record(regs, exact);
     }
-    spec_domain::pixel_partitions(regs, |trial, guard, representative| {
-        record(trial, pixel_seal::Inputs::Partition { guard, representative });
+    let mut pass = false;
+    let mut fail = false;
+    spec_domain::pixel_partitions(regs, &stages.device, |trial, guard, representative| {
+        if record(trial, pixel_seal::Inputs::Partition { guard, representative }).is_ok() {
+            pass = true;
+        } else {
+            fail = true;
+        }
     });
+    spec_domain::outcome(pass, fail)
 }
 
+#[cfg(test)]
 fn masked(word: Option<u32>, mask: u32, expected: u32) -> Outcome {
     if mask == 0 {
         Outcome::Exact(true)
@@ -102,6 +111,7 @@ fn masked(word: Option<u32>, mask: u32, expected: u32) -> Outcome {
     }
 }
 
+#[cfg(test)]
 fn field_values(encodings: u8, mut passes: impl FnMut(u32) -> bool) -> Outcome {
     let mut pass_bits = 0;
     for value in 0..encodings {
@@ -112,6 +122,7 @@ fn field_values(encodings: u8, mut passes: impl FnMut(u32) -> bool) -> Outcome {
     Outcome::Finite { encodings, pass_bits }
 }
 
+#[cfg(test)]
 fn interface(
     regs: &Regs,
     pins: &[Pin],
@@ -185,6 +196,7 @@ fn interface(
     }
 }
 
+#[cfg(test)]
 fn interface_domain(regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u32, u32)]) -> Outcome {
     use std::collections::BTreeMap;
     // FIELDS supplies the masks. Prove the projections are independent
@@ -226,6 +238,7 @@ fn interface_domain(regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u32,
     }
 }
 
+#[cfg(test)]
 fn samples(regs: &Regs, at: At, scope: &mut Scope) -> Option<bool> {
     let aa = surveyed_context(regs, 0x28be0, at, scope).map(|word| word & 7);
     let iter = surveyed_context(regs, 0x28804, at, scope).map(|word| word >> 4 & 7);
@@ -295,6 +308,7 @@ fn samples(regs: &Regs, at: At, scope: &mut Scope) -> Option<bool> {
     }
 }
 
+#[cfg(test)]
 fn pixel_interface(regs: &Regs, at: At, scope: &mut Scope, per_sample: bool) {
     let f = folded();
     interface(regs, &f.pixel, &f.pixel_choices, per_sample, 1, at, scope);
@@ -316,6 +330,7 @@ fn pixel_interface(regs: &Regs, at: At, scope: &mut Scope, per_sample: bool) {
         coverage.map(u64::from), "ps_per_sample_coverage");
 }
 
+#[cfg(test)]
 fn surveyed_context(regs: &Regs, addr: u32, at: At, scope: &mut Scope) -> Option<u32> {
     let word = close_seal::replay_context(scope, at, close_seal::CONTEXT, regs, addr);
     let decision = predicate::context_proof_visit(word.is_some(), addr);
@@ -344,6 +359,7 @@ fn surveyed_context(regs: &Regs, addr: u32, at: At, scope: &mut Scope) -> Option
     word
 }
 
+#[cfg(test)]
 fn pixel_registers(regs: &Regs, barycentric: bool, at: At, scope: &mut Scope) {
     let mode = samples(regs, at, scope);
     let sample_applies = predicate::survey_sample_applies(mode).passes();
@@ -500,6 +516,7 @@ fn pixel_registers(regs: &Regs, barycentric: bool, at: At, scope: &mut Scope) {
     }
 }
 
+#[cfg(test)]
 fn interpolant(regs: &Regs, barycentric: bool, at: At, slot: u8, scope: &mut Scope) {
     let word = context(regs, SPI_PS_INPUT_CNTL_0 + 4 * u32::from(slot));
     let mask = folded().cntl_mask;
@@ -1052,7 +1069,7 @@ pub(super) mod tests {
                 scope.shader_checks.start_sealed_replay();
                 let mut visit = Visit { at: AT, regs: &regs, mem: &mem, unrun: None, scope: &mut scope };
                 let stage = if site == ES_PGM_LO { VERTEX } else { PIXEL };
-                assert_eq!(visit.stage_object(&stages, stage).err(), Some(reason));
+                assert_eq!(visit.stage_object(&stages, stage, ADDR).err(), Some(reason));
 
                 let mut scope = Scope::default();
                 scope.shader_checks.start_sealed_replay();
@@ -1416,7 +1433,6 @@ pub(super) mod tests {
                 let result = native.map(|_| ());
                 if D::ENABLED {
                     let observed = D::collecting(&mut frame);
-                    stages.observe_registers(&regs, observed.start(at, op::DRAW_INDEX_AUTO));
                     observed.finish(
                         at,
                         op::DRAW_INDEX_AUTO,
@@ -1470,7 +1486,6 @@ struct Stage {
     program: u32,
     rsrc2: u32,
     user: u32,
-    base: u16,
 }
 
 const VERTEX: Stage = Stage {
@@ -1478,17 +1493,19 @@ const VERTEX: Stage = Stage {
     program: ES_PGM_LO,
     rsrc2: GS_RSRC2,
     user: GS_USER_DATA,
-    base: NGG_USER_BASE,
 };
 const PIXEL: Stage = Stage {
     part: 1,
     program: PS_PGM_LO,
     rsrc2: PS_RSRC2,
     user: PS_USER_DATA,
-    base: 0,
 };
 
 impl Stage {
+    fn of(kind: StageKind) -> Self {
+        if kind == StageKind::Vertex { VERTEX } else { PIXEL }
+    }
+
     fn address(self, regs: &Regs) -> Option<u64> {
         predicate::program_proof(regs, self.program)
             .passes()
@@ -1506,32 +1523,18 @@ pub(super) fn stages<C: Census>(
     scope: &mut Scope,
 ) {
     let mut visit = Visit { at, regs, mem, unrun, scope };
-    // prepare_stages resolves both objects before it prepares either stage.
-    let Ok(Some(vertex_object)) = visit.stage_object(stages, VERTEX) else { return };
-    let Ok(pixel_object) = visit.stage_object(stages, PIXEL) else { return };
-    let Some(vertex) = visit.stage_pre(stages, VERTEX, vertex_object) else { return };
-    let pixel = if let Some(object) = pixel_object {
-        let Some(pixel) = visit.stage_pre(stages, PIXEL, object) else { return };
-        Some(pixel)
-    } else {
-        None
-    };
-    if !visit.stage_post(VERTEX, &vertex) {
-        return;
-    }
-    if let Some(pixel) = &pixel && !visit.stage_post(PIXEL, pixel) {
-        return;
-    }
-    if !visit.note_code(stages, VERTEX, &vertex, None) {
-        return;
-    }
-    if let Some(pixel) = &pixel {
-        // Native note_code inserts an unseen vertex address before checking
-        // pixel. Both stages may use the same address.
-        if !visit.note_code(stages, PIXEL, pixel, Some(&vertex)) {
-            return;
-        }
-        visit.semantics(stages, pixel.addr);
+    let (vs, ps) = stage_prepare::addresses(regs);
+    let Ok((Some(vertex), pixel)) = stage_prepare::register_pair(vs, ps, |kind, addr| {
+        visit.stage_object(stages, Stage::of(kind), addr)
+    }) else { return };
+    let mut replay = StageOperands { stages, visit: &mut visit, vertex, pixel };
+    let Ok((vertex_code, pixel_code)) = stage_prepare::pair(&mut replay, regs, mem, vs, ps, vertex.slot) else { return };
+    let pixel_version = pixel_code.map(|code| (ps, code.hash));
+    let checked = stage_prepare::note_pair((vs, vertex_code.hash), pixel_version, |kind, (addr, hash), prior| {
+        visit.note_code(stages, Stage::of(kind), addr, hash, prior)
+    });
+    if checked.is_ok() && pixel_version.is_some() {
+        visit.semantics(stages, ps);
     }
 }
 
@@ -1540,22 +1543,30 @@ fn sample(pass: bool, source: Option<&'static str>) -> Outcome {
 }
 
 
-struct PreparedStage {
-    addr: u64,
-    code: Arc<Code>,
-    plan: Arc<Plan>,
-    spec: Spec,
-    sgpr: Result<SgprBlock, Refuse>,
+struct ReplayFacts {
+    native: Facts,
+    stage: Stage,
     resource_origin: Option<&'static str>,
     payload_origin: Option<&'static str>,
     payload_unproved: bool,
     payload_writers: Vec<GuestRange>,
 }
 
+impl AsRef<Facts> for ReplayFacts {
+    fn as_ref(&self) -> &Facts { &self.native }
+}
+
+#[derive(Clone, Copy)]
 struct StageRegistration {
-    addr: u64,
     lookup: Option<Lookup>,
     slot: Option<u16>,
+}
+
+struct StageOperands<'a, 'r, 'm, C: Census> {
+    stages: &'a NativeStages<C>,
+    visit: &'a mut Visit<'r, 'm>,
+    vertex: StageRegistration,
+    pixel: Option<StageRegistration>,
 }
 
 struct Visit<'a, 'm> {
@@ -1741,119 +1752,27 @@ impl Visit<'_, '_> {
         self.check(stage, check, Outcome::Unresolved(why), None, "-");
     }
 
-    fn stage_pre<C: Census>(
-        &mut self, stages: &NativeStages<C>, stage: Stage, registration: StageRegistration,
-    ) -> Option<PreparedStage> {
-        let vertex = stage.part == VERTEX.part;
-        let kind = if vertex { StageKind::Vertex } else { StageKind::Fragment };
-        record_stage(self.scope, self.at, stage.part, predicate::vertex(kind), None, "-");
-        // The real stage_pre adopts the register spec before reading the
-        // program. A failed spec must not issue a decode or planning receipt.
-        let mut spec = self.stage_spec(stages, stage, registration.slot)?;
-        let user = stage_user(self.regs, stage.user, spec.user_sgprs);
-        let addr = registration.addr;
-        let code = self.program(stages, stage, registration)?;
-        stages.declare_stage_with(self.regs, &code, &mut spec, |field| {
-            replay_field(self.scope, self.at, field, false)
-        });
-
-        let count = spec.user_sgprs;
-        let field = Field::UserCount { regs: self.regs, rsrc: stage.rsrc2 };
-        let count_proved = close_seal::replay_proof(self.scope, self.at, close_seal::USER_COUNT, field);
-        record_stage(self.scope, self.at, stage.part, predicate::user_count_visit(count_proved),
-            Some(u64::from(count)), "USER_SGPR_unproved");
-
-        let plan = wiftrans_rdna::analysis(
-            self.scope, self.at, stage.part, &code.words, &code.insts, count, stage.base,
-            Default::default(),
-        );
-        let key = (code.hash, count, stage.base);
-        let cached = stages.decoded.get(&code.hash)
-            .filter(|cached| cached.words == code.words)
-            .and_then(|_| stages.plans.get(&key));
-        let (result, evidence) = match cached {
-            Some(Ok(plan)) => (Ok(plan.clone()), predicate::analysis(&plan.plan)),
-            _ => NativeStages::<C>::finish_plan_with(&code, stage.base, plan, |field| {
-                replay_field(self.scope, self.at, field, false)
-            }, native_format_plan),
-        };
-        record_stage(self.scope, self.at, stage.part, evidence, Some(u64::from(count)),
-            result.as_ref().err().copied().unwrap_or("-"));
-        let planned = match result {
-            Ok(planned) => planned,
-            Err(name) => {
-                self.pre_refusal(stage, &code, &spec, failed(name));
-                return None;
-            }
-        };
-        self.plan_routes(stage, &planned);
-        self.check(stage, Check::FormatPlan, Outcome::Exact(planned.fmt.is_ok()), None,
-            planned.fmt.as_ref().err().copied().unwrap_or("-"));
-        self.resources(stages, stage, addr, code, &planned, user, spec)
-    }
-
-    fn pre_refusal(&mut self, stage: Stage, code: &Code, spec: &Spec, original: Refuse) {
-        let reason = close_seal::replay(self.scope, self.at, close_seal::POPS, "native_pre_refusal",
-            close_seal::POPS_INPUT, |evaluation| {
-                close_seal::preserve_pops(evaluation, &code.insts, spec, original)
-            }).unwrap_or_else(|| close_seal::preserve_pops(
-                &mut rdna::seal::Evaluation::off(), &code.insts, spec, original,
-            ));
-        self.source(stage, sites::PRE_POPS, Outcome::Exact(false), reason.addr, reason.detail);
-    }
-
-    fn stage_post(&mut self, stage: Stage, pre: &PreparedStage) -> bool {
-        if !self.translation(stage, &pre.code, &pre.plan, &pre.spec, pre.resource_origin) {
-            return false;
-        }
-        if !pre.payload_writers.is_empty() {
-            self.stage_writer_refusal(stage, Check::StagePayload, &pre.payload_writers);
-        }
-        if pre.payload_unproved {
-            self.residual(stage, Check::StagePayload, "no_command_version_scalar_words");
-            return false;
-        }
-        let payload = if pre.payload_origin.is_none() {
-            outcome_seal::replay_one(self.scope, self.at, outcome_seal::PAYLOAD_E[0], |evaluation| {
-                outcome_seal::adopt_payload(evaluation, pre.sgpr.clone(), |_| (None, true)).0
-            }).unwrap_or_else(|| stage_payload(pre.sgpr.clone()))
-        } else {
-            stage_payload(pre.sgpr.clone())
-        };
-        let block = sample(payload.is_ok(), pre.payload_origin);
-        let reason = match &payload {
-            Ok(block) if block.loads.is_empty() => "host_scalar_payload",
-            Ok(_) => "deferred_device_scalar_payload",
-            Err(error) => error.detail,
-        };
-        self.source(stage, sites::POST_PAYLOAD, block, None, reason);
-        self.check(stage, Check::StagePayload, block, None, reason);
-        payload.is_ok()
-    }
-
-    fn note_code<C: Census>(&mut self, stages: &NativeStages<C>, stage: Stage, pre: &PreparedStage, vertex: Option<&PreparedStage>) -> bool {
+    fn note_code<C: Census>(&mut self, stages: &NativeStages<C>, stage: Stage, addr: u64, hash: u64, vertex: Option<(u64, u64)>) -> Result<(), &'static str> {
         let frame = stages.book.frame;
-        let addr = pre.addr;
         let seen = stages.book.seen.get(&addr).copied().or_else(|| {
-            vertex.filter(|vertex| vertex.addr == addr).map(|vertex| (vertex.code.hash, frame))
+            vertex.filter(|(vs, _)| *vs == addr).map(|(_, hash)| (hash, frame))
         });
-        let stable = predicate::program_stable_visit(replay_field(
-            self.scope, self.at, Field::ProgramStable { seen, hash: pre.code.hash, frame }, false,
-        ));
-        record_stage(self.scope, self.at, stage.part, stable, Some(addr), refusal::STAGE_CODE_CHANGED);
-        stable.passes()
+        let result = stages.book.check_code(seen, hash, |field| replay_field(self.scope, self.at, field, false));
+        record_stage(self.scope, self.at, stage.part, predicate::program_stable_visit(result.is_ok()),
+            Some(addr), refusal::STAGE_CODE_CHANGED);
+        result
     }
 
     fn stage_object<C: Census>(
         &mut self,
         stages: &NativeStages<C>,
         stage: Stage,
+        addr: u64,
     ) -> Result<Option<StageRegistration>, &'static str> {
-        let address = self.program_address(stage);
-        let Some(addr) = address else {
+        if self.program_address(stage).is_none() {
             self.residual(stage, Check::ProgramAddress, "program_registers_unproved");
             return Err("program_registers_unproved");
-        };
+        }
         if stage.part == PIXEL.part {
             let enabled = replay_field(self.scope, self.at, Field::PixelEnable(addr), false);
             record(self.scope, self.at, Check::StageEnable, stage.part, Outcome::Exact(enabled), Some(addr), "-");
@@ -1864,77 +1783,65 @@ impl Visit<'_, '_> {
                 return Ok(None);
             }
         }
-        // Native register skips consulting the object at address zero,
-        // but a vertex stage still reaches its program registry in stage_pre.
-        if addr == 0 {
-            return Ok(Some(StageRegistration { addr, lookup: None, slot: None }));
-        }
-        let registration = stages.inspect_object(addr);
-        self.source(
-            stage,
-            sites::PROGRAM_OBJECT,
-            Outcome::Exact(registration.is_some()),
-            Some(addr),
-            "shader_registration_unavailable",
-        );
-        self.route(
-            stage,
-            sites::PROGRAM_OBJECT_EXIT,
-            registration.is_none(),
-            Some(addr),
-            "stage_skipped_after_registration",
-        );
-        let (registration, visit, exit) = predicate::object_lookup(registration);
-        record_stage(self.scope, self.at, stage.part, visit, Some(addr), "shader_registration_unavailable");
-        record_stage(self.scope, self.at, stage.part, exit, Some(addr), "stage_skipped_after_registration");
-        let Some((object, lookup)) = registration else {
-            self.residual(stage, Check::Registration, "shader_registration_unavailable");
-            return Err("shader_registration_unavailable");
-        };
-        let registered = outcome_seal::replay(self.scope, self.at, false, outcome_seal::OBJECT_E,
-            |evaluation| outcome_seal::adopt_object(evaluation, object),
-            || outcome_seal::adopt_object(&mut rdna::seal::Evaluation::off(), object),
-        );
-        let hole = registered.as_ref().err().copied();
-        let registration = predicate::registration_visit(hole);
-        record_stage(
-            self.scope,
-            self.at,
-            stage.part,
-            registration,
-            Some(addr),
-            hole.unwrap_or("-"),
-        );
-        // Use the native object's result before looking at its program lookup.
-        // A mismatched header can carry Lookup::Absent and still stop the draw.
-        let registered = registered?;
+        let mut lookup = None;
+        let registered = register_with(addr, |addr| {
+            let registration = stages.inspect_object(addr);
+            self.source(
+                stage,
+                sites::PROGRAM_OBJECT,
+                Outcome::Exact(registration.is_some()),
+                Some(addr),
+                "shader_registration_unavailable",
+            );
+            self.route(
+                stage,
+                sites::PROGRAM_OBJECT_EXIT,
+                registration.is_none(),
+                Some(addr),
+                "stage_skipped_after_registration",
+            );
+            let (registration, visit, exit) = predicate::object_lookup(registration);
+            record_stage(self.scope, self.at, stage.part, visit, Some(addr), "shader_registration_unavailable");
+            record_stage(self.scope, self.at, stage.part, exit, Some(addr), "stage_skipped_after_registration");
+            let Some((object, program_lookup)) = registration else {
+                self.residual(stage, Check::Registration, "shader_registration_unavailable");
+                return Err("shader_registration_unavailable");
+            };
+            let registered = outcome_seal::replay(self.scope, self.at, false, outcome_seal::OBJECT_E,
+                |evaluation| outcome_seal::adopt_object(evaluation, object),
+                || outcome_seal::adopt_object(&mut rdna::seal::Evaluation::off(), object),
+            );
+            let hole = registered.as_ref().err().copied();
+            let registration = predicate::registration_visit(hole);
+            record_stage(
+                self.scope,
+                self.at,
+                stage.part,
+                registration,
+                Some(addr),
+                hole.unwrap_or("-"),
+            );
+            // Use the native object's result before looking at its program lookup.
+            // A mismatched header can carry Lookup::Absent and still stop the draw.
+            lookup = Some(program_lookup);
+            registered
+        })?;
         let slot = match registered.instance {
             Instance::Slot(slot) => Some(u16::from(slot)),
             Instance::NoSlot | Instance::Unread => None,
         };
-        Ok(Some(StageRegistration { addr, lookup: Some(lookup), slot }))
+        Ok(Some(StageRegistration { lookup, slot }))
     }
 
     fn program<C: Census>(
         &mut self,
         stages: &NativeStages<C>,
         stage: Stage,
-        StageRegistration { addr, lookup, .. }: StageRegistration,
-    ) -> Option<Arc<Code>> {
-        // Consume the same per-address cache entry and read route as program.
-        // Retained-byte recovery must not change a native read or decode error.
-        let lookup = lookup.unwrap_or_else(|| stages.registry.lookup(addr));
-        let cached = stages.code.get(&addr).filter(|found| {
-            found.seen.as_ref().is_none_or(|(stamp, tried)| {
-                found.lookup == lookup && self.mem.arena.unchanged_since(tried, *stamp)
-            })
-        });
-        let tried = Tried::new(self.mem.arena);
-        let words = cached.is_none().then(|| NativeStages::<C>::program_words(&tried, addr, lookup));
-        let reads = tried.ranges.borrow();
-        let ranges = cached.and_then(|entry| entry.seen.as_ref().map(|(_, ranges)| ranges.as_slice()))
-            .unwrap_or(&reads);
-        let unproved: Vec<_> = ranges.iter().filter_map(|&(base, len)| {
+        addr: u64,
+        lookup: Option<Lookup>,
+    ) -> Result<Arc<Code>, Refuse> {
+        let input = stages.program_source(self.mem, addr, || lookup.unwrap_or_else(|| stages.registry.lookup(addr)));
+        let unproved: Vec<_> = input.ranges().iter().filter_map(|&(base, len)| {
             let range = GuestRange { base, len };
             (self.unrun.is_some_and(|book| book.covers(range))
                 || self.mem.arena.save_hole(range).is_some()
@@ -1943,15 +1850,15 @@ impl Visit<'_, '_> {
         }).collect();
         if !unproved.is_empty() {
             self.stage_writer_refusal(stage, Check::ProgramBytes, &unproved);
-            if words.as_ref().is_some_and(Result::is_ok) {
-                self.residual(stage, Check::ProgramBytes, "command_version_program_words_unavailable");
-                return None;
+            if input.has_input() {
+                let reason = "command_version_program_words_unavailable";
+                self.residual(stage, Check::ProgramBytes, reason);
+                return Err(failed(reason));
             }
         }
-        let code = if let Some(found) = cached {
-            found.result.clone().map_err(failed)
-        } else {
-            words.expect("uncached program was read").and_then(|words| {
+        let code = match input {
+            ProgramSource::Cached(found) => found.result.clone().map_err(failed),
+            ProgramSource::Read { words, .. } => words.and_then(|words| {
                 let hash = content_hash(&words);
                 let cached = outcome_seal::replay_one(self.scope, self.at, outcome_seal::DECODE_CACHE_E[0],
                     |evaluation| outcome_seal::adopt_decode_cache(evaluation, &stages.decoded, hash, &words),
@@ -1962,7 +1869,7 @@ impl Visit<'_, '_> {
                     Some(code) => Ok(code.clone()),
                     None => NativeStages::<C>::decode_words(words, hash),
                 }
-            }).map_err(failed)
+            }).map_err(failed),
         };
         let code = if unproved.is_empty() {
             outcome_seal::replay(self.scope, self.at, false, outcome_seal::PROGRAM_E,
@@ -1972,15 +1879,15 @@ impl Visit<'_, '_> {
         } else {
             stage_program_sealed(code)
         };
-        let (code, marker) = predicate::program_bytes(code.map_err(|error| error.detail));
-        let reason = code.as_ref().err().copied().unwrap_or("-");
+        let (code, marker) = predicate::program_bytes(code);
+        let reason = code.as_ref().err().map_or("-", |error| error.detail);
         record_stage(self.scope, self.at, stage.part, marker, Some(addr), reason);
         self.source(stage, sites::PROGRAM_DECODE, Outcome::Exact(code.is_ok()), Some(addr), reason);
         self.route(stage, sites::PROGRAM_DECODE_EXIT, code.is_err(), Some(addr), "stage_skipped_after_program_decode");
         // Decoder shadow visits are meaningful only for a fully decoded program.
-        let code = code.ok()?;
+        let code = code?;
         wiftrans_rdna::program_words(self.scope, self.at, stage.part, &code.words);
-        Some(code)
+        Ok(code)
     }
 
     fn stage_spec<C: Census>(
@@ -1988,7 +1895,7 @@ impl Visit<'_, '_> {
         stages: &NativeStages<C>,
         stage: Stage,
         slot: Option<u16>,
-    ) -> Option<Spec> {
+    ) -> Result<Spec, Refuse> {
         let f = folded();
         let kind = if stage.part == VERTEX.part { StageKind::Vertex } else { StageKind::Fragment };
         let vertex = replay_field(self.scope, self.at, Field::StageVertex(kind), false);
@@ -1997,16 +1904,6 @@ impl Visit<'_, '_> {
         } else {
             sites::PRE_PIXEL_SPEC
         };
-        if vertex {
-            if let Some(word) = context(self.regs, VGT_SHADER_STAGES_EN) {
-                let pass = replay_field(self.scope, self.at, Field::VertexLegacy(word), false);
-                record_site(self.scope, self.at, Check::LegacyStage, sites::VERTEX_LEGACY, 0,
-                    Outcome::Exact(pass), Some(word.into()), LEGACY_STAGE_ENABLED);
-                if pass {
-                    interface(self.regs, &f.vertex, &f.vertex_choices, false, stage.part, self.at, self.scope);
-                }
-            }
-        }
         let (pins, choices, required) = if vertex {
             (
                 &f.vertex,
@@ -2046,27 +1943,37 @@ impl Visit<'_, '_> {
             }) && (0..8).all(|slot| regs.proven_addr(CB_COLOR0_INFO + CB_COLOR_STRIDE * slot))
         };
         let exact = proved_except_color && (vertex || regs.proven_addr(SPI_SHADER_COL_FORMAT) && pixel_slots_proved());
-        if !vertex && !exact && let Some(run) = self.scope.shader_checks.seal_run() {
-            seal_pixel_partitions(stages, regs, self.at, run, On::seal_batch(self.scope));
-        }
         if !exact {
-            let (domain, _) = spec_domain::domain(stages, regs, vertex, slot);
+            let domain = if !vertex && let Some(run) = self.scope.shader_checks.seal_run() {
+                seal_pixel_partitions(stages, regs, self.at, run, On::seal_batch(self.scope))
+            } else {
+                spec_domain::domain(stages, regs, vertex, slot).0
+            };
             self.source(stage, site, domain, None, "stage_register_predicates");
             self.check(stage, Check::StageSpec, domain, None, "stage_register_predicates");
             // Legal V representatives can close the register guards. They
             // cannot authorize program reads, resource binding or lowering.
-            return None;
+            return Err(failed("stage_register_predicates"));
         }
         let result = {
             let scope = RefCell::new(&mut *self.scope);
             let interface = |regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u32, u32)]| {
                 let row = outcome_seal::INTERFACE_E[if vertex { 0 } else { 2 }];
-                outcome_seal::replay_one(&mut scope.borrow_mut(), self.at, row,
+                let result = outcome_seal::replay_one(&mut scope.borrow_mut(), self.at, row,
                     |evaluation| outcome_seal::adopt_interface(evaluation, regs, pins, choices, free),
-                ).unwrap_or_else(|| native_pixel_interface(regs, pins, choices, free))
+                ).unwrap_or_else(|| native_pixel_interface(regs, pins, choices, free));
+                record_stage(&mut scope.borrow_mut(), self.at, stage.part, predicate::interface_visit(result, vertex),
+                    None, result.unwrap_or("-"));
+                result
             };
             if vertex {
-                stages.adopt_vertex_registers(regs, slot, &mut rdna::seal::Evaluation::off(), interface)
+                let legacy = |word| {
+                    let pass = replay_field(&mut scope.borrow_mut(), self.at, Field::VertexLegacy(word), false);
+                    record_site(&mut scope.borrow_mut(), self.at, Check::LegacyStage, sites::VERTEX_LEGACY, 0,
+                        Outcome::Exact(pass), Some(u64::from(word)), LEGACY_STAGE_ENABLED);
+                    !pass
+                };
+                stages.adopt_vertex_registers(regs, slot, &mut rdna::seal::Evaluation::off(), legacy, interface)
             } else {
                 let pixel_run = scope.borrow().shader_checks.seal_run();
                 stages.adopt_pixel_registers::<false, true, _, _>(
@@ -2117,7 +2024,7 @@ impl Visit<'_, '_> {
             None,
             result.as_ref().err().map_or("-", |error| error.detail),
         );
-        result.ok()
+        result
     }
 
     fn resources<C: Census>(
@@ -2125,11 +2032,10 @@ impl Visit<'_, '_> {
         stages: &NativeStages<C>,
         stage: Stage,
         addr: u64,
-        code: Arc<Code>,
         planned: &Planned,
         user: &[u32],
-        mut spec: Spec,
-    ) -> Option<PreparedStage> {
+        spec: &Spec,
+    ) -> Result<ReplayFacts, Refuse> {
         let count = spec.user_sgprs;
         let proved = close_seal::replay_proof(self.scope, self.at, close_seal::USER_BLOCK,
             Field::UserBlock { regs: self.regs, base: stage.user, count });
@@ -2144,11 +2050,9 @@ impl Visit<'_, '_> {
             Some(count.into()), "user_sgpr_words_unproved");
         if !proved {
             self.residual(stage, Check::Resources, "user_sgpr_words_unproved");
-            return None;
+            return Err(failed("user_sgpr_words_unproved"));
         }
 
-        // facts resolves descriptors first, then saves the scalar result for
-        // stage_post. Run-all selects its native guest policy on the first read.
         let lax = RefCell::new(Vec::new());
         let reads = RefCell::new(Vec::new());
         let guest = Guest {
@@ -2161,148 +2065,79 @@ impl Visit<'_, '_> {
         let read_from_unrun = |reads: &[(u64, u64)]| reads.iter().any(|&(base, len)| {
             unrun.is_some_and(|book| book.covers(GuestRange { base, len }))
         });
-        let mut stood = Vec::new();
-        let choose = |_: &Result<close_seal::ResolvedResources, Refuse>, stood: &mut Vec<StandIn>| {
-            (None, lax.borrow().is_empty() && stood.is_empty() && !read_from_unrun(&reads.borrow()))
-        };
-        let (resolved, _) = close_seal::replay(self.scope, self.at, close_seal::RESOURCES,
-            "bound_descriptors", close_seal::RESOURCE_INPUT,
-            |evaluation| close_seal::adopt_resources(evaluation, stages, &guest, planned, user, addr, &mut (), &mut stood, choose),
-        ).unwrap_or_else(|| close_seal::adopt_resources(&mut rdna::seal::Evaluation::off(),
-            stages, &guest, planned, user, addr, &mut (), &mut stood, choose));
-        let resource_origin = (!lax.borrow().is_empty()).then_some("run_all_descriptor_words");
-        let empty_table = uses_empty_table(&stood);
-        let resource_origin = resource_origin.or(empty_table.then_some("run_all_empty_image_table"));
-        let resource_unproved = lax.borrow().iter().any(|&(_, reason)| reason == super::super::issue::seam::hole::ARENA_GAP)
+        let missing = || lax.borrow().iter().any(|&(_, reason)| reason == super::super::issue::seam::hole::ARENA_GAP)
             || read_from_unrun(&reads.borrow());
-        let reason = resolved.as_ref().err().map_or("-", |error| error.detail);
-        let result = if resource_unproved && resolved.is_ok() {
-            Outcome::Unresolved("command_version_descriptor_words_unavailable")
-        } else {
-            sample(resolved.is_ok(), resource_origin)
-        };
-        self.source(stage, sites::PRE_FACTS, result, None, reason);
-        self.check(stage, Check::Resources, result, None, reason);
-
-        let (spec_resources, resources, gpu) = match resolved {
-            Ok(facts) if !resource_unproved => facts,
-            Ok(_) => return None,
-            Err(error) => {
+        let mut stood = Vec::new();
+        let mut resource_origin = None;
+        let mut facts = stage_prepare::read_facts(|| {
+            let choose = |_: &Result<close_seal::ResolvedResources, Refuse>, stood: &mut Vec<StandIn>| {
+                (None, lax.borrow().is_empty() && stood.is_empty() && !read_from_unrun(&reads.borrow()))
+            };
+            let (resolved, _) = close_seal::replay(self.scope, self.at, close_seal::RESOURCES,
+                "bound_descriptors", close_seal::RESOURCE_INPUT,
+                |evaluation| close_seal::adopt_resources(evaluation, stages, &guest, planned, user, addr, &mut (), &mut stood, choose),
+            ).unwrap_or_else(|| close_seal::adopt_resources(&mut rdna::seal::Evaluation::off(),
+                stages, &guest, planned, user, addr, &mut (), &mut stood, choose));
+            resource_origin = if !lax.borrow().is_empty() {
+                Some("run_all_descriptor_words")
+            } else {
+                uses_empty_table(&stood).then_some("run_all_empty_image_table")
+            };
+            let unproved = missing();
+            let reason = resolved.as_ref().err().map_or("-", |error| error.detail);
+            let result = if unproved && resolved.is_ok() {
+                Outcome::Unresolved("command_version_descriptor_words_unavailable")
+            } else {
+                sample(resolved.is_ok(), resource_origin)
+            };
+            self.source(stage, sites::PRE_FACTS, result, None, reason);
+            self.check(stage, Check::Resources, result, None, reason);
+            if let Err(error) = resolved {
                 if let Some(base) = error.addr {
                     self.stage_writer_refusal(stage, Check::Resources, &[GuestRange { base, len: 4 }]);
                 }
-                self.pre_refusal(stage, &code, &spec, error);
-                return None;
+                return Err(error);
             }
-        };
-        if resource_origin.is_some() {
-            let ranges: Vec<_> = lax.borrow().iter().map(|&(base, _)| GuestRange { base, len: 4 }).collect();
-            if !ranges.is_empty() {
+            if unproved {
+                return Err(failed("command_version_descriptor_words_unavailable"));
+            }
+            if resource_origin.is_some() {
+                let ranges: Vec<_> = lax.borrow().iter().map(|&(base, _)| GuestRange { base, len: 4 }).collect();
                 self.stage_writer_refusal(stage, Check::Resources, &ranges);
             }
-        }
-        lax.borrow_mut().clear();
-        reads.borrow_mut().clear();
-        let sgpr = NativeStages::<C>::sgpr_block(&guest, &planned.plan, user, addr, None);
+            lax.borrow_mut().clear();
+            reads.borrow_mut().clear();
+            resolved
+        }, || NativeStages::<C>::sgpr_block(&guest, &planned.plan, user, addr, None))?;
+
         let payload_origin = (!lax.borrow().is_empty()).then_some("run_all_scalar_words");
-        let payload_unproved = lax.borrow().iter().any(|&(_, reason)| reason == super::super::issue::seam::hole::ARENA_GAP)
-            || read_from_unrun(&reads.borrow());
+        let payload_unproved = missing();
         let mut payload_writers: Vec<_> = lax.borrow().iter().map(|&(base, _)| GuestRange { base, len: 4 }).collect();
-        if let Some(base) = sgpr.as_ref().err().and_then(|error| error.addr) {
+        if let Some(base) = facts.sgpr.as_ref().err().and_then(|error| error.addr) {
             payload_writers.push(GuestRange { base, len: 4 });
         }
-        spec.resources = spec_resources;
-        if empty_table {
-            spec.bindless = true;
-        }
-        NativeStages::<C>::depth_views(self.mem, planned, &resources, &mut spec);
-        let facts = Facts { spec_resources: Vec::new(), resources, gpu, sgpr, reads: Vec::new(), stood };
-        let inputs = self.regs;
-        let specialized = (if resource_origin.is_none() {
-            outcome_seal::replay_one(self.scope, self.at, outcome_seal::RESOURCE_SPEC_E[0],
-                |evaluation| outcome_seal::adopt_resource_spec(evaluation, planned, &facts, &mut spec).map_err(failed),
-            )
-        } else {
-            None
-        }).unwrap_or_else(|| stage_resource_spec(planned, &facts, &mut spec));
-        self.source(
-            stage,
-            sites::PRE_NATIVE_SPECS,
-            sample(specialized.is_ok(), resource_origin),
-            None,
-            specialized.as_ref().err().map_or("-", |error| error.detail),
-        );
+        facts.stood = stood;
+        Ok(ReplayFacts { native: facts, stage, resource_origin, payload_origin, payload_unproved, payload_writers })
+    }
 
-        let result = specialized.and_then(|()| {
-            record_stage(
-                self.scope,
-                self.at,
-                stage.part,
-                predicate::finish_kind(spec.stage),
-                None,
-                "-",
-            );
-            let mut marker = None;
-            let scope = RefCell::new(&mut *self.scope);
-            let result = stages.finish_stage_spec_with::<true>(&code, planned, &mut spec,
-                |field| replay_field(&mut scope.borrow_mut(), self.at, field, false),
-                |spec| {
-                    let output = if close_seal::replay_context(
-                        &mut scope.borrow_mut(), self.at, close_seal::VS_OUTPUT, inputs, PA_CL_VS_OUT_CNTL,
-                    ).is_some() && resource_origin.is_none() {
-                        outcome_seal::replay_one(&mut scope.borrow_mut(), self.at, outcome_seal::VERTEX_OUTPUT_E[0],
-                            |evaluation| stages.finish_vertex_output(inputs, &code.insts, spec, evaluation),
-                        )
-                    } else {
-                        None
-                    }.unwrap_or_else(|| stages.finish_vertex_output(inputs, &code.insts, spec, &mut rdna::seal::Evaluation::off()));
-                    let mut scope = scope.borrow_mut();
-                    record_stage(&mut scope, self.at, stage.part, predicate::vertex_output_visit(output.is_ok()),
-                        context(inputs, PA_CL_VS_OUT_CNTL).map(u64::from),
-                        output.as_ref().err().map_or("-", |error| error.detail));
-                    output
-                },
-                |resources, images, compared| (resource_origin.is_none().then(|| outcome_seal::replay_one(
-                    &mut scope.borrow_mut(), self.at, outcome_seal::IMAGE_FORM_E[0],
-                    |evaluation| outcome_seal::adopt_image_form(evaluation, resources, images, compared),
-                )).flatten()).unwrap_or_else(|| outcome_seal::adopt_image_form(
-                    &mut rdna::seal::Evaluation::off(), resources, images, compared,
-                )),
-                |visit, reason| marker = Some((visit, reason)),
-            );
-            if let Some((visit, reason)) = marker {
-                record_stage(self.scope, self.at, stage.part, visit, None, reason);
-            }
-            result
-        });
+    fn specialized(&mut self, facts: &ReplayFacts, result: &Result<(), Refuse>) {
+        let stage = facts.stage;
         self.source(
             stage,
             sites::PRE_ONE_FORM_IMAGES,
-            result
-                .as_ref()
-                .map_or_else(
-                    |error| if error.detail == "image_type_not_dim" {
-                        Outcome::Exact(false)
-                    } else {
-                        Outcome::NotApplicable("stage_finish_refused_before_image_form")
-                    },
-                    |()| Outcome::Exact(true),
-                ),
+            result.as_ref().map_or_else(
+                |error| if error.detail == "image_type_not_dim" {
+                    Outcome::Exact(false)
+                } else {
+                    Outcome::NotApplicable("stage_finish_refused_before_image_form")
+                },
+                |()| Outcome::Exact(true),
+            ),
             None,
             result.as_ref().err().map_or("-", |error| error.detail),
         );
-        self.check(
-            stage,
-            Check::StageSpec,
-            sample(result.is_ok(), resource_origin),
-            None,
-            result.as_ref().err().map_or("-", |error| error.detail),
-        );
-        result.ok()?;
-        Some(PreparedStage {
-            addr, code, plan: planned.plan.clone(), spec, sgpr: facts.sgpr,
-            resource_origin, payload_origin, payload_unproved, payload_writers,
-        })
+        self.check(stage, Check::StageSpec, sample(result.is_ok(), facts.resource_origin),
+            None, result.as_ref().err().map_or("-", |error| error.detail));
     }
 
     fn stage_writer_refusal(&mut self, stage: Stage, check: Check, ranges: &[GuestRange]) {
@@ -2313,7 +2148,7 @@ impl Visit<'_, '_> {
         ).into()]);
     }
 
-    fn translation(&mut self, stage: Stage, code: &Code, plan: &Plan, spec: &Spec, origin: Option<&'static str>) -> bool {
+    fn translation(&mut self, stage: Stage, code: &Code, plan: &Plan, spec: &Spec, origin: Option<&'static str>) -> Result<(), Refuse> {
         let observed = |pass| sample(pass, origin);
         let offers = || (crate::gpu::offer::shader_current(), crate::gpu::offer::current());
         let (shader, physical) = offers();
@@ -2378,6 +2213,184 @@ impl Visit<'_, '_> {
                 self.check(stage, Check::Offer, observed(offer.is_ok()), None, reason);
             }
         }
-        accepted
+        if !result.translated {
+            let reason = result.detail.first().expect("native lowering gave a refusal");
+            return Err(named_lowering_refusal(reason).unwrap_or_else(|| failed("translate_failed")));
+        }
+        result.offer.unwrap_or(Ok(())).map_err(failed)
+    }
+}
+
+impl<C: Census> stage_prepare::Operands for StageOperands<'_, '_, '_, C> {
+    type Facts = ReplayFacts;
+    type Lowered = ();
+    type Stage = Arc<Code>;
+
+    fn spec(&mut self, kind: StageKind, _: &Regs, slot: Option<u16>) -> Result<Spec, Refuse> {
+        let stage = Stage::of(kind);
+        record_stage(self.visit.scope, self.visit.at, stage.part, predicate::vertex(kind), None, "-");
+        self.visit.stage_spec(self.stages, stage, slot)
+    }
+
+    fn program(&mut self, kind: StageKind, _: &StageMem<'_>, addr: u64) -> Result<Arc<Code>, Refuse> {
+        let stage = Stage::of(kind);
+        let registration = if kind == StageKind::Vertex { self.vertex } else {
+            self.pixel.expect("nonzero pixel address has a registration")
+        };
+        self.visit.program(self.stages, stage, addr, registration.lookup)
+    }
+
+    fn declaration(&mut self, regs: &Regs, code: &Code, spec: &mut Spec) {
+        let Visit { scope, at, .. } = &mut *self.visit;
+        self.stages.declare_stage_with(regs, code, spec, |field| replay_field(scope, *at, field, false));
+    }
+
+    fn plan(&mut self, code: &Code, spec: &Spec) -> Result<Arc<Planned>, Refuse> {
+        let visit = &mut *self.visit;
+        let stage = Stage::of(spec.stage);
+        let count = spec.user_sgprs;
+        let field = Field::UserCount { regs: visit.regs, rsrc: stage.rsrc2 };
+        let count_proved = close_seal::replay_proof(visit.scope, visit.at, close_seal::USER_COUNT, field);
+        record_stage(visit.scope, visit.at, stage.part, predicate::user_count_visit(count_proved),
+            Some(u64::from(count)), "USER_SGPR_unproved");
+
+        let key = (code.hash, count, spec.user_base);
+        let cached = self.stages.decoded.get(&code.hash).filter(|cached| cached.words == code.words)
+            .and_then(|_| self.stages.cached_plan(key));
+        let (result, evidence) = match cached {
+            Some(Ok(plan)) => (Ok(plan.clone()), predicate::analysis(&plan.plan)),
+            Some(Err(reason)) => (Err(*reason), predicate::analysis_visit(false)),
+            None => {
+                let plan = wiftrans_rdna::analysis(
+                    visit.scope, visit.at, stage.part, &code.words, &code.insts, count, spec.user_base,
+                    Default::default(),
+                );
+                NativeStages::<C>::finish_plan_with(code, spec.user_base, plan, |field| {
+                    replay_field(visit.scope, visit.at, field, false)
+                }, native_format_plan)
+            }
+        };
+        record_stage(visit.scope, visit.at, stage.part, evidence, Some(u64::from(count)),
+            result.as_ref().err().copied().unwrap_or("-"));
+        let planned = result.map_err(failed)?;
+        visit.plan_routes(stage, &planned);
+        visit.check(stage, Check::FormatPlan, Outcome::Exact(planned.fmt.is_ok()), None,
+            planned.fmt.as_ref().err().copied().unwrap_or("-"));
+        Ok(planned)
+    }
+
+    fn facts(&mut self, _: &Regs, _: &StageMem<'_>, _: &Code, planned: &Planned, user: &[u32], addr: u64, spec: &Spec) -> Result<ReplayFacts, Refuse> {
+        self.visit.resources(self.stages, Stage::of(spec.stage), addr, planned, user, spec)
+    }
+
+    fn pops_precedence(&mut self, code: &Code, spec: &Spec, original: Refuse) -> Refuse {
+        // A missing replay operand cannot supply an adopted native refusal.
+        if matches!(original.detail, "user_sgpr_words_unproved" | "command_version_descriptor_words_unavailable") {
+            return original;
+        }
+        let visit = &mut *self.visit;
+        let reason = close_seal::replay(visit.scope, visit.at, close_seal::POPS, "native_pre_refusal",
+            close_seal::POPS_INPUT, |evaluation| {
+                close_seal::preserve_pops(evaluation, &code.insts, spec, original)
+            }).unwrap_or_else(|| close_seal::preserve_pops(
+                &mut rdna::seal::Evaluation::off(), &code.insts, spec, original,
+            ));
+        visit.source(Stage::of(spec.stage), sites::PRE_POPS, Outcome::Exact(false), reason.addr, reason.detail);
+        reason
+    }
+
+    fn resource_spec(&mut self, planned: &Planned, facts: &ReplayFacts, spec: &mut Spec) -> Result<(), Refuse> {
+        let visit = &mut *self.visit;
+        let result = if facts.resource_origin.is_none() {
+            outcome_seal::replay_one(visit.scope, visit.at, outcome_seal::RESOURCE_SPEC_E[0],
+                |evaluation| outcome_seal::adopt_resource_spec(evaluation, planned, &facts.native, spec).map_err(failed),
+            )
+        } else {
+            None
+        }.unwrap_or_else(|| stage_resource_spec(planned, &facts.native, spec));
+        visit.source(facts.stage, sites::PRE_NATIVE_SPECS, sample(result.is_ok(), facts.resource_origin),
+            None, result.as_ref().err().map_or("-", |error| error.detail));
+        if result.is_err() {
+            visit.specialized(facts, &result);
+        }
+        result
+    }
+
+    fn finish_spec(&mut self, regs: &Regs, code: &Code, planned: &Planned, facts: &ReplayFacts, spec: &mut Spec) -> Result<(), Refuse> {
+        let visit = &mut *self.visit;
+        let stage = facts.stage;
+        let at = visit.at;
+        let origin = facts.resource_origin;
+        record_stage(visit.scope, at, stage.part, predicate::finish_kind(spec.stage), None, "-");
+        let mut marker = None;
+        let scope = RefCell::new(&mut *visit.scope);
+        let result = self.stages.finish_stage_spec_with::<true>(code, planned, spec,
+            |field| replay_field(&mut scope.borrow_mut(), at, field, false),
+            |spec| {
+                let output = if close_seal::replay_context(
+                    &mut scope.borrow_mut(), at, close_seal::VS_OUTPUT, regs, PA_CL_VS_OUT_CNTL,
+                ).is_some() && origin.is_none() {
+                    outcome_seal::replay_one(&mut scope.borrow_mut(), at, outcome_seal::VERTEX_OUTPUT_E[0],
+                        |evaluation| self.stages.finish_vertex_output(regs, &code.insts, spec, evaluation),
+                    )
+                } else {
+                    None
+                }.unwrap_or_else(|| self.stages.finish_vertex_output(regs, &code.insts, spec, &mut rdna::seal::Evaluation::off()));
+                record_stage(&mut scope.borrow_mut(), at, stage.part, predicate::vertex_output_visit(output.is_ok()),
+                    context(regs, PA_CL_VS_OUT_CNTL).map(u64::from),
+                    output.as_ref().err().map_or("-", |error| error.detail));
+                output
+            },
+            |resources, images, compared| {
+                let observed = origin.is_none().then(|| outcome_seal::replay_one(
+                    &mut scope.borrow_mut(), at, outcome_seal::IMAGE_FORM_E[0],
+                    |evaluation| outcome_seal::adopt_image_form(evaluation, resources, images, compared),
+                )).flatten();
+                observed.unwrap_or_else(|| outcome_seal::adopt_image_form(
+                    &mut rdna::seal::Evaluation::off(), resources, images, compared,
+                ))
+            },
+            |visit, reason| marker = Some((visit, reason)),
+        );
+        if let Some((marker, reason)) = marker {
+            record_stage(visit.scope, at, stage.part, marker, None, reason);
+        }
+        visit.specialized(facts, &result);
+        result
+    }
+
+    fn lower(&mut self, code: &Code, plan: &Arc<Plan>, spec: Spec, facts: &ReplayFacts) -> Result<(), Refuse> {
+        self.visit.translation(facts.stage, code, plan, &spec, facts.resource_origin)
+    }
+
+    fn payload(&mut self, facts: &ReplayFacts) -> Result<SgprBlock, Refuse> {
+        let visit = &mut *self.visit;
+        let stage = facts.stage;
+        visit.stage_writer_refusal(stage, Check::StagePayload, &facts.payload_writers);
+        if facts.payload_unproved {
+            let reason = "no_command_version_scalar_words";
+            visit.residual(stage, Check::StagePayload, reason);
+            return Err(failed(reason));
+        }
+        let result = if facts.payload_origin.is_none() {
+            outcome_seal::replay_one(visit.scope, visit.at, outcome_seal::PAYLOAD_E[0], |evaluation| {
+                outcome_seal::adopt_payload(evaluation, facts.native.sgpr.clone(), |_| (None, true)).0
+            }).unwrap_or_else(|| stage_payload(facts.native.sgpr.clone()))
+        } else {
+            stage_payload(facts.native.sgpr.clone())
+        };
+        let block = sample(result.is_ok(), facts.payload_origin);
+        let reason = match &result {
+            Ok(block) if block.loads.is_empty() => "host_scalar_payload",
+            Ok(_) => "deferred_device_scalar_payload",
+            Err(error) => error.detail,
+        };
+        visit.source(stage, sites::POST_PAYLOAD, block, None, reason);
+        visit.check(stage, Check::StagePayload, block, None, reason);
+        result
+    }
+
+    fn stage(code: Arc<Code>, _: Arc<Planned>, _: (), _: ReplayFacts, _: SgprBlock) -> Arc<Code> {
+        code
     }
 }

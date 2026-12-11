@@ -731,8 +731,10 @@ pub(in crate::gpu) fn observe_native_fields_with_caps(
             watch.record(R::SamplerBits, 0, outcome, word.map(|w| u64::from(w & mask)), Some(BITS_UNMAPPED));
         }
     }
-    // Vulkan VUID-VkSamplerCreateInfo-mipLodBias-01069 holds LOD bias to
-    // maxSamplerLodBias. The offer is fixed while the descriptor field varies.
+    // VUID-VkSamplerCreateInfo-mipLodBias-01069: the absolute value of
+    // mipLodBias "must be less than or equal to" maxSamplerLodBias.
+    // Table 46: the primary and secondary biases are signed 14- and 6-bit
+    // fields. The T# PERF_MOD from Table 45 takes eight values.
     match (words[2], caps) {
         (Some(word), Some(caps)) => {
             let sec = ((field(word, 14, 6) << 26) as i32) >> 26;
@@ -741,15 +743,45 @@ pub(in crate::gpu) fn observe_native_fields_with_caps(
             if let Some(extra) = extra {
                 watch.exact(R::SamplerBias, !bias_exceeds_offer(primary_bias(word) + extra, caps.max_lod_bias), Some(u64::from(word & 0xfffff)));
             } else {
-                watch.unknown(R::SamplerBias, "sampler_secondary_bias_requires_texture_perf_mod");
+                let pass_bits = (0..8).filter(|&perf_mod| {
+                    !bias_exceeds_offer(primary_bias(word) + lod_bias_sec_scaled(sec, perf_mod), caps.max_lod_bias)
+                }).fold(0, |mask, perf_mod| mask | (1 << perf_mod));
+                watch.record(R::SamplerBias, 1, O::Finite { encodings: 8, pass_bits }, Some(u64::from(word & 0xfffff)),
+                    Some("sampler_secondary_bias_over_texture_perf_mod"));
             }
         }
-        _ => watch.unknown(R::SamplerBias, "sampler_bias_field_or_offer_unproved"),
+        (None, Some(caps)) => {
+            let perf_mod = uses.and_then(|u| u.perf_mod);
+            let min = -8192 + lod_bias_sec_scaled(-32, perf_mod.unwrap_or(7));
+            let limit = caps.max_lod_bias;
+            // The scaling is monotonic. The negative extreme has at least
+            // the positive extreme's magnitude. Bias zero always passes.
+            let outcome = if !bias_exceeds_offer(min, limit) {
+                O::Finite { encodings: 1, pass_bits: 1 }
+            } else {
+                O::Relation {
+                    domain: "primary=-8192..=8191, secondary=-32..=31, texture_perf_mod=0..=7 or bound view's known value",
+                    passes_if: "abs(primary + round_half_away(secondary * 16 * texture_perf_mod / 7)) <= value (maxSamplerLodBias in 1/256 units)",
+                }
+            };
+            watch.record(R::SamplerBias, 2, outcome, Some((limit * 256.0) as u64), Some("sampler_mip_lod_bias_device_limit"));
+            if let Some(perf_mod) = perf_mod {
+                watch.assumed(R::SamplerPair, 1, true, "sampler_secondary_bias_nonzero", Some(u64::from(perf_mod)), None);
+            }
+        }
+        (_, None) => watch.unknown(R::SamplerBias, "sampler_bias_device_offer_unproved"),
     }
     let lod = match (words[1], mip) {
         (_, Some(0)) => O::NotApplicable("mip_filter_none"),
         (Some(word), Some(mip)) => mip_mode(mip).map_or(O::NotApplicable("mip_filter_reserved"), |m| O::Exact(lod_order_valid(m, field(word, 0, 12), field(word, 12, 12)))),
-        _ => O::Unresolved("joint_sampler_mip_and_lod_fields_unproved"),
+        (Some(word), None) => encodings(None, 4, |v| mip_mode(v).is_some_and(|mode| {
+            lod_order_valid(mode, field(word, 0, 12), field(word, 12, 12))
+        })),
+        (None, Some(3)) => O::NotApplicable("mip_filter_reserved"),
+        (None, _) => O::Relation {
+            domain: "MIN_LOD and MAX_LOD in 0..=4095, with MIP_FILTER 1 or 2",
+            passes_if: "MAX_LOD >= MIN_LOD",
+        },
     };
     watch.record(R::SamplerLod, 0, lod, words[1].map(u64::from), Some(BITS_UNMAPPED));
     match (ratio, words[0], words[2], caps) {
@@ -763,12 +795,33 @@ pub(in crate::gpu) fn observe_native_fields_with_caps(
             let route = notes[1].or(notes[0]).unwrap_or("sampler_anisotropy_offered");
             watch.record(R::SamplerAnisoOffer, 0, O::Selector { taken: effective != 0, route }, Some(u64::from(effective)), None);
         }
-        _ => watch.unknown(R::SamplerAnisoOffer, "sampler_anisotropy_fields_or_offer_unproved"),
+        (ratio, _, filter, Some(caps)) => {
+            for r in ratio.map_or(1..5, |ratio| ratio..ratio + 1) {
+                let accepts = |min_filter| aniso_rule([r << 9, 0, min_filter << 22, 0], caps).0 != 0;
+                let outcome = encodings(filter.map(|word| field(word, 22, 2)), 4, accepts);
+                watch.record(R::SamplerAnisoOffer, r as u8, outcome, Some(u64::from(r)), None);
+            }
+        }
+        _ => watch.unknown(R::SamplerAnisoOffer, "sampler_anisotropy_device_offer_unproved"),
     }
     match (words[2].map(|word| field(word, 14, 6)), uses.and_then(|u| u.perf_mod)) {
         (Some(0), _) => watch.record(R::SamplerPair, 0, O::NotApplicable("sampler_secondary_bias_disabled"), None, None),
         (Some(_), Some(perf_mod)) => watch.exact(R::SamplerPair, true, Some(u64::from(perf_mod))),
-        _ => watch.unknown(R::SamplerPair, "sampler_pair_needs_actual_texture_uses"),
+        (Some(_), None) => {
+            if uses.is_some() { watch.exact(R::SamplerPair, false, None); }
+            watch.assumed(R::SamplerPair, 0, true, "the_paired_texture_proves_perf_mod", None, None);
+        }
+        (None, perf_mod) => {
+            let classes = if perf_mod.is_some() { 0b11 } else { 0b01 };
+            watch.record(R::SamplerPair, 0, O::Finite { encodings: 2, pass_bits: classes }, None,
+                Some("secondary_bias_zero_bit0_nonzero_bit1_with_current_perf_mod_proof"));
+            if perf_mod.is_none() {
+                watch.under_proof("the_paired_texture_proves_perf_mod", || {
+                    watch.record(R::SamplerPair, 0, O::Finite { encodings: 2, pass_bits: 0b11 }, None,
+                        Some("secondary_bias_zero_bit0_nonzero_bit1"));
+                });
+            }
+        }
     }
 }
 

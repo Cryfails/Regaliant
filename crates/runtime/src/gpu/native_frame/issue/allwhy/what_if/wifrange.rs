@@ -4,6 +4,11 @@ use super::{At, Blocker, GuestRange, Outcome, Rule, Scope, Unrun};
 use crate::gpu::native_frame::issue::seam::BookRef;
 use std::cell::{Cell, RefCell};
 
+pub(in crate::gpu::native_frame) mod selection;
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) mod witnesses;
+
 const VSHARP: &str = "AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37";
 const TSHARP: &str = "AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc";
 const SSHARP: &str = "AMD RDNA2 ISA §8.2 Table 46";
@@ -419,7 +424,7 @@ rules! {
     TableWord => ("table.read.word", "-", MEMORY),
     TableRow => ("table.read.row", "-", TABLE),
     TableRowDim => ("table.read.row_dimension", "-", TABLE),
-    TableSelection => ("table.read.selected_slot", "-", TABLE),
+    TableSelection => ("table.read.selected_slot", "-", TABLE_SELECT),
     TableRowFormat => ("table.read.row_format", "-", TABLE),
     TableRowUsable => ("table.read.row_usable", "-", TABLE),
     TableRowSpec => ("table.read.row_spec", "resource_spec_differs", PLAN),
@@ -490,6 +495,7 @@ pub(crate) trait Watch: Copy {
     fn row(self, _: u64) {}
     fn writer(self, _: bool, _: GuestRange, _: Option<BookRef<'_>>, _: bool) {}
     fn assumed_contents(self, _: bool, _: u64) {}
+    fn under_proof<T>(self, _: &'static str, f: impl FnOnce() -> T) -> T { f() }
 
     #[inline(always)]
     fn exact(self, rule: RangeRule, pass: bool, value: Option<u64>) {
@@ -504,6 +510,21 @@ pub(crate) trait Watch: Copy {
     #[inline(always)]
     fn unknown(self, rule: RangeRule, cause: &'static str) {
         self.record(rule, 0, Outcome::Unresolved(cause), None, None);
+    }
+
+    /// The read/placement proof is evaluated independently. Its result does
+    /// not restrict the payload. AMD RDNA2 ISA Tables 37 and 45–47 constrain
+    /// individual fields at the typed use sites, not at a dword transfer.
+    #[inline(always)]
+    fn unknown_payload(self, rule: RangeRule, part: u8, address: Option<u64>) {
+        self.record(rule, part, Outcome::UnsignedWindow {
+            lo: 0, hi: u32::MAX.into(), max: u32::MAX.into(),
+        }, address, Some("dword_payload_after_ordered_read"));
+    }
+
+    #[inline(always)]
+    fn assumed(self, rule: RangeRule, part: u8, pass: bool, proof: &'static str, value: Option<u64>, reason: Option<&'static str>) {
+        self.record(rule, part, Outcome::Assumed { pass, proof }, value, reason);
     }
 
     #[inline(always)]
@@ -529,6 +550,7 @@ pub(crate) struct Capture<'a> {
     scope: RefCell<&'a mut Scope>,
     at: At,
     context: Cell<Option<&'static str>>,
+    assumption: Cell<Option<&'static str>>,
     user: Cell<u32>,
     site: Cell<Site>,
     epoch: u64,
@@ -536,7 +558,8 @@ pub(crate) struct Capture<'a> {
 
 impl<'a> Capture<'a> {
     pub(crate) fn new(at: At, scope: &'a mut Scope, epoch: u64) -> Self {
-        Self { scope: RefCell::new(scope), at, context: Cell::new(None), user: Cell::new(u32::MAX), site: Cell::new(Site::default()), epoch }
+        Self { scope: RefCell::new(scope), at, context: Cell::new(None), assumption: Cell::new(None),
+            user: Cell::new(u32::MAX), site: Cell::new(Site::default()), epoch }
     }
 
     pub(crate) fn set_context(&self, context: &'static str) {
@@ -574,10 +597,17 @@ impl Watch for &Capture<'_> {
     }
     fn resource(self, resource: usize) { self.site.set(Site { resource: Some(resource), row: None, ..self.site.get() }); }
     fn row(self, row: u64) { self.site.set(Site { row: Some(row), ..self.site.get() }); }
+    fn under_proof<T>(self, proof: &'static str, f: impl FnOnce() -> T) -> T {
+        let outer = self.assumption.replace(Some(proof));
+        let value = f();
+        self.assumption.set(outer);
+        value
+    }
+
     fn record(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>, reason: Option<&'static str>) {
         self.scope.borrow_mut().checks.entry(self.at).or_default().push(super::Check {
             rule: Rule::Range(rule), part, outcome: result, value, reason,
-            guard: self.context.get(), site: Some(self.site.get()), blockers: Vec::new(),
+            guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.site.get()), blockers: Vec::new(),
         });
     }
 
@@ -619,7 +649,7 @@ impl Watch for &Capture<'_> {
         checks.push(super::Check {
             rule: Rule::Range(RangeRule::GuestContents), part: 0, value: Some(address), reason: None,
             outcome: Outcome::Assumed { pass, proof: "skipped_writers_leave_this_dword_unchanged" },
-            guard: self.context.get(), site: Some(self.site.get()), blockers,
+            guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.site.get()), blockers,
         });
     }
 }

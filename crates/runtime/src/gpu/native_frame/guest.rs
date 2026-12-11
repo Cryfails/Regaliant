@@ -21,9 +21,8 @@ pub(super) fn scalar_vsharp_range_with<W: Watch>(v: &Vsharp, watch: W) -> Result
     let swizzled = || super::fmtbuf::swizzled(v);
     if W::ENABLED {
         super::fmtbuf::observe_vsharp_fields(Some(v.raw[3]), watch);
-        watch.exact(R::BufferScalar, !swizzled(), Some(u64::from(v.raw[1])));
         let range = super::ranges::scalar_span(v);
-        watch.exact(R::ScalarSpan, true, Some(range.len));
+        super::ranges::observe_scalar_span(v.raw.map(Some), watch);
         super::ranges::observe_guest_range(Some(range.base), Some(range.len), watch);
     }
     super::fmtbuf::v_sharp_fields(v).map_err(|name| Why::at(name, v.base))?;
@@ -300,7 +299,12 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         if W::ENABLED {
             match result {
                 Ok(value) => self.watch.record(rule, part, Outcome::Exact(true), Some(u64::from(*value)), None),
-                Err(why) => self.watch.record(rule, part, Outcome::Exact(false), why.addr, Some(why.verdict)),
+                Err(why) => {
+                    self.watch.record(rule, part, Outcome::Exact(false), why.addr, Some(why.verdict));
+                    if matches!(why.verdict, refusal::DESC_GPU_WRITTEN_LOAD | refusal::UNRUN_WRITER_READ | refusal::DESC_NOT_PROVEN) {
+                        self.watch.unknown_payload(rule, part, why.addr);
+                    }
+                }
             }
         }
     }
@@ -338,7 +342,14 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     }
 
     pub(super) fn word(&self, addr: u64) -> Result<u32, Why> {
+        let before = if W::ENABLED { self.lax.map(|log| log.borrow().len()) } else { None };
         let result = self.word_via(addr, 0);
+        if W::ENABLED && let (Some(log), Some(before), Ok(word)) = (self.lax, before, &result) {
+            if let Some(&(_, reason)) = log.borrow().get(before) {
+                self.watch.record(R::GuestWord, 0, Outcome::TaintedWord(reason), Some(u64::from(*word)), None);
+                return result;
+            }
+        }
         self.word_result(R::GuestWord, 0, &result);
         result
     }
@@ -529,6 +540,9 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                         self.watch.route(R::PointerDevice, device, "device_written_pair");
                     }
                     if device {
+                        if W::ENABLED {
+                            self.watch.record(R::PointerForm, 0, pointer_upper_outcome(None), None, None);
+                        }
                         return Ok(Addr::Gpu(Chain { base: a, ops: vec![Op::Deref64(*off)] }));
                     }
                     self.pointer(self.word_pair(at, true)?).map(Addr::Known)
@@ -553,11 +567,17 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
     pub(super) fn binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<Vsharp, Why> {
         let before = self.lax.map(|l| l.borrow().len());
         let mut raw = [0; 4];
+        let mut known = [None; 4];
         let mut first = None;
         for (i, (word, prov)) in raw.iter_mut().zip(words).enumerate() {
             let result = self.chain_prov(prov, user, code_base).and_then(|value| match value {
                 Val::Known(value) => Ok(value),
-                Val::Gpu(chain) => Err(Why::at(refusal::IMAGE_TABLE_EXTENT, chain.base)),
+                Val::Gpu(chain) => {
+                    if W::ENABLED {
+                        self.watch.unknown_payload(R::VsharpWord, i as u8, Some(chain.base));
+                    }
+                    Err(Why::at(refusal::IMAGE_TABLE_EXTENT, chain.base))
+                }
             });
             self.word_result(R::VsharpWord, i as u8, &result);
             if W::ENABLED && i == 3 {
@@ -566,12 +586,18 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                 super::fmtbuf::observe_vsharp_fields(result.as_ref().ok().copied(), self.watch);
             }
             match result {
-                Ok(value) => *word = value,
+                Ok(value) => {
+                    *word = value;
+                    if W::ENABLED { known[i] = Some(value); }
+                }
                 Err(why) if !W::ENABLED => return Err(why),
                 Err(why) => { first.get_or_insert(why); }
             }
         }
         if let Some(why) = first {
+            if W::ENABLED {
+                super::ranges::observe_scalar_span(known, self.watch);
+            }
             return Err(why);
         }
         let v = Vsharp::decode(&raw);
@@ -604,6 +630,9 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             self.watch.route(R::PointerDevice, device, "device_written_slot");
         }
         if device {
+            if W::ENABLED {
+                self.watch.record(R::PointerForm, 0, pointer_upper_outcome(None), None, None);
+            }
             Ok(Addr::Gpu(Chain { base: range.base, ops: vec![Op::Deref64(off)] }))
         } else {
             let raw = self.word_pair(at, true)?;
@@ -692,7 +721,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         if W::ENABLED && !matches!(p, Prov::User(_) | Prov::Const(_) | Prov::Unknown | Prov::Table(..)) {
             match &result {
                 Ok(Val::Known(word)) => self.watch.exact(R::ProvWord, true, Some(u64::from(*word))),
-                Ok(Val::Gpu(chain)) => self.watch.record(R::ProvWord, 0, Outcome::Unresolved("device_word_unobserved"), Some(chain.base), None),
+                Ok(Val::Gpu(chain)) => self.watch.unknown_payload(R::ProvWord, 0, Some(chain.base)),
                 Err(why) => self.watch.record(R::ProvAddress, 0, Outcome::Unresolved(why.verdict), why.addr, None),
             }
         }

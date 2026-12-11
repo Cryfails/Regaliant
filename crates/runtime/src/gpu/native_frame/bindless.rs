@@ -949,23 +949,56 @@ pub(super) fn what_if_texel_support(
 }
 
 pub(super) fn observe_texel_registration(
-    binding: Option<u32>, storage: bool, range: u64,
+    binding: Option<u32>, storage: bool, range: u64, back: u64, placed: Option<super::issue::seam::BufRef>,
     watch: impl super::issue::allwhy::what_if::wifrange::Watch,
 ) {
     use super::issue::allwhy::what_if::{Outcome, wifrange::RangeRule as R};
     let kind = if storage { ArrayKind::Storage } else { ArrayKind::Sampled };
+    let valid = |binding| is_texel_array(binding) && array_kind(binding) == Some(kind);
     if let Some(binding) = binding {
-        watch.exact(R::RegisterKind, is_texel_array(binding) && array_kind(binding) == Some(kind), Some(u64::from(binding)));
+        watch.exact(R::RegisterKind, valid(binding), Some(u64::from(binding)));
     } else {
-        watch.unknown(R::RegisterKind, "texel_store_binding_unproved");
+        for start in (0..tr::BINDLESS_BINDINGS).step_by(64) {
+            let count = (tr::BINDLESS_BINDINGS - start).min(64);
+            let pass_bits = (0..count).filter(|i| valid(start + i)).fold(0, |bits, i| bits | (1 << i));
+            watch.record(R::RegisterKind, (start / 64) as u8, Outcome::Finite {
+                encodings: count as u8, pass_bits,
+            }, Some(u64::from(start)), None);
+        }
+        watch.record(R::RegisterKind, u8::MAX, Outcome::UnsignedWindow {
+            lo: 1, hi: 0, max: u64::from(u32::MAX - tr::BINDLESS_BINDINGS),
+        }, Some(u64::from(tr::BINDLESS_BINDINGS)), Some(KIND_UNSUPPORTED));
     }
     if range == 0 {
         watch.record(R::RegisterAllocation, 0, Outcome::NotApplicable("empty_texel_range_uses_slot_zero"), None, None);
-    } else {
-        // The canonical registration can reuse a view or exhaust the slot
-        // allocator. Neither follows from the descriptor's encoded values.
-        watch.unknown(R::RegisterAllocation, "texel_view_and_slot_at_registration_unobserved");
+        return;
     }
+    let Some(placed) = placed else {
+        watch.unknown(R::RegisterAllocation, "texel_buffer_view_range_placement_unproved");
+        return;
+    };
+    // VUID-VkBufferViewCreateInfo-offset-00931: offset plus range "must be
+    // less than or equal to the size of buffer". The placed span already lies
+    // inside the buffer. A view may start earlier to meet texel alignment.
+    let fits = placed.offset.checked_sub(back).is_some_and(|offset| {
+        texel_registration_range_fits(offset, range)
+            && placed.offset.checked_add(placed.len).is_some_and(|end| offset + range <= end)
+    });
+    watch.assumed(R::RegisterAllocation, 0, fits, "texel_format_alignment_and_element_count_are_admissible",
+        Some(range), Some(super::fmtbuf::refusal::TEXEL_RANGE_OVER_LIMIT));
+    if fits && binding.is_none_or(valid) {
+        // Format and alignment have been evaluated by texel_view_with_watch.
+        // Actual driver allocation, cached reuse and slot allocation belong to
+        // the canonical registration. The preview touches none of that state.
+        watch.record(R::RegisterAllocation, 1, Outcome::Residual(
+            "texel_view_allocation_requires_vkCreateBufferView_and_slot_result",
+        ), None, None);
+    }
+}
+
+#[inline]
+fn texel_registration_range_fits(offset: u64, range: u64) -> bool {
+    range != 0 && range != vk::WHOLE_SIZE && offset.checked_add(range).is_some()
 }
 
 /// The process's table, made at the first call (Vulkan is up). Err: why it cannot be (`bindless_unavailable`).
@@ -1440,7 +1473,7 @@ impl Table {
         }
         // A zero-element view is represented by slot 0, and callers must
         // already supply a finite element-sized range (VUID range-00928).
-        if range == 0 || range == vk::WHOLE_SIZE || offset.checked_add(range).is_none() {
+        if !texel_registration_range_fits(offset, range) {
             return Err(super::fmtbuf::refusal::TEXEL_RANGE_OVER_LIMIT);
         }
         let frame = self.frame;

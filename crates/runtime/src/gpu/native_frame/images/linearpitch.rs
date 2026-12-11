@@ -118,6 +118,30 @@ pub(super) fn linear_pitch_fields(format: u16, width: u32, word4: u32) -> Result
     Ok(Some(pitch))
 }
 
+/// The first pitch guard's exact partition. Ordinary layout checks a pitch
+/// below width separately. The field's zero code picks natural pitch.
+pub(super) fn what_if_pitch(format: u16, width: Option<u32>, word4: Option<u32>) -> super::super::issue::allwhy::what_if::Outcome {
+    use super::super::issue::allwhy::what_if::Outcome as O;
+    const MAX_WIDTH: u32 = 1 << 14;
+    let Ok((elem_log2, block)) = detile::format_elem(format) else {
+        return O::NotApplicable("texture_format_has_no_linear_pitch");
+    };
+    let divisor = (ALIGN_BYTES >> elem_log2) * if block { BLOCK_TEXELS } else { 1 };
+    match (width, word4) {
+        (Some(width), Some(word4)) => O::Exact(linear_pitch_fields(format, width, word4).is_ok()),
+        (Some(width), None) => O::PrefixOrMultiple { max: MAX_WIDTH, prefix: (width - 1).max(1), divisor },
+        (None, Some(word4)) => {
+            let pitch = (word4 & (DEPTH_MASK | PITCH_MSB)) + 1;
+            let lo = if pitch == 1 || pitch % divisor == 0 { 0 } else { u64::from(pitch) };
+            O::UnsignedWindow { lo, hi: u64::from(MAX_WIDTH - 1), max: u64::from(MAX_WIDTH - 1) }
+        }
+        (None, None) => O::Relation {
+            domain: "pitch and width in 1..=16384, known element size and compressed block form",
+            passes_if: "pitch=1 or pitch<width or ((pitch in blocks or texels)*element_bytes)%256=0, with whole blocks required",
+        },
+    }
+}
+
 /// Whether this T# is a linear block-compressed 2D one that names a custom pitch (the census row `texture_linear_bc_pitch_texels`).
 pub(super) fn custom_bc_pitch(t: &Tsharp) -> bool {
     t.sw_mode == 0 && t.ty == 9 && t.raw[4] & (DEPTH_MASK | PITCH_MSB) != 0 && detile::format_elem(t.format).is_ok_and(|(_, block)| block)

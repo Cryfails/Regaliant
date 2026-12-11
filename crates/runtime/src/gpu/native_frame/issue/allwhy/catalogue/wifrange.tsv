@@ -84,7 +84,7 @@ compute.rs::read_table	table.read.chain_offset	Byte offset fits device resolver 
 compute.rs::read_table	table.read.word	Word read at the known current table row	T	Command/submission-local Arena, saved page versions and ordered writer book; allwhy6-plan, P/T/V
 compute.rs::read_table	table.read.row	All row words have known provenance	T	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
 compute.rs::read_table	table.read.row_dimension	Current row dimension is legal and agrees with the first usable row	V	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
-compute.rs::read_table	table.read.selected_slot	Shader-selected row requires actual USE evidence	T	AMD RDNA2 ISA Table 45; 32-byte T#; table grid derived from command shader; Vulkan descriptor offer
+compute.rs::read_table	table.read.selected_slot	Every encoded table index and null/nonzero bound slot class	V	rdna::translate::mem::table_entry; Vulkan Descriptor Set Binding and robustness2 nullDescriptor
 compute/survey.rs::binding_ranges_for_dispatch	binding.plan	Proven launch shader and register inputs allow the resource plan	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
 compute/survey.rs::survey_resources	binding.resource.slot	Stored slot for the resource plan index	P	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure
 compute/survey.rs::survey_resources	binding.resource.word	Resource word read at its original position	T	Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure

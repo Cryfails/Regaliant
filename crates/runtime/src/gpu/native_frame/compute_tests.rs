@@ -3379,7 +3379,7 @@ mod seam_consumer {
         }
         let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
         assert!(report.lines().any(|line| line.starts_with("check=table.read.word part=7 ") && line.ends_with("stage=compute row=1")), "{report}");
-        assert!(report.contains("coverage=table_word_needs_ordered_device_resolver"), "{report}");
+        assert!(report.contains("reason=dword_payload_after_ordered_read"), "{report}");
     }
 
     #[test]

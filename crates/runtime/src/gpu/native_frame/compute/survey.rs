@@ -95,10 +95,10 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             bindless::what_if_texel_support(format, feature).expect("device offer loaded")
         }, v, &mine, class, storage, v.stride, placed.range.len, offset, watch);
         match result {
-            Ok((fmtbuf::TexelBind::View { range, .. }, class, _)) => {
+            Ok((fmtbuf::TexelBind::View { range, .. }, class, info)) => {
                 let binding = slots.and_then(|slots| slots.res.iter().filter(|slot| slot.res as usize == index)
                     .map(|slot| slot.binding).find(|&binding| bindless::array_dim_class(binding).is_some_and(|(_, k)| k == class.code())));
-                bindless::observe_texel_registration(binding, storage, range, watch);
+                bindless::observe_texel_registration(binding, storage, range, info.back, placed.buf, watch);
             }
             Ok((fmtbuf::TexelBind::Raw { view_refusal, .. }, _, _)) => match addressed {
                 Some(addressed) => watch.record(R::TexelRoute, 1, RangeOutcome::Exact(addressed), None, Some(view_refusal)),
@@ -458,7 +458,11 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 match res.kind {
                     ResKind::Buffer => {
                         super::super::fmtbuf::observe_vsharp_fields(known[3], watch);
-                        if !res.scalar { super::super::fmtbuf::observe_vsharp_oob(known[2], known[3], watch); }
+                        if res.scalar {
+                            super::super::ranges::observe_scalar_span([known[0], known[1], known[2], known[3]], watch);
+                        } else {
+                            super::super::fmtbuf::observe_vsharp_oob(known[2], known[3], watch);
+                        }
                         if res.formatted { super::super::fmtbuf::observe_vsharp_format(known[3], watch); }
                     }
                     ResKind::Image => {
@@ -512,14 +516,26 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     let len = match super::super::ranges::require_bytes(size, res.kind) {
                         Ok(len) => len,
                         Err(name) => {
+                            if watch.enabled() && addressed != Some(true) {
+                                watch.under_proof("storage_descriptor_with_finite_length_and_placeable_range", || {
+                                    super::super::ranges::observe_unplaced_storage(self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
+                                });
+                            }
                             out.push(Reason::own(name));
                             continue;
                         }
                     };
                     let range = super::GuestRange { base, len };
                     if watch.enabled() && addressed.is_none() {
-                        super::super::ranges::observe_guest_range(Some(base), Some(len), watch);
-                        watch.unknown(R::ResourcePlace, "dispatch_storage_route_unproved");
+                        for (proof, storage) in [("store_uses_storage_buffer_descriptor", true), ("store_uses_buffer_device_address", false)] {
+                            watch.under_proof(proof, || {
+                                if let Ok(placed) = self.place_with(cx.io.arena, range, storage, watch) {
+                                    if res.kind == ResKind::Buffer && res.formatted {
+                                        self.observe_texel_binding(i, &Vsharp::decode(&w), placed, fmt, slots, Some(!storage), watch);
+                                    }
+                                }
+                            });
+                        }
                         continue;
                     }
                     match self.place_with(cx.io.arena, range, !addressed.unwrap_or(false), watch) {
@@ -655,30 +671,41 @@ fn observe_dispatch_sgpr<const OBSERVE: bool>(
     let base = match guest.chain_ptr(&load.ptr, user, code_base) {
         Ok(Addr::Known(base)) => {
             watch.exact(R::SgprSource, true, Some(base));
-            Some(base + u64::from(load.offset))
+            base.checked_add(u64::from(load.offset))
         }
         Ok(Addr::Gpu(chain)) => {
             watch.exact(R::SgprSource, true, Some(chain.base));
+            watch.route(R::SgprDevice, true, "sgpr_load_pointer_chain");
             None
         }
         Err(why) => {
-            watch.unknown(R::SgprSource, why.verdict);
+            watch.record(R::SgprSource, 0, RangeOutcome::Exact(false), why.addr, Some(why.verdict));
             None
         }
     };
     let len = 4 * u64::from(load.dwords);
-    let device = base.map(|base| guest.gpu_written(base, len));
-    if let Some(base) = base {
-        super::super::ranges::observe_guest_range(Some(base), Some(len), watch);
-    }
-    match device {
-        Some(on_device) => watch.route(R::SgprDevice, on_device, "sgpr_known_device_copy_span"),
-        None => watch.unknown(R::SgprDevice, "sgpr_load_address_unproved"),
-    }
+    super::super::ranges::observe_guest_range(base, Some(len), watch);
+    let Some(base) = base.filter(|base| base.checked_add(len).is_some()) else {
+        for word in 0..load.dwords {
+            watch.unknown_payload(R::SgprWord, word as u8, None);
+        }
+        return;
+    };
+    // The dispatch hands the whole load to the resolver on any device
+    // overlap. A neighboring CPU word may still be evaluated separately
+    // under an explicit same-version premise, never as the actual load.
+    let device_span = guest.gpu_written(base, len);
+    watch.route(R::SgprDevice, device_span, "sgpr_copy_entire_load_on_device");
     for word in 0..load.dwords {
-        match (base, device) {
-            (Some(base), Some(false)) => guest.word_result(R::SgprWord, word as u8, &guest.word(base + 4 * u64::from(word))),
-            (_, _) => watch.record(R::SgprWord, word as u8, RangeOutcome::Unresolved("sgpr_load_needs_ordered_source"), None, None),
+        let address = base + 4 * u64::from(word);
+        if !device_span {
+            guest.word_result(R::SgprWord, word as u8, &guest.word(address));
+        } else if guest.gpu_written(address, 4) {
+            watch.unknown_payload(R::SgprWord, word as u8, Some(address));
+        } else {
+            watch.under_proof("ordered_device_load_has_same_version_as_cpu_word", || {
+                guest.word_result(R::SgprWord, word as u8, &guest.word(address));
+            });
         }
     }
 }
@@ -693,6 +720,13 @@ fn observe_table_rows<const OBSERVE: bool>(
         Ok(source) => source,
         Err(why) => {
             watch.unknown(R::TableProof, why.verdict);
+            if watch.enabled() && super::table_can_be_empty(why.verdict) {
+                // These are the fallback's slots. A repaired extent has its
+                // own length/domain checks and cannot inherit this outcome.
+                watch.under_proof("run_all_uses_zero_proved_table_entries", || {
+                    super::super::issue::allwhy::what_if::wifrange::selection::index_domain(0, watch);
+                });
+            }
             evidence.reason(word_reason::<true>(&why, cx, Some(evidence)));
             evidence.unevaluated(format!("image_table:{index}:extent"));
             return;

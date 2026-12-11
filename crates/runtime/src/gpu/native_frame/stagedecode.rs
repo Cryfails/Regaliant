@@ -2700,7 +2700,11 @@ impl<C: Census> NativeStages<C> {
                     match res.kind {
                         ResKind::Buffer => {
                             super::fmtbuf::observe_vsharp_fields(known[3], watch);
-                            if !res.scalar { super::fmtbuf::observe_vsharp_oob(known[2], known[3], watch); }
+                            if res.scalar {
+                                super::ranges::observe_scalar_span([known[0], known[1], known[2], known[3]], watch);
+                            } else {
+                                super::fmtbuf::observe_vsharp_oob(known[2], known[3], watch);
+                            }
                             if planned.formats & (1 << i.min(63)) != 0 { super::fmtbuf::observe_vsharp_format(known[3], watch); }
                             if known[..4].iter().all(Option::is_some) {
                                 let v = Vsharp::decode(&w);
@@ -2873,8 +2877,8 @@ impl<C: Census> NativeStages<C> {
             let result = (|| -> Result<(), Refuse> {
                 let source = guest.chain_ptr(&load.ptr, user, addr);
                 if watch.enabled() && let Err(why) = &source {
-                    watch.unknown(R::SgprSource, why.verdict);
-                    watch.unknown(R::SgprAddress, "sgpr_load_pointer_unproved");
+                    watch.record(R::SgprSource, 0, RangeOutcome::Exact(false), why.addr, Some(why.verdict));
+                    super::ranges::observe_guest_range(None, Some(u64::from(load.offset) + 4 * u64::from(load.dwords)), watch);
                 }
                 let base = match source.map_err(refused)? {
                     Addr::Known(base) => {
@@ -2886,10 +2890,10 @@ impl<C: Census> NativeStages<C> {
                     // data words zero.
                     Addr::Gpu(chain) => {
                         watch.route(R::SgprDevice, true, "sgpr_load_pointer_chain");
-                        watch.unknown(R::SgprAddress, "sgpr_load_pointer_is_device_owned");
                         if watch.enabled() {
+                            super::ranges::observe_guest_range(None, Some(u64::from(load.offset) + 4 * u64::from(load.dwords)), watch);
                             for word in 0..load.dwords {
-                                watch.record(R::SgprWord, word as u8, RangeOutcome::Unresolved("sgpr_load_needs_device_resolver"), None, None);
+                                watch.unknown_payload(R::SgprWord, word as u8, None);
                             }
                         }
                         loads.push(Job::load(Src::Chain(chain), load.offset, out, load.dwords));
@@ -2927,10 +2931,10 @@ impl<C: Census> NativeStages<C> {
                             if watch.enabled() {
                                 watch.route(R::SgprDevice, true, "sgpr_known_device_copy_span");
                                 for word in ((start - base) / 4 + 1)..((at - base) / 4) {
-                                    watch.record(R::SgprWord, word as u8, RangeOutcome::Unresolved("sgpr_load_needs_device_resolver"), None, None);
+                                    watch.unknown_payload(R::SgprWord, word as u8, Some(base + 4 * word));
                                 }
                                 let hole = guest.arena.save_hole(range);
-                                watch.record(R::SgprContents, 0, RangeOutcome::Exact(hole.is_none()), Some(range.base), hole.map(not_proven_detail));
+                                watch.assumed(R::SgprContents, 0, hole.is_none(), "ordered_device_source_selected", Some(range.base), hole.map(not_proven_detail));
                                 if placement.is_err() || hole.is_some() { continue; }
                             }
                             placement.map_err(failed)?;

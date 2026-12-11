@@ -263,7 +263,7 @@ pub(in crate::gpu::native_frame) fn what_if_resolve(id: u16) -> Result<Option<Na
     }
 }
 
-pub(super) fn what_if_format_blocks() -> Option<[u64; 8]> {
+pub(in crate::gpu::native_frame) fn what_if_format_blocks() -> Option<[u64; 8]> {
     fn evaluate() -> [u64; 8] {
         std::array::from_fn(|block| {
             (0..64u16).filter(|&i| matches!(what_if_resolve(64 * block as u16 + i), Ok(Some(_))))

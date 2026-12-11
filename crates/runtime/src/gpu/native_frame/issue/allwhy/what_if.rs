@@ -9,6 +9,8 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 #[cfg(test)]
 mod tests;
 mod transfer;
+pub(crate) mod wiftrans;
+pub(crate) mod shader_probe;
 
 pub(crate) struct Off;
 pub(crate) struct On;
@@ -49,6 +51,7 @@ impl Policy for On {
     fn collecting(state: &mut Scope) -> &mut Scope { state }
     fn finish(mut state: Scope, frame: &Frame, totals: &mut Summary, text: &mut String) {
         state.canonical(frame);
+        state.finish_shader_probes();
         state.report(frame.frame, text, totals);
     }
     fn text(totals: &Summary, text: &mut String) {
@@ -90,6 +93,7 @@ pub(crate) enum Rule {
     FillZero,
     FillAlignment,
     CpRecord,
+    WifTrans(wiftrans::Check),
 }
 
 impl Rule {
@@ -127,6 +131,7 @@ impl Rule {
             Self::FillZero => ("cp.fill.zero", "-", "VUID-vkCmdFillBuffer-size-00026; issue.VkRecorder::cp_fill"),
             Self::FillAlignment => ("cp.fill.alignment", CP_UNALIGNED, "VUID-vkCmdFillBuffer-dstOffset-00025 and size-00028"),
             Self::CpRecord => ("cp.record", "-", "issue.World::cp_op actual recorder return"),
+            Self::WifTrans(check) => check.metadata(),
         }
     }
 }
@@ -144,6 +149,9 @@ pub(crate) enum Outcome {
     Finite { encodings: u8, pass_bits: u64 },
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
     MaskEqual { mask: u32, expected: u32 },
+    /// Two independently missing dwords compared by the real predicate.
+    WordEquality,
+    ProbeObserved,
     /// A boolean guard on independently missing u32 counts. Both outcomes are possible.
     ZeroDepends,
     NotApplicable(&'static str),
@@ -166,7 +174,7 @@ struct Check {
     outcome: Outcome,
     value: Option<u64>,
     reason: Option<&'static str>,
-    guard: Option<&'static str>,
+    guards: Vec<&'static str>,
     blockers: Vec<Blocker>,
 }
 
@@ -194,7 +202,7 @@ pub(crate) struct Indirect {
 pub(crate) struct Scope {
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
-    tails: BTreeSet<(At, &'static str)>,
+    tails: BTreeSet<(At, Option<u128>, &'static str)>,
     canonical: BTreeMap<At, (Option<Verdict>, Option<String>)>,
     residual: BTreeMap<At, BTreeSet<String>>,
     events: BTreeSet<String>,
@@ -204,6 +212,9 @@ pub(crate) struct Scope {
     transfer_budget: transfer::Budget,
     snapshots: Vec<Snapshot>,
     early_indirect: BTreeMap<At, (GuestRange, Indirect)>,
+    pub(crate) shader_checks: wiftrans::ShaderChecks,
+    pub(crate) shader_probes: shader_probe::Queue,
+    private_shader_cost: shader_probe::Cost,
 }
 
 struct Snapshot {
@@ -214,6 +225,18 @@ struct Snapshot {
 }
 
 impl Scope {
+    #[cfg(test)]
+    pub(crate) fn shader_test_rows(&self, at: At, rule: wiftrans::Check) -> impl Iterator<Item = (u8, Outcome, bool)> + '_ {
+        self.checks.get(&at).into_iter().flatten().filter_map(move |row| {
+            (row.rule == Rule::WifTrans(rule)).then_some((row.part, row.outcome, !row.guards.is_empty()))
+        })
+    }
+
+    fn finish_shader_probes(&mut self) {
+        let queue = std::mem::take(&mut self.shader_probes);
+        self.private_shader_cost = queue.finish(self.fenced, self);
+    }
+
     pub(crate) fn packet(&mut self, at: At, opcode: u32, header: u32, words: u64, predicated: bool) {
         let previous = self.packets.insert(at, Packet { opcode, header, words, predicated, end: None });
         debug_assert!(previous.is_none());
@@ -229,8 +252,8 @@ impl Scope {
         }
     }
 
-    pub(crate) fn tail(&mut self, at: At, cause: &'static str) {
-        self.tails.insert((at, cause));
+    pub(crate) fn tail(&mut self, at: At, end: Option<u128>, cause: &'static str) {
+        self.tails.insert((at, end, cause));
     }
 
     pub(crate) fn fence(&mut self) {
@@ -249,7 +272,7 @@ impl Scope {
                 if let Outcome::Exact(pass) = indirect_group_outcome(Some(word), snap.facts.threads, snap.facts.local[axis], snap.facts.max_groups[axis]) {
                     checks.push(Check {
                         rule: Rule::IndirectGroups, part: axis as u8, outcome: Outcome::Tainted { pass },
-                        value: Some(u64::from(word)), reason: None, guard: None,
+                        value: Some(u64::from(word)), reason: None, guards: Vec::new(),
                         blockers: vec![Blocker {
                             source: "observed_versioned_buffer", writer: None, base: snap.range.base + 4 * axis as u64,
                             len: 4, epoch: snap.facts.epoch,
@@ -299,7 +322,7 @@ impl Scope {
     }
 
     pub(crate) fn named(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
-        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason, guard: None, blockers: Vec::new() });
+        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason, guards: Vec::new(), blockers: Vec::new() });
     }
 
     pub(crate) fn guarded(&mut self, at: At, guard: &'static str, visit: impl FnOnce(&mut Scope)) {
@@ -307,7 +330,7 @@ impl Scope {
         visit(self);
         if let Some(checks) = self.checks.get_mut(&at) {
             for check in &mut checks[start..] {
-                check.guard = Some(guard);
+                check.guards.push(guard);
             }
         }
     }
@@ -352,12 +375,12 @@ impl Scope {
         });
         let writer = unrun.map_or(Outcome::Unresolved("packet_refused_before_argument_read"), |book| Outcome::Exact(!book.covers(range)));
         let checks = self.checks.entry(at).or_default();
-        checks.push(Check { rule: Rule::ArgumentWriter, part: 0, outcome: writer, value: None, reason: None, guard: None, blockers: writer_blockers.clone() });
+        checks.push(Check { rule: Rule::ArgumentWriter, part: 0, outcome: writer, value: None, reason: None, guards: Vec::new(), blockers: writer_blockers.clone() });
         for (axis, start) in facts.start.into_iter().enumerate() {
             checks.push(Check {
                 rule: Rule::DispatchStart, part: axis as u8,
                 outcome: start.map_or(Outcome::Interval { pass_through: 0 }, |n| Outcome::Exact(n == 0)),
-                value: start.map(u64::from), reason: None, guard: None, blockers: Vec::new(),
+                value: start.map(u64::from), reason: None, guards: Vec::new(), blockers: Vec::new(),
             });
         }
         // The argument job checks every dimension even when a different dimension is zero.
@@ -369,7 +392,7 @@ impl Scope {
         } else {
             Outcome::ZeroDepends
         };
-        checks.push(Check { rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: None, blockers: Vec::new() });
+        checks.push(Check { rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guards: Vec::new(), blockers: Vec::new() });
         for axis in 0..3 {
             let value = facts.values[axis];
             let span = GuestRange { base: range.base + axis as u64 * 4, len: 4 };
@@ -396,7 +419,7 @@ impl Scope {
                     _ => outcome,
                 }
             };
-            checks.push(Check { rule: Rule::IndirectGroups, part: axis as u8, outcome, value: value.map(u64::from), reason: None, guard: None, blockers: sources });
+            checks.push(Check { rule: Rule::IndirectGroups, part: axis as u8, outcome, value: value.map(u64::from), reason: None, guards: Vec::new(), blockers: sources });
         }
     }
 
@@ -435,6 +458,7 @@ impl Scope {
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();
         let mut used = BTreeSet::new();
+        let mut shader_visits = BTreeSet::new();
         let mut classified = 0;
         let mut unresolved = 0;
         let mut open = self.tails.len() + self.events.len();
@@ -457,7 +481,10 @@ impl Scope {
                 let occurrence = occurrences.entry((check.rule, check.part)).or_insert(0usize);
                 let (id, default_reason, _) = check.rule.metadata();
                 let reason = check.reason.unwrap_or(default_reason);
-                if reason != "-" && let Some(category) = category(check.outcome, check.guard.is_some()) {
+                if let Rule::WifTrans(_) = check.rule {
+                    shader_visits.insert((id, reason));
+                }
+                if reason != "-" && let Some(category) = category(check.outcome, !check.guards.is_empty()) {
                     *per_reason.entry(reason).or_default().entry(*at).or_default() |= category;
                 }
                 if matches!(check.outcome, Outcome::Unresolved(_)) { unresolved += 1; } else { classified += 1; }
@@ -467,7 +494,7 @@ impl Scope {
                 if let Some(value) = check.value {
                     let _ = write!(text, " operand={value}");
                 }
-                if let Some(guard) = check.guard {
+                for guard in check.guards.iter().rev() {
                     let _ = write!(text, " applicability={guard}");
                 }
                 if !check.blockers.is_empty() {
@@ -511,9 +538,17 @@ impl Scope {
             }
             text.push_str("]\n");
         }
-        for (at, cause) in self.tails {
-            let _ = writeln!(text, "stream_tail={} address={:#x} outcome=UNRESOLVED cause={cause}", Command(at), at.packet);
+        for (at, end, cause) in self.tails {
+            if let Some(end) = end {
+                let _ = writeln!(text, "stream_tail={} bytes=[{:#x},{end:#x}) outcome=UNRESOLVED cause={cause}", Command(at), at.packet);
+            } else {
+                let _ = writeln!(text, "stream_tail={} bytes=[{:#x},unknown) outcome=UNRESOLVED cause={cause}", Command(at), at.packet);
+            }
+            unresolved += 1;
+            open += 1;
         }
+        self.shader_checks.report(text);
+        wiftrans::coverage(&shader_visits, text);
         for cause in self.events {
             let _ = writeln!(text, "frame_event={cause:?} coverage=unattributed");
         }
@@ -528,12 +563,16 @@ impl Scope {
         let allocation = self.transfer.as_ref().map_or(0, |b| b.allocation);
         let _ = writeln!(text, "snapshot_cost copies={} payload_bytes={transfer_bytes} recordings={transfer_batches} allocation_bytes={allocation} additional_submits=0",
             self.transfer_budget.recorded_count());
+        let cost = self.private_shader_cost;
+        let _ = writeln!(text, "shader_probe_cost jobs={} submits={} invocations={} bytes={} elapsed_us={}",
+            cost.jobs, cost.submits, cost.jobs, cost.bytes, cost.elapsed_us);
         totals.frames += 1;
         totals.classified += classified;
         totals.unresolved += unresolved;
         totals.open += open;
         totals.snapshot_bytes += transfer_bytes;
         totals.snapshot_recordings += transfer_batches;
+        totals.scratch_dispatches += cost.jobs;
     }
 }
 
@@ -598,6 +637,10 @@ fn template_for(result: Outcome, reason: &str) -> String {
         }
         Outcome::MaskEqual { mask, expected } =>
             format!("mode=OVER-VALUES outcome=DEPENDS domain=u32 pass=(word&{mask:#x})=={expected:#x} fail=(word&{mask:#x})!={expected:#x} coverage=exact_partition reason={reason}"),
+        Outcome::WordEquality =>
+            format!("mode=OVER-VALUES outcome=DEPENDS domain=u32xu32 pass=left==right fail=left!=right coverage=exact_partition reason={reason}"),
+        Outcome::ProbeObserved =>
+            "mode=OVER-VALUES outcome=PASSES-FOR-ALL domain=groups:{(1,1,1)} coverage=sampled residual=other_feasible_groups".to_owned(),
         Outcome::ZeroDepends =>
             "mode=OVER-VALUES outcome=DEPENDS guard=any_count_zero pass=any_missing_word_zero fail=all_missing_words_nonzero coverage=encoded_domain".to_owned(),
         Outcome::NotApplicable(selector) => format!("mode=EXACT outcome=N/A selector={selector}"),
@@ -619,8 +662,9 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
             Some(if known_value > pass_through && conditional { 2 } else if known_value > pass_through { 1 } else { 4 }),
         Outcome::Finite { encodings, pass_bits } if pass_bits == 0 || pass_bits != bit_set(encodings) =>
             Some(if pass_bits == 0 { if conditional { 2 } else { 1 } } else { 4 }),
-        Outcome::MaskEqual { .. } => Some(4),
+        Outcome::MaskEqual { .. } | Outcome::WordEquality => Some(4),
         Outcome::Tainted { pass: false } => Some(8),
+        Outcome::ProbeObserved => Some(8),
         Outcome::Unresolved(_) => Some(8),
         _ => None,
     }
@@ -673,13 +717,14 @@ pub(crate) struct Summary {
     open: usize,
     snapshot_bytes: usize,
     snapshot_recordings: usize,
+    scratch_dispatches: usize,
     reasons: BTreeMap<String, CategoryCounts>,
 }
 
 impl Summary {
     fn text(&self, text: &mut String) {
-        let _ = writeln!(text, "# WHATIF v1 scope={} frames={} classified={} unresolved={} open_subtrees={} scratch_dispatches=0 snapshot_bytes={} snapshot_recordings={}",
-            if self.frames == 0 { "empty" } else { "frames_visited" }, self.frames, self.classified, self.unresolved, self.open, self.snapshot_bytes, self.snapshot_recordings);
+        let _ = writeln!(text, "# WHATIF v1 scope={} frames={} classified={} unresolved={} open_subtrees={} scratch_dispatches={} snapshot_bytes={} snapshot_recordings={}",
+            if self.frames == 0 { "empty" } else { "frames_visited" }, self.frames, self.classified, self.unresolved, self.open, self.scratch_dispatches, self.snapshot_bytes, self.snapshot_recordings);
         for (reason, counts) in &self.reasons {
             counts.text(text, reason);
         }

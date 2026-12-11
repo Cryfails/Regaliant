@@ -693,6 +693,17 @@ pub fn native_end_word(word: u32) -> bool {
 
 fn decode_program_with_end(code: &[u32], native: bool) -> Result<Vec<Inst>, DecodeError> {
     let mut out = Vec::new();
+    walk_program(code, native, |inst| out.push(inst))?;
+    Ok(out)
+}
+
+/// Visit the established instruction boundaries of the readable native prefix.
+/// Stop at the same end, or first undecodable word, as the full decoder.
+pub fn visit_native_program(code: &[u32], visit: impl FnMut(Inst)) -> Result<(), DecodeError> {
+    walk_program(code, true, visit)
+}
+
+fn walk_program(code: &[u32], native: bool, mut visit: impl FnMut(Inst)) -> Result<(), DecodeError> {
     let mut i = 0usize;
     let mut max_target = 0usize;
     while i < code.len() {
@@ -707,16 +718,16 @@ fn decode_program_with_end(code: &[u32], native: bool) -> Result<Vec<Inst>, Deco
                     }
                 }
                 let end = if native { inst.is_endpgm() } else { n == "s_endpgm" };
-                out.push(inst);
+                visit(inst);
                 if end && i > max_target {
                     break;
                 }
                 continue;
             }
         }
-        out.push(inst);
+        visit(inst);
     }
-    Ok(out)
+    Ok(())
 }
 
 pub fn operand_name(o: u16) -> String {

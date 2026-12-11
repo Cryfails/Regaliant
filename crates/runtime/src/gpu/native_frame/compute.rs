@@ -582,23 +582,23 @@ fn what_if_launch_regs(d: &DispatchPacket, regs: &Regs) -> ([Option<u32>; 3], [O
 pub(super) fn what_if_arguments(
     at: At, d: &DispatchPacket, regs: &Regs, io: &super::issue::seam::Io<'_>, images: &dyn ImageStore,
     unrun: &Unrun, max: Option<[u32; 3]>, shadow: &mut allwhy::what_if::Scope,
-) {
+) -> Option<allwhy::what_if::Indirect> {
     use allwhy::what_if::{Indirect, Outcome, Rule};
-    let Some(range) = d.indirect else { return; };
+    let range = d.indirect?;
     if d.predicated || shader_en_clear_noop(d.initiator) {
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::NotApplicable("dispatch_suppressed"), None);
-        return;
+        return None;
     }
     let arena = io.arena;
     let placed = arena.locate(range);
     shadow.result(at, Rule::ArgumentPlacement, 0, placed.map(|_| ()));
     let Some(max_groups) = max else {
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("device_group_limits_unavailable"), None);
-        return;
+        return None;
     };
     if range.len != 12 || range.base.checked_add(range.len).is_none() {
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("indirect_argument_extent_invalid"), None);
-        return;
+        return None;
     }
     let (start, local) = what_if_launch_regs(d, regs);
     let image_sync_owed = images.guest_sync_owed(arena, range);
@@ -636,6 +636,7 @@ pub(super) fn what_if_arguments(
         });
         shadow.snapshot(at, range, facts, source, &*io.rec);
     }
+    Some(facts)
 }
 
 fn observe_local(regs: &Regs, initiator: u32, evidence: &mut allwhy::Evidence) -> Option<[u32; 3]> {

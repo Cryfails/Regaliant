@@ -932,6 +932,7 @@ pub trait Stages {
 
     fn observe_registers(&self, _regs: &Regs, _evidence: &mut allwhy::Evidence) {}
     fn observe_unprepared(&self, _regs: &Regs, _mem: &StageMem<'_>, _unrun: Option<super::issue::seam::BookRef<'_>>, _evidence: &mut allwhy::Evidence) {}
+    fn what_if_stages(&self, _at: At, _regs: &Regs, _mem: &StageMem<'_>, _unrun: Option<super::issue::seam::BookRef<'_>>, _scope: &mut allwhy::what_if::Scope) {}
 
     /// The draw's two stages from its registers; `mem` is what the lane reads guest words and the frame's surfaces from.
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str>;
@@ -6529,6 +6530,32 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
 }
 
 impl<C: allwhy::Census, P: PicturePolicy> DrawConsumer for DrawLane<C, P> {
+    fn what_if_stages(&self, at: At, c: &CommandCtx<'_>, cx: &Ctx<'_>, scope: &mut allwhy::what_if::Scope) {
+        use allwhy::what_if::{Outcome, wiftrans::{Check, record}};
+        let mode = c.regs.proven_addr(targets::CB_COLOR_CONTROL).then(|| targets::cb_mode(c.regs));
+        if mode == Some(targets::CB_MODE_RESOLVE) {
+            record(scope, at, Check::Route, 0, Outcome::NotApplicable("fixed_color_resolve"), mode.map(u64::from), "-");
+            return;
+        }
+        let route = mode.map_or(Outcome::Finite { encodings: 8, pass_bits: !(1 << targets::CB_MODE_RESOLVE) & 0xff },
+            |_| Outcome::Selector { taken: true, route: "geometry" });
+        record(scope, at, Check::Route, 0, route, mode.map(u64::from), "-");
+        let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
+        let visit = |scope: &mut allwhy::what_if::Scope| self.stages.what_if_stages(at, c.regs, &mem, cx.unrun.book(), scope);
+        let visit_route = |scope: &mut allwhy::what_if::Scope| {
+            if mode.is_none() {
+                scope.guarded(at, "CB_COLOR_CONTROL.MODE!=RESOLVE", visit);
+            } else {
+                visit(scope);
+            }
+        };
+        if c.predicated {
+            scope.guarded(at, "draw_predicate_passes", visit_route);
+        } else {
+            visit_route(scope);
+        }
+    }
+
     fn take_table_census(&mut self) -> Option<super::compute::TableExtentCounts> { self.stages.take_table_census() }
 
     fn take_census_rows(&mut self) -> allwhy::CensusRows {

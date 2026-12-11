@@ -2376,6 +2376,7 @@ pub trait DrawConsumer {
     fn take_table_census(&mut self) -> Option<super::super::compute::TableExtentCounts> { None }
     fn take_census_rows(&mut self) -> super::allwhy::CensusRows { Default::default() }
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict;
+    fn what_if_stages(&self, _at: At, _c: &CommandCtx<'_>, _cx: &Ctx<'_>, _scope: &mut super::allwhy::what_if::Scope) {}
     fn draw_observed(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.draw(at, c, cx)
     }

@@ -915,10 +915,20 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
         }
     }
 
-    fn what_if_tail(&mut self, at: At, reason: &'static str) {
+    fn what_if_tail(&mut self, at: At, end: Option<u128>, reason: &'static str) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let mut w = self.sh.world();
-            D::what_if(&mut w.allwhy).tail(at, reason);
+            D::what_if(&mut w.allwhy).tail(at, end, reason);
+        }
+    }
+
+    fn what_if_reader(
+        &mut self, at: At, check: super::allwhy::what_if::wiftrans::Check,
+        outcome: super::allwhy::what_if::Outcome, operand: Option<u64>, reason: &'static str,
+    ) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let mut w = self.sh.world();
+            super::allwhy::what_if::wiftrans::record(D::what_if(&mut w.allwhy), at, check, 0, outcome, operand, reason);
         }
     }
 
@@ -952,7 +962,12 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
             if <D::WhatIf as WhatIfPolicy>::ENABLED {
                 super::super::draw::what_if_packet(at, c, D::what_if(&mut w.allwhy));
             }
-            let verdict = w.with_ctx(|cx, draw, _| draw.draw_observed(&at, c, cx, &mut evidence));
+            let verdict = w.with_ctx_and_diagnostics(|cx, draw, _, collected| {
+                if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                    draw.what_if_stages(at, c, cx, D::what_if(collected));
+                }
+                draw.draw_observed(&at, c, cx, &mut evidence)
+            });
             let w = &mut *w;
             let holes = &w.holes.0[start..];
             let first = super::allwhy::first_hole(holes, at, verdict);
@@ -1057,10 +1072,11 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
         let v = w.with_ctx_and_diagnostics(|cx, draw, dispatch, collected| {
             draw.close(cx);
             if <D::WhatIf as WhatIfPolicy>::ENABLED {
-                super::super::compute::what_if_arguments(
+                let arguments = super::super::compute::what_if_arguments(
                     *at, d, regs, &cx.io, &*cx.images, cx.unrun.what_if_replay_book(),
                     dispatch.what_if_group_limits(), D::what_if(collected),
                 );
+                super::allwhy::what_if::shader_probe::dispatch(D::what_if(collected), *at, d, arguments, program, regs, cx, &*self.sh.registry);
             }
             if D::ENABLED {
                 // A hole from closing the previous draw belongs to that draw.

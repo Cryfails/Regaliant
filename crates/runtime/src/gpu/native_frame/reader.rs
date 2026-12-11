@@ -20,6 +20,7 @@ use super::{Counts, FlipSink, NO_DETAIL, Skips, name};
 use super::images::NoDiag;
 use super::issue::allwhy::ReplayDiagnostics;
 use super::issue::allwhy::what_if::Policy as WhatIfPolicy;
+use super::issue::allwhy::what_if::{Outcome as WhatIfOutcome, wiftrans::Check as TranslationCheck};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -221,7 +222,8 @@ pub trait CommandHook: Send {
     fn command(&mut self, c: &CommandCtx);
     fn what_if_packet(&mut self, _at: At, _opcode: u32, _header: u32, _words: u64, _predicated: bool) {}
     fn what_if_packet_end(&mut self, _at: At, _flow: Flow, _private_opcode: Option<u32>) {}
-    fn what_if_tail(&mut self, _at: At, _name: &'static str) {}
+    fn what_if_tail(&mut self, _at: At, _end: Option<u128>, _name: &'static str) {}
+    fn what_if_reader(&mut self, _at: At, _check: TranslationCheck, _outcome: WhatIfOutcome, _operand: Option<u64>, _reason: &'static str) {}
     fn replay_dispatch_packet(&mut self, _at: At, _opcode: u32, _regs: &Regs, _packet: &Result<DispatchPacket, &'static str>) {}
     fn replay_reader_finding(&mut self, _packet: Option<(At, u32, bool)>, _name: &'static str, _detail: u32) {}
     fn replay_reader_draw(&mut self, _at: At, _opcode: u32, _reason: Option<(&'static str, u32)>) {}
@@ -470,6 +472,11 @@ impl<D: ReplayDiagnostics> Reader<D> {
     /// One title submission: its command buffers, in order.
     pub fn run_submission(&mut self, bufs: &[(u64, u32)]) {
         if let Some(n) = self.spine_error {
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                for &(start, size) in bufs {
+                    self.what_if_suffix(start, 4 * u64::from(size), n);
+                }
+            }
             self.stop(n, 0);
             return;
         }
@@ -534,8 +541,17 @@ impl<D: ReplayDiagnostics> Reader<D> {
 
     pub(super) fn stop(&mut self, why: &'static str, at: u64) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
-            self.what_if_tail(at, why);
+            self.what_if_tail(at, None, why);
         }
+        self.note_stop(why, at);
+    }
+
+    fn stop_range(&mut self, why: &'static str, log_at: u64, start: u64, len: u64) {
+        self.what_if_suffix(start, len, why);
+        self.note_stop(why, log_at);
+    }
+
+    fn note_stop(&mut self, why: &'static str, at: u64) {
         if !self.stops.contains(&why) {
             self.stops.push(why);
         }
@@ -544,9 +560,21 @@ impl<D: ReplayDiagnostics> Reader<D> {
         self.sub_stopped = true;
     }
 
-    fn what_if_tail(&mut self, packet: u64, cause: &'static str) {
+    fn what_if_suffix(&mut self, start: u64, len: u64, cause: &'static str) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && len != 0 {
+            self.what_if_tail(start, Some(u128::from(start) + u128::from(len)), cause);
+        }
+    }
+
+    fn what_if_tail(&mut self, packet: u64, end: Option<u128>, cause: &'static str) {
         if let Some(hook) = &mut self.hook {
-            hook.what_if_tail(At { queue: self.queue, submit: self.counts.submits, packet, seq: self.counts.packets }, cause);
+            hook.what_if_tail(At { queue: self.queue, submit: self.counts.submits, packet, seq: self.counts.packets }, end, cause);
+        }
+    }
+
+    fn what_if_reader(&mut self, packet: u64, check: TranslationCheck, outcome: WhatIfOutcome, operand: Option<u64>, reason: &'static str) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some(hook) = &mut self.hook {
+            hook.what_if_reader(At { queue: self.queue, submit: self.counts.submits, packet, seq: self.counts.packets }, check, outcome, operand, reason);
         }
     }
 
@@ -556,7 +584,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
             return;
         }
         if self.depth > MAX_DEPTH {
-            self.stop(name::STOP_INDIRECT_DEPTH, at);
+            self.stop_range(name::STOP_INDIRECT_DEPTH, at, base, 4 * u64::from(size));
             return;
         }
         self.walk(base, size, 1);
@@ -568,7 +596,8 @@ impl<D: ReplayDiagnostics> Reader<D> {
             return;
         }
         if !self.host.mapped(addr, 4 * size as u64) {
-            self.stop(if kind == 0 { name::STOP_BUFFER_UNREADABLE } else { name::STOP_INDIRECT_UNREADABLE }, addr);
+            let why = if kind == 0 { name::STOP_BUFFER_UNREADABLE } else { name::STOP_INDIRECT_UNREADABLE };
+            self.stop_range(why, addr, addr, 4 * u64::from(size));
             return;
         }
         self.depth += 1;
@@ -577,6 +606,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
         let mut cur = addr;
         let mut end = addr + 4 * size as u64;
         if Fetched::copies(&*host, addr, size, tracing) && !self.before_cpu_read(addr, 4 * size as u64) {
+            self.what_if_suffix(addr, end - addr, "stream_prefetch_unavailable");
             self.depth -= 1;
             return;
         }
@@ -590,21 +620,25 @@ impl<D: ReplayDiagnostics> Reader<D> {
         let spine = self.spine.clone();
         loop {
             if cur >= end || self.abandon || host.shutting_down() {
+                if <D::WhatIf as WhatIfPolicy>::ENABLED && cur < end {
+                    self.what_if_suffix(cur, end - cur, "stream_walk_abandoned");
+                }
                 break;
             }
             // Lane S: at every packet boundary, serve another queue's request to submit what this queue holds.
             if let Some((s, slot)) = &spine {
                 if let Err(Stop(n)) = s.poll_request(*slot) {
-                    self.stop(n, cur);
+                    self.stop_range(n, cur, cur, end - cur);
                     break;
                 }
             }
             if !host.valid(cur, 4) {
-                self.stop(name::STOP_POINTER_OUTSIDE_MEMORY, cur);
+                self.stop_range(name::STOP_POINTER_OUTSIDE_MEMORY, cur, cur, end - cur);
                 break;
             }
             let fetched_end = f.base + 4 * f.words.len() as u64;
             if (cur < f.base || cur >= fetched_end) && !self.before_cpu_read(cur, 4) {
+                self.what_if_suffix(cur, end - cur, "stream_header_unavailable");
                 break;
             }
             let h = f.rd(&*host, cur);
@@ -612,6 +646,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 3 => {}
                 // A type-2 filler: one dword.
                 2 => {
+                    self.what_if_reader(cur, TranslationCheck::ReaderNoop, WhatIfOutcome::NotApplicable("type2_filler"), Some(u64::from(h)), "-");
                     cur += 4;
                     continue;
                 }
@@ -622,12 +657,15 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     if D::ENABLED {
                         self.replay_unindexed_finding(name::TYPE0_PACKET, NO_DETAIL);
                     }
+                    if <D::WhatIf as WhatIfPolicy>::ENABLED && 4 * (n + 1) > end - cur {
+                        self.what_if_suffix(cur, end - cur, name::TYPE0_PACKET);
+                    }
                     cur += 4 * (n + 1);
                     continue;
                 }
                 // Type 1 has no known length: the stream cannot be followed.
                 _ => {
-                    self.stop(name::STOP_BAD_HEADER, cur);
+                    self.stop_range(name::STOP_BAD_HEADER, cur, cur, end - cur);
                     break;
                 }
             }
@@ -635,6 +673,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
             let opcode = (h >> 8) & 0xFF;
             if count == 0x3FFF {
                 // A header-only NOP.
+                self.what_if_reader(cur, TranslationCheck::ReaderNoop, WhatIfOutcome::NotApplicable("header_only_nop"), Some(u64::from(h)), "-");
                 cur += 4;
                 continue;
             }
@@ -649,16 +688,14 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     if D::ENABLED {
                         self.replay_unindexed_finding(name::PACKET_PAST_RANGE_END, opcode);
                     }
-                    if <D::WhatIf as WhatIfPolicy>::ENABLED {
-                        self.what_if_tail(cur, name::PACKET_PAST_RANGE_END);
-                    }
+                    self.what_if_suffix(cur, end - cur, name::PACKET_PAST_RANGE_END);
                 } else {
-                    self.stop(name::STOP_PACKET_OVERRUN, cur);
+                    self.stop_range(name::STOP_PACKET_OVERRUN, cur, cur, end - cur);
                 }
                 break;
             }
             if !host.valid(cur, 4 * (n + 1)) {
-                self.stop(name::STOP_PACKET_OVERRUN, cur);
+                self.stop_range(name::STOP_PACKET_OVERRUN, cur, cur, end - cur);
                 break;
             }
             self.counts.packets += 1;
@@ -668,6 +705,9 @@ impl<D: ReplayDiagnostics> Reader<D> {
             // (every handler takes its arguments before it waits, so no copy is needed).
             let read_from = (cur + 4).max(fetched_end);
             if read_from < next && !self.before_cpu_read(read_from, next - read_from) {
+                if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                    self.what_if_suffix(cur, end - cur, "stream_payload_unavailable");
+                }
                 break;
             }
             let view = if f.words.is_empty() { host.view(cur + 4, n) } else { None };
@@ -694,7 +734,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 Flow::Skip(d) => cur = next + 4 * d as u64,
                 Flow::Chain(a, s) => {
                     if !host.mapped(a, 4 * s as u64) {
-                        self.stop(name::STOP_INDIRECT_UNREADABLE, a);
+                        self.stop_range(name::STOP_INDIRECT_UNREADABLE, a, a, 4 * u64::from(s));
                         break;
                     }
                     if let Some(r) = rec.take() {
@@ -704,13 +744,17 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     end = a + 4 * s as u64;
                     extent = end;
                     if Fetched::copies(&*host, a, s, tracing) && !self.before_cpu_read(a, 4 * s as u64) {
+                        self.what_if_suffix(a, 4 * u64::from(s), "stream_chain_prefetch_unavailable");
                         break;
                     }
                     f = Fetched::new(&*host, a, s, tracing);
                     rec = tracing.then(|| f.clone());
                     rec_kind = 1;
                 }
-                Flow::Stop => break,
+                Flow::Stop => {
+                    self.what_if_suffix(next, end - next, "stream_stopped_at_packet");
+                    break;
+                }
             }
         }
         if let Some(r) = rec.take() {
@@ -1019,6 +1063,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 let skip = p(3) & 0x3FFF;
                 if !self.host.mapped(a, 4) {
                     self.note_skip(name::COND_EXEC_UNREADABLE);
+                    self.what_if_reader(at, TranslationCheck::ReaderControl, WhatIfOutcome::Unresolved("cond_exec_word_unreadable"), Some(a), name::COND_EXEC_UNREADABLE);
                 } else {
                     if !self.before_cpu_read(a, 4) {
                         return Flow::Stop;
@@ -1037,10 +1082,12 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 // space and pre_resume a buffer resumed after a preemption: neither is carried out, the buffer is named and not followed.
                 if (c >> 24) & 0xF != 0 {
                     self.note_skip_detail(name::INDIRECT_BUFFER_FIELD_UNMODELLED, 1);
+                    self.what_if_suffix(a, 4 * u64::from(size), "indirect_buffer_vmid_unmodelled");
                     return Flow::Next;
                 }
                 if c & (1 << 30) != 0 {
                     self.note_skip_detail(name::INDIRECT_BUFFER_FIELD_UNMODELLED, 2);
+                    self.what_if_suffix(a, 4 * u64::from(size), "indirect_buffer_pre_resume_unmodelled");
                     return Flow::Next;
                 }
                 if c & (1 << 20) != 0 {
@@ -1234,6 +1281,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
     }
 
     fn replay_reader_skip(&mut self, packet: u64, opcode: u32, reason: Option<(&'static str, u32)>) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let outcome = if reason.is_some() { WhatIfOutcome::Exact(false) } else { WhatIfOutcome::NotApplicable("reader_only_draw") };
+            self.what_if_reader(packet, TranslationCheck::ReaderSkip, outcome, Some(u64::from(opcode)), reason.map_or("-", |(name, _)| name));
+        }
         if let Some(hook) = self.hook.as_mut() {
             let at = At { queue: self.queue, submit: self.counts.submits, packet, seq: self.counts.packets };
             hook.replay_reader_draw(at, opcode, reason);
@@ -1324,6 +1375,18 @@ impl<D: ReplayDiagnostics> Reader<D> {
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
     fn load_packet(&mut self, space: Space, payload: u64, p: &dyn Fn(u64) -> u32) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let at = self.cur_packet;
+            self.what_if_reader(at, TranslationCheck::ReaderLoadLayout, WhatIfOutcome::Exact(payload == 3), Some(payload), name::LOAD_PACKET_LAYOUT_UNMODELLED);
+            if payload == 3 {
+                let index = p(0) & 3;
+                self.what_if_reader(at, TranslationCheck::ReaderLoadIndex, WhatIfOutcome::Exact(index == 0), Some(u64::from(index)), name::LOAD_PACKET_INDEX_UNMODELLED);
+                if index == 0 {
+                    let pairs = p(2);
+                    self.what_if_reader(at, TranslationCheck::ReaderLoadCount, WhatIfOutcome::Selector { taken: pairs == 0, route: "empty_register_load" }, Some(u64::from(pairs)), "-");
+                }
+            }
+        }
         if payload != 3 {
             self.note_skip_detail(name::LOAD_PACKET_LAYOUT_UNMODELLED, payload as u32);
             // Which registers a load of another layout writes is not known.

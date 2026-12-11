@@ -30,6 +30,8 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+mod wiftrans;
+
 // ---------------------------------------------------------------------------------------------
 // Registers (every offset cited)
 // ---------------------------------------------------------------------------------------------
@@ -722,12 +724,20 @@ fn iface_refusal_free(regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u3
 }
 
 fn pin_refused(regs: &Regs, pin: &Pin, free: &[(u32, u32)]) -> bool {
-    let mask = free.iter().filter(|f| f.0 == pin.addr).fold(pin.mask, |m, f| m & !f.1);
+    let mask = pin_mask(pin, free);
     iface_read(regs, pin.sp, pin.addr) & mask != pin.want & mask
 }
 
+fn pin_mask(pin: &Pin, free: &[(u32, u32)]) -> u32 {
+    free.iter().filter(|f| f.0 == pin.addr).fold(pin.mask, |m, f| m & !f.1)
+}
+
 fn choice_refused(regs: &Regs, choice: &Choice) -> bool {
-    !choice.values.contains(&((iface_read(regs, choice.sp, choice.addr) >> choice.lo) & choice.mask))
+    !choice_accepts(choice, (iface_read(regs, choice.sp, choice.addr) >> choice.lo) & choice.mask)
+}
+
+fn choice_accepts(choice: &Choice, value: u32) -> bool {
+    choice.values.contains(&value)
 }
 
 fn vertex_legacy_stages(stages: u32) -> bool {
@@ -2195,21 +2205,26 @@ impl<C: Census> NativeStages<C> {
         // be the program's end only where no branch leaves that prefix (`closed_prefix`).
         Ok(match lookup {
             Lookup::Registered { size, .. } => {
-                if size < 4 {
-                    return Err(cs_refusal::PGM_UNREADABLE);
-                }
-                let mut bytes = vec![0u8; size];
-                if arena.read(GuestRange { base: addr, len: size as u64 }, &mut bytes).is_err() {
-                    return Err(cs_refusal::PGM_UNREADABLE);
-                }
-                let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+                let mut words = Self::registered_words(arena, addr, size)?;
                 let n = program_extent(&words)?;
-                words[..n].to_vec()
+                words.truncate(n);
+                words
             }
             Lookup::Moving => return Err(cs_refusal::PGM_REGISTRATION_MOVED),
             Lookup::Refused(name) => return Err(name),
             Lookup::Absent => Self::unregistered_words(arena, addr)?,
         })
+    }
+
+    fn registered_words(arena: &dyn Arena, addr: u64, size: usize) -> Result<Vec<u32>, &'static str> {
+        if size < 4 {
+            return Err(cs_refusal::PGM_UNREADABLE);
+        }
+        let mut bytes = vec![0u8; size];
+        if arena.read(GuestRange { base: addr, len: size as u64 }, &mut bytes).is_err() {
+            return Err(cs_refusal::PGM_UNREADABLE);
+        }
+        Ok(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect())
     }
 
     fn decode_words(words: Vec<u32>, hash: u64) -> Result<Arc<Code>, &'static str> {
@@ -2311,6 +2326,10 @@ impl<C: Census> NativeStages<C> {
 
     /// `pixel_spec` under the modes of a device (the device's: `offer_modes::current`; a test's: a made-up report's).
     pub(crate) fn pixel_spec_with(&self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes) -> Result<Spec, Refuse> {
+        self.pixel_spec_impl::<true>(regs, modes)
+    }
+
+    fn pixel_spec_impl<const COUNT: bool>(&self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes) -> Result<Spec, Refuse> {
         let ctx = |a: u32| targets::ctx(regs, a);
         let rsrc2 = sh(regs, PS_RSRC2);
         let in_control = ctx(SPI_PS_IN_CONTROL);
@@ -2383,7 +2402,7 @@ impl<C: Census> NativeStages<C> {
         if !spec.ps_words.cyl_wrap.is_empty() && !self.device.barycentric {
             return Err(failed(translate::CYL_WRAP_UNOFFERED));
         }
-        if C::ENABLED {
+        if COUNT && C::ENABLED {
             C::record(&self.census, |out| note_ps_words(&mut out.pixel_words, baryc, &spec.ps_words));
         }
         for (m, slot) in spec.mrt.iter_mut().enumerate() {
@@ -2422,9 +2441,7 @@ impl<C: Census> NativeStages<C> {
         // The order of the depth and stencil tests against a program that writes memory (DB_SHADER_CONTROL's Z_ORDER and EXEC_ON_HIER_FAIL,
         // `targets::ps_order`): the declaration is part of the program's form, so of its store key (`Spec::tests_declare`). A word and a bool
         // test per pixel stage; what depends on the draw is the draw's own (`targets::ps_draw_of`).
-        if kind == StageKind::Fragment {
-            spec.tests_declare = targets::tests_declare_of(targets::ctx(regs, DB_SHADER_CONTROL), code.writes_memory, self.device.early_and_late);
-        }
+        self.declare_stage(regs, &code, &mut spec);
         let preserve_pops = |error| {
             translate::pops::delivery_mask(&code.insts, &spec).err().as_deref()
                 .and_then(pops_translation_refusal).unwrap_or(error)
@@ -2439,19 +2456,29 @@ impl<C: Census> NativeStages<C> {
         }
         Self::depth_views(mem, &planned, &facts.resources, &mut spec);
         native_specs(&planned, &facts, &mut spec).map_err(failed)?;
-        match kind {
+        self.finish_stage_spec(regs, &code, &planned, &mut spec)?;
+        Ok(Pre { code, planned, spec, facts })
+    }
+
+    fn declare_stage(&self, regs: &Regs, code: &Code, spec: &mut Spec) {
+        if spec.stage == StageKind::Fragment {
+            spec.tests_declare = targets::tests_declare_of(targets::ctx(regs, DB_SHADER_CONTROL), code.writes_memory, self.device.early_and_late);
+        }
+    }
+
+    fn finish_stage_spec(&self, regs: &Regs, code: &Code, planned: &Planned, spec: &mut Spec) -> Result<(), Refuse> {
+        match spec.stage {
             StageKind::Vertex => {
                 spec.clip_planes = true;
                 spec.vs_out = vs_out_spec(&code.insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device)?;
             }
             _ => one_form_mrt(&mut spec.mrt, &code.insts),
         }
-        let ring = store_ring(&spec);
+        let ring = store_ring(spec);
         // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the offer of the engine's modes (the store tool's spec
         // says the same: one function, `lod_stats_under`).
         spec.lod_stats = lod_stats_under(crate::gpu::offer_modes::current(), ring, &code.insts, spec.stage);
-        one_form_images(&mut spec.resources, &planned.images, planned.compared).map_err(failed)?;
-        Ok(Pre { code, planned, spec, facts })
+        one_form_images(&mut spec.resources, &planned.images, planned.compared).map_err(failed)
     }
 
     /// The stage's translation and SGPR data block. One form for every draw of the program: its spec does not depend on what a
@@ -3029,6 +3056,10 @@ impl<C: Census> Stages for NativeStages<C> {
 
     fn observe_registers(&self, regs: &Regs, evidence: &mut Evidence) {
         observe_stage_registers(regs, self.device.barycentric, evidence);
+    }
+
+    fn what_if_stages(&self, at: compute::At, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, scope: &mut super::issue::allwhy::what_if::Scope) {
+        wiftrans::stages(self, at, regs, mem, unrun, scope);
     }
 
     fn observe_unprepared(&self, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, evidence: &mut Evidence) {

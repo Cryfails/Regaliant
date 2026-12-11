@@ -113,7 +113,7 @@ pub(in crate::gpu) trait DeviceWork {
 impl DeviceWork for ash::Device {
     unsafe fn work_shader_module(&self, info: &vk::ShaderModuleCreateInfo<'_>,
         alloc: Option<&vk::AllocationCallbacks<'_>>, site: Site) -> Result<vk::ShaderModule, vk::Result> {
-        site.counters().create(Kind::Modules, 1, || unsafe { self.create_shader_module(info, alloc).map_err(vk_lost("vkCreateShaderModule")) })
+        site.counters().create(Kind::Modules, 1, || unsafe { create_module(self, info, alloc) })
     }
 
     unsafe fn work_graphics_pipelines(&self, cache: vk::PipelineCache, infos: &[vk::GraphicsPipelineCreateInfo<'_>],
@@ -123,8 +123,23 @@ impl DeviceWork for ash::Device {
 
     unsafe fn work_compute_pipelines(&self, cache: vk::PipelineCache, infos: &[vk::ComputePipelineCreateInfo<'_>],
         alloc: Option<&vk::AllocationCallbacks<'_>>, site: Site) -> Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)> {
-        site.counters().create(Kind::Compute, infos.len(), || unsafe { self.create_compute_pipelines(cache, infos, alloc).map_err(vk_lost_pair("vkCreateComputePipelines")) })
+        site.counters().create(Kind::Compute, infos.len(), || unsafe { create_compute(self, cache, infos, alloc) })
     }
+}
+
+/// The driver-call boundary for a module whose caller owns its accounting.
+pub(in crate::gpu) unsafe fn create_module(
+    device: &ash::Device, info: &vk::ShaderModuleCreateInfo<'_>, alloc: Option<&vk::AllocationCallbacks<'_>>,
+) -> Result<vk::ShaderModule, vk::Result> {
+    unsafe { device.create_shader_module(info, alloc).map_err(vk_lost("vkCreateShaderModule")) }
+}
+
+/// Private replay probes use this boundary without adding to frame counters.
+pub(in crate::gpu) unsafe fn create_compute(
+    device: &ash::Device, cache: vk::PipelineCache, infos: &[vk::ComputePipelineCreateInfo<'_>],
+    alloc: Option<&vk::AllocationCallbacks<'_>>,
+) -> Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)> {
+    unsafe { device.create_compute_pipelines(cache, infos, alloc).map_err(vk_lost_pair("vkCreateComputePipelines")) }
 }
 
 pub(in crate::gpu) unsafe fn shader_objects(

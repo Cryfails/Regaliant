@@ -70,6 +70,7 @@ mod batchshrink;
 pub mod export_class;
 pub mod floatmode;
 pub mod fmtplan;
+pub mod preflight;
 pub mod gs;
 mod mem;
 pub mod lodfeed;
@@ -4481,21 +4482,21 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
 pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
-    if code.is_empty() {
+    if preflight::empty_program(code) {
         return Err("empty program".into());
     }
-    if (spec.gpu_loads != 0 || spec.gpu_res != 0) && !spec.addresses {
+    if preflight::missing_device_addresses(spec) {
         return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
     }
-    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
+    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| preflight::bad_resolved_resource(plan, spec, r)) {
         return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
     }
     let pops_region = if strict_pops { pops::prepare(code, spec)? } else { None };
-    if pops_region.is_some_and(|r| !r.preserves_memory(code, plan, spec)) {
+    if preflight::pops_memory_order_bad(pops_region, code, plan, spec) {
         return Err(pops::WAIT_SEQUENCE.into());
     }
     let needs_pops_memory = pops_region.is_some_and(pops::Region::uses_memory);
-    if needs_pops_memory && !pops_memory_model {
+    if preflight::pops_memory_unoffered(needs_pops_memory, pops_memory_model) {
         return Err(pops::MEMORY_UNOFFERED.into());
     }
     let lowered = pops_region.map(|r| r.body(code));
@@ -4520,11 +4521,11 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     // (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): which V# that is is known only when the command runs.
     let ring_writes = spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x)))) || buffer_ring(plan, spec);
     // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
-    if ring_writes && spec.batched {
+    if preflight::ring_batched(ring_writes, spec) {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
     }
     // The fixed layout (`Spec::bindless`): the SGPR data is read by its device address from the push constants.
-    if spec.bindless && spec.batched {
+    if preflight::fixed_batched(spec) {
         return Err("layout_fixed_unsupported:batched".into());
     }
     if spec.addresses || ring_writes || spec.bindless {
@@ -4615,7 +4616,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     let sg_waves = sg_waves_asked && sg_waves_why.is_none();
     // A wrapped interpolant channel (`PsWords::cyl_wrap`) is interpolated from the per-vertex values, which the device offers with
     // VK_KHR_fragment_shader_barycentric only (`Spec::barycentric`): a spec that asks for one without it is refused by name.
-    if spec.stage == Stage::Fragment && !spec.barycentric && !spec.ps_words.is_default() && spec.ps_words.cyl_wrap.iter().any(|&m| m != 0) {
+    if preflight::wrap_unoffered(spec) {
         return Err(CYL_WRAP_UNOFFERED.to_string());
     }
     let pv_locs = if (spec.barycentric || spec.bary_gs) && spec.stage == Stage::Fragment { per_vertex_locations(code, spec) } else { BTreeSet::new() };
@@ -4814,20 +4815,20 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     if spec.bindless {
         // A binding of the old per-program set has no place in the fixed layout: refused by name, never bound as a guess.
         let own = |why: &str| Err(format!("layout_fixed_unsupported:{why}"));
-        if code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
+        if preflight::uses_gds(code) {
             return own("gds");
         }
-        if spec.write_marks && plan.resources.iter().any(|r| r.written) {
+        if preflight::write_marks(spec, plan) {
             return own("marks");
         }
-        if spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex) || spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex) {
+        if preflight::debug_binding(spec) {
             return own("debug");
         }
         #[cfg(feature = "loop-watchdog")]
         if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
             return own("watchdog");
         }
-        if !spec.addresses && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)) {
+        if preflight::requires_buffer_descriptor(spec, plan) {
             return own("buffer_descriptor");
         }
     }
@@ -5172,7 +5173,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         let fp = fmtplan::format_plan(code, plan, tr.spec.stage == Stage::Vertex).map_err(str::to_string)?;
         // A texel access whose byte offset has a register part has only the raw side by byte position, which reads by device address: a
         // translation with no address block has no form for it (the view side cannot show it).
-        if fp.texels.iter().any(|t| t.dynamic) && !(tr.spec.bindless && tr.spec.addresses) {
+        if preflight::dynamic_texel_unaddressable(&fp, tr.spec) {
             return Err(fmtplan::refusal::TEXEL_OFFSET_NOT_ELEMENT.to_string());
         }
         // Each vertex attribute is an input of the class the code uses its value as (Vulkan: the variable's numeric type must
@@ -6781,7 +6782,7 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
         // RDNA 2 ISA, section 13.8.1 (FLAT fields): "LDS: 0 = normal, 1 = transfer data between LDS and memory instead of VGPRs and memory". The
         // translation moves the data to and from VGPRs, so the LDS form is a named refusal, never read as the plain access. One bit test per
         // instruction at translation; nothing in the shader.
-        Enc::Global if crate::bits(ins.w0, 13, 1) != 0 => {
+        Enc::Global if preflight::global_lds(ins) => {
             tr.warn(format!("{:#x}: {} with the LDS bit (data goes to LDS, not VGPRs) unsupported", ins.pc, ins.name().unwrap_or("global")));
             Ok(())
         }

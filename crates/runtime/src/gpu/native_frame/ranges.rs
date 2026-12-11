@@ -259,13 +259,13 @@ fn observe_target_descriptor(words: [Option<u32>; 4], scalar: bool, watch: impl 
 /// RDNA2 ISA §8.1.5 Table 35: selects 1 and 2 cannot bound a nonempty
 /// linear byte range. A complete program access proof can supply that range.
 pub(super) fn linear_bytes(v: &Vsharp, access: Option<(u32, u32)>) -> Option<u64> {
-    v.isa_bytes().or_else(|| {
-        access.map(|(end, index)| u64::from(end) + u64::from(index) * u64::from(v.stride))
-    })
+    linear_bytes_with(v, || access, ())
 }
 
-pub(super) fn linear_bytes_with(v: &Vsharp, access: Option<(u32, u32)>, watch: impl Watch) -> Option<u64> {
-    let bytes = linear_bytes(v, access);
+pub(super) fn linear_bytes_with(v: &Vsharp, access: impl FnOnce() -> Option<(u32, u32)>, watch: impl Watch) -> Option<u64> {
+    let bytes = v.isa_bytes().or_else(|| {
+        access().map(|(end, index)| u64::from(end) + u64::from(index) * u64::from(v.stride))
+    });
     exact(watch, R::LinearReach, "linear_bytes", bytes.is_some(), bytes);
     bytes
 }

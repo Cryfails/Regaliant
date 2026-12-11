@@ -2772,7 +2772,7 @@ impl<C: Census> NativeStages<C> {
                                 let _ = super::guest::scalar_vsharp_range_with(&v, watch);
                             } else if !super::fmtbuf::swizzled(&v) {
                                 let extent = super::ranges::vector_access_with(res, watch);
-                                let size = super::ranges::linear_bytes_with(&v, extent, watch);
+                                let size = super::ranges::linear_bytes_with(&v, || extent, watch);
                                 let _ = super::ranges::require_bytes_with(size, res.kind, watch);
                                 super::ranges::observe_guest_range(Some(v.base), size, watch);
                             }

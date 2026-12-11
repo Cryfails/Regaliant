@@ -81,7 +81,7 @@ fn vector_spans(watch: impl Watch) {
                 let v = Vsharp::decode(&[TARGET as u32, 0x3fff << 16, records, select << 28]);
                 let access = ranges::vector_access_with(&res, watch);
                 assert_eq!(access, ranges::vector_access(&res));
-                let bytes = ranges::linear_bytes_with(&v, access, watch);
+                let bytes = ranges::linear_bytes_with(&v, || access, watch);
                 assert_eq!(bytes, ranges::linear_bytes(&v, access));
                 assert_eq!(bytes.is_some(), proof.is_some() || records == 0 || matches!(select, 0 | 3));
                 for (count, control) in [(None, Some(v.raw[3])), (Some(records), None), (None, None)] {

@@ -1966,7 +1966,7 @@ fn buffer_range_with(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool
             return Ok(Some(super::ranges::scalar_span(v).len));
         }
         let extent = super::ranges::vector_access_with(res, watch);
-        return Ok(super::ranges::linear_bytes_with(v, extent, watch));
+        return Ok(super::ranges::linear_bytes_with(v, || extent, watch));
     }
     if !addressed {
         return Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING);

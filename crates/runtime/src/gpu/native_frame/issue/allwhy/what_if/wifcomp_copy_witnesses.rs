@@ -653,19 +653,58 @@ fn scalar_size_variants(require: &mut Require<'_>) {
     }
 }
 
-type RequireBranch<'a> = dyn FnMut(&Scope, Check, u8, &'static str, bool, Option<&'static str>, &dyn Debug) + 'a;
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(in crate::gpu::native_frame) enum StrideClass {
+    Zero,
+    ShortAligned,
+    ShortUnaligned,
+    Equal,
+    LongAligned,
+    LongUnaligned,
+}
 
-pub(in crate::gpu::native_frame) fn indexed_store_variants(
-    mut require: impl FnMut(&Scope, Check, u8, &'static str, bool, Option<&'static str>, &dyn Debug),
-) {
+impl StrideClass {
+    pub(in crate::gpu::native_frame) const ALL: [Self; 6] = [
+        Self::Zero, Self::ShortAligned, Self::ShortUnaligned,
+        Self::Equal, Self::LongAligned, Self::LongUnaligned,
+    ];
+
+    pub(in crate::gpu::native_frame) fn of(stride: u32, dwords: u8) -> Self {
+        let bytes = 4 * u32::from(dwords);
+        match (stride, stride.cmp(&bytes), stride % 4 == 0) {
+            (0, _, _) => Self::Zero,
+            (_, std::cmp::Ordering::Equal, _) => Self::Equal,
+            (_, std::cmp::Ordering::Less, true) => Self::ShortAligned,
+            (_, std::cmp::Ordering::Less, false) => Self::ShortUnaligned,
+            (_, std::cmp::Ordering::Greater, true) => Self::LongAligned,
+            (_, std::cmp::Ordering::Greater, false) => Self::LongUnaligned,
+        }
+    }
+}
+
+type IndexedWitness<'a> = dyn FnMut(&Scope, u32, u8, u32, &'static str) + 'a;
+
+pub(in crate::gpu::native_frame) fn indexed_store_variants(mut record: impl FnMut(&Scope, u32, u8, u32, &'static str)) {
     for wave in [32, 64] {
         for width in 1..=4 {
-            direct_indexed_stores(wave, width, &mut require);
-            indexed_store_prerequisites(wave, width, &mut require);
+            direct_indexed_stores(wave, width, &mut record);
+            let bytes = 4 * u32::from(width);
+            for stride in [0, 4, bytes - 1, bytes, bytes + 4, bytes + 1] {
+                indexed_store_prerequisites(wave, width, stride, &mut record);
+            }
+            for stride in [0, bytes, wave * bytes, wave * bytes + 1] {
+                bounded_indexed_stores(wave, width, stride, &mut record);
+            }
         }
-        indexed_store_digits(wave, &mut require);
+        for stride in [0, 4, 7, 8, 12, 9] {
+            indexed_store_digits(wave, stride, &mut record);
+        }
+        for stride in [0, 4, wave * 4, 6] {
+            indexed_store_limit(wave, stride, &mut record);
+        }
+        indexed_store_maximum_step(wave, &mut record);
+        missing_indexed_store_words(wave);
     }
-    missing_indexed_store_words(&mut require);
 }
 
 fn indexed_words(width: u8, wave: u32, stride: u32) -> [u32; 8] {
@@ -678,312 +717,490 @@ fn indexed_words(width: u8, wave: u32, stride: u32) -> [u32; 8] {
     words
 }
 
-fn direct_indexed_stores(wave: u32, width: u8, require: &mut RequireBranch<'_>) {
-    use super::tests::vop3;
+fn branch(scope: &Scope, check: Check, part: u8, route: &'static str, taken: bool, reason: Option<&'static str>) -> bool {
+    scope.native_copy_visits(check).any(|sample| sample.part == part
+        && sample.outcome == (Outcome::Selector { route, taken }) && sample.reason == reason)
+}
+
+fn direct_indexed_stores(wave: u32, width: u8, record: &mut IndexedWitness<'_>) {
     use Check::*;
     let bytes = 4 * u32::from(width);
-    let local = [wave, 1, 1];
     let indexed = vector_shape(width, false, true, [0; 2]);
+    let mut classes = [0; StrideClass::ALL.len()];
 
-    // §2.1 and §8.1.5/Table 37: the consecutive X invocations form the
-    // whole wave. IDXEN uses X directly, without a lane-0 shortcut. A short
-    // aligned pitch has an out-of-tile dword; a long one leaves a hole.
+    // ISA §2.1: a full wave has 32 or 64 workitems. Tables 32 and 37:
+    // IDXEN uses X and STRIDE is exactly 14 bits. Every encoded stride
+    // is zero, equal to the payload, below it, or above it. The latter
+    // two cases each split into dword-aligned and unaligned strides.
     for stride in 0..=MAX_STRIDE {
-        let aligned = stride != 0 && stride % 4 == 0;
-        let expected = if !aligned { Err(why::STORE_LAYOUT) }
-            else if stride != bytes { Err(why::STORES_GAP) } else { Ok(()) };
+        use StrideClass::*;
+        let class = StrideClass::of(stride, width);
+        classes[class as usize] += 1;
+        let aligned = matches!(class, ShortAligned | Equal | LongAligned);
+        let expected = match class {
+            Zero | ShortUnaligned | LongUnaligned => Err(why::STORE_LAYOUT),
+            ShortAligned | LongAligned => Err(why::STORES_GAP),
+            Equal => Ok(()),
+        };
         let words = indexed_words(width, wave, stride);
         let case = ("direct indexed store", wave, width, stride);
-        let scope = variant_dispatch(&indexed, &words, local, expected, &case);
-        for (check, part, route) in [
-            (CopyStoreAddress, 0, "store_address_lowered"),
-            (CopyStoreSpan, 0, "store_address_span"),
-            (CopyStoreAffine, 0, "store_address_affine"),
-            (CopyStoreAgree, 0, "store_terms_agree"),
-        ] {
-            require(&scope, check, part, route, true, None, &case);
-        }
-        require(&scope, CopyStoreCoeff, 0, "store_dword_coefficient", aligned,
-            (!aligned).then_some(why::STORE_LAYOUT), &case);
+        let scope = variant_dispatch(&indexed, &words, [wave, 1, 1], expected, &case);
+        assert!(branch(&scope, CopyStoreCoeff, 0, "store_dword_coefficient", aligned,
+            (!aligned).then_some(why::STORE_LAYOUT)), "{case:?}");
         if aligned {
-            require(&scope, CopyStoreStep, 0, "store_dense_step", true, None, &case);
-            require(&scope, CopyStoreStep, 1, "store_step_extent_fits", true, None, &case);
-            require(&scope, CopyStoreTile, 0, "store_tile_slot_available", true, None, &case);
-            if stride < bytes {
-                require(&scope, CopyStoreTile, 0, "store_tile_slot_available", false, Some(why::STORES_GAP), &case);
+            assert!(branch(&scope, CopyStoreStep, 1, "store_step_extent_fits", true, None), "{case:?}");
+            assert!(branch(&scope, CopyStoreTile, 0, "store_tile_slot_available", true, None), "{case:?}");
+            if class == ShortAligned {
+                assert!(branch(&scope, CopyStoreTile, 0, "store_tile_slot_available", false, Some(why::STORES_GAP)), "{case:?}");
             } else {
-                require(&scope, CopyStoreHoles, 0, "store_tile_complete", stride == bytes,
-                    (stride != bytes).then_some(why::STORES_GAP), &case);
+                assert!(branch(&scope, CopyStoreHoles, 0, "store_tile_complete", class == Equal,
+                    (class != Equal).then_some(why::STORES_GAP)), "{case:?}");
             }
         }
-    }
-
-    // An AND in the actual index expression has a bounded span but lacks
-    // an affine proof, even when a later flag would refuse the descriptor.
-    // Pair the identity and masked index at that same branch for each class
-    // and for all four swizzle-bit encodings.
-    let mask = vop3("v_and_b32", 1, 256, 129, 0);
-    let nonlinear = vector_program(width, false, true, [0; 2], &mask, 1);
-    for stride in [0, bytes - 1, bytes, bytes + 4, bytes + 1] {
-        for swizzle in 0..4 {
-            let mut words = indexed_words(width, wave, stride);
-            words[5] |= swizzle << 30;
-            let case = ("same affine predicate", wave, width, stride, swizzle);
-            let expected = if stride % 4 != 0 || stride == 0 { Err(why::STORE_LAYOUT) }
-                else if stride != bytes { Err(why::STORES_GAP) }
-                else if swizzle != 0 { Err(why::ADDRESSING) } else { Ok(()) };
-            let pass = variant_dispatch(&indexed, &words, local, expected, &case);
-            require(&pass, CopyStoreAffine, 0, "store_address_affine", true, None, &case);
-            let fail = variant_dispatch(&nonlinear, &words, local, Err(why::STORE_LAYOUT), &case);
-            require(&fail, CopyStoreAffine, 0, "store_address_affine", false, Some(why::STORE_LAYOUT), &case);
-
-            // The index still varies and is multiplied by the descriptor
-            // stride. The OFFEN term changes the net coefficient from
-            // 4*stride+4 to 4*stride+1 while keeping the address affine.
-            for offset_step in [4, 1] {
-                let mut fixture = Specimen::new();
-                fixture.guards.clear();
-                let four = fixture.b.konst(4);
-                let index = fixture.b.mk(Nd::Bin(Op::Mul, fixture.tid, four));
-                let scale = fixture.b.konst(offset_step);
-                let inner = fixture.b.mk(Nd::Bin(Op::Mul, fixture.tid, scale));
-                let data = fixture.stores[0].data.clone();
-                fixture.stores[0] = indexed_store(&mut fixture.b, index, inner, 1, false, data);
-                let mut words = indexed_words(1, wave, stride);
-                words[5] |= swizzle << 30;
-                let expected = if offset_step == 1 { Err(why::STORE_LAYOUT) }
-                    else if stride != 0 { Err(why::STORES_GAP) }
-                    else if swizzle != 0 { Err(why::ADDRESSING) } else { Ok(()) };
-                let scope = variant_dispatch(&fixture.shape(), &words, local, expected, &case);
-                require(&scope, CopyStoreCoeff, 0, "store_dword_coefficient", offset_step == 4,
-                    (offset_step == 1).then_some(why::STORE_LAYOUT), &case);
-            }
+        if [0, 4, bytes - 1, bytes, bytes + 4, bytes + 1, MAX_STRIDE].contains(&stride) {
+            record(&scope, wave, width, stride, "direct IDXEN sweep");
         }
     }
+    // Exact cardinalities follow from counting multiples of four on
+    // either side of the dword-sized payload.
+    let short_aligned = u32::from(width) - 1;
+    let long_aligned = MAX_STRIDE / 4 - u32::from(width);
+    assert_eq!(classes, [1, short_aligned, bytes - 1 - short_aligned, 1,
+        long_aligned, MAX_STRIDE - bytes - long_aligned]);
 }
 
-// Build the same IDXEN address shape as the MUBUF decoder for composite
-// indexes and offsets. Both operands participate in the actual address.
-fn indexed_store(b: &mut Build, index: Id, inner: Id, dwords: u8, typed: bool, data: Vec<Id>) -> StoreRec {
-    let stride = b.mk(Nd::VStride(4));
+// Keep the decoder's V# base + index * stride + inner expression for
+// composite variants. Both operands are passed through the native proof.
+fn indexed_store(b: &mut Build, vs: u16, index: Id, inner: Id, typed: bool, data: Vec<Id>) -> StoreRec {
+    let stride = b.mk(Nd::VStride(vs));
     let product = b.mk(Nd::Mul64(index, stride));
     let off = b.mk(Nd::Add64(product, inner));
-    let base = b.mk(Nd::VBase(4));
+    let base = b.mk(Nd::VBase(vs));
     let addr = b.mk(Nd::Add64(base, off));
-    StoreRec { addr, req: Req::Buf { vs: 4, off, inner, dwords, idx: true, typed }, data }
+    let dwords = data.len() as u8;
+    StoreRec { addr, req: Req::Buf { vs, off, inner, dwords, idx: true, typed }, data }
 }
 
-fn indexed_store_prerequisites(wave: u32, width: u8, require: &mut RequireBranch<'_>) {
-    use Check::*;
-    let bytes = 4 * u32::from(width);
-    let local = [wave, 1, 1];
-    let typed = vector_shape(width, true, true, [0; 2]);
-    let raw = vector_shape(width, false, true, [0; 2]);
-    let words = indexed_words(width, wave, bytes);
-    let case = ("known in-range lanes", wave, width);
-    let control = variant_dispatch(&typed, &words, local, Ok(()), &case);
-    for (check, part, route) in [
-        (CopyStoreDesc, 0, "store_descriptor_read"),
-        (CopyStoreDescFlags, 1, "plain_buffer_addressing"),
-        (CopyStoreDescFlags, 2, "typed_buffer_fills_stride"),
-        (CopyStoreBase, 0, "store_at_or_above_base"),
-        (CopyStoreExtent, 0, "first_store_in_descriptor"),
-        (CopyStoreStride, 0, "store_record_offset_lowered"),
-        (CopyStoreStride, 1, "store_record_offset_span"),
-        (CopyStoreStride, 2, "store_fits_record_stride"),
-        (CopyStoreStride, 3, "store_checks_record_stride"),
-        (CopyElements, 0, "store_prefix_nonempty"),
-        (CopyLimit, 0, "store_prefix_within_forward_limit"),
-        (CopyOverlap, 0, "store_source_disjoint"),
-    ] {
-        require(&control, check, part, route, true, None, &case);
-    }
-    let result = dispatch_copy(&raw, &words, RSRC2, GROUPS, local, true, &unread).unwrap();
-    for lane in [0, 1, wave / 2, wave - 1] {
-        for component in 0..width {
-            let offset = u64::from(lane * bytes + 4 * u32::from(component));
-            assert_eq!(result.source_of(DST + offset), SRC + offset, "{case:?}");
-        }
-    }
-    // Raw dword copies ignore format and component selects on both sides.
-    let mut changed = words;
-    for slot in [3, 7] {
-        changed[slot] ^= IDENTITY | 0x7f << 12;
-    }
-    let same = dispatch_copy(&raw, &changed, RSRC2, GROUPS, local, true, &unread).unwrap();
-    assert_eq!(same, result);
-    variant_dispatch(&raw, &changed, local, Ok(()), &("raw control", wave, width));
-
-    let no_tid_y = vector_program(width, false, true, [0; 2], &[], 1);
-    let case = ("uninitialized index axis", wave, width);
-    let scope = variant_dispatch(&no_tid_y, &words, local, Err(why::THREAD_ID), &case);
-    require(&scope, CopyStoreAddress, 0, "store_address_lowered", false, Some(why::THREAD_ID), &case);
-
+fn indexed_specimen(width: u8) -> Specimen {
     let mut fixture = Specimen::new();
     fixture.guards.clear();
+    let bytes = fixture.b.konst(4 * u64::from(width));
+    fixture.offset = fixture.b.mk(Nd::Bin(Op::Mul, fixture.tid, bytes));
+    let source = fixture.b.mk(Nd::Add64(fixture.src_base, fixture.offset));
+    let req = fixture.b.req(Req::None);
+    let data = (0..width).map(|i| {
+        let offset = fixture.b.konst(4 * u64::from(i));
+        let addr = fixture.b.mk(Nd::Add64(source, offset));
+        fixture.b.mk(Nd::Ld(addr, req))
+    }).collect();
+    fixture.stores[0] = indexed_store(&mut fixture.b, 4, fixture.zero, fixture.offset, false, data);
+    fixture
+}
+
+fn indexed_store_prerequisites(wave: u32, width: u8, stride: u32, record: &mut IndexedWitness<'_>) {
+    use super::tests::vop3;
+    let words = indexed_words(width, wave, stride);
+    let class = StrideClass::of(stride, width);
+    let local = [wave, 1, 1];
+    let mut probe = |shape: &CopyShape, words: &[u32], expected, label| {
+        let scope = variant_dispatch(shape, words, local, expected, &(wave, width, stride, label));
+        record(&scope, wave, width, stride, label);
+    };
+
+    let disabled_y = vector_program(width, false, true, [0; 2], &[], 1);
+    probe(&disabled_y, &words, Err(why::THREAD_ID), "index uses disabled Y");
+    let mask = vop3("v_and_b32", 1, 256, 129, 0);
+    let nonlinear = vector_program(width, false, true, [0; 2], &mask, 1);
+    probe(&nonlinear, &words, Err(why::STORE_LAYOUT), "masked nonlinear index");
+
+    let mut fixture = indexed_specimen(width);
     let max = fixture.b.konst(u64::from(u32::MAX));
     let wraps = fixture.b.mk(Nd::Bin(Op::Add, fixture.tid, max));
     let data = fixture.stores[0].data.clone();
-    fixture.stores[0] = indexed_store(&mut fixture.b, wraps, fixture.zero, 1, false, data);
-    let case = ("index wraps", wave, width);
-    let scope = variant_dispatch(&fixture.shape(), &words, local, Err(why::WRAP), &case);
-    require(&scope, CopyStoreSpan, 0, "store_address_span", false, Some(why::WRAP), &case);
+    fixture.stores[0] = indexed_store(&mut fixture.b, 4, wraps, fixture.zero, false, data);
+    probe(&fixture.shape(), &words, Err(why::WRAP), "index wraps u32");
 
-    let mut empty = words;
-    empty[6] = bytes - 1;
-    let case = ("first dword outside the descriptor", wave, width);
-    let scope = variant_dispatch(&typed, &empty, local, Err(why::EMPTY), &case);
-    require(&scope, CopyStoreExtent, 0, "first_store_in_descriptor", false, None, &case);
-    require(&scope, CopyElements, 0, "store_prefix_nonempty", false, Some(why::EMPTY), &case);
-
-    let mut aliased = words;
-    aliased[0] = DST as u32;
-    let case = ("indexed destination aliases source", wave, width);
-    let scope = variant_dispatch(&typed, &aliased, local, Err(why::OVERLAP), &case);
-    require(&scope, CopyOverlap, 0, "store_source_disjoint", false, Some(why::OVERLAP), &case);
-
-    // A complementary offset keeps the address pitch dense for every
-    // stride without dropping IDXEN. Step = (wave-1-X)*stride +
-    // X*(stride+4), so later flag and record checks are reachable.
-    // The true within-record span still sees the entire second term.
-    for stride in [0, bytes - 1, bytes, bytes + 4, bytes + 1, MAX_STRIDE] {
-        for swizzle in 0..4 {
-            for typed in [false, true] {
-                let mut fixture = Specimen::new();
-                fixture.guards.clear();
-                let last = fixture.b.konst(u64::from(wave - 1));
-                let index = fixture.b.mk(Nd::Bin(Op::Sub, last, fixture.tid));
-                let scale = fixture.b.konst(u64::from(stride + 4));
-                let inner = fixture.b.mk(Nd::Bin(Op::Mul, fixture.tid, scale));
-                let data = fixture.stores[0].data.clone();
-                fixture.stores[0] = indexed_store(&mut fixture.b, index, inner, 1, typed, data);
-                let mut words = indexed_words(1, wave, stride);
-                words[5] |= swizzle << 30;
-                words[6] = 2_000_000;
-                let expected = if swizzle != 0 { Err(why::ADDRESSING) }
-                    else if typed && stride != 4 { Err(why::STRIDE) }
-                    else if stride != 0 { Err(why::STORE_RANGE) }
-                    else { Ok(()) };
-                let case = ("dense mixed offsets", wave, width, stride, swizzle, typed);
-                let scope = variant_dispatch(&fixture.shape(), &words, local, expected, &case);
-                require(&scope, CopyStoreHoles, 0, "store_tile_complete", true, None, &case);
-                require(&scope, CopyStoreDescFlags, 1, "plain_buffer_addressing", swizzle == 0,
-                    (swizzle != 0).then_some(why::ADDRESSING), &case);
-                if swizzle == 0 && typed {
-                    require(&scope, CopyStoreDescFlags, 2, "typed_buffer_fills_stride", stride == 4,
-                        (stride != 4).then_some(why::STRIDE), &case);
-                }
-                if swizzle == 0 && (!typed || stride == 4) {
-                    require(&scope, CopyStoreStride, 3, "store_checks_record_stride", stride != 0, None, &case);
-                    if stride != 0 {
-                        require(&scope, CopyStoreStride, 2, "store_fits_record_stride", false, Some(why::STORE_RANGE), &case);
-                    }
-                }
-            }
+    // Constant IDXEN plus OFFEN makes a dense tile even at strides
+    // where the direct X index would stop before checking the descriptor.
+    let shape = indexed_specimen(width).shape();
+    let expected = if stride == 0 { Ok(()) } else { Err(why::STORE_RANGE) };
+    probe(&shape, &words, expected, "dense offset spans all lanes");
+    let mut too_short = words;
+    too_short[6] = 4 * u32::from(width) - 1;
+    let expected = if stride == 0 { Err(why::EMPTY) } else { Err(why::STORE_RANGE) };
+    probe(&shape, &too_short, expected, "first store outside byte extent");
+    for addressing in [1 << 30, 2 << 30, 3 << 30, 0] {
+        let mut changed = words;
+        changed[5] |= addressing;
+        if addressing == 0 {
+            changed[7] |= 1 << 23;
         }
+        probe(&shape, &changed, Err(why::ADDRESSING), "descriptor swizzle or ADD_TID");
+    }
+
+    let mut fixture = indexed_specimen(width);
+    let Req::Buf { ref mut typed, .. } = fixture.stores[0].req else { unreachable!() };
+    *typed = true;
+    let expected = if class == StrideClass::Equal { Err(why::STORE_RANGE) } else { Err(why::STRIDE) };
+    probe(&fixture.shape(), &words, expected, "valid typed format and selects");
+
+    let mut known = words.map(Some);
+    known[7] = None;
+    let mut scope = Scope::default();
+    let mut trace = Trace::<true>::new(Some(&mut scope), AT);
+    assert_eq!(dispatch_copy_known(&shape, &known, RSRC2, GROUPS, local, true, &unread, &mut trace)
+        .unwrap_err(), why::USER_ABSENT);
+    assert!(trace.has_outcome(Check::CopyStoreDesc, Outcome::Unresolved(why::USER_ABSENT)));
+    assert!(!branch(&scope, Check::CopyStoreDesc, 0, "store_descriptor_read", false, Some(why::USER_ABSENT)));
+}
+
+fn bounded_indexed_stores(wave: u32, width: u8, stride: u32, record: &mut IndexedWitness<'_>) {
+    let bytes = 4 * u32::from(width);
+    let mut fixture = indexed_specimen(width);
+    let local = [wave, 1, 1];
+    if stride == bytes {
+        let data = fixture.stores[0].data.clone();
+        fixture.stores[0] = indexed_store(&mut fixture.b, 4, fixture.tid, fixture.zero, false, data);
+    }
+    let words = indexed_words(width, wave, stride);
+    let shape = fixture.shape();
+    for (count, source, expected, label) in [
+        (words[6], SRC, Ok(()), "record and descriptor extent fit"),
+        (bytes - 1, SRC, Err(why::EMPTY), "first store outside byte extent"),
+        (words[6], DST, Err(why::OVERLAP), "source aliases destination"),
+    ] {
+        let mut changed = words;
+        changed[0] = source as u32;
+        changed[6] = count;
+        let scope = variant_dispatch(&shape, &changed, local, expected, &(wave, width, stride, label));
+        record(&scope, wave, width, stride, label);
+    }
+
+    if stride == bytes {
+        // Must-change-nothing control: format and component selectors
+        // are ignored by decoded raw dword instructions on both sides.
+        let raw = vector_shape(width, false, true, [0; 2]);
+        let result = dispatch_copy(&raw, &words, RSRC2, GROUPS, local, true, &unread).unwrap();
+        for offset in (0..result.dst.len).step_by(4) {
+            assert_eq!(result.source_of(DST + offset), SRC + offset);
+        }
+        let mut changed = words;
+        for slot in [3, 7] {
+            changed[slot] ^= IDENTITY | 0x7f << 12;
+        }
+        let same = dispatch_copy(&raw, &changed, RSRC2, GROUPS, local, true, &unread).unwrap();
+        assert_eq!(same, result);
+        variant_dispatch(&raw, &changed, local, Ok(()), &("raw control", wave, width));
     }
 }
 
-fn indexed_store_digits(wave: u32, require: &mut RequireBranch<'_>) {
-    use Check::*;
-    // Two independently varying axes. X densely covers a row and Y
-    // indexes the descriptor records. Increasing stride leaves a row gap.
+fn indexed_store_digits(wave: u32, stride: u32, record: &mut IndexedWitness<'_>) {
+    let width = 2;
+    let bytes = 4 * u32::from(width);
+    let words = indexed_words(width, wave, stride);
+
+    // Keep X dense and introduce a real Y digit so the dense-step
+    // comparison can fail beyond the first digit for every stride class.
     for gap in [0, 4] {
-        let mut fixture = Specimen::new();
-        fixture.guards.clear();
+        let mut fixture = indexed_specimen(width);
         let y = fixture.b.mk(Nd::Tid(1));
+        let pitch = fixture.b.konst(u64::from(wave * bytes + gap));
+        let row = fixture.b.mk(Nd::Bin(Op::Mul, y, pitch));
+        let off = fixture.b.mk(Nd::Bin(Op::Add, fixture.offset, row));
         let data = fixture.stores[0].data.clone();
-        fixture.stores[0] = indexed_store(&mut fixture.b, y, fixture.offset, 1, false, data);
-        let mut words = indexed_words(1, wave, wave * 4 + gap);
-        words[6] = 2 * (wave * 4 + gap);
-        let case = ("record rows", wave, gap);
-        let expected = if gap == 0 { Ok(()) } else { Err(why::STORE_LAYOUT) };
-        let scope = variant_launch(&fixture.shape(), &words, RSRC2 | 1 << 11, GROUPS, [wave, 2, 1], expected, &case);
-        require(&scope, CopyStoreStep, 0, "store_dense_step", gap == 0, expected.err(), &case);
+        fixture.stores[0] = indexed_store(&mut fixture.b, 4, fixture.zero, off, false, data);
+        let expected = if gap != 0 { Err(why::STORE_LAYOUT) }
+            else if stride != 0 { Err(why::STORE_RANGE) } else { Ok(()) };
+        let scope = variant_launch(&fixture.shape(), &words, RSRC2 | 1 << 11, GROUPS, [wave, 2, 1],
+            expected, &("two dense digits", wave, stride, gap));
+        let label = if gap == 0 { "dense second digit" } else { "second digit leaves a gap" };
+        record(&scope, wave, width, stride, label);
     }
 
-    for (different, offset) in [(true, 4), (false, 4), (false, 0), (false, 1), (false, 8)] {
-        let mut fixture = Specimen::new();
-        fixture.guards.clear();
-        let offset = fixture.b.konst(offset);
-        let two = fixture.b.konst(2);
-        let other = if different { fixture.b.mk(Nd::Mul64(fixture.tid, two)) } else { fixture.tid };
+    for (label, pitch, extra_store, expected) in [
+        ("second store has different terms", bytes * 2, true, why::STORES_DIFFER),
+        ("second store writes occupied slot", bytes, true, why::STORES_GAP),
+        ("lane tile is sparse", bytes + 4, false, why::STORES_GAP),
+        ("coefficient is not dword aligned", bytes + 1, false, why::STORE_LAYOUT),
+    ] {
+        let mut fixture = indexed_specimen(width);
+        let scale = fixture.b.konst(u64::from(pitch));
+        let offset = fixture.b.mk(Nd::Bin(Op::Mul, fixture.tid, scale));
         let data = fixture.stores[0].data.clone();
-        fixture.stores[0] = indexed_store(&mut fixture.b, fixture.tid, fixture.zero, 1, false, data.clone());
-        fixture.stores.push(indexed_store(&mut fixture.b, other, offset, 1, false, data));
-        let mut words = indexed_words(1, wave, 8);
-        words[6] *= 2;
-        let case = ("two indexed stores", wave, different, fixture.b.c(offset));
-        let clean_tile = fixture.b.c(offset) == Some(4);
-        let expected = if different { Err(why::STORES_DIFFER) }
-            else if clean_tile { Ok(()) } else { Err(why::STORES_GAP) };
-        let scope = variant_dispatch(&fixture.shape(), &words, [wave, 1, 1], expected, &case);
-        require(&scope, CopyStoreAgree, 0, "store_terms_agree", !different,
-            different.then_some(why::STORES_DIFFER), &case);
-        if !different {
-            require(&scope, CopyStoreTile, 0, "store_tile_slot_available", clean_tile,
-                (!clean_tile).then_some(why::STORES_GAP), &case);
+        let store = indexed_store(&mut fixture.b, 4, fixture.zero, offset, false, data);
+        if extra_store {
+            fixture.stores.push(store);
+        } else {
+            fixture.stores[0] = store;
         }
+        let scope = variant_dispatch(&fixture.shape(), &words, [wave, 1, 1], Err(expected), &(wave, stride, label));
+        record(&scope, wave, width, stride, label);
     }
 
     for doubled in [false, true] {
-        let mut fixture = Specimen::new();
+        let mut fixture = indexed_specimen(width);
         let bound = fixture.b.konst(u64::from(wave));
         let two = fixture.b.konst(2);
-        let guard_lane = if doubled { fixture.b.mk(Nd::Bin(Op::Mul, fixture.tid, two)) } else { fixture.tid };
-        fixture.guards[0] = fixture.b.mk(Nd::Cmp(CmpOp::Lt, guard_lane, bound));
-        let data = fixture.stores[0].data.clone();
-        fixture.stores[0] = indexed_store(&mut fixture.b, fixture.tid, fixture.zero, 1, false, data);
-        let case = ("indexed store rank guard", wave, doubled);
-        let expected = if doubled { Err(why::GUARD_RANK) } else { Ok(()) };
-        let scope = variant_dispatch(&fixture.shape(), &indexed_words(1, wave, 4), [wave, 1, 1], expected, &case);
-        require(&scope, CopyGuardRank, 0, "guard_uses_store_lane_rank", !doubled, expected.err(), &case);
+        let rank = if doubled { fixture.b.mk(Nd::Bin(Op::Mul, fixture.tid, two)) } else { fixture.tid };
+        fixture.guards.push(fixture.b.mk(Nd::Cmp(CmpOp::Lt, rank, bound)));
+        let expected = if doubled { Err(why::GUARD_RANK) }
+            else if stride != 0 { Err(why::STORE_RANGE) } else { Ok(()) };
+        let scope = variant_dispatch(&fixture.shape(), &words, [wave, 1, 1], expected, &("guard rank", wave, stride, doubled));
+        let label = if doubled { "guard uses doubled rank" } else { "guard uses lane rank" };
+        record(&scope, wave, width, stride, label);
     }
-
-    let mut fixture = Specimen::new();
-    fixture.guards.clear();
-    let group = fixture.b.mk(Nd::Sys(8));
-    let width = fixture.b.konst(u64::from(wave));
-    let row = fixture.b.mk(Nd::Mul64(group, width));
-    let index = fixture.b.mk(Nd::Add64(row, fixture.tid));
-    let data = fixture.stores[0].data.clone();
-    fixture.stores[0] = indexed_store(&mut fixture.b, index, fixture.zero, 1, false, data);
-    let mut words = indexed_words(1, wave, 4);
-    words[6] = u32::MAX;
-    let groups = [(FORWARD_BYTES_MAX as u32 / 4 / wave) + 1, 1, 1];
-    let case = ("indexed forwarding limit", wave);
-    let scope = variant_launch(&fixture.shape(), &words, RSRC2, groups, [wave, 1, 1], Err(why::TOO_LARGE), &case);
-    require(&scope, CopyLimit, 0, "store_prefix_within_forward_limit", false, Some(why::TOO_LARGE), &case);
 }
 
-fn missing_indexed_store_words(require: &mut RequireBranch<'_>) {
+fn indexed_store_limit(wave: u32, stride: u32, record: &mut IndexedWitness<'_>) {
+    let mut fixture = indexed_specimen(1);
+    let user_sgprs = if stride == 6 { 12 } else { 8 };
+    let rsrc2 = (u32::from(user_sgprs) << 1) | (1 << 7);
+    let group = fixture.b.mk(Nd::Sys(user_sgprs));
+    let lanes = fixture.b.konst(u64::from(wave));
+    let group_rank = fixture.b.mk(Nd::Bin(Op::Mul, group, lanes));
+    let rank = fixture.b.mk(Nd::Bin(Op::Add, group_rank, fixture.tid));
+    let four = fixture.b.konst(4);
+    let data = fixture.stores[0].data.clone();
+    let mut words = indexed_words(1, wave, stride).to_vec();
+    words[6] = u32::MAX;
+    let mut elem = 4;
+    let (index, inner) = match stride {
+        0 => (fixture.zero, fixture.b.mk(Nd::Bin(Op::Mul, rank, four))),
+        4 => (rank, fixture.zero),
+        6 => {
+            // Three dwords tile 12 bytes, two strides of six. Use a
+            // second V# for the dword that would cross a record boundary.
+            elem = 12;
+            let one = fixture.b.konst(1);
+            let two = fixture.b.konst(2);
+            let index = fixture.b.mk(Nd::Bin(Op::Mul, rank, two));
+            let next = fixture.b.mk(Nd::Bin(Op::Add, index, one));
+            words.extend(raw_vs(DST + 4, stride, u32::MAX));
+            fixture.stores.push(indexed_store(&mut fixture.b, 8, index, fixture.zero, false, data.clone()));
+            fixture.stores.push(indexed_store(&mut fixture.b, 4, next, two, false, data.clone()));
+            (index, fixture.zero)
+        }
+        _ => (group, fixture.offset),
+    };
+    fixture.stores[0] = indexed_store(&mut fixture.b, 4, index, inner, false, data);
+    let groups = [(FORWARD_BYTES_MAX as u32 / elem / wave) + 1, 1, 1];
+    let scope = variant_launch(&fixture.shape(), &words, rsrc2, groups, [wave, 1, 1], Err(why::TOO_LARGE),
+        &("indexed forwarding limit", wave, stride));
+    record(&scope, wave, 1, stride, "indexed prefix exceeds limit");
+}
+
+fn indexed_store_maximum_step(wave: u32, record: &mut IndexedWitness<'_>) {
+    let mut fixture = indexed_specimen(1);
+    let stride = MAX_STRIDE / (wave * 4) * wave * 4;
+    let elem = fixture.b.konst(u64::from(stride / wave));
+    let offset = fixture.b.mk(Nd::Bin(Op::Mul, fixture.tid, elem));
+    let group = fixture.b.mk(Nd::Sys(8));
+    let data = fixture.stores[0].data.clone();
+    fixture.stores[0] = indexed_store(&mut fixture.b, 4, group, offset, false, data);
+    let mut words = indexed_words(1, wave, stride);
+    words[4] = u32::MAX;
+    words[5] |= u32::from(u16::MAX);
+    let scope = variant_launch(&fixture.shape(), &words, RSRC2, [u32::MAX, 1, 1], [wave, 1, 1],
+        Err(why::STORES_GAP), &("largest dense indexed group step", wave, stride));
+    assert!(scope.native_copy_visits(Check::CopyStoreStep).any(|sample|
+        sample.part == 1 && sample.index == Some(3)
+            && sample.outcome == (Outcome::Selector { route: "store_step_extent_fits", taken: true })));
+    record(&scope, wave, 1, stride, "largest dense group step");
+}
+
+fn missing_indexed_store_words(wave: u32) {
     use Check::*;
     let shape = vector_shape(1, false, true, [0; 2]);
+    let local = [wave, 1, 1];
+    let words = indexed_words(1, wave, 4);
+    for missing in [5, 6, 7] {
+        let mut known = words.map(Some);
+        known[missing] = None;
+        let mut scope = Scope::default();
+        let mut trace = Trace::<true>::new(Some(&mut scope), AT);
+        let result = dispatch_copy_known(&shape, &known, RSRC2, GROUPS, local, true, &unread, &mut trace);
+        assert_eq!(result.unwrap_err(), why::USER_ABSENT);
+        let (check, outcome) = match missing {
+            5 => (CopyStoreCoeff, Outcome::WifComp(Domain::CopyProof(CopyPartition::IndexedStrideCoefficient {
+                reached: StrideSet::FULL, pass: StrideSet::new(1, CopyPartition::STRIDE_END, 1),
+            }))),
+            6 => (CopyStoreExtent, Outcome::WifComp(Domain::CopyProof(CopyPartition::FirstStoreCount(4)))),
+            _ => (CopyStoreDesc, Outcome::Unresolved(why::USER_ABSENT)),
+        };
+        assert!(trace.has_outcome(check, outcome));
+        assert!(!trace.has_outcome(check, Outcome::Exact(true)));
+    }
+    for count in [0, 3, 4, u32::MAX] {
+        let mut words = words;
+        words[6] = count;
+        let expected = if count >= 4 { Ok(()) } else { Err(why::EMPTY) };
+        let scope = variant_dispatch(&shape, &words, local, expected, &("count partition boundary", wave, count));
+        assert!(branch(&scope, CopyStoreExtent, 0, "first_store_in_descriptor", count >= 4, None));
+    }
+}
+
+fn shadow_store_stride(shape: &CopyShape, rsrc2: u32, local: [u32; 3]) -> Scope {
+    let mut known = indexed_words(1, local[0], 4).map(Some);
+    known[5] = None;
+    let mut scope = Scope::default();
+    let mut trace = Trace::<true>::new(Some(&mut scope), AT);
+    let result = dispatch_copy_known(shape, &known, rsrc2, GROUPS, local, true, &unread, &mut trace);
+    assert_eq!(result.unwrap_err(), why::USER_ABSENT);
+    scope
+}
+
+fn affine_store_operand(fixture: &mut Specimen, wave: u32, step: i64) -> Id {
+    let lane = if step < 0 {
+        let last = fixture.b.konst(u64::from(wave - 1));
+        fixture.b.mk(Nd::Bin(Op::Sub, last, fixture.tid))
+    } else {
+        fixture.tid
+    };
+    let scale = fixture.b.konst(step.unsigned_abs());
+    fixture.b.mk(Nd::Bin(Op::Mul, lane, scale))
+}
+
+fn shadow_coefficient(scope: &Scope, axis: u64) -> CopyPartition {
+    let mut partitions = scope.native_copy_visits(Check::CopyStoreCoeff).filter(|sample| sample.index == Some(axis)).map(|sample| {
+        assert_eq!(sample.reason, Some(why::USER_ABSENT));
+        let Outcome::WifComp(Domain::CopyProof(partition)) = sample.outcome else {
+            panic!("shadow emitted a decisive or unrelated outcome: {:?}", sample.outcome);
+        };
+        partition
+    });
+    let partition = partitions.next().expect("missing stride partition");
+    assert!(partitions.next().is_none());
+    partition
+}
+
+#[test]
+fn composite_index_stride_partitions_match_native_coefficient_branches() {
+    use CopyPartition::IndexedStrideCoefficient;
+    let end = CopyPartition::STRIDE_END;
+    let route = "store_dword_coefficient";
     for wave in [32, 64] {
-        for missing in [5, 6] {
-            let mut known = indexed_words(1, wave, 4).map(Some);
-            known[missing] = None;
+        for (a, b, start, stop, residues) in [
+            (1, 0, 1, end, 0b0001),
+            (4, 4, 0, end, 0b1111),
+            (4, 1, 0, end, 0b0000),
+            (2, 2, 0, end, 0b1010),
+            (-1, 12, 0, 12, 0b0001),
+            (1, -12, 13, end, 0b0001),
+            (0, 4, 0, end, 0b1111),
+            (-4, 4, 0, 1, 0b0001),
+            (0, 0, end, end, 0b0000),
+        ] {
+            let mut fixture = indexed_specimen(1);
+            let index = affine_store_operand(&mut fixture, wave, a);
+            let inner = affine_store_operand(&mut fixture, wave, b);
+            let data = fixture.stores[0].data.clone();
+            fixture.stores[0] = indexed_store(&mut fixture.b, 4, index, inner, false, data);
+            let shape = fixture.shape();
+            let local = [wave, 1, 1];
+            let shadow = shadow_store_stride(&shape, RSRC2, local);
+            let partition = shadow_coefficient(&shadow, 0);
+            let expected = StrideSet::new(start, stop, residues);
+            assert_eq!(partition, IndexedStrideCoefficient { reached: StrideSet::FULL, pass: expected });
+
+            // Enumerate Table 37's entire domain against the production
+            // predicate. Then prove that each end and each residue of the
+            // covering partition reaches the corresponding native branch.
+            for s in 0..end {
+                let accepts = expected.contains(s);
+                assert_eq!(accepts, store_coefficient(i128::from(a) * i128::from(s) + i128::from(b)),
+                    "wave{wave} coefficient {a}*{s}+{b}");
+                if s < 4 || s >= end - 4 || s.abs_diff(start) <= 4 || s.abs_diff(stop) <= 4 {
+                    let known = indexed_words(1, wave, u32::from(s)).map(Some);
+                    let mut scope = Scope::default();
+                    let mut trace = Trace::<true>::new(Some(&mut scope), AT);
+                    let _ = dispatch_copy_known(&shape, &known, RSRC2, GROUPS, local, true, &unread, &mut trace);
+                    assert!(branch(&scope, Check::CopyStoreCoeff, 0, route, accepts,
+                        (!accepts).then_some(why::STORE_LAYOUT)), "wave{wave} coefficient {a}*{s}+{b}");
+                }
+            }
+        }
+
+        // Independent X and Y terms must keep their partitions and
+        // decisive visits attached to the corresponding varying axis.
+        let mut fixture = indexed_specimen(1);
+        let y = fixture.b.mk(Nd::Tid(1));
+        let two = fixture.b.konst(2);
+        let y_scaled = fixture.b.mk(Nd::Bin(Op::Mul, y, two));
+        let index = fixture.b.mk(Nd::Bin(Op::Add, fixture.offset, y_scaled));
+        let data = fixture.stores[0].data.clone();
+        fixture.stores[0] = indexed_store(&mut fixture.b, 4, index, index, false, data);
+        let shape = fixture.shape();
+        let rsrc2 = RSRC2 | 1 << 11;
+        let local = [wave, 2, 1];
+        let scope = shadow_store_stride(&shape, rsrc2, local);
+        let odd = StrideSet::new(0, end, 0b1010);
+        assert_eq!(shadow_coefficient(&scope, 0), IndexedStrideCoefficient { reached: StrideSet::FULL, pass: StrideSet::FULL });
+        assert_eq!(shadow_coefficient(&scope, 1), IndexedStrideCoefficient { reached: StrideSet::FULL, pass: odd });
+        for stride in 0..4 {
+            let known = indexed_words(1, wave, stride).map(Some);
             let mut scope = Scope::default();
             let mut trace = Trace::<true>::new(Some(&mut scope), AT);
-            let result = dispatch_copy_known(&shape, &known, RSRC2, GROUPS, [wave, 1, 1], true, &unread, &mut trace);
-            assert_eq!(result.unwrap_err(), why::USER_ABSENT);
-            // Partitions are checked separately and may never serve as exact
-            // pass/fail witnesses in the audit.
-            let (check, partition) = if missing == 5 {
-                (CopyStoreCoeff, CopyPartition::IndexedStrideCoefficient(0b1_0000))
-            } else {
-                (CopyStoreExtent, CopyPartition::FirstStoreCount(4))
-            };
-            assert!(trace.has_outcome(check, Outcome::WifComp(Domain::CopyProof(partition))));
-            assert!(!trace.has_outcome(check, Outcome::Exact(true)));
+            let _ = dispatch_copy_known(&shape, &known, rsrc2, GROUPS, local, true, &unread, &mut trace);
+            for (axis, pass) in [(0, true), (1, stride % 2 == 1)] {
+                assert!(scope.native_copy_visits(Check::CopyStoreCoeff).any(|sample| sample.part == 0
+                    && sample.index == Some(axis) && sample.outcome == (Outcome::Selector { route, taken: pass })),
+                    "wave{wave} stride {stride} axis {axis}");
+            }
         }
-        for count in [0, 3, 4, u32::MAX] {
-            let mut words = indexed_words(1, wave, 4);
-            words[6] = count;
-            let expected = if count >= 4 { Ok(()) } else { Err(why::EMPTY) };
-            let case = ("count partition boundary", wave, count);
-            let scope = variant_dispatch(&shape, &words, [wave, 1, 1], expected, &case);
-            require(&scope, CopyStoreExtent, 0, "first_store_in_descriptor", count >= 4, None, &case);
+
+        // X = 2*(stride+1) passes on odd strides. Only those strides reach
+        // Y = stride+1. Also check an X that blocks Y for every stride.
+        for blocks_y in [false, true] {
+            let mut fixture = indexed_specimen(1);
+            let y = fixture.b.mk(Nd::Tid(1));
+            let two = fixture.b.konst(2);
+            let x = fixture.b.mk(Nd::Bin(Op::Mul, fixture.tid, two));
+            let sum = fixture.b.mk(Nd::Bin(Op::Add, x, y));
+            let (index, inner) = if blocks_y { (y, fixture.zero) } else { (sum, sum) };
+            let data = fixture.stores[0].data.clone();
+            fixture.stores[0] = indexed_store(&mut fixture.b, 4, index, inner, false, data);
+            let shape = fixture.shape();
+            let shadow = shadow_store_stride(&shape, rsrc2, local);
+            let x_pass = if blocks_y { StrideSet::new(end, end, 0) } else { odd };
+            assert_eq!(shadow_coefficient(&shadow, 0), IndexedStrideCoefficient { reached: StrideSet::FULL, pass: x_pass });
+            let y_pass = StrideSet::new(0, end, 0b1000);
+            if blocks_y {
+                assert!(!shadow.native_copy_visits(Check::CopyStoreCoeff).any(|sample| sample.index == Some(1)));
+            } else {
+                let partition = shadow_coefficient(&shadow, 1);
+                assert_eq!(partition, IndexedStrideCoefficient { reached: odd, pass: y_pass });
+                assert!(partition.template(why::USER_ABSENT).contains("not_reached_if"));
+            }
+            for stride in 0..4 {
+                let known = indexed_words(1, wave, stride).map(Some);
+                let mut scope = Scope::default();
+                let mut trace = Trace::<true>::new(Some(&mut scope), AT);
+                let _ = dispatch_copy_known(&shape, &known, rsrc2, GROUPS, local, true, &unread, &mut trace);
+                let outcomes: Vec<_> = scope.native_copy_visits(Check::CopyStoreCoeff)
+                    .filter(|sample| sample.index == Some(1) && sample.part == 0).map(|sample| sample.outcome).collect();
+                let stride = stride as u16;
+                let expected = x_pass.contains(stride).then_some(Outcome::Selector { route, taken: y_pass.contains(stride) });
+                assert_eq!(outcomes, expected.into_iter().collect::<Vec<_>>(), "wave{wave}, stride {stride}");
+            }
+        }
+
+        // Unknown stride plus a nonlinear index or unproved store
+        // agreement must identify the missing command-entry source.
+        for nonlinear in [false, true] {
+            let mut fixture = indexed_specimen(1);
+            if nonlinear {
+                let one = fixture.b.konst(1);
+                let index = fixture.b.mk(Nd::Bin(Op::And, fixture.tid, one));
+                let data = fixture.stores[0].data.clone();
+                fixture.stores[0] = indexed_store(&mut fixture.b, 4, index, fixture.zero, false, data);
+            } else {
+                fixture.stores.push(fixture.stores[0].clone());
+            }
+            let scope = shadow_store_stride(&fixture.shape(), RSRC2, [wave, 1, 1]);
+            let visits: Vec<_> = scope.native_copy_visits(Check::CopyStoreCoeff).collect();
+            assert_eq!(visits.len(), if nonlinear { 1 } else { 2 });
+            assert!(visits.iter().all(|sample| sample.outcome == Outcome::Unresolved(STORE_STRIDE_SOURCE)
+                && sample.reason == Some(why::USER_ABSENT)));
         }
     }
 }

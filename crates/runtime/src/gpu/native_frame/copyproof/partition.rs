@@ -5,7 +5,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::gpu::native_frame) enum CopyPartition {
     Groups,
-    IndexedStrideCoefficient(u8),
+    IndexedStrideCoefficient { reached: StrideSet, pass: StrideSet },
     FirstStoreCount(u64),
     Agreement(bool),
     Coefficient(u64),
@@ -16,13 +16,77 @@ pub(in crate::gpu::native_frame) enum CopyPartition {
     Overlap,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::gpu::native_frame) struct StrideSet {
+    start: u16,
+    end: u16,
+    residues: u8,
+}
+
+impl StrideSet {
+    pub(super) const FULL: Self = Self { start: 0, end: CopyPartition::STRIDE_END, residues: 0b1111 };
+
+    pub(super) fn new(start: u16, end: u16, residues: u8) -> Self {
+        let end = end.max(start);
+        let present = (start..end.min(start + 4)).fold(0, |bits, s| bits | (1 << (s % 4)));
+        Self { start, end, residues: residues & present }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self::new(self.start.max(other.start), self.end.min(other.end), self.residues & other.residues)
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.residues == 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(self, stride: u16) -> bool {
+        (self.start..self.end).contains(&stride) && self.residues & (1 << (stride % 4)) != 0
+    }
+
+    fn condition(self) -> String {
+        format!("{}<=stride&&stride<{}&&stride_mod_4_bit_in_{:04b}", self.start, self.end, self.residues)
+    }
+}
+
 impl CopyPartition {
-    /// ISA Table 37 supplies all 14-bit byte strides. For coefficient equal
-    /// to stride, positivity separates zero, and every positive value has
-    /// one of four remainders. Use the real coefficient test on each class.
-    pub(super) fn indexed_stride_coefficient(accepts: impl Fn(i128) -> bool) -> Self {
-        let pass = (0..=4).fold(0, |bits, sample| bits | (u8::from(accepts(sample)) << sample));
-        Self::IndexedStrideCoefficient(pass)
+    pub(super) const STRIDE_END: u16 = 1 << 14;
+
+    /// ISA Table 37 gives [0, 16384). For a*s+b the positive strides are
+    /// one interval. Outside it the coefficient test always fails. Inside
+    /// it, changing s by four changes a*s+b by 4*a, preserving alignment.
+    /// Evaluate the real coefficient predicate once per nonempty residue.
+    pub(super) fn indexed_stride_coefficient(
+        reached: StrideSet, a: i64, b: i64, accepts: impl Fn(i128) -> bool,
+    ) -> (Self, StrideSet) {
+        let coefficient = |s| i128::from(a) * i128::from(s) + i128::from(b);
+        let (start, end) = if a >= 0 {
+            (Self::stride_edge(|s| coefficient(s) > 0), Self::STRIDE_END)
+        } else {
+            (0, Self::stride_edge(|s| coefficient(s) <= 0))
+        };
+        let mut residues = 0;
+        for s in start..end.min(start + 4) {
+            if accepts(coefficient(s)) {
+                residues |= 1 << (s % 4);
+            }
+        }
+        let pass = reached.intersect(StrideSet::new(start, end, residues));
+        (Self::IndexedStrideCoefficient { reached, pass }, pass)
+    }
+
+    fn stride_edge(mut second: impl FnMut(u16) -> bool) -> u16 {
+        let (mut lo, mut hi) = (0, Self::STRIDE_END);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if second(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
     }
 
     /// Table 35's byte extent is monotone in NumRecords for a fixed mode and
@@ -60,7 +124,8 @@ impl CopyPartition {
 
     fn fails_for_all(self) -> bool {
         match self {
-            Self::Tile(0) | Self::IndexedStrideCoefficient(0) => true,
+            Self::Tile(0) => true,
+            Self::IndexedStrideCoefficient { reached, pass } => reached == StrideSet::FULL && pass.is_empty(),
             Self::FirstStoreCount(first) => first > u64::from(u32::MAX),
             Self::StepExtent(step) => !Self::fits_step_extent(step, 2),
             _ => false,
@@ -70,7 +135,8 @@ impl CopyPartition {
     pub(in crate::gpu::native_frame) fn varies(self) -> bool {
         match self {
             Self::Agreement(false) | Self::Tile(0) => false,
-            Self::IndexedStrideCoefficient(pass) => pass != 0 && pass != 0b1_1111,
+            Self::IndexedStrideCoefficient { reached, pass } =>
+                reached != StrideSet::FULL || (!pass.is_empty() && pass != StrideSet::FULL),
             Self::FirstStoreCount(first) => (1..=u64::from(u32::MAX)).contains(&first),
             Self::StepExtent(step) => Self::fits_step_extent(step, 2) && !Self::fits_step_extent(step, u32::MAX),
             _ => true,
@@ -87,9 +153,10 @@ impl CopyPartition {
 
     pub(in crate::gpu::native_frame) fn template(self, reason: &str) -> String {
         let (domain, pass, fail) = match self {
-            Self::IndexedStrideCoefficient(pass) => (
-                "direct_lane_index_stride:0..=16383(class_0_for_zero_else_1_plus_(stride-1)%4)", format!("stride_class_bit_in_{pass:05b}"),
-                format!("stride_class_bit_in_{:05b}", !pass & 0b1_1111)),
+            Self::IndexedStrideCoefficient { reached, pass } => (
+                "indexed_store_descriptor_stride:0..=16383",
+                pass.condition(),
+                format!("({})&&!({})", reached.condition(), pass.condition())),
             Self::FirstStoreCount(first) => ("store_num_records:u32", format!("num_records>={first}"),
                 format!("num_records<{first}")),
             Self::Groups => ("group_counts:u32[3]", "all_axes!=0".into(), "any_axis==0".into()),
@@ -122,6 +189,11 @@ impl CopyPartition {
             _ if self.varies() => "DEPENDS",
             _ => "PASSES-FOR-ALL",
         };
-        format!("mode=OVER-VALUES outcome={kind} domain={domain} pass_if={pass} fail_if={fail} coverage=exact_partition reason={reason}")
+        let not_reached = match self {
+            Self::IndexedStrideCoefficient { reached, .. } if reached != StrideSet::FULL =>
+                format!(" not_reached_if=!({})", reached.condition()),
+            _ => String::new(),
+        };
+        format!("mode=OVER-VALUES outcome={kind} domain={domain} pass_if={pass} fail_if={fail}{not_reached} coverage=exact_partition reason={reason}")
     }
 }

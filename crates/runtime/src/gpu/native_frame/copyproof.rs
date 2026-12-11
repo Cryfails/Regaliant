@@ -1032,6 +1032,11 @@ struct Env<'a> {
     lowered: HashMap<Id, u32>,
 }
 
+// compute/survey.rs::what_if derives these words from proven command-entry
+// COMPUTE_USER_DATA registers. A skipped writer can leave them unavailable.
+const STORE_STRIDE_SOURCE: &str =
+    "absent-input:producer:store-vsharp-word1-stride@run-all-command-entry-user-sgpr";
+
 /// Evaluate both independent children for WhatIf, retaining the native first-error order.
 #[inline(always)]
 fn operands<const WHAT_IF: bool, T>(
@@ -1065,33 +1070,72 @@ impl<'a> Env<'a> {
         Ok(Vsharp::decode(words))
     }
 
-    /// The direct IDXEN expression has coefficient STRIDE on its varying
-    /// thread axis. An unknown high descriptor word also leaves the base
-    /// unresolved, but the 48-bit base plus the largest u32 index times a
-    /// 14-bit stride and the literal offset still fits u64 for every encoding.
-    /// No incomplete descriptor is substituted into the proof.
     fn observe_missing_store_stride<const WHAT_IF: bool>(
-        &self, req: Req, ext: [u64; 6], trace: &mut Trace<'_, WHAT_IF>,
+        &self, store: &StoreRec, index: usize, ext: [u64; 6], trace: &mut Trace<'_, WHAT_IF>,
     ) {
-        let Req::Buf { vs, off, inner, idx: true, .. } = req else { return };
-        if self.user_word::<true>(vs) == Err(why::USER_SHORT)
-            || self.user_word::<true>(vs + 1) != Err(why::USER_ABSENT) {
+        let Req::Buf { vs, idx: true, .. } = store.req else { return };
+        if self.user_word::<true>(vs + 1) != Err(why::USER_ABSENT) {
             return;
         }
+        // Coefficients come from the first store, after address agreement.
+        // Without that agreement for a multi-store shape, keep the source
+        // residual. This projection never invents a descriptor or a read.
+        if self.shape.stores.len() == 1
+            && let Some((idx, inner)) = self.store_stride_terms(store, ext)
+        {
+            let mut reached = StrideSet::FULL;
+            for (axis, _) in ext.iter().enumerate().filter(|(_, count)| **count > 1) {
+                // The production loop stops at the first failed coefficient.
+                // Each later axis can run only for the earlier pass set.
+                if reached.is_empty() {
+                    break;
+                }
+                let (partition, pass) = CopyPartition::indexed_stride_coefficient(
+                    reached, idx[axis], inner[axis], store_coefficient);
+                trace.copy_predicate(Check::CopyStoreCoeff, axis as u64, 0,
+                    Outcome::WifComp(Domain::CopyProof(partition)), Some(why::USER_ABSENT));
+                reached = pass;
+            }
+            return;
+        }
+        trace.copy_predicate(Check::CopyStoreCoeff, index as u64, 0,
+            Outcome::Unresolved(STORE_STRIDE_SOURCE), Some(why::USER_ABSENT));
+    }
+
+    /// ISA 8.1.5 and Tables 32, 33 and 37: base + u32 index * 14-bit
+    /// stride + u32 offset fits u64 for every base and stride encoding.
+    /// Use the already lowered operands and native span and affine proofs.
+    /// On any varying axis the coefficient is a*s+b, where a and b are
+    /// differences of two u32 values at successive points on that axis.
+    fn store_stride_terms(&self, store: &StoreRec, ext: [u64; 6]) -> Option<([i64; 6], [i64; 6])> {
+        let Req::Buf { vs, off, inner, idx: true, .. } = store.req else { return None };
         let nodes = &self.shape.nodes;
-        let Nd::Add64(product, byte_offset) = nodes[off as usize] else { return };
-        let Nd::Mul64(lane, stride) = nodes[product as usize] else { return };
-        let Nd::Tid(axis) = nodes[lane as usize] else { return };
-        if nodes[stride as usize] != Nd::VStride(vs)
-            || byte_offset != inner
-            || !matches!(nodes[inner as usize], Nd::Const(n) if n < 1 << 12)
-            || axis >= self.tid_comps
-            || ext[axis as usize] <= 1 {
-            return;
+        let Nd::Add64(base, addr_off) = nodes[store.addr as usize] else { return None };
+        let Nd::Add64(product, byte_offset) = nodes[off as usize] else { return None };
+        let Nd::Mul64(idx, stride) = nodes[product as usize] else { return None };
+        if nodes[base as usize] != Nd::VBase(vs) || addr_off != off
+            || nodes[stride as usize] != Nd::VStride(vs) || byte_offset != inner
+        {
+            return None;
         }
-        let partition = CopyPartition::indexed_stride_coefficient(store_coefficient);
-        trace.copy_predicate(Check::CopyStoreCoeff, u64::from(axis), 0,
-            Outcome::WifComp(Domain::CopyProof(partition)), Some(why::USER_ABSENT));
+        let mut no_trace = Trace::<false>::new(None, At { queue: 0, submit: 0, seq: 0, packet: 0 });
+        let mut spans = Spans { nodes: &self.low, ext, clip: Vec::new(), memo: HashMap::new() };
+        let mut terms = |id| {
+            if let Some(&value) = self.vals.get(&id) {
+                return (value <= u64::from(u32::MAX)).then_some([0; 6]);
+            }
+            let &lowered = self.lowered.get(&id)?;
+            if spans.iv(lowered, &mut no_trace).ok()?.1 > U32 {
+                return None;
+            }
+            let (form, _) = affine::<true>(&self.low, lowered)?;
+            let mut result = [0; 6];
+            for (coefficient, term) in result.iter_mut().zip(form) {
+                *coefficient = i64::try_from(term).ok()?;
+            }
+            Some(result)
+        };
+        Some((terms(idx)?, terms(inner)?))
     }
 
     /// With the base, stride, flags and layout known, the record count is
@@ -1495,6 +1539,7 @@ use super::issue::allwhy::what_if::{
 
 mod partition;
 pub(in crate::gpu::native_frame) use partition::CopyPartition;
+use partition::StrideSet;
 
 pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
     shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
@@ -1560,7 +1605,7 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
         let mut probe = || -> Result<Shaped, &'static str> {
             let lowered = env.lower(s.addr, trace);
             if WHAT_IF && lowered == Err(why::USER_ABSENT) {
-                env.observe_missing_store_stride(s.req, ext, trace);
+                env.observe_missing_store_stride(s, index, ext, trace);
             }
             let a = copy_decision(trace, Check::CopyStoreAddress, index as u64, 0, "store_address_lowered", lowered)?;
             let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };

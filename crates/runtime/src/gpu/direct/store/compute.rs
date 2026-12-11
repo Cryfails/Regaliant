@@ -1063,6 +1063,7 @@ pub(crate) mod contract {
     pub use crate::gpu::native_frame::compute::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeSpec, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, ResSlot};
 }
 
+use crate::gpu::native_frame::compute::ComputeLookup;
 use contract::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, ResSlot};
 
 /// What the store knows of one stored compute program, without a device.
@@ -1313,6 +1314,17 @@ impl ComputeIndex {
 }
 
 impl ComputeIndex {
+    pub(crate) fn bound_facts(
+        &self, id: &ComputeId, lookup: ComputeLookup<'_>, shader: ash::vk::ShaderEXT,
+    ) -> Option<&Facts> {
+        let facts = match lookup {
+            ComputeLookup::Id => self.facts(id),
+            ComputeLookup::Header(header) => self.facts_by_header(id, header),
+            ComputeLookup::Specs(specs, addresses) => self.facts_for(id, specs, addresses),
+        }.ok()?;
+        (self.objects.get(&facts.program_id)?.shader == shader).then_some(facts)
+    }
+
     fn program_of(&self, facts: &Facts) -> Result<CsProgram, &'static str> {
         let object = *self.objects.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
         Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2, rsrc1: facts.rsrc1, vgprs: facts.vgprs, denorm32_left: facts.denorm32_left })
@@ -2377,6 +2389,10 @@ mod tests {
         // What a recorder needs beyond the contract is in the facts: the whole layout and the watchdog's slot.
         let facts = index.facts(&id).unwrap();
         assert_eq!(facts.layout, lowered.program.bindings);
+        let selected = index.bound_facts(&id, ComputeLookup::Id, found.object.shader).unwrap();
+        assert_eq!(selected.spirv_hash, lowered.program.cs.spirv_hash);
+        assert_eq!(selected.spec, lowered.program.cs.spec);
+        assert!(index.bound_facts(&wave32, ComputeLookup::Id, found.object.shader).is_none());
         assert_eq!(facts.watchdog, lowered.program.watchdog);
         // Where each resource sits in the descriptor set (what a dispatch binds): not before the recipe is given.
         let seam: &dyn ComputeSlotSource = &index;

@@ -963,13 +963,16 @@ pub trait Stages {
     fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare(regs, mem)
     }
-    fn prepare_what_if(&mut self, regs: &Regs, mem: &StageMem<'_>, depth_cover: bool, _visit: &mut DrawVisit<'_>) -> Result<StagePair, &'static str> {
+    fn prepare_what_if(&mut self, regs: &Regs, mem: &StageMem<'_>, depth_cover: bool, _visit: &mut DrawVisit<'_>,
+        _translation_stop: &mut Option<allwhy::what_if::translation_seal::Refused>) -> Result<StagePair, &'static str> {
         if depth_cover {
             self.prepare_depth_cover(regs, mem)
         } else {
             self.prepare(regs, mem)
         }
     }
+    fn what_if_bound_code(&self, _program: u64) -> Option<&[u32]> { None }
+
     /// The detail of the last refusal of `prepare`, when the lane keeps one.
     fn last_refusal(&self) -> Option<&'static str> {
         None
@@ -5021,8 +5024,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let run_all = cx.unrun.run_all();
         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
         let depth_cover = cx.unrun.records_uses() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0;
+        let mut translation_stop = None;
         let stages = if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
-            self.stages.prepare_what_if(regs, &mem, depth_cover, visit)
+            self.stages.prepare_what_if(regs, &mem, depth_cover, visit, &mut translation_stop)
         } else if depth_cover {
             self.stages.prepare_depth_cover(regs, &mem)
         } else {
@@ -5058,6 +5062,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 if code_inert {
                     self.plan_inert_depth::<OBSERVE>(regs, cx, shadow);
                     return Ok(Drawn::default());
+                }
+                if OBSERVE && let (Some(visit), Some(stop)) = (shadow.as_deref_mut(), translation_stop) {
+                    stop.publish(e, visit.scope);
                 }
                 Err(Skip::of(e))
             }
@@ -5432,7 +5439,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// still being built (live play: `form_pending`, the draw is held back). A store with no forms refuses it by the name the draw had
     /// before forms existed.
     #[allow(clippy::too_many_arguments)]
-    fn second_form(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, tgt: &Targets, state: &EmitState, sel: ColorSelect) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
+    fn second_form<const OBSERVE: bool>(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey,
+        tgt: &Targets, state: &EmitState, sel: ColorSelect, at: &At, shadow: Option<&mut DrawVisit<'_>>,
+    ) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
         let Some(p) = pair.pixel.as_ref() else { return Ok(None) };
         let need = form_need(p, tgt, state, sel)?;
         #[cfg(feature = "form-probe")]
@@ -5448,7 +5457,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         match cx.shaders.second_form(&FormRequest { key, src, base: program }) {
             forms::Form::Ready(f) => Ok(Some(f)),
             forms::Form::Pending => Err(forms::refusal::PENDING),
-            forms::Form::Refused(name) => Err(name),
+            forms::Form::Refused(name) => {
+                if OBSERVE && name == forms::refusal::TRANSLATE && let Some(visit) = shadow {
+                    allwhy::what_if::translation_seal::refused_form(visit.scope, *at, cx.shaders, &key, name);
+                }
+                Err(name)
+            }
         }
     }
 
@@ -5512,7 +5526,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
         // second source) gets a second form of the program (`forms`): one hash lookup per such draw, nothing for the others.
         let formed: Arc<GraphicsProgram>;
-        let program: &GraphicsProgram = match self.second_form(cx, pair, program, key, tgt, &state, sel)? {
+        let program: &GraphicsProgram = match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, &state, sel, at, shadow.as_deref_mut())? {
             Some(f) => {
                 formed = f;
                 &formed
@@ -6548,6 +6562,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         self.last = Some((cb, state));
         let split = back.is_some();
         self.dev.bind_shaders(cb, program.vertex, pair.bound_pixel(program));
+        if OBSERVE && let Some(visit) = &mut shadow {
+            for (stage, shader) in [(GfxStage::Vertex, Some(program.vertex)), (GfxStage::Pixel, pair.bound_pixel(program))] {
+                if let Some(shader) = shader {
+                    allwhy::what_if::translation_seal::bound_graphics(visit.scope, *at,
+                        cx.shaders, key, program, stage, shader, |hash| self.stages.what_if_bound_code(hash));
+                }
+            }
+        }
         // The vertex input: the vertex stage's attribute loads (`vtxin`), set when it or its buffers differ from what the command
         // buffer holds (a command buffer's first draw has the empty input `set_state` gave it).
         {

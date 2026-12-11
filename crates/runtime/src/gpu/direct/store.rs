@@ -75,7 +75,7 @@ pub(super) fn checksum(bytes: &[u8]) -> u64 {
     hash.finish()
 }
 
-pub(super) fn words_hash(words: &[u32]) -> u64 {
+pub(in crate::gpu) fn words_hash(words: &[u32]) -> u64 {
     let mut hash = Fnv::new();
     for &word in words {
         hash.u32(word);

@@ -12,7 +12,7 @@
 //! `recipe_unsupported_mode:<clause>`, ...), else `store_miss`. Compute programs come from the store's `compute` folder (lane F2: records and driver binaries,
 //! loaded with no compile); a program not in it is `store_miss`, one the build refused is not in it.
 
-use super::compute::{BindKind, ComputeId, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, LaxProgram, WhatIfComputeResources};
+use super::compute::{BindKind, ComputeId, ComputeLookup, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, LaxProgram, WhatIfComputeResources};
 use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
 use crate::gpu::native_pass::direct::store::compute::ComputeIndex;
 use crate::gpu::native_pass::direct::store::startup::{self, BindingClass, GraphicsEntry, NativeStore, StoredBinding};
@@ -64,6 +64,7 @@ pub struct SavedStore {
     /// The session's second forms of pixel programs (`forms`): made on first use in the background, never stored. A replay waits for
     /// a form it needs, so its pictures are exact.
     forms: super::forms::FormService,
+    form_origins: Option<Arc<super::forms::FormOrigins>>,
 }
 
 /// A program the live store has no entry for is refused by name and logged once, with its key, for the next store build:
@@ -282,7 +283,7 @@ impl SavedStore {
         Self {
             store, compute: ComputeIndex::new(), shared: false, refusals: BTreeMap::new(),
             compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None,
-            misses: None, forms: super::forms::FormService::vulkan(true),
+            misses: None, forms: super::forms::FormService::vulkan(true), form_origins: None,
         }
     }
 
@@ -294,7 +295,7 @@ impl SavedStore {
         let (compute, report) = startup::load_saved_compute(c)?;
         println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
         let refusals = read_refusals(input);
-        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true) })
+        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true), form_origins: None })
     }
 
     /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
@@ -314,7 +315,7 @@ impl SavedStore {
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true) })
+        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true), form_origins: None })
     }
 
     /// Whether a draw waits for its second form (a replay: the census does not depend on compile timing) or is held back while it builds
@@ -423,7 +424,7 @@ impl SavedStore {
         // replay's player registers a headerless program of a saved frame only if the store holds it (`lr::hdrless`). One pass over the
         // compute index, once per boot.
         let _ = LIVE_HEADERLESS.set(compute.from_registers());
-        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(false) })
+        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(false), form_origins: None })
     }
 
     /// The live miss log's counts (None: not a live store).
@@ -519,6 +520,26 @@ impl ComputeStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for Arc<SavedStore> {
+    fn what_if_form_origin(&self, program: &GraphicsProgram) -> Option<Arc<super::forms::FormOrigin<u64>>> {
+        (**self).what_if_form_origin(program)
+    }
+
+    fn what_if_form_refusal(&self, key: &super::forms::FormKey) -> Option<Arc<super::forms::FormOrigin<String>>> {
+        (**self).what_if_form_refusal(key)
+    }
+
+    fn what_if_bound_graphics(
+        &self, key: &GraphicsKey, stage: GfxStage, shader: ash::vk::ShaderEXT,
+    ) -> Option<(u64, &rdna::translate::Spec, u64)> {
+        (**self).what_if_bound_graphics(key, stage, shader)
+    }
+
+    fn what_if_bound_compute(
+        &self, id: &ComputeId, lookup: ComputeLookup<'_>, lax: bool, shader: ash::vk::ShaderEXT,
+    ) -> Option<(u64, &str, u64)> {
+        (**self).what_if_bound_compute(id, lookup, lax, shader)
+    }
+
     fn observe_compute(&self, id: &ComputeId, lookup: super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
         (**self).observe_compute(id, lookup)
     }
@@ -551,6 +572,35 @@ impl ShaderStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for SavedStore {
+    fn what_if_form_origin(&self, program: &GraphicsProgram) -> Option<Arc<super::forms::FormOrigin<u64>>> {
+        self.form_origins.as_ref()?.ready(program)
+    }
+
+    fn what_if_form_refusal(&self, key: &super::forms::FormKey) -> Option<Arc<super::forms::FormOrigin<String>>> {
+        self.form_origins.as_ref()?.refused(key)
+    }
+
+    fn what_if_bound_graphics(
+        &self, key: &GraphicsKey, stage: GfxStage, shader: ash::vk::ShaderEXT,
+    ) -> Option<(u64, &rdna::translate::Spec, u64)> {
+        self.select_graphics(key, |shared| self.store.what_if_bound_stage(shared, key, stage, shader)).ok()
+    }
+
+    fn what_if_bound_compute(
+        &self, id: &ComputeId, lookup: ComputeLookup<'_>, lax: bool, shader: ash::vk::ShaderEXT,
+    ) -> Option<(u64, &str, u64)> {
+        let facts = if lax {
+            let lookup = match lookup {
+                ComputeLookup::Specs(specs, _) => ComputeLookup::Specs(specs, false),
+                _ => ComputeLookup::Id,
+            };
+            self.lax.as_ref()?.compute.bound_facts(id, lookup, shader)?
+        } else {
+            self.compute.bound_facts(id, lookup, shader)?
+        };
+        Some((facts.program_id, &facts.spec, facts.spirv_hash))
+    }
+
     fn observe_compute(&self, id: &ComputeId, lookup: super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
         use super::compute::ComputeLookup;
         match lookup {
@@ -592,6 +642,14 @@ impl ShaderStore for SavedStore {
 }
 
 impl SavedStore {
+    pub(super) fn enable_form_origins(&mut self) {
+        let origins = Arc::new(super::forms::FormOrigins::default());
+        self.form_origins = Some(Arc::clone(&origins));
+        self.forms = super::forms::FormService::with_builder(
+            Arc::new(move |key, src, base| origins.build(key, src, base)), true,
+        );
+    }
+
     /// The store reloaded: every recording thread's cached answer is dropped (`pipecache::PipeMap::bump`).
     pub fn bump_generation(&self) {
         self.found.bump();
@@ -599,25 +657,32 @@ impl SavedStore {
 
     /// The answer for `key` from the loaded store (the lookup the thread caches and the map sit in front of).
     fn graphics_from_store(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
-        let entry = match (self.shared, key.key) {
+        let entry = self.select_graphics(key, |shared| match shared {
+            Some(shared) => self.store.graphics_by_key(shared, key.vertex, key.pixel, key.instance_slot),
+            None => self.store.graphics_by_code(key.vertex, key.pixel, key.instance_slot),
+        });
+        let made = entry.and_then(program_of).map(Arc::new);
+        if let (Err(name), Some(log)) = (&made, &self.misses) {
+            log.graphics(key, name);
+        }
+        made
+    }
+
+    fn select_graphics<T>(&self, key: &GraphicsKey, lookup: impl Fn(Option<u64>) -> Result<T, &'static str>) -> Result<T, &'static str> {
+        match (self.shared, key.key) {
             (true, Some(shared)) => {
-                let plain = self.store.graphics_by_key(shared, key.vertex, key.pixel, key.instance_slot);
+                let plain = lookup(Some(shared));
                 // The whole-game set holds formatted buffers converted by the card's own units (`FORMAT_NATIVE`): its key is asked when the plain one has no entry.
                 match (&plain, key.rt) {
-                    (Err(miss), Some(Ok(rt))) if *miss == "store_miss" => self.store.graphics_by_key(rt, key.vertex, key.pixel, key.instance_slot),
+                    (Err(miss), Some(Ok(rt))) if *miss == "store_miss" => lookup(Some(rt)),
                     (Err(miss), Some(Err(name))) if *miss == "store_miss" => Err(name),
                     _ => plain,
                 }
             }
             // The shared store is only asked by key: a draw without one has none to give.
             (true, None) => Err("store_miss"),
-            (false, _) => self.store.graphics_by_code(key.vertex, key.pixel, key.instance_slot),
-        };
-        let made = entry.and_then(program_of).map(Arc::new);
-        if let (Err(name), Some(log)) = (&made, &self.misses) {
-            log.graphics(key, name);
+            (false, _) => lookup(None),
         }
-        made
     }
 }
 

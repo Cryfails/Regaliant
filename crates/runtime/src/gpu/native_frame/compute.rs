@@ -4024,6 +4024,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     }
 
     fn decode_program(arena: &dyn Arena, program: u64, addr: u64) -> Result<Vec<rdna::Inst>, &'static str> {
+        Self::read_program(arena, program, addr, |words, n| {
+            rdna::decode_native_program(&words[..n]).map_err(|error| error.native_refusal().unwrap_or(refusal::PGM_UNDECODABLE))
+        })
+    }
+
+    fn read_program<T>(arena: &dyn Arena, program: u64, addr: u64,
+        consume: impl FnOnce(Vec<u32>, usize) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
         let mut read_any = false;
         // The longest read tried so far, in bytes.
         let mut tried = 0u64;
@@ -4049,7 +4057,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             if program != 0 && content_hash(&words[..n]) != program {
                 continue;
             }
-            return rdna::decode_native_program(&words[..n]).map_err(|error| error.native_refusal().unwrap_or(refusal::PGM_UNDECODABLE));
+            return consume(words, n);
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -5727,6 +5735,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         };
         if WHAT_IF { trace.record(2, &recorded); }
         recorded.map_err(Why::new)?;
+        if WHAT_IF && (probe_shader.is_none() || probe_ticket.is_none()) && let Some(scope) = trace.scope() {
+            let lookup = match (&specs, &by_header) {
+                (Some((specs, addresses)), _) => ComputeLookup::Specs(specs, *addresses),
+                (None, Some(header)) => ComputeLookup::Header(header),
+                _ => ComputeLookup::Id,
+            };
+            allwhy::what_if::translation_seal::admitted_compute(scope, *at, cx.shaders, &id,
+                lookup, stand_in.is_some(), prog.object.shader, || {
+                    Self::read_program(cx.io.arena, program, code_base, |mut words, n| {
+                        words.truncate(n);
+                        Ok(words)
+                    }).ok()
+                });
+        }
         if WHAT_IF && let (Some(ticket), Some(scope)) = (probe_ticket, trace.scope()) {
             scope.shader_probe.copy(cb, ticket);
         }

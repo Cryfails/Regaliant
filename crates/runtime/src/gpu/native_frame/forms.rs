@@ -274,9 +274,61 @@ impl Drop for FormService {
 /// fragment object against the stored program's layouts, and return the stored program with its pixel object and colour map
 /// replaced. Logs `form_ready` with the translate and create times (the cost of a second form, once per key, on the worker).
 pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> {
+    build_with(key, src, base, translate_form, |_, _, _| {})
+}
+
+// WhatIf records the builder's actual lowering operands, admitted module, or
+// lowering refusal. The owning draw may adopt them only from the returned form.
+#[derive(Clone)]
+pub(crate) struct FormOrigin<T> {
+    pub src: FormSource,
+    pub spec: translate::Spec,
+    pub result: T,
+}
+
+#[derive(Default)]
+pub(crate) struct FormOrigins {
+    ready: Mutex<HashMap<usize, Arc<FormOrigin<u64>>>>,
+    refused: Mutex<HashMap<FormKey, Arc<FormOrigin<String>>>>,
+}
+
+impl FormOrigins {
+    pub(crate) fn ready(&self, program: &GraphicsProgram) -> Option<Arc<FormOrigin<u64>>> {
+        self.ready.lock().get(&(std::ptr::from_ref(program) as usize)).cloned()
+    }
+
+    pub(crate) fn refused(&self, key: &FormKey) -> Option<Arc<FormOrigin<String>>> {
+        self.refused.lock().get(key).cloned()
+    }
+
+    pub(crate) fn build(
+        &self, key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>,
+    ) -> Result<Arc<GraphicsProgram>, &'static str> {
+        build_with(key, src, base, |key, src| translate_form_with(key, src, |spec| {
+            let result = crate::gpu::offer_modes::translate_stage(&src.code.insts, &src.tr.plan, spec);
+            if let Err(reason) = &result {
+                self.refused.lock().insert(*key, Arc::new(FormOrigin {
+                    src: src.clone(), spec: spec.clone(), result: reason.clone(),
+                }));
+            }
+            result
+        }), |program, spec, words| {
+            let hash = crate::gpu::native_pass::direct::store::words_hash(words);
+            self.ready.lock().insert(std::ptr::from_ref(program) as usize, Arc::new(FormOrigin {
+                src: src.clone(), spec: spec.clone(), result: hash,
+            }));
+        })
+    }
+}
+
+fn build_with(
+    key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>,
+    translate: impl FnOnce(&FormKey, &FormSource) -> Result<(translate::Spec, translate::Output), &'static str>,
+    origin: impl FnOnce(&GraphicsProgram, &translate::Spec, &[u32]),
+) -> Result<Arc<GraphicsProgram>, &'static str> {
     let objects = base.objects.ok_or(refusal::NO_SOURCE)?;
     let start = Instant::now();
-    let (spec, out) = translate_form(key, src)?;
+    let (spec, out) = translate(key, src)?;
     let translate_us = start.elapsed().as_micros();
     let c = crate::gpu::vk::ctx();
     let d = c.direct.as_ref().ok_or(refusal::CREATE)?;
@@ -297,16 +349,27 @@ pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Re
     p.denorm32_left[1] = pixel_left;
     p.mrt = form_classes(&base.mrt, &spec.mrt, key);
     p.form = Some(map);
+    let p = Arc::new(p);
+    origin(&p, &spec, &words);
     eprintln!("form_ready pixel={:#x} classes={:#06x} dual={} translate_ms={:.2} create_ms={:.2}", key.pixel, key.classes, key.dual, translate_us as f64 / 1000.0, create_us as f64 / 1000.0);
-    Ok(Arc::new(p))
+    Ok(p)
 }
 
 /// The form's spec and translation: the stored translation's spec with the colour slots the key names
 /// (`stagedecode::second_form_spec`), translated over the stored translation's plan. The form must bind as the stored program does
 /// (the same descriptor bindings, push constants and exported slots, no warning the stored one lacks), else `second_form_layout_differs`.
 pub fn translate_form(key: &FormKey, src: &FormSource) -> Result<(translate::Spec, translate::Output), &'static str> {
+    translate_form_with(key, src, |spec| {
+        crate::gpu::offer_modes::translate_stage(&src.code.insts, &src.tr.plan, spec)
+    })
+}
+
+fn translate_form_with(
+    key: &FormKey, src: &FormSource,
+    lower: impl FnOnce(&translate::Spec) -> translate::R<translate::Output>,
+) -> Result<(translate::Spec, translate::Output), &'static str> {
     let spec = super::stagedecode::second_form_spec(&src.tr.spec, &src.code.insts, key)?;
-    let out = crate::gpu::offer_modes::translate_stage(&src.code.insts, &src.tr.plan, &spec).map_err(|_| refusal::TRANSLATE)?;
+    let out = lower(&spec).map_err(|_| refusal::TRANSLATE)?;
     if out.warnings != src.tr.out.warnings {
         return Err(refusal::TRANSLATE);
     }
@@ -415,7 +478,7 @@ pub(crate) mod tests {
         FormKey { vertex: 1, pixel: n, instance_slot: None, shared: None, rt: None, classes: FormKey::pack([(0, 1)]), dual: false }
     }
 
-    fn base() -> Arc<GraphicsProgram> {
+    pub(crate) fn base() -> Arc<GraphicsProgram> {
         Arc::new(GraphicsProgram {
             vertex: vk::ShaderEXT::from_raw(1),
             pixel: Some(vk::ShaderEXT::from_raw(2)),

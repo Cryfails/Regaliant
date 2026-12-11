@@ -4892,7 +4892,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     let EmissionModes { sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why } = emission_modes::<REPLAY, _>(code, spec, &mut emission);
     // A wrapped interpolant channel (`PsWords::cyl_wrap`) is interpolated from the per-vertex values, which the device offers with
     // VK_KHR_fragment_shader_barycentric only (`Spec::barycentric`): a spec that asks for one without it is refused by name.
-    if !emit::CYL_WRAP.native_guard(0, &mut emission, |evaluation| emission_seal::cyl_wrap(evaluation, spec)) && !H::SHADOW {
+    if !emit::CYL_WRAP.native_guard_case(0, &mut emission, || emission_seal::domain::wrap_class(spec),
+        |evaluation| emission_seal::cyl_wrap(evaluation, spec)) && !H::SHADOW {
         return Err(CYL_WRAP_UNOFFERED.to_string());
     }
     let pv_locs = if (spec.barycentric || spec.bary_gs) && spec.stage == Stage::Fragment { per_vertex_locations(code, spec) } else { BTreeSet::new() };

@@ -1,6 +1,5 @@
 use crate::seal_audit::{Direction, DomainProof};
 use rdna::seal::registry::{self, ExpectedOutcome, InputKind};
-use rdna::translate::Spec;
 use std::collections::BTreeSet;
 
 const CLASSES: &[(&str, &str)] = &[("specialized", "premise")];
@@ -48,34 +47,6 @@ fn flat_class(seg: u16) -> Option<(&'static str, ExpectedOutcome<'static>)> {
         2 => ("global", ExpectedOutcome::Pass),
         _ => return None,
     })
-}
-
-fn wrap_class(spec: &Spec) -> &'static str {
-    use rdna::translate::Stage;
-    match (
-        spec.stage,
-        spec.ps_words.cyl_wrap.iter().any(|&mask| mask != 0),
-        spec.barycentric,
-    ) {
-        (Stage::Fragment, true, false) => "wrapped-without-offer",
-        (Stage::Fragment, true, true) => "wrapped-with-offer",
-        (Stage::Fragment, false, _) => "pixel-without-wrap",
-        _ => "non-pixel",
-    }
-}
-
-pub(super) fn input_class(predicate: &str, operand: u64, spec: &Spec) -> &'static str {
-    match predicate {
-        "emit.supported_operand" => scalar_class(operand as u16).expect("decoded operand").0,
-        "emit.sopp_branch" => sopp_class(operand as u16).expect("decoded SOPP branch").0,
-        "emit.flat_segment" => flat_class(operand as u16).expect("decoded FLAT segment").0,
-        "emit.cyl_wrap" => wrap_class(spec),
-        "emit.pops_operand" => "retained-operands",
-        // The P scenarios fix the particular prerequisite named by the
-        // row. An open operand under that premise has every reachable
-        // native return arm as an obligation, even within the same class.
-        _ => "premise",
-    }
 }
 
 pub(super) fn validate_registry(entries: &[registry::Entry<'_>]) {
@@ -275,8 +246,8 @@ const DOMAINS: &[(&str, &str, &str)] = &[
     ),
     (
         "emit.append_ballot_uniform",
-        "A candidate ballot passes the earlier native append shape checks",
-        "The selected EXEC copy was already proved uniform. The ballot must share that block with one of those copies. Uniformity is per block and uses the same instruction-boundary partition",
+        "Native append validation collected uniform EXEC copies and the ballot passed the same-block guard",
+        "The decoded ballot and a collected EXEC copy have the same uniform::Cfg block. The native EXEC-copy guard requires that block to be reachable and wave-uniform, which applies to every instruction in it",
     ),
     (
         "emit.image_sample_type",
@@ -309,6 +280,10 @@ const TRANSLATOR: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../rdna/src/translate/mod.rs"
 ));
+const EMISSION_SEAL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../rdna/src/translate/emission_seal.rs"
+));
 const ANALYSIS: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../rdna/src/analysis.rs"
@@ -328,10 +303,6 @@ const POPS_DECISIONS: &str = include_str!(concat!(
 const FORMAT_PLAN: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../rdna/src/translate/fmtplan.rs"
-));
-const UNIFORM: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../rdna/src/uniform.rs"
 ));
 
 pub(in crate::gpu::native_frame::issue::allwhy::what_if) fn ordered(
@@ -591,12 +562,22 @@ fn proved(predicate: &str) -> bool {
             ordered(
                 TRANSLATOR,
                 &[
-                    "APPEND_EXEC_COPY.native_continue",
+                    "let u = crate::uniform::analyze(code);",
+                    "let starts = block_starts(code);",
+                    "let one_block = |i: usize, j: usize| code[i + 1..=j].iter().all(|p| !starts.contains(&p.pc));",
+                    "emission_seal::append_exec_copy(evaluation, code, (ie, ia), mov, &u, &targets)",
                     "execs.push(ie)",
-                    "APPEND_BALLOT_BLOCK.native_continue",
-                    "APPEND_BALLOT_UNIFORM.native_continue",
+                    "emission_seal::append_ballot_block(evaluation, code, ib, &execs, one_block, writes_exec)",
+                    "emission_seal::append_ballot_uniform(evaluation, &u, b.pc)",
                 ],
-            ) && UNIFORM.contains("pub fn is_uniform(&self, pc: u32)")
+            ) && ordered(EMISSION_SEAL, &[
+                "fn append_exec_copy",
+                "uniformity.is_uniform(e.pc)",
+                "emit.append_exec_copy.pass",
+                "fn append_ballot_uniform",
+                "uniformity.is_uniform(pc)",
+                "emit.append_ballot_uniform.pass",
+            ]) && rdna::translate::emission_seal::domain::append_uniformity_partition_proof()
         }
         "emit.image_sample_type" => ordered(
             TRANSLATOR,

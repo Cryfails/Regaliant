@@ -1244,13 +1244,15 @@ pub(in crate::translate) fn operand<H: EmissionHook>(
     strict: bool,
     hook: &mut H,
 ) -> OperandForm {
-    let form = hook.evaluate(POPS_OPERAND.site.id, u64::from(op), |evaluation| {
+    let form = hook.evaluate_case(POPS_OPERAND.site.id, u64::from(op), || "retained-operands", |evaluation| {
         translate::emission_seal::pops_operand(evaluation, op, stage, strict)
     });
     let form = if !H::Seal::SEALED_EVALUATION || matches!(form, OperandForm::PopsDenied) {
         form
     } else {
-        hook.evaluate(UNSUPPORTED_OPERAND.site.id, u64::from(op), |evaluation| {
+        hook.evaluate_case(UNSUPPORTED_OPERAND.site.id, u64::from(op), || {
+            translate::emission_seal::domain::scalar_selector_class(op)
+        }, |evaluation| {
             translate::emission_seal::supported_operand(evaluation, form)
         })
     };
@@ -1350,7 +1352,9 @@ pub(in crate::translate) fn direct_branch<H: EmissionHook>(
     name: &str,
     hook: &mut H,
 ) -> BranchForm {
-    let form = hook.evaluate(SOPP_BRANCH.site.id, u64::from(ins.op), |evaluation| {
+    let form = hook.evaluate_case(SOPP_BRANCH.site.id, u64::from(ins.op), || {
+        ins.name().unwrap_or("unclassified-branch")
+    }, |evaluation| {
         translate::emission_seal::sopp_branch(evaluation, name)
     });
     if H::ACTIVE && ins.enc == Enc::Sopp {
@@ -1425,7 +1429,12 @@ pub(in crate::translate) fn flat_segment<H: EmissionHook>(
         },
         hook,
     )?;
-    let pass = hook.evaluate(FLAT_SEGMENT.site.id, u64::from(seg), |evaluation| {
+    let pass = hook.evaluate_case(FLAT_SEGMENT.site.id, u64::from(seg), || match ins.enc {
+        Enc::Flat => "flat",
+        Enc::Scratch => "scratch",
+        Enc::Global => "global",
+        _ => "unclassified-segment",
+    }, |evaluation| {
         translate::emission_seal::flat_segment(evaluation, ins.enc)
     });
     if H::ACTIVE {

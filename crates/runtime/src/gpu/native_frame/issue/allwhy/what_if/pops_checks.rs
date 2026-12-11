@@ -149,6 +149,41 @@ fn lod_program_for(
     load: &str,
     write: Option<&str>,
 ) -> (Vec<rdna::Inst>, rdna::analysis::Plan, translate::Spec) {
+    let words = lod_words(load, write);
+    let code = rdna::decode_native_program(&words).unwrap();
+    let plan = rdna::analysis::analyze_native(&code, 32, 0, &Seeds::default());
+    assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+    let mut spec = common_spec_of(&DeviceFacts::default(), Stage::Compute);
+    spec.cs_local_size = [64, 1, 1];
+    spec.user_sgprs = 32;
+    spec.bindless = true;
+    spec.addresses = true;
+    spec.lod_stats = true;
+    spec.resources = plan
+        .resources
+        .iter()
+        .map(|resource| match resource.kind {
+            ResKind::ImageTable => ResSpec::Image {
+                dim: ImageDim::D2,
+                class: if write == Some("image_atomic_add") {
+                    NumClass::Uint
+                } else {
+                    NumClass::Float
+                },
+                depth: false,
+            },
+            ResKind::Buffer => ResSpec::Buffer {
+                format: 0,
+                dst_sel: 0,
+            },
+            ResKind::Global => ResSpec::Global,
+            kind => panic!("unexpected resource {kind:?}"),
+        })
+        .collect();
+    (code, plan, spec)
+}
+
+pub(super) fn lod_words(load: &str, write: Option<&str>) -> Vec<u32> {
     let scalar_op = |name, imm: u32| {
         let op = rdna::tables::SOP2
             .iter()
@@ -185,37 +220,7 @@ fn lod_program_for(
         words.extend(image_op(write));
     }
     words.push(0xbf81_0000);
-    let code = rdna::decode_native_program(&words).unwrap();
-    let plan = rdna::analysis::analyze_native(&code, 32, 0, &Seeds::default());
-    assert!(plan.errors.is_empty(), "{:?}", plan.errors);
-    let mut spec = common_spec_of(&DeviceFacts::default(), Stage::Compute);
-    spec.cs_local_size = [64, 1, 1];
-    spec.user_sgprs = 32;
-    spec.bindless = true;
-    spec.addresses = true;
-    spec.lod_stats = true;
-    spec.resources = plan
-        .resources
-        .iter()
-        .map(|resource| match resource.kind {
-            ResKind::ImageTable => ResSpec::Image {
-                dim: ImageDim::D2,
-                class: if write == Some("image_atomic_add") {
-                    NumClass::Uint
-                } else {
-                    NumClass::Float
-                },
-                depth: false,
-            },
-            ResKind::Buffer => ResSpec::Buffer {
-                format: 0,
-                dst_sel: 0,
-            },
-            ResKind::Global => ResSpec::Global,
-            kind => panic!("unexpected resource {kind:?}"),
-        })
-        .collect();
-    (code, plan, spec)
+    words
 }
 
 pub(super) fn lod_class(code: &[rdna::Inst], load_pc: u32) -> &'static str {

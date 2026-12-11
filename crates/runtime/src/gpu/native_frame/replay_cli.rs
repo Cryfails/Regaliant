@@ -385,9 +385,14 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
         _ => None,
     };
     let shaders = match (&folders, &shared) {
-        (Some((store, input)), _) => Some(Arc::new(super::savedstore::SavedStore::open(store, input)?)),
+        (Some((store, input)), _) => {
+            let mut store = super::savedstore::SavedStore::open(store, input)?;
+            if D::WhatIf::ENABLED { store.enable_form_origins(); }
+            Some(Arc::new(store))
+        }
         (None, Some((root, name))) => {
             let mut store = super::savedstore::SavedStore::open_shared(root, name)?;
+            if D::WhatIf::ENABLED { store.enable_form_origins(); }
             // `--run-all` only (the arguments refuse it otherwise): a program the strict store lacks is looked up here.
             if let Some(lax) = &a.lax_store {
                 store.set_lax(super::savedstore::LaxStore::open(lax, a.lax_keys.as_deref().unwrap_or(name))?);

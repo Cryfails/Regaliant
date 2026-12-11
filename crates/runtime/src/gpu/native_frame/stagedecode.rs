@@ -62,13 +62,6 @@ mod wiftrans;
 mod predicate;
 pub use predicate::StagePredicateVisit;
 
-/// Constructed only on the replay path that consumes native draw lowering.
-pub(crate) struct StageTranslationConsumer(());
-
-#[cfg(test)]
-pub(crate) fn stage_translation_fixture_consumer() -> StageTranslationConsumer {
-    StageTranslationConsumer(())
-}
 #[cfg(test)]
 pub(crate) use wiftrans::tests::audit_stage_fixtures;
 
@@ -3667,6 +3660,7 @@ impl<C: Census> Stages for NativeStages<C> {
 
     fn prepare_what_if(&mut self, regs: &Regs, mem: &StageMem<'_>, depth_cover: bool,
         visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>,
+        translation_stop: &mut Option<super::issue::allwhy::what_if::translation_seal::Refused>,
     ) -> Result<StagePair, &'static str> {
         use super::issue::allwhy::what_if::translation_seal;
 
@@ -3674,17 +3668,24 @@ impl<C: Census> Stages for NativeStages<C> {
             if !proved {
                 return lower_checked_stage(code, plan, spec, proved);
             }
-            let part = if spec.stage == StageKind::Vertex { 0 } else { 1 };
-            let candidate = translation_seal::lower(visit.scope.sealed_capture, visit.at, part,
-                code.hash, &code.insts, plan, spec, "native draw stage specialization");
-            candidate.adopt(StageTranslationConsumer(()), &mut visit.scope.sealed_translations, |out| {
-                accept_stage_translation(out, plan, spec)
-            })
+            let result = lower_checked_stage(code, plan, spec, proved)?;
+            if let Err(expected) = &result {
+                // A plain module is needed only for stage preparation. Its
+                // lowering can supply evidence only if its refusal stops the draw.
+                let candidate = translation_seal::lower(visit.scope.sealed_capture, visit.at,
+                    code.hash, &code.insts, plan, spec, "draw stage preparation");
+                *translation_stop = candidate.confirm_refusal(expected);
+            }
+            Ok(result)
         })?;
         if depth_cover && self.stand_now.is_empty() && let Some(vs) = vs.as_ref() {
             self.attachment_cover.get_or_insert_with(Box::default).attach(&mut pair, vs, ps.as_ref());
         }
         Ok(pair)
+    }
+
+    fn what_if_bound_code(&self, program: u64) -> Option<&[u32]> {
+        self.decoded.get(&program).map(|code| code.words.as_slice())
     }
 
     fn last_refusal(&self) -> Option<&'static str> {

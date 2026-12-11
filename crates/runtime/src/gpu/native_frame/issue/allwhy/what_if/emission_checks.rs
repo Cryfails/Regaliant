@@ -7,7 +7,7 @@ use rdna::seal::{
     Evaluation, Input, InputKind, Occurrence, On, Provenance, Run, WitnessBatch, registry,
 };
 use rdna::tables::{MUBUF, SOP1, SOP2, SOPC, SOPP, Table, VOP3, VOPC};
-use rdna::translate::emission_seal::{self, TranslationDecision};
+use rdna::translate::emission_seal;
 use rdna::translate::{
     self, ImageDim, NumClass, PsInput, ResSpec, SgFrame, Spec, Stage, TestsDeclare,
 };
@@ -41,7 +41,6 @@ impl Fixtures {
         memory_model: bool,
         premise: &'static str,
     ) {
-        use translate::what_if::pops_checks::{LOD_OFFSET, LOD_TABLE_WRITES};
         let command = self.command;
         self.command += 1;
         let before =
@@ -55,39 +54,12 @@ impl Fixtures {
             memory_model,
             &mut self.batch,
             |decision| {
-                let (check, version, typed_class) = match decision {
-                    TranslationDecision::AdmitLodTable(index) => (
-                        LOD_TABLE_WRITES.id,
-                        index as u64,
-                        Some(super::pops_checks::table_class(&plan.resources[index])),
-                    ),
-                    TranslationDecision::LodTableOffset {
-                        instruction_pc,
-                        load_pc,
-                    } => (
-                        LOD_OFFSET.id,
-                        u64::from(instruction_pc) << 32 | u64::from(load_pc),
-                        Some(super::pops_checks::lod_class(code, load_pc)),
-                    ),
-                    TranslationDecision::Emission {
-                        row,
-                        operand,
-                        class,
-                    } => (row, operand, class),
-                    TranslationDecision::Pops {
-                        row,
-                        operand,
-                        class,
-                    } => (row, operand, Some(class)),
-                };
+                let (check, version, class) = super::translation_seal::operand(decision, code, plan);
                 let entry = self
                     .entries
                     .iter()
                     .find(|entry| entry.row.check == check)
                     .unwrap();
-                let class = typed_class.unwrap_or_else(|| {
-                    domains::input_class(entry.binding.predicate, version, spec)
-                });
                 let provenance = match entry.kind {
                     InputKind::Premise => Provenance::Premise {
                         missing: premise,
@@ -525,6 +497,29 @@ fn append_forms(fixture: &mut Fixtures) {
     };
     let normal = make(&ballot, &and, &[], exec, &tail, &[]);
     let by_index = make(&ballot, &compare, &[], exec, &tail, &[]);
+
+    // A lane-dependent VCC branch skips the append and reconverges at
+    // its uniform v_readlane. The ballot and EXEC copy share a divergent
+    // block, so the native EXEC-copy guard must stop before the ballot.
+    let varying_vcc = 0x7c00_0000 | op(VOPC, "v_cmp_eq_u32") << 17 | 128;
+    let read_index = normal.len() - read.len() - 1;
+    let divergent = [
+        &[varying_vcc, sopp("s_cbranch_vccz", read_index as u16)][..],
+        &normal,
+    ].concat();
+    let code = rdna::decode_native_program(&divergent).unwrap();
+    let uniformity = rdna::uniform::analyze(&code);
+    assert!(!uniformity.is_uniform(8));
+    assert!(uniformity.is_uniform(((read_index + 2) * 4) as u32));
+    let command = fixture.command;
+    fixture.words(&divergent, &cs, "same-block divergent ballot is stopped at EXEC copy");
+    let events: Vec<_> = fixture.batch.events()
+        .filter(|(_, _, input)| input.occurrence.command == command)
+        .map(|(witness, _, _)| witness.branch())
+        .collect();
+    assert!(events.contains(&"emit.append_exec_copy.fail"), "{events:?}");
+    assert!(!events.contains(&"emit.append_ballot_uniform.pass"), "{events:?}");
+
     fixture.words(
         &normal,
         &cs,
@@ -871,6 +866,12 @@ pub(crate) fn fixtures() -> (WitnessBatch, Vec<crate::seal_audit::DomainProof<'s
 pub(crate) fn validate_domains(entries: &[registry::Entry<'_>]) {
     domains::validate_registry(entries);
     super::pops_checks::validate_domains(entries);
+}
+
+#[test]
+fn append_ballot_uniformity_follows_the_decoded_block() {
+    assert!(emission_seal::domain::append_uniformity_partition_proof());
+    append_forms(&mut Fixtures::new());
 }
 
 #[test]

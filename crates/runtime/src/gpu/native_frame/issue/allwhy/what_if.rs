@@ -434,6 +434,7 @@ pub(crate) struct Scope {
     pub(crate) sealed_capture: Option<u64>,
     pub(crate) sealed_translations: Vec<translation_seal::Adopted>,
     translation_shadows: translation_seal::ShadowReports,
+    translation_selections: translation_seal::Selections,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,
@@ -948,6 +949,7 @@ impl Scope {
         for adopted in &self.sealed_translations {
             translation_seal::report_adopted(adopted, text);
         }
+        self.translation_selections.report(text);
         self.translation_shadows.report(text);
         self.shader_probe.report(text);
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();

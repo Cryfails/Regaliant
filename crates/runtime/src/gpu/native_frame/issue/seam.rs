@@ -2359,6 +2359,26 @@ impl GraphicsProgram {
 pub trait ShaderStore: ComputeStore {
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str>;
 
+    fn what_if_bound_graphics(
+        &self, _key: &GraphicsKey, _stage: GfxStage, _shader: vk::ShaderEXT,
+    ) -> Option<(u64, &rdna::translate::Spec, u64)> {
+        None
+    }
+
+    fn what_if_bound_compute(
+        &self, _id: &ComputeId, _lookup: super::super::compute::ComputeLookup<'_>, _lax: bool, _shader: vk::ShaderEXT,
+    ) -> Option<(u64, &str, u64)> {
+        None
+    }
+
+    fn what_if_form_origin(&self, _program: &GraphicsProgram) -> Option<Arc<super::super::forms::FormOrigin<u64>>> {
+        None
+    }
+
+    fn what_if_form_refusal(&self, _key: &super::super::forms::FormKey) -> Option<Arc<super::super::forms::FormOrigin<String>>> {
+        None
+    }
+
     fn observe_compute(&self, _id: &ComputeId, _lookup: super::super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
         Err("unknown:compute_store_lookup")
     }

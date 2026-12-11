@@ -125,6 +125,8 @@ pub(crate) trait Diagnostics: sealed::Sealed + Default + 'static {
 
     #[inline(always)]
     fn what_if(&self, _: impl FnOnce(&mut wifimg::Visits)) {}
+
+    fn what_if_visits(&mut self) -> Option<&mut wifimg::Visits> { None }
 }
 
 #[derive(Default)]
@@ -148,6 +150,7 @@ impl<D: Diagnostics> Diagnostics for WithImageWhatIf<D> {
         self.inner.advance_parked(rows, base, image);
     }
     fn what_if(&self, event: impl FnOnce(&mut wifimg::Visits)) { event(&mut self.visits.borrow_mut()); }
+    fn what_if_visits(&mut self) -> Option<&mut wifimg::Visits> { Some(self.visits.get_mut()) }
 }
 
 impl<const CENSUS: bool> Diagnostics for WithoutAllWhy<CENSUS> {
@@ -235,6 +238,7 @@ impl<D: Diagnostics, P: Policy> Diagnostics for WithPictures<D, P> {
     fn restore(&mut self, rows: Self::Parked) { self.0.restore(rows); }
     #[inline(always)]
     fn what_if(&self, event: impl FnOnce(&mut wifimg::Visits)) { self.0.what_if(event); }
+    fn what_if_visits(&mut self) -> Option<&mut wifimg::Visits> { self.0.what_if_visits() }
     fn advance_parked(&self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image) {
         self.0.advance_parked(rows, base, image);
     }

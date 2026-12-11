@@ -2800,8 +2800,8 @@ pub struct Analysed {
 const MAX_JOBS: usize = super::resolve::MAX_JOBS;
 
 /// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
-pub struct SeamCompute<C: allwhy::Census = super::images::NoDiag, P: PicturePolicy = PicturesOff> {
-    picture_policy: std::marker::PhantomData<P>,
+pub struct SeamCompute<C: allwhy::Census = super::images::NoDiag, P: PicturePolicy = PicturesOff, W: allwhy::what_if::Policy = allwhy::what_if::Off> {
+    picture_policy: std::marker::PhantomData<(P, W)>,
     table_census: C::Tables,
     slots: Arc<dyn ComputeSlotSource>,
     gpu: Box<dyn CsGpu>,
@@ -2856,7 +2856,7 @@ impl SeamCompute {
 
 }
 
-impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
+impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamCompute<C, P, W> {
     pub(super) fn with_census(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> Self {
         Self { picture_policy: std::marker::PhantomData, table_census: Default::default(), slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default(), live: false }
     }
@@ -4338,7 +4338,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 let limit = picture_limit.expect("selected picture job budget");
                 cx.images.note_prt_resolver_reads();
                 let ring = cx.ring;
-                super::resolve::record_picture_batches(cx.io.rec, limit, &jobs, epoch0, |cb, chunk, stamp, picture_ring| {
+                super::resolve::record_picture_batches::<W>(cx.io.rec, limit, &jobs, epoch0, cx.images, |cb, chunk, stamp, picture_ring| {
                     self.gpu.resolve_pictures(cb, chunk, stamp, at.seq as u32, at.queue, ring, runs, picture_ring)
                 }).map_err(Why::new)?;
                 cb = cx.io.rec.cmd();
@@ -4534,7 +4534,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     }
 }
 
-impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
+impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamCompute<C, P, W> {
     /// What a dispatch that was not recorded would have written, from its program's code and the registers (the
     /// plan names each resource and whether the code stores to it; the descriptor words are read as a dispatch reads
     /// them; nothing runs). `program` is the registered hash, 0 for a program no registration names (the code at
@@ -4649,7 +4649,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     }
 }
 
-impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
+impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamCompute<C, P, W> {
     fn dispatch_with<const ALL_WHY: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>) -> Verdict {
         if ALL_WHY {
             self.observe(at, d, program, regs, cx, evidence.as_deref_mut().expect("run-all evidence"));
@@ -4702,7 +4702,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     }
 }
 
-impl<C: allwhy::Census, P: PicturePolicy> DispatchConsumer for SeamCompute<C, P> {
+impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DispatchConsumer for SeamCompute<C, P, W> {
     fn take_table_census(&mut self) -> Option<TableExtentCounts> { self.table_census.take() }
 
     fn what_if_group_limits(&self) -> Option<[u32; 3]> { Some(self.gpu.max_group_count()) }
@@ -4745,7 +4745,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DispatchConsumer for SeamCompute<C, P>
 }
 
 #[cfg(feature = "loop-watchdog")]
-impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
+impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamCompute<C, P, W> {
     fn read_watchdog(&mut self, cx: &mut Ctx<'_>) {
         if self.watchdog.is_empty() {
             return;

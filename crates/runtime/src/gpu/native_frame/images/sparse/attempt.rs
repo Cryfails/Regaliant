@@ -38,6 +38,7 @@
 //! replay). The rest only for a sparse image, once at its creation: one sparse requirements query, one walk of the spans per plane, one bind change set (pages
 //! taken from the pool, binds queued, no wait), one lane registration. Per draw, per dispatch and per submission: nothing.
 
+use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence as wf;
 use super::bind::ImageGeom;
 use super::feed::{KernelLog, MapLog};
 use super::host::{ImagePlanes, ImageUnits, StencilGuest};
@@ -94,14 +95,23 @@ fn stencil_plane_of(plane: Option<(u64, u32)>, width: u32, height: u32, levels: 
     if levels != 1 {
         return StencilPlane::Unknown;
     }
+    stencil_layout(sw_mode, width, height, layers, samples)
+        .map_or(StencilPlane::Unknown, |layout| StencilPlane::Known(layout, base))
+}
+
+fn stencil_layout(sw_mode: u32, width: u32, height: u32, layers: u32, samples: u32) -> Option<NativeLayout> {
     let desc = SurfaceDesc { sw_mode, format: 1, width, height, levels: 1, slices: layers, linear_pitch: None };
     // Gfx10Lib::ComputeSurfaceInfoMacroTiled includes numFrags in the slice
     // size of both DB allocations. Stencil does not inherit the depth stride.
     let layout = if samples == 1 { NativeLayout::for_game(&desc) } else { NativeLayout::for_game_msaa(&desc, samples) };
-    match layout {
-        Ok(l) if l.slice_size > 0 => StencilPlane::Known(l, base),
-        _ => StencilPlane::Unknown,
-    }
+    layout.ok().filter(|layout| layout.slice_size > 0)
+}
+
+fn stencil_mode_domain(width: u32, height: u32, layers: u32, samples: u32) -> u64 {
+    // Mesa gfx103.json DB_STENCIL_INFO.SW_MODE is bits 8:4; AMD
+    // AddrLib Gfx10Lib validates the modes and derives their slice sizes.
+    (0..32).filter(|&mode| stencil_layout(mode, width, height, layers, samples).is_some())
+        .fold(0, |mask, mode| mask | (1 << mode))
 }
 
 /// What the creation rule says of an image before the device is asked.
@@ -141,6 +151,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut spans = if slice.is_some_and(|s| s > 0) { io.arena.non_resident_spans(whole) } else { Vec::new() };
         // The stencil plane the game keeps beside the depth plane: its own span, asked the same way (only for a layout with bytes).
         let stencil = if slice.is_some_and(|s| s > 0) { stencil_plane_of(p.stencil_plane, p.width, p.height, p.levels, p.layers, p.samples, aspect) } else { StencilPlane::Absent };
+        self.contents.ledger.diagnostics.what_if(|v| {
+            let outcome = match &stencil {
+                StencilPlane::Absent => Outcome::NotApplicable("no_separate_stencil_candidate"),
+                StencilPlane::Unknown if p.stencil_plane.is_none() && p.levels == 1 => {
+                    let pass_bits = stencil_mode_domain(p.width, p.height, p.layers, p.samples);
+                    wf::residual(v, wf::STENCIL_SPAN, "stencil_plane_guest_base", None);
+                    Outcome::Finite { encodings: 32, pass_bits }
+                }
+                StencilPlane::Unknown => Outcome::Unresolved("stencil_plane_layout_and_base"),
+                StencilPlane::Known(layout, _) => {
+                    // AMD AddrLib Gfx10Lib::ComputeSurfaceInfoMacroTiled supplies sliceSize.
+                    v.check(wf::STENCIL_SPAN, 0, Outcome::Exact(true), Some(layout.slice_size), None);
+                    return;
+                }
+            };
+            v.check(wf::STENCIL_SPAN, 0, outcome, Some(p.base), None);
+        });
         let stencil_whole = match &stencil {
             StencilPlane::Known(l, base) => Some(GuestRange { base: *base, len: l.slice_size.saturating_mul(p.layers as u64) }),
             _ => None,
@@ -190,6 +217,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let ask = Ask { format: p.format, usage: ci.usage, flags: make::sparse_flags(ci.flags), volume: p.volume, samples: ci.samples, width: p.width, height: p.height, depth: p.depth, layers: p.layers, levels: p.levels };
         let offer = super::dense::device_offer();
         let attached = self.sparse.attached();
+        self.contents.ledger.diagnostics.what_if(|v| v.check(wf::SPARSE_HOST, 0,
+            Outcome::Exact(attached), Some(p.base), (!attached).then_some(name::PRT_SPARSE_UNSUPPORTED)));
         let verdict = make::verdict(true, attached, !units::forms_units(layout), &offer, &ask, &mut self.sparse.probe());
         self.contents.ledger.diagnostics.what_if(|v| {
             let (outcome, reason) = match &verdict {
@@ -257,17 +286,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Err(n) => return fail(self, n),
         };
         let asp = make::pick_aspects(&reqs, aspect, &props);
-        self.contents.ledger.diagnostics.what_if(|v| v.result(w::SPARSE_STAGE, 4, &asp, Some(p.base)));
+        self.contents.ledger.diagnostics.what_if(|v| {
+            v.result(w::SPARSE_STAGE, 4, &asp, Some(p.base));
+            if asp.is_err() && aspect.contains(vk::ImageAspectFlags::STENCIL) {
+                wf::residual(v, wf::STENCIL_GEOMETRY, "accepted_vk_sparse_aspect_requirements", Some(p.base));
+            }
+        });
         let asp = match asp {
             Ok(a) => a,
             Err(n) => return fail(self, n),
         };
         let fs = asp.primary.fs;
         // The stencil aspect needs the plane's bytes: an image that has one with none known is not made sparse (no byte of it would be followed).
+        // VkSparseImageMemoryRequirements: formatProperties "describes properties of the sparse image format".
         let stencil_in = match (&stencil, asp.has_stencil()) {
-            (StencilPlane::Known(sl, sb), true) => Some(units::StencilIn { layout: sl, base: *sb, split: asp.stencil.as_ref().map(|s| &s.fs) }),
-            (_, false) => None,
-            _ => return fail(self, name::PRT_SPARSE_FORMAT_UNSUPPORTED),
+            (StencilPlane::Known(sl, sb), true) => Ok(Some(units::StencilIn { layout: sl, base: *sb, split: asp.stencil.as_ref().map(|s| &s.fs) })),
+            (_, false) => Ok(None),
+            _ => Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED),
+        };
+        self.contents.ledger.diagnostics.what_if(|v| match &stencil_in {
+            Ok(None) => v.check(wf::STENCIL_GEOMETRY, 0, Outcome::NotApplicable("no_stencil_requirement"), Some(p.base), None),
+            _ => v.result(wf::STENCIL_GEOMETRY, 0, &stencil_in, Some(p.base)),
+        });
+        let stencil_in = match stencil_in {
+            Ok(input) => input,
+            Err(why) => return fail(self, why),
         };
         let mem = unsafe { c.device.get_image_memory_requirements(image) };
         let units = units::units_of_planes(layout, p.base, p.layers, p.levels, &spans, &fs, stencil_in, asp.meta.as_ref());
@@ -276,7 +319,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Ok(u) => u,
             Err(n) => return fail(self, n),
         };
-        if let Some(old) = self.sparse.carry.take() {
+        let carried = self.sparse.carry.take();
+        self.contents.ledger.diagnostics.what_if(|v| {
+            v.check(wf::CARRY_UNITS, 0, wf::selector(carried.is_some(), "prior_sparse_identity"), Some(p.base), None);
+        });
+        if let Some(old) = carried {
             make::carry_units(&mut units, &old);
         }
         let types: Vec<vk::MemoryPropertyFlags> = c.mem_props.memory_types[..c.mem_props.memory_type_count as usize].iter().map(|t| t.property_flags).collect();
@@ -316,6 +363,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             _ => None,
         };
         // The change feed follows the image: the game's map and unmap calls become its binds (`feed`).
+        let is_depth = || DsPlane::of_aspect(copy_aspect).is_some();
+        let registers_depth = || is_depth() && p.depth_layout.is_some();
+        self.contents.ledger.diagnostics.what_if(|v| {
+            let outcome = if !is_depth() {
+                Outcome::NotApplicable("no_depth_or_stencil_origin")
+            } else if self.sparse.lane.is_some() {
+                Outcome::Exact(registers_depth())
+            } else {
+                Outcome::Assumed { pass: registers_depth(), proof: "attached_sparse_feed" }
+            };
+            v.check(wf::DEPTH_FEED, 0, outcome, Some(p.base), None);
+        });
         if let Some(lane) = &self.sparse.lane {
             let primary = ImageUnits { layout: layout.clone(), base: p.base, layers: p.layers, levels: p.levels, fs };
             let mut planes = vec![(p.base, p.base + whole.len)];
@@ -327,7 +386,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let map = Box::new(ImagePlanes { primary, stencil: guest.clone(), meta: asp.meta });
             lane.with(|feed, _| {
                 feed.register_planes(id, image, &planes, map, units.clone(), generation);
-                if DsPlane::of_aspect(copy_aspect).is_some() && p.depth_layout.is_some() {
+                if registers_depth() {
                     feed.register_depth(&KernelLog, p.base, id, generation, htile_range);
                 }
             });
@@ -431,6 +490,22 @@ mod tests {
     use super::*;
 
     const DS: vk::ImageAspectFlags = vk::ImageAspectFlags::from_raw(vk::ImageAspectFlags::DEPTH.as_raw() | vk::ImageAspectFlags::STENCIL.as_raw());
+
+    #[test]
+    fn wifimg_fence_stencil_mode_domain_matches_each_real_layout() {
+        for samples in [1, 2, 4, 8, 16] {
+            let classified = stencil_mode_domain(256, 256, 4, samples);
+            for mode in 0..32 {
+                let real = stencil_plane_of(Some((0x20_0000, mode)), 256, 256, 1, 4, samples, DS);
+                assert_eq!(classified & (1 << mode) != 0, matches!(real, StencilPlane::Known(..)),
+                    "mode {mode}, samples {samples}");
+            }
+        }
+        let layout_bits = stencil_mode_domain(256, 256, 4, 1);
+        assert_ne!(layout_bits & (1 << 24), 0);
+        assert_eq!(layout_bits & (1 << 16), 0, "the reserved interior code has no layout");
+        assert!(matches!(stencil_plane_of(None, 256, 256, 1, 4, 1, vk::ImageAspectFlags::STENCIL), StencilPlane::Absent));
+    }
 
     /// The stencil plane of a depth and stencil image is the one the target names, one level of one byte a texel; any image without the pair, or without a
     /// plane the engine can lay out, has none (named by the caller as `prt_sparse_format_unsupported` for the pair, nothing for the rest).

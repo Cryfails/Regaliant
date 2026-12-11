@@ -43,6 +43,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+/// The ordinary issue replay has the same mapchg wire input as the feed,
+/// without an attached residency lane. The frame's range and generation
+/// can be observed, but neither contains the new backing or its residency.
+pub(in crate::gpu::native_frame) fn observe_range_only_replay(
+    changes: &[(u64, u64, u64)], scope: &mut crate::gpu::native_frame::issue::allwhy::what_if::Scope,
+) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg::fence::REPLAY_BACKING};
+    for &(generation, start, end) in changes {
+        let outcome = Outcome::Unresolved("mapchg_resulting_backing_and_plane_identity");
+        for (part, operand) in [(0, generation), (1, start), (2, end)] {
+            scope.image_ring(None, REPLAY_BACKING, part, outcome, Some(operand), None);
+        }
+    }
+}
+
 /// The kernel's map change log as the feed reads it: the generation now (one atomic load) and the changes since a generation.
 pub trait MapLog {
     /// `mem::MAP_GEN` now.
@@ -1048,6 +1063,13 @@ mod tests {
         // slots 1 and 2 are met by the first line, slot 2 again by the second: two units
         let lines = [(8u64, slot(1).0 + 0x800, slot(2).0 + 0x10), (9, slot(2).0 + 0x20, slot(2).0 + 0x30)];
         assert_eq!(f.replay_changes(&lines), 2);
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, Scope, wifimg::fence::REPLAY_BACKING};
+        let mut scope = Scope::default();
+        observe_range_only_replay(&[], &mut scope);
+        assert!(scope.fence_outcomes(REPLAY_BACKING).is_empty());
+        observe_range_only_replay(&lines, &mut scope);
+        assert_eq!(scope.fence_outcomes(REPLAY_BACKING),
+            vec![Outcome::Unresolved("mapchg_resulting_backing_and_plane_identity"); lines.len() * 3]);
         assert_eq!(f.take_notes().replay_units, 2);
         assert_eq!(f.replay_changes(&lines), 0, "counted once for the same images and lines");
         assert_eq!(f.replay_changes(&[]), 0);

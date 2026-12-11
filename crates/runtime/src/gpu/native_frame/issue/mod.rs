@@ -319,6 +319,11 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         }
         let mut world = World::<D, P>::with_diagnostics(arena, rec, consumers, D::start(&self.allwhy, frame), pictures);
         world.unrun.run_all = RUN_ALL;
+        if <D::WhatIf as allwhy::what_if::Policy>::ENABLED
+            && let Some(changes) = save.meta.mapchg.get(frame)
+        {
+            super::images::sparse::feed::observe_range_only_replay(changes, D::what_if(&mut world.allwhy));
+        }
         if self.compare.is_some() {
             world.unrun.notes = Some(std::collections::BTreeMap::new());
         }

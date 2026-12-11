@@ -204,7 +204,7 @@ fn rgba(base: u64) -> (NativeImages, Arn) {
 }
 
 /// The guest bytes of one cell of the store's surface at `base`.
-fn span(s: &NativeImages, base: u64, level: u32, layer: u32) -> (u64, u64) {
+fn span<D: ImageDiagnostics>(s: &NativeImages<D>, base: u64, level: u32, layer: u32) -> (u64, u64) {
     match s.active.surfaces[&base].reach(Some((level, level, (layer, 1)))) {
         Reach::Spans(v) if v.len() == 1 => v[0],
         other => panic!("a cell gives one span, not {other:?}"),
@@ -257,6 +257,52 @@ fn allwhy_refill_observes_compression_and_format_without_changing_the_plan() {
     assert!(!unused.contains(name::IMAGE_GUEST_BYTES_COMPRESSED));
     assert!(!unused.contains(name::IMAGE_GUEST_FORMAT));
     done(s);
+}
+
+#[test]
+fn wifimg_fence_refill_combines_versions_and_alias_proof_without_mutation() {
+    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg::fence as wf};
+    use crate::gpu::native_frame::images::alias::Marks;
+    let tex_layout = || layout_of(27, 56, 256, 256, 2, 2);
+    for device_len in [0, 8, u64::MAX] {
+        let layout = tex_layout();
+        let arena = Arn::new(BASE, 2 * layout.slice_size as usize);
+        let mut s = NativeImages::<WithImageWhatIf<ImageDiagnosticsOn>>::with_diagnostics();
+        s.surf_insert(BASE, entry(BASE, layout, vk::Format::R8G8B8A8_UNORM, Made::Texture, 2, 2));
+        s.contents.ledger.record_levels(BASE, 0, 1, (0, 2));
+        let (lo, hi) = span(&s, BASE, 1, 0);
+        if device_len > 0 {
+            arena.w.add(lo, hi.min(lo.saturating_add(device_len)));
+        }
+        ImageStore::memory_written(&mut s, range(lo, hi));
+        let p = s.refill_plan(&arena, BASE, (1, 1), (0, 1), TransferCaps::default(), &|| true).unwrap().unwrap();
+        let device = device_len != 0;
+        let newer = device_len == u64::MAX;
+        assert_eq!(p.cells[0].route, if device { owed::Route::Device } else { owed::Route::Cpu });
+        assert_eq!(p.sync.is_empty(), newer);
+        let visits = s.picture_what_if_visits().unwrap();
+        assert_eq!(visits.fence_outcomes(wf::REFILL_NEWER), [wf::selector(newer, "complete_arena_write_newer_than_image_layer")]);
+        assert_eq!(visits.fence_outcomes(wf::REFILL_ROUTE), [wf::selector(device, "arena_device_route")]);
+        assert_eq!(visits.fence_outcomes(wf::REFILL_SYNC), if newer { vec![] }
+            else { vec![Outcome::Exact(true), wf::selector(true, "held_image_bytes_owed")] });
+        assert!(s.refill_plan(&arena, BASE, (0, 0), (1, 1), TransferCaps::default(), &|| true).unwrap().is_none());
+        s.active.surfaces.clear();
+    }
+
+    for texture in [false, true] {
+        let mut s = NativeImages::<WithImageWhatIf<ImageDiagnosticsOn>>::with_diagnostics();
+        let made = if texture { Made::Texture } else { Made::Color };
+        s.surf_insert(BASE, entry(BASE, tex_layout(), vk::Format::R8G8B8A8_UNORM, made, 2, 2));
+        s.apply_marks(BASE, Marks::Cells(BTreeSet::new()));
+        assert!(s.active.surfaces[&BASE].pending.is_empty());
+        s.apply_marks(BASE, Marks::Cells([(1, 0)].into()));
+        assert_eq!(s.active.surfaces[&BASE].pending.len(), usize::from(!texture));
+        assert_eq!(s.picture_what_if_visits().unwrap().fence_outcomes(wf::ALIAS_PENDING), [
+            Outcome::AssumedSelector { taken: !texture, proof: "alias_cells_invalidated", route: "nontexture_alias_needs_contents_refusal" },
+            wf::selector(!texture, "nontexture_alias_needs_contents_refusal"),
+        ]);
+        s.active.surfaces.clear();
+    }
 }
 
 #[test]

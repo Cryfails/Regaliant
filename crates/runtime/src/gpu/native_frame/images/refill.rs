@@ -34,6 +34,7 @@
 //! layer first when the write was partial. Batched per image used: every cell of the T# view or target is in the same dispatch list
 //! and the same copy. A draw whose images have no marked cell pays nothing more.
 
+use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence as wf;
 use super::*;
 use super::super::issue::allwhy::{Evidence, ImageCheck, ImageRegion, ImageResult, ImageStage, ImageWork};
 use ash::vk::Handle;
@@ -568,10 +569,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // The arena holds every byte of the cell when its writes cover it whole and are newer than the image's own last write of
             // the layer; else the image may hold bytes the arena lacks: the layer's own newer bytes go to the arena first.
             let stamp = (if e.volume { self.contents.ledger.latest.get(&base) } else { self.contents.ledger.latest_layer.get(&(base, layer)) }).copied().unwrap_or(0);
-            if !arena.gpu_written_newer(abs, stamp) {
+            let newer = arena.gpu_written_newer(abs, stamp);
+            if !newer {
                 sync_layers.insert(layer);
             }
-            let route = if arena.gpu_written(abs) { Route::Device } else { Route::Cpu };
+            let device = arena.gpu_written(abs);
+            let route = if device { Route::Device } else { Route::Cpu };
+            self.contents.ledger.diagnostics.what_if(|v| {
+                v.check(wf::REFILL_NEWER, 0, wf::selector(newer, "complete_arena_write_newer_than_image_layer"), Some(abs.base), None);
+                v.check(wf::REFILL_ROUTE, 0, wf::selector(device, "arena_device_route"), Some(abs.base), None);
+            });
             if route == Route::Device {
                 if OBSERVE {
                     let evidence = evidence.as_deref_mut().expect("run-all evidence");
@@ -592,13 +599,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         for layer in sync_layers {
             let r = GuestRange { base: lo + u64::from(layer) * slice, len: slice };
             if OBSERVE {
-                self.observe_guest_sync(arena, r, evidence.as_deref_mut().expect("run-all evidence"));
+                self.observe_guest_sync_with::<true>(arena, r, evidence.as_deref_mut().expect("run-all evidence"));
                 continue;
             }
-            if let Some(n) = self.guest_sync_refusal_of(arena, r) {
+            let refusal = self.guest_sync_refusal_of(arena, r);
+            self.contents.ledger.diagnostics.what_if(|v| {
+                v.check(wf::REFILL_SYNC, 0, Outcome::Exact(refusal.is_none()), Some(r.base), refusal);
+            });
+            if let Some(n) = refusal {
                 return Err(n);
             }
-            if self.guest_sync_owed_of(arena, r) {
+            let owed = self.guest_sync_owed_of(arena, r);
+            self.contents.ledger.diagnostics.what_if(|v| {
+                v.check(wf::REFILL_SYNC, 1, wf::selector(owed, "held_image_bytes_owed"), Some(r.base), None);
+            });
+            if owed {
                 plan.sync.push(r);
             }
         }

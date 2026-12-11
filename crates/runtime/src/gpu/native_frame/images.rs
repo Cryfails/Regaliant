@@ -2168,6 +2168,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         });
     }
 
+    fn picture_what_if_visits(&mut self) -> Option<&mut issue::allwhy::what_if::wifimg::Visits> {
+        self.contents.ledger.diagnostics.what_if_visits()
+    }
+
     fn finish_image_what_if(&mut self, scope: &mut issue::allwhy::what_if::Scope) {
         self.contents.ledger.diagnostics.what_if(|visits| visits.drain_to(scope));
     }

@@ -143,7 +143,9 @@ pub(crate) enum Outcome {
     Exact(bool),
     Selector { taken: bool, route: &'static str },
     Assumed { pass: bool, proof: &'static str },
+    AssumedSelector { taken: bool, proof: &'static str, route: &'static str },
     Tainted { pass: bool },
+    ImageTainted { pass: bool, specimen: &'static str },
     /// For an unsigned field, the exact pass interval is 0 through this value.
     Interval { pass_through: u32 },
     MaskedInterval { pass_through: u32, known_mask: u32, known_value: u32 },
@@ -154,6 +156,7 @@ pub(crate) enum Outcome {
     /// A boolean guard on independently missing u32 counts. Both outcomes are possible.
     ZeroDepends,
     ImageDomain(wifimg::Domain),
+    ImageFenceDomain(wifimg::fence::Domain),
     NotApplicable(&'static str),
     Unresolved(&'static str),
 }
@@ -213,6 +216,7 @@ pub(crate) struct Scope {
     snapshots: Vec<Snapshot>,
     early_indirect: BTreeMap<At, (GuestRange, Indirect)>,
     image_visits: Vec<wifimg::Visit>,
+    pub(in crate::gpu::native_frame) picture_what_if_cursor: usize,
 }
 
 struct Snapshot {
@@ -590,7 +594,9 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::Exact(pass) => format!("mode=EXACT outcome={} reason={reason}", label(pass)),
         Outcome::Selector { taken, route } => format!("mode=EXACT selector={route} taken={taken}"),
         Outcome::Assumed { pass, proof } => format!("mode=ASSUMED({proof}) outcome={} reason={reason}", label(pass)),
+        Outcome::AssumedSelector { taken, proof, route } => format!("mode=ASSUMED({proof}) selector={route} taken={taken}"),
         Outcome::Tainted { pass } => format!("mode=ASSUMED(argument_equals_versioned_buffer_word) outcome={} sample_only=true reason={reason}", label(pass)),
+        Outcome::ImageTainted { pass, specimen } => format!("mode=ASSUMED({specimen}) outcome={} sample_only=true reason={reason}", label(pass)),
         Outcome::Interval { pass_through: u32::MAX } =>
             format!("mode=OVER-VALUES outcome=PASSES-FOR-ALL domain=u32 pass=0..=4294967295 coverage=encoded_domain reason={reason}"),
         Outcome::Interval { pass_through } =>
@@ -610,6 +616,7 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::ZeroDepends =>
             "mode=OVER-VALUES outcome=DEPENDS guard=any_count_zero pass=any_missing_word_zero fail=all_missing_words_nonzero coverage=encoded_domain".to_owned(),
         Outcome::ImageDomain(domain) => domain.template(reason),
+        Outcome::ImageFenceDomain(domain) => domain.template(reason),
         Outcome::NotApplicable(selector) => format!("mode=EXACT outcome=N/A selector={selector}"),
         Outcome::Unresolved(cause) => format!("mode=OVER-VALUES outcome=UNRESOLVED coverage={cause} reason={reason}"),
     }
@@ -631,7 +638,9 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
             Some(if pass_bits == 0 { if conditional { 2 } else { 1 } } else { 4 }),
         Outcome::MaskEqual { .. } => Some(4),
         Outcome::ImageDomain(domain) if domain.depends() => Some(4),
-        Outcome::Tainted { pass: false } => Some(8),
+        Outcome::ImageFenceDomain(domain) if domain.depends() => Some(4),
+        Outcome::ImageFenceDomain(wifimg::fence::Domain::TableCount { index: u32::MAX }) => Some(2),
+        Outcome::Tainted { pass: false } | Outcome::ImageTainted { pass: false, .. } => Some(8),
         Outcome::Unresolved(_) => Some(8),
         _ => None,
     }

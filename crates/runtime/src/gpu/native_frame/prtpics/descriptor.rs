@@ -98,10 +98,63 @@ impl Ring {
         (self.pending, self.overflow, self.uses.len())
     }
 
+    /// Observe the canonical parse after a successful fence. A separate cursor
+    /// keeps the picture consumer and the final refusal ring independent.
+    pub(in crate::gpu::native_frame) fn observe_fenced_entries(
+        &self, at: crate::gpu::native_frame::compute::At, tainted: bool,
+        scope: &mut super::super::issue::allwhy::what_if::Scope,
+    ) {
+        use super::super::issue::allwhy::what_if::{Outcome, wifimg::fence as wf};
+        use rdna::translate::ring::{USE_BUFFER, USE_IMAGE, USE_LOAD};
+        let (entries, overflow) = self.uses_after_fence(&mut scope.picture_what_if_cursor);
+        for entry in entries {
+            let known = matches!(entry.code, USE_BUFFER | USE_IMAGE | USE_LOAD | ring::USE_KEYMISS_WORDS)
+                || entry.code == rdna::kernels::USE_POINTER_CANONICAL;
+            let outcome = if tainted && entry.queue == at.queue && u64::from(entry.seq) == at.seq {
+                wf::tainted(known, "picture_entry_equals_fenced_resolver_output")
+            } else {
+                Outcome::Exact(known)
+            };
+            scope.image_ring(Some((entry.queue, entry.seq)), wf::PICTURE_ENTRIES, 0, outcome,
+                Some(u64::from(entry.code)), (!known).then_some("picture_resolver_use_code_unknown"));
+        }
+        if overflow {
+            scope.image_picture(at, wf::PICTURE_ENTRIES, 0,
+                Outcome::Unresolved("picture_resolver_entries_beyond_capacity"), None, None);
+        }
+    }
+
     pub fn clear_frame(&mut self) {
         debug_assert!(!self.pending);
         self.uses.clear();
         self.overflow = false;
+    }
+}
+
+pub(in crate::gpu::native_frame) fn observe_fence_result<P: super::policy::Policy>(
+    rec: &mut super::super::issue::barrier::VkRecorder<P>,
+    scope: &mut super::super::issue::allwhy::what_if::Scope,
+    at: crate::gpu::native_frame::compute::At, tainted: bool, waited: Result<(), &'static str>,
+) {
+    use super::super::issue::allwhy::what_if::{Outcome, wifimg as wi};
+    scope.image_picture(at, wi::PICTURE_FENCE, 0, Outcome::Exact(waited.is_ok()), None, waited.err());
+    if waited.is_err() {
+        scope.image_picture(at, wi::PICTURE_DRAIN, 0, Outcome::Unresolved("successful_picture_fence"), None, None);
+        scope.image_picture(at, wi::fence::PICTURE_ENTRIES, 0, Outcome::Unresolved("successful_picture_fence"), None, None);
+        return;
+    }
+    let Some(ring) = rec.picture_descriptors() else {
+        scope.image_picture(at, wi::PICTURE_DRAIN, 0, Outcome::Unresolved("picture_descriptor_ring"), None, None);
+        return;
+    };
+    let (pending, overflow, count) = ring.drain_status();
+    scope.image_picture(at, wi::PICTURE_DRAIN, 0, Outcome::Exact(!pending), Some(count as u64), None);
+    scope.image_picture(at, wi::PICTURE_DRAIN, 1, Outcome::Exact(!overflow), Some(count as u64),
+        overflow.then_some("prt_picture_descriptor_ring_overflow"));
+    if pending {
+        scope.image_picture(at, wi::fence::PICTURE_ENTRIES, 0, Outcome::Unresolved("completed_picture_drain"), None, None);
+    } else {
+        ring.observe_fenced_entries(at, tainted, scope);
     }
 }
 
@@ -127,8 +180,179 @@ mod tests {
     use rdna::translate::ring::{KIND_USE, USE_IMAGE};
     use std::sync::Arc;
 
+    use crate::gpu::native_frame::{
+        compute::{At, Verdict},
+        images::{ImageAllWhyOnly, ImageDiagnostics, ImageDiagnosticsOn, NativeImages, NoDiag, WithPictures},
+        issue::{
+            allwhy::{Census, Collector, ReplayCensus, ReplayDiagnostics, what_if::{self, Policy as _, wifimg::fence as wf}},
+            seam::ImageStore,
+        },
+        prtpics::policy::{Off, Policy as Pictures},
+    };
+
     fn image_use(slot: u32) -> [u32; 8] {
         [9, USE_IMAGE, 4, 0, 2, KIND_USE, slot, 0]
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ParityOutput {
+        report: String,
+        canonical_uses: Vec<ring::UseEntry>,
+        holes: Vec<String>,
+        picture_uses: Vec<ring::UseEntry>,
+        recording_count: u64,
+    }
+
+    fn parity_cell<D: ReplayDiagnostics, P: Pictures>() -> ParityOutput {
+        let mut images = NativeImages::<WithPictures<D::Images, P>>::with_diagnostics();
+        let mut rec = VkRecorder::<P>::with_pictures(Vec::new(), Arc::new(Written::default())).unwrap();
+        rec.submit_wait().unwrap();
+        let seed = [2, 1, 1, 0].into_iter().chain(image_use(99)).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        rec.ring().seed(&seed);
+        let mut totals = D::Totals::default();
+        let mut frame = D::start(&totals, 0);
+        let at = At { queue: 2, seq: 9, packet: 12, submit: 1 };
+        let other = At { queue: 3, ..at };
+        images.observe_image_frame(0);
+        images.observe_image_command(at);
+        assert_eq!(<WithPictures<D::Images, P> as ImageDiagnostics>::CENSUS, <D::Census as Census>::ENABLED);
+
+        let started = rec.recording();
+        if P::ENABLED {
+            rec.reset_picture_descriptors();
+            let ring = rec.picture_descriptors().expect("device supports picture resolver");
+            *ring = Ring::with_capacity(RECORDS_PER_JOB).unwrap();
+            let (address, buffer) = (ring.address, ring.buffer);
+            let jobs: Vec<_> = (1..=3).map(|out| Job::table_entry(Vec::new(), out, 4)).collect();
+            let limit = rec.picture_resolve_jobs().unwrap();
+            images.note_prt_resolver_reads();
+            record_picture_batches::<D::WhatIf>(&mut rec, limit, &jobs, 0, &mut images, |cb, chunk, stamp, ring| {
+                assert_eq!(chunk.len(), 1);
+                assert_eq!(ring, address);
+                assert_eq!(stamp.recording, started + u64::from(chunk[0].out - 1));
+                let mut entry = image_use(chunk[0].out);
+                entry[4] = if chunk[0].out == 2 { other.queue } else { at.queue };
+                let bytes = [1, RECORDS_PER_JOB as u32, 0, 0].into_iter().chain(entry).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+                unsafe { ctx().device.cmd_update_buffer(cb, buffer, 0, &bytes) };
+                Ok(true)
+            }).unwrap();
+        }
+        assert_eq!(images.take_prt_reads().resolver, P::ENABLED);
+        let waited = rec.submit_wait();
+        waited.unwrap();
+        if P::ENABLED && D::WhatIf::ENABLED {
+            observe_fence_result(&mut rec, D::what_if(&mut frame), at, true, waited);
+        }
+        let mut picture_uses = Vec::new();
+        if let Some(ring) = rec.picture_descriptors() {
+            let (uses, overflow) = ring.uses_after_fence(&mut 0);
+            assert!(!overflow);
+            picture_uses.extend_from_slice(uses);
+            assert_eq!(uses.iter().map(|u| (u.queue, u.seq, u.addr, u.extra)).collect::<Vec<_>>(),
+                [(2, 9, 4, 1), (3, 9, 4, 2), (2, 9, 4, 3)]);
+            if D::WhatIf::ENABLED {
+                let scope = D::what_if(&mut frame);
+                ring.observe_fenced_entries(at, true, scope);
+                assert_eq!(scope.fence_outcomes(wf::PICTURE_ENTRIES), [
+                    wf::tainted(true, "picture_entry_equals_fenced_resolver_output"),
+                    what_if::Outcome::Exact(true),
+                    wf::tainted(true, "picture_entry_equals_fenced_resolver_output"),
+                ]);
+            }
+        }
+        let (holes, canonical_uses) = rec.ring().after_fence();
+        assert_eq!(canonical_uses[0].extra, 99);
+        assert_eq!(holes[0].name, ring::RING_OVERFLOW);
+        let command = crate::hle::libs::agc_cmd::op::DRAW_INDEX_AUTO;
+        for (at, verdict, why) in [(at, Verdict::Done, None), (other, Verdict::Skip("fixture_skip"), Some("fixture_skip".into()))] {
+            let collected = D::collecting(&mut frame);
+            collected.start(at, command);
+            collected.finish(at, command, verdict, why, false, false);
+        }
+        if D::WhatIf::ENABLED {
+            let scope = D::what_if(&mut frame);
+            images.finish_image_what_if(scope);
+            scope.fence();
+        }
+        let report = D::finish(frame, &mut totals).unwrap();
+        if D::WhatIf::ENABLED && P::ENABLED {
+            for rule in [wf::PICTURE_JOBS, wf::PICTURE_BEGIN, wf::PICTURE_RECORD, wf::PICTURE_WAIT, wf::PICTURE_ENTRIES] {
+                assert!(report.contains(rule.id), "missing {}", rule.id);
+            }
+        } else {
+            assert!(!report.contains(wf::PICTURE_BEGIN.id));
+        }
+        ParityOutput {
+            report: report.split("# WHATIF v1").next().unwrap().to_owned(),
+            canonical_uses,
+            holes: holes.iter().map(ToString::to_string).collect(),
+            picture_uses,
+            recording_count: rec.recording() - started,
+        }
+    }
+
+    #[test]
+    fn wifimg_fence_picture_batches_keep_what_if_parity_in_all_four_policy_cells() {
+        let _device = crate::mem::test_state::DEVICE.lock();
+        if let Err(reason) = crate::gpu::vk::init() {
+            eprintln!("picture batch parity requires Vulkan: {reason}");
+            return;
+        }
+        let mut probe = VkRecorder::<Record>::with_pictures(Vec::new(), Arc::new(Written::default())).unwrap();
+        probe.reset_picture_descriptors();
+        if probe.picture_resolve_jobs().is_none() {
+            eprintln!("the device does not offer picture descriptor output");
+            return;
+        }
+        drop(probe);
+        type NoCensus<W> = Collector<NoDiag, ImageAllWhyOnly, W>;
+        type WithCensus<W> = Collector<ReplayCensus, ImageDiagnosticsOn, W>;
+        assert_eq!(parity_cell::<NoCensus<what_if::Off>, Off>(), parity_cell::<NoCensus<what_if::On>, Off>());
+        assert_eq!(parity_cell::<NoCensus<what_if::Off>, Record>(), parity_cell::<NoCensus<what_if::On>, Record>());
+        assert_eq!(parity_cell::<WithCensus<what_if::Off>, Off>(), parity_cell::<WithCensus<what_if::On>, Off>());
+        assert_eq!(parity_cell::<WithCensus<what_if::Off>, Record>(), parity_cell::<WithCensus<what_if::On>, Record>());
+    }
+
+    #[test]
+    fn wifimg_fence_picture_begin_and_record_use_the_actual_first_error() {
+        use what_if::Outcome;
+        let _one = crate::mem::test_state::DEVICE.lock();
+        if let Err(reason) = crate::gpu::vk::init() {
+            eprintln!("picture batch policy requires Vulkan: {reason}");
+            return;
+        }
+        let mut rec = VkRecorder::<Record>::with_pictures(Vec::new(), Arc::new(Written::default())).unwrap();
+        rec.reset_picture_descriptors();
+        if rec.picture_resolve_jobs().is_none() { return; }
+        type Collect = Collector<NoDiag, ImageAllWhyOnly, what_if::On>;
+        let mut images = NativeImages::<WithPictures<<Collect as ReplayDiagnostics>::Images, Record>>::with_diagnostics();
+        let jobs = [Job::table_entry(Vec::new(), 1, 4)];
+        let at = At { queue: 2, seq: 9, submit: 1, packet: 12 };
+        let mut failed_scope = what_if::Scope::default();
+        observe_fence_result(&mut rec, &mut failed_scope, at, false, Err("vk_wait_failed"));
+        assert_eq!(failed_scope.picture_what_if_cursor, 0);
+        assert!(record_picture_batches::<what_if::On>(&mut rec, 1, &[], 0, &mut images, |_, _, _, _| unreachable!()).is_ok());
+        rec.begin_picture_resolve().unwrap();
+        assert_eq!(record_picture_batches::<what_if::On>(&mut rec, 1, &jobs, 0, &mut images, |_, _, _, _| unreachable!()),
+            Err("prt_picture_descriptor_ring_fence_pending"));
+        rec.submit_wait().unwrap();
+        assert_eq!(record_picture_batches::<what_if::On>(&mut rec, 1, &jobs, 0, &mut images, |_, _, _, _| Err("fixture_record_error")),
+            Err("fixture_record_error"));
+        rec.submit_wait().unwrap();
+        assert!(record_picture_batches::<what_if::On>(&mut rec, 1, &jobs, 0, &mut images, |_, _, _, _| Ok(false)).is_ok());
+        rec.submit_wait().unwrap();
+        let visits = images.picture_what_if_visits().unwrap();
+        assert_eq!(visits.fence_outcomes(wf::PICTURE_JOBS), [
+            wf::selector(false, "nonempty_resolver_jobs"), wf::selector(true, "nonempty_resolver_jobs"),
+            wf::selector(true, "nonempty_resolver_jobs"), wf::selector(true, "nonempty_resolver_jobs"),
+        ]);
+        assert_eq!(visits.fence_outcomes(wf::PICTURE_BEGIN), [
+            Outcome::Exact(false), Outcome::Exact(true), Outcome::Exact(true),
+        ]);
+        assert_eq!(visits.fence_outcomes(wf::PICTURE_RECORD), [
+            Outcome::Unresolved("available_picture_descriptor_batch"), Outcome::Exact(false),
+            Outcome::Exact(true), wf::selector(false, "resolver_dispatched"),
+        ]);
     }
 
     #[test]
@@ -164,7 +388,8 @@ mod tests {
         assert_eq!(limit, 1);
         let mut chunk_number = 0u32;
         let start = rec.recording();
-        record_picture_batches(&mut rec, limit, &jobs, 0, |cb, chunk, stamp, ring| {
+        use crate::gpu::native_frame::issue::{allwhy::what_if::Off, seam::fakes::NoImages};
+        record_picture_batches::<Off>(&mut rec, limit, &jobs, 0, &mut NoImages, |cb, chunk, stamp, ring| {
             assert_eq!(ring, address);
             assert_eq!(stamp.recording, start + u64::from(chunk_number));
             assert_eq!(chunk.len(), 1);

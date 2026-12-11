@@ -191,7 +191,7 @@ impl TableKey for DiagnosticTableKey {
 }
 
 fn read_holes<K: TableKey>(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
-    read_holes_with::<K>(b, notes, |_, _, _, _| {})
+    read_holes_with::<K, false>(b, notes, |_, _, _| {})
 }
 
 fn read_observed_holes(b: &[u8], notes: &[TableNote], scope: &mut super::issue::allwhy::what_if::Scope) -> Vec<Hole> {
@@ -203,18 +203,51 @@ fn read_observed_holes(b: &[u8], notes: &[TableNote], scope: &mut super::issue::
         let fits = ((b.len() - HEADER_BYTES) / ENTRY_BYTES) as u32;
         scope.image_ring(None, w::RING_FITS, 0, Outcome::Exact(!overflows(count, cap.min(fits), overflow)), Some(u64::from(count)), None);
     }
-    read_holes_with::<DiagnosticTableKey>(b, notes, |queue, seq, code, known| {
-        let origin = known.then_some((queue, seq));
-        scope.image_ring(origin, w::RING_KIND, 0, Outcome::Exact(known), Some(u64::from(code)), None);
+    if has_header && overflows(u32_at(b, 0), u32_at(b, 4).min(((b.len() - HEADER_BYTES) / ENTRY_BYTES) as u32), u32_at(b, 8)) {
+        for rule in [w::fence::TABLE_NOTE, w::fence::TABLE_FORM, w::fence::FOLD_DUPLICATE] {
+            scope.image_ring(None, rule, 0, Outcome::Unresolved("unrecorded_refusal_ring_entry"), None, None);
+        }
+    }
+    read_holes_with::<DiagnosticTableKey, true>(b, notes, |queue, seq, event| {
+        use w::fence as wf;
+        let origin = Some((queue, seq));
+        let (origin, rule, outcome, value) = match event {
+            HoleVisit::Kind { code, known } => (origin.filter(|_| known), w::RING_KIND, Outcome::Exact(known), u64::from(code)),
+            HoleVisit::TableNote { entry, matched } => (
+                origin, wf::TABLE_NOTE, if matched { Outcome::Exact(true) } else { Outcome::Unresolved("matching_command_table_note") }, u64::from(entry)
+            ),
+            HoleVisit::TableIndex { index, fits } => (
+                origin, wf::TABLE_FORM, match fits {
+                    Some(pass) => Outcome::Exact(pass),
+                    None => Outcome::ImageFenceDomain(wf::Domain::TableCount { index }),
+                }, u64::from(index)
+            ),
+            HoleVisit::TableMask(mask) => (origin, wf::TABLE_FORM, wf::selector(mask != 0, "encoded_table_mask_has_entries"), mask),
+            HoleVisit::Fold { key, first } => (origin, wf::FOLD_DUPLICATE, wf::selector(first, "first_diagnostic_identity"), key),
+        };
+        scope.image_ring(origin, rule, 0, outcome, Some(value), None);
     })
 }
+
+fn table_index_fits(index: u32, count: u32) -> bool { index < count }
+
+fn table_mask_contains(mask: u64, index: u32) -> bool { mask >> index & 1 != 0 }
 
 fn overflows(count: u32, room: u32, first: u32) -> bool {
     first != 0 || count > room
 }
 
-fn read_holes_with<K: TableKey>(
-    b: &[u8], notes: &[TableNote], mut visit: impl FnMut(u32, u32, u32, bool),
+#[derive(Clone, Copy)]
+enum HoleVisit {
+    Kind { code: u32, known: bool },
+    TableNote { entry: u32, matched: bool },
+    TableIndex { index: u32, fits: Option<bool> },
+    TableMask(u64),
+    Fold { key: u64, first: bool },
+}
+
+fn read_holes_with<K: TableKey, const OBSERVE: bool>(
+    b: &[u8], notes: &[TableNote], mut visit: impl FnMut(u32, u32, HoleVisit),
 ) -> Vec<Hole> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -228,16 +261,20 @@ fn read_holes_with<K: TableKey>(
     let fits = ((b.len() - HEADER_BYTES) / ENTRY_BYTES) as u32;
     let room = cap.min(fits);
     // The hole of one image table entry the CPU left at the null slot, named from the note of its command.
-    let table_entry = |seq: u32, detail: u32, entry: u32, note: Option<&TableNote>| {
+    let table_entry = |seq: u32, detail: u32, entry: u32, note: Option<&TableNote>, visit: &mut dyn FnMut(u32, u32, HoleVisit)| {
         let (why, base) = note
             .map(|n| match n.failed.iter().find(|f| f.0 == entry) {
                 Some(f) => (f.1.clone(), f.2),
-                None if entry >= n.entries => ("beyond_entries".to_string(), 0),
+                None if !table_index_fits(entry, n.entries) => ("beyond_entries".to_string(), 0),
                 None => ("unnoted".to_string(), 0),
             })
             .unwrap_or(("unnoted".to_string(), 0));
         let mut h = Hole::new(format!("image_table_entry:{why}"), base);
         h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
+        if OBSERVE {
+            visit(detail, seq, HoleVisit::TableNote { entry, matched: note.is_some() });
+            visit(detail, seq, HoleVisit::TableIndex { index: entry, fits: note.map(|n| table_index_fits(entry, n.entries)) });
+        }
         h
     };
     for i in 0..count.min(room) as usize {
@@ -246,11 +283,16 @@ fn read_holes_with<K: TableKey>(
         // rdna::translate::mem::ring_name_function carries the queue separately from the packet sequence.
         let note = notes.iter().find(|n| K::matches(&n.at, detail, seq));
         let name = code_name(code);
-        visit(detail, seq, code, kind == KIND_USE || (kind == KIND_HOLE && (name.is_some() || code == CODE_IMAGE_TABLE_ENTRY_MASK)));
+        if OBSERVE {
+            let known = kind == KIND_USE || (kind == KIND_HOLE && (name.is_some() || code == CODE_IMAGE_TABLE_ENTRY_MASK));
+            visit(detail, seq, HoleVisit::Kind { code, known });
+        }
         match (kind, name) {
             (KIND_USE, _) => {}
             (KIND_HOLE, Some(IMAGE_TABLE_INDEX_OUT_OF_RANGE)) => {
-                if seen.insert(K::of(detail, seq, code, addr)) {
+                let first = seen.insert(K::of(detail, seq, code, addr));
+                if OBSERVE { visit(detail, seq, HoleVisit::Fold { key: addr, first }); }
+                if first {
                     let mut h = Hole::new(IMAGE_TABLE_INDEX_OUT_OF_RANGE, addr);
                     h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
                     out.push(h);
@@ -258,16 +300,21 @@ fn read_holes_with<K: TableKey>(
             }
             (KIND_HOLE, Some(_)) if code == CODE_IMAGE_TABLE_ENTRY => {
                 let entry = u64_at(b, o + 24) as u32;
-                if seen.insert(K::of(detail, seq, code, u64::from(entry))) {
-                    out.push(table_entry(seq, detail, entry, note));
+                let first = seen.insert(K::of(detail, seq, code, u64::from(entry)));
+                if OBSERVE { visit(detail, seq, HoleVisit::Fold { key: u64::from(entry), first }); }
+                if first {
+                    out.push(table_entry(seq, detail, entry, note, &mut visit));
                 }
             }
             // The entries of 0 to 63 a gate named together: each bit is the entry's own hole, once for each (command, entry) as a lone entry is.
             (KIND_HOLE, None) if code == CODE_IMAGE_TABLE_ENTRY_MASK => {
                 let mask = u64_at(b, o + 24);
-                for entry in (0..64u32).filter(|e| mask >> e & 1 != 0) {
-                    if seen.insert(K::of(detail, seq, CODE_IMAGE_TABLE_ENTRY, u64::from(entry))) {
-                        out.push(table_entry(seq, detail, entry, note));
+                if OBSERVE { visit(detail, seq, HoleVisit::TableMask(mask)); }
+                for entry in (0..64u32).filter(|&e| table_mask_contains(mask, e)) {
+                    let first = seen.insert(K::of(detail, seq, CODE_IMAGE_TABLE_ENTRY, u64::from(entry)));
+                    if OBSERVE { visit(detail, seq, HoleVisit::Fold { key: u64::from(entry), first }); }
+                    if first {
+                        out.push(table_entry(seq, detail, entry, note, &mut visit));
                     }
                 }
             }
@@ -275,7 +322,12 @@ fn read_holes_with<K: TableKey>(
                 let at = At { queue: detail, submit: 0, packet: addr, seq: u64::from(seq) };
                 if code == CODE_GLOBAL_OUT_OF_EXTENT || code == CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT || code == CODE_IMAGE_SLICE_OUT_OF_RANGE {
                     // The key is the entry's `extra`: the resource, or the view's layer count.
-                    match folded.entry((detail, seq, code, u64_at(b, o + 24))) {
+                    let key = u64_at(b, o + 24);
+                    let slot = folded.entry((detail, seq, code, key));
+                    if OBSERVE {
+                        visit(detail, seq, HoleVisit::Fold { key, first: matches!(&slot, std::collections::btree_map::Entry::Vacant(_)) });
+                    }
+                    match slot {
                         std::collections::btree_map::Entry::Occupied(e) => {
                             let h: &mut Hole = &mut out[*e.get()];
                             if addr < h.addr {
@@ -309,6 +361,9 @@ fn read_holes_with<K: TableKey>(
     }
     out
 }
+
+/// Resolver key-miss evidence, the code emitted in rdna::kernels::desc_resolve.
+pub(super) const USE_KEYMISS_WORDS: u32 = 100;
 
 /// One USE entry of the ring: what a GPU-resolved read bound (replay and test builds).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -779,6 +834,47 @@ mod tests {
         let mut b = vec![0u8; HEADER_BYTES + cap as usize * ENTRY_BYTES];
         b[4..8].copy_from_slice(&cap.to_le_bytes());
         b
+    }
+
+    #[test]
+    fn wifimg_fence_table_proof_and_folds_keep_queue_identity() {
+        use super::super::issue::allwhy::what_if::{Outcome, Scope, wifimg::fence as wf};
+        let mut b = empty_ring(8);
+        let at = At { queue: 3, seq: 9, packet: 0x100, submit: 1 };
+        // Bit 61 is inside the encoded mask. A second record of the same
+        // index must fold, while the same pair on another queue stays distinct.
+        lanes_name(&mut Some([0; 8]), &mut b, 9, 3, CODE_IMAGE_TABLE_ENTRY, 0, 61, 1);
+        lanes_name(&mut None, &mut b, 9, 3, CODE_IMAGE_TABLE_ENTRY, 0, 61, 1);
+        lanes_name(&mut Some([0; 8]), &mut b, 9, 4, CODE_IMAGE_TABLE_ENTRY, 0, 61, 1);
+        for count in [61, 62] {
+            let notes = [TableNote { at, entries: count, failed: Vec::new() }];
+            let mut scope = Scope::default();
+            let observed = read_observed_holes(&b, &notes, &mut scope);
+            let plain = read_holes::<DiagnosticTableKey>(&b, &notes);
+            assert_eq!(observed.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                plain.iter().map(ToString::to_string).collect::<Vec<_>>());
+            assert_eq!(observed.len(), 2);
+            assert_eq!(scope.fence_outcomes(wf::TABLE_NOTE), [
+                Outcome::Exact(true), Outcome::Unresolved("matching_command_table_note"),
+            ]);
+            assert!(scope.fence_outcomes(wf::TABLE_FORM).contains(&Outcome::Exact(count > 61)));
+            assert!(scope.fence_outcomes(wf::TABLE_FORM).contains(&Outcome::ImageFenceDomain(wf::Domain::TableCount { index: 61 })));
+            assert_eq!(scope.fence_outcomes(wf::FOLD_DUPLICATE), [
+                wf::selector(true, "first_diagnostic_identity"),
+                wf::selector(false, "first_diagnostic_identity"),
+                wf::selector(true, "first_diagnostic_identity"),
+            ]);
+        }
+        for index in 0..64 {
+            for bit in 0..64 {
+                assert_eq!(table_mask_contains(1 << bit, index), index == bit);
+            }
+        }
+        let interior = 0x4096_0201;
+        for count in [0, 1, interior - 1, interior, interior + 1, 0x5555_5555, 0xaaaa_aaaa, u32::MAX] {
+            assert_eq!(table_index_fits(interior, count), count > interior);
+        }
+        assert!(!table_index_fits(u32::MAX, u32::MAX));
     }
 
     /// The frame that overflowed the ring (1-1 under `--run-all`): a draw whose lanes all select a null image table entry. 100000 lanes

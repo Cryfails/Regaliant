@@ -545,6 +545,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(super) fn observe_guest_sync(&self, arena: &dyn Arena, r: GuestRange, evidence: &mut super::super::issue::allwhy::Evidence) {
+        self.observe_guest_sync_with::<false>(arena, r, evidence);
+    }
+
+    pub(super) fn observe_guest_sync_with<const REFILL: bool>(&self, arena: &dyn Arena, r: GuestRange, evidence: &mut super::super::issue::allwhy::Evidence) {
+        use super::super::issue::allwhy::what_if::{Outcome, wifimg::fence as wf};
         if r.len == 0 {
             return;
         }
@@ -560,6 +565,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     needs_pipeline = true;
                     true
                 });
+                if REFILL {
+                    self.contents.ledger.diagnostics.what_if(|v| {
+                        let start = lo + u64::from(layer) * ss;
+                        if needs_pipeline {
+                            wf::residual(v, wf::REFILL_SYNC, "msaa_copy_pipeline", Some(start));
+                        }
+                        match answer {
+                            Verdict::Refuse(why) => v.check(wf::REFILL_SYNC, 0, Outcome::Exact(false), Some(start), Some(why)),
+                            Verdict::Image => v.check(wf::REFILL_SYNC, 1,
+                                if needs_pipeline { Outcome::Assumed { pass: true, proof: "msaa_copy_pipeline_available" } }
+                                else { wf::selector(true, "held_image_bytes_owed") }, Some(start), None),
+                            Verdict::Arena => v.check(wf::REFILL_SYNC, 1, wf::selector(false, "held_image_bytes_owed"), Some(start), None),
+                        }
+                    });
+                }
                 if needs_pipeline {
                     evidence.unevaluated("image_guest_sync:msaa_copy_pipeline");
                 }
@@ -569,11 +589,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         }
-        if let Some((_, name)) = self.auxiliary_meeting(r) {
-            evidence.failure(name);
-        }
-        if let Some(name) = self.uncovered_hole(arena, r) {
-            evidence.failure(name);
+        let auxiliary = self.auxiliary_meeting(r);
+        let uncovered = self.uncovered_hole(arena, r);
+        for why in [auxiliary.map(|(_, why)| why), uncovered].into_iter().flatten() {
+            if REFILL {
+                self.contents.ledger.diagnostics.what_if(|v| v.check(wf::REFILL_SYNC, 0, Outcome::Exact(false), Some(r.base), Some(why)));
+            }
+            evidence.failure(why);
         }
     }
 

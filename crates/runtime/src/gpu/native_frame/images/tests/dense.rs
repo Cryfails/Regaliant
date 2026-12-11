@@ -222,6 +222,28 @@ fn a_change_outside_the_covered_bytes_changes_nothing() {
 }
 
 #[test]
+fn wifimg_fence_dense_depth_intersection_and_msaa_storage_require_real_proofs() {
+    use super::refill::{entry, layout_of};
+    let base = 0x60_0000;
+    let layout = layout_of(24, 56, 256, 256, 1, 2);
+    let end = base + layout.slice_size * 2;
+    let e = entry(base, layout, vk::Format::D32_SFLOAT, Made::Depth, 1, 2);
+    let touches = |start, end| sparse::depth_remap::depth_meets(&e, &[MapEvent { map_gen: 7, start, end }]);
+    assert!(!touches(base - 16, base));
+    assert!(touches(base - 16, base + 1));
+    assert!(touches(end - 1, end));
+    assert!(!touches(end, end + 16));
+    for samples in [1, 2, 4, 8, 16] {
+        for offered in [false, true] {
+            assert_eq!(msaaimg::store_refusal_of(samples, vk::Format::D32_SFLOAT, offered),
+                (samples > 1).then_some(name::IMAGE_MSAA_DEPTH));
+            assert_eq!(msaaimg::store_refusal_of(samples, vk::Format::R8G8B8A8_UNORM, offered),
+                (samples > 1 && !offered).then_some(name::IMAGE_MSAA_STORAGE));
+        }
+    }
+}
+
+#[test]
 fn a_change_meets_an_image_only_inside_its_span() {
     let s = spec3();
     let d = record(&s, Vec::new());

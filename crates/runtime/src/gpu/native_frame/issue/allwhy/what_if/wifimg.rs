@@ -1,5 +1,7 @@
 //! Image and fence checks collected by the replay-only WhatIf policy.
 
+#[path = "wifimg_fence.rs"] pub(crate) mod fence;
+
 use super::{Outcome, Scope};
 use crate::gpu::native_frame::compute::At;
 use std::collections::{BTreeMap, BTreeSet};

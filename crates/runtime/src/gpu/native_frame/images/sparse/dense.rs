@@ -44,6 +44,7 @@
 //! staging, each readable by the GPU by address, and one store-kernel dispatch per written layer over every sample plane (`msaa_store_layers`: one storage view
 //! made once, two barriers a call); the CPU work is the detile of each refilled layer, as for any image. Per draw and dispatch: nothing.
 
+use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence as wf;
 use super::super::*;
 use super::feed::MapLog;
 use super::{MapEvent, SparseOffer};
@@ -407,7 +408,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         for (base, e) in self.active.surfaces.iter() {
             let Some(d) = &e.dense else { continue };
             if e.depth_layout.is_some() {
-                if super::depth_remap::depth_meets(e, events) {
+                let meets = super::depth_remap::depth_meets(e, events);
+                self.contents.ledger.diagnostics.what_if(|v| {
+                    v.check(wf::DENSE_DEPTH, 0, wf::selector(meets, "tracked_depth_or_stencil_changed"), Some(*base), None);
+                });
+                if meets {
                     depth.push(*base);
                 }
                 continue;
@@ -452,7 +457,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let (mut staging, mut regions) = (Vec::new(), Vec::new());
             // A multisampled image: the kernels move its bytes, or the image says why they cannot (no layer is written, the layers keep what they held).
             if let Some(ms) = layout.msaa.as_deref() {
-                if let Some(why) = msaaimg::store_refusal(e) {
+                // VkPhysicalDeviceFeatures: shaderStorageImageMultisample "specifies whether
+                // multisampled storage images are supported".
+                let msaa_refusal = msaaimg::store_refusal(e);
+                self.contents.ledger.diagnostics.what_if(|v| {
+                    v.check(wf::DENSE_MSAA, 0, Outcome::Exact(msaa_refusal.is_none()), Some(*base), msaa_refusal);
+                });
+                if let Some(why) = msaa_refusal {
                     let unread: BTreeSet<String> = std::iter::once(why.to_string()).collect();
                     jobs.push(Job { base: *base, image: e.image, aspect, zero: ZeroPlan::default(), zeroed: 0, staging, refill: regions, refilled: 0, unread, spans: now, area: (e.width, e.height), ms: None });
                     continue;
@@ -466,15 +477,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let range = check_copy_depth_range(e.format, aspect, &staging, &|| self.transfer_caps());
             self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 6, &range, Some(*base)));
             if let Err(why) = range {
+                self.contents.ledger.diagnostics.what_if(|v| {
+                    if !regions.is_empty() {
+                        let queue = check_map_copy_queue(aspect, io.rec.graphics_queue());
+                        v.check(wf::DENSE_QUEUE, 0, Outcome::Assumed { pass: queue.is_ok(), proof: "depth_copy_bytes_in_range" },
+                            Some(u64::from(aspect.as_raw())), queue.err());
+                    } else if !zero.is_empty() {
+                        wf::residual(v, wf::DENSE_QUEUE, "nonempty_dense_copy_regions", Some(*base));
+                    }
+                });
                 refused.push((*base, why));
                 continue;
             }
             let zero_plan = zero_plan(layout, &d.mips, &zero);
             if !zero_plan.regions.is_empty() || !regions.is_empty() {
-                if let Err(why) = check_map_copy_queue(aspect, io.rec.graphics_queue()) {
+                let queue = check_map_copy_queue(aspect, io.rec.graphics_queue());
+                self.contents.ledger.diagnostics.what_if(|v| v.result(wf::DENSE_QUEUE, 0, &queue, Some(u64::from(aspect.as_raw()))));
+                if let Err(why) = queue {
                     refused.push((*base, why));
                     continue;
                 }
+            } else {
+                self.contents.ledger.diagnostics.what_if(|v| v.check(wf::DENSE_QUEUE, 0,
+                    Outcome::NotApplicable("no_dense_copy_regions"), Some(*base), None));
             }
             jobs.push(Job { base: *base, image: e.image, aspect, zero: zero_plan, zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: None });
         }

@@ -83,9 +83,9 @@ images/refill.rs::refill_plan_with	image.refill.cell	8	depth format and transfer
 images/refill.rs::refill_plan_with	image.refill.cell	9	colour format texel size	V	VkFormat and native format table
 images/refill.rs::refill_plan_with	image.refill.cell	10	one level and layer	V	native Entry::reach and layer range
 images/refill.rs::refill_plan_with	image.refill.cell	11	device-written source	P	actual native detile pipeline offer
-images/refill.rs::refill_plan_with	open:gpu_written_newer	-	cell range and write stamp	T	Arena::gpu_written_newer
-images/refill.rs::refill_plan_with	open:cpu_or_gpu_route	-	cell range	T	Arena::gpu_written
-images/refill.rs::refill_plan_with	open:sync_requirement	-	newer held image can own bytes	T	native guestsync and range
+images/refill.rs::refill_plan_with	image.refill.gpu_written_newer	0	cell range and write stamp	T	Arena::gpu_written_newer
+images/refill.rs::refill_plan_with	image.refill.cpu_or_gpu_route	0	cell range	T	Arena::gpu_written
+images/refill.rs::refill_plan_with	image.refill.sync_requirement	0|1	newer held image can own bytes	T	native guestsync and range
 images/depth_restore.rs::restore_saved_depth	image.depth.restore.route	0	sample count	V	Vulkan sample flags and native single-sample/HTILE route
 images/depth_restore.rs::restore_saved_depth	image.depth.restore.setup	0	multisample route	P	Vulkan graphics queue, pipeline and sample locations
 images/depth_restore.rs::restore_saved_depth	image.depth.restore.source	0|1	aspect, layout and saved/current source	T	native Arena and PlaneLayout
@@ -118,7 +118,7 @@ images/depth_restore.rs::finish_msaa_restore	forward:restore_batch	0|2	CPU and c
 images/alias.rs::take_from_partner	image.alias.mark	0	alias cell and retained device-value runs	V	Vulkan residencyNonResidentStrict
 images/alias.rs::take_from_partner	image.alias.mark	1	whole mark rather than cell-list	P	Vulkan Memory Aliasing; native ledger
 images/alias.rs::apply_marks	image.alias.mark	2	nonempty alias-cell mark and held surface	P	native alias_holes and active surfaces
-images/alias.rs::apply_marks	open:nontexture_pending	-	held non-texture alias and no existing reason	P	native Entry::pending
+images/alias.rs::apply_marks	image.alias.nontexture_pending	0	held non-texture alias and no existing reason	P	native Entry::pending
 images/ledger.rs::Ledger::take_rows	image.ledger.move	0	parked base's rows	P	native ledger maps
 images/ledger.rs::Ledger::put_rows	image.ledger.move	1	restored parked rows and base	P	native ledger maps
 images/ledger.rs::Observed::take_rows	forward:park_rows	-	diagnostics enabled	P	image.ledger.move
@@ -135,56 +135,56 @@ images/sparse/attempt.rs::sparse_try	image.sparse.stage	4	actual format properti
 images/sparse/attempt.rs::sparse_try	image.sparse.stage	5	layout, spans and sparse aspect sizes	V	Vulkan Sparse Image Memory Bind and native units
 images/sparse/attempt.rs::sparse_try	image.sparse.stage	6	reported memory type bits	V	VkMemoryRequirements.memoryTypeBits
 images/sparse/attempt.rs::sparse_try	image.sparse.stage	7	registered image, bind parts and native sparse host	P	vkQueueBindSparse path
-images/sparse/attempt.rs::sparse_try	open:stencil_span	-	layout supplies nonzero slice	V	native StencilPlane and Arena.non_resident_spans
-images/sparse/attempt.rs::sparse_try	open:sparse_host	-	sparse selected	P	native attached host
-images/sparse/attempt.rs::sparse_try	open:sparse_stencil_geometry	-	Vulkan stencil aspect requires guest stencil layout	V	Vulkan Sparse Image Memory requirements
-images/sparse/attempt.rs::sparse_try	open:carry_units	-	prior sparse image at same identity	P	native make::carry_units
-images/sparse/attempt.rs::sparse_try	open:register_depth_feed	-	attached lane and depth origin	P	native sparse feed
+images/sparse/attempt.rs::sparse_try	image.sparse.stencil_span	0	layout supplies nonzero slice	V	native StencilPlane and Arena.non_resident_spans
+images/sparse/attempt.rs::sparse_try	image.sparse.host	0	sparse selected	P	native attached host
+images/sparse/attempt.rs::sparse_try	image.sparse.stencil_geometry	0	Vulkan stencil aspect requires guest stencil layout	V	Vulkan Sparse Image Memory requirements
+images/sparse/attempt.rs::sparse_try	image.sparse.carry_units	0	prior sparse image at same identity	P	native make::carry_units
+images/sparse/attempt.rs::sparse_try	image.sparse.register_depth_feed	0	attached lane and depth origin	P	native sparse feed
 images/sparse/feed.rs::replay_changes	census:range_images_empty	-	no map change lines or no followed images	P	live-adapter census-only range feed
 images/sparse/feed.rs::replay_changes	census:dedup	-	same epoch and saved line tuple	P	live-adapter census-only replay_done
 images/sparse/feed.rs::replay_changes	census:primary_unit_extent	-	followed unit and changed range	V	game mapchg range and native ImageMap.extent
 images/sparse/feed.rs::replay_changes	census:secondary_unit_extent	-	primary unit extent does not meet change	V	game mapchg range and native ImageMap.second_extent
-images/sparse/feed.rs::replay_changes	open:replay_backing	-	range-only replay event meets a plane	T	save mapchg wire format has no resulting backing
+images/sparse/feed.rs::replay_changes	image.sparse.replay_backing	0|1|2	range-only replay event meets a plane	T	save mapchg wire format has no resulting backing
 images/sparse/remap.rs::apply_map_work	image.sparse.map_work	0	attached feed and pending work	P	native PendingMaps
 images/sparse/remap.rs::apply_map_work	image.sparse.map_apply	0	pending dense events	P	dense_apply
 images/sparse/remap.rs::apply_map_work	image.sparse.map_apply	1	dense work completes before sparse work	P	sparse_remap
 images/sparse/remap.rs::sparse_remap	image.sparse.map_apply	2	change matches active sparse image and current incarnation	P	sparse record and generation
 images/sparse/remap.rs::sparse_remap	image.sparse.map_apply	3	tracked depth aspect	P	native remap_depth actual result
-images/sparse/remap.rs::sparse_remap	open:remap_layout	-	active image and remapped sparse units	V	NativeLayout
-images/sparse/remap.rs::sparse_remap	open:remap_copies	-	resolved layouts and aspects of mapped regions	V	Vulkan Copy Commands
+images/sparse/remap.rs::sparse_remap	image.sparse.remap_layout	0	active image and remapped sparse units	V	NativeLayout
+images/sparse/remap.rs::sparse_remap	image.sparse.remap_copies	0	resolved layouts and aspects of mapped regions	V	Vulkan Copy Commands
 images/sparse/dense.rs::dense_apply	image.sparse.map_apply	4	dense residency changed for any layer	V	saved map events and nonresident spans
 images/sparse/dense.rs::dense_apply	image.sparse.map_apply	5	changed depth/stencil plane	P	native check_map_plane
 images/sparse/dense.rs::dense_apply	image.sparse.map_apply	6	copy staged bytes for depth	V	Vulkan Copy Commands depth-range rules
-images/sparse/dense.rs::dense_apply	open:dense_depth_route	-	tracked depth changed	P	native depth_meets
-images/sparse/dense.rs::dense_apply	open:dense_copy_queue	-	nonempty zero/refill regions	P	Vulkan depth/stencil transfer queue rules
-images/sparse/dense.rs::dense_apply	open:dense_msaa	-	MSAA image contents route	P	native msaaimg::store_refusal
+images/sparse/dense.rs::dense_apply	image.sparse.dense_depth_route	0	tracked depth changed	P	native depth_meets
+images/sparse/dense.rs::dense_apply	image.sparse.dense_copy_queue	0	nonempty zero/refill regions	P	Vulkan depth/stencil transfer queue rules
+images/sparse/dense.rs::dense_apply	image.sparse.dense_msaa	0	MSAA image contents route	P	native msaaimg::store_refusal
 images/sparse/depth_remap.rs::restore_single_sample_htile	image.depth.restore.source	2	matching depth contents and saved plane layout	P	native DepthContents and DepthLayout
 images/sparse/depth_remap.rs::restore_single_sample_htile	forward:single_sample_sources	0|1	per applicable plane and layer	T	image.depth.restore.source
 images/sparse/depth_remap.rs::restore_single_sample_htile	image.depth.restore.batch	3	CPU/clear commands and actual result	P	Vulkan Copy Commands and native clear recording
-images/sparse/depth_remap.rs::restore_single_sample_htile	open:pending_htile_fill	-	HTILE range and pending writes	T	native metaclear::Pending
-images/sparse/depth_remap.rs::restore_single_sample_htile	open:single_sample_ingest	-	known raw layout and region	T	native ingest_incoming
+images/sparse/depth_remap.rs::restore_single_sample_htile	image.depth.pending_htile_fill	0	HTILE range and pending writes	T	native metaclear::Pending
+images/sparse/depth_remap.rs::restore_single_sample_htile	image.depth.single_sample_ingest	0	known raw layout and region	T	native ingest_incoming
 images/sparse/depth_remap.rs::apply_incoming	image.sparse.map_apply	7	nonempty transfer list	P	Vulkan depth/stencil copy queue requirements
 images/sparse/depth_remap.rs::apply_incoming	image.sparse.map_apply	8	queue permits transfer	P	upload_single_sample_remap actual result
 images/sparse/depth_remap.rs::apply_incoming	image.sparse.map_apply	9	sample jobs and held state	P	restore_samples_to_held actual result
 images/sparse/depth_remap.rs::apply_incoming	image.sparse.map_apply	10	clear jobs and held state	P	clear_regions_to_held actual result
-images/sparse/depth_remap.rs::apply_incoming	open:apply_refused_regions	-	incoming refused regions and still-held images	T	native DepthContents and HoleSink
+images/sparse/depth_remap.rs::apply_incoming	image.sparse.apply_refused_regions	0	incoming refused regions and still-held images	T	native DepthContents and HoleSink
 ring.rs::read_observed_holes	image.fence.ring_header	0	fence complete and canonical ring available	P	rdna::translate::ring header format
 ring.rs::read_observed_holes	image.fence.ring_fits	0	ring header and readable capacity	V	rdna::translate::ring capacity/overflow
 ring.rs::read_observed_holes	image.fence.ring_kind	0	entry inside readable capacity	V	rdna::translate::ring kind/code and native code_name
 ring.rs::holes_from_bytes_with	forward:legacy_ring_parse	-	same fenced bytes and notes	P	ring::read_holes_with
-ring.rs::holes_from_bytes_with	open:table_note	-	table refusal identifies index and command	P	TableNote and diagnostic queue identity
-ring.rs::holes_from_bytes_with	open:table_index_or_mask	-	refusal kind and entry bits	V	rdna ring format
-ring.rs::holes_from_bytes_with	open:fold_duplicate	-	matching diagnostic code, key and command	V	native read_holes_with
+ring.rs::holes_from_bytes_with	image.fence.table_note	0	table refusal identifies index and command	P	TableNote and diagnostic queue identity
+ring.rs::holes_from_bytes_with	image.fence.table_index_or_mask	0	refusal kind and entry bits	V	rdna ring format
+ring.rs::holes_from_bytes_with	image.fence.fold_duplicate	0	matching diagnostic code, key and command	V	native read_holes_with
 ring.rs::after_fence_with_diagnostics	forward:diagnostic_ring_parse	-	successful frame fence	P	ring::read_observed_holes
 resolve.rs::strict_check_observed	image.fence.use_proof	0	fenced USE entry and command-time mark	T	native resolver marks, Unrun and ring code
-resolve.rs::strict_check_observed	open:writer_prefix	-	buffer/load USE and command-time prefix	T	Unrun log and known writer range
-resolve.rs::strict_check_observed	open:observed_stencil_or_colour_slot	-	image USE refers to a selected slot	T	resolver mark identity
-resolve.rs::strict_check_observed	open:global_taint	-	first actual resolver failure	T	native ring_taints_after
-resolve.rs::record_picture_batches	open:empty_jobs	-	resolver selected picture route	P	native jobs and reported ring limit
-resolve.rs::record_picture_batches	open:picture_batch_begin	-	picture ring can start next batch	P	native descriptor_ring pending fence
-resolve.rs::record_picture_batches	open:picture_batch_record	-	actual job record	P	Vulkan recorder and resolver return
-resolve.rs::record_picture_batches	open:picture_intermediate_wait	-	nonfinal batch	P	vkWaitForFences actual return
+resolve.rs::strict_check_observed	image.fence.writer_prefix	0	buffer/load USE and command-time prefix	T	Unrun log and known writer range
+resolve.rs::strict_check_observed	image.fence.observed_stencil_or_colour_slot	0	image USE refers to a selected slot	T	resolver mark identity
+resolve.rs::strict_check_observed	image.fence.global_taint	0	first actual resolver failure	T	native ring_taints_after
+resolve.rs::record_picture_batches	image.fence.picture_jobs	0	resolver selected picture route	P	native jobs and reported ring limit
+resolve.rs::record_picture_batches	image.fence.picture_batch_begin	0	picture ring can start next batch	P	native descriptor_ring pending fence
+resolve.rs::record_picture_batches	image.fence.picture_batch_record	0|1	actual job record	P	Vulkan recorder and resolver return
+resolve.rs::record_picture_batches	image.fence.picture_intermediate_wait	0	nonfinal batch	P	vkWaitForFences actual return
 resolve.rs::record_picture_batches	image.fence.picture_wait	0	resolver advertised device picture reads	P	Vulkan vkWaitForFences and native scheduler
 prtpics/descriptor.rs::drain_after_fence	image.fence.picture_drain	0	successful picture fence and pending batch	P	Vulkan Host Synchronization and native picture ring pending bit
 prtpics/descriptor.rs::drain_after_fence	image.fence.picture_drain	1	mapped descriptor ring count and overflow	V	native picture ring capacity and kernel ABI
-prtpics/descriptor.rs::drain_after_fence	open:batch_entries	-	successful picture fence and readable entry interval	T	rdna::translate::ring USE ABI
+prtpics/descriptor.rs::drain_after_fence	image.fence.picture_batch_entries	0	successful picture fence and readable entry interval	T	rdna::translate::ring USE ABI

@@ -2106,3 +2106,6 @@ mod tests {
     }
 
 }
+#[cfg(test)]
+#[path = "allwhy/parity_picture_tests.rs"]
+mod parity_pictures;

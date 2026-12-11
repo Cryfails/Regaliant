@@ -13,6 +13,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod parity;
+
 type Log = Rc<RefCell<Vec<String>>>;
 
 // ---------------------------------------------------------------------------------------------
@@ -7282,66 +7284,4 @@ fn allwhy_a_predicated_draw_also_names_unset_instances_and_keeps_its_verdict() {
     assert_eq!(strict.0.total(), 2);
     assert_eq!(strict, run(false, true));
     assert_eq!(baseline, run(true, true));
-}
-
-struct DrawParity { depth: bool }
-
-impl allwhy::ParityFixture for DrawParity {
-    type Outcome = (Vec<Verdict>, Vec<Hole>, Vec<(String, String)>, Vec<String>,
-        Vec<(&'static str, u64)>, Vec<(u64, (u32, u32), super::super::images::Must)>, super::super::issue::taint::Taint,
-        Vec<PassViews>, Vec<Vec<u32>>);
-
-    fn run<D: allwhy::ReplayDiagnostics, P: PicturePolicy>(&self, run_all: bool) -> Self::Outcome {
-        let _modes = crate::gpu::offer_modes::test_scope::without_device();
-        let regs = if self.depth { regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false) } else { regs_with(0x10d0980000) };
-        let mut r = rig_with::<D::Census, P>();
-        script_textured(&mut r, 0x1000, 0x10_0100);
-        r.lane.set_run_all(run_all);
-        r.unrun.run_all = run_all;
-        let mut totals = D::Totals::default();
-        let mut frame = D::start(&totals, 0);
-        let mut verdicts = Vec::new();
-        // The clean control precedes the predicated command. A later draw of
-        // the same attachment can legitimately need the skipped writer.
-        for (seq, predicated) in [(1, false), (2, true)] {
-            let at = At { queue: 0, submit: 1, packet: 0x2000 + 4 * seq, seq };
-            let c = CommandCtx { queue: at.queue, submit: at.submit, seq, opcode: op::DRAW_INDEX_AUTO, at: at.packet,
-                payload: &[3, 2], regs: &regs, index_base: 0, index_count: 0, draw_indirect_base: 0, dispatch_indirect_base: 0,
-                bases_unknown: 0, num_instances: 1, num_instances_set: !predicated, predicated, instance_ids: None };
-            let start = r.holes.0.len();
-            r.unrun.cmd = at.cmd();
-            let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
-            let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
-            let verdict = if D::ENABLED {
-                let frame = D::collecting(&mut frame);
-                let evidence = frame.start(at, c.opcode);
-                let verdict = r.lane.draw_observed(&at, &c, &mut cx, evidence);
-                let holes = &r.holes.0[start..];
-                evidence.actual_holes(at, holes);
-                frame.finish(at, c.opcode, verdict, allwhy::first_hole(holes, at, verdict), r.unrun.taint.is_tainted(at.cmd()), false);
-                verdict
-            } else {
-                r.lane.draw(&at, &c, &mut cx)
-            };
-            verdicts.push(verdict);
-        }
-        assert_eq!(verdicts, [Verdict::Done, Verdict::Skip(refusal::DRAW_PREDICATED)]);
-        let report = D::finish(frame, &mut totals);
-        assert_eq!(report.is_some(), D::ENABLED);
-        if let Some(report) = report { assert!(report.contains(refusal::NUM_INSTANCES_UNSET)); }
-        r.close();
-        let census = r.lane.take_census_rows();
-        if !<D::Census as allwhy::Census>::ENABLED { assert!(census.cover.is_empty()); }
-        let operations = r.take();
-        let reasons = r.holes.1.iter().map(|reason| (reason.first_text(), reason.text())).collect();
-        let passes = r.passes.borrow().clone();
-        let uploads = r.uploads.borrow().clone();
-        (verdicts, r.holes.0, reasons, operations, r.imgs.writes, r.imgs.covers, r.unrun.taint, passes, uploads)
-    }
-}
-
-#[test]
-fn allwhy_draw_and_depth_preserve_recorded_work_across_replay_policies() {
-    allwhy::check_parity(DrawParity { depth: false });
-    allwhy::check_parity(DrawParity { depth: true });
 }

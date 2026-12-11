@@ -195,12 +195,12 @@ pub fn pattern_picture<P: super::prtpics::policy::Policy>(rec: &mut VkRecorder<P
         let placed = match placer.place_on(c, image) {
             Ok(p) => p,
             Err(e) => {
-                c.device.destroy_image(image, None);
+                super::bindless::destroy_owned_image(&c.device, image);
                 return Err(e);
             }
         };
         let free = |image: vk::Image| {
-            c.device.destroy_image(image, None);
+            super::bindless::destroy_owned_image(&c.device, image);
             placer.release_on(c, image);
         };
         if let Err(e) = c.device.bind_image_memory(image, placed.memory, placed.offset).map_err(vk_lost("vkBindImageMemory")) {

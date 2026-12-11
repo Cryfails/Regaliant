@@ -134,7 +134,7 @@ impl Drop for Img {
         let c = ctx();
         unsafe {
             c.device.destroy_image_view(self.view, None);
-            c.device.destroy_image(self.image, None);
+            crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, self.image);
             c.device.free_memory(self.mem, None);
         }
     }

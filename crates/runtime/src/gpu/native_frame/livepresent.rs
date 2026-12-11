@@ -158,7 +158,7 @@ impl PresentOps for VkPresentOps {
             let image = unsafe { c.device.create_image(&ici, None).map_err(vk_lost("vkCreateImage")) }.map_err(|e| format!("create present image {w}x{h}: {e}"))?;
             // Device-local memory from the shared image placer (a range of a block, or an allocation of its own where the device requires one).
             if let Err(e) = super::images::SharedPlacer::default().bind_on(c, image) {
-                unsafe { c.device.destroy_image(image, None) };
+                unsafe { super::bindless::destroy_owned_image(&c.device, image) };
                 return Err(format!("present image memory: {e}"));
             }
             out.push(image);

@@ -705,7 +705,7 @@ fn a_refilled_cell_equals_the_detiled_arena_bytes_on_the_device() {
         s.active.surfaces.clear();
         unsafe {
             c.wait_idle();
-            c.device.destroy_image(image, None);
+            bindless::destroy_owned_image(&c.device, image);
             c.device.free_memory(memory, None);
         }
     }

@@ -81,10 +81,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Ok(nv) => moved.push((*v, nv)),
                 Err(e) => {
                     for nv in new.views.values() {
-                        unsafe { c.device.destroy_image_view(*nv, None) };
-                        crate::gpu::native_frame::images::bindless::forget_view(*nv);
+                        unsafe { super::bindless::destroy_view(&c.device, *nv) };
                     }
-                    unsafe { c.device.destroy_image(image, None) };
+                    unsafe { super::bindless::destroy_owned_image(&c.device, image) };
                     self.active.placer.release_on(c, image);
                     return Err(e);
                 }

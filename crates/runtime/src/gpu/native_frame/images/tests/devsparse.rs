@@ -407,14 +407,14 @@ impl Rig {
         if let Some(mut e) = self.s.active.surfaces.remove(&self.arena.base) {
             self.s.sparse_unfollow(&e);
             for (_, v) in e.views.drain() {
-                unsafe { c.device.destroy_image_view(v, None) };
+                unsafe { bindless::destroy_view(&c.device, v) };
             }
             self.s.sparse_release_of(e.image, e.sparse);
             self.settle();
             assert!(!self.s.sparse_unbind_pending(e.image));
             unsafe {
                 c.wait_idle();
-                c.device.destroy_image(e.image, None);
+                bindless::destroy_owned_image(&c.device, e.image);
             }
             if e.sparse.is_none() {
                 self.s.active.placer.release_on(c, e.image);
@@ -727,7 +727,7 @@ fn a_retired_sparse_image_is_held_until_the_real_bind_timeline_passes_its_unbind
     assert!(!r.s.sparse_unbind_pending(e.image), "and stays free (a plain image is never held)");
     unsafe {
         c.wait_idle();
-        c.device.destroy_image(e.image, None);
+        bindless::destroy_owned_image(&c.device, e.image);
     }
 }
 
@@ -763,7 +763,7 @@ fn the_device_gives_the_sparse_facts_of_the_images_the_store_makes() {
         eprintln!("{w}x{h} lv{levels} x{layers}: usage {usage:?}\n entries {props:?}\n reqs {reqs:?}");
         let r = sparse::make::pick_requirements(&reqs, vk::ImageAspectFlags::COLOR, props.as_ref().unwrap_or_else(|n| panic!("{w}x{h}: the format's entries: {n}")));
         eprintln!(" -> {r:?}");
-        unsafe { c.device.destroy_image(image, None) };
+        unsafe { bindless::destroy_owned_image(&c.device, image) };
         // An image smaller than one block lies wholly in its mip tail. This machine's device reports SINGLE_MIPTAIL for it in `vkGetImageSparseMemoryRequirements`
         // where its format query reports none: the flags are the image's own (`offer::format_sparse`, the per-image requirements are the authority for the image; the
         // format query is the gate), so both sizes are taken and route B is open to the small image too.
@@ -849,7 +849,7 @@ fn a_depth_images_metadata_aspect_is_bound_with_the_metadata_flag_on_the_device(
         (Ok(a), true) if a.meta.is_some() => a.meta,
         (a, named) => {
             eprintln!("SKIPPED depth_metadata_bind: this device's requirements for {format:?} name a metadata aspect: {named}; the aspects taken: {a:?}");
-            unsafe { c.device.destroy_image(image, None) };
+            unsafe { bindless::destroy_owned_image(&c.device, image) };
             return;
         }
     };
@@ -921,7 +921,7 @@ fn a_depth_images_metadata_aspect_is_bound_with_the_metadata_flag_on_the_device(
     assert_eq!(metadata_binds.load(Ordering::SeqCst), before, "an unbind carries no memory: not counted as a bind");
     unsafe {
         c.wait_idle();
-        c.device.destroy_image(image, None);
+        bindless::destroy_owned_image(&c.device, image);
     }
 }
 

@@ -19,6 +19,10 @@ use ash::vk::Handle;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(test)]
+#[path = "barrier/parity_fence_tests.rs"]
+pub(super) mod parity_fence;
+
 /// The named stop of a device the driver lost (the live path's `submit::name::STOP_DEVICE_LOST`): a loop that never ends
 /// is one, and a default build does not cap loops.
 const DEVICE_LOST: &str = super::super::submit::name::STOP_DEVICE_LOST;
@@ -880,7 +884,10 @@ impl<P: PicturePolicy> VkRecorder<P> {
             self.submits += 1;
             self.recording_epoch = self.recording_epoch.wrapping_add(1);
             self.submitted = true;
-            if let Err(e) = c.device.wait_for_fences(&[self.fence], true, 120_000_000_000).map_err(vk_lost("vkWaitForFences")) {
+            let wait = c.device.wait_for_fences(&[self.fence], true, 120_000_000_000).map_err(vk_lost("vkWaitForFences"));
+            #[cfg(test)]
+            let wait = parity_fence::maybe_timeout(&c.device, wait);
+            if let Err(e) = wait {
                 crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
                 // A loop that never ends is the driver's device loss, named as the live path names it.
                 return Err(wait_stop(e, super::super::hostlife::device_lost));

@@ -66,7 +66,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Ok(m) => Ok((image, m)),
             Err(e) => {
                 crate::warn!("native images: image memory: {e}");
-                unsafe { c.device.destroy_image(image, None) };
+                unsafe { bindless::destroy_owned_image(&c.device, image) };
                 Err(failure_name(CreateStage::Memory))
             }
         }
@@ -255,7 +255,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     match &sparse_made {
                         Some(m) => self.sparse_discard(m),
                         None => {
-                            unsafe { c.device.destroy_image(image, None) };
+                            unsafe { bindless::destroy_owned_image(&c.device, image) };
                             self.active.placer.release_on(c, image);
                         }
                     }
@@ -289,7 +289,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     Some(m) => self.sparse_discard(m),
                     None => {
                         unsafe {
-                            c.device.destroy_image(image, None);
+                            bindless::destroy_owned_image(&c.device, image);
                         }
                         self.active.placer.release_on(c, image);
                     }
@@ -412,7 +412,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let (false, Some(ms)) = (msaa_fills.is_empty(), p.layout.as_ref().ok().and_then(|l| l.msaa.as_deref())) {
             if let Err(why) = self.record_msaa_store(io, &mut entry, p.base, ms, &msaa_fills) {
                 for (_, v) in entry.views.drain() {
-                    unsafe { c.device.destroy_image_view(v, None) };
+                    unsafe { bindless::destroy_view(&c.device, v) };
                 }
                 // The change feed no longer follows a dense image that is not kept; a sparse image's binds are released and its pages go back.
                 if entry.dense.is_some() {
@@ -421,7 +421,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 match &sparse_made {
                     Some(m) => self.sparse_discard(m),
                     None => {
-                        unsafe { c.device.destroy_image(image, None) };
+                        unsafe { bindless::destroy_owned_image(&c.device, image) };
                         self.active.placer.release_on(c, image);
                     }
                 }

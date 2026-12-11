@@ -473,11 +473,9 @@ pub(super) fn free_batch(placer: &SharedPlacer, dev: &mut dyn Device, dead: &[De
 fn destroy_handles(c: &crate::gpu::vk::Ctx, d: &Dead) {
     unsafe {
         for v in &d.views {
-            super::bindless::forget_view(*v);
-            c.device.destroy_image_view(*v, None);
+            bindless::destroy_view(&c.device, *v);
         }
-        super::bindless::forget_image(d.image);
-        c.device.destroy_image(d.image, None);
+        bindless::destroy_owned_image(&c.device, d.image);
     }
 }
 

@@ -329,7 +329,7 @@ impl UintScratch {
         let c = ctx();
         unsafe {
             c.device.destroy_image_view(self.view, None);
-            c.device.destroy_image(self.image, None);
+            crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, self.image);
         }
         placer.release_on(c, self.image);
     }
@@ -419,7 +419,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         match view {
             Ok(view) => Ok(Some(UintScratch { image, bytes, view, extent })),
             Err(why) => {
-                unsafe { c.device.destroy_image(image, None) };
+                unsafe { crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, image) };
                 self.active.placer.release_on(c, image);
                 Err(why)
             }

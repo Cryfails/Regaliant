@@ -1454,7 +1454,7 @@ mod tests {
                 assert!(decoded.reference.is_none());
             }
             drop(rec);
-            unsafe { c.device.destroy_image(image, None) };
+            unsafe { crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, image) };
             placer.release_on(c, image);
         }
     }

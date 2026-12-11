@@ -553,7 +553,7 @@ impl Scratch {
     fn free(self, placer: &memplace::SharedPlacer) {
         let c = ctx();
         unsafe {
-            c.device.destroy_image(self.image, None);
+            crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, self.image);
             if !placer.release_on(c, self.image) {
                 c.device.free_memory(self.memory, None);
             }

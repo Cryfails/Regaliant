@@ -456,14 +456,9 @@ fn wifrange_witness_audit_rejects_observed_only_and_one_sided_rows() {
     );
 }
 
+#[path = "witness_tables.rs"] mod witness_tables;
+
 #[test]
-#[ignore = "full catalogue witness gate is pending; run explicitly to print the remaining rule IDs"]
 fn wifrange_every_catalogue_row_has_registered_witnesses() {
-    let missing = missing(CATALOGUE, &coverage());
-    assert!(
-        missing.is_empty(),
-        "missing {} catalogue obligations:\n{}",
-        missing.len(),
-        missing.join("\n")
-    );
+    witness_tables::audit();
 }

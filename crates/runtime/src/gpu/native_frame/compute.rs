@@ -1957,7 +1957,7 @@ pub(super) fn buffer_range(v: &Vsharp, res: &rdna::analysis::Resource, addressed
     buffer_range_with(v, res, addressed, wave64, ())
 }
 
-fn buffer_range_with(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch) -> Result<Option<u64>, &'static str> {
+pub(super) fn buffer_range_with(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch) -> Result<Option<u64>, &'static str> {
     let swizzled = || super::fmtbuf::swizzled(v);
     if watch.enabled() {
         if res.scalar {
@@ -1971,7 +1971,9 @@ fn buffer_range_with(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool
             }
         }
         if swizzled() {
-            watch.exact(R::BufferAddressed, addressed, None);
+            watch.predicate("compute.rs::buffer_range", || {
+                watch.exact(R::BufferAddressed, addressed, None);
+            });
         }
     }
     super::fmtbuf::v_sharp_fields(v)?;
@@ -1985,7 +1987,18 @@ fn buffer_range_with(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool
         return Err(super::fmtbuf::refusal::SWIZZLED_SCALAR);
     }
     let result = super::fmtbuf::swizzled_bytes(v, super::fmtbuf::SwzUse::of(res).reach, if wave64 { 64 } else { 32 });
-    watch.result(R::BufferRange, &result);
+    if watch.enabled() {
+        watch.predicate("compute.rs::buffer_range", || {
+            watch.result(R::BufferRange, &result);
+            // AMD RDNA2 ISA Tables 35, 37 and §8.1.5. The native byte
+            // extent requires agreement with the GFX10 Mesa bound for
+            // select 3; swizzled_bytes is the production check for both.
+            watch.record(R::BufferRange, 1, RangeOutcome::Relation {
+                domain: "Table 37 stride[14],records[32],SWIZZLE_ENABLE,ADD_TID,OOB_SELECT[2],INDEX_STRIDE[2]; shader reach or absent; wave32/64",
+                passes_if: "(!swizzle || stride % 4 == 0) && !(!swizzle && add_tid && oob == 3) && (records == 0 || oob != 3 || (reach_present && isa_bound && mesa_bound))",
+            }, None, None);
+        });
+    }
     result
 }
 
@@ -2400,11 +2413,18 @@ impl<P> TableSource<P> {
         for &(_, backing, bias) in plan.table_backings.iter().filter(|row| row.0 == index) {
             let delta = bias.checked_add(self.residue);
             if watch.enabled() {
-                watch.record(R::TableBackingBias, 0, RangeOutcome::Exact(delta.is_some()), Some(u64::from(bias)), None);
+                watch.predicate("compute.rs::TableSource::include_backing", || {
+                    watch.exact(R::TableBackingBias, delta.is_some(), Some(u64::from(bias)));
+                    watch.record(R::TableBackingBias, 1, RangeOutcome::Interval {
+                        pass_through: u32::MAX - self.residue,
+                    }, Some(u64::from(self.residue)), Some("translated_table_residue"));
+                });
             }
             if let Some(delta) = delta {
                 fold.include_with(backing, delta, self.entries, watch);
-                watch.route(R::TableBackingView, self.resource.is_some(), "independent_backing_declaration");
+                watch.predicate("compute.rs::TableSource::include_backing", || {
+                    watch.route(R::TableBackingView, self.resource.is_some(), "independent_backing_declaration");
+                });
                 if let Some(view) = self.resource {
                     fold.declare_with(backing, self.base, u64::from(delta), view, watch);
                 }
@@ -2416,6 +2436,24 @@ impl<P> TableSource<P> {
 }
 
 fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
+    guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
+    user: &[u32], code_base: u64,
+) -> Result<TableSource<S::Proof>, Why> {
+    let watch = guest.watch;
+    watch.predicate("compute.rs::prove_table_source", || {
+        let result = check_table_source::<OBSERVE, S>(guest, plan, index, bindings, user, code_base);
+        if watch.enabled() {
+            let (value, reason) = match &result {
+                Ok(source) => (Some(source.entries), None),
+                Err(why) => (why.addr, Some(why.verdict)),
+            };
+            watch.record(R::TableProof, 0, RangeOutcome::Exact(result.is_ok()), value, reason);
+        }
+        result
+    })
+}
+
+fn check_table_source<'a, const OBSERVE: bool, S: TableCounter>(
     guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
     user: &[u32], code_base: u64,
 ) -> Result<TableSource<S::Proof>, Why> {
@@ -2447,7 +2485,15 @@ fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
     let base = match &addr {
         Addr::Known(a) => {
             let base = a.checked_add(bias).filter(|&base| base < super::ranges::GUEST_END).map(|base| base & !3);
-            watch.exact(R::TablePointer, base.is_some(), Some(*a));
+            if watch.enabled() {
+                watch.exact(R::TablePointer, base.is_some(), Some(bias));
+                let max_bias = (super::ranges::GUEST_END - 1).checked_sub(*a);
+                watch.record(R::TablePointer, 1, RangeOutcome::UnsignedWindow {
+                    lo: u64::from(max_bias.is_none()),
+                    hi: max_bias.unwrap_or(0),
+                    max: u64::from(u32::MAX),
+                }, Some(*a), Some("pointer_base_before_bias"));
+            }
             base.ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, *a))?
         }
         Addr::Gpu(c) => c.base,
@@ -2476,6 +2522,9 @@ fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
                 let rest = len.saturating_sub(u64::from(residue));
                 if ptr_form && let Some(reach) = shader {
                     watch.exact(R::TableFits, reach <= rest, Some(reach));
+                    watch.record(R::TableFits, 1, RangeOutcome::UnsignedWindow {
+                        lo: 0, hi: rest, max: u64::from(u32::MAX),
+                    }, Some(rest), Some("remaining_independent_view_bytes"));
                 }
             }
         }
@@ -2527,22 +2576,27 @@ fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
         (Some(_), true) => TableProof::Resource,
         (None, _) => TableProof::Shader,
     });
-    watch.exact(R::TableProof, true, Some(entries));
     Ok(TableSource { addr, bias, proof, base, entries, residue: u32::from(residue), resource })
 }
 
-fn table_chain_word(chain: &super::resolve::Chain, offset: u64, watch: impl Watch) -> Result<Src, Why> {
+pub(super) fn table_chain_word(chain: &super::resolve::Chain, offset: u64, watch: impl Watch) -> Result<Src, Why> {
     let depth = chain.ops.len() < rdna::kernels::RESOLVE_MAX_OPS;
-    watch.exact(R::TableChain, depth, Some(chain.ops.len() as u64));
+    let offset_word = u32::try_from(offset);
     if watch.enabled() {
-        watch.exact(R::TableOffset, u32::try_from(offset).is_ok(), Some(offset));
+        watch.predicate("compute.rs::read_table", || {
+            watch.exact(R::TableChain, depth, Some(chain.ops.len() as u64));
+            watch.exact(R::TableOffset, offset_word.is_ok(), Some(offset));
+            watch.record(R::TableOffset, 1, RangeOutcome::UnsignedWindow {
+                lo: 0, hi: u64::from(u32::MAX), max: u64::MAX,
+            }, None, Some("resolver_offset_dword"));
+        });
     }
     let refuse = || Why::at(super::resolve::refusal::REFUSED, chain.base);
     if !depth {
         return Err(refuse());
     }
     let mut chain = chain.clone();
-    chain.ops.push(super::resolve::Op::AlignedDeref32(u32::try_from(offset).map_err(|_| refuse())?));
+    chain.ops.push(super::resolve::Op::AlignedDeref32(offset_word.map_err(|_| refuse())?));
     Ok(Src::Chain(chain))
 }
 
@@ -2553,10 +2607,9 @@ fn observe_table_source_domain(entry_count: Option<u64>, watch: impl Watch) {
     if let Some(entries) = entry_count {
         watch.exact(R::TableNonempty, entries != 0, Some(entries));
         watch.exact(R::TableCapacity, entries <= max, Some(entries));
-    } else {
-        watch.record(R::TableNonempty, 0, RangeOutcome::UnsignedWindow { lo: 32, hi: u64::MAX, max: u64::MAX }, None, None);
-        watch.record(R::TableCapacity, 0, RangeOutcome::UnsignedWindow { lo: 0, hi: 32 * (max + 1) - 1, max: u64::MAX }, None, None);
     }
+    watch.record(R::TableNonempty, 1, RangeOutcome::UnsignedWindow { lo: 32, hi: u64::MAX, max: u64::MAX }, None, Some("remaining_bytes"));
+    watch.record(R::TableCapacity, 1, RangeOutcome::UnsignedWindow { lo: 0, hi: 32 * (max + 1) - 1, max: u64::MAX }, None, Some("remaining_bytes"));
 }
 
 fn observe_table_row_shape(words: &[Option<u32>; 8], first: Option<ImageDim>, desired: Option<ResSpec>, watch: impl Watch) {
@@ -2652,16 +2705,54 @@ fn observe_table_format_domain(watch: impl Watch) {
     }
 }
 
-fn observe_device_table_format(word: Option<u32>, watch: impl Watch) {
+fn observe_device_table_format(word: Option<u32>, watch: impl Watch) -> Option<bool> {
     let Some(format) = word.map(|w| ((w >> 20) & 0x1ff) as u16) else {
         observe_table_format_domain(watch);
-        return;
+        return None;
     };
     match super::images::vkformat::what_if_resolve(format) {
-        Ok(Some(_)) => watch.exact(R::TableRowFormat, true, Some(u64::from(format))),
-        Ok(None) => watch.unknown(R::TableRowFormat, "table_format_device_offer_unobserved"),
-        Err(name) => watch.record(R::TableRowFormat, 0, RangeOutcome::Exact(false), Some(u64::from(format)), Some(name)),
+        Ok(Some(_)) => {
+            watch.exact(R::TableRowFormat, true, Some(u64::from(format)));
+            Some(true)
+        }
+        Ok(None) => {
+            watch.unknown(R::TableRowFormat, "table_format_device_offer_unobserved");
+            None
+        }
+        Err(name) => {
+            watch.record(R::TableRowFormat, 0, RangeOutcome::Exact(false), Some(u64::from(format)), Some(name));
+            Some(false)
+        }
     }
+}
+
+fn observe_device_table_candidate(
+    row: u64, words: &[Option<u32>; 8], format: Option<bool>, watch: impl Watch,
+) -> bool {
+    // Table 45: T# BASE_ADDRESS is bits 39:0. Any known set bit
+    // proves nonzero; both contributing words must prove a null base.
+    let lo = words[0];
+    let hi = words[1].map(|word| word & 0xff);
+    let base = if lo.is_some_and(|word| word != 0) || hi.is_some_and(|word| word != 0) {
+        Some(true)
+    } else {
+        lo.zip(hi).map(|_| false)
+    };
+    // Every depth encoding of a valid TYPE has a dimension; for cube it
+    // selects Cube or CubeArray. The equality with the first usable row
+    // still depends on the earlier rows' device bytes.
+    let dimensional = words[3].map(|word| ImageDim::from_type(word >> 28, 6).is_some());
+    if [base, format, dimensional].contains(&Some(false)) {
+        watch.assumed(R::TableRowUsable, 0, false, "device_resolver_reads_dwords", Some(row), Some("image_table_entry"));
+        return false;
+    }
+    watch.under_proof("device_resolver_reads_dwords", || {
+        watch.record(R::TableRowUsable, 1, RangeOutcome::Relation {
+            domain: "Table 45 BASE_ADDRESS[40],FORMAT[9],TYPE[4],DEPTH[13]; observed earlier row dimension or no earlier view",
+            passes_if: "base != 0 && device_offers_format(format) && legal_type(type) && (first_view_absent || dimension(type, depth) == first_view_dimension)",
+        }, Some(row), Some("table_row_view_inputs"));
+    });
+    true
 }
 
 pub(super) fn read_table<const OBSERVE: bool, P>(guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, source: TableSource<P>, strict: bool) -> Result<TableRead, Why> {
@@ -2671,12 +2762,38 @@ pub(super) fn read_table<const OBSERVE: bool, P>(guest: &super::guest::GuestRead
 fn read_table_with_spec<const OBSERVE: bool, P>(
     guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, source: TableSource<P>, strict: bool, spec: Option<ResSpec>,
 ) -> Result<TableRead, Why> {
+    read_table_with_offer(guest, source, strict, spec, super::bindless::observed_table_facts)
+}
+
+pub(super) fn read_table_with_offer<const OBSERVE: bool, P>(
+    guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, source: TableSource<P>, strict: bool, spec: Option<ResSpec>,
+    device_offer: impl FnOnce() -> Option<super::bindless::TableFacts>,
+) -> Result<TableRead, Why> {
+    let watch = guest.watch;
+    watch.predicate("compute.rs::read_table", || check_table_rows(guest, source, strict, spec, device_offer))
+}
+
+fn check_table_rows<const OBSERVE: bool, P>(
+    guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, source: TableSource<P>, strict: bool, spec: Option<ResSpec>,
+    device_offer: impl FnOnce() -> Option<super::bindless::TableFacts>,
+) -> Result<TableRead, Why> {
     use super::issue::allwhy::what_if::wifrange::selection;
     let watch = guest.watch;
     let TableSource { addr, bias, base, entries: n, .. } = source;
     // The device's own limits for a table of this many entries (`nonuniform_indexing_missing`, `table_over_update_after_bind_limit`).
     let observed_gate = if watch.enabled() {
-        let gate = super::bindless::observe_table_gate(n, watch);
+        let offer = device_offer();
+        let gate = super::bindless::record_table_gate(n, 0, offer, watch);
+        if let Some(offer) = offer {
+            // Vulkan Descriptor Indexing. With no sampler slots requested,
+            // the two feature bits and maxSampledImages decide all counts.
+            let available = offer.nonuniform_sampled && offer.update_after_bind_sampled;
+            watch.record(R::TableGate, 1, RangeOutcome::UnsignedWindow {
+                lo: u64::from(!available),
+                hi: if available { u64::from(offer.max_sampled) } else { 0 },
+                max: u64::MAX,
+            }, None, Some("sampled_image_descriptor_count"));
+        }
         selection::index_domain(n, watch);
         gate.and_then(Result::err)
     } else {
@@ -2726,16 +2843,10 @@ fn read_table_with_spec<const OBSERVE: bool, P>(
             if watch.enabled() {
                 super::images::observe_texture_fields(known, None, false, watch);
                 observe_table_row_shape(&known, None, spec, watch);
-                observe_device_table_format(known[1], watch);
+                let format = observe_device_table_format(known[1], watch);
                 watch.assumed(R::TableRow, 0, words.len() == 8, "device_resolver_reads_dwords", Some(k), None);
-                let null = known[0] == Some(0) && known[1].is_some_and(|w| w & 0xff == 0);
-                if null {
-                    watch.assumed(R::TableRowUsable, 0, false, "device_resolver_reads_dwords", Some(k), Some("image_table_entry"));
-                    selection::slot(k, selection::Slot::Null, watch);
-                } else {
-                    watch.unknown(R::TableRowUsable, "table_row_requires_ordered_words_or_joint_field_coverage");
-                    selection::slot(k, selection::Slot::Unknown, watch);
-                }
+                let candidate = observe_device_table_candidate(k, &known, format, watch);
+                selection::slot(k, if candidate { selection::Slot::Unknown } else { selection::Slot::Null }, watch);
             }
             if let Ok(row) = <[Src; 8]>::try_from(words) {
                 entries.push(row);
@@ -2757,8 +2868,7 @@ fn read_table_with_spec<const OBSERVE: bool, P>(
         let mut known = [None; 8];
         let mut why: Option<&'static str> = None;
         for (j, dw) in d.iter_mut().enumerate() {
-            let result = guest.word(a + 4 * j as u64);
-            guest.word_result(R::TableWord, j as u8, &result);
+            let result = guest.word_with_evidence(R::TableWord, j as u8, || guest.word(a + 4 * j as u64));
             match result {
                 Ok(v) => {
                     *dw = v;
@@ -3301,7 +3411,11 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         self.place_with(arena, range, storage, ())
     }
 
-    fn place_with(&self, arena: &dyn Arena, range: GuestRange, storage: bool, watch: impl Watch) -> Result<Placed, Why> {
+    pub(super) fn place_with(&self, arena: &dyn Arena, range: GuestRange, storage: bool, watch: impl Watch) -> Result<Placed, Why> {
+        watch.predicate("compute.rs::SeamCompute::place", || self.place_checked(arena, range, storage, watch))
+    }
+
+    fn place_checked(&self, arena: &dyn Arena, range: GuestRange, storage: bool, watch: impl Watch) -> Result<Placed, Why> {
         let base = range.base;
         let len = range.len;
         if watch.enabled() {
@@ -3313,6 +3427,17 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 let shader_fits = u32::try_from(len).is_ok();
                 watch.exact(R::ResourceStorageLength, storage_fits, Some(len));
                 watch.exact(R::ResourceShaderLength, shader_fits, Some(len));
+                // VUID-VkWriteDescriptorSet-descriptorType-00333 applies without
+                // shader64BitIndexing. The range "must be less than or equal to
+                // VkPhysicalDeviceLimits::maxStorageBufferRange".
+                // Encode the domain of nonempty spans as bytes minus one.
+                let cap = if storage { self.gpu.max_range() } else { u64::MAX };
+                watch.record(R::ResourceStorageLength, 1, RangeOutcome::UnsignedWindow {
+                    lo: u64::from(cap == 0), hi: cap.saturating_sub(1), max: u64::MAX - 1,
+                }, None, Some("nonempty_range_bytes_minus_one"));
+                watch.record(R::ResourceShaderLength, 1, RangeOutcome::UnsignedWindow {
+                    lo: 0, hi: u64::from(u32::MAX) - 1, max: u64::MAX - 1,
+                }, None, Some("nonempty_range_bytes_minus_one"));
                 if !(storage_fits && shader_fits) && super::ranges::guest_range(base, len).is_ok() {
                     watch.under_proof("resource_size_limits_allow_placement", || {
                         let placed = arena.locate(range);
@@ -5627,5 +5752,5 @@ mod compare;
 #[cfg(test)]
 mod compare_tests;
 mod overwrite;
-mod survey;
+pub(super) mod survey;
 mod teardown;

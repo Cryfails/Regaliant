@@ -497,6 +497,10 @@ pub(crate) trait Watch: Copy {
     fn assumed_contents(self, _: bool, _: u64) {}
     fn under_proof<T>(self, _: &'static str, f: impl FnOnce() -> T) -> T { f() }
 
+    /// Associate visits with the producer that evaluates the native predicate.
+    #[inline(always)]
+    fn predicate<T>(self, _: &'static str, f: impl FnOnce() -> T) -> T { f() }
+
     #[inline(always)]
     fn exact(self, rule: RangeRule, pass: bool, value: Option<u64>) {
         self.record(rule, 0, Outcome::Exact(pass), value, None);
@@ -538,6 +542,7 @@ pub(super) struct Site {
     pub stage: &'static str,
     pub resource: Option<usize>,
     pub row: Option<u64>,
+    pub predicate: Option<&'static str>,
 }
 
 impl Watch for () {
@@ -551,6 +556,7 @@ pub(crate) struct Capture<'a> {
     at: At,
     context: Cell<Option<&'static str>>,
     assumption: Cell<Option<&'static str>>,
+    predicate: Cell<Option<&'static str>>,
     user: Cell<u32>,
     site: Cell<Site>,
     epoch: u64,
@@ -558,7 +564,7 @@ pub(crate) struct Capture<'a> {
 
 impl<'a> Capture<'a> {
     pub(crate) fn new(at: At, scope: &'a mut Scope, epoch: u64) -> Self {
-        Self { scope: RefCell::new(scope), at, context: Cell::new(None), assumption: Cell::new(None),
+        Self { scope: RefCell::new(scope), at, context: Cell::new(None), assumption: Cell::new(None), predicate: Cell::new(None),
             user: Cell::new(u32::MAX), site: Cell::new(Site::default()), epoch }
     }
 
@@ -582,6 +588,10 @@ impl<'a> Capture<'a> {
             }
         }
     }
+
+    fn visit_site(&self) -> Site {
+        Site { predicate: self.predicate.get(), ..self.site.get() }
+    }
 }
 
 impl Watch for &Capture<'_> {
@@ -590,7 +600,7 @@ impl Watch for &Capture<'_> {
     fn user_proven(self, index: usize) -> bool { index < 32 && self.user.get() & (1 << index) != 0 }
     fn user_mask(self, mask: u32) { self.user.set(mask); }
     fn stage(self, stage: &'static str) {
-        self.site.set(Site { stage, resource: None, row: None });
+        self.site.set(Site { stage, ..Site::default() });
         if stage == "pixel" {
             self.context.set(Some("draw_reaches_geometry_stage_binding_and_invokes_pixels"));
         }
@@ -604,10 +614,17 @@ impl Watch for &Capture<'_> {
         value
     }
 
+    fn predicate<T>(self, producer: &'static str, f: impl FnOnce() -> T) -> T {
+        let outer = self.predicate.replace(Some(producer));
+        let value = f();
+        self.predicate.set(outer);
+        value
+    }
+
     fn record(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>, reason: Option<&'static str>) {
         self.scope.borrow_mut().checks.entry(self.at).or_default().push(super::Check {
             rule: Rule::Range(rule), part, outcome: result, value, reason,
-            guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.site.get()), blockers: Vec::new(),
+            guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.visit_site()), blockers: Vec::new(),
         });
     }
 
@@ -649,7 +666,7 @@ impl Watch for &Capture<'_> {
         checks.push(super::Check {
             rule: Rule::Range(RangeRule::GuestContents), part: 0, value: Some(address), reason: None,
             outcome: Outcome::Assumed { pass, proof: "skipped_writers_leave_this_dword_unchanged" },
-            guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.site.get()), blockers,
+            guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.visit_site()), blockers,
         });
     }
 }

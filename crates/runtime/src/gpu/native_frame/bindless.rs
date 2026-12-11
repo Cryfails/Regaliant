@@ -893,9 +893,8 @@ fn table_facts() -> TableFacts {
     })
 }
 
-pub(super) fn observe_table_gate(entries: u64, watch: impl super::issue::allwhy::what_if::wifrange::Watch) -> Option<Result<(), &'static str>> {
-    let offer = crate::gpu::vk::try_ctx().map(|_| table_facts());
-    record_table_gate(entries, 0, offer, watch)
+pub(super) fn observed_table_facts() -> Option<TableFacts> {
+    crate::gpu::vk::try_ctx().map(|_| table_facts())
 }
 
 pub(super) fn record_table_gate(

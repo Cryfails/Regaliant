@@ -1319,6 +1319,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// Create a new interpretation. If Vulkan creation fails, put back the image and write rows the reshape parked.
     pub(super) fn create_reshaped(&mut self, io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>) -> Result<(), &'static str> {
+        self.admit_create_reshaped(&mut rdna::seal::Evaluation::off(), io, plan, reshaped)
+    }
+
+    #[inline(always)]
+    pub(super) fn admit_create_reshaped<P: rdna::seal::EvaluationPolicy>(&mut self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>,
+    ) -> Result<(), &'static str> {
+        let result = self.create_reshaped_predicate(evaluation, io, plan, reshaped);
+        rdna::consume_decision!(P, evaluation, "draw.target.create_reshape.admission", result)
+    }
+
+    fn create_reshaped_predicate<P: rdna::seal::EvaluationPolicy>(&mut self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        io: &mut Io<'_>, plan: Plan, reshaped: Option<bool>,
+    ) -> Result<(), &'static str> {
         let base = plan.base;
         if let Err(why) = self.create(io, plan) {
             if reshaped.is_some() {
@@ -1327,7 +1341,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     self.surf_insert(base, p.e);
                 }
             }
-            return Err(why);
+            return rdna::decide!(P, evaluation, "draw.target.create_reshape.refused", Err(why));
         }
         if reshaped == Some(true) {
             // A fill during creation cannot certify bytes after the preceding shape's writer.
@@ -1342,7 +1356,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         self.early_readers_named(io, base);
-        Ok(())
+        rdna::decide!(P, evaluation, "draw.target.create_reshape.completed", Ok(()))
     }
 
     /// The image just made at `base` holds memory another shape's writer wrote: until a recorded write, its contents are

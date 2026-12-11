@@ -397,8 +397,24 @@ fn all_five_catalogues_use_one_audit() {
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
-    let draw_batches = crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::seal_unit_batches();
-    let audit = verify(rows, &entries, &draw_batches, AuditMode::UNIT, &Proofs::default()).unwrap();
+    let mut draw_batches = crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::seal_unit_batches();
+    draw_batches.push(crate::gpu::native_frame::images::fixdrawsb::plane_overlap_partitions());
+    draw_batches.push(crate::gpu::native_frame::images::fixdrawsb::attachment_load_domains());
+    draw_batches.push(crate::gpu::native_frame::images::fixdrawsb::attachment_view_cells());
+    use crate::gpu::native_frame::images::fixdrawsb;
+    draw_batches.extend(fixdrawsb::held_saved_target_states());
+    draw_batches.push(fixdrawsb::target_extent_offers());
+    draw_batches.push(fixdrawsb::target_description_routes());
+    draw_batches.push(fixdrawsb::depth_attachment_forms());
+    draw_batches.extend(fixdrawsb::metadata_clear_claims());
+    draw_batches.push(fixdrawsb::depth_import_preflight());
+    draw_batches.push(fixdrawsb::depth_target_layouts());
+    draw_batches.push(fixdrawsb::target_refill_plans());
+    draw_batches.push(fixdrawsb::target_materialization_routes());
+    let audit = verify(rows, &entries, &draw_batches, AuditMode::UNIT, &Proofs {
+        domains: &[fixdrawsb::ATTACHMENT_EXTENT_PROOF],
+        ..Proofs::default()
+    }).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()
         .lock()

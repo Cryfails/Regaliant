@@ -113,17 +113,27 @@ pub(super) fn observe_bases<const OBSERVE: bool>(checks: &mut TargetChecks<OBSER
 }
 
 fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
-    overlap_with::<false>(a, b, None)
+    admit_depth_pair(&mut rdna::seal::Evaluation::off(), a, b)
 }
 
 #[inline(always)]
-fn overlap_with<const MARK: bool>(a: (u64, u64), b: (u64, u64), shadow: Option<(DrawRule, &mut Visit<'_>)>) -> bool {
-    let id = if MARK { shadow.as_ref().expect("depth pair visit").0.id() } else { "" };
-    !ImagePredicate::legacy_branch::<MARK>(id, !(a.0 < b.1 && b.0 < a.1), "disjoint", "overlap", |marker| {
-        if let Some((rule, visit)) = shadow {
-            visit.image_predicate(rule, 8, None, DEPTH_RANGES_OVERLAP, marker);
-        }
-    })
+fn depth_pair_predicate<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, a: (u64, u64), b: (u64, u64)) -> bool {
+    if a.0 < b.1 && b.0 < a.1 {
+        rdna::decide!(P, evaluation, "draw.depth.planes.overlap", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.depth.planes.disjoint", false)
+    }
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn admit_depth_pair<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, a: (u64, u64), b: (u64, u64)) -> bool {
+    let overlap = depth_pair_predicate(evaluation, a, b);
+    rdna::consume_decision!(P, evaluation, "draw.depth.planes.admission", overlap)
+}
+
+pub(in crate::gpu::native_frame::images) fn depth_pair_row(check: &'static str) -> rdna::seal::RowKey<'static> {
+    rdna::seal::RowKey { family: "wifdraw", owner: "images/depthproof.rs::observe_overlaps", check,
+        part: "8", prerequisite: "both planes enabled and extent and bases proved" }
 }
 
 /// Whether any two of the half-open byte ranges `[base, end)` that are known overlap. A range that is not known (its size is not
@@ -150,7 +160,16 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(checks: &mut TargetChecks<OB
             let mut visit = Visit { at: *at, scope };
             let rule = DrawRule::new(field, DEPTH_RANGES_OVERLAP, ADDRLIB);
             if depth_span_inputs(regs) && let Some((Some(a), Some(b))) = pair && all_prior_pass {
-                checked = Some(!overlap_with::<true>(a, b, Some((rule, &mut visit))));
+                let disjoint = if let Some(mut evaluation) = visit.evaluation(depth_pair_row(field),
+                    "decoded_spans", "two_ranges", rdna::seal::Provenance::Exact {
+                        facts: "command-local DB plane bases and proved AddrLib extents",
+                    }, 0, "depth_plane_overlap") {
+                    !admit_depth_pair(&mut evaluation, a, b)
+                } else {
+                    !overlap(a, b)
+                };
+                visit.check(rule, 8, Outcome::Exact(disjoint), None);
+                checked = Some(disjoint);
             } else {
                 let outcome = if !depth_span_inputs(regs) {
                     Outcome::Unresolved("depth_plane_span_operand_absent")

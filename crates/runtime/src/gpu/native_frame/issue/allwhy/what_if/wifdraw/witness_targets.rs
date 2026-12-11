@@ -2,6 +2,8 @@
 //! same target and attachment producers used by WhatIf replay.
 
 use super::*;
+#[path = "witness_fixdrawsb.rs"]
+pub(crate) mod fixdrawsb;
 use crate::gpu::native_frame::{
     compute::At,
     issue::allwhy::{

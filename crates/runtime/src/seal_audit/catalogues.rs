@@ -1,0 +1,172 @@
+//! Normalize the five legacy catalogue headers without losing merge identity.
+
+use super::{Row, RowKey};
+use rdna::seal::registry::{self, Entry, SiteOwner};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+pub(crate) const DIRECTORY: &str = "src/gpu/native_frame/issue/allwhy/catalogue";
+pub(crate) const FAMILIES: [&str; 5] = ["wifcomp", "wifdraw", "wifimg", "wifrange", "wiftrans"];
+
+#[derive(Debug)]
+pub(crate) struct Catalogue {
+    pub family: &'static str,
+    pub rows: String,
+    pub crosswalk: String,
+}
+
+impl Catalogue {
+    pub(crate) fn in_tree(runtime: &Path, family: &'static str) -> Result<Self, std::io::Error> {
+        let directory = runtime.join(DIRECTORY);
+        Ok(Self {
+            family,
+            rows: std::fs::read_to_string(directory.join(format!("{family}.tsv")))?,
+            crosswalk: std::fs::read_to_string(directory.join(format!("{family}.seal.tsv")))?,
+        })
+    }
+
+    pub(crate) fn entries(&self) -> Result<Vec<Entry<'_>>, String> {
+        registry::parse(self.family, &self.crosswalk)
+    }
+
+    pub(crate) fn catalogue_rows(&self) -> Result<Vec<Row<'_>>, String> {
+        parse(self.family, &self.rows)
+    }
+}
+
+pub(crate) fn parse<'a>(family: &'a str, source: &'a str) -> Result<Vec<Row<'a>>, String> {
+    let mut lines = source.lines();
+    let header: Vec<_> = lines
+        .next()
+        .ok_or_else(|| format!("{family}: empty catalogue"))?
+        .split('\t')
+        .collect();
+    let columns: BTreeSet<_> = header.iter().copied().collect();
+    if columns.len() != header.len() {
+        return Err(format!("{family}: duplicate catalogue column"));
+    }
+    let find = |names: &[&str]| {
+        let choices: Vec<_> = header
+            .iter()
+            .enumerate()
+            .filter_map(|(index, name)| names.contains(name).then_some(index))
+            .collect();
+        match choices.as_slice() {
+            [one] => Ok(*one),
+            _ => Err(format!(
+                "{family}: missing or ambiguous column {}",
+                names[0]
+            )),
+        }
+    };
+    let owner = find(&["owner", "owner_function"])?;
+    let check = find(&["check_id"])?;
+    let prerequisite = find(&["prerequisite"])?;
+    let kinds = find(&["mode", "stand_in_kind", "stand_in"])?;
+    let authority = find(&["domain_authority"])?;
+    let part = if family == "wifdraw" || family == "wifimg" {
+        Some(find(&["part", "part_or_multiplicity"])?)
+    } else {
+        None
+    };
+
+    let mut seen = BTreeSet::new();
+    let mut rows = Vec::new();
+    for (index, line) in lines.enumerate() {
+        let columns: Vec<_> = line.split('\t').collect();
+        if columns.len() != header.len() || columns.iter().any(|column| column.trim().is_empty()) {
+            return Err(format!("{family}:{}: malformed catalogue row", index + 2));
+        }
+        let key = RowKey {
+            family,
+            owner: columns[owner],
+            check: columns[check],
+            part: part.map_or("0", |part| columns[part]),
+            prerequisite: columns[prerequisite],
+        };
+        if !seen.insert(key) {
+            return Err(format!(
+                "{family}:{}: duplicate catalogue key {key:?}",
+                index + 2
+            ));
+        }
+        rows.push(Row {
+            key,
+            kinds: columns[kinds],
+            source: columns[authority],
+        });
+    }
+    if rows.is_empty() {
+        return Err(format!("{family}: catalogue has no data rows"));
+    }
+    Ok(rows)
+}
+
+/// The denominator is compared against a separately selected producer/guard roster.
+/// A reviewed rename can be provided explicitly, and has to retain a destination row.
+pub(crate) fn reconcile(
+    rows: &[Row<'_>],
+    inventory: &[Row<'_>],
+    renames: &[(RowKey<'_>, RowKey<'_>)],
+) -> Result<(), String> {
+    let current: BTreeSet<_> = rows.iter().map(|row| row.key).collect();
+    let expected: BTreeSet<_> = inventory.iter().map(|row| row.key).collect();
+    let mut old_names = BTreeSet::new();
+    let mut new_names = BTreeSet::new();
+    for &(from, to) in renames {
+        if from.family != to.family
+            || !expected.contains(&from)
+            || !current.contains(&to)
+            || current.contains(&from)
+            || !old_names.insert(from)
+            || !new_names.insert(to)
+        {
+            return Err(format!("invalid catalogue rename {from:?} -> {to:?}"));
+        }
+    }
+    for missing in expected.difference(&current) {
+        if !old_names.contains(missing) {
+            return Err(format!(
+                "catalogue deleted an inventoried producer/guard {missing:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+// The plan's joined catalogue is not in the infrastructure piece's starting revision.
+// These pinned bodies preview the cold audit, with no local paths or family-tree writes.
+// The integrated zero-gap gate uses the in-tree catalogues and their reconciled roster.
+#[cfg(test)]
+pub(crate) const PREVIEW: [(&str, &str); 5] = [
+    ("wifcomp", "4034e0330fe4d380000a847c3c7ce08d4c13d0ff"),
+    ("wifdraw", "aa854923eba5f4d3e170bda88bff0aaf548fc433"),
+    ("wifimg", "9b2a709cf97c1a24a7de1fb834becd3cc5d3565d"),
+    ("wifrange", "94b3a822bf4938cef2ed05928712179a72367c3c"),
+    ("wiftrans", "d29579f7e8ce3eda8822ce87f296031dbc18e86a"),
+];
+
+#[cfg(test)]
+pub(crate) fn from_preview(runtime: &Path, family: &str, commit: &str) -> Result<String, String> {
+    let path = format!("{commit}:crates/runtime/{DIRECTORY}/{family}.tsv");
+    let output = std::process::Command::new("git")
+        .current_dir(runtime)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .args(["show", &path])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!("{path}: pinned catalogue object unavailable"));
+    }
+    String::from_utf8(output.stdout).map_err(|error| format!("{path}: {error}"))
+}
+
+pub(crate) fn runtime_path() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+pub(crate) fn known_boundary(owner: SiteOwner<'_>) -> bool {
+    owner.file.starts_with("crates/runtime/src/") || owner.file.starts_with("crates/rdna/src/")
+}

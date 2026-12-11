@@ -13,6 +13,11 @@ pub type HashSet<T> = std::collections::HashSet<T, std::hash::BuildHasherDefault
 /// runs are kept under it.
 pub const SOURCE_HASH: &str = env!("RDNA_SOURCE_HASH");
 
+pub mod seal; // seal module wiring
+#[doc(hidden)] pub mod seal_example; // seal module wiring
+mod __seal_sites { // seal module wiring
+    include!(concat!(env!("OUT_DIR"), "/seal_adapters.rs")); // seal module wiring
+} // seal module wiring
 pub mod analysis;
 pub mod capture;
 pub mod emu;

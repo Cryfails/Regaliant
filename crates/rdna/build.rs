@@ -8,6 +8,11 @@
 //! SPIR-V it was made from). Every CR LF pair is read as LF, so a CRLF and an LF
 //! checkout of one commit give one hash (and one store key).
 
+#[path = "./src/seal/registry.rs"]
+mod registry;
+#[path = "./build_support/seal_check.rs"]
+mod seal_check;
+
 use std::path::{Path, PathBuf};
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -56,11 +61,21 @@ pub fn hash_tree(root: &Path, loop_watchdog: bool) -> u64 {
         }
     }
     for (name, f) in &files {
-        if name.starts_with("src/bin/") {
+        if name.starts_with("src/bin/") || name.starts_with("src/seal/")
+            || matches!(name.as_str(), "src/seal.rs" | "src/seal_example.rs")
+        {
             continue;
         }
         let bytes = eol_normalized(&std::fs::read(f).unwrap_or_default());
-        let bytes = if name == "src/kernels.rs" {
+        let bytes = if name == "src/lib.rs" {
+            // The seal and its demonstration export no translation logic. Preserve
+            // the store key across evidence-only changes at this module boundary.
+            String::from_utf8_lossy(&bytes)
+                .split_inclusive('\n')
+                .filter(|line| !line.contains("seal module wiring"))
+                .collect::<String>()
+                .into_bytes()
+        } else if name == "src/kernels.rs" {
             String::from_utf8_lossy(&bytes)
                 .lines()
                 .filter(|l| {
@@ -81,6 +96,8 @@ pub fn hash_tree(root: &Path, loop_watchdog: bool) -> u64 {
 }
 
 fn main() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    seal_check::run(workspace, "rdna");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=build.rs");
     let h = hash_tree(Path::new("."), std::env::var_os("CARGO_FEATURE_LOOP_WATCHDOG").is_some());

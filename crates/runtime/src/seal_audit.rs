@@ -1,0 +1,625 @@
+//! The shared join126 audit. Catalogue obligations are loaded before fixture or replay
+//! events enter the matcher. Only the sealed batch is a source of positive evidence.
+#![allow(dead_code)] // Family drivers move here in the join fix wave.
+
+use rdna::seal::registry::{Entry, ExpectedOutcome};
+use rdna::seal::{
+    DecisiveWitness, Input, InputKind, Occurrence, Outcome, Provenance, RowKey, Run, WitnessBatch,
+    WriterInput,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write};
+
+pub(crate) mod catalogues;
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Row<'a> {
+    pub key: RowKey<'a>,
+    pub kinds: &'a str,
+    pub source: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Direction {
+    PassesForAll,
+    FailsForAll,
+    UpstreamInaccessible,
+}
+
+/// The registered domain supplies the denominator. A proof must name the executable
+/// test that establishes exhaustiveness, feasibility and preserved correlations.
+pub(crate) struct DomainProof<'a> {
+    pub row: RowKey<'a>,
+    pub direction: Direction,
+    pub predicate: &'a str,
+    pub branch: &'a str,
+    pub source: &'a str,
+    pub premises: &'a str,
+    pub classes: &'a [(&'a str, &'a str)],
+    pub exclusion: &'a str,
+    pub test: &'a str,
+    pub executable: fn(classes: &[(&str, &str)], premises: &str) -> bool,
+    /// A committed earlier stopping branch for an upstream-inaccessible row.
+    pub earlier_stop: Option<&'a str>,
+    pub stop_inputs: &'a [Input],
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum SearchSource {
+    CommandCapture,
+    HostMappings,
+    RunAllWriterVersions,
+    StagingAliasPlaneLifetimes,
+    GpuResources,
+    PriorLegalNativeProbe,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SearchResult<'a> {
+    Absent(&'a str),
+    Present(&'a str),
+    Inconclusive(&'a str),
+}
+
+pub(crate) struct AbsentInputProof<'a> {
+    pub row: RowKey<'a>,
+    pub run: Run,
+    pub operand: &'a str,
+    pub bytes: Option<std::ops::Range<u64>>,
+    pub consumer: Occurrence,
+    pub writer: Option<Occurrence>,
+    pub expected_writer: &'a str,
+    pub searched: &'a [(SearchSource, SearchResult<'a>)],
+    pub reference: &'a str,
+}
+
+pub(crate) struct LiveOnlyProof<'a> {
+    pub row: RowKey<'a>,
+    pub boundary: rdna::seal::registry::SiteOwner<'a>,
+    pub reason: &'a str,
+    pub reference: &'a str,
+}
+
+#[derive(Default)]
+pub(crate) struct Proofs<'a> {
+    pub domains: &'a [DomainProof<'a>],
+    pub absent: &'a [AbsentInputProof<'a>],
+    pub live_only: &'a [LiveOnlyProof<'a>],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AuditMode<'a> {
+    Unit { expected: &'a [Input] },
+    Replay { capture: u64, expected: &'a [Input] },
+}
+
+impl<'a> AuditMode<'a> {
+    pub(crate) const UNIT: Self = Self::Unit { expected: &[] };
+
+    fn expected(self) -> &'a [Input] {
+        match self {
+            Self::Unit { expected } | Self::Replay { expected, .. } => expected,
+        }
+    }
+
+    fn run(self) -> Run {
+        match self {
+            Self::Unit { .. } => Run::Fixture,
+            Self::Replay { capture, .. } => Run::Replay { capture },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Missing {
+    NoCommittedEvaluation,
+    WrongScenario,
+    WrongInputKind,
+    WrongInputIdentity,
+    WrongClass,
+    WrongPredicate,
+    WrongOutcome,
+    WrongBranch,
+    WrongConsumption,
+}
+
+struct Evidence<'a> {
+    witness: &'a DecisiveWitness,
+    sequence: u64,
+    input: &'a Input,
+}
+
+fn provenance_valid(input: &Input) -> bool {
+    match &input.provenance {
+        Provenance::Exact { facts } => !facts.is_empty(),
+        Provenance::Premise { missing, preserved } => !missing.is_empty() && !preserved.is_empty(),
+        Provenance::Tainted(WriterInput {
+            writer, bytes, run, ..
+        }) => {
+            bytes.start < bytes.end
+                && *run == input.run
+                && writer.command < input.occurrence.command
+        }
+        Provenance::Varied {
+            domain,
+            representative,
+            preserved,
+        } => !domain.is_empty() && !representative.is_empty() && !preserved.is_empty(),
+        Provenance::Device { offer, observation } => {
+            *offer == input.device_offer && !observation.is_empty()
+        }
+    }
+}
+
+fn outcome_matches(actual: Outcome, expected: ExpectedOutcome<'_>) -> bool {
+    match (actual, expected) {
+        (Outcome::Pass, ExpectedOutcome::Pass) | (Outcome::Fail, ExpectedOutcome::Fail) => true,
+        (Outcome::Route(actual), ExpectedOutcome::Route(expected)) => actual == expected,
+        _ => false,
+    }
+}
+
+fn admit(
+    event: &Evidence<'_>,
+    want: &Entry<'_>,
+    mode: AuditMode<'_>,
+    exact: Option<&Input>,
+) -> Result<(), Missing> {
+    let input = event.input;
+    let witness = event.witness;
+    if input.scenario != want.scenario {
+        return Err(Missing::WrongScenario);
+    }
+    if input.provenance.kind() != want.kind {
+        return Err(Missing::WrongInputKind);
+    }
+    if input.class != want.class {
+        return Err(Missing::WrongClass);
+    }
+    if input.run != mode.run()
+        || !provenance_valid(input)
+        || exact.is_some_and(|want| want != input)
+    {
+        return Err(Missing::WrongInputIdentity);
+    }
+    if witness.predicate() != want.binding.predicate {
+        return Err(Missing::WrongPredicate);
+    }
+    if !outcome_matches(witness.outcome(), want.binding.outcome) {
+        return Err(Missing::WrongOutcome);
+    }
+    if witness.branch() != want.binding.branch {
+        return Err(Missing::WrongBranch);
+    }
+    if witness.consumption() != want.binding.consumption {
+        return Err(Missing::WrongConsumption);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Count {
+    rows: usize,
+    witnessed: usize,
+    one_sided: usize,
+    residual: usize,
+    live_only: usize,
+    gaps: usize,
+}
+
+pub(crate) struct Audit {
+    families: BTreeMap<String, Count>,
+    gaps: Vec<String>,
+    expected_branches: usize,
+    missing_branches: usize,
+    expected_classes: usize,
+    missing_classes: usize,
+    unregistered_kinds: usize,
+}
+
+impl Audit {
+    pub(crate) fn gap_rows(&self) -> usize {
+        self.families.values().map(|family| family.gaps).sum()
+    }
+    pub(crate) fn missing(&self) -> &[String] {
+        &self.gaps
+    }
+
+    pub(crate) fn report(&self) -> String {
+        let mut report =
+            String::from("family | rows | witnessed | one-sided | residual | LIVE-ONLY | gaps\n");
+        let mut total = Count::default();
+        for (family, count) in &self.families {
+            append_count(&mut report, family, count);
+            total.rows += count.rows;
+            total.witnessed += count.witnessed;
+            total.one_sided += count.one_sided;
+            total.residual += count.residual;
+            total.live_only += count.live_only;
+            total.gaps += count.gaps;
+        }
+        append_count(&mut report, "TOTAL", &total);
+        writeln!(
+            report,
+            "classes expected={} missing={} | branch obligations expected={} missing={}",
+            self.expected_classes,
+            self.missing_classes,
+            self.expected_branches,
+            self.missing_branches
+        )
+        .unwrap();
+        writeln!(
+            report,
+            "prescriptions awaiting class and branch registration={}",
+            self.unregistered_kinds
+        )
+        .unwrap();
+        for gap in &self.gaps {
+            writeln!(report, "{gap}").unwrap();
+        }
+        report
+    }
+}
+
+fn append_count(report: &mut String, family: &str, count: &Count) {
+    writeln!(
+        report,
+        "{family} | {} | {} | {} | {} | {} | {}",
+        count.rows, count.witnessed, count.one_sided, count.residual, count.live_only, count.gaps
+    )
+    .unwrap();
+}
+
+fn nonempty(value: &str) -> bool {
+    !value.trim().is_empty()
+}
+
+fn valid_domain(proof: &DomainProof<'_>, rows: &[&Entry<'_>], direction: Direction) -> bool {
+    let classes: BTreeSet<_> = rows.iter().map(|row| (row.scenario, row.class)).collect();
+    let all_claimed: BTreeSet<_> = proof.classes.iter().copied().collect();
+    proof.direction == direction
+        && proof.classes.len() == all_claimed.len()
+        && classes == all_claimed
+        && nonempty(proof.premises)
+        && nonempty(proof.exclusion)
+        && rows.iter().all(|row| {
+            row.binding.predicate == proof.predicate
+                && row.source == proof.source
+                && row.proof == proof.test
+        })
+        && rows.iter().any(|row| row.binding.branch == proof.branch)
+        && (proof.executable)(proof.classes, proof.premises)
+}
+
+fn valid_absence(
+    proof: &AbsentInputProof<'_>,
+    mode: AuditMode<'_>,
+    missing: &Entry<'_>,
+    occurrence: Option<&Input>,
+) -> bool {
+    // A residual never substitutes for a missing premise, a varying class or an
+    // actual device observation. A GPU-resident resource is present.
+    if missing.kind != InputKind::Tainted
+        || proof.run != mode.run()
+        || !nonempty(proof.operand)
+        || !nonempty(proof.expected_writer)
+        || !nonempty(proof.reference)
+        || proof.bytes.as_ref().is_some_and(|bytes| bytes.is_empty())
+    {
+        return false;
+    }
+    let Some(input) = occurrence else {
+        return false;
+    };
+    let Provenance::Tainted(writer) = &input.provenance else {
+        return false;
+    };
+    if input.run != mode.run()
+        || proof.row != input.row
+        || proof.consumer != input.occurrence
+        || proof.writer != Some(writer.writer)
+        || proof.bytes.as_ref() != Some(&writer.bytes)
+        || proof.reference != missing.proof
+    {
+        return false;
+    }
+    let mut examined = BTreeSet::new();
+    for &(source, result) in proof.searched {
+        if !examined.insert(source)
+            || !matches!(result, SearchResult::Absent(note) if nonempty(note))
+        {
+            return false;
+        }
+    }
+    [
+        SearchSource::CommandCapture,
+        SearchSource::HostMappings,
+        SearchSource::RunAllWriterVersions,
+        SearchSource::StagingAliasPlaneLifetimes,
+        SearchSource::GpuResources,
+    ]
+    .into_iter()
+    .all(|source| examined.contains(&source))
+}
+
+fn matching_instances<'a>(mode: AuditMode<'a>, want: &Entry<'_>) -> Vec<Option<&'a Input>> {
+    let instances: Vec<_> = mode
+        .expected()
+        .iter()
+        .filter(|input| {
+            input.row == want.row
+                && input.scenario == want.scenario
+                && input.class == want.class
+                && input.provenance.kind() == want.kind
+        })
+        .map(Some)
+        .collect();
+    if instances.is_empty()
+        && matches!(mode, AuditMode::Unit { .. })
+        && want.kind != InputKind::Tainted
+    {
+        vec![None]
+    } else {
+        instances
+    }
+}
+
+fn display_key<'a>(key: RowKey<'a>) -> impl fmt::Display + 'a {
+    struct Key<'a>(RowKey<'a>);
+    impl fmt::Display for Key<'_> {
+        fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let row = self.0;
+            write!(
+                output,
+                "{} | {} | {} | part={} | prerequisite={}",
+                row.family, row.owner, row.check, row.part, row.prerequisite
+            )
+        }
+    }
+    Key(key)
+}
+
+fn missing_evidence(
+    report: &mut Vec<String>,
+    want: &Entry<'_>,
+    occurrence: Option<Occurrence>,
+    nearest: Option<(Missing, &Evidence<'_>)>,
+) {
+    let key = display_key(want.row);
+    let (reason, actual) = nearest.map_or(
+        (Missing::NoCommittedEvaluation, String::from("none")),
+        |(reason, event)| {
+            let (file, line, column) = event.witness.site();
+            (
+                reason,
+                format!(
+                    "{} {} {:?} eval={} {file}:{line}:{column}",
+                    event.input.provenance.kind().code(),
+                    event.witness.branch(),
+                    event.witness.outcome(),
+                    event.sequence
+                ),
+            )
+        },
+    );
+    report.push(format!(
+        "{key} | scenario={} class={} branch={} outcome={:?} occurrence={occurrence:?} | prescribed={} actual={actual} | {reason:?} | proof={}",
+        want.scenario, want.class, want.binding.branch, want.binding.outcome, want.kind.code(), want.proof,
+    ));
+}
+
+pub(crate) fn verify<'a>(
+    rows: impl IntoIterator<Item = Row<'a>>,
+    entries: &'a [Entry<'a>],
+    batches: impl IntoIterator<Item = &'a WitnessBatch>,
+    mode: AuditMode<'a>,
+    proofs: &Proofs<'a>,
+) -> Result<Audit, String> {
+    let mut by_row: BTreeMap<_, (Row<'a>, Vec<_>)> = BTreeMap::new();
+    for row in rows {
+        if by_row.insert(row.key, (row, Vec::new())).is_some() {
+            return Err(format!("duplicate catalogue key {}", display_key(row.key)));
+        }
+    }
+    if by_row.is_empty() {
+        return Err("seal audit has no catalogue rows".into());
+    }
+    for entry in entries {
+        by_row
+            .get_mut(&entry.row)
+            .ok_or_else(|| {
+                format!(
+                    "seal crosswalk key missing from catalogue: {}",
+                    display_key(entry.row)
+                )
+            })?
+            .1
+            .push(entry);
+    }
+    let mut evidence = BTreeMap::<_, Vec<_>>::new();
+    for batch in batches {
+        for (witness, sequence, input) in batch.events() {
+            if !by_row.contains_key(&input.row) {
+                return Err(format!(
+                    "unregistered evidence row: {}",
+                    display_key(input.row)
+                ));
+            }
+            evidence.entry(input.row).or_default().push(Evidence {
+                witness,
+                sequence,
+                input,
+            });
+        }
+    }
+
+    let mut audit = Audit {
+        families: BTreeMap::new(),
+        gaps: Vec::new(),
+        expected_branches: 0,
+        missing_branches: 0,
+        expected_classes: 0,
+        missing_classes: 0,
+        unregistered_kinds: 0,
+    };
+    for (key, (row, requirements)) in by_row {
+        let count = audit.families.entry(key.family.into()).or_default();
+        count.rows += 1;
+        let row_events = evidence.get(&key).map(Vec::as_slice).unwrap_or_default();
+        let row_kinds: BTreeSet<_> = row
+            .kinds
+            .split('/')
+            .map(|kind| {
+                InputKind::parse(kind)
+                    .ok_or_else(|| format!("{} | invalid prescribed kind {kind}", display_key(key)))
+            })
+            .collect::<Result<_, _>>()?;
+        let registered_kinds: BTreeSet<_> = requirements.iter().map(|row| row.kind).collect();
+        if !registered_kinds.is_subset(&row_kinds) {
+            return Err(format!(
+                "{} | crosswalk uses kinds outside the catalogue prescription",
+                display_key(key)
+            ));
+        }
+        let mut row_gaps = Vec::new();
+        let mut missing = Vec::new();
+        let mut classes = BTreeSet::new();
+        let mut missing_classes = BTreeSet::new();
+        for want in &requirements {
+            let class = (want.scenario, want.kind, want.class);
+            classes.insert(class);
+            let instances = matching_instances(mode, want);
+            audit.expected_branches += instances.len().max(1);
+            if instances.is_empty() {
+                audit.missing_branches += 1;
+                missing.push((*want, None));
+                missing_classes.insert(class);
+                missing_evidence(&mut row_gaps, want, None, None);
+            }
+            for instance in instances {
+                let mut nearest = None;
+                let committed =
+                    row_events
+                        .iter()
+                        .any(|event| match admit(event, want, mode, instance) {
+                            Ok(()) => true,
+                            Err(reason) => {
+                                if nearest.is_none_or(|(prior, _)| reason > prior) {
+                                    nearest = Some((reason, event));
+                                }
+                                false
+                            }
+                        });
+                if !committed {
+                    audit.missing_branches += 1;
+                    missing.push((*want, instance));
+                    missing_classes.insert(class);
+                    missing_evidence(
+                        &mut row_gaps,
+                        want,
+                        instance.map(|input| input.occurrence),
+                        nearest,
+                    );
+                }
+            }
+        }
+        audit.expected_classes += classes.len();
+        audit.missing_classes += missing_classes.len();
+        let unregistered: Vec<_> = row_kinds.difference(&registered_kinds).copied().collect();
+        audit.unregistered_kinds += unregistered.len();
+        for kind in &unregistered {
+            row_gaps.push(format!(
+                "{} | prescribed={} actual=none | missing class/branch registration | source={}",
+                display_key(key),
+                kind.code(),
+                row.source
+            ));
+        }
+
+        let outcomes: BTreeSet<_> = requirements.iter().map(|row| row.binding.outcome).collect();
+        let direction = match (outcomes.len(), outcomes.first()) {
+            (1, Some(ExpectedOutcome::Pass)) => Some(Direction::PassesForAll),
+            (1, Some(ExpectedOutcome::Fail)) => Some(Direction::FailsForAll),
+            _ => None,
+        };
+        let domain = proofs.domains.iter().find(|proof| proof.row == key);
+        let inaccessible = domain.is_some_and(|proof| {
+            requirements.is_empty()
+                && proof.direction == Direction::UpstreamInaccessible
+                && proof.classes.is_empty()
+                && nonempty(proof.premises)
+                && nonempty(proof.exclusion)
+                && nonempty(proof.test)
+                && proof.source == row.source
+                && (proof.executable)(proof.classes, proof.premises)
+                && proof.earlier_stop.is_some_and(|earlier| {
+                    let mut suppressed = mode
+                        .expected()
+                        .iter()
+                        .filter(|input| input.row == key)
+                        .peekable();
+                    suppressed.peek().is_some()
+                        && suppressed.all(|target| {
+                            proof.stop_inputs.iter().any(|stop| {
+                                stop.run == target.run
+                                    && stop.run == mode.run()
+                                    && stop.occurrence == target.occurrence
+                                    && stop.device_offer == target.device_offer
+                                    && stop.specialization == target.specialization
+                                    && evidence.get(&stop.row).is_some_and(|events| {
+                                        events.iter().any(|event| {
+                                            event.input == stop
+                                                && event.witness.branch() == earlier
+                                                && event.witness.outcome() == Outcome::Fail
+                                        })
+                                    })
+                            })
+                        })
+                })
+        });
+        if inaccessible {
+            count.one_sided += 1;
+        } else if row_gaps.is_empty() {
+            if let Some(direction) = direction {
+                if domain.is_some_and(|proof| valid_domain(proof, &requirements, direction)) {
+                    count.one_sided += 1;
+                } else {
+                    count.gaps += 1;
+                    audit.gaps.push(format!(
+                        "{} | missing one-sided domain proof {direction:?} | source={}",
+                        display_key(key),
+                        row.source
+                    ));
+                }
+            } else {
+                count.witnessed += 1;
+            }
+        } else if unregistered.is_empty()
+            && !missing.is_empty()
+            && missing.iter().all(|&(want, occurrence)| {
+                proofs
+                    .absent
+                    .iter()
+                    .any(|proof| proof.row == key && valid_absence(proof, mode, want, occurrence))
+            })
+        {
+            count.residual += 1;
+        } else if requirements.is_empty()
+            && proofs.live_only.iter().any(|proof| {
+                proof.row == key
+                    && catalogues::known_boundary(proof.boundary)
+                    && nonempty(proof.boundary.function)
+                    && nonempty(proof.reason)
+                    && nonempty(proof.reference)
+            })
+        {
+            count.live_only += 1;
+        } else {
+            count.gaps += 1;
+            audit.gaps.extend(row_gaps);
+        }
+    }
+    Ok(audit)
+}

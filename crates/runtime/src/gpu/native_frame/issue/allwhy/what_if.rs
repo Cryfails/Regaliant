@@ -10,8 +10,8 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 mod tests;
 mod transfer;
 
-pub(crate) struct Off;
-pub(crate) struct On;
+pub(crate) use rdna::seal::{Off, On};
+use rdna::seal::EvaluationPolicy;
 
 mod sealed {
     pub trait Sealed {}
@@ -19,11 +19,12 @@ mod sealed {
     impl Sealed for super::On {}
 }
 
-pub(crate) trait Policy: sealed::Sealed + 'static {
+pub(crate) trait Policy: sealed::Sealed + EvaluationPolicy {
     const ENABLED: bool;
     type Frame: Default;
     type Totals: Default;
 
+    fn seal_batch(state: &mut Self::Frame) -> &mut Self::Batch;
     fn collecting(state: &mut Self::Frame) -> &mut Scope;
     fn finish(state: Self::Frame, frame: &Frame, totals: &mut Self::Totals, text: &mut String);
     fn text(totals: &Self::Totals, text: &mut String);
@@ -34,6 +35,8 @@ impl Policy for Off {
     type Frame = ();
     type Totals = ();
 
+    #[inline(always)]
+    fn seal_batch(state: &mut ()) -> &mut () { state }
     fn collecting(_: &mut ()) -> &mut Scope { unreachable!("WhatIf is disabled") }
     #[inline(always)]
     fn finish(_: (), _: &Frame, _: &mut (), _: &mut String) {}
@@ -46,6 +49,7 @@ impl Policy for On {
     type Frame = Scope;
     type Totals = Summary;
 
+    fn seal_batch(state: &mut Scope) -> &mut rdna::seal::WitnessBatch { &mut state.sealed }
     fn collecting(state: &mut Scope) -> &mut Scope { state }
     fn finish(mut state: Scope, frame: &Frame, totals: &mut Summary, text: &mut String) {
         state.canonical(frame);
@@ -192,6 +196,7 @@ pub(crate) struct Indirect {
 
 #[derive(Default)]
 pub(crate) struct Scope {
+    sealed: rdna::seal::WitnessBatch,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, &'static str)>,

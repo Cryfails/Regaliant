@@ -1,0 +1,458 @@
+//! Return-site evidence for replay diagnostics. The host seal check is part of both builds.
+//! See the join126 seal plan, "Sealed type and macro" and "Shadow types".
+
+use std::ops::Range;
+
+pub mod registry;
+pub use registry::{InputKind, RowKey};
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Outcome {
+    Pass,
+    Fail,
+    Route(&'static str),
+}
+
+/// An occurrence and a resource generation are distinct, even at the same guest address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Occurrence {
+    pub command: u64,
+    pub version: u64,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Run {
+    Fixture,
+    Replay { capture: u64 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WriterInput {
+    pub writer: Occurrence,
+    pub bytes: Range<u64>,
+    pub fence_epoch: u64,
+    pub run: Run,
+}
+
+/// Supplied by the evaluator's operand provider before entering the predicate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Provenance {
+    Exact {
+        facts: &'static str,
+    },
+    Premise {
+        missing: &'static str,
+        preserved: &'static str,
+    },
+    Tainted(WriterInput),
+    Varied {
+        domain: &'static str,
+        representative: &'static str,
+        preserved: &'static str,
+    },
+    Device {
+        offer: u64,
+        observation: &'static str,
+    },
+}
+
+impl Provenance {
+    pub fn kind(&self) -> InputKind {
+        match self {
+            Self::Exact { .. } => InputKind::Exact,
+            Self::Premise { .. } => InputKind::Premise,
+            Self::Tainted(_) => InputKind::Tainted,
+            Self::Varied { .. } => InputKind::Varied,
+            Self::Device { .. } => InputKind::Device,
+        }
+    }
+}
+
+/// All identifying data travels with the evaluation from provider to consumer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Input {
+    pub row: RowKey<'static>,
+    pub scenario: &'static str,
+    pub class: &'static str,
+    pub occurrence: Occurrence,
+    pub run: Run,
+    pub provenance: Provenance,
+    pub device_offer: u64,
+    pub specialization: &'static str,
+}
+
+fn file_matches(actual: &str, registered: &str) -> bool {
+    let Some(prefix_len) = actual.len().checked_sub(registered.len()) else {
+        return false;
+    };
+    let (prefix, suffix) = actual.as_bytes().split_at(prefix_len);
+    (prefix.is_empty() || matches!(prefix.last(), Some(b'/' | b'\\')))
+        && suffix
+            .iter()
+            .zip(registered.bytes())
+            .all(|(&actual, expected)| actual == expected || (actual == b'\\' && expected == b'/'))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Site {
+    id: &'static str,
+    module: &'static str,
+    file: &'static str,
+    line: u32,
+    column: u32,
+}
+
+impl Site {
+    fn check(&self, location: (&str, &str, u32, u32), caller: &std::panic::Location<'_>) {
+        let (module, file, line, column) = location;
+        assert!(
+            module == self.module
+                && file_matches(file, self.file)
+                && line == self.line
+                && column == self.column
+                && caller.file() == file
+                && caller.line() == line
+                && caller.column() == column,
+            "seal site {} did not originate at its registered source span",
+            self.id
+        );
+    }
+}
+
+#[derive(Debug)]
+struct Branch {
+    site: Site,
+    predicate: &'static str,
+    consumption: usize,
+    outcome: Outcome,
+}
+
+include!(concat!(env!("OUT_DIR"), "/seal_keys.rs"));
+
+#[derive(Debug)]
+pub struct DecisiveWitness {
+    branch: &'static Branch,
+    evaluation: usize,
+    origin: Option<u64>,
+}
+
+impl DecisiveWitness {
+    fn new(branch: &'static Branch, evaluation: usize, origin: Option<u64>) -> Self {
+        DecisiveWitness {
+            branch,
+            evaluation,
+            origin,
+        }
+    }
+
+    pub fn predicate(&self) -> &'static str {
+        self.branch.predicate
+    }
+    pub fn branch(&self) -> &'static str {
+        self.branch.site.id
+    }
+    pub fn outcome(&self) -> Outcome {
+        self.branch.outcome
+    }
+    pub fn consumption(&self) -> &'static str {
+        CONSUMPTIONS[self.branch.consumption].id
+    }
+    pub fn cached_origin(&self) -> Option<u64> {
+        self.origin
+    }
+
+    pub fn site(&self) -> (&'static str, u32, u32) {
+        (
+            self.branch.site.file,
+            self.branch.site.line,
+            self.branch.site.column,
+        )
+    }
+}
+
+/// Committed events reference their original evaluation. Neither a witness nor a
+/// batch can be rebound to a different command, slot, scenario, or writer version.
+struct CommittedEvaluation {
+    sequence: u64,
+    input: Input,
+    events: Range<usize>,
+}
+
+#[derive(Default)]
+pub struct WitnessBatch {
+    next: u64,
+    evaluations: Vec<CommittedEvaluation>,
+    events: Vec<DecisiveWitness>,
+}
+
+impl WitnessBatch {
+    pub fn events(&self) -> impl Iterator<Item = (&DecisiveWitness, u64, &Input)> {
+        self.events.iter().map(|event| {
+            let evaluation = &self.evaluations[event.evaluation];
+            (event, evaluation.sequence, &evaluation.input)
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct SurveyVisit {
+    pub row: RowKey<'static>,
+    pub operand: &'static str,
+}
+
+#[derive(Debug)]
+pub struct Estimate {
+    pub row: RowKey<'static>,
+    pub outcome: Outcome,
+    pub premises: &'static str,
+}
+
+#[derive(Debug)]
+pub struct PartitionVisit {
+    pub row: RowKey<'static>,
+    pub class: &'static str,
+    pub kind: &'static str,
+}
+
+#[derive(Default)]
+pub struct Shadows {
+    surveys: Vec<SurveyVisit>,
+    estimates: Vec<Estimate>,
+    partitions: Vec<PartitionVisit>,
+}
+
+impl Shadows {
+    pub fn survey(&mut self, visit: SurveyVisit) {
+        self.surveys.push(visit);
+    }
+    pub fn estimate(&mut self, estimate: Estimate) {
+        self.estimates.push(estimate);
+    }
+    pub fn partition(&mut self, visit: PartitionVisit) {
+        self.partitions.push(visit);
+    }
+    pub fn surveys(&self) -> &[SurveyVisit] {
+        &self.surveys
+    }
+    pub fn estimates(&self) -> &[Estimate] {
+        &self.estimates
+    }
+    pub fn partitions(&self) -> &[PartitionVisit] {
+        &self.partitions
+    }
+}
+
+pub struct Off;
+pub struct On;
+
+mod private {
+    use super::{Branch, EvaluationPolicy};
+
+    pub(super) trait Sealed: Sized {
+        fn stage(pending: &mut <Self as EvaluationPolicy>::Pending<'_>, branch: &'static Branch)
+        where
+            Self: EvaluationPolicy;
+        fn commit(
+            pending: &mut <Self as EvaluationPolicy>::Pending<'_>,
+            consumption: usize,
+            key: Key,
+        ) where
+            Self: EvaluationPolicy;
+    }
+
+    /// Only this module's parent, the seal, can issue this key.
+    pub(super) struct Key;
+}
+
+#[allow(private_bounds)]
+
+/// The associated state is unit for Off, including while an evaluation is in scope.
+pub trait EvaluationPolicy: private::Sealed + 'static {
+    const SEALED_EVALUATION: bool;
+    type Batch: Default;
+    #[doc(hidden)]
+    type Pending<'a>;
+
+    #[doc(hidden)]
+    fn begin(batch: &mut Self::Batch, input: impl FnOnce() -> Input) -> Self::Pending<'_>;
+}
+
+pub struct Evaluation<'a, P: EvaluationPolicy> {
+    pending: P::Pending<'a>,
+}
+
+impl<'a, P: EvaluationPolicy> Evaluation<'a, P> {
+    #[inline(always)]
+    pub fn begin(batch: &'a mut P::Batch, input: impl FnOnce() -> Input) -> Self {
+        Self {
+            pending: P::begin(batch, input),
+        }
+    }
+}
+
+impl Evaluation<'_, On> {
+    /// Stage a previously consumed decision of this submission. The current
+    /// consumer must still adopt it at the original registered consumption
+    /// point. Input equality includes capture, command and writer generations,
+    /// the device offer, part, and specialization.
+    pub fn reuse_cached(&mut self, origin: u64) -> bool {
+        let pending = &mut self.pending;
+        let Some((first, _, input)) = &pending.candidate else {
+            return false;
+        };
+        if *first != pending.batch.events.len() {
+            return false;
+        }
+        let evaluations = &pending.batch.evaluations;
+        let Ok(index) = evaluations.binary_search_by_key(&origin, |eval| eval.sequence) else {
+            return false;
+        };
+        let record = &evaluations[index];
+        if &record.input != input {
+            return false;
+        }
+        for index in record.events.clone() {
+            let original = &pending.batch.events[index];
+            let branch = original.branch;
+            let root_origin = original.origin.or(Some(origin));
+            pending
+                .batch
+                .events
+                .push(DecisiveWitness::new(branch, evaluations.len(), root_origin));
+        }
+        true
+    }
+}
+
+impl Evaluation<'_, Off> {
+    #[inline(always)]
+    pub fn off() -> Self {
+        Self { pending: () }
+    }
+}
+
+impl EvaluationPolicy for Off {
+    const SEALED_EVALUATION: bool = false;
+    type Batch = ();
+    type Pending<'a> = ();
+
+    #[inline(always)]
+    fn begin(_: &mut (), _: impl FnOnce() -> Input) {}
+}
+
+impl private::Sealed for Off {
+    #[inline(always)]
+    fn stage(_: &mut (), _: &'static Branch) {}
+    #[inline(always)]
+    fn commit(_: &mut (), _: usize, _: private::Key) {}
+}
+
+#[doc(hidden)]
+pub struct Pending<'a> {
+    batch: &'a mut WitnessBatch,
+    candidate: Option<(usize, u64, Input)>,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if let Some((first, _, _)) = &self.candidate {
+            self.batch.events.truncate(*first);
+        }
+    }
+}
+
+impl EvaluationPolicy for On {
+    const SEALED_EVALUATION: bool = true;
+    type Batch = WitnessBatch;
+    type Pending<'a> = Pending<'a>;
+
+    fn begin(batch: &mut WitnessBatch, input: impl FnOnce() -> Input) -> Pending<'_> {
+        let input = input();
+        let sequence = batch.next;
+        batch.next = sequence
+            .checked_add(1)
+            .expect("seal evaluation sequence exhausted");
+        let candidate = Some((batch.events.len(), sequence, input));
+        Pending { batch, candidate }
+    }
+}
+
+impl private::Sealed for On {
+    fn stage(pending: &mut Pending<'_>, branch: &'static Branch) {
+        assert!(pending.candidate.is_some(), "seal event after consumption");
+        pending.batch.events.push(DecisiveWitness::new(
+            branch,
+            pending.batch.evaluations.len(),
+            None,
+        ));
+    }
+
+    fn commit(pending: &mut Pending<'_>, consumption: usize, _: private::Key) {
+        let (first, _, _) = pending
+            .candidate
+            .as_ref()
+            .expect("seal evaluation consumed twice");
+        let events = &pending.batch.events[*first..];
+        assert!(
+            events
+                .iter()
+                .all(|event| event.branch.consumption == consumption),
+            "seal decision reached a different consumer"
+        );
+        let (first, sequence, input) = pending
+            .candidate
+            .take()
+            .expect("seal evaluation is pending");
+        if first < pending.batch.events.len() {
+            pending.batch.evaluations.push(CommittedEvaluation {
+                sequence,
+                input,
+                events: first..pending.batch.events.len(),
+            });
+        }
+    }
+}
+
+/// Compiler bridge. Only the adapters generated by the checked host registry may call it.
+#[doc(hidden)]
+#[inline]
+#[track_caller]
+pub fn __seal_stage<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    branch: usize,
+    location: (&str, &str, u32, u32),
+) {
+    let branch = &BRANCHES[branch];
+    branch.site.check(location, std::panic::Location::caller());
+    P::stage(&mut evaluation.pending, branch);
+}
+
+#[doc(hidden)]
+#[inline]
+#[track_caller]
+pub fn __seal_commit<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    consumption: usize,
+    location: (&str, &str, u32, u32),
+) {
+    CONSUMPTIONS[consumption].check(location, std::panic::Location::caller());
+    P::commit(&mut evaluation.pending, consumption, private::Key);
+}
+
+/// Evaluate and return the native expression once. The registered adapter projects its
+/// actual typed value only in the compiled-in replay diagnostics specialization.
+#[macro_export]
+macro_rules! decide {
+    ($policy:ty, $evaluation:expr, $branch:tt, $value:expr $(,)?) => {
+        crate::__seal_sites::__seal_return!($policy, $evaluation, $branch, $value)
+    };
+}
+
+/// At the registered production exit, publish the branches of the adopted decision.
+#[macro_export]
+macro_rules! consume_decision {
+    ($policy:ty, $evaluation:expr, $point:tt, $value:expr $(,)?) => {
+        crate::__seal_sites::__seal_consume!($policy, $evaluation, $point, $value)
+    };
+}

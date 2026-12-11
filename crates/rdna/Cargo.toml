@@ -15,3 +15,13 @@ swz-marks-unrolled = []
 
 [dependencies]
 rspirv = "0.13"
+
+[build-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+syn = { version = "2", features = ["full", "visit"] }
+
+[dev-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+syn = { version = "2", features = ["full", "visit"] }

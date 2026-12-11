@@ -500,6 +500,8 @@ pub(super) fn report_sealed_draw(batch: &rdna::seal::WitnessBatch, text: &mut St
 pub(crate) use crate::gpu::native_frame::draw::tests::witness_draw::fixdrawsc::{
     batches as fixdrawsc_batches, domains as fixdrawsc_domains, retirements as fixdrawsc_retirements,
 };
+#[cfg(test)]
+pub(crate) use crate::gpu::native_frame::draw::tests::witness_fixdrawsa::domains as fixdrawsa_domains;
 
 #[cfg(test)]
 thread_local! {
@@ -952,6 +954,11 @@ impl Visit<'_> {
                 RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_stage_items => draw.rs::DrawLane::empty_buffer", check: "draw.stage.empty_buffer",
                     part: "vertex or pixel/resource occurrence", prerequisite: "applicable resource item" },
                 input_class?, "bound buffer item with no byte in range and the device's null-descriptor offer",
+            ),
+            "draw.stage.image_storage_stage" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_stage_items => draw.rs::storage_stage_supported_check", check: "draw.stage.image_storage_stage",
+                    part: "vertex or pixel/resource occurrence", prerequisite: "applicable resource item" },
+                input_class?, "vertex stage with a storage image binding",
             ),
             "draw.packet.required_words" => (
                 RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_prefix => draw.rs::draw_packet_body", check: "draw.packet.required_words", part: "predicate part",

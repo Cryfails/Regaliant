@@ -819,6 +819,43 @@ fn empty_buffers(visit: &mut DrawVisit<'_>) {
     r.close();
 }
 
+const STORAGE_STAGE_PREMISES: &str = "a vertex-stage storage image binding reaches the native vertex storage gate";
+const STORAGE_STAGE_CLASSES: &[(&str, &str)] = &[("native_guard", "vertex_resource"), ("ordered_stage_descriptor", "vertex_resource")];
+
+/// The native consumer asks the gate for the vertex stage alone, so its one
+/// reachable decision is the refusal. The pixel stage has no gate decision.
+pub(crate) fn domains() -> [crate::seal_audit::DomainProof<'static>; 1] {
+    [crate::seal_audit::DomainProof {
+        row: STORAGE_STAGE,
+        direction: crate::seal_audit::Direction::FailsForAll,
+        predicate: "draw.stage.image_storage_stage", branch: "draw.stage.image_storage_stage.vertex_refused",
+        source: "saved game shader and native stage binding contract",
+        premises: STORAGE_STAGE_PREMISES, classes: STORAGE_STAGE_CLASSES,
+        exclusion: "storage_stage_guard decides only on the vertex stage; the vertex stage of a draw is the one stage the consumer passes, and the pixel stage passes with no decision",
+        test: "fixm2a1_storage_stage_domain",
+        executable: |classes, premises| classes == STORAGE_STAGE_CLASSES && premises == STORAGE_STAGE_PREMISES
+            && !storage_stage_supported(GfxStage::Vertex) && storage_stage_supported(GfxStage::Pixel),
+        earlier_stop: None, stop_inputs: &[],
+    }]
+}
+
+fn storage_stages(visit: &mut DrawVisit<'_>) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
+    {
+        let mut evaluation = visit.exact_guard_evaluation("draw.stage.image_storage_stage", 0, Some("vertex_resource")).unwrap();
+        assert!(!admit_storage_stage(&mut evaluation, GfxStage::Vertex));
+    }
+    let reads = [(crate::mem::GUEST_BASE, 32)];
+    let mut expected = Vec::new();
+    indirect::with_fixture_view(|view, _| {
+        expected.push(stage_t::expected_input(view, visit.at, STORAGE_STAGE, "vertex", &reads));
+        let mut ordered = stage_t::ordered_resource_from(visit, view, STORAGE_STAGE, survey::STAGE_STORAGE_STAGE, "vertex", &reads)
+            .expect("an executed writer of the stage's descriptor bytes");
+        assert!(!admit_storage_stage(&mut ordered, GfxStage::Vertex));
+    });
+    crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::push_unit_expected(expected);
+}
+
 fn ordered_items(visit: &mut DrawVisit<'_>) {
     use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
     let mut io = stage();
@@ -1008,6 +1045,7 @@ pub(crate) fn fixdrawsa_batch() -> WitnessBatch {
     items(&mut visit);
     ordered_items(&mut visit);
     empty_buffers(&mut visit);
+    storage_stages(&mut visit);
     samplers(&mut visit);
     scope.take_sealed()
 }

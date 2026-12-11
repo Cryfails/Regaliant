@@ -5074,9 +5074,29 @@ fn storage_stage_supported(stage: GfxStage) -> bool {
     storage_stage_supported_check::<false>(stage).value
 }
 
+/// A storage image is written by the stage's code: the vertex stage cannot (the pixel stage can).
+#[inline]
+fn storage_stage_guard<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, stage: GfxStage,
+) -> bool {
+    if stage == GfxStage::Vertex {
+        rdna::decide!(P, evaluation, "draw.stage.image_storage_stage.vertex_refused", false)
+    } else {
+        true
+    }
+}
+
+#[inline]
+fn admit_storage_stage<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, stage: GfxStage,
+) -> bool {
+    let supported = storage_stage_guard(evaluation, stage);
+    rdna::consume_decision!(P, evaluation, "draw.stage.image_storage_stage.consume", supported)
+}
+
 #[inline]
 fn storage_stage_supported_check<const OBSERVE: bool>(stage: GfxStage) -> ProductionCheck<bool> {
-    let value = stage != GfxStage::Vertex;
+    let value = admit_storage_stage(&mut rdna::seal::Evaluation::off(), stage);
     ProductionCheck::new::<OBSERVE>("draw.rs::storage_stage_supported_check", value, |value| {
         if *value { Ok(()) } else { Err(refusal::STORAGE_IMAGE_VERTEX) }
     })
@@ -7567,10 +7587,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 pixel_storage_admission::<false>(regs, tgt, program.ps_early_tests, Some(order)).value?;
             }
         }
-        if !storage_stage_supported(GfxStage::Vertex)
-            && (v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || stores_gpu_image(&pair.vertex))
-        {
-            return Err(refusal::STORAGE_IMAGE_VERTEX);
+        if v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || stores_gpu_image(&pair.vertex) {
+            let supported = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                visit.exact_guard_evaluation("draw.stage.image_storage_stage", 0, Some("vertex_resource"))
+            }) {
+                admit_storage_stage(&mut evaluation, GfxStage::Vertex)
+            } else {
+                storage_stage_supported(GfxStage::Vertex)
+            };
+            // The vertex stage's descriptor words, asked of the ordered writer log when an executed command wrote them.
+            if OBSERVE && let Some(visit) = shadow.as_deref_mut()
+                && let Some(mut ordered) = wifdraw::stage_t::ordered_resource(visit, survey_seal::STORAGE_STAGE, survey::STAGE_STORAGE_STAGE, "vertex", &pair.vertex.reads)
+            {
+                let _ = admit_storage_stage(&mut ordered, GfxStage::Vertex);
+            }
+            if !supported {
+                return Err(refusal::STORAGE_IMAGE_VERTEX);
+            }
         }
         // What the draw reads and writes, resolved to keys now (nothing recorded yet).
         let mut needs: Vec<UseKey> = Vec::new();

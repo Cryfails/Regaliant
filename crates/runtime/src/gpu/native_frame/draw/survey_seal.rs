@@ -251,6 +251,13 @@ pub(super) const EMPTY_BUFFER: RowKey<'static> = row(
     "applicable resource item",
 );
 
+pub(super) const STORAGE_STAGE: RowKey<'static> = row(
+    "draw/survey.rs::observe_stage_items => draw.rs::storage_stage_supported_check",
+    "draw.stage.image_storage_stage",
+    "vertex or pixel/resource occurrence",
+    "applicable resource item",
+);
+
 pub(super) const SAMPLER_USE: RowKey<'static> = row(
     "draw/survey.rs::observe_samplers => draw.rs::StageIo::sampler_use",
     "draw.program.sampler_view_use",

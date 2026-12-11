@@ -551,6 +551,7 @@ fn all_five_catalogues_use_one_audit() {
     domains.extend(fixcompa2_witnesses::domain_proofs());
     domains.push(fixcompc_fixtures::fill_word_proof());
     domains.extend(wifdraw::fixdrawsc_domains());
+    domains.extend(wifdraw::fixdrawsa_domains());
     domains.extend([register_domain, fixdrawsb::ATTACHMENT_EXTENT_PROOF]);
     domains.extend(crate::gpu::native_frame::images::fiximga_domains());
     domains.extend(fiximgb::DOMAINS);

@@ -1104,6 +1104,10 @@ fn empty_enable_colour_and_depth_exports_lower_as_no_write_exports() {
     assert_eq!(translate::mrt_exports(&code), 0b101);
     assert_eq!(translate::mrt_exports_written(&code), 0b100);
     assert!(translate::export_writes_nothing(&code[0]) && !translate::export_writes_nothing(&code[1]));
+    // The census helper a draw's note reads: true for a program with a no-write export, false without one (a real export, NULL, no export).
+    assert!(translate::exports_no_write(&code));
+    assert!(!translate::exports_no_write(&decode(&[word(0, 0, 0xf, 1, 0), 0, word(9, 0, 0, 1, 0), 0, END])));
+    assert!(!translate::exports_no_write(&decode(&[END])));
     // Unstrict (live) translation is as it was: the export still declares its output.
     let code = decode(&[word(0, 0, 0, 1, 0), 0, END]);
     let live = translate::translate_for_subgroup(&code, &Plan::default(), &spec, 32).unwrap();

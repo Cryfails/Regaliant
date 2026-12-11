@@ -102,6 +102,10 @@ pub mod refusal {
     /// A census name, not a refusal: the pixel stage exports the alpha channel to the Z target (EXP target 8, EN bit 3), which no field of
     /// the depth block reads (`gfx103.json` DB_SHADER_CONTROL has no alpha-to-mask-from-Z field; Mesa reads it on GFX11 only).
     pub const MRTZ_ALPHA_IGNORED: &str = "mrtz_alpha_ignored";
+    /// A census name, not a refusal: the pixel stage has an export with no enabled channel (EN=0) to a colour target or MRTZ, which the strict
+    /// translation lowers as a no-write export (`rdna::translate::EXPORT_ENABLE_EMPTY_COLOR_NO_WRITE`; RDNA 2 ISA Table 106 gives EN=0 the
+    /// meaning "no channel is written" for the NULL export, and the game's own pixel programs emit the form to MRT0).
+    pub const EXPORT_NO_WRITE: &str = "export_enable_empty_color_no_write";
     /// The vertex stage's layer output (PA_CL_VS_OUT_CNTL.USE_VTX_RENDER_TARGET_INDX) with attachments that do not all have the same number of
     /// array slices (CB_COLORn_VIEW and DB_DEPTH_VIEW, SLICE_START to SLICE_MAX): Vulkan's rendering has one layer count for every attachment,
     /// and a layer past a smaller attachment's last slice has no state the console's one slice window per attachment maps to (`vs_out_layers`).

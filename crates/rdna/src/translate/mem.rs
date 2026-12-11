@@ -6831,6 +6831,12 @@ pub fn export_writes_nothing(ins: &Inst) -> bool {
     ins.enc == Enc::Exp && ins.exp_target() <= 8 && ins.exp_en() == 0
 }
 
+/// Whether the program has an export `export_enable_empty_color_no_write` applies to (`export_writes_nothing`): the draw counts
+/// `export_enable_empty_color_no_write` for it. Cost: one pass over the program's instructions, made once with the program.
+pub fn exports_no_write(insts: &[Inst]) -> bool {
+    insts.iter().any(export_writes_nothing)
+}
+
 pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     if tr.strict_pops {
         super::emit::export_fields(ins, &mut tr.emission).map_err(|why| format!("{why} at {:#x}", ins.pc))?;

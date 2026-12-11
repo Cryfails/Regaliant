@@ -43,6 +43,9 @@ pub fn memory_exports(
             Some(target != ExportTarget::Undefined),
             "-",
         ));
+        // A no-write export (`export_enable_empty_color_no_write`) returns in `mem::export` before the colour format is read, so the audit
+        // asks no format of it (the MRTZ enable rule above passes EN=0 for COMPR 1, as the translation does).
+        let no_write = mem::export_writes_nothing(ins);
         match target {
             ExportTarget::Depth if ins.exp_compr() => {
                 visit(Visit::exact(
@@ -52,7 +55,7 @@ pub fn memory_exports(
                     "-",
                 ));
             }
-            ExportTarget::Color if stage == Stage::Fragment => {
+            ExportTarget::Color if stage == Stage::Fragment && !no_write => {
                 let verdict = if let Some(word) = color_format {
                     let format = crate::bits(word, ins.exp_target() * 4, 4) as u8;
                     Verdict::Exact(mem::mrt_format_supported(format))
@@ -141,6 +144,32 @@ mod tests {
                     .any(|w| w.contains(COLOR_FORMAT.refusal)),
                 !pass
             );
+        }
+    }
+
+    /// `export_enable_empty_color_no_write`: the strict translation returns before it reads the colour format of an export with no
+    /// enabled channel, so the audit asks no colour format of it (any of the 16 values), while an export with a channel is asked and
+    /// agrees with the translation's `export_format_undefined`.
+    #[test]
+    fn a_no_write_export_is_asked_no_colour_format() {
+        let mut spec = cs_spec([1, 1, 1]);
+        spec.stage = Stage::Fragment;
+        spec.wave64 = false;
+        let plan = crate::analysis::Plan::default();
+        for target in 0..8u32 {
+            for en in 0..16u32 {
+                for format in 0..16u8 {
+                    spec.mrt[target as usize].export_format = format;
+                    let code = crate::decode_native_program(&[0xf800_0000 | 1 << 11 | target << 4 | en, 0, 0xbf81_0000]).unwrap();
+                    let mut rows = Vec::new();
+                    memory_exports(&code, Stage::Fragment, None, |row| rows.push(row));
+                    let asked = rows.iter().any(|row| row.site == COLOR_FORMAT);
+                    assert_eq!(asked, en != 0, "target {target} EN={en:#x} format {format}");
+                    let out = crate::translate::translate_for_stage(&code, &plan, &spec, crate::translate::SgFrame::Exact32, 32, false).unwrap();
+                    let refused = out.warnings.iter().any(|w| w.contains(COLOR_FORMAT.refusal));
+                    assert_eq!(refused, en != 0 && format > 9, "target {target} EN={en:#x} format {format}");
+                }
+            }
         }
     }
 }

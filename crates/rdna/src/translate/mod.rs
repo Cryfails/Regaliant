@@ -79,7 +79,7 @@ pub mod sgframe;
 pub use sgframe::{translate_for_stage, translate_in_frame, SgFrame};
 pub mod pops;
 /// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
-pub use mem::{export_writes_nothing, mrtz_alpha, EXPORT_ENABLE_EMPTY_COLOR_NO_WRITE, NGG_WAVE_INFO};
+pub use mem::{export_writes_nothing, exports_no_write, mrtz_alpha, EXPORT_ENABLE_EMPTY_COLOR_NO_WRITE, NGG_WAVE_INFO};
 #[cfg(any(test, feature = "swz-marks-unrolled"))]
 pub use mem::set_swz_marks_unrolled;
 pub mod native;

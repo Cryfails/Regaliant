@@ -764,9 +764,9 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
                         }
                     }
                     let _ = depth_target_view_checked(ctx_reg(regs, 0x28008), ctx_reg(regs, 0x28040), &mut TargetChecks::what_if(regs, None, visit));
+                    depthproof::what_if_planes(regs, visit);
                 }
             }
-            depthproof::what_if_planes(regs, visit);
         };
         match bound {
             Some(true) => inspect(visit),

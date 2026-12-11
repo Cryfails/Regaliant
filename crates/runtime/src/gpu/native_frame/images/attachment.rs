@@ -1,10 +1,12 @@
 use crate::gpu::native_frame::images::{Area, CoverRect, Entry, FrameStart, Hole, ImageDiagnostics, NativeImages, Surface, cover, hole, name};
 use ash::vk;
+use super::ledger::Ledger;
 use super::predicate::ImagePredicate;
 use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::{DrawRule, Visit}};
 
 const LOAD_SOURCE: &str = "Vulkan VkAttachmentLoadOp and VkRenderingInfo; current native image incarnation and ledger";
 const VIEW_CONTENTS: DrawRule = DrawRule::new("draw.attachment.non_attachment_views", hole::IMAGE_CONTENTS_UNPROVEN, "Vulkan VkImageSubresourceRange; NativeImages::unproven_view and image ledger");
+const CELL_CONTENTS: DrawRule = DrawRule::new("draw.attachment.cell_contents", hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE);
 
 fn identity_matches(e: &Entry, surface: &Surface) -> bool {
     e.image == surface.image && e.format == surface.format && (e.width, e.height) == (surface.extent.width, surface.extent.height)
@@ -28,6 +30,41 @@ fn area_inside(rect: CoverRect, extent: (u32, u32)) -> bool {
 
 fn inside_layers(first: u32, count: u32, layers: u32) -> Option<u32> {
     first.checked_add(count).filter(|&end| count != 0 && end <= layers)
+}
+
+#[inline(always)]
+fn cell_contents<const MARK: bool, D: ImageDiagnostics>(
+    ledger: &Ledger<D>, cell: (u64, u32, u32), rect: CoverRect, extent: (u32, u32),
+    created: bool, incomplete: bool, part: u8, shadow: Option<&mut Visit<'_>>,
+) -> Option<&'static str> {
+    let reason = ledger.unproven_attachment(cell, rect, extent, created, incomplete);
+    if MARK && let Some(visit) = shadow {
+        let arm = reason.unwrap_or(hole::IMAGE_CONTENTS_UNPROVEN);
+        ImagePredicate::decide::<MARK>(CELL_CONTENTS.id(), reason.is_none(), "proved", arm, |marker| {
+            visit.image_predicate(CELL_CONTENTS, part, Some(u64::from(cell.2)), arm, marker);
+        });
+    }
+    reason
+}
+
+fn what_if_completed_store<D: ImageDiagnostics>(
+    ledger: &Ledger<D>, cell: (u64, u32, u32), rect: CoverRect, extent: (u32, u32),
+    created: bool, incomplete: bool, part: u8, visit: &mut Visit<'_>,
+) {
+    // unproven_attachment first refuses a pending store. Once the store has
+    // settled, every possible coverage map either covers the requested
+    // rectangle or leaves a gap. Full and empty cover represent these two
+    // classes while keeping the actual cell, area and refusal inputs.
+    let mut settled = Ledger::<super::NoDiag>::default();
+    if ledger.refused.contains(&cell) { settled.refused.insert(cell); }
+    if ledger.named.contains(&cell.0) { settled.named.insert(cell.0); }
+    visit.assuming("settled_attachment_store_leaves_gap", |visit| {
+        let _ = cell_contents::<true, _>(&settled, cell, rect, extent, created, incomplete, part, Some(visit));
+    });
+    settled.cover.insert(cell, cover::Cover::Full);
+    visit.assuming("settled_attachment_store_covers_area", |visit| {
+        let _ = cell_contents::<true, _>(&settled, cell, rect, extent, created, incomplete, part, Some(visit));
+    });
 }
 
 #[cfg(test)]
@@ -98,17 +135,16 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
             Some(u64::from(layer)), name::IMAGE_MEMORY_WRITE_NOT_APPLIED, "current", "refill_owed");
         let reason = if owed {
             if MARK && let Some(visit) = &mut shadow {
-                let rule = DrawRule::new("draw.attachment.cell_contents", hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE);
-                visit.check(rule, part, Outcome::Unresolved("attachment_cell_refill_owed"), Some(u64::from(layer)));
+                visit.check(CELL_CONTENTS, part, Outcome::Unresolved("attachment_cell_refill_owed"), Some(u64::from(layer)));
             }
             name::IMAGE_MEMORY_WRITE_NOT_APPLIED
         } else {
-            let reason = images.contents.ledger.unproven_attachment((base, 0, layer), rect, extent, created, e.incomplete);
-            if load_gate!("draw.attachment.cell_contents", reason.is_none(), Some(u64::from(layer)),
-                reason.unwrap_or(hole::IMAGE_CONTENTS_UNPROVEN), "proved", "unproved") {
-                continue;
+            let cell = (base, 0, layer);
+            let ledger = &images.contents.ledger;
+            let Some(reason) = cell_contents::<MARK, _>(ledger, cell, rect, extent, created, e.incomplete, part, shadow.as_deref_mut()) else { continue };
+            if MARK && matches!(reason, hole::READ_BEFORE_WRITE | "color_attachment_store_pending") && let Some(visit) = &mut shadow {
+                what_if_completed_store(ledger, cell, rect, extent, created, e.incomplete, part, visit);
             }
-            let Some(reason) = reason else { continue };
             reason
         };
         if MARK { continue; }
@@ -202,7 +238,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn unproven_view_with<const MARK: bool>(&self, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32),
         mark: impl FnOnce(ImagePredicate, Option<(&'static str, u32, bool)>)) -> Option<(&'static str, u32, bool)> {
         let status = self.read_view_contents(image, key, lo, hi, layers);
-        if ImagePredicate::decide::<MARK>(VIEW_CONTENTS.id(), status.is_none(), "readable", "unproved", |marker| mark(marker, status)) {
+        if ImagePredicate::decide::<MARK>(VIEW_CONTENTS.id(), status.is_none(), "readable",
+            status.map_or(hole::IMAGE_CONTENTS_UNPROVEN, |(why, _, _)| why), |marker| mark(marker, status)) {
             None
         } else {
             status

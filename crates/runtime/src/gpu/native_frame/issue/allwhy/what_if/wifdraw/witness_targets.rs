@@ -47,8 +47,10 @@ pub(in crate::gpu::native_frame) fn collect(record: &mut dyn FnMut(&Scope)) {
     color_registers(record);
     depth_registers(record);
     attachment_state(record);
+    non_attachment_views(record);
     clear_claims(record);
     target_preflights(record);
+    import_preflight_cases(record);
     target_binds(record);
     materialization(record);
     creation(record);
@@ -298,6 +300,12 @@ fn depth_registers(record: &mut dyn FnMut(&Scope)) {
         write(&mut overlapping, second, ctx_reg(&regs, first));
         assert_verdict(&emit(&overlapping, record), rule, false);
     }
+
+    write(&mut regs, 0x28048, 0);
+    let stopped = emit(&regs, record);
+    assert_verdict(&stopped, "draw.depth.base", false);
+    assert_eq!(test_checks(&stopped, AT, "draw.stencil.base"),
+        [(8, Outcome::Unresolved("earlier_target_predicate_refused"), Some(STENCIL))]);
 }
 
 fn color_entry(t: TargetSpec) -> Entry {
@@ -380,6 +388,8 @@ fn surface(t: TargetSpec) -> Surface {
 }
 
 fn attachment_state(record: &mut dyn FnMut(&Scope)) {
+    use vk::Handle as _;
+
     let target = color_target_spec(&color_regs(), 0).unwrap();
     let good = surface(target);
     let mut rig = Rig::new();
@@ -405,23 +415,78 @@ fn attachment_state(record: &mut dyn FnMut(&Scope)) {
         rig.0.visit_read_view(COLOR, 0, 0, (0, 1), visit)
     }));
 
-    let mut wrong = good;
-    wrong.format = vk::Format::R8_UINT;
-    record(&emit(&rig.0, &wrong, (0, 1), FULL));
-    wrong = good;
-    wrong.extent.width = 0;
-    rig.0.active.surfaces.get_mut(&COLOR).unwrap().width = 0;
-    record(&emit(&rig.0, &wrong, (0, 1), FULL));
-    rig.0.active.surfaces.get_mut(&COLOR).unwrap().width = SIDE;
-    wrong = good;
-    wrong.aspect = vk::ImageAspectFlags::DEPTH;
-    record(&emit(&rig.0, &wrong, (0, 1), FULL));
-    record(&emit(&rig.0, &good, (0, 0), FULL));
-    record(&emit(&rig.0, &good, (u32::MAX, 1), FULL));
-    record(&emit(&rig.0, &good, (0, 1), (1, 0, SIDE + 1, SIDE)));
-    rig.0.active.surfaces.get_mut(&COLOR).unwrap().volume = true;
+    let mut refuse = |images: &NativeImages, candidate: Surface, layers, area, rule| {
+        let scope = emit(images, &candidate, layers, area);
+        assert_verdict(&scope, rule, false);
+        assert_eq!(attachment::holes(images, &candidate, layers, area)[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        record(&scope);
+    };
+    for layers in [(0, 0), (u32::MAX, 1), (1, 1)] {
+        refuse(&rig.0, good, layers, FULL, "draw.attachment.layer_span");
+    }
+    for wrong in [
+        Surface { image: vk::Image::from_raw(1), ..good },
+        Surface { format: vk::Format::R8_UINT, ..good },
+        Surface { extent: vk::Extent3D { width: SIDE - 1, ..good.extent }, ..good },
+        Surface { extent: vk::Extent3D { height: SIDE - 1, ..good.extent }, ..good },
+    ] {
+        refuse(&rig.0, wrong, (0, 1), FULL, "draw.attachment.surface_identity");
+    }
+    for (width, height) in [(0, SIDE), (SIDE, 0), (0, 0)] {
+        let entry = rig.0.active.surfaces.get_mut(&COLOR).unwrap();
+        (entry.width, entry.height) = (width, height);
+        let wrong = Surface { extent: vk::Extent3D { width, height, ..good.extent }, ..good };
+        refuse(&rig.0, wrong, (0, 1), FULL, "draw.attachment.extent_nonzero");
+    }
+    for (volume, levels) in [(true, 1), (false, 0)] {
+        let entry = rig.0.active.surfaces.get_mut(&COLOR).unwrap();
+        (entry.width, entry.height, entry.volume, entry.levels) = (SIDE, SIDE, volume, levels);
+        refuse(&rig.0, good, (0, 1), FULL, "draw.attachment.image_shape");
+    }
+    rig.0.active.surfaces.get_mut(&COLOR).unwrap().levels = 1;
+    let depth = vk::ImageAspectFlags::DEPTH;
+    for wrong in [Surface { aspect: depth, ..good }, Surface { image_aspect: depth, ..good }] {
+        refuse(&rig.0, wrong, (0, 1), FULL, "draw.attachment.color_aspect");
+    }
+    rig.0.active.surfaces.get_mut(&COLOR).unwrap().aspect = depth;
+    refuse(&rig.0, good, (0, 1), FULL, "draw.attachment.color_aspect");
+    rig.0.active.surfaces.get_mut(&COLOR).unwrap().aspect = vk::ImageAspectFlags::COLOR;
+    for area in [(1, 0, SIDE + 1, SIDE), (0, 1, SIDE, SIDE + 1), (SIDE, 0, SIDE + 1, SIDE)] {
+        refuse(&rig.0, good, (0, 1), area, "draw.attachment.area_inside_extent");
+    }
+    let cell = (COLOR, 0, 0);
+    let left = (0, 0, SIDE / 2, SIDE);
+    rig.0.contents.ledger.cover.insert(cell, cover::Cover::of_rect(left, (SIDE, SIDE)).unwrap());
+    for (area, expected) in [(left, None), (FULL, Some(hole::IMAGE_CONTENTS_UNPROVEN))] {
+        let scope = emit(&rig.0, &good, (0, 1), area);
+        assert_verdict(&scope, "draw.attachment.cell_contents", expected.is_none());
+        assert_eq!(attachment::holes(&rig.0, &good, (0, 1), area).first().map(|h| h.name.as_str()), expected);
+        record(&scope);
+    }
+    rig.0.contents.ledger.cover.remove(&cell);
+    rig.0.active.surfaces.get_mut(&COLOR).unwrap().incomplete = true;
+    assert_eq!(attachment::holes(&rig.0, &good, (0, 1), FULL)[0].name, name::CARRY_INCOMPLETE);
     record(&emit(&rig.0, &good, (0, 1), FULL));
-    rig.0.active.surfaces.get_mut(&COLOR).unwrap().volume = false;
+    rig.0.active.surfaces.get_mut(&COLOR).unwrap().incomplete = false;
+    rig.0.contents.ledger.refused.insert(cell);
+    assert_eq!(attachment::holes(&rig.0, &good, (0, 1), FULL)[0].name, hole::READ_BEFORE_WRITE);
+    record(&emit(&rig.0, &good, (0, 1), FULL));
+    rig.0.contents.ledger.initialize_cell(cell);
+    let end = Arc::new(crate::gpu::native_frame::draw::color_pass::End::new(AT, 0));
+    rig.0.contents.ledger.color_store(COLOR, (0, 1), &end, AT);
+    let pending = emit(&rig.0, &good, (0, 1), FULL);
+    assert_eq!(test_checks(&pending, AT, "draw.attachment.cell_contents"), [
+        (0, Outcome::Exact(false), Some(0)),
+        (0, Outcome::Assumed { pass: false, proof: "settled_attachment_store_leaves_gap" }, Some(0)),
+        (0, Outcome::Assumed { pass: true, proof: "settled_attachment_store_covers_area" }, Some(0)),
+    ]);
+    assert_eq!(attachment::holes(&rig.0, &good, (0, 1), FULL)[0].name, "color_attachment_store_pending");
+    record(&pending);
+    end.finish();
+    let finished = emit(&rig.0, &good, (0, 1), FULL);
+    assert_verdict(&finished, "draw.attachment.cell_contents", true);
+    assert!(attachment::holes(&rig.0, &good, (0, 1), FULL).is_empty());
+    record(&finished);
     rig.0.refill_mark(GuestRange {
         base: COLOR,
         len: 1,
@@ -434,11 +499,12 @@ fn attachment_state(record: &mut dyn FnMut(&Scope)) {
     assert!(holes.iter().any(|hole| hole.name == name::IMAGE_MEMORY_WRITE_NOT_APPLIED));
     record(&owed);
     // An empty render area reaches no cell, even with a pending write.
-    let empty_area = (1, 1, 1, SIDE);
-    let untouched = emit(&rig.0, &good, (0, 1), empty_area);
-    assert!(attachment::holes(&rig.0, &good, (0, 1), empty_area).is_empty());
-    assert!(test_checks(&untouched, AT, "draw.attachment.cell_contents").is_empty());
-    assert!(test_checks(&untouched, AT, "draw.attachment.refill_current").is_empty());
+    for empty_area in [(1, 1, 1, SIDE), (1, 1, SIDE, 1), (2, 1, 1, SIDE), (1, 2, SIDE, 1)] {
+        let untouched = emit(&rig.0, &good, (0, 1), empty_area);
+        assert!(attachment::holes(&rig.0, &good, (0, 1), empty_area).is_empty());
+        assert!(test_checks(&untouched, AT, "draw.attachment.cell_contents").is_empty());
+        assert!(test_checks(&untouched, AT, "draw.attachment.refill_current").is_empty());
+    }
 
     let mut frame = FrameStart {
         frame: 1,
@@ -455,14 +521,61 @@ fn attachment_state(record: &mut dyn FnMut(&Scope)) {
         record(&scope);
     }
     frame.changed = Arc::new(BTreeSet::new());
+    let mut carry = |rig: &Rig, frame: &FrameStart, expected| {
+        let mut scope = Scope::default();
+        rig.0.visit_carried_cover(frame, &mut scope);
+        assert_eq!(scope.draw_carry[0].verdict, expected);
+        record(&scope);
+    };
+    carry(&rig, &frame, Ok(()));
     frame.prev.unknown_writer = true;
-    let mut scope = Scope::default();
-    rig.0.visit_carried_cover(&frame, &mut scope);
-    assert_eq!(
-        scope.draw_carry[0].verdict,
-        Err("carried_cover_previous_writer_extent_unknown")
-    );
-    record(&scope);
+    carry(&rig, &frame, Err("carried_cover_previous_writer_extent_unknown"));
+    frame.prev.unknown_writer = false;
+    frame.prev.surfaces = Arc::new(BTreeSet::from([COLOR]));
+    carry(&rig, &frame, Err("carried_cover_previous_surface_writer"));
+    frame.prev.surfaces = Default::default();
+    Arc::make_mut(&mut frame.prev.ranges).add(COLOR - 1, COLOR);
+    carry(&rig, &frame, Ok(()));
+    Arc::make_mut(&mut frame.prev.ranges).add(COLOR, COLOR + 1);
+    carry(&rig, &frame, Err("carried_cover_previous_range_writer"));
+    rig.0.active.surfaces.get_mut(&COLOR).unwrap().range = None;
+    carry(&rig, &frame, Err("carried_cover_cell_backing_span_missing"));
+    rig.0.active.surfaces.get_mut(&COLOR).unwrap().levels = 0;
+    carry(&rig, &frame, Err("carried_cover_cell_outside_color_image"));
+}
+
+fn non_attachment_views(record: &mut dyn FnMut(&Scope)) {
+    const RULE: &str = "draw.attachment.non_attachment_views";
+    let regs = depth_regs(true, false);
+    let t = depth_target_spec(&regs).unwrap();
+    let mut rig = Rig::new();
+    let read = |rig: &Rig, base, lo, hi, layers| {
+        observe(|visit| rig.0.visit_read_view(base, lo, hi, layers, visit))
+    };
+    let missing = read(&rig, DEPTH, 0, 0, (0, 1));
+    assert_eq!(test_checks(&missing, AT, RULE),
+        [(0, Outcome::Unresolved("read_view_incarnation_not_bound"), Some(DEPTH))]);
+    rig.0.surf_insert(DEPTH, depth_entry(t, &regs));
+    rig.0.depth_bindings.stencil_of.insert(STENCIL, DEPTH);
+    for (base, part) in [(DEPTH, 1), (STENCIL, 2)] {
+        for (lo, hi, layers) in [(1, 0, (0, 1)), (0, 1, (0, 1)), (0, 0, (0, 0)), (0, 0, (1, 1))] {
+            let outside = read(&rig, base, lo, hi, layers);
+            assert_eq!(test_checks(&outside, AT, RULE),
+                [(0, Outcome::Unresolved("requested_view_outside_held_incarnation"), Some(base))]);
+        }
+        let cell = (DEPTH, 0, 0);
+        for refused in [false, true] {
+            if refused {
+                rig.0.contents.ledger.refused.insert(cell);
+            } else {
+                rig.0.contents.ledger.initialize_cell(cell);
+            }
+            let scope = read(&rig, base, 0, 0, (0, 1));
+            assert_eq!(rig.0.unproven_view(DEPTH, base, 0, 0, (0, 1)).is_some(), refused);
+            assert_eq!(test_checks(&scope, AT, RULE), [(part, Outcome::Exact(!refused), Some(0))]);
+            record(&scope);
+        }
+    }
 }
 
 fn clear_claims(record: &mut dyn FnMut(&Scope)) {
@@ -682,6 +795,143 @@ fn target_preflights(record: &mut dyn FnMut(&Scope)) {
     let alias = emit(&rig.0, &regs, None, None);
     assert_verdict(&alias, "draw.depth.import_plane_preflight", false);
     record(&alias);
+}
+
+fn import_source(t: TargetSpec, plane: DsPlane) -> Entry {
+    let (base, swizzle, bytes, format) = match plane {
+        DsPlane::Depth if t.format == vk::Format::D16_UNORM => (t.base, t.sw_mode, 14, vk::Format::R16_UNORM),
+        DsPlane::Depth => (t.base, t.sw_mode, 56, vk::Format::R32_SFLOAT),
+        DsPlane::Stencil => (t.stencil_base, t.stencil_sw_mode, 1, vk::Format::R8_UINT),
+    };
+    let mut source = refill::entry(
+        base, refill::layout_of(swizzle, bytes, t.width, t.height, 1, 1), format, Made::Texture, 1, 1,
+    );
+    source.samples = t.samples;
+    source
+}
+
+#[test]
+fn import_preflight_stops_at_the_first_refused_plane() {
+    import_preflight_cases(&mut |_| {});
+}
+
+fn import_preflight_cases(record: &mut dyn FnMut(&Scope)) {
+    const RULE: &str = "draw.depth.import_plane_preflight";
+    let regs = depth_regs(true, false);
+    let t = depth_target_spec(&regs).unwrap();
+    let proof = depth_entry(t, &regs).depth_layout.unwrap();
+    let depth_ok = (0, Outcome::Exact(true), Some(DEPTH));
+    let stencil_ok = (1, Outcome::Exact(true), Some(STENCIL));
+    let depth_fail = (0, Outcome::Exact(false), Some(DEPTH));
+    let stencil_fail = (1, Outcome::Exact(false), Some(STENCIL));
+    let mut verify = |rig: &Rig, t: TargetSpec, proof, expected, checks: &[_]| {
+        assert_eq!(rig.0.preflight_imports(&t, proof), expected);
+        let mut evidence = Evidence::default();
+        let scope = observe(|visit| rig.0.observe_preflight_imports(&t, proof, &mut evidence, Some(visit)));
+        assert_eq!(test_checks(&scope, AT, RULE), checks);
+        match expected {
+            Ok(()) => assert!(!evidence.has_failure()),
+            Err(why) => assert!(evidence.contains(why), "{why}"),
+        }
+        record(&scope);
+    };
+    let mut rig = Rig::new();
+    // No held source and both held clean sources reach both decisions.
+    verify(&rig, t, proof, Ok(()), &[depth_ok, stencil_ok]);
+    for (base, which) in [(DEPTH, DsPlane::Depth), (STENCIL, DsPlane::Stencil)] {
+        rig.0.surf_insert(base, import_source(t, which));
+    }
+    verify(&rig, t, proof, Ok(()), &[depth_ok, stencil_ok]);
+
+    let current_writer = Some((rig.0.contents.frame_no, rig.0.contents.ledger.cmd));
+    rig.0.active.surfaces.get_mut(&DEPTH).unwrap().bound_writer = current_writer;
+    // Either result at stencil is unreachable when depth stops production.
+    verify(&rig, t, proof, Err(name::SURFACE_ALIAS), &[depth_fail]);
+    rig.0.active.surfaces.get_mut(&STENCIL).unwrap().bound_writer = current_writer;
+    verify(&rig, t, proof, Err(name::SURFACE_ALIAS), &[depth_fail]);
+    rig.0.active.surfaces.get_mut(&DEPTH).unwrap().bound_writer = None;
+    verify(&rig, t, proof, Err(name::SURFACE_ALIAS), &[depth_ok, stencil_fail]);
+    rig.0.active.surfaces.get_mut(&STENCIL).unwrap().bound_writer = None;
+
+    // A non-plane at depth is handled later by the target's alias rule. A
+    // non-plane at stencil is already a conflict unless owned by this DB.
+    let color = color_target_spec(&color_regs(), 0).unwrap();
+    rig.0.surf_insert(DEPTH, color_entry(TargetSpec { base: DEPTH, ..color }));
+    rig.0.surf_insert(STENCIL, color_entry(TargetSpec { base: STENCIL, ..color }));
+    verify(&rig, t, proof, Err(name::SURFACE_ALIAS), &[depth_ok, stencil_fail]);
+    rig.0.depth_bindings.stencil_of.insert(STENCIL, COLOR);
+    verify(&rig, t, proof, Err(name::SURFACE_ALIAS), &[depth_ok, stencil_fail]);
+    rig.0.depth_bindings.stencil_of.insert(STENCIL, DEPTH);
+    verify(&rig, t, proof, Ok(()), &[depth_ok, stencil_ok]);
+
+    // A written plane reaches the sample, offer and backing-layout checks in
+    // that order. Use the offer seam so the same cases work on every device.
+    let mut depth = import_source(t, DsPlane::Depth);
+    depth.native_made = true;
+    rig.0.surf_insert(DEPTH, depth);
+    let mut stencil = import_source(t, DsPlane::Stencil);
+    stencil.native_made = true;
+    rig.0.surf_insert(STENCIL, stencil);
+    rig.0.refills.transfer_caps = Some(TransferCaps { depth_range_unrestricted: false, ..TransferCaps::default() });
+    verify(&rig, t, proof, Err(IMAGE_REFILL_DEPTH_RANGE), &[depth_fail]);
+    rig.0.refills.transfer_caps = Some(TransferCaps { depth_range_unrestricted: true, ..TransferCaps::default() });
+    verify(&rig, t, proof, Ok(()), &[depth_ok, stencil_ok]);
+    for count in [2, 4, 8] {
+        let msaa = TargetSpec { samples: count, ..t };
+        rig.0.active.surfaces.get_mut(&DEPTH).unwrap().samples = count;
+        rig.0.active.surfaces.get_mut(&STENCIL).unwrap().samples = count;
+        verify(&rig, msaa, proof, Err(name::IMAGE_MSAA_COPY), &[depth_fail]);
+        rig.0.active.surfaces.get_mut(&DEPTH).unwrap().native_made = false;
+        verify(&rig, msaa, proof, Err(name::IMAGE_MSAA_COPY), &[depth_ok, stencil_fail]);
+        rig.0.active.surfaces.get_mut(&DEPTH).unwrap().native_made = true;
+    }
+    for base in [DEPTH, STENCIL] {
+        rig.0.active.surfaces.get_mut(&base).unwrap().samples = 1;
+    }
+    for (base, plane, checks) in [
+        (DEPTH, DsPlane::Depth, &[depth_fail][..]),
+        (STENCIL, DsPlane::Stencil, &[depth_ok, stencil_fail][..]),
+    ] {
+        let e = rig.0.active.surfaces.get_mut(&base).unwrap();
+        e.dcc = true;
+        verify(&rig, t, proof, Err(plane.storage_error()), checks);
+        let e = rig.0.active.surfaces.get_mut(&base).unwrap();
+        e.dcc = false;
+        let saved = e.layout.clone();
+        e.layout = Err(Refusal::PipesUnproven);
+        verify(&rig, t, proof, Err(Refusal::PipesUnproven.name()), checks);
+        let e = rig.0.active.surfaces.get_mut(&base).unwrap();
+        e.layout = saved.clone();
+        e.layout.as_mut().unwrap().repack = true;
+        verify(&rig, t, proof, Err(plane.layout_error()), checks);
+        let e = rig.0.active.surfaces.get_mut(&base).unwrap();
+        e.layout = saved;
+        let range = e.range.take();
+        verify(&rig, t, proof, Err(plane.layout_error()), checks);
+        rig.0.active.surfaces.get_mut(&base).unwrap().range = range;
+    }
+    let mut d16_regs = depth_regs(false, false);
+    write(&mut d16_regs, 0x28040, 1 | (24 << 4));
+    let d16 = depth_target_spec(&d16_regs).unwrap();
+    let plain = depth_entry(d16, &d16_regs).depth_layout.unwrap();
+    let mut source = import_source(d16, DsPlane::Depth);
+    source.native_made = true;
+    rig.0.surf_insert(DEPTH, source);
+    rig.0.refills.transfer_caps = Some(TransferCaps { depth_range_unrestricted: false, ..TransferCaps::default() });
+    // D16 succeeds without the offer, and an unbound stencil is never visited
+    // even though its stale entry is still in the store.
+    verify(&rig, d16, plain, Ok(()), &[depth_ok]);
+
+    // A compressed target cannot receive plain source bytes even with the
+    // unrestricted depth range offer and a matching source layout.
+    let regs = depth_regs(true, true);
+    let t = depth_target_spec(&regs).unwrap();
+    let proof = depth_entry(t, &regs).depth_layout.unwrap();
+    let mut source = import_source(t, DsPlane::Depth);
+    source.native_made = true;
+    rig.0.surf_insert(DEPTH, source);
+    rig.0.refills.transfer_caps = Some(TransferCaps::of_device(true));
+    verify(&rig, t, proof, Err(name::TARGET_DEPTH_STORAGE_CHANGED), &[depth_fail]);
 }
 
 fn cached_view(entry: &mut Entry, t: TargetSpec) {

@@ -54,11 +54,13 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         let plan = match self.observed_plan(cx.io.arena, program, code_base, rsrc2, super::tid_seeds(regs)) {
             Ok(plan) => plan,
             Err(why) => {
+                decisive_table_visit(capture, R::ResourcePlan, 0, "dispatch_program_plan_resolves", false, why.addr);
                 capture.record(R::ResourcePlan, 0, RangeOutcome::Exact(false), why.addr, Some(why.verdict));
                 return;
             }
         };
         capture.exact(R::ResourcePlan, true, None);
+        decisive_table_visit(capture, R::ResourcePlan, 0, "dispatch_program_plan_resolves", true, None);
         capture.set_user_proof(user_sgprs, |i| regs.proven(Space::Sh, REG_USER_DATA + i));
         let wave64 = d.initiator & INITIATOR_W32 == 0;
         let id = NonZeroU64::new(program).map(|cs| ComputeId { cs, spec: ComputeSpec { wave64 } });
@@ -115,10 +117,14 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 let binding = slots.and_then(|slots| slots.res.iter().filter(|slot| slot.res as usize == index)
                     .map(|slot| slot.binding).find(|&binding| bindless::array_dim_class(binding).is_some_and(|(_, k)| k == class.code())));
                 watch.route(R::TexelRoute, true, "texel_view");
+                decisive_table_visit(watch, R::TexelRoute, 0, "formatted_buffer_binding_route_available", true, None);
                 bindless::observe_texel_registration(binding, storage, range, info.back, placed.buf, watch);
             }
             Ok((fmtbuf::TexelBind::Raw { view_refusal, .. }, _, _)) => match addressed {
-                Some(addressed) => watch.record(R::TexelRoute, 1, RangeOutcome::Exact(addressed), None, Some(view_refusal)),
+                Some(addressed) => {
+                    watch.record(R::TexelRoute, 1, RangeOutcome::Exact(addressed), None, Some(view_refusal));
+                    decisive_table_visit(watch, R::TexelRoute, 0, "formatted_buffer_binding_route_available", addressed, None);
+                }
                 None => watch.unknown(R::TexelRoute, "texel_store_addressing_unproved"),
             },
             Err(reason) => watch.record(R::TexelRoute, 1, RangeOutcome::Exact(false), None, Some(reason)),
@@ -393,7 +399,12 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         let replay = cx.unrun.is_replay();
         let run_all = cx.unrun.run_all();
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = super::super::guest::GuestReader::<OBSERVE, _> { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch };
+        // Read the same held run-all words with a private taint log. This
+        // report never supplies a value for a missing arena dword and never
+        // mutates the dispatch's execution or write-order state.
+        let shadow_taint = std::cell::RefCell::new(Vec::new());
+        let lax = (run_all && watch.enabled()).then_some(&shadow_taint);
+        let guest = super::super::guest::GuestReader::<OBSERVE, _> { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax, watch };
         // Scalar loads: the words the SGPR block holds.
         for (load, (l, _)) in plan.loads.iter().zip(tr::load_offsets(plan)).enumerate() {
             watch.resource(load);
@@ -437,8 +448,12 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             let slot = slots.and_then(|s| s.res.iter().find(|s| s.res as usize == i));
             if watch.enabled() {
                 watch.predicate("compute/survey.rs::survey_resources", || {
-                    if slots.is_some() { watch.exact(R::ResourceSlot, slot.is_some(), Some(i as u64)); }
-                    else { watch.unknown(R::ResourceSlot, "dispatch_store_binding_unproved"); }
+                    if slots.is_some() {
+                        watch.exact(R::ResourceSlot, slot.is_some(), Some(i as u64));
+                        decisive_table_visit(watch, R::ResourceSlot, 0, "dispatch_resource_has_stored_slot", slot.is_some(), Some(i as u64));
+                    } else {
+                        watch.unknown(R::ResourceSlot, "dispatch_store_binding_unproved");
+                    }
                 });
             }
             if OBSERVE && slots.is_some() && slot.is_none() {
@@ -509,6 +524,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                             if watch.enabled() {
                                 watch.predicate("compute/survey.rs::survey_resources", || {
                                     watch.exact(R::ResourceSpec, spec_matches, Some(i as u64));
+                                    decisive_table_visit(watch, R::ResourceSpec, 0, "dispatch_buffer_spec_matches_stored_slot", spec_matches, Some(i as u64));
                                     // The shader's formatted bit decides which buffer spec is used.
                                     let raw = (buffer_spec(false, &v) == slot.spec) as u64;
                                     let formatted = (buffer_spec(true, &v) == slot.spec) as u64;
@@ -729,6 +745,7 @@ pub(in crate::gpu::native_frame) fn observe_dispatch_sgpr<const OBSERVE: bool>(
     let device_span = guest.gpu_written(base, len);
     watch.predicate("compute/survey.rs::observe_dispatch_sgpr", || {
         watch.route(R::SgprDevice, device_span, "sgpr_copy_entire_load_on_device");
+        decisive_table_visit(watch, R::SgprDevice, 0, "known_sgpr_span_requires_device_load", device_span, Some(base));
     });
     for word in 0..load.dwords {
         let address = base + 4 * u64::from(word);
@@ -754,12 +771,14 @@ pub(in crate::gpu::native_frame) fn observe_table_rows<const OBSERVE: bool>(
         Ok(source) => {
             watch.predicate("compute/survey.rs::observe_table_rows", || {
                 watch.exact(R::TableProof, true, Some(source.entries));
+                decisive_table_visit(watch, R::TableProof, 0, "dispatch_table_source_allows_row_traversal", true, Some(source.entries));
             });
             source
         }
         Err(why) => {
             watch.predicate("compute/survey.rs::observe_table_rows", || {
                 watch.record(R::TableProof, 0, RangeOutcome::Exact(false), why.addr, Some(why.verdict));
+                decisive_table_visit(watch, R::TableProof, 0, "dispatch_table_source_allows_row_traversal", false, why.addr);
             });
             if watch.enabled() && super::table_can_be_empty(why.verdict) {
                 // These are the fallback's slots. A repaired extent has its

@@ -916,6 +916,7 @@ pub(super) fn record_table_gate(
     watch.exact(R::TableSamplerLimit, samplers <= u64::from(offer.max_samplers), Some(samplers));
     let result = table_gate_of(&offer, images, samplers);
     watch.result(R::TableGate, &result);
+    super::compute::decisive_table_visit(watch, R::TableGate, 0, "device_offer_accepts_table_descriptor_counts", result.is_ok(), Some(images));
     Some(result)
 }
 

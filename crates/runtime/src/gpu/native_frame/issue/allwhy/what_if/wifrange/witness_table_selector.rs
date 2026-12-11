@@ -1,0 +1,238 @@
+//! Execute the selector's emitted SPIR-V data flow with a private table block.
+//! The fixture injects the byte offset where the translated scalar T# load
+//! writes it. It stops at the image array index, before descriptor access.
+
+use super::{Partitions, Watch};
+use crate::gpu::native_frame::bindless::TableLayout;
+use crate::gpu::native_frame::compute::decisive_table_visit;
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::RangeRule as R;
+use rdna::{
+    analysis::{self, Plan, ResKind},
+    translate::{self as tr, ImageDim, NumClass, ResSpec},
+};
+use rspirv::{
+    dr::{Instruction, Module, Operand},
+    spirv::{Op, Word},
+};
+use std::collections::BTreeMap;
+
+const INDEX: &str = "translated_table_index_inside_bound_count";
+const SLOT: &str = "translated_table_selected_slot_nonzero";
+const OWNER: &str = "compute.rs::read_table";
+
+fn translate_selector() -> (Plan, usize, Module) {
+    let op = |table: &[(u16, &str)], name| {
+        u32::from(
+            table
+                .iter()
+                .find(|(_, names)| names.split('/').next() == Some(name))
+                .unwrap()
+                .0,
+        )
+    };
+    use rdna::tables::{MIMG, SOP2};
+    let scalar = |name, inline| {
+        (0b10 << 30) | (op(SOP2, name) << 23) | (2 << 16) | ((128 + inline) << 8) | 2
+    };
+    // s_and_b32; s_lshl_b32; s_load_dwordx8 from the pointer plus
+    // scalar offset; s_waitcnt; image_load; s_endpgm.
+    let words = [
+        scalar("s_and_b32", 3),
+        scalar("s_lshl_b32", 5),
+        0xf40c_0200,
+        0x0400_0000,
+        0xbf8c_c07f,
+        (0x3C << 26) | (op(MIMG, "image_load") << 18) | (0xF << 8) | (1 << 3),
+        4 << 8 | 2 << 16,
+        0xBF81_0000,
+    ];
+    let code = rdna::decode_native_program(&words).unwrap();
+    let plan = analysis::analyze_native(&code, 4, 0, &analysis::Seeds::default());
+    assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+    let table = plan
+        .resources
+        .iter()
+        .position(|r| r.kind == ResKind::ImageTable)
+        .unwrap();
+    let mut spec = tr::Spec::from_words(concat!(
+        "s2 c 4 0 0 0 0 32,1,1 0 0 - - - - 0 0 0 - ",
+        "0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - -",
+    ))
+    .unwrap();
+    spec.bindless = true;
+    spec.resources = plan
+        .resources
+        .iter()
+        .map(|r| match r.kind {
+            ResKind::ImageTable => ResSpec::Image {
+                dim: ImageDim::D2,
+                class: NumClass::Float,
+                depth: false,
+            },
+            _ => ResSpec::Global,
+        })
+        .collect();
+    let output = tr::translate(&code, &plan, &spec).unwrap();
+    (plan, table, rspirv::dr::load_words(&output.spirv).unwrap())
+}
+
+fn id(ins: &Instruction, n: usize) -> Word {
+    let Operand::IdRef(id) = ins.operands[n] else {
+        panic!("expected SSA operand: {ins:?}")
+    };
+    id
+}
+
+struct Selector<'a> {
+    code: BTreeMap<Word, &'a Instruction>,
+    offset: Word,
+    block: Word,
+    in_range: Word,
+    selected: Word,
+    slot: Word,
+}
+
+impl<'a> Selector<'a> {
+    fn of(module: &'a Module) -> Self {
+        let code: BTreeMap<_, _> = module
+            .all_inst_iter()
+            .filter_map(|ins| ins.result_id.map(|result| (result, ins)))
+            .collect();
+        let image_load = code
+            .values()
+            .find(|ins| {
+                ins.class.opcode == Op::Load
+                    && ins
+                        .result_type
+                        .is_some_and(|ty| code[&ty].class.opcode == Op::TypeImage)
+            })
+            .expect("translated image load");
+        let array_ptr = code[&id(image_load, 0)];
+        assert_eq!(array_ptr.class.opcode, Op::AccessChain);
+        let slot = id(array_ptr, 1);
+        let slot_select = code[&slot];
+        assert_eq!(slot_select.class.opcode, Op::Select);
+        let selected = id(slot_select, 0);
+        let guarded = code[&selected];
+        assert_eq!(guarded.class.opcode, Op::LogicalAnd);
+        let in_range = id(guarded, 0);
+        let index_compare = code[&in_range];
+        assert_eq!(index_compare.class.opcode, Op::ULessThan);
+        let shift = code[&id(index_compare, 0)];
+        assert_eq!(shift.class.opcode, Op::ShiftRightLogical);
+        let offset = id(shift, 0);
+        assert_eq!(code[&offset].class.opcode, Op::Load);
+        let len = code[&id(index_compare, 1)];
+        assert_eq!(len.class.opcode, Op::Load);
+        let len_ptr = code[&id(len, 0)];
+        assert_eq!(len_ptr.class.opcode, Op::AccessChain);
+        let block = id(len_ptr, 0);
+        Self {
+            code,
+            offset,
+            block,
+            in_range,
+            selected,
+            slot,
+        }
+    }
+
+    // Small evaluator for just the selector's integer SSA graph. Every
+    // operation and memory index comes from the module. Any unexpected
+    // producer aborts the test instead of silently supplying a value.
+    fn value(&self, value: Word, offset: u32, data: &[u32], watch: impl Watch) -> u32 {
+        if value == self.offset {
+            return offset;
+        }
+        let ins = self.code[&value];
+        let arg = |n| self.value(id(ins, n), offset, data, watch);
+        let result = match ins.class.opcode {
+            Op::Constant => {
+                let Operand::LiteralBit32(value) = ins.operands[0] else {
+                    panic!("{ins:?}")
+                };
+                value
+            }
+            Op::ShiftRightLogical => arg(0) >> arg(1),
+            Op::ULessThan => u32::from(arg(0) < arg(1)),
+            Op::INotEqual => u32::from(arg(0) != arg(1)),
+            Op::LogicalAnd => arg(0) & arg(1),
+            Op::Select => arg(if arg(0) != 0 { 1 } else { 2 }),
+            Op::IAdd => arg(0).wrapping_add(arg(1)),
+            Op::ISub => arg(0).wrapping_sub(arg(1)),
+            Op::Load => {
+                let pointer = self.code[&id(ins, 0)];
+                assert_eq!(pointer.class.opcode, Op::AccessChain);
+                assert_eq!(pointer.operands.len(), 3);
+                assert_eq!(id(pointer, 0), self.block);
+                assert_eq!(self.value(id(pointer, 1), offset, data, watch), 0);
+                data[self.value(id(pointer, 2), offset, data, watch) as usize]
+            }
+            _ => panic!("unexpected selector producer: {ins:?}"),
+        };
+        let branch = if value == self.in_range {
+            Some((R::TableRowIndex, INDEX))
+        } else if value == self.selected {
+            Some((R::TableSelection, SLOT))
+        } else {
+            None
+        };
+        if let Some((rule, branch)) = branch {
+            decisive_table_visit(watch, rule, 0, branch, result != 0, Some(u64::from(offset)));
+        }
+        result
+    }
+}
+
+pub(super) fn exercise(watch: impl Watch, partitions: &mut Partitions) {
+    let (plan, table, code) = translate_selector();
+    let program = Selector::of(&code);
+    let layout = TableLayout::of(&plan, &[], table);
+    let fixed = tr::IMAGE_TABLE_LEN;
+    let max = tr::IMAGE_TABLE_MAX;
+
+    // The emitted shift drops the five low bits, so offsets partition into
+    // every residue and the ranges [0, fixed), [fixed, count), [count, 2^27).
+    // The first two classes use distinct storage, then test the full-width
+    // loaded value against zero. Outside count has no selected row, even
+    // when the clamped load from row zero returns a nonzero word.
+    for count in [0, 1, fixed - 1, fixed, fixed + 1, fixed + 2, max] {
+        let mut data =
+            vec![0u32; (tr::sgpr_data_dwords_bindless(&plan) as usize).next_multiple_of(4)];
+        let extent = layout.reserve(&mut data, count as usize);
+        let rows = layout.entries(extent);
+        for index in [
+            0,
+            1,
+            fixed - 1,
+            fixed,
+            fixed + 1,
+            count.saturating_sub(1),
+            count,
+            count + 1,
+            u32::MAX >> 5,
+        ] {
+            for residue in 0..32 {
+                let byte = index * 32 + residue;
+                for bound in [0, 1 + index, u32::MAX] {
+                    data[rows.at(0)] = 37;
+                    if index < count {
+                        data[rows.at(index as usize)] = bound;
+                    }
+                    let slot =
+                        watch.predicate(OWNER, || program.value(program.slot, byte, &data, watch));
+                    let in_range = program.value(program.in_range, byte, &data, ()) != 0;
+                    let taken = program.value(program.selected, byte, &data, ()) != 0;
+                    assert_eq!(in_range, index < count, "{count} {byte}");
+                    assert_eq!(taken, index < count && bound != 0, "{count} {byte} {bound}");
+                    assert_eq!(
+                        slot,
+                        if taken { bound } else { 0 },
+                        "{count} {byte} {bound}"
+                    );
+                }
+            }
+        }
+    }
+    partitions.extend([INDEX, SLOT]);
+}

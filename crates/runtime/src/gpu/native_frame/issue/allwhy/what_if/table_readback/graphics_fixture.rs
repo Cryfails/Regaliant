@@ -217,10 +217,12 @@ fn record_with_index(
         // Two VkDrawIndexedIndirectCommand records, used one per call on
         // the fixture's made-up device. The index at offset 112 is zero.
         args[12..22].copy_from_slice(&[1, 1, 0, 0, 0, 1, 1, 0, 0, 0]);
+    } else {
+        args[16..31].copy_from_slice(&[1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0]);
     }
     rec.cp_write(range, &args).unwrap();
     rec.buffer_use(range, Use::Indirect);
-    rec.buffer_use(BufRef { offset: 112, len: 4, ..range }, Use::Read);
+    rec.buffer_use(BufRef { offset: 124, len: 4, ..range }, Use::Read);
     let fixed = tr::IMAGE_TABLE_LEN;
     let limit = tr::IMAGE_TABLE_MAX;
     let cases = [
@@ -243,13 +245,23 @@ fn record_with_index(
                 calls.push((0, seq, launch as u64, call, launch == 1));
             }
         }
+        for (indexed, seq) in [(true, 116), (false, 117)] {
+            calls.push((0, seq, 0, DrawCall::Direct { indexed, vertices: 1, instances: 1, first: 1 }, true));
+        }
         calls
     } else {
         let counted = ctx().draw_indirect_count;
-        [(114, counted.then_some(4)), (115, None)].into_iter().map(|(seq, count_offset)| {
+        let mut calls: Vec<_> = [(114, counted.then_some(4)), (115, None)].into_iter().map(|(seq, count_offset)| {
             (0, seq, 0, DrawCall::Indirect { indexed: false, buffer: fixture.args.0, offset: 16,
                 count: 3, stride: 16, count_offset }, false)
-        }).collect()
+        }).collect();
+        for (seq, indexed, has_count) in [(118, false, false), (119, false, true), (120, true, false), (121, true, true)] {
+            if has_count && !counted { continue; }
+            calls.push((0, seq, 0, DrawCall::Indirect { indexed, buffer: fixture.args.0,
+                offset: if indexed { 64 } else { 16 }, count: 3, stride: if indexed { 20 } else { 16 },
+                count_offset: has_count.then_some(4) }, true));
+        }
+        calls
     };
     for (draw, seq, launch, call, silent) in calls {
         let at = At { queue: 0, submit: 1, seq, packet: 0 };
@@ -315,15 +327,18 @@ fn record_with_index(
         }
         unsafe {
             device.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1));
-            if seq == 113 {
-                device.cmd_bind_index_buffer(cb, fixture.args.0, 112, vk::IndexType::UINT16);
+            if matches!(call, DrawCall::Direct { indexed: true, .. } | DrawCall::Indirect { indexed: true, .. }) {
+                device.cmd_bind_index_buffer(cb, fixture.args.0, 124, vk::IndexType::UINT16);
             }
             if let Some(draw) = &mut draw_device {
                 call.record(draw, cb);
             } else {
                 match call {
+                    DrawCall::Direct { indexed: true, vertices, instances, first } => device.cmd_draw_indexed(cb, vertices, instances, 0, 0, first),
                     DrawCall::Direct { vertices, instances, first, .. } => device.cmd_draw(cb, vertices, instances, 0, first),
-                    DrawCall::Indirect { buffer, offset, count, stride, indexed: true, .. } =>
+                    DrawCall::Indirect { buffer, offset, count, stride, indexed: true, count_offset: Some(at), .. } =>
+                        device.cmd_draw_indexed_indirect_count(cb, buffer, offset, buffer, at, count, stride),
+                    DrawCall::Indirect { buffer, offset, count, stride, indexed: true, count_offset: None } =>
                         device.cmd_draw_indexed_indirect(cb, buffer, offset, count, stride),
                     DrawCall::Indirect { buffer, offset, count, stride, count_offset: Some(at), .. } =>
                         device.cmd_draw_indirect_count(cb, buffer, offset, buffer, at, count, stride),

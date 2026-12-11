@@ -1047,6 +1047,10 @@ pub trait DrawDevice {
     fn resolve_picture_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _picture_ring: u64) -> Result<bool, &'static str> {
         unreachable!("picture resolution requires the replay draw device")
     }
+
+    fn resolve_table_probe(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _uses: bool, _picture_ring: Option<u64>, _marker: u64) -> Result<(bool, Option<resolve::TexturePublication>), &'static str> {
+        Err("table_probe_resolver_unavailable")
+    }
     /// The device address of `buffer` (a stage that reads its buffers by address, `Addressing`).
     fn address_of(&mut self, _buffer: vk::Buffer) -> Result<u64, &'static str> {
         Err(refusal::BUFFER_UNRESOLVED)
@@ -1378,6 +1382,10 @@ impl DrawDevice for VkDraw {
 
     fn resolve_picture_loads(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: resolve::Stamp, at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, picture_ring: u64) -> Result<bool, &'static str> {
         self.resolver.record_pictures(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, picture_ring)
+    }
+
+    fn resolve_table_probe(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: resolve::Stamp, at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, uses: bool, picture_ring: Option<u64>, marker: u64) -> Result<(bool, Option<resolve::TexturePublication>), &'static str> {
+        self.resolver.record_table_probe(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, uses, picture_ring, &[], marker)
     }
 
     fn reserve(&mut self, dwords: usize, align: u64) -> Result<BufRef, &'static str> {
@@ -5024,6 +5032,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if !decide::<OBSERVE>(shadow.as_deref_mut(), survey::ISSUE_PLANNED, 0, planned.is_some(),
             None, None, DecisionForm::Selector("issue_has_geometry"))
         {
+            if WHAT_IF && cx.unrun.run_all() && let Some(visit) = &mut shadow {
+                let reason = match c.opcode {
+                    op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2 => "vertex_or_index_count",
+                    _ => "zero_draw_count",
+                };
+                visit.scope.shader_probe.no_work(*at, 0, tr::Stage::Vertex, reason);
+            }
             return Ok(Drawn::default());
         }
         let mut issue = planned.expect("geometry branch has a plan");
@@ -5498,6 +5513,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     evidence.evaluated(check);
                 }
             }
+            if WHAT_IF && cx.unrun.run_all() && let Some(visit) = &mut shadow {
+                visit.scope.shader_probe.no_work(*at, 0, tr::Stage::Vertex, "empty_scissors");
+            }
             return Ok(Recorded::Nothing);
         }
         let scissor = reads::rect_of(&state);
@@ -5788,12 +5806,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let image_jobs = has_image_jobs(pair);
         let storage_jobs = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.kind == resolve::Kind::Image && g.written));
         let join_runs = if job_count != 0 { cx.io.arena.device_runs() } else { None };
+        let probe_resolver = WHAT_IF && cx.unrun.run_all() && shadow.is_some();
         let joinable = join_runs.as_ref().is_some_and(|runs| {
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.records_uses())
         });
         let mut resolver_launches = 0;
-        let mut table_probes = if WHAT_IF && program.bindless && cx.unrun.run_all()
+        let mut table_probes = if WHAT_IF && cx.unrun.run_all()
             && let Some(visit) = &mut shadow
         {
             let multi_record = match issue {
@@ -5801,7 +5820,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 Issue::Indirect { count, .. } => *count > 1,
                 _ => false,
             };
-            graphics_table_probes(*at, key, pair, program, cx.shaders, visit.scope, multi_record)
+            graphics_table_probes(key, pair, program, cx.shaders, visit.scope, multi_record)
         } else {
             None
         };
@@ -6410,7 +6429,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     resolve::Kind::Load | resolve::Kind::Args => return Err(resolve::refusal::NOT_ADDRESSED),
                 });
             }
-            if WHAT_IF && let Some(probe) = table_probes.as_mut().and_then(|probes| probes[si].as_mut()) {
+            if WHAT_IF && let Some(probe) = table_probes.as_mut().and_then(|probes| probes[si].as_mut().ok()?.as_mut()) {
                 probe.lookups.extend(io.table_layouts.iter().enumerate().filter_map(|(table, layout)| {
                     let entries = super::bindless::TableExtent::read(&data, layout.as_ref()?.bind).len;
                     Some(table_readback::Lookup { table, entries })
@@ -6536,7 +6555,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             // A dispatch cannot be recorded inside a rendering instance (Vulkan, vkCmdDispatch): if this resolve cannot join the
             // open batch (a key or layout changed while the draw was prepared, say) the instance pauses and goes on after it.
-            if ((P::ENABLED && picture_limit.is_some()) || !self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses)) && self.pause_group() {
+            let joins_resolver = !(P::ENABLED && picture_limit.is_some())
+                && self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses);
+            if !joins_resolver && self.pause_group() {
                 // This draw initially joined an open instance. Its attachments
                 // now have a STORE to order before the resumed instance's LOAD.
                 let group = self.group.as_ref().expect("a paused group");
@@ -6557,9 +6578,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 cx.images.note_prt_resolver_reads();
                 let ring = cx.ring;
                 resolve::record_picture_batches::<W>(cx.io.rec, limit, &jobs, epoch0, cx.images, |cb, chunk, stamp, picture_ring| {
-                    let recorded = self.dev.resolve_picture_loads(cb, chunk, stamp, at, ring, &runs, picture_ring)?;
-                    if WHAT_IF { resolver_launches += u64::from(recorded); }
-                    Ok(recorded)
+                    if probe_resolver && let Some(visit) = &mut shadow {
+                        return visit.scope.shader_probe.record_resolver(cb, *at, &mut resolver_launches, table_readback::Emitter::DrawResolver, |marker| {
+                            if let Some(marker) = marker {
+                                self.dev.resolve_table_probe(cb, chunk, stamp, at, ring, &runs, uses, Some(picture_ring), marker)
+                            } else {
+                                self.dev.resolve_picture_loads(cb, chunk, stamp, at, ring, &runs, picture_ring).map(|recorded| (recorded, None))
+                            }
+                        }).map(|(recorded, _)| recorded);
+                    }
+                    self.dev.resolve_picture_loads(cb, chunk, stamp, at, ring, &runs, picture_ring)
                 })?;
                 cb = cx.io.rec.cmd();
                 let recording = cx.io.rec.recording();
@@ -6568,9 +6596,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     group.cb = cb;
                     group.rec = recording;
                 }
+            } else if probe_resolver && !joins_resolver && let Some(visit) = &mut shadow {
+                visit.scope.shader_probe.record_resolver(cb, *at, &mut resolver_launches, table_readback::Emitter::DrawResolver, |marker| {
+                    if let Some(marker) = marker {
+                        self.dev.resolve_table_probe(cb, &jobs, stamp, at, cx.ring, &runs, uses, None, marker)
+                    } else {
+                        self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses).map(|recorded| (recorded, None))
+                    }
+                })?;
             } else {
-                let recorded = self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses)?;
-                if WHAT_IF { resolver_launches += u64::from(recorded); }
+                self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses)?;
             }
             if OBSERVE {
                 evidence.as_deref_mut().expect("run-all evidence").evaluated("draw_recording:device_resolve_record");
@@ -6596,36 +6631,40 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 for_each_draw_call(issue, c.num_instances, first, indirect_at, limit, |call| {
                     let arguments = call.arguments();
                     let mut tickets = std::array::from_fn(|index| {
-                        let probe = probes[index].as_ref()?;
-                        match visit.scope.shader_probe.begin_graphics(
+                        let Some(probe) = probes[index].as_ref().map_err(|&reason| reason)? else { return Ok(None) };
+                        if index == 1 && rasterizer_discard {
+                            return Err("table_probe_rasterizer_discard");
+                        }
+                        visit.scope.shader_probe.begin_graphics(
                             *at, first_launch, cb, probe.stage, sgpr_addrs[index], cx.io.rec.write_epoch(),
                             &probe.lookups, arguments, &probe.shader.sites, probe.shader.seal,
-                        ) {
-                            Ok(ticket) => Some(ticket),
-                            Err(name) => {
-                                table_readback::graphics_unresolved(visit.scope, *at, probe.stage, name);
-                                None
-                            }
-                        }
+                        ).map(Some)
                     });
-                    if probes[1].as_ref().is_some_and(|probe| probe.reads_draw_index)
-                        && tickets[0].is_none() && tickets[1].take().is_some()
+                    if probes[1].as_ref().ok().and_then(Option::as_ref).is_some_and(|probe| probe.reads_draw_index)
+                        && !matches!(tickets[0], Ok(Some(_))) && matches!(tickets[1], Ok(Some(_)))
                     {
-                        table_readback::graphics_unresolved(visit.scope, *at, tr::Stage::Fragment,
-                            "table_probe_draw_index_vertex_block_unavailable");
+                        tickets[1] = Err("table_probe_draw_index_vertex_block_unavailable");
                     }
-                    first_launch += u64::from(arguments.capacity());
-                    launches.push(tickets);
+                    launches.push((first_launch, tickets));
+                    first_launch += u64::from(arguments.capacity().max(1));
                 });
+            }
+            if launches.is_empty() {
+                for (index, stage) in [tr::Stage::Vertex, tr::Stage::Fragment].into_iter().enumerate() {
+                    if !matches!(probes[index], Ok(None)) {
+                        visit.scope.shader_probe.no_work(*at, first_launch, stage, "instance_count");
+                    }
+                }
             }
             Some(GraphicsTableRecording {
                 launches: launches.into_iter(),
-                shaders: probes.map(|probe| probe.map(|probe| probe.shader.shader)),
+                shaders: probes.map(|probe| probe.ok().flatten().map(|probe| probe.shader.shader)),
                 addresses: sgpr_addrs,
                 gate: 0,
                 ring: cx.ring,
                 layout: program.pipeline_layout,
                 at: *at,
+                bindless: program.bindless,
                 canonical: (program.vertex, pixel),
                 current: (program.vertex, pixel),
             })
@@ -7556,53 +7595,64 @@ pub(super) fn table_readback_fixture_calls(indexed_instances: bool, indirect: vk
     calls
 }
 
+type GraphicsProbes<T> = [Result<Option<T>, &'static str>; 2];
+
 struct GraphicsTableRecording {
-    launches: std::vec::IntoIter<[Option<table_readback::Ticket>; 2]>,
+    launches: std::vec::IntoIter<(u64, GraphicsProbes<table_readback::Ticket>)>,
     shaders: [Option<vk::ShaderEXT>; 2],
     addresses: [u64; 2],
     gate: u64,
     ring: u64,
     layout: vk::PipelineLayout,
     at: At,
+    bindless: bool,
     canonical: (vk::ShaderEXT, Option<vk::ShaderEXT>),
     current: (vk::ShaderEXT, Option<vk::ShaderEXT>),
 }
 
 impl GraphicsTableRecording {
     fn record(&mut self, dev: &mut dyn DrawDevice, cb: vk::CommandBuffer, call: DrawCall, probe: &mut table_readback::Probe) {
-        let tickets = self.launches.next().expect("each prepared Vulkan draw has a ticket slot");
-        let shader = |i: usize| tickets[i].as_ref().and(self.shaders[i]);
-        let addresses = std::array::from_fn(|i| tickets[i].as_ref().map_or(self.addresses[i], |ticket| ticket.graphics_address()));
+        let (launch, tickets) = self.launches.next().expect("each prepared Vulkan draw has a ticket slot");
+        let ticket = |i: usize| tickets[i].as_ref().ok().and_then(Option::as_ref);
+        let shader = |i: usize| ticket(i).and(self.shaders[i]);
+        let addresses = std::array::from_fn(|i| ticket(i).map_or(self.addresses[i], |ticket| ticket.graphics_address()));
         let bound = (shader(0).unwrap_or(self.canonical.0), shader(1).or(self.canonical.1));
         if bound != self.current {
             dev.bind_shaders(cb, bound.0, bound.1);
             self.current = bound;
         }
-        dev.push_bindless_constants(cb, self.layout, [0, 0], self.at.seq as u32, self.at.queue, self.ring, self.gate, addresses);
+        if self.bindless {
+            dev.push_bindless_constants(cb, self.layout, [0, 0], self.at.seq as u32, self.at.queue, self.ring, self.gate, addresses);
+        }
         call.record(dev, cb);
-        for ticket in tickets.into_iter().flatten() {
-            probe.queue(ticket);
+        for (stage, ticket) in [tr::Stage::Vertex, tr::Stage::Fragment].into_iter().zip(tickets) {
+            match ticket {
+                Ok(Some(ticket)) => probe.queue(ticket),
+                Err(reason) => probe.queue_unavailable(self.at, launch, stage, call.arguments(), reason),
+                Ok(None) => {}
+            }
         }
     }
 }
 
 fn graphics_table_probes(
-    at: At, key: &GraphicsKey, pair: &StagePair, program: &GraphicsProgram,
+    key: &GraphicsKey, pair: &StagePair, program: &GraphicsProgram,
     store: &dyn super::issue::seam::ShaderStore, scope: &mut allwhy::what_if::Scope, multi_record: bool,
-) -> Option<[Option<GraphicsTableProbe>; 2]> {
+) -> Option<GraphicsProbes<GraphicsTableProbe>> {
     use tr::{TableProbeDrawIndex as Index, TABLE_PROBE_VARYING_CONFLICT};
     let stages = [
         (tr::Stage::Vertex, Some(&pair.vertex), Some(program.vertex)),
         (tr::Stage::Fragment, pair.pixel.as_ref(), pair.bound_pixel(program)),
     ];
-    let wanted = stages.map(|(_, io, shader)| {
-        shader.is_some() && io.is_some_and(|io| io.table_layouts.iter().any(Option::is_some))
+    let wanted = stages.map(|(_, io, _)| {
+        io.is_some_and(|io| io.table_layouts.iter().any(Option::is_some))
     });
     if !wanted[0] && !wanted[1] { return None; }
 
     let mut stage_probe = |i: usize, index: Index| -> Result<Option<GraphicsTableProbe>, &'static str> {
         let carrier = i == 0 && matches!(index, Index::Varying(_));
         if !wanted[i] && !carrier { return Ok(None); }
+        if !program.bindless { return Err("table_probe_layout_unavailable"); }
         let (stage, io, shader) = stages[i];
         let io = io.ok_or("table_probe_graphics_code_unavailable")?;
         let shader = shader.ok_or("table_probe_graphics_code_unavailable")?;
@@ -7610,7 +7660,10 @@ fn graphics_table_probes(
             let code = io.fetch.src.as_deref().ok_or("table_probe_graphics_code_unavailable")?;
             store.what_if_graphics_table_shader(key, program, stage, code, io.form.as_ref(), index)
         })?;
-        Ok((carrier || !shader.sites.is_empty()).then_some(GraphicsTableProbe {
+        if wanted[i] && shader.sites.is_empty() {
+            return Err("table_probe_shader_sites_unavailable");
+        }
+        Ok(Some(GraphicsTableProbe {
             stage, shader, lookups: Vec::new(), reads_draw_index: i == 1 && matches!(index, Index::Varying(_)),
         }))
     };
@@ -7624,7 +7677,7 @@ fn graphics_table_probes(
             let index = Index::Varying(location);
             let result = stage_probe(0, index).and_then(|vertex| Ok([vertex, stage_probe(1, index)?]));
             match result {
-                Ok(probes) => return Some(probes),
+                Ok(probes) => return Some(probes.map(Ok)),
                 Err(TABLE_PROBE_VARYING_CONFLICT) => {}
                 Err(name) => {
                     refusal = name;
@@ -7632,22 +7685,11 @@ fn graphics_table_probes(
                 }
             }
         }
-        for (i, (stage, _, _)) in stages.into_iter().enumerate() {
-            if wanted[i] {
-                table_readback::graphics_unresolved(scope, at, stage, refusal);
-            }
-        }
-        return None;
+        return Some([stage_probe(0, Index::Vertex), Err(refusal)]);
     }
 
     let index = if multi_record { Index::Vertex } else { Index::Single };
-    let [vertex, fragment] = [stage_probe(0, index), stage_probe(1, index)];
-    let mut keep = |result: Result<Option<GraphicsTableProbe>, &'static str>, stage| result.unwrap_or_else(|name| {
-        table_readback::graphics_unresolved(scope, at, stage, name);
-        None
-    });
-    let probes = [keep(vertex, tr::Stage::Vertex), keep(fragment, tr::Stage::Fragment)];
-    probes.iter().any(Option::is_some).then_some(probes)
+    Some([stage_probe(0, index), stage_probe(1, index)])
 }
 
 fn distinct_resolve_images<const REPORT: bool>(source: vk::Image, dest: vk::Image, visit: Option<&mut DrawVisit<'_>>) -> bool {

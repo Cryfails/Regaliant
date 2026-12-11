@@ -61,6 +61,14 @@ impl Arguments {
         }
     }
 
+    pub(super) fn empty_indirect(self, words: &[u32]) -> bool {
+        match self {
+            Self::DrawIndirect { max_draws: 0, .. } => true,
+            Self::DrawIndirect { count_offset: Some(_), .. } => words[0] == 0,
+            _ => false,
+        }
+    }
+
     pub(super) fn work(self, draw: u32, words: &[u32]) -> Work {
         use Work::*;
         match self {

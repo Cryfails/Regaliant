@@ -106,7 +106,16 @@ pub(crate) trait EmissionHook {
     const ACTIVE: bool;
     const LOWERING: bool = false;
     const SHADOW: bool = false;
+    const MEMORY_DECISIONS: bool = false;
     fn visit(&mut self, row: Visit);
+
+    fn memory_evaluation(
+        &mut self,
+        _: &'static str,
+        _: super::MemoryPoint,
+    ) -> Option<crate::seal::Evaluation<'_, crate::seal::On>> {
+        None
+    }
 
     fn skip_instruction(&self, _: u32) -> bool {
         false

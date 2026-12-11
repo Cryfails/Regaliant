@@ -16,7 +16,12 @@ use rdna::translate::{
 use std::{collections::HashMap, sync::Arc};
 
 pub(crate) fn record(scope: &mut Scope, at: At, part: u8, check: Visit) {
+    let memory_survey = record_memory_shadow(scope, check);
     let outcome = match check.verdict {
+        Verdict::Exact(pass) if memory_survey => Outcome::Assumed {
+            pass,
+            proof: "memory_lowering_survey",
+        },
         Verdict::Exact(pass) => Outcome::Exact(pass),
         Verdict::Native(check) => Outcome::RdnaNative(check),
         Verdict::Opcodes(domain) => Outcome::RdnaOpcodes(domain),
@@ -490,13 +495,58 @@ pub(crate) fn memory_and_sampler_checks(
     what_if::memory_lowering(code, stage, plan, spec, |marked| memory_row(scope, at, part, marked));
 }
 
-fn memory_row(scope: &mut Scope, at: At, part: u8, marked: what_if::MemoryVisit) {
-    let row = marked.visit();
-    debug_assert_eq!(
-        marked.native_check_id(),
-        (!matches!(row.verdict, Verdict::Residual(_))).then_some(row.site.id),
-    );
-    if marked.selector {
+fn memory_survey_row(id: &str) -> Option<rdna::seal::RowKey<'static>> {
+    use std::sync::OnceLock;
+    type SurveyRows = HashMap<&'static str, rdna::seal::RowKey<'static>>;
+    static ROWS: OnceLock<SurveyRows> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        include_str!("../catalogue/wiftrans.tsv").lines().skip(1).filter_map(|line| {
+            let mut fields = line.split('\t');
+            let owner = fields.next()?;
+            if !owner.starts_with("crates/rdna/src/translate/mem.rs::") {
+                return None;
+            }
+            let check = fields.next()?;
+            let prerequisite = fields.next()?;
+            Some((check, rdna::seal::RowKey {
+                family: "wiftrans", owner, check, prerequisite, part: "0",
+            }))
+        }).collect()
+    }).get(id).copied()
+}
+
+fn record_memory_shadow(scope: &mut Scope, row: Visit) -> bool {
+    // The projected domains and missing-premise reports explain the replay.
+    // Only the native translator's consumed decisions can enter the seal audit.
+    use rdna::seal::{Estimate, PartitionVisit, SurveyVisit};
+    let Some(key) = memory_survey_row(row.site.id) else { return false };
+    {
+        match row.verdict {
+            Verdict::Projected(domain) => scope.seal_memory_shadows.partition(PartitionVisit {
+                row: key,
+                class: domain.fields,
+                kind: "encoding",
+            }),
+            Verdict::Exact(pass) | Verdict::Assumed { pass, .. } => {
+                scope.seal_memory_shadows.estimate(Estimate {
+                    row: key,
+                    outcome: if pass { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail },
+                    premises: "memory-lowering survey operands",
+                });
+            }
+            _ => scope.seal_memory_shadows.survey(SurveyVisit {
+                row: key,
+                operand: row.site.refusal,
+            }),
+        }
+    }
+    true
+}
+
+fn memory_row(scope: &mut Scope, at: At, part: u8, surveyed: what_if::MemoryVisit) {
+    let row = surveyed.visit();
+    if surveyed.selector {
+        record_memory_shadow(scope, row);
         let outcome = match row.verdict {
             Verdict::Exact(passed) | Verdict::Assumed { pass: passed, .. } => Outcome::Selector {
                 taken: !passed, route: "geometry_shader_per_vertex_inputs",
@@ -1032,7 +1082,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_lowering_report_keeps_the_exact_warning_and_opcode_domain() {
+    fn memory_lowering_report_labels_warning_as_survey_and_keeps_opcode_domain() {
         let at = At { queue: 0, submit: 2, seq: 3, packet: 0x1000 };
         let words = [0xe200_0000, 0x8000_0000, 0xbf81_0000];
         let code = rdna::decode_native_program(&words).unwrap();
@@ -1043,7 +1093,7 @@ mod tests {
         scope.canonical(&Frame::new(0));
         scope.report(0, &mut report, &mut Summary::default());
         assert!(report.contains("check=site.2eb0448bf6a7.1 "), "{report}");
-        assert!(report.contains("mode=EXACT outcome=FAIL reason=buffer_formatted_load_d16_unsupported"), "{report}");
+        assert!(report.contains("mode=ASSUMED(memory_lowering_survey) outcome=FAIL reason=buffer_formatted_load_d16_unsupported"), "{report}");
         assert!(report.contains("domain=\"MUBUF.OP 128..191\""), "{report}");
         assert!(report.contains("visited_unregistered=0"), "{report}");
     }

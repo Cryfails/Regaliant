@@ -9,17 +9,9 @@ use crate::{bits, Enc, Inst};
 use rspirv::dr::Operand;
 use rspirv::spirv::{self, BuiltIn, Capability, Decoration, GlslStd450Op as GLOp, ImageOperands, StorageClass, Word};
 
-// Test fixtures may remove a producer's value or supply a malformed lowering
-// operand. Only the checked operand changes; the normal translator decides
-// the result. These substitutions are absent from non-test builds.
-macro_rules! fixture_operand {
-    ($site:ident, $value:expr, $replacement:expr) => {{
-        let value = $value;
-        #[cfg(test)]
-        let value = if checks::tests::replaces(checks::$site) { $replacement } else { value };
-        value
-    }};
-}
+pub(super) mod decisions;
+pub(super) mod diagnostics;
+use diagnostics::MemoryPoint;
 
 // ---------------------------------------------------------------------------
 // Stage inputs
@@ -227,7 +219,7 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                         // coverage is the decode's refusal: no source gives its value, so it is a warning here).
                         14 if coverage_in.is_some() => coverage_in.unwrap(),
                         14 => {
-                            if checks::coverage(sample_id.is_some()).value {
+                            if decisions::coverage(&mut tr.emission, None, sample_id.is_some()) {
                                 tr.u(1)
                             } else {
                                 tr.warn("sample coverage VGPR of a per-sample pixel stage (no source for its value)".to_string());
@@ -316,7 +308,7 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 e(tr.b.load(tr.t.u32, None, lidx, None, []))?
             };
             // Batched dispatches: x within the workgroup's own command.
-            let w = match checks::workgroup(tr.batch_wg, fixture_operand!(WORKGROUP, wid, None)).value {
+            let w = match decisions::workgroup(&mut tr.emission, None, tr.batch_wg, wid) {
                 Some(Ok((local, w0))) => e(tr.b.composite_insert(tr.t.v3u, None, local, w0, [0]))?,
                 Some(Err(wid)) => e(tr.b.load(tr.t.v3u, None, wid, None, []))?,
                 None => return Err("no workgroup id".into()),
@@ -354,7 +346,7 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
             let lds_dwords = lds_dwords(tr.spec.cs_rsrc2);
             if lds_dwords > 0 {
                 let n = lds_dwords.min(LDS_MAX_DWORDS);
-                if lds_over_limit(lds_dwords) {
+                if !decisions::lds_limit(&mut tr.emission, None, lds_dwords) {
                     tr.warn(format!("lds_size_over_limit: LDS of {lds_dwords} dwords clamped to {n}"));
                 }
                 let len = tr.u(n);
@@ -384,10 +376,10 @@ fn tg_size_sgpr<H: EmissionHook>(tr: &mut T<'_, H>, idx: Word) -> R<Word> {
     let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
     let (wave_size, shift) = if tr.spec.wave64 { (64u32, 6u32) } else { (32, 5) };
     let waves = threads.div_ceil(wave_size);
-    if !checks::subgroup_waves(fixture_operand!(TG_SUBGROUP, tr.sg_waves, true)).value {
+    if !decisions::subgroup_waves(&mut tr.emission, None, tr.sg_waves) {
         tr.warn("tg_size_subgroup_waves: TG_SIZE_EN with subgroup waves (the guest wave is the host subgroup, its count unknown)".to_string());
     }
-    if !checks::wave_count(u64::from(waves)).value {
+    if !decisions::wave_count(&mut tr.emission, None, u64::from(waves)) {
         tr.warn(format!("tg_size_waves_over_field: TG_SIZE_EN with {waves} waves (wave id is 5 bits)"));
     }
     let first = 1u32 << 31;
@@ -1108,7 +1100,7 @@ pub fn smem<const TABLE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &I
     let dynamic_load = name.starts_with("s_load_dword") && !tr.plan.inst_load.contains_key(&ins.pc) && tr.plan.inst_res.contains_key(&ins.pc);
     if name.starts_with("s_load_dword") && !dynamic_load {
         let n = smem_dwords(name);
-        let Some(&k) = checks::smem_address(tr.plan.inst_load.get(&ins.pc)).value else {
+        let Some(&k) = decisions::smem_address(&mut tr.emission, Some(ins.pc), tr.plan.inst_load.get(&ins.pc)) else {
             tr.warn(format!("{:#x}: s_load without resolved address (zero)", ins.pc));
             for j in 0..n {
                 let z = tr.u(0);
@@ -1128,7 +1120,7 @@ pub fn smem<const TABLE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &I
     }
     if name.starts_with("s_buffer_load_dword") || dynamic_load {
         let n = smem_dwords(name);
-        let Some((r, _)) = checks::smem_resource(super::preflight::resource(tr.plan, ins)).value else { return Err(format!("{:#x}: s_buffer_load without resource", ins.pc)) };
+        let Some((r, _)) = decisions::smem_resource(&mut tr.emission, Some(ins.pc), tr.plan, ins) else { return Err(format!("{:#x}: s_buffer_load without resource", ins.pc)) };
         let var = tr.buffers[&r];
         let mut off = tr.u(ins.smem_offset() as u32);
         let mut dynamic = None;
@@ -1226,7 +1218,7 @@ pub fn smem<const TABLE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &I
         return Ok(());
     }
     use checks::ScalarForm::*;
-    match checks::smem_form(name).value {
+    match decisions::smem_form(&mut tr.emission, Some(ins.pc), name) {
         CacheOrProbe => {}
         TimerOrWave => {
             let z = tr.u(0);
@@ -1338,7 +1330,7 @@ fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, 
     // barycentrics three flat inputs the geometry shader writes
     // (`gs::bary_gs`: vertex 0's at the location itself).
     let gs_at = tr.bary_io.as_ref().and_then(|io| io.per_vertex.iter().find(|(l, _)| *l == loc).map(|(_, m)| *m));
-    let vars: Result<Word, [Word; 3]> = match checks::interp_layout(gs_at).value {
+    let vars: Result<Word, [Word; 3]> = match decisions::interp_layout(&mut tr.emission, Some(ins.pc), gs_at) {
         Some(more) => Err(match tr.per_vertex_gs.get(&loc) {
             Some(&v) => v,
             None => {
@@ -1368,7 +1360,7 @@ fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, 
     // with fragment barycentrics keep their SPIR-V, and their stored
     // pipelines their fingerprints.)
     let raw = |tr: &mut T<'_, H>, k: u32| -> R<Word> {
-        let p = match checks::interp_load(vars).value {
+        let p = match decisions::interp_load(&mut tr.emission, Some(ins.pc), vars) {
             Ok(arr) => {
                 let kk = tr.u(k);
                 let kc = tr.u(chan);
@@ -1408,7 +1400,7 @@ fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, 
     } else if flat {
         vert(tr, 0)?
     } else {
-        let (pv, _) = checks::barycentric(fixture_operand!(BARYCENTRIC, tr.bary, None)).value.ok_or("per-vertex attribute without barycentrics")?;
+        let (pv, _) = decisions::barycentric(&mut tr.emission, Some(ins.pc), tr.bary).ok_or("per-vertex attribute without barycentrics")?;
         let mut acc = tr.f(0.0);
         for k in 0..3 {
             let w = e(tr.b.composite_extract(f, None, pv, [k]))?;
@@ -1426,7 +1418,7 @@ fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, 
 // Buffer formats
 
 /// Converts a raw component (`bits` wide) to a 32-bit register value.
-fn convert_component<H: EmissionHook>(tr: &mut T<'_, H>, raw: Word, bits_: u32, num: Num) -> R<Word> {
+fn convert_component<H: EmissionHook>(tr: &mut T<'_, H>, raw: Word, bits_: u32, num: Num, point: MemoryPoint) -> R<Word> {
     let u = tr.t.u32;
     let f = tr.t.f32;
     let z = tr.u(0);
@@ -1462,7 +1454,7 @@ fn convert_component<H: EmissionHook>(tr: &mut T<'_, H>, raw: Word, bits_: u32, 
         }
         Num::Uint => raw,
         Num::Sint => sext(tr)?,
-        Num::Float => match checks::float_load(fixture_operand!(FLOAT_LOAD, bits_, 8)).value {
+        Num::Float => match decisions::float_load(&mut tr.emission, point, bits_) {
             32 => raw,
             16 => {
                 let v = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, raw)?;
@@ -1523,14 +1515,17 @@ pub(super) fn warn_invalid_load_format(fmt: u16) -> bool {
     fmt != 0
 }
 
-fn load_formatted<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, fmt: u16) -> R<[Word; 4]> {
-    let Some(fm) = storage_buffer_format(fmt) else {
-        if warn_invalid_load_format(fmt) {
-            tr.warn(format!("buffer format {fmt} unsupported"));
+fn load_formatted<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, fmt: u16, pc: u32) -> R<[Word; 4]> {
+    let fm = match decisions::load_format(&mut tr.emission, None, fmt) {
+        decisions::BufferLoadFormat::Defined(format) => format,
+        invalid => {
+            if matches!(invalid, decisions::BufferLoadFormat::Unsupported) {
+                tr.warn(format!("buffer format {fmt} unsupported"));
+            }
+            // FORMAT_INVALID reads return zero.
+            let z = tr.u(0);
+            return Ok([z, z, z, z]);
         }
-        // FORMAT_INVALID reads return zero.
-        let z = tr.u(0);
-        return Ok([z, z, z, z]);
     };
     let u = tr.t.u32;
     let size = fm.bytes();
@@ -1564,14 +1559,14 @@ fn load_formatted<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, fmt
             let w = tr.u(bw);
             e(tr.b.bit_field_u_extract(u, None, dw, o, w))?
         };
-        out[c] = convert_component(tr, raw, bw, fm.num)?;
+        out[c] = convert_component(tr, raw, bw, fm.num, MemoryPoint { pc: Some(pc), component: Some(c as u8), variant: None })?;
         bo += bw;
     }
     Ok(out)
 }
 
 /// Converts a register value to a raw component (`bits` wide).
-fn pack_component<H: EmissionHook>(tr: &mut T<'_, H>, v: Word, bits_: u32, num: Num) -> R<Word> {
+fn pack_component<H: EmissionHook>(tr: &mut T<'_, H>, v: Word, bits_: u32, num: Num, point: MemoryPoint) -> R<Word> {
     let u = tr.t.u32;
     let f = tr.t.f32;
     let mask = tr.u(if bits_ >= 32 { u32::MAX } else { (1u32 << bits_) - 1 });
@@ -1607,7 +1602,7 @@ fn pack_component<H: EmissionHook>(tr: &mut T<'_, H>, v: Word, bits_: u32, num: 
             tr.to_u(i)?
         }
         Num::Uint | Num::Sint => v,
-        Num::Float => match checks::float_store(fixture_operand!(FLOAT_STORE, bits_, 8)).value {
+        Num::Float => match decisions::float_store(&mut tr.emission, point, bits_) {
             32 => v,
             16 => {
                 let x = tr.to_f(v)?;
@@ -1625,8 +1620,8 @@ fn pack_component<H: EmissionHook>(tr: &mut T<'_, H>, v: Word, bits_: u32, num: 
 }
 
 /// Packs `n` register values per format and stores the element.
-fn store_formatted<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, vals: &[Word], fmt: u16) -> R<()> {
-    let Some(fm) = storage_buffer_format(fmt) else {
+fn store_formatted<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, vals: &[Word], fmt: u16, pc: u32) -> R<()> {
+    let Some(fm) = decisions::store_format(&mut tr.emission, None, fmt) else {
         tr.warn(format!("formatted store of format {fmt} unsupported"));
         return Ok(());
     };
@@ -1640,7 +1635,7 @@ fn store_formatted<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, va
         if bw == 0 || c >= vals.len() {
             break;
         }
-        let raw = pack_component(tr, vals[c], bw, fm.num)?;
+        let raw = pack_component(tr, vals[c], bw, fm.num, MemoryPoint { pc: Some(pc), component: Some(c as u8), variant: None })?;
         let sh = tr.u(bo % 32);
         let placed = e(tr.b.shift_left_logical(u, None, raw, sh))?;
         let k = (bo / 32) as usize;
@@ -1662,7 +1657,7 @@ fn store_formatted<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, va
 /// the table stores nothing, as FORMAT_INVALID does. Call inside the
 /// store's active-lanes block.
 fn store_formatted_rt<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, vals: &[Word], r: usize) -> R<()> {
-    let Some((w3, table)) = checks::rt_store(fixture_operand!(RT_STORE, tr.rt_word3, None).zip(tr.fmt_table)).value else { return Err("a run-time format store without its V# or table".into()) };
+    let Some((w3, table)) = decisions::rt_store(&mut tr.emission, None, tr.rt_word3.zip(tr.fmt_table)) else { return Err("a run-time format store without its V# or table".into()) };
     let (u, f, bt, i32t) = (tr.t.u32, tr.t.f32, tr.t.bool_, tr.t.i32);
     let c = |tr: &mut T<'_, H>, v: u32| tr.u(v);
     let (k12, k7f) = (c(tr, 12), c(tr, 0x7F));
@@ -1782,7 +1777,7 @@ fn store_formatted_rt<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word,
 /// it and converts it by the format's class. A format outside the table
 /// reads zero, as FORMAT_INVALID does.
 fn load_formatted_rt<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, n: usize) -> R<[Word; 4]> {
-    let Some((w3, table)) = checks::rt_load(tr.rt_word3.zip(fixture_operand!(RT_LOAD, tr.fmt_table, None))).value else { return Err("a run-time format access without its V# or table".into()) };
+    let Some((w3, table)) = decisions::rt_load(&mut tr.emission, None, tr.rt_word3.zip(tr.fmt_table)) else { return Err("a run-time format access without its V# or table".into()) };
     let (u, f32t, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
     let c = |tr: &mut T<'_, H>, v: u32| tr.u(v);
     let (k12, k7f) = (c(tr, 12), c(tr, 0x7F));
@@ -2026,7 +2021,7 @@ fn buffer_addr<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> R<Wo
 /// funnel's 64-bit address of each dword (a multiply-add and a compare); nothing for a lane that is not swizzled (`swz_branch`).
 fn buffer_addr_swz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> R<Word> {
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
-    let kind = *checks::swz_kind(fixture_operand!(SWZ_KIND, tr.addr_kinds.get(&r), None)).value.ok_or("a swizzled access of a resource without its address entry")?;
+    let kind = *decisions::swz_kind(&mut tr.emission, Some(ins.pc), tr.addr_kinds.get(&r)).ok_or("a swizzled access of a resource without its address entry")?;
     let z = tr.u(0);
     let test = |tr: &mut T<'_, H>, m: u32| -> R<Word> {
         let k = tr.u(m);
@@ -2126,7 +2121,7 @@ fn buffer_addr_swz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> 
     let mult64 = e(tr.b.u_convert(u64t, None, mult))?;
     let mult64 = e(tr.b.select(u64t, None, any, mult64, one64))?;
     let vsh = e(tr.b.select(u, None, any, k2, z))?;
-    let (_, range) = *checks::swz_range(fixture_operand!(SWZ_RANGE, tr.addr_vals.get(&r), None)).value.ok_or("a swizzled access of a resource without its address")?;
+    let (_, range) = *decisions::swz_range(&mut tr.emission, Some(ins.pc), tr.addr_vals.get(&r)).ok_or("a swizzled access of a resource without its address")?;
     let range64 = e(tr.b.u_convert(u64t, None, range))?;
     tr.swz = Some(super::Swz { r, p0, mult, ok: ok_, uni: Some(super::SwzUni { vsh, mult64, range64, plain }) });
     Ok(virt)
@@ -2155,8 +2150,8 @@ fn swz_branch<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, body: &mut dyn FnMut
 
 pub fn buffer<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
-    let Some((r, _)) = super::preflight::resource(tr.plan, ins) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
-    if !checks::buffer_flags(ins).value {
+    let Some((r, _)) = decisions::buffer_resource(&mut tr.emission, Some(ins.pc), tr.plan, ins) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
+    if !decisions::buffer_flags(&mut tr.emission, Some(ins.pc), ins) {
         tr.warn(format!("{:#x}: buffer lds/tfe unsupported", ins.pc));
     }
     if name.starts_with("buffer_gl") {
@@ -2284,10 +2279,10 @@ fn native_formatted<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) ->
         }
         return native_texel(tr, ins, r, ir);
     }
-    if !checks::attr_var(fixture_operand!(ATTR_VAR, tr.attr_vars.contains_key(&ins.pc), false), past_limit).value {
+    if !decisions::attr_var(&mut tr.emission, Some(ins.pc), tr.attr_vars.contains_key(&ins.pc), past_limit) {
         return Err(format!("{:#x}: formatted access of resource {r} has no vertex attribute", ins.pc));
     }
-    let acc = checks::attr_plan(fixture_operand!(ATTR_PLAN, tr.fmt_plan.as_ref(), None).and_then(|p| p.attrs.iter().find(|a| a.pc == ins.pc)).copied()).value.ok_or("an attribute without its plan")?;
+    let acc = decisions::attr_plan(&mut tr.emission, Some(ins.pc), tr.fmt_plan.as_ref().and_then(|p| p.attrs.iter().find(|a| a.pc == ins.pc)).copied()).ok_or("an attribute without its plan")?;
     if past_limit {
         // No input variable: the element is read by device address, the one side (the draw gives the resource `FMT_RAW`: `vtxin::of_stage`
         // takes every resource with such an attribute raw, or refuses the draw by name). No branch on the bind word.
@@ -3269,7 +3264,7 @@ fn raw_field<H: EmissionHook>(tr: &mut T<'_, H>, k: u32, plain_bits: Word, packe
 /// component for a load (the float, normalized and integer conversions are all evaluated and selected: no branch), about 80 and one dword
 /// store (or two atomics) per element for a store; nothing on the view side.
 fn raw_texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, word: Word) -> R<()> {
-    let acc = checks::raw_plan(fixture_operand!(RAW_PLAN, tr.fmt_plan.as_ref(), None).and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied()).value.ok_or("a texel access without its plan")?;
+    let acc = decisions::raw_plan(&mut tr.emission, Some(ins.pc), tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied()).ok_or("a texel access without its plan")?;
     raw_access(tr, ins, r, word, &RawAcc { store: acc.store, comps: acc.comps, idxen: acc.idxen, offset: acc.offset, dynamic: acc.dynamic, own_format: acc.own_format })
 }
 
@@ -3410,7 +3405,7 @@ fn raw_access_in<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, word:
     tr.ring_push = ring;
     // The conversion is the one function of the module (`raw_load_function`): its body is large and every load site calls it.
     let low = r_and(tr, ea, k3)?;
-    let f = checks::raw_load_fn(fixture_operand!(RAW_LOAD_FN, tr.raw_fn, None)).value.ok_or("a raw access without the module's raw load function")?;
+    let f = decisions::raw_load_fn(&mut tr.emission, Some(ins.pc), tr.raw_fn).ok_or("a raw access without the module's raw load function")?;
     let v4u = tr.t.v4u;
     let args = [dws[0], dws[1], dws[2], dws[3], dws[4], low, word];
     let got = e(tr.b.function_call(v4u, None, f, args))?;
@@ -3797,9 +3792,11 @@ fn name_unchecked_attribute<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: u
 /// index plus its constant byte offset over the stride, and an index at or past the range's texel count reads zero in every
 /// component and writes nothing, as a buffer access past NUM_RECORDS does (RDNA 2 ISA, Table 35).
 fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
-    let acc = checks::texel_plan(fixture_operand!(TEXEL_PLAN, tr.fmt_plan.as_ref(), None).and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied()).value.ok_or("a texel access without its plan")?;
+    let acc = decisions::texel_plan(&mut tr.emission, Some(ins.pc), tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied()).ok_or("a texel access without its plan")?;
     let (u, b) = (tr.t.u32, tr.t.bool_);
-    let (res_ty, comp_ty) = match checks::texel_class(fixture_operand!(TEXEL_CLASS, ir.class, NumClass::Any)).value {
+    let (res_ty, comp_ty) = match decisions::texel_class(
+        &mut tr.emission, MemoryPoint { pc: Some(ins.pc), component: None, variant: Some(ir.class) }, ir.class,
+    ) {
         NumClass::Float => (tr.t.v4f, tr.t.f32),
         NumClass::Sint => (tr.t.v4i, tr.t.i32),
         NumClass::Uint => (tr.t.v4u, u),
@@ -3864,7 +3861,7 @@ fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: su
         };
         return set_components(tr, vd, &bits, acc.comps as usize, swz, one, Some(inr), None);
     }
-    if !checks::texel_write(fixture_operand!(TEXEL_WRITE, ir.storage, false)).value {
+    if !decisions::texel_write(&mut tr.emission, Some(ins.pc), ir.storage) {
         return Err("a texel store through a sampled view".into());
     }
     tr.b.capability(Capability::StorageImageWriteWithoutFormat);
@@ -3890,7 +3887,7 @@ fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: su
 /// GLOBAL instructions with an SGPR base: the base is a bound resource.
 pub fn global<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
-    let Some((r, _)) = checks::global_resource(super::preflight::resource(tr.plan, ins)).value else {
+    let Some((r, _)) = decisions::global_resource(&mut tr.emission, Some(ins.pc), tr.plan, ins) else {
         tr.warn(format!("{:#x}: {name} with a 64-bit VGPR address unsupported", ins.pc));
         return Ok(());
     };
@@ -4413,9 +4410,9 @@ fn mem_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, r: usi
     let rdst = ins.vdst() as u32;
     let two = tr.u(2);
     use checks::MemForm::*;
-    match checks::buffer_form(name).value {
+    match decisions::buffer_form(&mut tr.emission, Some(ins.pc), name) {
         FormatLoad(comps) => {
-            if !checks::buffer_load_d16(comps).value {
+            if !decisions::buffer_load_d16(&mut tr.emission, Some(ins.pc), comps) {
                 tr.warn(format!("{:#x}: {name} unsupported", ins.pc));
                 return Ok(());
             }
@@ -4423,7 +4420,7 @@ fn mem_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, r: usi
             let v = if fmt == super::FORMAT_RT as u16 {
                 load_formatted_rt(tr, var, addr, n)?
             } else {
-                let v = load_formatted(tr, var, addr, fmt)?;
+                let v = load_formatted(tr, var, addr, fmt, ins.pc)?;
                 let float = format::gfx10(fmt).is_none_or(|f| f.num.is_float());
                 apply_dst_sel(tr, v, dst_sel, float)
             };
@@ -4433,7 +4430,7 @@ fn mem_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, r: usi
             return Ok(());
         }
         FormatStore(comps) => {
-            if !checks::buffer_store_d16(comps).value {
+            if !decisions::buffer_store_d16(&mut tr.emission, Some(ins.pc), comps) {
                 tr.warn(format!("{:#x}: {name} unsupported", ins.pc));
                 return Ok(());
             }
@@ -4452,7 +4449,7 @@ fn mem_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, r: usi
             }
             let size = storage_buffer_format(fmt).map(|f| f.bytes());
             return tr.guarded(act, &mut |tr| {
-                store_formatted(tr, var, addr, &vals, fmt)?;
+                store_formatted(tr, var, addr, &vals, fmt, ins.pc)?;
                 match size {
                     Some(sz) if sz >= 4 => {
                         let two = tr.u(2);
@@ -4466,7 +4463,7 @@ fn mem_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, r: usi
         }
         Load(kind) => {
             use checks::LoadForm::*;
-            match checks::buffer_load(fixture_operand!(BUFFER_LOAD, kind, "unknown")).value {
+            match decisions::buffer_load(&mut tr.emission, Some(ins.pc), kind) {
                 Narrow => {
                     let nb = if kind.ends_with("byte") { 1 } else { 2 };
                     let raw = load_bytes(tr, var, addr, nb)?;
@@ -4520,7 +4517,7 @@ fn mem_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, r: usi
             let act = tr.active()?;
             let mut unsupported = false;
             tr.guarded(act, &mut |tr| {
-                match checks::buffer_store(fixture_operand!(BUFFER_STORE, kind, "unknown")).value {
+                match decisions::buffer_store(&mut tr.emission, Some(ins.pc), kind) {
                     Dwords(n) => {
                         let mut vals = Vec::new();
                         for k in 0..n {
@@ -4553,7 +4550,7 @@ fn mem_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, r: usi
             return Ok(());
         }
         Atomic(op) => {
-            if !checks::buffer_atomic(op).value {
+            if !decisions::buffer_atomic(&mut tr.emission, Some(ins.pc), op) {
                 tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
                 return Ok(());
             }
@@ -4862,14 +4859,14 @@ pub fn image<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst,
 fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let u = tr.t.u32;
     let f = tr.t.f32;
-    let Some((ri, si)) = checks::image_resource(super::preflight::resource(tr.plan, ins)).value else { return Err(format!("{:#x}: image op without resource", ins.pc)) };
+    let Some((ri, si)) = decisions::image_resource(&mut tr.emission, Some(ins.pc), tr.plan, ins) else { return Err(format!("{:#x}: image op without resource", ins.pc)) };
     let (var, img_ty, rdim, class, storage, depth, mips, bind) = {
         let ir = &tr.images[&ri];
         (ir.var, ir.img_ty, ir.dim, ir.class, ir.storage, ir.depth, ir.mips, ir.bind)
     };
     // 16-bit addresses (A16) and data (D16): image_load / image_store only.
     let (a16, d16) = (ins.mimg_a16(), ins.mimg_d16());
-    if !checks::image_packed(name, a16, d16).value {
+    if !decisions::image_packed(&mut tr.emission, Some(ins.pc), name, a16, d16) {
         tr.warn(format!("{:#x}: {name} with a16/d16 unsupported: image_a16_d16_unsupported (translated for image_load, image_load_mip, image_store, image_store_mip only)", ins.pc));
         return Ok(());
     }
@@ -4949,7 +4946,7 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
     };
     let mut ad = Addr { ins, next: 0 };
     use checks::ImageForm::*;
-    match checks::image_form(name).value {
+    match decisions::image_form(&mut tr.emission, Some(ins.pc), name) {
         Load => {
             let mut cs = Vec::new();
             for _ in 0..coord_count(idim) {
@@ -5021,7 +5018,7 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
             write_result(tr, res)
         }
         Store => {
-            if !checks::image_write(storage).value {
+            if !decisions::image_write(&mut tr.emission, Some(ins.pc), storage) {
                 return Err(format!("{:#x}: image_store to a non-storage image", ins.pc));
             }
             let mut cs = Vec::new();
@@ -5038,7 +5035,7 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
             if name == "image_store_mip" {
                 let lod = ad.take_int(tr, a16)?;
                 level_raw = Some(lod);
-                if checks::image_mip(mips).value {
+                if decisions::image_mip(&mut tr.emission, Some(ins.pc), mips) {
                     target = mip_view(tr, var, img_ty, lod, bind)?;
                     in_range = Some(mip_in_range(tr, ins, lod)?);
                 } else {
@@ -5098,10 +5095,10 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
             // pre-op value returned into VDATA where GLC is set; image_atomic_cmpswap takes DATA[0] = src, DATA[1] = cmp.
             // SPIR-V `OpAtomic*` on `OpImageTexelPointer`: the image is 2D/3D/... of format R32ui or R32i (declared so where
             // `Resource::atomic`), the texel at the coordinate, sample 0.
-            let Some(el) = checks::image_atomic_view(element, storage, mips, class).value else {
+            let Some(el) = decisions::image_atomic_view(&mut tr.emission, Some(ins.pc), element, storage, mips, class) else {
                 return Err(format!("{:#x}: {name} needs a 32-bit integer storage image (class {class:?})", ins.pc));
             };
-            if !checks::image_atomic_form(op).value {
+            if !decisions::image_atomic_form(&mut tr.emission, Some(ins.pc), op) {
                 tr.warn(format!("{:#x}: unsupported {name}: image_atomic_form_unsupported (translated: swap, cmpswap, add, sub, smin, umin, smax, umax, and, or, xor)", ins.pc));
                 return Ok(());
             }
@@ -5234,7 +5231,7 @@ fn mip_in_range<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, lod: Word) -> R<
 /// invocation; clamped to the bound entries).
 fn table_index<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32) -> R<Word> {
     let u = tr.t.u32;
-    let ov = *checks::table_index(fixture_operand!(TABLE_INDEX, tr.table_offsets.get(&pc), None)).value.ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+    let ov = *decisions::table_index(&mut tr.emission, Some(ins.pc), tr.table_offsets.get(&pc)).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let k5 = tr.u(5);
     let idx = e(tr.b.shift_right_logical(u, None, off, k5))?;
@@ -5262,7 +5259,7 @@ fn table_slot<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: usize)
 fn table_entry<const TABLE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
-    let ov = *checks::table_entry(fixture_operand!(TABLE_ENTRY, tr.table_offsets.get(&pc), None)).value.ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+    let ov = *decisions::table_entry(&mut tr.emission, Some(ins.pc), tr.table_offsets.get(&pc)).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let raw_index = super::ImageTableIndex::from_offset(off, |off, shift| {
         let shift = tr.u(shift);
@@ -5452,7 +5449,7 @@ fn pair_sampler<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, smp: usize, comp
 fn table_pair_slot<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: usize, k: usize, compare: bool, row: u32) -> R<Word> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
-    let ov = *checks::table_pair(fixture_operand!(TABLE_PAIR, tr.table_offsets.get(&pc), None)).value.ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+    let ov = *decisions::table_pair(&mut tr.emission, Some(ins.pc), tr.table_offsets.get(&pc)).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let k5 = tr.u(5);
     let raw = e(tr.b.shift_right_logical(u, None, off, k5))?;
@@ -5500,8 +5497,8 @@ fn table_slot_class<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: 
 /// layer count; for an out-of-range index `addr` is the key). A site costs a call and its argument words; a lane that names nothing costs
 /// nothing.
 fn ring_hole<H: EmissionHook>(tr: &mut T<'_, H>, code: u32, addr: Word, extra: Word) -> R<()> {
-    let (seq, queue, ring, gate) = checks::ring_values(fixture_operand!(RING_VALUES, tr.ring_vals, None)).value.ok_or("the refusal ring's push constants were not read")?;
-    let f = checks::ring_function(fixture_operand!(RING_FUNCTION, tr.ring_fn, None)).value.ok_or("a refusal's call without the module's refusal function")?;
+    let (seq, queue, ring, gate) = decisions::ring_values(&mut tr.emission, None, tr.ring_vals).ok_or("the refusal ring's push constants were not read")?;
+    let f = decisions::ring_function(&mut tr.emission, None, tr.ring_fn).ok_or("a refusal's call without the module's refusal function")?;
     let code = tr.u(code);
     let void = tr.t.void;
     e(tr.b.function_call(void, None, f, [seq, queue, ring, gate, code, addr, extra]))?;
@@ -5520,7 +5517,7 @@ fn ring_hole_res<H: EmissionHook>(tr: &mut T<'_, H>, code: u32, addr: Word, r: u
 /// refusal).
 pub fn ring_load_push<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
     let (u, u64t) = (tr.t.u32, tr.t.u64);
-    let (var, m_seq, m_addr) = checks::ring_push(fixture_operand!(RING_PUSH, tr.ring_push, None)).value.ok_or("the refusal ring's push constants were not declared")?;
+    let (var, m_seq, m_addr) = decisions::ring_push(&mut tr.emission, None, tr.ring_push).ok_or("the refusal ring's push constants were not declared")?;
     let pu = tr.b.type_pointer(None, StorageClass::PushConstant, u);
     let pq = tr.b.type_pointer(None, StorageClass::PushConstant, u64t);
     let (i1, i2) = (tr.u(m_seq), tr.u(m_addr));
@@ -6156,12 +6153,12 @@ fn sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, na
         gather, get_lod, offset: has_o, compare: has_c, derivative: has_d,
         lod: has_l, bias: has_b, clamp: has_cl, lod_zero: has_lz,
     } = sample_operands(name);
-    let Some(sidx) = checks::sampler(si).value else { return Err(format!("{:#x}: sample without sampler", ins.pc)) };
+    let Some(sidx) = decisions::sampler(&mut tr.emission, Some(ins.pc), si) else { return Err(format!("{:#x}: sample without sampler", ins.pc)) };
     // Vulkan compares only on depth formats (on the RTX 4090 not R16_UNORM,
     // R16/R32_SFLOAT): comparisons on color views are emulated with a plain
     // sampler (`compare_texels`).
     let manual_cmp = sample_color_compare(has_c, depth, get_lod, rdim);
-    if sample_ignores_color_compare(has_c, depth, manual_cmp, get_lod) {
+    if !decisions::color_compare(&mut tr.emission, Some(ins.pc), has_c, depth, manual_cmp, get_lod) {
         tr.warn(format!("{:#x}: depth comparison on a color {rdim:?} image (not emulated)", ins.pc));
     }
     let compare = has_c && !manual_cmp && !get_lod;
@@ -6206,7 +6203,7 @@ fn sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, na
     let lod_or_clamp = if has_l || has_cl { Some(ad.take(tr)?) } else { None };
     let cube = is_cube(rdim);
     let coord = if cube {
-        if sample_cube_dimension_mismatch(idim) {
+        if !decisions::cube_dimension(&mut tr.emission, Some(ins.pc), idim) {
             tr.warn(format!("{:#x}: cube image sampled with dim {:?}", ins.pc, idim));
         }
         let face = cs.get(2).copied().unwrap_or_else(|| tr.f(0.0));
@@ -6267,7 +6264,7 @@ fn sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, na
         }
     };
     if get_lod {
-        if !checks::query_stage(tr.spec.stage).value {
+        if !decisions::query_stage(&mut tr.emission, Some(ins.pc), tr.spec.stage) {
             tr.warn(format!("{:#x}: image_get_lod outside fragment shaders returns 0", ins.pc));
             let z = tr.f(0.0);
             let r = e(tr.b.composite_construct(tr.t.v4f, None, [z, z, z, z]))?;
@@ -6299,7 +6296,7 @@ fn sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, na
         operands.push(Operand::IdRef(gy));
         explicit = true;
     } else if has_l || has_lz || !implicit_ok || (derivs.is_some() && cube) {
-        if !checks::cube_grad(derivs.is_some()).value {
+        if !decisions::cube_grad(&mut tr.emission, Some(ins.pc), derivs.is_some()) {
             tr.warn(format!("{:#x}: cube derivatives replaced by lod 0", ins.pc));
         }
         let lod = if has_l {
@@ -6321,7 +6318,7 @@ fn sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, na
     }
     let mut coord = coord;
     if let (Some(ov), false) = (offset, gather) {
-        if sample_offset_allowed(rdim) {
+        if decisions::sample_offset(&mut tr.emission, Some(ins.pc), rdim) {
             // Vulkan permits the Offset operand only on gathers: shift the
             // coordinates by offset / level size instead.
             let u = tr.t.u32;
@@ -6366,7 +6363,7 @@ fn sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, na
         }
     }
     if let (Some(ov), true) = (offset, gather) {
-        if sample_offset_allowed(rdim) {
+        if decisions::gather_offset(&mut tr.emission, Some(ins.pc), rdim) {
             let u = tr.t.u32;
             let z = tr.u(0);
             let six = tr.u(6);
@@ -6382,7 +6379,7 @@ fn sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, na
             tr.warn(format!("{:#x}: sample offset on non-2D image ignored", ins.pc));
         }
     }
-    if !checks::min_lod(has_cl, has_l).value {
+    if !decisions::min_lod(&mut tr.emission, Some(ins.pc), has_cl, has_l) {
         tr.warn(format!("{:#x}: min-lod clamp ignored", ins.pc));
     }
     let m = if mask == ImageOperands::NONE { None } else { Some(mask) };
@@ -6637,15 +6634,7 @@ pub(super) enum ExportTarget {
 }
 
 pub(super) fn export_target(target: u32) -> ExportTarget {
-    match target {
-        0..=7 => ExportTarget::Color,
-        8 => ExportTarget::Depth,
-        9 | 20 => ExportTarget::NoData,
-        12 => ExportTarget::Position,
-        13..=16 => ExportTarget::AdditionalPosition,
-        32..=63 => ExportTarget::Parameter,
-        _ => ExportTarget::Undefined,
-    }
+    decisions::decide_export_target(&mut crate::seal::Evaluation::off(), target)
 }
 
 /// An export to the Z target (MRTZ, target 8): the pixel's depth, stencil reference and coverage mask.
@@ -6679,7 +6668,7 @@ fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word
     let (mut depth, mut stencil, mut mask): (Option<Word>, Option<Word>, Option<Word>) = (None, None, None);
     if ins.exp_compr() {
         // Valid EN for a compressed export: 0x0, 0x3, 0xC, 0xF (guide, Table 56): [0] enables VSRC0, [2] enables VSRC1.
-        if !packed_export_enable_supported(en) {
+        if !decisions::packed_export(&mut tr.emission, Some(ins.pc), en) {
             tr.warn(format!("{:#x}: mrtz compressed export with EN {en:#x}", ins.pc));
             return Ok(());
         }
@@ -6799,12 +6788,12 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
         ok(tr.b.kill())?;
         e(tr.b.begin_block(Some(merge)))?;
     }
-    match export_target(tgt) {
+    match decisions::export_target(&mut tr.emission, Some(ins.pc), tgt) {
         ExportTarget::Color => {
             let mrt = tr.spec.mrt[tgt as usize];
             // SPI_SHADER_COL_FORMAT is a 4-bit field whose enum (Mesa `gfx103.json`, SPI_SHADER_EX_FORMAT) names 0 to 9; 10 to 15 name
             // nothing, so an export to a slot with one is the named refusal `export_format_undefined` (it used to be taken as FP16).
-            if !mrt_format_supported(mrt.export_format) {
+            if !decisions::mrt_format(&mut tr.emission, Some(ins.pc), mrt.export_format) {
                 tr.warn(format!("{:#x}: export to mrt{tgt} with SPI_SHADER_COL_FORMAT {} ignored: export_format_undefined (the enum names 0 to 9)", ins.pc, mrt.export_format));
                 return Ok(());
             }
@@ -7015,7 +7004,7 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
         // carry is the vertex stage's export ABI, laid out by PA_CL_VS_OUT_CNTL (`posexport`: the misc vector, then the clip and cull
         // distances): with the layout (`Spec::vs_out`) each lands in its Vulkan built-in. Without one, and for POS4 (no vector of
         // PA_CL_VS_OUT_CNTL lands there), the export is a named refusal: `export_pos_channels_undefined`.
-        ExportTarget::AdditionalPosition if checks::position(tgt, tr.spec.vs_out.is_some()).value => {
+        ExportTarget::AdditionalPosition if decisions::position(&mut tr.emission, Some(ins.pc), tgt, tr.spec.vs_out.is_some()) => {
             let w = tr.spec.vs_out.unwrap_or_default();
             super::posexport::export(tr, ins, w, &vals)?;
         }
@@ -7060,13 +7049,13 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
 /// ds_consume add / subtract 1 per active lane and return the pre-op value.
 fn gds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
     let u = tr.t.u32;
-    let Some(gds) = checks::gds_binding(fixture_operand!(GDS_BINDING, tr.gds, None)).value else { return Err(format!("{:#x}: GDS binding missing", ins.pc)) };
+    let Some(gds) = decisions::gds_binding(&mut tr.emission, Some(ins.pc), tr.gds) else { return Err(format!("{:#x}: GDS binding missing", ins.pc)) };
     let append = matches!(name, "ds_append" | "ds_consume" | "ds_ordered_count");
-    if !checks::gds_barrier(name).value {
+    if !decisions::gds_barrier(&mut tr.emission, Some(ins.pc), name) {
         tr.warn(format!("{:#x}: {name} (global wave sync) ignored", ins.pc));
         return Ok(());
     }
-    if !checks::gds_ordered(name).value {
+    if !decisions::gds_ordered(&mut tr.emission, Some(ins.pc), name) {
         tr.warn(format!("{:#x}: ds_ordered_count approximated by an unordered atomic add", ins.pc));
     }
     let off16 = ins.ds_offset0() | (ins.ds_offset1() << 8);
@@ -7106,7 +7095,7 @@ fn gds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
             "ds_read_b32" => Some(e(tr.b.load(u, None, p, None, []))?),
             n => {
                 let rtn = n.contains("_rtn_");
-                let op = checks::gds_atomic(checks::gds_opcode(n)).value;
+                let op = decisions::gds_atomic(&mut tr.emission, Some(ins.pc), checks::gds_opcode(n));
                 let v = tr.vreg(d0)?;
                 match atomic_op_kind(tr, u, op, p, spirv::Scope::Device, v, None)? {
                     Some(old) => rtn.then_some(old),
@@ -7278,7 +7267,7 @@ fn permute_exact<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> 
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     tr.exchange_site(ins, name);
-    if !checks::ds_offset(ins.ds_offset1()).value {
+    if !decisions::ds_offset(&mut tr.emission, Some(ins.pc), ins.ds_offset1()) {
         tr.warn(format!("{:#x}: {name} with offset1 {:#x}: the guide's text adds offset0 only", ins.pc, ins.ds_offset1()));
         return Ok(());
     }
@@ -7365,7 +7354,7 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
         let k31 = tr.u(31);
         let l = e(tr.b.bitwise_and(u, None, l, k31))?;
         let v = tr.vreg(d0)?;
-        if !checks::ds_forward(name).value {
+        if !decisions::ds_forward(&mut tr.emission, Some(ins.pc), name) {
             tr.warn(format!("{:#x}: ds_permute_b32 approximated as a backward permute", ins.pc));
         }
         tr.frame_site(ins.pc, name);
@@ -7399,7 +7388,7 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
         let v = tr.vreg(d0)?;
         return tr.guarded(act, &mut |tr| ok(tr.b.store(p, v, None, [])));
     }
-    let Some(lds) = checks::ds_lds(tr.lds).value else {
+    let Some(lds) = decisions::ds_lds(&mut tr.emission, Some(ins.pc), tr.lds) else {
         tr.warn(format!("{:#x}: {name} without LDS", ins.pc));
         return Ok(());
     };
@@ -7436,7 +7425,7 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
         }
     };
     use checks::DsForm::*;
-    match checks::ds_form(name).value {
+    match decisions::ds_form(&mut tr.emission, Some(ins.pc), name) {
         Write => {
             let n = nwords(name);
             tr.guarded(act, &mut |tr| {
@@ -7531,7 +7520,7 @@ pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
         Atomic => {
             // Atomics; only active lanes perform them.
             let rtn = name.contains("_rtn_");
-            let op = checks::ds_atomic(checks::ds_opcode(name)).value;
+            let op = decisions::ds_atomic(&mut tr.emission, Some(ins.pc), checks::ds_opcode(name));
             let mut unsupported = false;
             tr.guarded(act, &mut |tr| {
                 let a = add(tr, addr, off16)?;

@@ -132,6 +132,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// `ci`). The returned image has no memory yet: its resident units' binds are queued, not done (every batch not yet submitted waits the bind's
     /// semaphore value, `Spine::queue_bind`, so the frame's uses run after it).
     pub(in crate::gpu::native_frame::images) fn sparse_try(&mut self, io: &mut Io<'_>, p: &Plan, ci: &vk::ImageCreateInfo<'_>, aspect: vk::ImageAspectFlags) -> Made {
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         let slice = p.layout.as_ref().ok().map(|l| l.slice_size);
         // The bytes the image's span covers: the layout's, else the extent a layout refusal still names, else its first byte.
         let whole = GuestRange { base: p.base, len: slice.or(p.slice_extent).unwrap_or(1).saturating_mul(p.layers as u64) };
@@ -146,7 +147,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         let stencil_spans = stencil_whole.map_or_else(Vec::new, |w| io.arena.non_resident_spans(w));
         // The rule asks either plane: a plane in a PRT aperture may be unmapped later.
-        match prt_case(slice, !spans.is_empty() || !stencil_spans.is_empty(), &|| io.arena.prt_region(whole) || stencil_whole.is_some_and(|w| io.arena.prt_region(w))) {
+        let case = prt_case(slice, !spans.is_empty() || !stencil_spans.is_empty(), &|| io.arena.prt_region(whole) || stencil_whole.is_some_and(|w| io.arena.prt_region(w)));
+        self.contents.ledger.diagnostics.what_if(|v| {
+            let (outcome, reason) = match &case {
+                Case::Prt => (Outcome::Selector { taken: true, route: "prt_aperture_or_unmapped" }, None),
+                Case::Plain => (Outcome::Selector { taken: false, route: "prt_aperture_or_unmapped" }, None),
+                Case::PlainNamed(why) => (Outcome::Unresolved("image_layout_span"), Some(*why)),
+            };
+            v.check(w::SPARSE_ROUTE, 0, outcome, Some(p.base), reason);
+        });
+        match case {
             Case::Plain => return Made::Plain,
             Case::PlainNamed(n) => {
                 self.sparse.note(n);
@@ -170,7 +180,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     StencilPlane::Absent => Ok(()),
                 }
             };
-            if let Err(why) = check() {
+            let checked = check();
+            self.contents.ledger.diagnostics.what_if(|v| v.result(w::SPARSE_STAGE, 0, &checked, Some(p.base)));
+            if let Err(why) = checked {
                 return Made::Refused(why);
             }
         }
@@ -178,14 +190,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let ask = Ask { format: p.format, usage: ci.usage, flags: make::sparse_flags(ci.flags), volume: p.volume, samples: ci.samples, width: p.width, height: p.height, depth: p.depth, layers: p.layers, levels: p.levels };
         let offer = super::dense::device_offer();
         let attached = self.sparse.attached();
-        match make::verdict(true, attached, !units::forms_units(layout), &offer, &ask, &mut self.sparse.probe()) {
+        let verdict = make::verdict(true, attached, !units::forms_units(layout), &offer, &ask, &mut self.sparse.probe());
+        self.contents.ledger.diagnostics.what_if(|v| {
+            let (outcome, reason) = match &verdict {
+                make::Verdict::Sparse => (Outcome::Selector { taken: true, route: "device_sparse_route" }, None),
+                make::Verdict::Dense(why) => (Outcome::Selector { taken: false, route: "dense_fallback" }, Some(*why)),
+                make::Verdict::Plain => (Outcome::NotApplicable("plain_image"), None),
+            };
+            v.check(w::SPARSE_ROUTE, 1, outcome, Some(p.base), reason);
+        });
+        match verdict {
             make::Verdict::Sparse => {}
             make::Verdict::Dense(n) => return self.sparse_dense(n),
             make::Verdict::Plain => return Made::Plain,
         }
         let Some(host) = self.sparse.host.clone() else { return self.sparse_dense(name::PRT_SPARSE_UNSUPPORTED) };
         // The planes are memory of their own: spans of two planes that overlap cannot be told apart.
-        if stencil_whole.is_some_and(|w| w.base < whole.base + whole.len && whole.base < w.base + w.len) {
+        let overlap = stencil_whole.is_some_and(|w| w.base < whole.base + whole.len && whole.base < w.base + w.len);
+        self.contents.ledger.diagnostics.what_if(|v| v.check(w::SPARSE_STAGE, 1, Outcome::Exact(!overlap), Some(p.base),
+            overlap.then_some(name::PRT_BIND_GRANULARITY)));
+        if overlap {
             return self.sparse_dense(name::PRT_BIND_GRANULARITY);
         }
         // Every plane's non-resident spans as one sorted list (the planes are disjoint): what `units_of_planes` and the feed's query both see.
@@ -204,7 +228,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Some(f) => sci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
             None => sci,
         };
-        let image = match unsafe { c.device.create_image(&sci, None).map_err(vk_lost("vkCreateImage")) } {
+        let created = unsafe { c.device.create_image(&sci, None).map_err(vk_lost("vkCreateImage")) };
+        self.contents.ledger.diagnostics.what_if(|v| {
+            v.check(w::SPARSE_STAGE, 2, Outcome::Exact(created.is_ok()), Some(p.base),
+                created.is_err().then_some(name::PRT_SPARSE_FORMAT_UNSUPPORTED));
+            if created.is_err() {
+                for part in 3..=7 {
+                    v.check(w::SPARSE_STAGE, part, Outcome::Unresolved("sparse_vkCreateImage_success"), Some(p.base), None);
+                }
+            }
+        });
+        let image = match created {
             Ok(i) => i,
             Err(e) => {
                 crate::warn!("native images: sparse vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
@@ -216,11 +250,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             this.sparse_dense(why)
         };
         let reqs = unsafe { c.device.get_image_sparse_memory_requirements(image) };
-        let props = match self.sparse.probe().entries(&ask) {
+        let props = self.sparse.probe().entries(&ask);
+        self.contents.ledger.diagnostics.what_if(|v| v.result(w::SPARSE_STAGE, 3, &props, Some(p.base)));
+        let props = match props {
             Ok(p) => p,
             Err(n) => return fail(self, n),
         };
-        let asp = match make::pick_aspects(&reqs, aspect, &props) {
+        let asp = make::pick_aspects(&reqs, aspect, &props);
+        self.contents.ledger.diagnostics.what_if(|v| v.result(w::SPARSE_STAGE, 4, &asp, Some(p.base)));
+        let asp = match asp {
             Ok(a) => a,
             Err(n) => return fail(self, n),
         };
@@ -232,7 +270,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             _ => return fail(self, name::PRT_SPARSE_FORMAT_UNSUPPORTED),
         };
         let mem = unsafe { c.device.get_image_memory_requirements(image) };
-        let mut units = match units::units_of_planes(layout, p.base, p.layers, p.levels, &spans, &fs, stencil_in, asp.meta.as_ref()) {
+        let units = units::units_of_planes(layout, p.base, p.layers, p.levels, &spans, &fs, stencil_in, asp.meta.as_ref());
+        self.contents.ledger.diagnostics.what_if(|v| v.result(w::SPARSE_STAGE, 5, &units, Some(p.base)));
+        let mut units = match units {
             Ok(u) => u,
             Err(n) => return fail(self, n),
         };
@@ -240,7 +280,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             make::carry_units(&mut units, &old);
         }
         let types: Vec<vk::MemoryPropertyFlags> = c.mem_props.memory_types[..c.mem_props.memory_type_count as usize].iter().map(|t| t.property_flags).collect();
-        let Some(memory_type) = pool::pick_memory_type(mem.memory_type_bits, &types) else { return fail(self, name::PRT_PAGE_POOL_FULL) };
+        let memory_type = pool::pick_memory_type(mem.memory_type_bits, &types);
+        self.contents.ledger.diagnostics.what_if(|v| v.check(w::SPARSE_STAGE, 6, Outcome::Exact(memory_type.is_some()), Some(u64::from(mem.memory_type_bits)),
+            memory_type.is_none().then_some(name::PRT_PAGE_POOL_FULL)));
+        let Some(memory_type) = memory_type else { return fail(self, name::PRT_PAGE_POOL_FULL) };
         let geom = LevelGeom::of(layout);
         let (compressed, block_mode) = (is_compressed(p.format), units::block_mode(layout, &fs));
         let extra = units::Aspects {
@@ -256,7 +299,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         {
             let mut h = host.lock();
             h.register(id, image, ImageGeom { levels: geom.clone(), mip_levels: p.levels, array_layers: p.layers, aspect: asp.primary.aspect.as_raw(), fs, block_bytes: mem.alignment, memory_type, compressed, block_mode, extra: extra.clone() });
-            if let Err(n) = h.set_residency(image, &parts) {
+            let bound = h.set_residency(image, &parts);
+            self.contents.ledger.diagnostics.what_if(|v| v.result(w::SPARSE_STAGE, 7, &bound, Some(p.base)));
+            if let Err(n) = bound {
                 let _ = h.release(id, image);
                 drop(h);
                 return fail(self, n);

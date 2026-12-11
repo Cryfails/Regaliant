@@ -191,6 +191,31 @@ impl TableKey for DiagnosticTableKey {
 }
 
 fn read_holes<K: TableKey>(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
+    read_holes_with::<K>(b, notes, |_, _, _, _| {})
+}
+
+fn read_observed_holes(b: &[u8], notes: &[TableNote], scope: &mut super::issue::allwhy::what_if::Scope) -> Vec<Hole> {
+    use super::issue::allwhy::what_if::{Outcome, wifimg as w};
+    let has_header = b.len() >= HEADER_BYTES;
+    scope.image_ring(None, w::RING_HEADER, 0, Outcome::Exact(has_header), Some(b.len() as u64), None);
+    if has_header {
+        let (count, cap, overflow) = (u32_at(b, 0), u32_at(b, 4), u32_at(b, 8));
+        let fits = ((b.len() - HEADER_BYTES) / ENTRY_BYTES) as u32;
+        scope.image_ring(None, w::RING_FITS, 0, Outcome::Exact(!overflows(count, cap.min(fits), overflow)), Some(u64::from(count)), None);
+    }
+    read_holes_with::<DiagnosticTableKey>(b, notes, |queue, seq, code, known| {
+        let origin = known.then_some((queue, seq));
+        scope.image_ring(origin, w::RING_KIND, 0, Outcome::Exact(known), Some(u64::from(code)), None);
+    })
+}
+
+fn overflows(count: u32, room: u32, first: u32) -> bool {
+    first != 0 || count > room
+}
+
+fn read_holes_with<K: TableKey>(
+    b: &[u8], notes: &[TableNote], mut visit: impl FnMut(u32, u32, u32, bool),
+) -> Vec<Hole> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     // The refusals a shader's gate may name more than once (a second value in a word of one, a command without a block): one hole for each
@@ -220,7 +245,9 @@ fn read_holes<K: TableKey>(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
         let (seq, code, addr, detail, kind) = (u32_at(b, o), u32_at(b, o + 4), u64_at(b, o + 8), u32_at(b, o + 16), u32_at(b, o + 20));
         // rdna::translate::mem::ring_name_function carries the queue separately from the packet sequence.
         let note = notes.iter().find(|n| K::matches(&n.at, detail, seq));
-        match (kind, code_name(code)) {
+        let name = code_name(code);
+        visit(detail, seq, code, kind == KIND_USE || (kind == KIND_HOLE && (name.is_some() || code == CODE_IMAGE_TABLE_ENTRY_MASK)));
+        match (kind, name) {
             (KIND_USE, _) => {}
             (KIND_HOLE, Some(IMAGE_TABLE_INDEX_OUT_OF_RANGE)) => {
                 if seen.insert(K::of(detail, seq, code, addr)) {
@@ -272,7 +299,7 @@ fn read_holes<K: TableKey>(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
             _ => out.push(Hole::new(RING_CODE_UNKNOWN, addr)),
         }
     }
-    if overflow != 0 || count > room {
+    if overflows(count, room, overflow) {
         // What was lost: `addr` is the count of refusals that asked for a slot (the slots taken, entries or not), and `detail` the
         // sequence number of the first command that found the ring full (the overflow word holds it plus one; no detail when only
         // the count shows it).
@@ -529,10 +556,17 @@ impl Ring {
     }
 
     /// The diagnostic replay uses the same mapped ring bytes and drained notes as the legacy report.
-    pub(super) fn after_fence_with_diagnostics(&self) -> (Vec<Hole>, Vec<UseEntry>, Vec<Hole>) {
+    pub(super) fn after_fence_with_diagnostics<'a, W: super::issue::allwhy::what_if::Policy>(
+        &self, scope: impl FnOnce() -> &'a mut super::issue::allwhy::what_if::Scope,
+    ) -> (Vec<Hole>, Vec<UseEntry>, Vec<Hole>) {
         let b = self.bytes();
         let notes = self.notes.take();
-        (holes_from_bytes_with(&b, &notes), uses_from_bytes(&b), read_holes::<DiagnosticTableKey>(&b, &notes))
+        let exact = if W::ENABLED {
+            read_observed_holes(&b, &notes, scope())
+        } else {
+            read_holes::<DiagnosticTableKey>(&b, &notes)
+        };
+        (holes_from_bytes_with(&b, &notes), uses_from_bytes(&b), exact)
     }
 
     /// Test seed: bytes written into the mapped ring as a shader would have left them.
@@ -592,6 +626,44 @@ mod tests {
         assert_eq!((uses.len(), uses[0].seq, cursor, overflow), (1, 5, 2, true));
         assert_eq!(uses_from_bytes(&full).len(), 2);
         assert_eq!(uses_since(&full, &mut cursor), (vec![], true));
+    }
+
+    #[test]
+    fn wifimg_fenced_ring_preserves_holes_and_reports_unowned_entries() {
+        use super::super::issue::allwhy::{Collect, ReplayDiagnostics, what_if::{On, Policy, Scope, Summary}};
+        let seq = 19;
+        let command = |queue, packet| At { queue, submit: 7, packet, seq: u64::from(seq) };
+        let a = command(0, 0x4100);
+        let b = command(1, 0x4200);
+        let bytes = ring_bytes(5, 4, 20, &[
+            (seq, CODE_DESC_GPU_UNMAPPED, 0x1000, a.queue, KIND_HOLE),
+            (seq, CODE_DESC_GPU_UNMAPPED, 0x2000, b.queue, KIND_HOLE),
+            (seq, CODE_DESC_GPU_UNMAPPED, 0x3000, 9, KIND_HOLE),
+            (seq, u32::MAX, 0x4000, 1, KIND_HOLE),
+        ]);
+        let mut scope = Scope::default();
+        for at in [a, b] { scope.packet(at, 0, 0, 0, false); }
+        let exact = read_observed_holes(&bytes, &[], &mut scope);
+        assert_eq!(exact, read_holes::<DiagnosticTableKey>(&bytes, &[]));
+        assert_eq!(exact, holes_from_bytes_with(&bytes, &[]));
+        assert_eq!(exact.len(), 5);
+        assert_eq!(exact.last().unwrap().name, RING_OVERFLOW);
+        scope.fence();
+        let mut report = String::new();
+        let mut canonical = Collect::start(&Default::default(), 3);
+        On::finish(scope, Collect::collecting(&mut canonical), &mut Summary::default(), &mut report);
+        for packet in ["0x4100", "0x4200"] {
+            let row = report.lines().skip_while(|line| !line.contains(&format!("packet={packet}"))).skip(1)
+                .take_while(|line| !line.starts_with("command="))
+                .any(|line| line.starts_with("check=image.fence.ring_kind"));
+            assert!(row, "queue origin absent: {report}");
+        }
+        assert!(report.contains("scope=unmatched_ring_command origin=Ring { queue: 9, seq: 19 }"), "{report}");
+        assert!(report.contains("outcome=FAIL reason=ring_overflow"), "{report}");
+        let empty = ring_bytes(0, 0, 0, &[]);
+        let mut clean = Scope::default();
+        assert!(read_observed_holes(&empty, &[], &mut clean).is_empty());
+        assert!(uses_from_bytes(&empty).is_empty());
     }
 
     #[test]

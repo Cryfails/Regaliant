@@ -509,3 +509,91 @@ fn a_site_that_drops_its_images_leaves_another_sites_block_alone() {
     // An image the placer never placed is not its to release.
     assert!(!worker.release(&mut f, img(9999)));
 }
+
+#[test]
+fn wifimg_memory_budget_and_allocation_receipts_match_device_calls() {
+    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg::wifimg_create as wi};
+
+    let value = |outcomes: Vec<Outcome>, expected| {
+        assert!(matches!(outcomes.as_slice(), [Outcome::ImageValues { actual: Some(pass), .. }] if *pass == expected));
+    };
+    let no_driver = |outcomes: Vec<Outcome>| {
+        assert!(matches!(outcomes.as_slice(), [Outcome::Unresolved(_)]));
+    };
+    let place = |dev: &mut Fake, placer: &mut Placer, id, req, diag: &WithImageWhatIf<NoDiag>| {
+        placer.place_with(dev, img(id), 0, req, diag)
+    };
+    for dedicated in [false, true] {
+        for small_allowed in [false, true] {
+            let mut reference = Fake::new(4096, GIB);
+            let mut actual = Fake::new(4096, GIB);
+            let max = if small_allowed { 2 * MIB } else { MIB / 2 };
+            reference.biggest = max;
+            actual.biggest = max;
+            let mut plain = Placer::default();
+            let mut observed = Placer::default();
+            let diag = WithImageWhatIf::<NoDiag>::default();
+            let request = Req { requires_dedicated: dedicated, ..req(MIB, 4096) };
+            assert_eq!(place(&mut actual, &mut observed, 7, request, &diag),
+                plain.place(&mut reference, img(7), 0, request));
+            assert_eq!(actual.calls, reference.calls);
+            assert_eq!(actual.live, reference.live);
+            if dedicated {
+                value(wi::outcomes(&diag, wi::DEDICATED_BUDGET), true);
+                no_driver(wi::outcomes(&diag, wi::DEDICATED_ALLOCATION));
+            } else {
+                value(wi::outcomes(&diag, wi::POOL_BUDGET), true);
+                no_driver(wi::outcomes(&diag, wi::ALLOCATE_BLOCK));
+                no_driver(wi::outcomes(&diag, wi::TRY_MINIMUM_BLOCK));
+            }
+        }
+    }
+
+    // A limit of two gives images one allocation. Exhaust it on the other
+    // memory type, then prove that the driver was never tried on this type.
+    for dedicated in [false, true] {
+        let mut device = Fake::new(2, GIB);
+        let mut placer = Placer::default();
+        placer.place(&mut device, img(8), 1, Req { requires_dedicated: true, ..req(MIB, 4096) }).unwrap();
+        let diag = WithImageWhatIf::<NoDiag>::default();
+        let request = Req { requires_dedicated: dedicated, ..req(MIB, 4096) };
+        assert_eq!(place(&mut device, &mut placer, 7, request, &diag), Err(Refusal::CountSpent));
+        assert_eq!(device.calls, 1);
+        let (budget, allocation, residual) = if dedicated {
+            (wi::DEDICATED_BUDGET, wi::DEDICATED_ALLOCATION, "dedicated_route_and_allocation_slot")
+        } else {
+            (wi::POOL_BUDGET, wi::ALLOCATE_BLOCK, "no_reusable_block_and_allocation_slot")
+        };
+        value(wi::outcomes(&diag, budget), false);
+        assert_eq!(wi::outcomes(&diag, allocation), [Outcome::Unresolved(residual)]);
+    }
+}
+
+pub(super) fn wifimg_placement_witnesses(witness: &mut wi::Witnesses) {
+    let heap = 8 * GIB;
+    for (limit, largest, requires_dedicated, size, count) in [
+        (4096, u64::MAX, false, MIB, 0), (4096, u64::MAX, true, MIB, 0),
+        (4096, 0, true, MIB, 0), (4096, MIB, false, MIB, 0),
+        (4096, MIB - 1, false, MIB, 0), (4096, u64::MAX, true, MIB, 2048),
+        (4096, u64::MAX, false, MIB, 2048), (4098, u64::MAX, true, MIB, 2048),
+        (4098, u64::MAX, false, MIB, 2048),
+    ] {
+        let mut dev = Fake::new(limit, heap);
+        let mut real_dev = Fake::new(limit, heap);
+        dev.biggest = largest;
+        real_dev.biggest = largest;
+        let mut placer = Placer { count, ..Default::default() };
+        let mut real = Placer { count, ..Default::default() };
+        let diag = WithImageWhatIf::<NoDiag>::default();
+        let req = Req { requires_dedicated, ..req(size, 256) };
+        let got = placer.place_with(&mut dev, img(1), 0, req, &diag);
+        let strict = real.place(&mut real_dev, img(1), 0, req);
+        assert_eq!(got, strict);
+        assert_eq!(dev.live, real_dev.live);
+        assert_eq!(dev.calls, real_dev.calls);
+        if got.is_ok() && !requires_dedicated {
+            assert_eq!(placer.place_with(&mut dev, img(2), 0, req, &diag), real.place(&mut real_dev, img(2), 0, req));
+        }
+        witness.producer(&diag);
+    }
+}

@@ -69,30 +69,44 @@ pub(super) fn observed_available() -> Option<bool> {
 fn pipe_of(tile: bool) -> Result<&'static Pipe, &'static str> {
     static SCATTER: OnceLock<Result<Pipe, String>> = OnceLock::new();
     (if tile { &SCATTER } else { &GATHER })
-        .get_or_init(|| {
-            let c = ctx();
-            if !c.device_addresses {
-                return Err("no buffer device addresses".to_string());
-            }
-            unsafe {
-                let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::DETILE_NATIVE_PC_WORDS as u32 }];
-                let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("device detile layout: {e}"))?;
-                let code = if tile { rdna::kernels::tile_native() } else { rdna::kernels::detile_native() };
-                let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("device detile module: {e}"))?;
-                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-                let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-                // The engine's own fixed pipeline, made once (as the resolver's): no pipeline cache file of the old front end.
-                let pipeline = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Exec).map_err(|(_, e)| format!("device detile pipeline: {e}"));
-                c.device.destroy_shader_module(module, None);
-                Ok(Pipe { pipeline: pipeline?[0], layout })
-            }
-        })
+        .get_or_init(|| build_pipe(tile))
         .as_ref()
-        .map_err(|e| {
-            crate::warn!("native_frame: the device {} kernel is unavailable: {e}", if tile { "tile" } else { "detile" });
-            super::images::name::IMAGE_GPU_DETILE_UNAVAILABLE
-        })
+        .map_err(|e| pipe_error(tile, e))
 }
+
+fn build_pipe(tile: bool) -> Result<Pipe, String> {
+    let c = ctx();
+    if !c.device_addresses {
+        return Err("no buffer device addresses".to_string());
+    }
+    unsafe {
+        let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::DETILE_NATIVE_PC_WORDS as u32 }];
+        let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("device detile layout: {e}"))?;
+        let code = if tile { rdna::kernels::tile_native() } else { rdna::kernels::detile_native() };
+        let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("device detile module: {e}"))?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+        // The engine's own fixed pipeline, made once without a pipeline cache file.
+        let compile = || c.device.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Exec);
+        #[cfg(test)]
+        let injected = (!tile).then(|| test_failure::take(Call::DetilePipeline)).flatten();
+        #[cfg(test)]
+        let compile = || injected.map_or_else(compile, |e| Err((Vec::new(), e)));
+        let pipeline = compile().map_err(|(_, e)| format!("device detile pipeline: {e}"));
+        c.device.destroy_shader_module(module, None);
+        #[cfg(test)]
+        if injected.is_some() { c.device.destroy_pipeline_layout(layout, None); }
+        Ok(Pipe { pipeline: pipeline?[0], layout })
+    }
+}
+
+fn pipe_error(tile: bool, e: &str) -> &'static str {
+    crate::warn!("native_frame: the device {} kernel is unavailable: {e}", if tile { "tile" } else { "detile" });
+    super::images::name::IMAGE_GPU_DETILE_UNAVAILABLE
+}
+
+#[cfg(test)]
+use crate::gpu::vk::test_failure::{self, Call};
 
 fn pipe() -> Result<&'static Pipe, &'static str> {
     pipe_of(false)
@@ -123,6 +137,13 @@ pub fn record_tile(cb: vk::CommandBuffer, jobs: &[Job]) -> Result<(), &'static s
 fn record_dir(cb: vk::CommandBuffer, jobs: &[Job], tile: bool) -> Result<(), &'static str> {
     if jobs.is_empty() {
         return Ok(());
+    }
+    #[cfg(test)]
+    if !tile && test_failure::armed(Call::DetilePipeline) {
+        // Exercise pipeline creation for this batch without replacing the shared
+        // pipeline that source discovery and concurrently running tests use.
+        let Err(why) = build_pipe(false) else { unreachable!("armed detile pipeline creation must fail") };
+        return Err(pipe_error(false, &why));
     }
     let pipe = pipe_of(tile)?;
     let c = ctx();

@@ -3,6 +3,7 @@
 use super::super::prtpics::policy::{Off, Policy};
 use super::ledger::{Observed, ObservedRows};
 use super::{ImageDiagnostics, targets};
+use super::super::issue::allwhy::what_if::wifimg;
 use std::collections::BTreeSet;
 
 #[path = "sheet.rs"]
@@ -105,11 +106,13 @@ mod sealed {
     #[cfg(test)]
     impl Sealed for super::WithoutCensus {}
     impl<D: super::Diagnostics, P: super::Policy> Sealed for super::WithPictures<D, P> {}
+    impl<D: super::Diagnostics> Sealed for super::WithImageWhatIf<D> {}
 }
 
 pub(crate) trait Diagnostics: sealed::Sealed + Default + 'static {
     const ENABLED: bool;
     const CENSUS: bool;
+    const WHAT_IF: bool = false;
     type Parked: Default;
     type Pictures: Policy;
 
@@ -119,6 +122,32 @@ pub(crate) trait Diagnostics: sealed::Sealed + Default + 'static {
     fn park(&mut self, base: u64) -> Self::Parked;
     fn restore(&mut self, rows: Self::Parked);
     fn advance_parked(&self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image);
+
+    #[inline(always)]
+    fn what_if(&self, _: impl FnOnce(&mut wifimg::Visits)) {}
+}
+
+#[derive(Default)]
+pub(crate) struct WithImageWhatIf<D> {
+    inner: D,
+    visits: std::cell::RefCell<wifimg::Visits>,
+}
+
+impl<D: Diagnostics> Diagnostics for WithImageWhatIf<D> {
+    const ENABLED: bool = D::ENABLED;
+    const CENSUS: bool = D::CENSUS;
+    const WHAT_IF: bool = true;
+    type Parked = D::Parked;
+    type Pictures = D::Pictures;
+
+    fn record(&mut self, event: impl FnOnce(&mut Observed)) { self.inner.record(event) }
+    fn state(&self) -> Option<&Observed> { self.inner.state() }
+    fn park(&mut self, base: u64) -> Self::Parked { self.inner.park(base) }
+    fn restore(&mut self, rows: Self::Parked) { self.inner.restore(rows); }
+    fn advance_parked(&self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image) {
+        self.inner.advance_parked(rows, base, image);
+    }
+    fn what_if(&self, event: impl FnOnce(&mut wifimg::Visits)) { event(&mut self.visits.borrow_mut()); }
 }
 
 impl<const CENSUS: bool> Diagnostics for WithoutAllWhy<CENSUS> {
@@ -195,6 +224,7 @@ impl<D: Diagnostics, P: Policy> Default for WithPictures<D, P> {
 impl<D: Diagnostics, P: Policy> Diagnostics for WithPictures<D, P> {
     const ENABLED: bool = D::ENABLED;
     const CENSUS: bool = D::CENSUS;
+    const WHAT_IF: bool = D::WHAT_IF;
     type Parked = D::Parked;
     type Pictures = P;
 
@@ -203,6 +233,8 @@ impl<D: Diagnostics, P: Policy> Diagnostics for WithPictures<D, P> {
     fn state(&self) -> Option<&Observed> { self.0.state() }
     fn park(&mut self, base: u64) -> Self::Parked { self.0.park(base) }
     fn restore(&mut self, rows: Self::Parked) { self.0.restore(rows); }
+    #[inline(always)]
+    fn what_if(&self, event: impl FnOnce(&mut wifimg::Visits)) { self.0.what_if(event); }
     fn advance_parked(&self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image) {
         self.0.advance_parked(rows, base, image);
     }

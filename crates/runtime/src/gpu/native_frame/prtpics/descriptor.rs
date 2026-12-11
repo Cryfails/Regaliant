@@ -92,6 +92,12 @@ impl Ring {
         (&self.uses[start..], self.overflow)
     }
 
+    /// Status of the canonical picture drain. The caller must have a completed
+    /// fence before using the drained entries as evidence.
+    pub(in crate::gpu::native_frame) fn drain_status(&self) -> (bool, bool, usize) {
+        (self.pending, self.overflow, self.uses.len())
+    }
+
     pub fn clear_frame(&mut self) {
         debug_assert!(!self.pending);
         self.uses.clear();

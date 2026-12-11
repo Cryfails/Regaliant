@@ -3,6 +3,7 @@
 use super::Frame;
 use super::super::seam::{BufRef, Recorder, Unrun};
 use crate::gpu::native_frame::compute::{At, GuestRange, Verdict};
+use crate::gpu::native_frame::images::{ImageDiagnostics, WithImageWhatIf};
 use crate::gpu::native_frame::reader::Flow;
 use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 
@@ -12,6 +13,7 @@ mod transfer;
 pub(in crate::gpu::native_frame) mod shader_probe;
 pub(crate) mod wifcomp;
 pub(crate) mod wifdraw;
+pub(crate) mod wifimg;
 
 pub(crate) struct Off;
 pub(crate) struct On;
@@ -26,6 +28,7 @@ pub(crate) trait Policy: sealed::Sealed + 'static {
     const ENABLED: bool;
     type Frame: Default;
     type Totals: Default;
+    type Images<I: ImageDiagnostics>: ImageDiagnostics;
 
     fn collecting(state: &mut Self::Frame) -> &mut Scope;
     fn finish(state: Self::Frame, frame: &Frame, totals: &mut Self::Totals, text: &mut String);
@@ -36,6 +39,7 @@ impl Policy for Off {
     const ENABLED: bool = false;
     type Frame = ();
     type Totals = ();
+    type Images<I: ImageDiagnostics> = I;
 
     fn collecting(_: &mut ()) -> &mut Scope { unreachable!("WhatIf is disabled") }
     #[inline(always)]
@@ -48,6 +52,7 @@ impl Policy for On {
     const ENABLED: bool = true;
     type Frame = Scope;
     type Totals = Summary;
+    type Images<I: ImageDiagnostics> = WithImageWhatIf<I>;
 
     fn collecting(state: &mut Scope) -> &mut Scope { state }
     fn finish(mut state: Scope, frame: &Frame, totals: &mut Summary, text: &mut String) {
@@ -95,6 +100,7 @@ pub(crate) enum Rule {
     FillAlignment,
     CpRecord,
     WifComp(wifcomp::Check),
+    Image(wifimg::Rule),
 }
 
 impl Rule {
@@ -141,6 +147,7 @@ impl Rule {
             Self::FillAlignment => ("cp.fill.alignment", CP_UNALIGNED, "VUID-vkCmdFillBuffer-dstOffset-00025 and size-00028"),
             Self::WifComp(check) => check.metadata(),
             Self::CpRecord => ("cp.record", "-", "issue.World::cp_op actual recorder return"),
+            Self::Image(rule) => (rule.id, rule.reason, rule.source),
         }
     }
 }
@@ -163,6 +170,9 @@ pub(crate) enum Outcome {
     /// A boolean guard on independently missing u32 counts. Both outcomes are possible.
     ZeroDepends,
     WifComp(wifcomp::Domain),
+    ImageDomain(wifimg::Domain),
+    ImageValues { set: wifimg::wifimg_create::Set, actual: Option<bool> },
+    ImageTainted { source: &'static str, pass: bool },
     NotApplicable(&'static str),
     Unresolved(&'static str),
 }
@@ -247,6 +257,7 @@ pub(crate) struct Scope {
     pub(in crate::gpu::native_frame::issue) cp_device: Option<wifcomp::CpDeviceReport>,
     proof_shapes: BTreeMap<(u64, u64, u16), Vec<wifcomp::ProofVisit>>,
     early_indirect: BTreeMap<At, (GuestRange, Indirect)>,
+    image_visits: Vec<wifimg::Visit>,
 }
 
 struct Snapshot {
@@ -549,6 +560,7 @@ impl Scope {
     }
 
     fn canonical(&mut self, frame: &Frame) {
+        self.finish_image_visits(frame);
         for (at, (range, facts)) in std::mem::take(&mut self.early_indirect) {
             self.guarded(at, "indirect_launch_reaches_arguments", |shadow| shadow.evaluate_indirect(at, range, None, facts));
         }
@@ -584,8 +596,7 @@ impl Scope {
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();
         let mut used = BTreeSet::new();
-        let mut classified = 0;
-        let mut unresolved = 0;
+        let (mut classified, mut unresolved, image_open) = self.report_image_visits(text);
         if !self.draw_carry.is_empty() {
             self.draw_carry.sort_unstable_by_key(|c| (c.key, c.incarnation));
             let rule = wifdraw::CARRY;
@@ -598,7 +609,7 @@ impl Scope {
                 classified += 1;
             }
         }
-        let mut open = self.tails.len() + self.events.len();
+        let mut open = self.tails.len() + self.events.len() + image_open;
         let commands = self.packets.keys().chain(self.checks.keys()).chain(self.canonical.keys()).copied().collect::<BTreeSet<_>>();
         for at in &commands {
             let _ = write!(text, "command={} frame={frame} submit={} packet={:#x}", Command(*at), at.submit, at.packet);
@@ -789,6 +800,11 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::DrawTainted { pass, evidence } => format!("mode=ASSUMED({evidence}) outcome={} sample_only=true reason={reason}", label(pass)),
         Outcome::ZeroDepends =>
             "mode=OVER-VALUES outcome=DEPENDS guard=any_count_zero pass=any_missing_word_zero fail=all_missing_words_nonzero coverage=encoded_domain".to_owned(),
+        Outcome::ImageDomain(domain) => domain.template(reason),
+        Outcome::ImageValues { set, actual } => set.template(actual, reason),
+        Outcome::ImageTainted { source, pass } => format!(
+            "mode=ASSUMED(tainted:{source}) outcome={} sample_only=true repair_domain=unresolved reason={reason}", label(pass)),
+
         Outcome::NotApplicable(selector) => format!("mode=EXACT outcome=N/A selector={selector}"),
         Outcome::Unresolved(cause) => format!("mode=OVER-VALUES outcome=UNRESOLVED coverage={cause} reason={reason}"),
     }
@@ -813,6 +829,9 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::DrawDomain(domain) => domain.category(conditional),
         Outcome::DrawTainted { .. } => Some(8),
         Outcome::Tainted { pass: false, .. } => Some(8),
+        Outcome::ImageDomain(domain) if domain.depends() => Some(4),
+        Outcome::ImageValues { set, .. } if set.has_failures() => Some(4),
+        Outcome::ImageTainted { .. } => Some(8),
         Outcome::Unresolved(_) => Some(8),
         _ => None,
     }

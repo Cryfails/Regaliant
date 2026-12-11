@@ -106,7 +106,7 @@ impl<W: what_if::Policy> Default for CollectedTotals<W> {
 
 impl<C: Census, I: ImageDiagnostics, W: what_if::Policy> ReplayDiagnostics for Collector<C, I, W> {
     const ENABLED: bool = true;
-    type Images = I;
+    type Images = W::Images<I>;
     type Census = C;
     type WhatIf = W;
     type Frame = Collected<W>;

@@ -957,7 +957,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                             path_proved = target_rebind_layout::<true>(e, layout, t.base, Some(visit)).is_ok();
                         }
                         match e.depth_layout {
-                            Some(held) => held.observe_rebind(layout, evidence),
+                            Some(held) => held.observe_rebind(layout, evidence, &self.contents.ledger.diagnostics),
                             None => evidence.failure(name::TARGET_DEPTH_LAYOUT_CHANGED),
                         }
                         for plane in [Some(DsPlane::Depth), t.stencil.then_some(DsPlane::Stencil)].into_iter().flatten() {
@@ -1010,7 +1010,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 what_if_target_extent(&req, crate::gpu::offer::current(), t.samples, part, t.base, visit);
             }
             if slot.is_some() || t.samples == 1 || locations.is_some() {
-                self.observe_create_request(&req, t.samples, locations.unwrap_or(false), work, evidence);
+                let wants_twin = D::WHAT_IF && self.srgb_views.srgb_family.contains(&t.base);
+                self.observe_create_request(&req, t.samples, locations.unwrap_or(false), wants_twin, work, evidence);
             } else {
                 evidence.unevaluated("depth_target_create:sample_locations");
             }

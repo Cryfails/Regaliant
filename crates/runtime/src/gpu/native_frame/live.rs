@@ -6683,6 +6683,7 @@ mod tests {
             "observe_image_frame",
             "observe_image_command",
             "finish_image_findings",
+            "finish_image_what_if",
             "observe_image_writes",
             "observed_attachment_refused",
             "observe_attachment_history",

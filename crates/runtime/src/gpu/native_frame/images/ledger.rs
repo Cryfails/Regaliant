@@ -696,6 +696,7 @@ impl<D: ImageDiagnostics> Ledger<D> {
 
     /// Takes every row of `base` out (the image at `base` is being parked).
     pub(super) fn take_rows(&mut self, base: u64) -> Rows<D> {
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         let attempted: Vec<(u64, u32)> = self.attempted.range((base, 0)..=(base, u32::MAX)).copied().collect();
         let recorded: Vec<(u64, u32, u32)> = self.recorded.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
         let refused: Vec<(u64, u32, u32)> = self.refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
@@ -725,11 +726,13 @@ impl<D: ImageDiagnostics> Ledger<D> {
             self.writers.remove(k);
         }
         let diagnostics = self.diagnostics.park(base);
+        self.diagnostics.what_if(|v| v.check(w::LEDGER_MOVE, 0, Outcome::Exact(true), Some(base), None));
         Rows { attempted, recorded, refused, named: self.named.remove(&base), writers, cover, color_stores, dropped, diagnostics }
     }
 
     /// Puts the rows of a parked image back (it is the image at its base again).
     pub(super) fn put_rows(&mut self, base: u64, r: Rows<D>) {
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         self.attempted.extend(r.attempted);
         self.recorded.extend(r.recorded);
         self.refused.extend(r.refused);
@@ -741,6 +744,7 @@ impl<D: ImageDiagnostics> Ledger<D> {
         self.color_stores.extend(r.color_stores);
         self.dropped.extend(r.dropped);
         self.diagnostics.restore(r.diagnostics);
+        self.diagnostics.what_if(|v| v.check(w::LEDGER_MOVE, 1, Outcome::Exact(true), Some(base), None));
     }
 
     /// Whether recorded writes are proven to have overwritten every texel of `level` of `base` in every layer of `layers`
@@ -1451,6 +1455,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     rows.diagnostics = std::mem::take(&mut p.rows.diagnostics);
                     self.contents.ledger.diagnostics.advance_parked(&mut rows.diagnostics, *base, p.e.image);
                 }
+                self.contents.ledger.diagnostics.what_if(|v| {
+                    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
+                    v.check(w::LEDGER_MOVE, 2, Outcome::Selector { taken: !p.shadowed, route: "carry_parked_writer_rows" }, Some(*base), None);
+                });
                 p.rows = rows;
                 // The next frame's save says what the memory holds at its start; the image's own first touch checks it against that.
                 p.shadowed = false;
@@ -1474,6 +1482,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut next = Ledger { cover, color_stores, log_on: self.contents.ledger.log_on, cmd: Unrun::NO_CMD, ..Ledger::default() };
         if D::ENABLED {
             next.diagnostics = std::mem::take(&mut self.contents.ledger.diagnostics);
+            next.diagnostics.what_if(|v| {
+                use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
+                let observed = next.diagnostics.state().expect("enabled image history");
+                for (&(base, _, _), cell) in &observed.cells {
+                    let current = self.active.surfaces.get(&base).is_some_and(|e| cell.image == Some(e.image));
+                    v.check(w::LEDGER_MOVE, 3, Outcome::Selector { taken: current, route: "carry_same_image_incarnation" }, Some(base), None);
+                }
+            });
             next.diagnostics.record(|out| out.next_frame(&self.active.surfaces));
         }
         self.contents.ledger = next;

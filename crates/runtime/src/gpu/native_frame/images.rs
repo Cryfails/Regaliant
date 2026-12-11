@@ -32,6 +32,12 @@
 #![allow(dead_code)]
 
 mod create;
+#[cfg(test)]
+#[path = "images/wifimg_fixture.rs"]
+mod wifimg_fixture;
+pub(crate) use create::{CreateProof, memplace::PlacementProof};
+#[cfg(test)]
+pub(in crate::gpu::native_frame) use create::wifimg_create_witnesses;
 mod diagnostics;
 pub(super) mod depth_layout;
 mod evict;
@@ -52,8 +58,9 @@ mod parity_pictures;
 use create::{createinfo, memplace};
 use depth_layout::{msaaimg, planes};
 pub(in crate::gpu) use depth_layout::depth_restore;
+pub(crate) use depth_layout::depth_restore::RestoreProof;
 use diagnostics::{sheet, standin};
-pub(crate) use diagnostics::{Diagnostics as ImageDiagnostics, ImageCensusOnly, NoDiag, WithPictures};
+pub(crate) use diagnostics::{Diagnostics as ImageDiagnostics, ImageCensusOnly, NoDiag, WithImageWhatIf, WithPictures};
 #[cfg(test)]
 pub(super) use diagnostics::WithoutCensus as ImageAllWhyOnly;
 pub(crate) use diagnostics::tool_rgba8::tool_rgba8;
@@ -2139,7 +2146,9 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             let cube = matches!(spec.dim, Dim::Cube | Dim::CubeArray);
             let volume = spec.dim == Dim::D3;
             let format = self.observed_texture_format(&spec, write, uses);
-            self.observe_create_request(&Request { format, cube, volume, width: spec.t.width, height: spec.t.height, depth: spec.depth, levels: spec.levels, layers: spec.layers }, spec.samples, false, work, evidence);
+            let wants_twin = D::WHAT_IF && ((uses.degamma && !uses.no_degamma && !write) || self.srgb_views.srgb_family.contains(&spec.t.base));
+            self.observe_create_request(&Request { format, cube, volume, width: spec.t.width, height: spec.t.height, depth: spec.depth, levels: spec.levels, layers: spec.layers },
+                spec.samples, false, wants_twin, work, evidence);
             if !write || uses.fetch || uses.sample || uses.gather || uses.other {
                 evidence.image_pending(work, ImageCheck::TextureInitialContents);
             }
@@ -2177,6 +2186,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn observe_image_command(&mut self, at: At) {
+        self.contents.ledger.diagnostics.what_if(|visits| visits.set_owner(Some(at)));
         self.contents.ledger.diagnostics.record(|out| {
             out.image_owner = Some(issue::allwhy::ImageOrigin { frame: out.frame, at });
         });
@@ -2190,7 +2200,12 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         });
     }
 
+    fn finish_image_what_if(&mut self, scope: &mut issue::allwhy::what_if::Scope) {
+        self.contents.ledger.diagnostics.what_if(|visits| visits.drain_to(scope));
+    }
+
     fn observe_image_writes(&mut self, cmd: u64, ran: bool, evidence: &mut issue::allwhy::Evidence, holes: Option<issue::allwhy::CommandHoles<'_>>) {
+        self.contents.ledger.diagnostics.what_if(|visits| visits.set_owner(None));
         self.contents.ledger.diagnostics.record(|observed| {
             if let Some(holes) = holes { evidence.actual_image_command_holes(holes, &observed.unowned_image_holes); }
             for (work, check) in observed.completed.drain(..) {

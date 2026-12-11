@@ -505,6 +505,8 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
             crate::info!("NATIVE SAVE_LOAD {line}");
         }
         let issue_t = Instant::now();
+        // The what-if report is written to its file as it is produced: the frame's report is never one String.
+        session.set_report_spill(if <D::WhatIf as WhatIfPolicy>::ENABLED { Some(a.out.join(format!("allreasons-{i}.txt.whatif"))) } else { None });
         let native = session.frame(&host, i).map_err(|e| format!("frame {i}: native issue: {e}"));
         host.set_mirror(false);
         println!("frame {i}: the reader-only walk took {run_ms:.0} ms, the native issue {:.0} ms", issue_t.elapsed().as_secs_f64() * 1e3);
@@ -531,7 +533,21 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
         std::fs::write(&holes_txt, &native.holes_txt).map_err(|e| format!("{}: {e}", holes_txt.display()))?;
         if let Some(allreasons) = &native.allreasons_txt {
             let path = a.out.join(format!("allreasons-{i}.txt"));
-            std::fs::write(&path, allreasons).map_err(|e| format!("{}: {e}", path.display()))?;
+            match &native.allreasons_spill {
+                None => std::fs::write(&path, allreasons).map_err(|e| format!("{}: {e}", path.display()))?,
+                Some(spill) => {
+                    let write = || -> std::io::Result<()> {
+                        use std::io::Write as _;
+                        let mut out = std::io::BufWriter::new(std::fs::File::create(&path)?);
+                        out.write_all(allreasons.as_bytes())?;
+                        std::io::copy(&mut std::io::BufReader::new(std::fs::File::open(spill)?), &mut out)?;
+                        out.flush()
+                    };
+                    write().map_err(|e| format!("{}: {e}", path.display()))?;
+                    // The spool is this run's own file.
+                    std::fs::remove_file(spill).map_err(|e| format!("{}: {e}", spill.display()))?;
+                }
+            }
         }
         println!("frame {i}: census_holes {}", native.census_holes);
         for row in native.census_only.lines() {

@@ -108,7 +108,7 @@ pub(super) fn read_operands(
     if operands.is_empty() {
         return Err(WriterStop::unrecorded());
     }
-    Ok(Provenance::OrderedWriters { frame: prefix.frame(), read_position: prefix.read_position(), operands })
+    Ok(Provenance::OrderedWriters { frame: prefix.frame(), read_position: prefix.read_position(), operands: operands.into() })
 }
 
 pub(in crate::gpu::native_frame) struct Sources {
@@ -452,7 +452,7 @@ fn expected_inputs(view: &WriterView, at: At, words: [u32; 5], index_elems: u64,
     };
     let read = |operands: Vec<Range<u64>>| Provenance::OrderedWriters {
         frame: prefix.frame(), read_position: prefix.read_position(),
-        operands: operands.into_iter().map(operand).collect(),
+        operands: operands.into_iter().map(operand).collect::<Vec<_>>().into(),
     };
     let mut push = |row: RowKey<'static>, scenario, class, provenance| {
         // One instance per class is required; later cases only add events.

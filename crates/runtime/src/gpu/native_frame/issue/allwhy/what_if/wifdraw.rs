@@ -508,6 +508,13 @@ pub(crate) fn test_records(scope: &Scope, at: At, id: &str) -> Vec<(u32, Option<
     }).collect()
 }
 
+/// How many checks of the command carry this named refusal as their unresolved outcome.
+#[cfg(test)]
+pub(crate) fn test_named_refusals(scope: &Scope, at: At, name: &str) -> usize {
+    scope.checks.get(&at).into_iter().flatten()
+        .filter(|check| check.reason == Some(name) && matches!(check.outcome, Outcome::Unresolved(n) if n == name)).count()
+}
+
 pub(super) fn report_sealed_draw(batch: &rdna::seal::WitnessBatch, text: &mut String) {
     use std::fmt::Write;
     for (event, evaluation, input) in batch.events().filter(|(_, _, input)| input.row.family == "wifdraw") {

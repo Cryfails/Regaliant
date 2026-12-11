@@ -14,6 +14,7 @@ pub(crate) mod catalogues;
 pub(crate) mod renames;
 pub(crate) mod replay;
 pub(crate) mod retired;
+pub(crate) mod spill;
 pub(crate) mod translation_replay;
 #[cfg(test)]
 mod tests;

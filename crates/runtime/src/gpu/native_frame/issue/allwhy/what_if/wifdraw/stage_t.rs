@@ -120,7 +120,7 @@ pub(in crate::gpu::native_frame) fn expected_input(
         row, scenario: ORDERED_SCENARIO, class: stage_class(stage).unwrap(),
         occurrence: Occurrence { command: at.cmd(), version: at.seq, generation: 0 },
         run: Run::Fixture,
-        provenance: Provenance::OrderedWriters { frame: prefix.frame(), read_position: prefix.read_position(), operands },
+        provenance: Provenance::OrderedWriters { frame: prefix.frame(), read_position: prefix.read_position(), operands: operands.into() },
         device_offer: 0, specialization: row.check,
     }
 }

@@ -170,9 +170,16 @@ pub(crate) struct Frame<'a> {
     counts: BTreeMap<&'static str, usize>,
     attempts: usize,
     batches: usize,
+    /// The report file's spool: the event lines go to it as they are written, not into one String.
+    spill: Option<&'a mut super::spill::Spill>,
 }
 
 impl<'a> Frame<'a> {
+    /// Move the report text to this spool whenever a chunk of it is written.
+    pub(crate) fn set_spill(&mut self, spill: Option<&'a mut super::spill::Spill>) {
+        self.spill = spill;
+    }
+
     pub(crate) fn new(registry: &'a Registry, expected: &'a [Input]) -> Self {
         let mut requests = BTreeMap::<_, Vec<Expected<'_>>>::new();
         for input in expected {
@@ -194,6 +201,7 @@ impl<'a> Frame<'a> {
             counts: BTreeMap::new(),
             attempts: 0,
             batches: 0,
+            spill: None,
         }
     }
 
@@ -293,6 +301,9 @@ impl<'a> Frame<'a> {
                 );
             }
             text.push('\n');
+            if let Some(spill) = &mut self.spill {
+                spill.drain_if_full(text);
+            }
         }
     }
 

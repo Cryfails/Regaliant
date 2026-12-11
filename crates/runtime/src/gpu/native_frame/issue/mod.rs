@@ -135,6 +135,9 @@ pub struct IssueRun {
     /// `holes-<i>.txt`.
     pub holes_txt: String,
     pub allreasons_txt: Option<String>,
+    /// Set when the what-if part of the report was written to the session's report spool file (`Session::set_report_spill`):
+    /// the report is `allreasons_txt` followed by that file.
+    pub allreasons_spill: Option<std::path::PathBuf>,
     pub census_holes: String,
     pub census_only: String,
     pub(super) cover_census: String,
@@ -237,6 +240,8 @@ pub struct Session<D: ReplayDiagnostics = NoDiag, const RUN_ALL: bool = false, P
     prev_writers: Option<allwhy::WriterView>,
     /// Per-save diagnostic totals in the selected replay; zero-sized in ordinary replay.
     allwhy: D::Totals,
+    /// Where the next frame's what-if report text is written as it grows; none keeps it in memory.
+    report_spill: Option<std::path::PathBuf>,
     device_seal: <D::WhatIf as rdna::seal::EvaluationPolicy>::Batch,
     /// `--dump-image` (the replay's test side): the images dumped after each frame's final submit.
     dump: Option<super::dump::DumpPlan>,
@@ -275,7 +280,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         } else {
             VkRecorder::<P, D::WriterFence>::with_writer_fences(arena.buffers(), arena.written.clone())
         }?;
-        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), prev_writers: None, allwhy: D::Totals::default(), device_seal: Default::default(), dump: None, compare: None, prt_pictures, registry, sparse_replay: None })
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), prev_writers: None, allwhy: D::Totals::default(), report_spill: None, device_seal: Default::default(), dump: None, compare: None, prt_pictures, registry, sparse_replay: None })
     }
 
     pub(super) fn attach_sparse_replay(&mut self, host: &FileHost) {
@@ -314,6 +319,12 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
     /// The guest ranges the last frame's recorded work wrote (the device bytes there are not the save's).
     pub(crate) fn all_reasons(&self) -> Option<String> {
         D::text(&self.allwhy)
+    }
+
+    /// The file the next frame's what-if report text is written to as it is produced (chunks of one MiB, in order),
+    /// instead of one String. `IssueRun::allreasons_spill` names it when it was written.
+    pub fn set_report_spill(&mut self, path: Option<std::path::PathBuf>) {
+        self.report_spill = path;
     }
 
     pub fn dirty(&self) -> &arena::RangeSet {
@@ -499,7 +510,20 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
                 queue.set_sampler_count(canonical.map(|count| count + usize::from(super::bindless::existing().is_some())));
             }
         }
-        let allreasons_txt = D::finish(collected, &mut self.allwhy);
+        let mut spill = self.report_spill.as_deref().filter(|_| <D::WhatIf as allwhy::what_if::Policy>::ENABLED)
+            .map(|path| crate::seal_audit::spill::Spill::create(path).map_err(|error| format!("report_spill_failed={error}")));
+        let spill_error = spill.as_ref().and_then(|spill| spill.as_ref().err().cloned());
+        let spill_in_use = spill.as_ref().is_some_and(|spill| spill.is_ok());
+        let mut allreasons_txt = D::finish_spilled(collected, &mut self.allwhy, spill.as_mut().and_then(|spill| spill.as_mut().ok()));
+        // A spool that could not be made or written is a named line in the report, never a silent loss.
+        let spill_error = spill_error.or_else(|| match spill.take() {
+            Some(Ok(spill)) => spill.finish().err(),
+            _ => None,
+        });
+        if let (Some(text), Some(error)) = (&mut allreasons_txt, &spill_error) {
+            let _ = writeln!(text, "{error}");
+        }
+        let allreasons_spill = self.report_spill.clone().filter(|_| spill_in_use && spill_error.is_none());
         rec.discard_gpu_time();
         // What the device work wrote, and what the walk wrote into the host's memory.
         self.dirty = rec.take_dirty();
@@ -583,7 +607,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), named.join(", "), draws.total(), dispatches.total());
         // The display pixels that depend on tainted or refused work: a buffer no recorded command wrote is all of them.
         let taint_map = display.map(|d| if display_written { unrun.taint.map(d.address, d.width, d.height) } else { vec![1u8; d.width as usize * d.height as usize] });
-        Ok(IssueRun { holes, holes_txt: txt, allreasons_txt, census_holes, census_only, cover_census, pixel_census, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped, gpu_time })
+        Ok(IssueRun { holes, holes_txt: txt, allreasons_txt, allreasons_spill, census_holes, census_only, cover_census, pixel_census, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped, gpu_time })
     }
 }
 

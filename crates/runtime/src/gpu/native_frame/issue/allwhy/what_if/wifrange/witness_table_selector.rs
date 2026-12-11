@@ -12,13 +12,14 @@ use rdna::{
 };
 use rspirv::{
     dr::{Instruction, Module, Operand},
-    spirv::{Op, Word},
+    spirv::{Op, StorageClass, Word},
 };
 use std::collections::BTreeMap;
 
 const INDEX: &str = "translated_table_index_inside_bound_count";
 const SLOT: &str = "translated_table_selected_slot_nonzero";
 const OWNER: &str = "compute.rs::read_table";
+const BLOCK_ADDRESS: u64 = 1 << 32;
 
 fn translate_selector() -> (Plan, usize, Module) {
     let op = |table: &[(u16, &str)], name| {
@@ -60,6 +61,9 @@ fn translate_selector() -> (Plan, usize, Module) {
     ))
     .unwrap();
     spec.bindless = true;
+    // The native fixed layout places the analysed global source and the
+    // SGPR block behind device addresses. No per-program buffer set exists.
+    spec.addresses = true;
     spec.resources = plan
         .resources
         .iter()
@@ -125,8 +129,19 @@ impl<'a> Selector<'a> {
         let len = code[&id(index_compare, 1)];
         assert_eq!(len.class.opcode, Op::Load);
         let len_ptr = code[&id(len, 0)];
-        assert_eq!(len_ptr.class.opcode, Op::AccessChain);
-        let block = id(len_ptr, 0);
+        assert_eq!(len_ptr.class.opcode, Op::ConvertUToPtr);
+        let len_addr = code[&id(len_ptr, 0)];
+        assert_eq!(len_addr.class.opcode, Op::IAdd);
+        let block = id(len_addr, 0);
+        let block_load = code[&block];
+        assert_eq!(block_load.class.opcode, Op::Load);
+        let push_member = code[&id(block_load, 0)];
+        assert_eq!(push_member.class.opcode, Op::AccessChain);
+        let pointer_type = code[&push_member.result_type.unwrap()];
+        assert_eq!(
+            pointer_type.operands[0],
+            Operand::StorageClass(StorageClass::PushConstant)
+        );
         Self {
             code,
             offset,
@@ -140,33 +155,53 @@ impl<'a> Selector<'a> {
     // Small evaluator for just the selector's integer SSA graph. Every
     // operation and memory index comes from the module. Any unexpected
     // producer aborts the test instead of silently supplying a value.
-    fn value(&self, value: Word, offset: u32, data: &[u32], watch: impl Watch) -> u32 {
+    fn value(&self, value: Word, offset: u32, data: &[u32], watch: impl Watch) -> u64 {
         if value == self.offset {
-            return offset;
+            return u64::from(offset);
+        }
+        if value == self.block {
+            return BLOCK_ADDRESS;
         }
         let ins = self.code[&value];
         let arg = |n| self.value(id(ins, n), offset, data, watch);
-        let result = match ins.class.opcode {
-            Op::Constant => {
-                let Operand::LiteralBit32(value) = ins.operands[0] else {
-                    panic!("{ins:?}")
-                };
-                value
+        let int = |value| {
+            let ty = self.code[&ins.result_type.unwrap()];
+            assert_eq!(ty.class.opcode, Op::TypeInt);
+            match ty.operands[0] {
+                Operand::LiteralBit32(32) => value & u64::from(u32::MAX),
+                Operand::LiteralBit32(64) => value,
+                _ => panic!("unexpected selector integer width: {ty:?}"),
             }
+        };
+        let result = match ins.class.opcode {
+            Op::Constant => match ins.operands[0] {
+                Operand::LiteralBit32(value) => u64::from(value),
+                Operand::LiteralBit64(value) => value,
+                _ => panic!("{ins:?}"),
+            },
             Op::ShiftRightLogical => arg(0) >> arg(1),
-            Op::ULessThan => u32::from(arg(0) < arg(1)),
-            Op::INotEqual => u32::from(arg(0) != arg(1)),
+            Op::ShiftLeftLogical => int(arg(0) << arg(1)),
+            Op::ULessThan => u64::from(arg(0) < arg(1)),
+            Op::INotEqual => u64::from(arg(0) != arg(1)),
             Op::LogicalAnd => arg(0) & arg(1),
             Op::Select => arg(if arg(0) != 0 { 1 } else { 2 }),
-            Op::IAdd => arg(0).wrapping_add(arg(1)),
-            Op::ISub => arg(0).wrapping_sub(arg(1)),
+            Op::IAdd => int(arg(0).wrapping_add(arg(1))),
+            Op::ISub => int(arg(0).wrapping_sub(arg(1))),
+            Op::UConvert => int(arg(0)),
+            Op::ConvertUToPtr => arg(0),
             Op::Load => {
                 let pointer = self.code[&id(ins, 0)];
-                assert_eq!(pointer.class.opcode, Op::AccessChain);
-                assert_eq!(pointer.operands.len(), 3);
-                assert_eq!(id(pointer, 0), self.block);
-                assert_eq!(self.value(id(pointer, 1), offset, data, watch), 0);
-                data[self.value(id(pointer, 2), offset, data, watch) as usize]
+                let pointer_type = self.code[&pointer.result_type.unwrap()];
+                assert_eq!(pointer.class.opcode, Op::ConvertUToPtr);
+                assert_eq!(
+                    pointer_type.operands[0],
+                    Operand::StorageClass(StorageClass::PhysicalStorageBuffer)
+                );
+                let byte = arg(0)
+                    .checked_sub(BLOCK_ADDRESS)
+                    .expect("physical load from fixture's SGPR block");
+                assert_eq!(byte % 4, 0);
+                u64::from(data[usize::try_from(byte / 4).unwrap()])
             }
             _ => panic!("unexpected selector producer: {ins:?}"),
         };
@@ -227,7 +262,7 @@ pub(super) fn exercise(watch: impl Watch, partitions: &mut Partitions) {
                     assert_eq!(taken, index < count && bound != 0, "{count} {byte} {bound}");
                     assert_eq!(
                         slot,
-                        if taken { bound } else { 0 },
+                        if taken { u64::from(bound) } else { 0 },
                         "{count} {byte} {bound}"
                     );
                 }

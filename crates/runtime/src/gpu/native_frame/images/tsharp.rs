@@ -1220,6 +1220,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(super) fn sampler_inner(&mut self, s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        self.sampler_inner_with::<false>(s, compare, uses, None)
+    }
+
+    pub(super) fn sampler_inner_with<const OBSERVE: bool>(
+        &mut self, s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses,
+        visit: Option<&mut super::super::issue::allwhy::what_if::wifdraw::Visit<'_>>,
+    ) -> Result<vk::Sampler, &'static str> {
         let border = uses.border_dst_sel;
         // The memo key holds what the decode reads of the uses (the border mapping, `non_volume`, `perf_mod` and `degamma_view`): a sampler
         // made under the proof of non-volume views, or under one perf_mod, is not handed to a use without it (the count by name and the
@@ -1231,7 +1238,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let c = ctx();
         let caps = rres_sampler::native_caps(c);
-        let spec = super::super::draw::sampler_spec_check::<false>(s, compare, caps, uses).value.map_err(|r| {
+        let spec = if OBSERVE && let Some(visit) = visit {
+            super::super::draw::sampler_spec_at(s, compare, caps, uses, visit)
+        } else {
+            super::super::draw::sampler_spec_check::<false>(s, compare, caps, uses).value
+        };
+        let spec = spec.map_err(|r| {
             self.sampler_cache.last_sampler_field = r.field;
             rres_sampler::refusal_name(r)
         })?;

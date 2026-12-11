@@ -19,6 +19,8 @@ mod parity;
 pub(in crate::gpu::native_frame) mod witness_survey;
 #[path = "../issue/allwhy/what_if/wifdraw/witness_draw.rs"]
 pub(in crate::gpu::native_frame) mod witness_draw;
+#[path = "witness_fixdrawsa.rs"]
+pub(crate) mod witness_fixdrawsa;
 
 type Log = Rc<RefCell<Vec<String>>>;
 

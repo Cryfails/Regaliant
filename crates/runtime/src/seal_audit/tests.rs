@@ -397,7 +397,8 @@ fn all_five_catalogues_use_one_audit() {
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
-    let draw_batches = crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::seal_unit_batches();
+    let mut draw_batches = crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::seal_unit_batches();
+    draw_batches.push(crate::gpu::native_frame::draw::fixdrawsa_batch());
     let audit = verify(rows, &entries, &draw_batches, AuditMode::UNIT, &Proofs::default()).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()

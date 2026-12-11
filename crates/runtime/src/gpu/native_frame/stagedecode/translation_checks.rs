@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Decision {
     Object,
+    Registration,
     DecodeCache,
     Program,
     TableLayout,
@@ -41,43 +42,162 @@ pub(super) enum Decision {
     Payload,
 }
 
-const ROWS: &[(&str, Decision, &str)] = &[
-    ("stage.program.bytes", Decision::Program, "T"),
-    ("stage.plan.format", Decision::FormatPlan, "V"),
-    ("stage.spec", Decision::VertexSpec, "V"),
-    ("stage.resources", Decision::Resources, "T"),
-    ("shader.translation.output", Decision::Lowered, "P"),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Input {
+    Exact(&'static str),
+    Tainted(&'static str),
+    Values(&'static str),
+    Premise(&'static str),
+}
+
+impl Input {
+    fn mode(self) -> &'static str {
+        match self {
+            Self::Exact(_) => "E",
+            Self::Tainted(_) => "T",
+            Self::Values(_) => "V",
+            Self::Premise(_) => "P",
+        }
+    }
+}
+
+pub(super) const PROGRAM_WORDS: &str = "run_all_program_words";
+pub(super) const DESCRIPTOR_WORDS: &str = "run_all_descriptor_words";
+pub(super) const SCALAR_WORDS: &str = "run_all_scalar_words";
+pub(super) const STAGE_FIELDS: &str = "native_stage_register_projection";
+pub(super) const SAVED_HEADER: &str = "proven_program_address_and_saved_header";
+const FORMAT_FIELDS: &str = "rdna2_formatted_access_lds_tfe_d16";
+const CENSUS_POLICY: &str = "native_count_and_census_boolean_policy";
+const MRT_FIELD: &str = "gfx103_cb_color_number_type";
+const POPS_FIELDS: &str = "gfx103_db_shader_control_and_reported_interlock";
+pub(super) const LOWERING_PREMISE: &str = "native_prepared_stage_specialization_and_resources";
+pub(super) const POPS_PREMISE: &str = "native_plan_or_resource_refusal";
+const DEVICE_REPORT: &str = "emitted_module_and_reported_vulkan_offer";
+
+impl Decision {
+    fn exact_input(self) -> Input {
+        Input::Exact(match self {
+            Self::Program => "registered_saved_program_bytes",
+            Self::Resources => "captured_stage_resource_operands",
+            Self::Payload => "captured_scalar_load_operands",
+            Self::Object => "saved_registry_lookup",
+            Self::DecodeCache => "saved_program_and_decode_cache",
+            Self::TableLayout | Self::TableResource => "native_analyzed_resources",
+            Self::ObservedFormat => "native_format_plan_result",
+            Self::EmptyTable => "native_resource_stand_ins",
+            Self::ResourceSpec | Self::ImageForm => "native_graphics_resource_specialization",
+            Self::PostTranslation => "prepared_stage_translation",
+            Self::DeviceOffer => DEVICE_REPORT,
+            _ => "exact_native_fixture",
+        })
+    }
+}
+
+use Decision::*;
+use Input::{Exact, Premise, Tainted, Values};
+
+const ROWS: &[(&str, Decision, Input)] = &[
+    (
+        "stage.program.registration",
+        Registration,
+        Premise(SAVED_HEADER),
+    ),
+    ("stage.program.bytes", Program, Tainted(PROGRAM_WORDS)),
+    ("stage.plan.format", FormatPlan, Values(FORMAT_FIELDS)),
+    ("stage.spec", VertexSpec, Values(STAGE_FIELDS)),
+    ("stage.resources", Resources, Tainted(DESCRIPTOR_WORDS)),
+    (
+        "shader.translation.output",
+        Lowered,
+        Premise(LOWERING_PREMISE),
+    ),
     (
         "shader.translation.device_offer",
-        Decision::DeviceOffer,
-        "E",
+        DeviceOffer,
+        Exact(DEVICE_REPORT),
     ),
-    ("stage.payload", Decision::Payload, "T"),
-    ("site.dfe0db6c2345.1", Decision::TableLayout, "E"),
-    ("site.1dc1b6550a45.2", Decision::TableLayout, "E"),
-    ("site.2c6dcbcf3097.1", Decision::TableResource, "E"),
-    ("site.41880da2d790.1", Decision::PixelCensus, "V"),
-    ("site.7f9e0e3a691a.1", Decision::PixelMrtClass, "V"),
-    ("site.c94506ca2482.1", Decision::PopsOffer, "V"),
-    ("site.76344439782b.1", Decision::VertexSpec, "V"),
-    ("site.60755f488d84.1", Decision::PixelSpec, "V"),
-    ("site.0ad7a1c40140.1", Decision::Program, "E"),
-    ("site.ba3a5a28ad92.1", Decision::PopsPrecedence, "P"),
-    ("site.8a05363d59c6.1", Decision::Resources, "E"),
-    ("site.b4d263650b42.1", Decision::EmptyTable, "E"),
-    ("site.d5f72c6890f1.1", Decision::ResourceSpec, "E"),
-    ("site.d7bfeb832f9f.1", Decision::ImageForm, "E"),
-    ("site.497449ba4551.1", Decision::PostTranslation, "E"),
-    ("site.011f09ed1c94.1", Decision::Payload, "E"),
-    ("site.db38f6822cc3.1", Decision::Object, "E"),
-    ("site.107b9798a078.3", Decision::Object, "E"),
-    ("site.2b49ed1e7fe5.1", Decision::DecodeCache, "E"),
-    ("site.8fb6a63f63b4.1", Decision::ObservedFormat, "E"),
+    ("stage.payload", Payload, Tainted(SCALAR_WORDS)),
+    (
+        "site.dfe0db6c2345.1",
+        TableLayout,
+        Exact("native_analyzed_resources"),
+    ),
+    (
+        "site.1dc1b6550a45.2",
+        TableLayout,
+        Exact("native_analyzed_resources"),
+    ),
+    (
+        "site.2c6dcbcf3097.1",
+        TableResource,
+        Exact("native_analyzed_resources"),
+    ),
+    ("site.41880da2d790.1", PixelCensus, Values(CENSUS_POLICY)),
+    ("site.7f9e0e3a691a.1", PixelMrtClass, Values(MRT_FIELD)),
+    ("site.c94506ca2482.1", PopsOffer, Values(POPS_FIELDS)),
+    ("site.76344439782b.1", VertexSpec, Values(STAGE_FIELDS)),
+    ("site.60755f488d84.1", PixelSpec, Values(STAGE_FIELDS)),
+    (
+        "site.0ad7a1c40140.1",
+        Program,
+        Exact("registered_saved_program_bytes"),
+    ),
+    ("site.ba3a5a28ad92.1", PopsPrecedence, Premise(POPS_PREMISE)),
+    (
+        "site.8a05363d59c6.1",
+        Resources,
+        Exact("captured_stage_resource_operands"),
+    ),
+    (
+        "site.b4d263650b42.1",
+        EmptyTable,
+        Exact("native_resource_stand_ins"),
+    ),
+    (
+        "site.d5f72c6890f1.1",
+        ResourceSpec,
+        Exact("native_graphics_resource_specialization"),
+    ),
+    (
+        "site.d7bfeb832f9f.1",
+        ImageForm,
+        Exact("native_graphics_resource_specialization"),
+    ),
+    (
+        "site.497449ba4551.1",
+        PostTranslation,
+        Exact("prepared_stage_translation"),
+    ),
+    (
+        "site.011f09ed1c94.1",
+        Payload,
+        Exact("captured_scalar_load_operands"),
+    ),
+    (
+        "site.db38f6822cc3.1",
+        Object,
+        Exact("saved_registry_lookup"),
+    ),
+    (
+        "site.107b9798a078.3",
+        Object,
+        Exact("saved_registry_lookup"),
+    ),
+    (
+        "site.2b49ed1e7fe5.1",
+        DecodeCache,
+        Exact("saved_program_and_decode_cache"),
+    ),
+    (
+        "site.8fb6a63f63b4.1",
+        ObservedFormat,
+        Exact("native_format_plan_result"),
+    ),
 ];
 
 pub(crate) fn owns_catalogue_rule(id: &str, mode: &str, decision: &str) -> bool {
-    ROWS.iter().any(|&(row, predicate, required_mode)| {
-        id == row && mode == required_mode && decision == format!("{predicate:?}")
+    ROWS.iter().any(|&(row, predicate, input)| {
+        id == row && mode == input.mode() && decision == format!("{predicate:?}")
     })
 }
 
@@ -91,14 +211,26 @@ enum Branch {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Witness {
+struct Hit {
     predicate: Decision,
     branch: Branch,
     accepted: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Witness {
+    hit: Hit,
+    input: Input,
+}
+
+#[derive(Default)]
+struct Audit {
+    witnesses: BTreeSet<Witness>,
+    pending: Vec<(Decision, Vec<Hit>)>,
+}
+
 thread_local! {
-    static WITNESSES: RefCell<Option<BTreeSet<Witness>>> = const { RefCell::new(None) };
+    static WITNESSES: RefCell<Option<Audit>> = const { RefCell::new(None) };
 }
 
 pub(super) fn observe(predicate: Decision, accepted: bool) {
@@ -107,7 +239,7 @@ pub(super) fn observe(predicate: Decision, accepted: bool) {
     } else {
         Branch::Refuse
     };
-    hit(Witness {
+    hit(Hit {
         predicate,
         branch,
         accepted: Some(accepted),
@@ -121,25 +253,92 @@ pub(super) fn observe_mrt(class: u8) {
         2 => Branch::Uint,
         _ => panic!("unmodelled MRT disposition {class}"),
     };
-    hit(Witness {
-        predicate: Decision::PixelMrtClass,
+    hit(Hit {
+        predicate: PixelMrtClass,
         branch,
         accepted: None,
     });
 }
 
-fn hit(witness: Witness) {
-    WITNESSES.with_borrow_mut(|events| {
-        if let Some(events) = events {
-            events.insert(witness);
+fn hit(hit: Hit) {
+    WITNESSES.with_borrow_mut(|audit| {
+        let Some(audit) = audit else { return };
+        if let Some((_, hits)) = audit
+            .pending
+            .iter_mut()
+            .rev()
+            .find(|(d, _)| *d == hit.predicate)
+        {
+            hits.push(hit);
+        } else {
+            audit.witnesses.insert(Witness {
+                hit,
+                input: hit.predicate.exact_input(),
+            });
         }
     });
 }
 
+/// Attach evidence only to native events produced during this call. A
+/// missing source discards the pending event. In particular, an exact
+/// result from a synthetic arena gap cannot qualify as a run-all read.
+pub(super) fn with_input<T>(
+    predicate: Decision,
+    run: impl FnOnce() -> T,
+    evidence: impl FnOnce(&T) -> Option<Input>,
+) -> T {
+    let active = WITNESSES.with_borrow_mut(|audit| {
+        audit.as_mut().is_some_and(|audit| {
+            audit.pending.push((predicate, Vec::new()));
+            true
+        })
+    });
+    let value = run();
+    if active {
+        let input = evidence(&value);
+        WITNESSES.with_borrow_mut(|audit| {
+            let audit = audit.as_mut().unwrap();
+            let (expected, hits) = audit.pending.pop().unwrap();
+            assert_eq!(expected, predicate);
+            if let Some(input) = input {
+                audit
+                    .witnesses
+                    .extend(hits.into_iter().map(|hit| Witness { hit, input }));
+            }
+        });
+    }
+    value
+}
+
 fn capture(fixture: impl FnOnce()) -> BTreeSet<Witness> {
-    WITNESSES.with_borrow_mut(|events| assert!(events.replace(BTreeSet::new()).is_none()));
+    WITNESSES.with_borrow_mut(|audit| assert!(audit.replace(Audit::default()).is_none()));
     fixture();
-    WITNESSES.with_borrow_mut(|events| events.take().unwrap())
+    let audit = WITNESSES.with_borrow_mut(|audit| audit.take().unwrap());
+    assert!(audit.pending.is_empty());
+    audit.witnesses
+}
+
+fn with_source<T>(predicate: Decision, input: Input, run: impl FnOnce() -> T) -> T {
+    with_input(predicate, run, |_| Some(input))
+}
+
+fn witness_pair(seen: &BTreeSet<Witness>, predicate: Decision, input: Input) -> bool {
+    let visited = |branch, accepted| {
+        seen.contains(&Witness {
+            hit: Hit {
+                predicate,
+                branch,
+                accepted,
+            },
+            input,
+        })
+    };
+    match predicate {
+        PixelMrtClass => [Branch::Float, Branch::Sint, Branch::Uint]
+            .into_iter()
+            .all(|branch| visited(branch, None)),
+        _ => visited(Branch::Accept, Some(true)) && visited(Branch::Refuse, Some(false)),
+    }
 }
 
 const PROGRAM: u64 = 0x1000;
@@ -339,13 +538,23 @@ fn branch_fixtures() {
     assert!(replay.pixel_spec_impl::<false>(&regs, &Modes::NONE).is_ok());
     // COUNT=false in the shadow for both the census and no-census policies.
     assert!(stages.pixel_spec_impl::<false>(&regs, &Modes::NONE).is_ok());
+    // COUNT and C::ENABLED are the two Boolean policy inputs. All four
+    // combinations reach the real census selector with the same registers.
+    with_source(PixelCensus, Values(CENSUS_POLICY), || {
+        assert!(replay.pixel_spec_impl::<true>(&regs, &Modes::NONE).is_ok());
+        assert!(replay.pixel_spec_impl::<false>(&regs, &Modes::NONE).is_ok());
+        assert!(stages.pixel_spec_impl::<true>(&regs, &Modes::NONE).is_ok());
+        assert!(stages.pixel_spec_impl::<false>(&regs, &Modes::NONE).is_ok());
+    });
 
-    for coding in 0..8 {
-        assert_eq!(
-            pixel_mrt_class(coding << 8),
-            [0, 0, 0, 0, 2, 1, 0, 0][coding as usize]
-        );
-    }
+    with_source(PixelMrtClass, Values(MRT_FIELD), || {
+        for coding in 0..8 {
+            assert_eq!(
+                pixel_mrt_class(coding << 8),
+                [0, 0, 0, 0, 2, 1, 0, 0][coding as usize]
+            );
+        }
+    });
     let mut ordered = regs.clone();
     write_ctx(&mut ordered, DB_SHADER_CONTROL, 1 << 16);
     let supports_pops = stages_for::<NoDiag>(
@@ -370,22 +579,51 @@ fn branch_fixtures() {
         targets::refusal::PS_OVERLAP_ORDER_UNOFFERED
     );
 
-    for (lds, tfe) in [(false, false), (false, true), (true, false), (true, true)] {
-        let words = [
-            formatted_load() | (u32::from(lds) << 16),
-            0x8000_0000 | (u32::from(tfe) << 23),
-            END,
-        ];
-        let plan = NativeStages::<NoDiag>::make_plan(&code(&words), 4, 0).unwrap();
-        assert_eq!(
-            plan.fmt.as_ref().err().copied(),
-            (lds || tfe).then_some(translate::fmtplan::refusal::LDS_TFE)
-        );
-        assert_eq!(
-            observed_format_refusal(&plan),
-            plan.fmt.as_ref().err().copied()
-        );
-    }
+    with_source(PopsOffer, Values(POPS_FIELDS), || {
+        // POPS/overlap mode and sample count consume five bits, and the
+        // device offers pixel interlock or does not.
+        for bits in 0..32 {
+            let word = ((bits & 3) << 16) | ((bits >> 2) << 20);
+            for interlock in [false, true] {
+                assert_eq!(
+                    pixel_pops(word, interlock),
+                    targets::pops_form(word, interlock)
+                );
+            }
+        }
+    });
+
+    with_source(FormatPlan, Values(FORMAT_FIELDS), || {
+        // The native format plan only refuses for LDS, TFE or D16. Every
+        // other operand changes the selected form after those guards.
+        for flags in 0..8 {
+            let lds = flags & 1 != 0;
+            let tfe = flags & 2 != 0;
+            let d16 = flags & 4 != 0;
+            let op = if d16 {
+                "buffer_load_format_d16_x"
+            } else {
+                "buffer_load_format_x"
+            };
+            let expected = if lds || tfe {
+                Some(translate::fmtplan::refusal::LDS_TFE)
+            } else if d16 {
+                Some(translate::fmtplan::refusal::D16)
+            } else {
+                None
+            };
+            for user_base in [0, NGG_USER_BASE] {
+                let words = [
+                    0xe000_000c | (opcode(rdna::tables::MUBUF, op) << 18) | (u32::from(lds) << 16),
+                    0x8000_0000 | (u32::from(tfe) << 23) | (u32::from(user_base / 4) << 16),
+                    END,
+                ];
+                let plan = NativeStages::<NoDiag>::make_plan(&code(&words), 4, user_base).unwrap();
+                assert_eq!(plan.fmt.as_ref().err().copied(), expected);
+                assert_eq!(observed_format_refusal(&plan), expected);
+            }
+        }
+    });
 
     let table = [
         0xf40c_0200,
@@ -598,74 +836,143 @@ fn branch_fixtures() {
     }
 }
 
-#[test]
-fn translation_refusal_audit_visits_deciding_branches() {
+fn tainted_scalar_pointer_fixture() {
+    use super::super::issue::seam::Unrun;
+    use rdna::analysis::{Ptr, ScalarLoad};
+
+    let plan = Plan {
+        loads: vec![ScalarLoad {
+            ptr: Ptr::Mem(Box::new(Ptr::User(0)), 0),
+            offset: 0,
+            dwords: 1,
+        }],
+        ..Default::default()
+    };
+    let mut book = Unrun {
+        run_all: true,
+        ..Default::default()
+    };
+    book.note(GuestRange { base: DATA, len: 8 });
+    for (upper, accepted) in [(0, true), (0x0001_0000, false)] {
+        let words = [DATA as u32 + 16, upper, 0, 0, 47];
+        let arena = Memory {
+            words: &[END],
+            data: Some(&words),
+            device_data: false,
+        };
+        let taint = RefCell::new(Vec::new());
+        let strict = Guest {
+            arena: &arena,
+            stale: &Default::default(),
+            unrun: Some(super::super::issue::seam::BookRef::Plain(&book)),
+            blanket: false,
+            log: None,
+            sub: None,
+            lax: None,
+        };
+        let user = [DATA as u32, 0];
+        assert_eq!(
+            NativeStages::<NoDiag>::sgpr_block(&strict, &plan, &user, PROGRAM, None)
+                .err()
+                .unwrap()
+                .detail,
+            cs_refusal::UNRUN_WRITER_READ
+        );
+        let run_all = Guest {
+            lax: Some(&taint),
+            ..strict
+        };
+        let outcome = with_input(
+            Payload,
+            || {
+                stage_payload(NativeStages::<NoDiag>::sgpr_block(
+                    &run_all, &plan, &user, PROGRAM, None,
+                ))
+            },
+            |_| {
+                assert_eq!(
+                    *taint.borrow(),
+                    [
+                        (DATA, cs_refusal::UNRUN_WRITER_READ),
+                        (DATA + 4, cs_refusal::UNRUN_WRITER_READ)
+                    ]
+                );
+                Some(Tainted(SCALAR_WORDS))
+            },
+        );
+        assert_eq!(outcome.is_ok(), accepted);
+    }
+}
+
+pub(crate) fn translation_refusal_audit_visits_deciding_branches() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
-    let seen = capture(branch_fixtures);
+    let seen = capture(|| {
+        branch_fixtures();
+        super::wiftrans::tests::audit_stage_register_domain();
+        super::wiftrans::tests::program_byte_sample_uses_command_version_or_actual_run_all_view();
+        super::wiftrans::tests::resource_and_scalar_samples_use_retained_words_and_refuse_a_real_gap();
+        tainted_scalar_pointer_fixture();
+        for object in super::super::issue::sched::replay_shader_header_fixtures() {
+            with_source(Registration, Premise(SAVED_HEADER), || {
+                predicate::registration(object)
+            });
+        }
+    });
     let catalogue = include_str!("../issue/allwhy/catalogue/wiftrans.tsv");
-    for (row, predicate, mode) in ROWS {
+    for &(row, predicate, input) in ROWS {
         let check = format!("decision:{predicate:?}");
         assert!(
             catalogue.lines().any(|line| {
                 let fields: Vec<_> = line.split('\t').collect();
-                fields[1] == *row && fields[3] == *mode && fields[5] == check
+                fields[1] == row && fields[3] == input.mode() && fields[5] == check
             }),
             "missing catalogue entry for {row}"
         );
-        assert!(
-            seen.iter().any(|w| w.predicate == *predicate),
-            "missing native decision for {row}"
-        );
-    }
-    use Decision::*;
-    for predicate in [
-        Object,
-        DecodeCache,
-        Program,
-        TableLayout,
-        TableResource,
-        FormatPlan,
-        ObservedFormat,
-        VertexSpec,
-        PixelSpec,
-        PopsOffer,
-        PopsPrecedence,
-        Resources,
-        EmptyTable,
-        ResourceSpec,
-        ImageForm,
-        Lowered,
-        DeviceOffer,
-        PostTranslation,
-        Payload,
-    ] {
-        for (branch, accepted) in [(Branch::Accept, true), (Branch::Refuse, false)] {
+        if row == "stage.spec" {
             assert!(
-                seen.contains(&Witness {
-                    predicate,
-                    branch,
-                    accepted: Some(accepted)
-                }),
-                "missing {predicate:?} {branch:?}"
+                witness_pair(&seen, PixelSpec, input),
+                "{row}: missing pixel field-domain pair"
             );
         }
+        assert!(
+            witness_pair(&seen, predicate, input),
+            "{row}: missing {predicate:?} branches with {input:?}; observed {:?}",
+            seen.iter()
+                .filter(|w| w.hit.predicate == predicate)
+                .collect::<Vec<_>>(),
+        );
     }
-    assert_eq!(
-        seen.iter()
-            .filter(|w| w.predicate == PixelCensus)
-            .copied()
-            .collect::<Vec<_>>(),
-        [Witness {
-            predicate: PixelCensus,
+}
+
+#[test]
+fn translation_audit_requires_the_same_decision_and_prescribed_source_on_each_branch() {
+    let input = Tainted(PROGRAM_WORDS);
+    let seen = capture(|| {
+        with_source(Program, input, || observe(Program, true));
+        observe(Program, false); // Exact words are inadmissible for T.
+        with_source(Program, Tainted(SCALAR_WORDS), || observe(Program, false));
+        with_source(Resources, input, || observe(Resources, false));
+        with_source(Program, Values("word_encoding_only"), || {});
+        hit(Hit {
+            predicate: Program,
             branch: Branch::Refuse,
-            accepted: Some(false)
-        }]
-    );
-    for branch in [Branch::Float, Branch::Sint, Branch::Uint] {
-        assert!(seen.contains(&Witness {
-            predicate: PixelMrtClass,
-            branch,
-            accepted: None
-        }));
-    }
+            accepted: Some(true),
+        });
+    });
+    assert!(!witness_pair(&seen, Program, input));
+    let mut wrong_branch = seen.clone();
+    wrong_branch.insert(Witness {
+        hit: Hit {
+            predicate: Program,
+            branch: Branch::Refuse,
+            accepted: Some(true),
+        },
+        input,
+    });
+    assert!(!witness_pair(&wrong_branch, Program, input));
+    let mut pair = seen;
+    pair.extend(capture(|| {
+        with_source(Program, input, || observe(Program, false))
+    }));
+    assert!(witness_pair(&pair, Program, input));
 }

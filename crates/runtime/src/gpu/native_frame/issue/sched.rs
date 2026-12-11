@@ -1289,6 +1289,64 @@ struct Header {
     size: u32,
 }
 
+struct HeaderView<'a, 'b, const REPLAY: bool> {
+    listed: &'a View<'a>,
+    extra: Option<&'b dyn Arena>,
+}
+
+impl<const REPLAY: bool> HeaderView<'_, '_, REPLAY> {
+    fn read(&self, addr: u64, out: &mut [u8]) -> Option<()> {
+        if REPLAY {
+            if self.listed.host.what_if_metadata(addr, out).is_some() {
+                return Some(());
+            }
+            let extra = self.extra?;
+            if out.len() == 1 {
+                let range = GuestRange { base: addr, len: out.len() as u64 };
+                return extra.read(range, out).ok();
+            }
+            // A field can cross the end of a saved range. Join only the
+            // individual bytes each source actually proves.
+            for (i, byte) in out.iter_mut().enumerate() {
+                self.read(addr.checked_add(i as u64)?, std::slice::from_mut(byte))?;
+            }
+            Some(())
+        } else {
+            self.listed.read(addr, out)
+        }
+    }
+
+    fn rd32(&self, addr: u64) -> Option<u32> {
+        if REPLAY {
+            let mut bytes = [0; 4];
+            self.read(addr, &mut bytes)?;
+            Some(u32::from_le_bytes(bytes))
+        } else {
+            self.listed.rd32(addr)
+        }
+    }
+
+    fn rd64(&self, addr: u64) -> Option<u64> {
+        if REPLAY {
+            let mut bytes = [0; 8];
+            self.read(addr, &mut bytes)?;
+            Some(u64::from_le_bytes(bytes))
+        } else {
+            self.listed.rd64(addr)
+        }
+    }
+
+    fn rd8(&self, addr: u64) -> Option<u8> {
+        if REPLAY {
+            let mut byte = [0];
+            self.read(addr, &mut byte)?;
+            Some(byte[0])
+        } else {
+            self.listed.rd8(addr)
+        }
+    }
+}
+
 impl SavedRegistry {
     pub fn new(host: Arc<FileHost>, table: Arc<LiveTable>) -> SavedRegistry {
         SavedRegistry { host, table: RwLock::new(table), cache: Mutex::new(HashMap::new()), stages: Mutex::new(HashMap::new()), next: AtomicU64::new(1), headerless: Vec::new(), found: Mutex::new(BTreeSet::new()) }
@@ -1359,22 +1417,29 @@ impl SavedRegistry {
     /// which is found so that it is refused by its name (`registered_size`) and not read as no header. A program the registry
     /// would not hold (a header more than 1 MiB on) is no registration in the game either (`shader_code_size` answers None).
     /// Cost: up to `HEADER_SEARCH_STEPS` dword reads per code address and frame, the caller's per-frame cache holding the answer.
-    fn header_after(v: &View<'_>, code: u64) -> Option<Header> {
+    fn header_after<const REPLAY: bool>(v: &HeaderView<'_, '_, REPLAY>, code: u64) -> Result<Option<Header>, &'static str> {
         use crate::hle::libs::agc::shader::*;
-        let mut found = None;
+        let mut incomplete = false;
         for k in 1..=HEADER_SEARCH_STEPS {
             let h = code + 256 * k;
-            if v.rd32(h) != Some(HEADER_MAGIC) || v.rd32(h + 4) != Some(HEADER_VERSION) {
+            if v.rd32(h) != Some(HEADER_MAGIC) {
                 continue;
             }
-            let Some(size) = v.rd32(h + SHADER_SIZE) else { continue };
+            let version = v.rd32(h + 4);
+            if version != Some(HEADER_VERSION) {
+                incomplete |= REPLAY && version.is_none();
+                continue;
+            }
+            let Some(size) = v.rd32(h + SHADER_SIZE) else {
+                incomplete |= REPLAY;
+                continue;
+            };
             if code + ((size as u64 + 255) & !255) != h {
                 continue;
             }
-            found = Some(Header { at: h, kind: v.rd8(h + TYPE), size });
-            break;
+            return Ok(Some(Header { at: h, kind: v.rd8(h + TYPE), size }));
         }
-        found
+        if incomplete { Err(refusal::SHADER_HEADER_UNREAD) } else { Ok(None) }
     }
 
     /// The compute stage's registration of a header (a dispatch's program), as `register_saved_shader` makes it. That function reads the
@@ -1383,7 +1448,8 @@ impl SavedRegistry {
     fn find(&self, code: u64) -> Lookup {
         use crate::hle::libs::agc::shader::*;
         self.with_view(|v| {
-            let Some(hd) = Self::header_after(v, code) else { return Lookup::Absent };
+            let view = HeaderView::<false> { listed: v, extra: None };
+            let Ok(Some(hd)) = Self::header_after(&view, code) else { return Lookup::Absent };
             let h = hd.at;
             self.note_found(h, code);
             let unread = Lookup::Refused(refusal::SHADER_HEADER_UNREAD);
@@ -1422,18 +1488,23 @@ impl SavedRegistry {
     /// (`agc::shader::program_register`). A header that is there but whose registers or specials the saved blocks do not hold
     /// is a named hole (`SHADER_HEADER_UNREAD`), one that names another program than the code it follows too
     /// (`SHADER_HEADER_PROGRAM_DIFFERS`); a stage with no header after its code stays unregistered.
-    fn find_stage<const OBSERVE: bool>(&self, code: u64) -> Staged {
+    fn find_stage<const OBSERVE: bool, const REPLAY: bool>(&self, code: u64, extra: Option<&dyn Arena>) -> Staged {
         use crate::hle::libs::agc::shader::*;
         self.with_view(|v| {
+            let v = HeaderView::<REPLAY> { listed: v, extra };
             let absent = Staged { object: StageObject::Absent, lookup: Lookup::Absent };
-            let Some(hd) = Self::header_after(v, code) else { return absent };
+            // A hole in registration refuses both the draw object and the program lookup.
+            let refused = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Refused(name) };
+            let hd = match Self::header_after(&v, code) {
+                Ok(Some(header)) => header,
+                Ok(None) => return absent,
+                Err(name) => return refused(name),
+            };
             let h = hd.at;
             if !OBSERVE {
                 self.note_found(h, code);
             }
             let hole = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Absent };
-            // A hole in the registration itself: the draw is refused by the name and so is the program's lookup.
-            let refused = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Refused(name) };
             let Some(kind) = hd.kind else { return refused(refusal::SHADER_HEADER_UNREAD) };
             let instance = instance_of_header(h, kind, &|a| v.rd32(a));
             let slot_check = instance_slot_with(h, |a, out| v.read(a, out));
@@ -1475,7 +1546,7 @@ impl SavedRegistry {
         if let Some(s) = self.stages.lock().get(&code) {
             return *s;
         }
-        let s = self.find_stage::<false>(code);
+        let s = self.find_stage::<false, false>(code, None);
         self.stages.lock().insert(code, s);
         s
     }
@@ -1512,7 +1583,12 @@ impl StageObjects for SavedRegistry {
 
     fn inspect(&self, addr: u64) -> Option<(StageObject, Lookup)> {
         let known = self.stages.lock().get(&addr).copied();
-        let stage = known.unwrap_or_else(|| self.find_stage::<true>(addr));
+        let stage = known.unwrap_or_else(|| self.find_stage::<true, false>(addr, None));
+        Some((stage.object, stage.lookup))
+    }
+
+    fn inspect_replay(&self, addr: u64, extra: &dyn Arena) -> Option<(StageObject, Lookup)> {
+        let stage = self.find_stage::<true, true>(addr, Some(extra));
         Some((stage.object, stage.lookup))
     }
 
@@ -1522,6 +1598,9 @@ impl StageObjects for SavedRegistry {
         crate::gpu::native_pass::direct::capture::saved_header_with(header, program_lo, &mut reads).ok_or(if reads.missed { refusal::SHADER_HEADER_UNREAD } else { "store_miss" })
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::replay_shader_header_fixtures;
 
 /// The graphics stages' program sizes (`ProgramRegistry`) from the replay's registry: the draw's stage decode asks it where a
 /// program ends, as the game's registration said.
@@ -1994,6 +2073,46 @@ mod tests {
                 assert!(host.holes().is_empty(), "a search makes no hole");
             }
         }
+    }
+
+    pub(crate) fn replay_shader_header_fixtures() -> [StageObject; 2] {
+        use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+        use crate::hle::libs::agc::shader::{NUM_SH, SHADER_SIZE, TYPE};
+
+        let header = OB + 0x100;
+        let sh = OB + 0x180;
+        let mut mem = vec![0; 0x190];
+        put_header(&mut mem, OB, header, 1, OB, 0x100, sh, 0, 0);
+        let extra = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let want = Lookup::Registered { number: header, size: 0x100 };
+
+        // The AGC version, size, type, SH count and program pair can all fall
+        // outside the replay placement table even though the save holds them.
+        let mut recovered = StageObject::Absent;
+        for cut in [header + 4, header + SHADER_SIZE, header + TYPE, header + NUM_SH, sh, sh + 12] {
+            let (host, reg) = cut_rig("replay-header-full", &mem, vec![(OB, cut - OB)]);
+            let canonical = reg.object(OB);
+            let (object, lookup) = reg.inspect_replay(OB, &extra).unwrap();
+            assert!(matches!(object, StageObject::Found { header: h, kind: 1, .. } if h == header));
+            assert_eq!(lookup, want);
+            assert_eq!(reg.object(OB), canonical, "survey changed strict registration");
+            assert!(host.holes().is_empty());
+            recovered = object;
+        }
+
+        // The high program word really is absent everywhere in this save.
+        mem.truncate((sh + 12 - OB) as usize);
+        let (host, reg) = cut_rig("replay-header-missing", &mem, vec![(OB, mem.len() as u64)]);
+        let (missing, lookup) = reg.inspect_replay(OB, &extra).unwrap();
+        assert_eq!(missing, StageObject::Hole(refusal::SHADER_HEADER_UNREAD));
+        assert_eq!(lookup, Lookup::Refused(refusal::SHADER_HEADER_UNREAD));
+        assert!(host.holes().is_empty());
+        let retained = OneRun { base: sh + 12, bytes: vec![0; 4], save_holes: Vec::new() };
+        let (available, lookup) = reg.inspect_replay(OB, &retained).unwrap();
+        assert!(matches!(available, StageObject::Found { header: h, kind: 1, .. } if h == header));
+        assert_eq!(lookup, want);
+        assert_eq!(reg.object(OB), missing);
+        [recovered, missing]
     }
 
     #[test]

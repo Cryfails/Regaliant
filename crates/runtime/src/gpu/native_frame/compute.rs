@@ -767,6 +767,17 @@ pub(super) fn dispatch_base_fits(base: u32, count: u32, max: u32) -> bool {
     base < max && count <= max - base
 }
 
+#[inline(always)]
+pub(super) fn indirect_start(start: [u32; 3]) -> Result<(), &'static str> {
+    // VkDispatchIndirectCommand: "The members ... have the same meaning as
+    // the corresponding parameters of vkCmdDispatch." All three are counts.
+    if start == [0; 3] {
+        Ok(())
+    } else {
+        Err(refusal::INDIRECT_DISPATCH_START_OFFSET)
+    }
+}
+
 /// Refusal names of the dispatch path (stable: lane T's scorer matches them).
 pub mod refusal {
     /// PARTIAL_TG_EN is set and COMPUTE_NUM_THREAD_PARTIAL_X/Y/Z are all zero: RADV sets the bit only together with the thread counts of the
@@ -1773,8 +1784,8 @@ impl ComputeConsumer {
             // The reader builds exactly one of them.
             _ => return Err(Verdict::Skip(refusal::PACKET_SHORT)),
         };
-        if d.initiator & INITIATOR_FORCE_START_AT_000 == 0 && start_of(regs) != [0; 3] {
-            return Err(Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));
+        if d.initiator & INITIATOR_FORCE_START_AT_000 == 0 {
+            indirect_start(start_of(regs)).map_err(Verdict::Skip)?;
         }
         if d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
             // The sizes are threads: groups are their quotient, rounded up.
@@ -3230,9 +3241,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     }
                 }
                 // Vulkan has no indirect form of vkCmdDispatchBase: a start offset cannot be launched by the arguments.
-                if start != [0, 0, 0] {
-                    return Err(Why::at(refusal::INDIRECT_DISPATCH_START_OFFSET, r.base));
-                }
+                indirect_start(start).map_err(|name| Why::at(name, r.base))?;
                 // No word of the arguments is read here: the args job copies them to the engine's ring (thread dimensions turned
                 // into groups, counts checked against `maxComputeWorkGroupCount`) and the launch reads them from there.
                 args = Some(BufRef { len: 12, ..buf });

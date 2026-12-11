@@ -41,6 +41,19 @@ macro_rules! translation_decision {
     }};
 }
 
+// Value and premise evidence is attached only to native branch visits in
+// this operation, after the replay source is checked. No diagnostic work
+// is emitted by this macro in a shipping build.
+macro_rules! translation_input {
+    ($decision:ident, $run:expr, $evidence:expr) => {{
+        #[cfg(test)]
+        let value = translation_checks::with_input(translation_checks::Decision::$decision, || $run, $evidence);
+        #[cfg(not(test))]
+        let value = $run;
+        value
+    }};
+}
+
 #[cfg(test)]
 pub(crate) mod translation_checks;
 mod wiftrans;
@@ -982,6 +995,11 @@ fn stage_payload(result: Result<SgprBlock, Refuse>) -> Result<SgprBlock, Refuse>
 }
 
 #[inline]
+fn stage_program<T, E>(result: Result<T, E>) -> Result<T, E> {
+    translation_decision!(Program, result, Result::is_ok)
+}
+
+#[inline]
 fn stage_resource_spec(planned: &Planned, facts: &Facts, spec: &mut Spec) -> Result<(), Refuse> {
     translation_decision!(ResourceSpec, native_specs(planned, facts, spec), Result::is_ok).map_err(failed)
 }
@@ -1594,6 +1612,10 @@ pub trait StageObjects: Send + Sync {
     fn inspect(&self, _addr: u64) -> Option<(StageObject, Lookup)> {
         None
     }
+    /// Diagnostic inspection may also read metadata held outside the normal registry view.
+    fn inspect_replay(&self, addr: u64, _extra: &dyn Arena) -> Option<(StageObject, Lookup)> {
+        self.inspect(addr)
+    }
     /// The header record (`capture::saved_header`) of the header at `header` for a stage whose program register is `program_lo`.
     /// Err names why there is none: `refusal::SHADER_HEADER_UNREAD` when a word the record is made of is not in the memory, `store_miss`
     /// when the words are there and do not lay out as a record.
@@ -1636,10 +1658,14 @@ fn register(objects: &dyn StageObjects, addr: u64) -> Result<Registered, &'stati
     if addr == 0 {
         return Ok(Registered { instance: Instance::Unread, header: None, slot_check: None });
     }
-    match objects.object(addr) {
+    let object = objects.object(addr);
+    if let Some(name) = predicate::registration_hole(object) {
+        return Err(name);
+    }
+    match object {
         StageObject::Found { header, kind, instance, slot_check } => Ok(Registered { instance, header: Some((header, kind)), slot_check: Some(slot_check) }),
         StageObject::Absent => Ok(Registered { instance: Instance::Unread, header: None, slot_check: None }),
-        StageObject::Hole(name) => Err(name),
+        StageObject::Hole(_) => unreachable!("registration hole already returned"),
     }
 }
 
@@ -2352,6 +2378,11 @@ impl<C: Census> NativeStages<C> {
         translation_decision!(Object, self.objects.inspect(addr), Option::is_some)
     }
 
+    #[inline]
+    fn inspect_replay_object(&self, addr: u64, extra: &dyn Arena) -> Option<(StageObject, Lookup)> {
+        translation_decision!(Object, self.objects.inspect_replay(addr, extra), Option::is_some)
+    }
+
     fn observe_program(&self, mem: &StageMem<'_>, addr: u64, lookup: Lookup) -> Result<Arc<Code>, &'static str> {
         let words = Self::program_words(mem.arena, addr, lookup)?;
         self.decode_observed_words(words)
@@ -2564,13 +2595,15 @@ impl<C: Census> NativeStages<C> {
             (self.pixel_spec(regs)?, PS_USER_DATA)
         };
         let user = stage_user(regs, user_data, spec.user_sgprs);
-        let code = translation_decision!(Program, self.program(mem, addr), Result::is_ok)?;
+        let code = stage_program(self.program(mem, addr))?;
         // The order of the depth and stencil tests against a program that writes memory (DB_SHADER_CONTROL's Z_ORDER and EXEC_ON_HIER_FAIL,
         // `targets::ps_order`): the declaration is part of the program's form, so of its store key (`Spec::tests_declare`). A word and a bool
         // test per pixel stage; what depends on the draw is the draw's own (`targets::ps_draw_of`).
         self.declare_stage(regs, &code, &mut spec);
         let preserve_pops = |error| {
-            pops_precedence(&code.insts, &spec).unwrap_or(error)
+            translation_input!(PopsPrecedence, pops_precedence(&code.insts, &spec), |_| {
+                Some(translation_checks::Input::Premise(translation_checks::POPS_PREMISE))
+            }).unwrap_or(error)
         };
         let planned = self.plan(&code, spec.user_sgprs, spec.user_base).map_err(preserve_pops)?;
         let facts = self.facts(mem, &code, &planned, user, addr, (spec.user_sgprs, spec.user_base)).map_err(preserve_pops)?;
@@ -2612,8 +2645,10 @@ impl<C: Census> NativeStages<C> {
     /// draw binds, so no pair of stages is searched for (no variants).
     fn stage_post(&mut self, pre: Pre) -> Result<NativeStage, Refuse> {
         let Pre { code, planned, spec, facts } = pre;
-        let tr = translation_decision!(PostTranslation,
-            self.translation(&code, &planned.plan, spec), Result::is_ok)?;
+        let tr = translation_input!(Lowered, translation_decision!(PostTranslation,
+            self.translation(&code, &planned.plan, spec), Result::is_ok), |_| {
+                Some(translation_checks::Input::Premise(translation_checks::LOWERING_PREMISE))
+            })?;
         let SgprBlock { words: sgpr_data, loads } = stage_payload(facts.sgpr.clone())?;
         Ok(NativeStage { table_layouts: planned.table_layouts.clone(), code, tr, resources: facts.resources.clone(), reads: facts.reads.clone(), sgpr_data, loads, gpu: facts.gpu.clone() })
     }

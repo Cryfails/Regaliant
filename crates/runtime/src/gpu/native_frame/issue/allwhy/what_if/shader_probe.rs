@@ -97,8 +97,10 @@ fn scenarios(args: &Indirect) -> Result<Vec<[u32; 3]>, &'static str> {
     if args.values.into_iter().all(|value| value.is_some()) {
         return Err("probe_no_missing_group_count");
     }
-    if args.start != [Some(0); 3] {
-        return Err("probe_indirect_start_not_proved_zero");
+    match super::wiftrans::indirect_start_domain(args.start) {
+        Outcome::Exact(true) => {}
+        Outcome::Exact(false) => return Err(compute::refusal::INDIRECT_DISPATCH_START_OFFSET),
+        _ => return Err("probe_indirect_start_requires_zero_class"),
     }
     let [Some(x), Some(y), Some(z)] = args.local else { return Err("probe_local_size_unproved") };
     let local = [x, y, z];
@@ -585,7 +587,7 @@ pub(in crate::gpu::native_frame) fn graphics(
     words: &[u32],
     code: &[Inst],
     plan: &Plan,
-    spec: Spec,
+    mut spec: Spec,
     user: [u32; translate::SGPR_DATA_USER as usize],
     missing_users: u32,
 ) {
@@ -595,8 +597,6 @@ pub(in crate::gpu::native_frame) fn graphics(
     // field partitions without issuing a replacement graphics pipeline.
     let unresolved = if words.len() > MAX_WORDS {
         Some("probe_instruction_budget")
-    } else if !plan.resources.is_empty() {
-        Some("probe_graphics_resources_have_no_private_bindings")
     } else if spec.bindless || spec.addresses {
         Some("probe_fixed_or_addressed_bindings_have_no_private_graph")
     } else if spec.ps_input_addr != 0 || !spec.ps_inputs.is_empty() {
@@ -621,6 +621,11 @@ pub(in crate::gpu::native_frame) fn graphics(
             return;
         }
     };
+    // The envelope proved that any resource is a raw load at a bounded,
+    // aligned byte offset. It gets a private storage descriptor, with bias
+    // zero, under the same layout as the compute probe. The raw instruction
+    // consumes neither FORMAT nor DST_SEL (RDNA2 ISA 8.1.5, MUBUF opcode 12).
+    spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; plan.resources.len()];
     if !scope.shader_probes.enqueue(
         Job {
             code: code.to_vec(),
@@ -823,15 +828,13 @@ fn prepare(job: Job) -> Result<Prepared, &'static str> {
         }
     }
     let result_bytes = result_bytes(job.probe.slots);
-    let (flags, queue, storage) = match stage {
-        Stage::Compute => (
-            vk::ShaderStageFlags::COMPUTE,
-            vk::QueueFlags::COMPUTE,
-            1 + job.plan.resources.len() as u32,
-        ),
-        Stage::Vertex => (vk::ShaderStageFlags::VERTEX, vk::QueueFlags::GRAPHICS, 1),
-        Stage::Fragment => (vk::ShaderStageFlags::FRAGMENT, vk::QueueFlags::GRAPHICS, 1),
+    let (flags, queue) = match stage {
+        Stage::Compute => (vk::ShaderStageFlags::COMPUTE, vk::QueueFlags::COMPUTE),
+        Stage::Vertex => (vk::ShaderStageFlags::VERTEX, vk::QueueFlags::GRAPHICS),
+        Stage::Fragment => (vk::ShaderStageFlags::FRAGMENT, vk::QueueFlags::GRAPHICS),
     };
+    let storage = 1 + job.plan.resources.len() as u32;
+    let storage_bytes = if storage == 2 { result_bytes.max(INPUT_BYTES) } else { result_bytes };
     let sgpr_bytes = u64::from(translate::sgpr_data_dwords(&job.plan).next_multiple_of(4)) * 4;
     if hostlife::is_lost()
         || UNCONFIRMED_BATCH.load(Ordering::Acquire)
@@ -842,7 +845,7 @@ fn prepare(job: Job) -> Result<Prepared, &'static str> {
             job.draw,
             sgpr_bytes,
             storage,
-            result_bytes,
+            storage_bytes,
         )
         || !c.queue_family_properties[c.queue_family as usize]
             .queue_flags
@@ -1502,7 +1505,7 @@ mod tests {
                 start: [None, Some(0), Some(0)],
                 ..indirect()
             }),
-            Err("probe_indirect_start_not_proved_zero")
+            Err("probe_indirect_start_requires_zero_class")
         );
         assert_eq!(
             scenarios(&Indirect {
@@ -1685,6 +1688,31 @@ mod tests {
     }
 
     #[test]
+    fn graphics_probe_names_every_resource_kind_outside_its_private_buffer_envelope() {
+        let job = fixture(&LOAD, Stage::Fragment, 4, [1; 3]).unwrap();
+        let mut plan = job.plan.clone();
+        for (kind, reason) in [
+            (ResKind::Image, "probe_image_has_no_private_view"),
+            (ResKind::ImageTable, "probe_image_table_has_no_private_extent"),
+            (ResKind::Sampler, "probe_sampler_has_no_private_pair"),
+            (ResKind::Global, "probe_global_address_has_no_private_range"),
+        ] {
+            plan.resources[0].kind = kind;
+            assert_eq!(envelope(&job.code, &job.spec, &plan).err(), Some(reason));
+        }
+        let mut plan = job.plan.clone();
+        plan.resources[0].formatted = true;
+        assert_eq!(envelope(&job.code, &job.spec, &plan).err(), Some("probe_formatted_buffer_has_no_private_view"));
+        plan.resources[0].formatted = false;
+        plan.resources[0].written = true;
+        assert_eq!(envelope(&job.code, &job.spec, &plan).err(), Some("probe_buffer_write_or_atomic_has_no_private_backing"));
+        plan.resources[0].written = false;
+        assert!(envelope(&job.code, &job.spec, &plan).is_ok());
+        plan.resources.push(plan.resources[0].clone());
+        assert_eq!(envelope(&job.code, &job.spec, &plan).err(), Some("probe_multiple_resources_have_no_private_bindings"));
+    }
+
+    #[test]
     fn private_probe_reports_distinct_compute_vertex_and_pixel_invocations_and_overflow() {
         use std::io::Write;
 
@@ -1698,8 +1726,8 @@ mod tests {
             (&LOOP[..], Stage::Compute, 2, [5, 1, 1], Some(5)),
             (&LOAD[..], Stage::Compute, 4, [3, 1, 1], Some(input_word(3))),
             (&MOVE[..], Stage::Compute, 1, [2, 1, 1], Some(42)),
-            (&MOVE[..], Stage::Vertex, 1, [1; 3], Some(42)),
-            (&MOVE[..], Stage::Fragment, 1, [1; 3], Some(42)),
+            (&LOAD[..], Stage::Vertex, 4, [1; 3], Some(input_word(3))),
+            (&LOAD[..], Stage::Fragment, 4, [1; 3], Some(input_word(3))),
             (&SKIP_MOVE[..], Stage::Fragment, 1, [1; 3], None),
             (&MOVE[..], Stage::Fragment, 1, [1; 3], Some(42)),
         ];
@@ -1716,6 +1744,14 @@ mod tests {
                     size: [3, 2],
                     instances: 2,
                 };
+            }
+            if stage != Stage::Compute && words == LOAD {
+                let mut scope = Scope::default();
+                let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
+                graphics(&mut scope, at, words, &job.code, &job.plan, job.spec.clone(), job.user, 0);
+                let [(mut admitted, _)] = scope.shader_probes.0.try_into().ok().expect("one admitted resource-backed probe");
+                admitted.draw = job.draw;
+                job = admitted;
             }
             if index == overflow_case {
                 job.probe.slots = 3;

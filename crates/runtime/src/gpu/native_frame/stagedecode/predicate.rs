@@ -89,14 +89,27 @@ pub(super) fn pixel_enable(address: u64) -> StagePredicateVisit {
 
 #[inline]
 pub(super) fn registration(object: StageObject) -> (Option<&'static str>, StagePredicateVisit) {
-    let hole = match object {
-        StageObject::Hole(name) => Some(name),
-        _ => None,
-    };
+    let hole = registration_hole(object);
     (
         hole,
         visit!(hole.is_none(); Check::Registration, Check::Site(site::PROGRAM_OBJECT_HOLE)),
     )
+}
+
+#[inline]
+pub(super) fn registration_hole(object: StageObject) -> Option<&'static str> {
+    match object {
+        StageObject::Hole(name) => {
+            #[cfg(test)]
+            super::translation_checks::observe(super::translation_checks::Decision::Registration, false);
+            Some(name)
+        }
+        StageObject::Absent | StageObject::Found { .. } => {
+            #[cfg(test)]
+            super::translation_checks::observe(super::translation_checks::Decision::Registration, true);
+            None
+        }
+    }
 }
 
 #[inline]

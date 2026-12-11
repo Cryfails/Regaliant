@@ -310,6 +310,9 @@ pub(super) fn domain<C: Census>(
 ) -> (Outcome, Option<Regs>) {
     let mut pass = None;
     let mut fail = false;
+    // This projection fixes all accepted-mask clauses in each reachable
+    // mode. Their complement is any failed clause (or ENA != ADDR), so
+    // a concrete native decision represents each satisfiable side.
     if vertex {
         let f = folded();
         let mut clauses = folded_clauses(&f.vertex, &f.vertex_choices, &[]);
@@ -323,15 +326,17 @@ pub(super) fn domain<C: Census>(
             &[],
             &clauses,
             false,
-            &mut |r| stages.vertex_spec(r, instance).is_ok(),
+            &mut |r| translation_input!(VertexSpec, stages.vertex_spec(r, instance), |_| {
+                Some(translation_checks::Input::Values(translation_checks::STAGE_FIELDS))
+            }).is_ok(),
             &mut pass,
             &mut fail,
         );
     } else {
         let mut native = |r: &Regs| {
-            stages
-                .pixel_spec_impl::<false>(r, crate::gpu::offer_modes::current())
-                .is_ok()
+            translation_input!(PixelSpec, stages.pixel_spec_impl::<false>(r, crate::gpu::offer_modes::current()), |_| {
+                Some(translation_checks::Input::Values(translation_checks::STAGE_FIELDS))
+            }).is_ok()
         };
         let count = context(regs, SPI_PS_IN_CONTROL);
         if count.is_some_and(|word| pixel_input_count(word).is_none()) {

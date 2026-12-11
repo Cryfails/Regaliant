@@ -410,6 +410,12 @@ impl Scope {
                 native_predicate: None,
             });
         }
+        checks.push(Check {
+            rule: Rule::DispatchStart, part: 3,
+            outcome: wiftrans::indirect_start_domain(facts.start),
+            value: None, reason: Some("native_indirect_start_domain"), guards: Vec::new(), blockers: Vec::new(),
+            native_predicate: None,
+        });
         // The argument job checks every dimension even when a different dimension is zero.
         // The zero work predicate is separate from the argument job's validity predicates.
         let zero = if facts.values.contains(&Some(0)) {

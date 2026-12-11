@@ -71,6 +71,9 @@ fn owned(owner: &str) -> bool {
 
 #[test]
 fn reader_and_stage_catalogue_requires_native_witness_pairs_or_named_residuals() {
+    // The decisions use branch markers keyed by source and mode. A reader
+    // partition or an independent proof visit cannot satisfy those rows.
+    crate::gpu::native_frame::stagedecode::translation_checks::translation_refusal_audit_visits_deciding_branches();
     AUDIT.with_borrow_mut(|audit| *audit = Some(BTreeMap::new()));
     super::wiftrans::tests::audit_reader_fixtures();
     crate::gpu::native_frame::stagedecode::audit_stage_fixtures();

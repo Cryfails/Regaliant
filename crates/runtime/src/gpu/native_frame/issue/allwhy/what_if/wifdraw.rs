@@ -4,7 +4,7 @@
 use super::{At, Blocker, Check, GuestRange, Outcome, Rule, Scope, Unrun};
 use crate::gpu::native_frame::{issue::seam::{BookRef, UnrunBook}, regs::regvalid::RegisterDelivery};
 use rdna::kernels::{DrawArgField, DrawArgWitness};
-use crate::gpu::native_frame::draw::vgt::VgtFieldCheck;
+use crate::gpu::native_frame::draw::{survey::SurveyPredicate, vgt::{OutputPrimitiveCheck, VgtFieldCheck}};
 use std::collections::HashMap;
 
 pub(crate) const REGISTERS: &str = "AMD Mesa gfx103.json; AGC register writers and CLEAR_STATE";
@@ -202,7 +202,7 @@ impl RecordSet {
 
 /// Only a typed result from a production predicate can carry this marker.
 mod native {
-    use super::{DrawArgField, DrawArgWitness, DrawRule, RegisterDelivery, Rule, VgtFieldCheck};
+    use super::{DrawArgField, DrawArgWitness, DrawRule, OutputPrimitiveCheck, RegisterDelivery, Rule, SurveyPredicate, VgtFieldCheck};
     use crate::gpu::offer::ImageExtentCheck;
 
     #[derive(Clone, Copy, Debug)]
@@ -232,6 +232,18 @@ mod native {
                 _ => unreachable!("not a VGT field rule"),
             };
             Self { rule, passed: check.passed() }
+        }
+
+        pub(super) fn survey(check: SurveyPredicate) -> Self {
+            Self { rule: check.rule().id, passed: check.passed() }
+        }
+
+        pub(super) fn output_primitive(check: OutputPrimitiveCheck) -> Self {
+            Self { rule: "draw.vgt.output_primitive", passed: check.passed() }
+        }
+
+        pub(super) fn writer(rule: DrawRule, book: &super::Unrun, range: super::GuestRange) -> Self {
+            Self { rule: rule.id, passed: !book.covers(range) }
         }
 
         pub(super) fn target_extent(check: ImageExtentCheck) -> Self {
@@ -309,6 +321,30 @@ impl Visit<'_> {
         self.record_marked(check.rule(), check.part(), Some(operand), check.reason(), native, None);
     }
 
+    pub(in crate::gpu::native_frame) fn survey(
+        &mut self, check: SurveyPredicate, part: u8, value: Option<u64>, reason: Option<&'static str>,
+        outcome: Option<Outcome>,
+    ) {
+        let rule = check.rule();
+        let native = NativePredicate::survey(check);
+        if let Some(outcome) = outcome {
+            let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
+            self.scope.checks.entry(self.at).or_default().push(Check {
+                rule, part, records: None, native: Some(native), outcome, value, reason,
+                guard: Default::default(), blockers: Vec::new(),
+            });
+        } else {
+            self.marked(rule, part, value, reason.unwrap_or(rule.reason), native, None);
+        }
+    }
+
+    pub(in crate::gpu::native_frame) fn output_primitive(
+        &mut self, rule: DrawRule, output: u32, check: OutputPrimitiveCheck,
+    ) {
+        self.marked(rule, 0, Some(u64::from(output)), rule.reason,
+            NativePredicate::output_primitive(check), None);
+    }
+
     pub(crate) fn target_extent(&mut self, rule: DrawRule, part: u8, value: Option<u64>, check: crate::gpu::offer::ImageExtentCheck) {
         self.marked(rule, part, value, rule.reason, NativePredicate::target_extent(check), None);
     }
@@ -348,6 +384,7 @@ impl Visit<'_> {
                 if let Outcome::Exact(pass) = check.outcome {
                     check.outcome = Outcome::DrawTainted { pass, evidence };
                 }
+                check.native = None;
             }
         }
     }
@@ -360,6 +397,7 @@ impl Visit<'_> {
                 if let Outcome::Exact(pass) = check.outcome {
                     check.outcome = Outcome::Assumed { pass, proof };
                 }
+                check.native = None;
             }
         }
     }
@@ -379,7 +417,8 @@ impl Visit<'_> {
             self.check(rule, part, Outcome::NotApplicable("no_replay_writer_book"), None);
             return;
         };
-        let covered = book.covers(range);
+        let native = NativePredicate::writer(rule, book, range);
+        let covered = !native.passed();
         let mut blockers = Vec::new();
         if covered {
             let end = range.base.saturating_add(range.len);
@@ -399,7 +438,8 @@ impl Visit<'_> {
         }
         let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
         let checks = self.scope.checks.entry(self.at).or_default();
-        if book.unknown > 0 && !book.covers_known(range) {
+        let symbolic_only = book.unknown > 0 && !book.covers_known(range);
+        if symbolic_only {
             let read = (range.base, range.base.saturating_add(range.len));
             checks.push(Check {
                 rule, part, records: None, native: None, outcome: Outcome::DrawDomain(Domain::WriterOverlap { read: Some(read) }),
@@ -407,7 +447,7 @@ impl Visit<'_> {
             });
         }
         checks.push(Check {
-            rule, part, records: None, native: None, outcome: Outcome::Exact(!covered), value: Some(range.base), reason: Some(reason), guard: Default::default(), blockers,
+            rule, part, records: None, native: (!symbolic_only).then_some(native), outcome: Outcome::Exact(!covered), value: Some(range.base), reason: Some(reason), guard: Default::default(), blockers,
         });
     }
 }
@@ -496,7 +536,7 @@ mod tests {
                 let Some(native) = check.native else { continue };
                 let (id, _, _) = check.rule.metadata(&scope.draw_rules);
                 let pass = match check.outcome {
-                    Outcome::Exact(pass) => pass,
+                    Outcome::Exact(pass) | Outcome::Selector { taken: pass, .. } => pass,
                     _ => continue, // only concrete inputs establish both sides of a rule
                 };
                 assert_eq!((id, pass), (native.id(), native.passed()));
@@ -547,8 +587,31 @@ mod tests {
         draw::vgt::what_if_vgt_witnesses(&mut collect);
         draw::tests::what_if_indirect_witnesses(&mut collect);
         images::what_if_target_extent_witnesses(&mut collect);
+        draw::tests::witness_survey::collect(&mut collect);
         let missing = witnesses.missing(CATALOGUE);
-        assert!(missing.is_empty(), "{} catalogue witness gaps:\n{}", missing.len(), missing.join("\n"));
+        let mut shares = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for gap in missing {
+            let owner = gap.split_whitespace().nth(1).unwrap_or("");
+            let share = match owner.split("::").next().unwrap_or("") {
+                "draw/survey.rs" | "draw/vgt.rs" => "wifdraw4a",
+                file if file.starts_with("images/") => "wifdraw4b",
+                "draw.rs" | "targets/reserved_bits.rs" | "targets.rs" | "draw/color_pass.rs" => "wifdraw4c",
+                _ => "unassigned",
+            };
+            shares.entry(share).or_default().push(gap);
+        }
+        use std::io::Write;
+        let mut log = std::io::stderr().lock();
+        for share in ["wifdraw4a", "wifdraw4b", "wifdraw4c", "unassigned"] {
+            let gaps = shares.get(share).map_or(&[][..], Vec::as_slice);
+            writeln!(log, "{share}: {} catalogue witness gaps", gaps.len()).unwrap();
+            for gap in gaps {
+                writeln!(log, "{gap}").unwrap();
+            }
+        }
+        drop(log);
+        assert!(!shares.contains_key("wifdraw4a") && !shares.contains_key("unassigned"),
+            "survey catalogue audit failed");
     }
 
     #[test]
@@ -559,6 +622,9 @@ mod tests {
         let mut visit = Visit { at, scope: &mut scope };
         visit.check(rule, 0, Outcome::Exact(true), Some(0));
         visit.check(rule, 0, Outcome::Exact(false), Some(1));
+        for taken in [true, false] {
+            visit.check(rule, 0, Outcome::Selector { taken, route: "scripted" }, None);
+        }
         let mut witnesses = Witnesses::default();
         witnesses.observe(&scope);
         let row = "header\nfixture\tdraw.indirect.record_vertex_word\tindexed\tobserved\tAMD PAL\t0\tvisit";

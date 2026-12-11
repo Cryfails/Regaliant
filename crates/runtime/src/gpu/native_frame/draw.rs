@@ -1725,11 +1725,8 @@ fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &Ds
     // A clamp range that is not the viewport's is the draw's own (VK_EXT_depth_clamp_control, `drawstate::clamp_range`); outside [0, 1]
     // a fixed-point depth attachment makes the clamped depth poison, as for the viewport's range.
     let clamp_range = ds::clamp_range(ctx(regs, 0x28810), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]]);
-    if let Some(r) = clamp_range {
-        let unit = |w: u32| (0.0..=1.0).contains(&f32::from_bits(w));
-        if !range_free && !(unit(r[0]) && unit(r[1])) {
-            return Err(ds::refusal::CLAMP_RANGE);
-        }
+    if !clamp_range_fits(range_free, clamp_range) {
+        return Err(ds::refusal::CLAMP_RANGE);
     }
     // The viewports 1 to 15 of a draw whose vertex stage writes the viewport index (`drawstate::vs_out_viewports`): each from its own transform
     // words and viewport scissor, and its depth clamp the one Vulkan clamps it to. A slot never programmed (all six words zero) is no viewport:
@@ -3128,6 +3125,18 @@ fn index_type_encoding(value: u32) -> Result<(vk::IndexType, u64), &'static str>
     }
 }
 
+// Minimum payload words, excluding the PM4 header (AMD PAL PFP draw packet definitions).
+#[inline]
+fn draw_packet_words(opcode: u32) -> usize {
+    match opcode {
+        op::DRAW_INDEX_AUTO => 2,
+        op::DRAW_INDEX_2 => 5,
+        op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => 4,
+        op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => 9,
+        _ => 0,
+    }
+}
+
 fn what_if_packet(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scope) {
     use allwhy::what_if::{Outcome, Rule};
     shadow.check(at, Rule::DrawPredication, 0, Outcome::Exact(!c.predicated), None);
@@ -3250,6 +3259,18 @@ fn restart_index_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[inline]
+fn resolver_jobs(pair: &StagePair, issue: &Issue) -> Result<usize, &'static str> {
+    Ok(pair.vertex.resolver_job_count()? + pair.pixel.as_ref().map_or(Ok(0), StageIo::resolver_job_count)?
+        + usize::from(matches!(issue, Issue::Indirect { .. } | Issue::Indexed { ids: Some(_), .. })))
+}
+
+#[inline]
+fn clamp_range_fits(range_free: bool, clamp: Option<[u32; 2]>) -> bool {
+    range_free || clamp.is_none_or(|range| range.into_iter().all(|word| (0.0..=1.0).contains(&f32::from_bits(word))))
+}
+
+#[inline]
 fn index_end_fits(max: u32, offset: u32, count: u32) -> bool {
     u64::from(offset) + u64::from(count) <= u64::from(max)
 }
@@ -4005,8 +4026,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         let regs = c.regs;
         let indexed = super::regs::regvalid::indexed_geometry(c.opcode);
         let multi = matches!(c.opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
-        let words = if multi { 9 } else { 4 };
-        if c.payload.len() < words {
+        if c.payload.len() < draw_packet_words(c.opcode) {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
         let p = |i: usize| c.payload[i];
@@ -4180,9 +4200,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             visit.result(survey::DRAW_START, 0, &start, None);
         }
         start?;
-        let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
-        let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI);
-        if !direct && !indirect {
+        if draw_packet_words(c.opcode) == 0 {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
         if c.predicated {
@@ -4774,8 +4792,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             return Err(refusal::STORE_BINDINGS_DIFFER);
         }
         // One more job for an indirect draw: the args job that copies its records into the engine's indirect ring.
-        let job_count = pair.vertex.resolver_job_count()? + pair.pixel.as_ref().map_or(Ok(0), StageIo::resolver_job_count)?
-            + usize::from(matches!(issue, Issue::Indirect { .. } | Issue::Indexed { ids: Some(_), .. }));
+        let job_count = resolver_jobs(pair, issue)?;
         if job_count > resolve::MAX_JOBS {
             return Err(resolve::refusal::TOO_MANY);
         }
@@ -6800,7 +6817,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
 
 pub mod reads;
 pub(in crate::gpu::native_frame) mod vgt;
-mod survey;
+pub(in crate::gpu::native_frame) mod survey;
 pub(in crate::gpu::native_frame) mod color_pass;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) mod tests;

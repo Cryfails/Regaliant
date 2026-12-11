@@ -104,12 +104,24 @@ mod predicate {
         (word ^ expected) & mask
     }
 
+    #[derive(Clone, Copy)]
+    pub(in crate::gpu::native_frame) struct OutputPrimitiveCheck(bool);
+
+    impl OutputPrimitiveCheck {
+        pub(in crate::gpu::native_frame) fn passed(self) -> bool { self.0 }
+    }
+
+    #[inline]
+    pub(super) fn output_primitive(output: u32, class: u32) -> OutputPrimitiveCheck {
+        OutputPrimitiveCheck(changed(output, 0x3f, class) == 0)
+    }
+
     pub(super) fn check(rule: super::super::allwhy::what_if::Rule, part: u8, reason: &'static str, word: u32, mask: u32, expected: u32) -> VgtFieldCheck {
         VgtFieldCheck { rule, part, reason, pass: changed(word, mask, expected) == 0 }
     }
 }
 
-pub(in crate::gpu::native_frame) use predicate::VgtFieldCheck;
+pub(in crate::gpu::native_frame) use predicate::{OutputPrimitiveCheck, VgtFieldCheck};
 
 /// Whether the draw's registers describe what the engine draws (its refusal name when not). Pure, allocation-free.
 pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
@@ -117,7 +129,7 @@ pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
         return Err(stage_name(ctx(regs, 0x28B54)));
     }
     if let Some(class) = out_prim_class(regs.get(Space::Uc, 0x242) & 0x3F) {
-        if ctx(regs, 0x28A6C) & 0x3F != class {
+        if !predicate::output_primitive(ctx(regs, 0x28A6C), class).passed() {
             return Err(OUT_PRIM_DIFFERS);
         }
     }
@@ -165,7 +177,7 @@ pub(super) fn observe(regs: &Regs, indexed: bool, evidence: &mut super::allwhy::
     }
     if regs.proven_addr(0x30908) {
         if let Some(class) = out_prim_class(regs.get(Space::Uc, 0x242) & 0x3f) {
-            check(0x28a6c, OUT_PRIM_DIFFERS, &|word| word & 0x3f != class);
+            check(0x28a6c, OUT_PRIM_DIFFERS, &|word| !predicate::output_primitive(word, class).passed());
         }
     } else {
         evidence.unevaluated(OUT_PRIM_DIFFERS);
@@ -304,7 +316,12 @@ pub(super) fn what_if(at: super::At, regs: &Regs, indexed: bool, initiator: Opti
     let rule = DrawRule::new("draw.vgt.output_primitive", OUT_PRIM_DIFFERS, REGISTERS);
     let output = word(0x28a6c).map(|word| word & 0x3f);
     let record = |shadow: &mut super::allwhy::what_if::Scope, class| {
-        Visit { at, scope: shadow }.check(rule, 0, field(output, 64, |n| n == class), output.map(u64::from));
+        let mut visit = Visit { at, scope: shadow };
+        if let Some(output) = output {
+            visit.output_primitive(rule, output, predicate::output_primitive(output, class));
+        } else {
+            visit.check(rule, 0, field(None, 64, |n| predicate::output_primitive(n, class).passed()), None);
+        }
     };
     match word(0x30908).map(|word| word & 0x3f) {
         Some(primitive) => match out_prim_class(primitive) {

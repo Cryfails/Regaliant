@@ -14,6 +14,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+#[path = "../issue/allwhy/what_if/wifdraw/witness_survey.rs"]
+pub(in crate::gpu::native_frame) mod witness_survey;
+
 type Log = Rc<RefCell<Vec<String>>>;
 
 // ---------------------------------------------------------------------------------------------
@@ -32,6 +35,8 @@ struct FakeDev {
     /// The next free byte of the fake indirect ring, and whether the device has drawIndirectCount.
     args_at: u64,
     count_feature: Rc<Cell<bool>>,
+    sized_index: Rc<Cell<bool>>,
+    null_descriptor: Rc<Cell<bool>>,
     /// The device's (primitiveTopologyListRestart, VK_EXT_depth_bias_control FLOAT, largePoints), all off in the made-up report of a plain device.
     features: Rc<Cell<[bool; 3]>>,
     /// Whether a resolve would join the open batch (record no dispatch, so it may be inside a rendering instance).
@@ -60,7 +65,7 @@ impl DrawDevice for FakeDev {
         }
     }
     fn null_descriptors(&self) -> bool {
-        true
+        self.null_descriptor.get()
     }
     fn has_draw_indirect_count(&self) -> bool {
         self.count_feature.get()
@@ -188,7 +193,7 @@ impl DrawDevice for FakeDev {
         let x = if instances == 1 { String::new() } else { format!(" x{instances}") };
         self.log.borrow_mut().push(format!("draw cb{} {vertices}{x}", cb.as_raw()));
     }
-    fn sized_index_binding(&self) -> bool { true }
+    fn sized_index_binding(&self) -> bool { self.sized_index.get() }
 
     fn bind_index(&mut self, cb: vk::CommandBuffer, range: BufRef, ty: vk::IndexType) {
         self.log.borrow_mut().push(format!("bind_index cb{} {} {:#x} {ty:?} size {}", cb.as_raw(), range.buffer.as_raw(), range.offset, range.len));
@@ -314,6 +319,9 @@ impl seam::Arena for Spy {
     fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
         self.inner.locate(r)
     }
+    fn buffer_ends_at(&self, r: GuestRange, placed: BufRef) -> bool {
+        placed.offset.checked_add(r.len) == Some(self.inner.bytes.len() as u64)
+    }
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.reads.borrow_mut().push(r);
         if self.gpu_written.iter().any(|w| w.base < r.base + r.len && r.base < w.base + w.len) {
@@ -401,6 +409,7 @@ struct Imgs {
     arena_runs: u32,
     /// The lowest base at or above the draw's buffer bases of memory that holds a GPU image (`ImageStore::guest_cut`).
     cut: Option<u64>,
+    sampler_caps: Option<crate::gpu::native_pass::rres_sampler::SamplerCaps>,
 }
 
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
@@ -426,6 +435,13 @@ fn target_read_surface(word: u32) -> Surface {
 }
 
 impl seam::ImageStore for Imgs {
+    fn survey_sampler_compare(&self, words: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<&'static str> {
+        use crate::gpu::native_pass::rres_sampler;
+        match self.sampler_caps {
+            Some(caps) => rres_sampler::decode_for(*words, compare, caps, uses).err().map(rres_sampler::refusal_name),
+            None => compare.then_some("compare_sampler_unsupported"),
+        }
+    }
     fn note_arena_runs(&mut self, n: u32) {
         self.arena_runs += n;
     }
@@ -702,6 +718,8 @@ struct Rig<C: allwhy::Census = super::super::images::NoDiag, P: PicturePolicy = 
     indirect: Rc<Cell<(u32, bool)>>,
     /// Whether the device has drawIndirectCount.
     count_feature: Rc<Cell<bool>>,
+    sized_index: Rc<Cell<bool>>,
+    null_descriptor: Rc<Cell<bool>>,
     /// The made-up device report of `FakeDev::features`.
     features: Rc<Cell<[bool; 3]>>,
     pixel_interlock: Rc<Cell<bool>>,
@@ -743,6 +761,8 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
     let barrier = Rc::new(Cell::new(true));
     let indirect = Rc::new(Cell::new((64u32, true)));
     let count_feature = Rc::new(Cell::new(true));
+    let sized_index = Rc::new(Cell::new(true));
+    let null_descriptor = Rc::new(Cell::new(true));
     let features = Rc::new(Cell::new([false; 3]));
     let pixel_interlock = Rc::new(Cell::new(false));
     let msaa = Rc::new(Cell::new(None));
@@ -761,6 +781,8 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
                 indirect: indirect.clone(),
                 args_at: 0,
                 count_feature: count_feature.clone(),
+                sized_index: sized_index.clone(),
+                null_descriptor: null_descriptor.clone(),
                 features: features.clone(),
                 pixel_interlock: pixel_interlock.clone(),
                 joins: joins.clone(),
@@ -780,7 +802,7 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default() },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None },
+        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -789,6 +811,8 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
         barrier,
         indirect,
         count_feature,
+        sized_index,
+        null_descriptor,
         features,
         pixel_interlock,
         joins,

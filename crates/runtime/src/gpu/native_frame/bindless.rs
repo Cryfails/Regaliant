@@ -868,8 +868,27 @@ pub fn table_gate_of(f: &TableFacts, images: u64, samplers: u64) -> Result<(), &
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TABLE_FACTS: std::cell::Cell<Option<TableFacts>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_test_table_facts<R>(facts: TableFacts, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<TableFacts>);
+    impl Drop for Restore {
+        fn drop(&mut self) { TEST_TABLE_FACTS.set(self.0); }
+    }
+    let _restore = Restore(TEST_TABLE_FACTS.replace(Some(facts)));
+    run()
+}
+
 /// The device's facts for `table_gate_of`, read once.
 fn table_facts() -> TableFacts {
+    #[cfg(test)]
+    if let Some(facts) = TEST_TABLE_FACTS.get() {
+        return facts;
+    }
     // A unit test with no device (the gate itself is tested over every value by `table_gate_of`).
     #[cfg(test)]
     if crate::gpu::vk::try_ctx().is_none() {

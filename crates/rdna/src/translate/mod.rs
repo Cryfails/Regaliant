@@ -1291,6 +1291,28 @@ pub const IMAGE_TABLE_LEN: u32 = 64;
 /// analysis proved), never cut.
 pub const IMAGE_TABLE_MAX: u32 = 16384;
 
+/// RDNA2 ISA Table 45, T#: a shader selects a 32-byte descriptor by its
+/// byte offset. A bound table admits an unsigned descriptor index below its
+/// recorded count. The translator and the replay's concrete evaluator lower
+/// the same operations into SPIR-V instructions and Rust values respectively.
+struct ImageTableIndex<T>(T);
+
+impl<T: Copy> ImageTableIndex<T> {
+    fn from_offset<E>(offset: T, shift: impl FnOnce(T, u32) -> Result<T, E>) -> Result<Self, E> {
+        shift(offset, 5).map(Self)
+    }
+
+    fn below<R>(&self, entries: T, unsigned_less: impl FnOnce(T, T) -> R) -> R {
+        unsigned_less(self.0, entries)
+    }
+}
+
+pub fn image_table_index_in_bounds(byte_offset: u32, entries: u32) -> bool {
+    let index = ImageTableIndex::from_offset(byte_offset, |word, shift| Ok::<_, std::convert::Infallible>(word >> shift))
+        .expect("a 32-byte descriptor shift is defined");
+    index.below(entries, |index, entries| index < entries)
+}
+
 /// Views bound for a storage image whose program selects mip levels
 /// (`BindingKind::StorageImageMips`).
 pub const MIP_VIEWS: u32 = 16;

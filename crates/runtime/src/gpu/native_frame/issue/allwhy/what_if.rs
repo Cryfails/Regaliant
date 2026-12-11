@@ -531,6 +531,9 @@ impl Scope {
                     Some(wifrange::PredicateVisit::Branch { id, edge }) => {
                         let _ = write!(text, " predicate={id} branch={}", edge.name());
                     }
+                    Some(wifrange::PredicateVisit::StorageBinding { id, edge }) => {
+                        let _ = write!(text, " predicate={id} branch={} binding=storage_buffer", edge.name());
+                    }
                     Some(wifrange::PredicateVisit::Probe { id, edge }) => {
                         let _ = write!(text, " predicate={id} probe={}", edge.name());
                     }

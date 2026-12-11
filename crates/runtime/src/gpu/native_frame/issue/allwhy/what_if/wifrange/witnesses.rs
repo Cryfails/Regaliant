@@ -327,7 +327,8 @@ fn outcome_edge(outcome: Outcome) -> Option<PredicateEdge> {
 impl Witness {
     fn mark(&mut self, evidence: PredicateVisit, outcome: Outcome, conditional: bool) {
         match evidence {
-            PredicateVisit::Branch { id, edge } if !id.is_empty() && outcome_edge(outcome) == Some(edge) => {
+            PredicateVisit::Branch { id, edge } | PredicateVisit::StorageBinding { id, edge }
+            if !id.is_empty() && outcome_edge(outcome) == Some(edge) => {
                 let reached = self.predicates.entry(id).or_default();
                 reached.conditional |= conditional || matches!(outcome, Outcome::Assumed { .. });
                 match edge {
@@ -364,25 +365,44 @@ fn coverage() -> BTreeMap<&'static str, Witness> {
     registered(&scope)
 }
 
+fn storage_predicate(rule: Rule) -> Option<&'static str> {
+    use crate::gpu::native_frame::ranges::{STORAGE_BIAS, STORAGE_END, STORAGE_LIMIT, STORAGE_POSITIVE, STORAGE_SUM};
+
+    match rule {
+        Rule::Range(R::StorageSum) => Some(STORAGE_SUM),
+        Rule::Range(R::StorageBias) => Some(STORAGE_BIAS),
+        Rule::Range(R::StoragePositive) => Some(STORAGE_POSITIVE),
+        Rule::Range(R::StorageLimit) => Some(STORAGE_LIMIT),
+        Rule::Range(R::StorageEnd) => Some(STORAGE_END),
+        _ => None,
+    }
+}
+
 fn registered(scope: &Scope) -> BTreeMap<&'static str, Witness> {
     use crate::gpu::native_frame::ranges::{BACKING_REACH, GLOBAL_POINTER, TARGET_LINEAR};
 
     let mut registered = BTreeMap::<_, Witness>::new();
     for check in scope.checks.values().flatten() {
         let id = check.rule.metadata().0;
+        let storage = storage_predicate(check.rule);
+        if storage.is_some() && matches!(check.predicate, None | Some(PredicateVisit::Branch { .. })) {
+            registered.entry(id).or_default().invalid = true;
+            continue;
+        }
         if let Some(predicate) = check.predicate {
             let witness = registered.entry(id).or_default();
             let required_id = match check.rule {
                 Rule::Range(R::GlobalPointer) => Some(GLOBAL_POINTER),
                 Rule::Range(R::TargetLinear) => Some(TARGET_LINEAR),
                 Rule::Range(R::BackingReach) => Some(BACKING_REACH),
-                _ => None,
+                _ => storage,
             };
             let (id, part) = match predicate {
-                PredicateVisit::Branch { id, .. } | PredicateVisit::Probe { id, .. } => (id, 0),
+                PredicateVisit::Branch { id, .. } | PredicateVisit::Probe { id, .. } | PredicateVisit::StorageBinding { id, .. } => (id, 0),
                 PredicateVisit::Partition { id, .. } => (id, 1),
             };
-            if check.part != part || required_id.is_some_and(|required| required != id) {
+            if check.part != part || required_id.is_some_and(|required| required != id)
+                || (storage.is_none() && matches!(predicate, PredicateVisit::StorageBinding { .. })) {
                 witness.invalid = true;
             } else if !(check.rule == Rule::Range(R::GlobalPointer)
                 && matches!(predicate, PredicateVisit::Branch { .. }) && matches!(check.outcome, Outcome::Tainted { .. })) {

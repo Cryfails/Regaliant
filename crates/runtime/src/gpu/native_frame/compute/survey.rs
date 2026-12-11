@@ -533,18 +533,19 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     };
                     let range = super::GuestRange { base, len };
                     if watch.enabled() && addressed.is_none() {
+                        // Only the formatted-buffer observer uses these placements.
+                        if res.kind != ResKind::Buffer || !res.formatted { continue; }
+                        let v = Vsharp::decode(&w);
                         for (proof, storage) in [("store_uses_storage_buffer_descriptor", true), ("store_uses_buffer_device_address", false)] {
                             watch.under_proof(proof, || {
-                                if let Ok(placed) = self.place_with(cx.io.arena, range, storage, watch) {
-                                    if res.kind == ResKind::Buffer && res.formatted {
-                                        self.observe_texel_binding(i, &Vsharp::decode(&w), placed, fmt, slots, Some(!storage), watch);
-                                    }
+                                if let Ok(placed) = self.place_with(cx.io.arena, range, storage, watch, ()) {
+                                    self.observe_texel_binding(i, &v, placed, fmt, slots, Some(!storage), watch);
                                 }
                             });
                         }
                         continue;
                     }
-                    match self.place_with(cx.io.arena, range, !addressed.unwrap_or(false), watch) {
+                    match self.place_with(cx.io.arena, range, !addressed.unwrap_or(false), watch, ()) {
                         Err(e) => out.push(hole_name(&e)),
                         Ok(placed) => {
                             if watch.enabled() {

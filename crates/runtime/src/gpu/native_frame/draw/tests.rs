@@ -2299,10 +2299,21 @@ fn draw_storage_range_reports_the_branch_that_controls_its_descriptor() {
         assert_eq!(result, place_buffer(&io, 0, 16, placed, 256, cap, 0, u32::MAX, &mut strict, ()));
         assert_eq!(result, if fits { Ok((placed.buffer, 0, 32)) } else { Err("buffer_over_device_range") });
         assert_eq!(data, strict);
-        assert_eq!(trace.get(), Some((PredicateVisit::Branch {
+        assert_eq!(trace.get(), Some((PredicateVisit::StorageBinding {
             id: "storage_range_fits_device_limit", edge: PredicateEdge::of(fits),
         }, Outcome::Exact(fits))));
     }
+}
+
+pub(in crate::gpu::native_frame) fn witness_storage_binding(
+    offset: u64, len: u64, align: u64, cap: u64, watch: impl RangeWatch,
+) -> Result<(u64, u64, u32), &'static str> {
+    let io = io(0, vec![], vec![]);
+    let placed = BufRef { buffer: vk::Buffer::from_raw(4), offset, len };
+    let mut data = vec![0; io.res_info + 4];
+    let (buffer, offset, range) = place_buffer(&io, 0, len, placed, align, cap, 0, u32::MAX, &mut data, watch)?;
+    assert_eq!(buffer, placed.buffer);
+    Ok((offset, range, data[io.res_info]))
 }
 
 #[test]

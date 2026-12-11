@@ -6419,11 +6419,19 @@ fn place_buffer(
         data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, 0, limit]);
         return Ok((vk::Buffer::null(), 0, vk::WHOLE_SIZE));
     }
-    let (off, range, bias) = super::ranges::storage_window_with(placed.offset, size, align, max, watch)?;
+    let window = super::ranges::StorageWindowVisits::new(watch);
+    let (off, range, bias) = match super::ranges::storage_window_with(placed.offset, size, align, max, &window) {
+        Ok(window) => window,
+        Err(name) => {
+            window.binding_decision();
+            return Err(name);
+        }
+    };
     let bytes = u32::try_from(size).map_err(|_| "buffer_over_shader_range")?;
     let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
     let block = data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?;
     block.copy_from_slice(&[bias, stride, bytes, limit]);
+    window.binding_decision();
     Ok((placed.buffer, off, range))
 }
 
@@ -6665,6 +6673,8 @@ mod survey;
 pub(in crate::gpu::native_frame) mod color_pass;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::witness_storage_binding;
 
 #[cfg(feature = "live5-timing")]
 fn name_live_not_run() -> &'static str {

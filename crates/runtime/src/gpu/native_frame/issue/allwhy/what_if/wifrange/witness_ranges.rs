@@ -2,6 +2,7 @@
 
 use super::{At, Capture, Outcome, PredicateEdge, PredicateVisit, RangeRule as R, Rule, Scope, Watch, witnesses::{Memory, WORDS, audit_row}};
 use crate::gpu::{desc::Vsharp, native_frame::{
+    draw::witness_storage_binding,
     guest::{Addr, GuestReader, scalar_vsharp_range, scalar_vsharp_range_with},
     issue::arena::RangeSet,
     ranges::{self, GUEST_END, RecordedBindings, TableBackings},
@@ -219,10 +220,10 @@ fn storage_windows(watch: impl Watch) {
                 let bias = offset % align;
                 let to_cap = cap.saturating_sub(bias);
                 for len in [0, 1, to_cap, to_cap.saturating_add(1), u64::MAX - offset, u64::MAX] {
-                    let watched = ranges::storage_window_with(offset, len, align, cap, watch);
-                    assert_eq!(watched, ranges::storage_window(offset, len, align, cap));
+                    let watched = witness_storage_binding(offset, len, align, cap, watch);
+                    assert_eq!(watched, witness_storage_binding(offset, len, align, cap, ()));
                     let wide = u128::from(bias) + u128::from(len);
-                    let fits = bias <= u64::from(u32::MAX) && wide != 0 && wide <= u128::from(cap)
+                    let fits = len <= u64::from(u32::MAX) && bias <= u64::from(u32::MAX) && wide != 0 && wide <= u128::from(cap)
                         && u128::from(offset) + u128::from(len) <= u128::from(u64::MAX);
                     assert_eq!(watched.is_ok(), fits, "offset {offset}, length {len}, alignment {align}, cap {cap}");
                     if fits {
@@ -396,10 +397,20 @@ fn wifrange_storage_probe_cannot_supply_discarded_window_branches() {
     assert_eq!(rejection.len(), 1);
     assert!(rejection[0].contains("diagnostic probes cannot supply"));
 
-    let capture = Capture::new(at, &mut scope, 0);
+    let mut discarded = Scope::default();
+    let capture = Capture::new(at, &mut discarded, 0);
+    ranges::observe_unplaced_storage(None, 16, 16, &capture);
     for len in [15, 16] {
         let actual = ranges::storage_window_with(1, len, 16, 16, &capture);
         assert_eq!(actual, ranges::storage_window(1, len, 16, 16));
+    }
+    let rejection = audit_row(&discarded, R::StorageLimit);
+    assert_eq!(rejection.len(), 1);
+    assert!(rejection[0].contains("invalid predicate evidence"));
+
+    let capture = Capture::new(at, &mut scope, 0);
+    for len in [15, 16] {
+        assert_eq!(witness_storage_binding(1, len, 16, 16, &capture), ranges::storage_window(1, len, 16, 16));
     }
     assert!(audit_row(&scope, R::StorageLimit).is_empty());
 }

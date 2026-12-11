@@ -1080,7 +1080,12 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
                 // A hole from closing the previous draw belongs to that draw.
                 start = cx.io.holes.emitted();
                 cx.images.observe_image_command(*at);
-                return dispatch.dispatch_observed(at, d, program, regs, cx, evidence.as_mut().expect("run-all evidence"));
+                let evidence = evidence.as_mut().expect("run-all evidence");
+                if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                    let capture = super::allwhy::what_if::wifrange::Capture::new(*at, D::what_if(collected), cx.io.rec.write_epoch());
+                    return dispatch.dispatch_what_if(at, d, program, regs, cx, evidence, &capture);
+                }
+                return dispatch.dispatch_observed(at, d, program, regs, cx, evidence);
             }
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
             #[cfg(feature = "live5-timing")]

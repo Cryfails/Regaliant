@@ -503,6 +503,8 @@ impl PredicateEdge {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PredicateVisit {
     Branch { id: &'static str, edge: PredicateEdge },
+    /// The storage descriptor preparation took the window or its refusal.
+    StorageBinding { id: &'static str, edge: PredicateEdge },
     /// A check evaluated for diagnostics with no effect on the native decision.
     Probe { id: &'static str, edge: PredicateEdge },
     Partition { id: &'static str, proof: &'static str },
@@ -670,7 +672,7 @@ impl Watch for &Capture<'_> {
         // A replay observer may describe a branch it measured, but only
         // the native range producer can supply a deciding branch visit.
         let predicate = match predicate {
-            PredicateVisit::Branch { id, edge } => PredicateVisit::Probe { id, edge },
+            PredicateVisit::Branch { id, edge } | PredicateVisit::StorageBinding { id, edge } => PredicateVisit::Probe { id, edge },
             other => other,
         };
         self.record_check(rule, part, result, value, reason, Some(predicate));

@@ -2414,6 +2414,11 @@ pub trait DispatchConsumer {
     fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.dispatch(at, d, program, regs, cx)
     }
+    fn dispatch_what_if(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut super::allwhy::Evidence,
+        _capture: &super::allwhy::what_if::wifrange::Capture<'_>,
+    ) -> Verdict {
+        self.dispatch_observed(at, d, program, regs, cx, evidence)
+    }
     fn what_if_binding_ranges(&mut self, _at: &At, _d: &DispatchPacket, _program: u64, _regs: &Regs, _cx: &mut Ctx<'_>, capture: &super::allwhy::what_if::wifrange::Capture<'_>) {
         use super::allwhy::what_if::wifrange::{RangeRule, Watch};
         capture.unknown(RangeRule::ResourcePlan, "dispatch_binding_visitor_unavailable");

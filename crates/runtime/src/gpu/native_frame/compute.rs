@@ -3288,10 +3288,10 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     }
 
     pub(super) fn place(&self, arena: &dyn Arena, range: GuestRange, storage: bool) -> Result<Placed, Why> {
-        self.place_with(arena, range, storage, ())
+        self.place_with(arena, range, storage, (), ())
     }
 
-    fn place_with(&self, arena: &dyn Arena, range: GuestRange, storage: bool, watch: impl Watch) -> Result<Placed, Why> {
+    fn place_with(&self, arena: &dyn Arena, range: GuestRange, storage: bool, watch: impl Watch, window: impl Watch) -> Result<Placed, Why> {
         let base = range.base;
         let len = range.len;
         let validated = super::ranges::guest_range_with(base, len, watch);
@@ -3307,9 +3307,6 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     watch.under_proof("resource_size_limits_allow_placement", || {
                         let placed = arena.locate(range);
                         watch.result(R::ResourcePlace, &placed);
-                        if storage && let Ok(buf) = placed {
-                            super::ranges::probe_storage_window(buf.offset, len, self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
-                        }
                     });
                 }
             }
@@ -3337,7 +3334,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         let buf = placed.map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?;
         let (offset, vk_range, bias) = if storage {
             let max = self.gpu.max_range();
-            super::ranges::storage_window_with(buf.offset, len, self.gpu.storage_align().max(4), max, watch)
+            super::ranges::storage_window_with(buf.offset, len, self.gpu.storage_align().max(4), max, window)
                 .map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?
         } else {
             (buf.offset, len, 0)
@@ -3423,7 +3420,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         Ok((specs, addresses))
     }
 
-    fn run_observation<const ALL_WHY: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>, mut evidence: Option<&mut allwhy::Evidence>) -> Result<(), Why> {
+    fn run_observation<const ALL_WHY: bool, W: Watch>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>, mut evidence: Option<&mut allwhy::Evidence>, watch: W) -> Result<(), Why> {
         // (`DS_HEAP_PROBE`: names the program of the command whose writes follow; one relaxed flag read when off.)
         crate::heapprobe::set_program(program);
         // The recorder's write epoch before this command declares anything (`resolve::Stamp`).
@@ -3777,6 +3774,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         }
 
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
+        let mut storage_windows = Vec::new();
         // What the store proof is asked about (`overwrite.rs`): the cells a stored-only storage image owes the arena no bytes of.
         let ovw = overwrite::Launch { user: &user, groups, local, whole_groups };
         // The image resources whose view is the sRGB twin of the format (`ImageUses::srgb_view`, a force-degamma S# reads them alone): the
@@ -3929,7 +3927,23 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         }
                         Err(name) => return Err(Why::at(name, base)),
                     };
-                    let placed = self.place(cx.io.arena, GuestRange { base, len }, !addressed)?;
+                    let range = GuestRange { base, len };
+                    let window = (W::ENABLED && !addressed).then(|| super::ranges::StorageWindowVisits::new(watch));
+                    let placed = if let Some(window) = window.as_ref() {
+                        self.place_with(cx.io.arena, range, true, (), window)
+                    } else {
+                        self.place(cx.io.arena, range, !addressed)
+                    };
+                    let placed = match placed {
+                        Ok(placed) => placed,
+                        Err(why) => {
+                            if let Some(window) = window {
+                                watch.resource(i);
+                                window.binding_decision();
+                            }
+                            return Err(why);
+                        }
+                    };
                     if res.written && placed.range.len > 0 && crate::heapprobe::on() {
                         // (`DS_HEAP_PROBE`, research: the descriptor this written range came from, with where its words came from.)
                         crate::heapprobe::note_desc(probe_desc(&guest, &res.dwords, i as u32, slot.binding, &user, code_base, placed.range, &w));
@@ -4067,6 +4081,10 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         block[info + 1] = stride;
                         block[info + 2] = count;
                         block[info + 3] = limit;
+                    }
+                    // Keep the window until the storage binding builds its descriptor.
+                    if texel.is_none() && let Some(window) = window {
+                        storage_windows.push(window);
                     }
                     bound.push(Bound::Buffer { res: i, binding: texel_binding.unwrap_or(slot.binding), placed, stride, limit, count, back: texel_back, written: res.written, texel });
                 }
@@ -4728,18 +4746,26 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         // The fixed layout (`bindless`) has no descriptor of the program's own: the SGPR block is read by its device address (push
         // constants, below) and every other resource is a bindless element or read by address.
         let mut descs = if bindless { Vec::new() } else { vec![Desc::Uniform { binding: slots.sgpr, buffer: ring, offset: ring_at, range: block.len() as u64 * 4 }] };
+        let mut storage_windows = storage_windows.into_iter();
         for b in &bound {
             descs.push(match b {
                 // Read by address: no descriptor.
                 Bound::Buffer { .. } if addressed => continue,
                 // A texel buffer view is an element of the bindless table.
                 Bound::Buffer { texel: Some(_), .. } => continue,
-                Bound::Buffer { binding, placed, .. } => Desc::Storage {
-                    binding: *binding,
-                    buffer: placed.buf.map_or(vk::Buffer::null(), |b| b.buffer),
-                    offset: placed.offset,
-                    range: if placed.buf.is_some() { placed.vk_range } else { vk::WHOLE_SIZE },
-                },
+                Bound::Buffer { res, binding, placed, .. } => {
+                    let desc = Desc::Storage {
+                        binding: *binding,
+                        buffer: placed.buf.map_or(vk::Buffer::null(), |b| b.buffer),
+                        offset: placed.offset,
+                        range: if placed.buf.is_some() { placed.vk_range } else { vk::WHOLE_SIZE },
+                    };
+                    if W::ENABLED {
+                        watch.resource(*res);
+                        storage_windows.next().expect("visit for each storage binding in resource order").binding_decision();
+                    }
+                    desc
+                }
                 // Their indices are in the SGPR block.
                 Bound::Image { .. } | Bound::Sampler { .. } | Bound::Table { .. } if bindless => continue,
                 Bound::Table { .. } => continue,
@@ -5023,13 +5049,13 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
 }
 
 impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
-    fn dispatch_with<const ALL_WHY: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>) -> Verdict {
+    fn dispatch_with<const ALL_WHY: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>, watch: impl Watch) -> Verdict {
         if ALL_WHY {
             self.observe(at, d, program, regs, cx, evidence.as_deref_mut().expect("run-all evidence"));
         }
         let mut notes = Vec::new();
         cx.unrun.taint_begin();
-        let result = self.run_observation::<ALL_WHY>(at, d, program, regs, cx, &mut notes, evidence.as_deref_mut());
+        let result = self.run_observation::<ALL_WHY, _>(at, d, program, regs, cx, &mut notes, evidence.as_deref_mut(), watch);
         if ALL_WHY {
             let evidence = evidence.as_mut().expect("run-all evidence");
             if let Some(taint) = cx.unrun.taint() {
@@ -5085,11 +5111,18 @@ impl<C: allwhy::Census, P: PicturePolicy> DispatchConsumer for SeamCompute<C, P>
     }
 
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
-        self.dispatch_with::<false>(at, d, program, regs, cx, None)
+        self.dispatch_with::<false>(at, d, program, regs, cx, None, ())
     }
 
     fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence) -> Verdict {
-        self.dispatch_with::<true>(at, d, program, regs, cx, Some(evidence))
+        self.dispatch_with::<true>(at, d, program, regs, cx, Some(evidence), ())
+    }
+
+    fn dispatch_what_if(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence,
+        capture: &allwhy::what_if::wifrange::Capture<'_>,
+    ) -> Verdict {
+        capture.stage("compute");
+        self.dispatch_with::<true>(at, d, program, regs, cx, Some(evidence), capture)
     }
 
     fn what_if_binding_ranges(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, capture: &allwhy::what_if::wifrange::Capture<'_>) {

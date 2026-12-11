@@ -1533,6 +1533,7 @@ mod seam_consumer {
     struct GpuLog {
         blocks: Vec<Vec<u32>>,
         runs: Vec<(Vec<Desc>, Launch)>,
+        storage_range: Option<u64>,
         /// The bindless table as the fake has it: the slot of each (view, layout) or sampler, and how many slots it made
         /// (each is one descriptor write).
         slots: HashMap<(u64, i32, u32), u32>,
@@ -1572,7 +1573,7 @@ mod seam_consumer {
             256
         }
         fn max_range(&self) -> u64 {
-            1 << 28
+            self.0.lock().storage_range.unwrap_or(1 << 28)
         }
         fn lod_point(&self) -> Option<(usize, u64)> {
             self.0.lock().lod_point
@@ -1734,6 +1735,87 @@ mod seam_consumer {
         assert_eq!(*launch, Launch::Direct([4, 1, 1]));
         assert_eq!(descs[0], Desc::Uniform { binding: 0, buffer: vk::Buffer::from_raw(50), offset: 0x100, range: 52 * 4 });
         assert_eq!(descs[1], Desc::Storage { binding: 1, buffer: vk::Buffer::null(), offset: 0x2000, range: 64 });
+    }
+
+    #[test]
+    fn wifrange_compute_storage_credit_requires_the_dispatch_binding() {
+        use allwhy::what_if::wifrange::Capture;
+        use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+
+        // RDNA2 ISA 13.8.1 and Table 51: v1 = 0, then a dword load at
+        // s[0:1] + v1 + 12. The shader proves a 16-byte global span.
+        const GLOBAL: &[u32] = &[0x7e02_0280, 0xdc30_800c, 0x0100_0001, 0xbf81_0000];
+        let at = at();
+        let packet = direct_packet([1, 1, 1], INITIATOR_FORCE_START_AT_000);
+        for (words, global, len) in [(READER.as_slice(), false, 64), (GLOBAL, true, 16)] {
+            let p = hash_of(words);
+            let code = MEM + 0x800;
+            let base = BUFFER + 4;
+            let regs = regs_for(code, if global { base } else { TABLE });
+            for (stored, addressed, fits) in [(false, false, true), (true, false, true), (true, false, false), (true, true, false)] {
+                let cap = len + if fits { 4 } else { 3 };
+                let rig = || {
+                    let mut t = rig(vec![]);
+                    put(&mut t.arena.bytes, code, words);
+                    put(&mut t.arena.bytes, TABLE, &vsharp(base, len as u32));
+                    t.gpu.lock().storage_range = Some(cap);
+                    let mut slots = Slots::default();
+                    let spec = if global { ResSpec::Global } else { raw_buffer() };
+                    let res = ResSlot { address: addressed, ..slot(0, 1, spec) };
+                    let bindings = if addressed { 1 } else { 2 };
+                    slots.0.insert(p, ComputeSlots { sgpr: 0, res: vec![res], watchdog: None, bindings });
+                    t.c = SeamCompute::with_census(Arc::new(slots), Box::new(FakeGpu(t.gpu.clone())));
+                    if stored {
+                        let mut prog = program(vec![buffer(0, false)]);
+                        prog.object.addresses = addressed;
+                        t.store.0.insert(p, prog);
+                    } else {
+                        t.store.0.remove(&p);
+                    }
+                    t
+                };
+
+                let mut strict = rig();
+                let expected = strict.dispatch(&packet, p, &regs);
+                let mut t = rig();
+                let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+                let mut totals = <CollectWithWhatIf as ReplayDiagnostics>::Totals::default();
+                let mut frame = CollectWithWhatIf::start(&totals, 0);
+                t.c.what_if_binding_ranges(&at, &packet, p, &regs, &mut cx, &Capture::new(at, CollectWithWhatIf::what_if(&mut frame), 1));
+                let survey = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+                assert!(survey.contains("check=range.require_bytes "), "global={global}\n{survey}");
+                assert!(!survey.contains("check=range.storage."), "global={global}\n{survey}");
+                if !stored {
+                    assert!(!survey.contains("check=binding.resource.placement "), "global={global}\n{survey}");
+                }
+
+                let mut frame = CollectWithWhatIf::start(&totals, 1);
+                let capture = Capture::new(at, CollectWithWhatIf::what_if(&mut frame), 1);
+                let result = t.c.dispatch_what_if(&at, &packet, p, &regs, &mut cx, &mut allwhy::Evidence::default(), &capture);
+                let actual = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+                assert_eq!(result, expected);
+                assert_eq!(*t.gpu.lock(), *strict.gpu.lock());
+                assert_eq!(t.rec.log, strict.rec.log);
+                if stored && !addressed {
+                    let edge = if fits { "pass" } else { "fail" };
+                    let decision = format!("predicate=storage_range_fits_device_limit branch={edge} binding=storage_buffer");
+                    assert!(actual.lines().any(|line| line.starts_with("check=range.storage.limit ") && line.contains(&decision)), "global={global}\n{actual}");
+                } else {
+                    assert!(!actual.contains("check=range.storage."), "global={global}\n{actual}");
+                }
+                let gpu = t.gpu.lock();
+                if stored && (fits || addressed) {
+                    assert_eq!(result, Verdict::Done, "global={global}");
+                    if addressed {
+                        assert_eq!(gpu.runs[0].0.len(), 1);
+                    } else {
+                        assert_eq!(gpu.runs[0].0[1], Desc::Storage { binding: 1, buffer: vk::Buffer::null(), offset: 0x2000, range: len + 4 });
+                    }
+                } else {
+                    assert!(gpu.runs.is_empty(), "global={global}");
+                }
+            }
+        }
     }
 
     #[test]

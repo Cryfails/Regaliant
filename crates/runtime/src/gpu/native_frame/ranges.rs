@@ -26,6 +26,49 @@ impl NativeRangeVisit {
     }
 }
 
+/// The numeric checks reached while preparing one storage descriptor. A
+/// binder publishes them when it takes the window or refuses on its error.
+pub(super) struct StorageWindowVisits<W> {
+    watch: W,
+    visits: RefCell<[Option<NativeRangeVisit>; 5]>,
+}
+
+impl<W: Watch> StorageWindowVisits<W> {
+    pub(super) fn new(watch: W) -> Self {
+        Self { watch, visits: RefCell::new([const { None }; 5]) }
+    }
+
+    pub(super) fn binding_decision(self) {
+        if W::ENABLED {
+            for mut visit in self.visits.into_inner().into_iter().flatten() {
+                let PredicateVisit::Branch { id, edge } = visit.predicate else { unreachable!() };
+                visit.predicate = PredicateVisit::StorageBinding { id, edge };
+                self.watch.range_predicate(visit);
+            }
+        }
+    }
+}
+
+impl<W: Watch> Watch for &StorageWindowVisits<W> {
+    const ENABLED: bool = W::ENABLED;
+
+    fn record(self, _: R, _: u8, _: RangeOutcome, _: Option<u64>, _: Option<&'static str>) {
+        unreachable!("storage windows emit only native predicate visits");
+    }
+
+    fn range_predicate(self, visit: NativeRangeVisit) {
+        let index = match visit.rule {
+            R::StorageSum => 0,
+            R::StorageBias => 1,
+            R::StoragePositive => 2,
+            R::StorageLimit => 3,
+            R::StorageEnd => 4,
+            _ => unreachable!("unrelated predicate in a storage window"),
+        };
+        self.visits.borrow_mut()[index] = Some(visit);
+    }
+}
+
 #[inline(always)]
 fn branch(watch: impl Watch, rule: R, id: &'static str, pass: bool, outcome: RangeOutcome, value: Option<u64>) -> bool {
     if watch.enabled() {
@@ -877,11 +920,11 @@ pub(super) fn require_bytes_with(size: Option<u64>, kind: ResKind, watch: impl W
     result
 }
 
-const STORAGE_SUM: &str = "storage_prefix_sum_fits_u64";
-const STORAGE_BIAS: &str = "storage_prefix_fits_shader_width";
-const STORAGE_POSITIVE: &str = "storage_range_is_positive";
-const STORAGE_LIMIT: &str = "storage_range_fits_device_limit";
-const STORAGE_END: &str = "storage_end_fits_u64";
+pub(super) const STORAGE_SUM: &str = "storage_prefix_sum_fits_u64";
+pub(super) const STORAGE_BIAS: &str = "storage_prefix_fits_shader_width";
+pub(super) const STORAGE_POSITIVE: &str = "storage_range_is_positive";
+pub(super) const STORAGE_LIMIT: &str = "storage_range_fits_device_limit";
+pub(super) const STORAGE_END: &str = "storage_end_fits_u64";
 
 fn storage_prefix(offset: u64, align: u64) -> (u64, u64) {
     let aligned = offset & !(align - 1);
@@ -1033,13 +1076,16 @@ pub(super) fn storage_window_with(offset: u64, len: u64, align: u64, max: u64, w
 
 /// Diagnose the window behind an earlier placement guard. The hypothetical
 /// window cannot be returned to the binding, so its checks are probes.
+#[cfg(test)]
 pub(super) fn probe_storage_window(offset: u64, len: u64, align: u64, max: u64, watch: impl Watch) {
     let _ = storage_window_with(offset, len, align, max, Probe(watch));
 }
 
 #[derive(Clone, Copy)]
+#[cfg(test)]
 struct Probe<W>(W);
 
+#[cfg(test)]
 impl<W: Watch> Watch for Probe<W> {
     const ENABLED: bool = W::ENABLED;
 

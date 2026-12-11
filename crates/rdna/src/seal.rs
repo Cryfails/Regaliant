@@ -83,15 +83,46 @@ pub struct Input {
 }
 
 fn file_matches(actual: &str, registered: &str) -> bool {
-    let Some(prefix_len) = actual.len().checked_sub(registered.len()) else {
+    if let Some(prefix_len) = actual.len().checked_sub(registered.len()) {
+        let (prefix, suffix) = actual.as_bytes().split_at(prefix_len);
+        if (prefix.is_empty() || matches!(prefix.last(), Some(b'/' | b'\\')))
+            && suffix.iter().zip(registered.bytes())
+                .all(|(&actual, expected)| actual == expected || (actual == b'\\' && expected == b'/'))
+        {
+            return true;
+        }
+    }
+    if !actual.split(['/', '\\']).any(|part| part == "..") {
         return false;
-    };
-    let (prefix, suffix) = actual.as_bytes().split_at(prefix_len);
-    (prefix.is_empty() || matches!(prefix.last(), Some(b'/' | b'\\')))
-        && suffix
-            .iter()
-            .zip(registered.bytes())
-            .all(|(&actual, expected)| actual == expected || (actual == b'\\' && expected == b'/'))
+    }
+
+    // Rust preserves lexical #[path] components in file!(). The host
+    // registry normalizes them. Compare whole components after resolving them.
+    let mut parts = Vec::new();
+    for part in actual.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return false;
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    let mut actual = parts.into_iter().rev();
+    registered.rsplit('/').all(|expected| actual.next() == Some(expected))
+}
+
+#[cfg(test)]
+#[test]
+fn seal_paths_normalize_the_native_store_module_alias() {
+    const DIRECT: &str = "crates/runtime/src/gpu/direct/store/compute.rs";
+    assert!(file_matches(r"crates\runtime\src\gpu\native_pass\..\direct\store\compute.rs", DIRECT));
+    assert!(file_matches("/remapped/crates/runtime/src/gpu/native_pass/../direct/store/compute.rs", DIRECT));
+    assert!(!file_matches("crates/runtime/src/gpu/native_pass/../other/store/compute.rs", DIRECT));
+    assert!(!file_matches("different/../direct/store/compute.rs", DIRECT));
+    assert!(!file_matches("altcrates/runtime/src/gpu/direct/store/compute.rs", DIRECT));
 }
 
 #[derive(Clone, Copy, Debug)]

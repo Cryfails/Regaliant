@@ -974,6 +974,79 @@ fn cs_a_program_the_vgpr_pass_could_not_size_is_refused_by_the_passs_name_and_a_
 }
 
 #[test]
+fn vgpr_replay_seals_only_the_selected_record_when_dispatch_checks_its_allocation() {
+    use ash::vk::{self, Handle};
+    use crate::seal_audit::translation_replay::{Capture, StoreVgprInputs};
+    use rdna::seal::{Outcome, WitnessBatch};
+
+    use super::issue::allwhy::what_if::{Off, Policy};
+    type OffInputs = <Off as Policy>::StoreVgprs;
+    assert_eq!(std::mem::size_of::<OffInputs>(), 0);
+    let mut records = StoreVgprInputs::default();
+    let offer = crate::gpu::offer_modes::Modes::NONE.digest_bits();
+    let mut capture = Capture::default();
+    let mut batch = WitnessBatch::default();
+    let mut r = regs();
+    let pass_words = [0x7e02_0300, ENDPGM]; // V_MOV_B32 v1, v0.
+    let fail_words = [0x7e03_fe80, 0xc808_0001, ENDPGM]; // Reserved VOP1 precedes VINTRP.
+    let mut pass = program(vec![]);
+    pass.object.shader = vk::ShaderEXT::from_raw(1);
+    pass.vgprs = rdna::vgprs::vgpr_extent_bounded_words(&pass_words).map_err(|r| r.name);
+    let mut fail = pass.clone();
+    fail.object.shader = vk::ShaderEXT::from_raw(2);
+    fail.vgprs = rdna::vgprs::vgpr_extent_bounded_words(&fail_words).map_err(|r| r.name);
+    assert_eq!(pass.vgprs.unwrap().fixed, 2);
+    assert_eq!(fail.vgprs, Err("vgpr_unknown_opcode"));
+    let pass_id = 0x8111_2233_4455_6677;
+    let fail_id = 0x8222_3344_5566_7788;
+    records.insert(pass_id, pass.object.shader, &pass_words);
+    records.insert(fail_id, fail.object.shader, &fail_words);
+
+    // An earlier RSRC1 float-mode refusal must not start the sizing evaluation.
+    r.set(Space::Sh, REG_RSRC1, RSRC1_BASELINE ^ (1 << 12));
+    let blocked = At { seq: 1, ..at() };
+    assert!(registers_refusal(&r, &fail, false).is_some());
+    assert_eq!(
+        registers_refusal_what_if(&r, &fail, false, blocked, || offer, &records, &mut capture, &mut batch),
+        registers_refusal(&r, &fail, false),
+    );
+    assert_eq!(batch.events().count(), 0);
+    r.set(Space::Sh, REG_RSRC1, RSRC1_BASELINE);
+
+    for (seq, selected, id, outcome, expected) in [
+        (2, &pass, pass_id, Outcome::Pass, None),
+        (3, &fail, fail_id, Outcome::Fail, Some(("vgpr_unknown_opcode", 0xB848))),
+    ] {
+        let command = At { seq, ..at() };
+        assert_eq!(registers_refusal(&r, selected, false), expected);
+        assert_eq!(
+            registers_refusal_what_if(&r, selected, false, command, || offer, &records, &mut capture, &mut batch),
+            expected,
+        );
+        assert!(batch.events().any(|(witness, _, input)| {
+            input.occurrence.command == command.cmd() && input.occurrence.generation == id
+                && input.device_offer == offer && input.row.check == "site.0f7ce1a1b1b7.1"
+                && witness.outcome() == outcome && witness.consumption() == "vgpr.sizing.consume"
+        }));
+    }
+    assert!(batch.events().all(|(witness, _, _)| witness.branch() != "vgpr.interp_opcode.pass"));
+    let committed = batch.events().count();
+    let unrecorded = program(vec![]);
+    for selected in [&pass, &unrecorded] {
+        assert_eq!(
+            registers_refusal_what_if(&r, selected, false, at(), || offer, &records, &mut capture, &mut batch),
+            registers_refusal(&r, selected, false),
+        );
+    }
+    assert_eq!(batch.events().count(), committed);
+    let mut report = String::new();
+    capture.report(&batch, &mut report);
+    assert!(report.contains("vgpr.unknown_opcode.pass outcome=Pass"), "{report}");
+    assert!(report.contains("vgpr.unknown_opcode.fail outcome=Fail"), "{report}");
+    assert!(report.contains("rejected=0"), "{report}");
+}
+
+#[test]
 fn cs_a_relative_program_runs_only_under_the_allocation_it_was_translated_for() {
     // Row sh 229: the translation of an M0-relative access range checks the index against the allocation of the program's own header
     // (`Spec::vgprs`), so the VGPRS in force must be that one; a program without such an access does not read its allocation, so any

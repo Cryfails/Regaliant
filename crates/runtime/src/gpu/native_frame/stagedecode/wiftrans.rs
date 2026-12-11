@@ -1987,7 +1987,6 @@ impl Visit<'_, '_> {
                 );
             }
             if self.instance_table {
-                wiftrans_rdna::vgprs(self.scope, self.at, stage.part, &code.words, &code.insts);
             }
             wiftrans_rdna::position_layout(
                 self.scope, self.at, stage.part, &code.insts, out_control, &stages.device.vs_out,

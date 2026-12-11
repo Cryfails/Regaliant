@@ -653,25 +653,9 @@ pub struct FetchedBits {
 /// load, an atomic) may let any bit of it reach any returned register. `image_get_resinfo` and `image_get_lod` return the shape,
 /// not the contents, and stores return nothing.
 ///
-/// Cost: one more analysis run of the program, made when a draw asks (never per frame).
+/// Test-side analysis retained for the ISA fixtures and coverage scan.
 pub fn fetched_bits(code: &[Inst], user_sgprs: u16, user_base: u16, inst_res: &HashMap<u32, (usize, Option<usize>)>, res: usize) -> Result<FetchedBits, &'static str> {
-    fetched_bits_with(code, user_sgprs, user_base, inst_res, res, &mut SilentAnalysis)
-}
-
-pub fn fetched_bits_sealed(
-    code: &[Inst], user_sgprs: u16, user_base: u16,
-    inst_res: &HashMap<u32, (usize, Option<usize>)>, res: usize,
-    batch: &mut WitnessBatch, provide: impl FnMut(u64, &'static str) -> Option<Input>,
-) -> Result<FetchedBits, &'static str> {
-    fetched_bits_with(code, user_sgprs, user_base, inst_res, res, &mut SealedAnalysis { batch, provide })
-}
-
-fn fetched_bits_with(
-    code: &[Inst], user_sgprs: u16, user_base: u16,
-    inst_res: &HashMap<u32, (usize, Option<usize>)>, res: usize,
-    recorder: &mut impl RecordAnalysis,
-) -> Result<FetchedBits, &'static str> {
-    fetched_flow_with(code, &mut Observer::<false, _>(|_| {}), recorder)?;
+    fetched_flow(code, &mut Observer::<false, _>(|_| {}))?;
     let mut req = lanes::TaintReq::default();
     let mut out = FetchedBits::default();
     for ins in code.iter().filter(|i| i.enc == Enc::Mimg && inst_res.get(&i.pc).is_some_and(|r| r.0 == res)) {
@@ -702,17 +686,11 @@ fn fetched_bits_with(
 pub(crate) fn fetched_flow<const REPLAY: bool>(
     code: &[Inst], observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
 ) -> Result<(), &'static str> {
-    fetched_flow_with(code, observer, &mut SilentAnalysis)
-}
-
-fn fetched_flow_with<const REPLAY: bool>(
-    code: &[Inst], observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
-    recorder: &mut impl RecordAnalysis,
-) -> Result<(), &'static str> {
     let pcs: HashSet<u32> = code.iter().map(|i| i.pc).collect();
     for ins in code {
-        let supported = analysis_decision(recorder, u64::from(ins.pc), FETCH_FLOW.id, (ins, &pcs),
-            fetch_supported::<Off>, fetch_supported::<On>);
+        let name = ins.base_name().unwrap_or("");
+        let supported = !matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_rfe_b64" | "s_call_b64")
+            && ins.branch_target().is_none_or(|target| pcs.contains(&target));
         if REPLAY {
             observer.check(FETCH_FLOW, u64::from(ins.pc), supported);
         }
@@ -766,20 +744,6 @@ fn analysis_decision<H: RecordAnalysis, A, R>(
         return adopt_analysis(&mut evaluation, result);
     }
     off(&mut Evaluation::off(), operands)
-}
-
-#[inline(always)]
-fn fetch_supported<P: EvaluationPolicy>(
-    evaluation: &mut Evaluation<'_, P>, (ins, pcs): (&Inst, &HashSet<u32>),
-) -> bool {
-    let name = ins.base_name().unwrap_or("");
-    if !matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_rfe_b64" | "s_call_b64")
-        && ins.branch_target().is_none_or(|target| pcs.contains(&target))
-    {
-        crate::decide!(P, evaluation, "analysis.fetch_flow.pass", true)
-    } else {
-        crate::decide!(P, evaluation, "analysis.fetch_flow.fail", false)
-    }
 }
 
 #[inline(always)]

@@ -103,7 +103,6 @@ struct Program {
     words: Box<[u32]>,
     decoder: Arc<[Visit]>,
     analysis: HashMap<(u16, u16, Seeds), Arc<Plan>>,
-    vgprs: Option<Result<rdna::vgprs::Extent, rdna::vgprs::VgprRefusal>>,
     pops_instructions: [Option<Arc<[Visit]>>; 3],
     pops: Vec<(Spec, Arc<[Visit]>, Option<u32>)>,
     subgroup_waves: Vec<(ComputeMemoryInputs, Option<SubgroupOffer>, Arc<[Arc<str>]>)>,
@@ -153,7 +152,6 @@ impl Programs {
             words: words.into(),
             decoder: rows.into(),
             analysis: HashMap::new(),
-            vgprs: None,
             pops_instructions: [None, None, None],
             pops: Vec::new(),
             emission: Vec::new(),
@@ -285,34 +283,8 @@ pub(crate) fn analysis(
         let source = scope.translation_seal.operands(at.cmd(), part, 0, "captured native resource analysis");
         let plan = rdna::analysis::analyze_native_sealed(code, user_sgprs, user_base, &seeds,
             &mut scope.sealed, |operand, check| source.check(check, operand));
-        if let Some(resource) = plan.resources.iter().position(|r| matches!(r.kind, rdna::analysis::ResKind::Image | rdna::analysis::ResKind::ImageTable)) {
-            // The flow rule depends on the program and instruction boundaries alone.
-            // A single real image consumer needs the same flow proof as its siblings.
-            let fetched = rdna::analysis::fetched_bits_sealed(
-                code, user_sgprs, user_base, &plan.inst_res, resource, &mut scope.sealed,
-                |operand, check| source.check(check, operand),
-            );
-            let detail = match fetched {
-                Ok(bits) => format!("fetched_image_bits resource={resource} used={:x?} sampled={} gathered={}",
-                    bits.bits, bits.sampled, bits.gathered),
-                Err(reason) => format!("fetched_image_bits resource={resource} refused={reason}"),
-            };
-            scope.shader_checks.detail(at, part, &[detail.into()]);
-        }
         Arc::new(plan)
     }))
-}
-
-pub(crate) fn vgprs(scope: &mut Scope, at: At, part: u8, words: &[u32], insts: &[rdna::Inst]) {
-    let program = scope.rdna_programs.program(words);
-    let extent = program.vgprs.get_or_insert_with(|| {
-        let source = scope.translation_seal.operands(at.cmd(), part, 0, "captured bounded VGPR operands");
-        rdna::vgprs::vgpr_extent_sealed(insts, true, &mut scope.sealed,
-            |pc, check| source.check(check, u64::from(pc)))
-    });
-    if let Err(refused) = extent {
-        scope.shader_checks.detail(at, part, &[format!("{} at {:#x}", refused.name, refused.pc).into()]);
-    }
 }
 
 pub(crate) fn pops_instructions(
@@ -1115,8 +1087,6 @@ mod tests {
             line.contains("outcome=PASSES-FOR-ALL native_predicate=true")
                 && line.contains("USER_SGPR_and_USER_SGPR_MSB_cover_0..63")
         }), "{report}");
-        assert!(report.contains("seal_translation_check=site.aeac9a67430f.1 branch=analysis.fetch_flow.pass"), "{report}");
-        assert!(report.contains("fetched_image_bits resource=0 used="), "{report}");
         assert!(report.contains("visited_unregistered=0"), "{report}");
     }
 
@@ -1125,10 +1095,7 @@ mod tests {
         use crate::gpu::native_frame::stagedecode::{DeviceFacts, common_spec_of};
 
         let at = At { queue: 0, submit: 1, seq: 2, packet: 0x1000 };
-        let words = [0xc800_0000 | 2 << 18 | 1, 0xbf81_0000];
-        let code = rdna::decode_native_program(&words).unwrap();
         let mut scope = Scope::default();
-        vgprs(&mut scope, at, 1, &words, &code);
 
         let words = [0xbf8d_0001, 0xbf81_0000]; // S_SETHALT is unlowered.
         let code = rdna::decode_native_program(&words).unwrap();
@@ -1143,7 +1110,6 @@ mod tests {
         scope.canonical(&Frame::new(0));
         let mut text = String::new();
         scope.report(0, &mut text, &mut Summary::default());
-        assert!(text.contains("seal_translation_check=site.79b8bda6975c.1 branch=vgpr.interp_opcode.pass outcome=Pass occurrences=1"), "{text}");
         assert!(text.contains("seal_translation_check=site.bed5f3f65497.1 branch=alu.unsupported.fail outcome=Fail occurrences=1"), "{text}");
         assert!(text.contains("test_stage_unproved"), "{text}");
         assert!(text.contains("visited_unregistered=0"), "{text}");

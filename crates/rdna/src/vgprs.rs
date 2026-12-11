@@ -91,10 +91,9 @@ fn relative_name(name: &str) -> bool {
 // replay collector also walks later instructions after a refused extent.
 trait Observe {
     const CONTINUE_SPANS: bool = false;
-    const SEALED: bool = false;
-
-    fn evaluation(&mut self, _site: &'static Site) -> Option<Evaluation<'_, On>> {
-        None
+    #[inline(always)]
+    fn decide<A, R>(&mut self, operand: A, off: NativeCheck<Off, A, R>, _on: NativeCheck<On, A, R>) -> R {
+        off(&mut Evaluation::off(), operand)
     }
     fn check(&mut self, _site: &'static Site, _pass: bool) {}
     fn opcode(&mut self, _site: &'static Site, _check: NativePredicate) {}
@@ -132,7 +131,7 @@ impl<V: FnMut(&'static Site, Verdict)> Observe for Replay<V> {
     }
 }
 
-use crate::seal::{Evaluation, EvaluationPolicy, Input, Off, On, WitnessBatch};
+use crate::seal::{Evaluation, EvaluationPolicy, Off, On};
 use crate::translate::what_if::{NativePredicate, Site, Verdict, Visit, wave_checks};
 
 const fn check(id: &'static str, refusal: &'static str, source: &'static str) -> Site {
@@ -180,43 +179,16 @@ const MEMORY_DWORDS: &Site = &check("site.5e0dc25434ee.2", "vgpr_mem_op_unlisted
 const MEMORY_WIDTH: &Site = &check("site.90abde098a42.2", "vgpr_mem_op_unlisted", "AMD RDNA2 ISA §§12.14–12.15 and 13.8, VMEM data widths");
 const IMAGE_OPCODE: &Site = &check("site.a9abe47d929b.1", "vgpr_mimg_op_unlisted", "AMD RDNA2 ISA §§12.16, 13.7.1, MIMG opcodes");
 
-struct SealedSizing<'a, F> {
-    pc: u32,
-    batch: &'a mut WitnessBatch,
-    provide: F,
-}
+struct SealedSizing<'a, 'batch>(&'a mut Evaluation<'batch, On>);
 
-impl<F: FnMut(u32, &'static str) -> Option<Input>> Observe for SealedSizing<'_, F> {
-    const SEALED: bool = true;
-
-    fn evaluation(&mut self, site: &'static Site) -> Option<Evaluation<'_, On>> {
-        let input = (self.provide)(self.pc, site.id)?;
-        assert_eq!(input.row.check, site.id, "VGPR input selected for a different check");
-        Some(Evaluation::begin(self.batch, || input))
+impl Observe for SealedSizing<'_, '_> {
+    #[inline(always)]
+    fn decide<A, R>(&mut self, operand: A, _off: NativeCheck<Off, A, R>, on: NativeCheck<On, A, R>) -> R {
+        on(self.0, operand)
     }
 }
 
 type NativeCheck<P, A, R> = fn(&mut Evaluation<'_, P>, A) -> R;
-
-#[inline(always)]
-fn adopt_sizing<P: EvaluationPolicy, R>(evaluation: &mut Evaluation<'_, P>, admitted: R) -> R {
-    crate::consume_decision!(P, evaluation, "vgpr.sizing.consume", admitted)
-}
-
-#[inline(always)]
-fn sizing_guard<V: Observe, A, R>(
-    visit: &mut V,
-    site: &'static Site,
-    operand: A,
-    off: NativeCheck<Off, A, R>,
-    on: NativeCheck<On, A, R>,
-) -> R {
-    if V::SEALED && let Some(mut evaluation) = visit.evaluation(site) {
-        let admitted = on(&mut evaluation, operand);
-        return adopt_sizing(&mut evaluation, admitted);
-    }
-    off(&mut Evaluation::off(), operand)
-}
 
 #[inline(always)]
 fn require<V: Observe, A>(
@@ -226,7 +198,7 @@ fn require<V: Observe, A>(
     off: NativeCheck<Off, A, bool>,
     on: NativeCheck<On, A, bool>,
 ) -> Result<(), &'static str> {
-    let admitted = sizing_guard(visit, site, operand, off, on);
+    let admitted = visit.decide(operand, off, on);
     visit.check(site, admitted);
     admitted.then_some(()).ok_or(site.refusal)
 }
@@ -239,7 +211,7 @@ fn require_opcode<V: Observe, A>(
     off: NativeCheck<Off, A, bool>,
     on: NativeCheck<On, A, bool>,
 ) -> Result<(), &'static str> {
-    let admitted = sizing_guard(visit, site, operand, off, on);
+    let admitted = visit.decide(operand, off, on);
     visit.opcode(site, NativePredicate::evaluated(admitted));
     admitted.then_some(()).ok_or(site.refusal)
 }
@@ -258,7 +230,7 @@ fn relative_sig_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>
     if !relative_name(name) {
         crate::decide!(P, evaluation, "vgpr.relative_sig.pass", true)
     } else {
-        crate::decide!(P, evaluation, "vgpr.relative_sig.fail", false)
+        false
     }
 }
 
@@ -294,7 +266,7 @@ fn relative_extent_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_,
     if allow_relative {
         crate::decide!(P, evaluation, "vgpr.relative_extent.pass", true)
     } else {
-        crate::decide!(P, evaluation, "vgpr.relative_extent.fail", false)
+        false
     }
 }
 
@@ -559,7 +531,7 @@ impl<V: Observe> Acc<V> {
         if width == 0 {
             return Ok(());
         }
-        let pass = sizing_guard(&mut self.visit, VGPR_SPAN, (first, width),
+        let pass = self.visit.decide((first, width),
             vgpr_span_decision::<Off>, vgpr_span_decision::<On>);
         self.visit.check(VGPR_SPAN, pass);
         if !pass {
@@ -575,7 +547,7 @@ impl<V: Observe> Acc<V> {
 
 /// The highest VGPR index the program names plus one (0 when it names none), or the refusal.
 pub fn vgpr_extent(code: &[Inst]) -> Result<u32, VgprRefusal> {
-    Ok(extent_with(code, false, Silent, |_, _| {})?.fixed)
+    Ok(extent_with(code, false, Silent)?.fixed)
 }
 
 /// What `vgpr_extent_bounded` found: the highest VGPR the instructions name explicitly plus one, and whether the program has an
@@ -593,28 +565,21 @@ pub struct Extent {
 /// "VGPR Indexing" table: `VGPR[D+M0]`, `VGPR[S0+M0]`) are named as for any VOP1 and `relative` is set. The caller bounds the
 /// relative reach by the allocation (it cannot be bounded by the instructions).
 pub fn vgpr_extent_bounded(code: &[Inst]) -> Result<Extent, VgprRefusal> {
-    extent_with(code, true, Silent, |_, _| {})
+    extent_with(code, true, Silent)
 }
 
-/// Run native sizing with the same refusal order and operand bounds as the cold path.
-/// The provider selects an instruction and catalogue row before its guard runs.
-pub fn vgpr_extent_sealed(
-    code: &[Inst],
-    allow_relative: bool,
-    batch: &mut WitnessBatch,
-    provide: impl FnMut(u32, &'static str) -> Option<Input>,
+/// Stage decisions from the store's bounded sizing pass. The dispatch gate
+/// consumes the result, including the first refusal, after its prior checks.
+pub fn vgpr_extent_bounded_sealed_words(
+    words: &[u32], evaluation: &mut Evaluation<'_, On>,
 ) -> Result<Extent, VgprRefusal> {
-    let record = SealedSizing { pc: 0, batch, provide };
-    extent_with(code, allow_relative, record, |record, inst| { record.pc = inst.pc; })
+    extent_with(&decode_sizing(words)?, true, SealedSizing(evaluation))
 }
 
 #[inline]
-fn extent_with<V: Observe>(
-    code: &[Inst], allow_relative: bool, visit: V, mut enter: impl FnMut(&mut V, &Inst),
-) -> Result<Extent, VgprRefusal> {
+fn extent_with<V: Observe>(code: &[Inst], allow_relative: bool, visit: V) -> Result<Extent, VgprRefusal> {
     let mut acc = Acc { visit, extent: 0, allow_relative, relative: false, named: [0; 4] };
     for i in code {
-        enter(&mut acc.visit, i);
         inst_extent(i, &mut acc).map_err(|name| VgprRefusal { name, pc: i.pc })?;
     }
     Ok(Extent { fixed: acc.extent, relative: acc.relative })
@@ -635,14 +600,16 @@ pub fn names_vgpr(code: &[Inst], reg: u32) -> Result<bool, VgprRefusal> {
 
 /// `vgpr_extent_bounded` of program words (decoded with the crate's decoder).
 pub fn vgpr_extent_bounded_words(words: &[u32]) -> Result<Extent, VgprRefusal> {
-    let code = crate::decode_program(words).map_err(|_| VgprRefusal { name: "vgpr_decode_failed", pc: 0 })?;
-    vgpr_extent_bounded(&code)
+    vgpr_extent_bounded(&decode_sizing(words)?)
 }
 
 /// `vgpr_extent` of program words (decoded with the crate's decoder).
 pub fn vgpr_extent_words(words: &[u32]) -> Result<u32, VgprRefusal> {
-    let code = crate::decode_program(words).map_err(|_| VgprRefusal { name: "vgpr_decode_failed", pc: 0 })?;
-    vgpr_extent(&code)
+    vgpr_extent(&decode_sizing(words)?)
+}
+
+fn decode_sizing(words: &[u32]) -> Result<Vec<Inst>, VgprRefusal> {
+    crate::decode_program(words).map_err(|_| VgprRefusal { name: "vgpr_decode_failed", pc: 0 })
 }
 
 fn inst_extent(i: &Inst, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
@@ -838,14 +805,6 @@ pub(crate) fn valu_source_widths(i: &Inst) -> Option<[u16; 3]> {
     source_widths(i, &mut Silent)
 }
 
-pub fn vgpr_source_widths_sealed(
-    inst: &Inst,
-    batch: &mut WitnessBatch,
-    provide: impl FnMut(u32, &'static str) -> Option<Input>,
-) -> Option<[u16; 3]> {
-    source_widths(inst, &mut SealedSizing { pc: inst.pc, batch, provide })
-}
-
 fn source_widths(i: &Inst, visit: &mut impl Observe) -> Option<[u16; 3]> {
     Some(valu_sig(i, i.base_name()?, visit).ok()?.src.map(|src| match src {
         Src::Unused => 0,
@@ -998,7 +957,7 @@ fn ds(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static 
     let w = width.unwrap();
     let rtn = toks.contains(&"rtn");
     acc.name(addr, 1)?;
-    let form = sizing_guard(&mut acc.visit, DS_FORM, toks[0], ds_form_decision::<Off>, ds_form_decision::<On>);
+    let form = acc.visit.decide(toks[0], ds_form_decision::<Off>, ds_form_decision::<On>);
     acc.visit.opcode(DS_FORM, NativePredicate::evaluated(form.is_ok()));
     match form? {
         // DS_READ_*: RETURN_DATA is W dwords; DS_READ2_*: two values (RETURN_DATA[0], [1]).
@@ -1073,7 +1032,7 @@ enum Kind {
 /// names are refused.
 fn mem_width(name: &str, visit: &mut impl Observe) -> Result<(Kind, u32), &'static str> {
     let toks: Vec<&str> = name.split('_').collect();
-    let kind = sizing_guard(visit, MEMORY_KIND, toks.as_slice(), memory_kind_decision::<Off>, memory_kind_decision::<On>);
+    let kind = visit.decide(toks.as_slice(), memory_kind_decision::<Off>, memory_kind_decision::<On>);
     visit.opcode(MEMORY_KIND, NativePredicate::evaluated(kind.is_ok()));
     let kind = kind?;
     let w = memory_width(visit, kind, &toks)?;
@@ -1155,18 +1114,18 @@ fn memory_width_decision<'a, P: EvaluationPolicy>(
 fn memory_width(
     visit: &mut impl Observe, kind: Kind, toks: &[&str],
 ) -> Result<u32, &'static str> {
-    let route = sizing_guard(visit, MEMORY_WIDTH, (kind, toks), memory_width_decision::<Off>, memory_width_decision::<On>);
+    let route = visit.decide((kind, toks), memory_width_decision::<Off>, memory_width_decision::<On>);
     let result = match route {
         Ok(WidthRoute::Atomic(count)) => count,
         Ok(WidthRoute::Formatted { last, d16 }) => {
-            let count = sizing_guard(visit, MEMORY_FORMAT, last, memory_format_decision::<Off>, memory_format_decision::<On>);
+            let count = visit.decide(last, memory_format_decision::<Off>, memory_format_decision::<On>);
             visit.opcode(MEMORY_FORMAT, NativePredicate::evaluated(count.is_ok()));
             let count = count?;
             if d16 { count.div_ceil(2) } else { count }
         }
         Ok(WidthRoute::Narrow) => 1,
         Ok(WidthRoute::Dwords(token)) => {
-            let count = sizing_guard(visit, MEMORY_DWORDS, token, memory_dwords_decision::<Off>, memory_dwords_decision::<On>);
+            let count = visit.decide(token, memory_dwords_decision::<Off>, memory_dwords_decision::<On>);
             visit.opcode(MEMORY_DWORDS, NativePredicate::evaluated(count.is_ok()));
             count?
         }
@@ -1302,7 +1261,7 @@ fn mimg(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'stati
         for m in mods.split('_').filter(|m| !m.is_empty()) {
             require(&mut acc.visit, IMAGE_CD, m, image_cd_decision::<Off>, image_cd_decision::<On>)?;
             require(&mut acc.visit, IMAGE_G16, m, image_g16_decision::<Off>, image_g16_decision::<On>)?;
-            let modifier = sizing_guard(&mut acc.visit, IMAGE_MODIFIER, m, image_modifier_decision::<Off>, image_modifier_decision::<On>);
+            let modifier = acc.visit.decide(m, image_modifier_decision::<Off>, image_modifier_decision::<On>);
             acc.visit.opcode(IMAGE_MODIFIER, NativePredicate::evaluated(modifier.is_ok()));
             match modifier? {
                 ImageModifier::ExtraWord => extra += 1,

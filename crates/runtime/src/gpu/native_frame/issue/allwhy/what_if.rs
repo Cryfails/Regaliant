@@ -35,7 +35,11 @@ pub(crate) trait Policy: sealed::Sealed + EvaluationPolicy {
     const ENABLED: bool;
     type Frame: Default;
     type Totals: Default;
+    type StoreVgprs: Default;
     type Images<I: ImageDiagnostics>: ImageDiagnostics;
+
+    fn store_vgpr_input(state: &mut Self::StoreVgprs, id: u64, shader: ash::vk::ShaderEXT, words: &[u32]);
+    fn store_vgpr_inputs(state: &Self::StoreVgprs) -> &crate::seal_audit::translation_replay::StoreVgprInputs;
 
     fn seal_batch(state: &mut Self::Frame) -> &mut Self::Batch;
     fn collecting(state: &mut Self::Frame) -> &mut Scope;
@@ -47,7 +51,14 @@ impl Policy for Off {
     const ENABLED: bool = false;
     type Frame = ();
     type Totals = ();
+    type StoreVgprs = ();
     type Images<I: ImageDiagnostics> = I;
+
+    #[inline(always)]
+    fn store_vgpr_input(_: &mut (), _: u64, _: ash::vk::ShaderEXT, _: &[u32]) {}
+    fn store_vgpr_inputs(_: &()) -> &crate::seal_audit::translation_replay::StoreVgprInputs {
+        unreachable!("WhatIf is disabled")
+    }
 
     #[inline(always)]
     fn seal_batch(state: &mut ()) -> &mut () { state }
@@ -62,7 +73,13 @@ impl Policy for On {
     const ENABLED: bool = true;
     type Frame = Scope;
     type Totals = Summary;
+    type StoreVgprs = crate::seal_audit::translation_replay::StoreVgprInputs;
     type Images<I: ImageDiagnostics> = WithImageWhatIf<I>;
+
+    fn store_vgpr_input(state: &mut Self::StoreVgprs, id: u64, shader: ash::vk::ShaderEXT, words: &[u32]) {
+        state.insert(id, shader, words);
+    }
+    fn store_vgpr_inputs(state: &Self::StoreVgprs) -> &Self::StoreVgprs { state }
 
     fn seal_batch(state: &mut Scope) -> &mut rdna::seal::WitnessBatch { &mut state.sealed }
     fn collecting(state: &mut Scope) -> &mut Scope { state }

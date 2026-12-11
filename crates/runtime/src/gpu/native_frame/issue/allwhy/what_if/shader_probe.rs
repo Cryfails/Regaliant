@@ -474,7 +474,6 @@ pub(in crate::gpu::native_frame) fn dispatch(
             return;
         }
     };
-    super::wiftrans_rdna::vgprs(scope, at, COMPUTE, &words, &code);
     super::wiftrans_rdna::pops_instructions(scope, at, COMPUTE, &words, &code, translate::Stage::Compute);
     let rsrc1 = captured.rsrc1;
     super::wiftrans_rdna::float_mode(scope, at, COMPUTE, &code, Stage::Compute, rsrc1);

@@ -34,6 +34,7 @@ fn fixture(row: RowKey<'static>, scenario: &'static str, class: &'static str, op
 struct Fixtures {
     rows: BTreeMap<&'static str, RowKey<'static>>,
     evidence: Vec<WitnessBatch>,
+    sizing: Vec<(&'static str, RowKey<'static>)>,
 }
 
 impl Fixtures {
@@ -50,17 +51,21 @@ impl Fixtures {
     }
 
     fn sizing(&mut self) {
+        use crate::gpu::native_frame::compute::vgpr_allocation_refusal;
+        use crate::gpu::native_pass::direct::store::compute::admit_vgpr_sizing;
+
         let mut seen = BTreeSet::new();
-        rdna::translate::what_if::vgpr_sizing_inputs(|inst| {
+        rdna::translate::what_if::vgpr_sizing_inputs(|words| {
             let mut batch = WitnessBatch::default();
-            let provide = |pc, check| Some(self.input(check, "decoded-sizing", "decoded-forms", u64::from(pc)));
-            let code = [inst];
-            let bounded = rdna::vgprs::vgpr_extent_sealed(&code, true, &mut batch, provide);
-            assert_eq!(bounded, rdna::vgprs::vgpr_extent_bounded(&code));
-            let fixed = rdna::vgprs::vgpr_extent_sealed(&code, false, &mut batch, provide);
-            assert_eq!(fixed.map(|extent| extent.fixed), rdna::vgprs::vgpr_extent(&code));
-            if matches!(inst.enc, rdna::Enc::Vop1 | rdna::Enc::Vop2 | rdna::Enc::Vopc | rdna::Enc::Vop3 | rdna::Enc::Vop3p) {
-                let _ = rdna::vgprs::vgpr_source_widths_sealed(&inst, &mut batch, provide);
+            let inputs = self.sizing.iter().map(|&(predicate, row)| (
+                predicate, fixture(row, "decoded-sizing", "decoded-forms", 0),
+            )).collect();
+            let native = rdna::vgprs::vgpr_extent_bounded_words(words).map_err(|r| r.name);
+            let field = rdna::vgprs::FIELD_MASK;
+            let expected = vgpr_allocation_refusal(field, field, native, false);
+            {
+                let mut evaluation = rdna::seal::Evaluation::begin_routed(&mut batch, inputs);
+                assert_eq!(admit_vgpr_sizing(words, field, field, false, &mut evaluation), expected);
             }
             let mut useful = false;
             for (witness, _, input) in batch.events() {
@@ -85,45 +90,11 @@ impl Fixtures {
         self.outcome(batch, check, expected);
     }
 
-    fn fetch(&mut self, words: &[u32], pc: u64, class: &'static str, expected: Outcome) {
-        const CHECK: &str = "site.aeac9a67430f.1";
-        let mut batch = WitnessBatch::default();
-        let code = rdna::decode_native_program(words).unwrap();
-        let got = rdna::analysis::fetched_bits_sealed(&code, 0, 0, &Default::default(), 0, &mut batch, |at, id| {
-            (id == CHECK && at == pc).then(|| self.input(id, "native-resource-analysis", class, at))
-        });
-        assert_eq!(got, rdna::analysis::fetched_bits(&code, 0, 0, &Default::default(), 0));
-        self.outcome(batch, CHECK, expected);
-    }
-
     fn analysis_cases(&mut self) {
         const BASE: &str = "site.2f1b0ac324d6.1";
         const ORIGIN: &str = "site.9c65531c8d76.1";
         const DESCRIPTOR: &str = "site.d4dd13900d5c.1";
         use Outcome::{Fail, Pass};
-        // SOPP signed displacement uses the next instruction as its base.
-        let literal = [0xbe80_03ff, 128];
-        self.fetch(&[END], 0, "linear", Pass);
-        for &(op, name) in tables::SOPP {
-            if name == "s_branch" || name.starts_with("s_cbranch_") {
-                let branch = 0xbf80_0000 | u32::from(op) << 16;
-                self.fetch(&[branch, END], 0, "direct-target", Pass);
-                self.fetch(&[literal[0], literal[1], branch | 0xfffd, END], 8, "direct-target", Pass);
-                self.fetch(&[branch | 1, literal[0], literal[1], END], 0, "extension-target", Fail);
-                for displacement in [3, 0x7fff, 0x8000, 0xfffe] {
-                    self.fetch(&[branch | displacement, END], 0, "outside-program", Fail);
-                }
-            }
-        }
-        for name in ["s_setpc_b64", "s_swappc_b64", "s_rfe_b64"] {
-            for selector in (0..106).step_by(2) {
-                self.fetch(&[sop1(name, 0, selector), END], 0, "indirect", Fail);
-            }
-        }
-        for imm in [0, 1, 0x7fff, 0x8000, 0xffff] {
-            self.fetch(&[sopk("s_call_b64", 0, imm), END], 0, "indirect", Fail);
-        }
-
         // Table 73. All scalar load widths and SBASE selectors, with a
         // missing, known and NULL SOFFSET. The guard reads address provenance.
         for width in 0..5 {
@@ -340,8 +311,43 @@ fn pops_program() -> (Vec<u32>, u32) {
 }
 
 fn sizing_proof(classes: &[(&str, &str)], check: &str) -> bool {
-    classes == [("decoded-sizing", "decoded-forms")]
-        && rdna::translate::what_if::vgpr_uniform_opcode(check)
+    if classes != [("decoded-sizing", "decoded-forms")] {
+        return false;
+    }
+    if matches!(check, "site.3d99c27cb0e9.1" | "site.3d26b2ab649d.1") {
+        return relative_store_domain();
+    }
+    rdna::translate::what_if::vgpr_uniform_opcode(check)
+}
+
+fn relative_store_domain() -> bool {
+    // RDNA2 ISA §12.8: the relative VOP1 forms have explicit bases.
+    // The store uses bounded sizing; relative instructions take that arm
+    // before the ordinary signature check. The unbounded API still refuses.
+    let mut relative = 0;
+    let mut ordinary = 0;
+    for &(op, name) in tables::VOP1 {
+        let words = [0x7e02_0100 | u32::from(op) << 9, END];
+        let bounded = rdna::vgprs::vgpr_extent_bounded_words(&words);
+        let fixed = rdna::vgprs::vgpr_extent_words(&words);
+        match name.split('/').next().unwrap() {
+            "v_movreld_b32" | "v_movrels_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32" => {
+                if !bounded.is_ok_and(|extent| extent.relative)
+                    || !fixed.is_err_and(|refusal| refusal.name == rdna::vgprs::DYNAMIC)
+                {
+                    return false;
+                }
+                relative += 1;
+            }
+            _ => {
+                if bounded.map(|extent| extent.fixed) != fixed {
+                    return false;
+                }
+                ordinary += 1;
+            }
+        }
+    }
+    relative > 0 && ordinary > 0
 }
 
 fn release_proof(classes: &[(&str, &str)], premise: &str) -> bool {
@@ -413,6 +419,8 @@ pub(super) fn domains<'a>(entries: &'a [Entry<'static>]) -> Vec<DomainProof<'a>>
                     &[("native-lowering", "named-fallback"), ("native-lowering", "unknown-fallback")][..],
                     "ALU cases with an admitted emitter never reach the fallback", unsupported_proof,
                 ),
+                "vgpr.relative_sig" | "vgpr.relative_extent" => (entry.row.check, SIZE_CLASSES,
+                    "the store uses bounded sizing and handles M0-relative forms before ordinary VALU signatures", sizing_proof),
                 _ => (entry.row.check, SIZE_CLASSES,
                     "reserved encodings or earlier native guards stop outside this opcode-width domain", sizing_proof),
             };
@@ -424,12 +432,24 @@ pub(super) fn domains<'a>(entries: &'a [Entry<'static>]) -> Vec<DomainProof<'a>>
     }).collect()
 }
 
-pub(super) fn collect(entries: &[Entry<'static>]) -> Vec<WitnessBatch> {
-    let mut cases = Fixtures {
+fn fixtures(entries: &[Entry<'static>]) -> Fixtures {
+    Fixtures {
         rows: entries.iter().map(|entry| (entry.row.check, entry.row)).collect(),
         evidence: Vec::new(),
-    };
+        sizing: entries.iter().filter(|entry| entry.binding.consumption == "vgpr.sizing.consume")
+            .map(|entry| (entry.binding.predicate, entry.row))
+            .collect::<BTreeMap<_, _>>().into_iter().collect(),
+    }
+}
+
+pub(super) fn collect_sizing(entries: &[Entry<'static>]) -> Vec<WitnessBatch> {
+    let mut cases = fixtures(entries);
     cases.sizing();
+    cases.evidence
+}
+
+pub(super) fn collect_other(entries: &[Entry<'static>]) -> Vec<WitnessBatch> {
+    let mut cases = fixtures(entries);
     cases.analysis_cases();
     cases.lowering_cases();
     cases.evidence

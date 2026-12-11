@@ -384,10 +384,12 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
         }
         _ => None,
     };
+    let mut store_vgprs = <D::WhatIf as WhatIfPolicy>::StoreVgprs::default();
+    let loaded = |id, shader, words: &[u32]| D::WhatIf::store_vgpr_input(&mut store_vgprs, id, shader, words);
     let shaders = match (&folders, &shared) {
-        (Some((store, input)), _) => Some(Arc::new(super::savedstore::SavedStore::open(store, input)?)),
+        (Some((store, input)), _) => Some(Arc::new(super::savedstore::SavedStore::open_observing_compute(store, input, loaded)?)),
         (None, Some((root, name))) => {
-            let mut store = super::savedstore::SavedStore::open_shared(root, name)?;
+            let mut store = super::savedstore::SavedStore::open_shared_observing_compute(root, name, loaded)?;
             // `--run-all` only (the arguments refuse it otherwise): a program the strict store lacks is looked up here.
             if let Some(lax) = &a.lax_store {
                 store.set_lax(super::savedstore::LaxStore::open(lax, a.lax_keys.as_deref().unwrap_or(name))?);
@@ -416,7 +418,7 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
         consumers.draw = Box::new(lane);
         if let Some(s) = &shaders {
             consumers.shaders = Box::new(s.clone());
-            consumers.dispatch = Box::new(super::compute::SeamCompute::<D::Census, P, D::WhatIf>::on_device(s.clone()));
+            consumers.dispatch = Box::new(super::compute::SeamCompute::<D::Census, P, D::WhatIf>::on_device(s.clone(), store_vgprs));
         }
     }
     // The shader objects of the saved frame, for the dispatch and the draw lanes alike: found through the host's saved memory

@@ -48,11 +48,13 @@ fn example_rows() -> [Row<'static>; 2] {
             key: CHECKED,
             kinds: "E",
             source: SOURCE,
+            retired: false,
         },
         Row {
             key: OTHER,
             kinds: "E",
             source: SOURCE,
+            retired: false,
         },
     ]
 }
@@ -245,16 +247,19 @@ fn witness_cannot_move_between_slots_or_runs() {
             key: new_slot,
             kinds: "E",
             source: SOURCE,
+            retired: false,
         },
         Row {
             key: CHECKED,
             kinds: "E",
             source: SOURCE,
+            retired: false,
         },
         Row {
             key: OTHER,
             kinds: "E",
             source: SOURCE,
+            retired: false,
         },
     ];
     let entries = registered();
@@ -314,7 +319,7 @@ fn independent_roster_rejects_deleted_and_duplicate_rows() {
     let smaller = format!("{header}{a}");
     let smaller = catalogues::parse("wiftrans", &smaller).unwrap();
     assert!(
-        catalogues::reconcile(&smaller, &roster, &[])
+        catalogues::reconcile(&smaller, &roster, &[], &[])
             .unwrap_err()
             .contains("deleted")
     );
@@ -364,15 +369,23 @@ fn all_five_catalogues_use_one_audit() {
     for (catalogue, (family, roster)) in catalogues.iter().zip(&inventory) {
         let family_rows = catalogue.catalogue_rows().unwrap();
         let guards = catalogues::parse(family, roster).unwrap();
-        catalogues::reconcile(&family_rows, &guards, &[]).unwrap();
+        let retired = [fetch_retirement()];
+        let proofs = if *family == "wiftrans" { &retired[..] } else { &[] };
+        catalogues::reconcile(&family_rows, &guards, &[], proofs).unwrap();
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
     let wave_entries = wave_reduction_entries();
     let wave_batch = wave_reduction::collect(&wave_entries);
     let wave_proofs = wave_reduction::proofs(&wave_entries);
-    let proofs = Proofs { domains: &wave_proofs, ..Proofs::default() };
-    let audit = verify(rows, &entries, [&wave_batch], AuditMode::UNIT, &proofs).unwrap();
+    let translation_entries = translation_domains::entries();
+    let sizing_batches = translation_domains::collect_sizing(&translation_entries);
+    let translation_batches = translation_domains::collect_other(&translation_entries);
+    let mut domains = wave_proofs;
+    domains.extend(translation_domains::domains(&translation_entries));
+    let proofs = Proofs { domains: &domains, retired: &[fetch_retirement()], ..Proofs::default() };
+    let batches = std::iter::once(&wave_batch).chain(&sizing_batches).chain(&translation_batches);
+    let audit = verify(rows, &entries, batches, AuditMode::UNIT, &proofs).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()
         .lock()
@@ -472,6 +485,7 @@ fn absence_requires_all_sources_and_gpu_resident_input_is_present() {
         key: CHECKED,
         kinds: "T",
         source: SOURCE,
+        retired: false,
     }];
     let entries: Vec<_> = registered()
         .into_iter()
@@ -651,6 +665,98 @@ fn wave_reduction_domains() {
 #[path = "translation_domains.rs"]
 mod translation_domains;
 
+const FETCH_COPY_KEYS: &[&str] = &[
+    "texture_is_target:predraw_copy",
+    "texture_is_target:depth_written:plane_copy_unavailable",
+];
+
+fn fetch_retirement() -> RetiredProof<'static> {
+    RetiredProof {
+        row: RowKey {
+            family: "wiftrans",
+            owner: "crates/rdna/src/analysis.rs::fetched_bits",
+            check: "site.aeac9a67430f.1",
+            part: "0",
+            prerequisite: "reached native branch and predicate operands",
+        },
+        replacements: FETCH_COPY_KEYS,
+        test: "seal_audit::tests::retired_fetched_bits_has_no_production_consumer",
+        executable: fetched_bits_is_research_only,
+    }
+}
+
+fn fetched_bits_is_research_only() -> bool {
+    fn test_module(source: &str, declaration: &str) -> bool {
+        source.lines().zip(source.lines().skip(1))
+            .any(|(attribute, item)| attribute == "#[cfg(test)]" && item == declaration)
+    }
+
+    fn search(workspace: &std::path::Path, dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir).unwrap().all(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                return search(workspace, &path);
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                return true;
+            }
+            let relative = path.strip_prefix(workspace).unwrap().to_str().unwrap().replace('\\', "/");
+            let source = std::fs::read_to_string(path).unwrap();
+            // The two test submodules are excluded from the production graph.
+            let excluded = match relative.as_str() {
+                "crates/runtime/src/gpu/direct/store/covscan.rs" => {
+                    test_module(include_str!("../gpu/direct/store.rs"), "mod covscan;")
+                }
+                "crates/rdna/src/lanes/taint/tests.rs" => {
+                    test_module(include_str!("../../../rdna/src/lanes/taint.rs"), "mod tests;")
+                }
+                _ => false,
+            };
+            if excluded {
+                return true;
+            }
+            let pops_checks = relative == "crates/rdna/src/translate/what_if/pops_checks.rs";
+            if pops_checks && !test_module(&source, "mod tests {") {
+                return false;
+            }
+            source.lines().take_while(|line| !pops_checks || *line != "mod tests {").all(|line| {
+                !line.split("//").next().unwrap().split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|token| token == "fetched_bits")
+                    || relative == "crates/rdna/src/analysis.rs" && line.starts_with("pub fn fetched_bits(")
+                    // The audit itself names the legacy producer by key.
+                    || relative == "crates/runtime/src/seal_audit/tests.rs"
+            })
+        })
+    }
+    let workspace = catalogues::runtime_path().parent().unwrap().parent().unwrap();
+    search(workspace, &workspace.join("crates/rdna/src"))
+        && search(workspace, &workspace.join("crates/runtime/src"))
+}
+
+#[test]
+fn retired_fetched_bits_has_no_production_consumer() {
+    let retirement = fetch_retirement();
+    let current = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wiftrans").unwrap();
+    let rows: Vec<_> = current.catalogue_rows().unwrap().into_iter()
+        .filter(|row| row.key == retirement.row).collect();
+    assert_eq!(rows.len(), 1);
+    assert!(current.entries().unwrap().iter().all(|entry| entry.row != retirement.row));
+    assert!(catalogues::reconcile(&rows, &rows, &[], &[]).is_err());
+    for bad in [
+        RetiredProof { replacements: &[], ..fetch_retirement() },
+        RetiredProof { replacements: &["unregistered_plane_copy"], ..fetch_retirement() },
+        RetiredProof { test: "", ..fetch_retirement() },
+        RetiredProof { executable: || false, ..fetch_retirement() },
+    ] {
+        assert!(catalogues::reconcile(&rows, &rows, &[], &[bad]).is_err());
+    }
+    catalogues::reconcile(&rows, &rows, &[], &[fetch_retirement()]).unwrap();
+    let proofs = Proofs { retired: &[retirement], ..Proofs::default() };
+    let audit = verify(rows, &[], [], AuditMode::UNIT, &proofs).unwrap();
+    assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
+    assert!(audit.report().contains("RETIRED wiftrans"));
+}
+
 #[test]
 fn translation_seal_domains() {
     const CATALOGUE: &str = include_str!("../gpu/native_frame/issue/allwhy/catalogue/wiftrans.tsv");
@@ -665,13 +771,21 @@ fn translation_seal_domains() {
         .filter(|row| row.key.owner.split_once("::").is_some_and(|(file, _)| sorted.contains(&file)))
         .collect();
     assert_eq!(rows.len(), 53);
-    assert_eq!(rows.iter().map(|row| row.key).collect::<BTreeSet<_>>(), keys);
-    let batches = translation_domains::collect(&entries);
+    assert_eq!(rows.iter().filter(|row| !row.retired).map(|row| row.key).collect::<BTreeSet<_>>(), keys);
+    let sizing_batches = translation_domains::collect_sizing(&entries);
+    let other_batches = translation_domains::collect_other(&entries);
     let domains = translation_domains::domains(&entries);
-    let proofs = Proofs { domains: &domains, ..Proofs::default() };
-    let audit = verify(rows, &entries, &batches, AuditMode::UNIT, &proofs).unwrap();
+    let proofs = Proofs { domains: &domains, retired: &[fetch_retirement()], ..Proofs::default() };
+    let audit = verify(rows.iter().copied(), &entries, sizing_batches.iter().chain(&other_batches), AuditMode::UNIT, &proofs).unwrap();
     eprint!("{}", audit.report());
     assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
+    let vgpr_rows: Vec<_> = rows.into_iter().filter(|row| row.retired || row.key.owner.starts_with("crates/rdna/src/vgprs.rs::")).collect();
+    assert_eq!(vgpr_rows.len(), 40);
+    let keys: BTreeSet<_> = vgpr_rows.iter().map(|row| row.key).collect();
+    let entries = translation_domains::entries().into_iter().filter(|entry| keys.contains(&entry.row)).collect::<Vec<_>>();
+    let lane = verify(vgpr_rows, &entries, &sizing_batches, AuditMode::UNIT, &proofs).unwrap();
+    eprint!("fixtrwave4\n{}", lane.report());
+    assert_eq!(lane.gap_rows(), 0, "{}", lane.report());
 }
 
 
@@ -714,7 +828,7 @@ fn translation_replay_matches_consumed_native_wave_guards() {
 
 
 #[test]
-fn translation_replay_records_the_signature_pops_preparation_uses() {
+fn translation_replay_preserves_the_pops_signature_without_store_witnesses() {
     use crate::gpu::native_frame::stagedecode::{DeviceFacts, common_spec_of};
     use crate::gpu::offer_modes::Modes;
     use rdna::translate::{self, SgFrame, Stage};
@@ -727,7 +841,7 @@ fn translation_replay_records_the_signature_pops_preparation_uses() {
     spec.vgprs = Some(rdna::vgprs::Allocation::of_field(0, false));
     // A delivered collision slot makes native POPS validate every retained
     // scalar read, even in a program without the ordered polling loop.
-    for (mnemonic, expected) in [("v_mov_b32", "vgpr.relative_sig.pass"), ("v_movrels_b32", "vgpr.relative_sig.fail")] {
+    for mnemonic in ["v_mov_b32", "v_movrels_b32"] {
         let opcode = rdna::tables::VOP1.iter().find(|(_, name)| name.split('/').next() == Some(mnemonic)).unwrap().0;
         let words = [0x7e02_0100 | u32::from(opcode) << 9, 0xbf81_0000];
         let code = rdna::decode_native_program(&words).unwrap();
@@ -738,12 +852,10 @@ fn translation_replay_records_the_signature_pops_preparation_uses() {
             &code, &plan, &spec, SgFrame::Exact32, device.gfx_lanes, device.pops_memory_model,
         );
         assert_eq!(output.map(|out| (out.spirv, out.warnings)), native.map(|out| (out.spirv, out.warnings)));
-        assert!(batch.events().any(|(w, _, input)| {
-            w.branch() == expected && input.row.check == "site.3d99c27cb0e9.1"
-        }), "{mnemonic}");
+        assert!(batch.events().all(|(w, _, _)| !w.branch().starts_with("vgpr.")), "{mnemonic}");
     }
     let mut report = String::new();
     capture.report(&batch, &mut report);
-    assert!(report.contains("seal_translation_check=site.3d99c27cb0e9.1 branch=vgpr.relative_sig.fail"), "{report}");
+    assert!(!report.contains("vgpr."), "{report}");
     assert!(report.contains("rejected=0"), "{report}");
 }

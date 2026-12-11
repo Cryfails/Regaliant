@@ -1,6 +1,6 @@
 //! Normalize the five legacy catalogue headers without losing merge identity.
 
-use super::{Row, RowKey};
+use super::{RetiredProof, Row, RowKey, valid_retirement};
 use rdna::seal::registry::{self, Entry, SiteOwner};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -64,6 +64,7 @@ pub(crate) fn parse<'a>(family: &'a str, source: &'a str) -> Result<Vec<Row<'a>>
     let prerequisite = find(&["prerequisite"])?;
     let kinds = find(&["mode", "stand_in_kind", "stand_in"])?;
     let authority = find(&["domain_authority"])?;
+    let coverage = header.iter().position(|column| *column == "coverage");
     let part = if family == "wifdraw" || family == "wifimg" {
         Some(find(&["part", "part_or_multiplicity"])?)
     } else {
@@ -94,6 +95,7 @@ pub(crate) fn parse<'a>(family: &'a str, source: &'a str) -> Result<Vec<Row<'a>>
             key,
             kinds: columns[kinds],
             source: columns[authority],
+            retired: coverage.is_some_and(|column| columns[column] == "RETIRED"),
         });
     }
     if rows.is_empty() {
@@ -108,9 +110,25 @@ pub(crate) fn reconcile(
     rows: &[Row<'_>],
     inventory: &[Row<'_>],
     renames: &[(RowKey<'_>, RowKey<'_>)],
+    retired: &[RetiredProof<'_>],
 ) -> Result<(), String> {
     let current: BTreeSet<_> = rows.iter().map(|row| row.key).collect();
     let expected: BTreeSet<_> = inventory.iter().map(|row| row.key).collect();
+    let mut retired_keys = BTreeSet::new();
+    for proof in retired {
+        if !retired_keys.insert(proof.row)
+            || !expected.contains(&proof.row)
+            || !rows.iter().any(|row| row.key == proof.row && row.retired)
+            || !valid_retirement(proof)
+        {
+            return Err(format!("invalid catalogue retirement {:?}", proof.row));
+        }
+    }
+    for row in rows.iter().filter(|row| row.retired) {
+        if !retired_keys.contains(&row.key) {
+            return Err(format!("catalogue retirement has no proof {:?}", row.key));
+        }
+    }
     let mut old_names = BTreeSet::new();
     let mut new_names = BTreeSet::new();
     for &(from, to) in renames {
@@ -165,6 +183,17 @@ pub(crate) fn from_preview(runtime: &Path, family: &str, commit: &str) -> Result
 
 pub(crate) fn runtime_path() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Check the named census/refusal keys against the production guard inventory.
+pub(crate) fn known_producer_row(key: &str) -> bool {
+    let inventory = include_str!("../gpu/native_frame/issue/allwhy/producers.tsv");
+    inventory.lines().any(|row| {
+        let mut fields = row.split('\t').skip(3);
+        fields.next() == Some("name")
+            && fields.next().and_then(|value| value.split_once("=\""))
+                .is_some_and(|(_, value)| value.strip_suffix('"') == Some(key))
+    })
 }
 
 pub(crate) fn known_boundary(owner: SiteOwner<'_>) -> bool {

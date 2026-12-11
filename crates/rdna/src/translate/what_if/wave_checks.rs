@@ -364,10 +364,14 @@ const FORMATS: &[OpcodeFormat] = &[
 /// used to exercise the native VGPR sizing guards. The extra forms cover
 /// non-opcode fields read by these guards (ISA Tables 20 and 102, export
 /// Table 106, and MIMG Tables 42–43).
-pub fn vgpr_sizing_inputs(mut visit: impl FnMut(Inst)) {
-    let mut decode = |words: [u32; 5]| {
-        if let Ok(inst) = crate::decode(&words, 0) {
-            visit(inst);
+pub fn vgpr_sizing_inputs(mut visit: impl FnMut(&[u32])) {
+    let mut decode = |prefix: [u32; 5]| {
+        if let Ok(inst) = crate::decode(&prefix, 0) {
+            let len = usize::from(inst.len);
+            let mut words = [0; 6];
+            words[..len].copy_from_slice(&prefix[..len]);
+            words[len] = 0xbf81_0000;
+            visit(&words[..=len]);
         }
     };
     for &format in FORMATS {

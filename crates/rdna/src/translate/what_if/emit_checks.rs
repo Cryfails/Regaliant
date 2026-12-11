@@ -209,10 +209,6 @@ where
         (self.visit)(row);
     }
 
-    fn source_widths(&mut self, inst: &Inst) -> Option<[u16; 3]> {
-        crate::vgprs::vgpr_source_widths_sealed(inst, self.batch, |pc, check| (self.provide)(check, Some(pc)))
-    }
-
     fn wave_or_reads(&mut self, code: &[Inst]) -> HashMap<u32, OrRead> {
         self.prepared_reads = waveor::PreparedReads::new(code);
         HashMap::default()

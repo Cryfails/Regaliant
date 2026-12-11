@@ -135,70 +135,57 @@ impl DirectBackingCheck {
     pub(crate) fn result(self) -> Result<DirectBacking, DirectBackingRefusal> { self.0 }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BackingBranch {
-    EmptyRange,
-    MissingMapping,
-    OtherKind,
-    Inaccessible,
-    MissingOffset,
-    OffsetOverflow,
-    Discontinuous,
-    MissingBase,
-    EndOverflow,
-    AllocationLifetime,
-    Direct,
-}
+use rdna::seal::{Evaluation, EvaluationPolicy, Off};
 
-/// A branch observation can only be minted inside the memory predicate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BackingMarker(BackingBranch, bool);
-
-impl BackingMarker {
-    pub(crate) fn branch(self) -> BackingBranch { self.0 }
-    pub(crate) fn pass(self) -> bool { self.1 }
+#[inline(always)]
+pub(crate) fn check_direct_backing<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    start: u64,
+    end: u64,
+    mapping_at: impl FnMut(u64) -> Option<BackingMapping>,
+    lifetime_at: impl FnOnce(u64, u64) -> Option<(u64, u64)>,
+    adopt: impl FnOnce(&DirectBackingCheck) -> bool,
+) -> DirectBackingCheck {
+    let check = resolve_direct_backing(evaluation, start, end, mapping_at, lifetime_at);
+    if adopt(&check) {
+        return rdna::consume_decision!(P, evaluation, "image.map.backing.consume", check);
+    }
+    check
 }
 
 #[inline(always)]
-pub(crate) fn observe_direct_backing(
+fn resolve_direct_backing<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
     start: u64,
     end: u64,
     mut mapping_at: impl FnMut(u64) -> Option<BackingMapping>,
     lifetime_at: impl FnOnce(u64, u64) -> Option<(u64, u64)>,
-    mark: impl FnOnce(BackingMarker),
 ) -> DirectBackingCheck {
     use DirectBackingRefusal as Refusal;
-    macro_rules! refuse {
-        ($branch:ident, $reason:expr) => {{
-            mark(BackingMarker(BackingBranch::$branch, false));
-            return DirectBackingCheck(Err($reason));
-        }};
-    }
-
     let Some(len) = end.checked_sub(start).filter(|&len| len != 0) else {
-        refuse!(EmptyRange, Refusal::EmptyRange);
+        return rdna::decide!(P, evaluation, "image.map.backing.empty", DirectBackingCheck(Err(Refusal::EmptyRange)));
     };
     let mut at = start;
     let mut physical: Option<u64> = None;
     while at < end {
         let Some(row) = mapping_at(at).filter(|row| row.end > at) else {
-            refuse!(MissingMapping, Refusal::Unmapped);
+            return rdna::decide!(P, evaluation, "image.map.backing.unmapped", DirectBackingCheck(Err(Refusal::Unmapped)));
         };
         if row.kind != VmaKind::Direct {
-            refuse!(OtherKind, Refusal::OtherKind(row.kind));
+            return rdna::decide!(P, evaluation, "image.map.backing.other_kind", DirectBackingCheck(Err(Refusal::OtherKind(row.kind))));
         }
         if row.prot == 0 {
-            refuse!(Inaccessible, Refusal::Inaccessible);
+            return rdna::decide!(P, evaluation, "image.map.backing.inaccessible", DirectBackingCheck(Err(Refusal::Inaccessible)));
         }
         let Some(offset) = row.physical else {
-            refuse!(MissingOffset, Refusal::Overflow);
+            return rdna::decide!(P, evaluation, "image.map.backing.missing_offset", DirectBackingCheck(Err(Refusal::Overflow)));
         };
         if let Some(base) = physical {
             let Some(expected) = base.checked_add(at - start) else {
-                refuse!(OffsetOverflow, Refusal::Overflow);
+                return rdna::decide!(P, evaluation, "image.map.backing.offset_overflow", DirectBackingCheck(Err(Refusal::Overflow)));
             };
             if offset != expected {
-                refuse!(Discontinuous, Refusal::Discontinuous);
+                return rdna::decide!(P, evaluation, "image.map.backing.discontinuous", DirectBackingCheck(Err(Refusal::Discontinuous)));
             }
         } else {
             physical = Some(offset);
@@ -206,16 +193,17 @@ pub(crate) fn observe_direct_backing(
         at = row.end;
     }
     let Some(physical) = physical else {
-        refuse!(MissingBase, Refusal::Unmapped);
+        // A nonempty range enters the loop. Every iteration that advances
+        // `at` has already assigned or verified the physical base.
+        return DirectBackingCheck(Err(Refusal::Unmapped));
     };
     let Some(physical_end) = physical.checked_add(len) else {
-        refuse!(EndOverflow, Refusal::Overflow);
+        return rdna::decide!(P, evaluation, "image.map.backing.end_overflow", DirectBackingCheck(Err(Refusal::Overflow)));
     };
     let Some((lifetime, exposure)) = lifetime_at(physical, physical_end) else {
-        refuse!(AllocationLifetime, Refusal::AllocationLifetime);
+        return rdna::decide!(P, evaluation, "image.map.backing.allocation_lifetime", DirectBackingCheck(Err(Refusal::AllocationLifetime)));
     };
-    mark(BackingMarker(BackingBranch::Direct, true));
-    DirectBackingCheck(Ok(DirectBacking { physical, len, lifetime, exposure }))
+    rdna::decide!(P, evaluation, "image.map.backing.direct", DirectBackingCheck(Ok(DirectBacking { physical, len, lifetime, exposure })))
 }
 
 /// A direct map exposes an existing writer if any existing direct physical
@@ -227,41 +215,38 @@ impl<T> DirectPhysicalAlias<T> {
     pub(crate) fn existing(self) -> Option<T> { self.0 }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AliasBranch { Disjoint, Overlap }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AliasMarker(AliasBranch, bool);
-
-impl AliasMarker {
-    pub(crate) fn branch(self) -> AliasBranch { self.0 }
-    pub(crate) fn pass(self) -> bool { self.1 }
-}
-
 #[inline(always)]
 pub(crate) fn direct_physical_alias<T, I: Iterator<Item = (T, (u64, u64))>>(
     ranges: impl Iterator<Item = (u64, u64)>,
     direct: impl FnMut() -> I,
 ) -> DirectPhysicalAlias<T> {
-    observe_direct_physical_alias(ranges, direct, |_| {})
+    check_direct_physical_alias(&mut Evaluation::<Off>::off(), ranges, direct)
 }
 
 #[inline(always)]
-pub(crate) fn observe_direct_physical_alias<T, I: Iterator<Item = (T, (u64, u64))>>(
+pub(crate) fn check_direct_physical_alias<P: EvaluationPolicy, T, I: Iterator<Item = (T, (u64, u64))>>(
+    evaluation: &mut Evaluation<'_, P>,
+    ranges: impl Iterator<Item = (u64, u64)>,
+    direct: impl FnMut() -> I,
+) -> DirectPhysicalAlias<T> {
+    let check = find_direct_physical_alias(evaluation, ranges, direct);
+    rdna::consume_decision!(P, evaluation, "image.map.alias.consume", check)
+}
+
+#[inline(always)]
+fn find_direct_physical_alias<P: EvaluationPolicy, T, I: Iterator<Item = (T, (u64, u64))>>(
+    evaluation: &mut Evaluation<'_, P>,
     ranges: impl Iterator<Item = (u64, u64)>,
     mut direct: impl FnMut() -> I,
-    mark: impl FnOnce(AliasMarker),
 ) -> DirectPhysicalAlias<T> {
     for (lo, hi) in ranges {
         for (identity, (other_lo, other_hi)) in direct() {
             if lo < other_hi && other_lo < hi {
-                mark(AliasMarker(AliasBranch::Overlap, false));
-                return DirectPhysicalAlias(Some(identity));
+                return rdna::decide!(P, evaluation, "image.map.alias.overlap", DirectPhysicalAlias(Some(identity)));
             }
         }
     }
-    mark(AliasMarker(AliasBranch::Disjoint, true));
-    DirectPhysicalAlias(None)
+    rdna::decide!(P, evaluation, "image.map.alias.disjoint", DirectPhysicalAlias(None))
 }
 
 /// Direct memory visible at a guest interval while the map generation is stable.
@@ -5272,17 +5257,17 @@ impl MemState {
     }
 
     fn direct_backing_check(&self, start: u64, end: u64) -> DirectBackingCheck {
-        self.observe_direct_backing(start, end, |_| {})
+        self.direct_backing_with(&mut Evaluation::<Off>::off(), start, end)
     }
 
     #[inline(always)]
-    pub(crate) fn observe_direct_backing(
+    pub(crate) fn direct_backing_with<P: EvaluationPolicy>(
         &self,
+        evaluation: &mut Evaluation<'_, P>,
         start: u64,
         end: u64,
-        mark: impl FnOnce(BackingMarker),
     ) -> DirectBackingCheck {
-        observe_direct_backing(start, end, |at| {
+        check_direct_backing(evaluation, start, end, |at| {
             let v = self.find(at)?;
             Some(BackingMapping {
                 kind: v.kind,
@@ -5292,7 +5277,7 @@ impl MemState {
             })
         }, |physical, physical_end| {
             self.direct_lifetime_until(physical, physical_end).map(|(lifetime, exposure, _)| (lifetime, exposure))
-        }, mark)
+        }, |_| true)
     }
 
     fn direct_backing(&self, start: u64, end: u64) -> Option<DirectBacking> {

@@ -316,6 +316,7 @@ pub(crate) fn assert_attempt<D: crate::gpu::native_frame::images::ImageDiagnosti
 #[cfg(test)]
 pub(crate) struct Witnesses {
     visits: Visits,
+    sealed: Vec<rdna::seal::WitnessBatch>,
     residuals: std::collections::BTreeMap<Rule, &'static str>,
 }
 
@@ -331,10 +332,14 @@ fn observed_pass(mode: &str, outcome: Outcome) -> Option<bool> {
 
 #[cfg(test)]
 impl Witnesses {
-    fn new() -> Self { Self { visits: Visits::default(), residuals: Default::default() } }
+    fn new() -> Self { Self { visits: Visits::default(), sealed: Vec::new(), residuals: Default::default() } }
 
     pub(crate) fn producer<D: crate::gpu::native_frame::images::ImageDiagnostics>(&mut self, diagnostics: &D) {
-        diagnostics.what_if(|v| self.visits.items.append(&mut v.items));
+        diagnostics.what_if(|v| {
+            self.visits.items.append(&mut v.items);
+            let sealed = v.take_sealed();
+            if sealed.events().count() != 0 { self.sealed.push(sealed); }
+        });
     }
 
     pub(crate) fn residual(&mut self, rule: Rule, missing: &'static str) {
@@ -392,6 +397,18 @@ fn wifimg_create_catalogue_witness_audit() {
     }
     crate::gpu::native_frame::images::wifimg_create_witnesses(&mut witnesses);
     crate::gpu::native_frame::images::depth_restore::wifimg_depth_witnesses(&mut witnesses);
+    let sealed_rows = [super::HOST_STAGING_ROW, super::MSAA_HOST_STAGING_ROW, super::DEVICE_STAGE_ROW,
+        super::DEPTH_DETILE_ROW, super::DEPTH_COMPUTE_ROW, super::DEPTH_EMPTY_ROW,
+        super::CREATE_IMAGE_ROW, super::BIND_IMAGE_ROW, super::DEDICATED_ALLOC_ROW,
+        super::BLOCK_ALLOC_ROW, super::BLOCK_RETRY_ROW];
+    let catalogue = crate::seal_audit::catalogues::Catalogue::in_tree(crate::seal_audit::catalogues::runtime_path(), "wifimg").unwrap();
+    let rows: Vec<_> = catalogue.catalogue_rows().unwrap().into_iter().filter(|r| sealed_rows.contains(&r.key)).collect();
+    let entries: Vec<_> = catalogue.entries().unwrap().into_iter().filter(|e| sealed_rows.contains(&e.row)).collect();
+    assert_eq!(rows.len(), sealed_rows.len());
+    assert_eq!(entries.len(), 2 * sealed_rows.len());
+    let sealed_audit = crate::seal_audit::verify(rows, &entries, &witnesses.sealed,
+        crate::seal_audit::AuditMode::UNIT, &crate::seal_audit::Proofs::default()).unwrap();
+    println!("{}", sealed_audit.report());
     let mut missing = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for row in super::CATALOGUE.lines().skip(1) {
@@ -401,6 +418,7 @@ fn wifimg_create_catalogue_witness_audit() {
         };
         let Some(&rule) = owned.iter().find(|rule| &rule.id == id) else { continue };
         assert!(seen.insert(*id), "duplicate owned check {id}");
+        if sealed_rows.iter().any(|row| row.check == *id) { continue; }
         let expected = if owner.starts_with("images/create.rs::") { Predicate(Producer::Create) }
             else if owner.starts_with("images/memplace.rs::") { Predicate(Producer::Placement) }
             else if owner.starts_with("images/depth_restore.rs::") { Predicate(Producer::Restore) }
@@ -436,5 +454,8 @@ fn wifimg_create_catalogue_witness_audit() {
         }
     }
     missing.extend(declared.difference(&seen).map(|id| format!("{id}: absent from catalogue")));
+    if sealed_audit.gap_rows() != 0 {
+        missing.push(sealed_audit.report());
+    }
     assert!(missing.is_empty(), "image stand-in witness audit:\n{}", missing.join("\n"));
 }

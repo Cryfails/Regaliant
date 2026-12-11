@@ -1,6 +1,6 @@
 //! Diagnostic plane evidence from the hold, native packet reader and kernel map clock.
 
-use super::{Plane, Span};
+use super::{BACKING_ROW, Plane, Span};
 use crate::gpu::{
     GFX,
     desc::Tsharp,
@@ -29,7 +29,9 @@ use crate::gpu::{
     },
 };
 use crate::hle::libs::agc_cmd::op;
+use crate::seal_audit::{AbsentInputProof, SearchResult, SearchSource};
 use ash::vk::ImageAspectFlags as Aspect;
+use rdna::seal::{Occurrence, Run};
 use parking_lot::Mutex;
 use rdna::translate::Stage;
 use std::{
@@ -162,6 +164,11 @@ impl Residual {
                 "saved_tsharp_array_pitch_layout" => "T# word 5 ARRAY_PITCH is nonzero; missing the quilt's guest slice spans".into(),
                 "saved_tsharp_1d_layout" => "T# word 3 TYPE selects a 1D resource; missing its proved row pitch and allocation extent".into(),
                 "saved_cb_resource_type_layout" => "CB_COLORn_ATTRIB3.RESOURCE_TYPE has no proved guest surface extent here".into(),
+                "saved_cb_view_mip" => "CB_COLORn_VIEW.MIP_LEVEL exceeds CB_COLORn_ATTRIB2.MAX_MIP".into(),
+                "saved_db_view_mip" => "DB_DEPTH_VIEW.MIPID exceeds DB_Z_INFO.MAXMIP".into(),
+                "saved_cb_view_slices" => "CB_COLORn_VIEW.SLICE_MAX precedes SLICE_START".into(),
+                "saved_db_view_slices" => "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START".into(),
+                "saved_db_htile_mip_chain" => "DB_Z_INFO.MAXMIP requires a multi-level HTILE extent; the known metadata rule covers one mip".into(),
                 "saved_cb_format_element_size" => "CB_COLORn_INFO.FORMAT has no proved stored element width".into(),
                 "saved_cb_eqaa_plane_layout" => "CB_COLORn_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS; missing the EQAA colour and FMASK plane spans".into(),
                 "saved_db_z24_layout" => "DB_Z_INFO.FORMAT selects Z_24; missing a proved guest depth-element layout".into(),
@@ -290,16 +297,20 @@ pub(super) struct SavedPlaneIndex {
     pub planes: Vec<PlaneEvidence>,
     pub gaps: BTreeMap<Residual, usize>,
     pub clock: Option<Span>,
+    pub run: Option<Run>,
     // Geometry known at the hold can resolve a base-only hold declaration.
     hold: Vec<Geometry>,
 }
 
 impl SavedPlaneIndex {
     pub(super) fn read(save: &Arc<Save>, frame: usize, generation: u64) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_SCAN: AtomicU64 = AtomicU64::new(1);
         let mut index = Self {
             // replay.rs takes both bounds around the recording. NFTRACE1
             // records queue and packet order, but no intermediate map clock.
             clock: save.meta.maps[frame].as_ref().map(|maps| (maps.gen0, maps.gen1)),
+            run: Some(Run::Replay { capture: NEXT_SCAN.fetch_add(1, Ordering::Relaxed) }),
             ..Self::default()
         };
         let seeds = match save.regs(frame) {
@@ -546,6 +557,45 @@ pub(super) enum CommandJoin {
     Residual(Residual),
 }
 
+impl CommandJoin {
+    pub(super) fn absence(self, evidence: PlaneEvidence, run: Run) -> Option<AbsentInputProof<'static>> {
+        use SearchResult::Absent;
+        use SearchSource::*;
+        let reason = match self { Self::Depends(reason) => reason, _ => return None };
+        let PlaneSource::Command { queue, seq, ordinal } = evidence.key.source else { return None };
+        // These fields identify the *consumer* of the absent join operand.
+        // `generation` here is the recorded hold generation on PlaneEvidence.
+        // It supplies no intermediate clock value for the command itself.
+        let command = At { queue, seq, submit: 0, packet: 0 }.cmd();
+        let consumer = Occurrence { command, version: ordinal as u64, generation: evidence.key.generation };
+        const CLOCK_SEARCH: &[(SearchSource, SearchResult<'static>)] = &[
+            (CommandCapture, Absent("NFTRACE1 records queue, buffer and submission order without a per-command kernel map generation")),
+            (HostMappings, Absent("MapsMeta.gen0/gen1 bracket the frame; a map operation's generation identifies that operation only")),
+            (RunAllWriterVersions, Absent("the isolated scan cannot join writer versions to a kernel counter never serialized in NFTRACE1")),
+            (StagingAliasPlaneLifetimes, Absent("mapplane registers and retires have map generations without command sequence numbers")),
+            (GpuResources, Absent("the kernel map generation is host metadata outside shader and image bytes")),
+        ];
+        const VARIANT_SEARCH: &[(SearchSource, SearchResult<'static>)] = &[
+            (CommandCapture, Absent("NFTRACE1 has no per-command image-registration variant ID")),
+            (HostMappings, Absent("map records name guest and physical intervals, without image variants")),
+            (RunAllWriterVersions, Absent("writer versions identify memory writes; they have no captured image-registration variant ID")),
+            (StagingAliasPlaneLifetimes, Absent("mapplane entries can repeat image, aspect, start and end; the variant ID is absent")),
+            (GpuResources, Absent("the captured variant is host registration metadata outside GPU plane bytes")),
+        ];
+        let (operand, writer, searched) = match reason {
+            Residual::ClockJoin | Residual::RegistrationExtentAndClock => (
+                "NFTRACE1 per-command kernel map generation (u64)", "NFTRACE1 command capture writer", CLOCK_SEARCH),
+            Residual::RegistrationVariant => (
+                "NFTRACE1 per-command image-registration variant ID", "NFTRACE1 command capture and mapplane registration writers", VARIANT_SEARCH),
+            _ => return None,
+        };
+        Some(AbsentInputProof {
+            row: BACKING_ROW, run, operand, bytes: None, consumer, writer: None,
+            expected_writer: writer, searched, reference: "NFTRACE1 trace.rs and savefmt.rs MapPlane",
+        })
+    }
+}
+
 pub(super) fn join_command(
     evidence: PlaneEvidence,
     clock: Option<Span>,
@@ -747,10 +797,17 @@ fn colour(regs: &Regs, slot: u32, gaps: &mut Gaps) -> Result<Vec<Geometry>, Resi
     let image = base(regs, low, high);
     let (view, a2, a3, attrib) = (regs.by_addr(view), regs.by_addr(attr2), regs.by_addr(attr3), regs.by_addr(attrib));
     let layout = (|| {
-        // AMD register fields MIP_LEVEL, MAX_MIP and RESOURCE_TYPE, with
-        // AddrLib AddrResourceType's ADDR_RSRC_TEX_2D = 1. This extent
-        // covers mip 0 of a single-mip 2D allocation.
-        let (_, last) = target_spec::color_target_view(view, a2, a3).map_err(Residual::CommandLayout)?;
+        // AMD PAL gfx9ColorTargetView.cpp InitCommonImageView: MAX_MIP is
+        // the absolute last mip, and MIP0_WIDTH/HEIGHT are the base extent.
+        // For a 2D image, InitImageView sets MIP0_DEPTH to arraySize - 1.
+        let (first, last) = target_spec::color_view_slices(view);
+        let max_mip = a2 >> 28;
+        if (view >> 26) & 0xf > max_mip {
+            return Err(Residual::CommandLayout("saved_cb_view_mip"));
+        }
+        if last < first {
+            return Err(Residual::CommandLayout("saved_cb_view_slices"));
+        }
         if (a3 >> 24) & 3 != 1 {
             return Err(Residual::CommandLayout("saved_cb_resource_type_layout"));
         }
@@ -782,7 +839,7 @@ fn colour(regs: &Regs, slot: u32, gaps: &mut Gaps) -> Result<Vec<Geometry>, Resi
             return Err(Residual::CommandLayout("saved_cb_eqaa_plane_layout"));
         }
         Ok((SurfaceDesc { sw_mode: (a3 >> 14) & 0x1f, format, width: ((a2 >> 14) & 0x3fff) + 1,
-            height: (a2 & 0x3fff) + 1, levels: 1, slices: layers, linear_pitch: None }, 1 << fragments, bytes))
+            height: (a2 & 0x3fff) + 1, levels: max_mip + 1, slices: layers, linear_pitch: None }, 1 << fragments, bytes))
     })();
     let mut planes = vec![match layout {
         Ok((desc, samples, _)) => surface(image, Aspect::COLOR, image, desc, samples),
@@ -813,8 +870,13 @@ fn colour(regs: &Regs, slot: u32, gaps: &mut Gaps) -> Result<Vec<Geometry>, Resi
             let shortfall = metaclear::name::EXTENT_UNPROVEN;
             let bytes = layout.map_err(|_| shortfall).and_then(|(desc, samples, bytes)| {
                 if start == 0 || samples != 1 { return Err(shortfall); }
-                metaclear::dcc_size(desc.width, desc.height, desc.slices, bytes, desc.sw_mode,
-                    pipe_aligned, (a3 >> 24) & 3, a3 & (1 << 13) != 0)
+                let tail = if desc.levels == 1 { 1 } else {
+                    let layout = NativeLayout::for_game(&SurfaceDesc { slices: 1, ..desc })
+                        .map_err(|why| why.name())?;
+                    layout.mips.iter().position(|m| m.tail.is_some()).map_or(desc.levels, |m| m as u32)
+                };
+                metaclear::dcc_size_chain(desc.width, desc.height, desc.slices, bytes, desc.sw_mode,
+                    pipe_aligned, (a3 >> 24) & 3, a3 & (1 << 13) != 0, desc.levels, tail)
             });
             planes.push(Geometry::range(image, Aspect::METADATA, start, bytes,
                 Some(Layout::Dcc { swizzle: (a3 >> 14) & 0x1f, pipe_aligned })));
@@ -844,10 +906,20 @@ fn depth(regs: &Regs, gaps: &mut Gaps) -> Result<Vec<Geometry>, Residual> {
     let image = base(regs, lo, hi);
     let size = regs.by_addr(0x2801c);
     let samples = 1 << ((zinfo >> 2) & 3);
+    // AMD PAL gfx9DepthStencilView.cpp InitRegisters writes the base
+    // subresource size and InitRegistersCommon sets MIPID and MAXMIP.
+    let view = regs.by_addr(0x28008);
+    let max_mip = (zinfo >> 16) & 0xf;
     let desc = |format, sw_mode, slices| SurfaceDesc { sw_mode, format, width: (size & 0x3fff) + 1,
-        height: ((size >> 16) & 0x3fff) + 1, levels: 1, slices, linear_pitch: None };
-    let slices = target_spec::depth_target_view(regs.by_addr(0x28008), zinfo)
-        .map(|(_, last)| last + 1).map_err(Residual::CommandLayout);
+        height: ((size >> 16) & 0x3fff) + 1, levels: max_mip + 1, slices, linear_pitch: None };
+    let (first, last) = target_spec::depth_view_slices(view);
+    let slices = if (view >> 26) & 0xf > max_mip {
+        Err(Residual::CommandLayout("saved_db_view_mip"))
+    } else if last < first {
+        Err(Residual::CommandLayout("saved_db_view_slices"))
+    } else {
+        Ok(last + 1)
+    };
     let mut planes = Vec::new();
     if zfmt != 0 {
         // AMD gfx103.json ZFormat, and AddrLib AddrDepthFormat. The 24-bit
@@ -885,6 +957,7 @@ fn depth(regs: &Regs, gaps: &mut Gaps) -> Result<Vec<Geometry>, Residual> {
                 // Same extent as AddrLib HwlComputeHtileInfo, including its
                 // fixed sample argument. VRS metadata has a separate encoding.
                 if htile.base == 0 || htile.vrs_encoding != 0 { return Err(shortfall); }
+                if max_mip != 0 { return Err("saved_db_htile_mip_chain"); }
                 let desc = desc(1, swizzle, n);
                 metaclear::htile_size(desc.width, desc.height, n, swizzle, htile.pipe_aligned)
             });
@@ -1284,6 +1357,35 @@ mod tests {
     }
 
     #[test]
+    fn saved_plane_join_proves_the_exact_missing_command_field() {
+        let held = MapPlane { generation: 1, image: BASE, aspect: Aspect::COLOR.as_raw(),
+            start: BASE, end: Some(BASE + 0x10000), change: PlaneChange::Hold };
+        let evidence = PlaneEvidence {
+            key: SavedPlaneKey { generation: 1, source: PlaneSource::Command { queue: GFX, seq: 7, ordinal: 2 },
+                image: held.image, aspect: held.aspect, start: held.start, end: held.end },
+            missing: None,
+        };
+        let run = Run::Fixture;
+        let exact = lifetimes(&[held], |_| None);
+        assert!(matches!(join_command(evidence, Some((1, 4)), &exact), CommandJoin::Exact(_)));
+        assert!(join_command(evidence, Some((1, 4)), &exact).absence(evidence, run).is_none());
+
+        let retired = MapPlane { generation: 3, change: PlaneChange::Retire, ..held };
+        let ambiguous_clock = lifetimes(&[held, retired], |_| None);
+        let clock = join_command(evidence, Some((1, 4)), &ambiguous_clock).absence(evidence, run).unwrap();
+        assert_eq!(clock.operand, "NFTRACE1 per-command kernel map generation (u64)");
+        assert_eq!(clock.consumer.version, 2);
+        assert_eq!(clock.searched.len(), 5);
+
+        let registered = MapPlane { generation: 2, change: PlaneChange::Register, ..held };
+        let ambiguous_variant = lifetimes(&[held, registered], |_| None);
+        let variant = join_command(evidence, Some((1, 4)), &ambiguous_variant).absence(evidence, run).unwrap();
+        assert_eq!(variant.operand, "NFTRACE1 per-command image-registration variant ID");
+        assert_eq!(variant.consumer, clock.consumer);
+        assert!(variant.searched.iter().all(|(_, found)| matches!(found, SearchResult::Absent(_))));
+    }
+
+    #[test]
     fn saved_plane_target_and_texture_extents_use_layout_fields() {
         let mut regs = Regs::new();
         set(&mut regs, 0x28c60, (BASE >> 8) as u32);
@@ -1382,6 +1484,49 @@ mod tests {
         assert_eq!(planes[1].start, 0x10ea7f8000);
         assert_eq!(planes[1].end, Some(0x10ea840000));
         assert!(texture(&Tsharp::decode(&[0; 8])).is_empty());
+    }
+
+    #[test]
+    fn saved_plane_cb_and_db_allocations_use_the_guest_mip_chain() {
+        let mut regs = Regs::new();
+        let mut gaps = Gaps::new();
+        let cb_base = BASE;
+        set(&mut regs, 0x28c60, (cb_base >> 8) as u32);
+        set(&mut regs, 0x28c70, 10 << 2);
+        set(&mut regs, 0x28ee0, (27 << 14) | (1 << 24));
+        let cb_dimensions = (1023 << 14) | 511;
+        set(&mut regs, 0x28ec0, 4 << 28 | cb_dimensions);
+        let db_base = BASE + 0x400000;
+        set(&mut regs, 0x28048, (db_base >> 8) as u32);
+        set(&mut regs, 0x2801c, 1023 | (511 << 16));
+        let zinfo = 3 | (24 << 4) | (4 << 16);
+        set(&mut regs, 0x28040, zinfo);
+        for mip in 0..16 {
+            set(&mut regs, 0x28c6c, mip << 26);
+            set(&mut regs, 0x28008, mip << 26);
+            assert!(target_spec::color_target_view(mip << 26, 4 << 28 | cb_dimensions, 1 << 24).is_err());
+            assert!(target_spec::depth_target_view(mip << 26, zinfo).is_err());
+            let cb = colour(&regs, 0, &mut gaps).unwrap()[0];
+            let db = depth(&regs, &mut gaps).unwrap()[0];
+            for (plane, start, swizzle, bad_lod) in [
+                (cb, cb_base, 27, "saved_cb_view_mip"),
+                (db, db_base, 24, "saved_db_view_mip"),
+            ] {
+                if mip <= 4 {
+                    let desc = SurfaceDesc { sw_mode: swizzle, format: 56, width: 1024, height: 512,
+                        levels: 5, slices: 1, linear_pitch: None };
+                    let expected = NativeLayout::for_game(&desc).unwrap().slice_size;
+                    assert_eq!(plane.end, Some(start + expected));
+                    assert!(matches!(plane.layout, Some(Layout::Surface { desc: SurfaceDesc { levels: 5, .. }, .. })));
+                } else {
+                    assert_eq!(plane.missing, Some(Residual::CommandLayout(bad_lod)));
+                }
+            }
+        }
+        set(&mut regs, 0x28c6c, 1);
+        set(&mut regs, 0x28008, 1);
+        assert_eq!(colour(&regs, 0, &mut gaps).unwrap()[0].missing, Some(Residual::CommandLayout("saved_cb_view_slices")));
+        assert_eq!(depth(&regs, &mut gaps).unwrap()[0].missing, Some(Residual::CommandLayout("saved_db_view_slices")));
     }
 
     #[test]

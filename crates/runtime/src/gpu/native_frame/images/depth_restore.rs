@@ -16,6 +16,7 @@ use crate::gpu::native_pass::direct::{device::set_sample_locations, work::{Devic
 use crate::gpu::native_frame::issue::barrier::{ClearEvidence, Held, LocChain, Subresources};
 use crate::gpu::native_frame::msaa;
 use rdna::kernels::depth_restore::{self as shaders, Output};
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 use std::sync::OnceLock;
 use sparse::depth_remap::{MetadataCache, Rectangle, TileSource, stage_rectangle};
 
@@ -579,11 +580,27 @@ fn source_address<D: ImageDiagnostics>(diag: &D, base: u64, offset: u64) -> Resu
 }
 
 fn compute_queue<D: ImageDiagnostics>(diag: &D, flags: vk::QueueFlags, family: u32) -> bool {
-    // VkQueueFamilyProperties: "queueFlags is a bitmask of VkQueueFlagBits indicating capabilities of the queues".
-    let compute = flags.contains(vk::QueueFlags::COMPUTE);
-    diag.what_if(|v| wi::assumed(v, RestoreProof(()), wi::COMPUTE_QUEUE, 0, "device_depth_source_list", compute,
+    let compute = w::with_image_evaluation(diag, w::DEPTH_COMPUTE_ROW, "device_depth_source_list",
+        |evaluation| take_depth_compute_queue(evaluation, flags),
+        || take_depth_compute_queue(&mut Evaluation::<SealOff>::off(), flags));
+    diag.what_if(|v| v.check(wi::COMPUTE_QUEUE, 0, Outcome::Assumed { proof: "device_depth_source_list", pass: compute },
         Some(u64::from(family)), (!compute).then_some(name::IMAGE_GPU_WRITTEN_RANGE)));
     compute
+}
+
+#[inline(always)]
+fn depth_compute_queue<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, flags: vk::QueueFlags) -> bool {
+    // VkQueueFamilyProperties: "queueFlags is a bitmask of VkQueueFlagBits indicating capabilities of the queues".
+    if flags.contains(vk::QueueFlags::COMPUTE) {
+        return rdna::decide!(P, evaluation, "image.depth.compute.offered", true);
+    }
+    rdna::decide!(P, evaluation, "image.depth.compute.unavailable", false)
+}
+
+#[inline(always)]
+fn take_depth_compute_queue<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, flags: vk::QueueFlags) -> bool {
+    let compute = depth_compute_queue(evaluation, flags);
+    rdna::consume_decision!(P, evaluation, "image.depth.compute.consume", compute)
 }
 
 fn command_state<D: ImageDiagnostics>(diag: &D, rec: &mut dyn Recorder) -> Result<vk::CommandBuffer, &'static str> {
@@ -649,10 +666,25 @@ fn publish_restored<D: ImageDiagnostics>(diag: &D, contents: &mut depth_layout::
 }
 
 fn no_jobs<D: ImageDiagnostics>(diag: &D, jobs: &[Samples]) -> bool {
-    let empty = jobs.is_empty();
-    diag.what_if(|v| wi::assumed(v, RestoreProof(()), wi::NO_JOBS, 0,
-        "held_restore_job_list_complete", empty, Some(jobs.len() as u64), None));
+    let empty = w::with_image_evaluation(diag, w::DEPTH_EMPTY_ROW, "held_restore_job_list_complete",
+        |evaluation| take_empty_sample_batch(evaluation, jobs),
+        || take_empty_sample_batch(&mut Evaluation::<SealOff>::off(), jobs));
+    diag.what_if(|v| v.check(wi::NO_JOBS, 0, Outcome::Assumed { proof: "held_restore_job_list_complete", pass: empty }, Some(jobs.len() as u64), None));
     empty
+}
+
+#[inline(always)]
+fn empty_sample_batch<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, jobs: &[Samples]) -> bool {
+    if jobs.is_empty() {
+        return rdna::decide!(P, evaluation, "image.depth.jobs.empty", true);
+    }
+    rdna::decide!(P, evaluation, "image.depth.jobs.present", false)
+}
+
+#[inline(always)]
+fn take_empty_sample_batch<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, jobs: &[Samples]) -> bool {
+    let empty = empty_sample_batch(evaluation, jobs);
+    rdna::consume_decision!(P, evaluation, "image.depth.jobs.consume", empty)
 }
 
 fn proof_check<T>(v: &mut w::Visits, rule: w::Rule, part: u8, proof: &'static str,
@@ -669,13 +701,69 @@ fn device_attempt(v: &mut w::Visits, rule: w::Rule, result: Option<bool>, operan
         else if rule == wi::UINT_SCRATCH { "verified_uint_copy_route_and_geometry" }
         else { "held_depth_draw_plan_and_staging" };
     if let Some(pass) = result {
-        wi::assumed(v, RestoreProof(()), rule, 0, proof, pass, operand, reason);
+        if matches!(rule, wi::DEVICE_BUFFER_ALLOCATION | wi::DETILE_RECORD) {
+            v.check(rule, 0, Outcome::Assumed { proof, pass }, operand, reason);
+        } else {
+            wi::assumed(v, RestoreProof(()), rule, 0, proof, pass, operand, reason);
+        }
     } else {
         let missing = if rule == wi::DEVICE_BUFFER_ALLOCATION || rule == wi::MSAA_STAGE { "unattempted_depth_buffer_allocation" }
             else if rule == wi::UINT_SCRATCH { "unattempted_integer_depth_scratch" }
             else { "unattempted_native_depth_record" };
         v.check(rule, 0, Outcome::Unresolved(missing), operand, reason);
     }
+}
+
+type DeviceStage = (vk::Buffer, vk::DeviceMemory, u64);
+
+#[inline(always)]
+fn allocate_depth_stage<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    device: &crate::gpu::vk::Ctx, bytes: u64,
+) -> Result<DeviceStage, &'static str> {
+    match device.device_buffer_addressed(bytes, vk::BufferUsageFlags::STORAGE_BUFFER) {
+        Ok(stage) => rdna::decide!(P, evaluation, "image.depth.stage.allocated", Ok(stage)),
+        Err(_) => rdna::decide!(P, evaluation, "image.depth.stage.failed", Err(name::IMAGE_UPLOAD)),
+    }
+}
+
+#[inline(always)]
+fn consume_depth_stage<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    device: &crate::gpu::vk::Ctx, bytes: u64,
+) -> Result<DeviceStage, &'static str> {
+    let stage = allocate_depth_stage(evaluation, device, bytes);
+    rdna::consume_decision!(P, evaluation, "image.depth.stage.consume", stage)
+}
+
+#[inline(always)]
+fn depth_stage<D: ImageDiagnostics>(diag: &D, device: &crate::gpu::vk::Ctx, bytes: u64) -> Result<DeviceStage, &'static str> {
+    w::with_image_evaluation(diag, w::DEVICE_STAGE_ROW, w::DEVICE_STAGE_ROW.prerequisite,
+        |evaluation| consume_depth_stage(evaluation, device, bytes),
+        || consume_depth_stage(&mut Evaluation::<SealOff>::off(), device, bytes))
+}
+
+#[inline(always)]
+fn record_depth_detile<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    cmd: vk::CommandBuffer, jobs: &[gpudetile::Job],
+) -> Result<(), &'static str> {
+    match gpudetile::record(cmd, jobs) {
+        Ok(()) => rdna::decide!(P, evaluation, "image.depth.detile.recorded", Ok(())),
+        Err(why) => rdna::decide!(P, evaluation, "image.depth.detile.failed", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn consume_depth_detile<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    cmd: vk::CommandBuffer, jobs: &[gpudetile::Job],
+) -> Result<(), &'static str> {
+    let result = record_depth_detile(evaluation, cmd, jobs);
+    rdna::consume_decision!(P, evaluation, "image.depth.detile.consume", result)
+}
+
+#[inline(always)]
+fn depth_detile<D: ImageDiagnostics>(diag: &D, cmd: vk::CommandBuffer, jobs: &[gpudetile::Job]) -> Result<(), &'static str> {
+    w::with_image_evaluation(diag, w::DEPTH_DETILE_ROW, w::DEPTH_DETILE_ROW.prerequisite,
+        |evaluation| consume_depth_detile(evaluation, cmd, jobs),
+        || consume_depth_detile(&mut Evaluation::<SealOff>::off(), cmd, jobs))
 }
 
 fn uint_scratch_extent<D: ImageDiagnostics>(diag: &D, moves: &sparse::depth_remap::DepthMoves,
@@ -1143,7 +1231,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             });
             return Err(name::IMAGE_GPU_WRITTEN_RANGE);
         }
-        let allocated = c.device_buffer_addressed(bytes, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|_| name::IMAGE_UPLOAD);
+        let allocated = depth_stage(diag, c, bytes);
         diag.what_if(|v| {
             device_attempt(v, wi::DEVICE_BUFFER_ALLOCATION, Some(allocated.is_ok()), Some(bytes), allocated.as_ref().err().copied());
             if allocated.is_err() { device_source_residuals(v, &sources, rec.failed()); }
@@ -1171,7 +1259,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 device_attempt(v, wi::RECORD_DEVICE_DRAWS, None, None, Some(why));
             });
         })?;
-        let detiled = gpudetile::record(cmd, &detile);
+        let detiled = depth_detile(diag, cmd, &detile);
         diag.what_if(|v| {
             device_attempt(v, wi::DETILE_RECORD, Some(detiled.is_ok()), Some(detile.len() as u64), detiled.err());
             if detiled.is_err() { device_attempt(v, wi::RECORD_DEVICE_DRAWS, None, None, detiled.err()); }

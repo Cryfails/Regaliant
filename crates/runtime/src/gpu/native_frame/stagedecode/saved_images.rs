@@ -120,7 +120,7 @@ impl SavedImages {
         let user = stage_user(regs, data, count);
         let guest = Guest {
             arena: mem.arena, stale: &Default::default(), unrun: None,
-            blanket: false, log: None, sub: mem.sub, lax: None,
+            blanket: false, log: None, sub: mem.sub, lax: None, watch: (),
         };
         read_descriptors(plan, user, addr, &guest, covered, |i| sh_word(data + u32::from(i)), &mut observe);
         if !plan.plan.errors.is_empty() { return Err(SavedImageGap::Plan(addr)); }

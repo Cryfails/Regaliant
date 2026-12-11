@@ -14,6 +14,7 @@ fn native_predicates(witness: &mut wi::Witnesses) {
     let range = plane.layer_range(0).unwrap();
     let images = NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
     let diag = &images.contents.ledger.diagnostics;
+    diag.what_if(w::Visits::staging_fixture);
     let regs = fixture::target_regs(2, 3, false, 24);
     let mut target = depth_target_spec(&regs).unwrap();
     target.compressed = true;
@@ -61,11 +62,17 @@ fn native_predicates(witness: &mut wi::Witnesses) {
     for len in [0, 1024, isize::MAX as u64 + 4096] {
         assert_eq!(raw_bytes(diag, len, DsPlane::Depth).is_ok(), len <= 1024);
     }
-    assert!(compute_queue(diag, vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE, 0));
-    assert!(!compute_queue(diag, vk::QueueFlags::TRANSFER, 1));
+    // Every additional queue capability is immaterial to the COMPUTE bit.
+    for other in [vk::QueueFlags::empty(), vk::QueueFlags::GRAPHICS,
+        vk::QueueFlags::TRANSFER, vk::QueueFlags::from_raw(u32::MAX & !vk::QueueFlags::COMPUTE.as_raw())] {
+        assert!(!compute_queue(diag, other, 0));
+        assert!(compute_queue(diag, other | vk::QueueFlags::COMPUTE, 0));
+    }
     assert!(command_state(diag, &mut NoteRecorder::default()).is_err());
 
     let job = Samples { plane: DsPlane::Depth, layer: 0, rect: rect(4, 4), offset: 0, stride: 16, mask: None };
+    assert!(no_jobs(diag, &[]));
+    assert!(!no_jobs(diag, &[job]));
     let mut interior = vec![0u8; 514];
     interior[438..440].copy_from_slice(&0x786du16.to_le_bytes());
     for exact in [false, true] {
@@ -243,6 +250,7 @@ fn device_restore_attempts(witness: &mut wi::Witnesses, regs: &Regs, layout: dep
         let arena = DeviceBytes::filled(&mut rec, layout.stencil.unwrap().range(), 0x31313131);
         let mut holes = HoleList::default();
         let mut images = NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
+        images.contents.ledger.diagnostics.what_if(w::Visits::staging_fixture);
         images.depth_bindings.depth_pattern = Some((pattern, false));
         let t = depth_target_spec(regs).unwrap();
         let base = t.base;

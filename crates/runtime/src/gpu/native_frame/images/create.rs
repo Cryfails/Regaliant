@@ -2,6 +2,7 @@ use crate::gpu::native_frame::hostlife::vk_lost;
 use super::super::issue::allwhy::what_if::{Outcome, wifimg as w};
 use w::wifimg_create as wi;
 use createinfo::{ExtentCheck, FORMAT_NOT_OFFERED};
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 
 // The constructor is local to the producer. Ordinary diagnostic visits carry no proof.
 pub(crate) struct CreateProof(());
@@ -202,8 +203,70 @@ fn d32_stand_in(v: &mut w::Visits, unrestricted: bool, base: u64, bits: Option<u
 }
 
 fn record_stage(v: &mut w::Visits, rule: w::Rule, bytes: usize, result: Option<bool>) {
-    wi::attempt(v, CreateProof(()), rule, 0, "nonempty_host_copy_regions", result, Some(bytes as u64),
-        (!result.unwrap_or(false)).then_some(if result.is_some() { name::IMAGE_UPLOAD } else { "unattempted_host_buffer_result" }));
+    let proof = "nonempty_host_copy_regions";
+    let outcome = result.map_or(Outcome::Unresolved(proof), |pass| Outcome::Assumed { proof, pass });
+    v.check(rule, 0, outcome, Some(bytes as u64), match result {
+        Some(true) => None,
+        Some(false) => Some(name::IMAGE_UPLOAD),
+        None => Some("unattempted_host_buffer_result"),
+    });
+}
+
+type HostStage = (vk::Buffer, vk::DeviceMemory, *mut u8);
+
+#[inline(always)]
+fn allocate_host_stage<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    device: &crate::gpu::vk::Ctx, bytes: u64, usage: vk::BufferUsageFlags,
+) -> Result<HostStage, String> {
+    match device.host_buffer(bytes, usage) {
+        Ok(stage) => rdna::decide!(P, evaluation, "image.stage.host.allocated", Ok(stage)),
+        Err(error) => rdna::decide!(P, evaluation, "image.stage.host.failed", Err(error)),
+    }
+}
+
+#[inline(always)]
+fn consume_host_stage<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    device: &crate::gpu::vk::Ctx, bytes: u64, usage: vk::BufferUsageFlags,
+) -> Result<HostStage, String> {
+    let stage = allocate_host_stage(evaluation, device, bytes, usage);
+    rdna::consume_decision!(P, evaluation, "image.stage.host.consume", stage)
+}
+
+#[inline(always)]
+fn host_stage<D: ImageDiagnostics>(diag: &D, device: &crate::gpu::vk::Ctx, bytes: usize,
+    usage: vk::BufferUsageFlags, multisampled: bool,
+) -> Result<HostStage, &'static str> {
+    let row = if multisampled { w::MSAA_HOST_STAGING_ROW } else { w::HOST_STAGING_ROW };
+    w::with_image_evaluation(diag, row, row.prerequisite,
+        |evaluation| consume_host_stage(evaluation, device, bytes as u64, usage),
+        || consume_host_stage(&mut Evaluation::<SealOff>::off(), device, bytes as u64, usage))
+        .map_err(|e| {
+            crate::warn!("native images: staging {} bytes: {e}", bytes);
+            name::IMAGE_UPLOAD
+        })
+}
+
+#[inline(always)]
+fn create_image_on_device<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    device: &crate::gpu::vk::Ctx, info: &vk::ImageCreateInfo<'_>,
+) -> Result<vk::Image, vk::Result> {
+    // Vulkan vkCreateImage returns a VkImage only for VK_SUCCESS.
+    let call = || unsafe { device.device.create_image(info, None).map_err(vk_lost("vkCreateImage")) };
+    #[cfg(test)]
+    let call = || crate::gpu::vk::test_failure::take(crate::gpu::vk::test_failure::Call::CreateImage)
+        .map_or_else(call, Err);
+    match call() {
+        Ok(image) => rdna::decide!(P, evaluation, "image.create.vulkan.created", Ok(image)),
+        Err(why) => rdna::decide!(P, evaluation, "image.create.vulkan.failed", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_created_image<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    device: &crate::gpu::vk::Ctx, info: &vk::ImageCreateInfo<'_>,
+) -> Result<vk::Image, vk::Result> {
+    let result = create_image_on_device(evaluation, device, info);
+    rdna::consume_decision!(P, evaluation, "image.create.vulkan.consume", result)
 }
 
 fn color_pattern<D: ImageDiagnostics>(diag: &D, pattern: HolePattern, base: u64) -> Option<vk::ClearColorValue> {
@@ -325,7 +388,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None => ci,
         };
         let ci = if srgb_pair.is_some() { ci.push_next(&mut format_list) } else { ci };
-        let image = unsafe { c.device.create_image(&ci, None).map_err(vk_lost("vkCreateImage")) };
+        let image = w::with_image_evaluation(&self.contents.ledger.diagnostics, w::CREATE_IMAGE_ROW,
+            "legal Vulkan create info", |evaluation| take_created_image(evaluation, c, &ci),
+            || take_created_image(&mut Evaluation::<SealOff>::off(), c, &ci));
         self.contents.ledger.diagnostics.what_if(|v| {
             create_info_stand_ins(v, spec.format, srgb_pair, sharing.as_deref(), c.queue_family_properties.len());
             v.check(w::CREATE_CALL, 0, Outcome::Exact(image.is_ok()), None, None);
@@ -1058,10 +1123,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), b.buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, std::slice::from_ref(copy)) };
         }
         if !regions.is_empty() || !stencil_regions.is_empty() {
-            let staged = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
-                crate::warn!("native images: staging {} bytes: {e}", staging.len());
-                name::IMAGE_UPLOAD
-            });
+            let staged = host_stage(&self.contents.ledger.diagnostics, c, staging.len(), vk::BufferUsageFlags::TRANSFER_SRC, false);
             self.contents.ledger.diagnostics.what_if(|v| record_stage(v, wi::STAGE_ALLOCATION, staging.len(), Some(staged.is_ok())));
             let (buffer, memory, ptr) = staged?;
             unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };
@@ -1181,10 +1243,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                             device?
                         } else { None };
                         if !regions.is_empty() {
-                            let staged = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|e| {
-                                crate::warn!("native images: staging {} bytes: {e}", staging.len());
-                                name::IMAGE_UPLOAD
-                            });
+                            let staged = host_stage(&self.contents.ledger.diagnostics, c, staging.len(), vk::BufferUsageFlags::STORAGE_BUFFER, true);
                             self.contents.ledger.diagnostics.what_if(|v| record_stage(v, wi::MSAA_HOST_STAGING, staging.len(), Some(staged.is_ok())));
                             let (buffer, memory, ptr) = staged?;
                             unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };

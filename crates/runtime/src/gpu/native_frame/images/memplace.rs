@@ -31,6 +31,7 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::{self as w, wifimg_create as wi};
+use crate::gpu::native_frame::issue::allwhy::what_if::Outcome;
 
 // The constructor is local to the producer. Ordinary diagnostic visits carry no proof.
 pub(crate) struct PlacementProof(());
@@ -40,6 +41,7 @@ impl PlacementProof {
 }
 use ash::vk::Handle;
 use parking_lot::Mutex;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, On as SealOn};
 use std::sync::LazyLock;
 
 /// The most a block holds, bytes ("about 256 MiB"): the block is smaller where the heap is (`Policy`).
@@ -95,7 +97,8 @@ fn allocation_check(v: &mut w::Visits, rule: w::Rule, result: Option<bool>, size
     let proof = if rule == wi::DEDICATED_ALLOCATION { "dedicated_route_and_allocation_slot" }
         else if rule == wi::ALLOCATE_BLOCK { "no_reusable_block_and_allocation_slot" }
         else { "block_allocation_failed_and_request_is_smaller" };
-    wi::attempt(v, PlacementProof(()), rule, 0, proof, result, Some(size),
+    let outcome = result.map_or(Outcome::Unresolved(proof), |pass| Outcome::Assumed { proof, pass });
+    v.check(rule, 0, outcome, Some(size),
         (!result.unwrap_or(false)).then_some(if result.is_some() { "image_create_failed" } else { "unattempted_vkAllocateMemory_return" }));
 }
 
@@ -105,7 +108,16 @@ fn place_allocation<D: ImageDiagnostics>(dev: &mut dyn Device, diag: &D, rule: w
     if !D::WHAT_IF {
         return dev.allocate(ty, size, dedicated);
     }
-    let (result, vulkan_attempted) = dev.allocate_observed(ty, size, dedicated);
+    let row = if rule == wi::DEDICATED_ALLOCATION { w::DEDICATED_ALLOC_ROW }
+        else if rule == wi::ALLOCATE_BLOCK { w::BLOCK_ALLOC_ROW }
+        else { w::BLOCK_RETRY_ROW };
+    let mut observed = None;
+    diag.what_if(|visits| {
+        if let Some(mut evaluation) = visits.image_evaluation(row, row.prerequisite) {
+            observed = Some(dev.allocate_observed(Some(&mut evaluation), ty, size, dedicated));
+        }
+    });
+    let (result, vulkan_attempted) = observed.unwrap_or_else(|| dev.allocate_observed(None, ty, size, dedicated));
     diag.what_if(|v| allocation_check(v, rule, vulkan_attempted.then(|| result.is_ok()), size));
     result
 }
@@ -141,7 +153,7 @@ pub(in crate::gpu::native_frame::images) trait Device {
     /// The second field confirms a real Vulkan call, independently of the
     /// placer accepting the result. Software budget stops and model devices
     /// have no Vulkan result to report.
-    fn allocate_observed(&mut self, ty: u32, size: u64, dedicated: Option<vk::Image>)
+    fn allocate_observed(&mut self, _: Option<&mut Evaluation<'_, SealOn>>, ty: u32, size: u64, dedicated: Option<vk::Image>)
         -> (Result<vk::DeviceMemory, String>, bool) {
         (self.allocate(ty, size, dedicated), false)
     }
@@ -171,6 +183,29 @@ impl std::fmt::Display for Refusal {
 pub(crate) struct Placed {
     pub memory: vk::DeviceMemory,
     pub offset: u64,
+}
+
+#[inline(always)]
+fn bind_image_on_device<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    c: &crate::gpu::vk::Ctx, image: vk::Image, placed: Placed,
+) -> Result<(), vk::Result> {
+    // Vulkan vkBindImageMemory binds the given memory interval on VK_SUCCESS.
+    let call = || unsafe { c.device.bind_image_memory(image, placed.memory, placed.offset).map_err(vk_lost("vkBindImageMemory")) };
+    #[cfg(test)]
+    let call = || crate::gpu::vk::test_failure::take(crate::gpu::vk::test_failure::Call::BindImageMemory)
+        .map_or_else(call, Err);
+    match call() {
+        Ok(()) => rdna::decide!(P, evaluation, "image.create.bind.bound", Ok(())),
+        Err(why) => rdna::decide!(P, evaluation, "image.create.bind.failed", Err(why)),
+    }
+}
+
+#[inline(always)]
+fn take_image_binding<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    c: &crate::gpu::vk::Ctx, image: vk::Image, placed: Placed,
+) -> Result<(), vk::Result> {
+    let result = bind_image_on_device(evaluation, c, image, placed);
+    rdna::consume_decision!(P, evaluation, "image.create.bind.consume", result)
 }
 
 struct Block {
@@ -629,7 +664,10 @@ impl SharedPlacer {
         let placed = self.place_on_with(c, image, diag);
         observed(diag, CreateStage::Memory, placed.is_ok());
         let placed = placed?;
-        if let Err(e) = unsafe { c.device.bind_image_memory(image, placed.memory, placed.offset).map_err(vk_lost("vkBindImageMemory")) } {
+        let bound = w::with_image_evaluation(diag, w::BIND_IMAGE_ROW, "image created and placed",
+            |evaluation| take_image_binding(evaluation, c, image, placed),
+            || take_image_binding(&mut Evaluation::<SealOff>::off(), c, image, placed));
+        if let Err(e) = bound {
             self.release_on(c, image);
             observed(diag, CreateStage::Bind, false);
             return Err(format!("bind image memory: {e}"));
@@ -668,15 +706,47 @@ impl Device for CtxDevice<'_> {
     }
 
     fn allocate(&mut self, ty: u32, size: u64, dedicated: Option<vk::Image>) -> Result<vk::DeviceMemory, String> {
-        self.allocate_observed(ty, size, dedicated).0
+        self.allocate_checked(&mut Evaluation::<SealOff>::off(), ty, size, dedicated).0
     }
 
-    fn allocate_observed(&mut self, ty: u32, size: u64, dedicated: Option<vk::Image>)
+    fn allocate_observed(&mut self, evaluation: Option<&mut Evaluation<'_, SealOn>>, ty: u32, size: u64, dedicated: Option<vk::Image>)
         -> (Result<vk::DeviceMemory, String>, bool) {
+        match evaluation {
+            Some(evaluation) => self.allocate_checked(evaluation, ty, size, dedicated),
+            None => self.allocate_checked(&mut Evaluation::<SealOff>::off(), ty, size, dedicated),
+        }
+    }
+
+    fn free(&mut self, memory: vk::DeviceMemory) {
+        unsafe { self.0.device.free_memory(memory, None) };
+    }
+}
+
+impl CtxDevice<'_> {
+    #[inline(always)]
+    fn allocate_checked<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, ty: u32,
+        size: u64, dedicated: Option<vk::Image>,
+    ) -> (Result<vk::DeviceMemory, String>, bool) {
         let c = self.0;
         if c.refuse_alloc(ty, size) {
             return (Err(format!("vkAllocateMemory({size}): {} (refused: video memory ran out recently, or DS_SIM_VRAM_MIB)", crate::gpu::vk::SIM_OOM)), false);
         }
+        (self.take_allocated_memory(evaluation, ty, size, dedicated), true)
+    }
+
+    #[inline(always)]
+    fn take_allocated_memory<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, ty: u32,
+        size: u64, dedicated: Option<vk::Image>,
+    ) -> Result<vk::DeviceMemory, String> {
+        let result = self.allocate_image_memory(evaluation, ty, size, dedicated);
+        rdna::consume_decision!(P, evaluation, "image.placement.allocate.consume", result)
+    }
+
+    #[inline(always)]
+    fn allocate_image_memory<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, ty: u32,
+        size: u64, dedicated: Option<vk::Image>,
+    ) -> Result<vk::DeviceMemory, String> {
+        let c = self.0;
         let mut di = vk::MemoryDedicatedAllocateInfo::default();
         let mut ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
         if let Some(image) = dedicated {
@@ -700,11 +770,10 @@ impl Device for CtxDevice<'_> {
             format!("vkAllocateMemory({size}): {e}")
         });
         crate::gpu::vk::note_alloc("image memory", size, t0);
-        (r, true)
-    }
-
-    fn free(&mut self, memory: vk::DeviceMemory) {
-        unsafe { self.0.device.free_memory(memory, None) };
+        match r {
+            Ok(memory) => rdna::decide!(P, evaluation, "image.placement.allocate.allocated", Ok(memory)),
+            Err(why) => rdna::decide!(P, evaluation, "image.placement.allocate.failed", Err(why)),
+        }
     }
 }
 
@@ -829,6 +898,7 @@ fn wifimg_allocation_witnesses(witness: &mut wi::Witnesses, c: &crate::gpu::vk::
         if fail_first { failures.push(Call::ImageMemory { bytes: first, dedicated }); }
         if fail_retry { failures.push(Call::ImageMemory { bytes: memory.size, dedicated: false }); }
         let diag = WithImageWhatIf::<NoDiag>::default();
+        diag.what_if(w::Visits::staging_fixture);
         let placed = with_failures(&failures, || placer.place_with(&mut device, image, ty, request, &diag));
         let rule = if dedicated { wi::DEDICATED_ALLOCATION } else { wi::ALLOCATE_BLOCK };
         wi::assert_attempt(&diag, rule, !fail_first, Some(first), fail_first.then_some(name::IMAGE_CREATE));

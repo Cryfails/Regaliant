@@ -82,6 +82,56 @@ pub(crate) struct AbsentInputProof<'a> {
     pub reference: &'a str,
 }
 
+/// One branch of a mixed row closed as unreachable. A `DomainProof` is per row; a row whose other branches are witnessed closes one
+/// branch only by a named proof test that walks the whole legal domain through the production builders and fails if any input reaches
+/// the branch. The test is named by the function itself (`branch_proof_test!`); the audit runs the walk the test runs and rejects a
+/// declared name that is not the function's own, an empty premise or exclusion, a branch the row does not register, a row with no other
+/// branch, and a walk that reaches the branch.
+pub(crate) struct BranchProof<'a> {
+    pub row: RowKey<'a>,
+    pub predicate: &'a str,
+    pub branch: &'a str,
+    pub source: &'a str,
+    pub premises: &'a str,
+    pub exclusion: &'a str,
+    /// The declared test name: the crosswalk line's proof column for the branch.
+    pub test: &'a str,
+    /// The path of the `#[test]` function (`std::any::type_name_of_val` of the function item, `branch_proof_test!`).
+    pub test_path: &'static str,
+    /// The walk that test asserts: false when a legal input reaches the branch, or the premises are not the proof's.
+    pub executable: fn(premises: &str) -> bool,
+}
+
+/// The path of a branch proof test, from the function item itself.
+#[cfg(test)]
+macro_rules! branch_proof_test {
+    ($test:path) => {
+        std::any::type_name_of_val(&$test)
+    };
+}
+#[cfg(test)]
+pub(crate) use branch_proof_test;
+
+fn valid_test_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Whether `proof` closes the branch `want` of a row whose requirements are `rows`.
+pub(crate) fn valid_branch_proof(proof: &BranchProof<'_>, rows: &[&Entry<'_>], want: &Entry<'_>) -> bool {
+    proof.row == want.row
+        && proof.branch == want.binding.branch
+        && proof.predicate == want.binding.predicate
+        && proof.source == want.source
+        && valid_test_name(proof.test)
+        && proof.test == want.proof
+        && proof.test_path.rsplit_once("::").is_some_and(|(module, name)| !module.is_empty() && name == proof.test)
+        && nonempty(proof.premises)
+        && nonempty(proof.exclusion)
+        && rows.iter().any(|row| row.binding.branch != proof.branch)
+        && (proof.executable)(proof.premises)
+}
+
 pub(crate) struct LiveOnlyProof<'a> {
     pub row: RowKey<'a>,
     pub boundary: rdna::seal::registry::SiteOwner<'a>,
@@ -111,6 +161,7 @@ pub(crate) struct Proofs<'a> {
     pub absent: &'a [AbsentInputProof<'a>],
     pub live_only: &'a [LiveOnlyProof<'a>],
     pub retired: &'a [RetiredProof<'a>],
+    pub branches: &'a [BranchProof<'a>],
 }
 
 #[derive(Clone, Copy)]
@@ -321,6 +372,8 @@ pub(crate) struct Audit {
     families: BTreeMap<String, Count>,
     gaps: Vec<String>,
     retired: Vec<String>,
+    /// Branches of mixed rows closed by a valid `BranchProof`.
+    proved_branches: Vec<String>,
     expected_branches: usize,
     missing_branches: usize,
     expected_classes: usize,
@@ -365,6 +418,12 @@ impl Audit {
             self.unregistered_kinds
         )
         .unwrap();
+        if !self.proved_branches.is_empty() {
+            writeln!(report, "branches proved unreachable ({}):", self.proved_branches.len()).unwrap();
+            for line in &self.proved_branches {
+                writeln!(report, "{line}").unwrap();
+            }
+        }
         if !self.retired.is_empty() {
             writeln!(report, "retired rows ({}):", self.retired.len()).unwrap();
         }
@@ -656,6 +715,7 @@ pub(crate) fn verify_with_recording_gaps<'a>(
         families: BTreeMap::new(),
         gaps: Vec::new(),
         retired: Vec::new(),
+        proved_branches: Vec::new(),
         expected_branches: 0,
         missing_branches: 0,
         expected_classes: 0,
@@ -723,6 +783,14 @@ pub(crate) fn verify_with_recording_gaps<'a>(
         for want in &requirements {
             let class = (want.scenario, want.kind, want.class);
             classes.insert(class);
+            // A branch proved unreachable over the legal domain owes no witness, and must not have one.
+            if row_events.iter().all(|event| event.witness.branch() != want.binding.branch)
+                && proofs.branches.iter().any(|proof| valid_branch_proof(proof, &requirements, want))
+            {
+                audit.proved_branches.push(format!("BRANCH-PROOF {} | branch={} | test={}",
+                    display_key(key), want.binding.branch, want.proof));
+                continue;
+            }
             let instances = matching_instances(mode, want);
             audit.expected_branches += instances.len().max(1);
             if instances.is_empty() {

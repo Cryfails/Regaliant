@@ -460,6 +460,14 @@ impl Evidence {
         self.strict.contains_key(name)
     }
 
+    /// Test view of the report: one line per failing rule (with its details) and per unevaluated check, in order.
+    #[cfg(test)]
+    pub(crate) fn reason_lines(&self) -> Vec<String> {
+        let failures = self.strict.iter().map(|(name, f)| format!("failure {name} {:?}", f.details));
+        let unknown = self.unknown.iter().map(|name| format!("unevaluated {name}"));
+        failures.chain(unknown).collect()
+    }
+
     pub(crate) fn has_failure(&self) -> bool {
         !self.strict.is_empty()
     }

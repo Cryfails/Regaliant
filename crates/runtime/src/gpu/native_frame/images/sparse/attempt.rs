@@ -588,9 +588,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 || take_depth_registration(&mut Evaluation::<Off>::off(), p.depth_layout, which, layout, p.base, p.levels, p.layers, &stencil));
             if let Err(why) = checked {
                 // No legal depth plan reaches this arm: a depth target bind and a depth twin texture both carry the layout proof of
-                // the very layout the registration asks, so it holds. `fixm3b4_proof` proves that claim over the legal domain; the
-                // arm stays as the guard of an input outside it and carries no marker.
-                return Made::Refused(why);
+                // the very layout the registration asks. The branch is closed by the branch-level domain proof `fixm3b4_proof::proof`
+                // (seal_audit::BranchProof), whose test walks the legal domain through the production builders.
+                return rdna::decide!(P, evaluation, "draw.target.create_attempt.sparse_layout_refused", Made::Refused(why));
             }
         }
         // From here the image has bytes the game has not mapped, or may unmap: sparse, or a named dense route.

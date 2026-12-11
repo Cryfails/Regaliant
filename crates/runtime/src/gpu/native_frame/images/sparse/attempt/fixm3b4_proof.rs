@@ -129,3 +129,54 @@ fn fixm2a2_sparse_target_allocation() {
     // Changing the premise breaks the proof.
     assert!(!prove("any plan"));
 }
+
+const ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifdraw", owner: "images/target_spec.rs::observe_target_bind", check: "draw.target.create_attempt",
+    part: "slot or 8", prerequisite: "target requires allocation and binding",
+};
+
+/// The branch-level domain proof of `draw.target.create_attempt.sparse_layout_refused` (the row's other branches are witnessed):
+/// the shared audit runs `fixm2a2_sparse_target_allocation` and closes the branch only when that test passes under its own name.
+pub(crate) fn branch_proof() -> crate::seal_audit::BranchProof<'static> {
+    let test_path = crate::seal_audit::branch_proof_test!(fixm2a2_sparse_target_allocation);
+    crate::seal_audit::BranchProof {
+        row: ROW,
+        predicate: "draw.target.create_attempt",
+        branch: "draw.target.create_attempt.sparse_layout_refused",
+        source: "Vulkan Sparse Resource Features and vkQueueBindSparse; native image allocation and initial residency",
+        premises: PREMISES,
+        exclusion: EXCLUSION,
+        test: "fixm2a2_sparse_target_allocation",
+        test_path,
+        executable: prove,
+    }
+}
+
+/// The audit closes the branch with the proof, and rejects it under a name that is not the test's own, with an empty premise,
+/// for a branch the row does not register, or when the test fails.
+#[test]
+fn fixm3b4b_branch_proof_is_checked_by_name() {
+    use crate::seal_audit::{BranchProof, valid_branch_proof};
+    const CROSSWALK: &str = include_str!("../../../issue/allwhy/catalogue/wifdraw.seal.tsv");
+    let entries = rdna::seal::registry::parse("wifdraw", CROSSWALK).unwrap();
+    let rows: Vec<_> = entries.iter().filter(|entry| entry.row == ROW).collect();
+    let want = rows.iter().copied().find(|entry| entry.binding.branch == "draw.target.create_attempt.sparse_layout_refused")
+        .expect("the guarded branch is registered");
+    assert!(rows.iter().any(|entry| entry.binding.branch != want.binding.branch), "a mixed row");
+    let proof = branch_proof();
+    assert!(proof.test_path.ends_with("fixm3b4_proof::fixm2a2_sparse_target_allocation"), "{}", proof.test_path);
+    assert!(valid_branch_proof(&proof, &rows, want));
+    let renamed = BranchProof { test: "fixm2a2_sparse_target_allocation_x", ..branch_proof() };
+    assert!(!valid_branch_proof(&renamed, &rows, want), "a declared name that is not the function's own");
+    let pathless = BranchProof { test_path: "fixm2a2_sparse_target_allocation", ..branch_proof() };
+    assert!(!valid_branch_proof(&pathless, &rows, want), "a test path without its module");
+    let unpremised = BranchProof { premises: " ", ..branch_proof() };
+    assert!(!valid_branch_proof(&unpremised, &rows, want));
+    let other = rows.iter().copied().find(|entry| entry.binding.branch != want.binding.branch).unwrap();
+    assert!(!valid_branch_proof(&proof, &rows, other), "the proof closes only its own branch");
+    assert!(!valid_branch_proof(&proof, &[want], want), "a one-branch row takes a DomainProof, not a branch proof");
+    let failing = BranchProof { executable: |_| false, ..branch_proof() };
+    assert!(!valid_branch_proof(&failing, &rows, want), "a walk that reaches the branch");
+    let moved = BranchProof { premises: "any plan", ..branch_proof() };
+    assert!(!valid_branch_proof(&moved, &rows, want), "the walk holds only under the proof's own premises");
+}

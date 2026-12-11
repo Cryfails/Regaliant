@@ -594,11 +594,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.observe_guest_sync_with::<false>(arena, r, evidence);
     }
 
-    pub(super) fn observe_guest_sync_with<const REFILL: bool>(&self, arena: &dyn Arena, r: GuestRange, evidence: &mut super::super::issue::allwhy::Evidence) {
+    /// Records every reason the guest sync of `r` is refused for; returns the first (the one `guest_sync_refusal_of` names, the
+    /// layers first), so a caller that stops where the native sync stops can.
+    pub(super) fn observe_guest_sync_with<const REFILL: bool>(&self, arena: &dyn Arena, r: GuestRange, evidence: &mut super::super::issue::allwhy::Evidence) -> Option<&'static str> {
         use super::super::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
         if r.len == 0 {
-            return;
+            return None;
         }
+        let mut refused = None;
         let end = r.base.saturating_add(r.len);
         for base in self.over(r.base, end) {
             let Some(e) = self.active.surfaces.get(&base) else { continue };
@@ -615,6 +618,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     evidence.unevaluated("image_guest_sync:msaa_copy_pipeline");
                 }
                 if let Verdict::Refuse(name) = answer {
+                    refused = refused.or(Some(name));
                     evidence.failure(name);
                     evidence.detail(name, format!("guest_sync:{base:#x}:layer:{layer}"));
                 }
@@ -623,8 +627,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let auxiliary = self.auxiliary_meeting(r);
         let uncovered = self.uncovered_hole(arena, r);
         for why in [auxiliary.map(|(_, why)| why), uncovered].into_iter().flatten() {
+            refused = refused.or(Some(why));
             evidence.failure(why);
         }
+        refused
     }
 
     /// See [`ImageStore::sync_to_arena`].

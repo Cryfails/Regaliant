@@ -583,7 +583,8 @@ fn all_five_catalogues_use_one_audit() {
     domains.extend(translator_input_domains);
     let mut retired = draw_retired;
     retired.push(translation_retired);
-    let proofs = Proofs { domains: &domains, live_only: &live_only, retired: &retired, ..Proofs::default() };
+    let branches = [crate::gpu::native_frame::images::sparse::attempt::fixm3b4_proof::branch_proof()];
+    let proofs = Proofs { domains: &domains, live_only: &live_only, retired: &retired, branches: &branches, ..Proofs::default() };
     let batches = compute_batches.iter().chain(fixcompc_fixtures::fixcompc_seal_fixtures())
         .chain(&draw_batches)
         .chain(&image_batches_inner).chain(image_batches)

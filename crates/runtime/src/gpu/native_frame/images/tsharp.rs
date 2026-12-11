@@ -1586,27 +1586,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // Vulkan spec, VkImageViewCreateInfo valid usage: a `CUBE` or `CUBE_ARRAY` view needs an image created with
         // `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT`.
         let cube_invalid = matches!(vk::ImageViewType::from_raw(key.ty), vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY) && !e.cube_ok;
-        if cube_invalid {
-            if !OBSERVE { return Err(name::IMAGE_CUBE_UNSUPPORTED); }
-            failure(ImageStage::ViewCube, name::IMAGE_CUBE_UNSUPPORTED, e.image);
-        }
+        // Vulkan VkImageViewCreateInfo requires a compatible format.
         let format = vk::Format::from_raw(key.format);
-        if format != e.format {
-            // Vulkan VkImageViewCreateInfo requires a compatible format.
-            // Only the declared sRGB twin and MSAA storage view are offered.
-            let storage = e.msaa_storage && key.purpose == Purpose::Storage
-                && msaaimg::storage_key(e.format, e.layers).is_ok_and(|k| k.format == key.format);
-            let declared = if storage {
-                format_table::view_compatible(e.format, format)
-            } else {
-                srgbpair::sampled_view_declared(e.format, e.srgb_pair, format)
-            };
-            if !declared {
-                if OBSERVE { failure(ImageStage::ViewFormat, name::IMAGE_FORMAT_USAGE, e.image); }
-                return Err(if cube_invalid { name::IMAGE_CUBE_UNSUPPORTED } else { name::IMAGE_FORMAT_USAGE });
+        if cube_invalid {
+            if OBSERVE {
+                failure(ImageStage::ViewCube, name::IMAGE_CUBE_UNSUPPORTED, e.image);
+                // Research after the native stop: the format rule's own predicate on the same key and image (pure; no
+                // device work and no effect on the result, which is the cube refusal).
+                if !view_format_declared(e, &key, format) { failure(ImageStage::ViewFormat, name::IMAGE_FORMAT_USAGE, e.image); }
             }
+            return Err(name::IMAGE_CUBE_UNSUPPORTED);
         }
-        if OBSERVE && cube_invalid { return Err(name::IMAGE_CUBE_UNSUPPORTED); }
+        if !view_format_declared(e, &key, format) {
+            if OBSERVE { failure(ImageStage::ViewFormat, name::IMAGE_FORMAT_USAGE, e.image); }
+            return Err(name::IMAGE_FORMAT_USAGE);
+        }
         let comps = vk::ComponentMapping { r: vk::ComponentSwizzle::from_raw(key.comps[0]), g: vk::ComponentSwizzle::from_raw(key.comps[1]), b: vk::ComponentSwizzle::from_raw(key.comps[2]), a: vk::ComponentSwizzle::from_raw(key.comps[3]) };
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(match key.purpose {
             Purpose::Sampled => vk::ImageUsageFlags::SAMPLED,
@@ -2007,4 +2001,19 @@ fn allwhy_visits_unread_texture_bits_and_invalid_address_independently() {
     observe_spec(&words, ImageUses::default(), false, &mut only_type);
     assert!(!only_type.contains(name::TEXTURE_WORDS));
     assert!(!only_type.contains(name::TEXTURE_BASE));
+}
+
+/// Vulkan VkImageViewCreateInfo: a view format other than the image's must be compatible. Only the declared sRGB twin and the MSAA
+/// storage view are offered (pure).
+fn view_format_declared(e: &Entry, key: &ViewKey, format: vk::Format) -> bool {
+    if format == e.format {
+        return true;
+    }
+    let storage = e.msaa_storage && key.purpose == Purpose::Storage
+        && msaaimg::storage_key(e.format, e.layers).is_ok_and(|k| k.format == key.format);
+    if storage {
+        format_table::view_compatible(e.format, format)
+    } else {
+        srgbpair::sampled_view_declared(e.format, e.srgb_pair, format)
+    }
 }

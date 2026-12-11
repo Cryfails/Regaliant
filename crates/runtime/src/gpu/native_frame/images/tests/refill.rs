@@ -1822,3 +1822,59 @@ fn a_compression_flag_set_by_a_use_lasts_and_marks_a_surface_whose_start_was_pro
     assert!(rec.0.is_empty(), "{:?}", rec.0);
     done(s);
 }
+
+/// A multi-fail refill: the surface is compressed (DCC) and its colour format's texel size differs from the layout's, and its cells are
+/// owed over a layer the image wrote last. Production stops at its first refusal (compression); the run-all report still names every
+/// failing rule, the later rules marked research, and every rule past the stop that needs inputs the plan never read is named not evaluated.
+#[test]
+fn fixm3b4b_refill_reasons_keep_every_failing_rule() {
+    use crate::gpu::native_frame::issue::allwhy::Evidence;
+    let (mut s, arena) = rgba(BASE);
+    s.refills.transfer_caps = Some(TransferCaps::default());
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    let e = s.active.surfaces.get_mut(&BASE).unwrap();
+    e.dcc = true;
+    e.format = vk::Format::R8_UNORM;
+    s.contents.ledger.record_levels(BASE, 0, 1, (0, 1));
+    ImageStore::memory_written(&mut s, range(lo, hi));
+    let mut evidence = Evidence::default();
+    s.observe_refill_view(&arena, BASE, (1, 1), (0, 1), false, &mut evidence);
+    let lines = evidence.reason_lines();
+    // The report before the stop became native (captured from the keep-going plan at a2da8cfc): the same two failing rules. Its guest
+    // sync detail came from a layer sync production never reaches after the compression stop; that sync is now named not evaluated.
+    let before = ["image_guest_bytes_compressed", "image_guest_format_unserved"];
+    let failing: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("failure ")).map(|l| l.split(' ').next().unwrap()).collect();
+    assert_eq!(failing, before, "{lines:#?}");
+    assert_eq!(lines, [
+        "failure image_guest_bytes_compressed {}".to_string(),
+        "failure image_guest_format_unserved {\"research: after native stop at refill:guest_compression\"}".to_string(),
+        "unevaluated refill:cell_route: not evaluated: after native stop at refill:guest_compression".to_string(),
+        "unevaluated refill:device_detile: not evaluated: after native stop at refill:guest_compression".to_string(),
+        "unevaluated refill:layer_sync: not evaluated: after native stop at refill:guest_compression".to_string(),
+    ]);
+    // The plan itself (live and strict) stops at the same first refusal, and the observation changed nothing.
+    assert_eq!(plan(&s, &arena, BASE, (1, 1), (0, 1), TransferCaps::default()).unwrap_err(), name::IMAGE_GUEST_BYTES_COMPRESSED);
+    done(s);
+}
+
+/// Must change nothing: a view the plan serves whole (no refusal) gives the same pending work as before and no research or
+/// not-evaluated line.
+#[test]
+fn fixm3b4b_refill_without_a_stop_has_no_research() {
+    use crate::gpu::native_frame::issue::allwhy::{Evidence, ImageCheck, ImageWork};
+    let (mut s, arena) = rgba(BASE);
+    s.refills.transfer_caps = Some(TransferCaps::default());
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    ImageStore::memory_written(&mut s, range(lo, hi));
+    let mut evidence = Evidence::default();
+    s.observe_refill_view(&arena, BASE, (1, 1), (0, 1), false, &mut evidence);
+    assert!(evidence.reason_lines().is_empty(), "{:#?}", evidence.reason_lines());
+    let p = plan(&s, &arena, BASE, (1, 1), (0, 1), TransferCaps::default()).unwrap().unwrap();
+    for cell in &p.cells {
+        let work = ImageWork::Refill(BASE, cell.level, cell.layer);
+        for check in [ImageCheck::RefillSource, ImageCheck::RefillStaging, ImageCheck::RefillUpload] {
+            evidence.image_completed(work, check);
+        }
+    }
+    done(s);
+}

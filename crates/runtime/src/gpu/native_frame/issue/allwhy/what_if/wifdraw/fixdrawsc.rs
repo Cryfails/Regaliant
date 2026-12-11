@@ -1,5 +1,6 @@
 use super::*;
-use crate::seal_audit::{Direction, DomainProof};
+use crate::gpu::native_frame::images::color_target_spec;
+use crate::seal_audit::{Direction, DomainProof, RetiredProof};
 use rdna::seal::RowKey;
 
 // The original fixture also checks report values, including decisions whose
@@ -9,14 +10,17 @@ pub(super) fn legacy_draw_outcomes(scope: &Scope, at: At, id: &str) -> Vec<(u8, 
     match id {
         "draw.predication" | "draw.stage.prepared" | "draw.inert_registers" | "draw.inert_stage_code"
         | "draw.inert_depth_setup" | "draw.targets.decoded" | "draw.resolve.distinct_images"
-        | "draw.color_pass.attachment_use" | "draw.color_pass.unknown_writer"
+        | "draw.color_pass.attachment_use" | "draw.color_pass.unknown_writer" | "draw.packet.geometry_planned"
+        | "draw.refused_writer_set" | "draw.refused_writer_unbounded_destination" | "draw.native.clean_inputs"
+        | "draw.resolve.source_load_plan" | "draw.color_pass.diagnostic_load"
         | "draw.depth.overwrite_coverage" => {
             test_checks(scope, at, id).into_iter().filter_map(|(part, outcome, _)| {
                 if id == "draw.inert_depth_setup" && part != 0 {
                     return None;
                 }
                 match outcome {
-                    Outcome::Exact(pass) | Outcome::Selector { taken: pass, .. } => Some((part, pass)),
+                    Outcome::Exact(pass) | Outcome::Selector { taken: pass, .. }
+                    | Outcome::DrawTainted { pass, .. } => Some((part, pass)),
                     _ => None,
                 }
             }).collect()
@@ -25,7 +29,7 @@ pub(super) fn legacy_draw_outcomes(scope: &Scope, at: At, id: &str) -> Vec<(u8, 
     }
 }
 
-pub(crate) fn domains() -> [DomainProof<'static>; 3] {
+pub(crate) fn domains() -> [DomainProof<'static>; 4] {
     const START_PREMISES: &str = "saved replay constructs VkDraw, which inherits DrawDevice::draw_start";
     const PREDICATE_PREMISES: &str = "identified draw has predication enabled and its GPU predicate is unresolved";
     const COLOR_PREMISES: &str = "color slot has a native bound surface and a decoded target";
@@ -35,6 +39,8 @@ pub(crate) fn domains() -> [DomainProof<'static>; 3] {
         ("bound_color_attachment", "slot4"), ("bound_color_attachment", "slot5"),
         ("bound_color_attachment", "slot6"), ("bound_color_attachment", "slot7"),
     ];
+    const RESOLVE_PREMISES: &str = "decoded fixed CB resolve with two successful native attachment binds";
+    const RESOLVE_CLASSES: &[(&str, &str)] = &[("observed", "bound_resolve_images")];
     [
         DomainProof {
             row: RowKey { family: "wifdraw", owner: "draw.rs::run", check: "draw.recorder.start",
@@ -76,6 +82,19 @@ pub(crate) fn domains() -> [DomainProof<'static>; 3] {
                 && attachment_uses_cover_slots(None),
             earlier_stop: None, stop_inputs: &[],
         },
+        DomainProof {
+            row: RESOLVE_IDENTITY_ROW,
+            direction: Direction::PassesForAll,
+            predicate: "draw.resolve.distinct_images", branch: "draw.resolve.distinct_images.distinct",
+            source: "Vulkan multisample resolve attachment; native image identity",
+            premises: RESOLVE_PREMISES,
+            classes: RESOLVE_CLASSES,
+            exclusion: "decode admits only a multisample source and a one-sample destination; native attachment families compare immutable image sample counts, so both successful binds cannot name one VkImage",
+            test: "fixed_resolve_bound_images_are_distinct",
+            executable: |classes, premises| classes == RESOLVE_CLASSES && premises == RESOLVE_PREMISES
+                && fixed_resolve_bound_images_are_distinct(),
+            earlier_stop: None, stop_inputs: &[],
+        },
     ]
 }
 pub(crate) fn batches() -> Vec<rdna::seal::WitnessBatch> {
@@ -83,7 +102,8 @@ pub(crate) fn batches() -> Vec<rdna::seal::WitnessBatch> {
     crate::gpu::native_pass::direct::device::enable_tool();
     crate::gpu::vk::init().expect("native draw seal fixtures require Vulkan");
     crate::hle::kernel::time::init_fixture_once(1_000_000_000);
-    let mut batches = vec![vgt_census(), guards(), depth_coverage()];
+    let mut batches = vec![guards(), depth_coverage(), attachment_bindings(), color_load_plans()];
+    batches.extend(packet_geometry());
     batches.extend(stages());
     batches.extend(resolve());
     let mut scope = Scope::seal_fixture();
@@ -163,21 +183,231 @@ fn indirect_gpu_writer_refusal_never_emits_a_witness() {
     assert_eq!(scope.take_sealed().events().count(), 0);
 }
 
-fn vgt_census() -> rdna::seal::WitnessBatch {
+pub(crate) fn retirements() -> Vec<RetiredProof<'static>> {
+    vgt::ANY_COUNTED.iter().map(|&(addr, _, name)| RetiredProof {
+        row: vgt::census_row(name),
+        // Native draws use the packet initiator, index type/range and instance
+        // count. Native primitive topology comes from VGT_PRIMITIVE_TYPE.
+        replacements: match addr {
+            0x287E4 | 0x287E8 | 0x28A74 | 0x28A78 => &[refusal::DRAW_OPCODE_UNSUPPORTED, refusal::INDEX_BASE_MISALIGNED],
+            0x28A7C => &[refusal::INDEX_TYPE_UNSUPPORTED],
+            0x28A88 => &[refusal::NUM_INSTANCES_UNSET, refusal::DRAW_INSTANCES],
+            0x28A10 | 0x28A24 | 0x28A28 | 0x28A2C | 0x28A30 | 0x28A34 | 0x28A38 | 0x28A3C | 0x28A50 | 0x28A70 =>
+                &[refusal::PRIMITIVE_UNSUPPORTED],
+            _ => &[refusal::DRAW_INITIATOR, refusal::DRAW_OPCODE_UNSUPPORTED],
+        },
+        test: "vgt_census_has_no_draw_consumer",
+        executable: || *std::sync::OnceLock::get_or_init(&VGT_NO_CONSUMER, vgt_census_has_no_draw_consumer),
+    }).collect()
+}
+
+static VGT_NO_CONSUMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn vgt_census_has_no_draw_consumer() -> bool {
+    let base = native_regs(decompress_regs());
+    let baseline = [vgt::gate(&base, false), vgt::gate(&base, true)];
     let mut scope = Scope::seal_fixture();
+    let mut surveys = 0;
     for &(addr, mask, name) in vgt::ANY_COUNTED {
-        let mut regs = Regs::default();
+        let mut regs = base.clone();
         for &(field, _, _) in vgt::ANY_COUNTED {
             regs.unprove_addr(field);
         }
-        let mut visit = DrawVisit { at: AT, scope: &mut scope };
-        vgt::replay_census(&regs, &mut visit);
+        vgt::replay_census(&regs, &mut DrawVisit { at: AT, scope: &mut scope });
+        if !test_checks(&scope, AT, name).is_empty() {
+            return false;
+        }
+        // The survey count is a bit-mask OR. Toggling each bit tests the
+        // complete basis, including bits outside the field's mask.
         for word in std::iter::once(0).chain((0..32).map(|bit| 1_u32 << bit)).chain([u32::MAX]) {
             set(&mut regs, addr, word);
-            vgt::replay_census(&regs, &mut visit);
-            assert_eq!(vgt::no_effect_nonzero(&regs).contains(&name), word & mask != 0);
+            if [vgt::gate(&regs, false), vgt::gate(&regs, true)] != baseline
+                || vgt::no_effect_nonzero(&regs).contains(&name) != (word & mask != 0)
+            {
+                return false;
+            }
+            vgt::replay_census(&regs, &mut DrawVisit { at: AT, scope: &mut scope });
+            let expected = word & mask != 0;
+            surveys += usize::from(expected);
+            let observed = allwhy::what_if::wifdraw::test_draw_surveys(&scope);
+            if observed.len() != surveys
+                || (expected && observed.last().is_none_or(|entry| entry.row != vgt::census_row(name)))
+                || test_checks(&scope, AT, name).last().is_some_and(|(_, _, value)| *value == Some(u64::from(word))) != expected
+            {
+                return false;
+            }
         }
     }
+    scope.take_sealed().events().count() == 0 && counted_vgt_words_keep_draw_delivery()
+}
+
+fn counted_vgt_words_keep_draw_delivery() -> bool {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let baseline = index_regs(0);
+    let mut changed = baseline.clone();
+    for &(addr, _, _) in vgt::ANY_COUNTED {
+        set(&mut changed, addr, u32::MAX);
+    }
+    [op::DRAW_INDEX_AUTO, op::DRAW_INDEX_OFFSET_2].into_iter().all(|opcode| {
+        let payload: &[u32] = if opcode == op::DRAW_INDEX_AUTO { AUTO } else { &[64, 0, 6, 0] };
+        let mut control = indexed_rig();
+        let mut varied = indexed_rig();
+        let baseline = control.draw(&baseline, opcode, payload, 1, false);
+        let actual = varied.draw(&changed, opcode, payload, 1, false);
+        control.close();
+        varied.close();
+        baseline == Verdict::Done && actual == baseline && varied.take() == control.take()
+    })
+}
+
+#[test]
+fn fixdrawsc2_vgt_census_has_no_draw_consumer() {
+    assert!(vgt_census_has_no_draw_consumer());
+}
+
+fn fixed_resolve_bound_images_are_distinct() -> bool {
+    let regs = resolve_regs();
+    (0..32).all(|source| {
+        (0..32).all(|dest| {
+            let source_samples = source & 7;
+            let source_fragments = source >> 3;
+            let valid = source_samples == source_fragments && source_fragments != 0 && dest == 0;
+            let mut input = regs.clone();
+            set(&mut input, 0x28c74, source << 12);
+            set(&mut input, 0x28c74 + 0x3c, dest << 12);
+            match targets::decode_resolve(&input) {
+                Ok(pair) => valid && pair.samples == 1 << source_fragments
+                    && color_target_spec(&input, 0).is_ok_and(|t| t.samples == pair.samples)
+                    && color_target_spec(&input, 1).is_ok_and(|t| t.samples == 1),
+                Err(_) => !valid,
+            }
+        })
+    })
+}
+
+#[test]
+fn fixdrawsc2_resolve_identity_covers_all_sample_fields() {
+    assert!(fixed_resolve_bound_images_are_distinct());
+}
+
+fn packet_geometry() -> Vec<rdna::seal::WitnessBatch> {
+    let mut batches = Vec::new();
+    let indexed = index_regs(0);
+    let auto = regs_with(0x10_d098_0000);
+    // Each opcode reaches the production Option<Issue> with its own
+    // layout. Single indirect is always one record, even when that
+    // record's eventual GPU work is empty. Multi counts are packet words.
+    for (opcode, regs, packet, count_word) in [
+        (op::DRAW_INDEX_AUTO, &auto, vec![3, 2], Some(0)),
+        (op::DRAW_INDEX_OFFSET_2, &indexed, vec![64, 0, 6, 0], Some(2)),
+        (op::DRAW_INDEX_2, &indexed, vec![64, 0x10_1000, 0, 6, 0], Some(3)),
+        (op::DRAW_INDEX_INDIRECT, &indexed, vec![0x40, 0, 0, 0], None),
+        (op::DRAW_INDIRECT, &auto, vec![0x40, 0, 0, 2], None),
+        (op::DRAW_INDEX_INDIRECT_MULTI, &indexed, vec![0x40, 0, 0, 0, 2, 0, 0, 20, 0], Some(4)),
+        (op::DRAW_INDIRECT_MULTI, &auto, vec![0x40, 0, 0, 0, 2, 0, 0, 16, 2], Some(4)),
+    ] {
+        for empty in [false, true] {
+            let mut packet = packet.clone();
+            if empty {
+                let Some(word) = count_word else { continue };
+                packet[word] = 0;
+            }
+            let mut diagnostic = indexed_rig();
+            let mut strict = indexed_rig();
+            let (verdict, _, mut scope) = diagnostic.shadow_draw(regs, opcode, &packet);
+            assert_eq!(verdict, strict.draw(regs, opcode, &packet, 1, false));
+            let batch = scope.take_sealed();
+            assert!(batch.events().any(|(event, _, input)| {
+                input.row == DRAW_GEOMETRY_ROW && Some(input.class) == packet_form(opcode)
+                    && event.outcome() == if empty { rdna::seal::Outcome::Fail } else { rdna::seal::Outcome::Pass }
+            }), "missing geometry decision for {opcode:#x} ({verdict:?})");
+            batches.push(batch);
+        }
+    }
+    batches
+}
+
+fn attachment_bindings() -> rdna::seal::WitnessBatch {
+    let mut rig = NativeRig::new();
+    let mut scope = Scope::seal_fixture();
+    for slot in 0..8u32 {
+        let regs = small_color(slot);
+        for valid in [true, false] {
+            let mut input = regs.clone();
+            if !valid { set(&mut input, 0x28c60 + 0x3c * slot, 0); }
+            let mut visit = DrawVisit { at: AT, scope: &mut scope };
+            let bound = bind_draw_color::<true>(&mut rig.context(), &input, slot, None, Some(&mut visit));
+            let mut colors = Vec::new();
+            let mut clear = None;
+            let adopted = admit_color_attachment::<true>(bound, slot as u8, Some(COLOR_BASE),
+                &mut colors, &mut clear, Some(&mut visit));
+            let mut control = Vec::new();
+            assert_eq!(adopted, admit_color_attachment::<false>(bound, slot as u8, Some(COLOR_BASE),
+                &mut control, &mut None, None));
+            assert_eq!(adopted.is_ok(), valid);
+            assert_eq!(colors, control);
+        }
+    }
+    for valid in [true, false] {
+        let mut regs = small_depth();
+        if !valid {
+            set(&mut regs, 0x28048, 0);
+            set(&mut regs, 0x28050, 0);
+        }
+        let mut visit = DrawVisit { at: AT, scope: &mut scope };
+        let bound = bind_draw_depth::<true>(&mut rig.context(), &regs, None, false, Some(&mut visit));
+        let expected = bound.as_ref().map(|(surface, _)| Some(*surface)).map_err(|why| *why);
+        let adopted = admit_depth_attachment::<true>(bound, SMALL_DEPTH, Some(&mut visit));
+        assert_eq!(adopted.is_ok(), valid);
+        assert_eq!(adopted.map(|(surface, _)| surface), expected);
+    }
+    rig.finish();
+    scope.take_sealed()
+}
+
+fn color_load_plans() -> rdna::seal::WitnessBatch {
+    let mut rig = NativeRig::new();
+    let mut scope = Scope::seal_fixture();
+    for slot in 0..8 {
+        let regs = small_color(slot);
+        let surface = rig.bind_color(&regs, slot);
+        let mut reads = [None; 8];
+        reads[slot as usize] = Some(color_pass::Read { surface, layers: (0, 1), samples: 1 });
+        for (clear, unknown, covered) in [
+            (true, false, false), (true, true, false),
+            (false, false, false), (false, true, false),
+            (false, false, true), (false, true, true),
+        ] {
+            rig.unrun = Unrun::default();
+            rig.unrun.run_all = true;
+            if covered {
+                rig.clear(surface, AREA, 1);
+            } else {
+                rig.imgs.refuse_color_area(surface.base, (0, 1), AREA);
+            }
+            if unknown { rig.unrun.raise("register_unwritten:CB_COLOR_CONTROL"); }
+            let mut clears = [None; 8];
+            clears[slot as usize] = clear.then_some([0; 4]);
+            let mut visit = DrawVisit { at: AT, scope: &mut scope };
+            let mut named = BTreeSet::new();
+            let mut evidence = allwhy::Evidence::default();
+            let plan = color_pass::Plan::open::<true>(&mut rig.context(), &mut named, &reads, &clears,
+                AREA, AREA, Some(&mut evidence), Some(&mut visit)).unwrap();
+            let expected = if clear { ColorLoad::Clear([0; 4]) }
+                else if unknown || !covered { ColorLoad::Diagnostic }
+                else { ColorLoad::Load };
+            assert_eq!(plan.colors[slot as usize], Some((surface.view, expected)));
+            rig.unrun.run_all = false;
+            let control = color_pass::Plan::open::<false>(&mut rig.context(), &mut named, &reads, &clears,
+                AREA, AREA, None, None);
+            if expected == ColorLoad::Diagnostic {
+                assert_eq!(control.err(), Some(if unknown { refusal::UNRUN_WRITER_READ } else { refusal::COLOR_LOAD_UNPROVEN }));
+            } else {
+                assert_eq!(control.unwrap().colors, plan.colors);
+            }
+        }
+    }
+    rig.finish();
     scope.take_sealed()
 }
 
@@ -251,6 +481,19 @@ fn stages() -> Vec<rdna::seal::WitnessBatch> {
         let (_, mut scope) = native_draw(&mut rig, &regs, AUTO, false);
         batches.push(scope.take_sealed());
     }
+    for bounded in [true, false] {
+        let mut input = native_regs(small_color(0));
+        if !bounded { input.unprove_addr(targets::CB_COLOR_CONTROL); }
+        rig.unrun = Unrun::default();
+        rig.native_program(POSITION);
+        let (verdict, mut scope) = native_draw(&mut rig, &input, AUTO, false);
+        assert!(matches!(verdict, Verdict::Skip(_) | Verdict::SkipDetail(..)));
+        assert_eq!(rig.unrun.unknown, u64::from(!bounded));
+        let batch = scope.take_sealed();
+        assert!(batch.events().any(|(event, _, input)| input.row == UNBOUNDED_DRAW_WRITER_ROW
+            && event.outcome() == if bounded { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail }));
+        batches.push(batch);
+    }
     let mut draw_writes = native_regs(small_color(0));
     assert!(draw_writes.write_by_addr(0xb228, draw_writes.sh[0x8a] | (1 << 20)));
     rig.native_program(POSITION);
@@ -274,13 +517,19 @@ fn resolve() -> Vec<rdna::seal::WitnessBatch> {
     rig.clear(src, area, pair.samples);
     let (verdict, mut scope) = native_draw(&mut rig, &regs, AUTO, false);
     assert_eq!(verdict, Verdict::Done);
-    let mut batches = vec![scope.take_sealed()];
+    let resolved = scope.take_sealed();
+    assert_eq!(resolved.events().filter(|(_, _, input)| input.row == RESOLVE_IDENTITY_ROW).count(), 1);
+    assert!(!distinct_resolve_images::<false>(src.image, src.image, None));
+    let mut batches = vec![resolved];
 
     for slot in 0..2 {
         let mut no_backing = regs.clone();
         set(&mut no_backing, 0x28c60 + 0x3c * slot, 0);
-        let (_, mut scope) = native_draw(&mut rig, &no_backing, AUTO, false);
-        batches.push(scope.take_sealed());
+        let (verdict, mut scope) = native_draw(&mut rig, &no_backing, AUTO, false);
+        assert!(matches!(verdict, Verdict::Skip(_) | Verdict::SkipDetail(..)));
+        let failed_bind = scope.take_sealed();
+        assert!(failed_bind.events().all(|(_, _, input)| input.row != RESOLVE_IDENTITY_ROW));
+        batches.push(failed_bind);
     }
 
     // A refused writer invalidates the previously cleared source. The
@@ -292,6 +541,14 @@ fn resolve() -> Vec<rdna::seal::WitnessBatch> {
     assert!(matches!(begin_resolve_pass::<true>(&mut rig.imgs, &loads, area, &[],
         &mut |_| panic!("unproved LOAD reached Vulkan"), Some(&mut visit)), Err(refusal::COLOR_LOAD_UNPROVEN)));
     batches.push(scope.take_sealed());
+
+    rig.unrun = Unrun::default();
+    let (verdict, mut scope) = native_draw(&mut rig, &regs, AUTO, false);
+    assert_eq!(verdict, Verdict::Done);
+    let diagnostic = scope.take_sealed();
+    assert!(diagnostic.events().any(|(event, _, input)| input.row.check == "draw.resolve.source_load_plan"
+        && event.branch() == "draw.resolve.source_load_plan.accepted"));
+    batches.push(diagnostic);
 
     rig.unrun = Unrun::default();
     rig.unrun.run_all = true;

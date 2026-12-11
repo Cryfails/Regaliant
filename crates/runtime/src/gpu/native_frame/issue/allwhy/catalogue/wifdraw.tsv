@@ -525,27 +525,27 @@ draw.rs::what_if_packet	draw.predication	identified draw	P	AGC command predicate
 draw.rs::what_if_route	draw.color_route	draw route selection	V	AMD Mesa gfx103.json and AGC register provenance; CB_COLOR_CONTROL.MODE	0	visit
 draw.rs::what_if_geometry	draw.index.type	indexed geometry	V	AMD Mesa gfx103.json and AGC register provenance; VGT_INDEX_TYPE.INDEX_TYPE	0	visit
 draw.rs::restart_index_ok	draw.index.restart	indexed nonzero draw with restart and admitted primitive	V	Vulkan fixed-function primitive restart	index width (2 or 4)	visit
-draw/vgt.rs::no_effect_nonzero	VGT_DMA_BASE_HI	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_DMA_BASE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_DRAW_INITIATOR	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_IMMED_DATA	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_EVENT_ADDRESS_REG	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_OUTPUT_PATH_CNTL	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_GROUP_PRIM_TYPE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_GROUP_FIRST_DECR	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_GROUP_DECR	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_GROUP_VECT_0_CNTL	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_GROUP_VECT_1_CNTL	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_GROUP_VECT_0_FMT_CNTL	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_GROUP_VECT_1_FMT_CNTL	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_ENHANCE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	IA_ENHANCE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_DMA_SIZE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_DMA_MAX_SIZE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_DMA_INDEX_TYPE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_DMA_NUM_INSTANCES	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_EVENT_INITIATOR	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
-draw/vgt.rs::no_effect_nonzero	VGT_DMA_EVENT_INITIATOR	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
+draw/vgt.rs::no_effect_nonzero	VGT_DMA_BASE_HI	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_DMA_BASE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_DRAW_INITIATOR	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_IMMED_DATA	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_EVENT_ADDRESS_REG	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_OUTPUT_PATH_CNTL	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_GROUP_PRIM_TYPE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_GROUP_FIRST_DECR	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_GROUP_DECR	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_GROUP_VECT_0_CNTL	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_GROUP_VECT_1_CNTL	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_GROUP_VECT_0_FMT_CNTL	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_GROUP_VECT_1_FMT_CNTL	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_ENHANCE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	IA_ENHANCE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_DMA_SIZE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_DMA_MAX_SIZE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_DMA_INDEX_TYPE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_DMA_NUM_INSTANCES	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_EVENT_INITIATOR	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
+draw/vgt.rs::no_effect_nonzero	VGT_DMA_EVENT_INITIATOR	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	RETIRED
 targets/reserved_bits.rs::observe_rows	reserved_bits:CB_COLORn_PITCH	bound colour slot	V	AMD Mesa gfx103.json and AGC register provenance; 0x28C64 + 0x3C*slot; listed bits 0x7FF0_07FF	slot	visit
 targets/reserved_bits.rs::observe_rows	reserved_bits:CB_COLORn_SLICE	bound colour slot	V	AMD Mesa gfx103.json and AGC register provenance; 0x28C68 + 0x3C*slot; listed bits 0x003F_FFFF	slot	visit
 targets/reserved_bits.rs::observe_rows	reserved_bits:CB_COLORn_VIEW	bound colour slot	V	AMD Mesa gfx103.json and AGC register provenance; 0x28C6C + 0x3C*slot; listed bits 0x3FFF_FFFF	slot	visit
@@ -566,7 +566,7 @@ targets/reserved_bits.rs::observe_rows	reserved_bits:DB_STENCIL_WRITE_BASE_HI	st
 targets/reserved_bits.rs::observe_rows	reserved_bits:DB_HTILE_DATA_BASE_HI	depth attachment and HTILE	V	AMD Mesa gfx103.json and AGC register provenance; 0x28078 + 0*slot; listed bits 0xFF	0	visit
 targets/reserved_bits.rs::observe_rows	reserved_bits:DB_STENCIL_CLEAR	depth attachment and HTILE	V	AMD Mesa gfx103.json and AGC register provenance; 0x28028 + 0*slot; listed bits 0xFF	0	visit
 draw.rs::resolve_cb	draw.resolve.target_view	CB resolve and actual view-bind attempt	E	Vulkan VkRenderingAttachmentInfo; native attachment bind result	predicate part	visit
-draw.rs::resolve_cb	draw.resolve.distinct_images	source and destination identities	P	Vulkan multisample resolve attachment; native image identity	predicate part	visit
+draw.rs::resolve_cb	draw.resolve.distinct_images	source and destination identities	E	Vulkan multisample resolve attachment; native image identity	predicate part	visit
 draw.rs::issue	draw.targets.decoded	prepared stages and target selectors	E	AMD CB/DB and raster registers; native target decoder	predicate part	visit
 draw.rs::draw_with	draw.native.result	canonical result	E	actual draw recorder and canonical draw verdict	predicate part	visit
 draw.rs::draw_with	draw.native.clean_inputs	canonical command-local taint	T	command-local Unrun taint book	predicate part	visit
@@ -578,7 +578,7 @@ draw/color_pass.rs::Plan::open	draw.color_pass.preferred_area	preferred and need
 draw/color_pass.rs::Plan::open	draw.color_pass.load_contents	LOAD of bound slot and proved geometry	P	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	predicate part	visit
 draw/color_pass.rs::Plan::open	draw.color_pass.unknown_writer	at least one LOAD slot	P	command-entry Unrun book	predicate part	visit
 draw/color_pass.rs::name_holes	draw.color_pass.hole_dedup	concrete attachment hole	E	draw lane named attachment hole set	predicate part	visit
-draw/color_pass.rs::Plan::open	draw.color_pass.diagnostic_load	bound slot and strict LOAD result	T	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	predicate part	visit
+draw/color_pass.rs::Plan::open	draw.color_pass.diagnostic_load	bound slot and strict LOAD result	T/E	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	predicate part	visit
 draw/color_pass.rs::attachment_uses	draw.color_pass.attachment_use	bound surface and target	P	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	predicate part	visit
 targets.rs::what_if_targets	draw.color.slot_selected	raster colour mode, masks and pixel exports	V	AMD Mesa gfx103.json and AGC register provenance	predicate part	visit
 targets.rs::what_if_targets	draw.depth.attachment_selected	selected depth/stencil aspect with reads or writes	V	AMD Mesa gfx103.json and AGC register provenance	predicate part	visit
@@ -650,7 +650,7 @@ images/target_spec.rs::observe_target_bind	draw.depth.resize_preflight	held dept
 images/target_spec.rs::observe_target_bind	draw.depth.import_layout_resize	depth target and known layers	P/V	AMD DB fields and AddrLib layout	8	visit
 images/target_spec.rs::observe_target_bind	draw.target.create_attempt	target requires allocation and binding	G	VkImageCreateInfo, real offer and native creation outcome	slot or 8	visit
 draw.rs::run	draw.inert_registers	stage preparation refused	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
-draw.rs::resolve_cb	draw.resolve.source_load_plan	distinct bound source and destination	P/T	Vulkan VkAttachmentLoadOp; native color pass load plan	occurrence	visit
+draw.rs::resolve_cb	draw.resolve.source_load_plan	distinct bound source and destination	P/T/E	Vulkan VkAttachmentLoadOp; native color pass load plan	occurrence	visit
 images/refill.rs::observe_refill_view_with	draw.target.refill_plan	applicable target bind descendant	P	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	color slot or depth plane	visit
 images/target_spec.rs::observe_target_bind	draw.depth.rebind_preflight	applicable target bind descendant	P	AMD DB fields and AddrLib	color slot or depth plane	visit
 images/planes.rs::observe_preflight_imports	draw.depth.import_plane_preflight	applicable target bind descendant	P/E	AMD DB fields, AddrLib and Vulkan Depth/Stencil Aspect Copy	color slot or depth plane	visit

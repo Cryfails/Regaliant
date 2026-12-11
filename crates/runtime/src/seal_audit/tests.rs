@@ -47,11 +47,13 @@ fn example_rows() -> [Row<'static>; 2] {
         Row {
             key: CHECKED,
             kinds: "E",
+            retired: false,
             source: SOURCE,
         },
         Row {
             key: OTHER,
             kinds: "E",
+            retired: false,
             source: SOURCE,
         },
     ]
@@ -244,16 +246,19 @@ fn witness_cannot_move_between_slots_or_runs() {
         Row {
             key: new_slot,
             kinds: "E",
+            retired: false,
             source: SOURCE,
         },
         Row {
             key: CHECKED,
             kinds: "E",
+            retired: false,
             source: SOURCE,
         },
         Row {
             key: OTHER,
             kinds: "E",
+            retired: false,
             source: SOURCE,
         },
     ];
@@ -314,7 +319,7 @@ fn independent_roster_rejects_deleted_and_duplicate_rows() {
     let smaller = format!("{header}{a}");
     let smaller = catalogues::parse("wiftrans", &smaller).unwrap();
     assert!(
-        catalogues::reconcile(&smaller, &roster, &[])
+        catalogues::reconcile(&smaller, &roster, &[], &[])
             .unwrap_err()
             .contains("deleted")
     );
@@ -337,6 +342,7 @@ fn all_five_catalogues_use_one_audit() {
     );
     let mut inventory = Vec::new();
     let mut catalogues = Vec::new();
+    let retired = crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::fixdrawsc_retirements();
     for (family, revision) in catalogues::PREVIEW {
         let roster = catalogues::from_preview(runtime, family, revision).unwrap();
         let catalogue = match catalogues::Catalogue::in_tree(runtime, family) {
@@ -390,9 +396,9 @@ fn all_five_catalogues_use_one_audit() {
                 prerequisite: "zero-origin decoded resolve against the reported width and height limits before recording",
                 ..predicted_extent
             };
-            catalogues::reconcile(&family_rows, &guards, &[(old, selection), (predicted_extent, guarded_extent)]).unwrap();
+            catalogues::reconcile(&family_rows, &guards, &[(old, selection), (predicted_extent, guarded_extent)], &retired).unwrap();
         } else {
-            catalogues::reconcile(&family_rows, &guards, &[]).unwrap();
+            catalogues::reconcile(&family_rows, &guards, &[], &[]).unwrap();
         }
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
@@ -401,7 +407,7 @@ fn all_five_catalogues_use_one_audit() {
     draw_batches.extend(crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::fixdrawsc_batches());
     let domains = crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::fixdrawsc_domains();
     let audit = verify(rows, &entries, &draw_batches, AuditMode::UNIT,
-        &Proofs { domains: &domains, ..Proofs::default() }).unwrap();
+        &Proofs { domains: &domains, retired: &retired, ..Proofs::default() }).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()
         .lock()
@@ -500,6 +506,7 @@ fn absence_requires_all_sources_and_gpu_resident_input_is_present() {
     let rows = [Row {
         key: CHECKED,
         kinds: "T",
+        retired: false,
         source: SOURCE,
     }];
     let entries: Vec<_> = registered()

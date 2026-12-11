@@ -19,6 +19,7 @@ pub(crate) struct Row<'a> {
     pub key: RowKey<'a>,
     pub kinds: &'a str,
     pub source: &'a str,
+    pub retired: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,11 +83,28 @@ pub(crate) struct LiveOnlyProof<'a> {
     pub reference: &'a str,
 }
 
+pub(crate) struct RetiredProof<'a> {
+    pub row: RowKey<'a>,
+    pub replacements: &'a [&'a str],
+    pub test: &'a str,
+    pub executable: fn() -> bool,
+}
+
+fn valid_retirement(proof: &RetiredProof<'_>) -> bool {
+    let keys: BTreeSet<_> = proof.replacements.iter().copied().collect();
+    !keys.is_empty()
+        && keys.len() == proof.replacements.len()
+        && keys.iter().all(|key| catalogues::known_producer_row(key))
+        && nonempty(proof.test)
+        && (proof.executable)()
+}
+
 #[derive(Default)]
 pub(crate) struct Proofs<'a> {
     pub domains: &'a [DomainProof<'a>],
     pub absent: &'a [AbsentInputProof<'a>],
     pub live_only: &'a [LiveOnlyProof<'a>],
+    pub retired: &'a [RetiredProof<'a>],
 }
 
 #[derive(Clone, Copy)]
@@ -206,12 +224,14 @@ struct Count {
     one_sided: usize,
     residual: usize,
     live_only: usize,
+    retired: usize,
     gaps: usize,
 }
 
 pub(crate) struct Audit {
     families: BTreeMap<String, Count>,
     gaps: Vec<String>,
+    retired: Vec<String>,
     expected_branches: usize,
     missing_branches: usize,
     expected_classes: usize,
@@ -229,7 +249,7 @@ impl Audit {
 
     pub(crate) fn report(&self) -> String {
         let mut report =
-            String::from("family | rows | witnessed | one-sided | residual | LIVE-ONLY | gaps\n");
+            String::from("family | rows | witnessed | one-sided | residual | LIVE-ONLY | retired | gaps\n");
         let mut total = Count::default();
         for (family, count) in &self.families {
             append_count(&mut report, family, count);
@@ -238,6 +258,7 @@ impl Audit {
             total.one_sided += count.one_sided;
             total.residual += count.residual;
             total.live_only += count.live_only;
+            total.retired += count.retired;
             total.gaps += count.gaps;
         }
         append_count(&mut report, "TOTAL", &total);
@@ -256,6 +277,9 @@ impl Audit {
             self.unregistered_kinds
         )
         .unwrap();
+        for row in &self.retired {
+            writeln!(report, "{row}").unwrap();
+        }
         for gap in &self.gaps {
             writeln!(report, "{gap}").unwrap();
         }
@@ -266,8 +290,8 @@ impl Audit {
 fn append_count(report: &mut String, family: &str, count: &Count) {
     writeln!(
         report,
-        "{family} | {} | {} | {} | {} | {} | {}",
-        count.rows, count.witnessed, count.one_sided, count.residual, count.live_only, count.gaps
+        "{family} | {} | {} | {} | {} | {} | {} | {}",
+        count.rows, count.witnessed, count.one_sided, count.residual, count.live_only, count.retired, count.gaps
     )
     .unwrap();
 }
@@ -458,6 +482,7 @@ pub(crate) fn verify<'a>(
     let mut audit = Audit {
         families: BTreeMap::new(),
         gaps: Vec::new(),
+        retired: Vec::new(),
         expected_branches: 0,
         missing_branches: 0,
         expected_classes: 0,
@@ -468,6 +493,22 @@ pub(crate) fn verify<'a>(
         let count = audit.families.entry(key.family.into()).or_default();
         count.rows += 1;
         let row_events = evidence.get(&key).map(Vec::as_slice).unwrap_or_default();
+        if row.retired {
+            let mut matches = proofs.retired.iter().filter(|proof| proof.row == key);
+            if let Some(proof) = matches.next().filter(|proof| valid_retirement(proof))
+                && matches.next().is_none() && requirements.is_empty() && row_events.is_empty()
+            {
+                count.retired += 1;
+                audit.retired.push(format!(
+                    "RETIRED {} | replacements={} | test={}",
+                    display_key(key), proof.replacements.join(", "), proof.test,
+                ));
+            } else {
+                count.gaps += 1;
+                audit.gaps.push(format!("{} | invalid retirement proof or remaining witness credit", display_key(key)));
+            }
+            continue;
+        }
         let row_kinds: BTreeSet<_> = row
             .kinds
             .split('/')

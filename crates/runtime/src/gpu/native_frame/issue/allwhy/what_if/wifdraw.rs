@@ -114,7 +114,6 @@ pub(crate) enum Domain {
     EnumSubset { feasible: u64, pass: u64 },
     /// A u32 image-table byte offset divided by the 32-byte descriptor size.
     TableIndex { entries: u32 },
-    ResolveImages,
     /// Initial depth/stencil contents have a hole and the writer's cover is absent.
     DepthWriterCover,
     /// An unknown nonempty write may be anywhere the guest memory map permits.
@@ -240,7 +239,6 @@ impl Domain {
                 let outcome = if entries == 0 { "FAILS-FOR-ALL" } else { "DEPENDS" };
                 (outcome, format!("domain=table_slot:0..={max} pass=slot<{entries} fail=slot>={entries}"))
             }
-            Self::ResolveImages => ("DEPENDS", "domain=native_image_identity pass=distinct fail=same_image".to_owned()),
             Self::DepthWriterCover => ("DEPENDS", "domain=producer_cover:bool pass=overwrites_same_plane_layers_and_rectangle fail=uncovered_read".to_owned()),
             Self::WriterOverlap { read } => {
                 let (lo, hi) = (crate::mem::GUEST_BASE, crate::mem::GUEST_END);
@@ -507,7 +505,7 @@ pub(super) fn report_sealed_draw(batch: &rdna::seal::WitnessBatch, text: &mut St
 
 #[cfg(test)]
 pub(crate) use crate::gpu::native_frame::draw::tests::witness_draw::fixdrawsc::{
-    batches as fixdrawsc_batches, domains as fixdrawsc_domains,
+    batches as fixdrawsc_batches, domains as fixdrawsc_domains, retirements as fixdrawsc_retirements,
 };
 
 #[cfg(test)]
@@ -617,6 +615,11 @@ pub(crate) fn test_record_execution(scope: &Scope, at: At, id: &str) -> Vec<(u32
         let records = check.records?;
         (scope.draw_rules.get(rule).id == id).then_some((records.first, records.end, records.execution))
     }).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn test_draw_surveys(scope: &Scope) -> &[rdna::seal::SurveyVisit] {
+    scope.draw_shadows.surveys()
 }
 
 #[cfg(test)]
@@ -1273,10 +1276,14 @@ impl Visit<'_> {
         self.record_decision(rule, part, value, reason, form, NativePredicate::deciding(id, branch));
     }
 
-    #[track_caller]
-    pub(crate) fn writer_coverage(&mut self, rule: DrawRule, edge: Edge, cause: Option<&'static str>) {
-        self.branch(rule, 0, edge, None, cause, DecisionForm::Exact);
-        self.branch(UNKNOWN_DESTINATION, 0, edge, None, cause, DecisionForm::Exact);
+    pub(crate) fn writer_coverage(&mut self, rule: DrawRule, unknown: Option<&'static str>) {
+        for rule in [rule, UNKNOWN_DESTINATION] {
+            self.named(rule, 0, Outcome::Exact(unknown.is_none()), None, unknown.unwrap_or(rule.reason()));
+        }
+    }
+
+    pub(crate) fn record_survey_visit(&mut self, row: RowKey<'static>, operand: &'static str) {
+        self.scope.draw_shadows.survey(rdna::seal::SurveyVisit { row, operand });
     }
 
     pub(crate) fn check(&mut self, rule: DrawRule, part: u8, outcome: Outcome, value: Option<u64>) {
@@ -1669,7 +1676,7 @@ impl WriterMark {
         let rule = Rule::DrawCoverage(visit.scope.draw_rules.intern(rule));
         let checks = visit.scope.checks.entry(visit.at).or_default();
         let unbounded = book.unknown > self.unknown;
-        if let Some(coverage) = checks.iter_mut().rev().find(|check| check.rule == rule && check.native.is_some()) {
+        if let Some(coverage) = checks.iter_mut().rev().find(|check| check.rule == rule && check.value.is_none()) {
             coverage.value = Some(count);
             coverage.blockers = blockers;
         } else {
@@ -2140,9 +2147,8 @@ mod tests {
             let mark = WriterMark::before(&book).unwrap();
             if unknown { book.raise("fixture_unknown_writer"); }
             mark.visit(&mut visit, REFUSED_WRITERS, &book, 0, "fixture_refusal");
-            // Even a pair of counters tagged at one report site is inadmissible.
-            let edge = if unknown { Edge::Fail } else { Edge::Pass };
-            visit.writer_coverage(REFUSED_WRITERS, edge, None);
+            // Even both outcomes from this report site are inadmissible.
+            visit.writer_coverage(REFUSED_WRITERS, unknown.then_some("fixture_unknown_writer"));
         }
         let mut witnesses = Witnesses::default();
         witnesses.observe(&scope, true);

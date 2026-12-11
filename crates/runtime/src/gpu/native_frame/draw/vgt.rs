@@ -240,47 +240,25 @@ fn state_name(regs: &Regs, unsupported_restart: bool) -> &'static str {
 /// census's rows `reg_field_no_effect:<name>`). Census only: a draw never calls it, so it costs the frame nothing.
 pub(in crate::gpu::native_frame) fn no_effect_nonzero(regs: &Regs) -> Vec<&'static str> {
     ANY_COUNTED.iter().filter_map(|&(addr, mask, name)| {
-        count_no_effect(&mut rdna::seal::Evaluation::off(), ctx(regs, addr), mask, name)
+        (ctx(regs, addr) & mask != 0).then_some(name)
     }).collect()
 }
 
-fn no_effect_field<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, mask: u32, name: &'static str,
-) -> Option<&'static str> {
-    if word & mask != 0 {
-        rdna::decide!(P, evaluation, "draw.vgt.census.nonzero", Some(name))
-    } else {
-        rdna::decide!(P, evaluation, "draw.vgt.census.zero", None)
-    }
-}
-
-#[inline]
-fn count_no_effect<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, mask: u32, name: &'static str,
-) -> Option<&'static str> {
-    let counted = no_effect_field(evaluation, word, mask, name);
-    rdna::consume_decision!(P, evaluation, "draw.vgt.census.consume", counted)
+pub(super) fn census_row(name: &'static str) -> rdna::seal::RowKey<'static> {
+    rdna::seal::RowKey { family: "wifdraw", owner: "draw/vgt.rs::no_effect_nonzero",
+        check: name, part: "-", prerequisite: "replay census only" }
 }
 
 pub(super) fn replay_census(regs: &Regs, visit: &mut super::DrawVisit<'_>) {
-    use rdna::seal::{Provenance, RowKey};
     use super::allwhy::what_if::{Outcome, wifdraw::{DrawRule, REGISTERS}};
 
     for &(addr, mask, name) in ANY_COUNTED {
         if !regs.proven_addr(addr) {
             continue;
         }
-        let row = RowKey { family: "wifdraw", owner: "draw/vgt.rs::no_effect_nonzero",
-            check: name, part: "-", prerequisite: "replay census only" };
         let word = ctx(regs, addr);
-        let counted = if let Some(mut evaluation) = visit.evaluation(row, "observed", "masked_register_word",
-            Provenance::Exact { facts: "proved draw register and gfx103 field mask" }, 0, name)
-        {
-            count_no_effect(&mut evaluation, word, mask, name)
-        } else {
-            count_no_effect(&mut rdna::seal::Evaluation::off(), word, mask, name)
-        };
-        if let Some(name) = counted {
+        if word & mask != 0 {
+            visit.record_survey_visit(census_row(name), "proved nonzero register field");
             visit.check(DrawRule::new(name, "-", REGISTERS), 0,
                 Outcome::NotApplicable("nonzero_register_counted_as_no_draw_effect"), Some(u64::from(word)));
         }

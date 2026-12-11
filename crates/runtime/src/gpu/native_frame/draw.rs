@@ -6174,12 +6174,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             op::DRAW_INDEX_2 => self.plan_index2::<OBSERVE>(c, cx, shadow.as_deref_mut())?,
             _ => self.plan_indirect::<OBSERVE>(c, cx, shadow.as_deref_mut())?,
         };
-        if !decide::<OBSERVE>(shadow.as_deref_mut(), survey::ISSUE_PLANNED, 0, planned.is_some(),
-            None, None, DecisionForm::Selector("issue_has_geometry"))
-        {
+        let Some(mut issue) = planned_draw_geometry::<OBSERVE>(planned, c.opcode, shadow.as_deref_mut()) else {
             return Ok(Drawn::default());
-        }
-        let mut issue = planned.expect("geometry branch has a plan");
+        };
         let regs = c.regs;
         self.stored.clear();
         let run_all = cx.unrun.run_all();
@@ -6335,15 +6332,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 evidence.unevaluated("resolve_recording:bound_views");
             }
         }
-        if OBSERVE && let Some(visit) = &mut shadow {
-            if src.is_err() || dst.is_err() {
-                visit.guarded("source_and_destination_views_bind", |visit| {
-                    let identities = unresolved_resolve_identity(visit);
-                    visit.check(survey::RESOLVE_ALIAS, 0, identities, None);
-                });
-            }
-        }
         if OBSERVE && let Some(visit) = &mut shadow && (src.is_err() || dst.is_err()) {
+            visit.check(survey::RESOLVE_ALIAS, 0, allwhy::what_if::Outcome::Unresolved("resolve_views_bound"), None);
             survey::what_if_unreached_resolve_operations(visit, 0, "resolve_views_bound");
         }
         let ((src, clear), dst) = admit_resolve_views::<OBSERVE>(src, dst, shadow.as_deref_mut())?;
@@ -8660,20 +8650,55 @@ use super::issue::allwhy;
 use super::issue::allwhy::what_if::wifrange::{Watch as RangeWatch};
 use allwhy::what_if::wifdraw::{DecisionForm, DrawRule, Edge, TEXTURE_WRITER_TAINT, TEXTURE_WRITER_VIEW, UNKNOWN_WRITER_READ, WriterRead, Visit as DrawVisit, decide};
 
+const UNBOUNDED_DRAW_WRITER_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifdraw", owner: "draw.rs::draw_with", check: "draw.refused_writer_unbounded_destination",
+    part: "writer and affected reads",
+    prerequisite: "refused-writer delta without a declared extent; every legal nonempty destination in the guest memory map",
+};
+
+#[inline]
+fn refused_writer_destination<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, unknown: Option<&'static str>,
+) -> Option<&'static str> {
+    match unknown {
+        unknown @ Some(_) => rdna::decide!(P, evaluation, "draw.refused_writer_unbounded_destination.unknown", unknown),
+        None => rdna::decide!(P, evaluation, "draw.refused_writer_unbounded_destination.bounded", None),
+    }
+}
+
+#[inline]
+fn apply_refused_writer_destination<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    book: &mut super::issue::seam::UnrunBook<'_>, unknown: Option<&'static str>,
+) -> Option<&'static str> {
+    let unknown = refused_writer_destination(evaluation, unknown);
+    if let Some(why) = unknown {
+        book.raise(why);
+    }
+    rdna::consume_decision!(P, evaluation, "draw.refused_writer_unbounded_destination.consume", unknown)
+}
+
 #[inline]
 fn note_writer_coverage<const REPORT: bool>(
     book: &mut super::issue::seam::UnrunBook<'_>, unknown: Option<&'static str>, visit: Option<&mut DrawVisit<'_>>,
 ) {
-    let record = |edge, cause| {
-        if REPORT && let Some(visit) = visit { visit.writer_coverage(survey::REFUSED_WRITERS, edge, cause); }
-    };
-    match unknown {
-        Some(why) => {
-            record(Edge::Fail, Some(why));
-            book.raise(why);
-        }
-        None => record(Edge::Pass, None),
+    if REPORT && let Some(visit) = visit {
+        let unknown = if let Some(mut evaluation) = visit.evaluation(
+            UNBOUNDED_DRAW_WRITER_ROW, "refused_draw", "writer_extent_known_or_unknown",
+            rdna::seal::Provenance::Varied {
+                domain: "refused-draw destinations with proved bounds or no proved bounds",
+                representative: "writer_extent_known_or_unknown",
+                preserved: "the actual refused draw and its ordered reader prefix",
+            }, 0, "draw_writer_coverage",
+        ) {
+            apply_refused_writer_destination(&mut evaluation, book, unknown)
+        } else {
+            apply_refused_writer_destination(&mut rdna::seal::Evaluation::off(), book, unknown)
+        };
+        visit.writer_coverage(survey::REFUSED_WRITERS, unknown);
+        return;
     }
+    apply_refused_writer_destination(&mut rdna::seal::Evaluation::off(), book, unknown);
 }
 
 fn report_indirect_writer_gap(visit: &mut DrawVisit<'_>, range: GuestRange, slotted: bool, indexed: bool) {
@@ -8694,7 +8719,12 @@ fn report_indirect_writer_gap(visit: &mut DrawVisit<'_>, range: GuestRange, slot
 }
 
 fn distinct_resolve_images<const REPORT: bool>(source: vk::Image, dest: vk::Image, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    let distinct = use_distinct_resolve_images(&mut rdna::seal::Evaluation::off(), source, dest);
+    let mut visit = visit;
+    let distinct = if REPORT && let Some(mut evaluation) = visit.as_deref_mut().and_then(resolve_identity_evaluation) {
+        use_distinct_resolve_images(&mut evaluation, source, dest)
+    } else {
+        use_distinct_resolve_images(&mut rdna::seal::Evaluation::off(), source, dest)
+    };
     if REPORT && let Some(visit) = visit {
         visit.check(survey::RESOLVE_ALIAS, 0, allwhy::what_if::Outcome::Exact(distinct), None);
     }
@@ -8705,8 +8735,11 @@ fn distinct_resolve_images<const REPORT: bool>(source: vk::Image, dest: vk::Imag
 fn resolve_image_identity<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, source: vk::Image, destination: vk::Image,
 ) -> bool {
+    // VkImageCreateInfo::samples specifies the "number of samples per texel".
+    // Native target binding matches it as part of the image family. Decode
+    // requires a multisampled source and a single-sampled destination.
     if source == destination {
-        rdna::decide!(P, evaluation, "draw.resolve.distinct_images.alias", false)
+        false
     } else {
         rdna::decide!(P, evaluation, "draw.resolve.distinct_images.distinct", true)
     }
@@ -8720,33 +8753,61 @@ fn use_distinct_resolve_images<P: rdna::seal::EvaluationPolicy>(
     rdna::consume_decision!(P, evaluation, "draw.resolve.distinct_images.consume", distinct)
 }
 
-fn unresolved_resolve_identity(visit: &mut DrawVisit<'_>) -> allwhy::what_if::Outcome {
-    use allwhy::what_if::{Outcome, wifdraw::Domain};
-    use ash::vk::Handle as _;
-    use rdna::seal::{Provenance, RowKey};
+const RESOLVE_IDENTITY_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifdraw", owner: "draw.rs::resolve_cb", check: "draw.resolve.distinct_images",
+    part: "predicate part", prerequisite: "source and destination identities",
+};
 
-    let row = RowKey { family: "wifdraw", owner: "draw.rs::resolve_cb",
-        check: "draw.resolve.distinct_images", part: "predicate part",
-        prerequisite: "source and destination identities" };
-    // Only equality of the identities matters. These two pairs cover the
-    // equality relation without passing a placeholder to a Vulkan command.
-    let source = vk::Image::from_raw(1);
-    let mut probe = |class, destination| {
-        if let Some(mut evaluation) = visit.evaluation(row, "assume_bound_views", class,
-            Provenance::Premise { missing: "identities of the two resolved native views",
-                preserved: "decoded fixed resolve source and destination slots and their geometry" },
-            0, "fixed_color_resolve")
+fn resolve_identity_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    visit.evaluation(RESOLVE_IDENTITY_ROW, "observed", "bound_resolve_images", rdna::seal::Provenance::Exact {
+        facts: "native image identities of the bound multisample and single-sample attachments",
+    }, 0, "fixed_color_resolve")
+}
+
+const DRAW_GEOMETRY_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifdraw", owner: "draw.rs::run", check: "draw.packet.geometry_planned",
+    part: "predicate part", prerequisite: "admitted packet and original draws",
+};
+
+#[inline]
+fn planned_draw_geometry<const REPORT: bool>(planned: Option<Issue>, opcode: u32, visit: Option<&mut DrawVisit<'_>>) -> Option<Issue> {
+    if REPORT && let Some(visit) = visit {
+        let form = packet_form(opcode).expect("admitted draw packet has a form");
+        let planned = if let Some(mut evaluation) = visit.evaluation(DRAW_GEOMETRY_ROW, "admitted_packet", form,
+            rdna::seal::Provenance::Varied {
+                domain: "admitted draw packets with an issued geometry plan or an empty draw count",
+                representative: form,
+                preserved: "the packet layout and the checks that precede geometry admission",
+            }, 0, "draw_packet")
         {
-            use_distinct_resolve_images(&mut evaluation, source, destination)
+            adopt_draw_geometry(&mut evaluation, planned)
         } else {
-            distinct_resolve_images::<false>(source, destination, None)
-        }
-    };
-    if !probe("aliased", source) && probe("distinct", vk::Image::from_raw(2)) {
-        Outcome::DrawDomain(Domain::ResolveImages)
-    } else {
-        Outcome::Unresolved("resolve_identity_partition_does_not_match_predicate")
+            adopt_draw_geometry(&mut rdna::seal::Evaluation::off(), planned)
+        };
+        visit.check(survey::ISSUE_PLANNED, 0, allwhy::what_if::Outcome::Selector {
+            taken: planned.is_some(), route: "issue_has_geometry",
+        }, None);
+        return planned;
     }
+    adopt_draw_geometry(&mut rdna::seal::Evaluation::off(), planned)
+}
+
+#[inline]
+fn draw_geometry_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, planned: Option<Issue>,
+) -> Option<Issue> {
+    match planned {
+        planned @ Some(_) => rdna::decide!(P, evaluation, "draw.packet.geometry_planned.issue", planned),
+        None => rdna::decide!(P, evaluation, "draw.packet.geometry_planned.empty", None),
+    }
+}
+
+#[inline]
+fn adopt_draw_geometry<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, planned: Option<Issue>,
+) -> Option<Issue> {
+    let selected = draw_geometry_predicate(evaluation, planned);
+    rdna::consume_decision!(P, evaluation, "draw.packet.geometry_planned.consume", selected)
 }
 
 type ColorBinding = (Surface, Option<super::images::ColorClearJob>);
@@ -8777,6 +8838,66 @@ fn bind_draw_depth<const REPORT: bool>(cx: &mut Ctx<'_>, regs: &Regs, pattern: O
     cx.images.depth_target_draw(&mut cx.io, regs, pattern, defer)
 }
 
+const TARGET_NATIVE_BIND_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifdraw", owner: "draw.rs::prepare_group", check: "draw.target.native_binding",
+    part: "slot or 8", prerequisite: "actual colour or depth bind result",
+};
+const NATIVE_BIND_SLOTS: [&str; 9] = [
+    "color_slot0", "color_slot1", "color_slot2", "color_slot3",
+    "color_slot4", "color_slot5", "color_slot6", "color_slot7", "depth",
+];
+
+fn native_attachment_evaluation<'a>(visit: &'a mut DrawVisit<'_>, slot: u8) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    let offer = crate::gpu::offer_modes::current().digest_bits();
+    visit.evaluation(TARGET_NATIVE_BIND_ROW, "actual_bind", NATIVE_BIND_SLOTS[slot as usize],
+        rdna::seal::Provenance::Device { offer, observation: "result of binding the selected attachment on the Vulkan device" },
+        offer, "prepare_draw_group")
+}
+
+#[inline]
+fn color_attachment_binding<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, bound: Result<ColorBinding, &'static str>,
+    colors: &mut Vec<Option<Surface>>, clear: &mut Option<super::images::ColorClearJob>,
+) -> Result<(), &'static str> {
+    match bound {
+        Ok((surface, job)) => {
+            *clear = job;
+            colors.push(Some(surface));
+            rdna::decide!(P, evaluation, "draw.target.native_binding.color_bound", Ok(()))
+        }
+        Err(why) => rdna::decide!(P, evaluation, "draw.target.native_binding.color_refused", Err(why)),
+    }
+}
+
+#[inline]
+fn adopt_color_attachment<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, bound: Result<ColorBinding, &'static str>,
+    colors: &mut Vec<Option<Surface>>, clear: &mut Option<super::images::ColorClearJob>,
+) -> Result<(), &'static str> {
+    let attachment = color_attachment_binding(evaluation, bound, colors, clear);
+    rdna::consume_decision!(P, evaluation, "draw.target.native_binding.color_adoption", attachment)
+}
+
+type BoundDepthAttachment = (Option<Surface>, Option<super::images::DepthClearJob>);
+
+#[inline]
+fn depth_attachment_binding<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, bound: Result<DepthBinding, &'static str>,
+) -> Result<BoundDepthAttachment, &'static str> {
+    match bound {
+        Ok((surface, clear)) => rdna::decide!(P, evaluation, "draw.target.native_binding.depth_bound", Ok((Some(surface), clear))),
+        Err(why) => rdna::decide!(P, evaluation, "draw.target.native_binding.depth_refused", Err(why)),
+    }
+}
+
+#[inline]
+fn adopt_depth_attachment<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, bound: Result<DepthBinding, &'static str>,
+) -> Result<BoundDepthAttachment, &'static str> {
+    let attachment = depth_attachment_binding(evaluation, bound);
+    rdna::consume_decision!(P, evaluation, "draw.target.native_binding.depth_adoption", attachment)
+}
+
 #[inline]
 fn admit_color_attachment<const REPORT: bool>(
     bound: Result<ColorBinding, &'static str>, slot: u8, base: Option<u64>,
@@ -8784,25 +8905,24 @@ fn admit_color_attachment<const REPORT: bool>(
 ) -> Result<(), &'static str> {
     if REPORT && let Some(visit) = visit {
         visit.result(survey::TARGET_NATIVE_BIND, slot, &bound, base);
-    }
-    match bound {
-        Ok((surface, job)) => {
-            *clear = job;
-            colors.push(Some(surface));
-            Ok(())
+        if let Some(mut evaluation) = native_attachment_evaluation(visit, slot) {
+            return adopt_color_attachment(&mut evaluation, bound, colors, clear);
         }
-        Err(why) => Err(why),
     }
+    adopt_color_attachment(&mut rdna::seal::Evaluation::off(), bound, colors, clear)
 }
 
 #[inline]
 fn admit_depth_attachment<const REPORT: bool>(
     bound: Result<DepthBinding, &'static str>, base: u64, visit: Option<&mut DrawVisit<'_>>,
-) -> Result<(Option<Surface>, Option<super::images::DepthClearJob>), &'static str> {
+) -> Result<BoundDepthAttachment, &'static str> {
     if REPORT && let Some(visit) = visit {
         visit.result(survey::TARGET_NATIVE_BIND, 8, &bound, Some(base));
+        if let Some(mut evaluation) = native_attachment_evaluation(visit, 8) {
+            return adopt_depth_attachment(&mut evaluation, bound);
+        }
     }
-    bound.map(|(surface, clear)| (Some(surface), clear))
+    adopt_depth_attachment(&mut rdna::seal::Evaluation::off(), bound)
 }
 
 #[inline]
@@ -8859,15 +8979,15 @@ fn resolve_source_load<const REPORT: bool>(
     cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<color_pass::Read>],
     clear: Option<[u32; 4]>, area: super::images::CoverRect, evidence: Option<&mut allwhy::Evidence>, mut visit: Option<&mut DrawVisit<'_>>,
 ) -> Result<color_pass::Plan, &'static str> {
-    let plan = color_pass::Plan::open::<REPORT>(cx, named, reads, &[clear], area, area, evidence, visit.as_deref_mut());
+    let plan = color_pass::Plan::open_resolve::<REPORT>(cx, named, reads, &[clear], area, area, evidence, visit.as_deref_mut());
     if REPORT && let Some(visit) = visit {
-        let (edge, reason, form) = match &plan {
-            Ok(plan) if plan.colors[0].is_some_and(|(_, load)| load == ColorLoad::Diagnostic) =>
-                (Edge::Pass, Some(refusal::COLOR_LOAD_UNPROVEN), DecisionForm::Tainted("diagnostic_color_load")),
-            Ok(_) => (Edge::Pass, None, DecisionForm::Exact),
-            Err(why) => (Edge::Fail, Some(*why), DecisionForm::Exact),
-        };
-        visit.branch(survey::RESOLVE_SOURCE_LOAD, 0, edge, None, reason, form);
+        if plan.as_ref().is_ok_and(|plan| plan.colors[0].is_some_and(|(_, load)| load == ColorLoad::Diagnostic)) {
+            visit.named(survey::RESOLVE_SOURCE_LOAD, 0, allwhy::what_if::Outcome::DrawTainted {
+                pass: true, evidence: "diagnostic_color_load",
+            }, None, refusal::COLOR_LOAD_UNPROVEN);
+        } else {
+            visit.result(survey::RESOLVE_SOURCE_LOAD, 0, &plan, None);
+        }
     }
     plan
 }
@@ -9247,8 +9367,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 Err(skip) => (skip.detail.map(u64::from), skip.name),
             };
             visit.named(survey::NATIVE_DRAW, 0, allwhy::what_if::Outcome::Exact(result.is_ok()), detail, reason);
-            let clean = if cx.unrun.tainted_now() { Edge::Fail } else { Edge::Pass };
-            visit.branch(survey::NATIVE_TAINT, 0, clean, None, None, DecisionForm::Exact);
+            visit.check(survey::NATIVE_TAINT, 0, allwhy::what_if::Outcome::Exact(!cx.unrun.tainted_now()), None);
         }
         if OBSERVE {
             let evidence = evidence.as_mut().expect("run-all evidence");

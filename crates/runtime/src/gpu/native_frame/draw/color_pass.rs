@@ -1,7 +1,7 @@
 //! Colour load policy shared by raster and fixed-function resolve.
 
 use super::{At, ColorLoad, Ctx, Hole, ImageUse, Surface, Targets, refusal};
-use super::{DrawVisit, allwhy::what_if::{Outcome, wifdraw::{DecisionForm, DrawRule, decide}}};
+use super::{DrawVisit, allwhy::what_if::{Outcome, wifdraw::DrawRule}};
 use crate::gpu::native_frame::images::CoverRect;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,6 +112,24 @@ impl Plan {
     pub(super) fn open<const OBSERVE: bool>(
         cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
         clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect,
+        evidence: Option<&mut super::allwhy::Evidence>,
+        shadow: Option<&mut DrawVisit<'_>>,
+    ) -> Result<Self, &'static str> {
+        Self::open_with::<OBSERVE, false>(cx, named, reads, clears, needed, preferred, evidence, shadow)
+    }
+
+    pub(super) fn open_resolve<const OBSERVE: bool>(
+        cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
+        clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect,
+        evidence: Option<&mut super::allwhy::Evidence>,
+        shadow: Option<&mut DrawVisit<'_>>,
+    ) -> Result<Self, &'static str> {
+        Self::open_with::<OBSERVE, true>(cx, named, reads, clears, needed, preferred, evidence, shadow)
+    }
+
+    fn open_with<const OBSERVE: bool, const RESOLVE: bool>(
+        cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, reads: &[Option<Read>],
+        clears: &[Option<[u32; 4]>], needed: CoverRect, preferred: CoverRect,
         mut evidence: Option<&mut super::allwhy::Evidence>,
         mut shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<Self, &'static str> {
@@ -207,11 +225,43 @@ impl Plan {
             };
             colors.push(Some((read.surface.view, load)));
         }
-        if refused && !cx.unrun.run_all() {
-            return Err(if unknown { refusal::UNRUN_WRITER_READ } else { refusal::COLOR_LOAD_UNPROVEN });
+        let plan = Self { area, colors };
+        if OBSERVE && RESOLVE && cx.unrun.run_all()
+            && let Some(mut evaluation) = shadow.and_then(resolve_plan_evaluation)
+        {
+            return adopt_load_plan(&mut evaluation, plan, refused, || true, unknown);
         }
-        Ok(Self { area, colors })
+        adopt_load_plan(&mut rdna::seal::Evaluation::off(), plan, refused, || cx.unrun.run_all(), unknown)
     }
+}
+
+const RESOLVE_LOAD_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifdraw", owner: "draw.rs::resolve_cb", check: "draw.resolve.source_load_plan",
+    part: "occurrence", prerequisite: "distinct bound source and destination",
+};
+
+fn resolve_plan_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    visit.evaluation(RESOLVE_LOAD_ROW, "run_all_bound_views", "source_plan",
+        rdna::seal::Provenance::Exact { facts: "admitted distinct bound images and native source LOAD/clear plan" },
+        0, "fixed_color_resolve")
+}
+
+#[inline]
+fn finish_load_plan<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, plan: Plan, refused: bool, run_all: impl FnOnce() -> bool, unknown: bool,
+) -> Result<Plan, &'static str> {
+    if refused && !run_all() {
+        return Err(if unknown { refusal::UNRUN_WRITER_READ } else { refusal::COLOR_LOAD_UNPROVEN });
+    }
+    rdna::decide!(P, evaluation, "draw.resolve.source_load_plan.accepted", Ok(plan))
+}
+
+#[inline]
+fn adopt_load_plan<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, plan: Plan, refused: bool, run_all: impl FnOnce() -> bool, unknown: bool,
+) -> Result<Plan, &'static str> {
+    let selected = finish_load_plan(evaluation, plan, refused, run_all, unknown);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.source_load_plan.consume", selected)
 }
 
 #[inline]
@@ -295,10 +345,51 @@ fn what_if_color_writer(unknown_writers: u64, visit: &mut DrawVisit<'_>) {
     });
 }
 
+const DIAGNOSTIC_LOAD_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifdraw", owner: "draw/color_pass.rs::Plan::open", check: "draw.color_pass.diagnostic_load",
+    part: "predicate part", prerequisite: "bound slot and strict LOAD result",
+};
+const DIAGNOSTIC_LOAD_SLOTS: [&str; 8] = [
+    "slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7",
+];
+
+#[inline]
+fn diagnostic_color_load<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, clear: bool, unknown: bool, holes: &[Hole],
+) -> bool {
+    if clear {
+        return rdna::decide!(P, evaluation, "draw.color_pass.diagnostic_load.clear", false);
+    }
+    if unknown || !color_load_proved::<false>(holes, 0, None, None) {
+        rdna::decide!(P, evaluation, "draw.color_pass.diagnostic_load.diagnostic", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.color_pass.diagnostic_load.proved", false)
+    }
+}
+
+#[inline]
+fn adopt_diagnostic_color_load<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, clear: bool, unknown: bool, holes: &[Hole],
+) -> bool {
+    let diagnostic = diagnostic_color_load(evaluation, clear, unknown, holes);
+    rdna::consume_decision!(P, evaluation, "draw.color_pass.diagnostic_load.consume", diagnostic)
+}
+
 fn diagnostic_load<const REPORT: bool>(clear: bool, unknown: bool, holes: &[Hole], slot: u8, base: u64, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    let unproven_load = !clear && (unknown || !color_load_proved::<false>(holes, 0, None, None));
-    decide::<REPORT>(visit, DIAGNOSTIC, slot, unproven_load, Some(base), None,
-        DecisionForm::Selector("color_load_diagnostic"))
+    if REPORT && let Some(visit) = visit {
+        let diagnostic = if let Some(mut evaluation) = visit.evaluation(
+            DIAGNOSTIC_LOAD_ROW, "observed_load_plan", DIAGNOSTIC_LOAD_SLOTS[slot as usize],
+            rdna::seal::Provenance::Exact { facts: "bound slot, clear availability and current native LOAD proof" },
+            0, "color_pass_load",
+        ) {
+            adopt_diagnostic_color_load(&mut evaluation, clear, unknown, holes)
+        } else {
+            adopt_diagnostic_color_load(&mut rdna::seal::Evaluation::off(), clear, unknown, holes)
+        };
+        visit.check(DIAGNOSTIC, slot, Outcome::Selector { taken: diagnostic, route: "color_load_diagnostic" }, Some(base));
+        return diagnostic;
+    }
+    adopt_diagnostic_color_load(&mut rdna::seal::Evaluation::off(), clear, unknown, holes)
 }
 
 #[inline]

@@ -7,6 +7,7 @@ use crate::translate::{
     preflight,
 };
 use crate::{Enc, Inst};
+use rspirv::spirv::Word;
 use std::sync::OnceLock;
 
 mod shadow;
@@ -115,6 +116,12 @@ pub(crate) trait EmissionHook {
     fn missing_builder_input(&mut self, _: &'static str) {}
     fn builder_inputs_missing(&self) -> bool {
         false
+    }
+
+    #[inline(always)]
+    fn lod_offset(&mut self, offsets: &crate::HashMap<u32, Word>, instruction_pc: u32, load_pc: u32) -> R<Word> {
+        use crate::seal::{Evaluation, Off};
+        translate::lodfeed::table_offset_evaluated(&mut Evaluation::<Off>::off(), offsets, instruction_pc, load_pc)
     }
 
     #[cfg(test)]

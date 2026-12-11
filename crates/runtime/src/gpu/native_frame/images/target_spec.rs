@@ -1405,9 +1405,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     #[inline(always)]
-    pub(super) fn saved_target_color<const WHAT_IF: bool>(&self, arena: &dyn Arena, t: TargetSpec, made: Made, no_fill: bool,
-        shadow: Option<&mut Visit<'_>>, part: u8) -> bool {
+    pub(super) fn saved_target_color<const WHAT_IF: bool>(&self, arena: &dyn Arena, t: TargetSpec, made: Made, layout: &Result<NativeLayout, Refusal>,
+        shadow: Option<&mut Visit<'_>>, part: u8) -> (bool, bool) {
         let depth = made == Made::Depth;
+        let no_fill = layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * u64::from(t.layers)).is_none());
         let saved = !depth && no_fill && saved_whole(arena, made, true, t.base, t.format, t.width, t.height, t.layers, 1, 1).is_some();
         if WHAT_IF && let Some(visit) = shadow {
             let rule = DrawRule::new("draw.target.saved_compressed_color", "-", "AMD AddrLib DCC layout and exact saved image format/extent");
@@ -1417,7 +1418,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 visit.check(rule, part, Outcome::NotApplicable("no_dcc_contents_required"), Some(t.base));
             }
         }
-        saved
+        (saved, no_fill)
     }
 
     #[inline(always)]
@@ -1577,8 +1578,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // memory keeps the hole too: the fill wrote the data bytes, not the DCC keys, so neither it nor the save is proven.
             // A depth target takes the saved depth plane of the old core's image the same way, with or without HTILE
             // (`saved_depth`): HTILE is never decoded, and a metadata fill of this frame is read after the image is made.
-            let no_fill = layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * layers as u64).is_none());
-            let dcc_saved = self.saved_target_color::<WHAT_IF>(io.arena, t, made, no_fill, shadow.as_deref_mut(), part);
+            let (dcc_saved, no_fill) = self.saved_target_color::<WHAT_IF>(io.arena, t, made, &layout, shadow.as_deref_mut(), part);
             // Replay text only (`--run-all`): the live game builds no line.
             if self.stand.on && t.compressed && !dcc_saved && self.frame_census.target_lines.len() < 96 {
                 let why = self.target_meta_why(io.arena, &t, depth, layers, no_fill);

@@ -797,16 +797,21 @@ fn materialization(record: &mut dyn FnMut(&Scope)) {
         texels: vec![saved],
     };
     let mut rig = Rig::new();
-    for (arena, unmodified, accepted) in [
-        (&available as &dyn Arena, true, true),
-        (&available as &dyn Arena, false, false),
-        (&missing as &dyn Arena, true, false),
+    let layout = NativeLayout::for_game(&target_desc(&t, false).unwrap());
+    for (arena, has_fill, accepted) in [
+        (&available as &dyn Arena, false, true),
+        (&available as &dyn Arena, true, false),
+        (&missing as &dyn Arena, false, false),
     ] {
+        rig.0.refills.fills.clear();
+        if has_fill {
+            rig.0.refills.fills.push((COLOR, COLOR + span.len, 0x5d));
+        }
         record(&observe(|visit| {
             assert_eq!(
                 rig.0
-                    .saved_target_color::<true>(arena, t, Made::Color, unmodified, Some(visit), 0),
-                accepted
+                    .saved_target_color::<true>(arena, t, Made::Color, &layout, Some(visit), 0),
+                (accepted, !has_fill)
             );
         }));
     }
@@ -836,9 +841,28 @@ fn materialization(record: &mut dyn FnMut(&Scope)) {
         );
     }));
 
+    let depth = depth_target_spec(&depth_regs(false, false)).unwrap();
+    let read_only = refill::entry(
+        depth.base,
+        refill::layout_of(depth.sw_mode, 56, depth.width, depth.height, 1, 1),
+        vk::Format::R32_SFLOAT,
+        Made::Texture,
+        1,
+        1,
+    );
+    record(&observe(|visit| {
+        let result = rig.0.import_target_planes::<true>(
+            &mut io,
+            &depth,
+            vec![(depth.base, PlaneOf::Depth, read_only)],
+            Some(visit),
+            8,
+        );
+        assert_eq!(result, Ok(()));
+    }));
+
     // Give the real import gate a written colour plane of the wrong texel width.
     // Rejection occurs at the Vulkan depth/stencil aspect-copy format check.
-    let depth = depth_target_spec(&depth_regs(false, false)).unwrap();
     let mut source = color_entry(TargetSpec {
         base: depth.base,
         format: vk::Format::R8_UINT,

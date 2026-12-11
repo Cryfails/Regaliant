@@ -85,6 +85,9 @@ impl Words {
 }
 
 pub trait Host: Send + Sync {
+    /// Recorded replay only. Set and restored around the packet body, including nested IBs.
+    fn replay_cp_packet(&self, _packet: Option<(super::compute::At, u32, bool)>) {}
+
     /// The address range is inside the guest's address space.
     fn valid(&self, a: u64, len: u64) -> bool;
     /// `dwords` dwords at `a` as one view, or None when this host cannot give the whole range in place (the caller

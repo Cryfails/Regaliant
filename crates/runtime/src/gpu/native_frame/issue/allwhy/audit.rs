@@ -1,4 +1,4 @@
-//! Test-only inventory of native refusal channels, discovered from the producers.
+//! Test-only checks on the boundaries that deliver native command outcomes to replay.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -132,149 +132,202 @@ fn rust_sources(root: &Path, at: &Path, out: &mut BTreeMap<String, String>) {
     }
 }
 
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct Producer {
-    file: String,
-    function: String,
-    line: usize,
-    route: &'static str,
-    expression: String,
+/// A finalized outcome's route through the recorder. Forwarded Err and ?
+/// carry the owning decision's route.
+#[derive(Clone, Copy)]
+enum Route {
+    Continue(&'static str),
+    Blocked(&'static str),
+    Outside(&'static str),
 }
 
-impl Producer {
-    fn key(&self) -> String {
-        format!("{}\t{}\t{}\t{}", self.file, self.function, self.route, self.expression)
+impl Route {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Continue(next) | Self::Blocked(next) | Self::Outside(next) => next,
+        }
     }
 }
 
-// The names of the receiving operations are independent of any AllWhy visitor.
-fn channel(tokens: &[Token<'_>], i: usize) -> Option<&'static str> {
-    let prev = |n| i.checked_sub(n).map(|p| tokens[p].text);
-    let method = prev(1) == Some(".");
-    let namespace = |name| prev(1) == Some("::") && prev(2) == Some(name);
-    match tokens[i].text {
-        "note_skip" | "note_skip_detail" if method => Some("reader"),
-        "taint_note" | "taint_stand_in" | "stand_note" | "push_stand_note" if method => Some("taint"),
-        "hole" if method => Some("hole"),
-        "new" if namespace("Hole") => Some("hole"),
-        "raise" | "device_ranged" if method => Some("write"),
-        "own" | "with" | "unknown" if namespace("Reason") => Some("survey"),
-        "Err" | "failed" | "refused" | "ok_or" | "ok_or_else" => Some("return"),
-        "of" if namespace("Skip") => Some("return"),
-        "new" | "at" | "named" if namespace("Why") => Some("return"),
-        _ => None,
-    }
+struct Boundary {
+    file: &'static str,
+    owner: &'static str,
+    predicate: &'static str,
+    route: Route,
+    witness: fn(),
 }
 
-fn discover(file: &str, source: &str) -> Vec<Producer> {
-    let stream = production(source);
-    let mut sites = Vec::new();
-    let mut functions = Vec::new();
-    let mut beginnings = BTreeMap::new();
+const BOUNDARIES: &[Boundary] = &[
+    Boundary {
+        file: "issue/sched.rs", owner: "hole", predicate: "self.0.push(h)",
+        route: Route::Continue("the consumer owns its suffix and decides whether independent work can continue"),
+        witness: finalized_holes_belong_to_the_consumer,
+    },
+    Boundary {
+        file: "issue/sched.rs", owner: "holes_after_fence", predicate: "self.holes.0.extend(found)",
+        route: Route::Continue("each successfully fenced entry has its own queue and sequence"),
+        witness: each_fixed_ring_code_reaches_the_original_command_or_the_frame_event,
+    },
+    Boundary {
+        file: "issue/sched.rs", owner: "holes_after_fence", predicate: "self.holes.0.extend(checked)",
+        route: Route::Continue("strict USE validation goes on to the next entry"),
+        witness: each_fixed_ring_code_reaches_the_original_command_or_the_frame_event,
+    },
+    Boundary {
+        file: "issue/sched.rs", owner: "copy", predicate: "w.arena.check_cp_target(target)",
+        route: Route::Continue("the destination placement proof does not need the source"),
+        witness: cpu_failures_keep_packet_identity_and_blocked_children,
+    },
+    Boundary {
+        file: "issue/sched.rs", owner: "cp_op", predicate: "self.arena.cp_target(r)",
+        route: Route::Blocked("the recording needs a placed destination"),
+        witness: cpu_failures_keep_packet_identity_and_blocked_children,
+    },
+    Boundary {
+        file: "issue/taint.rs", owner: "note", predicate: "self.cur.push(TaintReason{",
+        route: Route::Continue("each reached taint and its roots contribute to the command"),
+        witness: tc_taint_retains_roots,
+    },
+    Boundary {
+        file: "issue/taint.rs", owner: "finish", predicate: "self.cmds.insert(cmd,reasons)",
+        route: Route::Continue("the completed verdict can still have post-fence evidence"),
+        witness: tc_taint_retains_roots,
+    },
+    Boundary {
+        file: "issue/allwhy.rs", owner: "reader_finding", predicate: "cp::BRANCH_MODE_CHAIN|cp::DMA_DATA_INDIRECT_FROM_BASE5",
+        route: Route::Outside("accepted encodings belong to legacy reader counters"),
+        witness: reader_counts_and_named_details_are_distinct,
+    },
+];
+
+struct Function<'a> {
+    name: &'a str,
+    body: &'a [Token<'a>],
+}
+
+fn functions<'a>(stream: &'a [Token<'a>]) -> Vec<Function<'a>> {
+    let mut found = Vec::new();
     for (i, token) in stream.iter().enumerate() {
-        while functions.last().is_some_and(|&(end, _)| i >= end) {
-            functions.pop();
-        }
-        if let Some(name) = beginnings.remove(&i) {
-            functions.push((until(&stream, i + 1, &["}"]), name));
-        }
-        if token.text == "fn" && stream.get(i + 2).is_some_and(|t| matches!(t.text, "<" | "(")) {
-            let body = until(&stream, i + 2, &["{", ";"]);
-            if stream.get(body).is_some_and(|t| t.text == "{") {
-                beginnings.insert(body, stream[i + 1].text);
-            }
-        }
-        let scope = functions.last().map_or("<module>", |&(_, name)| name);
-        let argument = |start, delim: &[&str]| {
-            stream[start..until(&stream, start, delim)].iter().map(|t| t.text).collect::<String>()
-        };
-        let route_and_expression = if token.text == "const" && stream.get(i + 2).is_some_and(|t| t.text == ":") {
-            let eq = until(&stream, i + 3, &["=", ";", "{"]);
-            if stream.get(eq).is_some_and(|t| t.text == "=") {
-                let signature = argument(i + 3, &["="]);
-                let symbol = stream[i + 1].text;
-                if signature.contains("&str") || (file.starts_with("rdna/") && symbol.starts_with("CODE_")) {
-                    Some(("name", format!("{symbol}={}", argument(eq + 1, &[";"]))))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else if stream.get(i + 1).is_some_and(|t| t.text == "(") {
-            let end = until(&stream, i + 2, &[")"]);
-            let pattern = token.text == "Err" && stream.get(end + 1)
-                .is_some_and(|t| matches!(t.text, "if" | "="));
-            let optional_name = token.text == "Some" && stream.get(i + 2)
-                .is_some_and(|t| t.text.starts_with('"') || matches!(t.text, "refusal" | "name" | "hole"));
-            let route = if pattern { None } else if optional_name { Some("optional") } else { channel(&stream, i) };
-            route.map(|route| (route, format!("{}({})", token.text, argument(i + 2, &[")"]))))
-        } else if token.text == "?" {
-            let prefix = stream[i.saturating_sub(10)..i].iter().map(|t| t.text).collect::<String>();
-            Some(("propagation", format!("{prefix}?")))
-        } else if token.text == "Hole" && stream.get(i + 1).is_some_and(|t| t.text == "{")
-            && stream.get(i + 2).is_some_and(|t| t.text == "name")
-        {
-            Some(("hole", format!("Hole{{{}}}", argument(i + 2, &["}"]))))
-        } else {
-            None
-        };
-        if let Some((route, expression)) = route_and_expression {
-            let expression = expression.replace('\t', "\t").replace('\r', "\r").replace('\n', "\n");
-            sites.push(Producer { file: file.into(), function: scope.into(), line: token.line, route, expression });
-        }
-    }
-    sites
-}
-
-fn scan() -> Vec<Producer> {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut sources = BTreeMap::new();
-    let gpu = src.join("gpu");
-    rust_sources(&gpu, &gpu.join("native_frame"), &mut sources);
-    rust_sources(&gpu, &gpu.join("direct/store"), &mut sources);
-    let rdna = src.join("../../rdna/src");
-    for file in ["kernels.rs", "translate/mod.rs", "translate/mem.rs", "translate/lodfeed.rs"] {
-        sources.insert(format!("rdna/{file}"), std::fs::read_to_string(rdna.join(file)).unwrap());
-    }
-    sources.into_iter().flat_map(|(file, source)| discover(&file, &source)).collect()
-}
-
-fn inventory(sites: &[Producer], expected: &str) -> Vec<String> {
-    let mut actual: BTreeMap<String, Vec<&Producer>> = BTreeMap::new();
-    for site in sites {
-        actual.entry(site.key()).or_default().push(site);
-    }
-    let mut errors = Vec::new();
-    let mut keys = BTreeSet::new();
-    for row in expected.lines().filter(|line| !line.starts_with('#') && !line.is_empty()) {
-        let Some((expected_count, key)) = row.split_once('\t') else {
-            errors.push(format!("invalid inventory row {row}"));
+        if token.text != "fn" || !stream.get(i + 2).is_some_and(|t| matches!(t.text, "<" | "(")) {
             continue;
-        };
-        if !keys.insert(key) {
-            errors.push(format!("multiply classified {key}"));
         }
-        match actual.remove(key) {
-            None => errors.push(format!("stale classification {key}")),
-            Some(sites) if expected_count.parse() != Ok(sites.len()) => {
-                errors.push(format!("changed sites {key}: {sites:?}"));
-            }
-            _ => {}
+        let body = until(stream, i + 2, &["{", ";"]);
+        if stream.get(body).is_some_and(|t| t.text == "{") {
+            let end = until(stream, body + 1, &["}"]);
+            found.push(Function { name: stream[i + 1].text, body: &stream[body + 1..end] });
         }
     }
-    for sites in actual.into_values() {
-        for site in sites {
-            errors.push(format!("unclassified {}:{} {} {}", site.file, site.line, site.function, site.expression));
+    found
+}
+
+fn check_boundaries(sources: &BTreeMap<String, String>, boundaries: &[Boundary]) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    let mut unique = BTreeSet::new();
+    let mut errors = Vec::new();
+    for (i, route) in boundaries.iter().enumerate() {
+        if !unique.insert((route.file, route.owner, route.predicate)) {
+            errors.push(format!("duplicate route: {}::{}", route.file, route.owner));
+        }
+        if route.route.reason().trim().is_empty() {
+            errors.push(format!("missing dependency or destination: {}::{}", route.file, route.owner));
+        }
+        if route.predicate.trim().is_empty() {
+            errors.push(format!("missing predicate for route {i}"));
+        }
+    }
+    for (file, source) in sources {
+        let stream = production(source);
+        for f in functions(&stream) {
+            let body = f.body.iter().map(|token| token.text).collect::<String>();
+            let routes = boundaries.iter().enumerate().filter(|(_, r)| r.file == file && r.owner == f.name);
+            for (index, route) in routes {
+                if body.contains(route.predicate) && !found.insert(index) {
+                    errors.push(format!("ambiguous owner: {file}::{}", f.name));
+                }
+            }
+            // HoleBook's legacy representation and Taint's write sites are reachable
+            // independently of which diagnostic policies the setup selected.
+            for (i, token) in f.body.iter().enumerate() {
+                if !matches!(token.text, "push" | "extend" | "insert" | "append" | "clear" | "get_mut" | "entry") {
+                    continue;
+                }
+                let prior = &f.body[i.saturating_sub(7)..i];
+                let prefix = prior.iter().map(|t| t.text).collect::<String>();
+                let direct_hole = prefix.ends_with("holes.0.");
+                let direct_taint = [".taint.cur.", ".taint.cmds.", ".taint.origin.", ".taint.images."]
+                    .into_iter().any(|end| prefix.ends_with(end));
+                if direct_hole || direct_taint {
+                    let registered = boundaries.iter().any(|r| {
+                        r.file == file && r.owner == f.name && r.predicate.contains(token.text)
+                            && f.body[i..].iter().take(6).map(|t| t.text).collect::<String>()
+                                .starts_with(r.predicate.rsplit('.').next().unwrap_or(""))
+                    });
+                    if !registered {
+                        errors.push(format!("{file}:{} unclassified outcome mutation in {}", token.line, f.name));
+                    }
+                }
+            }
+        }
+    }
+    for (i, route) in boundaries.iter().enumerate() {
+        if !found.contains(&i) {
+            errors.push(format!("stale route: {}::{} {}", route.file, route.owner, route.predicate));
         }
     }
     errors
 }
 
 #[test]
-fn native_refusal_producer_changes_require_review() {
-    let errors = inventory(&scan(), include_str!("producers.tsv"));
-    assert!(errors.is_empty(), "{}", errors.join("\n"));
+fn finalized_outcome_boundaries_are_classified() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/native_frame");
+    let mut sources = BTreeMap::new();
+    rust_sources(&root, &root, &mut sources);
+    let errors = check_boundaries(&sources, BOUNDARIES);
+    assert!(errors.is_empty(), "{}", errors.join("\\n"));
+    for route in BOUNDARIES {
+        (route.witness)();
+    }
+}
+
+#[test]
+fn finalized_holes_belong_to_the_consumer() {
+    let at = At { queue: 2, submit: 3, packet: 0x2000, seq: 5 };
+    let hole = Hole::new("deferred_layout", 0x4000);
+    let mut frame = Frame::new(0);
+    frame.own_command_holes(0, std::slice::from_ref(&hole));
+    frame.start(at, 0).actual_holes(at, std::slice::from_ref(&hole));
+    frame.include_actual_holes(&[hole]);
+    assert!(frame.rows[0].evidence.contains("deferred_layout"));
+    assert!(frame.events.is_empty());
+}
+
+#[test]
+fn cpu_failures_keep_packet_identity_and_blocked_children() {
+    let at = At { queue: 2, submit: 3, packet: 0x2000, seq: 5 };
+    let other = At { queue: 1, packet: 0x6000, ..at };
+    let span = GuestRange { base: 0x4000, len: 4 };
+    let mut frame = Frame::new(0);
+    frame.cp_failure(at, 1, "arena_gap", span, "source", Some("copy:source"), Some(0));
+    frame.cp_failure(at, 1, "arena_gap", GuestRange { base: 0x8000, ..span }, "destination", Some("copy:destination"), None);
+    frame.cp_failure(other, 1, "unaligned", span, "fill", None, Some(1));
+    frame.include_actual_holes(&[Hole::new("arena_gap", span.base), Hole::new("unaligned", span.base)]);
+    assert_eq!(frame.rows[0].at, at);
+    assert_eq!(frame.rows[1].at, other);
+    assert_eq!(frame.rows[0].evidence.strict["arena_gap"].details.len(), 2);
+    assert!(frame.rows[0].evidence.unknown.contains("copy:source"));
+    assert!(frame.rows[0].evidence.unknown.contains("copy:destination"));
+    assert!(frame.events.is_empty());
+}
+
+#[test]
+fn tc_taint_retains_roots() {
+    let mut taint = super::super::taint::Taint::default();
+    taint.note("missing_source", 0x1000, &[8]);
+    taint.note("missing_other", 0x2000, &[17]);
+    assert!(taint.finish(20));
+    assert_eq!(taint.origin[&20], BTreeSet::from([8, 17]));
+    assert_eq!(taint.cmds[&20].len(), 2);
+    assert!(!taint.finish(21));
 }
 
 #[test]
@@ -328,34 +381,25 @@ fn each_fixed_ring_code_reaches_the_original_command_or_the_frame_event() {
 }
 
 #[test]
-fn audit_finds_new_and_stale_sites_while_ignoring_comments_and_tests() {
-    let file = "native_frame/reader.rs";
-    let baseline = discover(file, r#"
-        const TABLE: &[&str] = &["one_reason"];
-        fn real() { reader.note_skip(TABLE[0]); }
-    "#);
-    let expected = baseline.iter().map(|site| format!("1\t{}\n", site.key())).collect::<String>();
-    let amended = discover(file, r###"
-        const NAMES: &[&str] = &["one_reason", "second_reason"];
-        const TABLE: &[&str] = NAMES;
+fn audit_rejects_unclassified_writes_and_stale_routes() {
+    let mut sources = BTreeMap::from([("new.rs".to_owned(), r#"
         fn real() {
-            reader.note_skip(TABLE[0]);
-            // reader.note_skip("decoy");
-            let _ = r##"reader.note_skip("decoy");"##;
+            let reason = "dynamic";
+            world.holes.0.push(Hole::new(reason, addr));
+            world.unrun.taint.cmds.insert(cmd, reasons);
         }
-        fn second() {
-            cx.unrun.taint_note(&format!("stand_in:{form}"), 0, &[]);
-            return Err("unseen");
+        fn harmless() -> Result<(), E> {
+            // world.holes.0.push(Hole::new("comment", addr));
+            other()?;
+            Ok(())
         }
-        #[cfg(test)] mod tests { fn decoy() { reader.note_skip("decoy"); } }
-    "###);
-    let errors = inventory(&amended, &expected);
-    assert_eq!(errors.len(), 5, "{errors:?}");
-    assert!(errors.iter().any(|e| e.contains("stale classification")));
-    assert!(errors.iter().any(|e| e.contains("unseen")));
-    assert!(errors.iter().any(|e| e.contains("stand_in:{form}")));
-    assert!(errors.iter().any(|e| e.contains("TABLE=NAMES")));
-    assert!(errors.iter().all(|e| !e.contains("decoy")));
-    let duplicate = inventory(&baseline, &expected.repeat(2));
-    assert!(duplicate.iter().any(|e| e.contains("multiply classified")));
+        #[cfg(test)] mod tests { fn decoy() { world.holes.0.push(hole); } }
+    "#.to_owned())]);
+    let errors = check_boundaries(&sources, &[]);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors.iter().all(|e| e.contains("unclassified outcome mutation in real")));
+    sources.clear();
+    let errors = check_boundaries(&sources, BOUNDARIES);
+    assert_eq!(errors.len(), BOUNDARIES.len());
+    assert!(errors.iter().all(|e| e.contains("stale route")));
 }

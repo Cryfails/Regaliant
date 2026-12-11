@@ -314,6 +314,14 @@ pub(super) fn first_depth_upload<'a>(
     if let Some(record) = *picked {
         return upload_record(p, record.texels, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
     }
+    if p.made == Made::Depth && depth_layout::raw_db_swizzle(layout.sw).is_err() {
+        if let Some(record) = depth_layout::select_saved_plane(arena, p, DsPlane::Depth, &|| caps, mask)? {
+            *picked = Some(record);
+            return upload_record(p, record.texels, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
+        }
+        names.insert(name::TARGET_DEPTH_LAYOUT_CHANGED.to_string());
+        return Ok((BTreeSet::new(), None));
+    }
     let mut arena_names = BTreeSet::new();
     let done = upload_layers_masked(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), arena, mask, &mut arena_names, staging, regions);
     if !priority_checked && done.is_empty() && arena_names.len() == 1 && arena_names.contains(hole::ARENA_GAP) && p.depth_layout.is_some() {

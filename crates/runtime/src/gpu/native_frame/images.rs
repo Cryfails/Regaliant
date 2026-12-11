@@ -40,12 +40,14 @@ mod create;
 mod createinfo;
 mod dccflag;
 pub(super) mod depth_layout;
+pub(in crate::gpu) mod depth_restore;
 mod envelope;
 mod evict;
 mod fresh;
 pub use evict::evict_counts;
 mod guestsync;
 mod diagnostics;
+pub(crate) use diagnostics::WithPictures;
 mod ledger;
 pub(crate) use diagnostics::{Diagnostics as ImageDiagnostics, ImageCensusOnly, NoDiag};
 pub(super) use ledger::Observed as ImageDiagnosticsOn;
@@ -71,6 +73,7 @@ mod tool_rgba8;
 pub(crate) use tool_rgba8::tool_rgba8;
 mod upload;
 
+use super::prtpics::policy::Policy as PicturePolicy;
 use super::dccextent;
 // The moved items name native_frame's modules as `super::x`; the children reach the same modules through these.
 use super::{bindless, compute, detile, file_host, gpudetile, imagelife, issue, memstat, savefmt, targets};
@@ -716,6 +719,7 @@ pub(super) struct NativeImages<D: ImageDiagnostics = NoDiag> {
     store_only_maker: bool,
     /// Sample positions of the draw whose depth target is being acquired.
     depth_pattern: Option<(issue::barrier::Held, bool)>,
+    depth_moves: sparse::depth_remap::DepthMoves,
     /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
     pub last_sampler_field: &'static str,
     surfaces: HashMap<u64, Entry>,
@@ -807,6 +811,8 @@ pub(super) struct NativeImages<D: ImageDiagnostics = NoDiag> {
     stand: standin::State,
     /// The sparse residency state (`images/sparse/make.rs`): what the device offers, the binder and page pool, the records of the sparse images.
     sparse: sparse::make::State,
+    /// Pending statically resolved reads for the current saved-replay command.
+    prt_reads: <D::Pictures as PicturePolicy>::Reads,
     /// A number that changes whenever a surface is inserted or taken out (`surf_insert`, `surf_remove`) or made larger: the sorted index of
     /// the surfaces' guest ranges (`guestsync::Homes`) is built again when it differs.
     surf_epoch: u64,
@@ -1136,7 +1142,7 @@ impl NativeImages {
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn with_diagnostics() -> Self {
-        Self { lax_unread: false, store_only_maker: false, depth_pattern: None, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: Ledger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), sparse: Default::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: guestsync::Counts::new(D::CENSUS), saved_layout_from_consumer: 0, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5], ps_order_rows: [0; targets::ps_rows::COUNT] }
+        Self { lax_unread: false, store_only_maker: false, depth_pattern: None, depth_moves: Default::default(), last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: Ledger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), sparse: Default::default(), prt_reads: Default::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: guestsync::Counts::new(D::CENSUS), saved_layout_from_consumer: 0, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5], ps_order_rows: [0; targets::ps_rows::COUNT] }
     }
 
     #[inline(always)]
@@ -1584,6 +1590,9 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         if self.ledger.log_on && !write {
             let cmd = self.ledger.cmd;
             self.ledger.reads.entry(cmd).or_default().insert(image);
+            // Includes compute image tables, whose successful entries resolve
+            // here without going through the direct-texture log_read call.
+            D::Pictures::note(&self.prt_reads, || s.base);
         }
         if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && image == s.base {
             if let Some(e) = self.surfaces.get_mut(&image).filter(|e| e.made == Made::Texture) {
@@ -1833,7 +1842,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         let Some(e) = self.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image) else { return };
         let all = clear.slices == (0, e.layers);
         let head = format!("meta fill #{} htile {:#x} word {:#010x}: target {:#x} {:?}", clear.fill.index, clear.meta.base, clear.fill.word, clear.target.base, clear.target.format);
-        self.after_htile_clear(clear.target.base, clear.value, (!all).then_some(clear.slices), &head);
+        self.after_htile_clear(clear.target.base, clear.value, (!all).then_some(clear.slices), clear.fill, &head);
     }
 
     fn mark_written(&mut self, base: u64) {
@@ -2108,6 +2117,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         if !self.ledger.log_on {
             return;
         }
+        D::Pictures::note(&self.prt_reads, || base);
         let c = if self.ledger.cmd == Unrun::NO_CMD { "no command".to_string() } else { super::compute::cmd_name(self.ledger.cmd) };
         let mut m = self.ledger.read_fields.borrow_mut();
         let v = m.entry(self.canon(base)).or_default();
@@ -2159,6 +2169,26 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             refused_writer: any_layer(&self.ledger.refused, base),
             guest_range: e.range,
         })
+    }
+
+    fn take_prt_reads(&mut self) -> super::prtpics::Reads {
+        if D::Pictures::ENABLED { D::Pictures::take(&mut self.prt_reads) } else { Default::default() }
+    }
+
+    fn note_prt_resolver_reads(&mut self) {
+        D::Pictures::note_resolver(&mut self.prt_reads);
+    }
+
+    fn prt_picture_key(&self, arena: &dyn Arena, base: u64) -> Option<super::prtpics::ImageKey> {
+        if D::Pictures::ENABLED { self.picture_key(arena, base) } else { None }
+    }
+
+    fn prt_picture_slot(&self, arena: &dyn Arena, view: bindless::ViewInfo) -> Option<super::prtpics::ImageKey> {
+        if D::Pictures::ENABLED { self.picture_slot(arena, view) } else { None }
+    }
+
+    fn prt_picture_facts(&self, key: super::prtpics::ImageKey) -> Option<super::prtpics::Facts> {
+        if D::Pictures::ENABLED { self.picture_facts(key) } else { None }
     }
 
     fn command_reads(&self) -> BTreeMap<u64, BTreeSet<u64>> {
@@ -2400,6 +2430,20 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
     }
 
+    fn preserve_sparse_depth(&mut self, io: &mut Io<'_>, change: &sparse::feed::ImageChange) -> bool {
+        self.preserve_depth_remap(io, change)
+    }
+
+    fn abandon_sparse_depth(&mut self) {
+        self.abandon_unsubmitted_depth_remaps();
+    }
+
+    fn apply_sparse_depth(&mut self, io: &mut Io<'_>, changes: &[sparse::feed::ImageChange]) {
+        if let Err(why) = self.sparse_remap(io, changes) {
+            io.holes.hole(Hole::new(why, 0));
+        }
+    }
+
     fn set_live_life(&mut self, life: Arc<super::imagelife::ImageLife>) {
         self.life = Some(life);
     }
@@ -2421,6 +2465,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn reap(&mut self, gate: &dyn super::issue::seam::RetireGate) {
         self.stamp_staging();
+        self.depth_moves.reap(gate, &self.placer);
         // Surfaces over memory an event rewrote (`streamnote`) are retired first; the gate frees them once every queue is done with them.
         self.fresh_flip();
         self.reap_evict(gate);
@@ -2499,12 +2544,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 impl<D: ImageDiagnostics> Drop for NativeImages<D> {
     fn drop(&mut self) {
         self.stop_reaper();
-        if self.scratch.is_none() && self.sparse.discarded.is_empty() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() && self.placer.is_empty() {
+        if self.scratch.is_none() && self.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() && self.placer.is_empty() {
             return;
         }
         let c = ctx();
         unsafe {
             c.wait_idle();
+            self.depth_moves.free(&self.placer);
             let sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
             for e in self.graveyard.drain(..).chain(self.doomed.drain(..).map(|d| d.0)).chain(self.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.surfaces.drain().map(|(_, e)| e)) {
                 for v in e.views.values() {

@@ -730,13 +730,16 @@ impl<D: ReplayDiagnostics> Reader<D> {
         self.regs.unproven_writes = h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode);
         let previous = if D::ENABLED {
             let command = At { queue: self.queue, submit: self.counts.submits, packet: at, seq: self.counts.packets };
-            D::packet(&mut self.diagnostic_packet).replace((command, opcode, !draw_or_dispatch(opcode)))
+            let current = (command, opcode, !draw_or_dispatch(opcode));
+            self.host.replay_cp_packet(Some(current));
+            D::packet(&mut self.diagnostic_packet).replace(current)
         } else {
             None
         };
         let flow = self.packet_body(opcode, h, at, n, p);
         if D::ENABLED {
             *D::packet(&mut self.diagnostic_packet) = previous;
+            self.host.replay_cp_packet(previous);
         }
         self.regs.unproven_writes = false;
         flow

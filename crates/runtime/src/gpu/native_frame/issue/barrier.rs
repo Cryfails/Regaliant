@@ -7,6 +7,7 @@
 //! after a use puts an image barrier. Nothing is recorded in a way the later work could see differently from the
 //! walk's order: the walk's order is the order on the card.
 
+use super::super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::arena::{RangeSet, Written};
 use super::seam::{BufRef, ImageUse, Recorder, Use};
@@ -571,7 +572,7 @@ pub fn record_steps(cb: vk::CommandBuffer, steps: &[(vk::Image, vk::ImageAspectF
     unsafe { ctx().device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&barriers)) };
 }
 
-pub struct VkRecorder {
+pub struct VkRecorder<P: PicturePolicy = PicturesOff> {
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -594,8 +595,10 @@ pub struct VkRecorder {
     staging: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
     /// Submits made (a read back, the final copy).
     pub submits: u64,
+    recording_epoch: u64,
     /// The GPU refusal ring (`ring.rs`): reset in the frame's first command buffer, read after the final fence.
     ring: Ring,
+    picture_descriptors: P::Ring,
     /// The ring has not been reset for the frame being recorded.
     ring_reset: bool,
     /// What the recorder owes after a read or a write through an address no range names, and the write epoch (`Unbounded`).
@@ -626,10 +629,23 @@ struct Snaps {
 const SNAP_BUDGET: u64 = 6 << 30;
 
 // SAFETY: the mapped pointer is the recorder's own staging memory; the walk is the only user.
-unsafe impl Send for VkRecorder {}
+unsafe impl<P: PicturePolicy> Send for VkRecorder<P> {}
 
 impl VkRecorder {
-    pub fn new(runs: Vec<(vk::Buffer, u64, u64)>, written: Arc<Written>) -> Result<VkRecorder, String> {
+    pub fn new(runs: Vec<(vk::Buffer, u64, u64)>, written: Arc<Written>) -> Result<Self, String> {
+        Self::with_pictures(runs, written)
+    }
+}
+
+#[cfg(test)]
+impl VkRecorder<super::super::prtpics::policy::Record> {
+    pub(in crate::gpu::native_frame) fn set_test_picture_descriptors(&mut self, ring: super::super::prtpics::descriptor::Ring) {
+        self.picture_descriptors.install_test_ring(ring);
+    }
+}
+
+impl<P: PicturePolicy> VkRecorder<P> {
+    pub(in crate::gpu::native_frame) fn with_pictures(runs: Vec<(vk::Buffer, u64, u64)>, written: Arc<Written>) -> Result<Self, String> {
         let c = ctx();
         unsafe {
             let pool = c
@@ -658,7 +674,7 @@ impl VkRecorder {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, recording_epoch: 0, ring, picture_descriptors: Default::default(), ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
         }
     }
 
@@ -727,10 +743,26 @@ impl VkRecorder {
         &self.ring
     }
 
+    pub(in crate::gpu::native_frame) fn reset_picture_descriptors(&mut self) {
+        P::reset_ring(&mut self.picture_descriptors, self.ring.address());
+    }
+
+    pub(super) fn note_picture_setup(&self, frame: &mut P::Frame) {
+        P::note_setup(frame, &self.picture_descriptors);
+    }
+
+    pub(in crate::gpu::native_frame) fn picture_descriptors(&mut self) -> Option<&mut super::super::prtpics::descriptor::Ring> {
+        P::ring_mut(&mut self.picture_descriptors)
+    }
+
     /// The guest ranges written since the last call (and forgets them).
     pub fn take_dirty(&mut self) -> RangeSet {
         self.all_dirty = false;
         std::mem::take(&mut self.dirty)
+    }
+
+    pub(super) fn picture_range_timing(&self, base: u64, bytes: u64) -> super::super::prtpics::ReferenceTiming {
+        picture_range_timing(&self.dirty, self.all_dirty, base, bytes)
     }
 
     fn begin(&mut self) {
@@ -846,12 +878,14 @@ impl VkRecorder {
                 return Err(submit_stop(e, super::super::hostlife::device_lost));
             }
             self.submits += 1;
+            self.recording_epoch = self.recording_epoch.wrapping_add(1);
             self.submitted = true;
             if let Err(e) = c.device.wait_for_fences(&[self.fence], true, 120_000_000_000).map_err(vk_lost("vkWaitForFences")) {
                 crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
                 // A loop that never ends is the driver's device loss, named as the live path names it.
                 return Err(wait_stop(e, super::super::hostlife::device_lost));
             }
+            P::drain(&mut self.picture_descriptors);
             if let Some(g) = self.gpu.as_mut() {
                 g.after_wait();
             }
@@ -986,7 +1020,7 @@ impl VkRecorder {
     }
 }
 
-impl Drop for VkRecorder {
+impl<P: PicturePolicy> Drop for VkRecorder<P> {
     fn drop(&mut self) {
         let c = ctx();
         unsafe {
@@ -1016,10 +1050,19 @@ fn note_write(runs: &[(vk::Buffer, u64, u64)], b: &BufRef, u: Use, dirty: &mut R
     }
 }
 
+fn picture_range_timing(dirty: &RangeSet, unbounded: bool, base: u64, bytes: u64) -> super::super::prtpics::ReferenceTiming {
+    use super::super::prtpics::ReferenceTiming;
+    match (dirty.overlaps(base, base.saturating_add(bytes)), unbounded) {
+        (false, _) => ReferenceTiming::FrameStart,
+        (true, false) => ReferenceTiming::BeforeWrite,
+        (true, true) => ReferenceTiming::Unproven,
+    }
+}
+
 /// The offset and size of a CP op must be dword aligned (vkCmdUpdateBuffer, vkCmdCopyBuffer, vkCmdFillBuffer).
 const CP_UNALIGNED: &str = "cp_unaligned";
 
-impl Recorder for VkRecorder {
+impl<P: PicturePolicy> Recorder for VkRecorder<P> {
     fn frame_start_snapshot(&mut self, base: u64, image: vk::Image, format: vk::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32, levels: u32, layers: u32) {
         if !self.snaps.as_ref().is_some_and(|s| s.bases.contains(&base)) {
             return;
@@ -1078,7 +1121,24 @@ impl Recorder for VkRecorder {
     }
 
     fn recording(&self) -> u64 {
-        self.submits
+        self.recording_epoch
+    }
+
+    fn graphics_utility_cmd(&mut self) -> vk::CommandBuffer {
+        self.recording_epoch = self.recording_epoch.wrapping_add(1);
+        self.cmd()
+    }
+
+    fn picture_resolve_jobs(&self) -> Option<usize> {
+        P::ring(&self.picture_descriptors).map(|ring| ring.job_limit())
+    }
+
+    fn begin_picture_resolve(&mut self) -> Result<u64, &'static str> {
+        P::ring_mut(&mut self.picture_descriptors).expect("enabled picture resolver").begin_batch()
+    }
+
+    fn wait_picture_resolve(&mut self) -> Result<(), &'static str> {
+        self.submit_wait()
     }
 
     fn write_epoch(&self) -> u64 {
@@ -1550,6 +1610,18 @@ mod tests {
         }
         image.use_as(Use::Read, C, ImageIntent::Preserve).unwrap();
         assert!(image.use_as(Use::Read, C, ImageIntent::Preserve).is_none());
+    }
+
+    #[test]
+    fn saved_picture_timing_distinguishes_proven_writes_possible_writes_and_disjoint_ranges() {
+        use super::super::super::prtpics::ReferenceTiming;
+        let mut dirty = RangeSet::default();
+        dirty.add(10, 20);
+        for (unbounded, expected) in [(false, ReferenceTiming::BeforeWrite), (true, ReferenceTiming::Unproven)] {
+            assert!(picture_range_timing(&dirty, unbounded, 5, 6) == expected);
+            assert!(picture_range_timing(&dirty, unbounded, 5, 5) == ReferenceTiming::FrameStart);
+            assert!(picture_range_timing(&dirty, unbounded, 20, 5) == ReferenceTiming::FrameStart);
+        }
     }
 
     #[test]

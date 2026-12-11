@@ -14,6 +14,32 @@ const MAP_FAILED: u64 = u64::MAX;
 /// PS5 default flexible memory budget (param.json has no kernel override).
 const FLEXIBLE_TOTAL: u64 = 1024 << 20;
 
+#[cfg(test)]
+pub(crate) mod depth_test_mapping {
+    use super::*;
+
+    pub fn alloc(size: u64, align: u64) -> i64 {
+        let mut physical = -1;
+        assert_eq!(unsafe { sceKernelAllocateDirectMemory(0, mem::DMEM_SIZE as i64, size, align, 0, &mut physical) }, 0);
+        physical
+    }
+
+    pub fn map(mut va: u64, size: u64, physical: i64) {
+        let expected = va;
+        let protection = mem::PROT_CPU_READ | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
+        assert_eq!(unsafe { sceKernelMapDirectMemory(&mut va, size, protection as i32, MAP_FIXED, physical, PAGE) }, 0);
+        assert_eq!(va, expected);
+    }
+
+    pub fn unmap(va: u64, size: u64) {
+        assert_eq!(unsafe { sceKernelMunmap(va, size) }, 0);
+    }
+
+    pub fn release(physical: i64, size: u64) {
+        assert_eq!(unsafe { sceKernelReleaseDirectMemory(physical, size) }, 0);
+    }
+}
+
 /// Picks a virtual address for a new mapping following PS4 hint/fixed rules.
 fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32) -> Result<u64, i32> {
     let align = align.max(PAGE);
@@ -474,14 +500,16 @@ mod tests {
     /// Real committed host memory under a direct mapping of `pages` pages at `base` (physical `PHYS`, one block of type 3) and a
     /// flexible mapping of 2 pages after it; a block of type 2 follows the direct one in physical memory.
     fn setup(base: u64, pages: u64) -> (u64, u64) {
+        // These bodies run in separate processes and can hit process-time diagnostics.
+        super::super::time::init_fixture_once(4_000_000_000);
         let size = (pages + 2) * PAGE;
         assert!(!unsafe { VirtualAlloc(base as _, size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.is_null());
         let vma = |start: u64, size: u64, kind: VmaKind, phys: u64, name: &str| Vma { start, size, kind, prot: RW, phys, mtype: 0, name: name.into(), slots: 0, off: 0, born: 0 };
         let mut st = MEM.lock();
         st.vmas.insert(base, vma(base, pages * PAGE, VmaKind::Direct, PHYS, "d"));
         st.vmas.insert(base + pages * PAGE, vma(base + pages * PAGE, 2 * PAGE, VmaKind::Flexible, 0, "f"));
-        st.dmem.insert(PHYS, DmemBlock { size: pages * PAGE, mtype: 3 });
-        st.dmem.insert(PHYS + pages * PAGE, DmemBlock { size: PAGE, mtype: 2 });
+        st.dmem.insert(PHYS, DmemBlock::test_block(pages * PAGE, 3));
+        st.dmem.insert(PHYS + pages * PAGE, DmemBlock::test_block(PAGE, 2));
         (base, PHYS)
     }
 
@@ -701,9 +729,9 @@ mod tests {
         {
             let mut st = MEM.lock();
             // Physical: pages 0..2 type 3, 2..4 type 3 (a second allocation), 4..6 type 5, 6..8 not allocated.
-            st.dmem.insert(PHYS, DmemBlock { size: 2 * PAGE, mtype: 3 });
-            st.dmem.insert(PHYS + 2 * PAGE, DmemBlock { size: 2 * PAGE, mtype: 3 });
-            st.dmem.insert(PHYS + 4 * PAGE, DmemBlock { size: 2 * PAGE, mtype: 5 });
+            st.dmem.insert(PHYS, DmemBlock::test_block(2 * PAGE, 3));
+            st.dmem.insert(PHYS + 2 * PAGE, DmemBlock::test_block(2 * PAGE, 3));
+            st.dmem.insert(PHYS + 4 * PAGE, DmemBlock::test_block(2 * PAGE, 5));
             st.vmas.insert(base, Vma { start: base, size, kind: VmaKind::Direct, prot: RW, phys: PHYS, mtype: 3, name: "d".into(), slots: 0, off: 0, born: 0 });
         }
         unsafe {

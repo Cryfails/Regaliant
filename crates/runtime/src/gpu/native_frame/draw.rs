@@ -43,6 +43,7 @@
 
 #![allow(dead_code)]
 
+use super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
 use super::compute::{At, BindKind, GuestRange, Verdict, refusal as cs_refusal};
 use super::coverproof::{self, StageCover};
 #[cfg(feature = "loop-watchdog")]
@@ -1013,6 +1014,10 @@ pub trait DrawDevice {
     fn resolve_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _uses: bool) -> Result<bool, &'static str> {
         Err(resolve::refusal::RESOLVER_UNAVAILABLE)
     }
+
+    fn resolve_picture_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _picture_ring: u64) -> Result<bool, &'static str> {
+        unreachable!("picture resolution requires the replay draw device")
+    }
     /// The device address of `buffer` (a stage that reads its buffers by address, `Addressing`).
     fn address_of(&mut self, _buffer: vk::Buffer) -> Result<u64, &'static str> {
         Err(refusal::BUFFER_UNRESOLVED)
@@ -1337,6 +1342,10 @@ impl DrawDevice for VkDraw {
 
     fn resolve_loads(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: resolve::Stamp, at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, uses: bool) -> Result<bool, &'static str> {
         self.resolver.record(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, uses)
+    }
+
+    fn resolve_picture_loads(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: resolve::Stamp, at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, picture_ring: u64) -> Result<bool, &'static str> {
+        self.resolver.record_pictures(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, picture_ring)
     }
 
     fn reserve(&mut self, dwords: usize, align: u64) -> Result<BufRef, &'static str> {
@@ -2861,7 +2870,8 @@ struct Group {
 }
 
 /// The draw consumer.
-pub struct DrawLane<C: allwhy::Census = super::images::NoDiag> {
+pub struct DrawLane<C: allwhy::Census = super::images::NoDiag, P: PicturePolicy = PicturesOff> {
+    picture_policy: std::marker::PhantomData<P>,
     census: C::Rows,
     dev: Box<dyn DrawDevice>,
     stages: Box<dyn Stages>,
@@ -3535,9 +3545,9 @@ impl DrawLane {
 
 }
 
-impl<C: allwhy::Census> DrawLane<C> {
+impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     fn with_census(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> Self {
-        Self { census: Default::default(), dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new(), refill_breaks: 0 }
+        Self { picture_policy: std::marker::PhantomData, census: Default::default(), dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new(), refill_breaks: 0 }
     }
 
     /// The saved-frame consumer uses the session's census policy through stage preparation.
@@ -3601,6 +3611,16 @@ impl<C: allwhy::Census> DrawLane<C> {
     /// The draws of this frame that ended the open group because a use of it owed a refill (the cost line of `images/refill.rs`).
     pub fn refill_breaks(&self) -> u64 {
         self.refill_breaks
+    }
+
+    fn check_recording(&mut self, cb: vk::CommandBuffer, recording: u64) {
+        let key = (cb, recording);
+        if self.at_rec != Some(key) {
+            self.last = None;
+            self.bindless_in = None;
+            self.vin = None;
+            self.at_rec = Some(key);
+        }
     }
 
     /// Ends the rendering instance of the open group and keeps the group (its targets and declared uses): `open_group` begins
@@ -4800,15 +4820,7 @@ impl<C: allwhy::Census> DrawLane<C> {
             }
         }
         // The state last recorded belongs to one batch's command buffer: another batch of the same pooled handle starts from nothing.
-        {
-            let key = (cb, cx.io.rec.recording());
-            if self.at_rec != Some(key) {
-                self.last = None;
-                self.bindless_in = None;
-                self.vin = None;
-                self.at_rec = Some(key);
-            }
-        }
+        self.check_recording(cb, cx.io.rec.recording());
         let reads = reads::reads_of(&state, tgt);
         let strict = cx.unrun.strict_replay();
         // A shader-selected layer or viewport does not prove an overwrite from register state.
@@ -5444,10 +5456,15 @@ impl<C: allwhy::Census> DrawLane<C> {
                 }
             }
             let uses = cx.unrun.records_uses();
+            let picture_limit = if P::ENABLED && uses && jobs.iter().any(|job| job.kind == resolve::Kind::Image) {
+                cx.io.rec.picture_resolve_jobs()
+            } else {
+                None
+            };
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             // A dispatch cannot be recorded inside a rendering instance (Vulkan, vkCmdDispatch): if this resolve cannot join the
             // open batch (a key or layout changed while the draw was prepared, say) the instance pauses and goes on after it.
-            if !self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses) && self.pause_group() {
+            if ((P::ENABLED && picture_limit.is_some()) || !self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses)) && self.pause_group() {
                 // This draw initially joined an open instance. Its attachments
                 // now have a STORE to order before the resumed instance's LOAD.
                 let group = self.group.as_ref().expect("a paused group");
@@ -5463,7 +5480,23 @@ impl<C: allwhy::Census> DrawLane<C> {
                     }
                 }
             }
-            self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses)?;
+            if P::ENABLED && picture_limit.is_some() {
+                let limit = picture_limit.expect("selected picture job budget");
+                cx.images.note_prt_resolver_reads();
+                let ring = cx.ring;
+                resolve::record_picture_batches(cx.io.rec, limit, &jobs, epoch0, |cb, chunk, stamp, picture_ring| {
+                    self.dev.resolve_picture_loads(cb, chunk, stamp, at, ring, &runs, picture_ring)
+                })?;
+                cb = cx.io.rec.cmd();
+                let recording = cx.io.rec.recording();
+                self.check_recording(cb, recording);
+                if let Some(group) = &mut self.group {
+                    group.cb = cb;
+                    group.rec = recording;
+                }
+            } else {
+                self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses)?;
+            }
             if OBSERVE {
                 evidence.as_deref_mut().expect("run-all evidence").evaluated("draw_recording:device_resolve_record");
             }
@@ -6275,7 +6308,7 @@ fn place_buffer(
 
 use super::issue::allwhy;
 
-impl<C: allwhy::Census> DrawLane<C> {
+impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     fn draw_with<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>) -> Verdict {
         let applicable = OBSERVE && self.observe_prefix(at, c, cx, evidence.as_deref_mut().expect("run-all evidence"));
         if applicable {
@@ -6409,7 +6442,7 @@ impl<C: allwhy::Census> DrawLane<C> {
     }
 }
 
-impl<C: allwhy::Census> DrawConsumer for DrawLane<C> {
+impl<C: allwhy::Census, P: PicturePolicy> DrawConsumer for DrawLane<C, P> {
     fn take_table_census(&mut self) -> Option<super::compute::TableExtentCounts> { self.stages.take_table_census() }
 
     fn take_census_rows(&mut self) -> allwhy::CensusRows {
@@ -6464,7 +6497,7 @@ impl<C: allwhy::Census> DrawConsumer for DrawLane<C> {
 }
 
 #[cfg(feature = "loop-watchdog")]
-impl<C: allwhy::Census> DrawLane<C> {
+impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     fn read_watchdog(&mut self, cx: &mut Ctx<'_>) {
         let Some(buffer) = self.wd.buffer.filter(|_| !self.wd.slots.is_empty()) else { return };
         let mut bytes = vec![0u8; self.wd.slots.len() * WATCHDOG_SLOT_BYTES as usize];

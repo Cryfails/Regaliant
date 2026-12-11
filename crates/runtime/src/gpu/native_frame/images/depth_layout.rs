@@ -1,7 +1,7 @@
 //! Guest allocation identity for Vulkan's depth and stencil aspects.
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum DsPlane {
     Depth,
     Stencil,
@@ -36,6 +36,27 @@ impl DsPlane {
             Self::Stencil => name::SAVED_STENCIL_PRODUCER_UNIDENTIFIED,
         }
     }
+}
+
+pub(super) fn raw_db_swizzle(mode: u32) -> Result<(), &'static str> {
+    // AMD AddrLib Gfx10Lib::ValidateSwModeParams rejects zbuffer on linear,
+    // standard, display and render-optimized swizzles. gfx10addrlib.h's
+    // Gfx10ZSwModeMask contains only 64KB_Z_X and VAR_Z_X. ValidateSwModeParams
+    // rejects VAR when m_blockVarSizeLog2 is zero, as on the proved non-RB+ guest.
+    match mode {
+        24 => Ok(()), // ADDR_SW_64KB_Z_X
+        28 => Err("image_depth_restore_var_z_requires_rbplus"),
+        0 | 1 | 2 | 5 | 6 | 9 | 10 | 17 | 18 | 21 | 22 | 25 | 26 | 27 | 31 => Err("image_depth_restore_db_requires_z_swizzle"),
+        _ => Err("image_depth_restore_swizzle_outside_guest_2d_mask"),
+    }
+}
+
+pub(super) fn raw_msaa_shape(samples: u32, levels: u32) -> Result<(), &'static str> {
+    // AddrLib Gfx10Lib::ValidateNonSwModeParams rejects 2D msaa && mipmap.
+    // Vulkan VkImageCreateInfo-samples-02257: "mipLevels must be equal to 1".
+    if levels != 1 { return Err("image_depth_restore_msaa_mip_count"); }
+    if !matches!(samples, 2 | 4 | 8) { return Err(name::IMAGE_MSAA_SAMPLES); }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +220,45 @@ impl PlaneLayout {
         self.htile.is_none()
     }
 
+    pub(super) fn layer_range(self, layer: u32) -> Option<GuestRange> {
+        (layer < self.layers).then_some(())?;
+        checked_range(self.base, self.stride, layer, 1)
+    }
+
+    pub(super) fn raw_msaa_layout(self, which: DsPlane) -> Result<NativeLayout, &'static str> {
+        self.raw_db_layout(which, true)
+    }
+
+    pub(super) fn raw_db_layout(self, which: DsPlane, msaa: bool) -> Result<NativeLayout, &'static str> {
+        if msaa {
+            raw_msaa_shape(self.samples, self.desc.levels)?;
+            raw_db_swizzle(self.desc.sw_mode)?;
+        } else if self.samples != 1 || raw_db_swizzle(self.desc.sw_mode).is_err() {
+            return Err(which.layout_error());
+        }
+        if !super::depthproof::base_ok(self.base, self.desc.sw_mode) {
+            return Err(which.layout_error());
+        }
+        let desc = SurfaceDesc { slices: self.layers, ..self.desc };
+        let layout = if msaa { NativeLayout::for_game_msaa(&desc, self.samples) } else { NativeLayout::for_game(&desc) }
+            .map_err(|r| r.name())?;
+        self.check_map_layout(which, self.base, &layout, desc.levels, self.layers)?;
+        Ok(layout)
+    }
+
+    pub(super) fn raw_metadata(self, layer: u32) -> Result<Option<(GuestRange, bool)>, &'static str> {
+        let Some(h) = self.htile else { return Ok(None) };
+        // Gfx10Lib::HwlComputeHtileInfo: baseAlign is at least 2 KiB per
+        // pipe. Mesa ac_init_gfx9_ds_surface programs the aligned metadata
+        // base independently of the data base. HwlComputeHtileAddrFromCoord
+        // returns ADDR_NOTIMPLEMENTED for numMipLevels > 1.
+        if h.base & ((1 << 15) - 1) != 0 || !h.pipe_aligned || h.depth_sw_mode != 24 || self.desc.levels != 1 {
+            return Err(metaclear::name::EXTENT_UNPROVEN);
+        }
+        let range = self.htile_layers((layer, 1)).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+        Ok(Some((range, h.stencil)))
+    }
+
     /// A residency upload reads guest bytes through this NativeLayout. The
     /// guest DB swizzle and HTILE controls are independent of Vulkan residency.
     pub(super) fn check_map_layout(
@@ -357,7 +417,7 @@ impl DepthLayout {
         let matches_plane = |p: PlaneLayout, base, sw| {
             (p.base, p.desc.sw_mode, p.desc.width, p.desc.height, p.samples) == (base, sw, t.width, t.height, t.samples)
         };
-        let backing = self.depth.htile.map(|m| HtileLayout { base: m.base, pipe_aligned: m.pipe_aligned, stencil_disabled: !m.stencil });
+        let backing = self.depth.htile.map(|m| HtileLayout { base: m.base, pipe_aligned: m.pipe_aligned, stencil_disabled: !m.stencil, vrs_encoding: 0 });
         matches_plane(self.depth, t.base, t.sw_mode) && h == backing && t.layers <= self.depth.layers
             && match (self.stencil, t.stencil) {
                 (Some(p), true) => matches_plane(p, t.stencil_base, t.stencil_sw_mode) && p.htile.is_some() == t.stencil_tiled,
@@ -508,11 +568,7 @@ pub(super) fn select_saved_plane<'a>(
         return Ok(None);
     }
     let layout = p.depth_layout.ok_or(which.layout_error())?.plane(which)?;
-    let mips = if which == DsPlane::Depth {
-        p.view.as_ref().map_or((0, p.levels - 1), |v| (v.base_level, v.last_level))
-    } else {
-        (0, 0)
-    };
+    let mips = p.view.as_ref().map_or((0, p.levels - 1), |v| (v.base_level, v.last_level));
     let range = checked_range(layout.base, layout.stride, p.skip_layers, p.layers - p.skip_layers)
         .ok_or(which.layout_error())?;
     if arena.gpu_written(range) || layout.meta_range().is_some_and(|r| arena.gpu_written(r) || arena.gpu_image_dirty(r)) {
@@ -525,7 +581,7 @@ pub(super) fn select_saved_plane<'a>(
     let compatible = |t: &SavedTexels| {
         t.base == layout.base && match which {
             DsPlane::Depth => t.levels > mips.1 && saved_depth_fits(t, p.format, p.width, p.height, p.layers),
-            DsPlane::Stencil => t.vkformat == vk::Format::R8_UINT.as_raw() && t.depth.max(1) == 1 && t.levels != 0
+            DsPlane::Stencil => t.vkformat == vk::Format::R8_UINT.as_raw() && t.depth.max(1) == 1 && t.levels > mips.1
                 && (t.width, t.height, t.layers) == (p.width, p.height, p.layers) && t.texel_bytes() == Some(1),
         }
     };

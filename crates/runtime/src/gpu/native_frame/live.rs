@@ -631,6 +631,18 @@ impl Arena for QueueArena<'_> {
         self.inner.save_hole(r)
     }
 
+    fn non_resident(&self, r: GuestRange) -> bool {
+        self.inner.non_resident(r)
+    }
+
+    fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
+        self.inner.non_resident_spans(r)
+    }
+
+    fn prt_region(&self, r: GuestRange) -> bool {
+        self.inner.prt_region(r)
+    }
+
     fn gpu_written(&self, r: GuestRange) -> bool {
         self.inner.gpu_written(r)
     }
@@ -1171,6 +1183,15 @@ impl Recorder for SpineRecorder {
 
     fn recording(&self) -> u64 {
         self.recording
+    }
+
+    fn graphics_utility_cmd(&mut self) -> vk::CommandBuffer {
+        let cmd = self.cmd();
+        if cmd != vk::CommandBuffer::null() {
+            self.leaf.close_if(cmd);
+            self.recording = self.recording.wrapping_add(1);
+        }
+        cmd
     }
 
     fn write_epoch(&self) -> u64 {
@@ -1764,6 +1785,8 @@ pub struct LiveShared {
     staging: OnceLock<Arc<super::images::stagingretire::StagingBook>>,
     /// The change feed of the sparse images (`images/sparse/feed`): the game's map and unmap calls become their binds, at the start of a submission.
     sparse: Arc<super::images::sparse::feed::SparseLane>,
+    /// The native graphics recorder can preserve depth before an ordered sparse bind.
+    sparse_graphics: OnceLock<std::sync::Weak<Mutex<SpineRecorder>>>,
     /// What the polls of the change feed left for the image store (taken at a texture fetch).
     pending_maps: Arc<super::images::sparse::host::PendingMaps>,
 }
@@ -2145,6 +2168,7 @@ impl LiveShared {
             counts: Counts::default(),
             staging: OnceLock::new(),
             sparse: Arc::new(super::images::sparse::feed::SparseLane::new()),
+            sparse_graphics: OnceLock::new(),
             pending_maps: Arc::new(super::images::sparse::host::PendingMaps::default()),
         })
     }
@@ -2193,7 +2217,7 @@ impl LiveShared {
 
     /// The start of a game submission (`LiveCp::before_submission`): the map changes since the last one reach the sparse images; a replay host counts
     /// the save's `mapchg` ranges instead. Nothing moved: two atomic loads and a slice test, no lock.
-    fn sparse_submission(&self) {
+    fn sparse_submission(&self, spine: &Arc<Spine>, holes: &Arc<Mutex<HoleLog>>) {
         use super::images::sparse::feed::KernelLog;
         // The fallback names the store noted (route C, once per image) reach the census: one relaxed atomic load.
         if self.pending_maps.notes_waiting() {
@@ -2202,7 +2226,44 @@ impl LiveShared {
             }
         }
         let host = &self.arena.host;
-        let Some((out, notes)) = self.sparse.submission(&KernelLog, host.sparse_follows_map_log(), host.replay_map_changes(), &|r| Arena::non_resident_spans(&*self.arena, r)) else { return };
+        let follow = host.sparse_follows_map_log();
+        let replay = host.replay_map_changes();
+        let nonres = |r| Arena::non_resident_spans(&*self.arena, r);
+        let gfx = if follow && self.sparse.depth_changes_pending(&KernelLog) {
+            self.sparse_graphics.get().and_then(std::sync::Weak::upgrade)
+        } else { None };
+        let result = if let Some(gfx) = gfx {
+            // Use the same lock order as a draw, recorder -> images -> feed.
+            // The store remains locked until the destination writes are recorded.
+            let mut recorder = gfx.lock();
+            recorder.begin_call();
+            let mut store = self.lock_images();
+            let slot = recorder.slot;
+            store.0.live_caller(slot);
+            let arena = QueueArena::new(&self.arena, spine, slot);
+            let mut sink = LiveHoles::new(holes.clone());
+            let mut io = Io { arena: &arena, rec: &mut *recorder, holes: &mut sink };
+            let mut before = |change: &super::images::sparse::feed::ImageChange| {
+                if store.0.preserve_sparse_depth(&mut io, change) {
+                    // A batched bind waits submitted writers. A preserve
+                    // batch stranded behind a dependency cannot certify data.
+                    let submitted = spine.flush(slot).is_ok_and(|v| spine.submitted_through(slot) >= v);
+                    if !submitted {
+                        store.0.abandon_sparse_depth();
+                    }
+                }
+            };
+            let result = self.sparse.submission_before_bind(&KernelLog, follow, replay, &nonres, &mut before);
+            result.map(|(mut out, notes)| {
+                let (depth, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut out.changes).into_iter().partition(|ch| ch.depth_tracked);
+                out.changes = rest;
+                store.0.apply_sparse_depth(&mut io, &depth);
+                (out, notes)
+            })
+        } else {
+            self.sparse.submission(&KernelLog, follow, replay, &nonres)
+        };
+        let Some((out, notes)) = result else { return };
         for (_, why) in &out.refused {
             TOTALS.note_by(why, 1);
         }
@@ -3040,6 +3101,18 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.set_live_life(life)
     }
 
+    fn preserve_sparse_depth(&mut self, io: &mut Io<'_>, change: &super::images::sparse::feed::ImageChange) -> bool {
+        self.shared.lock_images().0.preserve_sparse_depth(io, change)
+    }
+
+    fn abandon_sparse_depth(&mut self) {
+        self.shared.lock_images().0.abandon_sparse_depth();
+    }
+
+    fn apply_sparse_depth(&mut self, io: &mut Io<'_>, changes: &[super::images::sparse::feed::ImageChange]) {
+        self.shared.lock_images().0.apply_sparse_depth(io, changes);
+    }
+
     fn attach_sparse(&mut self, host: Option<super::images::sparse::host::SharedBinder>, lane: Arc<super::images::sparse::feed::SparseLane>, pending: Arc<super::images::sparse::host::PendingMaps>) {
         self.shared.lock_images().0.attach_sparse(host, lane, pending)
     }
@@ -3221,7 +3294,7 @@ impl LiveCp for LiveQueue {
     }
 
     fn before_submission(&self) {
-        self.shared.sparse_submission();
+        self.shared.sparse_submission(&self.spine, &self.holes);
     }
 
     fn stream_words(&self, words: &[(u64, u32)], label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop> {
@@ -3571,6 +3644,9 @@ pub fn queue_parts(
     shared: Arc<LiveShared>, spine: Arc<Spine>, slot: usize, gfx: bool, slots: Arc<dyn ComputeSlotSource>, ops: Box<dyn CmdOps>, gpu: Box<dyn CsGpu>,
 ) -> (Arc<LiveQueue>, LiveDispatch, LiveDraws) {
     let rec = Arc::new(Mutex::new(SpineRecorder::new(spine.clone(), slot, shared.arena.clone(), ops, shared.leaf.clone())));
+    if gfx {
+        let _ = shared.sparse_graphics.set(Arc::downgrade(&rec));
+    }
     let holes = Arc::new(Mutex::new(HoleLog::default()));
     let draw: DrawCell = Arc::new(Mutex::new(None));
     let queue = Arc::new(LiveQueue { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), draw: draw.clone(), present: Mutex::new(super::livepresent::Presenter::new(Box::new(super::livepresent::VkPresentOps))), stops_seen: Mutex::new(super::Skips::default()) });
@@ -4222,6 +4298,7 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     let make_gfx = move || DrawLane::live_engine(gfx_leaf.clone(), Box::new(live_draw::SpineTimeline { spine: gfx_spine.clone(), slot: 0 }));
     let draw = if split { DrawLane::live_shared_mapped() } else { make_gfx() }.map_err(|e| format!("draw lane: {e}"))?;
     // Retired surfaces are freed once the queues are finished with them (`ImageStore::set_live_retire`).
+    super::images::depth_restore::prepare();
     let mut images = super::images::NativeImages::new();
     ImageStore::set_live_retire(&mut images);
     // Each upload's host staging is freed once its queue's timeline has passed it (`images::stagingretire`), not when the store goes.
@@ -4294,6 +4371,9 @@ pub fn install(reader: &mut Reader) -> Result<bool, String> {
 // ---------------------------------------------------------------------------------------------
 
 #[cfg(test)]
+pub(super) use self::tests::DepthTestLive;
+
+#[cfg(test)]
 mod tests {
     use super::super::compute::{ComputeId, ComputeObject, ComputeSlots, ComputeStore, CsProgram, Desc, Launch};
     use super::super::effects::SparseHost;
@@ -4305,6 +4385,57 @@ mod tests {
     const BASE: u64 = 0x4_0000_0000;
     const WIN: u64 = 0x10;
     const LABEL: u64 = BASE + 0x9000;
+
+    /// Real live queue for the isolated depth relocation test. It has no
+    /// shader store and records only the test's engine utility work.
+    pub(in crate::gpu::native_frame) struct DepthTestLive {
+        queue: Arc<LiveQueue>,
+        spine: Arc<Spine>,
+        slot: usize,
+    }
+
+    impl DepthTestLive {
+        pub fn new(images: Box<dyn ImageStore>, sparse: bool) -> Self {
+            let spine = super::super::submit::global().unwrap();
+            spine.set_live();
+            let slot = spine.attach(crate::gpu::GFX, "gfx").unwrap();
+            let arena = Arc::new(LiveArena::new(host(), Arc::new(VkWindows::new()), spine.clone()));
+            let mut draw = NoDraw::plain();
+            draw.leaf = Arc::new(RenderLeaf::vk());
+            let shared = LiveShared::new(arena, Arc::new(NoShaders), images, Some(Box::new(draw)),
+                Box::new(|| Ok(Box::new(NoDraw::plain()))));
+            shared.attach_sparse(&spine, sparse);
+            let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
+            let (queue, _, _) = queue_parts(shared, spine.clone(), slot, true, Arc::new(NoSlots), Box::new(VkOps), Box::new(ring));
+            Self { queue, spine, slot }
+        }
+
+        pub fn with_io<R>(&self, f: impl FnOnce(&mut Io<'_>) -> R) -> R {
+            let mut recorder = self.queue.rec.lock();
+            recorder.begin_call();
+            let arena = QueueArena::new(&self.queue.shared.arena, &self.spine, self.slot);
+            let mut sink = LiveHoles::new(self.queue.holes.clone());
+            f(&mut Io { arena: &arena, rec: &mut *recorder, holes: &mut sink })
+        }
+
+        pub fn new_submission(&self) { LiveCp::before_submission(&*self.queue); }
+
+        pub fn finish(&self) -> u64 {
+            let pending = self.spine.flush(self.slot).unwrap();
+            assert!(self.spine.wait_done(self.slot, pending, Duration::from_secs(10)));
+            self.spine.submit_binds().unwrap();
+            // A bare unbind may have no subsequent graphics batch yet.
+            // Wait for it on the actual device before inspecting its value.
+            unsafe { crate::gpu::vk::ctx().device.device_wait_idle().unwrap() };
+            self.spine.bind_done()
+        }
+
+        pub fn reap(&self) {
+            let done = |slot| self.spine.done(slot);
+            let gate = RetireGate { life: self.queue.shared.arena.life(), done: &done };
+            self.queue.shared.lock_images().0.reap(&gate);
+        }
+    }
 
     type Log = Arc<Mutex<Vec<(u64, String)>>>;
 
@@ -6539,6 +6670,11 @@ mod tests {
             "observed_carried_writers",
             "observed_refused_writers",
             "observe_image_reads",
+            "take_prt_reads",
+            "note_prt_resolver_reads",
+            "prt_picture_key",
+            "prt_picture_slot",
+            "prt_picture_facts",
         ]);
         // Each of the eleven the live host did not forward is named: the R18 refill marks, rule P1's two, the live-engine setters and the writer book.
         for m in ["refill_watch_begin", "refill_watch_end", "refill_for_slots", "refill_owed", "refill_overwrite", "refill_overwritten", "live_caller", "set_live_life", "set_live_flight", "track_writers", "take_attempted"] {

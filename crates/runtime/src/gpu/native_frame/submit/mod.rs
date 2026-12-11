@@ -1231,6 +1231,10 @@ impl Spine {
         if q.open.has_work() { q.last_value + 1 } else { q.last_value }
     }
 
+    pub(super) fn submitted_through(&self, slot: usize) -> u64 {
+        self.submitted_a[slot].load(Ordering::Acquire)
+    }
+
     /// The queue's newest batch whose work is done and whose effects have been published.
     #[inline]
     pub fn done_value(&self, slot: usize) -> u64 {

@@ -12,6 +12,7 @@
 //! What the reader writes to guest memory (WRITE_DATA, COPY_DATA, DMA_DATA, labels) goes to the CPU view at once and,
 //! at its packet, into the recorder: runs of adjacent dwords are one write. Rendering is closed before it.
 
+use super::super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
 use super::allwhy::ReplayDiagnostics;
 use super::super::images::NoDiag;
 use super::arena::{GpuArena, LiveTable, Written};
@@ -201,9 +202,16 @@ impl Tally {
 
 /// The holes of the frame, in the order they were named.
 #[derive(Default)]
-pub struct HoleBook(pub Vec<Hole>, pub Vec<(usize, Reasons)>);
+pub struct HoleBook(Vec<Hole>, Vec<(usize, Reasons)>);
+
+impl HoleBook {
+    pub fn holes(&self) -> &[Hole] { &self.0 }
+    pub fn reasons(&self) -> &[(usize, Reasons)] { &self.1 }
+}
 
 impl HoleSink for HoleBook {
+    fn emitted(&self) -> usize { self.0.len() }
+
     fn hole(&mut self, h: Hole) {
         self.0.push(h);
     }
@@ -234,13 +242,14 @@ pub struct Consumers {
 /// RESEARCH PROBE: the USE code of a key-miss descriptor's words (the literal in `rdna::kernels::desc_resolve`).
 const USE_KEYMISS_WORDS: u32 = 100;
 
-pub struct World<D: ReplayDiagnostics = NoDiag> {
+pub struct World<D: ReplayDiagnostics = NoDiag, P: PicturePolicy = PicturesOff> {
     pub(super) allwhy: D::Frame,
     pub images: Box<dyn ImageStore>,
     pub shaders: Box<dyn ShaderStore>,
     pub draw: Box<dyn DrawConsumer>,
     pub dispatch: Box<dyn DispatchConsumer>,
-    pub rec: VkRecorder,
+    pub rec: VkRecorder<P>,
+    pub(super) prt_pictures: P::Frame,
     pub holes: HoleBook,
     pub draws: Tally,
     pub dispatches: Tally,
@@ -252,6 +261,7 @@ pub struct World<D: ReplayDiagnostics = NoDiag> {
     pub refused_at: Vec<(At, bool, &'static str, String)>,
     /// A CP write run (guest address, dwords) not yet recorded.
     pending: Option<(u64, Vec<u32>)>,
+    pending_cp_writes: D::CpWrites,
     pub arena: GpuArena,
 }
 
@@ -294,13 +304,13 @@ pub(super) fn settle_held(images: &mut dyn ImageStore, rec: &mut dyn Recorder) -
 #[cfg(test)]
 impl World {
     pub fn new(arena: GpuArena, rec: VkRecorder, c: Consumers) -> Self {
-        Self::with_diagnostics(arena, rec, c, ())
+        Self::with_diagnostics(arena, rec, c, (), ())
     }
 }
 
-impl<D: ReplayDiagnostics> World<D> {
-    pub(super) fn with_diagnostics(arena: GpuArena, rec: VkRecorder, c: Consumers, allwhy: D::Frame) -> Self {
-        Self { allwhy, images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, arena }
+impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
+    pub(super) fn with_diagnostics(arena: GpuArena, rec: VkRecorder<P>, c: Consumers, allwhy: D::Frame, prt_pictures: P::Frame) -> Self {
+        Self { allwhy, images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), prt_pictures, tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, pending_cp_writes: Default::default(), arena }
     }
 
     /// Runs `f` with the seam's context and the two consumers.
@@ -324,6 +334,56 @@ impl<D: ReplayDiagnostics> World<D> {
             }
         }
         result
+    }
+
+    fn prt_reads(&mut self, at: At, dispatch: bool, verdict: &Verdict, tainted: bool) {
+        use super::super::prtpics::ReferenceTiming;
+        if !P::ENABLED {
+            return;
+        }
+        let reads = self.images.take_prt_reads();
+        if reads.resolver && *verdict != Verdict::Done {
+            self.close_draw();
+            if let Err(reason) = self.rec.submit_wait() {
+                P::collecting(&mut self.prt_pictures).coverage_issue(at, reason);
+            }
+        }
+        if *verdict == Verdict::Done {
+            let mut keys: BTreeMap<_, _> = reads.bases.into_iter()
+                .filter_map(|base| self.images.prt_picture_key(&self.arena, base).map(|key| (key, false)))
+                .collect();
+            if reads.resolver {
+                self.close_draw();
+                match self.rec.submit_wait() {
+                    Ok(()) => {
+                        for view in P::collecting(&mut self.prt_pictures).resolved_views(at, &mut self.rec) {
+                            if let Some(key) = self.images.prt_picture_slot(&self.arena, view) {
+                                keys.insert(key, true);
+                            }
+                        }
+                    }
+                    Err(reason) => P::collecting(&mut self.prt_pictures).coverage_issue(at, reason),
+                }
+            }
+            for (key, resolved) in keys {
+                if P::collecting(&mut self.prt_pictures).note_read(key, at, dispatch, tainted, resolved) {
+                    self.close_draw();
+                    if let Some(facts) = self.images.prt_picture_facts(key) {
+                        let image_timing = if facts.image_written {
+                            ReferenceTiming::BeforeWrite
+                        } else if facts.write_unproven {
+                            ReferenceTiming::Unproven
+                        } else {
+                            ReferenceTiming::FrameStart
+                        };
+                        let timing = facts.backing_ranges.iter()
+                            .map(|&(base, bytes)| self.rec.picture_range_timing(base, bytes))
+                            .chain([image_timing]).max().unwrap_or(image_timing);
+                        P::collecting(&mut self.prt_pictures).capture(key, facts, timing, &mut self.rec);
+                    }
+                }
+            }
+        }
     }
 
     /// Between two commands: when the image store holds more than [`HELD_BUDGET`] only until a submit has completed (host staging
@@ -353,8 +413,19 @@ impl<D: ReplayDiagnostics> World<D> {
         let Some((addr, words)) = self.pending.take() else { return };
         self.close_draw();
         let r = GuestRange { base: addr, len: 4 * words.len() as u64 };
-        if let Err(n) = self.cp_op(r, |rec, b| rec.cp_write(b, &words)) {
-            self.holes.hole(Hole::new(n, addr));
+        let result = self.cp_op(r, |rec, b| rec.cp_write(b, &words));
+        if D::ENABLED {
+            let spans = D::cp_writes(&mut self.pending_cp_writes).drain(..);
+            if let Err(failure) = result {
+                let frame = D::collecting(&mut self.allwhy);
+                for span in spans {
+                    frame.cp_failure(span.at, span.opcode, failure.name, span.span, "queued write range",
+                        failure.blocked(), Some(self.holes.0.len()));
+                }
+            }
+        }
+        if let Err(failure) = result {
+            self.holes.hole(Hole::new(failure.name, addr));
             // The run is not on the device: what a later command reads of this range is not what the CP wrote.
             self.unrun.cmd = Unrun::NO_CMD;
             self.unrun.note(r);
@@ -363,14 +434,14 @@ impl<D: ReplayDiagnostics> World<D> {
 
     /// Runs a CP op on `r`: finds its device place (a new frame-space block is mapped into the recorder), runs `op`,
     /// and notes the bytes as written only after `op` succeeded.
-    fn cp_op(&mut self, r: GuestRange, op: impl FnOnce(&mut VkRecorder, BufRef) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    fn cp_op(&mut self, r: GuestRange, op: impl FnOnce(&mut VkRecorder<P>, BufRef) -> Result<(), &'static str>) -> Result<(), CpFailure> {
         // Whatever becomes of the write, a fill proven earlier no longer holds over it.
         self.images.memory_written(r);
-        let (b, added) = self.arena.cp_target(r)?;
+        let (b, added) = self.arena.cp_target(r).map_err(|name| CpFailure { name, placed: false })?;
         if let Some((buffer, base, len)) = added {
             self.rec.add_run(buffer, base, len);
         }
-        op(&mut self.rec, b)?;
+        op(&mut self.rec, b).map_err(|name| CpFailure { name, placed: true })?;
         self.arena.note_cp_written(r);
         Ok(())
     }
@@ -415,31 +486,48 @@ impl<D: ReplayDiagnostics> World<D> {
 
     /// What a session keeps after a frame: the consumers, the recorder and the arena (the frame's holes and tallies are
     /// read before this).
-    pub(super) fn into_parts(self) -> (Consumers, VkRecorder, GpuArena, D::Frame) {
-        let World { images, shaders, draw, dispatch, rec, arena, allwhy, .. } = self;
-        (Consumers { images, shaders, draw, dispatch }, rec, arena, allwhy)
+    pub(super) fn into_parts(self) -> (Consumers, VkRecorder<P>, GpuArena, D::Frame, P::Frame) {
+        let World { images, shaders, draw, dispatch, rec, arena, allwhy, prt_pictures, .. } = self;
+        (Consumers { images, shaders, draw, dispatch }, rec, arena, allwhy, prt_pictures)
     }
-    /// Notes a CP write of `words` at `addr`; adjacent dwords join the run held back.
-    fn cp_write(&mut self, addr: u64, words: &[u32]) {
-        if let Some((a, w)) = &mut self.pending {
-            if *a + 4 * w.len() as u64 == addr {
-                w.extend_from_slice(words);
-                return;
-            }
+    /// Notes a CP write at its place in the stream, holding adjacent dwords back as one run.
+    fn cp_write(&mut self, addr: u64, words: &[u32], packet: Option<(At, u32)>) {
+        let joins = self.pending.as_ref().is_some_and(|(a, w)| *a + 4 * w.len() as u64 == addr);
+        if !joins {
+            self.flush_pending();
         }
-        self.flush_pending();
-        self.pending = Some((addr, words.to_vec()));
+        if D::ENABLED && let Some((at, opcode)) = packet {
+            let span = GuestRange { base: addr, len: 4 * words.len() as u64 };
+            D::cp_writes(&mut self.pending_cp_writes).push(super::allwhy::CpWrite { at, opcode, span });
+        }
+        if let Some((_, pending)) = &mut self.pending {
+            pending.extend_from_slice(words);
+        } else {
+            self.pending = Some((addr, words.to_vec()));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CpFailure {
+    name: &'static str,
+    placed: bool,
+}
+
+impl CpFailure {
+    fn blocked(self) -> Option<&'static str> {
+        (!self.placed).then_some("cp_record:destination_device_range")
     }
 }
 
 /// `World` holds trait objects of the lanes that are not `Send`. The baton lets one thread at a time run, and every
 /// touch of the world is under its mutex, so the world is never used by two threads at once.
-struct Guarded<D: ReplayDiagnostics>(World<D>);
-unsafe impl<D: ReplayDiagnostics> Send for Guarded<D> {}
+struct Guarded<D: ReplayDiagnostics, P: PicturePolicy>(World<D, P>);
+unsafe impl<D: ReplayDiagnostics, P: PicturePolicy> Send for Guarded<D, P> {}
 
 /// What the queue threads share.
-pub struct Shared<D: ReplayDiagnostics = NoDiag> {
-    world: Mutex<Guarded<D>>,
+pub struct Shared<D: ReplayDiagnostics = NoDiag, P: PicturePolicy = PicturesOff> {
+    world: Mutex<Guarded<D, P>>,
     pub host: Arc<FileHost>,
     pub written: Arc<Written>,
     pub baton: Baton,
@@ -449,9 +537,9 @@ pub struct Shared<D: ReplayDiagnostics = NoDiag> {
     pub cpu_pages: Option<Arc<crate::gpu::native_frame::reader::CpuPages>>,
 }
 
-impl<D: ReplayDiagnostics> Shared<D> {
+impl<D: ReplayDiagnostics, P: PicturePolicy> Shared<D, P> {
     /// `registry` is the replay's (one for every frame of the session): it starts this frame on the arena's table.
-    pub fn new(world: World<D>, host: Arc<FileHost>, queues: usize, registry: Arc<SavedRegistry>) -> Arc<Self> {
+    pub fn new(world: World<D, P>, host: Arc<FileHost>, queues: usize, registry: Arc<SavedRegistry>) -> Arc<Self> {
         registry.begin_frame(world.arena.table());
         let written = world.arena.written.clone();
         let cpu_pages = world.arena.cpu_pages();
@@ -460,11 +548,11 @@ impl<D: ReplayDiagnostics> Shared<D> {
 
     /// The world back, once the walk is over. An error when a handle to the shared state outlived the walk (the
     /// session cannot go on without its consumers).
-    pub fn into_world(this: Arc<Self>) -> Result<World<D>, String> {
+    pub fn into_world(this: Arc<Self>) -> Result<World<D, P>, String> {
         take_sole(this).map(|sh| sh.world.into_inner().0)
     }
 
-    pub fn world(&self) -> parking_lot::MappedMutexGuard<'_, World<D>> {
+    pub fn world(&self) -> parking_lot::MappedMutexGuard<'_, World<D, P>> {
         parking_lot::MutexGuard::map(self.world.lock(), |g| &mut g.0)
     }
 
@@ -481,21 +569,41 @@ fn take_sole<T>(this: Arc<T>) -> Result<T, String> {
 
 /// The reader's memory: the CPU view of the save, with every write also recorded for the device, and the wait loop's
 /// yield into the baton.
-pub struct QueueHost<D: ReplayDiagnostics> {
-    sh: Arc<Shared<D>>,
+pub struct QueueHost<D: ReplayDiagnostics, P: PicturePolicy> {
+    sh: Arc<Shared<D, P>>,
     q: usize,
+    packet: D::CpPacket,
     /// The address of the last word read (the word a failing wait polled).
     pub last_read: AtomicU64,
 }
 
-impl<D: ReplayDiagnostics> QueueHost<D> {
+impl<D: ReplayDiagnostics, P: PicturePolicy> QueueHost<D, P> {
+    fn cp_packet(&self) -> Option<(At, u32)> {
+        if !D::ENABLED {
+            return None;
+        }
+        (*D::cp_packet(&self.packet).lock()).and_then(|(at, opcode, cp)| cp.then_some((at, opcode)))
+    }
+
+    fn cp_failure(&self, w: &mut World<D, P>, span: GuestRange, name: &'static str, check: &str, blocked: Option<&str>, actual: bool) {
+        if let Some((at, opcode)) = self.cp_packet() {
+            D::collecting(&mut w.allwhy).cp_failure(at, opcode, name, span, check, blocked, actual.then_some(w.holes.0.len()));
+        }
+    }
+
     fn note_write(&self, a: u64, words: &[u32]) {
         self.sh.baton.progress();
-        self.sh.world().cp_write(a, words);
+        self.sh.world().cp_write(a, words, self.cp_packet());
     }
 }
 
-impl<D: ReplayDiagnostics> Host for QueueHost<D> {
+impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
+    fn replay_cp_packet(&self, packet: Option<(At, u32, bool)>) {
+        if D::ENABLED {
+            *D::cp_packet(&self.packet).lock() = packet;
+        }
+    }
+
     fn valid(&self, a: u64, len: u64) -> bool {
         self.sh.host.valid(a, len)
     }
@@ -511,7 +619,11 @@ impl<D: ReplayDiagnostics> Host for QueueHost<D> {
 
     fn check_read(&self, a: u64, len: u64, name: &'static str) -> bool {
         if self.sh.written.overlaps(a, a.saturating_add(len)) {
-            self.sh.world().holes.hole(Hole::new(name, a));
+            let mut w = self.sh.world();
+            if D::ENABLED {
+                self.cp_failure(&mut w, GuestRange { base: a, len }, name, "CPU source range", Some("cp_cpu_read:current_bytes"), true);
+            }
+            w.holes.hole(Hole::new(name, a));
             return false;
         }
         true
@@ -544,8 +656,11 @@ impl<D: ReplayDiagnostics> Host for QueueHost<D> {
         w.flush_pending();
         w.close_draw();
         let r = GuestRange { base: a, len: 4 * dwords };
-        if let Err(n) = w.cp_op(r, |rec, b| rec.cp_fill(b, v)) {
-            w.holes.hole(Hole::new(n, a));
+        if let Err(failure) = w.cp_op(r, |rec, b| rec.cp_fill(b, v)) {
+            if D::ENABLED {
+                self.cp_failure(&mut w, r, failure.name, "fill destination", failure.blocked(), true);
+            }
+            w.holes.hole(Hole::new(failure.name, a));
             w.unrun.cmd = Unrun::NO_CMD;
             w.unrun.note(r);
         }
@@ -558,15 +673,26 @@ impl<D: ReplayDiagnostics> Host for QueueHost<D> {
         w.flush_pending();
         w.close_draw();
         // A copy that is not recorded leaves its destination as the device had it: the range is on the book.
-        let not_recorded = match w.arena.locate(GuestRange { base: src, len: bytes }) {
-            Err(n) => {
-                w.holes.hole(Hole::new(n, src));
+        let source = GuestRange { base: src, len: bytes };
+        let target = GuestRange { base: dst, len: bytes };
+        let not_recorded = match w.arena.locate(source) {
+            Err(name) => {
+                if D::ENABLED {
+                    self.cp_failure(&mut w, source, name, "copy source", Some("cp_copy:source_device_range"), true);
+                    if let Err(name) = w.arena.check_cp_target(target) {
+                        self.cp_failure(&mut w, target, name, "copy destination", Some("cp_copy:destination_device_range"), false);
+                    }
+                }
+                w.holes.hole(Hole::new(name, src));
                 true
             }
-            Ok(s) => match w.cp_op(GuestRange { base: dst, len: bytes }, |rec, d| rec.cp_copy(s, d)) {
+            Ok(s) => match w.cp_op(target, |rec, d| rec.cp_copy(s, d)) {
                 Ok(()) => false,
-                Err(n) => {
-                    w.holes.hole(Hole::new(n, dst));
+                Err(failure) => {
+                    if D::ENABLED {
+                        self.cp_failure(&mut w, target, failure.name, "copy destination or recording", failure.blocked(), true);
+                    }
+                    w.holes.hole(Hole::new(failure.name, dst));
                     true
                 }
             },
@@ -656,11 +782,11 @@ fn is_dispatch(opcode: u32) -> bool {
 
 /// The reader's command hook sends draws to the draw consumer. The compute book sends
 /// dispatches and their refusals to DispatchAdapter.
-struct Hook<D: ReplayDiagnostics> {
-    sh: Arc<Shared<D>>,
+struct Hook<D: ReplayDiagnostics, P: PicturePolicy> {
+    sh: Arc<Shared<D, P>>,
 }
 
-impl<D: ReplayDiagnostics> CommandHook for Hook<D> {
+impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
     fn command(&mut self, c: &CommandCtx<'_>) {
         let at = At { queue: c.queue, submit: c.submit, packet: c.at, seq: c.seq };
         self.sh.baton.progress();
@@ -686,7 +812,9 @@ impl<D: ReplayDiagnostics> CommandHook for Hook<D> {
             evidence.actual_holes(at, holes);
             let tainted = w.unrun.taint.is_tainted(at.cmd());
             w.images.observe_image_writes(at.cmd(), verdict == Verdict::Done, &mut evidence);
+            let w = &mut *w;
             let observed = D::collecting(&mut w.allwhy);
+            observed.own_command_holes(start, &w.holes.0[start..]);
             *observed.start(at, opcode) = evidence;
             observed.finish(at, opcode, verdict, first, tainted, false);
             verdict
@@ -702,6 +830,7 @@ impl<D: ReplayDiagnostics> CommandHook for Hook<D> {
             let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq && a.queue == at.queue)).map_or_else(|| n.to_string(), |h| h.name.clone());
             w.refused_at.push((at, false, n, hole));
         }
+        w.prt_reads(at, false, &v, tainted);
         w.draws.note_taint(v, tainted);
     }
 
@@ -736,7 +865,7 @@ impl<D: ReplayDiagnostics> CommandHook for Hook<D> {
     }
 }
 
-fn issue_draw<D: ReplayDiagnostics>(w: &mut World<D>, at: &At, c: &CommandCtx<'_>) -> Verdict {
+fn issue_draw<D: ReplayDiagnostics, P: PicturePolicy>(w: &mut World<D, P>, at: &At, c: &CommandCtx<'_>) -> Verdict {
     #[cfg(not(feature = "live5-timing"))]
     return w.with_ctx(|cx, draw, _| draw.draw(at, c, cx));
     #[cfg(feature = "live5-timing")]
@@ -755,11 +884,11 @@ fn issue_draw<D: ReplayDiagnostics>(w: &mut World<D>, at: &At, c: &CommandCtx<'_
 
 /// The compute book's sink: a dispatch of an identified program goes to the dispatch consumer, after the open
 /// rendering instance is closed.
-struct DispatchAdapter<D: ReplayDiagnostics> {
-    sh: Arc<Shared<D>>,
+struct DispatchAdapter<D: ReplayDiagnostics, P: PicturePolicy> {
+    sh: Arc<Shared<D, P>>,
 }
 
-impl<D: ReplayDiagnostics> DispatchSink for DispatchAdapter<D> {
+impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D, P> {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
         self.sh.baton.progress();
         let mut w = self.sh.world();
@@ -775,10 +904,12 @@ impl<D: ReplayDiagnostics> DispatchSink for DispatchAdapter<D> {
             w.observe_writers();
             std::mem::take(D::collecting(&mut w.allwhy).start(*at, opcode))
         });
-        let start = if D::ENABLED { w.holes.0.len() } else { 0 };
+        let mut start = 0;
         let v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
             if D::ENABLED {
+                // A hole from closing the previous draw belongs to that draw.
+                start = cx.io.holes.emitted();
                 return dispatch.dispatch_observed(at, d, program, regs, cx, evidence.as_mut().expect("run-all evidence"));
             }
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
@@ -806,7 +937,9 @@ impl<D: ReplayDiagnostics> DispatchSink for DispatchAdapter<D> {
             let mut evidence = evidence.expect("run-all evidence");
             evidence.actual_holes(*at, holes);
             w.images.observe_image_writes(at.cmd(), v == Verdict::Done, &mut evidence);
+            let w = &mut *w;
             let observed = D::collecting(&mut w.allwhy);
+            observed.own_command_holes(start, &w.holes.0[start..]);
             *observed.start(*at, opcode) = evidence;
             observed.finish(*at, opcode, v, first, tainted, false);
         }
@@ -814,6 +947,7 @@ impl<D: ReplayDiagnostics> DispatchSink for DispatchAdapter<D> {
             let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq && a.queue == at.queue)).map_or_else(|| n.to_string(), |h| h.name.clone());
             w.refused_at.push((*at, true, n, hole));
         }
+        w.prt_reads(*at, true, &v, tainted);
         w.dispatches.note_taint(v, tainted);
         v
     }
@@ -863,7 +997,7 @@ impl<D: ReplayDiagnostics> DispatchSink for DispatchAdapter<D> {
     }
 }
 
-fn finish_early_dispatch<D: ReplayDiagnostics>(w: &mut World<D>, at: At, why: &'static str, missing: &str) {
+fn finish_early_dispatch<D: ReplayDiagnostics, P: PicturePolicy>(w: &mut World<D, P>, at: At, why: &'static str, missing: &str) {
     let observed = D::collecting(&mut w.allwhy);
     observed.start(at, op::DISPATCH_DIRECT).unevaluated(missing);
     observed.finish(at, op::DISPATCH_DIRECT, Verdict::Skip(why), Some(why.to_owned()), false, true);
@@ -1275,20 +1409,20 @@ pub struct QueueEnd {
     pub name: String,
 }
 
-fn queue_thread<D: ReplayDiagnostics>(sh: &Arc<Shared<D>>, qi: usize, work: &QueueWork, seed: Option<&RegSeed>) -> QueueEnd {
+fn queue_thread<D: ReplayDiagnostics, P: PicturePolicy>(sh: &Arc<Shared<D, P>>, qi: usize, work: &QueueWork, seed: Option<&RegSeed>) -> QueueEnd {
     sh.baton.start(qi);
     let name = queue_name(work.queue);
-    let host = Arc::new(QueueHost { sh: sh.clone(), q: qi, last_read: AtomicU64::new(0) });
+    let host = Arc::new(QueueHost { sh: sh.clone(), q: qi, packet: Default::default(), last_read: AtomicU64::new(0) });
     let mut rd = Reader::<D>::with_diagnostics(&name, work.queue, work.queue != crate::gpu::GFX, host.clone(), sh.book.clone());
     if let Some(s) = seed {
         rd.seed(s);
     }
     rd.cpu_pages = sh.cpu_pages.clone();
     let registry: Arc<dyn ProgramRegistry> = sh.registry.clone();
-    rd.hook = Some(Box::new(Hook::<D> { sh: sh.clone() }));
+    rd.hook = Some(Box::new(Hook::<D, P> { sh: sh.clone() }));
     rd.enable_compute(registry);
     if let Some(cs) = rd.cs.as_mut() {
-        cs.sink = Some(Box::new(DispatchAdapter::<D> { sh: sh.clone() }));
+        cs.sink = Some(Box::new(DispatchAdapter::<D, P> { sh: sh.clone() }));
     }
     for item in &work.items {
         if sh.baton.is_dead(qi) {
@@ -1321,14 +1455,14 @@ fn queue_thread<D: ReplayDiagnostics>(sh: &Arc<Shared<D>>, qi: usize, work: &Que
 }
 
 /// Walks every queue: one thread each, the baton passing in the trace's order. The ends come back in the same order.
-pub fn walk<D: ReplayDiagnostics>(sh: &Arc<Shared<D>>, plan: &[QueueWork], seeds: &[(u32, RegSeed)]) -> Vec<QueueEnd> {
+pub fn walk<D: ReplayDiagnostics, P: PicturePolicy>(sh: &Arc<Shared<D, P>>, plan: &[QueueWork], seeds: &[(u32, RegSeed)]) -> Vec<QueueEnd> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = plan
             .iter()
             .enumerate()
             .map(|(qi, w)| {
                 let seed = seeds.iter().find(|(q, _)| *q == w.queue).map(|(_, s)| s);
-                std::thread::Builder::new().name(format!("issue-{}", queue_name(w.queue))).stack_size(16 << 20).spawn_scoped(scope, move || queue_thread::<D>(sh, qi, w, seed)).expect("spawn a queue thread")
+                std::thread::Builder::new().name(format!("issue-{}", queue_name(w.queue))).stack_size(16 << 20).spawn_scoped(scope, move || queue_thread::<D, P>(sh, qi, w, seed)).expect("spawn a queue thread")
             })
             .collect();
         handles.into_iter().map(|h| h.join().expect("a queue thread panicked")).collect()

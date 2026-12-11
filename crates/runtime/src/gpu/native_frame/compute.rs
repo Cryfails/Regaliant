@@ -19,6 +19,7 @@
 //! `Host`.
 
 #[cfg(feature = "loop-watchdog")]
+use super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::effects::Host;
 use super::bindless::{Key, Purpose, TableExtent, TableLayout, TableRow};
@@ -1934,6 +1935,10 @@ pub trait CsGpu {
         let _ = (cb, jobs, stamp, seq, queue, ring, runs, uses);
         Ok(false)
     }
+
+    fn resolve_pictures(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _picture_ring: u64) -> Result<bool, &'static str> {
+        unreachable!("picture resolution requires the replay compute device")
+    }
     /// Like `upload`, for a block the resolver kernel completes: in host-visible memory, written by the CPU before the submit and
     /// by the kernel when its batch's dispatch executes (possibly before this command's place in the stream: an update recorded
     /// in the stream would overwrite what the kernel wrote).
@@ -2624,7 +2629,8 @@ pub struct Analysed {
 const MAX_JOBS: usize = super::resolve::MAX_JOBS;
 
 /// The consumer lane G adds to the M1 walk: one per frame replay, on the walk's thread.
-pub struct SeamCompute<C: allwhy::Census = super::images::NoDiag> {
+pub struct SeamCompute<C: allwhy::Census = super::images::NoDiag, P: PicturePolicy = PicturesOff> {
+    picture_policy: std::marker::PhantomData<P>,
     table_census: C::Tables,
     slots: Arc<dyn ComputeSlotSource>,
     gpu: Box<dyn CsGpu>,
@@ -2679,9 +2685,9 @@ impl SeamCompute {
 
 }
 
-impl<C: allwhy::Census> SeamCompute<C> {
+impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     pub(super) fn with_census(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> Self {
-        Self { table_census: Default::default(), slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default(), live: false }
+        Self { picture_policy: std::marker::PhantomData, table_census: Default::default(), slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default(), live: false }
     }
 
     /// On the process's Vulkan device.
@@ -4136,7 +4142,7 @@ impl<C: allwhy::Census> SeamCompute<C> {
             }
             Some(cx.io.arena.device_runs().ok_or(Why::at(super::resolve::refusal::NO_RING, jobs[0].first_addr()))?)
         };
-        let cb = cx.io.rec.cmd();
+        let mut cb = cx.io.rec.cmd();
         if ALL_WHY {
             evidence.as_deref_mut().expect("run-all evidence").evaluated("dispatch_recording:command_buffer");
         }
@@ -4152,8 +4158,23 @@ impl<C: allwhy::Census> SeamCompute<C> {
         }
         if let Some(runs) = &runs {
             let uses = cx.unrun.records_uses();
-            let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
-            self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
+            let picture_limit = if P::ENABLED && uses && jobs.iter().any(|job| job.kind == super::resolve::Kind::Image) {
+                cx.io.rec.picture_resolve_jobs()
+            } else {
+                None
+            };
+            if P::ENABLED && picture_limit.is_some() {
+                let limit = picture_limit.expect("selected picture job budget");
+                cx.images.note_prt_resolver_reads();
+                let ring = cx.ring;
+                super::resolve::record_picture_batches(cx.io.rec, limit, &jobs, epoch0, |cb, chunk, stamp, picture_ring| {
+                    self.gpu.resolve_pictures(cb, chunk, stamp, at.seq as u32, at.queue, ring, runs, picture_ring)
+                }).map_err(Why::new)?;
+                cb = cx.io.rec.cmd();
+            } else {
+                let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
+                self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
+            }
             // Memory no range names was read by address: a later write waits for it.
             cx.io.rec.read_unbounded();
             if uses {
@@ -4342,7 +4363,7 @@ impl<C: allwhy::Census> SeamCompute<C> {
     }
 }
 
-impl<C: allwhy::Census> SeamCompute<C> {
+impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     /// What a dispatch that was not recorded would have written, from its program's code and the registers (the
     /// plan names each resource and whether the code stores to it; the descriptor words are read as a dispatch reads
     /// them; nothing runs). `program` is the registered hash, 0 for a program no registration names (the code at
@@ -4457,7 +4478,7 @@ impl<C: allwhy::Census> SeamCompute<C> {
     }
 }
 
-impl<C: allwhy::Census> SeamCompute<C> {
+impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     fn dispatch_with<const ALL_WHY: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>) -> Verdict {
         if ALL_WHY {
             self.observe(at, d, program, regs, cx, evidence.as_deref_mut().expect("run-all evidence"));
@@ -4510,7 +4531,7 @@ impl<C: allwhy::Census> SeamCompute<C> {
     }
 }
 
-impl<C: allwhy::Census> DispatchConsumer for SeamCompute<C> {
+impl<C: allwhy::Census, P: PicturePolicy> DispatchConsumer for SeamCompute<C, P> {
     fn take_table_census(&mut self) -> Option<TableExtentCounts> { self.table_census.take() }
 
     fn begin_frame(&mut self) {
@@ -4551,7 +4572,7 @@ impl<C: allwhy::Census> DispatchConsumer for SeamCompute<C> {
 }
 
 #[cfg(feature = "loop-watchdog")]
-impl<C: allwhy::Census> SeamCompute<C> {
+impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     fn read_watchdog(&mut self, cx: &mut Ctx<'_>) {
         if self.watchdog.is_empty() {
             return;
@@ -4842,6 +4863,14 @@ impl CsGpu for VkGpu {
         let recorded = self.resolver.record(cb, jobs, stamp, seq, queue, ring, runs, uses)?;
         if recorded {
             // The pipeline bound here has no set 0: the next bindless dispatch binds the table again.
+            self.table_in = None;
+        }
+        Ok(recorded)
+    }
+
+    fn resolve_pictures(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, picture_ring: u64) -> Result<bool, &'static str> {
+        let recorded = self.resolver.record_pictures(cb, jobs, stamp, seq, queue, ring, runs, picture_ring)?;
+        if recorded {
             self.table_in = None;
         }
         Ok(recorded)

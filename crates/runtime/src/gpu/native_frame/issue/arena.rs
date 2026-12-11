@@ -1294,6 +1294,10 @@ impl GpuArena {
 
     /// Where a CP op on `r` goes. A new frame-space block gets its buffer here; the second value is then
     /// (buffer, guest base, length) for the recorder (`VkRecorder::add_run`).
+    pub(super) fn check_cp_target(&self, r: GuestRange) -> Result<(), &'static str> {
+        self.space.place_write(&*self.table, r).map(|_| ())
+    }
+
     pub fn cp_target(&mut self, r: GuestRange) -> Result<(BufRef, Option<(vk::Buffer, u64, u64)>), &'static str> {
         match self.space.place_write(&*self.table, r)? {
             Place::Run(i, off) => Ok((BufRef { buffer: self.runs[i].buffer, offset: off, len: r.len }, None)),

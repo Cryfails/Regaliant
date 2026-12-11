@@ -40,6 +40,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The units of `changes` that became resident are read again from the arena and copied into their image; every change updates the image's record.
     pub(in crate::gpu::native_frame::images) fn sparse_remap(&mut self, io: &mut Io<'_>, changes: &[ImageChange]) -> Result<(), &'static str> {
+        self.depth_moves.finish(changes);
         for ch in changes {
             let Some(base) = self.surfaces.iter().find(|(_, e)| e.sparse == Some(ch.id)).map(|(b, _)| *b) else { continue };
             let Some(rec) = self.sparse.records.get(&ch.id) else { continue };
@@ -59,6 +60,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
             let aspect = copy_aspect(e.format, e.aspect);
+            if DsPlane::of_aspect(aspect).is_some() && ch.depth_tracked {
+                if let Err(why) = self.remap_depth(io, base, ch) {
+                    self.refuse_map_copy(io, base, why);
+                }
+                continue;
+            }
             let layout = match &e.layout {
                 Ok(l) => l.clone(),
                 Err(why) => {

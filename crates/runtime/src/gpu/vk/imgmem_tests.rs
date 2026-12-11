@@ -34,6 +34,7 @@ enum Disposition {
 const SITES: &[(&str, usize, usize, Disposition)] = &[
     ("native_frame/images/memplace.rs", 1, 1, Disposition::Placer),
     ("native_frame/images/sparse/attempt.rs", 0, 1, Disposition::SparsePagePool),
+    ("native_frame/prtpics/gpu.rs", 1, 0, Disposition::NotAnImage),
     ("native_frame/submit/device.rs", 1, 0, Disposition::SparsePagePool),
     ("vk/imgmem.rs", 0, 1, Disposition::ImgMem),
     ("vk/mod.rs", 6, 0, Disposition::Helper),

@@ -5,6 +5,8 @@ use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Instruction, Operand};
 use rspirv::spirv::{self, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, FunctionControl, Op, SelectionControl, StorageClass, Word};
 
+pub mod depth_restore;
+
 /// Workgroup size of `shadow_merge`.
 pub const MERGE_LOCAL_SIZE: u32 = 64;
 
@@ -3916,7 +3918,14 @@ impl K {
 /// `{kind, word count, block (low, high), out dword, out2 dword, expected, purposes, flags, load offset, ..}` then, from
 /// [`RESOLVE_WORDS_AT`], the word records `{tag (0 known, 1 chain | op count << 8), base (low, high), ops 0..4}`.
 pub fn desc_resolve() -> Vec<u32> {
-    build_desc_resolve().expect("descriptor resolver kernel")
+    build_desc_resolve::<false>().expect("descriptor resolver kernel")
+}
+
+/// Replay-only output. The extra address is in the host-written batch header.
+pub const RESOLVE_PICTURE_HEADER_DWORDS: u32 = 6;
+
+pub fn desc_resolve_pictures() -> Vec<u32> {
+    build_desc_resolve::<true>().expect("descriptor resolver picture kernel")
 }
 
 /// The args job's body (one invocation, the records of one command in a loop): copies each record to the engine ring and refuses,
@@ -4086,7 +4095,40 @@ fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word)
     )
 }
 
-fn build_desc_resolve() -> Rr<Vec<u32>> {
+/// Generate the same bounded append for either stream. A full canonical ring
+/// has no bearing on the replay picture stream.
+fn append_resolve_entry(k: &mut K, ring: Word, ps: [Word; 6]) -> Rr<()> {
+    let (seq, queue) = (k.get32(k.g_seq)?, k.get32(k.g_queue)?);
+    let cp = k.b.convert_u_to_ptr(k.p_dev, None, ring)?;
+    let (scope, none) = (k.c(1), k.c(0));
+    let one = k.c(1);
+    let slot = k.b.atomic_i_add(k.u32t, None, cp, scope, none, one)?;
+    let cap = k.ld_at(ring, 4)?;
+    let room = k.b.u_less_than(k.bool_, None, slot, cap)?;
+    let full = k.b.logical_not(k.bool_, None, room)?;
+    k.if_(full, |k| {
+        let a = k.at(ring, 8)?;
+        let one = k.c(1);
+        k.st(a, one)
+    })?;
+    k.if_(room, |k| {
+        let s64 = k.b.u_convert(k.u64t, None, slot)?;
+        let eb = k.k64(u64::from(crate::translate::ring::ENTRY_BYTES));
+        let off = k.b.i_mul(k.u64t, None, s64, eb)?;
+        let hb = k.k64(u64::from(crate::translate::ring::HEADER_BYTES));
+        let off = k.b.i_add(k.u64t, None, off, hb)?;
+        let entry = k.b.i_add(k.u64t, None, ring, off)?;
+        // {seq, code, addr (low, high), detail (queue), kind, extra (low, high)}.
+        for (i, v) in [seq, ps[1], ps[2], ps[3], queue, ps[0], ps[4], ps[5]].into_iter().enumerate() {
+            let a = k.at(entry, 4 * i as u64)?;
+            k.st(a, v)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn build_desc_resolve<const PICTURES: bool>() -> Rr<Vec<u32>> {
     use crate::translate::ring::{CODE_DESC_GPU_DST_SEL_ONE, CODE_DESC_GPU_IMAGE_UNREGISTERED, CODE_DESC_GPU_LAYOUT, CODE_DESC_GPU_REFUSED, CODE_DESC_GPU_SAMPLER_UNREGISTERED, CODE_DESC_GPU_SPEC_DIFFERS, CODE_DESC_GPU_UNMAPPED};
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -4372,33 +4414,7 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
         k.b.begin_block(None)?;
         let (rlo, rhi) = (k.pc(3)?, k.pc(4)?);
         let ring = k.join(rlo, rhi)?;
-        let (seq, queue) = (k.get32(k.g_seq)?, k.get32(k.g_queue)?);
-        let cp = k.b.convert_u_to_ptr(k.p_dev, None, ring)?;
-        let (scope, none) = (k.c(1), k.c(0));
-        let one = k.c(1);
-        let slot = k.b.atomic_i_add(k.u32t, None, cp, scope, none, one)?;
-        let cap = k.ld_at(ring, 4)?;
-        let room = k.b.u_less_than(k.bool_, None, slot, cap)?;
-        let full = k.b.logical_not(k.bool_, None, room)?;
-        k.if_(full, |k| {
-            let a = k.at(ring, 8)?;
-            let one = k.c(1);
-            k.st(a, one)
-        })?;
-        k.if_(room, |k| {
-            let s64 = k.b.u_convert(k.u64t, None, slot)?;
-            let eb = k.k64(u64::from(crate::translate::ring::ENTRY_BYTES));
-            let off = k.b.i_mul(k.u64t, None, s64, eb)?;
-            let hb = k.k64(u64::from(crate::translate::ring::HEADER_BYTES));
-            let off = k.b.i_add(k.u64t, None, off, hb)?;
-            let entry = k.b.i_add(k.u64t, None, ring, off)?;
-            // {seq, code, addr (low, high), detail (queue), kind, extra (low, high)}.
-            for (i, v) in [seq, ps[1], ps[2], ps[3], queue, ps[0], ps[4], ps[5]].into_iter().enumerate() {
-                let a = k.at(entry, 4 * i as u64)?;
-                k.st(a, v)?;
-            }
-            Ok(())
-        })?;
+        append_resolve_entry(&mut k, ring, [ps[0], ps[1], ps[2], ps[3], ps[4], ps[5]])?;
         k.b.ret()?;
         k.b.end_function()?;
     }
@@ -4527,7 +4543,8 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
     let njobs = k.ld_at(header, 12)?;
     let inside = k.b.u_less_than(k.bool_, None, gx, njobs)?;
     k.if_(inside, |k| {
-        let jobs = k.at(header, u64::from(RESOLVE_HEADER_DWORDS) * 4)?;
+        let header_words = if PICTURES { RESOLVE_PICTURE_HEADER_DWORDS } else { RESOLVE_HEADER_DWORDS };
+        let jobs = k.at(header, u64::from(header_words) * 4)?;
         let gx64 = k.b.u_convert(k.u64t, None, gx)?;
         let jb = k.k64(u64::from(RESOLVE_JOB_DWORDS) * 4);
         let off = k.b.i_mul(k.u64t, None, gx64, jb)?;
@@ -4985,6 +5002,15 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                         let z = k.c(0);
                         let (kd, cd) = (k.c(crate::translate::ring::KIND_USE), k.c(crate::translate::ring::USE_IMAGE));
                         k.b.function_call(k.void, None, k.f_put, [kd, cd, bind, z, slot, z])?;
+                        if PICTURES {
+                            let successful_image = k.ne(slot, z)?;
+                            let successful_image = k.and(is_img, successful_image)?;
+                            k.if_(successful_image, |k| {
+                                let (lo, hi) = (k.ld_at(header, 16)?, k.ld_at(header, 20)?);
+                                let picture_ring = k.join(lo, hi)?;
+                                append_resolve_entry(k, picture_ring, [kd, cd, bind, z, slot, z])
+                            })?;
+                        }
                         Ok(())
                     })
                 })?;

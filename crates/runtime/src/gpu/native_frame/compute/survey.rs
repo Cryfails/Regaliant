@@ -6,7 +6,7 @@
 use super::*;
 use crate::gpu::native_frame::issue::seam::{Reason, Reasons};
 
-impl<C: allwhy::Census> SeamCompute<C> {
+impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     /// Every reason the dispatch fails for on its own; `why`: the refusal the walk named.
     pub(super) fn survey(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, why: &Why) -> Reasons {
         let mut found: Vec<Reason> = Vec::new();

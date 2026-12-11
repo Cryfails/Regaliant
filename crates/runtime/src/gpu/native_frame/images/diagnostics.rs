@@ -1,5 +1,6 @@
 //! Image history for the diagnostic replay selected at session setup.
 
+use super::super::prtpics::policy::{Off, Policy};
 use super::ledger::{Observed, ObservedRows};
 
 #[derive(Default)]
@@ -12,12 +13,14 @@ mod sealed {
     pub trait Sealed {}
     impl<const CENSUS: bool> Sealed for super::WithoutAllWhy<CENSUS> {}
     impl Sealed for super::Observed {}
+    impl<D: super::Diagnostics, P: super::Policy> Sealed for super::WithPictures<D, P> {}
 }
 
 pub(crate) trait Diagnostics: sealed::Sealed + Default + 'static {
     const ENABLED: bool;
     const CENSUS: bool;
     type Parked: Default;
+    type Pictures: Policy;
 
     /// The producer's diagnostic-only operands are evaluated inside this closure.
     fn record(&mut self, event: impl FnOnce(&mut Observed));
@@ -31,6 +34,7 @@ impl<const CENSUS: bool> Diagnostics for WithoutAllWhy<CENSUS> {
     const ENABLED: bool = false;
     const CENSUS: bool = CENSUS;
     type Parked = ();
+    type Pictures = Off;
 
     #[inline(always)]
     fn record(&mut self, _: impl FnOnce(&mut Observed)) {}
@@ -53,6 +57,7 @@ impl Diagnostics for Observed {
     const ENABLED: bool = true;
     const CENSUS: bool = true;
     type Parked = ObservedRows;
+    type Pictures = Off;
 
     #[inline(always)]
     fn record(&mut self, event: impl FnOnce(&mut Observed)) { event(self) }
@@ -67,6 +72,29 @@ impl Diagnostics for Observed {
         rows.advance(self.frame, base, image);
     }
 
+}
+
+/// Replay can select picture evidence independently of census and writer evidence.
+pub(crate) struct WithPictures<D, P>(D, std::marker::PhantomData<P>);
+
+impl<D: Diagnostics, P: Policy> Default for WithPictures<D, P> {
+    fn default() -> Self { Self(D::default(), std::marker::PhantomData) }
+}
+
+impl<D: Diagnostics, P: Policy> Diagnostics for WithPictures<D, P> {
+    const ENABLED: bool = D::ENABLED;
+    const CENSUS: bool = D::CENSUS;
+    type Parked = D::Parked;
+    type Pictures = P;
+
+    #[inline(always)]
+    fn record(&mut self, event: impl FnOnce(&mut Observed)) { self.0.record(event) }
+    fn state(&self) -> Option<&Observed> { self.0.state() }
+    fn park(&mut self, base: u64) -> Self::Parked { self.0.park(base) }
+    fn restore(&mut self, rows: Self::Parked) { self.0.restore(rows); }
+    fn advance_parked(&self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image) {
+        self.0.advance_parked(rows, base, image);
+    }
 }
 
 #[cfg(test)]

@@ -153,6 +153,7 @@ pub struct Dense {
     pub mips: Range<usize>,
     /// The non-resident spans of the whole image the layers match now: sorted, disjoint.
     pub spans: Vec<(u64, u64)>,
+    pub(in crate::gpu::native_frame::images) depth_runs: Option<Vec<crate::mem::BackingRun>>,
 }
 
 impl Dense {
@@ -162,7 +163,7 @@ impl Dense {
             Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
             None => (0, layout.slice_size, 0..layout.mips.len()),
         };
-        Dense { fallback, base: p.base, slice: layout.slice_size, layers: p.layers, lo, hi, view: p.view, mips, spans }
+        Dense { fallback, base: p.base, slice: layout.slice_size, layers: p.layers, lo, hi, view: p.view, mips, spans, depth_runs: None }
     }
 
     /// The guest range of the whole image.
@@ -369,7 +370,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(lane) = &self.sparse.lane {
             lane.with(|feed, _| feed.register_dense(p.base, generation));
         }
-        Some(Dense::new(p, layout, fallback, spans))
+        let mut dense = Dense::new(p, layout, fallback, spans);
+        dense.depth_runs = p.depth_layout.and_then(|layout| super::depth_remap::depth_runs(layout, generation));
+        Some(dense)
     }
 
     /// The game mapped or unmapped inside the memory of dense images (`events`: the change log since the last call): each dense image a change
@@ -384,8 +387,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // What each image needs, before anything is recorded (the store is borrowed here, recording takes it mutably).
         let mut jobs: Vec<Job> = Vec::new();
         let mut refused = Vec::new();
+        let mut depth = Vec::new();
         for (base, e) in self.surfaces.iter() {
             let Some(d) = &e.dense else { continue };
+            if e.depth_layout.is_some() {
+                if super::depth_remap::depth_meets(e, events) {
+                    depth.push(*base);
+                }
+                continue;
+            }
             if !d.meets(events) {
                 continue;
             }
@@ -449,6 +459,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         for (base, why) in refused {
             self.refuse_map_copy(io, base, why);
+        }
+        self.preserve_dense_departures(io, &depth, events);
+        for base in depth {
+            match self.dense_depth_remap(io, base, events) {
+                Ok((zeroed, refilled)) => {
+                    done.images += 1;
+                    done.zeroed += zeroed;
+                    done.refilled += refilled;
+                }
+                Err(why) => self.refuse_map_copy(io, base, why),
+            }
         }
         if jobs.is_empty() {
             return Ok(done);

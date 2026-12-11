@@ -202,7 +202,7 @@ fn a_sparse_image_made_fully_resident_follows_the_games_later_unmap_and_map() {
 fn a_dense_image_made_fully_resident_follows_the_games_later_unmap() {
     let (l, _f) = small(3);
     let slice = l.slice_size;
-    let d = Dense { fallback: "prt_sparse_unsupported", base: BASE, slice, layers: 3, lo: 0, hi: slice, view: None, mips: 0..l.mips.len(), spans: Vec::new() };
+    let d = Dense { fallback: "prt_sparse_unsupported", base: BASE, slice, layers: 3, lo: 0, hi: slice, view: None, mips: 0..l.mips.len(), spans: Vec::new(), depth_runs: None };
     assert!(d.meets(&[MapEvent { map_gen: 1, start: BASE + slice, end: BASE + slice + 16 }]), "an event inside the image");
     assert!(!d.meets(&[MapEvent { map_gen: 1, start: BASE + 3 * slice, end: BASE + 3 * slice + 16 }]), "an event past the image");
     assert!(dense::changes(&d, &[]).is_empty(), "must change nothing: no span before, none now");

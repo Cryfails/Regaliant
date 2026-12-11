@@ -127,7 +127,7 @@ fn walk_stream(tag: &str, stream: &[u32]) -> Option<Vec<Told>> {
         let mut w = sh.world();
         w.flush_pending();
         w.rec.submit_wait().unwrap();
-        assert!(w.holes.0.is_empty(), "the writes are all in the saved block: {:?}", w.holes.0);
+        assert!(w.holes.holes().is_empty(), "the writes are all in the saved block: {:?}", w.holes.holes());
     }
     drop(sh);
     let _ = std::fs::remove_dir_all(&dir);

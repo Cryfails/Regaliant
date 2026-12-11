@@ -85,7 +85,7 @@ enum StencilPlane {
 /// The stencil plane of an image of `aspect`, `width` x `height` texels, `levels` levels and `layers` layers whose depth target names `plane` (the plane's guest base
 /// and DB_STENCIL_INFO swizzle mode, `Plan::stencil_plane`): one byte a texel, one level (the guest's stencil plane is a single level), `layers` slices.
 /// Cost: one layout build per sparse candidate with a stencil aspect.
-fn stencil_plane_of(plane: Option<(u64, u32)>, width: u32, height: u32, levels: u32, layers: u32, aspect: vk::ImageAspectFlags) -> StencilPlane {
+fn stencil_plane_of(plane: Option<(u64, u32)>, width: u32, height: u32, levels: u32, layers: u32, samples: u32, aspect: vk::ImageAspectFlags) -> StencilPlane {
     // (A stencil-only format's layout is the plane itself: nothing beside it.)
     if !aspect.contains(vk::ImageAspectFlags::STENCIL | vk::ImageAspectFlags::DEPTH) {
         return StencilPlane::Absent;
@@ -95,7 +95,10 @@ fn stencil_plane_of(plane: Option<(u64, u32)>, width: u32, height: u32, levels: 
         return StencilPlane::Unknown;
     }
     let desc = SurfaceDesc { sw_mode, format: 1, width, height, levels: 1, slices: layers, linear_pitch: None };
-    match NativeLayout::for_game(&desc) {
+    // Gfx10Lib::ComputeSurfaceInfoMacroTiled includes numFrags in the slice
+    // size of both DB allocations. Stencil does not inherit the depth stride.
+    let layout = if samples == 1 { NativeLayout::for_game(&desc) } else { NativeLayout::for_game_msaa(&desc, samples) };
+    match layout {
         Ok(l) if l.slice_size > 0 => StencilPlane::Known(l, base),
         _ => StencilPlane::Unknown,
     }
@@ -136,7 +139,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let generation = KernelLog.generation();
         let mut spans = if slice.is_some_and(|s| s > 0) { io.arena.non_resident_spans(whole) } else { Vec::new() };
         // The stencil plane the game keeps beside the depth plane: its own span, asked the same way (only for a layout with bytes).
-        let stencil = if slice.is_some_and(|s| s > 0) { stencil_plane_of(p.stencil_plane, p.width, p.height, p.levels, p.layers, aspect) } else { StencilPlane::Absent };
+        let stencil = if slice.is_some_and(|s| s > 0) { stencil_plane_of(p.stencil_plane, p.width, p.height, p.levels, p.layers, p.samples, aspect) } else { StencilPlane::Absent };
         let stencil_whole = match &stencil {
             StencilPlane::Known(l, base) => Some(GuestRange { base: *base, len: l.slice_size.saturating_mul(p.layers as u64) }),
             _ => None,
@@ -274,8 +277,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if let (Some(_), Some(w)) = (&guest, stencil_whole) {
                 planes.push((w.base, w.base + w.len));
             }
+            let htile_range = p.depth_layout.and_then(|p| p.htile_range()).map(|r| (r.base, r.base + r.len));
+            planes.extend(htile_range);
             let map = Box::new(ImagePlanes { primary, stencil: guest.clone(), meta: asp.meta });
-            lane.with(|feed, _| feed.register_planes(id, image, &planes, map, units.clone(), generation));
+            lane.with(|feed, _| {
+                feed.register_planes(id, image, &planes, map, units.clone(), generation);
+                if DsPlane::of_aspect(copy_aspect).is_some() && p.depth_layout.is_some() {
+                    feed.register_depth(&KernelLog, p.base, id, generation, htile_range);
+                }
+            });
         }
         self.sparse.insert(id, SparseRecord { image, fs, block_bytes: mem.alignment, memory_type_bits: mem.memory_type_bits, levels: p.levels, layers: p.layers, compressed, block_mode, geom, extra, stencil: guest.map(Box::new), units, mask: mask.clone(), view: p.view });
         Made::Sparse(SparseMade { image, id, mask })
@@ -382,17 +392,17 @@ mod tests {
     #[test]
     fn the_stencil_plane_of_a_depth_and_stencil_image_is_the_one_the_target_names() {
         let plane = Some((0x20_0000_0000u64, 24u32));
-        match stencil_plane_of(plane, 256, 256, 1, 4, DS) {
+        match stencil_plane_of(plane, 256, 256, 1, 4, 1, DS) {
             StencilPlane::Known(l, base) => assert_eq!((base, l.slice_size, l.elem_log2), (0x20_0000_0000, 0x1_0000, 0), "256 x 256 bytes a slice, one byte a texel"),
             _ => panic!("a stencil plane of mode 24 is laid out"),
         }
         // Colour, depth-only and stencil-only images have nothing beside their own layout, whatever the target names.
         for a in [vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL] {
-            assert!(matches!(stencil_plane_of(plane, 256, 256, 1, 4, a), StencilPlane::Absent), "{a:?}");
+            assert!(matches!(stencil_plane_of(plane, 256, 256, 1, 4, 1, a), StencilPlane::Absent), "{a:?}");
         }
         // A depth and stencil image with no plane named, a chain of levels, or a layout the engine refuses: unknown bytes.
-        assert!(matches!(stencil_plane_of(None, 256, 256, 1, 4, DS), StencilPlane::Unknown));
-        assert!(matches!(stencil_plane_of(plane, 256, 256, 3, 4, DS), StencilPlane::Unknown), "the guest's stencil plane is one level");
-        assert!(matches!(stencil_plane_of(Some((0x20_0000_0000, 31)), 256, 256, 1, 4, DS), StencilPlane::Unknown), "a mode with no layout");
+        assert!(matches!(stencil_plane_of(None, 256, 256, 1, 4, 1, DS), StencilPlane::Unknown));
+        assert!(matches!(stencil_plane_of(plane, 256, 256, 3, 4, 1, DS), StencilPlane::Unknown), "the guest's stencil plane is one level");
+        assert!(matches!(stencil_plane_of(Some((0x20_0000_0000, 31)), 256, 256, 1, 4, 1, DS), StencilPlane::Unknown), "a mode with no layout");
     }
 }

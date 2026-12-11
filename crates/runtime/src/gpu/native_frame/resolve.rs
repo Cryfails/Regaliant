@@ -71,6 +71,29 @@ const BUFFER_BYTES: u64 = 128 << 20;
 /// A batch holds as many jobs as the area does (its group count is a 32-bit field; the job count of the header too).
 pub const MAX_JOBS: usize = 4096;
 
+/// Flagged replay runs the same jobs in order, with exclusive space for all
+/// their records. Only an intermediate chunk needs an extra submit. The last
+/// one is drained by the command's existing picture fence (or the frame fence).
+pub(super) fn record_picture_batches(
+    rec: &mut dyn super::issue::seam::Recorder,
+    limit: usize,
+    jobs: &[Job],
+    epoch: u64,
+    mut record: impl FnMut(vk::CommandBuffer, &[Job], Stamp, u64) -> Result<bool, &'static str>,
+) -> Result<(), &'static str> {
+    let mut chunks = jobs.chunks(limit).peekable();
+    while let Some(chunk) = chunks.next() {
+        let ring = rec.begin_picture_resolve()?;
+        let cb = rec.cmd();
+        let stamp = Stamp { recording: rec.recording(), start: epoch, now: rec.write_epoch() };
+        record(cb, chunk, stamp, ring)?;
+        if chunks.peek().is_some() {
+            rec.wait_picture_resolve()?;
+        }
+    }
+    Ok(())
+}
+
 /// What the frame's resolves cost on the device and in the command stream (`take_stats`, printed by the replay): commands that
 /// recorded a resolve, their jobs, the bytes of job records sent with `vkCmdUpdateBuffer`, kernel dispatches and global barriers
 /// (the pair around each dispatch, and the write-after-read barrier before an update of the run table or the key table).
@@ -506,9 +529,11 @@ struct Pipe {
     layout: vk::PipelineLayout,
 }
 
-fn pipe() -> Result<&'static Pipe, &'static str> {
+fn pipe<const PICTURES: bool>() -> Result<&'static Pipe, &'static str> {
     static PIPE: OnceLock<Result<Pipe, String>> = OnceLock::new();
-    PIPE.get_or_init(|| {
+    static PICTURE_PIPE: OnceLock<Result<Pipe, String>> = OnceLock::new();
+    let pipe = if PICTURES { &PICTURE_PIPE } else { &PIPE };
+    pipe.get_or_init(|| {
         let c = ctx();
         if !c.device_addresses {
             return Err("no buffer device addresses".to_string());
@@ -516,7 +541,11 @@ fn pipe() -> Result<&'static Pipe, &'static str> {
         unsafe {
             let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::RESOLVE_PC_DWORDS }];
             let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("desc resolve layout: {e}"))?;
-            let code = rdna::kernels::desc_resolve();
+            let code = if PICTURES {
+                rdna::kernels::desc_resolve_pictures()
+            } else {
+                rdna::kernels::desc_resolve()
+            };
             let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("desc resolve module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
             let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
@@ -534,9 +563,28 @@ fn pipe() -> Result<&'static Pipe, &'static str> {
     })
 }
 
+fn picture_push_fits(limit: u32) -> bool {
+    // VUID-VkPushConstantRange-size-00298: size must be less than or equal to maxPushConstantsSize minus offset.
+    limit >= 4 * rdna::kernels::RESOLVE_PC_DWORDS
+}
+
+pub(super) fn picture_pipeline() -> Result<(), &'static str> {
+    if !picture_push_fits(ctx().limits.max_push_constants_size) {
+        return Err("prt_picture_descriptor_push_limit");
+    }
+    pipe::<true>().map(|_| ()).map_err(|_| "prt_picture_descriptor_pipeline_unavailable")
+}
+
+#[test]
+fn picture_resolver_uses_the_ordinary_push_range() {
+    let bytes = 4 * rdna::kernels::RESOLVE_PC_DWORDS;
+    assert!(picture_push_fits(bytes));
+    assert!(!picture_push_fits(bytes - 1));
+}
+
 /// Whether the resolver kernel can run on this device (buffer addresses and its pipeline).
 pub fn available() -> bool {
-    pipe().is_ok()
+    pipe::<false>().is_ok()
 }
 
 type Buf = (vk::Buffer, vk::DeviceMemory, u64);
@@ -751,13 +799,21 @@ impl Resolver {
     /// `ring` is the refusal ring's device address; `uses`: the kernel appends USE entries (replay and test builds).
     #[allow(clippy::too_many_arguments)]
     pub fn record(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<bool, &'static str> {
+        self.record_variant::<false>(cb, jobs, stamp, seq, queue, ring, runs, uses, 0)
+    }
+
+    pub(super) fn record_pictures(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, picture_ring: u64) -> Result<bool, &'static str> {
+        self.record_variant::<true>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring)
+    }
+
+    fn record_variant<const PICTURES: bool>(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: u64) -> Result<bool, &'static str> {
         if jobs.is_empty() {
             return Ok(false);
         }
         if ring == 0 {
             return Err(refusal::NO_RING);
         }
-        let pipe = pipe()?;
+        let pipe = pipe::<PICTURES>()?;
         let c = ctx();
         let mut words: Vec<u32> = Vec::with_capacity(jobs.len() * rdna::kernels::RESOLVE_JOB_DWORDS as usize);
         for j in jobs {
@@ -766,8 +822,9 @@ impl Resolver {
         }
         let bytes = words.len() as u64 * 4;
         let (buffer, base, ptr) = self.job_area()?;
-        let joined = self.joins(cb, stamp, jobs.len(), ring, runs, uses);
-        let header_bytes = 4 * u64::from(rdna::kernels::RESOLVE_HEADER_DWORDS);
+        let joined = !PICTURES && self.joins(cb, stamp, jobs.len(), ring, runs, uses);
+        let header_words = if PICTURES { rdna::kernels::RESOLVE_PICTURE_HEADER_DWORDS } else { rdna::kernels::RESOLVE_HEADER_DWORDS };
+        let header_bytes = 4 * u64::from(header_words);
         if joined {
             let b = self.batch.as_mut().expect("joins says there is one");
             let at = self.at;
@@ -825,6 +882,10 @@ impl Resolver {
             hp.add(1).write(1);
             hp.add(2).write(1);
             hp.add(3).write(jobs.len() as u32);
+            if PICTURES {
+                hp.add(4).write(picture_ring as u32);
+                hp.add(5).write((picture_ring >> 32) as u32);
+            }
             std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr.add((header + header_bytes) as usize), bytes as usize);
         }
         let header_addr = base + header;
@@ -865,7 +926,7 @@ impl Resolver {
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
         }
         self.at = header + header_bytes + bytes;
-        self.batch = Some(Batch {
+        self.batch = (!PICTURES).then_some(Batch {
             cb,
             recording: stamp.recording,
             epoch: stamp.now,
@@ -1059,6 +1120,86 @@ fn strict_check_into<const ALL_WHY: bool>(uses: &[UseEntry], unrun: &Unrun, mut 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn picture_resolver_preserves_saturated_canonical_ring_and_native_binding() {
+        use super::*;
+        use super::super::{
+            bindless::{self, Key, Purpose, Value},
+            issue::{arena::Written, barrier::VkRecorder, seam::Recorder},
+            prtpics::policy::Record,
+            ring::RING_OVERFLOW,
+        };
+        use std::sync::Arc;
+
+        let _device = crate::mem::test_state::DEVICE.lock();
+        let _stream = bindless::one_stream();
+        if let Err(reason) = crate::gpu::vk::init() {
+            eprintln!("picture resolver fixture lacks Vulkan: {reason}");
+            return;
+        }
+        let mut rec = VkRecorder::<Record>::with_pictures(Vec::new(), Arc::new(Written::default())).unwrap();
+        rec.reset_picture_descriptors();
+        let Ok(mut table) = bindless::table() else {
+            eprintln!("picture resolver fixture lacks bindless arrays");
+            return;
+        };
+        if rec.picture_resolve_jobs().is_none() {
+            eprintln!("picture resolver fixture lacks its device output");
+            return;
+        }
+        let descriptor = [0x7afe1, 0x25345, 0x31, 0x8f000004, 0x51, 0x67, 0x71, 0x89];
+        table.test_key(Key::tsharp(&descriptor, Purpose::SampledReadOnly), Value {
+            index: 13, dim: 0, class: 0, binding: 1, layout_ok: 1,
+        });
+        drop(table);
+        let c = ctx();
+        let (buffer, memory, mapped) = c.host_buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER).unwrap();
+        let job = Job {
+            block: (buffer, 0),
+            ..Job::image(descriptor.into_iter().map(Src::Known).collect(), 0, 1)
+        };
+        let runs = DeviceRuns { version: 1, runs: Arc::new(Vec::new()) };
+        let base_slot = [17, rc::USE_IMAGE, 6, 0, 3, rc::KIND_USE, 42, 0];
+        let seed = [1u32, 1, 0, 0].into_iter().chain(base_slot).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let mut resolver = Resolver::new();
+        rec.submit_wait().unwrap();
+        let mut before = None;
+        for pictures in [false, true] {
+            rec.ring().seed(&seed);
+            unsafe { mapped.cast::<u32>().write(0) };
+            let stamp = Stamp { recording: rec.recording(), start: 0, now: 0 };
+            let canonical = rec.ring().address();
+            if pictures {
+                let output = rec.begin_picture_resolve().unwrap();
+                assert!(resolver.record_pictures(rec.cmd(), std::slice::from_ref(&job), stamp, 18, 4, canonical, &runs, output).unwrap());
+            } else {
+                assert!(resolver.record(rec.cmd(), std::slice::from_ref(&job), stamp, 18, 4, canonical, &runs, true).unwrap());
+            }
+            rec.submit_wait().unwrap();
+            assert_eq!(unsafe { mapped.cast::<u32>().read() }, 13);
+            let (holes, uses) = rec.ring().after_fence();
+            assert_eq!(holes[0].name, RING_OVERFLOW);
+            assert_eq!(holes[0].addr, 2);
+            assert_eq!(uses.len(), 1);
+            assert_eq!(uses[0].extra, 42);
+            let after = rec.ring().bytes();
+            if let Some(before) = &before {
+                assert_eq!(&after, before);
+            } else {
+                before = Some(after);
+            }
+        }
+        let (uses, overflow) = rec.picture_descriptors().unwrap().uses_after_fence(&mut 0);
+        assert!(!overflow);
+        assert_eq!(uses.len(), 1);
+        assert_eq!((uses[0].queue, uses[0].seq, uses[0].addr, uses[0].extra), (4, 18, 1, 13));
+        unsafe {
+            c.device.unmap_memory(memory);
+            c.device.destroy_buffer(buffer, None);
+            c.device.free_memory(memory, None);
+        }
+    }
+
     use super::*;
 
     fn runs() -> Vec<DevRun> {

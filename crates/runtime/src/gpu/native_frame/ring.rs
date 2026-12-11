@@ -298,19 +298,28 @@ pub struct UseEntry {
 
 /// The USE entries a ring's bytes hold, in slot order.
 pub fn uses_from_bytes(b: &[u8]) -> Vec<UseEntry> {
+    let mut cursor = 0;
+    uses_since(b, &mut cursor).0
+}
+
+/// Reads only entries appended after a replay tool's previous fence, without
+/// consuming the draw/dispatch notes or the final strict check's entries.
+fn uses_since(b: &[u8], cursor: &mut usize) -> (Vec<UseEntry>, bool) {
     let mut out = Vec::new();
     if b.len() < HEADER_BYTES {
-        return out;
+        return (out, false);
     }
     let (count, cap) = (u32_at(b, 0), u32_at(b, 4));
     let fits = ((b.len() - HEADER_BYTES) / ENTRY_BYTES) as u32;
-    for i in 0..count.min(cap.min(fits)) as usize {
+    let end = count.min(cap.min(fits)) as usize;
+    for i in *cursor..end {
         let o = HEADER_BYTES + i * ENTRY_BYTES;
         if u32_at(b, o + 20) == KIND_USE {
             out.push(UseEntry { seq: u32_at(b, o), queue: u32_at(b, o + 16), code: u32_at(b, o + 4), addr: u64_at(b, o + 8), extra: u64_at(b, o + 24) });
         }
     }
-    out
+    *cursor = end;
+    (out, count as usize > end || u32_at(b, 8) != 0)
 }
 
 /// Words of a stage's gate block, bytes of it (`rdna::translate::ring::GATE_WORDS`, `GATE_BYTES`).
@@ -566,6 +575,23 @@ mod tests {
             b[o + 20..o + 24].copy_from_slice(&kind.to_le_bytes());
         }
         b
+    }
+
+    #[test]
+    fn picture_ring_cursor_reads_only_new_entries_and_leaves_the_final_scan_intact() {
+        let image = rdna::translate::ring::USE_IMAGE;
+        let first = (3, image, 7, 2, KIND_USE);
+        let second = (5, image, 9, 2, KIND_USE);
+        let mut cursor = 0;
+        let initial = ring_bytes(1, 2, 0, &[first]);
+        let (uses, overflow) = uses_since(&initial, &mut cursor);
+        assert_eq!((uses.len(), uses[0].seq, cursor, overflow), (1, 3, 1, false));
+        assert_eq!(uses_since(&initial, &mut cursor), (vec![], false));
+        let full = ring_bytes(3, 2, 6, &[first, second]);
+        let (uses, overflow) = uses_since(&full, &mut cursor);
+        assert_eq!((uses.len(), uses[0].seq, cursor, overflow), (1, 5, 2, true));
+        assert_eq!(uses_from_bytes(&full).len(), 2);
+        assert_eq!(uses_since(&full, &mut cursor), (vec![], true));
     }
 
     #[test]

@@ -76,10 +76,101 @@ impl Vma {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DmemBlock {
     pub size: u64,
     pub mtype: i32,
+    lifetime: u64,
+    image_exposure: u64,
+    // CPU writes are not in the native GPU write ledger. Conflicting guest
+    // aliases also make the identity of an image's writer insufficient.
+    image_writer_unproven: bool,
+}
+
+#[cfg(test)]
+impl DmemBlock {
+    pub(crate) fn test_block(size: u64, mtype: i32) -> Self {
+        Self { size, mtype, ..Default::default() }
+    }
+}
+
+/// A fully mapped run of one direct allocation. Releasing and reusing the
+/// physical address gives it a new lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DirectBacking {
+    pub physical: u64,
+    pub len: u64,
+    pub lifetime: u64,
+    pub exposure: u64,
+}
+
+/// Direct memory visible at a guest interval while the map generation is stable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BackingRun {
+    pub guest: u64,
+    pub backing: DirectBacking,
+    pub writer_protected: bool,
+}
+
+impl BackingRun {
+    pub(crate) fn end(self) -> u64 { self.guest + self.backing.len }
+
+    pub(crate) fn covering(self, lo: u64, hi: u64) -> Option<DirectBacking> {
+        if lo < self.guest || hi > self.end() || lo >= hi { return None }
+        Some(DirectBacking { physical: self.backing.physical + lo - self.guest, len: hi - lo, ..self.backing })
+    }
+}
+
+/// Snapshot all requested direct runs under one kernel map lock. Unmapped
+/// and non-direct addresses have no run. Split at both VMA and allocation edges.
+pub(crate) fn direct_backing_runs(generation: u64, ranges: &[(u64, u64)]) -> Option<Vec<BackingRun>> {
+    let mem = MEM.lock();
+    let at = || MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if at() != generation { return None }
+    let mut runs = Vec::new();
+    for &(lo, hi) in ranges {
+        if lo >= hi { continue }
+        let first_vma = mem.vmas.range(..=lo).next_back().map_or(lo, |(&a, _)| a);
+        for v in mem.vmas.range(first_vma..hi).filter(|(_, v)| v.end() > lo && v.kind == VmaKind::Direct && v.prot != 0)
+            .map(|(_, v)| v)
+        {
+            let min = lo.max(v.start);
+            let max = hi.min(v.end());
+            let phys_lo = v.phys.checked_add(min - v.start)?;
+            let phys_hi = v.phys.checked_add(max - v.start)?;
+            let first = mem.dmem.range(..=phys_lo).next_back().map_or(phys_lo, |(&b, _)| b);
+            for (&base, block) in mem.dmem.range(first..phys_hi) {
+                let a = base.max(phys_lo);
+                let b = (base + block.size).min(phys_hi);
+                if a >= b || block.lifetime == 0 { continue }
+                runs.push(BackingRun {
+                    guest: min + (a - phys_lo),
+                    backing: DirectBacking {
+                        physical: a, len: b - a, lifetime: block.lifetime, exposure: block.image_exposure,
+                    },
+                    writer_protected: !block.image_writer_unproven,
+                });
+            }
+        }
+    }
+    runs.sort_unstable_by_key(|r| r.guest);
+    (at() == generation).then_some(runs)
+}
+
+/// Query just the requested range from the kernel's actual mapping table.
+pub(crate) fn direct_backing(start: u64, end: u64) -> Option<DirectBacking> {
+    MEM.lock().direct_backing(start, end)
+}
+
+pub(crate) fn direct_backing_current(backing: DirectBacking) -> bool {
+    MEM.lock().direct_lifetime(backing.physical, backing.len) == Some((backing.lifetime, backing.exposure, true))
+}
+
+pub(crate) fn direct_backing_survived(backing: DirectBacking) -> bool {
+    MEM.lock().direct_lifetime(backing.physical, backing.len).is_some_and(|(lifetime, exposure, exclusive)| {
+        exclusive && lifetime == backing.lifetime
+            && (backing.exposure..=backing.exposure.saturating_add(1)).contains(&exposure)
+    })
 }
 
 pub struct MemState {
@@ -4796,19 +4887,20 @@ impl MemState {
                 }
             }
         }
-        if kind == VmaKind::Direct && !crate::sections::on() {
+        if kind == VmaKind::Direct {
+            let mut alias = None;
             for v in self.vmas.values() {
                 if v.kind == VmaKind::Direct && phys < v.phys + v.size && v.phys < phys + size {
-                    crate::warn!(
-                        "direct memory aliasing: phys {:#x}+{:#x} already mapped at {:#x} (new va {:#x}); contents are NOT shared",
-                        phys,
-                        size,
-                        v.start,
-                        addr
-                    );
+                    alias = Some(v.start);
                     break;
                 }
             }
+            if let Some(old) = alias.filter(|_| !crate::sections::on()) {
+                crate::warn!(
+                    "direct memory aliasing: phys {phys:#x}+{size:#x} already mapped at {old:#x} (new va {addr:#x}); contents are NOT shared",
+                );
+            }
+            self.expose_image_writer(phys, phys + size, alias.is_some() || prot & PROT_CPU_WRITE != 0);
         }
         if kind == VmaKind::Flexible {
             self.flexible_used += size;
@@ -4845,6 +4937,14 @@ impl MemState {
         }
         self.split_at(start, crate::sections::SPLIT_PROTECT);
         self.split_at(end, crate::sections::SPLIT_PROTECT);
+        if prot & PROT_CPU_WRITE != 0 {
+            let writable: Vec<_> = self.vmas.range(start..end).filter_map(|(_, v)| {
+                (v.kind == VmaKind::Direct).then_some((v.phys, v.phys + v.size))
+            }).collect();
+            for (lo, hi) in writable {
+                self.expose_image_writer(lo, hi, true);
+            }
+        }
         rg_clear(start, end);
         // Before the pages change too: a bulk reader that checked the table
         // before taking `GUEST_READERS` sees the generation move
@@ -4907,12 +5007,12 @@ impl MemState {
             let b = self.dmem.remove(&s).unwrap();
             let e = s + b.size;
             if s < lo {
-                self.dmem.insert(s, DmemBlock { size: lo - s, mtype: b.mtype });
+                self.dmem.insert(s, DmemBlock { size: lo - s, ..b });
             }
             if e > hi {
-                self.dmem.insert(hi, DmemBlock { size: e - hi, mtype: b.mtype });
+                self.dmem.insert(hi, DmemBlock { size: e - hi, ..b });
             }
-            self.dmem.insert(s.max(lo), DmemBlock { size: e.min(hi) - s.max(lo), mtype });
+            self.dmem.insert(s.max(lo), DmemBlock { size: e.min(hi) - s.max(lo), mtype, ..b });
         }
         let touched: Vec<u64> = self.vmas.iter().filter(|(_, v)| v.kind == VmaKind::Direct && v.phys < hi && v.phys + v.size > lo).map(|(k, _)| *k).collect();
         for k in touched {
@@ -4928,6 +5028,53 @@ impl MemState {
     /// `sceKernelBatchMap` operation 0), 0 where nothing is allocated. Pure.
     pub fn direct_map_type(&self, phys: u64, given: i32) -> i32 {
         if given != -1 { given } else { self.dmem_type_at(phys).unwrap_or(0) }
+    }
+
+    fn expose_image_writer(&mut self, start: u64, end: u64, unproved: bool) {
+        let first = self.dmem.range(..=start).next_back().map_or(start, |(&s, _)| s);
+        for (&base, block) in self.dmem.range_mut(first..end) {
+            if base + block.size > start {
+                block.image_writer_unproven |= unproved;
+                block.image_exposure = block.image_exposure.saturating_add(1);
+            }
+        }
+    }
+
+    fn direct_lifetime(&self, physical: u64, len: u64) -> Option<(u64, u64, bool)> {
+        let end = physical.checked_add(len)?;
+        if end == physical { return None }
+        let mut at = physical;
+        let mut lifetime = None;
+        let mut protected = true;
+        while at < end {
+            let (&base, block) = self.dmem.range(..=at).next_back()?;
+            let next = base.checked_add(block.size)?;
+            let identity = (block.lifetime, block.image_exposure);
+            if next <= at || block.lifetime == 0 || lifetime.is_some_and(|l| l != identity) {
+                return None;
+            }
+            lifetime = Some(identity);
+            protected &= !block.image_writer_unproven;
+            at = next;
+        }
+        let (id, exposure) = lifetime?;
+        Some((id, exposure, protected))
+    }
+
+    fn direct_backing(&self, start: u64, end: u64) -> Option<DirectBacking> {
+        let len = end.checked_sub(start)?;
+        let first = self.find(start).filter(|v| v.kind == VmaKind::Direct)?;
+        let physical = first.phys.checked_add(start - first.start)?;
+        let mut at = start;
+        while at < end {
+            let v = self.find(at).filter(|v| v.kind == VmaKind::Direct)?;
+            if v.prot == 0 || v.phys.checked_add(at - v.start)? != physical.checked_add(at - start)? {
+                return None;
+            }
+            at = v.end();
+        }
+        let (lifetime, exposure, _) = self.direct_lifetime(physical, len)?;
+        Some(DirectBacking { physical, len, lifetime, exposure })
     }
 
     /// The type of the allocated direct memory at physical `phys` (None: not allocated).
@@ -4972,7 +5119,9 @@ impl MemState {
             return None;
         }
         crate::memtrail::engine(self, "dmem alloc", cand, cand + len, format_args!("type {mtype} align {align:#x}"), true);
-        self.dmem.insert(cand, DmemBlock { size: len, mtype });
+        static NEXT_LIFETIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let lifetime = NEXT_LIFETIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.dmem.insert(cand, DmemBlock { size: len, mtype, lifetime, ..Default::default() });
         if crate::sections::on() || (mixed() && crate::sections::ready()) {
             crate::sections::dmem_allocated(cand, len);
         }
@@ -4990,10 +5139,10 @@ impl MemState {
         for s in keys {
             let b = self.dmem.remove(&s).unwrap();
             if s < start {
-                self.dmem.insert(s, DmemBlock { size: start - s, mtype: b.mtype });
+                self.dmem.insert(s, DmemBlock { size: start - s, ..b });
             }
             if s + b.size > end {
-                self.dmem.insert(end, DmemBlock { size: s + b.size - end, mtype: b.mtype });
+                self.dmem.insert(end, DmemBlock { size: s + b.size - end, ..b });
             }
             if observe {
                 let base = start.max(s);
@@ -5148,8 +5297,8 @@ mod tests {
     #[test]
     fn dmem_set_type_splits_blocks_and_leaves_gaps() {
         let mut st = MemState::for_test();
-        st.dmem.insert(0, DmemBlock { size: 0x8000, mtype: 3 });
-        st.dmem.insert(0x10000, DmemBlock { size: 0x8000, mtype: 2 });
+        st.dmem.insert(0, DmemBlock { size: 0x8000, mtype: 3, ..Default::default() });
+        st.dmem.insert(0x10000, DmemBlock { size: 0x8000, mtype: 2, ..Default::default() });
         let blocks = |st: &MemState| st.dmem.iter().map(|(s, b)| (*s, b.size, b.mtype)).collect::<Vec<_>>();
         st.dmem_set_type(0x4000, 0x14000, 9);
         assert_eq!(blocks(&st), vec![(0, 0x4000, 3), (0x4000, 0x4000, 9), (0x10000, 0x4000, 9), (0x14000, 0x4000, 2)]);
@@ -5171,10 +5320,10 @@ mod tests {
     #[test]
     fn dmem_type_run_and_map_type() {
         let mut st = MemState::for_test();
-        st.dmem.insert(0, DmemBlock { size: 0x4000, mtype: 3 });
-        st.dmem.insert(0x4000, DmemBlock { size: 0x4000, mtype: 3 });
-        st.dmem.insert(0x8000, DmemBlock { size: 0x4000, mtype: 5 });
-        st.dmem.insert(0x10000, DmemBlock { size: 0x4000, mtype: 5 });
+        st.dmem.insert(0, DmemBlock { size: 0x4000, mtype: 3, ..Default::default() });
+        st.dmem.insert(0x4000, DmemBlock { size: 0x4000, mtype: 3, ..Default::default() });
+        st.dmem.insert(0x8000, DmemBlock { size: 0x4000, mtype: 5, ..Default::default() });
+        st.dmem.insert(0x10000, DmemBlock { size: 0x4000, mtype: 5, ..Default::default() });
         assert_eq!(st.dmem_type_run(0x5000), Some((3, 0, 0x8000)));
         assert_eq!(st.dmem_type_run(0), Some((3, 0, 0x8000)));
         assert_eq!(st.dmem_type_run(0x8000), Some((5, 0x8000, 0xC000)));

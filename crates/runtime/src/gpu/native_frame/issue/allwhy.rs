@@ -17,6 +17,8 @@ pub(crate) trait ReplayDiagnostics: 'static {
     type Frame;
     type Totals: Default;
     type ReaderPacket: Default;
+    type CpPacket: Default + Send + Sync;
+    type CpWrites: Default;
 
     fn start(totals: &Self::Totals, index: usize) -> Self::Frame;
     // Called only in a compile-time enabled arm.
@@ -25,6 +27,16 @@ pub(crate) trait ReplayDiagnostics: 'static {
     fn text(totals: &Self::Totals) -> Option<String>;
     // Only used in the enabled reader, including when returning from a nested buffer.
     fn packet(slot: &mut Self::ReaderPacket) -> &mut Option<(At, u32, bool)>;
+    fn cp_packet(slot: &Self::CpPacket) -> &parking_lot::Mutex<Option<(At, u32, bool)>>;
+    fn cp_writes(slot: &mut Self::CpWrites) -> &mut Vec<CpWrite>;
+
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CpWrite {
+    pub at: At,
+    pub opcode: u32,
+    pub span: GuestRange,
 }
 
 impl ReplayDiagnostics for NoDiag {
@@ -34,6 +46,8 @@ impl ReplayDiagnostics for NoDiag {
     type Frame = ();
     type Totals = ();
     type ReaderPacket = ();
+    type CpPacket = ();
+    type CpWrites = ();
 
     #[inline(always)]
     fn start(_: &(), _: usize) {}
@@ -47,6 +61,8 @@ impl ReplayDiagnostics for NoDiag {
     fn text(_: &()) -> Option<String> { None }
 
     fn packet(_: &mut ()) -> &mut Option<(At, u32, bool)> { unreachable!("diagnostics disabled") }
+    fn cp_packet(_: &()) -> &parking_lot::Mutex<Option<(At, u32, bool)>> { unreachable!("AllWhy disabled") }
+    fn cp_writes(_: &mut ()) -> &mut Vec<CpWrite> { unreachable!("AllWhy disabled") }
 }
 
 pub(in crate::gpu::native_frame) struct Collect;
@@ -58,6 +74,8 @@ impl ReplayDiagnostics for Collect {
     type Frame = Frame;
     type Totals = Totals;
     type ReaderPacket = Option<(At, u32, bool)>;
+    type CpPacket = parking_lot::Mutex<Option<(At, u32, bool)>>;
+    type CpWrites = Vec<CpWrite>;
 
     fn start(totals: &Totals, index: usize) -> Frame { totals.frame(index) }
 
@@ -70,6 +88,8 @@ impl ReplayDiagnostics for Collect {
     fn text(totals: &Totals) -> Option<String> { Some(totals.text()) }
 
     fn packet(slot: &mut Self::ReaderPacket) -> &mut Self::ReaderPacket { slot }
+    fn cp_packet(slot: &Self::CpPacket) -> &Self::CpPacket { slot }
+    fn cp_writes(slot: &mut Self::CpWrites) -> &mut Vec<CpWrite> { slot }
 }
 
 /// Strict issue replay uses the census with AllWhy disabled.
@@ -82,12 +102,16 @@ impl ReplayDiagnostics for StrictCensus {
     type Frame = ();
     type Totals = ();
     type ReaderPacket = ();
+    type CpPacket = ();
+    type CpWrites = ();
 
     fn start(_: &(), _: usize) {}
     fn collecting(_: &mut ()) -> &mut Frame { unreachable!("AllWhy disabled") }
     fn finish(_: (), _: &mut ()) -> Option<String> { None }
     fn text(_: &()) -> Option<String> { None }
     fn packet(_: &mut ()) -> &mut Option<(At, u32, bool)> { unreachable!("AllWhy disabled") }
+    fn cp_packet(_: &()) -> &parking_lot::Mutex<Option<(At, u32, bool)>> { unreachable!("AllWhy disabled") }
+    fn cp_writes(_: &mut ()) -> &mut Vec<CpWrite> { unreachable!("AllWhy disabled") }
 }
 
 pub(crate) trait Census: 'static {
@@ -356,7 +380,7 @@ impl Evidence {
     }
 
     pub(in crate::gpu::native_frame) fn actual_holes(&mut self, at: At, holes: &[Hole]) {
-        for hole in holes.iter().filter(|hole| hole.at == Some(at)) {
+        for hole in holes.iter().filter(|hole| hole.at.is_none() || hole.at == Some(at)) {
             if self.emitted_attachments.contains(hole) {
                 continue;
             }
@@ -364,6 +388,12 @@ impl Evidence {
             self.strict_entry(&hole.name).observed_cause = true;
             if let Some(detail) = hole.detail {
                 self.detail(&hole.name, format!("{detail:#x}"));
+            }
+            if let Some(span) = hole.span {
+                self.detail(&hole.name, format!("base={:#x} mips={}..={} layers={}+{}", span.base, span.lo, span.hi, span.first, span.count));
+            }
+            if let Some(area) = hole.area {
+                self.detail(&hole.name, format!("area={:#x}:{},{}+{}x{}", area.surface, area.x, area.y, area.w, area.h));
             }
         }
     }
@@ -408,6 +438,7 @@ pub(crate) struct Frame {
     index: BTreeMap<(u32, u64), usize>,
     writer_index: BTreeMap<u64, usize>,
     events: BTreeSet<String>,
+    owned_holes: BTreeSet<usize>,
 }
 
 impl Frame {
@@ -425,6 +456,7 @@ impl Frame {
             index: BTreeMap::new(),
             writer_index: BTreeMap::new(),
             events: BTreeSet::new(),
+            owned_holes: BTreeSet::new(),
         }
     }
 
@@ -479,6 +511,28 @@ impl Frame {
         }
     }
 
+    pub(super) fn cp_failure(
+        &mut self, at: At, opcode: u32, reason: &'static str, span: GuestRange,
+        check: &str, blocked: Option<&str>, actual: Option<usize>,
+    ) {
+        if let Some(index) = actual {
+            self.owned_holes.insert(index);
+        }
+        let row = self.row(at, opcode);
+        row.cp = true;
+        row.reader_only = true;
+        if actual.is_some() {
+            row.evidence.actual_failure(reason);
+            row.evidence.strict_entry(reason).observed_cause = true;
+        } else {
+            row.evidence.failure(reason);
+        }
+        row.evidence.detail(reason, format!("{check} {:#x}+{:#x}", span.base, span.len));
+        if let Some(blocked) = blocked {
+            row.evidence.unevaluated(blocked);
+        }
+    }
+
     pub(in crate::gpu::native_frame) fn finish(
         &mut self,
         at: At,
@@ -528,12 +582,21 @@ impl Frame {
         }
     }
 
+    /// The scheduler owns this exact suffix while the consumer has the frame lock.
+    pub(super) fn own_command_holes(&mut self, start: usize, holes: &[Hole]) {
+        self.owned_holes.extend(holes.iter().enumerate()
+            .filter_map(|(offset, hole)| hole.at.is_none().then_some(start + offset)));
+    }
+
     pub(in crate::gpu::native_frame) fn include_actual_holes(&mut self, holes: &[Hole]) {
         // Attachment records were owned by the consuming command when emitted.
         // In the legacy book an attachment's At can still describe its producer.
         let attachments: BTreeSet<_> = self.rows.iter_mut()
             .flat_map(|row| std::mem::take(&mut row.evidence.emitted_attachments)).collect();
-        for hole in holes {
+        for (position, hole) in holes.iter().enumerate() {
+            if self.owned_holes.contains(&position) {
+                continue;
+            }
             if attachments.contains(hole) {
                 continue;
             }

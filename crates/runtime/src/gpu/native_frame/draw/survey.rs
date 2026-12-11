@@ -9,7 +9,7 @@
 use super::*;
 use crate::gpu::native_frame::issue::seam::{Reason, Reasons};
 
-impl<C: allwhy::Census> DrawLane<C> {
+impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     /// Every reason the draw at `c` fails for on its own. `pair`: its stages when they prepared, else `prepare_err`: why not.
     /// `first`: the refusal the walk named.
     #[allow(clippy::too_many_arguments)]
@@ -447,7 +447,7 @@ impl<C: allwhy::Census> DrawLane<C> {
 
 // The run-all visitors use the command's original inputs and the stages actually prepared by the lane.
 // They do not use the legacy survey's mutable planning calls or its counter and log sinks.
-impl<C: allwhy::Census> DrawLane<C> {
+impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
     pub(super) fn observe_prefix(&self, at: &At, c: &CommandCtx<'_>, cx: &Ctx<'_>, evidence: &mut allwhy::Evidence) -> bool {
         let indexed = super::super::regs::regvalid::indexed_geometry(c.opcode);
         if !matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT

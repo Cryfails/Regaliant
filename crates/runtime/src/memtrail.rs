@@ -322,7 +322,7 @@ mod tests {
         let v = |start: u64, size: u64, name: &str, born: u64| Vma { start, size, kind: VmaKind::Direct, prot: 0xf3, phys: 0x8000, mtype: 0, name: name.to_string(), slots: 0, off: 0, born };
         st.vmas.insert(0x1_0000_0000, v(0x1_0000_0000, 0x10000, "batch", 7));
         st.vmas.insert(0x1_0001_0000, v(0x1_0001_0000, 0x10000, "dmem", 9));
-        st.dmem.insert(0x8000, DmemBlock { size: 0x20000, mtype: 3 });
+        st.dmem.insert(0x8000, DmemBlock::test_block(0x20000, 3));
         let t = overlaps_text(&st, 0x1_0000_8000, 0x1_0001_8000, false);
         assert!(t.contains("'batch'") && t.contains("since flip 7") && t.contains("'dmem'") && t.contains("since flip 9"), "{t}");
         assert!(!overlaps_text(&st, 0x2_0000_0000, 0x2_0000_1000, false).contains("'batch'"));

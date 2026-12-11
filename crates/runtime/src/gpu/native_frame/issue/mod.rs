@@ -22,6 +22,7 @@ mod sched_tests;
 pub mod seam;
 pub mod taint;
 
+use super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
 use super::compute::{At, ComputeId, ComputeStore, CsProgram, DispatchPacket, NoComputeStore, Verdict};
 use super::file_host::{Display, FileHost, HOLE_REGS_NOT_SAVED};
 use super::offscreen::{self, DisplayLayout};
@@ -155,9 +156,9 @@ pub fn hole_counts(holes: &[Hole]) -> BTreeMap<&str, usize> {
 
 /// The final copy: the display buffer's surface from the image store, read back and converted by the display format
 /// word; else, or when the transfer is not proven, the hole pattern (read back the same way) and the named hole.
-fn final_copy<D: ReplayDiagnostics>(w: &mut World<D>, d: Display) -> Result<(Vec<u8>, bool), String> {
+fn final_copy<D: ReplayDiagnostics, P: PicturePolicy>(w: &mut World<D, P>, d: Display) -> Result<(Vec<u8>, bool), String> {
     let all = Area { surface: d.address, x: 0, y: 0, w: d.width, h: d.height };
-    let named = |w: &mut World<D>, name: &str| {
+    let named = |w: &mut World<D, P>, name: &str| {
         let mut h = Hole::new(name, d.address);
         h.area = Some(all);
         seam::HoleSink::hole(&mut w.holes, h);
@@ -197,9 +198,9 @@ pub fn run(host: &Arc<FileHost>, frame: usize, consumers: Consumers) -> Result<I
 }
 
 /// What a session keeps from one frame to the next.
-struct Parts {
+struct Parts<P: PicturePolicy> {
     consumers: Consumers,
-    rec: VkRecorder,
+    rec: VkRecorder<P>,
     arena: GpuArena,
 }
 
@@ -208,9 +209,9 @@ struct Parts {
 /// proves bytes it wins (every listed block is sent again when its bytes changed or device work wrote it); what the
 /// save names as GPU contents it could not save is filled by what native's own earlier frame drew (images, see
 /// `images.rs` `first_touch`).
-pub struct Session<D: ReplayDiagnostics = NoDiag, const RUN_ALL: bool = false> {
+pub struct Session<D: ReplayDiagnostics = NoDiag, const RUN_ALL: bool = false, P: PicturePolicy = PicturesOff> {
     /// None only while a frame runs (a frame that failed ends the session).
-    parts: Option<Parts>,
+    parts: Option<Parts<P>>,
     frames: Vec<usize>,
     /// Frames issued so far.
     done: usize,
@@ -224,6 +225,7 @@ pub struct Session<D: ReplayDiagnostics = NoDiag, const RUN_ALL: bool = false> {
     dump: Option<super::dump::DumpPlan>,
     /// `--compare-gimg` (the replay's test side): the saved images compared after each frame's final submit.
     compare: Option<super::gimgcmp::ComparePlan>,
+    prt_pictures: P::Output,
     /// The shader objects of the saved frame, for the dispatch and the draw lanes alike (one for the whole replay; each
     /// frame starts it on its own blocks).
     registry: Arc<sched::SavedRegistry>,
@@ -233,18 +235,18 @@ impl Session {
     /// A session over `frames` (in the order they will be issued): the arena holds the union of their blocks, with the
     /// first frame's sent to the device.
     pub fn new(host: &Arc<FileHost>, frames: &[usize], consumers: Consumers, registry: Arc<sched::SavedRegistry>) -> Result<Self, String> {
-        Self::with_diagnostics(host, frames, consumers, registry)
+        Self::with_diagnostics(host, frames, consumers, registry, ())
     }
 }
 
-impl<D: ReplayDiagnostics, const RUN_ALL: bool> Session<D, RUN_ALL> {
-    pub(super) fn with_diagnostics(host: &Arc<FileHost>, frames: &[usize], mut consumers: Consumers, registry: Arc<sched::SavedRegistry>) -> Result<Self, String> {
+impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN_ALL, P> {
+    pub(super) fn with_diagnostics(host: &Arc<FileHost>, frames: &[usize], mut consumers: Consumers, registry: Arc<sched::SavedRegistry>, prt_pictures: P::Output) -> Result<Self, String> {
         if RUN_ALL {
             consumers.images.set_run_all(true);
         }
         let arena = GpuArena::build_run(host, frames)?;
-        let rec = VkRecorder::new(arena.buffers(), arena.written.clone())?;
-        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), allwhy: D::Totals::default(), dump: None, compare: None, registry })
+        let rec = VkRecorder::<P>::with_pictures(arena.buffers(), arena.written.clone())?;
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), allwhy: D::Totals::default(), dump: None, compare: None, prt_pictures, registry })
     }
 
     /// `--dump-image` (the replay's test side): see `dump.rs`. Set before the first frame.
@@ -310,16 +312,21 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool> Session<D, RUN_ALL> {
         // The save tool's numbering of the frame's submissions (the order of the START records), for its page versions.
         arena.set_submissions(arena::submission_map(&records));
         let plan = plan_queues(&records);
-        let mut world = World::<D>::with_diagnostics(arena, rec, consumers, D::start(&self.allwhy, frame));
+        let mut pictures = P::frame(&self.prt_pictures, &save, frame)?;
+        if P::ENABLED {
+            rec.reset_picture_descriptors();
+            rec.note_picture_setup(&mut pictures);
+        }
+        let mut world = World::<D, P>::with_diagnostics(arena, rec, consumers, D::start(&self.allwhy, frame), pictures);
         world.unrun.run_all = RUN_ALL;
         if self.compare.is_some() {
             world.unrun.notes = Some(std::collections::BTreeMap::new());
         }
         if seeds.is_none() {
-            world.holes.0.push(Hole::new(HOLE_REGS_NOT_SAVED, 0));
+            seam::HoleSink::hole(&mut world.holes, Hole::new(HOLE_REGS_NOT_SAVED, 0));
         }
         for (kind, addr, _) in &stats.problems {
-            world.holes.0.push(Hole::new(kind.as_str(), *addr));
+            seam::HoleSink::hole(&mut world.holes, Hole::new(kind.as_str(), *addr));
         }
         let sh = Shared::new(world, host.clone(), plan.len(), self.registry.clone());
         let seeds = seeds.as_deref().unwrap_or(&[]);
@@ -345,7 +352,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool> Session<D, RUN_ALL> {
         let gpu_time = sh.world().rec.take_gpu_time(frame);
         let (holes, also, draws, dispatches, submits, barriers, carry, unrun, fills, tainted_at, refused_at, mut noted) = {
             let w = sh.world();
-            (w.holes.0.clone(), w.holes.1.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes(), w.tainted_at.clone(), w.refused_at.clone(), w.images.census_names())
+            (w.holes.holes().to_vec(), w.holes.reasons().to_vec(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes(), w.tainted_at.clone(), w.refused_at.clone(), w.images.census_names())
         };
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         // The frame's work is complete on the card (the final submit waited on its fence): the replay's image dump.
@@ -360,11 +367,12 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool> Session<D, RUN_ALL> {
         if let Some(plan) = &self.compare {
             let mut w = sh.world();
             let w = &mut *w;
-            let (path, summary) = super::gimgcmp::run(plan, frame, host.save(), &*w.images, &mut w.rec, &w.unrun, &w.holes.0).map_err(|e| format!("frame {frame}: gimg compare: {e}"))?;
+            let (path, summary) = super::gimgcmp::run(plan, frame, host.save(), &*w.images, &mut w.rec, &w.unrun, w.holes.holes()).map_err(|e| format!("frame {frame}: gimg compare: {e}"))?;
             println!("frame {frame}: gimg compare: {summary}; wrote {}", path.display());
         }
         // The consumers, the recorder and the arena go on to the next frame.
-        let (mut consumers, mut rec, arena, collected) = Shared::into_world(sh)?.into_parts();
+        let (mut consumers, mut rec, arena, collected, pictures) = Shared::into_world(sh)?.into_parts();
+        P::finish(pictures, frame)?;
         let mut rows = allwhy::CensusRows::default();
         if <D::Census as Census>::ENABLED {
             let draw_tables = consumers.draw.take_table_census();

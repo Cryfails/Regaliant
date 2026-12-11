@@ -1423,6 +1423,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 let row = if rule.id() == STAGE_ITEM.id() { survey_seal::STAGE_ITEMS } else { survey_seal::RESOURCE_DESCENDANTS };
                 visit.survey_estimate(row, rule, part, None, reason, matches!(branch, DrawBranch::Accepted(_)));
             }
+            // A stage input written by an executed command of the frame: the same decision under the ordered log's answer.
+            if let Some(mut evaluation) = wifdraw::stage_t::ordered_resource(visit, survey_seal::RESOURCE_DESCENDANTS, RESOURCE_DESCENDANTS, stage, &io.reads) {
+                let _ = io.admit_stage_items(&mut evaluation);
+            }
         }
         let decoded = decoded.value;
         let items = match decoded {

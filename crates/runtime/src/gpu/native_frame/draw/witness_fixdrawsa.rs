@@ -773,12 +773,53 @@ fn items(visit: &mut DrawVisit<'_>) {
                 ),
             ),
         ] {
-            let mut evaluation = fixture(visit, STAGE_ITEMS, scenario, "stage_layout", input);
-            let actual = io.admit_stage_items(&mut evaluation);
-            assert_eq!(actual, io.items());
-            assert_eq!(actual.is_ok(), accepted);
+            // The same production decision routes the resource descendants below it.
+            for row in [STAGE_ITEMS, RESOURCE_DESCENDANTS] {
+                let mut evaluation = fixture(visit, row, scenario, "stage_layout", input.clone());
+                let actual = io.admit_stage_items(&mut evaluation);
+                assert_eq!(actual, io.items());
+                assert_eq!(actual.is_ok(), accepted);
+            }
         }
     }
+}
+
+/// The stage's descriptor bytes were written by an executed command of the
+/// frame: the decision is made under the ordered writer log's answer.
+fn ordered_items(visit: &mut DrawVisit<'_>) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
+    let mut io = stage();
+    let reads = [(crate::mem::GUEST_BASE, 32), (crate::mem::GUEST_BASE + 32, 16)];
+    let mut expected = Vec::new();
+    indirect::with_fixture_view(|view, _| {
+        for stage_name in ["vertex", "pixel"] {
+            expected.push(stage_t::expected_input(view, visit.at, RESOURCE_DESCENDANTS, stage_name, &reads));
+            for (address_mode, batched, compare) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+                io.address_mode = address_mode;
+                io.batched = batched;
+                io.bindings = if compare {
+                    vec![tr::Binding { binding: 1, kind: BindingKind::CompareSampler(0) }]
+                } else {
+                    vec![tr::Binding { binding: 0, kind: BindingKind::SgprData }]
+                };
+                let mut evaluation = stage_t::ordered_resource_from(
+                    visit, view, RESOURCE_DESCENDANTS, DrawRule::new("draw.stage.resource_descendants", "-", "fixture"),
+                    stage_name, &reads,
+                ).expect("an executed writer of the stage's descriptor bytes");
+                let actual = io.admit_stage_items(&mut evaluation);
+                assert_eq!(actual.is_ok(), !(address_mode || batched || compare));
+            }
+            io.address_mode = false;
+            io.batched = false;
+            io.bindings = vec![tr::Binding { binding: 1, kind: BindingKind::Debug }];
+            let mut evaluation = stage_t::ordered_resource_from(
+                visit, view, RESOURCE_DESCENDANTS, DrawRule::new("draw.stage.resource_descendants", "-", "fixture"),
+                stage_name, &reads,
+            ).expect("an executed writer of the stage's descriptor bytes");
+            assert!(io.admit_stage_items(&mut evaluation).is_err());
+        }
+    });
+    crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::push_unit_expected(expected);
 }
 
 fn samplers(visit: &mut DrawVisit<'_>) {
@@ -932,6 +973,7 @@ pub(crate) fn fixdrawsa_batch() -> WitnessBatch {
     programs(&mut visit);
     descriptors(&mut visit);
     items(&mut visit);
+    ordered_items(&mut visit);
     samplers(&mut visit);
     scope.take_sealed()
 }

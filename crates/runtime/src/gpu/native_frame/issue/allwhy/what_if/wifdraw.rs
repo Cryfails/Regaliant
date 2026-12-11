@@ -2,6 +2,7 @@
 //! These visits carry scoped evidence and never grant a native proof.
 
 pub(in crate::gpu::native_frame) mod indirect;
+pub(in crate::gpu::native_frame) mod stage_t;
 
 use super::{At, Blocker, Check, GuestRange, Outcome, Rule, Scope, Unrun};
 use crate::gpu::native_frame::issue::seam::{BookRef, UnrunBook};

@@ -38,8 +38,8 @@ fn field_row(field: DrawArgField) -> (RowKey<'static>, &'static str) {
     (RowKey { family: "wifdraw", owner, check, part: "record ordinal or symbolic remainder", prerequisite }, refusal)
 }
 
-struct WriterStop {
-    name: &'static str,
+pub(super) struct WriterStop {
+    pub(super) name: &'static str,
     candidates: Vec<Blocker>,
 }
 
@@ -48,7 +48,7 @@ impl WriterStop {
         Self { name: "writer_unrecorded", candidates: Vec::new() }
     }
 
-    fn report(self, visit: &mut Visit<'_>, rule: DrawRule, base: u64) {
+    pub(super) fn report(self, visit: &mut Visit<'_>, rule: DrawRule, base: u64) {
         visit.named(rule, 0, Outcome::Unresolved(self.name), Some(base), self.name);
         if let Some(check) = visit.scope.checks.get_mut(&visit.at).and_then(|checks| checks.last_mut()) {
             check.blockers = self.candidates;
@@ -58,7 +58,7 @@ impl WriterStop {
 
 /// Holds exact byte intervals at the resolver's read prefix, including split
 /// writes. The physical scatter writer cannot vouch for inherited image bytes.
-fn read_operands(
+pub(super) fn read_operands(
     view: &WriterView, run: Run, bytes: impl IntoIterator<Item = Range<u64>>,
 ) -> Result<Provenance, WriterStop> {
     let prefix = view.prefix().ok_or_else(WriterStop::unrecorded)?;
@@ -268,6 +268,47 @@ impl Snapshot {
                 Some(u64::from(words[word])), if witness.passed() { "-" } else { refusal });
         }
     }
+}
+
+/// A real recorder holding one definite CP write by command 1 over 64 bytes of
+/// guest memory at the base address, read by a command after it. The closure
+/// receives the held view and the reader position; the device buffer is freed after.
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn with_fixture_view<R>(f: impl FnOnce(&WriterView, At) -> R) -> R {
+    use super::super::super::writer_log::{Predication, Strength, WriterFence, WriterFences, WriterOwner};
+    use super::super::super::{CollectWithWhatIf, ReplayDiagnostics};
+    use crate::gpu::native_frame::{compute::GuestRange, bindless, issue::{arena::Written, barrier::VkRecorder, seam::Unrun}};
+    use crate::gpu::native_frame::prtpics::policy::Off as PicturesOff;
+    use ash::vk;
+    use std::sync::Arc;
+
+    const BASE: u64 = crate::mem::GUEST_BASE;
+    const READER: At = At { queue: 0, submit: 0, seq: 3, packet: 0x40 };
+    let _stream = bindless::one_stream();
+    crate::gpu::vk::init().expect("device for the executed-write fixture");
+    let device = crate::gpu::vk::ctx();
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+    let (buffer, memory) = device.device_buffer(64, usage).unwrap();
+    let mut rec = VkRecorder::<PicturesOff, WriterFences>::with_writer_fences(Vec::new(), Arc::new(Written::default())).unwrap();
+    let mut frame = CollectWithWhatIf::start(&Default::default(), 0);
+    rec.writer_fence.attach(CollectWithWhatIf::collecting(&mut frame));
+    let unrun = Unrun::default();
+    let owner = Some(WriterOwner { at: At { seq: 1, ..READER }, opcode: crate::hle::libs::agc_cmd::op::WRITE_DATA });
+    rec.writer_fence.command(owner, Predication::Unconditional, &unrun);
+    rec.cp_write(BufRef { buffer, offset: 0, len: 64 }, &[0x1234_5678; 16]).unwrap();
+    rec.writer_fence.recorded(Some(&unrun)).unwrap()
+        .buffer(GuestRange { base: BASE, len: 64 }, Strength::Definite, None);
+    rec.writer_fence.command(None, Predication::Unconditional, &unrun);
+    let view = rec.writer_fence.read_view(&unrun).unwrap();
+    // A producer is known only once its fence has completed.
+    rec.submit_wait().unwrap();
+    let result = f(&view, READER);
+    drop(rec);
+    unsafe {
+        device.device.destroy_buffer(buffer, None);
+        device.device.free_memory(memory, None);
+    }
+    result
 }
 
 #[cfg(test)]

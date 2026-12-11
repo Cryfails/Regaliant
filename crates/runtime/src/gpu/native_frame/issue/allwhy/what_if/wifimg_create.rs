@@ -287,11 +287,30 @@ pub(crate) const PLACEMENT_RULES: &[Rule] = &[
 pub(crate) fn outcomes<D: crate::gpu::native_frame::images::ImageDiagnostics>(
     diagnostics: &D, rule: Rule,
 ) -> Vec<Outcome> {
-    let mut outcomes = Vec::new();
+    observations(diagnostics, rule).into_iter().map(|(outcome, _, _)| outcome).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn observations<D: crate::gpu::native_frame::images::ImageDiagnostics>(
+    diagnostics: &D, rule: Rule,
+) -> Vec<(Outcome, Option<u64>, Option<&'static str>)> {
+    let mut observations = Vec::new();
     diagnostics.what_if(|visits| {
-        outcomes.extend(visits.items.iter().filter(|visit| visit.rule == rule).map(|visit| visit.outcome));
+        observations.extend(visits.items.iter().filter(|visit| visit.rule == rule)
+            .map(|visit| (visit.outcome, visit.value, visit.reason)));
     });
-    outcomes
+    observations
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_attempt<D: crate::gpu::native_frame::images::ImageDiagnostics>(
+    diagnostics: &D, rule: Rule, passed: bool, operand: Option<u64>, reason: Option<&'static str>,
+) {
+    let observed = observations(diagnostics, rule);
+    assert!(observed.iter().any(|&(outcome, value, named)|
+        matches!(outcome, Outcome::Assumed { pass, .. } if pass == passed) && value == operand && named == reason),
+        "{} expected pass={passed}, operand={operand:?}, reason={reason:?}: {observed:?}", rule.id);
 }
 
 #[cfg(test)]
@@ -373,24 +392,6 @@ fn wifimg_create_catalogue_witness_audit() {
     }
     crate::gpu::native_frame::images::wifimg_create_witnesses(&mut witnesses);
     crate::gpu::native_frame::images::depth_restore::wifimg_depth_witnesses(&mut witnesses);
-    // The guarded caller gives these APIs valid nonempty sizes. A false driver
-    // return needs a real buffer allocation failure; manufacturing an invalid
-    // create info or exhausting the shared device would not prove that path.
-    for rule in [STAGE_ALLOCATION, MSAA_HOST_STAGING, MSAA_STAGE] {
-        witnesses.residuals.entry(rule).or_insert("vkCreateBuffer_or_host_visible_allocation_failure_on_valid_request");
-    }
-    witnesses.residuals.entry(DEVICE_BUFFER_ALLOCATION)
-        .or_insert("vkCreateBuffer_or_device_addressed_memory_allocation_failure_on_valid_request");
-    for rule in [DEDICATED_ALLOCATION, ALLOCATE_BLOCK] {
-        witnesses.residuals.entry(rule).or_insert("vkAllocateMemory_failure_on_valid_image_placement_request");
-    }
-    witnesses.residuals.entry(TRY_MINIMUM_BLOCK)
-        .or_insert("real_block_vkAllocateMemory_failure_followed_by_valid_minimum_retry");
-    // gpudetile::record fails only if the required device pipeline is unavailable.
-    // An empty job list always passes and a missing recorder is rejected earlier.
-    witnesses.residuals.entry(DETILE_RECORD)
-        .or_insert("nonempty_valid_detile_batch_on_device_without_usable_detile_pipeline");
-
     let mut missing = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for row in super::CATALOGUE.lines().skip(1) {
@@ -427,9 +428,9 @@ fn wifimg_create_catalogue_witness_audit() {
             covered &= at == required;
         }
         if covered && witnesses.sides(rule, mode, expected, None) == [true, true] {
-            println!("WIFIMG4A_ROW\t{id}\thandled\t{id}");
+            println!("WIFIMG5A_ROW\t{id}\thandled\t{id}");
         } else if let Some(reason) = witnesses.residuals.get(&rule) {
-            println!("WIFIMG4A_ROW\t{id}\trefused\t{reason}");
+            println!("WIFIMG5A_ROW\t{id}\trefused\t{reason}");
         } else {
             missing.push(format!("{id}: missing {mode} native predicate pass/fail or part witness"));
         }

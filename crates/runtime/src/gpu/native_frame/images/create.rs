@@ -1,6 +1,7 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::super::issue::allwhy::what_if::{Outcome, wifimg as w};
 use w::wifimg_create as wi;
+use createinfo::{ExtentCheck, FORMAT_NOT_OFFERED};
 
 // The constructor is local to the producer. Ordinary diagnostic visits carry no proof.
 pub(crate) struct CreateProof(());
@@ -135,22 +136,33 @@ fn format_extent_fits(req: &Request, info: vk::ImageFormatProperties) -> bool {
 
 fn observe_extent_offer(v: &mut w::Visits, req: &Request, cube: bool, general: Option<bool>,
     offer: Option<Option<vk::ImageFormatProperties>>,
-) -> Option<bool> {
-    let format = offer.flatten().map(|info| format_extent_fits(req, info));
-    let fits = match (general, format) {
-        (Some(false), _) | (_, Some(false)) => Some(false),
-        (Some(true), Some(true)) => Some(true),
-        _ => None,
+) -> ExtentCheck {
+    // vkGetPhysicalDeviceImageFormatProperties (also the *2 form): when the
+    // combination "is not supported for images", it returns VK_ERROR_FORMAT_NOT_SUPPORTED.
+    // Other failures do not establish a format offer.
+    let extent = match (general, offer) {
+        (Some(false), _) => ExtentCheck::OverLimit,
+        (_, Some(None)) if !cube => ExtentCheck::FormatUnsupported,
+        (_, Some(Some(info))) if !format_extent_fits(req, info) => ExtentCheck::OverLimit,
+        (Some(true), Some(Some(_))) => ExtentCheck::Fits,
+        _ => ExtentCheck::Missing,
     };
-    let outcome = cube_extent_outcome(
-        (!cube).then_some(fits).flatten(), cube.then_some(fits).flatten(), Some(cube),
-    );
-    if fits.is_some() {
-        wi::native(v, CreateProof(()), wi::CUBE_EXTENT_SELECTOR, 0, outcome, Some(u64::from(cube)), None);
-    } else {
-        v.check(wi::CUBE_EXTENT_SELECTOR, 0, outcome, Some(u64::from(cube)), None);
-    }
-    fits
+    let operand = Some(u64::from(cube));
+    let (fits, reason) = match extent {
+        ExtentCheck::Fits => (true, None),
+        ExtentCheck::OverLimit => (false, None),
+        ExtentCheck::FormatUnsupported => (false, Some(FORMAT_NOT_OFFERED)),
+        ExtentCheck::Missing => {
+            v.check(wi::CUBE_EXTENT_SELECTOR, 0, Outcome::Unresolved("effective_create_flags_or_reported_image_limits"), operand, None);
+            return extent;
+        }
+    };
+    let outcome = Outcome::ImageValues {
+        set: wi::Set::Encodings { domain: "proved_effective_cube_flag", count: 1, passing: u64::from(fits) },
+        actual: Some(fits),
+    };
+    wi::native(v, CreateProof(()), wi::CUBE_EXTENT_SELECTOR, 0, outcome, operand, reason);
+    extent
 }
 
 fn d32_stand_in(v: &mut w::Visits, unrestricted: bool, base: u64, bits: Option<u32>) {
@@ -1435,7 +1447,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             cube_limits = limits;
         }
         createinfo::observe_request_with(req, features, |_| cube_limits, |cube| {
-            let mut fits = extent_fits(cube);
+            let general = extent_fits(cube);
+            let mut extent = general.into();
             diag.what_if(|v| {
                 let flags = if cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { msaa_flags };
                 let plain = ImageOfferQuery { format: req.format, kind: req.kind(), usage, flags, twin: None };
@@ -1452,24 +1465,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 } else {
                     get_plain(v)
                 };
-                fits = observe_extent_offer(v, req, cube, fits, offer);
+                extent = observe_extent_offer(v, req, cube, general, offer);
             });
-            fits
+            extent
         }, ms, evidence, visit);
-    }
-}
-
-fn cube_extent_outcome(plain: Option<bool>, cube: Option<bool>, effective: Option<bool>) -> Outcome {
-    match (effective, plain, cube) {
-        (Some(false), Some(fits), _) | (Some(true), _, Some(fits)) => Outcome::ImageValues {
-            set: wi::Set::Encodings { domain: "proved_effective_cube_flag", count: 1, passing: u64::from(fits) },
-            actual: Some(fits),
-        },
-        (None, Some(plain), Some(cube)) => Outcome::ImageValues {
-            set: wi::Set::Encodings { domain: "plain,cube", count: 2, passing: u64::from(plain) | (u64::from(cube) << 1) },
-            actual: None,
-        },
-        _ => Outcome::Unresolved("effective_create_flags_or_reported_image_limits"),
     }
 }
 

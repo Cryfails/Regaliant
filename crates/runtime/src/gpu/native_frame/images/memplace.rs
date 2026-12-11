@@ -684,7 +684,18 @@ impl Device for CtxDevice<'_> {
             ai = ai.push_next(&mut di);
         }
         let t0 = std::time::Instant::now();
-        let r = unsafe { c.device.allocate_memory(&ai, None).map_err(vk_lost("vkAllocateMemory")) }.map_err(|e| {
+        let allocate = || unsafe { c.device.allocate_memory(&ai, None).map_err(vk_lost("vkAllocateMemory")) };
+        #[cfg(test)]
+        let injected = {
+            use crate::gpu::vk::test_failure::{self, Call};
+            test_failure::take(Call::ImageMemory { bytes: ai.allocation_size, dedicated: dedicated.is_some() })
+        };
+        #[cfg(test)]
+        let allocate = || injected.map_or_else(allocate, Err);
+        let r = allocate().map_err(|e| {
+            // A unit-test response must not open the process-wide VRAM refusal window.
+            #[cfg(test)]
+            if injected.is_some() { return format!("vkAllocateMemory({size}): {e}") }
             c.note_alloc_fail(ty, size);
             format!("vkAllocateMemory({size}): {e}")
         });
@@ -782,22 +793,70 @@ pub(super) fn wifimg_memory_witnesses(witness: &mut wi::Witnesses) {
     }
     witness.producer(&diag);
     if let Some(c) = crate::gpu::vk::try_ctx() {
+        wifimg_allocation_witnesses(witness, c);
+    }
+}
+
+#[cfg(test)]
+fn wifimg_allocation_witnesses(witness: &mut wi::Witnesses, c: &crate::gpu::vk::Ctx) {
+    use crate::gpu::vk::test_failure::{Call, with_failures};
+
+    for (dedicated, fail_first, fail_retry) in [
+        (true, true, false), (true, false, false),
+        (false, true, true), (false, true, false), (false, false, false),
+    ] {
         let info = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D)
             .format(vk::Format::R8G8B8A8_UNORM).extent(vk::Extent3D { width: 1, height: 1, depth: 1 })
             .mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::SAMPLED);
         let image = unsafe { c.device.create_image(&info, None) }.expect("allocation witness image");
-        let memory = unsafe { c.device.get_image_memory_requirements(image) };
+        let mut requirements = vk::MemoryDedicatedRequirements::default();
+        let mut memory = vk::MemoryRequirements2::default().push_next(&mut requirements);
+        unsafe { c.device.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image), &mut memory) };
+        let memory = memory.memory_requirements;
+        assert!(dedicated || requirements.requires_dedicated_allocation == vk::FALSE);
         let ty = c.memory_type(memory.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap();
         let mut placer = Placer::default();
         let mut device = CtxDevice(c);
-        let chosen = Req { size: memory.size, alignment: memory.alignment, requires_dedicated: true, prefers_dedicated: false };
         // Vulkan permits requesting an image's dedicated memory even if the
         // driver did not mandate it. Use its real requirements and type bits.
-        let dedicated = placer.place_with(&mut device, image, ty, chosen, &diag);
+        let request = Req { size: memory.size, alignment: memory.alignment, requires_dedicated: dedicated,
+            prefers_dedicated: requirements.prefers_dedicated_allocation != vk::FALSE };
+        let block = Policy::new(device.max_allocations(), device.heap_size(ty)).block;
+        let first = if dedicated { memory.size } else { block };
+        assert!(dedicated || memory.size < block);
+        let mut failures = Vec::new();
+        if fail_first { failures.push(Call::ImageMemory { bytes: first, dedicated }); }
+        if fail_retry { failures.push(Call::ImageMemory { bytes: memory.size, dedicated: false }); }
+        let diag = WithImageWhatIf::<NoDiag>::default();
+        let placed = with_failures(&failures, || placer.place_with(&mut device, image, ty, request, &diag));
+        let rule = if dedicated { wi::DEDICATED_ALLOCATION } else { wi::ALLOCATE_BLOCK };
+        wi::assert_attempt(&diag, rule, !fail_first, Some(first), fail_first.then_some(name::IMAGE_CREATE));
+        if !dedicated && fail_first {
+            wi::assert_attempt(&diag, wi::TRY_MINIMUM_BLOCK, !fail_retry, Some(memory.size), fail_retry.then_some(name::IMAGE_CREATE));
+        }
+        match &placed {
+            Ok(placed) => {
+                assert_eq!(placed.offset, 0);
+                assert_eq!(placer.allocations(), 1);
+                if !dedicated {
+                    let expected = if fail_first { memory.size } else { block };
+                    assert_eq!(placer.blocks[&ty][0].size, expected);
+                }
+                unsafe { c.device.bind_image_memory(image, placed.memory, placed.offset) }.expect("valid witness image binding");
+            }
+            Err(Refusal::DeviceFull(why)) => {
+                assert!((dedicated && fail_first) || fail_retry, "{why}");
+                assert!(why.ends_with(&vk::Result::ERROR_OUT_OF_HOST_MEMORY.to_string()), "{why}");
+                assert_eq!(placer.allocations(), 0);
+                assert!(placer.placed(image).is_none());
+            }
+            Err(other) => panic!("unexpected placement refusal: {other}"),
+        }
         unsafe { c.device.destroy_image(image, None) };
-        if dedicated.is_ok() { assert!(placer.release(&mut device, image)); }
-        assert!(dedicated.is_ok(), "{dedicated:?}");
+        assert_eq!(placer.release(&mut device, image), placed.is_ok());
+        placer.free_idle(&mut device);
+        assert!(placer.is_empty());
         witness.producer(&diag);
     }
 }

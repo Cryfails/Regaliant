@@ -1,6 +1,7 @@
 use super::*;
 use crate::gpu::native_frame::images::{tests::depthslice7 as fixture, wifimg_fixture::{DeviceBytes, recorder}};
 use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder, OneRun};
+use crate::gpu::vk::test_failure::{Call, with_failures};
 
 fn native_predicates(witness: &mut wi::Witnesses) {
     let base = 0x10000;
@@ -138,7 +139,7 @@ impl Recorder for RecorderInput {
 }
 
 const DEVICE_ROWS: &[w::Rule] = &[
-    wi::DEPTH_PATTERN, wi::HELD_SAMPLE_PIPELINE, wi::HELD_IMAGE, wi::DETILE_RECORD,
+    wi::DEPTH_PATTERN, wi::HELD_SAMPLE_PIPELINE, wi::HELD_IMAGE,
     wi::RECORD_HELD_SAMPLES, wi::RECORD_DEVICE_DRAWS, wi::GRAPHICS_QUEUE, wi::NO_JOBS, wi::CMD_STATE,
 ];
 
@@ -184,7 +185,15 @@ fn native_device(witness: &mut wi::Witnesses) {
         let mut io = Io { arena: &host, rec: &mut rec, holes: &mut holes };
         assert_eq!(images.restore_samples_to_held(&mut io, base, &[], &[]), Ok(()));
         assert_eq!(images.restore_samples_to_held(&mut io, base + 0x100, &bytes, &[job]), Err(name::IMAGE_MSAA_DEPTH));
+        let staged = images.transfers.staging.len();
+        let result = with_failures(&[Call::HostBuffer(vk::BufferUsageFlags::STORAGE_BUFFER)], || {
+            images.restore_samples_to_held(&mut io, base, &bytes, &[job])
+        });
+        assert_eq!(result, Err(name::IMAGE_UPLOAD));
+        assert_eq!(images.transfers.staging.len(), staged);
+        wi::assert_attempt(&images.contents.ledger.diagnostics, wi::MSAA_STAGE, false, Some(bytes.len() as u64), Some(name::IMAGE_UPLOAD));
         images.restore_samples_to_held(&mut io, base, &bytes, &[job]).unwrap();
+        wi::assert_attempt(&images.contents.ledger.diagnostics, wi::MSAA_STAGE, true, Some(bytes.len() as u64), None);
     }
     let entry = &images.active.surfaces[&base];
     let wrong = msaa::depth_pattern(if samples == 2 { 4 } else { 2 }, &msaa::Locations::Standard).unwrap();
@@ -218,21 +227,48 @@ fn native_device(witness: &mut wi::Witnesses) {
     witness.producer(&images.contents.ledger.diagnostics);
 
     if gpudetile::available() && c.queue_family_properties[c.queue_family as usize].queue_flags.contains(vk::QueueFlags::COMPUTE) {
-        let mut rec = recorder();
-        let arena = DeviceBytes::filled(&mut rec, layout.stencil.unwrap().range(), 0x31313131);
-        let mut images = NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
-        images.depth_bindings.depth_pattern = Some((pattern, false));
-        let t = depth_target_spec(&regs).unwrap();
-        images.create(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, fixture::plan(t, layout)).unwrap();
-        rec.settle().unwrap();
-        for rule in [wi::DETILE_RECORD, wi::RECORD_DEVICE_DRAWS] {
-            let observed = wi::outcomes(&images.contents.ledger.diagnostics, rule);
-            assert!(observed.iter().any(|o| matches!(o, Outcome::Assumed { pass: true, .. })), "{rule:?}: {observed:?}");
-        }
-        assert!(!images.active.surfaces[&base].stencil_hole, "{:?}", images.active.surfaces[&base].pending);
-        witness.producer(&images.contents.ledger.diagnostics);
+        device_restore_attempts(witness, &regs, layout, pattern);
     } else {
         witness.residual(wi::RECORD_DEVICE_DRAWS, "vulkan_compute_queue_or_addressed_detile_pipeline_unavailable");
+    }
+}
+
+fn device_restore_attempts(witness: &mut wi::Witnesses, regs: &Regs, layout: depth_layout::DepthLayout, pattern: Held) {
+    for (failure, expected) in [
+        (Some(Call::AddressedBuffer(vk::BufferUsageFlags::STORAGE_BUFFER)), Some(name::IMAGE_UPLOAD)),
+        (Some(Call::DetilePipeline), Some(name::IMAGE_GPU_DETILE_UNAVAILABLE)),
+        (None, None),
+    ] {
+        let mut rec = recorder();
+        let arena = DeviceBytes::filled(&mut rec, layout.stencil.unwrap().range(), 0x31313131);
+        let mut holes = HoleList::default();
+        let mut images = NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
+        images.depth_bindings.depth_pattern = Some((pattern, false));
+        let t = depth_target_spec(regs).unwrap();
+        let base = t.base;
+        with_failures(failure.as_slice(), || {
+            images.create(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, fixture::plan(t, layout))
+        }).unwrap();
+        rec.settle().unwrap();
+        let entry = &images.active.surfaces[&base];
+        assert_eq!(entry.stencil_hole, expected.is_some(), "{:?}", entry.pending);
+        if let Some(reason) = expected {
+            assert!(entry.pending.iter().any(|why| why == reason), "{:?}", entry.pending);
+        }
+
+        let diag = &images.contents.ledger.diagnostics;
+        let allocation_error = expected.filter(|&why| why == name::IMAGE_UPLOAD);
+        let allocation = wi::observations(diag, wi::DEVICE_BUFFER_ALLOCATION);
+        assert!(matches!(allocation.as_slice(), [(Outcome::Assumed { pass, .. }, Some(bytes), reason)]
+            if *pass == allocation_error.is_none() && *bytes > 0 && *reason == allocation_error), "{allocation:?}");
+        if allocation_error.is_none() {
+            let detile = wi::observations(diag, wi::DETILE_RECORD);
+            assert!(matches!(detile.as_slice(), [(Outcome::Assumed { pass, .. }, Some(jobs), reason)]
+                if *pass == expected.is_none() && *jobs > 0 && *reason == expected), "{detile:?}");
+        }
+        let draws = wi::outcomes(diag, wi::RECORD_DEVICE_DRAWS);
+        assert_eq!(draws.iter().any(|o| matches!(o, Outcome::Assumed { pass: true, .. })), expected.is_none(), "{draws:?}");
+        witness.producer(diag);
     }
 }
 

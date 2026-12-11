@@ -163,9 +163,29 @@ pub(in crate::gpu::native_frame::images) fn observe_request(req: &Request, featu
     observe_request_with(req, features, cube_limits, extent_fits, msaa, evidence, |_, _, _| {});
 }
 
-pub(in crate::gpu::native_frame::images) fn observe_request_with(
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_frame::images) enum ExtentCheck {
+    Fits,
+    OverLimit,
+    FormatUnsupported,
+    Missing,
+}
+
+impl From<Option<bool>> for ExtentCheck {
+    fn from(fits: Option<bool>) -> Self {
+        match fits {
+            Some(true) => Self::Fits,
+            Some(false) => Self::OverLimit,
+            None => Self::Missing,
+        }
+    }
+}
+
+pub(super) const FORMAT_NOT_OFFERED: &str = "image_format_not_supported_by_device_report";
+
+pub(in crate::gpu::native_frame::images) fn observe_request_with<E: Into<ExtentCheck>>(
     req: &Request, features: vk::FormatFeatureFlags, cube_limits: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>,
-    extent_fits: impl FnOnce(bool) -> Option<bool>, msaa: Option<Result<msaaimg::Shape, &'static str>>, evidence: &mut Evidence,
+    extent_fits: impl FnOnce(bool) -> E, msaa: Option<Result<msaaimg::Shape, &'static str>>, evidence: &mut Evidence,
     mut visit: impl FnMut(w::Rule, Outcome, Option<&'static str>),
 ) {
     let usage = match msaa {
@@ -203,7 +223,7 @@ pub(in crate::gpu::native_frame::images) fn observe_request_with(
     }
 }
 
-pub(in crate::gpu::native_frame::images) fn observe_usage_and_extent(usage: Option<vk::ImageUsageFlags>, features: vk::FormatFeatureFlags, extent_fits: Option<bool>, evidence: &mut Evidence,
+pub(in crate::gpu::native_frame::images) fn observe_usage_and_extent(usage: Option<vk::ImageUsageFlags>, features: vk::FormatFeatureFlags, extent_fits: impl Into<ExtentCheck>, evidence: &mut Evidence,
     mut visit: impl FnMut(w::Rule, Outcome, Option<&'static str>),
 ) {
     let refusal = usage.and_then(|usage| crate::gpu::offer::Offer::image_usage_refusal(usage, features));
@@ -214,14 +234,23 @@ pub(in crate::gpu::native_frame::images) fn observe_usage_and_extent(usage: Opti
     observe_extent(extent_fits, evidence, visit);
 }
 
-pub(in crate::gpu::native_frame::images) fn observe_extent(extent_fits: Option<bool>, evidence: &mut Evidence,
+pub(in crate::gpu::native_frame::images) fn observe_extent(extent_fits: impl Into<ExtentCheck>, evidence: &mut Evidence,
     mut visit: impl FnMut(w::Rule, Outcome, Option<&'static str>),
 ) {
-    visit(w::CREATE_EXTENT, extent_fits.map_or(Outcome::Unresolved("device_extent_or_cube_limits"), Outcome::Exact), None);
-    match extent_fits {
-        Some(false) => evidence.failure(name::IMAGE_OVER_LIMIT),
-        None => evidence.unevaluated("image_create:device_extent_limits"),
-        Some(true) => {}
+    match extent_fits.into() {
+        ExtentCheck::Fits => visit(w::CREATE_EXTENT, Outcome::Exact(true), None),
+        ExtentCheck::OverLimit => {
+            visit(w::CREATE_EXTENT, Outcome::Exact(false), None);
+            evidence.failure(name::IMAGE_OVER_LIMIT);
+        }
+        ExtentCheck::FormatUnsupported => {
+            visit(w::CREATE_EXTENT, Outcome::Exact(false), Some(FORMAT_NOT_OFFERED));
+            evidence.failure(FORMAT_NOT_OFFERED);
+        }
+        ExtentCheck::Missing => {
+            visit(w::CREATE_EXTENT, Outcome::Unresolved("device_extent_or_cube_limits"), None);
+            evidence.unevaluated("image_create:device_extent_limits");
+        }
     }
 }
 

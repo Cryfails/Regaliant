@@ -14,6 +14,8 @@ pub mod output;
 pub mod pbin;
 pub mod present;
 pub mod sharpen;
+#[cfg(test)]
+pub(crate) mod test_failure;
 pub mod window;
 
 use crate::gpu::native_frame::hostlife::{lost_code, vk_lost};
@@ -2641,7 +2643,10 @@ impl Ctx {
         }
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS));
-            let buf = self.device.create_buffer(&bi, None).map_err(vk_lost("vkCreateBuffer")).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            let create = || self.device.create_buffer(&bi, None).map_err(vk_lost("vkCreateBuffer"));
+            #[cfg(test)]
+            let create = || test_failure::take(test_failure::Call::AddressedBuffer(usage)).map_or_else(create, Err);
+            let buf = create().map_err(|e| format!("vkCreateBuffer: {e}"))?;
             let req = self.device.get_buffer_memory_requirements(buf);
             let Some(ty) = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
                 self.device.destroy_buffer(buf, None);
@@ -2815,7 +2820,10 @@ impl Ctx {
     pub fn host_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
-            let buf = self.device.create_buffer(&bi, None).map_err(vk_lost("vkCreateBuffer")).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            let create = || self.device.create_buffer(&bi, None).map_err(vk_lost("vkCreateBuffer"));
+            #[cfg(test)]
+            let create = || test_failure::take(test_failure::Call::HostBuffer(usage)).map_or_else(create, Err);
+            let buf = create().map_err(|e| format!("vkCreateBuffer: {e}"))?;
             let req = self.device.get_buffer_memory_requirements(buf);
             // Prefer cached host memory: results are read back by the CPU
             // (buffer write-back), which is very slow from write-combined memory.

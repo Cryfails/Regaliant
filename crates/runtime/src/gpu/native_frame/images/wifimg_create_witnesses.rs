@@ -2,6 +2,7 @@ use super::*;
 use crate::gpu::native_frame::issue::allwhy::{Evidence, ImageWork};
 use crate::gpu::native_frame::issue::seam::fakes::{HoleList, OneRun};
 use super::super::wifimg_fixture::{DeviceBytes, recorder};
+use crate::gpu::vk::test_failure::{Call, with_failures};
 use std::cell::Cell;
 
 const BASE: u64 = 0x10000;
@@ -115,10 +116,57 @@ fn offers(witness: &mut wi::Witnesses) {
     assert_eq!(queried.into_inner(), [(vk::ImageCreateFlags::MUTABLE_FORMAT, Some(twin)), (vk::ImageCreateFlags::empty(), None)]);
     witness.producer(&images.contents.ledger.diagnostics);
 
+    plain_extent_offers(witness, &device, full);
+
     let strict = NativeImages::<NoDiag>::new();
     strict.observe_create_request_with(&request(true, 512, 6), 1, false, None, ImageWork::Target(None),
         &mut Evidence::default(), Some(&device), || false,
         || panic!("strict format query"), |_| panic!("strict image query"));
+}
+
+fn plain_extent_offers(witness: &mut wi::Witnesses, device: &crate::gpu::offer::Offer, features: vk::FormatFeatureFlags) {
+    let properties = vk::ImageFormatProperties {
+        max_extent: vk::Extent3D { width: 16, height: 16, depth: 1 }, max_mip_levels: 5, max_array_layers: 24,
+        sample_counts: vk::SampleCountFlags::TYPE_1, max_resource_size: 1 << 31,
+    };
+    let unsupported = Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+    for (width, result, expected, expected_failure) in [
+        (16, Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY), Outcome::Unresolved("device_extent_or_cube_limits"), None),
+        (16, unsupported, Outcome::Exact(false), Some(FORMAT_NOT_OFFERED)),
+        (16, Ok(properties), Outcome::Exact(true), None),
+        (17, Ok(properties), Outcome::Exact(false), Some(name::IMAGE_OVER_LIMIT)),
+        (2049, unsupported, Outcome::Exact(false), Some(name::IMAGE_OVER_LIMIT)),
+    ] {
+        let images = NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
+        let calls = Cell::new(0);
+        for run in 1..=2 {
+            let mut evidence = Evidence::default();
+            images.observe_create_request_with(&request(false, width, 1), 1, false, None, ImageWork::Target(None),
+                &mut evidence, Some(device), || false, || Some(features), |key| {
+                    assert!(key.flags.is_empty() && key.twin.is_none());
+                    calls.set(calls.get() + 1);
+                    result
+                });
+            assert_eq!(calls.get(), if matches!(expected, Outcome::Unresolved(_)) { run } else { 1 });
+            assert_eq!(evidence.has_failure(), expected_failure.is_some());
+            assert_eq!(evidence.contains(FORMAT_NOT_OFFERED), expected_failure == Some(FORMAT_NOT_OFFERED));
+            assert_eq!(evidence.contains(name::IMAGE_OVER_LIMIT), expected_failure == Some(name::IMAGE_OVER_LIMIT));
+        }
+        let diag = &images.contents.ledger.diagnostics;
+        let named_format = expected_failure.filter(|&n| n == FORMAT_NOT_OFFERED);
+        assert_eq!(wi::observations(diag, w::CREATE_EXTENT), [(expected, None, named_format); 2]);
+        let selector = wi::observations(diag, wi::CUBE_EXTENT_SELECTOR);
+        assert_eq!(selector.len(), 2);
+        for (outcome, cube, reason) in selector {
+            assert_eq!(cube, Some(0));
+            assert_eq!(reason, named_format);
+            match expected {
+                Outcome::Exact(fits) => assert!(matches!(outcome, Outcome::ImageValues { actual: Some(pass), .. } if pass == fits)),
+                _ => assert_eq!(outcome, Outcome::Unresolved("effective_create_flags_or_reported_image_limits")),
+            }
+        }
+        witness.producer(diag);
+    }
 }
 
 fn color_plan(mode: u8, samples: u32) -> Plan {
@@ -205,6 +253,7 @@ fn device_witnesses(witness: &mut wi::Witnesses) {
     let layout_plan = color_plan(27, 1);
     let len = layout_plan.layout.as_ref().unwrap().slice_size;
     let host = OneRun { base: BASE, bytes: vec![0; len as usize], save_holes: Vec::new() };
+    host_staging_failure(witness, color_plan(27, 1), &host, wi::STAGE_ALLOCATION, vk::BufferUsageFlags::TRANSFER_SRC);
     {
         let mut images = make();
         images.create(&mut Io { arena: &host, rec: &mut rec, holes: &mut holes }, layout_plan).unwrap();
@@ -261,6 +310,7 @@ fn device_witnesses(witness: &mut wi::Witnesses) {
     {
         let mut images = make();
         let host = OneRun { base: BASE, bytes: vec![0; len as usize], save_holes: Vec::new() };
+        host_staging_failure(witness, msaa(), &host, wi::MSAA_HOST_STAGING, vk::BufferUsageFlags::STORAGE_BUFFER);
         images.create(&mut Io { arena: &host, rec: &mut rec, holes: &mut holes }, msaa()).unwrap();
         rec.settle().unwrap();
         witness.producer(&images.contents.ledger.diagnostics);
@@ -285,6 +335,24 @@ fn device_witnesses(witness: &mut wi::Witnesses) {
         witness.residual(wi::MSAA_DEVICE_SOURCE, "vulkan_addressed_detile_pipeline_unavailable");
         witness.residual(wi::MSAA_VOIDED_SOURCE, "vulkan_addressed_writer_buffer_unavailable");
     }
+}
+
+fn host_staging_failure(witness: &mut wi::Witnesses, plan: Plan, host: &OneRun, rule: w::Rule, usage: vk::BufferUsageFlags) {
+    let mut images = NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
+    let mut rec = recorder();
+    let mut holes = HoleList::default();
+    let result = with_failures(&[Call::HostBuffer(usage)], || {
+        images.create(&mut Io { arena: host, rec: &mut rec, holes: &mut holes }, plan)
+    });
+    // Drop this recording without submitting references to the abandoned image.
+    drop(rec);
+    assert_eq!(result, Err(name::IMAGE_UPLOAD));
+    assert!(images.active.surfaces.is_empty());
+    assert!(images.transfers.staging.is_empty());
+    let diag = &images.contents.ledger.diagnostics;
+    let observed = wi::observations(diag, rule);
+    assert!(matches!(observed.as_slice(), [(Outcome::Assumed { pass: false, .. }, Some(bytes), Some(name::IMAGE_UPLOAD))] if *bytes > 0), "{observed:?}");
+    witness.producer(diag);
 }
 
 pub(in crate::gpu::native_frame) fn wifimg_create_witnesses(witness: &mut wi::Witnesses) {

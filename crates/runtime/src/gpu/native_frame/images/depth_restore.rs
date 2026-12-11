@@ -1173,7 +1173,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         })?;
         let detiled = gpudetile::record(cmd, &detile);
         diag.what_if(|v| {
-            device_attempt(v, wi::DETILE_RECORD, Some(detiled.is_ok()), None, detiled.err());
+            device_attempt(v, wi::DETILE_RECORD, Some(detiled.is_ok()), Some(detile.len() as u64), detiled.err());
             if detiled.is_err() { device_attempt(v, wi::RECORD_DEVICE_DRAWS, None, None, detiled.err()); }
         });
         detiled?;

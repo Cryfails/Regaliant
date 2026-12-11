@@ -1399,7 +1399,7 @@ impl SavedRegistry {
     /// which is found so that it is refused by its name (`registered_size`) and not read as no header. A program the registry
     /// would not hold (a header more than 1 MiB on) is no registration in the game either (`shader_code_size` answers None).
     /// Cost: up to `HEADER_SEARCH_STEPS` dword reads per code address and frame, the caller's per-frame cache holding the answer.
-    fn header_after(v: &View<'_>, code: u64) -> Option<Header> {
+    fn header_after(v: &impl HeaderView, code: u64) -> Option<Header> {
         use crate::hle::libs::agc::shader::*;
         let mut found = None;
         for k in 1..=HEADER_SEARCH_STEPS {
@@ -1554,17 +1554,10 @@ impl StageObjects for SavedRegistry {
     }
 
     fn inspect_held_header(&self, addr: u64, read: &dyn Fn(u64, &mut [u8]) -> Option<()>) -> Option<StageObject> {
-        use crate::hle::libs::agc::shader::{SHADER_SIZE, TYPE};
-        let h = self.with_view(|v| Self::header_after(v, addr))?.at;
-        let unread = StageObject::Hole(refusal::SHADER_HEADER_UNREAD);
-        let (Some(magic), Some(version), Some(size)) = (read.rd32(h), read.rd32(h + 4), read.rd32(h + SHADER_SIZE)) else {
-            return Some(unread);
-        };
-        if magic != HEADER_MAGIC || version != HEADER_VERSION || addr + ((u64::from(size) + 255) & !255) != h {
-            return Some(StageObject::Hole(refusal::SHADER_HEADER_PROGRAM_DIFFERS));
-        }
-        let header = Header { at: h, kind: read.rd8(h + TYPE), size };
-        Some(Self::decode_stage(&read, addr, header).object)
+        Some(match Self::header_after(&read, addr) {
+            Some(header) => Self::decode_stage(&read, addr, header).object,
+            None => StageObject::Absent,
+        })
     }
 
     fn record(&self, header: u64, program_lo: u32) -> Result<Vec<u8>, &'static str> {
@@ -2048,20 +2041,51 @@ mod tests {
     }
 
     #[test]
-    fn replay_header_rechecks_the_saved_bytes_outside_the_live_table() {
-        let h = OB + 0x100;
+    fn replay_header_searches_beyond_the_registry_and_rechecks_registration_bytes() {
+        let h = OB + 0x200;
+        let regs = h + 0x60;
         let mut mem = vec![0; 0x1_0000];
-        put_header(&mut mem, OB, h, 2, OB, 0x100, OB + 0x160, 0, 0);
-        let (host, reg) = cut_rig("reg-held-header", &mem, vec![(OB, h + 0x5a - OB)]);
+        put_header(&mut mem, OB, h, 2, OB, 0x101, regs, 0, 0);
+        mem[0x100..0x104].copy_from_slice(&HEADER_MAGIC.to_le_bytes()); // an earlier magic hit with the wrong version
         let unread = StageObject::Hole(refusal::SHADER_HEADER_UNREAD);
-        assert_eq!(reg.object(OB), unread);
-        let recovered = reg.inspect_held_header(OB, &|addr, out| host.read_for_what_if(addr, out).ok());
-        assert!(matches!(recovered, Some(StageObject::Found { header, kind: 2, .. }) if header == h));
-        assert_eq!(reg.inspect_held_header(OB, &|addr, out| {
-            (addr != OB + 0x160 + 12).then(|| host.read_for_what_if(addr, out).ok()).flatten()
-        }), Some(unread));
-        assert_eq!(reg.object(OB), unread);
-        assert!(host.holes().is_empty());
+        for (table_end, strict) in [(h, StageObject::Absent), (h + 0x5a, unread)] {
+            let (host, reg) = cut_rig("reg-held-header", &mem, vec![(OB, table_end - OB)]);
+            assert_eq!(reg.object(OB), strict);
+            let recovered = reg.inspect_held_header(OB, &|addr, out| host.read_for_what_if(addr, out).ok());
+            assert!(matches!(recovered, Some(StageObject::Found { header, kind: 2, .. }) if header == h));
+            assert_eq!(reg.inspect_held_header(OB, &|addr, out| {
+                (addr != regs + 12).then(|| host.read_for_what_if(addr, out).ok()).flatten()
+            }), Some(unread));
+            assert_eq!(reg.object(OB), strict);
+            assert!(host.holes().is_empty());
+        }
+    }
+
+    #[test]
+    fn replay_header_checks_every_candidate_up_to_the_registration_limit() {
+        use crate::hle::libs::agc::shader::SHADER_SIZE;
+        let mem = vec![0; 0x1_0000];
+        let (_, reg) = cut_rig("reg-held-header-limit", &mem, vec![(OB, 256)]);
+        let limit = OB + 256 * HEADER_SEARCH_STEPS;
+        for terminal in [false, true] {
+            let probes = std::cell::Cell::new(0);
+            let result = reg.inspect_held_header(OB, &|addr, out| {
+                if out.len() == 4 && addr & 255 == 0 {
+                    probes.set(probes.get() + 1);
+                }
+                let word = match addr.checked_sub(limit)? {
+                    0 if terminal && addr == limit => HEADER_MAGIC,
+                    4 if terminal => HEADER_VERSION,
+                    SHADER_SIZE if terminal => 1 << 20,
+                    _ => return None,
+                };
+                out.copy_from_slice(&word.to_le_bytes());
+                Some(())
+            });
+            assert_eq!(probes.get(), HEADER_SEARCH_STEPS);
+            assert_eq!(result, Some(if terminal { StageObject::Hole(refusal::SHADER_HEADER_UNREAD) } else { StageObject::Absent }));
+            assert_eq!(reg.object(OB), StageObject::Absent);
+        }
     }
 
     #[test]

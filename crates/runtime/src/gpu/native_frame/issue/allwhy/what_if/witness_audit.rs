@@ -87,6 +87,7 @@ fn decisive_pair(id: &str, witness: Option<&Witnesses>) -> Option<bool> {
         id if id == site::WALK_IN_RANGE.id => ("packet_extent", "extent_fits", "extent_truncated"),
         id if id == site::PS_EXPORT_EXIT.id || id == site::PIXEL_EXPORT.id || id == "stage.pixel.export_format" =>
             ("pixel_export_format", "format_accepted", "format_refused"),
+        id if id == site::SURVEY_WRAP_INPUT.id => ("survey_pixel_wrap", "wrap_supported", "wrap_unoffered"),
         "stage.program.registration" => ("stage_registration", "registration_accepted", "registration_refused"),
         "stage.resources" => ("stage_resource_result", "resources_resolved", "resources_refused"),
         "stage.payload" => ("stage_payload_result", "payload_resolved", "payload_refused"),

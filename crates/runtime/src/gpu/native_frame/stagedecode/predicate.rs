@@ -185,9 +185,17 @@ pub(super) fn survey_barycentric(barycentric: bool) -> StagePredicateVisit {
 }
 
 #[inline]
-pub(super) fn survey_wrap(word: u32, reserved: u32) -> Option<StagePredicateVisit> {
-    (input_bits(word, reserved).passes() && input_offset(word).passes())
-        .then(|| visit!(super::pixel_input_wrap(word) == 0; Check::Site(site::SURVEY_WRAP_INPUT)))
+pub(super) fn survey_wrap<const OBSERVE: bool>(word: u32, reserved: u32) -> Option<StagePredicateVisit> {
+    if !input_bits(word, reserved).passes() || !input_offset(word).passes() {
+        return None;
+    }
+    let pass = input_wrap(false, super::pixel_input_wrap(word) != 0).passes();
+    let visit = visit!(pass; Check::Site(site::SURVEY_WRAP_INPUT));
+    Some(if OBSERVE {
+        visit.with_branch("survey_pixel_wrap", "wrap_supported", "wrap_unoffered")
+    } else {
+        visit
+    })
 }
 
 #[inline]
@@ -411,23 +419,34 @@ pub(super) fn input_count(count: u32) -> StagePredicateVisit {
 #[inline]
 pub(super) fn export_format(col: u32, slot: u32) -> StagePredicateVisit {
     visit!((col >> (4 * slot)) & 15 <= 9;
-        Check::ExportFormat, Check::Site(site::PIXEL_EXPORT), Check::Site(site::PS_EXPORT_EXIT))
+        Check::ExportFormat, Check::Site(site::PIXEL_EXPORT))
 }
 
-/// The decoder's short-circuiting MRT gate. Only the reached slots can
-/// issue a decisive branch marker; a projected nibble alone cannot.
+/// The first unsupported slot refuses the word. Acceptance requires all
+/// eight SPI_SHADER_COL_FORMAT fields to pass (Mesa gfx103 register table).
 #[inline]
 pub(super) fn export_formats_refused<const OBSERVE: bool>(
     col: u32, mut observe: impl FnMut(u8, StagePredicateVisit, Option<u64>),
 ) -> bool {
-    (0..8).any(|slot| {
-        let visit = export_format(col, slot);
-        if OBSERVE {
-            let field = u64::from((col >> (4 * slot)) & 15);
-            observe(slot as u8, visit.with_branch("pixel_export_format", "format_accepted", "format_refused"), Some(field));
+    let report = |slot, pass| {
+        let visit = visit!(pass; Check::ExportFormat, Check::Site(site::PIXEL_EXPORT), Check::Site(site::PS_EXPORT_EXIT))
+            .with_branch("pixel_export_format", "format_accepted", "format_refused");
+        (slot, visit, Some(u64::from(col)))
+    };
+    for slot in 0..8 {
+        if !export_format(col, slot).passes() {
+            if OBSERVE {
+                let (part, visit, value) = report(slot as u8, false);
+                observe(part, visit, value);
+            }
+            return true;
         }
-        !visit.passes()
-    })
+    }
+    if OBSERVE {
+        let (part, visit, value) = report(0, true);
+        observe(part, visit, value);
+    }
+    false
 }
 
 #[inline]

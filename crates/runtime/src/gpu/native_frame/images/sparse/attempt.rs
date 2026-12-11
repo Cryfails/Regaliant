@@ -212,7 +212,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         };
         let fail = |this: &mut NativeImages<D>, why: &'static str| -> Made {
-            unsafe { c.device.destroy_image(image, None) };
+            unsafe { crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, image) };
             this.sparse_dense(why)
         };
         let reqs = unsafe { c.device.get_image_sparse_memory_requirements(image) };
@@ -307,7 +307,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None => 0,
         };
         if v == 0 {
-            unsafe { ctx().device.destroy_image(m.image, None) };
+            unsafe { crate::gpu::native_frame::bindless::destroy_owned_image(&ctx().device, m.image) };
         } else {
             self.sparse.discarded.push((m.image, v));
         }
@@ -324,7 +324,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if v > done {
                 return true;
             }
-            unsafe { c.device.destroy_image(image, None) };
+            unsafe { crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, image) };
             false
         });
     }

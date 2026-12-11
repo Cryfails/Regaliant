@@ -225,6 +225,9 @@ pub const KEY_ENTRY_DWORDS: usize = 16;
 /// Entries of the key table. Half of them at most are live.
 pub const KEY_CAP: u32 = 1 << 16;
 const TAG: usize = 8;
+const INDEX: usize = 9;
+const BINDING: usize = 12;
+const LAYOUT_OK: usize = 13;
 const TAG_LIVE: u32 = 1 << 31;
 const TAG_DEAD: u32 = 1 << 30;
 
@@ -376,6 +379,13 @@ impl KeyIndex<'_> {
         None
     }
 
+    /// A descriptor key can be rebound while the old view is still alive. Match both parts of the slot
+    /// so that layout changes and retirement of the old view cannot edit the new owner's entry.
+    fn is_slot_at(&self, pos: u32, slot: Slot) -> bool {
+        let e = self.entry(pos);
+        e[INDEX] == slot.index && e[BINDING] == slot.binding
+    }
+
     /// Stores `key` with `value` (replacing its value when it is there). Err when half the entries are live.
     pub fn insert(&mut self, key: &Key, value: Value, live: &mut u32) -> Result<u32, &'static str> {
         let cap = (self.mem.len() / KEY_ENTRY_DWORDS) as u32;
@@ -425,15 +435,18 @@ impl KeyIndex<'_> {
     /// As [`KeyIndex::remove`], with the entry's place.
     pub fn remove_pos(&mut self, key: &Key, live: &mut u32) -> Option<u32> {
         let pos = self.find(key)?;
-        let o = pos as usize * KEY_ENTRY_DWORDS;
-        self.mem[o + TAG] = TAG_DEAD;
+        self.remove_at(pos);
         *live -= 1;
         Some(pos)
     }
 
+    fn remove_at(&mut self, pos: u32) {
+        self.mem[pos as usize * KEY_ENTRY_DWORDS + TAG] = TAG_DEAD;
+    }
+
     pub fn get(&self, key: &Key) -> Option<Value> {
         let e = self.entry(self.find(key)?);
-        Some(Value { index: e[9], dim: e[10], class: e[11], binding: e[12], layout_ok: e[13] })
+        Some(Value { index: e[INDEX], dim: e[10], class: e[11], binding: e[BINDING], layout_ok: e[LAYOUT_OK] })
     }
 }
 
@@ -485,14 +498,37 @@ pub fn note_layout(image: vk::Image, layout: vk::ImageLayout) {
     }
 }
 
-/// A view is destroyed: the recorder's notes of it go.
-pub fn forget_view(view: vk::ImageView) {
-    VIEWS.get_or_init(Default::default).lock().remove(&view);
+fn forget_view(view: vk::ImageView) {
+    if let Some(views) = VIEWS.get() {
+        views.lock().remove(&view);
+    }
 }
 
-/// An image is destroyed: the recorder's note of its layout goes (Vulkan may give the handle value to a later image).
-pub fn forget_image(image: vk::Image) {
-    LAYOUTS.get_or_init(Default::default).lock().remove(&image);
+/// Remove this view from the bindless table before Vulkan can reuse its handle.
+///
+/// Safety (VUID-vkDestroyImageView-imageView-01026): "All submitted commands that refer to
+/// `imageView` must have completed execution". The caller also synchronizes host access to the view.
+pub(in crate::gpu::native_frame) unsafe fn destroy_view(device: &ash::Device, view: vk::ImageView) {
+    if let Some(mut table) = existing() {
+        table.release_view(view);
+    }
+    forget_view(view);
+    unsafe { device.destroy_image_view(view, None) };
+}
+
+/// Remove the image's remaining registrations and layout before Vulkan can reuse its handle.
+///
+/// Safety (VUID-vkDestroyImage-image-01000): "All submitted commands that refer to `image`, either
+/// directly or via a `VkImageView`, must have completed execution". The caller also synchronizes
+/// host access and owns the image and the lifetime of its views.
+pub(in crate::gpu::native_frame) unsafe fn destroy_owned_image(device: &ash::Device, image: vk::Image) {
+    if let Some(mut table) = existing() {
+        table.release_image(image);
+    }
+    if let Some(layouts) = LAYOUTS.get() {
+        layouts.lock().remove(&image);
+    }
+    unsafe { device.destroy_image(image, None) };
 }
 
 /// The images among `images` that have a slot in the table (a descriptor a shader wrote can name them).
@@ -1284,7 +1320,8 @@ impl Table {
     fn layout_event(&mut self, image: vk::Image, layout: vk::ImageLayout) {
         let slots = self.by_image.get(&image).cloned().unwrap_or_default();
         for slot in slots {
-            let ok = self.slot_meta.get(&slot).is_some_and(|m| layouts_match(m.1, layout, m.0.aspect));
+            let Some((info, declared)) = self.slot_meta.get(&slot) else { continue };
+            let ok = layouts_match(*declared, layout, info.aspect);
             self.set_layout_ok(slot, u32::from(ok));
         }
     }
@@ -1292,8 +1329,8 @@ impl Table {
     fn set_layout_ok(&mut self, slot: Slot, ok: u32) {
         for key in self.keys_of.get(&slot).cloned().unwrap_or_default() {
             let Some(pos) = self.keys_mut().find(&key) else { continue };
-            let o = pos as usize * KEY_ENTRY_DWORDS + 13;
-            if self.shadow[o] != ok {
+            let o = pos as usize * KEY_ENTRY_DWORDS + LAYOUT_OK;
+            if self.shadow[o] != ok && self.keys_mut().is_slot_at(pos, slot) {
                 self.shadow[o] = ok;
                 self.dirty.insert(pos);
                 self.key_version += 1;
@@ -1501,8 +1538,10 @@ impl Table {
         Ok(true)
     }
 
-    /// A view is gone (its surface was replaced): its slots are released, their keys taken out, and the slots are handed out
-    /// again after the last frame that used them is finished. The descriptors stay as they are until then.
+    /// A view is retired or destroyed. Its slots and keys are removed before the last frame's fence
+    /// permits slot reuse. Vulkan's "Descriptor Set Allocation" says "Descriptors also become undefined
+    /// if the underlying resource or view object is destroyed." Partially bound arrays permit undefined
+    /// elements while they are unused. A new owner writes the element before using it.
     pub fn release_view(&mut self, view: vk::ImageView) {
         for layout in self.view_layouts.remove(&view).unwrap_or_default() {
             if let Some(slot) = self.views.remove(&(view, layout)) {
@@ -1511,14 +1550,30 @@ impl Table {
         }
     }
 
+    fn release_image(&mut self, image: vk::Image) {
+        // Destroying the views normally drains this index. Recover any remaining registrations
+        // here without adding a slot-to-view index to descriptor allocation.
+        if self.by_image.remove(&image).is_none() {
+            return;
+        }
+        let views: Vec<_> = self.views.iter()
+            .filter_map(|(&(view, _), slot)| self.slot_meta.get(slot).filter(|m| m.0.image == image).map(|_| view))
+            .collect();
+        for view in views {
+            self.release_view(view);
+            forget_view(view);
+        }
+    }
+
     fn drop_slot(&mut self, slot: Slot) {
         for key in self.keys_of.remove(&slot).unwrap_or_default() {
-            let mut live = self.key_live;
-            if let Some(pos) = self.keys_mut().remove_pos(&key, &mut live) {
+            let mut keys = self.keys_mut();
+            if let Some(pos) = keys.find(&key).filter(|&pos| keys.is_slot_at(pos, slot)) {
+                keys.remove_at(pos);
+                self.key_live -= 1;
                 self.dirty.insert(pos);
                 self.key_version += 1;
             }
-            self.key_live = live;
         }
         if let Some((info, _)) = self.slot_meta.remove(&slot) {
             if let Some(v) = self.by_image.get_mut(&info.image) {
@@ -1547,6 +1602,16 @@ impl Table {
 
     pub fn key_count(&self) -> u32 {
         self.key_live
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_unregistered(&self, image: vk::Image, view: vk::ImageView) {
+        assert!(!self.by_image.contains_key(&image), "image reverse index");
+        assert!(!self.view_layouts.contains_key(&view), "view reverse index");
+        assert!(self.views.keys().all(|&(v, _)| v != view), "view slot");
+        assert!(self.slot_meta.values().all(|m| m.0.image != image), "slot metadata");
+        assert!(view_info(view).is_none(), "view metadata");
+        assert!(LAYOUTS.get().is_none_or(|layouts| !layouts.lock().contains_key(&image)), "image layout");
     }
 
     /// One line on what the table holds: slots in use per kind of array, and the keys.
@@ -1595,6 +1660,9 @@ pub fn note() -> Option<String> {
 pub fn arrays_note() -> Option<String> {
     existing().map(|t| t.arrays_note())
 }
+
+#[cfg(test)]
+mod destroy_audit;
 
 #[cfg(test)]
 mod tests {

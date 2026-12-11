@@ -349,6 +349,117 @@ fn retire_leaves_no_view_bindless_slot_or_stencil_link() {
     rig.flush(&mut store);
 }
 
+#[test]
+fn dropping_an_image_store_releases_its_bindless_registrations() {
+    use bindless::{Key, Purpose};
+    use vk::ImageLayout as L;
+    let what = "dropping_an_image_store_releases_its_bindless_registrations";
+    let Some(mut rig) = rig(what) else { return };
+    if !rgba8_usable(what) {
+        return;
+    }
+    let _stream = bindless::one_stream();
+    if let Err(e) = bindless::table() {
+        eprintln!("{what} skipped: no bindless table ({e})");
+        return;
+    }
+    let mut store = NativeImages::new();
+    let mut other = NativeImages::new();
+    let mut sink = Sink;
+    let words = t_sharp(A, 1, 0, 0, IDENTITY_DST);
+    let sampled = store.texture(&mut rig.io(&mut sink), &words, false).unwrap();
+    let storage = store.texture(&mut rig.io(&mut sink), &words, true).unwrap();
+    let other_words = t_sharp(B, 1, 0, 0, IDENTITY_DST);
+    let survivor = other.texture(&mut rig.io(&mut sink), &other_words, false).unwrap();
+    rig.flush(&mut store);
+    rig.flush(&mut other);
+    let binding = |storage| bindless::binding_of_view(vk::ImageViewType::TYPE_2D, vk::Format::R8G8B8A8_UNORM, storage).unwrap();
+    let sampled_key = Key::tsharp(&words, Purpose::SampledReadOnly);
+    let general_key = Key::tsharp(&words, Purpose::Sampled);
+    let storage_key = Key::tsharp(&words, Purpose::Storage);
+    let survivor_key = Key::tsharp(&other_words, Purpose::SampledReadOnly);
+    let (slots, survivor_slot, survivor_value) = {
+        let mut t = bindless::table().unwrap();
+        let read = t.sampled(sampled.view, L::SHADER_READ_ONLY_OPTIMAL, binding(false), Some(sampled_key)).unwrap();
+        let general = t.slot_of_view(sampled.view, L::GENERAL).expect("sampled twin");
+        let write = t.storage(storage.view, binding(true), Some(storage_key)).unwrap();
+        let keep = t.sampled(survivor.view, L::SHADER_READ_ONLY_OPTIMAL, binding(false), Some(survivor_key)).unwrap();
+        for (key, slot) in [(sampled_key, read), (general_key, general), (storage_key, write)] {
+            let value = t.key_value(&key).unwrap();
+            assert_eq!((value.binding, value.index), (slot.binding, slot.index));
+            assert_eq!(t.slot_view(slot.binding, slot.index).unwrap().image, sampled.image);
+        }
+        ([read, general, write], keep, t.key_value(&survivor_key))
+    };
+    assert!(bindless::any_reachable(std::iter::once(sampled.image)));
+
+    drop(store);
+
+    let mut t = bindless::table().unwrap();
+    t.assert_unregistered(sampled.image, sampled.view);
+    t.assert_unregistered(storage.image, storage.view);
+    for slot in slots {
+        assert_eq!(t.slot_view(slot.binding, slot.index), None);
+    }
+    for key in [sampled_key, general_key, storage_key] {
+        assert_eq!(t.key_value(&key), None);
+    }
+    assert_eq!(t.slot_view(survivor_slot.binding, survivor_slot.index).unwrap().image, survivor.image);
+    assert_eq!(t.key_value(&survivor_key), survivor_value);
+}
+
+#[test]
+fn a_stale_descriptor_key_cannot_change_its_new_owners_layout_or_retire_it() {
+    use bindless::{Key, Purpose};
+    use vk::ImageLayout as L;
+    let what = "a_stale_descriptor_key_cannot_change_its_new_owners_layout_or_retire_it";
+    let Some(mut rig) = rig(what) else { return };
+    if !rgba8_usable(what) {
+        return;
+    }
+    let _stream = bindless::one_stream();
+    if let Err(e) = bindless::table() {
+        eprintln!("{what} skipped: no bindless table ({e})");
+        return;
+    }
+    let mut first = NativeImages::new();
+    let mut second = NativeImages::new();
+    let mut sink = Sink;
+    let words = t_sharp(A, 1, 0, 0, IDENTITY_DST);
+    let a = first.texture(&mut rig.io(&mut sink), &words, false).unwrap();
+    let b = second.texture(&mut rig.io(&mut sink), &words, false).unwrap();
+    rig.flush(&mut first);
+    rig.flush(&mut second);
+    let key = Key::tsharp(&words, Purpose::SampledReadOnly);
+    let binding = bindless::binding_of_view(vk::ImageViewType::TYPE_2D, vk::Format::R8G8B8A8_UNORM, false).unwrap();
+    bindless::note_layout(a.image, L::SHADER_READ_ONLY_OPTIMAL);
+    bindless::note_layout(b.image, L::SHADER_READ_ONLY_OPTIMAL);
+    let (new, version) = {
+        let mut t = bindless::table().unwrap();
+        let old = t.sampled(a.view, L::SHADER_READ_ONLY_OPTIMAL, binding, Some(key)).unwrap();
+        let new = t.sampled(b.view, L::SHADER_READ_ONLY_OPTIMAL, binding, Some(key)).unwrap();
+        assert_ne!(old, new);
+        (new, t.key_version())
+    };
+    let check = |ok, version| {
+        let mut t = bindless::table().unwrap();
+        let value = t.key_value(&key).expect("the new view still owns the key");
+        assert_eq!((value.binding, value.index, value.layout_ok), (new.binding, new.index, ok));
+        assert_eq!(t.key_version(), version);
+    };
+    check(1, version);
+    bindless::note_layout(a.image, L::TRANSFER_SRC_OPTIMAL);
+    check(1, version);
+    drop(first);
+    check(1, version);
+
+    // The real owner still invalidates and restores its key when its layout changes.
+    bindless::note_layout(b.image, L::TRANSFER_SRC_OPTIMAL);
+    check(0, version + 1);
+    bindless::note_layout(b.image, L::SHADER_READ_ONLY_OPTIMAL);
+    check(1, version + 2);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The sampler memo
 // ---------------------------------------------------------------------------------------------

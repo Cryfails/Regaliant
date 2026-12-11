@@ -2441,20 +2441,20 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
             let sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
             for e in self.retirement.graveyard.drain(..).chain(self.retirement.doomed.drain(..).map(|d| d.0)).chain(self.contents.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.active.surfaces.drain().map(|(_, e)| e)) {
                 for v in e.views.values() {
-                    c.device.destroy_image_view(*v, None);
+                    bindless::destroy_view(&c.device, *v);
                 }
                 // A sparse image's pages return to the pool now (the device is idle): no bind is queued.
                 if let (Some(id), Some(host)) = (e.sparse, self.sparse.host.as_ref()) {
                     host.lock().forget(id, e.image);
                 }
-                c.device.destroy_image(e.image, None);
+                bindless::destroy_owned_image(&c.device, e.image);
                 // An image the placer placed gives its range back (its block is freed below); any other has memory of its own.
                 if !self.active.placer.release_on(c, e.image) {
                     c.device.free_memory(e.memory, None);
                 }
             }
             for (image, _) in self.sparse.discarded.drain(..) {
-                c.device.destroy_image(image, None);
+                bindless::destroy_owned_image(&c.device, image);
             }
             self.active.placer.free_idle_on(c);
             self.sampler_cache.samplers.clear();

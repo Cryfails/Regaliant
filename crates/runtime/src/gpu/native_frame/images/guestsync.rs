@@ -1995,7 +1995,7 @@ mod tests {
                 s.active.surfaces.clear();
                 unsafe {
                     c.wait_idle();
-                    c.device.destroy_image(image, None);
+                    bindless::destroy_owned_image(&c.device, image);
                     placer.release_on(c, image);
                     placer.free_idle_on(c);
                 }

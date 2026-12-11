@@ -299,12 +299,12 @@ fn make_target(w: u32, h: u32) -> Result<Target, String> {
         let placed = match placer.place_on(c, image) {
             Ok(p) => p,
             Err(e) => {
-                c.device.destroy_image(image, None);
+                super::bindless::destroy_owned_image(&c.device, image);
                 return Err(e);
             }
         };
         if let Err(e) = c.device.bind_image_memory(image, placed.memory, placed.offset).map_err(vk_lost("vkBindImageMemory")) {
-            c.device.destroy_image(image, None);
+            super::bindless::destroy_owned_image(&c.device, image);
             placer.release_on(c, image);
             return Err(format!("bind image: {e}"));
         }
@@ -315,7 +315,7 @@ fn make_target(w: u32, h: u32) -> Result<Target, String> {
 fn destroy_target(t: &Target) {
     let c = ctx();
     unsafe {
-        c.device.destroy_image(t.image, None);
+        super::bindless::destroy_owned_image(&c.device, t.image);
     }
     // The image is gone: its range goes back to its block (the block itself is freed at the worker's stop, `Clearer::destroy`).
     SharedPlacer::default().release_on(c, t.image);

@@ -173,7 +173,7 @@ fn depthslice9_d16_integer_round_trip_and_endpoint_fallback() {
     }
     if let Some((bits, probe)) = readback {
         drop(probe);
-        unsafe { c.device.destroy_image(bits, None); }
+        unsafe { bindless::destroy_owned_image(&c.device, bits); }
         images.active.placer.release_on(c, bits);
     }
 }

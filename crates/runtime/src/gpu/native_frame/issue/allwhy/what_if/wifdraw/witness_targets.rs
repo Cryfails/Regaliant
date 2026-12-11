@@ -901,7 +901,7 @@ fn creation(record: &mut dyn FnMut(&Scope)) {
         report.limits.max_image_array_layers = 1;
         let mut images = NativeImages::new();
         images.active.create_offer = Some(Offer::from_report(report));
-        let mut rec = NoteRecorder::default();
+        let mut rec = super::planes::fast_clear::Rec::new();
         let mut holes = HoleList::default();
         let mut io = Io {
             arena: &arena,

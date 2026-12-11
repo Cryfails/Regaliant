@@ -5,7 +5,7 @@ use super::super::regs::Space;
 use super::{field_seal::{Field, native_field}, outcome_seal};
 use rdna::seal::Evaluation;
 use super::{
-    Choice, DeviceFacts, PS_PGM_LO, Pin, Plan, Refuse, Regs, ResKind, StageKind, StageObject,
+    Choice, PS_PGM_LO, Pin, Plan, Refuse, Regs, ResKind, StageKind, StageObject,
 };
 use crate::gpu::native_frame::issue::allwhy::what_if::{
     Outcome, wiftrans::Check, wiftrans_stage as site,
@@ -316,16 +316,6 @@ pub(super) fn analysis_visit(accepted: bool) -> StagePredicateVisit {
 }
 
 #[inline]
-pub(super) fn vertex_output(
-    insts: &[rdna::Inst],
-    word: u32,
-    device: &DeviceFacts,
-) -> (Result<Option<u32>, Refuse>, StagePredicateVisit) {
-    let result = outcome_seal::adopt_vertex_output(&mut Evaluation::off(), insts, word, device);
-    let decision = vertex_output_visit(result.is_ok());
-    (result, decision)
-}
-
 pub(super) fn vertex_output_visit(pass: bool) -> StagePredicateVisit {
     visit!(pass; Check::VertexOutput, Check::Site(site::PROGRAM_VS_OUT), Check::Site(site::PRE_VS_OUTPUT))
 }

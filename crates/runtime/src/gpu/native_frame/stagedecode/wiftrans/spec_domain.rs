@@ -219,8 +219,10 @@ pub(super) fn evaluate<C: Census>(
     }
 }
 
+#[cfg(test)]
 use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey, Run, WitnessBatch};
 
+#[cfg(test)]
 const MRT_ROWS: [RowKey<'static>; 3] = [
     RowKey {
         family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::pixel_spec_with",
@@ -236,12 +238,14 @@ const MRT_ROWS: [RowKey<'static>; 3] = [
     },
 ];
 
+#[cfg(test)]
 const MRT_CLASSES: [&str; 9] = [
     "all_eight_accepted",
     "first_refused_slot_0", "first_refused_slot_1", "first_refused_slot_2", "first_refused_slot_3",
     "first_refused_slot_4", "first_refused_slot_5", "first_refused_slot_6", "first_refused_slot_7",
 ];
 
+#[cfg(test)]
 fn observe_mrt<C: Census>(
     stages: &NativeStages<C>, regs: &Regs, row: RowKey<'static>, class: usize,
     batch: &mut WitnessBatch, run: Run, at: At,
@@ -261,23 +265,6 @@ fn observe_mrt<C: Census>(
         specialization: "native pixel specification through the color format guard",
     });
     stages.pixel_spec_with_exports::<false, false, _>(regs, crate::gpu::offer_modes::current(), &mut evaluation, |_, _, _| {}, || close_seal::adopt_census::<false, C, _>(&mut rdna::seal::Evaluation::off()))
-}
-
-pub(super) fn observe_mrt_domain<C: Census>(stages: &NativeStages<C>, regs: &Regs, scope: &mut Scope, at: At) {
-    use crate::gpu::native_frame::issue::allwhy::what_if::Policy;
-    let Some(run) = scope.shader_checks.seal_run() else { return };
-    let batch = <On as Policy>::seal_batch(scope);
-    // With all other registers fixed, the first refused nibble determines
-    // the refusal. Each legal word is all accepted or has exactly one first
-    // failure; 0 is accepted and 10 refused in every independent nibble.
-    let mut variant = regs.clone();
-    for class in 0..MRT_CLASSES.len() {
-        let word = if class == 0 { 0 } else { 10 << (4 * (class - 1)) };
-        variant.set(Space::Ctx, (SPI_SHADER_COL_FORMAT - 0x28000) / 4, word);
-        for row in MRT_ROWS {
-            let _ = observe_mrt(stages, &variant, row, class, batch, run, at);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -644,13 +631,6 @@ pub(super) fn domain<C: Census>(
     vertex: bool,
     instance: Option<u16>,
 ) -> (Outcome, Option<Regs>) {
-    domain_with_trials(stages, regs, vertex, instance, None)
-}
-
-pub(super) fn domain_with_trials<C: Census>(
-    stages: &NativeStages<C>, regs: &Regs, vertex: bool, instance: Option<u16>,
-    mut trials: Option<register_seal::RegisterTrials<'_>>,
-) -> (Outcome, Option<Regs>) {
     let mut pass = None;
     let mut fail = false;
     // This projection fixes all accepted-mask clauses in each reachable
@@ -669,26 +649,14 @@ pub(super) fn domain_with_trials<C: Census>(
             &[],
             &clauses,
             false,
-            &mut |r| {
-                if let Some(trials) = trials.as_mut() {
-                    return trials.trial(stages, r, true, instance).is_ok();
-                }
-                translation_input!(VertexSpec, stages.vertex_spec(r, instance), |_| {
-                    Some(translation_checks::Input::Values(translation_checks::STAGE_FIELDS))
-                }).is_ok()
-            },
+            &mut |r| stages.vertex_spec_impl(r, instance).is_ok(),
             &mut pass,
             &mut fail,
         );
     } else {
-        let mut native = |r: &Regs| {
-            if let Some(trials) = trials.as_mut() {
-                return trials.trial(stages, r, false, instance).is_ok();
-            }
-            translation_input!(PixelSpec, stages.pixel_spec_impl::<false>(r, crate::gpu::offer_modes::current()), |_| {
-                Some(translation_checks::Input::Values(translation_checks::STAGE_FIELDS))
-            }).is_ok()
-        };
+        let mut native = |r: &Regs| stages.pixel_spec_observed::<false, false>(
+            r, crate::gpu::offer_modes::current(), |_, _, _| {}, || false,
+        ).is_ok();
         let count = context(regs, SPI_PS_IN_CONTROL);
         if count.is_some_and(|word| pixel_input_count(word).is_none()) {
             fail = !native(regs);

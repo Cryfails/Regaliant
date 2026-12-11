@@ -376,6 +376,7 @@ fn all_five_catalogues_use_one_audit() {
         stagedecode::device_offer_seal_fixtures(),
         stagedecode::stage_register_seal_fixtures(),
         stagedecode::stage_close_fixtures(),
+        stagedecode::stage_writer_attribution_fixtures(),
         draw::fixtrreadc::stage_route_fixtures(),
         stagedecode::fixtrreadc::stage_field_fixtures(),
         stagedecode::fixtrreadc::stage_plan_fixtures(),

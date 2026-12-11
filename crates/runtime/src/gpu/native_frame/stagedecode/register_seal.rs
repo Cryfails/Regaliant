@@ -18,36 +18,20 @@ const PIXEL_ROW: RowKey<'static> = RowKey {
     ..ROW
 };
 
-pub(super) struct RegisterTrials<'a> {
+pub(super) struct RegisterAdoption<'a> {
     pub batch: &'a mut WitnessBatch,
     pub run: Run,
     pub at: At,
 }
 
-impl RegisterTrials<'_> {
-    pub(super) fn trial<C: Census>(
+impl RegisterAdoption<'_> {
+    pub(super) fn adopt<C: Census>(
         &mut self, stages: &NativeStages<C>, regs: &Regs, vertex: bool, instance: Option<u16>,
     ) -> Result<Spec, Refuse> {
-        let row = if vertex { VERTEX_ROW } else { PIXEL_ROW };
-        if !vertex {
-            let (_, sampled) = super::predicate::pixel_mode(regs, super::targets::ctx(regs, super::SPI_PS_INPUT_ADDR));
-            let free = super::pixel_free_fields(sampled.passes());
-            let folded = super::folded();
-            let _ = super::close_seal::trial(self.batch, self.run, self.at, super::close_seal::PIXEL_INTERFACE,
-                if sampled.passes() { "per_sample" } else { "single" },
-                Provenance::Varied {
-                    domain: "pixel interface pins and choices in each native sample mode",
-                    representative: "legal constrained-register solution",
-                    preserved: "known register fields and device offer",
-                },
-                |evaluation| super::outcome_seal::adopt_interface(evaluation, regs, &folded.pixel, &folded.pixel_choices, free),
-            );
-        }
-        let _ = self.trial_row(stages, regs, vertex, instance, row);
-        self.trial_row(stages, regs, vertex, instance, ROW)
+        self.adopt_row(stages, regs, vertex, instance, ROW)
     }
 
-    fn trial_row<C: Census>(
+    fn adopt_row<C: Census>(
         &mut self, stages: &NativeStages<C>, regs: &Regs, vertex: bool, instance: Option<u16>,
         row: RowKey<'static>,
     ) -> Result<Spec, Refuse> {
@@ -72,7 +56,8 @@ impl RegisterTrials<'_> {
             let mut state = ();
             let mut exports = Evaluation::<Off>::begin(&mut state, || unreachable!());
             stages.adopt_pixel_registers::<false, false, _, _>(
-                regs, crate::gpu::offer_modes::current(), &mut exports, &mut evaluation, |_, _, _| {}, || super::close_seal::adopt_census::<false, C, _>(&mut Evaluation::off()),
+                regs, crate::gpu::offer_modes::current(), &mut exports, &mut evaluation,
+                super::native_pixel_interface, |_, _, _| {}, || super::close_seal::adopt_census::<false, C, _>(&mut Evaluation::off()),
             )
         }
     }
@@ -92,10 +77,12 @@ pub(crate) fn stage_register_seal_fixtures() -> WitnessBatch {
     };
     let mut check = |regs: &Regs, vertex, branch: &str| {
         let native = if vertex { stages.vertex_spec(regs, None) } else { stages.pixel_spec(regs) };
-        let witnessed = RegisterTrials { batch: &mut batch, run: Run::Fixture, at }.trial(&stages, regs, vertex, None);
-        assert_eq!(native.as_ref().err().map(|e| e.detail), witnessed.as_ref().err().map(|e| e.detail));
-        assert_eq!(native.as_ref().ok(), witnessed.as_ref().ok());
-        assert_eq!(batch.events().last().unwrap().0.branch(), format!("translation.stage.registers.{branch}"));
+        for row in [ROW, if vertex { VERTEX_ROW } else { PIXEL_ROW }] {
+            let witnessed = RegisterAdoption { batch: &mut batch, run: Run::Fixture, at }.adopt_row(&stages, regs, vertex, None, row);
+            assert_eq!(native.as_ref().err().map(|e| e.detail), witnessed.as_ref().err().map(|e| e.detail));
+            assert_eq!(native.as_ref().ok(), witnessed.as_ref().ok());
+            assert_eq!(batch.events().last().unwrap().0.branch(), format!("translation.stage.registers.{branch}"));
+        }
     };
 
     check(&baseline, true, "vertex.accept");
@@ -152,6 +139,35 @@ pub(crate) fn stage_register_seal_fixtures() -> WitnessBatch {
         set(&mut regs, SPI_PS_IN_CONTROL, 1);
         set(&mut regs, SPI_PS_INPUT_CNTL_0, word);
         check(&regs, false, &format!("pixel.{branch}"));
+    }
+
+    // The interface result must stop or pass the actual pixel register stage.
+    let mut single_invalid = baseline.clone();
+    let pin = folded().pixel.iter().find(|pin| pin.mask != 0).unwrap();
+    set(&mut single_invalid, pin.addr, baseline.by_addr(pin.addr) ^ (pin.mask & pin.mask.wrapping_neg()));
+    for (class, regs, interface_pass) in [
+        ("single", &baseline, true), ("single", &single_invalid, false),
+        ("per_sample", &sampled, true), ("per_sample", &invalid, false),
+    ] {
+        let native = stages.pixel_spec_impl::<false>(regs, crate::gpu::offer_modes::current());
+        let result = stages.adopt_pixel_registers::<false, false, _, _>(
+            regs, crate::gpu::offer_modes::current(), &mut Evaluation::off(), &mut Evaluation::off(),
+            |regs, pins, choices, free| super::close_seal::trial(
+                &mut batch, Run::Fixture, at, super::close_seal::PIXEL_INTERFACE, class,
+                Provenance::Varied {
+                    domain: "pixel interface pins and choices in each native sample mode",
+                    representative: "one matched or rejected interface under the selected sample mode",
+                    preserved: "remaining register fields and device offer",
+                },
+                |evaluation| super::outcome_seal::adopt_interface(evaluation, regs, pins, choices, free),
+            ), |_, _, _| {}, || false,
+        );
+        assert_eq!(result, native);
+        assert_eq!(batch.events().last().unwrap().0.outcome(), if interface_pass {
+            rdna::seal::Outcome::Pass
+        } else {
+            rdna::seal::Outcome::Fail
+        });
     }
     batch
 }

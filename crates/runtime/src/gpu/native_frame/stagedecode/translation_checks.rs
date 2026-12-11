@@ -61,9 +61,8 @@ impl Input {
     }
 }
 
-pub(super) const PROGRAM_WORDS: &str = "run_all_program_words";
-pub(super) const DESCRIPTOR_WORDS: &str = "run_all_descriptor_words";
-pub(super) const SCALAR_WORDS: &str = "run_all_scalar_words";
+const PROGRAM_WORDS: &str = "run_all_program_words";
+const SCALAR_WORDS: &str = "run_all_scalar_words";
 pub(super) const STAGE_FIELDS: &str = "native_stage_register_projection";
 pub(super) const SAVED_HEADER: &str = "proven_program_address_and_saved_header";
 const FORMAT_FIELDS: &str = "rdna2_formatted_access_lds_tfe_d16";
@@ -102,15 +101,12 @@ const ROWS: &[(&str, Decision, Input)] = &[
         Registration,
         Premise(SAVED_HEADER),
     ),
-    ("stage.program.bytes", Program, Tainted(PROGRAM_WORDS)),
     ("stage.plan.format", FormatPlan, Values(FORMAT_FIELDS)),
-    ("stage.resources", Resources, Tainted(DESCRIPTOR_WORDS)),
     (
         "shader.translation.output",
         Lowered,
         Premise(LOWERING_PREMISE),
     ),
-    ("stage.payload", Payload, Tainted(SCALAR_WORDS)),
     (
         "site.dfe0db6c2345.1",
         TableLayout,

@@ -1,6 +1,6 @@
 //! Native stage results adopted by the stage decoder and its replay consumer.
 
-use super::{Arc, Code, DeviceFacts, Facts, Lookup, Pin, Choice, Planned, Refuse, Regs, ResSpec, SgprBlock, Spec, StageObject, targets::PopsForm};
+use super::{Arc, Code, Facts, Lookup, Pin, Choice, Planned, Refuse, Regs, ResSpec, SgprBlock, Spec, StageObject, targets::PopsForm};
 use rdna::translate::{MimgFacts, fmtplan::FormatPlan};
 use crate::gpu::native_frame::{compute::At, issue::allwhy::what_if::{On, Policy, Scope}};
 use rdna::seal::{Evaluation, EvaluationPolicy, Input, Occurrence, Provenance, RowKey, Run, WitnessBatch};
@@ -59,28 +59,6 @@ fn check_program<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, result
 pub(super) fn adopt_program<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, result: Result<Arc<Code>, Refuse>) -> Result<Arc<Code>, Refuse> {
     let result = check_program(evaluation, result);
     rdna::consume_decision!(P, evaluation, "translation.stage.program.consume", result)
-}
-
-#[inline(always)]
-fn check_vertex_output<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, insts: &[rdna::Inst], word: u32, device: &DeviceFacts) -> Result<Option<u32>, Refuse> {
-    use rdna::translate::posexport::{Layout, spec_word};
-    let result = spec_word(insts, word).map(|word| {
-        let layout = Layout::of(word);
-        layout.check()?;
-        // The two base Z planes already consume clip-distance budget.
-        layout.check_offer(&device.vs_out, 2)?;
-        Ok(word)
-    }).transpose().map_err(super::failed);
-    match result {
-        Ok(word) => rdna::decide!(P, evaluation, "translation.stage.vertex_output.accepted", Ok(word)),
-        Err(reason) => rdna::decide!(P, evaluation, "translation.stage.vertex_output.refused", Err(reason)),
-    }
-}
-
-#[inline(always)]
-pub(super) fn adopt_vertex_output<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, insts: &[rdna::Inst], word: u32, device: &DeviceFacts) -> Result<Option<u32>, Refuse> {
-    let result = check_vertex_output(evaluation, insts, word, device);
-    rdna::consume_decision!(P, evaluation, "translation.stage.vertex_output.consume", result)
 }
 
 #[inline(always)]

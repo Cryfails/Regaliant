@@ -71,6 +71,9 @@ pub(crate) use wiftrans::mrt_seal_fixtures;
 mod field_seal;
 mod outcome_seal;
 mod close_seal;
+mod writer_seal;
+#[cfg(test)]
+pub(crate) use writer_seal::stage_writer_attribution_fixtures;
 #[cfg(test)]
 pub(crate) use close_seal::{census_domain_proof, stage_close_fixtures};
 pub(super) mod lowering_seal;
@@ -1254,11 +1257,23 @@ fn failed(detail: &'static str) -> Refuse {
     Refuse { name: refusal::STAGE_PREPARE_FAILED, detail, addr: None }
 }
 
+#[inline(always)]
+fn native_pixel_interface(regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u32, u32)]) -> Option<&'static str> {
+    predicate::interface(regs, pins, choices, free, false).0
+}
+
 /// The vertex stage's output layout (`Spec::vs_out`): the register under its mask when the program exports after POS0, else none (its
 /// translation is the same whatever the register holds). A layout whose enabled distance has no vector, or one the device cannot give
 /// (a feature or a limit it does not report, `DeviceFacts::vs_out`), is refused by the name of what is missing.
 pub(crate) fn vs_out_spec(insts: &[rdna::Inst], word: u32, device: &DeviceFacts) -> Result<Option<u32>, Refuse> {
-    predicate::vertex_output(insts, word, device).0
+    use rdna::translate::posexport::{Layout, spec_word};
+    spec_word(insts, word).map(|word| {
+        let layout = Layout::of(word);
+        layout.check()?;
+        // The two base Z planes already consume clip-distance budget.
+        layout.check_offer(&device.vs_out, 2)?;
+        Ok(word)
+    }).transpose().map_err(failed)
 }
 
 /// The detail of a `desc_not_proven` refusal: the save hole kind that names the word (a static match over the kinds
@@ -2627,23 +2642,25 @@ impl<C: Census> NativeStages<C> {
     ) -> Result<Spec, Refuse> {
         let mut state = ();
         let mut registers = rdna::seal::Evaluation::<rdna::seal::Off>::begin(&mut state, || unreachable!());
-        self.adopt_pixel_registers::<COUNT, OBSERVE, P, _>(regs, modes, evaluation, &mut registers, visit, census)
+        self.adopt_pixel_registers::<COUNT, OBSERVE, P, _>(regs, modes, evaluation, &mut registers, native_pixel_interface, visit, census)
     }
 
     #[inline]
     fn adopt_pixel_registers<const COUNT: bool, const OBSERVE: bool, P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(
         &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
         exports: &mut rdna::seal::Evaluation<'_, P>, registers: &mut rdna::seal::Evaluation<'_, Q>,
+        interface: impl FnOnce(&Regs, &[Pin], &[Choice], &[(u32, u32)]) -> Option<&'static str>,
         visit: impl FnMut(u8, StagePredicateVisit, Option<u64>),
         census: impl FnOnce() -> bool,
     ) -> Result<Spec, Refuse> {
-        let result = self.check_pixel_registers::<COUNT, OBSERVE, P, Q>(regs, modes, exports, registers, visit, census);
+        let result = self.check_pixel_registers::<COUNT, OBSERVE, P, Q>(regs, modes, exports, registers, interface, visit, census);
         rdna::consume_decision!(Q, registers, "translation.stage.registers.pixel.consume", result)
     }
 
     fn check_pixel_registers<const COUNT: bool, const OBSERVE: bool, P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(
         &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
         exports: &mut rdna::seal::Evaluation<'_, P>, registers: &mut rdna::seal::Evaluation<'_, Q>,
+        interface: impl FnOnce(&Regs, &[Pin], &[Choice], &[(u32, u32)]) -> Option<&'static str>,
         mut visit: impl FnMut(u8, StagePredicateVisit, Option<u64>),
         census: impl FnOnce() -> bool,
     ) -> Result<Spec, Refuse> {
@@ -2658,7 +2675,7 @@ impl<C: Census> NativeStages<C> {
         let (mode, sampled) = predicate::pixel_mode(regs, ctx(SPI_PS_INPUT_ADDR));
         let per_sample = sampled.passes();
         let free = pixel_free_fields(per_sample);
-        if let (Some(d), _) = predicate::interface(regs, &f.pixel, &f.pixel_choices, free, false) {
+        if let Some(d) = interface(regs, &f.pixel, &f.pixel_choices, free) {
             return rdna::decide!(Q, registers, "translation.stage.registers.pixel.interface", Err(failed(d)));
         }
         if per_sample {
@@ -2806,22 +2823,45 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn finish_stage_spec_observed<const OBSERVE: bool>(&self, regs: &Regs, code: &Code, planned: &Planned, spec: &mut Spec, visit: impl FnOnce(StagePredicateVisit, &'static str)) -> Result<(), Refuse> {
-        self.finish_stage_spec_with::<OBSERVE>(regs, code, planned, spec, field_seal::native_field,
+        self.finish_stage_spec_with::<OBSERVE>(code, planned, spec, field_seal::native_field,
+            |spec| self.finish_vertex_output(regs, &code.insts, spec, &mut rdna::seal::Evaluation::off()),
             |resources, images, compared| outcome_seal::adopt_image_form(
                 &mut rdna::seal::Evaluation::off(), resources, images, compared,
             ), visit)
     }
 
-    fn finish_stage_spec_with<const OBSERVE: bool>(&self, regs: &Regs, code: &Code, planned: &Planned, spec: &mut Spec,
+    #[inline(always)]
+    fn check_vertex_output<P: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, insts: &[rdna::Inst], evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Option<u32>, Refuse> {
+        match vs_out_spec(insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device) {
+            Ok(word) => rdna::decide!(P, evaluation, "translation.stage.vertex_output.accepted", Ok(word)),
+            Err(reason) => rdna::decide!(P, evaluation, "translation.stage.vertex_output.refused", Err(reason)),
+        }
+    }
+
+    #[inline(always)]
+    fn finish_vertex_output<P: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, insts: &[rdna::Inst], spec: &mut Spec, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<Option<u32>, Refuse> {
+        spec.clip_planes = true;
+        let result = self.check_vertex_output(regs, insts, evaluation);
+        if let Ok(word) = result {
+            spec.vs_out = word;
+        }
+        rdna::consume_decision!(P, evaluation, "translation.stage.vertex_output.consume", result)
+    }
+
+    fn finish_stage_spec_with<const OBSERVE: bool>(&self, code: &Code, planned: &Planned, spec: &mut Spec,
         field: impl FnOnce(field_seal::Field<'_>) -> bool,
+        vertex_output: impl FnOnce(&mut Spec) -> Result<Option<u32>, Refuse>,
         image_form: impl FnOnce(&mut [ResSpec], &[(usize, translate::MimgFacts)], u64) -> Result<(), &'static str>,
         visit: impl FnOnce(StagePredicateVisit, &'static str),
     ) -> Result<(), Refuse> {
         use super::issue::allwhy::what_if::wiftrans_stage as site;
 
         if field(field_seal::Field::FinishVertex(spec.stage)) {
-            spec.clip_planes = true;
-            spec.vs_out = vs_out_spec(&code.insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device)?;
+            vertex_output(spec)?;
         } else {
             one_form_mrt(&mut spec.mrt, &code.insts);
         }

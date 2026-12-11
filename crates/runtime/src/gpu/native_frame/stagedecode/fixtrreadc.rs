@@ -286,12 +286,21 @@ pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
     let positions = [0xf800_08cf, 0x0302_0100, 0xf800_08df, 0x0302_0100, END_PGM];
     let code = rdna::decode_native_program(&positions).unwrap();
     let device = DeviceFacts::default();
+    let stages: NativeStages = NativeStages::with_device(false, device);
     for (rows, provenance) in [(VERTEX_OUTPUT_E, exact.clone()), (VERTEX_OUTPUT_V, varied.clone())] {
         for &key in rows {
             for word in [0, 1, 1 << 21 | 1 << 18] {
+                let mut regs = Regs::default();
+                let (space, index) = Regs::resolve(PA_CL_VS_OUT_CNTL).unwrap();
+                regs.set(space, index, word);
+                let mut spec = stages.common_spec(StageKind::Vertex);
                 let result = scenario(&mut batch, Run::Fixture, at, key, provenance.clone(),
-                    |evaluation| adopt_vertex_output(evaluation, &code, word, &device));
-                assert_eq!(result, vs_out_spec(&code, word, &device));
+                    |evaluation| stages.finish_vertex_output(&regs, &code, &mut spec, evaluation));
+                assert_eq!(result, vs_out_spec(&code, word, &stages.device));
+                assert!(spec.clip_planes);
+                if let Ok(layout) = result {
+                    assert_eq!(spec.vs_out, layout);
+                }
             }
         }
     }

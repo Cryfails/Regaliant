@@ -420,13 +420,16 @@ fn stage_resource_and_translation_fixtures(batch: &mut WitnessBatch, at: At) {
 #[cfg(test)]
 #[test]
 fn stage_writer_view_retains_the_observed_prefix_across_later_writes() {
-    use super::super::{compute::GuestRange, issue::{allwhy::{Frame, WriterRef}, seam::Unrun}};
+    use super::super::issue::{allwhy::{AttributedBytes, ByteWriter, Frame}, seam::Unrun};
     let frame = Frame::new(3);
     let mut log = vec![(0x1000, 0x1004, 7, false), (0x1001, 0x1002, Unrun::NO_CMD, false)];
     frame.update_writes(&log);
     let held = frame.stage_writer_view();
     log.push((0x1001, 0x1005, 8, false));
     frame.update_writes(&log);
-    assert_eq!(held.candidates(&[GuestRange { base: 0x1001, len: 2 }]), [WriterRef { frame: 3, cmd: 7 }]);
-    assert!(held.candidates(&[GuestRange { base: 0x1004, len: 1 }]).is_empty());
+    assert_eq!(held.attribution(0x1001..0x1005), [
+        AttributedBytes { bytes: 0x1001..0x1002, writer: ByteWriter::Unrecorded },
+        AttributedBytes { bytes: 0x1002..0x1004, writer: ByteWriter::Recorded { position: 0, cmd: 7, image: false } },
+        AttributedBytes { bytes: 0x1004..0x1005, writer: ByteWriter::Unrecorded },
+    ]);
 }

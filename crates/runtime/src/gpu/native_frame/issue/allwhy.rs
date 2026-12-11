@@ -6,7 +6,7 @@ pub(crate) mod what_if;
 use super::seam::{Hole, Reason};
 use crate::gpu::native_frame::compute::{At, GuestRange, Verdict, cmd_name};
 use crate::gpu::native_frame::images::{ImageDiagnostics, ImageDiagnosticsOn, NoDiag};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -1194,6 +1194,7 @@ pub(in crate::gpu::native_frame) fn first_hole(holes: &[Hole], at: At, verdict: 
     }
 }
 
+#[derive(Clone)]
 pub(in crate::gpu::native_frame) struct StageWriterView {
     frame: usize,
     index: Writes,
@@ -1201,13 +1202,12 @@ pub(in crate::gpu::native_frame) struct StageWriterView {
 }
 
 impl StageWriterView {
-    pub(in crate::gpu::native_frame) fn candidates(&self, ranges: &[GuestRange]) -> Vec<WriterRef> {
-        let index = self.index.read();
-        let writers: BTreeSet<_> = ranges.iter().filter_map(|range| {
-            range.base.checked_add(range.len).map(|end| (range.base, end))
-        }).flat_map(|(start, end)| index.before(self.prefix, start, end, true))
-            .filter(|&cmd| cmd != super::seam::Unrun::NO_CMD).collect();
-        writers.into_iter().map(|cmd| WriterRef { frame: self.frame, cmd }).collect()
+    pub(in crate::gpu::native_frame) fn attribution(&self, bytes: std::ops::Range<u64>) -> Vec<AttributedBytes> {
+        self.index.read().attribution(self.prefix, bytes)
+    }
+
+    pub(in crate::gpu::native_frame) fn frame(&self) -> usize {
+        self.frame
     }
 }
 
@@ -1221,6 +1221,18 @@ struct WriteSpan {
     position: usize,
     cmd: u64,
     image: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ByteWriter {
+    Unrecorded,
+    Recorded { position: usize, cmd: u64, image: bool },
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct AttributedBytes {
+    pub bytes: std::ops::Range<u64>,
+    pub writer: ByteWriter,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1256,6 +1268,57 @@ impl WriterIndex {
 
     fn block(address: u64, bits: u32) -> u64 {
         address.checked_shr(bits).unwrap_or(0)
+    }
+
+    /// Split a half-open byte range into adjacent runs attributed to the latest covering
+    /// span at a log position strictly before `read_position`. Log order wins across queues.
+    /// Includes image and buffer spans. An unnamed latest span masks older named spans.
+    /// Attribution describes this log only. A span can describe a skipped write and carries
+    /// no guarantee that its output bytes exist. Callers retain the read's own version proof.
+    pub(crate) fn attribution(&self, read_position: usize, bytes: std::ops::Range<u64>) -> Vec<AttributedBytes> {
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        let mut spans = Vec::new();
+        for (&bits, blocks) in &self.blocks {
+            let first = Self::block(bytes.start, bits);
+            let last = Self::block(bytes.end - 1, bits);
+            for (_, block) in blocks.range(first..=last) {
+                spans.extend(block.iter().take_while(|span| span.position < read_position).filter(|span| {
+                    span.start < span.end && span.start < bytes.end && bytes.start < span.end
+                }));
+            }
+        }
+        spans.sort_unstable_by_key(|span| span.start);
+        let mut spans = spans.into_iter().peekable();
+        let mut active = BinaryHeap::new();
+        let mut out: Vec<AttributedBytes> = Vec::new();
+        let mut start = bytes.start;
+        while start < bytes.end {
+            while spans.peek().is_some_and(|span| span.start <= start) {
+                let span = spans.next().unwrap();
+                active.push((span.position, span.end, span.cmd, span.image));
+            }
+            while active.peek().is_some_and(|&(_, end, _, _)| end <= start) {
+                active.pop();
+            }
+            let next_start = spans.peek().map_or(bytes.end, |span| span.start);
+            let (end, writer) = active.peek().map_or((next_start, ByteWriter::Unrecorded), |&(position, end, cmd, image)| {
+                let writer = if cmd == super::seam::Unrun::NO_CMD {
+                    ByteWriter::Unrecorded
+                } else {
+                    ByteWriter::Recorded { position, cmd, image }
+                };
+                (end.min(next_start), writer)
+            });
+            if let Some(last) = out.last_mut().filter(|last| last.writer == writer) {
+                last.bytes.end = end;
+            } else {
+                out.push(AttributedBytes { bytes: start..end, writer });
+            }
+            start = end;
+        }
+        out
     }
 
     pub(crate) fn before(
@@ -1298,6 +1361,27 @@ mod tests {
     use crate::gpu::native_frame::reader::{CommandCtx, CommandHook, Reader};
     use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
     use std::sync::Mutex;
+
+    #[test]
+    fn writer_index_attribution_tracks_overlap_gaps_and_gpu_rewrites_by_log_order() {
+        let mut index = WriterIndex::default();
+        let log = [(0, 10, 90, false), (2, 6, 3, true), (3, 7, 1, false), (4, 5, 4, true), (6, 6, 5, true)];
+        let attributed = |bytes, position, cmd, image| AttributedBytes { bytes, writer: ByteWriter::Recorded { position, cmd, image } };
+        let unknown = |bytes| AttributedBytes { bytes, writer: ByteWriter::Unrecorded };
+        index.update(&log[..2]);
+        let at_read = [attributed(1..2, 0, 90, false), attributed(2..6, 1, 3, true), attributed(6..10, 0, 90, false), unknown(10..12)];
+        assert_eq!(index.attribution(2, 1..12), at_read);
+        index.update(&log);
+        assert_eq!(index.attribution(2, 1..12), at_read);
+        assert_eq!(index.attribution(5, 1..12), [
+            attributed(1..2, 0, 90, false), attributed(2..3, 1, 3, true),
+            attributed(3..4, 2, 1, false), attributed(4..5, 3, 4, true),
+            attributed(5..7, 2, 1, false), attributed(7..10, 0, 90, false), unknown(10..12),
+        ]);
+        assert_eq!(index.attribution(0, 7..11), [unknown(7..11)]);
+        assert!(index.attribution(5, 4..4).is_empty());
+        assert_eq!(index.before(5, 1, 12, true), [1, 3, 4, 5, 90]);
+    }
 
     fn at(queue: u32, seq: u64) -> At {
         // Packet addresses can repeat within a queue and across queues.

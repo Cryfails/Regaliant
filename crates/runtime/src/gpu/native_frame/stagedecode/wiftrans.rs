@@ -2111,46 +2111,20 @@ impl Visit<'_, '_> {
             wiftrans_rdna::position_layout(
                 self.scope, self.at, stage.part, &code.insts, out_control, &stages.device.vs_out,
             );
-            match out_control {
-                Some(word) => {
-                    let result = outcome_seal::replay(self.scope, self.at, false, outcome_seal::VERTEX_OUTPUT_E,
-                        |evaluation| outcome_seal::adopt_vertex_output(evaluation, &code.insts, word, &stages.device),
-                        || vs_out_spec(&code.insts, word, &stages.device),
-                    );
-                    let decision = predicate::vertex_output_visit(result.is_ok());
-                    record_stage(
-                        self.scope,
-                        self.at,
-                        stage.part,
-                        decision,
-                        Some(word.into()),
-                        result.err().map_or("-", |error| error.detail),
-                    );
+            if out_control.is_none() {
+                // These two words are report estimates. Only the output layout used by
+                // stage preparation can issue a receipt.
+                let reads_layout = matches!(vs_out_spec(&code.insts, 0, &stages.device), Ok(Some(_)));
+                debug_assert_eq!(reads_layout, vs_out_spec(&code.insts, 1, &stages.device).is_err());
+                let outcome = Outcome::VertexOutputDomain { reads_layout };
+                for site in [sites::PROGRAM_VS_OUT, sites::PRE_VS_OUTPUT] {
+                    self.source(stage, site, outcome, None, "-");
                 }
-                None => {
-                    // Layout::check and check_offer partition all masked
-                    // words by vector consistency and the exact device offer.
-                    // Without an extra position export the word is unused.
-                    // Otherwise zero has no requirements and bit 0 without
-                    // CCDIST0 is always refused, independent of the offer.
-                    let mut trial = |word| outcome_seal::replay(self.scope, self.at, true, outcome_seal::VERTEX_OUTPUT_V,
-                        |evaluation| outcome_seal::adopt_vertex_output(evaluation, &code.insts, word, &stages.device),
-                        || vs_out_spec(&code.insts, word, &stages.device),
-                    );
-                    let lo = trial(0);
-                    let hi = trial(1);
-                    let reads_layout = matches!(lo, Ok(Some(_)));
-                    debug_assert_eq!(reads_layout, hi.is_err());
-                    let outcome = Outcome::VertexOutputDomain { reads_layout };
-                    for site in [sites::PROGRAM_VS_OUT, sites::PRE_VS_OUTPUT] {
-                        self.source(stage, site, outcome, None, "-");
-                    }
-                    self.check(stage, Check::VertexOutput, outcome, None, "-");
-                    if reads_layout {
-                        self.scope.shader_checks.detail(self.at, stage.part, &[
-                            format!("vertex_output_layout_constraints=distance_vector_for_each_active_slot,device_clip_cull_and_combined_limits(counts_with_two_base_clip_planes),layer_viewport_feature_and_limit_requirements offer={:?}", stages.device.vs_out).into(),
-                        ]);
-                    }
+                self.check(stage, Check::VertexOutput, outcome, None, "-");
+                if reads_layout {
+                    self.scope.shader_checks.detail(self.at, stage.part, &[
+                        format!("vertex_output_layout_constraints=distance_vector_for_each_active_slot,device_clip_cull_and_combined_limits(counts_with_two_base_clip_planes),layer_viewport_feature_and_limit_requirements offer={:?}", stages.device.vs_out).into(),
+                    ]);
                 }
             }
         }
@@ -2601,9 +2575,7 @@ impl Visit<'_, '_> {
         });
         let code = code.map_err(failed);
         let code = if tainted {
-            translation_input!(Program, stage_program(code), |_| {
-                Some(translation_checks::Input::Tainted(translation_checks::PROGRAM_WORDS))
-            })
+            code
         } else {
             outcome_seal::replay(self.scope, self.at, false, outcome_seal::PROGRAM_E,
                 |evaluation| outcome_seal::adopt_program(evaluation, code.clone()),
@@ -2881,24 +2853,21 @@ impl Visit<'_, '_> {
             }) && (0..8).all(|slot| regs.proven_addr(CB_COLOR0_INFO + CB_COLOR_STRIDE * slot))
         };
         let exact = proved_except_color && (vertex || regs.proven_addr(SPI_SHADER_COL_FORMAT) && pixel_slots_proved());
-        if !vertex && !regs.proven_addr(SPI_SHADER_COL_FORMAT) && proved_except_color && pixel_slots_proved() {
-            spec_domain::observe_mrt_domain(stages, regs, self.scope, self.at);
-        }
         let stand_in = if exact {
             None
         } else {
-            use crate::gpu::native_frame::issue::allwhy::what_if::Policy;
-            let run = self.scope.shader_checks.seal_run();
-            let trials = run.map(|run| register_seal::RegisterTrials {
-                batch: <rdna::seal::On as Policy>::seal_batch(self.scope), run, at: self.at,
-            });
-            let (domain, candidate) = spec_domain::domain_with_trials(stages, regs, vertex, slot, trials);
+            let (domain, candidate) = spec_domain::domain(stages, regs, vertex, slot);
             self.source(stage, site, domain, None, "stage_register_predicates");
             self.check(stage, Check::StageSpec, domain, None, "stage_register_predicates");
             Some(candidate?)
         };
         let inputs = stand_in.as_ref().unwrap_or(regs);
-        let result = if vertex {
+        let result = if let Some(run) = self.scope.shader_checks.seal_run().filter(|_| stand_in.is_some()) {
+            use crate::gpu::native_frame::issue::allwhy::what_if::Policy;
+            register_seal::RegisterAdoption {
+                batch: <rdna::seal::On as Policy>::seal_batch(self.scope), run, at: self.at,
+            }.adopt(stages, inputs, vertex, slot)
+        } else if vertex {
             stages.vertex_spec(inputs, slot)
         } else {
             let scope = RefCell::new(&mut *self.scope);
@@ -3044,9 +3013,7 @@ impl Visit<'_, '_> {
             self.stage_writer_refusal(stage, Check::StagePayload, &[GuestRange { base, len: 4 }]);
         }
         let (sgpr, payload_origin) = if use_run_all && stage_data_unproved(sgpr.as_ref().err()) {
-            let sampled = translation_input!(Payload, stage_payload(NativeStages::<C>::sgpr_block(&run_all, &planned.plan, user, addr, None)), |_| {
-                captured_inputs(&lax).then_some(translation_checks::Input::Tainted(translation_checks::SCALAR_WORDS))
-            });
+            let sampled = NativeStages::<C>::sgpr_block(&run_all, &planned.plan, user, addr, None);
             if captured_inputs(&lax) {
                 let ranges: Vec<_> = lax.borrow().iter().map(|&(base, _)| GuestRange { base, len: 4 }).collect();
                 self.stage_writer_refusal(stage, Check::StagePayload, &ranges);
@@ -3100,10 +3067,7 @@ impl Visit<'_, '_> {
         }
         let (resolved, origin, stood) = if use_run_all && stage_data_unproved(resolved.as_ref().err()) {
             let mut substitutions = Vec::new();
-            let sampled = translation_input!(Resources, translation_decision!(Resources,
-                stages.resolve(&run_all, planned, user, addr, &mut (), &mut substitutions, None, None), Result::is_ok), |_| {
-                captured_inputs(&lax).then_some(translation_checks::Input::Tainted(translation_checks::DESCRIPTOR_WORDS))
-            });
+            let sampled = stages.resolve(&run_all, planned, user, addr, &mut (), &mut substitutions, None, None);
             if captured_inputs(&lax) {
                 let ranges: Vec<_> = lax.borrow().iter().map(|&(base, _)| GuestRange { base, len: 4 }).collect();
                 self.stage_writer_refusal(stage, Check::Resources, &ranges);
@@ -3198,8 +3162,22 @@ impl Visit<'_, '_> {
             );
             let mut marker = None;
             let scope = RefCell::new(&mut *self.scope);
-            let result = stages.finish_stage_spec_with::<true>(inputs, code, planned, &mut spec,
+            let result = stages.finish_stage_spec_with::<true>(code, planned, &mut spec,
                 |field| replay_field(&mut scope.borrow_mut(), self.at, field, false),
+                |spec| {
+                    let output = if inputs.proven_addr(PA_CL_VS_OUT_CNTL) && stand_in.is_none() {
+                        outcome_seal::replay_one(&mut scope.borrow_mut(), self.at, outcome_seal::VERTEX_OUTPUT_E[0],
+                            |evaluation| stages.finish_vertex_output(inputs, &code.insts, spec, evaluation),
+                        )
+                    } else {
+                        None
+                    }.unwrap_or_else(|| stages.finish_vertex_output(inputs, &code.insts, spec, &mut rdna::seal::Evaluation::off()));
+                    let mut scope = scope.borrow_mut();
+                    record_stage(&mut scope, self.at, stage.part, predicate::vertex_output_visit(output.is_ok()),
+                        context(inputs, PA_CL_VS_OUT_CNTL).map(u64::from),
+                        output.as_ref().err().map_or("-", |error| error.detail));
+                    output
+                },
                 |resources, images, compared| outcome_seal::replay_one(
                     &mut scope.borrow_mut(), self.at, outcome_seal::IMAGE_FORM_E[0],
                     |evaluation| outcome_seal::adopt_image_form(evaluation, resources, images, compared),
@@ -3382,21 +3360,9 @@ impl Visit<'_, '_> {
     /// neither classifies other specs nor changes the ordinary translation.
     fn stage_writer_refusal(&mut self, stage: Stage, check: Check, ranges: &[GuestRange]) {
         if ranges.is_empty() { return; }
-        let Some(view) = &self.scope.stage_writers else { return; };
-        let candidates = view.candidates(ranges);
-        let reason = if candidates.is_empty() {
-            "stage_input_writer_not_recorded"
-        } else {
-            // Unrun::log includes "would have written" extents. In
-            // particular, a GuestReader lax fallback reads the saved word
-            // and cannot prove that a command in the index produced it.
-            "stage_input_writer_output_unproved"
-        };
+        let Some(detail) = writer_seal::report(self.scope, self.at, check, ranges) else { return; };
         self.scope.shader_checks.detail(self.at, stage.part, &[format!(
-            "{} {reason} requested={ranges:?} candidates={}",
-            check.metadata().0, candidates.iter().map(|writer| format!(
-                "frame={}/{}", writer.frame, compute::cmd_name(writer.cmd)
-            )).collect::<Vec<_>>().join(","),
+            "{} {detail} requested={ranges:?}", check.metadata().0,
         ).into()]);
     }
 

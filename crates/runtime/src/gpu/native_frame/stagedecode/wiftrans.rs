@@ -796,6 +796,10 @@ impl Visit<'_, '_> {
             .proven(Space::Sh, stage.rsrc2)
             .then(|| user_count(sh(self.regs, stage.rsrc2)));
         let planned = count.map(|count| {
+            let plan = wiftrans_rdna::analysis(
+                self.scope, self.at, stage.part, &code.words, &code.insts, count, stage.base,
+                Default::default(),
+            );
             let key = (code.hash, count, stage.base);
             // A hash match does not establish identity for shadow reuse.
             stages
@@ -803,7 +807,7 @@ impl Visit<'_, '_> {
                 .get(&code.hash)
                 .filter(|cached| cached.words == code.words)
                 .and_then(|_| stages.plans.get(&key).cloned())
-                .unwrap_or_else(|| NativeStages::<C>::make_plan(&code, count, stage.base))
+                .unwrap_or_else(|| NativeStages::<C>::finish_plan(&code, stage.base, plan))
         });
         let planned = match planned {
             Some(Ok(planned)) => {
@@ -890,7 +894,7 @@ impl Visit<'_, '_> {
                 );
             },
         );
-        if let (Some(spec), Some(plan)) = (plain, plan) {
+        if let (Some(spec), Some(plan)) = (full, plan) {
             let control = context(self.regs, targets::PA_SC_SHADER_CONTROL);
             wiftrans_rdna::pops_protocol(self.scope, self.at, stage.part, &code.words, &code.insts, &spec, control);
             if !vertex {
@@ -1221,11 +1225,46 @@ impl Visit<'_, '_> {
             .scope
             .shader_checks
             .translation(code.hash, &code.words, spec, |spec| {
-                match crate::gpu::offer_modes::translate_stage(&code.insts, plan, spec) {
+                let modes = crate::gpu::offer_modes::current();
+                let flags = if spec.stage == StageKind::Vertex {
+                    ash::vk::ShaderStageFlags::VERTEX
+                } else {
+                    ash::vk::ShaderStageFlags::FRAGMENT
+                };
+                let lower = |spec: &Spec, visits: &mut Vec<_>| {
+                    translate::what_if::pops_checks::translate(
+                        &code.insts, plan, spec, modes.frame(flags), modes.stage_lanes(flags),
+                        modes.pops_memory_model, |row| visits.push(row),
+                    )
+                };
+                let mut visits = Vec::new();
+                let translated = lower(&plain_spec(spec), &mut visits);
+                // The plain draw translation strips LOD feedback. Observe
+                // its stored form separately, using the same fixed-layout
+                // selector and the already resolved table and sampler spec.
+                // The cache runs this once per established code/spec pair.
+                if spec.lod_stats && store_form_bindless(spec)
+                    && plan.resources.iter().any(|r| r.kind == ResKind::ImageTable)
+                {
+                    let lod_spec = Spec { bindless: true, lod_lean: false, ..spec.clone() };
+                    let mut stored_visits = Vec::new();
+                    let stored = lower(&lod_spec, &mut stored_visits);
+                    let offset = translate::what_if::pops_checks::LOD_OFFSET;
+                    visits.extend(stored_visits.into_iter().filter(|row| row.site == offset));
+                    if stored.is_err() && visits.iter().all(|row| row.site != offset) {
+                        visits.push(translate::what_if::Visit {
+                            site: offset,
+                            operand: None,
+                            verdict: translate::what_if::Verdict::Residual("stored_lod_lowering_predecessor_refused"),
+                        });
+                    }
+                }
+                match translated {
                     Err(error) => Translation {
                         translated: false,
                         offer: None,
                         detail: vec![error.into()],
+                        visits,
                     },
                     Ok(out) => {
                         let offer = crate::gpu::offer::shader_current()
@@ -1250,6 +1289,7 @@ impl Visit<'_, '_> {
                             translated: true,
                             offer,
                             detail: out.warnings.into_iter().map(Into::into).collect(),
+                            visits,
                         }
                     }
                 }
@@ -1257,6 +1297,9 @@ impl Visit<'_, '_> {
         self.scope
             .shader_checks
             .detail(self.at, stage.part, &result.detail);
+        for &row in &result.visits {
+            wiftrans_rdna::record(self.scope, self.at, stage.part, row);
+        }
         self.check(
             stage,
             Check::Translation,

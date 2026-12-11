@@ -23,7 +23,7 @@ use crate::gpu::{
 use ash::vk;
 use rdna::{
     Enc, Inst,
-    analysis::{self, Plan},
+    analysis::{Plan, ResKind},
     translate::{self, BindingKind, Spec},
 };
 use std::{
@@ -214,7 +214,9 @@ pub(in crate::gpu::native_frame) fn dispatch(
         });
     let plan = compute_regs
         .as_ref()
-        .map(|regs| analysis::analyze_native(&code, regs.user_sgprs() as u16, 0, &regs.seeds()));
+        .map(|regs| super::wiftrans_rdna::analysis(
+            scope, at, COMPUTE, &words, &code, regs.user_sgprs() as u16, 0, regs.seeds(),
+        ));
     record(
         scope,
         at,
@@ -227,11 +229,27 @@ pub(in crate::gpu::native_frame) fn dispatch(
         None,
         "plan_errors",
     );
-    let usable = plan.as_ref().filter(|plan| plan.errors.is_empty());
+    let usable = plan.as_deref().filter(|plan| plan.errors.is_empty());
     super::wiftrans_rdna::sampler_checks(scope, at, COMPUTE, &code, translate::Stage::Compute, usable, None);
     super::wiftrans_rdna::formatted_accesses(scope, at, COMPUTE, &code, usable);
     if let Some(plan) = usable {
         super::wiftrans_rdna::resource_layout(scope, at, COMPUTE, &code, plan, None);
+        let stage = translate::Stage::Compute;
+        if offer_modes::current().lod_offer().of(stage)
+            && code.iter().any(|ins| {
+                plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| plan.resources[r].kind == ResKind::ImageTable)
+                    && ins.name().is_some_and(|name| translate::lodfeed::lod_form(name, stage, false).handled())
+            })
+        {
+            // The replay probe has the launch and the plan, but the compute
+            // store does not expose a proven translation spec on this route.
+            use translate::what_if::{Verdict, Visit, pops_checks::LOD_OFFSET};
+            super::wiftrans_rdna::record(scope, at, COMPUTE, Visit {
+                site: LOD_OFFSET,
+                operand: None,
+                verdict: Verdict::Residual("compute_store_lod_specialization_unobserved"),
+            });
+        }
     }
     for inst in &code {
         visit_inst(scope, at, inst, usable);
@@ -252,7 +270,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
     };
     let job = match (compute_regs, plan) {
         (Some(compute_regs), Some(plan)) => {
-            capture(&args, packet, regs, compute_regs, words, code, plan)
+            capture(&args, packet, regs, compute_regs, words, code, std::sync::Arc::unwrap_or_clone(plan))
         }
         _ => Err("probe_compute_plan_unproved"),
     };
@@ -891,7 +909,7 @@ mod tests {
             rsrc2: 2,
             num_thread: [1; 3],
         };
-        let plan = analysis::analyze_native(&code, 1, 0, &regs.seeds());
+        let plan = rdna::analysis::analyze_native(&code, 1, 0, &regs.seeds());
         let (pc, result_word) = envelope(&code, 1).unwrap();
         let mut spec = native_spec(&regs, false, Vec::new());
         spec.dump = Some((pc, [0; 3]));

@@ -2,6 +2,7 @@
 
 use super::{Outcome, Scope, wiftrans};
 use crate::gpu::native_frame::compute::{At, content_hash};
+use rdna::analysis::{Plan, Seeds};
 use rdna::translate::{
     SgFrame, Spec, Stage,
     floatmode::FloatMode,
@@ -10,7 +11,7 @@ use rdna::translate::{
 };
 use std::{collections::HashMap, sync::Arc};
 
-fn record(scope: &mut Scope, at: At, part: u8, check: Visit) {
+pub(crate) fn record(scope: &mut Scope, at: At, part: u8, check: Visit) {
     let outcome = match check.verdict {
         Verdict::Exact(pass) => Outcome::Exact(pass),
         Verdict::Native(check) => Outcome::RdnaNative(check),
@@ -41,6 +42,7 @@ pub(super) struct Programs {
 struct Program {
     words: Box<[u32]>,
     decoder: Arc<[Visit]>,
+    analysis: HashMap<(u16, u16, Seeds), (Arc<Plan>, Arc<[Visit]>)>,
     vgprs: Option<Arc<[Visit]>>,
     wave_or: Vec<(Spec, SgFrame, Arc<[Visit]>)>,
     pops_instructions: [Option<Arc<[Visit]>>; 3],
@@ -61,6 +63,7 @@ impl Programs {
         entries.push(Program {
             words: words.into(),
             decoder: rows.into(),
+            analysis: HashMap::new(),
             vgprs: None,
             wave_or: Vec::new(),
             pops_instructions: [None, None, None],
@@ -75,6 +78,23 @@ pub(crate) fn program_words(scope: &mut Scope, at: At, part: u8, words: &[u32]) 
     for &row in rows.iter() {
         record(scope, at, part, row);
     }
+}
+
+pub(crate) fn analysis(
+    scope: &mut Scope, at: At, part: u8, words: &[u32], code: &[rdna::Inst],
+    user_sgprs: u16, user_base: u16, seeds: Seeds,
+) -> Arc<Plan> {
+    let program = scope.rdna_programs.program(words);
+    let (plan, rows) = program.analysis.entry((user_sgprs, user_base, seeds)).or_insert_with(|| {
+        let mut rows = Vec::new();
+        let plan = what_if::pops_checks::analyze(code, user_sgprs, user_base, &seeds, |row| rows.push(row));
+        (Arc::new(plan), rows.into())
+    });
+    let (plan, rows) = (Arc::clone(plan), Arc::clone(rows));
+    for &row in rows.iter() {
+        record(scope, at, part, row);
+    }
+    plan
 }
 
 pub(crate) fn vgprs(scope: &mut Scope, at: At, part: u8, words: &[u32], insts: &[rdna::Inst]) {
@@ -322,6 +342,12 @@ pub(super) fn describe_bounded(domain: Bounded, reason: &str) -> String {
 
 pub(super) fn describe_native(check: NativePredicate, reason: &str) -> String {
     use std::fmt::Write;
+    if check.uniform_domain() {
+        return format!(
+            "mode=OVER-VALUES outcome=PASSES-FOR-ALL native_predicate=true coverage=proved_program_structure assumption={:?} domain={:?} reason={reason}",
+            check.assumption().unwrap_or("-"), check.program_structure().unwrap_or("-"),
+        );
+    }
     let label = if check.passed() { "PASS" } else { "FAIL" };
     let mut text = match check.assumption() {
         Some(proof) => format!("mode=ASSUMED({proof}) outcome={label} native_predicate=true reason={reason}"),
@@ -488,4 +514,48 @@ mod tests {
         );
         assert!(text.contains("visited_unregistered=0"), "{text}");
     }
+
+    #[test]
+    fn native_predicate_report_keeps_reused_analysis_and_the_proved_pops_domain() {
+        use crate::gpu::native_frame::stagedecode::{DeviceFacts, common_spec_of};
+        let at = At { queue: 0, submit: 1, seq: 1, packet: 0x1000 };
+        let next = At { seq: 2, packet: 0x1004, ..at };
+        let third = At { seq: 3, packet: 0x1008, ..at };
+        let mut scope = Scope::default();
+        // s_load_dword s8, s[0:1], 0. Only the proved user-data pair changes.
+        let words = [0xf400_0200, u32::from(rdna::OP_NULL) << 25, 0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let analyze = |scope: &mut Scope, site, users| {
+            analysis(scope, site, 0, &words, &code, users, 0, Seeds::default())
+        };
+        let good = analyze(&mut scope, at, 2);
+        let bad = analyze(&mut scope, next, 0);
+        let reused = analyze(&mut scope, third, 2);
+        assert!(good.errors.is_empty());
+        assert_eq!(bad.errors.len(), 1);
+        assert!(Arc::ptr_eq(&good, &reused));
+
+        let words = [0xbf9e_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let spec = common_spec_of(&DeviceFacts::default(), Stage::Fragment);
+        pops_protocol(&mut scope, at, 1, &words, &code, &spec, None);
+
+        let mut report = String::new();
+        scope.canonical(&Frame::new(0));
+        scope.report(0, &mut report, &mut Summary::default());
+        let templates = |id: &'static str| {
+            report.lines().filter(move |row| row.starts_with(id)).map(|row| {
+                let id = row.split_ascii_whitespace().find(|word| word.starts_with("template=")).unwrap();
+                report.lines().find(|line| line.strip_prefix(id).is_some_and(|rest| rest.starts_with(' '))).unwrap()
+            })
+        };
+        assert_eq!(templates("check=site.2f1b0ac324d6.1 ").filter(|l| l.contains("outcome=PASS")).count(), 2);
+        assert_eq!(templates("check=site.2f1b0ac324d6.1 ").filter(|l| l.contains("outcome=FAIL")).count(), 1);
+        assert!(templates("check=site.c46f020341c4.1 ").any(|line| {
+            line.contains("outcome=PASSES-FOR-ALL native_predicate=true")
+                && line.contains("USER_SGPR_and_USER_SGPR_MSB_cover_0..63")
+        }), "{report}");
+        assert!(report.contains("visited_unregistered=0"), "{report}");
+    }
+
 }

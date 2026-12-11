@@ -142,7 +142,10 @@ pub(super) fn boundary(tr: &mut T<'_>, pc: u32) -> R<()> {
 /// vs. Non-Private and SPIR-V OpMemoryBarrier require the NonPrivate operands for
 /// shader-based ordering. UniformMemory includes physical storage buffer addresses
 /// (SPV_KHR_physical_storage_buffer). Keep physical loads' existing Aligned operands.
-pub(super) fn mark_ordered_accesses(module: &mut rspirv::dr::Module) -> R<()> {
+pub(super) fn mark_ordered_accesses<const REPLAY: bool>(
+    module: &mut rspirv::dr::Module,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+) -> R<()> {
     use rspirv::dr::Operand;
     use spirv::{ImageOperands, MemoryAccess, Op, StorageClass};
 
@@ -172,12 +175,20 @@ pub(super) fn mark_ordered_accesses(module: &mut rspirv::dr::Module) -> R<()> {
         .filter_map(|i| i.result_type.filter(|t| shared_types.contains(t)).and(i.result_id))
         .collect();
 
-    let mut phase = 0;
+    let mut phase = 0u8;
     for ins in module.all_inst_iter_mut() {
         match ins.class.opcode {
-            Op::BeginInvocationInterlockEXT if phase == 0 => phase = 1,
-            Op::EndInvocationInterlockEXT if phase == 1 => phase = 2,
-            Op::BeginInvocationInterlockEXT | Op::EndInvocationInterlockEXT => return Err(WAIT_SEQUENCE.into()),
+            op @ (Op::BeginInvocationInterlockEXT | Op::EndInvocationInterlockEXT) => {
+                let expected = u8::from(op == Op::EndInvocationInterlockEXT);
+                let ordered = phase == expected;
+                if REPLAY {
+                    observer.check(INTERLOCK_ORDER, (u64::from(phase) << 16) | op as u64, ordered);
+                }
+                if !ordered {
+                    return Err(WAIT_SEQUENCE.into());
+                }
+                phase += 1;
+            }
             _ if phase != 1 => {}
             Op::Load | Op::Store if matches!(ins.operands.first(), Some(Operand::IdRef(p)) if shared_pointers.contains(p)) =>
             {
@@ -209,7 +220,11 @@ pub(super) fn mark_ordered_accesses(module: &mut rspirv::dr::Module) -> R<()> {
             _ => {}
         }
     }
-    if phase != 2 {
+    let complete = phase == 2;
+    if REPLAY {
+        observer.check(INTERLOCK_COMPLETE, u64::from(phase), complete);
+    }
+    if !complete {
         return Err(WAIT_SEQUENCE.into());
     }
     return Ok(());
@@ -294,7 +309,8 @@ pub fn delivery_mask(code: &[Inst], spec: &Spec) -> Result<u32, String> {
     })
 }
 
-use super::what_if::{Masked, NativePredicate, Projection, Site, Verdict, Visit, wave_checks};
+use super::what_if::pops_checks::{INTERLOCK_COMPLETE, INTERLOCK_ORDER, Observer, pops_predicate};
+use super::what_if::{Masked, NativePredicate, Projection, Site, Verdict, Visit};
 
 const BOOL: &str = "AMD RDNA2 ISA §5.8, ORDERED_PS_DONE and POPS receive state";
 const MASK: &str = "AMD RDNA2 ISA §§3.12.2, 5.2 and 5.8, collision SGPRs, exiting-wave operand and POPS_PACKER";
@@ -309,7 +325,7 @@ const DELIVERY: &Site = &site("site.f41b53c0c61c.1", INPUT_UNAVAILABLE, "Mesa gf
 
 const BAD_MESSAGE: &Site = &site("site.46a0c18a00c5.1", "message_ordered_ps_done", BOOL, "V");
 const OUTSIDE_PIXEL: &Site = &site("site.ebc27aae534d.1", EXITING_OUTSIDE_PIXEL, MASK, "V");
-const INPUT_RANGE: &Site = &site("site.c46f020341c4.1", INPUT_UNAVAILABLE, MASK, "V");
+const INPUT_RANGE: &Site = &site("site.c46f020341c4.1", INPUT_UNAVAILABLE, "AMD RDNA2 ISA §3.12.2; Mesa gfx103 SPI_SHADER_PGM_RSRC2_PS USER_SGPR, USER_SGPR_MSB and collision enables", "V");
 const NON_FRAGMENT: &Site = &site("site.f8a4d4d749ce.1", COLLISION_STATE, MASK, "V");
 const NO_PROTOCOL: &Site = &site("site.f8a4d4d749ce.2", COLLISION_STATE, WAIT, "P");
 const NO_START: &Site = &site("site.2e72e34d19f5.1", WAIT_SEQUENCE, WAIT, "P");
@@ -332,7 +348,7 @@ const FORWARD_FLOW: &Site = &site("site.785eb2f9315a.2", WAIT_SEQUENCE, CONTROL,
 const START_PHASE: &Site = &site("site.785eb2f9315a.3", WAIT_SEQUENCE, CONTROL, "P");
 const VM_OR_TRAP: &Site = &site("site.785eb2f9315a.4", WAIT_SEQUENCE, "AMD RDNA2 ISA Table 106 EXP.VM and §12.5 S_TRAP; Mesa gfx103 SPI_SHADER_PGM_RSRC2_PS.TRAP_PRESENT", "V");
 const RELEASE_PHASE: &Site = &site("site.785eb2f9315a.5", WAIT_SEQUENCE, WAIT, "P");
-const NO_CROSS_LANE: &Site = &site("site.785eb2f9315a.6", WAIT_SEQUENCE, WAIT, "P");
+const NO_CROSS_LANE: &Site = &site("site.785eb2f9315a.6", WAIT_SEQUENCE, "AMD RDNA2 ISA §§12.8, 12.12, 12.13 and 13.3.9–13.3.10; Vulkan Fragment Operations, Fragment Shader Interlock", "P");
 const END_PHASE: &Site = &site("site.785eb2f9315a.7", WAIT_SEQUENCE, CONTROL, "P");
 const NEXT_EDGE: &Site = &site("site.785eb2f9315a.8", WAIT_SEQUENCE, CONTROL, "P");
 const JOIN_PHASE: &Site = &site("site.785eb2f9315a.9", WAIT_SEQUENCE, CONTROL, "P");
@@ -344,8 +360,8 @@ impl<const REPLAY: bool, F: FnMut(Visit)> Proofs<REPLAY, F> {
     #[inline]
     fn observe(&mut self, site: &'static Site, pc: Option<u32>, pass: bool) {
         if REPLAY {
-            let verdict = if let Some(proof) = wave_checks::pops_proof(site) {
-                Verdict::Native(NativePredicate::structure(pass, "program_and_reached_pops_proofs", proof))
+            let verdict = if let Some(check) = pops_predicate(site, pass) {
+                Verdict::Native(check)
             } else if [INPUT_RANGE, NON_FRAGMENT, VM_OR_TRAP].contains(&site) {
                 Verdict::Native(NativePredicate::evaluated(pass))
             } else {
@@ -436,7 +452,22 @@ fn prepare_with<const REPLAY: bool>(
         }
         proofs.project(INPUT_RANGE, None, domain);
     }
-    proofs.require(INPUT_RANGE, None, collision_inputs_fit(wave, quad))?;
+    let fits = collision_inputs_fit(wave, quad);
+    if REPLAY && spec.user_base == 0 && spec.user_sgprs <= 32 {
+        (proofs.0)(Visit {
+            site: INPUT_RANGE,
+            operand: None,
+            verdict: Verdict::Native(NativePredicate::all_structure(
+                fits, "native_pixel_user_base_zero_and_user_count_clamped_to_32",
+                "USER_SGPR_and_USER_SGPR_MSB_cover_0..63; collision_slots_after_user_data_and_one_system_word_are_at_most_s34; nonfragment_has_no_collision_slots",
+            )),
+        });
+    } else {
+        proofs.observe(INPUT_RANGE, None, fits);
+    }
+    if !fits {
+        return Err(INPUT_UNAVAILABLE.into());
+    }
     if !uses_special {
         check_reads(code, raw, None, proofs)?;
         return Ok(None);

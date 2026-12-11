@@ -2271,7 +2271,11 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn make_plan(code: &Code, user_sgprs: u16, user_base: u16) -> Result<Arc<Planned>, &'static str> {
-        let plan = rdna::analysis::analyze_native(&code.insts, user_sgprs, user_base, &Default::default());
+        let plan = Arc::new(rdna::analysis::analyze_native(&code.insts, user_sgprs, user_base, &Default::default()));
+        Self::finish_plan(code, user_base, plan)
+    }
+
+    fn finish_plan(code: &Code, user_base: u16, plan: Arc<Plan>) -> Result<Arc<Planned>, &'static str> {
         if plan.errors.is_empty() {
             let formats = if plan.resources.iter().any(|r| r.kind == ResKind::Buffer) { crate::gpu::desc::format_resources(&code.insts, &plan) } else { 0 };
             let compared = compared_images(&code.insts, &plan);
@@ -2289,7 +2293,7 @@ impl<C: Census> NativeStages<C> {
                 }).collect()
             };
             let fmt = if formats != 0 { translate::fmtplan::format_plan(&code.insts, &plan, user_base == NGG_USER_BASE).map(Arc::new) } else { Ok(Arc::new(translate::fmtplan::FormatPlan::default())) };
-            Ok(Arc::new(Planned { plan: Arc::new(plan), formats, fmt, compared, images, table_images, table_layouts }))
+            Ok(Arc::new(Planned { plan, formats, fmt, compared, images, table_images, table_layouts }))
         } else {
             Err("plan_errors")
         }

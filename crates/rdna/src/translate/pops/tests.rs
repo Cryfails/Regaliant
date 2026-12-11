@@ -1,4 +1,5 @@
 use super::*;
+use crate::translate::what_if::wave_checks;
 use crate::tables::{Table, SOP1, SOP2, SOPC, SOPK, SOPP};
 use crate::translate::{
     tests::ps_spec, translate_for_stage, Output, SgFrame, RSRC2_LOAD_COLLISION_WAVEID, RSRC2_LOAD_INTRAWAVE_COLLISION,
@@ -628,9 +629,12 @@ fn pops_shared_predicates_have_native_witnesses() {
     premature_end.extend_from_slice(&valid.words);
     evaluate(&premature_end, &scene, Some(WAIT_SEQUENCE));
     evaluate(&valid.words[..valid.words.len() - 1], &scene, Some(WAIT_SEQUENCE));
-    let mut conflicting_join = valid.words.clone();
-    conflicting_join[0] = sopp("s_cbranch_scc1", 0);
-    branch_to(&mut conflicting_join, 0, valid.release);
+    // The fallthrough must reach the ordinary prefix before the poll.
+    // A conditional whose fallthrough is the poll is rejected by the
+    // earlier forward-flow guard and cannot witness the phase join.
+    let mut conflicting_join = vec![sopp("s_cbranch_execz", 0)];
+    conflicting_join.extend_from_slice(&valid.words);
+    branch_to(&mut conflicting_join, 0, valid.release + 1);
     evaluate(&conflicting_join, &scene, Some(WAIT_SEQUENCE));
 
     for enables in 0..4 {
@@ -643,4 +647,332 @@ fn pops_shared_predicates_have_native_witnesses() {
         READ_SUCCESSOR, SUCCESSORS, VM_OR_TRAP, RELEASE_PHASE, NO_CROSS_LANE,
         END_PHASE, NEXT_EDGE, JOIN_PHASE,
     ]);
+}
+
+#[test]
+fn pops_one_sided_protocol_domain_has_native_witnesses() {
+    let loads = RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION;
+    let check = |words: &[u32], spec: &Spec, expected: &[&Site]| {
+        let code = crate::decode_native_program(words).unwrap();
+        let required = if expected.len() == 1 { 0 } else { WAVE_DELIVERY };
+        assert_eq!(delivery_mask(&code, spec), Ok(required));
+        let mut reached = Vec::new();
+        assert_eq!(observe_prepare(&code, spec, |row| {
+            if expected.contains(&row.site) {
+                let Verdict::Native(native) = row.verdict else { panic!("{row:?}") };
+                assert!(native.passed() && native.uniform_domain() && native.program_structure().is_some());
+                reached.push(row.site);
+            }
+        }), Some(required));
+        assert!(expected.iter().all(|site| reached.contains(site)), "{reached:?}");
+    };
+
+    // The only entry into the body is the removed poll. Cover both overlap
+    // guard shapes, both releases, and a straight path versus a phase-equal join.
+    for wave64 in [false, true] {
+        let scene = Spec { wave64, ..spec(0, 0, loads, true) };
+        check(&[sop1("s_mov_b32", 20, 130), END], &scene, &[VALID_USE]);
+        for combined in [false, true] {
+            for inverted in [false, true] {
+                let body = [sop1("s_mov_b32", 29, 132), sopp("s_cbranch_execz", 1), sopp("s_nop", 0)];
+                for body in [&body[..1], &body[..]] {
+                    let f = fixture(1, 10, combined, inverted, body);
+                    check(&f.words, &scene, &[VALID_USE, START_PHASE, COMPLETED]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pops_interlock_marking_witnesses_every_boundary_state() {
+    use super::super::what_if::pops_checks::{self, INTERLOCK_COMPLETE, INTERLOCK_ORDER};
+    use rspirv::binary::Assemble;
+
+    // Vulkan Fragment Operations: the two operations "define a section of a
+    // fragment shader which imposes additional ordering constraints".
+    // Native marker input has three reachable scan phases. Other SPIR-V
+    // operations never advance them; B and E distinguish every transition.
+    let b = Op::BeginInvocationInterlockEXT;
+    let e = Op::EndInvocationInterlockEXT;
+    let sequences: &[(&[Op], &[bool], Option<bool>)] = &[
+        (&[], &[], Some(false)),
+        (&[b], &[true], Some(false)),
+        (&[b, e], &[true, true], Some(true)),
+        (&[e], &[false], None),
+        (&[b, b], &[true, false], None),
+        (&[b, e, b], &[true, true, false], None),
+        (&[b, e, e], &[true, true, false], None),
+    ];
+    let mut audit = wave_checks::witnesses::Audit::default();
+    for &(ops, order, complete) in sequences {
+        let mut builder = rspirv::dr::Builder::new();
+        let void = builder.type_void();
+        let ty = builder.type_function(void, []);
+        builder.begin_function(void, None, spirv::FunctionControl::NONE, ty).unwrap();
+        builder.begin_block(None).unwrap();
+        for &op in ops {
+            if op == b {
+                builder.begin_invocation_interlock_ext().unwrap();
+            } else {
+                builder.end_invocation_interlock_ext().unwrap();
+            }
+        }
+        builder.ret().unwrap();
+        builder.end_function().unwrap();
+        let mut native = builder.module();
+        let mut replay = native.clone();
+        let before = mark_ordered_accesses(&mut native, &mut Observer::<false, _>(|_| {}));
+        let mut visits = Vec::new();
+        let observed = mark_ordered_accesses(&mut replay, &mut Observer::<true, _>(|row| visits.push(row)));
+        assert_eq!(observed, before);
+        assert_eq!(observed.is_ok(), complete == Some(true));
+        assert_eq!(native.assemble(), replay.assemble());
+        let results = |site| visits.iter().filter_map(move |row| {
+            if row.site != site { return None; }
+            let Verdict::Native(native) = row.verdict else { panic!("{row:?}") };
+            Some(native.passed())
+        }).collect::<Vec<_>>();
+        assert_eq!(results(INTERLOCK_ORDER), order);
+        assert_eq!(results(INTERLOCK_COMPLETE), complete.into_iter().collect::<Vec<_>>());
+        for row in visits {
+            audit.visit(row);
+        }
+    }
+    audit.require_both(&[INTERLOCK_ORDER, INTERLOCK_COMPLETE]);
+
+    // The emitter itself reaches both guards using an admitted ordered buffer
+    // store, whose memory flag is applied in the same pass as before.
+    let f = fixture(5, 10, true, false, &[0xe070_2000, 0x8000_0100]);
+    let mut scene = spec(4, 0, RSRC2_LOAD_COLLISION_WAVEID, true);
+    let code = crate::decode_native_program(&f.words).unwrap();
+    let plan = crate::analysis::analyze_native(&code, 4, 0, &Default::default());
+    scene.resources = plan.resources.iter().map(|_| super::super::ResSpec::Buffer {
+        format: 0, dst_sel: 0,
+    }).collect();
+    let mut rows = Vec::new();
+    let output = pops_checks::translate(&code, &plan, &scene, SgFrame::Exact32, 32, true, |row| rows.push(row)).unwrap();
+    let baseline = translate_for_stage(&code, &plan, &scene, SgFrame::Exact32, 32, true).unwrap();
+    assert_eq!(output.spirv, baseline.spirv);
+    assert_eq!(output.warnings, baseline.warnings);
+    assert_eq!(rows.iter().filter(|row| row.site == INTERLOCK_ORDER).count(), 2);
+    assert_eq!(rows.iter().filter(|row| row.site == INTERLOCK_COMPLETE).count(), 1);
+}
+
+
+#[test]
+fn pops_admission_visits_input_delivery_and_overlap_guard_classes() {
+    use super::super::{RSRC2_LOAD_COLLISION_WAVEID as WAVE, RSRC2_LOAD_INTRAWAVE_COLLISION as QUAD};
+
+    let visits = |words: &[u32], scene: &Spec| {
+        let code = crate::decode_native_program(words).unwrap();
+        let result = delivery_mask(&code, scene);
+        let mut rows = Vec::new();
+        assert_eq!(observe_prepare(&code, scene, |row| rows.push(row)), result.ok());
+        rows
+    };
+    let native = |rows: &[Visit], site| {
+        rows.iter().find_map(|row| {
+            if row.site == site && let Verdict::Native(predicate) = row.verdict {
+                Some(predicate)
+            } else {
+                None
+            }
+        }).unwrap_or_else(|| panic!("missing native visit for {site:?} in {rows:?}"))
+    };
+    // Mesa gfx103 SPI_SHADER_PGM_RSRC2_PS has 5 low count bits, one
+    // high bit, and two independent collision enable bits. At count <=
+    // 32 and base s0, with the one packed system word, the last slot is
+    // at most s34 (§3.12.2). Stages other than PS have neither slot.
+    for wave64 in [false, true] {
+        for stage in [Stage::Vertex, Stage::Compute, Stage::Fragment] {
+            for count in 0..64 {
+                for loads in [0, WAVE, QUAD, WAVE | QUAD] {
+                    let scene = Spec { wave64, stage, ..spec(count.min(32), 0, loads, true) };
+                    let rows = visits(&[COMBINED_END], &scene);
+                    let fit = native(&rows, INPUT_RANGE);
+                    assert!(fit.uniform_domain() && fit.passed());
+                    assert_eq!(native(&rows, NON_FRAGMENT).passed(), stage == Stage::Fragment);
+                }
+            }
+        }
+
+        let scene = Spec { wave64, ..spec(0, 0, WAVE, true) };
+        let raw = [sop1("s_mov_b32", 20, 128)];
+        let bit = fixture(1, 10, false, false, &raw);
+        assert!(native(&visits(&bit.words, &scene), NO_START).passed());
+        let mut bit0 = bit.clone();
+        bit0.words[bit0.start] = sopc("s_bitcmp0_b32", 1, 159);
+        bit0.words[bit0.guard] = sopp("s_cbranch_scc1", bit0.words[bit0.guard] as u16);
+        assert!(native(&visits(&bit0.words, &scene), NO_START).passed());
+
+        let mask = fixture(1, 10, false, true, &raw);
+        let mut reverse = mask.clone();
+        reverse.words[reverse.start] = sop2("s_and_b32", 10, 255, 1);
+        assert!(native(&visits(&mask.words, &scene), NO_START).passed());
+        assert!(native(&visits(&reverse.words, &scene), NO_START).passed());
+        for (name, literal) in [("s_bfe_u32", 0x1_001f), ("s_lshr_b32", 31)] {
+            let mut guard = mask.clone();
+            guard.words[guard.start] = sop2(name, 10, 1, 255);
+            guard.words[guard.start + 1] = literal;
+            assert!(native(&visits(&guard.words, &scene), NO_START).passed());
+        }
+
+        let packer = sopk("s_setreg_b32", 10, 25 | (2 << 11));
+        let poll = sop1("s_mov_b32", 10, 239);
+        let guard = sopc("s_bitcmp1_b32", 1, 159);
+        for (words, protocol, start) in [
+            (vec![COMBINED_END], false, None),
+            (vec![packer, END], false, None),
+            (vec![poll, END], false, None),
+            (vec![guard, COMBINED_END], true, Some(true)),
+            (vec![packer, poll, END], true, Some(false)),
+            (vec![guard, packer, poll, END], true, Some(true)),
+        ] {
+            let rows = visits(&words, &scene);
+            assert_eq!(native(&rows, NO_PROTOCOL).passed(), protocol);
+            if let Some(pass) = start {
+                assert_eq!(native(&rows, NO_START).passed(), pass);
+            } else {
+                assert!(rows.iter().all(|row| row.site != NO_START));
+            }
+        }
+    }
+}
+
+#[test]
+fn pops_boundary_counters_and_lane_operand_classes() {
+    use crate::tables::{DS, VOP1, VOP3};
+
+    let check = |f: &Fixture, scene: &Spec, site: &Site, pass: bool| {
+        let code = crate::decode_native_program(&f.words).unwrap();
+        let mut reached = false;
+        observe_prepare(&code, scene, |row| {
+            if row.site == site {
+                let Verdict::Native(predicate) = row.verdict else { panic!("{row:?}") };
+                reached |= predicate.passed() == pass;
+            }
+        });
+        assert!(reached, "{site:?} pass={pass} {:x?}", f.words);
+    };
+    // The release test depends on three outstanding counter bits and the
+    // selected release form. Those bits are set by native decoded accesses.
+    let issues = [
+        [0xe050_2000, 0x8000_0100], // VM, buffer_load_dword
+        [0xe070_2000, 0x8000_0100], // VS, buffer_store_dword
+        [0xf400_020a, u32::from(OP_NULL) << 25], // LGKM, s_load_dword from s[20:21]
+    ];
+    let vector = |src| 0x7e00_0000 | 20 << 17 | op(VOP1, "v_mov_b32") << 9 | src;
+    for wave64 in [false, true] {
+        let scene = Spec { wave64, ..spec(0, 0, RSRC2_LOAD_COLLISION_WAVEID, true) };
+        for mask in 0..8 {
+            let body = issues.iter().enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0).flat_map(|(_, words)| *words).collect::<Vec<_>>();
+            for combined in [false, true] {
+                let f = fixture(1, 10, combined, false, &body);
+                check(&f, &scene, RELEASE_PHASE, combined || mask == 0);
+            }
+        }
+
+        // cross_lane reads the decoded DPP class or the base opcode. All
+        // remaining source fields in these forms have no bearing on it.
+        // Sweep the distinct source encodings and extension forms for VOP1.
+        for (src, ext, cross) in [
+            (128, None, false), (20, None, false), (276, None, false),
+            (255, Some(0), false), (249, Some(0x0006_0614), false),
+            (249, Some(0x0086_0614), false),
+            (233, Some(0xfac68814), true), (234, Some(0xfac68814), true),
+            (250, Some(0xff00_e414), true),
+        ] {
+            let mut body = vec![vector(src)];
+            body.extend(ext);
+            check(&fixture(1, 10, true, false, &body), &scene, NO_CROSS_LANE, !cross);
+        }
+        let forms = [
+            vec![0x7e00_0000 | 20 << 17 | op(VOP1, "v_readfirstlane_b32") << 9 | 276],
+            vec![0xd400_0000 | op(VOP3, "v_readlane_b32_e64") << 16 | 20, 276 | 128 << 9],
+            vec![0xd400_0000 | op(VOP3, "v_permlane16_b32") << 16 | 20, 276 | 20 << 9 | 21 << 18],
+            vec![0xd400_0000 | op(VOP3, "v_permlanex16_b32") << 16 | 20, 276 | 20 << 9 | 21 << 18],
+            vec![0xd800_0000 | op(DS, "ds_swizzle_b32") << 18, 20 << 24 | 21],
+            vec![0xd800_0000 | op(DS, "ds_permute_b32") << 18, 20 << 24 | 21 << 8 | 22],
+            vec![0xd800_0000 | op(DS, "ds_bpermute_b32") << 18, 20 << 24 | 21 << 8 | 22],
+        ];
+        for body in forms {
+            check(&fixture(1, 10, true, false, &body), &scene, NO_CROSS_LANE, false);
+        }
+
+        for (word, pass) in [
+            (sop1("s_mov_b32", 29, 128), true),
+            (sop1("s_mov_b32", 29, 20), true),
+            (sop1("s_mov_b32", 29, 1), false),
+            (sop1("s_mov_b32", 29, 11), false),
+            (sop1("s_mov_b64", 28, 0), false),
+            (sop1("s_mov_b64", 28, 10), false),
+            (sop1("s_mov_b64", 28, 20), true),
+            (sop1("s_movrels_b32", 29, 20), false),
+        ] {
+            let f = fixture(1, 10, true, false, &[word]);
+            let code = crate::decode_native_program(&f.words).unwrap();
+            let mut result = None;
+            observe_prepare(&code, &scene, |row| {
+                if row.site == LIVE_READ && row.operand == Some((4 * f.body) as u64) {
+                    let Verdict::Native(predicate) = row.verdict else { panic!("{row:?}") };
+                    result = Some(predicate.passed());
+                }
+            });
+            assert_eq!(result, Some(pass), "{word:#x}");
+        }
+    }
+}
+
+
+#[test]
+fn pops_early_termination_and_successor_classes_use_reached_native_checks() {
+    let scene = spec(0, 0, RSRC2_LOAD_COLLISION_WAVEID, true);
+    let pass_at = |words: &[u32], scene: &Spec, site, pc| {
+        let code = crate::decode_native_program(words).unwrap();
+        let mut result = None;
+        observe_prepare(&code, scene, |row| {
+            if row.site == site && row.operand == Some(pc) {
+                if let Verdict::Native(predicate) = row.verdict {
+                    result = Some(predicate.passed());
+                }
+            }
+        });
+        result
+    };
+    for wave64 in [false, true] {
+        for enabled in [false, true] {
+            for trap in [false, true] {
+                let mut scene = Spec { wave64, ..scene.clone() };
+                let words = if trap {
+                    if enabled { scene.cs_rsrc2 |= super::super::RSRC2_TRAP_PRESENT; }
+                    vec![sopp("s_trap", 0)]
+                } else {
+                    // EXP NULL, VM is bit 12 (AMD RDNA2 ISA Table 106).
+                    vec![0xf800_0090 | (u32::from(enabled) << 12), 0]
+                };
+                let f = fixture(1, 10, false, false, &words);
+                let prefix = [words.as_slice(), f.words.as_slice()].concat();
+                assert_eq!(pass_at(&prefix, &scene, VM_OR_TRAP, 0), Some(!enabled));
+                assert_eq!(pass_at(&f.words, &scene, VM_OR_TRAP, (f.body * 4) as u64), Some(!enabled));
+
+                let mut after = fixture(1, 10, false, false, &[]);
+                let at = after.release + 1;
+                after.words.splice(at..at + 1, words);
+                assert_eq!(pass_at(&after.words, &scene, VM_OR_TRAP, (at * 4) as u64), Some(true));
+            }
+        }
+    }
+
+    let indirect = sop1("s_setpc_b64", 0, 20);
+    assert_eq!(pass_at(&[indirect, END], &scene, READ_SUCCESSOR, 0), Some(false));
+    let overwrite = sop1("s_mov_b32", 1, 128);
+    assert_eq!(pass_at(&[overwrite, indirect, END], &scene, READ_SUCCESSOR, 4), Some(true));
+    let mut f = fixture(1, 10, false, false, &[sopp("s_nop", 0)]);
+    f.words[0] = sopp("s_branch", 0x7fff);
+    assert_eq!(pass_at(&f.words, &scene, SUCCESSORS, 0), Some(false));
+    f.words[0] = sopp("s_branch", 0);
+    branch_to(&mut f.words, 0, f.release);
+    assert_eq!(pass_at(&f.words, &scene, RELEASE_PHASE, (f.release * 4) as u64), Some(false));
 }

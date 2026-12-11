@@ -17,6 +17,7 @@ pub use position_checks::position_exports;
 pub use resource_checks::resource_layout;
 mod preflight_checks;
 pub use preflight_checks::{formatted_accesses, instruction, program_input};
+pub mod pops_checks;
 pub(crate) mod wave_checks;
 pub use wave_checks::{NativePredicate, OpcodeDomain, OpcodeSet, semantic_inputs};
 

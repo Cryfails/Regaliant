@@ -11,6 +11,7 @@ pub struct NativePredicate {
     pass: bool,
     assumption: Option<&'static str>,
     structure: Option<&'static str>,
+    uniform_domain: bool,
 }
 
 impl NativePredicate {
@@ -20,6 +21,7 @@ impl NativePredicate {
             pass,
             assumption: None,
             structure: None,
+            uniform_domain: false,
         }
     }
 
@@ -29,6 +31,7 @@ impl NativePredicate {
             pass,
             assumption: Some(assumption),
             structure: None,
+            uniform_domain: false,
         }
     }
 
@@ -37,7 +40,17 @@ impl NativePredicate {
             pass,
             assumption: Some(assumption),
             structure: Some(structure),
+            uniform_domain: false,
         }
+    }
+
+    pub(crate) fn all_structure(pass: bool, assumption: &'static str, structure: &'static str) -> Self {
+        // Report an unexpected result as a failure even on a proved domain.
+        Self { uniform_domain: pass, ..Self::structure(pass, assumption, structure) }
+    }
+
+    pub fn uniform_domain(self) -> bool {
+        self.uniform_domain
     }
 
     #[inline]
@@ -85,29 +98,6 @@ pub(crate) const fn vgpr_site(
         source,
         stand_in: "V",
     }
-}
-
-pub(crate) fn pops_proof(site: &Site) -> Option<&'static str> {
-    Some(match site.id {
-        "site.f8a4d4d749ce.2" => {
-            "fragment_special_uses_start_a_guarded_poll_or_have_packer_write_and_poll"
-        }
-        "site.2e72e34d19f5.1" => "poll_has_an_overlap_guard_reading_the_wave_slot",
-        "site.6be303bbd1c4.1" => {
-            "reachable_special_use_is_the_matched_release_or_inside_the_removed_poll"
-        }
-        "site.52485a408e39.1" => "reachable_read_avoids_live_collision_inputs_and_poll_scratch",
-        "site.e1196cd6ae2c.1" => "live_collision_or_ordered_path_has_a_proven_successor",
-        "site.45d5046d41f6.1" => "branch_outside_removed_poll_has_decoded_direct_successors",
-        "site.785eb2f9315a.3" => "forward_path_enters_ordered_body_before_interlock_begins",
-        "site.785eb2f9315a.5" => "release_has_open_interlock_and_drained_memory_or_combined_end",
-        "site.785eb2f9315a.6" => "ordered_body_has_no_cross_lane_operation",
-        "site.785eb2f9315a.7" => "reachable_end_has_released_interlock",
-        "site.785eb2f9315a.8" => "each_reachable_nonterminal_instruction_has_all_edges",
-        "site.785eb2f9315a.9" => "incoming_edges_to_a_join_agree_on_interlock_phase",
-        "site.785eb2f9315a.10" => "forward_path_reaches_an_end_after_release",
-        _ => return None,
-    })
 }
 
 pub(crate) fn wave_proof(site: &Site) -> Option<&'static str> {

@@ -26,6 +26,7 @@
 //! slot no enabled vector lands in, the channel of an enabled output that the export does not enable, a compressed export, and POS4
 //! (target 16), which PA_CL_VS_OUT_CNTL gives no vector.
 
+use super::what_if::{Visit, pops_checks::{Observer, POSITION_MISSING}};
 use crate::{Enc, Inst};
 
 /// Bits of PA_CL_VS_OUT_CNTL the layout reads: the clip and cull enables (0..15), the four USE_VTX outputs (16..19) and the three
@@ -486,19 +487,31 @@ pub fn program_sets_point_size(vs_out: Option<u32>) -> bool {
 
 /// The end of a vertex stage's translation: an output the layout enables that no export wrote is a named refusal (the hardware would
 /// read what the program never exported).
-pub(super) fn finish(tr: &mut T) {
+pub(super) fn finish<const REPLAY: bool>(tr: &mut T, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) {
     let Some(w) = tr.spec.vs_out else { return };
     let l = Layout::of(w);
     let seen = tr.pos_seen;
     let mut missing = Vec::new();
     for slot in 0..8u32 {
-        if l.slots() >> slot & 1 != 0 && l.has(Layout::distance_vector(slot)) && seen >> slot & 1 == 0 {
-            missing.push(format!("distance {slot}"));
+        if l.slots() >> slot & 1 != 0 && l.has(Layout::distance_vector(slot)) {
+            let written = seen >> slot & 1 != 0;
+            if REPLAY {
+                observer.check(POSITION_MISSING, u64::from(slot), written);
+            }
+            if !written {
+                missing.push(format!("distance {slot}"));
+            }
         }
     }
     for (on, bit, what) in [(l.point_size(), SEEN_PSIZE, "the point size"), (l.layer(), SEEN_LAYER, "the layer"), (l.viewport(), SEEN_VIEWPORT, "the viewport index")] {
-        if on && seen & bit == 0 {
-            missing.push(what.to_string());
+        if on {
+            let written = seen & bit != 0;
+            if REPLAY {
+                observer.check(POSITION_MISSING, u64::from(bit.trailing_zeros()), written);
+            }
+            if !written {
+                missing.push(what.to_string());
+            }
         }
     }
     for what in missing {
@@ -593,6 +606,11 @@ mod tests {
 
     /// A vertex stage that exports `pos0` (POS0, all four channels) and then each of `exports` as (target, EN, compressed).
     fn vertex(word: Option<u32>, planes: bool, exports: &[(u32, u32, bool)]) -> Output {
+        let (code, plan, spec) = vertex_inputs(word, planes, exports);
+        translate(&code, &plan, &spec).unwrap()
+    }
+
+    fn vertex_inputs(word: Option<u32>, planes: bool, exports: &[(u32, u32, bool)]) -> (Vec<Inst>, Plan, Spec) {
         let mut words = exp(12, 0xF, false).to_vec();
         for &(t, en, c) in exports {
             words.extend(exp(t, en, c));
@@ -604,7 +622,7 @@ mod tests {
         spec.stage = Stage::Vertex;
         spec.clip_planes = planes;
         spec.vs_out = word;
-        translate(&code, &plan, &spec).unwrap()
+        (code, plan, spec)
     }
 
     fn module(out: &Output) -> Module {
@@ -794,6 +812,65 @@ mod tests {
         let with = module(&vertex(Some(misc | 1 << 16), true, &program));
         assert_eq!(builtins(&with).get("PointSize"), Some(&0));
         assert!(program_sets_point_size(Some(misc | 1 << 16)) && !program_sets_point_size(Some(misc)) && !program_sets_point_size(None));
+    }
+
+
+    #[test]
+    fn position_finish_visits_enabled_outputs_after_native_emission() {
+        use super::super::what_if::{Verdict, pops_checks, wave_checks::witnesses::Audit};
+
+        let mut audit = Audit::default();
+        // EXP Table 106: COMPR is one bit and EN is four. These affect
+        // whether an enabled output's store was emitted. The four clip/cull
+        // enable combinations for each distance reduce to the same predicate
+        // once that distance's vector exists. The three vector enables only
+        // route the vectors to POS1–POS3; test every route separately.
+        for slot in 0..11 {
+            let (vector, channel, enables) = match slot {
+                0..=7 => (Layout::distance_vector(slot), slot % 4, vec![0, 1 << slot, 1 << (8 + slot), 0x101 << slot]),
+                8 => (Vector::Misc, 0, vec![0, 1 << 16]),
+                9 => (Vector::Misc, 2, vec![0, 1 << 18]),
+                _ => (Vector::Misc, 2, vec![0, 1 << 19]),
+            };
+            for vectors in 0..8 {
+                for &enable in &enables {
+                    let word = vectors << 21 | enable;
+                    let target = Layout::of(word).target_of(vector);
+                    for (en, compr) in (0..16).flat_map(|en| [(en, false), (en, true)]) {
+                        let exports = [(target.unwrap_or(POS4), en, compr)];
+                        let (code, plan, mut spec) = vertex_inputs(Some(word), false, &exports);
+                        spec.wave64 = vectors & 1 != 0;
+                        let mut rows = Vec::new();
+                        let out = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+                            if row.site == POSITION_MISSING {
+                                rows.push(row);
+                                audit.visit(row);
+                            }
+                        }).unwrap();
+                        let applies = enable != 0 && target.is_some();
+                        let pass = !compr && en & (1 << channel) != 0;
+                        if applies {
+                            assert_eq!(rows.len(), 1, "{word:x} {exports:?}");
+                            let Verdict::Native(native) = rows[0].verdict else { panic!("{rows:?}") };
+                            assert_eq!(rows[0].operand, Some(u64::from(slot)));
+                            assert_eq!(native.passed(), pass, "{word:x} {exports:?}");
+                        } else {
+                            assert!(rows.is_empty(), "{word:x} {exports:?}: {rows:?}");
+                        }
+                        assert_eq!(out.warnings.iter().any(|w| w.contains("export_pos_missing")), applies && !pass);
+                    }
+                }
+            }
+        }
+        audit.require_both(&[POSITION_MISSING]);
+        for extra in [&[][..], &[(POS1, 1, false)][..]] {
+            let (code, plan, spec) = vertex_inputs(Some(MISC | (1 << 16)), true, extra);
+            let mut rows = Vec::new();
+            let out = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| rows.push(row)).unwrap();
+            let native = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap();
+            assert_eq!(out.spirv, native.spirv);
+            assert_eq!(out.warnings, native.warnings);
+        }
     }
 
     /// What no source defines is a named refusal: an export no enabled vector lands in, a channel the layout needs and the export does

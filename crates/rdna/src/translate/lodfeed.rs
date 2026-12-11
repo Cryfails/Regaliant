@@ -37,6 +37,7 @@
 //!
 //! What no source defines stays a named refusal, never a zero ([`name::FLAGS`] for the packet's reserved bits, [`name::LEVEL_15`], ...).
 
+use super::what_if::{Visit, pops_checks::{LOD_OFFSET, Observer}};
 use super::mem::{lod_coord, lod_count_slot};
 use super::{e, ImageDim, Stage, R, T};
 use crate::Inst;
@@ -402,11 +403,15 @@ pub(super) struct SampleIn<'a> {
 
 /// The info word of the image resource `r` of `ins` (its own block, or the entry of its table the lane selects) and, for a table, whether the
 /// entry is inside it.
-fn image_info(tr: &mut T, ins: &Inst, r: usize) -> R<(Word, Option<Word>)> {
+fn image_info<const REPLAY: bool>(tr: &mut T, ins: &Inst, r: usize, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<(Word, Option<Word>)> {
     let (u, bt) = (tr.t.u32, tr.t.bool_);
     Ok(match tr.image_tables.get(&r).copied() {
         Some(pc) => {
-            let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+            let offset = tr.table_offsets.get(&pc);
+            if REPLAY {
+                observer.check(LOD_OFFSET, (u64::from(ins.pc) << 32) | u64::from(pc), offset.is_some());
+            }
+            let ov = *offset.ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
             let off = e(tr.b.load(u, None, ov, None, []))?;
             let k5 = tr.u(5);
             let raw = e(tr.b.shift_right_logical(u, None, off, k5))?;
@@ -430,10 +435,10 @@ fn image_info(tr: &mut T, ins: &Inst, r: usize) -> R<(Word, Option<Word>)> {
 /// Cost per sample when the T# does not count: one info-word load, one test. Counted: [`LodForm::BaseLevel`] one add; [`LodForm::Implicit`] one
 /// `OpImageQueryLod`; the chain forms about 12 ALU operations (a gradient about 12 more and one size query), then a subgroup reduction and at
 /// most one atomic minimum and one atomic add per subgroup and bank.
-pub(super) fn after_sample(tr: &mut T, ins: &Inst, s: &SampleIn, form: LodForm) -> R<()> {
+pub(super) fn after_sample<const REPLAY: bool>(tr: &mut T, ins: &Inst, s: &SampleIn, form: LodForm, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let Some(&(r, smp)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
     let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
-    let (info, in_table) = image_info(tr, ins, r)?;
+    let (info, in_table) = image_info(tr, ins, r, observer)?;
     let zero_f = tr.f(0.0);
     // The finest level read, relative to the view, as a float already floored.
     let level = match form {
@@ -542,10 +547,13 @@ pub(super) fn after_sample(tr: &mut T, ins: &Inst, s: &SampleIn, form: LodForm) 
 /// The feedback after a load, store or atomic of a counted T#: the level its operand selects (`level`, the raw dword of `image_load_mip` or
 /// `image_store_mip`, view relative, clamped to the view's last level), the view's base level where the instruction has none. Cost as a
 /// [`LodForm::BaseLevel`] sample plus one minimum.
-pub(super) fn after_operand(tr: &mut T, ins: &Inst, level: Option<Word>) -> R<()> {
+pub(super) fn after_operand<const REPLAY: bool>(
+    tr: &mut T, ins: &Inst, level: Option<Word>,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+) -> R<()> {
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
     let u = tr.t.u32;
-    let (info, in_table) = image_info(tr, ins, r)?;
+    let (info, in_table) = image_info(tr, ins, r, observer)?;
     let rel = match level {
         Some(l) => {
             let k8 = tr.u(INFO_LEVELS_SHIFT);
@@ -1056,6 +1064,82 @@ mod tests {
 
     fn atomics(m: &Module) -> usize {
         count(m, Op::AtomicUMin) + count(m, Op::AtomicIAdd) + count(m, Op::AtomicOr)
+    }
+
+
+    #[test]
+    fn lod_table_offset_is_preallocated_for_each_native_table_pc() {
+        use super::super::what_if::{Verdict, pops_checks};
+
+        // A global S_LOAD and a V# S_BUFFER_LOAD both establish a table PC.
+        // Sample the first PC twice, and independently sample a second PC.
+        // A plain T# has no table PC. No instruction removes an allocated PC.
+        for scalar_buffer in [false, true] {
+            for stage in [Stage::Vertex, Stage::Fragment, Stage::Compute] {
+                for form in [
+                    "image_sample", "image_sample_b", "image_sample_l", "image_sample_lz",
+                    "image_sample_d", "image_gather4", "image_load", "image_load_mip",
+                ] {
+                    let mut sample = program(form);
+                    if form == "image_gather4" {
+                        // One selected component is the MIMG gather's DMASK.
+                        sample[0] = (sample[0] & !(0xf << 8)) | (1 << 8);
+                    }
+                    let sample_of = |base: u32| [sample[0], 4u32 << 8 | base << 16 | 6u32 << 21];
+                    // s_and_b32 s28, s28, 3; s_lshl_b32 s28, s28, 5. SOFFSET=s28
+                    // is a dynamic 32-byte-aligned offset for both loads.
+                    let alu = |name: &str, imm: u32| {
+                        let op = crate::tables::SOP2.iter().find(|(_, n)| *n == name).unwrap().0;
+                        0x8000_0000 | u32::from(op) << 23 | 28 << 16 | (128 + imm) << 8 | 28
+                    };
+                    let mut words = vec![alu("s_and_b32", 3), alu("s_lshl_b32", 5)];
+                    let op = if scalar_buffer { 11 } else { 3 };
+                    words.extend([0xf400_0000 | op << 18 | 8 << 6, 28 << 25]);
+                    words.extend([0xf400_0000 | op << 18 | 16 << 6, 28 << 25]);
+                    words.extend(sample_of(2));
+                    words.extend(sample_of(2));
+                    words.extend(sample_of(4));
+                    words.extend(sample_of(0));
+                    words.push(0xbf81_0000);
+                    let code = crate::decode_native_program(&words).unwrap();
+                    let plan = crate::analysis::analyze_native(&code, 32, 0, &Default::default());
+                    assert!(plan.errors.is_empty(), "{stage:?} {form} {:?}", plan.errors);
+                    assert_eq!(plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).count(), 2);
+                    let mut spec = cs_spec([64, 1, 1]);
+                    spec.stage = stage;
+                    spec.user_sgprs = 32;
+                    spec.bindless = true;
+                    spec.addresses = true;
+                    spec.lod_stats = true;
+                    spec.resources = plan.resources.iter().map(|res| match res.kind {
+                        ResKind::Buffer => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                        ResKind::Global => ResSpec::Global,
+                        ResKind::ImageTable | ResKind::Image => ResSpec::Image {
+                            dim: ImageDim::D2, class: NumClass::Float, depth: false,
+                        },
+                        ResKind::Sampler => ResSpec::Sampler,
+                    }).collect();
+                    let mut rows = Vec::new();
+                    let out = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+                        if row.site == LOD_OFFSET { rows.push(row); }
+                    }).unwrap();
+                    let native = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap();
+                    assert_eq!(out.spirv, native.spirv);
+                    assert_eq!(out.warnings, native.warnings);
+                    let expected = [(24u64 << 32) | 8, (32u64 << 32) | 8, (40u64 << 32) | 16];
+                    assert_eq!(rows.iter().filter_map(|row| row.operand).collect::<Vec<_>>(), expected, "{stage:?} {form}");
+                    for row in rows {
+                        let Verdict::Native(check) = row.verdict else { panic!("{row:?}") };
+                        assert!(check.passed() && check.uniform_domain() && check.program_structure().is_some());
+                    }
+                    spec.lod_stats = false;
+                    let plain = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+                        assert_ne!(row.site, LOD_OFFSET);
+                    }).unwrap();
+                    assert_eq!(plain.spirv, translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap().spirv);
+                }
+            }
+        }
     }
 
     #[test]

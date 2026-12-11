@@ -87,6 +87,7 @@ pub mod semantic;
 mod waveor;
 mod wlane;
 pub mod what_if;
+use what_if::{Visit, pops_checks::Observer};
 
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
@@ -4429,23 +4430,23 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
     s
 }
 
-fn emit_body(tr: &mut T, code: &[Inst]) -> R<()> {
+fn emit_body<const REPLAY: bool>(tr: &mut T, code: &[Inst], observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     pops_begin(tr)?;
     let starts = block_starts(code);
     if starts.len() == 1 {
         for ins in code {
             pops::boundary(tr, ins.pc)?;
             if ins.is_endpgm() { break; }
-            translate_inst(tr, ins)?;
+            translate_inst(tr, ins, observer)?;
         }
         pops_end(tr)?;
         return ok(tr.b.ret());
     }
     match loop_ranges(code, &starts) {
         Some(loops) if !tr.spec.force_dispatcher && (loops.is_empty() || !tr.spec.dispatcher_for_loops) =>
-            emit_structured(tr, code, &starts, &loops),
+            emit_structured(tr, code, &starts, &loops, observer),
         _ if tr.pops_region.is_some() => Err(pops::WAIT_SEQUENCE.into()),
-        _ => emit_dispatch_loop(tr, code, &starts),
+        _ => emit_dispatch_loop(tr, code, &starts, observer),
     }
 }
 
@@ -4483,6 +4484,13 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
 pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
+    translate_with_checks(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, &mut Observer::<false, _>(|_| {}))
+}
+
+pub(crate) fn translate_with_checks<const REPLAY: bool>(
+    code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
+    strict_pops: bool, pops_memory_model: bool, observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+) -> R<Output> {
     if preflight::empty_program(code) {
         return Err("empty program".into());
     }
@@ -5536,11 +5544,11 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     }
 
     // Body.
-    emit_body(&mut tr, code)?;
+    emit_body(&mut tr, code, observer)?;
     ok(tr.b.end_function())?;
     tr.place_sgpr_hoist()?;
     // An output the position layout enables that no export wrote is a named refusal (`posexport`).
-    posexport::finish(&mut tr);
+    posexport::finish(&mut tr, observer);
 
     let model = match spec.stage {
         Stage::Vertex => ExecutionModel::Vertex,
@@ -5647,7 +5655,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
     }
     if needs_pops_memory {
-        pops::mark_ordered_accesses(tr.b.module_mut())?;
+        pops::mark_ordered_accesses(tr.b.module_mut(), observer)?;
     }
     let spirv = tr.b.module().assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
@@ -6057,7 +6065,7 @@ pub(crate) fn masked_skip(code: &[Inst], k: usize) -> Option<bool> {
     code[k + 1..].iter().take_while(|i| i.pc < target).all(exec_masked).then_some(taken)
 }
 
-fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
+fn emit_block_body<const REPLAY: bool>(tr: &mut T, code: &[Inst], start: u32, end: u32, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     // LDS accesses of other blocks are unknown here.
     tr.lds_state = 3;
     let mut next_pc = PC_EXIT;
@@ -6087,7 +6095,7 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
                 let mut body = |tr: &mut T| {
                     tr.reset_vcache();
                     tr.lane_guard = true;
-                    let r = run.iter().try_for_each(|i| translate_inst(tr, i));
+                    let r = run.iter().try_for_each(|i| translate_inst(tr, i, observer));
                     tr.lane_guard = false;
                     tr.reset_vcache();
                     r
@@ -6135,7 +6143,7 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
             terminated = true;
             break;
         }
-        translate_inst(tr, ins)?;
+        translate_inst(tr, ins, observer)?;
     }
     if !terminated {
         let x = tr.u(if end == u32::MAX { PC_EXIT } else { next_pc });
@@ -6188,12 +6196,12 @@ fn loop_ranges(code: &[Inst], starts: &BTreeSet<u32>) -> Option<Vec<(u32, u32)>>
 
 /// Structured control flow (see the module documentation): the blocks of
 /// [lo, hi) in address order, loops as structured loops.
-fn emit_structured(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)]) -> R<()> {
+fn emit_structured<const REPLAY: bool>(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)], observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let first = code[0].pc;
     let s0 = tr.u(first);
     ok(tr.b.store(tr.pc_var, s0, None, []))?;
     let starts_vec: Vec<u32> = starts.iter().copied().collect();
-    emit_range(tr, code, &starts_vec, loops, 0, starts_vec.len(), None)?;
+    emit_range(tr, code, &starts_vec, loops, 0, starts_vec.len(), None, observer)?;
     emit_watchdog_record(tr)?;
     pops_end(tr)?;
     ok(tr.b.ret())?;
@@ -6202,16 +6210,16 @@ fn emit_structured(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(
 
 /// Blocks `lo..hi` of `starts`; `inside`: the header of the loop being
 /// emitted (its own range is not a nested loop).
-fn emit_range(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
+fn emit_range<const REPLAY: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     if tr.spec.dom_nest {
-        return emit_nested(tr, code, starts, loops, lo, hi, inside);
+        return emit_nested(tr, code, starts, loops, lo, hi, inside, observer);
     }
     let mut i = lo;
     while i < hi {
         let s = starts[i];
         if let Some(&(h, end)) = loops.iter().find(|&&(h, _)| h == s && Some(h) != inside) {
             let j = starts.iter().position(|&x| x >= end).unwrap_or(starts.len()).min(hi);
-            emit_loop(tr, code, starts, loops, i, j, h)?;
+            emit_loop(tr, code, starts, loops, i, j, h, observer)?;
             i = j;
             continue;
         }
@@ -6223,7 +6231,7 @@ fn emit_range(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], l
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(here, body, merge, []))?;
         e(tr.b.begin_block(Some(body)))?;
-        emit_block_body(tr, code, s, end)?;
+        emit_block_body(tr, code, s, end, observer)?;
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;
         i += 1;
@@ -6297,7 +6305,7 @@ const MAX_NEST: u32 = 24;
 /// path from its dominator's region reaches (an if's join) needs no guard
 /// (`emit_tree`). Blocks no forward edge reaches hang off a virtual root and
 /// stay at the range's level.
-fn emit_nested(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
+fn emit_nested<const REPLAY: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let mut nodes: Vec<Node> = Vec::new();
     let mut i = lo;
     while i < hi {
@@ -6387,7 +6395,7 @@ fn emit_nested(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], 
     }
     let g = Graph { nodes, kids, succ, exits, pre, size, order };
     let top = g.kids[root].clone();
-    emit_tree(tr, code, starts, loops, &g, top, None, 0)
+    emit_tree(tr, code, starts, loops, &g, top, None, 0, observer)
 }
 
 /// Nodes `list` (siblings in address order) of `emit_nested`, each with
@@ -6397,7 +6405,7 @@ fn emit_nested(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], 
 /// (no exits, no loops, every edge of the parent and of the earlier
 /// siblings' subtrees into those or to it) runs without a guard: the next
 /// address is certainly its own there.
-fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32) -> R<()> {
+fn emit_tree<const REPLAY: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     // The parent's region so far: its members, their edges leaving it, and
     // whether one may exit.
     let mut members: crate::HashSet<usize> = crate::HashSet::default();
@@ -6424,7 +6432,7 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
             out.retain(|t| !members.contains(t));
         }
         if let Some(h) = node.header {
-            emit_loop(tr, code, starts, loops, node.lo, node.hi, h)?;
+            emit_loop(tr, code, starts, loops, node.lo, node.hi, h, observer)?;
             for &c in g.kids[k].iter().rev() {
                 queue.push_front(c);
             }
@@ -6434,9 +6442,9 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
         let end = starts.get(node.lo + 1).copied().unwrap_or(u32::MAX);
         let nested = depth < MAX_NEST;
         if certain {
-            emit_block_body(tr, code, s, end)?;
+            emit_block_body(tr, code, s, end, observer)?;
             if nested && !g.kids[k].is_empty() {
-                emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+                emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1, observer)?;
             } else {
                 for &c in g.kids[k].iter().rev() {
                     queue.push_front(c);
@@ -6451,9 +6459,9 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(here, body, merge, []))?;
         e(tr.b.begin_block(Some(body)))?;
-        emit_block_body(tr, code, s, end)?;
+        emit_block_body(tr, code, s, end, observer)?;
         if nested && !g.kids[k].is_empty() {
-            emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+            emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1, observer)?;
         }
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;
@@ -6468,14 +6476,14 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
 
 /// The loop with header `h` over blocks `lo..hi`: repeats while the next
 /// address is `h` (counted by the loop watchdog).
-fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, h: u32) -> R<()> {
+fn emit_loop<const REPLAY: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, h: u32, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let (head, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
     ok(tr.b.branch(head))?;
     e(tr.b.begin_block(Some(head)))?;
     ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
     ok(tr.b.branch(body))?;
     e(tr.b.begin_block(Some(body)))?;
-    emit_range(tr, code, starts, loops, lo, hi, Some(h))?;
+    emit_range(tr, code, starts, loops, lo, hi, Some(h), observer)?;
     ok(tr.b.branch(cont))?;
     e(tr.b.begin_block(Some(cont)))?;
     let bt = tr.t.bool_;
@@ -6543,7 +6551,7 @@ fn emit_watchdog_record(tr: &mut T) -> R<()> {
 /// sync block after other blocks of the round leaves the inner loop, whose
 /// merge reconverges each subgroup, and the next round starts at that block
 /// for every invocation, so its barriers are the same dynamic instances.
-fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()> {
+fn emit_dispatch_loop<const REPLAY: bool>(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let first = code[0].pc;
     let s0 = tr.u(first);
     ok(tr.b.store(tr.pc_var, s0, None, []))?;
@@ -6602,7 +6610,7 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     for (bi, &(start, id)) in block_ids.iter().enumerate() {
         e(tr.b.begin_block(Some(id)))?;
         let end = starts_vec.get(bi + 1).copied().unwrap_or(u32::MAX);
-        emit_block_body(tr, code, start, end)?;
+        emit_block_body(tr, code, start, end, observer)?;
         ok(tr.b.branch(sw_merge))?;
     }
     e(tr.b.begin_block(Some(sw_merge)))?;
@@ -6643,9 +6651,9 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     Ok(())
 }
 
-fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
+fn translate_inst<const REPLAY: bool>(tr: &mut T, ins: &Inst, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     tr.cur_pc = ins.pc;
-    translate_one(tr, ins)?;
+    translate_one(tr, ins, observer)?;
     if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, tr.probe_var) {
         if ins.pc == pc {
             let n = reg & 0xFFF;
@@ -6775,14 +6783,14 @@ fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
     })
 }
 
-fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
+fn translate_one<const REPLAY: bool>(tr: &mut T, ins: &Inst, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     match ins.enc {
         Enc::Sop2 | Enc::Sop1 | Enc::Sopc | Enc::Sopk | Enc::Sopp => alu::scalar(tr, ins),
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => alu::vector(tr, ins),
         Enc::Smem => mem::smem(tr, ins),
         Enc::Vintrp => mem::interp(tr, ins),
         Enc::Mubuf | Enc::Mtbuf => mem::buffer(tr, ins),
-        Enc::Mimg => mem::image(tr, ins),
+        Enc::Mimg => mem::image(tr, ins, observer),
         Enc::Exp => mem::export(tr, ins),
         Enc::Ds => mem::ds(tr, ins),
         // RDNA 2 ISA, section 13.8.1 (FLAT fields): "LDS: 0 = normal, 1 = transfer data between LDS and memory instead of VGPRs and memory". The

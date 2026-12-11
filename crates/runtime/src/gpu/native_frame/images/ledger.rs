@@ -1802,7 +1802,9 @@ fn carried_cover_cell<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::se
 }
 
 /// The cell's producer in the previous frame's executed-write log supplies the T input of the carry decision.
-/// A cell with no guest bytes, or bytes with no single producer, takes the named refusal and is decided unsealed.
+/// Bytes with no single producer take the named refusal and are decided unsealed. A cell with no guest span has no
+/// writer to attribute: the decision is sealed on the absent span, which only the predicate's `missing_span` stop
+/// can close (lead decision 12-11, fixm3b1b).
 pub(in crate::gpu::native_frame::images) fn carried_cover_witnessed(entry: Option<&Entry>, shadowed: bool,
     key: (u64, u32, u32), frame: &FrameStart, prev: Option<&super::super::issue::allwhy::WriterView>,
     scope: &mut super::super::issue::allwhy::what_if::Scope, pending: impl FnOnce() -> bool,
@@ -1812,7 +1814,7 @@ pub(in crate::gpu::native_frame::images) fn carried_cover_witnessed(entry: Optio
     let writer = match prev.zip(held) {
         Some((view, e)) => match attachment::carried_cover_read(e, key) {
             Some((bytes, read)) => attach_t::carried_cover_evaluation(scope, view, bytes, read),
-            None => Err("writer_unrecorded"),
+            None => Ok(attach_t::carried_cover_absent_evaluation(scope, key)),
         },
         None => Ok(None),
     };

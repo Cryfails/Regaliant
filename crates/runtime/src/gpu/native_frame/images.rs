@@ -47,6 +47,8 @@ mod fixm3b1_attachments;
 #[cfg(test)]
 pub(crate) use fixm3b1_attachments::{AttachmentRig as Fixm3b1AttachmentRig, carried_cover_writers as fixm3b1_carried_cover_writers};
 #[cfg(test)]
+pub(crate) use fixm3b1_attachments::{absent_span_input as fixm3b1b_absent_span_input, other_cell_input as fixm3b1b_other_cell_input};
+#[cfg(test)]
 pub(crate) use fixm2a2_writers::sparse_layout_refused_batch as fixm2a2_sparse_layout_refused;
 mod diagnostics;
 pub(super) mod depth_layout;

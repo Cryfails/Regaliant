@@ -87,6 +87,46 @@ pub(in crate::gpu::native_frame) fn carried_cover_evaluation<'a>(
     Ok(Some(Evaluation::begin(&mut scope.sealed, || input)))
 }
 
+/// LEAD DECISION 12-11 (fixm3b1b): a retained cell with no guest span has no
+/// writer to attribute. Its T part is a missing input, not a witness: the
+/// carry predicate's `missing_span` arm is the native stop that finds the span
+/// absent, and the decision is sealed on that absent operand.
+pub(in crate::gpu::native_frame) const CARRIED_ABSENT: super::AbsentOperand = super::AbsentOperand {
+    row: CARRIED_COVER,
+    class: "cell_without_span",
+    operand: "carried cover cell guest span",
+    stop: "draw.attachment.carried_cover",
+};
+
+/// A frame-start carry has no command. Its occurrence is the cell itself: the
+/// subresource (level, layer) and the image's guest key, which every cover
+/// cell has even when the image has no guest span.
+pub(in crate::gpu::native_frame) fn carried_cell_occurrence((base, level, layer): (u64, u32, u32)) -> Occurrence {
+    Occurrence { command: Unrun::NO_CMD, version: (u64::from(level) << 32) | u64::from(layer), generation: base }
+}
+
+/// The missing-input obligation of a carried cell whose guest span is absent.
+pub(in crate::gpu::native_frame) fn carried_cover_absent_input(key: (u64, u32, u32), run: Run) -> Input {
+    Input {
+        row: CARRIED_ABSENT.row,
+        scenario: super::AbsentOperand::SCENARIO,
+        class: CARRIED_ABSENT.class,
+        occurrence: carried_cell_occurrence(key),
+        run,
+        provenance: Provenance::Absent { operand: CARRIED_ABSENT.operand, stop: CARRIED_ABSENT.stop },
+        device_offer: 0,
+        specialization: "carried_cover",
+    }
+}
+
+/// `None` when the scope seals nothing.
+pub(in crate::gpu::native_frame) fn carried_cover_absent_evaluation(
+    scope: &mut Scope, key: (u64, u32, u32),
+) -> Option<Evaluation<'_, On>> {
+    let run = scope.sealed_run?;
+    Some(Evaluation::begin(&mut scope.sealed, || carried_cover_absent_input(key, run)))
+}
+
 pub(in crate::gpu::native_frame) const ATTACHMENT_SCENARIO: &str = "ordered_attachment_writer";
 pub(in crate::gpu::native_frame) const ATTACHMENT_CLASS: &str = "attachment_cells";
 

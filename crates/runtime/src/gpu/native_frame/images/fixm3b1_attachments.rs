@@ -122,24 +122,43 @@ pub(crate) fn carried_cover_writers() -> (WitnessBatch, Vec<Input>) {
     // A later MAY write over the cell: the producer is ambiguous, the native decision still runs unsealed.
     let (_later, ambiguous) = previous_frame(&rig.0.active.surfaces.get(&COLOR).unwrap(), Some(Strength::May));
     assert_eq!(carry(&rig, &frame(), Some(&ambiguous), &mut scope), (Ok(()), Some("writer_ambiguous"), 0));
-    // No guest bytes for the cell: nothing to attribute, the named refusal, and the native missing-span arm.
+    // No guest span for the cell (fixm3b1b, lead decision 12-11): nothing to attribute. The decision is sealed on
+    // the absent span and the native missing-span arm is the stop that leaves it absent.
     rig.0.active.surfaces.get_mut(&COLOR).unwrap().range = None;
+    assert!(attachment::carried_cover_read(rig.0.active.surfaces.get(&COLOR).unwrap(), KEY).is_none());
     let mut disjoint = frame();
     Arc::make_mut(&mut disjoint.prev.ranges).add(COLOR - 1, COLOR);
     assert_eq!(carry(&rig, &disjoint, Some(&view), &mut scope),
-        (Err("carried_cover_cell_backing_span_missing"), Some("writer_unrecorded"), 0));
+        (Err("carried_cover_cell_backing_span_missing"), None, 1));
+    // Must change nothing: without a view the same native stop, and no witness.
+    assert_eq!(carry(&rig, &disjoint, None, &mut scope), (Err("carried_cover_cell_backing_span_missing"), None, 0));
     drop(recorder);
-    (scope.take_sealed(), vec![expected])
+    (scope.take_sealed(), vec![expected, absent_span_input()])
+}
+
+/// The missing-input obligation of the fixture's unspanned cell.
+pub(crate) fn absent_span_input() -> Input {
+    attach_t::carried_cover_absent_input(KEY, Run::Fixture)
+}
+
+/// Another retained cell of the same image (layer 1): a proof naming it names a different consumer.
+pub(crate) fn other_cell_input() -> Input {
+    attach_t::carried_cover_absent_input((COLOR, 0, 1), Run::Fixture)
 }
 
 #[test]
 fn fixm3b1_carried_cover_writers() {
     let (batch, expected) = carried_cover_writers();
     let branches: BTreeSet<_> = batch.events().map(|(witness, _, input)| {
-        assert_eq!(input, &expected[0], "every witness was decided on the one known producer");
+        if witness.branch() == "draw.attachment.carried_cover.missing_span" {
+            assert_eq!(input, &expected[1], "the unspanned cell is decided on its absent span");
+            assert_eq!(witness.outcome(), rdna::seal::Outcome::Fail);
+        } else {
+            assert_eq!(input, &expected[0], "every spanned witness was decided on the one known producer");
+        }
         witness.branch()
     }).collect();
-    assert_eq!(branches.len(), 7, "{branches:?}");
+    assert_eq!(branches.len(), 8, "{branches:?}");
 }
 
 /// A store holding one colour target at `COLOR` (no device handles) and the surface a draw binds for it, for the

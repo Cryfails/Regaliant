@@ -2200,6 +2200,11 @@ pub(super) fn image_num_class(format: u16) -> Result<NumClass, &'static str> {
 /// the card's own units (`FORMAT_NATIVE`, `rdna::translate::fmtplan`: a texel buffer view the dispatch gives the V#'s format).
 /// One spec for every V# of a program (no variants), and no shader decodes a format or a swizzle.
 pub fn buffer_spec(formatted: bool, _v: &Vsharp) -> ResSpec {
+    buffer_spec_for_plan(formatted)
+}
+
+#[inline]
+pub(super) fn buffer_spec_for_plan(formatted: bool) -> ResSpec {
     if formatted {
         ResSpec::Buffer { format: rdna::translate::FORMAT_NATIVE, dst_sel: 0 }
     } else {
@@ -2215,12 +2220,42 @@ pub fn image_spec(t: &Tsharp) -> Result<ResSpec, &'static str> {
     Ok(ResSpec::Image { dim, class: image_num_class(t.format)?, depth: false })
 }
 
+#[inline]
+fn dispatch_image_spec<const OBSERVE: bool>(guest: &super::guest::GuestReader<'_, OBSERVE>, res: &rdna::analysis::Resource, user: &[u32], code_base: u64) -> Result<Option<ResSpec>, Why> {
+    let mut words = [0; 8];
+    let mut gpu = false;
+    for (word, provenance) in words.iter_mut().zip(&res.dwords) {
+        match guest.chain_prov(provenance, user, code_base)? {
+            Val::Known(value) => *word = value,
+            Val::Gpu(_) => gpu = true,
+        }
+    }
+    if gpu {
+        return Ok(None);
+    }
+    let t = Tsharp::decode(&words);
+    image_spec(&t).map(Some).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))
+}
+
 /// The spec of an image table resource: the dimension and number class of its first usable entry (the rule the store
 /// builds a table's one view kind by, and this consumer checks every entry's T# against: `image_spec` of the entry).
 /// None when no entry is usable.
 pub fn table_spec(entries: &[Option<Tsharp>]) -> Option<ResSpec> {
     let t = entries.iter().flatten().next()?;
     Some(ResSpec::Image { dim: ImageDim::from_type(t.ty, t.depth)?, class: image_num_class(t.format).ok()?, depth: false })
+}
+
+/// A table specialization proved by every resolved T# (RDNA2 ISA Table
+/// 45). The store capture and the replay observation use the same rule.
+pub(crate) fn common_table_spec(entries: &[Option<Tsharp>]) -> Result<ResSpec, &'static str> {
+    let mut entries = entries.iter().flatten();
+    let spec = image_spec(entries.next().ok_or("image_table_no_entry")?)?;
+    for entry in entries {
+        if image_spec(entry)? != spec {
+            return Err("image_table_specs_differ");
+        }
+    }
+    Ok(spec)
 }
 
 /// A buffer resource placed on the device.
@@ -3029,6 +3064,9 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     TableRead::Device(_) => None,
                 });
             }
+            if res.kind == ResKind::Image {
+                return dispatch_image_spec(&guest, res, &user, code_base);
+            }
             let mut w = [0u32; 8];
             let mut gpu = false;
             for (k, p) in res.dwords.iter().take(8).enumerate() {
@@ -3039,14 +3077,10 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             }
             if gpu {
                 // A descriptor a shader of the frame wrote: its spec is the stored variant's, never decoded here.
-                addresses |= res.kind == ResKind::Buffer;
+                addresses = true;
                 return Ok(None);
             }
-            if res.kind == ResKind::Buffer {
-                return Ok(Some(buffer_spec(res.formatted, &Vsharp::decode(&w))));
-            }
-            let t = Tsharp::decode(&w);
-            image_spec(&t).map(Some).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))
+            Ok(Some(buffer_spec(res.formatted, &Vsharp::decode(&w))))
         }).collect::<Result<Vec<_>, Why>>()?;
         Ok((specs, addresses))
     }
@@ -4707,6 +4741,42 @@ impl<C: allwhy::Census, P: PicturePolicy> DispatchConsumer for SeamCompute<C, P>
     fn take_table_census(&mut self) -> Option<TableExtentCounts> { self.table_census.take() }
 
     fn what_if_group_limits(&self) -> Option<[u32; 3]> { Some(self.gpu.max_group_count()) }
+
+    fn what_if_image_specs(&self, at: &At, regs: &Regs, cx: &Ctx<'_>, plan: &Plan, user_sgprs: u32) -> Result<Vec<Option<ResSpec>>, super::issue::seam::WhatIfImageSpecError> {
+        use super::issue::seam::WhatIfImageSpecError::{Refused, Unavailable};
+
+        let user: Vec<_> = (0..user_sgprs).map(|index| {
+            let reg = REG_USER_DATA + index;
+            regs.proven(Space::Sh, reg).then(|| regs.get(Space::Sh, reg))
+                .ok_or(Unavailable("compute_specialization_user_sgpr_unproved"))
+        }).collect::<Result<_, _>>()?;
+        let code_base = program_address(regs);
+        let arena = cx.io.arena;
+        let guest = super::guest::GuestReader::<true> {
+            arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None,
+            sub: arena.submission(at.queue, at.submit), lax: None,
+        };
+        let bindings = super::ranges::RecordedBindings::new(plan);
+        let unread = |why: Why| Unavailable(intern_name(&why.hole));
+        plan.resources.iter().enumerate().map(|(i, res)| {
+            match res.kind {
+                ResKind::ImageTable => {
+                    let source = prove_table_source::<true, ()>(&guest, plan, i, &bindings, &user, code_base)
+                        .map_err(unread)?;
+                    match read_table(&guest, source, true).map_err(unread)? {
+                        TableRead::Cpu(entries, _) => common_table_spec(&entries)
+                            .map(Some).map_err(|name| if name == "image_table_no_entry" { Unavailable(name) } else { Refused(name) }),
+                        TableRead::Device(_) => Err(Unavailable("compute_specialization_device_image_table_unobserved")),
+                    }
+                }
+                ResKind::Image if res.dwords.len() != 8 => Err(Unavailable("compute_specialization_image_descriptor_dwords_unproved")),
+                ResKind::Image => dispatch_image_spec(&guest, res, &user, code_base)
+                    .map_err(|why| if why.verdict == refusal::SPEC_DIFFERS { Refused(intern_name(&why.hole)) } else { unread(why) })?
+                    .map(Some).ok_or(Unavailable("compute_specialization_device_image_descriptor_unobserved")),
+                _ => Ok(None),
+            }
+        }).collect()
+    }
 
     fn begin_frame(&mut self) {
         self.new_frame();

@@ -330,6 +330,9 @@ pub(super) fn describe_native(check: NativePredicate, reason: &str) -> String {
     if let Some(structure) = check.program_structure() {
         let _ = write!(text, " structure={structure}");
     }
+    if let Some(branch) = check.branch() {
+        let _ = write!(text, " branch={branch}");
+    }
     text
 }
 

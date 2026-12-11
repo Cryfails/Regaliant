@@ -19,7 +19,7 @@ mod preflight_checks;
 pub use preflight_checks::{formatted_accesses, instruction, program_input};
 pub(crate) mod wave_checks;
 pub use wave_checks::{NativePredicate, OpcodeDomain, OpcodeSet, semantic_inputs};
-pub use wave_checks::{lowering_unavailable, lowering_warnings};
+pub use wave_checks::{lowering_skipped, lowering_unavailable, lowering_warnings};
 
 use super::posexport::{self, Layout, Offer, OfferCheck};
 

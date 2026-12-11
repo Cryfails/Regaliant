@@ -588,6 +588,45 @@ const CND_FACT: &Site = &check("site.74b991acfeb4.1", "no fact", PROOF, "P");
 const CND_SAVED: &Site = &check("site.0d47f9a6739e.1", "no saved exec", PROOF, "P");
 const CND_CONTAINED: &Site = &check("site.5fd18ca8ab23.1", "wave_or_exec_containment_unproved", PROOF, "P");
 
+#[inline]
+fn join_opcode(inst: &Inst, v: u16) -> bool {
+    inst.base_name() == Some("v_or_b32") && inst.enc == Enc::Vop2
+        && inst.ext == Ext::None && inst.vdst() == v
+}
+
+// RDNA2 ISA §§6.2, 12.7, 12.19 and 13.3.1, 13.3.4, 13.3.7, 13.3.9–10.
+// A VOP2 OR writer's SRC0 is an ordinary operand, inline constant, literal,
+// SDWA, DPP16, DPP8, or DPP8FI. VOP3 OR has its own encoding. Other
+// formats cannot name V_OR_B32. Within each class only enc and ext can
+// affect join_opcode; extension words, register numbers, modifiers and
+// literal values cannot. An OR writer of v necessarily names v as VDST.
+const JOIN_FORMS: [[u32; 2]; 8] = [
+    [0x3800_0300, 0],           // VOP2 v0, v0, v1
+    [0xd51c_0000, 0x0002_0300], // VOP3 v0, v0, v1
+    [0x3800_02fa, 0xff00_e400], // DPP16 identity
+    [0x3800_02e9, 0xfac6_8800], // DPP8 identity
+    [0x3800_02ea, 0xfac6_8800], // DPP8FI identity
+    [0x3800_02f9, 0x0606_0600], // SDWA full dword on each operand
+    [0x3800_0280, 0],           // Inline 0
+    [0x3800_02ff, 0],           // Literal 0
+];
+
+fn missing_join_writer() -> Verdict {
+    use std::sync::OnceLock;
+    static DOMAIN: OnceLock<Projection> = OnceLock::new();
+    Verdict::Projected(*DOMAIN.get_or_init(|| {
+        let mut domain = Projection {
+            fields: "hypothetical writer of lane VGPR: OR classes 0:VOP2 plain,1:VOP3,2:DPP16,3:DPP8,4:DPP8FI,5:SDWA,6:inline,7:literal; 8:other opcode",
+            encodings: 9, applicable_bits: 0, pass_bits: 0,
+        };
+        for (class, words) in JOIN_FORMS.iter().chain(&[[0x3a00_0300, 0]]).enumerate() {
+            let i = crate::decode(words, 0).expect("join writer representative");
+            domain.observe(class as u8, Some(join_opcode(&i, 0)));
+        }
+        domain
+    }))
+}
+
 fn chain_checked<const REPLAY: bool>(
     code: &[Inst], facts: &Facts, lo: usize, site: usize, v: u16,
     mut visit: impl FnMut(&'static Site, u32, Verdict),
@@ -600,7 +639,7 @@ fn chain_checked<const REPLAY: bool>(
                 let verdict = if let Some(proof) = wave_checks::wave_proof(site) {
                     Verdict::Native(NativePredicate::structure(pass, "wave_reduce_candidate_and_reached_definitions", proof))
                 } else if [
-                    JOIN_OP, JOIN_SOURCES, JOIN_IN_PLACE, PERM_SHAPE,
+                    PERM_SHAPE,
                     DPP_EXTENSION, DPP_SHAPE, CND_BASE, CND_MODIFIERS,
                     CND_EXTENSION, CND_MASK_OPERAND,
                 ].contains(&site) {
@@ -631,12 +670,27 @@ fn chain_checked<const REPLAY: bool>(
             operand.ok_or($check.refusal)?
         }};
     }
+    macro_rules! join_branch {
+        ($check:ident, $pc:expr, $passed:literal) => {
+            if REPLAY {
+                visit($check, $pc, Verdict::Native(NativePredicate::at_branch($check.id, $passed)));
+            }
+        };
+    }
 
     let mut used: Vec<usize> = Vec::new();
     // The join: v_or_b32 v, v, w.
-    let ja = present!(JOIN_WRITER, code[site].pc, last_write(code, lo, site, v));
+    let ja = last_write(code, lo, site, v);
+    if REPLAY && ja.is_none() {
+        projected!(JOIN_OP, code[site].pc, missing_join_writer());
+    }
+    let ja = present!(JOIN_WRITER, code[site].pc, ja);
     let a = &code[ja];
-    proof!(JOIN_OP, a.pc, a.base_name() == Some("v_or_b32") && a.enc == Enc::Vop2 && a.ext == Ext::None && a.vdst() == v);
+    if !join_opcode(a, v) {
+        join_branch!(JOIN_OP, a.pc, false);
+        return Err(JOIN_OP.refusal);
+    }
+    join_branch!(JOIN_OP, a.pc, true);
     let s0 = is_vgpr(a.src(0));
     if REPLAY {
         let mut domain = Projection {
@@ -648,8 +702,15 @@ fn chain_checked<const REPLAY: bool>(
         }
         projected!(JOIN_SOURCES, a.pc, Verdict::Projected(domain));
     }
-    observed!(JOIN_SOURCES, a.pc, s0.is_some() && is_vgpr(a.src(1)).is_some());
-    let (s0, s1) = (s0.ok_or("join src0")?, is_vgpr(a.src(1)).ok_or("join src1")?);
+    let Some(s0) = s0 else {
+        join_branch!(JOIN_SOURCES, a.pc, false);
+        return Err("join src0");
+    };
+    let Some(s1) = is_vgpr(a.src(1)) else {
+        join_branch!(JOIN_SOURCES, a.pc, false);
+        return Err("join src1");
+    };
+    join_branch!(JOIN_SOURCES, a.pc, true);
     if REPLAY {
         let mut domain = Projection { fields: "VOP2 join operand classes index=(SRC0==VDST)+2*(VSRC1==VDST)", encodings: 4, applicable_bits: 0, pass_bits: 0 };
         for index in 0..4 {
@@ -658,10 +719,10 @@ fn chain_checked<const REPLAY: bool>(
         projected!(JOIN_IN_PLACE, a.pc, Verdict::Projected(domain));
     }
     let Some(w) = join_source(v, s0, s1) else {
-        observed!(JOIN_IN_PLACE, a.pc, false);
+        join_branch!(JOIN_IN_PLACE, a.pc, false);
         return Err(JOIN_IN_PLACE.refusal);
     };
-    observed!(JOIN_IN_PLACE, a.pc, true);
+    join_branch!(JOIN_IN_PLACE, a.pc, true);
     used.push(ja);
     // The other row: v_permlanex16_b32 w, v, -1, -1 (every lane reads lane 15 of the other row of its half).
     let jb = present!(PERM_WRITER, a.pc, last_write(code, lo, ja, w));
@@ -954,6 +1015,97 @@ mod tests {
         0xd778_1010, 0x0305_8311, 0x3822_2111, 0xd760_0004, 0x0001_3f11,
         0xbf81_0000,
     ];
+
+    #[test]
+    fn reduction_join_operand_forms_reach_decisive_native_branches() {
+        let baseline = crate::decode_native_program(&REDUCTION).unwrap();
+        let before = or_reads(&baseline);
+        assert_eq!(before.len(), 1);
+        // Put the same operand forms into the real writer's v17/v16
+        // positions. Use OR and XOR so the opcode predicate also has
+        // opposing outcomes where the operand encoding can pass it.
+        let classes = [
+            [REDUCTION[13], 0],
+            [0xd51c_0011, 0x0002_2111],
+            [0x3822_20fa, JOIN_FORMS[2][1] | 17],
+            [0x3822_20e9, JOIN_FORMS[3][1] | 17],
+            [0x3822_20ea, JOIN_FORMS[4][1] | 17],
+            [0x3822_20f9, JOIN_FORMS[5][1] | 17],
+            [0x3822_2080, 0],
+            [0x3822_20ff, 0],
+        ];
+        let branch = |rows: &[Visit], site: &Site| {
+            let mut matching = rows.iter().filter_map(|row| match row.verdict {
+                Verdict::Native(result) if row.site == site => {
+                    assert_eq!(result.branch(), Some(site.id));
+                    assert_eq!(row.operand.unwrap() as u32, baseline[7].pc);
+                    Some(result.passed())
+                }
+                _ => None,
+            });
+            let decision = matching.next();
+            assert_eq!(matching.next(), None);
+            decision
+        };
+        for (class, words) in classes.into_iter().enumerate() {
+            for is_or in [true, false] {
+                let mut words = words;
+                if !is_or {
+                    words[0] += if class == 1 { 1 << 16 } else { 1 << 25 };
+                }
+                let i = crate::decode(&words, 0).unwrap();
+                assert_eq!(i.base_name(), Some(if is_or { "v_or_b32" } else { "v_xor_b32" }));
+                assert_eq!(i.enc, if class == 1 { Enc::Vop3 } else { Enc::Vop2 });
+                assert_eq!(i.ext, match class {
+                    2 => Ext::Dpp16(words[1]),
+                    3 | 4 => Ext::Dpp8(words[1], class == 4),
+                    5 => Ext::Sdwa(words[1]),
+                    _ => Ext::None,
+                });
+                assert_eq!(i.lit, (class == 7).then_some(0));
+                let mut code = REDUCTION.to_vec();
+                code.splice(13..14, words[..usize::from(i.len)].iter().copied());
+                let code = crate::decode_native_program(&code).unwrap();
+                let mut rows = Vec::new();
+                observe_or_reads(&code, |row| rows.push(row));
+                let op_pass = is_or && matches!(class, 0 | 6 | 7);
+                assert_eq!(branch(&rows, JOIN_OP), Some(op_pass), "form {class}");
+                assert_eq!(branch(&rows, JOIN_SOURCES), op_pass.then_some(class == 0));
+                assert_eq!(branch(&rows, JOIN_IN_PLACE), (is_or && class == 0).then_some(true));
+                assert_eq!(!or_reads(&code).is_empty(), is_or && class == 0);
+            }
+        }
+        // Cross the source-class and in-place predicates as well. Only
+        // the predicates actually reached on these inputs can witness.
+        for src0 in 0..512 {
+            let mut words = REDUCTION.to_vec();
+            let join = (REDUCTION[13] & !511) | src0;
+            let i = crate::decode(&[join, 0], 0).unwrap();
+            words.splice(13..14, [join, 0][..usize::from(i.len)].iter().copied());
+            let code = crate::decode_native_program(&words).unwrap();
+            let mut rows = Vec::new();
+            observe_or_reads(&code, |row| rows.push(row));
+            let opcode_pass = !matches!(src0, 233 | 234 | 249 | 250);
+            assert_eq!(branch(&rows, JOIN_OP), Some(opcode_pass));
+            assert_eq!(branch(&rows, JOIN_SOURCES), opcode_pass.then_some(src0 >= 256));
+            assert_eq!(branch(&rows, JOIN_IN_PLACE), (src0 >= 256).then_some(src0 == 273));
+            assert_eq!(!or_reads(&code).is_empty(), src0 == 273);
+        }
+        assert_eq!(or_reads(&baseline), before);
+
+        // Without a reached writer the same predicate can describe the
+        // covered shadow domain. It cannot witness either actual branch.
+        let mut no_writer = REDUCTION;
+        no_writer[15] = 0x0001_3f12;
+        let code = crate::decode_native_program(&no_writer).unwrap();
+        let mut rows = Vec::new();
+        observe_or_reads(&code, |row| rows.push(row));
+        assert_eq!(branch(&rows, JOIN_OP), None);
+        assert!(rows.iter().any(|row| row.site == JOIN_WRITER
+            && row.verdict.exact_result() == Some(false)));
+        assert!(rows.iter().any(|row| row.site == JOIN_OP && matches!(row.verdict,
+            Verdict::Projected(p) if p.applicable_bits == 0x1ff && p.pass_bits == 0xc1)));
+    }
 
     #[test]
     fn reduction_opcode_and_operand_witnesses() {

@@ -2395,12 +2395,21 @@ pub trait DrawConsumer {
     fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
 }
 
+#[derive(Clone, Copy)]
+pub enum WhatIfImageSpecError {
+    Unavailable(&'static str),
+    Refused(&'static str),
+}
+
 /// Lane G: called by the walk at each dispatch, as `compute::DispatchSink` (`program`: the registered content
 /// hash), with the seam's context. A skipped dispatch names its hole and returns the verdict for the rows.
 pub trait DispatchConsumer {
     fn take_table_census(&mut self) -> Option<super::super::compute::TableExtentCounts> { None }
     /// Used only by the setup-selected diagnostic replay.
     fn what_if_group_limits(&self) -> Option<[u32; 3]> { None }
+    fn what_if_image_specs(&self, _at: &At, _regs: &Regs, _cx: &Ctx<'_>, _plan: &rdna::analysis::Plan, _user_sgprs: u32) -> Result<Vec<Option<rdna::translate::ResSpec>>, WhatIfImageSpecError> {
+        Err(WhatIfImageSpecError::Unavailable("compute_specialization_resource_reader_unavailable"))
+    }
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict;
     fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.dispatch(at, d, program, regs, cx)

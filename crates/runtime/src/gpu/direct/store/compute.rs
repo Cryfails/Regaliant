@@ -19,10 +19,10 @@ use super::recipe::{self, RecipeRow};
 use crate::gpu::native_pass::direct::bindings::ResourceWriteBits;
 use crate::gpu::native_pass::direct::store_id::Fnv;
 use crate::gpu::desc::{Tsharp, Vsharp};
-use crate::gpu::native_frame::compute::{buffer_spec, image_spec};
+use crate::gpu::native_frame::compute::{buffer_spec, common_table_spec, image_spec};
 use crate::gpu::shaders::{self, Resolved, hash_words};
 use crate::gpu::spirv_code;
-use rdna::analysis::ResKind;
+use rdna::analysis::{Plan, ResKind};
 use rdna::translate::{self as tr, BindingKind, ResSpec, Spec, Stage};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -301,7 +301,11 @@ impl ComputeRegs {
     }
 
     pub(crate) fn user_sgprs(&self) -> u32 {
-        (self.rsrc2 >> RSRC2_USER_SGPRS.0) & RSRC2_USER_SGPRS.1
+        Self::user_sgpr_count(self.rsrc2)
+    }
+
+    pub(crate) fn user_sgpr_count(rsrc2: u32) -> u32 {
+        (rsrc2 >> RSRC2_USER_SGPRS.0) & RSRC2_USER_SGPRS.1
     }
 
     /// The thread ids the launch initialises, for the analysis (`rdna::analysis::Seeds::of_launch`): the same seeds the dispatch
@@ -516,22 +520,6 @@ fn default_resource(res: &rdna::analysis::Resource) -> Option<ResSpec> {
 /// limits gives 32 as the minimum): a program whose descriptors are no more than this is pushed.
 pub(crate) const PUSH_DESCRIPTORS_GUARANTEED: u32 = 32;
 
-/// The image spec an image table's entries share: `image_spec` of each T# the capture resolved, all one spec (the
-/// dispatch consumer checks every entry of the table against it again). A table with no entry, or whose entries differ
-/// in dimension or number class, has none.
-fn table_spec(entries: &[Option<crate::gpu::desc::Tsharp>]) -> Result<ResSpec, &'static str> {
-    let mut found: Option<ResSpec> = None;
-    for t in entries.iter().flatten() {
-        let spec = image_spec(t)?;
-        match found {
-            None => found = Some(spec),
-            Some(first) if first != spec => return Err("image_table_specs_differ"),
-            Some(_) => {}
-        }
-    }
-    found.ok_or("image_table_no_entry")
-}
-
 /// The resource specs of a dispatch's resolved descriptors, in the plan's order (the plan the lowering makes of the
 /// capture), by the rules the dispatch consumer checks them with (`buffer_spec`, `image_spec`). A resource the dispatch resolved as another kind than the plan names, or an image table, refuses.
 pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) -> Result<Vec<ResSpec>, Refusal> {
@@ -554,7 +542,7 @@ pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) ->
                 .and_then(crate::gpu::native_frame::stagedecode::table_form)
                 .map_err(|n| Refusal::with(n, i.to_string()))
         }
-        (ResKind::ImageTable, Resolved::ImageTable(entries)) => table_spec(entries).map_err(|n| Refusal::with(n, i.to_string())),
+        (ResKind::ImageTable, Resolved::ImageTable(entries)) => common_table_spec(entries).map_err(|n| Refusal::with(n, i.to_string())),
         (ResKind::Buffer, Resolved::Buffer(v)) => Ok(buffer_spec(res.formatted, v)),
         (ResKind::Global, Resolved::Global(..)) => Ok(ResSpec::Global),
         (ResKind::Sampler, Resolved::Sampler(_)) => Ok(ResSpec::Sampler),
@@ -599,31 +587,9 @@ pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: O
         return Err(Refusal::new(refusal::BINDING_UNSUPPORTED));
     }
     let regs = ComputeRegs::read(&capture.header)?;
-    if regs.num_thread.iter().any(|&w| w >> 16 != 0) {
-        return Err(Refusal::new(refusal::PARTIAL_GROUP));
-    }
-    let local = regs.num_thread;
-    let threads = u64::from(local[0]) * u64::from(local[1]) * u64::from(local[2]);
-    if threads == 0 || threads > MAX_WORKGROUP {
-        return Err(Refusal::with(refusal::WORKGROUP_OVER_LIMIT, format!("{}x{}x{}", local[0], local[1], local[2])));
-    }
-    if regs.user_sgprs() > MAX_USER_SGPRS {
-        return Err(Refusal::with(refusal::USER_SGPR_OVER_16, regs.user_sgprs().to_string()));
-    }
-    if regs.rsrc2 & RSRC2_TG_SIZE_EN != 0 {
-        return Err(Refusal::new(refusal::TG_SIZE_SGPR));
-    }
-    if regs.lds_dwords() > MAX_LDS_DWORDS {
-        return Err(Refusal::with(refusal::LDS_OVER_LIMIT, regs.lds_dwords().to_string()));
-    }
-    // The device's own limits besides the engine's (`Offer::workgroup_fits`: maxComputeWorkGroupInvocations, maxComputeWorkGroupSize,
-    // maxComputeSharedMemorySize); once per program at the build.
-    device_workgroup_fits(local, regs.lds_dwords())?;
+    let threads = lowering_threads(&regs)?;
     let insts = rdna::decode_native_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
-    let lanes = if check_lanes { super::lanes::scan(&insts, wave64, threads, u64::from(regs.lds_dwords()) * 4) } else { Default::default() };
-    if let Some(form) = lanes.refused {
-        return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
-    }
+    let lanes = lowering_lanes(&insts, &regs, wave64, threads, check_lanes)?;
     // The resource list: the plan's order, each from the dispatch's spec or its default.
     let user_sgprs = regs.user_sgprs() as u16;
     let plan = rdna::analysis::analyze_native(&insts, user_sgprs, 0, &regs.seeds());
@@ -644,26 +610,8 @@ pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: O
             default_resource(res).ok_or_else(|| Refusal::with(refusal::RESOURCE_SPEC_UNKNOWN, i.to_string()))
         }).collect::<Result<_, _>>()?,
     };
-    let mut spec = native_spec(&regs, wave64, specs);
-    spec.bindless = bindless;
-    // The fixed layout has no storage buffer descriptor: a program with a buffer or a global base reads it by address.
-    spec.addresses = addresses || (bindless && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)));
-    // The LOD feedback of the fixed layout (`lodfeed`): a program with an explicit-LOD sample, on a device that offers it to a compute stage, is
-    // translated with it, as a draw's stage is (`stagedecode::one_form_recorded_spec`). Nothing changes for any other program or device.
-    spec.lod_stats = crate::gpu::native_frame::lodfeed::stage_wants(offer, bindless, &insts, Stage::Compute);
-    let mut translated = shaders::translate_native_code_unkept(&capture.code, capture.code_hash, spec.clone())
-        .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
-    // A group that is not a whole number of 32-lane subgroups, whose program uses subgroup operations or lane reads, runs padded to whole
-    // subgroups with the lanes past the group's threads starting with EXEC off (`Spec::lane_pad`; ISA 3.12.1 Table 6; Vulkan
-    // REQUIRE_FULL_SUBGROUPS). Translated again with the flag; the flag is part of the program's spec words, so a stored program is
-    // lowered the same way when it is read back, and its pipeline is made with full 32-lane subgroups (`computevk::whole_subgroups`).
-    // Cost: translation time only, once per such program (a second translation); at run time the extra invocations of the last
-    // subgroup (fewer than 32 per group, lanes of a wave that is launched whole on a 32-lane device anyway).
-    if translated.out.pad_needed {
-        spec.lane_pad = true;
-        translated = shaders::translate_native_code_unkept(&capture.code, capture.code_hash, spec.clone())
-            .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
-    }
+    let spec = specialization_spec(&regs, wave64, specs, bindless, addresses, &insts, &plan, offer);
+    let (spec, translated) = translate_specialization(&capture.code, capture.code_hash, spec)?;
     let spec_words = spec.to_words();
     // The first-lane reads the scan left to the translation: each must have been translated by the path that is proven.
     if let Some(form) = super::lanes::first_lane_unproven(&lanes.first_lane, &lanes.first_lane_uniform, &translated.out.first_lane) {
@@ -738,6 +686,63 @@ pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: O
     }
     let program = ComputeProgram { cs: record, modifier: capture.modifier, from_registers: capture.from_registers, push, sgpr_pc, flags, bindings, watchdog };
     Ok(Lowered { program, spirv, recipe: rows, resources: kinds, warnings: translated.out.warnings.clone(), group_padded_lanes: translated.out.group_padded_lanes })
+}
+
+pub(crate) fn lowering_threads(regs: &ComputeRegs) -> Result<u64, Refusal> {
+    if regs.num_thread.iter().any(|&w| w >> 16 != 0) {
+        return Err(Refusal::new(refusal::PARTIAL_GROUP));
+    }
+    let [x, y, z] = regs.num_thread;
+    let threads = u64::from(x) * u64::from(y) * u64::from(z);
+    if threads == 0 || threads > MAX_WORKGROUP {
+        return Err(Refusal::with(refusal::WORKGROUP_OVER_LIMIT, format!("{x}x{y}x{z}")));
+    }
+    if regs.user_sgprs() > MAX_USER_SGPRS {
+        return Err(Refusal::with(refusal::USER_SGPR_OVER_16, regs.user_sgprs().to_string()));
+    }
+    if regs.rsrc2 & RSRC2_TG_SIZE_EN != 0 {
+        return Err(Refusal::new(refusal::TG_SIZE_SGPR));
+    }
+    if regs.lds_dwords() > MAX_LDS_DWORDS {
+        return Err(Refusal::with(refusal::LDS_OVER_LIMIT, regs.lds_dwords().to_string()));
+    }
+    // The device's maxComputeWorkGroupInvocations, maxComputeWorkGroupSize and maxComputeSharedMemorySize.
+    device_workgroup_fits(regs.num_thread, regs.lds_dwords())?;
+    Ok(threads)
+}
+
+pub(crate) fn lowering_lanes(insts: &[rdna::Inst], regs: &ComputeRegs, wave64: bool, threads: u64, check: bool) -> Result<super::lanes::Scan, Refusal> {
+    let lanes = if check { super::lanes::scan(insts, wave64, threads, u64::from(regs.lds_dwords()) * 4) } else { Default::default() };
+    if let Some(form) = lanes.refused {
+        return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
+    }
+    Ok(lanes)
+}
+
+pub(crate) fn specialization_spec(regs: &ComputeRegs, wave64: bool, specs: Vec<ResSpec>, bindless: bool, addresses: bool, insts: &[rdna::Inst], plan: &Plan, offer: &tr::lodfeed::LodOffer) -> Spec {
+    let mut spec = native_spec(regs, wave64, specs);
+    spec.bindless = bindless;
+    // The fixed layout reads buffer and global bases by address. The LOD
+    // feedback is selected from the Vulkan offer and the program's samples.
+    spec.addresses = addresses || (bindless && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)));
+    spec.lod_stats = crate::gpu::native_frame::lodfeed::stage_wants(offer, bindless, insts, Stage::Compute);
+    spec
+}
+
+/// The store and the replay survey use the same final translation, before
+/// store acceptance checks and without loading or writing any stored shader.
+pub(crate) fn translate_specialization(words: &[u32], hash: u64, mut spec: Spec) -> Result<(Spec, shaders::Translated), Refusal> {
+    let translate = |spec: &Spec| shaders::translate_native_code_unkept(words, hash, spec.clone())
+        .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)));
+    let mut translated = translate(&spec)?;
+    // Vulkan Shader Execution, Full Subgroups: "subgroups must be launched
+    // with all invocations active". RDNA2 ISA §3.12.1 Table 6 makes EXEC
+    // the work-item valid mask, so the padding lanes start with EXEC clear.
+    if translated.out.pad_needed {
+        spec.lane_pad = true;
+        translated = translate(&spec)?;
+    }
+    Ok((spec, translated))
 }
 
 // ---------------------------------------------------------------------------------------------

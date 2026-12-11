@@ -11,6 +11,7 @@ pub struct NativePredicate {
     pass: bool,
     assumption: Option<&'static str>,
     structure: Option<&'static str>,
+    branch: Option<&'static str>,
 }
 
 impl NativePredicate {
@@ -20,6 +21,7 @@ impl NativePredicate {
             pass,
             assumption: None,
             structure: None,
+            branch: None,
         }
     }
 
@@ -29,6 +31,7 @@ impl NativePredicate {
             pass,
             assumption: Some(assumption),
             structure: None,
+            branch: None,
         }
     }
 
@@ -37,7 +40,16 @@ impl NativePredicate {
             pass,
             assumption: Some(assumption),
             structure: Some(structure),
+            branch: None,
         }
+    }
+
+    pub(crate) fn at_branch(branch: &'static str, pass: bool) -> Self {
+        Self { branch: Some(branch), ..Self::evaluated(pass) }
+    }
+
+    pub fn branch(self) -> Option<&'static str> {
+        self.branch
     }
 
     #[inline]
@@ -603,7 +615,7 @@ pub fn lowering_warnings(
             verdict,
         })
     };
-    let detected = |pass| Verdict::Native(NativePredicate::evaluated(pass));
+    let detected = |site: &Site, pass| Verdict::Native(NativePredicate::at_branch(site.id, pass));
     let assumed = |pass, proof| Verdict::Native(NativePredicate::with_proof(pass, proof));
     let frame_ok = frame.refusal().is_none();
     let lane_route = if matches!(frame, SgFrame::Wide(_)) && !output.sg_waves {
@@ -626,7 +638,7 @@ pub fn lowering_warnings(
             {
                 if let Some(form) = local.strip_suffix(sgframe::FRAME_WARNING) {
                     let pc = warning_pc(local);
-                    emit(FRAME_SITE, pc, detected(false));
+                    emit(FRAME_SITE, pc, detected(FRAME_SITE, false));
                     framed_forms.insert(pc);
                     if form.ends_with(": a lane read") {
                         framed_reads.insert(pc);
@@ -637,7 +649,7 @@ pub fn lowering_warnings(
         }
         if warning.ends_with(wlane::WITHIN_32_WARNING) {
             let pc = warning_pc(warning);
-            emit(WITHIN_32, pc, detected(false));
+            emit(WITHIN_32, pc, detected(WITHIN_32, false));
             continue;
         }
         for name in [wlane::UNEXCHANGED, wlane::OVER_64] {
@@ -650,7 +662,7 @@ pub fn lowering_warnings(
                     .is_some_and(|(_, detail)| detail.starts_with(wlane::UNEXCHANGED_WARNING))
                 {
                     let pc = warning_pc(local);
-                    emit(OUTSIDE_EXCHANGE, pc, detected(false));
+                    emit(OUTSIDE_EXCHANGE, pc, detected(OUTSIDE_EXCHANGE, false));
                 }
             }
         }
@@ -659,7 +671,7 @@ pub fn lowering_warnings(
                 if let Ok(index) = code.binary_search_by_key(&pc, |i| i.pc) {
                     let i = &code[index];
                     if alu_encoding(i.enc) && *warning == alu::unsupported_message(i) {
-                        emit(UNSUPPORTED_ALU, Some(pc), detected(false));
+                        emit(UNSUPPORTED_ALU, Some(pc), detected(UNSUPPORTED_ALU, false));
                         emit(
                             UNSUPPORTED_ALU,
                             Some(pc),
@@ -707,7 +719,7 @@ pub fn lowering_warnings(
                 let verdict = if spec.stage == Stage::Compute {
                     assumed(true, "framed lane read outside the workgroup exchange")
                 } else {
-                    detected(true)
+                    detected(site, true)
                 };
                 emit(site, pc, verdict);
             }
@@ -717,10 +729,18 @@ pub fn lowering_warnings(
     // an empty leader set returns Err or Appends::default in translate_with.
     let mode_ok = frame == SgFrame::Exact32
         || sgframe::lane_mode(output.sg_waves, output.sg_appends != 0, spec).is_none();
-    emit(LANE_MODE, None, detected(mode_ok));
+    emit(LANE_MODE, None, detected(LANE_MODE, mode_ok));
 }
 
-pub fn lowering_unavailable(code: &[Inst], reason: &'static str, mut visit: impl FnMut(Visit)) {
+pub fn lowering_unavailable(code: &[Inst], reason: &'static str, visit: impl FnMut(Visit)) {
+    lowering_unreached(code, Verdict::Residual(reason), visit);
+}
+
+pub fn lowering_skipped(code: &[Inst], reason: &'static str, visit: impl FnMut(Visit)) {
+    lowering_unreached(code, Verdict::NotApplicable(reason), visit);
+}
+
+fn lowering_unreached(code: &[Inst], verdict: Verdict, mut visit: impl FnMut(Visit)) {
     let has = |test: fn(&Inst) -> bool| code.iter().any(test);
     for (site, possible) in [
         (UNSUPPORTED_ALU, has(|i| alu_encoding(i.enc))),
@@ -736,7 +756,7 @@ pub fn lowering_unavailable(code: &[Inst], reason: &'static str, mut visit: impl
             visit(Visit {
                 site,
                 operand: None,
-                verdict: Verdict::Residual(reason),
+                verdict,
             });
         }
     }

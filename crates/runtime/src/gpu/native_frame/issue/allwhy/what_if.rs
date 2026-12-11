@@ -154,6 +154,8 @@ pub(crate) enum Outcome {
     /// A boolean guard on independently missing u32 counts. Both outcomes are possible.
     ZeroDepends,
     ImageDomain(wifimg::Domain),
+    ImageValues { set: wifimg::wifimg_create::Set, actual: Option<bool> },
+    ImageTainted { source: &'static str, pass: bool },
     NotApplicable(&'static str),
     Unresolved(&'static str),
 }
@@ -610,6 +612,10 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::ZeroDepends =>
             "mode=OVER-VALUES outcome=DEPENDS guard=any_count_zero pass=any_missing_word_zero fail=all_missing_words_nonzero coverage=encoded_domain".to_owned(),
         Outcome::ImageDomain(domain) => domain.template(reason),
+        Outcome::ImageValues { set, actual } => set.template(actual, reason),
+        Outcome::ImageTainted { source, pass } => format!(
+            "mode=ASSUMED(tainted:{source}) outcome={} sample_only=true repair_domain=unresolved reason={reason}", label(pass)),
+
         Outcome::NotApplicable(selector) => format!("mode=EXACT outcome=N/A selector={selector}"),
         Outcome::Unresolved(cause) => format!("mode=OVER-VALUES outcome=UNRESOLVED coverage={cause} reason={reason}"),
     }
@@ -631,7 +637,8 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
             Some(if pass_bits == 0 { if conditional { 2 } else { 1 } } else { 4 }),
         Outcome::MaskEqual { .. } => Some(4),
         Outcome::ImageDomain(domain) if domain.depends() => Some(4),
-        Outcome::Tainted { pass: false } => Some(8),
+        Outcome::ImageValues { set, .. } if set.has_failures() => Some(4),
+        Outcome::Tainted { pass: false } | Outcome::ImageTainted { .. } => Some(8),
         Outcome::Unresolved(_) => Some(8),
         _ => None,
     }

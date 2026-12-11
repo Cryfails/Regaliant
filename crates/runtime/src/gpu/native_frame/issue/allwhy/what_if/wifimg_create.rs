@@ -1,7 +1,111 @@
-//! Producer visits for image creation, placement, and depth restoration.
+//! Replay-only stand-ins for image creation, placement, and depth restoration.
 
 use super::{Rule, Visits};
 use super::super::Outcome;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Set {
+    /// Ordered alternatives. The least significant bit is the first alternative.
+    Encodings { domain: &'static str, count: u8, passing: u64 },
+    /// Complete unsigned integer interval with one inclusive upper threshold.
+    AtMost { field: &'static str, max: u64, limit: Option<u64> },
+    /// Complete mask domain, with the device-report mask fixed.
+    Intersects { field: &'static str, possible: u32, required: u32 },
+    /// A complete partition expressed in the operands of the owning predicate.
+    Relation { domain: &'static str, pass: &'static str, fail: &'static str },
+}
+
+impl Set {
+    fn classes(self) -> (bool, bool) {
+        match self {
+            Self::Encodings { count, passing, .. } => {
+                let mask = u64::MAX >> (64 - count);
+                (passing != 0, passing != mask)
+            }
+            Self::AtMost { max, limit, .. } => (limit.is_some(), limit.is_none_or(|n| n < max)),
+            Self::Intersects { possible, required, .. } => (possible & required != 0, true),
+            Self::Relation { pass, fail, .. } => (pass != "empty", fail != "empty"),
+        }
+    }
+
+    pub(in crate::gpu::native_frame::issue::allwhy) fn has_failures(self) -> bool {
+        self.classes().1
+    }
+
+    pub(in crate::gpu::native_frame::issue::allwhy) fn template(self, actual: Option<bool>, reason: &str) -> String {
+        let (pass, fail) = self.classes();
+        let label = match (pass, fail) {
+            (true, true) => "DEPENDS",
+            (true, false) => "PASSES-FOR-ALL",
+            (false, true) => "FAILS-FOR-ALL",
+            (false, false) => "UNRESOLVED",
+        };
+        let detail = match self {
+            Self::Encodings { domain, count, passing } => {
+                let failing = (u64::MAX >> (64 - count)) & !passing;
+                format!("domain={domain} encodings={count} pass_bits={passing:#x} fail_bits={failing:#x}")
+            }
+            Self::AtMost { field, max, limit } => {
+                let passing = limit.map_or_else(|| "empty".into(), |n| format!("0..={}", n.min(max)));
+                let failing = match limit {
+                    None => format!("0..={max}"),
+                    Some(n) if n < max => format!("{}..={max}", n + 1),
+                    Some(_) => "empty".into(),
+                };
+                format!("domain={field}:0..={max} pass={passing} fail={failing}")
+            }
+            Self::Intersects { field, possible, required } =>
+                format!("domain={field}:submasks({possible:#x}) pass=mask&{required:#x}!=0 fail=mask&{required:#x}==0"),
+            Self::Relation { domain, pass, fail } => format!("domain={domain} pass={pass} fail={fail}"),
+        };
+        let actual = match actual { None => "absent", Some(true) => "pass", Some(false) => "fail" };
+        format!("mode=OVER-VALUES outcome={label} {detail} actual={actual} coverage=exact_partition reason={reason}")
+    }
+}
+
+pub(crate) fn values(v: &mut Visits, rule: Rule, part: u8, set: Set, actual: Option<bool>, operand: Option<u64>) {
+    v.check(rule, part, Outcome::ImageValues { set, actual }, operand, None);
+}
+
+pub(crate) fn partition(v: &mut Visits, rule: Rule, part: u8, domain: &'static str, pass: &'static str,
+    fail: &'static str, actual: bool, operand: Option<u64>,
+) {
+    values(v, rule, part, Set::Relation { domain, pass, fail }, Some(actual), operand);
+}
+
+pub(crate) fn threshold(v: &mut Visits, rule: Rule, part: u8, field: &'static str, max: u64, limit: Option<u64>, actual: u64) {
+    values(v, rule, part, Set::AtMost { field, max, limit }, Some(limit.is_some_and(|n| actual <= n)), Some(actual));
+}
+
+pub(crate) fn assumed(v: &mut Visits, rule: Rule, part: u8, proof: &'static str, pass: bool, operand: Option<u64>,
+    reason: Option<&'static str>,
+) {
+    v.check(rule, part, Outcome::Assumed { pass, proof }, operand, reason);
+}
+
+/// Only a supplied or attempted operation gives a driver/recorder result.
+/// A missing proof never fabricates a handle, an allocation, or an API result.
+pub(crate) fn attempt(v: &mut Visits, rule: Rule, part: u8, proof: &'static str, actual: Option<bool>, operand: Option<u64>,
+    reason: Option<&'static str>,
+) {
+    match actual {
+        Some(pass) => assumed(v, rule, part, proof, pass, operand, reason),
+        None => v.check(rule, part, Outcome::Unresolved(proof), operand, reason),
+    }
+}
+
+pub(crate) fn tainted(v: &mut Visits, rule: Rule, part: u8, source: &'static str, pass: bool, operand: u64,
+    reason: Option<&'static str>,
+) {
+    v.check(rule, part, Outcome::ImageTainted { source, pass }, Some(operand), reason);
+}
+
+pub(crate) fn na(v: &mut Visits, rules: &[Rule], selector: &'static str) {
+    for &rule in rules {
+        v.check(rule, 0, Outcome::NotApplicable(selector), None, None);
+    }
+}
+
 
 rules! {
     FORMAT_OFFER: "image.create.format_offer", "actual_format_features", "VkFormatProperties.optimalTilingFeatures";
@@ -72,30 +176,10 @@ pub(crate) fn blocked(v: &mut Visits, rules: &[Rule], missing: &'static str) {
     }
 }
 
-pub(crate) fn exact(v: &mut Visits, rule: Rule, pass: bool, operand: Option<u64>) {
-    v.check(rule, 0, Outcome::Exact(pass), operand, None);
-}
-
-pub(crate) fn route(v: &mut Visits, rule: Rule, taken: bool, route: &'static str, operand: Option<u64>) {
-    v.check(rule, 0, Outcome::Selector { taken, route }, operand, None);
-}
-
-pub(crate) fn boolean_domain(plain: bool, alternative: bool) -> Outcome {
-    Outcome::Finite { encodings: 2, pass_bits: u64::from(plain) | (u64::from(alternative) << 1) }
-}
-
 pub(crate) const PLACEMENT_RULES: &[Rule] = &[
     MEMORY_REQUIREMENTS, DEVICE_LOCAL_TYPE, DEDICATED_ROUTE, DEDICATED_BUDGET,
     DEDICATED_ALLOCATION, REUSE_BLOCK, POOL_BUDGET, ALLOCATE_BLOCK, TRY_MINIMUM_BLOCK,
     FREE_TOTAL, ALIGN_OVERFLOW, EXTENT_OVERFLOW, RETAINED_PREFIX, RETAINED_SUFFIX,
-];
-
-pub(crate) const HELD_AFTER_QUEUE: &[Rule] = &[
-    HELD_SAMPLE_PIPELINE, HELD_IMAGE, SAMPLE_OFFSETS, DEPTH_READABLE_BYTES, MSAA_STAGE, UINT_SCRATCH, RECORD_HELD_SAMPLES,
-];
-
-pub(crate) const HELD_RECORD: &[Rule] = &[
-    DEPTH_READABLE_BYTES, MSAA_STAGE, UINT_SCRATCH, RECORD_HELD_SAMPLES,
 ];
 
 #[cfg(test)]
@@ -107,4 +191,83 @@ pub(crate) fn outcomes<D: crate::gpu::native_frame::images::ImageDiagnostics>(
         outcomes.extend(visits.items.iter().filter(|visit| visit.rule == rule).map(|visit| visit.outcome));
     });
     outcomes
+}
+
+#[cfg(test)]
+pub(crate) struct Witnesses {
+    visits: Visits,
+}
+
+#[cfg(test)]
+impl Witnesses {
+    pub(crate) fn new() -> Self { Self { visits: Visits::default() } }
+
+    pub(crate) fn inputs(&mut self, visit: impl FnOnce(&mut Visits)) { visit(&mut self.visits); }
+
+    pub(crate) fn producer<D: crate::gpu::native_frame::images::ImageDiagnostics>(&mut self, diagnostics: &D) {
+        diagnostics.what_if(|v| self.visits.items.append(&mut v.items));
+    }
+
+    fn pair(&self, rule: Rule, mode: &str) -> bool {
+        let mut have = [false; 2];
+        for v in self.visits.items.iter().filter(|v| v.rule == rule) {
+            let actual = match (mode, v.outcome) {
+                ("P", Outcome::Assumed { pass, .. }) => pass,
+                ("T", Outcome::ImageTainted { pass, .. }) => pass,
+                ("V", Outcome::ImageValues { actual: Some(pass), .. }) => pass,
+                _ => continue,
+            };
+            have[usize::from(actual)] = true;
+        }
+        have == [true, true]
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wifimg_create_catalogue_witness_audit() {
+    let owned = [
+        FORMAT_OFFER, CUBE_EXTENT_SELECTOR, CUBE_OFFER_CACHE, MSAA_OFFER_CACHE, MUTABLE_FORMAT_LIST,
+        SHARING_FAMILIES, MEMORY_REQUIREMENTS, DEVICE_LOCAL_TYPE, DEDICATED_ROUTE, DEDICATED_BUDGET,
+        DEDICATED_ALLOCATION, REUSE_BLOCK, POOL_BUDGET, ALLOCATE_BLOCK, TRY_MINIMUM_BLOCK, FREE_TOTAL,
+        ALIGN_OVERFLOW, EXTENT_OVERFLOW, RETAINED_PREFIX, RETAINED_SUFFIX, D32_DEVICE_RANGE,
+        DEVICE_SOURCE_ROUTE, OUTSIDE_MIPS, PARTIAL_VALUE_EXCLUSIONS, START_PATTERN, CLEAR_QUEUE,
+        COLOR_PATTERN_VALUE, COMPRESSED_PATTERN, STAGE_ALLOCATION, DEVICE_STAGING_COPY, MSAA_START_HOLE,
+        MSAA_VOIDED_SOURCE, MSAA_DEVICE_SOURCE, MSAA_HOST_STAGING, MSAA_PATTERN, PLANE_RANGE,
+        DEPTH_PATTERN, METADATA_ROUTE, METADATA_RECT_SOURCE, RAW_SOURCE_CHECK, STAGED_WORD_GEOMETRY,
+        RAW_SIZE_OR_ALLOC, DEPTH_CONTENTS_MUTATION, COMPUTE_QUEUE, DEVICE_BUFFER_ALLOCATION,
+        SOURCE_ADDRESS, CMD_STATE, DETILE_RECORD, RECORD_DEVICE_DRAWS, NO_JOBS, GRAPHICS_QUEUE,
+        HELD_SAMPLE_PIPELINE, HELD_IMAGE, SAMPLE_OFFSETS, DEPTH_READABLE_BYTES, MSAA_STAGE, UINT_SCRATCH,
+        RECORD_HELD_SAMPLES,
+    ];
+    let declared: std::collections::BTreeSet<_> = owned.iter().map(|rule| rule.id).collect();
+    assert_eq!(declared.len(), 58);
+    let mut witnesses = Witnesses::new();
+    crate::gpu::native_frame::images::wifimg_create_witnesses(&mut witnesses);
+    crate::gpu::native_frame::images::depth_restore::wifimg_depth_witnesses(&mut witnesses);
+    let mut missing = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for row in super::CATALOGUE.lines().skip(1) {
+        let columns: Vec<_> = row.split('\t').collect();
+        let [owner, id, parts, _, mode, authority] = columns.as_slice() else {
+            panic!("malformed catalogue row {row}");
+        };
+        let Some(&rule) = owned.iter().find(|rule| &rule.id == id) else { continue };
+        assert!(seen.insert(*id), "duplicate owned check {id}");
+        for part in parts.split('|') {
+            let part = part.parse::<u8>().unwrap();
+            if !witnesses.visits.items.iter().any(|visit| visit.rule == rule && visit.part == part) {
+                missing.push(format!("{id}[{part}]: no producer witness"));
+            }
+        }
+        if !owner.starts_with("images/create.rs::") && !owner.starts_with("images/memplace.rs::")
+            && !owner.starts_with("images/depth_restore.rs::") {
+            missing.push(format!("{id}: unexpected owner {owner}"));
+        }
+        if authority.is_empty() || rule.source.is_empty() || !witnesses.pair(rule, mode) {
+            missing.push(format!("{id}: missing {mode} pass/fail witness"));
+        }
+    }
+    missing.extend(declared.difference(&seen).map(|id| format!("{id}: absent from catalogue")));
+    assert!(missing.is_empty(), "image stand-in witness audit:\n{}", missing.join("\n"));
 }

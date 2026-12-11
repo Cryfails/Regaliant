@@ -315,8 +315,12 @@ pub(in crate::gpu::native_frame::images) fn check_sample_region(e: &Entry, plane
 
 impl Pipelines {
     fn missing_values(&self, e: &Entry, plane: DsPlane) -> (Outcome, Option<&'static str>) {
-        let (domain, reason) = match self.offer.output(e.format, plane) {
-            Ok(Output::Depth16) if self.offer.exact_d16(self.uint_limits.sample_counts, e.samples).is_ok() => (w::Domain::Unorm16IntegerCopy, None),
+        self.value_domain(e.format, e.samples, plane)
+    }
+
+    fn value_domain(&self, format: vk::Format, samples: u32, plane: DsPlane) -> (Outcome, Option<&'static str>) {
+        let (domain, reason) = match self.offer.output(format, plane) {
+            Ok(Output::Depth16) if self.offer.exact_d16(self.uint_limits.sample_counts, samples).is_ok() => (w::Domain::Unorm16IntegerCopy, None),
             Ok(Output::Depth16) => (w::Domain::Unorm16Endpoints, Some(PRECISION)),
             Ok(Output::Depth32) => (w::Domain::FloatDepth { signed_zero: self.offer.signed_zero, denorm: self.offer.denorm }, Some(IMAGE_REFILL_DEPTH_RANGE)),
             Ok(Output::StencilReference | Output::StencilBit) => (w::Domain::Stencil8, None),
@@ -326,7 +330,11 @@ impl Pipelines {
     }
 
     fn output(&self, e: &Entry, plane: DsPlane, bytes: Option<&[u8]>) -> Result<Output, &'static str> {
-        let output = self.offer.output(e.format, plane)?;
+        self.output_for(e.format, e.samples, plane, bytes)
+    }
+
+    fn output_for(&self, format: vk::Format, samples: u32, plane: DsPlane, bytes: Option<&[u8]>) -> Result<Output, &'static str> {
+        let output = self.offer.output(format, plane)?;
         let proof = bytes.map_or_else(|| match output {
             Output::Depth16 => Err(PRECISION),
             Output::Depth32 => Err(IMAGE_REFILL_DEPTH_RANGE),
@@ -335,7 +343,7 @@ impl Pipelines {
         match proof {
             Ok(()) => Ok(output),
             Err(PRECISION) => {
-                self.offer.exact_d16(self.uint_limits.sample_counts, e.samples)?;
+                self.offer.exact_d16(self.uint_limits.sample_counts, samples)?;
                 Ok(Output::Uint16)
             }
             Err(why) => Err(why),
@@ -438,6 +446,149 @@ fn subresource(layer: u32) -> Subresources {
     Subresources { mip: 0, levels: 1, layer, layers: 1 }
 }
 
+fn plane_range(v: &mut w::Visits, plane: depth_layout::PlaneLayout, layer: u32) {
+    // PlaneLayout::layer_range also checks the normalized base and stride and the exclusive end.
+    // With a fixed layout, the end predicate is monotone in the layer index.
+    let limit = plane.layer_range(0).map(|first| plane.range().len / first.len - 1);
+    wi::threshold(v, wi::PLANE_RANGE, 0, "layer", u64::from(u32::MAX), limit, u64::from(layer));
+}
+
+fn metadata_route(v: &mut w::Visits, has_htile: bool, layer: u32) {
+    // AddrLib HTile and PlaneLayout: the normalized metadata allocation selects the HTile decoder.
+    wi::values(v, wi::METADATA_ROUTE, 0,
+        wi::Set::Encodings { domain: "plain,has_htile", count: 2, passing: 0b10 },
+        Some(has_htile), Some(u64::from(layer)));
+}
+
+fn metadata_source(v: &mut w::Visits, source: TileSource) {
+    // Include the 32-bit clear payload. Expanded raw bytes use the command-time range check separately.
+    let (value, reason) = match source {
+        TileSource::Expanded => (0, None),
+        TileSource::Clear(value) => ((1u64 << 32) | u64::from(value), None),
+        TileSource::Unproven(why) => (2u64 << 32, Some(why)),
+    };
+    wi::tainted(v, wi::METADATA_RECT_SOURCE, 0, "version_matched_htile_tile_source", reason.is_none(), value, reason);
+}
+
+fn stage_geometry(ms: &detile::MsaaLayout, samples: u32, plane: DsPlane) -> Result<(u32, u32), &'static str> {
+    let stride = u32::try_from(msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2)).map_err(|_| plane.layout_error())?;
+    let size = stride.checked_mul(samples).ok_or(plane.layout_error())?;
+    Ok((stride, size))
+}
+
+fn geometry_domain(v: &mut w::Visits, part: u8, actual: bool, value: u64) {
+    // The report ranges over the inputs of each stage separately. Allocation and payload validity are separate checks.
+    let (domain, pass, fail) = match part {
+        0 => ("aligned_plane_stride,sample_count", "stride<=u32_max&&stride*samples<=u32_max",
+            "stride>u32_max||stride*samples>u32_max"),
+        1 => ("slice_size,lo,hi,sample,axis_tables", "slice_size<2^32&&lo<=hi&&hi<=slice_size&&sample<frags&&axes_encodable",
+            "slice_size>=2^32||lo>hi||hi>slice_size||sample>=frags||axes_unencodable"),
+        2 => ("clipped_rect,layout,known_raw_span", "clip_inside_layout&&all_selected_fragment_bytes_in_raw_span&&staging_geometry_fits",
+            "clip_outside_layout||some_selected_fragment_bytes_outside_span||staging_geometry_overflows"),
+        _ => unreachable!("staged word geometry part"),
+    };
+    wi::partition(v, wi::STAGED_WORD_GEOMETRY, part, domain, pass, fail, actual, Some(value));
+}
+
+fn observe_output(v: &mut w::Visits, cache: &Pipelines, e: &Entry, job: Samples, output: &Result<Output, &'static str>) {
+    record_readable_bytes(v, cache.value_domain(e.format, e.samples, job.plane), job.offset, output);
+}
+
+fn record_readable_bytes(v: &mut w::Visits, (domain, reason): (Outcome, Option<&'static str>), offset: u64,
+    output: &Result<Output, &'static str>,
+) {
+    let value = Some(offset);
+    // The native output check is universal over the sample words. A single interior failure is sufficient.
+    let set = match domain {
+        Outcome::ImageDomain(w::Domain::Unorm16Endpoints) => ("D16_sample_span", "all_words_in_{0,65535}", "some_word_in_1..=65534"),
+        Outcome::ImageDomain(w::Domain::FloatDepth { signed_zero, denorm }) => {
+            let (pass, fail) = match (signed_zero, denorm) {
+                (false, false) => ("all_words_in_{0,0x00800000..=0x3f800000}", "some_word_outside_{0,0x00800000..=0x3f800000}"),
+                (false, true) => ("all_words_in_0..=0x3f800000", "some_word>0x3f800000"),
+                (true, false) => ("all_words_in_{0,0x80000000,0x00800000..=0x3f800000}", "some_word_outside_{0,0x80000000,0x00800000..=0x3f800000}"),
+                (true, true) => ("all_words_in_{0x80000000,0..=0x3f800000}", "some_word_outside_{0x80000000,0..=0x3f800000}"),
+            };
+            ("D32_sample_span", pass, fail)
+        }
+        Outcome::ImageDomain(w::Domain::Unorm16IntegerCopy) => ("D16_sample_span", "all", "empty"),
+        Outcome::ImageDomain(w::Domain::Stencil8) => ("S8_sample_span", "all", "empty"),
+        _ => { v.check(wi::DEPTH_READABLE_BYTES, 0, domain, value, reason); return }
+    };
+    wi::partition(v, wi::DEPTH_READABLE_BYTES, 0, set.0, set.1, set.2, output.is_ok(), value);
+}
+
+fn observe_raw_source(v: &mut w::Visits, range: GuestRange, result: &Result<(), &'static str>) {
+    wi::tainted(v, wi::RAW_SOURCE_CHECK, 0, "command_time_arena_range_ownership",
+        result.is_ok(), range.base, result.as_ref().err().copied());
+}
+
+fn shift_check(v: &mut w::Visits, base_address: u64, offset: u64) {
+    // VkDeviceAddress is a 64-bit address. Never materialize a generated address as a real buffer reference.
+    wi::threshold(v, wi::SOURCE_ADDRESS, 0, "buffer_device_address_offset", u64::MAX, Some(u64::MAX - base_address), offset);
+}
+
+fn device_source_residuals(v: &mut w::Visits, sources: &[DeviceSource], failed: Option<&'static str>) {
+    for source in sources {
+        wi::values(v, wi::SOURCE_ADDRESS, 0, wi::Set::AtMost {
+            field: "device_address", max: u64::MAX, limit: Some(u64::MAX - source.src.offset),
+        }, None, Some(source.src.offset));
+        v.check(wi::SOURCE_ADDRESS, 0, Outcome::Unresolved("unqueried_depth_source_device_address"), Some(source.src.offset), None);
+    }
+    if let Some(why) = failed {
+        wi::assumed(v, wi::CMD_STATE, 0, "device_depth_staging_planned", false, None, Some(why));
+    } else {
+        wi::blocked(v, &[wi::CMD_STATE], "unobtained_depth_detile_command_buffer");
+    }
+    device_attempt(v, wi::DETILE_RECORD, None, None, None);
+    device_attempt(v, wi::RECORD_DEVICE_DRAWS, None, None, None);
+}
+
+fn raw_size(v: &mut w::Visits, len: u64) {
+    wi::threshold(v, wi::RAW_SIZE_OR_ALLOC, 0, "plane_byte_length", u64::MAX, Some(usize::MAX as u64), len);
+}
+
+fn raw_alloc(v: &mut w::Visits, len: u64, result: Option<bool>) {
+    // Vec<u8>::try_reserve_exact cannot represent a larger allocation even with memory available.
+    wi::threshold(v, wi::RAW_SIZE_OR_ALLOC, 1, "plane_byte_length", u64::MAX, Some(isize::MAX as u64), len);
+    if len <= isize::MAX as u64 {
+        // Resource availability is environmental. Even a representable length does not prove a successful reserve.
+        v.check(wi::RAW_SIZE_OR_ALLOC, 1, result.map_or(Outcome::Unresolved("unattempted_plane_cpu_allocation"), Outcome::Exact),
+            Some(len), (result == Some(false)).then_some(name::IMAGE_UPLOAD));
+    }
+}
+
+fn observe_publication(v: &mut w::Visits, completed_regions: usize) {
+    wi::assumed(v, wi::DEPTH_CONTENTS_MUTATION, 0, "matching_depth_contents_ledger",
+        completed_regions != 0, Some(completed_regions as u64), None);
+}
+
+fn observe_job_count(v: &mut w::Visits, count: usize) {
+    wi::assumed(v, wi::NO_JOBS, 0, "held_restore_job_list_complete", count == 0, Some(count as u64), None);
+}
+
+fn proof_check<T>(v: &mut w::Visits, rule: w::Rule, part: u8, proof: &'static str,
+    result: &Result<T, &'static str>, value: Option<u64>,
+) {
+    wi::assumed(v, rule, part, proof, result.is_ok(), value, result.as_ref().err().copied());
+}
+
+fn device_attempt(v: &mut w::Visits, rule: w::Rule, result: Option<bool>, operand: Option<u64>, reason: Option<&'static str>) {
+    let proof = if rule == wi::DEVICE_BUFFER_ALLOCATION { "known_depth_staging_bytes_and_compute_queue" }
+        else if rule == wi::DETILE_RECORD { "detile_batch_placed_and_recorder_healthy" }
+        else if rule == wi::RECORD_DEVICE_DRAWS { "detiled_source_and_held_depth_image" }
+        else if rule == wi::MSAA_STAGE { "validated_sample_spans" }
+        else if rule == wi::UINT_SCRATCH { "verified_uint_copy_route_and_geometry" }
+        else { "held_depth_draw_plan_and_staging" };
+    if let Some(pass) = result {
+        wi::assumed(v, rule, 0, proof, pass, operand, reason);
+    } else {
+        let missing = if rule == wi::DEVICE_BUFFER_ALLOCATION || rule == wi::MSAA_STAGE { "unattempted_depth_buffer_allocation" }
+            else if rule == wi::UINT_SCRATCH { "unattempted_integer_depth_scratch" }
+            else { "unattempted_native_depth_record" };
+        v.check(rule, 0, Outcome::Unresolved(missing), operand, reason);
+    }
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// One color attachment for the batch. Preserve the phase of the 2x2
     /// sample location grid when translating each job into the scratch image.
@@ -529,7 +680,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if !io.rec.graphics_queue() { return Err(GRAPHICS_QUEUE) }
             let cache = PIPELINES.get().ok_or(PIPELINE)?.as_ref().map_err(|&why| why)?;
             let pattern = selected_pattern(e, io.rec, self.depth_bindings.depth_pattern.map(|(pattern, _)| pattern));
-            self.contents.ledger.diagnostics.what_if(|v| v.result(wi::DEPTH_PATTERN, 0, &pattern, Some(p.base)));
+            self.contents.ledger.diagnostics.what_if(|v| proof_check(v, wi::DEPTH_PATTERN, 0, "held_image_and_mutable_sample_location_state", &pattern, Some(p.base)));
             Ok((cache, pattern?))
         };
         let setup = guard();
@@ -543,10 +694,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         Ok(plane) => {
                             plane.observe_raw_msaa(which, v);
                             if setup.is_err() {
+                                let layout = plane.raw_msaa_layout(which).ok();
                                 for layer in p.skip_layers..p.layers {
-                                    wi::exact(v, wi::PLANE_RANGE, plane.layer_range(layer).is_some(), Some(u64::from(layer)));
+                                    plane_range(v, plane, layer);
+                                    metadata_route(v, !plane.is_plain(), layer);
+                                    if let Some(range) = plane.layer_range(layer) {
+                                        observe_raw_source(v, range, &self.raw_source(io.arena, range));
+                                        raw_size(v, range.len);
+                                        raw_alloc(v, range.len, None);
+                                    }
+                                    if let Some((layout, ms)) = layout.as_ref().and_then(|layout| layout.msaa.as_deref().map(|ms| (layout, ms))) {
+                                        geometry_domain(v, 0, stage_geometry(ms, p.samples, which).is_ok(), u64::from(layer));
+                                        let result = (0..p.samples).all(|sample| ms.plane_words(sample, layer, 0, layout.slice_size).is_some());
+                                        geometry_domain(v, 1, result, u64::from(layer));
+                                    } else {
+                                        wi::blocked(v, &[wi::STAGED_WORD_GEOMETRY], "raw_multisample_layout");
+                                    }
+                                    if plane.is_plain() {
+                                        wi::na(v, &[wi::METADATA_RECT_SOURCE], "plain_depth_plane");
+                                    }
                                 }
-                                wi::route(v, wi::METADATA_ROUTE, !plane.is_plain(), "htile", Some(p.base));
                             }
                         }
                         Err(why) => v.check(w::DEPTH_RESTORE_SOURCE, which as u8,
@@ -555,13 +722,33 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
             if setup.is_err() {
-                wi::blocked(v, &[wi::METADATA_RECT_SOURCE, wi::RAW_SOURCE_CHECK, wi::STAGED_WORD_GEOMETRY,
-                    wi::RAW_SIZE_OR_ALLOC], "depth_restore_setup");
+                let pattern = selected_pattern(e, io.rec, self.depth_bindings.depth_pattern.map(|(pattern, _)| pattern));
+                proof_check(v, wi::DEPTH_PATTERN, 0, "graphics_queue_and_pipeline", &pattern, Some(p.base));
+                for part in [2, 3] {
+                    v.check(wi::STAGED_WORD_GEOMETRY, part, Outcome::Unresolved("unplanned_depth_staging_stream"), Some(p.base), None);
+                }
                 for part in 0..3 {
                     v.check(w::DEPTH_RESTORE_BATCH, part, Outcome::Unresolved("depth_restore_setup"), Some(p.base), None);
                 }
             }
         });
+        if D::WHAT_IF && setup.is_err() {
+            // Each metadata read can itself record a raw-source check. Keep it outside the visit sink's borrow.
+            let mut shadow_tiles = MetadataCache::default();
+            for which in [DsPlane::Depth, DsPlane::Stencil].into_iter().filter(|&which| e.aspect.contains(aspect(which))) {
+                let Ok(plane) = p.depth_layout.ok_or(which.layout_error()).and_then(|d| d.plane(which)) else { continue };
+                if plane.is_plain() { continue }
+                for layer in p.skip_layers..p.layers {
+                    let regions = self.htile_regions(io.arena, &mut shadow_tiles, plane, e.format, which,
+                        (p.width, p.height), p.samples, layer, rect(p.width, p.height));
+                    self.contents.ledger.diagnostics.what_if(|v| match regions {
+                        Ok(regions) => for (_, source) in regions { metadata_source(v, source); },
+                        Err(why) => v.check(wi::METADATA_RECT_SOURCE, 0,
+                            Outcome::Unresolved("unavailable_versioned_htile_rectangles"), Some(u64::from(layer)), Some(why)),
+                    });
+                }
+            }
+        }
         match setup {
             Ok((cache, pattern)) => {
                 for which in [DsPlane::Depth, DsPlane::Stencil] {
@@ -585,37 +772,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                             let plane = plane?;
                             let layout = layout.as_ref().map_err(|&why| {
                                 self.contents.ledger.diagnostics.what_if(|v| {
-                                    wi::exact(v, wi::PLANE_RANGE, plane.layer_range(layer).is_some(), Some(u64::from(layer)));
-                                    wi::route(v, wi::METADATA_ROUTE, !plane.is_plain(), "htile", Some(u64::from(layer)));
+                                    plane_range(v, plane, layer);
+                                    metadata_route(v, !plane.is_plain(), layer);
                                     wi::blocked(v, &[wi::METADATA_RECT_SOURCE, wi::STAGED_WORD_GEOMETRY], "raw_multisample_layout");
                                 });
                                 why
                             })?;
                             let ms = layout.msaa.as_deref().ok_or(which.layout_error())?;
                             let range = plane.layer_range(layer).ok_or(which.layout_error());
-                            self.contents.ledger.diagnostics.what_if(|v| v.result(wi::PLANE_RANGE, 0, &range, Some(u64::from(layer))));
+                            self.contents.ledger.diagnostics.what_if(|v| plane_range(v, plane, layer));
                             let range = range?;
                             let checked = io.rec.depth_pattern_check(e.image, subresource(layer), pattern, ClearEvidence::PendingUnproven);
-                            self.contents.ledger.diagnostics.what_if(|v| v.result(wi::DEPTH_PATTERN, 0, &checked, Some(u64::from(layer))));
+                            self.contents.ledger.diagnostics.what_if(|v| proof_check(v, wi::DEPTH_PATTERN, 0, "held_pattern_selected", &checked, Some(u64::from(layer))));
                             let uses_htile = !plane.is_plain();
-                            self.contents.ledger.diagnostics.what_if(|v| wi::route(v, wi::METADATA_ROUTE, uses_htile, "htile", Some(u64::from(layer))));
+                            self.contents.ledger.diagnostics.what_if(|v| metadata_route(v, !plane.is_plain(), layer));
                             checked?;
                             if uses_htile {
                                 let full = rect(p.width, p.height);
                                 let regions = self.htile_regions(io.arena, &mut htile_cache, plane, e.format, which,
                                     (p.width, p.height), p.samples, layer, full);
                                 self.contents.ledger.diagnostics.what_if(|v| match &regions {
-                                    Ok(regions) => {
-                                        for (_, source) in regions {
-                                            let (code, reason) = match source {
-                                                TileSource::Expanded => (0, None),
-                                                TileSource::Clear(_) => (1, None),
-                                                TileSource::Unproven(why) => (2, Some(*why)),
-                                            };
-                                            v.check(wi::METADATA_RECT_SOURCE, 0, Outcome::Exact(reason.is_none()), Some(code), reason);
-                                        }
-                                    }
-                                    Err(why) => v.check(wi::METADATA_RECT_SOURCE, 0, Outcome::Exact(false), None, Some(*why)),
+                                    Ok(regions) => for (_, source) in regions {
+                                        metadata_source(v, *source);
+                                    },
+                                    Err(why) => v.check(wi::METADATA_RECT_SOURCE, 0,
+                                        Outcome::Unresolved("unavailable_versioned_htile_rectangles"), Some(u64::from(layer)), Some(*why)),
                                 });
                                 let regions = regions?;
                                 if regions.as_slice() != [(full, TileSource::Expanded)] {
@@ -639,7 +820,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                                     let start = buffers.len();
                                                     let staged = stage_rectangle(layout, plane.range().base, range.base, data,
                                                         region, p.samples, &mut buffers);
-                                                    self.contents.ledger.diagnostics.what_if(|v| v.result(wi::STAGED_WORD_GEOMETRY, 2, &staged, Some(u64::from(layer))));
+                                                    self.contents.ledger.diagnostics.what_if(|v| geometry_domain(v, 2, staged.is_ok(), u64::from(layer)));
                                                     let drawn = staged.and_then(|job| {
                                                             draws_with(e, p.base, job, cache, Some(&buffers[job.offset as usize..]),
                                                                 |entry, result| record_values(&self.contents.ledger.diagnostics, entry, result, true))
@@ -667,12 +848,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                     return Ok(None);
                                 }
                             }
-                            let geometry = u32::try_from(msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2))
-                                .map_err(|_| which.layout_error()).and_then(|stride| {
-                                    let size = stride.checked_mul(p.samples).ok_or(which.layout_error())?;
-                                    Ok((stride, size))
-                                });
-                            self.contents.ledger.diagnostics.what_if(|v| v.result(wi::STAGED_WORD_GEOMETRY, 0, &geometry, Some(u64::from(layer))));
+                            let geometry = stage_geometry(ms, p.samples, which);
+                            self.contents.ledger.diagnostics.what_if(|v| geometry_domain(v, 0, geometry.is_ok(), u64::from(layer)));
                             let (stride, size) = geometry?;
                             if io.arena.gpu_written(range) {
                                 // Unknown depth codes need an exact source and route.
@@ -685,10 +862,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                 let src = self.device_source(io.arena, p.base, range)?;
                                 let words = (0..p.samples).map(|sample| ms.plane_words(sample, layer, 0, layout.slice_size))
                                     .collect::<Option<Vec<_>>>().ok_or(which.layout_error());
-                                self.contents.ledger.diagnostics.what_if(|v| v.result(wi::STAGED_WORD_GEOMETRY, 1, &words, Some(u64::from(layer))));
+                                self.contents.ledger.diagnostics.what_if(|v| geometry_domain(v, 1, words.is_ok(), u64::from(layer)));
                                 let words = words?;
-                                let end = observed(&self.contents.ledger.diagnostics, wi::STAGED_WORD_GEOMETRY, 3,
-                                    device_bytes.checked_add(u64::from(size)).ok_or(name::IMAGE_UPLOAD), Some(device_bytes))?;
+                                self.contents.ledger.diagnostics.what_if(|v| wi::threshold(v, wi::STAGED_WORD_GEOMETRY, 3,
+                                    "device_staging_offset", u64::MAX, Some(u64::MAX - u64::from(size)), device_bytes));
+                                let end = device_bytes.checked_add(u64::from(size)).ok_or(name::IMAGE_UPLOAD)?;
                                 device_sources.push(DeviceSource { src, words, draw });
                                 device_bytes = end;
                                 return Ok(None);
@@ -787,14 +965,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 names.insert(why);
             }
         }
-        self.contents.ledger.diagnostics.what_if(|v| {
-            let outcome = if e.depth_contents.is_some() {
-                Outcome::Selector { taken: !written.is_empty(), route: "publish_completed_depth_regions" }
-            } else {
-                Outcome::Unresolved("depth_contents_ledger")
-            };
-            v.check(wi::DEPTH_CONTENTS_MUTATION, 0, outcome, Some(written.len() as u64), None);
-        });
+        self.contents.ledger.diagnostics.what_if(|v| observe_publication(v, written.len()));
         let Some(contents) = &mut e.depth_contents else { return };
         for (layer, aspect) in written {
             contents.clear((layer, 1), aspect);
@@ -819,22 +990,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(in crate::gpu::native_frame::images) fn raw_source_check(&self, arena: &dyn Arena, range: GuestRange) -> Result<(), &'static str> {
-        let result = (|| {
-            let end = range.base + range.len;
-            if self.contents.ledger.homes.has_skipped_writer(range.base, end) || self.refills.voided.overlaps(range.base, end) {
-                return Err(hole::READ_BEFORE_WRITE);
-            }
-            if arena.gpu_written(range) || arena.gpu_image_dirty(range)
-                || self.contents.session_written_ranges.overlaps(range.base, end)
-            {
-                return Err(name::IMAGE_MSAA_DEPTH);
-            }
-            if arena.non_resident(range) || arena.save_hole(range).is_some() {
-                return Err(name::IMAGE_MSAA_DEPTH);
-            }
-            Ok(())
-        })();
-        observed(&self.contents.ledger.diagnostics, wi::RAW_SOURCE_CHECK, 0, result, Some(range.base))
+        let result = self.raw_source(arena, range);
+        self.contents.ledger.diagnostics.what_if(|v| observe_raw_source(v, range, &result));
+        result
+    }
+
+    fn raw_source(&self, arena: &dyn Arena, range: GuestRange) -> Result<(), &'static str> {
+        let end = range.base + range.len;
+        if self.contents.ledger.homes.has_skipped_writer(range.base, end) || self.refills.voided.overlaps(range.base, end) {
+            return Err(hole::READ_BEFORE_WRITE);
+        }
+        if arena.gpu_written(range) || arena.gpu_image_dirty(range)
+            || self.contents.session_written_ranges.overlaps(range.base, end)
+        {
+            return Err(name::IMAGE_MSAA_DEPTH);
+        }
+        if arena.non_resident(range) || arena.save_hole(range).is_some() {
+            return Err(name::IMAGE_MSAA_DEPTH);
+        }
+        Ok(())
     }
 
     fn device_source(&self, arena: &dyn Arena, base: u64, r: GuestRange) -> Result<BufRef, &'static str> {
@@ -865,24 +1039,30 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let diag = &self.contents.ledger.diagnostics;
         // VkQueueFamilyProperties: "queueFlags is a bitmask of VkQueueFlagBits indicating capabilities of the queues".
         let compute = c.queue_family_properties[c.queue_family as usize].queue_flags.contains(vk::QueueFlags::COMPUTE);
-        diag.what_if(|v| wi::exact(v, wi::COMPUTE_QUEUE, compute, Some(u64::from(c.queue_family))));
+        diag.what_if(|v| wi::assumed(v, wi::COMPUTE_QUEUE, 0, "device_depth_source_list", compute,
+            Some(u64::from(c.queue_family)), (!compute).then_some(name::IMAGE_GPU_WRITTEN_RANGE)));
         if !compute {
-            diag.what_if(|v| wi::blocked(v, &[wi::DEVICE_BUFFER_ALLOCATION, wi::DETILE_RECORD, wi::RECORD_DEVICE_DRAWS], "depth_detile_compute_queue"));
+            diag.what_if(|v| {
+                device_attempt(v, wi::DEVICE_BUFFER_ALLOCATION, None, Some(bytes), None);
+                device_source_residuals(v, &sources, rec.failed());
+            });
             return Err(name::IMAGE_GPU_WRITTEN_RANGE);
         }
         let allocated = c.device_buffer_addressed(bytes, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|_| name::IMAGE_UPLOAD);
-        let (buffer, memory, addr) = observed(diag, wi::DEVICE_BUFFER_ALLOCATION, 0, allocated, Some(bytes)).inspect_err(|_| {
-            diag.what_if(|v| wi::blocked(v, &[wi::SOURCE_ADDRESS, wi::CMD_STATE, wi::DETILE_RECORD, wi::RECORD_DEVICE_DRAWS],
-                "device_depth_staging_buffer"));
-        })?;
+        diag.what_if(|v| {
+            device_attempt(v, wi::DEVICE_BUFFER_ALLOCATION, Some(allocated.is_ok()), Some(bytes), allocated.as_ref().err().copied());
+            if allocated.is_err() { device_source_residuals(v, &sources, rec.failed()); }
+        });
+        let (buffer, memory, addr) = allocated?;
         self.hold(memstat::Kind::Upload, buffer, memory, bytes);
         let dst = BufRef { buffer, offset: 0, len: bytes };
         let mut detile = Vec::new();
         let mut draws = Vec::new();
         for source in sources {
             rec.buffer_use(source.src, Use::Read);
-            let address = c.buffer_address(source.src.buffer).checked_add(source.src.offset).ok_or(name::IMAGE_GPU_WRITTEN_RANGE);
-            let src = observed(&self.contents.ledger.diagnostics, wi::SOURCE_ADDRESS, 0, address, Some(source.src.offset))?;
+            let address = c.buffer_address(source.src.buffer);
+            self.contents.ledger.diagnostics.what_if(|v| shift_check(v, address, source.src.offset));
+            let src = address.checked_add(source.src.offset).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?;
             let job = source.draw.job;
             for (s, words) in source.words.into_iter().enumerate() {
                 detile.push(gpudetile::Job { src, dst: addr + job.offset + s as u64 * u64::from(job.stride), words });
@@ -893,66 +1073,102 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let cmd = rec.cmd();
         let state = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_GPU_WRITTEN_RANGE));
         let diag = &self.contents.ledger.diagnostics;
-        observed(diag, wi::CMD_STATE, 0, state.map_or(Ok(()), Err), None).inspect_err(|_| {
-            diag.what_if(|v| wi::blocked(v, &[wi::DETILE_RECORD, wi::RECORD_DEVICE_DRAWS], "depth_detile_command_state"));
-        })?;
-        observed(diag, wi::DETILE_RECORD, 0, gpudetile::record(cmd, &detile), None).inspect_err(|_| {
-            diag.what_if(|v| wi::blocked(v, &[wi::RECORD_DEVICE_DRAWS], "recorded_depth_detile"));
-        })?;
+        diag.what_if(|v| wi::assumed(v, wi::CMD_STATE, 0, "device_depth_staging_planned", state.is_none(), None, state));
+        if let Some(why) = state {
+            diag.what_if(|v| {
+                device_attempt(v, wi::DETILE_RECORD, None, None, Some(why));
+                device_attempt(v, wi::RECORD_DEVICE_DRAWS, None, None, Some(why));
+            });
+            return Err(why);
+        }
+        let detiled = gpudetile::record(cmd, &detile);
+        diag.what_if(|v| {
+            device_attempt(v, wi::DETILE_RECORD, Some(detiled.is_ok()), None, detiled.err());
+            if detiled.is_err() { device_attempt(v, wi::RECORD_DEVICE_DRAWS, None, None, detiled.err()); }
+        });
+        detiled?;
         rec.buffer_use(dst, Use::Read);
         let record = self.record_depth_draws(rec, e, cache, pattern, addr, &draws);
-        observed(&self.contents.ledger.diagnostics, wi::RECORD_DEVICE_DRAWS, 0, record, None)?;
+        self.contents.ledger.diagnostics.what_if(|v| device_attempt(v, wi::RECORD_DEVICE_DRAWS, Some(record.is_ok()), None, record.err()));
+        record?;
         Ok(draws.iter().map(|d| (d.job.layer, aspect(d.job.plane))).collect())
     }
 
     pub(in crate::gpu::native_frame::images) fn restore_samples_to_held(&mut self, io: &mut Io<'_>, base: u64, bytes: &[u8], jobs: &[Samples]) -> Result<(), &'static str> {
         let diag = &self.contents.ledger.diagnostics;
-        diag.what_if(|v| wi::route(v, wi::NO_JOBS, jobs.is_empty(), "no_sample_jobs", Some(jobs.len() as u64)));
+        diag.what_if(|v| observe_job_count(v, jobs.len()));
         if jobs.is_empty() { return Ok(()) }
         let graphics = io.rec.graphics_queue().then_some(()).ok_or(GRAPHICS_QUEUE);
-        observed(diag, wi::GRAPHICS_QUEUE, 0, graphics, Some(base)).inspect_err(|_| {
-            diag.what_if(|v| wi::blocked(v, wi::HELD_AFTER_QUEUE, "held_sample_graphics_queue"));
-        })?;
-        let pipeline = PIPELINES.get().ok_or(PIPELINE).and_then(|p| p.as_ref().map_err(|&n| n));
-        let cache = observed(diag, wi::HELD_SAMPLE_PIPELINE, 0, pipeline, Some(base)).inspect_err(|_| {
-            diag.what_if(|v| wi::blocked(v, &wi::HELD_AFTER_QUEUE[1..], "held_sample_pipeline_cache"));
-        })?;
-        let held = self.active.surfaces.get_mut(&base).ok_or(name::IMAGE_MSAA_DEPTH);
-        let e = observed(diag, wi::HELD_IMAGE, 0, held, Some(base)).inspect_err(|_| {
-            diag.what_if(|v| wi::blocked(v, &wi::HELD_AFTER_QUEUE[2..], "held_depth_image_incarnation"));
-        })?;
+        let pipeline = || PIPELINES.get().ok_or(PIPELINE).and_then(|p| p.as_ref().map_err(|&n| n));
+        diag.what_if(|v| {
+            proof_check(v, wi::GRAPHICS_QUEUE, 0, "nonempty_held_sample_jobs", &graphics, Some(base));
+            if graphics.is_err() {
+                let cached = pipeline();
+                proof_check(v, wi::HELD_SAMPLE_PIPELINE, 0, "graphics_queue", &cached, Some(base));
+                let held = self.active.surfaces.get(&base);
+                observe_held_image(v, base, held.is_some());
+                shadow_held_inputs(v, io.rec, held, cached.ok(), bytes, jobs);
+            }
+        });
+        graphics?;
+        let cache = pipeline().inspect_err(|why| diag.what_if(|v| {
+            proof_check::<()>(v, wi::HELD_SAMPLE_PIPELINE, 0, "graphics_queue", &Err(*why), Some(base));
+            let held = self.active.surfaces.get(&base);
+            observe_held_image(v, base, held.is_some());
+            shadow_held_inputs(v, io.rec, held, None, bytes, jobs);
+        }))?;
+        diag.what_if(|v| proof_check(v, wi::HELD_SAMPLE_PIPELINE, 0, "graphics_queue", &Ok(cache), Some(base)));
+        let held = self.active.surfaces.get_mut(&base);
+        diag.what_if(|v| {
+            observe_held_image(v, base, held.is_some());
+            if held.is_none() { shadow_held_inputs(v, io.rec, None, Some(cache), bytes, jobs); }
+        });
+        let e = held.ok_or(name::IMAGE_MSAA_DEPTH)?;
         let pattern = selected_pattern(e, io.rec, None);
-        let pattern = observed(diag, wi::HELD_SAMPLE_PIPELINE, 1, pattern, Some(base)).inspect_err(|_| {
-            diag.what_if(|v| {
-                for &job in jobs {
-                    observe_sample_offset(v, bytes, job, e.samples);
-                }
-                wi::blocked(v, wi::HELD_RECORD, "held_depth_sample_pattern");
-            });
-        })?;
+        diag.what_if(|v| {
+            proof_check(v, wi::HELD_SAMPLE_PIPELINE, 1, "held_image_for_sample_locations", &pattern, Some(base));
+            if pattern.is_err() {
+                shadow_held_values(v, Some(cache), e, bytes, jobs);
+            }
+        });
+        let pattern = pattern?;
         let mut planned = Vec::with_capacity(jobs.len());
-        for &job in jobs {
+        for (index, &job) in jobs.iter().enumerate() {
             let pattern_check = io.rec.depth_pattern_check(e.image, subresource(job.layer), pattern, ClearEvidence::PendingUnproven);
-            diag.what_if(|v| {
-                if pattern_check.is_err() {
-                    observe_sample_offset(v, bytes, job, e.samples);
-                    wi::blocked(v, wi::HELD_RECORD, "held_depth_sample_pattern");
-                }
+            let values = pattern_check.and_then(|_| sample_values(bytes, job, e.samples));
+            if values.is_err() {
+                diag.what_if(|v| shadow_held_values(v, Some(cache), e, bytes, &jobs[index..]));
+            } else {
+                diag.what_if(|v| sample_offset(v, bytes, job, e.samples));
+            }
+            let drawn = draws_with(e, base, job, cache, Some(values?), |entry, result| {
+                diag.what_if(|v| observe_output(v, cache, entry, job, result));
             });
-            pattern_check?;
-            let values = observed(diag, wi::SAMPLE_OFFSETS, 0, sample_values(bytes, job, e.samples), Some(job.offset))?;
-            planned.push(draws_with(e, base, job, cache, Some(values), |_, result| {
-                diag.what_if(|v| v.result(wi::DEPTH_READABLE_BYTES, 0, result, Some(job.offset)));
-            })?);
+            if drawn.is_err() {
+                diag.what_if(|v| shadow_held_values(v, Some(cache), e, bytes, &jobs[index + 1..]));
+            }
+            planned.push(drawn?);
         }
         let addr = self.msaa_stage(bytes);
-        let addr = observed(&self.contents.ledger.diagnostics, wi::MSAA_STAGE, 0, addr, Some(bytes.len() as u64))?;
+        self.contents.ledger.diagnostics.what_if(|v| {
+            device_attempt(v, wi::MSAA_STAGE, Some(addr.is_ok()), Some(bytes.len() as u64), addr.err());
+            if addr.is_err() {
+                device_attempt(v, wi::UINT_SCRATCH, None, Some(base), addr.err());
+                device_attempt(v, wi::RECORD_HELD_SAMPLES, None, Some(base), addr.err());
+            }
+        });
+        let addr = addr?;
         let scratch = self.uint_scratch(cache, pattern, &planned);
-        let scratch = observed(&self.contents.ledger.diagnostics, wi::UINT_SCRATCH, 0, scratch, Some(base))?;
+        self.contents.ledger.diagnostics.what_if(|v| {
+            device_attempt(v, wi::UINT_SCRATCH, Some(scratch.is_ok()), Some(base), scratch.as_ref().err().copied());
+            if scratch.is_err() { device_attempt(v, wi::RECORD_HELD_SAMPLES, None, Some(base), scratch.as_ref().err().copied()); }
+        });
+        let scratch = scratch?;
         let e = self.active.surfaces.get(&base).ok_or(name::IMAGE_MSAA_DEPTH)?;
         let result = record(io.rec, e, cache, pattern, addr, &planned, scratch.as_ref());
         if let Some(scratch) = scratch { self.depth_bindings.depth_moves.retire_uint(scratch); }
-        observed(&self.contents.ledger.diagnostics, wi::RECORD_HELD_SAMPLES, 0, result, Some(base))
+        self.contents.ledger.diagnostics.what_if(|v| device_attempt(v, wi::RECORD_HELD_SAMPLES, Some(result.is_ok()), Some(base), result.err()));
+        result
     }
 
     pub(in crate::gpu::native_frame::images) fn clear_regions_to_held(&mut self, io: &mut Io<'_>, base: u64, jobs: &[ClearRegion]) -> Result<(), &'static str> {
@@ -963,28 +1179,58 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 }
 
-#[inline(always)]
-fn observed<D: ImageDiagnostics, T>(diag: &D, rule: w::Rule, part: u8, result: Result<T, &'static str>, operand: Option<u64>) -> Result<T, &'static str> {
-    diag.what_if(|v| v.result(rule, part, &result, operand));
-    result
-}
-
 fn raw_bytes<D: ImageDiagnostics>(diag: &D, len: u64, which: DsPlane) -> Result<Vec<u8>, &'static str> {
-    let size = usize::try_from(len).map_err(|_| which.layout_error());
-    let size = observed(diag, wi::RAW_SIZE_OR_ALLOC, 0, size, Some(len))?;
+    diag.what_if(|v| raw_size(v, len));
+    let size = usize::try_from(len).map_err(|_| which.layout_error())?;
     let mut bytes = Vec::new();
     let allocation = bytes.try_reserve_exact(size).map_err(|_| name::IMAGE_UPLOAD);
-    observed(diag, wi::RAW_SIZE_OR_ALLOC, 1, allocation, Some(len))?;
+    diag.what_if(|v| raw_alloc(v, len, Some(allocation.is_ok())));
+    allocation?;
     bytes.resize(size, 0);
     Ok(bytes)
 }
 
-fn observe_sample_offset(v: &mut w::Visits, bytes: &[u8], job: Samples, samples: u32) {
-    // Only the sample pattern proof is removed. Neither the range nor its
-    // contents are substituted, and a failed check can still reject this span.
-    let result = sample_values(bytes, job, samples);
-    v.check(wi::SAMPLE_OFFSETS, 0, Outcome::Assumed { pass: result.is_ok(), proof: "held_depth_sample_pattern" },
-        Some(job.offset), result.err());
+fn sample_offset(v: &mut w::Visits, bytes: &[u8], job: Samples, samples: u32) {
+    let limit = job.stride.checked_mul(samples).and_then(|len| bytes.len().checked_sub(len as usize)).map(|n| n as u64);
+    wi::threshold(v, wi::SAMPLE_OFFSETS, 0, "byte_offset", u64::MAX, limit, job.offset);
+}
+
+fn observe_held_image(v: &mut w::Visits, base: u64, exists: bool) {
+    wi::assumed(v, wi::HELD_IMAGE, 0, "held_sample_pipeline_available", exists,
+        Some(base), (!exists).then_some(name::IMAGE_MSAA_DEPTH));
+}
+
+fn shadow_held_inputs(v: &mut w::Visits, rec: &dyn Recorder, e: Option<&Entry>, cache: Option<&Pipelines>,
+    bytes: &[u8], jobs: &[Samples],
+) {
+    if let Some(e) = e {
+        let pattern = selected_pattern(e, rec, None);
+        proof_check(v, wi::HELD_SAMPLE_PIPELINE, 1, "held_restore_queue_and_pipeline_available", &pattern, None);
+        shadow_held_values(v, cache, e, bytes, jobs);
+    } else {
+        wi::blocked(v, &[wi::HELD_SAMPLE_PIPELINE, wi::SAMPLE_OFFSETS, wi::DEPTH_READABLE_BYTES], "held_depth_image_incarnation");
+        shadow_held_operations(v, bytes.len());
+    }
+}
+
+fn shadow_held_values(v: &mut w::Visits, cache: Option<&Pipelines>, e: &Entry, bytes: &[u8], jobs: &[Samples]) {
+    for &job in jobs {
+        sample_offset(v, bytes, job, e.samples);
+        match (cache, sample_values(bytes, job, e.samples)) {
+            (Some(cache), Ok(values)) => observe_output(v, cache, e, job, &cache.output(e, job.plane, Some(values))),
+            (_, Err(why)) => v.check(wi::DEPTH_READABLE_BYTES, 0,
+                Outcome::Unresolved("no_sample_bytes_in_staged_span"), Some(job.offset), Some(why)),
+            (None, _) => v.check(wi::DEPTH_READABLE_BYTES, 0,
+                Outcome::Unresolved("depth_output_device_report_unavailable"), Some(job.offset), None),
+        }
+    }
+    shadow_held_operations(v, bytes.len());
+}
+
+fn shadow_held_operations(v: &mut w::Visits, byte_len: usize) {
+    device_attempt(v, wi::MSAA_STAGE, None, Some(byte_len as u64), None);
+    device_attempt(v, wi::UINT_SCRATCH, None, None, None);
+    device_attempt(v, wi::RECORD_HELD_SAMPLES, None, None, None);
 }
 
 fn cached_sample(arena: &dyn Arena, plane: GuestRange, base: u64, width: u8) -> Option<u32> {
@@ -1232,11 +1478,12 @@ mod tests {
             (make_job(0, 0x4000_0000), 4, false),
         ] {
             let diagnostic = WithImageWhatIf::<NoDiag>::default();
-            diagnostic.what_if(|visits| observe_sample_offset(visits, &bytes, job, samples));
+            diagnostic.what_if(|visits| sample_offset(visits, &bytes, job, samples));
             let real = sample_values(&bytes, job, samples);
             assert_eq!(real.is_ok(), pass);
+            let limit = job.stride.checked_mul(samples).map(|n| (bytes.len() - n as usize) as u64);
             assert_eq!(wi::outcomes(&diagnostic, wi::SAMPLE_OFFSETS),
-                [Outcome::Assumed { pass, proof: "held_depth_sample_pattern" }]);
+                [Outcome::ImageValues { set: wi::Set::AtMost { field: "byte_offset", max: u64::MAX, limit }, actual: Some(pass) }]);
             if let Ok(span) = real {
                 assert_eq!(span.len(), (job.stride * samples) as usize);
             }
@@ -1393,4 +1640,116 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn wifimg_depth_witnesses(witness: &mut wi::Witnesses) {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let base = 0x10000;
+    let desc = detile::SurfaceDesc { sw_mode: 24, format: 22, width: 9, height: 9,
+        levels: 1, slices: 3, linear_pitch: None };
+    let layout = NativeLayout::for_game_msaa(&desc, 4).unwrap();
+    let plane = depth_layout::PlaneLayout::from_native(base, desc, &layout, 4);
+    let ms = layout.msaa.as_deref().unwrap();
+    let bytes = vec![0u8; layout.slice_size as usize];
+    let range = plane.layer_range(0).unwrap();
+
+    witness.inputs(|v| {
+        for layer in [0, 1, 2, 3, u32::MAX] {
+            assert_eq!(plane.layer_range(layer).is_some(), layer < 3);
+            plane_range(v, plane, layer);
+        }
+        for has_htile in [false, true] { metadata_route(v, has_htile, 1); }
+        for source in [TileSource::Expanded, TileSource::Clear(0x3f000001), TileSource::Unproven("saved_htile_bytes")] {
+            metadata_source(v, source);
+        }
+        let rec = NativeImages::<NoDiag>::new();
+        for empty in [false, true] {
+            let arena = OneRun { base, bytes: bytes.clone(),
+                save_holes: if empty { vec![(range, "target_depth".into())] } else { Vec::new() } };
+            let result = rec.raw_source(&arena, range);
+            assert_eq!(result.is_ok(), !empty);
+            observe_raw_source(v, range, &result);
+        }
+        let mut wide = ms.clone();
+        wide.width = 65_537;
+        wide.height = 65_536;
+        for shape in [ms, &wide] {
+            geometry_domain(v, 0, stage_geometry(shape, 4, DsPlane::Depth).is_ok(), u64::from(shape.width));
+        }
+        for sample in [0, ms.frags - 1, ms.frags, ms.frags + 1] {
+            let words = ms.plane_words(sample, 0, 0, layout.slice_size);
+            assert_eq!(words.is_some(), sample < ms.frags);
+            geometry_domain(v, 1, words.is_some(), u64::from(sample));
+        }
+        let region = Rectangle { plane: DsPlane::Depth, layer: 0, level: 0, rect: rect(9, 9) };
+        for raw in [&bytes[..], &bytes[..3]] {
+            let got = stage_rectangle(&layout, base, base, raw, region, 4, &mut Vec::new());
+            assert_eq!(got.is_ok(), raw.len() > 3);
+            geometry_domain(v, 2, got.is_ok(), raw.len() as u64);
+        }
+        for offset in [4, u64::MAX - 120, u64::MAX - 119] {
+            wi::threshold(v, wi::STAGED_WORD_GEOMETRY, 3, "device_staging_offset", u64::MAX, Some(u64::MAX - 120), offset);
+            shift_check(v, 120, offset);
+            assert_eq!(120u64.checked_add(offset).is_some(), offset <= u64::MAX - 120);
+        }
+        for len in [0, 1024, isize::MAX as u64 + 4096] {
+            assert_eq!(raw_bytes(&NoDiag::default(), len, DsPlane::Depth).is_ok(), len <= 1024);
+            raw_size(v, len);
+            raw_alloc(v, len, Some(len <= 1024));
+            // On this host usize is 64-bit, so all u64 lengths fit the conversion. The Vec size guard still has a failing class.
+        }
+
+        let job = Samples { plane: DsPlane::Depth, layer: 0, rect: rect(4, 4), offset: 0, stride: 16, mask: None };
+        for offset in [0, 36, 37, u64::MAX - 1] {
+            let job = Samples { offset, ..job };
+            assert_eq!(sample_values(&[0; 100], job, 4).is_ok(), offset <= 36);
+            sample_offset(v, &[0; 100], job, 4);
+        }
+        let output_bytes = {
+            let mut data = vec![0u8; 514];
+            data[438..440].copy_from_slice(&0x786du16.to_le_bytes());
+            data
+        };
+        for exact in [false, true] {
+            let mut report = crate::gpu::offer::Report::nothing();
+            if exact {
+                report.api_version = vk::API_VERSION_1_1;
+                report.extensions.insert("VK_KHR_maintenance8".into());
+                report.features.maintenance8 = true;
+            }
+            let cache = Pipelines {
+                offer: Offer::enabled(&report, true), layout: vk::PipelineLayout::null(), pipes: HashMap::new(),
+                uint_limits: vk::ImageFormatProperties { sample_counts: vk::SampleCountFlags::TYPE_4, ..Default::default() },
+            };
+            let format = vk::Format::D16_UNORM;
+            for data in [&[255, 255][..], &output_bytes] {
+                let result = cache.output_for(format, 4, DsPlane::Depth, Some(data));
+                assert_eq!(result.is_ok(), data.len() == 2 || exact);
+                record_readable_bytes(v, cache.value_domain(format, 4, DsPlane::Depth), 0, &result);
+            }
+        }
+        for flags in [vk::QueueFlags::TRANSFER, vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE] {
+            let graphics = flags.contains(vk::QueueFlags::GRAPHICS).then_some(()).ok_or(GRAPHICS_QUEUE);
+            let compute = flags.contains(vk::QueueFlags::COMPUTE).then_some(()).ok_or(name::IMAGE_GPU_WRITTEN_RANGE);
+            proof_check(v, wi::GRAPHICS_QUEUE, 0, "nonempty_held_sample_jobs", &graphics, Some(base));
+            proof_check(v, wi::COMPUTE_QUEUE, 0, "device_depth_source_list", &compute, None);
+        }
+        for count in [0, 1] {
+            observe_job_count(v, count);
+            observe_publication(v, count);
+        }
+        for result in [Ok(()), Err(PIPELINE)] {
+            proof_check(v, wi::DEPTH_PATTERN, 0, "held_pattern_selected", &result, Some(0));
+            proof_check(v, wi::HELD_SAMPLE_PIPELINE, 0, "graphics_queue", &result, Some(base));
+            proof_check(v, wi::HELD_SAMPLE_PIPELINE, 1, "held_image_for_sample_locations", &result, Some(base));
+            proof_check(v, wi::CMD_STATE, 0, "device_depth_staging_planned", &result, None);
+            observe_held_image(v, base, result.is_ok());
+            for rule in [wi::DEVICE_BUFFER_ALLOCATION, wi::DETILE_RECORD, wi::RECORD_DEVICE_DRAWS, wi::MSAA_STAGE,
+                wi::UINT_SCRATCH, wi::RECORD_HELD_SAMPLES] {
+                device_attempt(v, rule, None, None, None);
+                device_attempt(v, rule, Some(result.is_ok()), Some(base), result.err());
+            }
+        }
+    });
 }

@@ -18,19 +18,19 @@ pub(super) fn scalar_vsharp_range(v: &Vsharp) -> Result<GuestRange, Why> {
 }
 
 pub(super) fn scalar_vsharp_range_with<W: Watch>(v: &Vsharp, watch: W) -> Result<GuestRange, Why> {
-    let swizzled = || super::fmtbuf::swizzled(v);
     if W::ENABLED {
         super::fmtbuf::observe_vsharp_fields(Some(v.raw[3]), watch);
-        let range = super::ranges::scalar_span(v);
-        super::ranges::observe_scalar_span(v.raw.map(Some), watch);
-        super::ranges::observe_guest_range(Some(range.base), Some(range.len), watch);
     }
     super::fmtbuf::v_sharp_fields(v).map_err(|name| Why::at(name, v.base))?;
-    if swizzled() {
+    let linear = !super::fmtbuf::swizzled(v);
+    if W::ENABLED {
+        watch.exact(R::BufferScalar, linear, Some(u64::from(v.raw[1])));
+    }
+    if !linear {
         return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
     }
-    let range = super::ranges::scalar_span(v);
-    super::ranges::guest_range(range.base, range.len).map_err(|_| Why::at(refusal::IMAGE_TABLE_EXTENT, range.base))
+    super::ranges::checked_scalar_span(v, watch)
+        .ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, v.base & !3))
 }
 
 /// Why a dispatch is skipped: the verdict's name, the hole's name, and the address the hole is about.
@@ -561,11 +561,10 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
 
     /// Decode the actual SH resource used by the scalar instruction.
     pub(super) fn scalar_binding(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<GuestRange, Why> {
-        scalar_vsharp_range_with(&self.binding_vsharp(words, user, code_base)?, self.watch)
-    }
-
-    pub(super) fn binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<Vsharp, Why> {
-        self.binding_vsharp_with(words, user, code_base, |_| {})
+        let v = self.binding_vsharp_with(words, user, code_base, |known| {
+            super::ranges::observe_scalar_span(known, self.watch);
+        })?;
+        scalar_vsharp_range_with(&v, self.watch)
     }
 
     pub(super) fn binding_vsharp_with(&self, words: &[Prov; 4], user: &[u32], code_base: u64, missing: impl FnOnce([Option<u32>; 4])) -> Result<Vsharp, Why> {
@@ -600,7 +599,6 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         }
         if let Some(why) = first {
             if W::ENABLED {
-                super::ranges::observe_scalar_span(known, self.watch);
                 missing(known);
             }
             return Err(why);

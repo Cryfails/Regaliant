@@ -176,7 +176,7 @@ struct Blocker {
 #[derive(Clone, Debug)]
 struct Check {
     rule: Rule,
-    native_predicate: bool,
+    predicate: Option<wifrange::PredicateVisit>,
     part: u8,
     outcome: Outcome,
     value: Option<u64>,
@@ -271,7 +271,7 @@ impl Scope {
                             TableRefusal::Null(index) => (wifrange::RangeRule::TableNullSelected, u64::from(index)),
                         };
                         checks.push(Check {
-                            rule: Rule::Range(rule), native_predicate: false, part: 0, outcome: Outcome::Exact(false),
+                            rule: Rule::Range(rule), predicate: None, part: 0, outcome: Outcome::Exact(false),
                             value: Some(value), reason: None, guard: None, assumption: None, site: None, blockers: Vec::new(),
                         });
                     }
@@ -294,7 +294,7 @@ impl Scope {
             for (axis, word) in words.into_iter().enumerate() {
                 if let Outcome::Exact(pass) = indirect_group_outcome(Some(word), snap.facts.threads, snap.facts.local[axis], snap.facts.max_groups[axis]) {
                     checks.push(Check {
-                        rule: Rule::IndirectGroups, native_predicate: false, part: axis as u8, outcome: Outcome::Tainted { pass },
+                        rule: Rule::IndirectGroups, predicate: None, part: axis as u8, outcome: Outcome::Tainted { pass },
                         value: Some(u64::from(word)), reason: None, guard: None, assumption: None, site: None,
                         blockers: vec![Blocker {
                             source: "observed_versioned_buffer", writer: None, base: snap.range.base + 4 * axis as u64,
@@ -345,7 +345,7 @@ impl Scope {
     }
 
     pub(crate) fn named(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
-        self.checks.entry(at).or_default().push(Check { rule, native_predicate: false, part, outcome, value, reason, guard: None,
+        self.checks.entry(at).or_default().push(Check { rule, predicate: None, part, outcome, value, reason, guard: None,
             assumption: None, site: None, blockers: Vec::new() });
     }
 
@@ -399,11 +399,11 @@ impl Scope {
         });
         let writer = unrun.map_or(Outcome::Unresolved("packet_refused_before_argument_read"), |book| Outcome::Exact(!book.covers(range)));
         let checks = self.checks.entry(at).or_default();
-        checks.push(Check { rule: Rule::ArgumentWriter, native_predicate: false, part: 0, outcome: writer, value: None, reason: None, guard: None,
+        checks.push(Check { rule: Rule::ArgumentWriter, predicate: None, part: 0, outcome: writer, value: None, reason: None, guard: None,
             assumption: None, site: None, blockers: writer_blockers.clone() });
         for (axis, start) in facts.start.into_iter().enumerate() {
             checks.push(Check {
-                rule: Rule::DispatchStart, native_predicate: false, part: axis as u8,
+                rule: Rule::DispatchStart, predicate: None, part: axis as u8,
                 outcome: start.map_or(Outcome::Interval { pass_through: 0 }, |n| Outcome::Exact(n == 0)),
                 value: start.map(u64::from), reason: None, guard: None, assumption: None, site: None, blockers: Vec::new(),
             });
@@ -417,7 +417,7 @@ impl Scope {
         } else {
             Outcome::ZeroDepends
         };
-        checks.push(Check { rule: Rule::DispatchZero, native_predicate: false, part: 0, outcome: zero, value: None, reason: None, guard: None,
+        checks.push(Check { rule: Rule::DispatchZero, predicate: None, part: 0, outcome: zero, value: None, reason: None, guard: None,
             assumption: None, site: None, blockers: Vec::new() });
         for axis in 0..3 {
             let value = facts.values[axis];
@@ -445,7 +445,7 @@ impl Scope {
                     _ => outcome,
                 }
             };
-            checks.push(Check { rule: Rule::IndirectGroups, native_predicate: false, part: axis as u8, outcome, value: value.map(u64::from), reason: None,
+            checks.push(Check { rule: Rule::IndirectGroups, predicate: None, part: axis as u8, outcome, value: value.map(u64::from), reason: None,
                 guard: None, assumption: None, site: None, blockers: sources });
         }
     }
@@ -527,8 +527,14 @@ impl Scope {
                 let size = templates.len();
                 let template = *templates.entry((check.outcome, reason)).or_insert(size);
                 let _ = write!(text, "check={id} part={} occurrence={} template={template}", check.part, *occurrence);
-                if check.native_predicate {
-                    text.push_str(" predicate=native");
+                match check.predicate {
+                    Some(wifrange::PredicateVisit::Branch { id, edge }) => {
+                        let _ = write!(text, " predicate={id} branch={}", edge.name());
+                    }
+                    Some(wifrange::PredicateVisit::Partition { id, proof }) => {
+                        let _ = write!(text, " predicate={id} partition={proof}");
+                    }
+                    None => {}
                 }
                 if let Some(value) = check.value {
                     let _ = write!(text, " operand={value}");

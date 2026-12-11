@@ -1,7 +1,7 @@
 //! Check the catalogue against observations from the owning predicates.
 //! Reading a name from the catalogue never registers an observation.
 
-use super::{At, Capture, Outcome, RangeRule as R, Rule, Scope, Watch};
+use super::{At, Capture, Outcome, PredicateEdge, PredicateVisit, RangeRule as R, Rule, Scope, Watch};
 use crate::gpu::native_frame::{
     bindless, compute, fmtbuf,
     guest::GuestReader,
@@ -97,6 +97,10 @@ impl Arena for Memory {
             .range(range.base..range.base + range.len)
             .next()
             .is_some()
+    }
+
+    fn forwarded(&self, range: compute::GuestRange) -> bool {
+        (range.base..range.base + range.len).step_by(4).all(|addr| self.forwarded.contains_key(&addr))
     }
 
     fn forward_source(&self, addr: u64) -> Option<u64> {
@@ -296,48 +300,51 @@ fn table_checks(watch: impl Watch) {
 }
 
 #[derive(Default)]
-struct Witness {
+struct Edges {
     pass: bool,
     fail: bool,
+    conditional: bool,
+    partition: bool,
+}
+
+#[derive(Default)]
+struct Witness {
+    predicates: BTreeMap<&'static str, Edges>,
     residual: bool,
-    exact: bool,
-    assumed: bool,
-    tainted: bool,
-    quantified: bool,
+    invalid: bool,
+}
+
+fn outcome_edge(outcome: Outcome) -> Option<PredicateEdge> {
+    match outcome {
+        Outcome::Exact(pass) | Outcome::Assumed { pass, .. }
+        | Outcome::Selector { taken: pass, .. } | Outcome::Tainted { pass } => Some(PredicateEdge::of(pass)),
+        Outcome::TaintedWord(_) => Some(PredicateEdge::Pass),
+        _ => None,
+    }
 }
 
 impl Witness {
-    fn mark(&mut self, outcome: Outcome, conditional: bool) {
-        self.assumed |= conditional;
-        match outcome {
-            Outcome::Exact(_) => self.exact = true,
-            Outcome::Assumed { .. } => self.assumed = true,
-            Outcome::TaintedWord(_) | Outcome::Tainted { .. } => self.tainted = true,
-            Outcome::Interval { .. }
-            | Outcome::MaskedInterval { .. }
-            | Outcome::UnsignedWindow { .. }
-            | Outcome::U32EdgeWindows { .. }
-            | Outcome::PrefixOrMultiple { .. }
-            | Outcome::Relation { .. }
-            | Outcome::Finite { .. }
-            | Outcome::MaskEqual { .. }
-            | Outcome::ZeroDepends => self.quantified = true,
-            _ => {}
-        }
-        match outcome {
-            Outcome::Assumed { pass: true, .. }
-            | Outcome::Exact(true)
-            | Outcome::Selector { taken: true, .. }
-            | Outcome::TaintedWord(_)
-            | Outcome::Tainted { pass: true } => self.pass = true,
-            Outcome::Assumed { pass: false, .. }
-            | Outcome::Exact(false)
-            | Outcome::Selector { taken: false, .. }
-            | Outcome::Tainted { pass: false } => self.fail = true,
-            Outcome::Residual(reason) if !reason.is_empty() => self.residual = true,
-            // Symbolic coverage and absent/N/A evidence alone are not
-            // fixtures for either deterministic outcome.
-            _ => {}
+    fn mark(&mut self, evidence: PredicateVisit, outcome: Outcome, conditional: bool) {
+        match evidence {
+            PredicateVisit::Branch { id, edge } if !id.is_empty() && outcome_edge(outcome) == Some(edge) => {
+                let reached = self.predicates.entry(id).or_default();
+                reached.conditional |= conditional || matches!(outcome, Outcome::Assumed { .. });
+                match edge {
+                    PredicateEdge::Pass => reached.pass = true,
+                    PredicateEdge::Fail => reached.fail = true,
+                }
+            }
+            PredicateVisit::Partition { id, proof } if !id.is_empty() && !proof.is_empty() => {
+                // A covering partition can be uniform. Even an Exact result
+                // from the partition never counts as a decisive branch.
+                self.predicates.entry(id).or_default().partition |= matches!(outcome,
+                    Outcome::Exact(_) | Outcome::Interval { .. } | Outcome::MaskedInterval { .. }
+                    | Outcome::UnsignedWindow { .. } | Outcome::U32EdgeWindows { .. }
+                    | Outcome::PrefixOrMultiple { .. } | Outcome::Relation { .. } | Outcome::Finite { .. }
+                    | Outcome::MaskEqual { .. } | Outcome::ZeroDepends);
+                self.invalid |= matches!(outcome, Outcome::Unresolved(_));
+            }
+            _ => self.invalid = true,
         }
     }
 }
@@ -357,15 +364,28 @@ fn registered(scope: &Scope) -> BTreeMap<&'static str, Witness> {
     let mut registered = BTreeMap::<_, Witness>::new();
     for check in scope.checks.values().flatten() {
         let id = check.rule.metadata().0;
-        // These owners attach a marker through their production predicates.
-        // The join enrolls the other owners as their predicates are converted.
-        if id.starts_with("range.") && !check.native_predicate {
-            continue;
+        if let Some(predicate) = check.predicate {
+            let witness = registered.entry(id).or_default();
+            match (check.rule, predicate, check.outcome) {
+                (Rule::Range(R::GlobalPointer), PredicateVisit::Branch { id, .. }, outcome) => {
+                    if id != crate::gpu::native_frame::ranges::GLOBAL_POINTER {
+                        witness.invalid = true;
+                    } else if !matches!(outcome, Outcome::Tainted { .. }) {
+                        // A stand-in can drive later replay checks, but it
+                        // supplies no witness of true pointer resolution.
+                        witness.mark(predicate, outcome, check.assumption.is_some());
+                    }
+                }
+                _ => witness.mark(predicate, check.outcome, check.assumption.is_some()),
+            }
         }
-        registered
-            .entry(id)
-            .or_default()
-            .mark(check.outcome, check.assumption.is_some());
+        // Keep the two named driver allocation results in their own sites.
+        // A generic unresolved or arbitrary residual cannot close a row.
+        if matches!((check.rule, check.part, check.outcome),
+            (Rule::Range(R::RegisterAllocation), 1, Outcome::Residual("texel_view_allocation_requires_vkCreateBufferView_and_slot_result"))
+            | (Rule::Range(R::ImageSpec), 8, Outcome::Residual("image_view_allocation_requires_vkCreateImageView_result"))) {
+            registered.entry(id).or_default().residual = true;
+        }
     }
     registered
 }
@@ -393,29 +413,27 @@ fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>, owner_prefix: 
         if *mode == "G" && witness.residual {
             continue;
         }
-        let evaluated = match *mode {
-            "E" | "G" => witness.exact,
-            "P" => witness.assumed,
-            "T" => witness.tainted || witness.quantified,
-            "V" => witness.quantified,
-            _ => false,
-        };
-        if !(evaluated && witness.pass && witness.fail) {
-            let proof = if evaluated {
-                ""
+        let needs_partition = matches!(*id,
+            "range.address" | "range.length" | "range.scalar_span" | "range.linear_reach"
+            | "range.target.linear" | "range.target.nonempty" | "range.global.bias"
+            | "range.storage.prefix_sum" | "range.storage.prefix_width" | "range.storage.positive"
+            | "range.storage.limit" | "range.storage.end");
+        let complete = witness.predicates.values().any(|edges| {
+            edges.pass && edges.fail
+                && (*mode != "P" || edges.conditional)
+                && (!needs_partition || edges.partition)
+        });
+        if witness.invalid || !complete {
+            let reason = if witness.invalid {
+                "invalid predicate evidence"
+            } else if !witness.predicates.values().any(|edges| edges.pass && edges.fail) {
+                "missing pass and fail branches from the same predicate"
+            } else if needs_partition {
+                "missing proved shadow partition from the deciding predicate"
             } else {
-                "evaluation mode unexercised; "
+                "conditional predicate unexercised"
             };
-            missing.push(format!(
-                "{} {id} {owner}: {proof}{}",
-                line + 1,
-                match (witness.pass, witness.fail) {
-                    (true, false) => "missing fail witness",
-                    (false, true) => "missing pass witness",
-                    (false, false) => "missing pass and fail witnesses",
-                    (true, true) => "pass and fail present",
-                }
-            ));
+            missing.push(format!("{} {id} {owner}: {reason}", line + 1));
         }
     }
     missing
@@ -423,25 +441,57 @@ fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>, owner_prefix: 
 
 #[test]
 fn wifrange_witness_audit_rejects_observed_only_and_one_sided_rows() {
+    const ROW: &str = "owner\tid\tprerequisite\tmode\tsource\nplace\trange.address\tp\tV\tISA";
+    let rule = R::GuestAddress;
+    let id = "guest_base_fits";
+    let mark = |capture: &Capture<'_>, predicate, outcome| {
+        capture.record_predicate(rule, 0, outcome, None, None, predicate);
+    };
+    let pass = PredicateVisit::Branch { id, edge: PredicateEdge::Pass };
+    let fail = PredicateVisit::Branch { id, edge: PredicateEdge::Fail };
+    let window = PredicateVisit::Partition { id, proof: "one unsigned bound on base" };
+
+    let fixture = |evidence: &[(PredicateVisit, Outcome)]| {
+        let mut scope = Scope::default();
+        let capture = Capture::new(AT, &mut scope, 11);
+        capture.exact(rule, true, None);
+        capture.exact(rule, false, None);
+        for &(predicate, outcome) in evidence {
+            mark(&capture, predicate, outcome);
+        }
+        missing(ROW, &registered(&scope), None)
+    };
+    let encoding = PredicateVisit::Branch { id: "pointer_encoding", edge: PredicateEdge::Fail };
+    let unrelated_window = PredicateVisit::Partition { id: "pointer_encoding", proof: "encoding width" };
+    let a = Outcome::Exact(true);
+    let b = Outcome::Exact(false);
+    let p = Outcome::Finite { encodings: 2, pass_bits: 1 };
+    for evidence in [
+        vec![],
+        vec![(window, p)],
+        vec![(window, a), (window, b)],
+        vec![(pass, a), (window, b)],
+        vec![(pass, a), (fail, a), (window, p)],
+        vec![(pass, a), (encoding, b), (window, p)],
+        vec![(pass, a), (fail, b), (unrelated_window, p)],
+    ] {
+        assert_eq!(fixture(&evidence).len(), 1, "{evidence:?}");
+    }
+    assert!(fixture(&[(pass, a), (fail, b), (window, p)]).is_empty());
+    let mut scope = Scope::default();
+    let capture = Capture::new(AT, &mut scope, 0);
+    for (edge, outcome) in [(PredicateEdge::Pass, a), (PredicateEdge::Fail, b)] {
+        capture.record_predicate(R::GlobalPointer, 0, outcome, None, None,
+            PredicateVisit::Branch { id: "pointer_encoding", edge });
+    }
+    let pointer = "owner\tid\tprerequisite\tmode\tsource\nplace\trange.global.pointer\tp\tT\tISA";
+    assert_eq!(missing(pointer, &registered(&scope), None).len(), 1);
     let registered = coverage();
-    let known = registered.get(R::GuestAddress.metadata().0).unwrap();
-    assert!(known.pass && known.fail);
     let test = "owner\tid\tprerequisite\tmode\tsource\nplace\trange.address\tp\tV\tISA\nplace\tunknown\tp\tobserved\tISA";
     let issues = missing(test, &registered, None);
     assert_eq!(issues.len(), 2, "{issues:?}");
     assert!(issues.iter().all(|issue| issue.contains("unknown")));
     assert_eq!(CATALOGUE.lines().count(), 151);
-    eprintln!(
-        "catalogue coverage: {} of 150 rows satisfy the registered mode and both witness requirements",
-        150 - missing(CATALOGUE, &registered, None).len()
-    );
-
-    let mut scope = Scope::default();
-    let capture = Capture::new(AT, &mut scope, 11);
-    for outcome in [Outcome::Exact(true), Outcome::Exact(false), Outcome::Finite { encodings: 2, pass_bits: 1 }] {
-        capture.record(R::GuestAddress, 0, outcome, None, None);
-    }
-    assert!(!self::registered(&scope).contains_key(R::GuestAddress.metadata().0));
 }
 
 #[test]

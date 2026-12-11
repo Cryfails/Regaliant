@@ -960,9 +960,10 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
             let verdict = w.with_ctx_and_diagnostics(|cx, draw, _, collected| {
                 if <D::WhatIf as WhatIfPolicy>::ENABLED {
                     let capture = super::allwhy::what_if::wifrange::Capture::new(at, D::what_if(collected), cx.io.rec.write_epoch());
-                    draw.what_if_binding_ranges(&at, c, cx, &capture);
+                    draw.draw_what_if(&at, c, cx, &mut evidence, &capture)
+                } else {
+                    draw.draw_observed(&at, c, cx, &mut evidence)
                 }
-                draw.draw_observed(&at, c, cx, &mut evidence)
             });
             let w = &mut *w;
             let holes = &w.holes.0[start..];

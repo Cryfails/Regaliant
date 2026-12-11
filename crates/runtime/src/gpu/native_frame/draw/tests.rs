@@ -2270,6 +2270,42 @@ fn an_arena_gap_names_the_hole_and_unbounded_buffers_refuse() {
 }
 
 #[test]
+fn draw_storage_range_reports_the_branch_that_controls_its_descriptor() {
+    use super::allwhy::what_if::{Outcome, wifrange::{PredicateEdge, PredicateVisit, RangeRule}};
+
+    #[derive(Clone, Copy)]
+    struct Limit<'a>(&'a Cell<Option<(PredicateVisit, Outcome)>>);
+    impl RangeWatch for Limit<'_> {
+        const ENABLED: bool = true;
+
+        fn record(self, _: RangeRule, _: u8, _: Outcome, _: Option<u64>, _: Option<&'static str>) {}
+
+        fn record_predicate(self, rule: RangeRule, _: u8, outcome: Outcome, _: Option<u64>,
+            _: Option<&'static str>, evidence: PredicateVisit,
+        ) {
+            if rule == RangeRule::StorageLimit {
+                self.0.set(Some((evidence, outcome)));
+            }
+        }
+    }
+
+    let io = io(0, vec![], vec![]);
+    let placed = BufRef { buffer: vk::Buffer::from_raw(4), offset: 16, len: 16 };
+    for (cap, fits) in [(31, false), (32, true)] {
+        let trace = Cell::default();
+        let mut data = vec![0; io.res_info + 4];
+        let mut strict = data.clone();
+        let result = place_buffer(&io, 0, 16, placed, 256, cap, 0, u32::MAX, &mut data, Limit(&trace));
+        assert_eq!(result, place_buffer(&io, 0, 16, placed, 256, cap, 0, u32::MAX, &mut strict, ()));
+        assert_eq!(result, if fits { Ok((placed.buffer, 0, 32)) } else { Err("buffer_over_device_range") });
+        assert_eq!(data, strict);
+        assert_eq!(trace.get(), Some((PredicateVisit::Branch {
+            id: "storage_range_fits_device_limit", edge: PredicateEdge::of(fits),
+        }, Outcome::Exact(fits))));
+    }
+}
+
+#[test]
 fn draw_bindings_require_a_range_even_with_the_refusal_ring() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = regs_with(0x10d0980000);

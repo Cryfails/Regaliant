@@ -459,7 +459,9 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     ResKind::Buffer => {
                         super::super::fmtbuf::observe_vsharp_fields(known[3], watch);
                         if res.scalar {
-                            super::super::ranges::observe_scalar_span([known[0], known[1], known[2], known[3]], watch);
+                            if !readable {
+                                super::super::ranges::observe_scalar_span([known[0], known[1], known[2], known[3]], watch);
+                            }
                         } else {
                             super::super::fmtbuf::observe_vsharp_oob(known[2], known[3], watch);
                             if !readable {
@@ -515,13 +517,12 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                             }
                         }
                     };
-                    super::super::ranges::observe_required_bytes(size, res.kind, watch);
-                    let len = match super::super::ranges::require_bytes(size, res.kind) {
+                    let len = match super::super::ranges::require_bytes_with(size, res.kind, watch) {
                         Ok(len) => len,
                         Err(name) => {
                             if watch.enabled() && addressed != Some(true) {
                                 watch.under_proof("storage_descriptor_with_finite_length_and_placeable_range", || {
-                                    super::super::ranges::observe_unplaced_storage(self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
+                                    super::super::ranges::observe_unplaced_storage(None, self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
                                 });
                             }
                             out.push(Reason::own(name));

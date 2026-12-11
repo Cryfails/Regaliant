@@ -1942,39 +1942,31 @@ pub(super) fn global_extent(res: &rdna::analysis::Resource) -> Option<u64> {
     res.proven_extent.map(u64::from)
 }
 
-/// Scalar and vector instructions use distinct native resource entries.
-pub(super) fn buffer_bytes(v: &Vsharp, res: &rdna::analysis::Resource) -> Option<u64> {
-    if res.scalar {
-        Some(super::ranges::scalar_span(v).len)
-    } else if !super::fmtbuf::swizzled(v) {
-        super::ranges::linear_bytes(v, super::ranges::vector_access(res))
-    } else {
-        v.isa_bytes()
-    }
-}
 /// Size of a validated V# in the layout the selected translation implements.
 pub(super) fn buffer_range(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool) -> Result<Option<u64>, &'static str> {
     buffer_range_with(v, res, addressed, wave64, ())
 }
 
 fn buffer_range_with(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch) -> Result<Option<u64>, &'static str> {
-    let swizzled = || super::fmtbuf::swizzled(v);
+    super::fmtbuf::v_sharp_fields(v)?;
+    let linear = !super::fmtbuf::swizzled(v);
     if watch.enabled() {
         if res.scalar {
-            watch.exact(R::BufferScalar, !swizzled(), Some(u64::from(v.raw[1])));
-        } else {
-            let extent = super::ranges::vector_access_with(res, watch);
-            if !swizzled() {
-                super::ranges::linear_bytes_with(v, extent, watch);
-            }
+            watch.exact(R::BufferScalar, linear, Some(u64::from(v.raw[1])));
         }
-        if swizzled() {
+        if !linear {
             watch.exact(R::BufferAddressed, addressed, None);
         }
     }
-    super::fmtbuf::v_sharp_fields(v)?;
-    if !swizzled() {
-        return Ok(buffer_bytes(v, res));
+    if linear {
+        if res.scalar {
+            if watch.enabled() {
+                let _ = super::ranges::checked_scalar_span(v, watch);
+            }
+            return Ok(Some(super::ranges::scalar_span(v).len));
+        }
+        let extent = super::ranges::vector_access_with(res, watch);
+        return Ok(super::ranges::linear_bytes_with(v, extent, watch));
     }
     if !addressed {
         return Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING);
@@ -2510,10 +2502,7 @@ fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
         None => shader.ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, base))?,
     };
     if matches!(addr, Addr::Known(_)) {
-        if watch.enabled() {
-            super::ranges::observe_guest_range(Some(base), Some(bytes), watch);
-        }
-        super::ranges::guest_range(base, bytes).map_err(|_| Why::at(refusal::IMAGE_TABLE_EXTENT, base))?;
+        super::ranges::guest_range_with(base, bytes, watch).map_err(|_| Why::at(refusal::IMAGE_TABLE_EXTENT, base))?;
     }
     let entries = table_entries(ptr_form, false, Some(bytes));
     if watch.enabled() {
@@ -3302,8 +3291,8 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     fn place_with(&self, arena: &dyn Arena, range: GuestRange, storage: bool, watch: impl Watch) -> Result<Placed, Why> {
         let base = range.base;
         let len = range.len;
+        let validated = super::ranges::guest_range_with(base, len, watch);
         if watch.enabled() {
-            super::ranges::observe_guest_range(Some(base), Some(len), watch);
             if len == 0 {
                 watch.exact(R::ResourceNull, !storage || self.gpu.null_storage(), Some(base));
             } else {
@@ -3311,7 +3300,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 let shader_fits = u32::try_from(len).is_ok();
                 watch.exact(R::ResourceStorageLength, storage_fits, Some(len));
                 watch.exact(R::ResourceShaderLength, shader_fits, Some(len));
-                if !(storage_fits && shader_fits) && super::ranges::guest_range(base, len).is_ok() {
+                if !(storage_fits && shader_fits) && validated.is_ok() {
                     watch.under_proof("resource_size_limits_allow_placement", || {
                         let placed = arena.locate(range);
                         watch.result(R::ResourcePlace, &placed);
@@ -3322,7 +3311,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 }
             }
         }
-        super::ranges::guest_range(base, len).map_err(|name| Why::at(name, base))?;
+        validated.map_err(|name| Why::at(name, base))?;
         if len == 0 {
             if storage && !self.gpu.null_storage() {
                 return Err(Why::at("buffer_null_descriptor_unavailable", base));
@@ -3337,6 +3326,11 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         }
         let placed = arena.locate(range);
         watch.result(R::ResourcePlace, &placed);
+        if watch.enabled() && storage && placed.is_err() {
+            watch.under_proof("storage_descriptor_has_placed_buffer", || {
+                super::ranges::observe_unplaced_storage(Some(len), self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
+            });
+        }
         let buf = placed.map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?;
         let (offset, vk_range, bias) = if storage {
             let max = self.gpu.max_range();

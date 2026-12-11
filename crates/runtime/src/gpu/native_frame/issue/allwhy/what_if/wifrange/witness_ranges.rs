@@ -1,6 +1,6 @@
 //! Inputs for the real range and backing producers. The fixtures never record outcomes.
 
-use super::{Watch, witnesses::{Memory, WORDS}};
+use super::{At, Capture, Outcome, PredicateEdge, PredicateVisit, RangeRule as R, Rule, Scope, Watch, witnesses::{Memory, WORDS}};
 use crate::gpu::{desc::Vsharp, native_frame::{
     guest::{Addr, GuestReader, scalar_vsharp_range, scalar_vsharp_range_with},
     issue::arena::RangeSet,
@@ -42,8 +42,9 @@ fn guest_spans(watch: impl Watch) {
         (GUEST_END - 1, 0, true), (GUEST_END - 1, 1, true),
         (GUEST_END - 1, 2, false), (GUEST_END, 0, false), (u64::MAX, 1, false),
     ] {
-        ranges::observe_guest_range(Some(base), Some(len), watch);
-        assert_eq!(ranges::guest_range(base, len).is_ok(), fits);
+        let result = ranges::guest_range_with(base, len, watch);
+        assert_eq!(result.is_ok(), fits);
+        assert_eq!(result, ranges::guest_range(base, len));
         ranges::observe_guest_range(None, Some(len), watch);
         ranges::observe_guest_range(Some(base), None, watch);
     }
@@ -89,10 +90,11 @@ fn vector_spans(watch: impl Watch) {
             }
         }
     }
-    for kind in [ResKind::Global, ResKind::Buffer] {
+    for kind in [ResKind::Global, ResKind::Buffer, ResKind::Image, ResKind::ImageTable, ResKind::Sampler] {
         for size in [None, Some(0), Some(u64::MAX)] {
-            ranges::observe_required_bytes(size, kind, watch);
-            assert_eq!(ranges::require_bytes(size, kind).ok(), size);
+            let actual = ranges::require_bytes_with(size, kind, watch);
+            assert_eq!(actual, ranges::require_bytes(size, kind));
+            assert_eq!(actual.ok(), size);
         }
     }
 }
@@ -212,7 +214,7 @@ fn bindings_and_backings(watch: impl Watch) {
 fn storage_windows(watch: impl Watch) {
     for align in [1, 4, 16, 256, 1 << 33] {
         for cap in [16, 128 << 20, u64::MAX] {
-            ranges::observe_unplaced_storage(align, cap, watch);
+            ranges::observe_unplaced_storage(None, align, cap, watch);
             for offset in [0, 1, align - 1, align, 1 << 32, u64::MAX - 1, u64::MAX] {
                 let bias = offset % align;
                 let to_cap = cap.saturating_sub(bias);
@@ -239,4 +241,96 @@ pub(super) fn run(watch: impl Watch) {
         bindings_and_backings(watch);
     });
     storage_windows(watch);
+}
+
+#[test]
+fn wifrange_global_pointer_branches_follow_ordered_guest_memory() {
+    use crate::gpu::native_frame::{compute::refusal, issue::seam::hole};
+
+    let source = words(WORDS, 8, 3 << 28);
+    let res = resource(ResKind::Global, halves(Ptr::Buffer(Box::new(source), 0), 1), false, Some(1));
+    let plan = Plan::default();
+    let at = At { queue: 3, submit: 5, packet: 0x104, seq: 8 };
+    let mut stale = RangeSet::default();
+    stale.add(WORDS, WORDS + 8);
+
+    // Same resource, same saved pointer and same writer. Only the presence
+    // of the writer's proved copy changes. The ordered result supersedes
+    // the saved bytes at WORDS, so using the saved pointer would fail here.
+    let mut memory = Memory::new();
+    memory.put(WORDS, &[OTHER as u32, 0]);
+    memory.put(WORDS + 16, &[TARGET as u32, 0]);
+    for output in [true, false] {
+        if output {
+            memory.forwarded.insert(WORDS, WORDS + 16);
+            memory.forwarded.insert(WORDS + 4, WORDS + 20);
+        } else {
+            memory.forwarded.clear();
+        }
+        let mut scope = Scope::default();
+        let capture = Capture::new(at, &mut scope, 0);
+        let watched = reader::<true, _>(&memory, &stale, &capture);
+        let strict = reader::<false, _>(&memory, &stale, ());
+        let actual = RecordedBindings::new(&plan).global_range(&watched, &res, &[], 0, None)
+            .map_err(|why| why.verdict);
+        let unchanged = RecordedBindings::new(&plan).global_range(&strict, &res, &[], 0, None)
+            .map_err(|why| why.verdict);
+        assert_eq!(actual, unchanged);
+        assert_eq!(actual, if output { Ok((TARGET + 1, Some(1))) } else { Err(refusal::DESC_GPU_GLOBAL_POINTER) });
+        let checks = &scope.checks[&at];
+        let pointer = checks.iter().filter(|check| check.rule == Rule::Range(R::GlobalPointer)).collect::<Vec<_>>();
+        assert_eq!(pointer.len(), 1);
+        assert_eq!(pointer[0].predicate, Some(PredicateVisit::Branch {
+            id: "resolved_guest_pointer", edge: PredicateEdge::of(output),
+        }));
+        assert_eq!(pointer[0].outcome, Outcome::Exact(output));
+        let bias = checks.iter().find(|check| check.rule == Rule::Range(R::GlobalBias)).unwrap();
+        if !output {
+            assert_eq!(bias.outcome, Outcome::UnsignedWindow { lo: 0, hi: GUEST_END - 2, max: GUEST_END - 1 });
+            assert!(matches!(bias.predicate, Some(PredicateVisit::Partition { id: "biased_guest_address_fits", .. })));
+        }
+    }
+
+    let mut scope = Scope::default();
+    let missing = Memory::new();
+    let capture = Capture::new(at, &mut scope, 0);
+    let unstale = RangeSet::default();
+    let reader = reader::<true, _>(&missing, &unstale, &capture);
+    assert_eq!(RecordedBindings::new(&plan).global_range(&reader, &res, &[], 0, None)
+        .unwrap_err().verdict, hole::ARENA_GAP);
+    let check = scope.checks[&at].iter().find(|check| check.rule == Rule::Range(R::GlobalPointer)).unwrap();
+    assert_eq!(check.predicate, Some(PredicateVisit::Branch { id: "resolved_guest_pointer", edge: PredicateEdge::Fail }));
+}
+
+#[test]
+fn wifrange_partial_vector_partition_evaluates_every_feasible_select_and_count_class() {
+    let at = At { queue: 3, submit: 5, packet: 0x108, seq: 9 };
+    let mut res = buffer(TARGET, 5);
+    for proof in [None, Some(0), Some(u32::MAX)] {
+        res.proven_extent = proof;
+        for records in [None, Some(0), Some(69)] {
+            for control in [None, Some(0), Some(1 << 28), Some(2 << 28), Some(3 << 28)] {
+                let mut scope = Scope::default();
+                let capture = Capture::new(at, &mut scope, 0);
+                ranges::observe_partial_vector_range(&res, [Some(TARGET as u32), None, records, control], &capture);
+                let check = scope.checks[&at].iter().find(|check| check.rule == Rule::Range(R::LinearReach)).unwrap();
+                assert!(matches!(check.predicate, Some(PredicateVisit::Partition { id: "linear_bytes", .. })));
+                let Outcome::Finite { encodings, pass_bits } = check.outcome else {
+                    panic!("expected finite Table 35 classes");
+                };
+                let counts = records.map_or(vec![0, 1], |records| vec![records]);
+                let controls = control.map_or(vec![0, 1 << 28, 2 << 28, 3 << 28], |control| vec![control]);
+                assert_eq!(usize::from(encodings), counts.len() * controls.len());
+                for (i, (count, control)) in counts.iter().flat_map(|&count| {
+                    controls.iter().map(move |&control| (count, control))
+                }).enumerate() {
+                    for word1 in [0, 0x3fff << 16] {
+                        let v = Vsharp::decode(&[TARGET as u32, word1, count, control]);
+                        let actual = ranges::linear_bytes(&v, ranges::vector_access(&res)).is_some();
+                        assert_eq!(pass_bits & (1 << i) != 0, actual);
+                    }
+                }
+            }
+        }
+    }
 }

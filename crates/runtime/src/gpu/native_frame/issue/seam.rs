@@ -2383,6 +2383,12 @@ pub trait DrawConsumer {
         use super::allwhy::what_if::wifrange::{RangeRule, Watch};
         capture.unknown(RangeRule::ResourcePlan, "draw_binding_visitor_unavailable");
     }
+    fn draw_what_if(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut super::allwhy::Evidence,
+        capture: &super::allwhy::what_if::wifrange::Capture<'_>,
+    ) -> Verdict {
+        self.what_if_binding_ranges(at, c, cx, capture);
+        self.draw_observed(at, c, cx, evidence)
+    }
     /// Research build (`live5-timing`): the draw as the live engine treats it (not run, its writes noted).
     #[cfg(feature = "live5-timing")]
     fn not_run(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>) -> Verdict {

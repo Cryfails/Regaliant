@@ -2658,7 +2658,9 @@ impl<C: Census> NativeStages<C> {
                 if res.kind == ResKind::Global {
                     let table_bytes = table_backings.bytes_with(i, watch).map_err(failed)?;
                     let (base, extent) = bindings.global_range(guest, res, user, addr, table_bytes).map_err(refused)?;
-                    super::ranges::observe_required_bytes(extent, res.kind, watch);
+                    if watch.enabled() {
+                        let _ = super::ranges::require_bytes_with(extent, res.kind, watch);
+                    }
                     if watch.enabled() { super::ranges::observe_guest_range(Some(base), extent, watch); }
                     specs.push(ResSpec::Global);
                     resources.push(Resolved::Global(base, extent));
@@ -2700,24 +2702,17 @@ impl<C: Census> NativeStages<C> {
                     match res.kind {
                         ResKind::Buffer => {
                             super::fmtbuf::observe_vsharp_fields(known[3], watch);
-                            if res.scalar {
-                                super::ranges::observe_scalar_span([known[0], known[1], known[2], known[3]], watch);
-                            } else {
+                            if !res.scalar {
                                 super::fmtbuf::observe_vsharp_oob(known[2], known[3], watch);
                             }
                             if planned.formats & (1 << i.min(63)) != 0 { super::fmtbuf::observe_vsharp_format(known[3], watch); }
-                            if known[..4].iter().all(Option::is_some) {
-                                let v = Vsharp::decode(&w);
+                            if known[..4].iter().any(Option::is_none) {
+                                let words = [known[0], known[1], known[2], known[3]];
                                 if res.scalar {
-                                    let _ = super::guest::scalar_vsharp_range_with(&v, watch);
-                                } else if !super::fmtbuf::swizzled(&v) {
-                                    let extent = super::ranges::vector_access_with(res, watch);
-                                    let size = super::ranges::linear_bytes_with(&v, extent, watch);
-                                    super::ranges::observe_required_bytes(size, res.kind, watch);
-                                    super::ranges::observe_guest_range(Some(v.base), size, watch);
+                                    super::ranges::observe_scalar_span(words, watch);
+                                } else {
+                                    super::ranges::observe_partial_vector_range(res, words, watch);
                                 }
-                            } else if !res.scalar {
-                                super::ranges::observe_partial_vector_range(res, [known[0], known[1], known[2], known[3]], watch);
                             }
                         }
                         ResKind::Image => super::images::observe_texture_fields(known, None, res.written, watch),
@@ -2772,6 +2767,16 @@ impl<C: Census> NativeStages<C> {
                         // and 25) is refused by name for every buffer a stage reads, typed or not, in a draw and in a dispatch (`fmtbuf::v_sharp_fields`; the
                         // device resolver kernel refuses the same two in a V# a shader wrote). Cost: one shift and one mask test per V# at stage preparation.
                         super::fmtbuf::v_sharp_fields(&v).map_err(failed)?;
+                        if watch.enabled() {
+                            if res.scalar {
+                                let _ = super::guest::scalar_vsharp_range_with(&v, watch);
+                            } else if !super::fmtbuf::swizzled(&v) {
+                                let extent = super::ranges::vector_access_with(res, watch);
+                                let size = super::ranges::linear_bytes_with(&v, extent, watch);
+                                let _ = super::ranges::require_bytes_with(size, res.kind, watch);
+                                super::ranges::observe_guest_range(Some(v.base), size, watch);
+                            }
+                        }
                         specs.push(compute::buffer_spec(planned.formats & (1 << i.min(63)) != 0, &v));
                         resources.push(Resolved::Buffer(v));
                     }

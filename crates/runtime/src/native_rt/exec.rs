@@ -1168,6 +1168,8 @@ fn check_from() -> u64 {
 /// executor's and ~410 programs read them, ~3,200 draws a gameplay frame left out (run -165725).
 pub(super) const SPAN_BASE: u64 = 0x8_0000_0000;
 pub(super) const SPAN_END: u64 = 0x20_0000_0000;
+// (The device is chosen for this span's sparse address space: `native::gpu::SPARSE_SPACE_NEED`.)
+const _: () = assert!(SPAN_END - SPAN_BASE == ::native::gpu::MIRROR_SPAN);
 const PAGE: u64 = 4096;
 /// A bound range larger than this is taken at this size by the memory rule
 /// (counted), in the compared frame `EXACT_CAP`.
@@ -23007,8 +23009,9 @@ fn run(rx: Receiver<Msg>) {
         // (Every page wanted, `DS_NATIVE_ALONE_EXACT_ALL`: a ring four times as large, ~277 MiB;
         // 16,384 records dropped 260,622 pages in the title's first 254 gathers, run -171219.)
         // (`=later`: the large ring for `native coherent`.)
-        // (With imports the gather stores most pages straight into guest memory: the ring as usual.)
-        let all = (matches!(std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref(), Some("1") | Some("later")) || alone_default("DS_NATIVE_ALONE_COHERENT")) && !alone_default("DS_NATIVE_ALONE_IMPORTS");
+        // (With imports the gather stores most pages straight into guest memory: the ring as usual.
+        // Without them, the switch's or the device's, the large ring.)
+        let all = (matches!(std::env::var("DS_NATIVE_ALONE_EXACT_ALL").ok().as_deref(), Some("1") | Some("later")) || alone_default("DS_NATIVE_ALONE_COHERENT")) && !(alone_default("DS_NATIVE_ALONE_IMPORTS") && ex.gpu.ext_host.is_some());
         // (`DS_NATIVE_WB_RING=<records>`, a test: the ring's size, rounded up to a power of two.)
         let ring = std::env::var("DS_NATIVE_WB_RING").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(if all { 2 * ::native::exec::WB_RING_RECORDS } else { ::native::exec::WB_RING_RECORDS });
         if ring != ::native::exec::WB_RING_RECORDS {

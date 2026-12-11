@@ -63,8 +63,11 @@ pub struct Gpu {
     /// for (the preparation's notes, `libprep`).
     pub driver_id: String,
     pub subgroup_size: u32,
-    /// Sparse buffers (the mirror) are available and enabled.
+    /// Sparse buffers (the mirror) are available and enabled, with `SPARSE_SPACE_NEED` of
+    /// sparse address space.
     pub sparse: bool,
+    /// The device's sparse address space (`sparseAddressSpaceSize`), bytes.
+    pub sparse_space: u64,
     /// Reads of a sparse buffer's unbound pages return zero (`residencyNonResidentStrict`).
     pub sparse_strict: bool,
     /// Sparse 2D images are available and enabled, their unbound parts read as zero: textures
@@ -388,6 +391,16 @@ fn system_type_in(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32) -> Option
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
     r.map_err(|e| format!("{what}: {e:?}"))
 }
+
+/// The span of guest addresses the executor's mirror covers (`Gpu::mirror`; the runtime's
+/// `SPAN_BASE`..`SPAN_END`): one sparse buffer of 96 GiB.
+pub const MIRROR_SPAN: u64 = 0x18_0000_0000;
+
+/// The sparse address space a device needs for native: the mirror, the written-bit map (~1 GiB)
+/// and 4 GiB of sparse textures (one refused is made whole). Players' AMD and Intel cards offered
+/// 16-128 TiB (main's logs), NVIDIA's offer 1 TiB, and the hardware database lists Windows
+/// devices with 2 to 60 GiB (NATIVE-HARDWARE.md 3).
+pub const SPARSE_SPACE_NEED: u64 = MIRROR_SPAN + (5 << 30);
 
 /// The executor's queue (`Gpu::queue`) used by one thread at a time (Vulkan keeps a queue's calls
 /// apart): the submission thread, the executor's own submits and binds, and the native presenter
@@ -1488,15 +1501,23 @@ fn device_lacks(instance: &ash::Instance, p: vk::PhysicalDevice, pr: &vk::Physic
         (have13.dynamic_rendering, "dynamicRendering"),
         (have13.synchronization2, "synchronization2"),
     ];
-    let lacks = checks.iter().filter(|c| c.0 != vk::TRUE).map(|c| c.1).collect();
-    let sparse = base.sparse_binding == vk::TRUE && base.sparse_residency_buffer == vk::TRUE && f.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING);
+    let mut lacks: Vec<&'static str> = checks.iter().filter(|c| c.0 != vk::TRUE).map(|c| c.1).collect();
+    // (Guest memory imported, and the uploads' and write-backs' copies in the GPU's order: without
+    // it the picture broke and frames took ~117 ms, run -082333, NATIVE-HARDWARE.md 10. Every
+    // player's card in the reports offers it.)
+    let exts = unsafe { instance.enumerate_device_extension_properties(p) }.unwrap_or_default();
+    if !exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == ash::ext::external_memory_host::NAME)) {
+        lacks.push("VK_EXT_external_memory_host");
+    }
+    let sparse = base.sparse_binding == vk::TRUE && base.sparse_residency_buffer == vk::TRUE && f.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING) && pr.limits.sparse_address_space_size >= SPARSE_SPACE_NEED;
     (lacks, sparse)
 }
 
-/// The device `Gpu::new` takes of `pdevs` (`device_lacks`; of the usable ones the card's own
+/// The device `Gpu::new` takes of `pdevs` (`device_lacks`; of the usable ones one whose graphics
+/// family can show a window (Windows' query `w32`, where the instance has it), then the card's own
 /// driver before a layer's, one with sparse buffers, discrete before integrated, virtual and the
 /// CPU's last, of equal rank the first listed), and every device with what it lacks.
-fn pick_device(instance: &ash::Instance, pdevs: &[vk::PhysicalDevice]) -> (Option<vk::PhysicalDevice>, String) {
+fn pick_device(instance: &ash::Instance, pdevs: &[vk::PhysicalDevice], w32: Option<&ash::khr::win32_surface::Instance>) -> (Option<vk::PhysicalDevice>, String) {
     let mut report = Vec::new();
     let mut best: Option<(u32, vk::PhysicalDevice)> = None;
     for (i, &p) in pdevs.iter().enumerate() {
@@ -1515,12 +1536,27 @@ fn pick_device(instance: &ash::Instance, pdevs: &[vk::PhysicalDevice]) -> (Optio
             vk::PhysicalDeviceType::CPU => 0,
             _ => 1,
         };
-        let rank = (!layer as u32) * 16 + (sparse as u32) * 8 + ty;
+        // (A hybrid PC's card that cannot show a window ranks below one that can: the presenter
+        // shows the picture through the graphics family, NATIVE-HARDWARE.md 12.)
+        let shows = w32.is_none_or(|w| {
+            let fams = unsafe { instance.get_physical_device_queue_family_properties(p) };
+            fams.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)).is_some_and(|i| unsafe { w.get_physical_device_win32_presentation_support(p, i as u32) })
+        });
+        let rank = (shows as u32) * 32 + (!layer as u32) * 16 + (sparse as u32) * 8 + ty;
         let name = pr.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
-        let state = if lacks.is_empty() { if sparse { "usable".to_string() } else { "usable, without sparse buffers (the executor's mirror needs them)".to_string() } } else { format!("lacks {}", lacks.join(", ")) };
+        let state = if lacks.is_empty() {
+            let mut st = if sparse { "usable".to_string() } else { format!("usable, without sparse buffers or {} GiB of sparse address space (the executor's mirror needs them; it has {} GiB)", SPARSE_SPACE_NEED >> 30, pr.limits.sparse_address_space_size >> 30) };
+            if !shows {
+                st.push_str(", its graphics queue unable to show a window");
+            }
+            st
+        } else {
+            format!("lacks {}", lacks.join(", "))
+        };
         // (The limits the executor's sparse mirror meets, `Gpu::mirror`: its span is 96 GiB of
-        // one buffer; main's 32 GiB mirror ran on players' NVIDIA and AMD cards, Intel's are
-        // unknown: NATIVE-HARDWARE.md 3. In the log, so a player's shows them.)
+        // one buffer; main's 32 GiB mirror was made on players' NVIDIA, AMD and Intel cards,
+        // beyond the largest buffer most AMD and Intel drivers report: NATIVE-HARDWARE.md 3. In
+        // the log, so a player's shows them.)
         let limits = if pr.api_version >= vk::API_VERSION_1_3 {
             let mut m4 = vk::PhysicalDeviceMaintenance4Properties::default();
             let mut pp = vk::PhysicalDeviceProperties2::default().push_next(&mut m4);
@@ -1661,8 +1697,15 @@ pub fn decl() -> &'static Decl {
         let made = (|| -> Result<Decl, String> {
             let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))?;
             let app = vk::ApplicationInfo::default().application_name(c"regaliant-native").api_version(vk::API_VERSION_1_3);
-            let instance = vkr(unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }, "instance")?;
-            let d = vkr(unsafe { instance.enumerate_physical_devices() }, "devices").and_then(|pdevs| match pick_device(&instance, &pdevs) {
+            // (Windows' presentation query where the loader offers it, so the device is the one
+            // `Gpu::new` picks.)
+            let inst_exts = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+            let has = |n: &std::ffi::CStr| inst_exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == n));
+            let surf = has(ash::khr::surface::NAME) && has(ash::khr::win32_surface::NAME);
+            let exts = if surf { vec![ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()] } else { Vec::new() };
+            let instance = vkr(unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&exts), None) }, "instance")?;
+            let w32 = surf.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance));
+            let d = vkr(unsafe { instance.enumerate_physical_devices() }, "devices").and_then(|pdevs| match pick_device(&instance, &pdevs, w32.as_ref()) {
                 (Some(p), _) => Ok(decide(&instance, p)),
                 (None, devices) => Err(format!("no usable Vulkan device ({devices})")),
             });
@@ -1981,12 +2024,15 @@ impl Gpu {
         };
         let pdevs = vkr(unsafe { instance.enumerate_physical_devices() }, "devices")?;
         // (The device, from what main's player reports showed (ideas only, NATIVE-DESIGN.md 11):
-        // one with Vulkan 1.3, a graphics and compute queue and the modules' needed features; of
+        // one with Vulkan 1.3, a graphics and compute queue, host-memory imports
+        // (VK_EXT_external_memory_host) and the modules' needed features; of
         // those the card's own driver before a layer's (a Vulkan device over another API:
         // Direct3D 12's, Metal's, a virtual machine's), one with sparse buffers (the executor's
         // mirror needs them), discrete before integrated, virtual and the CPU's last; of equal
-        // rank the first the loader lists. Each device reported with what it lacks.)
-        let (best, devices) = pick_device(&instance, &pdevs);
+        // rank the first the loader lists; above all one whose graphics family can show a window.
+        // Each device reported with what it lacks.)
+        let w32_pick = want_surface.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance));
+        let (best, devices) = pick_device(&instance, &pdevs, w32_pick.as_ref());
         let Some(pick) = best else { return Err(format!("no usable Vulkan device ({devices})")) };
         // (How the translated modules are given to it, decided once: `decl`.)
         let lanes = DECL.get_or_init(|| decide(&instance, pick));
@@ -2021,7 +2067,7 @@ impl Gpu {
         unsafe { instance.get_physical_device_features2(pick, &mut have) };
         let base = have.features;
         // The mirror's sparse buffer: the features and a queue of this family that binds.
-        let sparse_ok = base.sparse_binding == vk::TRUE && base.sparse_residency_buffer == vk::TRUE && families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING);
+        let sparse_ok = base.sparse_binding == vk::TRUE && base.sparse_residency_buffer == vk::TRUE && families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING) && props.limits.sparse_address_space_size >= SPARSE_SPACE_NEED;
         // (Sparse textures: only where unbound parts read as zero, as the zeroed parts they stand
         // for; `DS_NATIVE_SPARSE_TEXTURES=0` off.)
         let sparse_img = sparse_ok && base.sparse_residency_image2_d == vk::TRUE && props.sparse_properties.residency_non_resident_strict == vk::TRUE && std::env::var("DS_NATIVE_SPARSE_TEXTURES").ok().as_deref() != Some("0");
@@ -2633,7 +2679,7 @@ impl Gpu {
         } else {
             (None, gpl_said)
         };
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_space: props.limits.sparse_address_space_size, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
     }
 
     /// vkDeviceWaitIdle, through an upscaler SDK's proxy where it has the device (`Extras`: its
@@ -3086,8 +3132,11 @@ impl Gpu {
 
     /// A mirror of guest bytes [base, base + size) (sparse binding needed).
     pub fn mirror(&self, base: u64, size: u64) -> Result<Mirror, String> {
+        if self.sparse_space < SPARSE_SPACE_NEED.max(size) {
+            return Err(format!("the graphics card offers {} GiB of sparse address space and the game's memory needs {} GiB", self.sparse_space >> 30, SPARSE_SPACE_NEED.max(size) >> 30));
+        }
         if !self.sparse {
-            return Err("the device has no sparse buffers".into());
+            return Err("the graphics card has no sparse buffers, which the game's memory needs".into());
         }
         // (Index buffers and indirect arguments are read from it too.)
         let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
@@ -3341,6 +3390,12 @@ impl HostImporter {
 
     /// `Gpu::import_host`.
     pub fn import(&self, ptr: u64, size: u64) -> Result<Buffer, String> {
+        // (`DS_NATIVE_IMPORT_FAIL=1`, a test: every import refused, as by a driver that refuses
+        // them.)
+        static REFUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *REFUSE.get_or_init(|| std::env::var("DS_NATIVE_IMPORT_FAIL").ok().as_deref() == Some("1")) {
+            return Err(format!("import of {ptr:#x}+{size:#x} refused (DS_NATIVE_IMPORT_FAIL=1)"));
+        }
         if ptr % self.align != 0 || size % self.align != 0 || size == 0 {
             return Err(format!("import of {ptr:#x}+{size:#x} not aligned to {:#x}", self.align));
         }

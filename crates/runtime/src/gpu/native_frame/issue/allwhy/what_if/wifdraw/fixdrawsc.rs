@@ -736,7 +736,7 @@ fn batch_recorder_results() -> Vec<rdna::seal::WitnessBatch> {
         assert_eq!(input.provenance, Provenance::Device { offer: input.device_offer, observation: api });
         assert_eq!(event.branch(), if end_failed { "draw.recording.end.failed" } else { "draw.recording.submit.failed" });
         assert_eq!(event.outcome(), Outcome::Fail);
-        assert!(events.next().is_none());
+        assert_eq!(events.count(), 0);
         batches.push(batch);
 
         let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();

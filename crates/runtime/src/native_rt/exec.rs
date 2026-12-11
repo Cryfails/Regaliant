@@ -1749,7 +1749,7 @@ impl std::fmt::Display for WaitHow {
 }
 
 /// `native set <name> 0|1` (control, A/B tests while the game runs): `stretch`.
-pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
+pub fn set_switch(name: &str, value: u8) -> Result<(), String> {
     let v = match name {
         "stretch" => &::native::exec::AB_STRETCH,
         "loadfilter" => &AB_LOAD_FILTER,
@@ -1786,11 +1786,18 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "bytesfirst" => &AB_BYTES_FIRST,
         "satwaits" => &::native::exec::AB_SAT_WAITS,
         "fsr" => &super::upscale::AB_FSR,
-        _ => return Err(format!("no switch {name} (fsr, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
+        "fsrjit" => &super::upscale::AB_FSR_JIT,
+        "fsrphase" => &super::upscale::AB_FSR_PHASE,
+        "fsrexpo" => &super::upscale::AB_FSR_EXPO,
+        _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
     };
-    v.store(on as u8, Ordering::Relaxed);
+    v.store(value, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
-    crate::info!("native exec: switch {name} {}", if on { "on" } else { "off" });
+    match value {
+        0 => crate::info!("native exec: switch {name} off"),
+        1 => crate::info!("native exec: switch {name} on"),
+        _ => crate::info!("native exec: switch {name} {value}"),
+    }
     Ok(())
 }
 
@@ -18377,6 +18384,7 @@ impl Run {
                     }
                     tp[5] += ti.elapsed();
                     { let lx = self.k.sync(); lx.img.samplers_follow(&mut lx.ex); lx.img.frame_dump_tick(&mut lx.ex, self.flips); }
+                    super::upscale::jitter_follow();
                     let cmps = std::mem::take(&mut *CMP_MIRROR_REQ.lock());
                     for (a, n) in cmps {
                         self.k.sync().cmp_mirror(a, n, None);

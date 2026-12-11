@@ -894,8 +894,8 @@ fn poll_control(path: &Path, offset: &mut u64) {
                             // (`native set form <n>`: the translation's form n for the listed
                             // programs, `AB_FORM`.)
                             (Some("form"), Some(v)) => v.parse::<u8>().map_err(|_| "usage: native set form <n>".to_string()).and_then(native_rt::exec::set_form),
-                            (Some(n), Some(v)) => native_rt::exec::set_switch(n, v == "1"),
-                            _ => Err("usage: native set <name> 0|1, native set form <n>".into()),
+                            (Some(n), Some(v)) => v.parse::<u8>().map_err(|_| format!("usage: native set {n} <0-255>")).and_then(|v| native_rt::exec::set_switch(n, v)),
+                            _ => Err("usage: native set <name> <value> (0|1 for most), native set form <n>".into()),
                         }
                     }
                     // (`native timeline [flips]`: the submit timeline, `DS_NATIVE_SUBMIT_TIMELINE`, from

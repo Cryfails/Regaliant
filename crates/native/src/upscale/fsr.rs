@@ -258,8 +258,9 @@ pub struct Fsr {
     device: vk::Device,
     pdev: vk::PhysicalDevice,
     gdpa: vk::PFN_vkGetDeviceProcAddr,
-    /// The context and the output size it was made for.
-    ctx: Option<(Ctx, (u32, u32))>,
+    /// The context, the output size it was made for and whether it estimates the exposure
+    /// itself (no exposure given).
+    ctx: Option<(Ctx, (u32, u32), bool)>,
     /// The provider's version name (as "FSR 3.1.5"), once a context is made.
     pub provider: String,
     pub signer: String,
@@ -319,18 +320,20 @@ impl Fsr {
         (w, h)
     }
 
-    /// The context for output size `out`, made when the current one is for another size (on the
-    /// executor's thread, before the evaluation's commands are recorded). The context it replaces
-    /// is handed back: the caller destroys it (`destroy`) once the GPU is past its last
-    /// evaluation, which may not even be recorded yet.
-    pub fn ensure(&mut self, out: (u32, u32)) -> Result<(Context, Option<Context>), String> {
-        if let Some((c, size)) = self.ctx
+    /// The context for output size `out` (estimating the exposure itself when `auto`), made
+    /// when the current one is for another size or the other kind (on the executor's thread,
+    /// before the evaluation's commands are recorded). The context it replaces is handed back:
+    /// the caller destroys it (`destroy`) once the GPU is past its last evaluation, which may
+    /// not even be recorded yet.
+    pub fn ensure(&mut self, out: (u32, u32), auto: bool) -> Result<(Context, Option<Context>), String> {
+        if let Some((c, size, a)) = self.ctx
             && size == out
+            && a == auto
         {
             return Ok((Context(c), None));
         }
-        let stale = self.ctx.take().map(|(c, _)| Context(c));
-        let c = self.make(out)?;
+        let stale = self.ctx.take().map(|(c, _, _)| Context(c));
+        let c = self.make(out, auto)?;
         Ok((Context(c), stale))
     }
 
@@ -341,11 +344,11 @@ impl Fsr {
         unsafe { (self.destroy)(&mut c, std::ptr::null()) };
     }
 
-    fn make(&mut self, out: (u32, u32)) -> Result<Ctx, String> {
+    fn make(&mut self, out: (u32, u32), auto: bool) -> Result<Ctx, String> {
         let mut be = self.backend();
         let mut cd = CreateUpscale {
             header: Header::new(CREATE_UPSCALE),
-            flags: UPSCALE_HDR | UPSCALE_DEPTH_INVERTED | UPSCALE_AUTO_EXPOSURE,
+            flags: UPSCALE_HDR | UPSCALE_DEPTH_INVERTED | if auto { UPSCALE_AUTO_EXPOSURE } else { 0 },
             max_render: Dims { width: out.0, height: out.1 },
             max_upscale: Dims { width: out.0, height: out.1 },
             message: Some(on_message),
@@ -366,13 +369,13 @@ impl Fsr {
         } else {
             "FSR (its version not given)".into()
         };
-        self.ctx = Some((ctx, out));
+        self.ctx = Some((ctx, out, auto));
         Ok(ctx)
     }
 
     /// Ends the context (the GPU must be done with every evaluation recorded on it).
     pub fn drop_context(&mut self) {
-        if let Some((mut c, _)) = self.ctx.take() {
+        if let Some((mut c, _, _)) = self.ctx.take() {
             // SAFETY: the caller has waited for the GPU (the setting's change or the exit).
             unsafe { (self.destroy)(&mut c, std::ptr::null()) };
         }
@@ -388,7 +391,10 @@ impl Fsr {
             color: res(&e.color, false)?,
             depth: res(&e.depth, false)?,
             motion: res(&e.motion, false)?,
-            exposure: Res::default(),
+            exposure: match &e.exposure {
+                Some(x) => res(x, false)?,
+                None => Res::default(),
+            },
             reactive: Res::default(),
             tc: Res::default(),
             output: res(&e.output, true)?,

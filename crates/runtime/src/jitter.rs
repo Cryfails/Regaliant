@@ -36,10 +36,63 @@ pub struct Jitter {
     pub scale: (f32, f32),
     /// The title's frame counter when the view was made.
     pub frame: u64,
+    /// The view's camera (its constants, `cam_of`), None where they did not look like one.
+    pub cam: Option<Cam>,
+}
+
+/// A view's camera from its per-frame constants (`[view+0x40]`, two 8 KiB blocks taking turns;
+/// their layout read in the title's memory with `viewdump`): the unjittered projection at +0x0c
+/// (row major for row vectors, reversed depth: 1 in its third row's last column, 0 in its
+/// fourth's), the camera's right, up and back vectors and place at +0x94, near and far at +0xf4.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cam {
+    pub near: f32,
+    pub far: f32,
+    /// The vertical field of view, radians (from the projection's y scale).
+    pub fov_y: f32,
+    pub pos: [f32; 3],
+    /// The direction the camera looks.
+    pub fwd: [f32; 3],
+}
+
+/// The camera in the view constants at `vc`, if they look like one.
+fn cam_of(vc: u64) -> Option<Cam> {
+    if vc == 0 || !crate::mem::readable(vc, 0x100) {
+        return None;
+    }
+    // SAFETY: readable guest memory (checked above).
+    let f = |o: u64| unsafe { ((vc + o) as *const f32).read_unaligned() };
+    let p = |i: u64, j: u64| f(0x0c + 4 * (4 * i + j));
+    let v3 = |o: u64| [f(o), f(o + 4), f(o + 8)];
+    let (right, up, back, pos) = (v3(0x94), v3(0xa0), v3(0xac), v3(0xb8));
+    let (near, far) = (f(0xf4), f(0xf8));
+    let unit = |v: [f32; 3]| ((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() - 1.0).abs() < 1e-2;
+    let ok = p(2, 3) == 1.0 && p(3, 3) == 0.0 && p(0, 0) > 0.0 && p(1, 1) > 0.0 && unit(right) && unit(up) && unit(back) && near > 0.0 && far > near && pos.iter().all(|v| v.is_finite());
+    ok.then(|| Cam { near, far, fov_y: 2.0 * (1.0 / p(1, 1)).atan(), pos, fwd: [-back[0], -back[1], -back[2]] })
 }
 
 static QUEUE: Mutex<VecDeque<Jitter>> = Mutex::new(VecDeque::new());
 static CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The camera's jitter while an upscaler of native's runs (NATIVE-UPSCALERS.md): its phase
+/// count in the low byte, the factor on the title's scale pair (f32 bits) above; 0 the title's
+/// own (eight phases, the scale `0.5 / render size`).
+static WANT: AtomicU64 = AtomicU64::new(0);
+
+/// The last camera view's constants and frame (its camera read at the next frame's view).
+static LAST_VIEW: Mutex<(u64, u64)> = Mutex::new((0, u64::MAX));
+
+/// The camera's jitter from the next view on: `phases` points of the title's Halton table (at
+/// most its 47) and its scale times `factor`; None: the title's own.
+pub fn set_upscaler_jitter(want: Option<(u32, f32)>) {
+    let v = want.map_or(0, |(p, f)| p.clamp(1, ENTRIES as u32) as u64 | (f.to_bits() as u64) << 32);
+    if WANT.swap(v, Ordering::Relaxed) != v {
+        match want {
+            Some((p, f)) => crate::info!("jitter: the camera's from now on {} phases, its scale times {f}", p.clamp(1, ENTRIES as u32)),
+            None => crate::info!("jitter: the camera's from now on the title's own"),
+        }
+    }
+}
 static LOG_LEFT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn halton(mut i: u64, b: u64) -> f32 {
@@ -121,6 +174,25 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     if !main {
         return;
     }
+    // (An upscaler's phase count and range: the function's phase count register and the
+    // caller's scale pair, made on its stack for this call, set before it runs.)
+    let want = WANT.load(Ordering::Relaxed);
+    let j = if want != 0 {
+        let phases = (want & 0xff) as u32;
+        let k = f32::from_bits((want >> 32) as u32);
+        // SAFETY: `regs` is the trampoline's save area, which it restores rdx from; rsi points
+        // at the caller's scale pair (read above).
+        unsafe {
+            *(regs as *mut u64).add(2) = phases as u64;
+            let sp = rsi as *mut u32;
+            sp.write_volatile((j.scale.0 * k).to_bits());
+            sp.add(1).write_volatile((j.scale.1 * k).to_bits());
+            compute(base, rdi, rsi, phases)
+        }
+        .unwrap_or(j)
+    } else {
+        j
+    };
     if CAMDUMP_LEFT.load(Ordering::Relaxed) != 0 {
         camdump_once(rdi, rsi, j.frame);
     }
@@ -129,11 +201,21 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
         let vc = unsafe { ((rdi + 0x40) as *const u64).read_volatile() };
         crate::gpu::upscale::framegen::note_camera(j.frame, vc);
     }
+    // (The view's camera: its constants read at the next frame's call, when they are written
+    // whole; the frame before's taken now.)
+    let vc = unsafe { ((rdi + 0x40) as *const u64).read_volatile() };
     let mut q = QUEUE.lock();
     // (One camera view a frame: a second call in the same frame replaces the first.)
     if q.back().is_some_and(|l| l.frame == j.frame) {
         q.pop_back();
     }
+    let (prev_vc, prev_frame) = *LAST_VIEW.lock();
+    if prev_frame != j.frame {
+        if let Some(e) = q.iter_mut().rev().find(|e| e.frame == prev_frame) {
+            e.cam = cam_of(prev_vc);
+        }
+    }
+    *LAST_VIEW.lock() = (vc, j.frame);
     q.push_back(j);
     while q.len() > 16 {
         q.pop_front();
@@ -179,7 +261,7 @@ unsafe fn compute(base: u64, rdi: u64, rsi: u64, edx: u32) -> Option<Jitter> {
         let (sx, sy) = (f32::from_bits((rsi as *const u32).read_volatile()), f32::from_bits(((rsi + 4) as *const u32).read_volatile()));
         // Clip space spans 2 units over the image: with the scale a pixel's width in clip
         // space halved (1 / size), the offset in pixels is (2p - 1) / 2 (the logged scale tells).
-        Some(Jitter { x: px - 0.5, y: py - 0.5, index: i as u32, phases: phases as u32, scale: (sx, sy), frame })
+        Some(Jitter { x: px - 0.5, y: py - 0.5, index: i as u32, phases: phases as u32, scale: (sx, sy), frame, cam: None })
     }
 }
 

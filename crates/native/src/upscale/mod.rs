@@ -41,6 +41,9 @@ pub struct Eval {
     pub reset: bool,
     /// Milliseconds since the evaluation before.
     pub dt_ms: f32,
+    /// A 1x1 R32 image holding the exposure the title's tone mapping applies to the colour
+    /// (its TAA's), None: the upscaler's own estimate.
+    pub exposure: Option<Img>,
     /// The camera's planes and vertical field of view (radians).
     pub near: f32,
     pub far: f32,

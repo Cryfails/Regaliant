@@ -88,6 +88,37 @@ pub fn mip_bias16() -> i32 {
 /// the boot's value: the settings').
 pub static AB_FSR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
+/// The exposure FSR is given (`native set fsrexpo 0|1`): 1 the title's (its TAA's), 0 FSR's own
+/// estimate.
+pub static AB_FSR_EXPO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// The camera's jitter while FSR runs (`native set fsrphase <n>`): 0 the title's own (eight
+/// phases, its scale `0.5 / render size`), 1 FSR's phase count (8 x the ratio squared) at twice
+/// the title's scale, 2 FSR's phase count at the title's scale.
+pub static AB_FSR_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// At each flip: the camera's jitter for the upscaler that runs (`crate::jitter`), the title's
+/// own otherwise. (A view jittered before a change is told to the upscaler as it was made.)
+pub fn jitter_follow() {
+    let mode = AB_FSR_PHASE.load(Relaxed);
+    let want = if active() && mode != 0 {
+        let r = crate::dispmode::render_size();
+        let o = crate::dispmode::upscale_output().filter(|&(w, h)| w >= r.0 && h >= r.1).unwrap_or(r);
+        // (FSR's own count: 8 x (output / render) squared, its width's ratio, cut to an integer.)
+        let ratio = o.0 as f32 / r.0.max(1) as f32;
+        let phases = ((8.0 * ratio * ratio) as u32).max(8);
+        Some((phases, if mode == 1 { 2.0 } else { 1.0 }))
+    } else {
+        None
+    };
+    crate::jitter::set_upscaler_jitter(want);
+}
+
+/// Test (`native set fsrjit <n>`): the factor on the jitter handed to the upscaler, 0 as made
+/// (x1), 1 x2, 2 x0.5, 3 x-1 (the factor that holds FSR's picture still on a still camera tells
+/// the title's jitter's units).
+pub static AB_FSR_JIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 /// The chosen upscaler could not run (said once; the title's TAA then, and the display mode's
 /// sizes the title's again).
 static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -163,6 +194,10 @@ pub struct Up {
     /// last logged.
     last_size: ((u32, u32), (u32, u32)),
     last_logged: ((u32, u32), (u32, u32)),
+    /// The camera of the last evaluation (a cut against it: a new history).
+    last_cam: Option<crate::jitter::Cam>,
+    /// Cuts seen (said at powers of two).
+    cuts: u64,
     /// The scene's TAA: its size and the flip it last ran (`scene_view`).
     view: (u32, u32, u64),
     /// Stage B's composite at the output size: the image, its view, its sampled heap index.
@@ -170,6 +205,9 @@ pub struct Up {
     /// Stage B's depth-of-field tiles at the output size / 16: the image, its sampled view, its
     /// sampled and storage heap indices (the composite may read them either way).
     pub tiles: Option<(NImage, vk::ImageView, u32, Option<(vk::ImageView, u32)>)>,
+    /// The exposure the upscaler is given: a 1x1 R32 image the title's exposure (its TAA's
+    /// constants' first float) is copied into before each evaluation.
+    expo: Option<(NImage, vk::ImageView)>,
 }
 
 pub static UP: Mutex<Option<Up>> = Mutex::new(None);
@@ -202,7 +240,7 @@ fn lib_dir() -> std::path::PathBuf {
 
 impl Up {
     fn new() -> Up {
-        Up { fsr: None, failed: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None }
+        Up { fsr: None, failed: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, last_cam: None, cuts: 0, expo: None }
     }
 
     /// The chosen upscaler cannot run: said once, the title's TAA from now on.
@@ -263,6 +301,25 @@ impl Up {
 
     /// The output image at `size` (`format`), made again when the size changes (the old one
     /// retired with its views; its heap index is not given again).
+    /// The exposure's image (made once).
+    fn expo_img(&mut self, ex: &mut Exec) -> Result<Img, String> {
+        if let Some((n, _)) = &self.expo {
+            return Ok(img_of(n));
+        }
+        let d = ImageDesc { format: vk::Format::R32_SFLOAT, width: 1, height: 1, layers: 1, levels: 1, ty3d: false, cube: false };
+        let n = ex.make_image(&d)?;
+        let v = match ex.image_view(&n, vk::ImageViewType::TYPE_2D, d.format, vk::ComponentMapping::default(), 0, 1, 0, 1, false) {
+            Ok(v) => v,
+            Err(e) => {
+                ex.retire_image(n, Vec::new());
+                return Err(e);
+            }
+        };
+        let img = img_of(&n);
+        self.expo = Some((n, v));
+        Ok(img)
+    }
+
     fn out_for(&mut self, ex: &mut Exec, size: (u32, u32)) -> Result<(Img, vk::ImageView), String> {
         if let Some((n, v)) = &self.out
             && (n.desc.width, n.desc.height) == size
@@ -397,15 +454,67 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     // half a pixel's width or less, made pixels of the render size; y down.)
     let j = crate::jitter::for_flip(flip);
     let jitter = j.map_or((0.0, 0.0), |j| (j.x * j.scale.0 * render.0 as f32, -j.y * j.scale.1 * render.1 as f32));
+    let k = match AB_FSR_JIT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => 2.0,
+        2 => 0.5,
+        3 => -1.0,
+        _ => 1.0,
+    };
+    let jitter = (jitter.0 * k, jitter.1 * k);
     let now = Instant::now();
     let images = [t.color.1.image, t.depth.1.image, t.motion.1.image];
-    let reset = up.evals == 0 || up.seen != images || flip > up.last_flip + 2 || up.last_size != (render, size);
+    // (The view's camera, read once its constants were written whole: the frame before's while
+    // it is not yet; a cut, a jump of the camera's place or direction or of its field of view,
+    // starts a new history.)
+    let cam = j.and_then(|j| j.cam).or(up.last_cam);
+    let cut = match (cam, up.last_cam) {
+        (Some(c), Some(l)) => {
+            let d = ((c.pos[0] - l.pos[0]).powi(2) + (c.pos[1] - l.pos[1]).powi(2) + (c.pos[2] - l.pos[2]).powi(2)).sqrt();
+            let dot = c.fwd[0] * l.fwd[0] + c.fwd[1] * l.fwd[1] + c.fwd[2] * l.fwd[2];
+            let why = if d > CUT_METRES {
+                Some(format!("the camera moved {d:.1} m"))
+            } else if dot < CUT_COS {
+                Some(format!("the camera turned {:.0} degrees", dot.clamp(-1.0, 1.0).acos().to_degrees()))
+            } else if (c.fov_y / l.fov_y - 1.0).abs() > 0.2 {
+                Some(format!("the field of view went from {:.1} to {:.1} degrees", l.fov_y.to_degrees(), c.fov_y.to_degrees()))
+            } else {
+                None
+            };
+            if let Some(w) = &why {
+                up.cuts += 1;
+                if up.cuts.is_power_of_two() {
+                    crate::info!("native upscaler: a cut at flip {flip} ({} so far): {w}: a new history", up.cuts);
+                }
+            }
+            why.is_some()
+        }
+        _ => false,
+    };
+    up.last_cam = cam;
+    let reset = up.evals == 0 || cut || up.seen != images || flip > up.last_flip + 2 || up.last_size != (render, size);
     let dt_ms = up.last.map_or(16.7, |l| (now - l).as_secs_f32() * 1000.0);
     up.last = Some(now);
     up.last_flip = flip;
     up.seen = images;
     up.last_size = (render, size);
+    // (The title's exposure for the upscaler: copied from its TAA's constants in the mirror into
+    // a 1x1 image before the evaluation; without them, the upscaler's own estimate.)
+    let expo = if t.exposure != 0 && AB_FSR_EXPO.load(Relaxed) == 1 {
+        match up.expo_img(ex) {
+            Ok(x) => Some((x, t.exposure - ex.mirror.address, ex.mirror.buffer)),
+            Err(e) => {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    crate::warn!("native upscaler: no image for the exposure ({e}): FSR's own estimate");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     let eval = Eval {
+        exposure: expo.map(|x| x.0),
         color: t.color.1,
         depth: t.depth.1,
         motion: t.motion.1,
@@ -417,23 +526,24 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         mv_scale: (-(render.0 as f32), -(render.1 as f32)),
         reset,
         dt_ms,
-        near: 0.1,
-        far: 10000.0,
-        fov_y: 1.0,
+        near: cam.map_or(0.1, |c| c.near),
+        far: cam.map_or(3000.0, |c| c.far),
+        fov_y: cam.map_or(0.75, |c| c.fov_y),
     };
     if up.evals == 0 || reset && up.last_logged != (render, size) {
         up.last_logged = (render, size);
         crate::info!(
-            "native upscaler: FSR {} at {}x{} from {}x{} after the title's TAA: colour {:?}, depth {:?}, motion {:?}, output {:?}; jitter {:?} (title {:?}); exposure at {:#x}; camera planes and field of view stand-ins (0.1, 10000, 1 rad)",
+            "native upscaler: FSR {} at {}x{} from {}x{} after the title's TAA: colour {:?}, depth {:?}, motion {:?}, output {:?}; jitter {:?} (title {:?}, {} phases); exposure at {:#x}; camera {}",
             if staged { "upscaling" } else { "native anti-aliasing" },
-            size.0, size.1, render.0, render.1, c.format, t.depth.1.format, t.motion.1.format, o.format, jitter, j.map(|j| (j.x, j.y, j.scale)), t.exposure
+            size.0, size.1, render.0, render.1, c.format, t.depth.1.format, t.motion.1.format, o.format, jitter, j.map(|j| (j.x, j.y, j.scale)), j.map_or(0, |j| j.phases), t.exposure,
+            cam.map_or("not read (stand-ins: near 0.1, far 3000, 43 degrees)".to_string(), |c| format!("near {}, far {}, {:.1} degrees", c.near, c.far, c.fov_y.to_degrees()))
         );
     }
     up.evals += 1;
     let fsr = up.fsr.clone().expect("FSR is made in ready");
     // (The context for this size, made here; one of another size is destroyed once the GPU is
     // past this frame, its evaluations all before it.)
-    let made = fsr.lock().map_err(|_| "FSR's lock was poisoned".to_string()).and_then(|mut f| f.ensure(size));
+    let made = fsr.lock().map_err(|_| "FSR's lock was poisoned".to_string()).and_then(|mut f| f.ensure(size, expo.is_none()));
     let ctx = match made {
         Ok((c, stale)) => {
             if let Some(old) = stale {
@@ -457,8 +567,40 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     let device = ex.gpu.device.clone();
     // (The alpha's coordinates per output pixel: the TAA output's nearest pixel.)
     let pc: [u32; MERGE_PC_DWORDS as usize] = [t.exposure as u32, (t.exposure >> 32) as u32, size.0, size.1, (render.0 as f32 / size.0 as f32).to_bits(), (render.1 as f32 / size.1 as f32).to_bits()];
+    // (Test, `native set fsrjit 9` at the render size: the TAA's input colour itself in place of
+    // FSR's picture, to measure the render's shift from frame to frame against the jitter.)
+    let bypass = AB_FSR_JIT.load(Relaxed) == 9 && render == size && eval.color.format == eval.output.format;
+    if bypass {
+        crate::info!("native upscaler: bypass at flip {flip}: jitter {:?}", j.map(|j| (j.frame, j.index, j.phases, j.x, j.y)));
+    }
     let r = ex.hook_tagged(TAG_EVAL, Box::new(move |cb| {
-        let r = fsr.lock().map_err(|_| "FSR's lock was poisoned".to_string()).and_then(|mut f| f.record(ctx, cb, &eval));
+        let r = if bypass {
+            let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+            let region = vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: render.0, height: render.1, depth: 1 });
+            let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
+            let mb2 = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_WRITE)];
+            unsafe {
+                device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                device.cmd_copy_image(cb, eval.color.image, vk::ImageLayout::GENERAL, eval.output.image, vk::ImageLayout::GENERAL, &[region]);
+                device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb2, &[], &[]);
+            }
+            Ok(())
+        } else {
+            if let Some((x, off, buf)) = expo {
+                // (The exposure as the title's passes before the TAA left it: their writes
+                // before the copy, the copy before FSR's reads.)
+                let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+                let region = vk::BufferImageCopy::default().buffer_offset(off).image_subresource(sub).image_extent(vk::Extent3D { width: 1, height: 1, depth: 1 });
+                let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
+                let mb2 = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                unsafe {
+                    device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                    device.cmd_copy_buffer_to_image(cb, buf, x.image, vk::ImageLayout::GENERAL, &[region]);
+                    device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb2, &[], &[]);
+                }
+            }
+            fsr.lock().map_err(|_| "FSR's lock was poisoned".to_string()).and_then(|mut f| f.record(ctx, cb, &eval))
+        };
         for m in ::native::upscale::fsr::take_messages() {
             crate::info!("native upscaler: FSR says {m}");
         }
@@ -494,6 +636,11 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         *PLAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Plan { flip, taa_base: t.output.0.base, r: render, o: size, up_index: i });
     }
 }
+
+/// A cut for the upscalers' history: the camera moved further than this in one frame (the
+/// title's units, metres: a sprint moves ~0.1 a frame) or turned more than ~50 degrees.
+const CUT_METRES: f32 = 2.0;
+const CUT_COS: f32 = 0.64;
 
 /// The upscalers' hooks' tags on the GPU profile's marks (`GK_HOOK`): the evaluation with the
 /// merge, the depth of field's tiles enlarged, the composite drawn again (the mark after it), the

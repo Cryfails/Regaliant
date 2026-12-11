@@ -44,7 +44,7 @@
 //! staging, each readable by the GPU by address, and one store-kernel dispatch per written layer over every sample plane (`msaa_store_layers`: one storage view
 //! made once, two barriers a call); the CPU work is the detile of each refilled layer, as for any image. Per draw and dispatch: nothing.
 
-use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence as wf;
+use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
 use super::super::*;
 use super::feed::MapLog;
 use super::{MapEvent, SparseOffer};
@@ -345,6 +345,40 @@ pub(super) fn copy_of(r: &Region, aspect: vk::ImageAspectFlags) -> vk::BufferIma
         .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
 }
 
+pub(in crate::gpu::native_frame::images) fn observe_dense_depth(
+    v: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits, base: u64,
+    entry: &Entry, events: &[MapEvent],
+) {
+    let meets = super::depth_remap::depth_meets(entry, events);
+    v.native_check(wf::DENSE_DEPTH, 0, Predicate::DepthIntersection(meets), Some(base), None);
+    if entry.depth_layout.is_none() {
+        wf::residual(v, wf::DENSE_DEPTH, "untracked_depth_plane_and_metadata_ranges", Some(base));
+    }
+}
+
+pub(in crate::gpu::native_frame::images) fn observe_dense_msaa(
+    v: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits, base: u64,
+    samples: u32, format: vk::Format, storage: bool,
+) {
+    let refusal = msaaimg::store_refusal_of(samples, format, storage);
+    v.native_check(wf::DENSE_MSAA, 0, Predicate::DenseMsaa(refusal), Some(base), refusal);
+}
+
+pub(super) fn observe_dense_copy_queue(
+    v: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits,
+    aspect: vk::ImageAspectFlags, graphics_queue: bool, range_proven: bool,
+) {
+    note_dense_copy_queue(v, aspect, check_map_copy_queue(aspect, graphics_queue), range_proven);
+}
+
+fn note_dense_copy_queue(
+    v: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits,
+    aspect: vk::ImageAspectFlags, result: Result<(), &'static str>, range_proven: bool,
+) {
+    v.native_check(wf::DENSE_QUEUE, 0, Predicate::DenseCopyQueue { result, range_proven },
+        Some(u64::from(aspect.as_raw())), result.err());
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn observe_map_failure(&mut self, base: u64, aspect: Option<vk::ImageAspectFlags>, why: &'static str, generations: impl FnOnce() -> (u64, u64)) {
         use crate::gpu::native_frame::issue::allwhy::{ImageRegion, ImageResult, ImageStage};
@@ -410,15 +444,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let depth_image = e.depth_layout.is_some();
             self.contents.ledger.diagnostics.what_if(|v| {
                 if depth_image || e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
-                    let meets = super::depth_remap::depth_meets(e, events);
-                    v.check(wf::DENSE_DEPTH, 0, wf::assumed(meets, "tracked_depth_plane_identity"), Some(*base), None);
-                    if !depth_image {
-                        wf::residual(v, wf::DENSE_DEPTH, "untracked_depth_plane_and_metadata_ranges", Some(*base));
-                    }
+                    observe_dense_depth(v, *base, e, events);
                 }
                 if e.samples > 1 && e.layout.is_err() {
-                    let why = msaaimg::store_refusal(e);
-                    v.check(wf::DENSE_MSAA, 0, wf::assumed(why.is_none(), "msaa_fragment_layout_available"), Some(*base), why);
+                    observe_dense_msaa(v, *base, e.samples, e.format, e.msaa_storage && msaaimg::available());
                 }
             });
             if depth_image {
@@ -472,7 +501,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 // multisampled storage images are supported".
                 let msaa_refusal = msaaimg::store_refusal(e);
                 self.contents.ledger.diagnostics.what_if(|v| {
-                    v.check(wf::DENSE_MSAA, 0, wf::assumed(msaa_refusal.is_none(), "msaa_fragment_layout_available"), Some(*base), msaa_refusal);
+                    v.native_check(wf::DENSE_MSAA, 0, Predicate::DenseMsaa(msaa_refusal), Some(*base), msaa_refusal);
                 });
                 if let Some(why) = msaa_refusal {
                     let unread: BTreeSet<String> = std::iter::once(why.to_string()).collect();
@@ -490,11 +519,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if let Err(why) = range {
                 self.contents.ledger.diagnostics.what_if(|v| {
                     if !regions.is_empty() || (!zero.is_empty() && !zero_plan(layout, &d.mips, &zero).regions.is_empty()) {
-                        let queue = check_map_copy_queue(aspect, io.rec.graphics_queue());
-                        v.check(wf::DENSE_QUEUE, 0, Outcome::Assumed { pass: queue.is_ok(), proof: "depth_copy_bytes_in_range" },
-                            Some(u64::from(aspect.as_raw())), queue.err());
+                        observe_dense_copy_queue(v, aspect, io.rec.graphics_queue(), false);
                     } else {
-                        v.check(wf::DENSE_QUEUE, 0, Outcome::NotApplicable("no_dense_copy_regions"), Some(*base), None);
+                        v.native_check(wf::DENSE_QUEUE, 0, Predicate::Outside("no_dense_copy_regions"), Some(*base), None);
                     }
                 });
                 refused.push((*base, why));
@@ -503,14 +530,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let zero_plan = zero_plan(layout, &d.mips, &zero);
             if !zero_plan.regions.is_empty() || !regions.is_empty() {
                 let queue = check_map_copy_queue(aspect, io.rec.graphics_queue());
-                self.contents.ledger.diagnostics.what_if(|v| v.result(wf::DENSE_QUEUE, 0, &queue, Some(u64::from(aspect.as_raw()))));
+                self.contents.ledger.diagnostics.what_if(|v| note_dense_copy_queue(v, aspect, queue, true));
                 if let Err(why) = queue {
                     refused.push((*base, why));
                     continue;
                 }
             } else {
-                self.contents.ledger.diagnostics.what_if(|v| v.check(wf::DENSE_QUEUE, 0,
-                    Outcome::NotApplicable("no_dense_copy_regions"), Some(*base), None));
+                self.contents.ledger.diagnostics.what_if(|v| v.native_check(wf::DENSE_QUEUE, 0,
+                    Predicate::Outside("no_dense_copy_regions"), Some(*base), None));
             }
             jobs.push(Job { base: *base, image: e.image, aspect, zero: zero_plan, zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: None });
         }

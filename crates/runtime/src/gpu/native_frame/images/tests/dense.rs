@@ -233,8 +233,11 @@ pub(super) fn wifimg_fence_dense_depth_intersection_and_msaa_storage_require_rea
     assert!(touches(base - 16, base + 1));
     assert!(touches(end - 1, end));
     assert!(!touches(end, end + 16));
-    witnesses.record(wf::DENSE_DEPTH, [(base - 16, base), (end - 1, end)].map(|(lo, hi)|
-        wf::assumed(touches(lo, hi), "tracked_depth_plane_identity")));
+    let mut visits = crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits::default();
+    for (start, end) in [(base - 16, base), (end - 1, end), (end, end + 1)] {
+        dense::observe_dense_depth(&mut visits, base, &e, &[MapEvent { map_gen: 7, start, end }]);
+    }
+    witnesses.record(wf::DENSE_DEPTH, &visits);
     for samples in [1, 2, 4, 8, 16] {
         for offered in [false, true] {
             assert_eq!(msaaimg::store_refusal_of(samples, vk::Format::D32_SFLOAT, offered),
@@ -242,10 +245,12 @@ pub(super) fn wifimg_fence_dense_depth_intersection_and_msaa_storage_require_rea
             let color = msaaimg::store_refusal_of(samples, vk::Format::R8G8B8A8_UNORM, offered);
             assert_eq!(color, (samples > 1 && !offered).then_some(name::IMAGE_MSAA_STORAGE));
             if samples > 1 {
-                witnesses.record(wf::DENSE_MSAA, [wf::assumed(color.is_none(), "msaa_fragment_layout_available")]);
+                dense::observe_dense_msaa(&mut visits, base, samples, vk::Format::R8G8B8A8_UNORM, offered);
+                dense::observe_dense_msaa(&mut visits, base, samples, vk::Format::D32_SFLOAT, offered);
             }
         }
     }
+    witnesses.record(wf::DENSE_MSAA, &visits);
 }
 
 #[test]

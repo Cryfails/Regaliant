@@ -2404,6 +2404,16 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.release_staging();
         self.stand_begin_frame();
         self.begin_write_frame(f);
+        self.contents.ledger.diagnostics.what_if(|v| {
+            for (&base, entry) in &self.active.surfaces {
+                v.replay_planes.register_carried(base, entry);
+            }
+            for (&base, parked) in &self.contents.parked {
+                for entry in parked.iter().filter(|entry| !entry.shadowed) {
+                    v.replay_planes.register_carried(base, &entry.e);
+                }
+            }
+        });
         self.refills.fills.clear();
         self.refills.voided = RangeSet::default();
         self.refills.meta = metaclear::Pending::default();

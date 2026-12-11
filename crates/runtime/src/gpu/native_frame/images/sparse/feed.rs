@@ -43,30 +43,155 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// The ordinary issue replay has the same mapchg wire input as the feed,
-/// without an attached residency lane. The frame's range and generation
-/// can be observed, but neither contains the new backing or its residency.
-pub(in crate::gpu::native_frame) fn observe_range_only_replay(
-    changes: &[(u64, u64, u64)], scope: &mut crate::gpu::native_frame::issue::allwhy::what_if::Scope,
-) {
-    for &event in changes {
-        // savefmt::parse_mapchg and its producer serialize only three words.
-        // maps/nonres describe the hold. ReplayHost supplies no direct_backing
-        // log or distinct plane data for the event's resulting generation.
-        observe_replay_backing(scope, event, None);
+/// The native layouts observed in this replay, indexed by the start of each
+/// sparse candidate's guest plane. The keys describe candidate plane identity,
+/// independent of the page bindings or contents in the live sparse lane.
+#[derive(Default)]
+pub(in crate::gpu::native_frame) struct ReplayPlanes {
+    by_start: BTreeMap<u64, std::collections::BTreeSet<(u64, u64, u32)>>,
+    max_len: u64,
+}
+
+impl ReplayPlanes {
+    pub(super) fn register(&mut self, image: u64, aspect: vk::ImageAspectFlags, range: GuestRange) {
+        if let Some(end) = range.base.checked_add(range.len).filter(|&end| end > range.base) {
+            self.max_len = self.max_len.max(range.len);
+            self.by_start.entry(range.base).or_default().insert((end, image, aspect.as_raw()));
+        }
+    }
+
+    pub(super) fn register_image(&mut self, image: u64, aspect: vk::ImageAspectFlags,
+        primary: GuestRange, stencil: Option<GuestRange>, htile: Option<GuestRange>,
+    ) {
+        let primary_aspect = if aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { aspect };
+        self.register(image, primary_aspect, primary);
+        if let Some(stencil) = stencil {
+            self.register(image, vk::ImageAspectFlags::STENCIL, stencil);
+        }
+        if let Some(htile) = htile {
+            self.register(image, vk::ImageAspectFlags::METADATA, htile);
+        }
+    }
+
+    pub(in crate::gpu::native_frame::images) fn register_carried(&mut self, base: u64, entry: &super::super::Entry) {
+        if (entry.sparse.is_some() || entry.dense.is_some()) && let Some((base_in_guest, len)) = entry.range {
+            let range = |(base, len)| GuestRange { base, len };
+            self.register_image(base, entry.aspect, range((base_in_guest, len)), entry.stencil.map(range),
+                entry.metadata_range().map(range));
+        }
+    }
+
+    fn meeting(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, u64, u64, u32)> + '_ {
+        self.by_start.range(start.saturating_sub(self.max_len)..end).flat_map(move |(&lo, planes)| {
+            planes.iter().filter_map(move |&(hi, image, aspect)| {
+                (hi > start).then_some((lo.max(start), hi.min(end), image, aspect))
+            })
+        })
     }
 }
 
-fn observe_replay_backing(
+type MapTable = Result<Vec<crate::mem::MapRec>, &'static str>;
+
+/// Read each available native map table at most once for the generations the
+/// events name. savefmt::MapsMeta gives the table's generation as gen0;
+/// gen1 is the end marker for the range log, with no page entries of its own.
+fn replay_map_tables(
+    changes: &[(u64, u64, u64)], generations: impl Iterator<Item = (usize, u64)>,
+    mut read: impl FnMut(usize) -> MapTable,
+) -> BTreeMap<u64, MapTable> {
+    let needed: std::collections::BTreeSet<_> = changes.iter().map(|&(generation, _, _)| generation).collect();
+    let mut tables = BTreeMap::new();
+    for (frame, generation) in generations {
+        if needed.contains(&generation) {
+            // A duplicate hold may supply a readable copy if the first
+            // was damaged. A valid table is already enough for this generation.
+            if !tables.get(&generation).is_some_and(Result::is_ok) {
+                tables.insert(generation, read(frame));
+            }
+        }
+    }
+    tables
+}
+
+pub(in crate::gpu::native_frame) fn observe_saved_map_changes(
+    save: &crate::gpu::native_frame::file_host::Save, frame: usize, planes: &ReplayPlanes,
     scope: &mut crate::gpu::native_frame::issue::allwhy::what_if::Scope,
-    (generation, start, end): (u64, u64, u64), incoming: Option<UnitBacking>,
 ) {
-    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg::fence as wf};
-    let outcome = incoming.map_or(Outcome::Unresolved("mapchg_has_no_resulting_backing_or_plane_identity"), |key| {
-        wf::tainted(key.primary.is_some(), "map_change_primary_backing_at_event_generation")
+    let Some(changes) = save.meta.mapchg.get(frame).filter(|changes| !changes.is_empty()) else { return };
+    let tables = replay_map_tables(changes, save.meta.maps.iter().enumerate()
+        .filter_map(|(frame, meta)| Some((frame, meta.as_ref()?.gen0))), |frame| {
+        save.maps(frame).ok().flatten().ok_or("saved_native_sparse_page_table_unreadable")
     });
-    for (part, operand) in [(0, generation), (1, start), (2, end)] {
-        scope.image_ring(None, wf::REPLAY_BACKING, part, outcome, Some(operand), None);
+    observe_replay_map_changes(changes, &tables, planes, scope);
+}
+
+/// Replay each saved event as an address query of the exact-generation native
+/// mapping table. Gaps and non-Direct mappings are known outcomes. Physical
+/// offset comes from MapRec; mapping lifetime/exposure and image contents
+/// are separate proofs and this query does not authorize a bind or a copy.
+fn observe_replay_map_changes(
+    changes: &[(u64, u64, u64)], tables: &BTreeMap<u64, MapTable>, planes: &ReplayPlanes,
+    scope: &mut crate::gpu::native_frame::issue::allwhy::what_if::Scope,
+) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
+    use crate::mem::VmaKind;
+    for &(generation, start, end) in changes {
+        let mut record = |predicate: Predicate, range: (u64, u64), plane: Option<(u64, u64)>, backing: Option<u64>, reason| {
+            let (lo, hi) = range;
+            let (image, aspect) = plane.unzip();
+            for (part, value) in [Some(generation), Some(lo), Some(hi), image, aspect, backing].into_iter().enumerate() {
+                if value.is_some() {
+                    scope.native_image_ring(None, wf::REPLAY_BACKING, part as u8, predicate, value, reason);
+                }
+            }
+        };
+        let mut met = false;
+        for (lo, hi, image, aspect) in planes.meeting(start, end) {
+            met = true;
+            let plane = Some((image, u64::from(aspect)));
+            let table = match tables.get(&generation) {
+                Some(Ok(table)) => table,
+                available => {
+                    let input = match available {
+                        Some(Err(input)) => *input,
+                        _ => "saved_native_sparse_page_table_at_event_generation",
+                    };
+                    record(Predicate::Missing(input), (lo, hi), plane, None, None);
+                    continue;
+                }
+            };
+            let mut pos = lo;
+            let mut entries = table[table.partition_point(|r| r.end() <= lo)..].iter().peekable();
+            while pos < hi {
+                let row = entries.peek().copied().filter(|row| row.start < hi);
+                let (next, direct_offset, reason) = match row {
+                    Some(row) if row.start <= pos => {
+                        entries.next();
+                        let next = hi.min(row.end());
+                        let backing = (row.kind == VmaKind::Direct.code()).then(||
+                            row.phys.checked_add(pos - row.start).filter(|&offset| offset.checked_add(next - pos).is_some())
+                        ).flatten();
+                        let reason = match (VmaKind::from_code(row.kind), backing) {
+                            (Some(VmaKind::Direct), Some(_)) if row.prot == 0 => Some("saved_direct_mapping_inaccessible"),
+                            (Some(VmaKind::Direct), Some(_)) => None,
+                            (Some(VmaKind::Direct), None) => Some("saved_direct_backing_offset_overflow"),
+                            (Some(VmaKind::Reserved), _) => Some("saved_mapping_reserved"),
+                            (Some(VmaKind::Flexible), _) => Some("saved_mapping_flexible"),
+                            (Some(VmaKind::Module), _) => Some("saved_mapping_module"),
+                            (Some(VmaKind::Internal), _) => Some("saved_mapping_internal"),
+                            (None, _) => Some("saved_mapping_kind_unknown"),
+                        };
+                        (next, backing, reason)
+                    }
+                    _ => (row.map_or(hi, |r| r.start), None, Some("saved_mapping_unmapped")),
+                };
+                record(Predicate::ReplayBacking { refusal: reason }, (pos, next), plane, direct_offset, reason);
+                pos = next;
+            }
+        }
+        if !met {
+            record(Predicate::Outside("map_change_misses_replay_sparse_planes"), (start, end), None, None, None);
+        }
     }
 }
 
@@ -860,53 +985,79 @@ pub(super) mod tests {
 
     pub(in crate::gpu::native_frame) fn wifimg_fence_feed_witnesses(witnesses: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::Witnesses) {
         use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, Scope, wifimg::fence as wf};
-        use crate::gpu::native_frame::savefmt::parse_mapchg;
-        use crate::mem::DirectBacking;
-        struct BackingLog(Log, Cell<Option<DirectBacking>>);
-        impl MapLog for BackingLog {
-            fn generation(&self) -> u64 { self.0.generation() }
-            fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)> { self.0.changes_since(generation) }
-            fn direct_backing(&self, (base, _): (u64, u64)) -> Option<DirectBacking> {
-                if base == BASE { self.1.get() } else { None }
-            }
+        use crate::gpu::native_frame::savefmt::{decode_maps, encode_maps, parse_mapchg};
+        use crate::mem::{MapRec, VmaKind};
+        use crate::gpu::native_frame::images::{Made, NativeLayout, SurfaceDesc, tests::refill::entry};
+        let mut planes = ReplayPlanes::default();
+        let desc = SurfaceDesc { sw_mode: 24, format: 56, width: 256, height: 128, levels: 1, slices: 1, linear_pitch: None };
+        let layout = NativeLayout::for_game(&desc).unwrap();
+        let len = layout.slice_size;
+        let depth_start = BASE;
+        let stencil_start = depth_start + len;
+        let metadata_start = stencil_start + len;
+        let end = metadata_start + len;
+        let mut carried = entry(BASE, layout, vk::Format::D32_SFLOAT, Made::Depth, 1, 1);
+        carried.sparse = Some(SparseId(1));
+        assert_eq!(carried.range, Some((depth_start, len)));
+        carried.stencil = Some((stencil_start, len));
+        planes.register_carried(BASE, &carried);
+        planes.register(BASE, vk::ImageAspectFlags::METADATA, GuestRange { base: metadata_start, len: len });
+        assert_eq!(planes.meeting(BASE, end).count(), 3);
+        let specs = [format!("8 {:x} {end:x}", BASE + 8), format!("9 {BASE:x} {end:x}"),
+            format!("10 {BASE:x} {end:x}"), format!("9 {end:x} {:x}", end + 8)];
+        let changes = parse_mapchg(0, &|key| key.strip_prefix("mapchg.0.")?.parse::<usize>().ok()
+            .and_then(|i| specs.get(i)).map(String::as_str)).unwrap();
+        let row = |start, size, kind: VmaKind, phys| MapRec {
+            start, size, phys, kind: kind.code(), prot: crate::mem::PROT_GPU_READ, mtype: 0, flags: 0,
+        };
+        let old = [row(BASE, 3 * len, VmaKind::Direct, 0x80_0000)];
+        let exact = [row(depth_start, len, VmaKind::Direct, 0xa0_0000),
+            row(stencil_start, len / 2, VmaKind::Reserved, 0),
+            row(stencil_start + len / 2, len / 2, VmaKind::Direct, 0xb0_0000)];
+        let newer = [row(BASE, 3 * len, VmaKind::Direct, 0xc0_0000)];
+        let mut reads = Vec::new();
+        let tables = replay_map_tables(&changes, [(0, 7), (1, 8), (2, 8), (3, 10), (4, 11)].into_iter(), |frame| {
+            reads.push(frame);
+            let rows = match frame { 0 => &old[..], 1 | 2 => &exact, 3 => &[], _ => &newer };
+            Ok(decode_maps(&encode_maps(rows)).unwrap())
+        });
+        assert_eq!(reads, [1, 3], "only exact generations are read, once each");
+
+        let mut scope = Scope::default();
+        observe_replay_map_changes(&[], &tables, &planes, &mut scope);
+        assert!(scope.fence_outcomes(wf::REPLAY_BACKING).is_empty());
+        observe_replay_map_changes(&changes, &tables, &planes, &mut scope);
+        let reported = scope.fence_records(wf::REPLAY_BACKING);
+        let records = |part| reported.iter().filter(move |(field, _, _, _)| *field == part)
+            .map(|(_, value, outcome, reason)| (*value, *outcome, *reason)).collect::<Vec<_>>();
+        let pass = wf::tainted(true, "saved_mapping_at_generation_against_replay_plane");
+        let fail = wf::tainted(false, "saved_mapping_at_generation_against_replay_plane");
+        assert_eq!(records(5), [(Some(0xa0_0008), pass, None), (Some(0xb0_0000), pass, None)]);
+        assert_eq!(records(4).iter().map(|(value, _, _)| value.unwrap()).collect::<Vec<_>>(),
+            [2, 4, 4, 8, 2, 4, 8, 2, 4, 8], "stencil slices and missing page tables retain their known plane identity");
+        assert!(records(0).contains(&(Some(8), fail, Some("saved_mapping_unmapped"))));
+        assert!(records(0).contains(&(Some(10), fail, Some("saved_mapping_unmapped"))));
+        assert!(records(0).contains(&(Some(8), fail, Some("saved_mapping_reserved"))));
+        assert!(records(0).contains(&(Some(9), Outcome::Unresolved("saved_native_sparse_page_table_at_event_generation"), None)));
+        assert!(records(0).contains(&(Some(9), Outcome::NotApplicable("map_change_misses_replay_sparse_planes"), None)));
+
+        for (kind, why) in [(VmaKind::Flexible, "saved_mapping_flexible"), (VmaKind::Module, "saved_mapping_module"),
+            (VmaKind::Internal, "saved_mapping_internal")]
+        {
+            let tables = BTreeMap::from([(8, Ok(vec![row(BASE, len, kind, 0)]))]);
+            observe_replay_map_changes(&[(8, BASE, BASE + 1)], &tables, &planes, &mut scope);
+            assert!(scope.fence_records(wf::REPLAY_BACKING).contains(&(0, Some(8), fail, Some(why))));
         }
-        let start = DirectBacking { physical: 0x20000, len: SLOT, lifetime: 4, exposure: 1 };
-        let next = DirectBacking { physical: 0x30000, len: SLOT, lifetime: 5, exposure: 1 };
-        let line = format!("1 {BASE:x} {:x}", BASE + SLOT);
-        let encoded = parse_mapchg(0, &|key| (key == "mapchg.0.0").then_some(line.as_str())).unwrap();
-        for mapped in [false, true] {
-            let log = BackingLog(Log::new(4), Cell::new(Some(start)));
-            let id = SparseId(1);
-            let mut f = Feed::new();
-            f.register(id, vk::Image::from_raw(7), BASE, BASE + SLOT, Box::new(Slots { base: BASE, n: 1 }), all_resident(1), 0);
-            let mut scope = Scope::default();
-            observe_range_only_replay(&encoded, &mut scope);
-            assert_eq!(f.replay_changes(&encoded), 1);
-            assert_eq!(scope.fence_outcomes(wf::REPLAY_BACKING), vec![Outcome::Unresolved("mapchg_has_no_resulting_backing_or_plane_identity"); 3]);
-            assert_eq!(f.images[&(BASE, id)].state[&unit(0)], Residency::Resident);
-            // The same saved event can describe either replacement or unmap.
-            // Only the real generation's backing feed distinguishes the two.
-            f.register_depth(&log, BASE, id, 0, None);
-            let start_backing = f.images[&(BASE, id)].depth.as_ref().unwrap()[&unit(0)].primary;
-            assert_eq!(start_backing, Some(start));
-            log.1.set(mapped.then_some(next));
-            log.0.change(BASE, BASE + SLOT);
-            let spans = if mapped { vec![] } else { vec![slot(0)] };
-            let mem = Mem::new(&spans);
-            let mut binder = Rec::default();
-            let changes = f.poll(&log, &mem.answer(), &mut binder).changes;
-            assert_eq!(changes.len(), 1);
-            let incoming = changes[0].depth[0].incoming;
-            assert_eq!(incoming.primary, mapped.then_some(next));
-            let mut complete = Scope::default();
-            observe_replay_backing(&mut complete, encoded[0], Some(incoming));
-            witnesses.record(wf::REPLAY_BACKING, complete.fence_outcomes(wf::REPLAY_BACKING));
-            // A generation that cannot match the registered backing cannot
-            // supply any preservation keys, even when the address is present.
-            f.register_depth(&log, BASE, id, u64::from(mapped), None);
-            let keys = f.images[&(BASE, id)].depth.as_ref().unwrap();
-            assert_eq!(!keys.is_empty(), mapped);
-        }
+        let denied = MapRec { prot: 0, ..row(BASE, len, VmaKind::Direct, 0xd0_0000) };
+        let tables = BTreeMap::from([(8, Ok(vec![denied]))]);
+        observe_replay_map_changes(&[(8, BASE, BASE + 1)], &tables, &planes, &mut scope);
+        assert!(scope.fence_records(wf::REPLAY_BACKING).contains(&(5, Some(0xd0_0000), fail, Some("saved_direct_mapping_inaccessible"))));
+        let colour = end + len;
+        planes.register_image(colour, vk::ImageAspectFlags::COLOR, GuestRange { base: colour, len }, None, None);
+        let colour_table = BTreeMap::from([(8, Ok(vec![row(colour, len, VmaKind::Direct, 0xe0_0000)]))]);
+        observe_replay_map_changes(&[(8, colour, colour + len)], &colour_table, &planes, &mut scope);
+        assert!(scope.fence_records(wf::REPLAY_BACKING).contains(&(4, Some(1), pass, None)));
+        witnesses.record_scope(wf::REPLAY_BACKING, &scope);
     }
 
     #[test]
@@ -1126,13 +1277,6 @@ pub(super) mod tests {
         // slots 1 and 2 are met by the first line, slot 2 again by the second: two units
         let lines = [(8u64, slot(1).0 + 0x800, slot(2).0 + 0x10), (9, slot(2).0 + 0x20, slot(2).0 + 0x30)];
         assert_eq!(f.replay_changes(&lines), 2);
-        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, Scope, wifimg::fence::REPLAY_BACKING};
-        let mut scope = Scope::default();
-        observe_range_only_replay(&[], &mut scope);
-        assert!(scope.fence_outcomes(REPLAY_BACKING).is_empty());
-        observe_range_only_replay(&lines, &mut scope);
-        assert_eq!(scope.fence_outcomes(REPLAY_BACKING),
-            vec![Outcome::Unresolved("mapchg_has_no_resulting_backing_or_plane_identity"); lines.len() * 3]);
         assert_eq!(f.take_notes().replay_units, 2);
         assert_eq!(f.replay_changes(&lines), 0, "counted once for the same images and lines");
         assert_eq!(f.replay_changes(&[]), 0);

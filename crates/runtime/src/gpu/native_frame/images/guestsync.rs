@@ -549,7 +549,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(super) fn observe_guest_sync_with<const REFILL: bool>(&self, arena: &dyn Arena, r: GuestRange, evidence: &mut super::super::issue::allwhy::Evidence) {
-        use super::super::issue::allwhy::what_if::{Outcome, wifimg::fence as wf};
+        use super::super::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
         if r.len == 0 {
             return;
         }
@@ -574,11 +574,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         let proof = if needs_pipeline { "observed_writer_versions_if_msaa_pipeline_available" }
                             else { "held_image_and_arena_writer_versions" };
                         let refusal = match answer { Verdict::Refuse(why) => Some(why), _ => None };
-                        v.check(wf::REFILL_SYNC, 0, wf::tainted(refusal.is_none(), proof), Some(start), refusal);
+                        v.native_check(wf::REFILL_SYNC, 0, Predicate::SyncRefusal { refusal, proof }, Some(start), refusal);
                         match answer {
                             Verdict::Refuse(_) => {}
-                            Verdict::Image | Verdict::Arena => v.check(wf::REFILL_SYNC, 1,
-                                wf::tainted(matches!(answer, Verdict::Image), proof), Some(start), None),
+                            Verdict::Image | Verdict::Arena => v.native_check(wf::REFILL_SYNC, 1,
+                                Predicate::SyncOwed { owed: matches!(answer, Verdict::Image), proof }, Some(start), None),
                         }
                     });
                 }
@@ -595,7 +595,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let uncovered = self.uncovered_hole(arena, r);
         for why in [auxiliary.map(|(_, why)| why), uncovered].into_iter().flatten() {
             if REFILL {
-                self.contents.ledger.diagnostics.what_if(|v| v.check(wf::REFILL_SYNC, 0, wf::tainted(false, "held_image_and_arena_writer_versions"), Some(r.base), Some(why)));
+                self.contents.ledger.diagnostics.what_if(|v| v.native_check(wf::REFILL_SYNC, 0, Predicate::SyncRefusal { refusal: Some(why), proof: "held_image_and_arena_writer_versions" }, Some(r.base), Some(why)));
             }
             evidence.failure(why);
         }

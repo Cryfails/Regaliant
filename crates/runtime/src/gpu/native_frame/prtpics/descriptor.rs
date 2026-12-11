@@ -104,31 +104,24 @@ impl Ring {
         &self, at: crate::gpu::native_frame::compute::At, tainted: bool,
         scope: &mut super::super::issue::allwhy::what_if::Scope,
     ) {
-        use super::super::issue::allwhy::what_if::{Outcome, wifimg::fence as wf};
-        use rdna::translate::ring::{USE_BUFFER, USE_IMAGE, USE_LOAD};
+        use super::super::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
         let (entries, overflow) = self.uses_after_fence(&mut scope.picture_what_if_cursor);
         for entry in entries {
-            let known = matches!(entry.code, USE_BUFFER | USE_IMAGE | USE_LOAD | ring::USE_KEYMISS_WORDS)
-                || entry.code == rdna::kernels::USE_POINTER_CANONICAL;
-            let outcome = if tainted && entry.queue == at.queue && u64::from(entry.seq) == at.seq {
-                wf::tainted(known, "picture_entry_equals_fenced_resolver_output")
-            } else {
-                Outcome::Exact(known)
-            };
-            scope.image_ring(Some((entry.queue, entry.seq)), wf::PICTURE_ENTRIES, 0, outcome,
-                Some(u64::from(entry.code)), (!known).then_some("picture_resolver_use_code_unknown"));
+            let observed = tainted && entry.queue == at.queue && u64::from(entry.seq) == at.seq;
+            scope.native_image_ring(Some((entry.queue, entry.seq)), wf::PICTURE_ENTRIES, 0,
+                Predicate::PictureEntry { code: entry.code, tainted: observed }, Some(u64::from(entry.code)), None);
         }
         if overflow {
             // Overflow is sticky across the frame's batches. The header no
             // longer proves which command lost entries after a later drain.
-            scope.image_ring(None, wf::PICTURE_ENTRIES, 1,
-                wf::tainted(false, "fenced_picture_ring_with_unrecorded_entries"), Some(u64::from(self.capacity)),
+            scope.native_image_ring(None, wf::PICTURE_ENTRIES, 1,
+                Predicate::PictureCapacity { overflow }, Some(u64::from(self.capacity)),
                 Some("prt_picture_descriptor_ring_overflow"));
-            scope.image_ring(None, wf::PICTURE_ENTRIES, 0,
-                Outcome::Unresolved("picture_resolver_entries_beyond_capacity"), None, None);
+            scope.native_image_ring(None, wf::PICTURE_ENTRIES, 0,
+                Predicate::Missing("picture_resolver_entries_beyond_capacity"), None, None);
         } else if !entries.is_empty() {
-            scope.image_ring(None, wf::PICTURE_ENTRIES, 1,
-                wf::tainted(true, "fenced_picture_ring_with_unrecorded_entries"), Some(u64::from(self.capacity)), None);
+            scope.native_image_ring(None, wf::PICTURE_ENTRIES, 1,
+                Predicate::PictureCapacity { overflow }, Some(u64::from(self.capacity)), None);
         }
     }
 
@@ -148,7 +141,7 @@ pub(in crate::gpu::native_frame) fn observe_fence_result<P: super::policy::Polic
     scope.image_picture(at, wi::PICTURE_FENCE, 0, Outcome::Exact(waited.is_ok()), None, waited.err());
     if waited.is_err() {
         scope.image_picture(at, wi::PICTURE_DRAIN, 0, Outcome::Unresolved("successful_picture_fence"), None, None);
-        scope.image_picture(at, wi::fence::PICTURE_ENTRIES, 0, Outcome::Unresolved("successful_picture_fence"), None, None);
+        scope.native_image_picture(at, wi::fence::PICTURE_ENTRIES, 0, wi::fence::Predicate::Missing("successful_picture_fence"), None, None);
         return;
     }
     let Some(ring) = rec.picture_descriptors() else {
@@ -160,7 +153,7 @@ pub(in crate::gpu::native_frame) fn observe_fence_result<P: super::policy::Polic
     scope.image_picture(at, wi::PICTURE_DRAIN, 1, Outcome::Exact(!overflow), Some(count as u64),
         overflow.then_some("prt_picture_descriptor_ring_overflow"));
     if pending {
-        scope.image_picture(at, wi::fence::PICTURE_ENTRIES, 0, Outcome::Unresolved("completed_picture_drain"), None, None);
+        scope.native_image_picture(at, wi::fence::PICTURE_ENTRIES, 0, wi::fence::Predicate::Missing("completed_picture_drain"), None, None);
     } else {
         ring.observe_fenced_entries(at, tainted, scope);
     }
@@ -378,61 +371,6 @@ pub(in crate::gpu::native_frame) mod tests {
         let mut rec = VkRecorder::<Record>::with_pictures(Vec::new(), Arc::new(Written::default())).unwrap();
         rec.set_test_picture_descriptors(Ring::with_capacity(RECORDS_PER_JOB).unwrap());
         rec.submit_wait().unwrap();
-        let good = Job::table_entry(Vec::new(), 0, 0);
-        let bad = Job::table_entry(vec![Src::Known(0); 9], 0, 0);
-        record_picture_batches::<what_if::On>(&mut rec, 1, &[], 0, &mut images, |_, _, _, _| unreachable!()).unwrap();
-        for (job, passes) in [(&good, true), (&bad, false)] {
-            rec.begin_picture_resolve().unwrap();
-            assert_eq!(record_picture_batches::<what_if::On>(&mut rec, 1, std::slice::from_ref(job), 0, &mut images,
-                |_, _, _, _| unreachable!()), Err("prt_picture_descriptor_ring_fence_pending"));
-            rec.submit_wait().unwrap();
-            assert_eq!(encode(job, 0, 9, 2).is_ok(), passes);
-            let real = record_picture_batches::<what_if::On>(&mut rec, 1, std::slice::from_ref(job), 0, &mut images,
-                |_, chunk, _, _| encode(&chunk[0], 0, 9, 2).map(|_| false));
-            assert_eq!(real.is_ok(), passes);
-            rec.submit_wait().unwrap();
-        }
-
-        for failed in [false, true] {
-            let before = rec.recording();
-            let (buffer, capacity) = {
-                let ring = rec.picture_descriptors().unwrap();
-                (ring.buffer, ring.capacity)
-            };
-            if failed { rec.fail_next_picture_wait(); }
-            let next = if failed { bad.clone() } else { good.clone() };
-            let mut recorded = 0;
-            let result = record_picture_batches::<what_if::On>(&mut rec, 1, &[good.clone(), next], 0, &mut images, |cb, _, _, _| {
-                recorded += 1;
-                let bytes: Vec<_> = [1, capacity, 0, 0].into_iter().chain(image_use(recorded)).flat_map(u32::to_le_bytes).collect();
-                unsafe { ctx().device.cmd_update_buffer(cb, buffer, 0, &bytes) };
-                Ok(true)
-            });
-            assert_eq!(rec.recording(), before + 1);
-            if failed {
-                assert_eq!(result, Err("vk_wait_failed"));
-                assert_eq!(recorded, 1);
-                // No drain or read of this submission after a failed wait.
-                assert_eq!(rec.picture_descriptors().unwrap().drain_status(), (true, false, 0));
-            } else {
-                assert_eq!(result, Ok(()));
-                assert_eq!(recorded, 2);
-                assert_eq!(rec.picture_descriptors().unwrap().drain_status(), (true, false, 1));
-                rec.submit_wait().unwrap();
-                assert_eq!(rec.picture_descriptors().unwrap().drain_status(), (false, false, 2));
-            }
-            // The test injection waited for the real GPU fence before reporting
-            // its synthetic failure, so replacing the pending fixture is safe.
-            rec.set_test_picture_descriptors(Ring::with_capacity(RECORDS_PER_JOB).unwrap());
-        }
-        let visits = images.picture_what_if_visits().unwrap();
-        for rule in [wf::PICTURE_JOBS, wf::PICTURE_BEGIN, wf::PICTURE_RECORD, wf::PICTURE_WAIT] {
-            witnesses.record(rule, visits.fence_outcomes(rule));
-        }
-        assert!(visits.fence_outcomes(wf::PICTURE_ENTRIES).contains(&Outcome::Unresolved("successful_intermediate_picture_fence")));
-
-        // Drive the actual resolver writer through the capacity boundary. The
-        // fixture deliberately bypasses the normal conservative job budget.
         let descriptor = [0x7afe1, 0x25345, 0x31, 0x8f000004, 0x51, 0x67, 0x71, 0x89];
         bindless::table().unwrap().test_key(Key::tsharp(&descriptor, Purpose::SampledReadOnly), Value {
             index: 13, dim: 0, class: 0, binding: 1, layout_ok: 1,
@@ -443,6 +381,84 @@ pub(in crate::gpu::native_frame) mod tests {
         let runs = DeviceRuns { version: 1, runs: Arc::new(Vec::new()) };
         let mut resolver = Resolver::new();
         let at = At { queue: 2, seq: 9, submit: 1, packet: 12 };
+        let mut good = Job::image(descriptor.into_iter().map(Src::Known).collect(), 0, 1);
+        good.block = (output, 0);
+        let mut bad = Job::table_entry(vec![Src::Known(0); 9], 0, 0);
+        bad.block = (output, 16);
+        let canonical = rec.ring().address();
+        let mut record = |cb, jobs: &[Job], stamp, ring| {
+            resolver.record_pictures(cb, jobs, stamp, at.seq as u32, at.queue, canonical, &runs, ring)
+        };
+        record_picture_batches::<what_if::On>(&mut rec, 1, &[], 0, &mut images, |_, _, _, _| unreachable!()).unwrap();
+        for (job, passes) in [(&good, true), (&bad, false)] {
+            rec.begin_picture_resolve().unwrap();
+            assert_eq!(record_picture_batches::<what_if::On>(&mut rec, 1, std::slice::from_ref(job), 0, &mut images,
+                |_, _, _, _| unreachable!()), Err("prt_picture_descriptor_ring_fence_pending"));
+            rec.submit_wait().unwrap();
+            assert_eq!(encode(job, 0, 9, 2).is_ok(), passes);
+            let real = record_picture_batches::<what_if::On>(&mut rec, 1, std::slice::from_ref(job), 0, &mut images,
+                &mut record);
+            assert_eq!(real.is_ok(), passes);
+            rec.submit_wait().unwrap();
+        }
+
+        rec.picture_descriptors().unwrap().clear_frame();
+        for failed in [false, true] {
+            let before = rec.recording();
+            let first_wait = images.picture_what_if_visits().unwrap().fence_records(wf::PICTURE_WAIT).len();
+            if failed { rec.fail_next_picture_wait(); }
+            let next = if failed { bad.clone() } else { good.clone() };
+            let jobs = [good.clone(), next, good.clone()];
+            let mut recorded = 0;
+            let result = record_picture_batches::<what_if::On>(&mut rec, 1, &jobs, 0, &mut images, |cb, chunk, stamp, ring| {
+                recorded += 1;
+                record(cb, chunk, stamp, ring)
+            });
+            assert_eq!(rec.recording(), before + if failed { 1 } else { 2 });
+            if failed {
+                assert_eq!(result, Err("vk_wait_failed"));
+                assert_eq!(recorded, 1);
+                let visits = images.picture_what_if_visits().unwrap();
+                let missing = Outcome::Unresolved("prior_picture_batch_fence_failed");
+                let waits = visits.fence_records(wf::PICTURE_WAIT);
+                let waits = &waits[first_wait..];
+                assert!(waits.contains(&(0, Some(0), Outcome::Exact(false))));
+                for (batch, layout_fits) in [(1, false), (2, true)] {
+                    assert!(waits.contains(&(1, Some(batch), wf::assumed(layout_fits, "intermediate_picture_fence_completed"))));
+                    for (rule, parts) in [(wf::PICTURE_BEGIN, &[0, 1][..]), (wf::PICTURE_RECORD, &[0, 1][..]),
+                        (wf::PICTURE_WAIT, &[0][..]), (wf::PICTURE_ENTRIES, &[0, 1][..])]
+                    {
+                        let records = visits.fence_records(rule);
+                        for &part in parts {
+                            assert!(records.contains(&(part, Some(batch), missing)), "{} part {part} batch {batch}", rule.id);
+                        }
+                    }
+                }
+                assert!(visits.fence_records(wf::PICTURE_ENTRIES)
+                    .contains(&(0, Some(0), Outcome::Unresolved("successful_intermediate_picture_fence"))));
+                // No drain or read of this submission after a failed wait.
+                assert_eq!(rec.picture_descriptors().unwrap().drain_status(), (true, false, 0));
+            } else {
+                assert_eq!(result, Ok(()));
+                assert_eq!(recorded, 3);
+                let waits = images.picture_what_if_visits().unwrap().fence_records(wf::PICTURE_WAIT);
+                assert!(!waits[first_wait..].iter().any(|(_, _, outcome)| matches!(outcome, Outcome::Unresolved(_))));
+                assert_eq!(rec.picture_descriptors().unwrap().drain_status(), (true, false, 2));
+                rec.submit_wait().unwrap();
+                assert_eq!(rec.picture_descriptors().unwrap().drain_status(), (false, false, 3));
+            }
+            // The test injection waited for the real GPU fence before reporting
+            // its synthetic failure, so replacing the pending fixture is safe.
+            rec.set_test_picture_descriptors(Ring::with_capacity(RECORDS_PER_JOB).unwrap());
+        }
+        let visits = images.picture_what_if_visits().unwrap();
+        for rule in [wf::PICTURE_JOBS, wf::PICTURE_BEGIN, wf::PICTURE_RECORD, wf::PICTURE_WAIT] {
+            witnesses.record(rule, visits);
+        }
+        assert!(visits.fence_outcomes(wf::PICTURE_ENTRIES).contains(&Outcome::Unresolved("successful_intermediate_picture_fence")));
+
+        // Drive the actual resolver writer through the capacity boundary. The
+        // fixture deliberately bypasses the normal conservative job budget.
         for overflow in [false, true] {
             let ring = rec.picture_descriptors().unwrap();
             ring.clear_frame();
@@ -467,7 +483,7 @@ pub(in crate::gpu::native_frame) mod tests {
             let observed_lost = scope.fence_part_outcomes(wf::PICTURE_ENTRIES, 0).contains(&Outcome::Unresolved("picture_resolver_entries_beyond_capacity"));
             assert_eq!(observed_lost, overflow);
             assert_eq!(unsafe { mapped.add(16 * (count - 1)).cast::<u32>().read() }, 13);
-            witnesses.record(wf::PICTURE_ENTRIES, scope.fence_outcomes(wf::PICTURE_ENTRIES));
+            witnesses.record_scope(wf::PICTURE_ENTRIES, &scope);
         }
         unsafe {
             c.device.unmap_memory(memory);

@@ -34,7 +34,7 @@
 //! layer first when the write was partial. Batched per image used: every cell of the T# view or target is in the same dispatch list
 //! and the same copy. A draw whose images have no marked cell pays nothing more.
 
-use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence as wf;
+use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
 use super::*;
 use super::super::issue::allwhy::{Evidence, ImageCheck, ImageRegion, ImageResult, ImageStage, ImageWork};
 use ash::vk::Handle;
@@ -576,9 +576,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let device = arena.gpu_written(abs);
             let route = if device { Route::Device } else { Route::Cpu };
             self.contents.ledger.diagnostics.what_if(|v| {
-                v.check(wf::REFILL_NEWER, 0, wf::tainted(newer, "arena_write_coverage_at_image_layer_stamp"), Some(abs.base), None);
-                v.check(wf::REFILL_NEWER, 1, wf::tainted(newer, "arena_write_coverage_at_image_layer_stamp"), Some(stamp), None);
-                v.check(wf::REFILL_ROUTE, 0, wf::tainted(device, "arena_source_equals_command_time_writer"), Some(abs.base), None);
+                v.native_check(wf::REFILL_NEWER, 0, Predicate::ArenaCoverage { newer }, Some(abs.base), None);
+                v.native_check(wf::REFILL_NEWER, 1, Predicate::ArenaCoverage { newer }, Some(stamp), None);
+                v.native_check(wf::REFILL_ROUTE, 0, Predicate::ArenaRoute { device }, Some(abs.base), None);
             });
             if route == Route::Device {
                 if OBSERVE {
@@ -605,14 +605,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             let refusal = self.guest_sync_refusal_of(arena, r);
             self.contents.ledger.diagnostics.what_if(|v| {
-                v.check(wf::REFILL_SYNC, 0, wf::tainted(refusal.is_none(), "held_image_and_arena_writer_versions"), Some(r.base), refusal);
+                v.native_check(wf::REFILL_SYNC, 0, Predicate::SyncRefusal { refusal, proof: "held_image_and_arena_writer_versions" }, Some(r.base), refusal);
             });
             if let Some(n) = refusal {
                 return Err(n);
             }
             let owed = self.guest_sync_owed_of(arena, r);
             self.contents.ledger.diagnostics.what_if(|v| {
-                v.check(wf::REFILL_SYNC, 1, wf::tainted(owed, "held_image_bytes_owed_at_read"), Some(r.base), None);
+                v.native_check(wf::REFILL_SYNC, 1, Predicate::SyncOwed { owed, proof: "held_image_bytes_owed_at_read" }, Some(r.base), None);
             });
             if owed {
                 plan.sync.push(r);

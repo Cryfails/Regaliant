@@ -319,11 +319,6 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         }
         let mut world = World::<D, P>::with_diagnostics(arena, rec, consumers, D::start(&self.allwhy, frame), pictures);
         world.unrun.run_all = RUN_ALL;
-        if <D::WhatIf as allwhy::what_if::Policy>::ENABLED
-            && let Some(changes) = save.meta.mapchg.get(frame)
-        {
-            super::images::sparse::feed::observe_range_only_replay(changes, D::what_if(&mut world.allwhy));
-        }
         if self.compare.is_some() {
             world.unrun.notes = Some(std::collections::BTreeMap::new());
         }
@@ -351,6 +346,10 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             w.with_ctx(|cx, _, dispatch| dispatch.frame_end(cx));
             // Everything recorded is on the card before the arena goes.
             w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
+            if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+                let planes = w.images.picture_what_if_visits().map(|v| std::mem::take(&mut v.replay_planes)).unwrap_or_default();
+                super::images::sparse::feed::observe_saved_map_changes(&save, frame, &planes, D::what_if(&mut w.allwhy));
+            }
             w.holes_after_fence();
         }
         // `--gpu-time`: the frame's own submissions are all done (the dump and the comparison below submit more; those are not the frame's).

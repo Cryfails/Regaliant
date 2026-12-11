@@ -17,7 +17,7 @@
 //! image. A combined image stages each remapped stencil level from its own guest layout and mask, in the same buffer and copy call. Per draw and dispatch:
 //! nothing more.
 
-use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence as wf;
+use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::{Visits, fence::{self as wf, CheckResult, Predicate}};
 use super::dense::{check_copy_depth_range, check_map_copy_queue, copy_aspect, copy_of};
 use super::feed::ImageChange;
 use super::host::StencilGuest;
@@ -25,6 +25,34 @@ use super::units::{self, LevelMask};
 use super::{FormatSparse, Part, Residency};
 use crate::gpu::native_frame::images::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+fn observe_remap_layout(
+    v: &mut Visits, base: u64, (levels, layers): (u32, u32), result: Result<(), &'static str>,
+    which: Option<DsPlane>, held_plane: impl FnOnce(DsPlane) -> Result<depth_layout::PlaneLayout, &'static str>,
+) {
+    v.native_check(wf::REMAP_LAYOUT, 0, Predicate::Result(CheckResult::RemapLayout, result), Some(base), result.err());
+    let domain = match which {
+        None => Some(wf::Domain::RemapColour),
+        Some(_) if result.is_ok() => Some(wf::Domain::RemapLayout { matching_layout_possible: true }),
+        Some(which) => match held_plane(which) {
+            Err(_) => Some(wf::Domain::RemapLayout { matching_layout_possible: false }),
+            Ok(plane) => plane.remap_reference_layout().ok().filter(|candidate| {
+                plane.check_map_layout(which, base, candidate, levels, layers).is_ok()
+            }).map(|_| wf::Domain::RemapLayout { matching_layout_possible: true }),
+        },
+    };
+    if let Some(domain) = domain {
+        v.native_check(wf::REMAP_LAYOUT, 0, Predicate::Domain(domain), Some(base), None);
+    } else {
+        wf::residual(v, wf::REMAP_LAYOUT, "matching_native_layout_candidate_unavailable", Some(base));
+    }
+}
+
+fn observe_remap_copies(v: &mut Visits, aspects: vk::ImageAspectFlags, graphics_queue: bool, result: Result<(), &'static str>) {
+    let mask = Some(u64::from(aspects.as_raw()));
+    v.native_check(wf::REMAP_COPIES, 0, Predicate::Result(CheckResult::RemapCopies, result), mask, result.err());
+    v.native_check(wf::REMAP_COPIES, 0, Predicate::Domain(wf::Domain::CopyAspects { graphics_queue }), mask, None);
+}
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// Takes the work the change feed left and applies it (`dense_apply`, `sparse_remap`). Nothing waits: one relaxed atomic load. Called with the
@@ -100,9 +128,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         // copies that layout into the entry assigned the ID.
                         // Rebuilds assign a new ID and carry moves the whole
                         // entry. No remap input can repair this invariant.
-                        v.check(wf::REMAP_LAYOUT, 0, Outcome::Unresolved("registered_sparse_entry_missing_creation_layout"), Some(base), Some(why.name()));
+                        v.native_check(wf::REMAP_LAYOUT, 0, Predicate::Missing("registered_sparse_entry_missing_creation_layout"), Some(base), Some(why.name()));
                         let domain = wf::Domain::CopyAspects { graphics_queue: io.rec.graphics_queue() };
-                        v.check(wf::REMAP_COPIES, 0, Outcome::ImageFenceDomain(domain), Some(base), None);
+                        v.native_check(wf::REMAP_COPIES, 0, Predicate::Domain(domain), Some(base), None);
                         wf::residual(v, wf::REMAP_COPIES, "actual_regions_of_missing_native_layout", Some(base));
                     });
                     if DsPlane::of_aspect(aspect).is_some() {
@@ -134,30 +162,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let independent_stencil = (D::ENABLED && combined && primary_check.is_err()).then(&stencil_check);
             let layout_check = primary_check.and_then(|()| if combined { stencil_check() } else { Ok(()) });
             self.contents.ledger.diagnostics.what_if(|v| {
-                v.result(wf::REMAP_LAYOUT, 0, &layout_check, Some(base));
-                let domain = match DsPlane::of_aspect(aspect) {
-                    None => Some(wf::Domain::RemapColour),
-                    Some(_) if layout_check.is_ok() => Some(wf::Domain::RemapLayout { matching_layout_possible: true }),
-                    Some(which) => {
-                        let plane = e.checked_plane(which, ch.image, (0, rec.levels), (0, rec.layers));
-                        match plane {
-                            Err(_) => Some(wf::Domain::RemapLayout { matching_layout_possible: false }),
-                            Ok(plane) if (!stencil_only && !plane.is_plain()) || (combined && stencil_check().is_err()) =>
-                                Some(wf::Domain::RemapLayout { matching_layout_possible: false }),
-                            Ok(plane) => plane.remap_reference_layout().ok().filter(|candidate| {
-                                plane.check_map_layout(which, base, candidate, rec.levels, rec.layers).is_ok()
-                            }).map(|_| wf::Domain::RemapLayout { matching_layout_possible: true }),
+                let which = DsPlane::of_aspect(aspect);
+                observe_remap_layout(v, base, (rec.levels, rec.layers), layout_check, which, |which| {
+                    e.checked_plane(which, ch.image, (0, rec.levels), (0, rec.layers)).and_then(|plane| {
+                        if (!stencil_only && !plane.is_plain()) || (combined && stencil_check().is_err()) {
+                            return Err(which.layout_error());
                         }
-                    }
-                };
-                if let Some(domain) = domain {
-                    v.check(wf::REMAP_LAYOUT, 0, Outcome::ImageFenceDomain(domain), Some(base), None);
-                } else {
-                    wf::residual(v, wf::REMAP_LAYOUT, "matching_native_layout_candidate_unavailable", Some(base));
-                }
+                        Ok(plane)
+                    })
+                });
                 if layout_check.is_err() {
                     let domain = wf::Domain::CopyAspects { graphics_queue: io.rec.graphics_queue() };
-                    v.check(wf::REMAP_COPIES, 0, Outcome::ImageFenceDomain(domain), Some(base), None);
+                    v.native_check(wf::REMAP_COPIES, 0, Predicate::Domain(domain), Some(base), None);
                     wf::residual(v, wf::REMAP_COPIES, "mapped_regions_and_copy_aspects", Some(base));
                 }
             });
@@ -221,8 +237,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
             if upload.primary.is_empty() && upload.stencil.is_empty() {
-                self.contents.ledger.diagnostics.what_if(|v| v.check(wf::REMAP_COPIES, 0,
-                    Outcome::NotApplicable("no_native_remap_copies"), Some(base), None));
+                self.contents.ledger.diagnostics.what_if(|v| v.native_check(wf::REMAP_COPIES, 0,
+                    Predicate::Outside("no_native_remap_copies"), Some(base), None));
                 continue;
             }
             if layout.msaa.is_some() {
@@ -238,10 +254,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             let copies = upload.copies(aspect, io.rec.graphics_queue());
             self.contents.ledger.diagnostics.what_if(|v| {
-                let mask = Some(u64::from(upload.copy_aspects(aspect).as_raw()));
-                let domain = wf::Domain::CopyAspects { graphics_queue: io.rec.graphics_queue() };
-                v.result(wf::REMAP_COPIES, 0, &copies, mask);
-                v.check(wf::REMAP_COPIES, 0, Outcome::ImageFenceDomain(domain), mask, None);
+                observe_remap_copies(v, upload.copy_aspects(aspect), io.rec.graphics_queue(),
+                    copies.as_ref().map(|_| ()).map_err(|&why| why));
             });
             let copies = match copies {
                 Ok(copies) => copies,
@@ -382,7 +396,6 @@ pub(super) mod tests {
     use crate::gpu::native_frame::submit::family::graphics_for_slot;
 
     pub(in crate::gpu::native_frame) fn wifimg_fence_layout_proof_checks_the_held_layer_count_and_layout(witnesses: &mut wf::Witnesses) {
-        use crate::gpu::native_frame::issue::allwhy::what_if::Outcome;
         let base = 0x20_0000;
         let desc = SurfaceDesc { sw_mode: 24, format: 56, width: 256, height: 128,
             levels: 1, slices: 3, linear_pitch: None };
@@ -390,12 +403,13 @@ pub(super) mod tests {
         let proof = depth_layout::PlaneLayout::from_native(base, desc, &layout, 1);
         let rebuilt = proof.remap_reference_layout().unwrap();
         assert!(proof.check_map_layout(DsPlane::Depth, base, &rebuilt, 1, 3).is_ok());
-        witnesses.record(wf::REMAP_LAYOUT, [Outcome::ImageFenceDomain(wf::Domain::RemapLayout { matching_layout_possible: true })]);
+        let mut visits = Visits::default();
         for layers in [0, 1, 2, 3, 4, 17, u32::MAX] {
-            let accepted = proof.check_map_layout(DsPlane::Depth, base, &layout, 1, layers).is_ok();
-            assert_eq!(accepted, layers == 3);
-            witnesses.record(wf::REMAP_LAYOUT, [Outcome::Exact(accepted)]);
+            let result = proof.check_map_layout(DsPlane::Depth, base, &layout, 1, layers);
+            assert_eq!(result.is_ok(), layers == 3);
+            observe_remap_layout(&mut visits, base, (1, layers), result, Some(DsPlane::Depth), |_| Ok(proof));
         }
+        witnesses.record(wf::REMAP_LAYOUT, &visits);
         let wrong = NativeLayout::for_game(&SurfaceDesc { width: 257, ..desc }).unwrap();
         assert!(proof.check_map_layout(DsPlane::Depth, base, &wrong, 1, 3).is_err());
         assert_eq!(proof.check_map_layout(DsPlane::Depth, base + 256, &layout, 1, 3),
@@ -404,20 +418,22 @@ pub(super) mod tests {
     }
 
     pub(in crate::gpu::native_frame) fn wifimg_fence_queue_domain_covers_every_plane_combination(witnesses: &mut wf::Witnesses) {
-        use crate::gpu::native_frame::issue::allwhy::what_if::Outcome;
+        let mut visits = Visits::default();
         for graphics in [false, true] {
             // COLOR, DEPTH and STENCIL bits are 1, 2 and 4.
-            witnesses.record(wf::REMAP_COPIES, [Outcome::ImageFenceDomain(wf::Domain::CopyAspects { graphics_queue: graphics })]);
             for mask in 0..8 {
                 let expected = graphics || mask & 6 == 0;
-                let accepted = check_map_copy_queue(vk::ImageAspectFlags::from_raw(mask), graphics).is_ok();
-                assert_eq!(accepted, expected);
-                witnesses.record(wf::REMAP_COPIES, [Outcome::Exact(accepted)]);
+                let aspects = vk::ImageAspectFlags::from_raw(mask);
+                let result = check_map_copy_queue(aspects, graphics);
+                assert_eq!(result.is_ok(), expected);
+                observe_remap_copies(&mut visits, aspects, graphics, result);
                 if mask != 0 {
-                    witnesses.record(wf::DENSE_QUEUE, [wf::assumed(accepted, "depth_copy_bytes_in_range")]);
+                    super::super::dense::observe_dense_copy_queue(&mut visits, aspects, graphics, false);
                 }
             }
         }
+        witnesses.record(wf::REMAP_COPIES, &visits);
+        witnesses.record(wf::DENSE_QUEUE, &visits);
         let depth = vk::ImageAspectFlags::DEPTH;
         let stencil = vk::ImageAspectFlags::STENCIL;
         let region = Region { buffer_offset: 0, mip: 0, layer: 0, width: 8, height: 8, depth: 1 };

@@ -285,7 +285,7 @@ pub(super) fn wifimg_fence_refill_combines_versions_and_alias_proof_without_muta
         assert_eq!(visits.fence_outcomes(wf::REFILL_SYNC), if newer { vec![] }
             else { vec![wf::tainted(true, "held_image_and_arena_writer_versions"), wf::tainted(true, "held_image_bytes_owed_at_read")] });
         for rule in [wf::REFILL_NEWER, wf::REFILL_ROUTE, wf::REFILL_SYNC] {
-            witnesses.record(rule, visits.fence_outcomes(rule));
+            witnesses.record(rule, visits);
         }
         assert!(s.refill_plan(&arena, BASE, (0, 0), (1, 1), TransferCaps::default(), &|| true).unwrap().is_none());
         if !newer {
@@ -296,7 +296,7 @@ pub(super) fn wifimg_fence_refill_combines_versions_and_alias_proof_without_muta
             s.observe_guest_sync_with::<true>(&arena, r, &mut e);
             let outcomes = s.picture_what_if_visits().unwrap().fence_outcomes(wf::REFILL_SYNC);
             assert!(outcomes.contains(&wf::tainted(false, "held_image_and_arena_writer_versions")));
-            witnesses.record(wf::REFILL_SYNC, outcomes);
+            witnesses.record(wf::REFILL_SYNC, s.picture_what_if_visits().unwrap());
         }
         s.active.surfaces.clear();
     }
@@ -312,7 +312,7 @@ pub(super) fn wifimg_fence_refill_combines_versions_and_alias_proof_without_muta
         assert_eq!(s.picture_what_if_visits().unwrap().fence_outcomes(wf::ALIAS_PENDING), [wf::assumed(!texture, "alias_cells_invalidated"); 2]);
         s.apply_marks(BASE, Marks::Whole);
         assert_eq!(s.active.surfaces[&BASE].pending.len(), usize::from(!texture));
-        witnesses.record(wf::ALIAS_PENDING, s.picture_what_if_visits().unwrap().fence_outcomes(wf::ALIAS_PENDING));
+        witnesses.record(wf::ALIAS_PENDING, s.picture_what_if_visits().unwrap());
         s.active.surfaces.clear();
     }
 }

@@ -1,7 +1,7 @@
 //! Guest HTILE only proves the representation of ingested texels. Vulkan
 //! sparse metadata has its own lifetime and is never populated with these words.
 
-use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence as wf;
+use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::issue::barrier::{ClearEvidence, Held, Subresources};
 use crate::gpu::native_frame::issue::seam::RetireGate;
@@ -675,8 +675,8 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                             return Ok(());
                         }
                     } else {
-                        self.contents.ledger.diagnostics.what_if(|v| v.check(wf::HTILE_FILL, 0,
-                            Outcome::NotApplicable("plain_plane_has_no_htile"), Some(u64::from(layer)), None));
+                        self.contents.ledger.diagnostics.what_if(|v| v.native_check(wf::HTILE_FILL, 0,
+                            Predicate::Outside("plain_plane_has_no_htile"), Some(u64::from(layer)), None));
                     }
                     let before = upload.refused.len();
                     let staged_before = if D::WHAT_IF { (upload.transfers.len(), upload.clears.len()) } else { (0, 0) };
@@ -1198,13 +1198,13 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         clear?;
         if upload.refused.is_empty() {
             self.contents.ledger.diagnostics.what_if(|v| {
-                v.check(wf::REFUSED_REGIONS, 0, wf::tainted(true, "recorded_incoming_regions_and_refusals"), Some(base), None);
+                v.native_check(wf::REFUSED_REGIONS, 0, Predicate::RefusedRegion(None), Some(base), None);
             });
         }
         for (r, why) in upload.refused {
             self.contents.ledger.diagnostics.what_if(|v| {
                 let cell = (u64::from(r.layer) << 32) | u64::from(plane_aspect(r.plane).as_raw());
-                v.check(wf::REFUSED_REGIONS, 0, wf::tainted(false, "recorded_incoming_regions_and_refusals"), Some(cell), Some(why));
+                v.native_check(wf::REFUSED_REGIONS, 0, Predicate::RefusedRegion(Some(why)), Some(cell), Some(why));
             });
             io.holes.hole(Hole { name: why.into(), addr: base, at: None, detail: None, span: None,
                 area: Some(Area { surface: base, x: r.rect.offset.x as u32, y: r.rect.offset.y as u32, w: r.rect.extent.width, h: r.rect.extent.height }) });
@@ -1393,7 +1393,7 @@ pub(super) mod tests {
         assert!(rec.0.is_empty());
         let outcomes = store.picture_what_if_visits().unwrap().fence_outcomes(wf::REFUSED_REGIONS);
         assert_eq!(outcomes, [true, false].map(|pass| wf::tainted(pass, "recorded_incoming_regions_and_refusals")));
-        witnesses.record(wf::REFUSED_REGIONS, outcomes);
+        witnesses.record(wf::REFUSED_REGIONS, store.picture_what_if_visits().unwrap());
 
         use crate::gpu::native_frame::images::tests::{depthslice7::target_regs, refill::entry};
         use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits;
@@ -1425,7 +1425,7 @@ pub(super) mod tests {
             assert_eq!(!upload.refused.is_empty(), damaged);
             let mut visits = Visits::default();
             observe_single_sample_ingest(&mut visits, r, (0, 0), &upload, 0, result);
-            witnesses.record(wf::SINGLE_SAMPLE_INGEST, visits.fence_outcomes(wf::SINGLE_SAMPLE_INGEST));
+            witnesses.record(wf::SINGLE_SAMPLE_INGEST, &visits);
         }
         let clear = metaclear::htile_word(0.0, tiled_stencil);
         let mut fills = metaclear::Pending::default();
@@ -1438,7 +1438,7 @@ pub(super) mod tests {
         fills.add(htile.base, htile.base + htile.len, clear);
         observe(&fills);
         assert!(visits.fence_outcomes(wf::SINGLE_SAMPLE_INGEST).contains(&Outcome::Unresolved("db_bind_clear_register_payload_missing_at_frame_start")));
-        witnesses.record(wf::HTILE_FILL, visits.fence_outcomes(wf::HTILE_FILL));
+        witnesses.record(wf::HTILE_FILL, &visits);
     }
 
     #[test]
@@ -1629,18 +1629,18 @@ fn observe_pending_htile(
     plane: DsPlane, tiled_stencil: bool, found: metaclear::Found, base: u64,
 ) {
     use metaclear::Found;
-    v.check(wf::HTILE_FILL, 0, wf::tainted(found != Found::None, "metadata_fill_at_current_writer_epoch"), Some(base), None);
+    v.native_check(wf::HTILE_FILL, 0, Predicate::HtileFill { present: found != Found::None, proof: "metadata_fill_at_current_writer_epoch" }, Some(base), None);
     let specimen = "pending_htile_fill_matches_observed_word_and_coverage";
     match found {
         Found::None => {}
         Found::Partial(fill) => {
-            v.check(wf::SINGLE_SAMPLE_INGEST, 0, wf::tainted(false, specimen), Some(u64::from(fill.word)), Some(metaclear::name::EXTENT_UNPROVEN));
+            v.native_check(wf::SINGLE_SAMPLE_INGEST, 0, Predicate::Ingest { refusal: Some(metaclear::name::EXTENT_UNPROVEN), specimen }, Some(u64::from(fill.word)), Some(metaclear::name::EXTENT_UNPROVEN));
         }
         Found::Whole(fill) => {
             let value = Some(u64::from(fill.word));
             match classify_tile(fill.word, plane, tiled_stencil, None) {
                 TileSource::Expanded => {
-                    v.check(wf::SINGLE_SAMPLE_INGEST, 1, wf::tainted(true, specimen), value, None);
+                    v.native_check(wf::SINGLE_SAMPLE_INGEST, 1, Predicate::Ingest { refusal: None, specimen }, value, None);
                     wf::residual(v, wf::SINGLE_SAMPLE_INGEST, "pending_htile_expanded_texel_bytes", Some(base));
                 }
                 TileSource::Unproven(CLEAR_VALUE_UNPROVEN) => {
@@ -1649,7 +1649,7 @@ fn observe_pending_htile(
                     // encoding cannot recover DB_DEPTH_CLEAR/DB_STENCIL_CLEAR.
                     wf::residual(v, wf::SINGLE_SAMPLE_INGEST, "db_bind_clear_register_payload_missing_at_frame_start", value);
                 }
-                TileSource::Unproven(why) => v.check(wf::SINGLE_SAMPLE_INGEST, 1, wf::tainted(false, specimen), value, Some(why)),
+                TileSource::Unproven(why) => v.native_check(wf::SINGLE_SAMPLE_INGEST, 1, Predicate::Ingest { refusal: Some(why), specimen }, value, Some(why)),
                 TileSource::Clear(_) => unreachable!("classifying without a clear payload"),
             }
         }
@@ -1663,10 +1663,10 @@ fn observe_single_sample_ingest(
     let cell = Some((u64::from(r.layer) << 32) | u64::from(plane_aspect(r.plane).as_raw()));
     let specimen = "observed_htile_and_guest_bytes_at_ingest";
     if staged_before != (upload.transfers.len(), upload.clears.len()) {
-        v.check(wf::SINGLE_SAMPLE_INGEST, 0, wf::tainted(true, specimen), cell, None);
+        v.native_check(wf::SINGLE_SAMPLE_INGEST, 0, Predicate::Ingest { refusal: None, specimen }, cell, None);
     }
     for why in result.err().into_iter().chain(upload.refused[refused_before..].iter().map(|(_, why)| *why)) {
-        v.check(wf::SINGLE_SAMPLE_INGEST, 0, wf::tainted(false, specimen), cell, Some(why));
+        v.native_check(wf::SINGLE_SAMPLE_INGEST, 0, Predicate::Ingest { refusal: Some(why), specimen }, cell, Some(why));
     }
 }
 

@@ -26,7 +26,7 @@
 //! through a surface whose layout gives no bytes has no span to put; it reached bytes of unknown place, so every other surface is
 //! unproven whole (`unplaced_write`, mem-0014): one pass over the surfaces per distinct such write, and nothing otherwise.
 
-use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence as wf;
+use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
 use crate::gpu::native_frame::images::*;
 
 #[derive(Default)]
@@ -447,9 +447,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Marks::Whole => {
                 self.contents.ledger.diagnostics.what_if(|v| {
                     if let Some(e) = self.active.surfaces.get(&base) {
-                        v.check(wf::ALIAS_PENDING, 0, wf::assumed(alias_needs_pending(e), "alias_cells_invalidated"), Some(base), None);
+                        v.native_check(wf::ALIAS_PENDING, 0, Predicate::AliasPending { texture: !alias_needs_pending(e) }, Some(base), None);
                     } else {
-                        v.check(wf::ALIAS_PENDING, 0, Outcome::NotApplicable("alias_incarnation_retired"), Some(base), None);
+                        v.native_check(wf::ALIAS_PENDING, 0, Predicate::Outside("alias_incarnation_retired"), Some(base), None);
                     }
                 });
                 self.unprove_shared(base);
@@ -459,8 +459,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     self.contents.ledger.diagnostics.what_if(|v| {
                         v.check(w::ALIAS_MARK, 2, Outcome::NotApplicable("no_alias_cells_after_residency_filter"), Some(base), None);
                         if let Some(e) = self.active.surfaces.get(&base) {
-                            v.check(wf::ALIAS_PENDING, 0,
-                                wf::assumed(alias_needs_pending(e), "alias_cells_invalidated"),
+                            v.native_check(wf::ALIAS_PENDING, 0,
+                                Predicate::AliasPending { texture: !alias_needs_pending(e) },
                                 Some(base), None);
                         }
                     });
@@ -470,7 +470,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     e.alias_holes.cells.extend(cells);
                     let needs_pending = alias_needs_pending(e);
                     self.contents.ledger.diagnostics.what_if(|v| {
-                        v.check(wf::ALIAS_PENDING, 0, wf::assumed(needs_pending, "alias_cells_invalidated"), Some(base), None);
+                        v.native_check(wf::ALIAS_PENDING, 0, Predicate::AliasPending { texture: !needs_pending }, Some(base), None);
                     });
                     if needs_pending {
                         e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());

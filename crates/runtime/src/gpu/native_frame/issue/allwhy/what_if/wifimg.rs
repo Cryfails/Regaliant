@@ -145,6 +145,7 @@ pub(crate) struct Visit {
     outcome: Outcome,
     value: Option<u64>,
     reason: Option<&'static str>,
+    native: Option<fence::NativePredicate>,
 }
 
 #[derive(Default)]
@@ -152,6 +153,7 @@ pub(crate) struct Visits {
     owner: Option<At>,
     items: Vec<Visit>,
     pub(in crate::gpu::native_frame) sparse_host_offer: crate::gpu::native_frame::images::sparse::make::ProbeMemo,
+    pub(in crate::gpu::native_frame) replay_planes: crate::gpu::native_frame::images::sparse::feed::ReplayPlanes,
     pub(in crate::gpu::native_frame) stencil_modes: BTreeMap<(u32, u32, u32, u32), u64>,
 }
 
@@ -161,8 +163,21 @@ impl Visits {
     pub(crate) fn check(&mut self, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
         self.items.push(Visit {
             origin: self.owner.map_or(Origin::Frame, Origin::Command),
-            rule, part, outcome, value, reason,
+            rule, part, outcome, value, reason, native: None,
         });
+    }
+
+    pub(crate) fn native_check(&mut self, rule: Rule, part: u8, predicate: fence::Predicate,
+        value: Option<u64>, reason: Option<&'static str>,
+    ) {
+        let origin = self.owner.map_or(Origin::Frame, Origin::Command);
+        self.items.push(predicate.visit(origin, rule, part, value, reason));
+    }
+
+    pub(crate) fn native_ring(&mut self, queue: u32, seq: u32, rule: Rule, predicate: fence::Predicate,
+        value: u64, reason: Option<&'static str>,
+    ) {
+        self.items.push(predicate.visit(Origin::Ring { queue, seq }, rule, 0, Some(value), reason));
     }
 
     pub(crate) fn result<T>(&mut self, rule: Rule, part: u8, result: &Result<T, &'static str>, value: Option<u64>) {
@@ -170,7 +185,7 @@ impl Visits {
     }
 
     pub(crate) fn ring(&mut self, queue: u32, seq: u32, rule: Rule, outcome: Outcome, value: u64, reason: Option<&'static str>) {
-        self.items.push(Visit { origin: Origin::Ring { queue, seq }, rule, part: 0, outcome, value: Some(value), reason });
+        self.items.push(Visit { origin: Origin::Ring { queue, seq }, rule, part: 0, outcome, value: Some(value), reason, native: None });
     }
 
     pub(crate) fn drain_to(&mut self, scope: &mut Scope) {
@@ -184,11 +199,24 @@ impl Scope {
         self.named(at, super::Rule::Image(rule), part, outcome, value, reason);
     }
 
+    pub(crate) fn native_image_picture(&mut self, at: At, rule: Rule, part: u8, predicate: fence::Predicate,
+        value: Option<u64>, reason: Option<&'static str>,
+    ) {
+        self.image_visits.push(predicate.visit(Origin::Command(at), rule, part, value, reason));
+    }
+
     pub(crate) fn image_ring(&mut self, command: Option<(u32, u32)>, rule: Rule, part: u8,
         outcome: Outcome, value: Option<u64>, reason: Option<&'static str>,
     ) {
         let origin = command.map_or(Origin::Frame, |(queue, seq)| Origin::Ring { queue, seq });
-        self.image_visits.push(Visit { origin, rule, part, outcome, value, reason });
+        self.image_visits.push(Visit { origin, rule, part, outcome, value, reason, native: None });
+    }
+
+    pub(crate) fn native_image_ring(&mut self, command: Option<(u32, u32)>, rule: Rule, part: u8,
+        predicate: fence::Predicate, value: Option<u64>, reason: Option<&'static str>,
+    ) {
+        let origin = command.map_or(Origin::Frame, |(queue, seq)| Origin::Ring { queue, seq });
+        self.image_visits.push(predicate.visit(origin, rule, part, value, reason));
     }
 
     pub(super) fn finish_image_visits(&mut self, frame: &super::Frame) {
@@ -204,7 +232,10 @@ impl Scope {
                 Origin::Ring { queue, seq } => by_origin.get(&(queue, u64::from(seq))).copied(),
             };
             if let Some(at) = at {
-                self.named(at, super::Rule::Image(visit.rule), visit.part, visit.outcome, visit.value, visit.reason);
+                self.checks.entry(at).or_default().push(super::Check {
+                    rule: super::Rule::Image(visit.rule), part: visit.part, outcome: visit.outcome,
+                    value: visit.value, reason: visit.reason, guard: None, native: visit.native, blockers: Vec::new(),
+                });
             } else {
                 unowned.push(visit);
             }
@@ -238,7 +269,8 @@ impl Scope {
             };
             let reason = visit.reason.unwrap_or(visit.rule.reason);
             let template = super::template_for(visit.outcome, reason);
-            let _ = writeln!(text, "frame_check={} scope={scope} origin={:?} part={} occurrence={ordinal} operand={:?} {template} source={:?}",
+            let marker = if visit.native.is_some() { " native_predicate=1" } else { "" };
+            let _ = writeln!(text, "frame_check={} scope={scope} origin={:?} part={} occurrence={ordinal} operand={:?} {template} source={:?}{marker}",
                 visit.rule.id, visit.origin, visit.part, visit.value, visit.rule.source);
             if matches!(visit.outcome, Outcome::Unresolved(_)) { unresolved += 1; } else { exact += 1; }
         }

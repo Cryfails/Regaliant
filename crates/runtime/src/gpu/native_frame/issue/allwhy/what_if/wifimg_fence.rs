@@ -21,7 +21,7 @@ rules! {
     STENCIL_GEOMETRY: "image.sparse.stencil_geometry", "Vulkan VkSparseImageMemoryRequirements.formatProperties and native StencilPlane";
     CARRY_UNITS: "image.sparse.carry_units", "sparse::make::carry_units and State::carry";
     DEPTH_FEED: "image.sparse.register_depth_feed", "sparse::feed::register_depth and DepthLayout";
-    REPLAY_BACKING: "image.sparse.replay_backing", "saved mapchg generation and interval, sparse::feed::replay_changes";
+    REPLAY_BACKING: "image.sparse.replay_backing", "savefmt::MapsMeta.gen0, mem::MapRec, and native sparse guest plane layouts";
     REMAP_LAYOUT: "image.sparse.remap_layout", "NativeLayout and PlaneLayout::check_map_layout";
     REMAP_COPIES: "image.sparse.remap_copies", "Vulkan VUID-vkCmdCopyBufferToImage-commandBuffer-07739 and VUID-VkBufferImageCopy-aspectMask-09103";
     DENSE_DEPTH: "image.sparse.dense_depth_route", "sparse::depth_remap::depth_meets, depth and stencil layout";
@@ -112,8 +112,172 @@ impl Domain {
     }
 }
 
+/// Only the shared predicate can construct the certificate stored on a visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::issue::allwhy::what_if) struct NativePredicate(Rule);
+
+/// Operations whose real native result must be reported as an exact observation.
+#[derive(Clone, Copy)]
+pub(crate) enum CheckResult {
+    StencilRequirements,
+    RemapLayout,
+    RemapCopies,
+    PictureBegin,
+    PictureRecord,
+    PictureWait,
+}
+
+/// Producer facts. No variant accepts a precomputed WhatIf outcome.
+#[derive(Clone, Copy)]
+pub(crate) enum Predicate {
+    Missing(&'static str),
+    Outside(&'static str),
+    Domain(Domain),
+    StencilModes(u64),
+    StencilLayout(Option<u64>, bool),
+    Result(CheckResult, Result<(), &'static str>),
+    TableNote { index: u32, count: Option<u32> },
+    TableIndex { index: u32, count: u32 },
+    TableMask(u64),
+    FoldInsertion(bool),
+    ResolverPrefix { writer: bool, unknown: u64 },
+    ResolverSlot { unproven: bool },
+    ResolverTaint { failed: bool },
+    Pictures { jobs: usize, limit: usize },
+    PictureLayout { result: Result<(), &'static str>, after_wait: bool },
+    PictureRecordLayout(Result<(), &'static str>),
+    PictureDispatched(bool),
+    PictureEntry { code: u32, tainted: bool },
+    PictureCapacity { overflow: bool },
+    ArenaCoverage { newer: bool },
+    ArenaRoute { device: bool },
+    SyncRefusal { refusal: Option<&'static str>, proof: &'static str },
+    SyncOwed { owed: bool, proof: &'static str },
+    AliasPending { texture: bool },
+    SparseHost(Result<(), &'static str>),
+    CarryOverlap(usize),
+    DepthRegistration(Result<(), &'static str>),
+    DepthIntersection(bool),
+    DenseCopyQueue { result: Result<(), &'static str>, range_proven: bool },
+    DenseMsaa(Option<&'static str>),
+    HtileFill { present: bool, proof: &'static str },
+    Ingest { refusal: Option<&'static str>, specimen: &'static str },
+    RefusedRegion(Option<&'static str>),
+    ReplayBacking { refusal: Option<&'static str> },
+}
+
+impl Predicate {
+    fn rule(self) -> Option<Rule> {
+        Some(match self {
+            Self::Missing(_) | Self::Outside(_) => return None,
+            Self::Domain(domain) => match domain {
+                Domain::CopyAspects { .. } => REMAP_COPIES,
+                Domain::TableCount { .. } | Domain::TableIndex { .. } | Domain::TableMask => TABLE_FORM,
+                Domain::FoldIdentity { .. } => FOLD_DUPLICATE,
+                Domain::StencilRequirement { .. } => STENCIL_GEOMETRY,
+                Domain::RemapLayout { .. } | Domain::RemapColour => REMAP_LAYOUT,
+            },
+            Self::Result(check, _) => match check {
+                CheckResult::StencilRequirements => STENCIL_GEOMETRY,
+                CheckResult::RemapLayout => REMAP_LAYOUT,
+                CheckResult::RemapCopies => REMAP_COPIES,
+                CheckResult::PictureBegin => PICTURE_BEGIN,
+                CheckResult::PictureRecord => PICTURE_RECORD,
+                CheckResult::PictureWait => PICTURE_WAIT,
+            },
+            Self::StencilModes(_) | Self::StencilLayout(..) => STENCIL_SPAN,
+            Self::TableNote { .. } => TABLE_NOTE,
+            Self::TableIndex { .. } | Self::TableMask(_) => TABLE_FORM,
+            Self::FoldInsertion(_) => FOLD_DUPLICATE,
+            Self::ResolverPrefix { .. } => WRITER_PREFIX,
+            Self::ResolverSlot { .. } => OBSERVED_SLOT,
+            Self::ResolverTaint { .. } => GLOBAL_TAINT,
+            Self::Pictures { .. } => PICTURE_JOBS,
+            Self::PictureLayout { after_wait: false, .. } => PICTURE_BEGIN,
+            Self::PictureLayout { after_wait: true, .. } => PICTURE_WAIT,
+            Self::PictureRecordLayout(_) | Self::PictureDispatched(_) => PICTURE_RECORD,
+            Self::PictureEntry { .. } | Self::PictureCapacity { .. } => PICTURE_ENTRIES,
+            Self::ArenaCoverage { .. } => REFILL_NEWER,
+            Self::ArenaRoute { .. } => REFILL_ROUTE,
+            Self::SyncRefusal { .. } | Self::SyncOwed { .. } => REFILL_SYNC,
+            Self::AliasPending { .. } => ALIAS_PENDING,
+            Self::SparseHost(_) => SPARSE_HOST,
+            Self::CarryOverlap(_) => CARRY_UNITS,
+            Self::DepthRegistration(_) => DEPTH_FEED,
+            Self::DepthIntersection(_) => DENSE_DEPTH,
+            Self::DenseCopyQueue { .. } => DENSE_QUEUE,
+            Self::DenseMsaa(_) => DENSE_MSAA,
+            Self::HtileFill { .. } => HTILE_FILL,
+            Self::Ingest { .. } => SINGLE_SAMPLE_INGEST,
+            Self::RefusedRegion(_) => REFUSED_REGIONS,
+            Self::ReplayBacking { .. } => REPLAY_BACKING,
+        })
+    }
+
+    pub(super) fn visit(self, origin: super::Origin, rule: Rule, part: u8,
+        value: Option<u64>, reason: Option<&'static str>,
+    ) -> super::Visit {
+        use crate::gpu::native_frame::ring::{USE_KEYMISS_WORDS, table_index_fits};
+        use rdna::translate::ring::{USE_BUFFER, USE_IMAGE, USE_LOAD};
+        // Residuals and inapplicable branches cannot satisfy pass/fail coverage.
+        // All other predicate results must belong to their declared rule.
+        let native = self.rule().is_none_or(|expected| expected == rule).then_some(NativePredicate(rule));
+        let mut reason = reason;
+        let outcome = match self {
+            Self::Missing(input) => Outcome::Unresolved(input),
+            Self::Outside(cause) => Outcome::NotApplicable(cause),
+            Self::Domain(domain) => Outcome::ImageFenceDomain(domain),
+            Self::StencilModes(pass_bits) => Outcome::Finite { encodings: 32, pass_bits },
+            Self::StencilLayout(Some(_), _) => Outcome::Exact(true),
+            Self::StencilLayout(None, true) => Outcome::Exact(false),
+            Self::StencilLayout(None, false) => Outcome::Unresolved("stencil_plane_guest_base"),
+            Self::Result(_, result) => Outcome::Exact(result.is_ok()),
+            Self::TableNote { index, count } => match count {
+                Some(count) => assumed(table_index_fits(index, count), "matching_command_table_note"),
+                None => Outcome::Unresolved("matching_command_table_note_and_count"),
+            },
+            Self::TableIndex { index, count } => Outcome::Exact(table_index_fits(index, count)),
+            Self::TableMask(mask) => Outcome::Exact(mask != 0),
+            Self::FoldInsertion(first) => Outcome::Exact(first),
+            Self::ResolverPrefix { writer, unknown } => tainted(!writer && unknown == 0, "fenced_buffer_use_and_command_time_writer_prefix"),
+            Self::ResolverSlot { unproven } => tainted(!unproven, "use_image_equals_fenced_binding_and_slot"),
+            Self::ResolverTaint { failed } => tainted(!failed, "fenced_uses_and_command_time_marks"),
+            Self::Pictures { jobs, limit } => assumed(jobs != 0 && (1..=crate::gpu::native_frame::resolve::MAX_JOBS).contains(&limit),
+                "resolver_selected_picture_route"),
+            Self::PictureLayout { result, after_wait } => assumed(result.is_ok(),
+                if after_wait { "intermediate_picture_fence_completed" } else { "prior_picture_batch_has_fenced" }),
+            Self::PictureRecordLayout(result) => assumed(result.is_ok(), "picture_batch_available_for_encoding"),
+            Self::PictureDispatched(dispatched) => Outcome::Exact(dispatched),
+            Self::PictureEntry { code, tainted: observed } => {
+                let known = matches!(code, USE_BUFFER | USE_IMAGE | USE_LOAD | USE_KEYMISS_WORDS)
+                    || code == rdna::kernels::USE_POINTER_CANONICAL;
+                if !known { reason = Some("picture_resolver_use_code_unknown"); }
+                if observed { tainted(known, "picture_entry_equals_fenced_resolver_output") } else { Outcome::Exact(known) }
+            }
+            Self::PictureCapacity { overflow } => tainted(!overflow, "fenced_picture_ring_with_unrecorded_entries"),
+            Self::ArenaCoverage { newer } => tainted(newer, "arena_write_coverage_at_image_layer_stamp"),
+            Self::ArenaRoute { device } => tainted(device, "arena_source_equals_command_time_writer"),
+            Self::SyncRefusal { refusal, proof } => tainted(refusal.is_none(), proof),
+            Self::SyncOwed { owed, proof } => tainted(owed, proof),
+            Self::AliasPending { texture } => assumed(!texture, "alias_cells_invalidated"),
+            Self::SparseHost(route) => assumed(route.is_ok(), "sparse_binder_attached"),
+            Self::CarryOverlap(matches) => assumed(matches != 0, "prior_sparse_image_identity"),
+            Self::DepthRegistration(result) => assumed(result.is_ok(), "scoped_sparse_feed_attached"),
+            Self::DepthIntersection(meets) => assumed(meets, "tracked_depth_plane_identity"),
+            Self::DenseCopyQueue { result, range_proven: true } => Outcome::Exact(result.is_ok()),
+            Self::DenseCopyQueue { result, range_proven: false } => assumed(result.is_ok(), "depth_copy_bytes_in_range"),
+            Self::DenseMsaa(refusal) => assumed(refusal.is_none(), "msaa_fragment_layout_available"),
+            Self::HtileFill { present, proof } => tainted(present, proof),
+            Self::Ingest { refusal, specimen } => tainted(refusal.is_none(), specimen),
+            Self::RefusedRegion(refusal) => tainted(refusal.is_none(), "recorded_incoming_regions_and_refusals"),
+            Self::ReplayBacking { refusal } => tainted(refusal.is_none(), "saved_mapping_at_generation_against_replay_plane"),
+        };
+        super::Visit { origin, rule, part, outcome, value, reason, native }
+    }
+}
+
 pub(crate) fn residual(visits: &mut Visits, rule: Rule, input: &'static str, value: Option<u64>) {
-    visits.check(rule, 0, Outcome::Unresolved(input), value, None);
+    visits.native_check(rule, 0, Predicate::Missing(input), value, None);
 }
 
 pub(crate) fn tainted(pass: bool, specimen: &'static str) -> Outcome {
@@ -129,12 +293,21 @@ impl Visits {
     pub(crate) fn fence_outcomes(&self, rule: Rule) -> Vec<Outcome> {
         self.items.iter().filter(|visit| visit.rule == rule).map(|visit| visit.outcome).collect()
     }
+
+    pub(crate) fn fence_records(&self, rule: Rule) -> Vec<(u8, Option<u64>, Outcome)> {
+        self.items.iter().filter(|visit| visit.rule == rule).map(|visit| (visit.part, visit.value, visit.outcome)).collect()
+    }
 }
 
 #[cfg(test)]
 impl super::Scope {
     pub(crate) fn fence_outcomes(&self, rule: Rule) -> Vec<Outcome> {
         self.image_visits.iter().filter(|visit| visit.rule == rule).map(|visit| visit.outcome).collect()
+    }
+
+    pub(crate) fn fence_records(&self, rule: Rule) -> Vec<(u8, Option<u64>, Outcome, Option<&'static str>)> {
+        self.image_visits.iter().filter(|visit| visit.rule == rule)
+            .map(|visit| (visit.part, visit.value, visit.outcome, visit.reason)).collect()
     }
 
     pub(crate) fn fence_part_outcomes(&self, rule: Rule, part: u8) -> Vec<Outcome> {
@@ -155,10 +328,19 @@ struct Witness {
 
 #[cfg(test)]
 impl Witnesses {
-    pub(in crate::gpu::native_frame) fn record(&mut self, rule: Rule, outcomes: impl IntoIterator<Item = Outcome>) {
+    pub(in crate::gpu::native_frame) fn record(&mut self, rule: Rule, visits: &Visits) {
+        self.record_visits(rule, &visits.items);
+    }
+
+    pub(in crate::gpu::native_frame) fn record_scope(&mut self, rule: Rule, scope: &super::Scope) {
+        self.record_visits(rule, &scope.image_visits);
+    }
+
+    fn record_visits(&mut self, rule: Rule, visits: &[super::Visit]) {
         let record = self.0.entry(rule.id).or_default();
-        for outcome in outcomes {
-            let (mode, pass) = match outcome {
+        for visit in visits.iter().filter(|visit| visit.rule == rule) {
+            assert!(visit.native.is_some_and(|mark| mark.0 == visit.rule), "{}: scripted, unmarked or misattributed witness {visit:?}", rule.id);
+            let (mode, pass) = match visit.outcome {
                 Outcome::Exact(pass) => ('E', pass),
                 Outcome::Assumed { pass, .. } => ('P', pass),
                 Outcome::ImageTainted { pass, .. } => ('T', pass),
@@ -172,6 +354,24 @@ impl Witnesses {
             record.cases.insert((mode, pass));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "scripted, unmarked or misattributed witness")]
+fn witness_rejects_scripted_outcomes() {
+    let mut visits = Visits::default();
+    visits.check(PICTURE_WAIT, 0, Outcome::Exact(true), None, None);
+    Witnesses::default().record(PICTURE_WAIT, &visits);
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "scripted, unmarked or misattributed witness")]
+fn witness_rejects_outcomes_from_another_rule() {
+    let mut visits = Visits::default();
+    visits.native_check(REMAP_LAYOUT, 0, Predicate::TableMask(1), None, None);
+    Witnesses::default().record(REMAP_LAYOUT, &visits);
 }
 
 #[cfg(test)]
@@ -203,5 +403,5 @@ fn wifimg_fence_witness_audit() {
         if !witness.is_some_and(|w| w.cases.contains(&(fixture_mode, false))) { missing.push(format!("{id}: missing fail witness")); }
     }
     for id in owned.difference(&found) { missing.push(format!("{id}: missing catalogue row")); }
-    assert!(missing.is_empty(), "wifimg3b witness audit:\n{}", missing.join("\n"));
+    assert!(missing.is_empty(), "wifimg native predicate witness audit:\n{}", missing.join("\n"));
 }

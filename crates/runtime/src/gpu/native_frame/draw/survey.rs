@@ -1132,7 +1132,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         for &(base, len) in &io.reads {
             let r = GuestRange { base, len };
             if let Some(visit) = &mut shadow {
-                if let Some(book) = cx.unrun.book() { visit.writer(RANGE_WRITER, part + 3, r, book, refusal::UNRUN_WRITER_READ, cx.io.rec.write_epoch()); }
+                if let Some(book) = cx.unrun.book() { visit.writer(RANGE_WRITER, part + 3, r, cx.io.arena, book, refusal::UNRUN_WRITER_READ, cx.io.rec.write_epoch()); }
             }
             if cx.unrun.covers(r) {
                 observe_writers(cx, r, refusal::UNRUN_WRITER_READ, evidence);
@@ -1234,7 +1234,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                         observe_result(located, evidence);
                         if io.is_read(res) {
                             if let Some(visit) = &mut shadow && let Some(book) = cx.unrun.book() {
-                                visit.writer(RANGE_WRITER, part + 3, r, book, refusal::UNRUN_WRITER_READ, cx.io.rec.write_epoch());
+                                visit.writer(RANGE_WRITER, part + 3, r, cx.io.arena, book, refusal::UNRUN_WRITER_READ, cx.io.rec.write_epoch());
                             }
                             if cx.unrun.covers(r) {
                                 observe_writers(cx, r, refusal::UNRUN_WRITER_READ, evidence);
@@ -1719,7 +1719,7 @@ fn what_if_range(c: &CommandCtx<'_>, cx: &Ctx<'_>, part: u8, range: GuestRange, 
     visit.named(RANGE_VERSION, part, Outcome::Exact(version.is_none()), Some(range.base), version.map_or("-", save_kind_name));
     let book = cx.unrun.book();
     if let Some(book) = book {
-        visit.writer(RANGE_WRITER, part, range, book, writer, cx.io.rec.write_epoch());
+        visit.writer(RANGE_WRITER, part, range, cx.io.arena, book, writer, cx.io.rec.write_epoch());
     } else {
         visit.check(RANGE_WRITER, part, Outcome::NotApplicable("no_replay_writer_book"), None);
     }

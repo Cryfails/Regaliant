@@ -198,7 +198,7 @@ fn packet_and_draw(record: &mut dyn FnMut(&Scope)) {
     }
     for mode in 0..8 {
         let scope = target_scope(|visit| {
-            assert_eq!(targets::resolve_route::<true>(mode, Some(visit)), mode == 3);
+            assert_eq!(resolve_route::<true>(mode, Some(visit)), mode == 3);
         });
         expect(&scope, AT, "draw.color_route", 0, mode == 3);
         record(&scope);
@@ -546,15 +546,20 @@ fn resolve_forms(record: &mut dyn FnMut(&Scope)) {
     }
 
     // A resolve view spans one layer if its two 13-bit endpoints are equal.
-    // The complete partition is equal, increasing and decreasing endpoints;
-    // include equal endpoints at both ends of the full field.
+    // The equality partition includes increasing and decreasing endpoints.
+    // CB_COLORn_VIEW.SLICE_MAX above 2047 hits the earlier slot_fields refusal
+    // even when the endpoints are equal.
     for slot in [0, 1] {
-        for (first, last) in [(0, 0), (97, 97), (0x1fff, 0x1fff), (96, 97), (97, 96)] {
+        for (first, last) in [(0, 0), (97, 97), (0x7ff, 0x7ff), (0x1fff, 0x1fff), (96, 97), (97, 96)] {
             let mut input = regs.clone();
             set(&mut input, 0x28c6c + 0x3c * slot, (last << 13) | first);
             let scope = targets(&input);
             expect(&scope, AT, "draw.resolve.pair_form", 5 + slot as u8, first == last);
-            assert_eq!(targets::decode_resolve(&input).is_ok(), first == last);
+            if last > 0x7ff {
+                assert_eq!(targets::decode_resolve(&input).err(), Some(targets::refusal::TARGET_VIEW_SLICE_MAX_WIDE));
+            } else {
+                assert_eq!(targets::decode_resolve(&input).is_ok(), first == last);
+            }
             record(&scope);
         }
     }
@@ -609,12 +614,11 @@ fn resolve_recording(record: &mut dyn FnMut(&Scope)) {
         set(&mut no_backing, 0x28c60 + 0x3c * slot, 0);
         let scope = target_scope(|visit| {
             let mut cx = rig.context();
-            if slot == 0 {
-                assert!(bind_draw_color::<true>(&mut cx, &no_backing, 0, Some((area, 1)), None,
-                    survey::RESOLVE_VIEW, Some(visit)).is_err());
-            } else {
-                assert!(bind_resolve_destination::<true>(&mut cx, &no_backing, Some(visit)).is_err());
-            }
+            let source = bind_draw_color::<true>(&mut cx, &no_backing, 0, Some((area, 1)), Some(visit));
+            let dest = bind_resolve_destination::<true>(&mut cx, &no_backing, Some(visit));
+            assert_eq!(source.is_err(), slot == 0);
+            assert_eq!(dest.is_err(), slot == 1);
+            assert!(admit_resolve_views::<true>(source, dest, Some(visit)).is_err());
         });
         expect(&scope, AT, "draw.resolve.target_view", slot as u8, false);
         record(&scope);
@@ -698,12 +702,21 @@ fn colour_pass_and_bindings(record: &mut dyn FnMut(&Scope)) {
         let mut bound = None;
         for (input, pass) in [(&regs, true), (&missing_base, false)] {
             let scope = target_scope(|visit| {
-                let result = bind_draw_color::<true>(&mut rig.context(), input, slot, None, Some(COLOR_BASE),
-                    survey::TARGET_NATIVE_BIND, Some(visit));
+                let attempt = bind_draw_color::<true>(&mut rig.context(), input, slot, None, Some(visit));
+                let mut strict = Vec::new();
+                let strict_result = admit_color_attachment::<false>(attempt, slot as u8, Some(COLOR_BASE),
+                    &mut strict, &mut None, Some(visit));
+                let mut attached = Vec::new();
+                let mut clear = None;
+                let result = admit_color_attachment::<true>(attempt, slot as u8, Some(COLOR_BASE), &mut attached, &mut clear, Some(visit));
+                assert_eq!(result, strict_result);
+                assert_eq!(strict, attached);
                 assert_eq!(result.is_ok(), pass);
-                if let Ok((surface, _)) = result { bound = Some(surface); }
+                assert_eq!(attached.len(), usize::from(pass));
+                if pass { bound = attached[0]; }
             });
             expect(&scope, AT, "draw.target.native_binding", slot as u8, pass);
+            assert_eq!(test_native_outcomes(&scope, AT, "draw.target.native_binding"), [(slot as u8, pass)]);
             record(&scope);
         }
         let surface = bound.unwrap();
@@ -754,7 +767,9 @@ fn colour_pass_and_bindings(record: &mut dyn FnMut(&Scope)) {
     set(&mut no_backing, 0x28050, 0);
     for (regs, pass) in [(&good, true), (&no_backing, false)] {
         let scope = target_scope(|visit| {
-            assert_eq!(bind_draw_depth::<true>(&mut rig.context(), regs, None, false, SMALL_DEPTH, Some(visit)).is_ok(), pass);
+            let attempt = bind_draw_depth::<true>(&mut rig.context(), regs, None, false, Some(visit));
+            let result = admit_depth_attachment::<true>(attempt, SMALL_DEPTH, Some(visit));
+            assert_eq!(result.is_ok_and(|(surface, _)| surface.is_some()), pass);
         });
         expect(&scope, AT, "draw.target.native_binding", 8, pass);
         record(&scope);

@@ -45,7 +45,18 @@ pub(super) const PAYLOAD_MIN: [u8; 256] = {
 
 #[inline(always)]
 pub(super) fn payload_fits(opcode: u32, words: u64) -> bool {
-    words >= u64::from(PAYLOAD_MIN[opcode as usize & 255])
+    payload_fits_with::<rdna::seal::Off>(&mut rdna::seal::Evaluation::off(), opcode, words)
+}
+
+#[inline(always)]
+pub(super) fn payload_fits_with<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, opcode: u32, words: u64,
+) -> bool {
+    if words >= u64::from(PAYLOAD_MIN[opcode as usize & 255]) {
+        rdna::decide!(P, evaluation, "translation.reader.packet.packet_size.yes", true)
+    } else {
+        rdna::decide!(P, evaluation, "translation.reader.packet.packet_size.no", false)
+    }
 }
 
 /// The minimum argument count of a private NOP operation (`[NOP header, DS_MAGIC, op, args...]`): the arguments the library writes for it

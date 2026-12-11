@@ -14,6 +14,12 @@ use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistr
 mod extent;
 pub(crate) mod fixtrreadb;
 use fixtrreadb::Guard as ReaderGuard;
+mod packet_opcode;
+mod packet_seal;
+use packet_seal::{PacketPolicy, evaluate};
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, On as SealOn, Run as SealRun};
+#[cfg(test)]
+pub(crate) mod fixtrreada;
 use extent::{PacketExtent, packet_extent};
 use super::effects::{Host, LabelBook, addr64, compare};
 use super::pm4_min;
@@ -70,8 +76,12 @@ pub struct CpuPages {
 /// statistics, which the replay does not model: a GPU occlusion query (`VK_QUERY_TYPE_OCCLUSION`) copied into the game's layout is what a
 /// native engine does for them, and it is not built. PAL `VGT_EVENT_TYPE` (`gfx9_plus_merged_enum.h`): `ZPASS_DONE__GFX10` 0x15 (this
 /// console's GPU is gfx10), `PIXEL_PIPE_STAT_CONTROL` 0x38, `PIXEL_PIPE_STAT_DUMP` 0x39, `PIXEL_PIPE_STAT_RESET` 0x3a.
-pub(crate) fn occlusion_event(event_type: u32) -> bool {
-    matches!(event_type, 0x15 | 0x38 | 0x39 | 0x3a)
+#[inline(always)]
+fn occlusion_event<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, event_type: u32) -> bool {
+    match event_type {
+        0x15 | 0x38 | 0x39 | 0x3a => rdna::decide!(P, evaluation, "translation.reader.packet.event_occlusion.yes", true),
+        _ => rdna::decide!(P, evaluation, "translation.reader.packet.event_occlusion.no", false),
+    }
 }
 
 /// PAL `VGT_EVENT_TYPE` `SAMPLE_PIPELINESTAT` (0x1e): it writes the pipeline statistics counters (the input assembler's vertex and
@@ -80,8 +90,12 @@ const EVENT_SAMPLE_PIPELINESTAT: u32 = 0x1e;
 
 /// PAL `VGT_EVENT_TYPE` `SAMPLE_STREAMOUTSTATS1`, `2`, `3` (0x01 to 0x03) and `SAMPLE_STREAMOUTSTATS` (0x20): each writes the streamout
 /// counters to memory; the streamout stage is not modelled, so the event is named, not counted silently.
-fn streamout_stat_event(event_type: u32) -> bool {
-    matches!(event_type, 0x01..=0x03 | 0x20)
+#[inline(always)]
+fn streamout_stat_event<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, event_type: u32) -> bool {
+    match event_type {
+        0x01..=0x03 | 0x20 => rdna::decide!(P, evaluation, "translation.reader.packet.event_streamout.yes", true),
+        _ => rdna::decide!(P, evaluation, "translation.reader.packet.event_streamout.no", false),
+    }
 }
 
 /// The event index (PAL `PM4_ME_EVENT_WRITE` ordinal2 `event_index`, bits 11:8) with which an event type's packet carries an address
@@ -99,7 +113,7 @@ fn event_address_index(event_type: u32) -> Option<u32> {
     match event_type {
         0x15 | 0x39 => Some(1),
         EVENT_SAMPLE_PIPELINESTAT => Some(2),
-        e if streamout_stat_event(e) => Some(3),
+        e if streamout_stat_event::<SealOff>(&mut Evaluation::off(), e) => Some(3),
         _ => None,
     }
 }
@@ -109,7 +123,16 @@ fn event_address_index(event_type: u32) -> Option<u32> {
 /// bits 47:0, the 48-bit PC) are the width the engine already holds every guest pointer to (`guest::pointer_address`), so a wider value
 /// is named and never read as an address or masked. Cost: one shift and compare per SET_PREDICATION or address-carrying event packet.
 fn address_beyond_48_bits(hi: u32) -> bool {
-    hi >> 16 != 0
+    !event_address_high_fits::<SealOff>(&mut Evaluation::off(), hi)
+}
+
+#[inline(always)]
+fn event_address_high_fits<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, hi: u32) -> bool {
+    if hi >> 16 == 0 {
+        rdna::decide!(P, evaluation, "translation.reader.packet.event_address_high.yes", true)
+    } else {
+        rdna::decide!(P, evaluation, "translation.reader.packet.event_address_high.no", false)
+    }
 }
 
 /// The details of `predication_field_unmodelled`: the SET_PREDICATION field whose value has no rule.
@@ -121,8 +144,12 @@ const PRED_FIELD_ADDRESS_HIGH_BITS: u32 = 5;
 
 /// The packets whose predicate bit the reader tests (`draw`, `dispatch`).
 pub(super) fn draw_or_dispatch(opcode: u32) -> bool {
-    matches!(
-        opcode,
+    draw_or_dispatch_with::<SealOff>(&mut Evaluation::off(), opcode)
+}
+
+#[inline(always)]
+fn draw_or_dispatch_with<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, opcode: u32) -> bool {
+    match opcode {
         op::DRAW_INDEX_2
             | op::DRAW_INDEX_AUTO
             | op::DRAW_INDEX_OFFSET_2
@@ -132,14 +159,57 @@ pub(super) fn draw_or_dispatch(opcode: u32) -> bool {
             | op::DRAW_INDEX_INDIRECT_MULTI
             | op::DRAW_INDEX_MULTI_AUTO
             | op::DISPATCH_DIRECT
-            | op::DISPATCH_INDIRECT
-    )
+            | op::DISPATCH_INDIRECT => true,
+        // The only registered caller has already failed PAYLOAD_MIN, which
+        // is zero for all the draw and dispatch opcodes above.
+        _ => rdna::decide!(P, evaluation, "translation.reader.packet.short_draw.non_draw", false),
+    }
 }
 
 /// The private multi-instanced draw (`[NOP, DS_MAGIC, DRAW_INDEX_MULTI_INSTANCED, ...]`): a draw, so its predicate bit is the draw's
 /// (`draw_multi_instanced`), not a packet the walk applies as if it had none.
 fn private_draw(opcode: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
     opcode == op::NOP && n >= 2 && p(0) == DS_MAGIC && p(1) == pop::DRAW_INDEX_MULTI_INSTANCED
+}
+
+#[inline(always)]
+fn private_marker<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+    if n >= 2 && p(0) == DS_MAGIC {
+        rdna::decide!(P, evaluation, "translation.reader.packet.private_marker.yes", true)
+    } else {
+        rdna::decide!(P, evaluation, "translation.reader.packet.private_marker.no", false)
+    }
+}
+
+#[inline(always)]
+fn context_shadow_supported<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, selected: u32, n: u64, p: &dyn Fn(u64) -> u32,
+) -> bool {
+    if selected != 0 || (n > 1 && p(1) != 0) {
+        rdna::decide!(P, evaluation, "translation.reader.packet.context_shadow.no", false)
+    } else {
+        rdna::decide!(P, evaluation, "translation.reader.packet.context_shadow.yes", true)
+    }
+}
+
+#[inline(always)]
+fn data_base<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, p: &dyn Fn(u64) -> u32) -> bool {
+    if p(1) & 7 == 0 && p(0) == 5 {
+        rdna::decide!(P, evaluation, "translation.reader.packet.base_data.yes", true)
+    } else {
+        rdna::decide!(P, evaluation, "translation.reader.packet.base_data.no", false)
+    }
+}
+
+#[inline(always)]
+fn argument_base<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, p: &dyn Fn(u64) -> u32, compute: bool,
+) -> bool {
+    if p(1) & 7 == 0 && (p(0) == 1 || (p(0) == 2 && compute)) {
+        rdna::decide!(P, evaluation, "translation.reader.packet.base_args.yes", true)
+    } else {
+        rdna::decide!(P, evaluation, "translation.reader.packet.base_args.no", false)
+    }
 }
 
 /// The arguments of a private DRAW_INDEX_MULTI_INSTANCED packet: count, index address low and high, ids address low and high, instances,
@@ -248,6 +318,8 @@ pub trait CommandHook: Send {
     fn with_what_if_reader_batch(&mut self, _evaluate: &mut dyn FnMut(&mut rdna::seal::WitnessBatch, rdna::seal::Run)) {}
     fn with_what_if_reader_seal(&mut self, _evaluate: &mut dyn FnMut(&mut rdna::seal::WitnessBatch, rdna::seal::Run)) {}
     fn flush_what_if_reader_seal(&mut self) {}
+    fn with_what_if_packet_decisions(&mut self, _evaluate: &mut dyn FnMut(&mut rdna::seal::WitnessBatch, rdna::seal::Run)) {}
+    fn supplies_short_packet_finding(&self) -> bool { false }
     fn replay_dispatch_packet(&mut self, _at: At, _opcode: u32, _regs: &Regs, _packet: &Result<DispatchPacket, &'static str>) {}
     fn replay_reader_finding(&mut self, _packet: Option<(At, u32, bool)>, _name: &'static str, _detail: u32) {}
     fn replay_reader_draw(&mut self, _at: At, _opcode: u32, _reason: Option<(&'static str, u32)>) {}
@@ -928,14 +1000,65 @@ impl<D: ReplayDiagnostics> Reader<D> {
 
     /// A buffer reached through an indirect-buffer packet or a branch.
     fn nested(&mut self, base: u64, size: u32, at: u64) {
-        if self.reader_selector(at, sites::NESTED_SIZE, size == 0, u64::from(size), "empty_indirect_call") {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED
+            && let Some((run, mut batch)) = self.begin_packet_witnesses()
+        {
+            let walk = self.nested_admission::<SealOn>(&mut batch, Some(run), base, size, at);
+            self.finish_packet_witnesses(run, batch);
+            if walk {
+                self.walk(base, size, 1);
+            }
             return;
         }
-        if !self.reader_check(at, sites::NESTED_DEPTH, self.depth <= MAX_DEPTH, u64::from(self.depth), name::STOP_INDIRECT_DEPTH) {
+        if self.nested_admission::<SealOff>(&mut (), None, base, size, at) {
+            self.walk(base, size, 1);
+        }
+    }
+
+    #[inline(always)]
+    fn nested_admission<P: PacketPolicy>(
+        &mut self,
+        batch: &mut P::Batch,
+        run: Option<SealRun>,
+        base: u64,
+        size: u32,
+        at: u64,
+    ) -> bool {
+        if {
+            let (mut evaluation, taken) =
+                evaluate::<P, packet_seal::NestedSize>(batch, run, || self.reader_at(at), size);
+            let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.nested_size.consume", taken);
+            self.reader_source(self.reader_at(at), sites::NESTED_SIZE,
+                WhatIfOutcome::Selector { taken, route: "empty_indirect_call" }, Some(u64::from(size)), "-");
+            taken
+        } {
+            return {
+                let mut evaluation = packet_seal::begin::<P>(
+                    batch, run, || self.reader_at(at), packet_seal::NestedEmptyReturn::ROW, packet_seal::NestedEmptyReturn::FACTS,
+                );
+                let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.nested_empty_return.taken", false);
+                rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.nested_empty_return.consume", result)
+            };
+        }
+        if !{
+            let (mut evaluation, pass) =
+                evaluate::<P, packet_seal::NestedDepth>(batch, run, || self.reader_at(at), self.depth);
+            let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.nested_depth.consume", pass);
+            self.reader_source(self.reader_at(at), sites::NESTED_DEPTH,
+                WhatIfOutcome::Exact(pass), Some(u64::from(self.depth)), name::STOP_INDIRECT_DEPTH);
+            pass
+        } {
+            let admit = {
+                let mut evaluation = packet_seal::begin::<P>(
+                    batch, run, || self.reader_at(at), packet_seal::NestedDepthReturn::ROW, packet_seal::NestedDepthReturn::FACTS,
+                );
+                let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.nested_depth_return.taken", false);
+                rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.nested_depth_return.consume", result)
+            };
             self.stop_range(name::STOP_INDIRECT_DEPTH, at, base, 4 * u64::from(size));
-            return;
+            return admit;
         }
-        self.walk(base, size, 1);
+        true
     }
 
     /// `kind`: 0 a title submission's buffer, 1 an indirect buffer (the trace's record kinds).
@@ -1246,56 +1369,117 @@ impl<D: ReplayDiagnostics> Reader<D> {
     /// if it had none, so whether it ran is not known: the registers it writes keep the value and lose their proof bit (`Regs::unproven_writes`).
     /// Cost: one compare and two stores per packet.
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
-        self.regs.unproven_writes = h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode);
-        self.reader_selector(at, sites::PACKET_UNPROVE, self.regs.unproven_writes, u64::from(h), "write_unproved_registers");
+        if <D::WhatIf as WhatIfPolicy>::ENABLED
+            && let Some((run, mut batch)) = self.begin_packet_witnesses()
+        {
+            let flow = self.packet_with::<SealOn>(&mut batch, Some(run), opcode, h, at, n, p);
+            self.finish_packet_witnesses(run, batch);
+            return flow;
+        }
+        self.packet_with::<SealOff>(&mut (), None, opcode, h, at, n, p)
+    }
+
+    #[inline(always)]
+    fn packet_with<P: PacketPolicy>(
+        &mut self,
+        batch: &mut P::Batch,
+        run: Option<SealRun>,
+        opcode: u32,
+        h: u32,
+        at: u64,
+        n: u64,
+        p: &dyn Fn(u64) -> u32,
+    ) -> Flow {
+        self.regs.unproven_writes = {
+            let (mut evaluation, result) =
+                evaluate::<P, packet_seal::UnprovedWrites>(batch, run, || self.reader_at(at), (h, self.pred.is_some(), opcode));
+            rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_unprove.consume", result)
+        };
+        self.reader_source(self.reader_at(at), sites::PACKET_UNPROVE,
+            WhatIfOutcome::Selector { taken: self.regs.unproven_writes, route: "write_unproved_registers" }, Some(u64::from(h)), "-");
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             // The replay queue installs its ledger hook during setup. Its
             // presence is a separate decision from the static WhatIf policy.
             let command = self.reader_at(at);
-            let enabled = self.hook.is_some();
-            if enabled {
-                self.reader_static(at, sites::PACKET_WHAT_IF, enabled, u64::from(opcode), "replay_queue_installs_ledger_hook");
-                let predicated = h & 1 != 0 && self.pred.is_some();
+            if {
+                let mut evaluation = packet_seal::begin::<P>(
+                    batch, run, || command, packet_seal::PacketEntryHook::ROW, packet_seal::PacketEntryHook::FACTS,
+                );
+                let result = self.packet_entry_hook(&mut evaluation);
+                rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_entry_hook.consume", result)
+            } {
+                self.reader_source(command, sites::PACKET_WHAT_IF, WhatIfOutcome::Policy { pass: true },
+                    Some(u64::from(opcode)), "replay_queue_installs_ledger_hook");
+                let predicated = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_seal::PacketPredicated>(batch, run, || self.reader_at(at), (h, self.pred.is_some()));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_ledger.consume", result)
+                };
                 self.hook.as_mut().unwrap().what_if_packet(command, opcode, h, n, predicated);
-                self.reader_selector(at, sites::PACKET_LEDGER, predicated, u64::from(h), "packet_predicated");
+                self.reader_source(command, sites::PACKET_LEDGER,
+                    WhatIfOutcome::Selector { taken: predicated, route: "packet_predicated" }, Some(u64::from(h)), "-");
             }
-            self.reader_static(at, sites::PACKET_NO_CONTEXT, !D::ENABLED, u64::from(opcode), "what_if_enables_replay_diagnostics");
         }
-        let previous = if self.reader_static(at, sites::PACKET_SAVE_CONTEXT, D::ENABLED, u64::from(opcode), "what_if_enables_replay_diagnostics") {
+        let previous = if {
+            let (mut evaluation, result) =
+                evaluate::<P, packet_seal::NoContext>(batch, run, || self.reader_at(at), D::ENABLED);
+            rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.no_context.consume", result)
+        } {
+            None
+        } else {
             let command = At { queue: self.queue, submit: self.counts.submits, packet: at, seq: self.counts.packets };
-            let current = (command, opcode, !draw_or_dispatch(opcode));
+            let current = {
+                let mut evaluation = packet_seal::begin::<P>(
+                    batch, run, || self.reader_at(at), packet_seal::SaveContext::ROW, packet_seal::SaveContext::FACTS,
+                );
+                let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.packet_save_context.yes", (command, opcode, !draw_or_dispatch(opcode)));
+                rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_save_context.consume", result)
+            };
             self.host.replay_cp_packet(Some(current));
             D::packet(&mut self.diagnostic_packet).replace(current)
-        } else {
-            None
         };
-        let flow = self.packet_body(opcode, h, at, n, p);
-        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+        let flow = self.packet_body::<P>(batch, run, opcode, h, at, n, p);
+        let finish = {
+            let mut evaluation = packet_seal::begin::<P>(
+                batch, run, || D::packet(&mut self.diagnostic_packet).expect("WhatIf packet entry").0,
+                packet_seal::PacketFinishPolicy::ROW, packet_seal::PacketFinishPolicy::FACTS,
+            );
+            let result = Self::packet_finish_enabled(&mut evaluation);
+            rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_finish_policy.consume", result)
+        };
+        if finish {
             let (command, selected_opcode, _) = D::packet(&mut self.diagnostic_packet).expect("WhatIf packet entry");
             let operand = u64::from(selected_opcode);
-            for (site, pass, reason) in [
-                (sites::PACKET_FINISH_POLICY, <D::WhatIf as WhatIfPolicy>::ENABLED, "what_if_replay_only"),
-                (sites::PACKET_RESTORE_CONTEXT, D::ENABLED, "what_if_enables_replay_diagnostics"),
-            ] {
-                self.emit_reader_visit_at(command, ReaderPredicateVisit {
-                    check: TranslationCheck::Site(site),
-                    outcome: WhatIfOutcome::Policy { pass },
-                    operand,
-                    reason,
-                });
-            }
-            let taken = self.hook.is_some();
-            self.emit_reader_visit_at(command, ReaderPredicateVisit {
-                check: TranslationCheck::Site(sites::PACKET_FINISH_HOOK),
-                outcome: WhatIfOutcome::Selector { taken, route: "packet_end_hook" },
-                operand,
-                reason: "-",
-            });
-            if let Some(hook) = self.hook.as_mut() {
-                hook.what_if_packet_end(command, flow, (selected_opcode != opcode).then_some(selected_opcode));
+            self.reader_source(command, sites::PACKET_FINISH_POLICY, WhatIfOutcome::Policy { pass: finish },
+                Some(operand), "what_if_replay_only");
+            if {
+                let mut evaluation = packet_seal::begin::<P>(
+                    batch, run, || command, packet_seal::PacketFinishHook::ROW, packet_seal::PacketFinishHook::FACTS,
+                );
+                let result = self.packet_finish_hook(&mut evaluation);
+                let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_finish_hook.consume", result);
+                self.reader_source(command, sites::PACKET_FINISH_HOOK,
+                    WhatIfOutcome::Selector { taken, route: "packet_end_hook" }, Some(operand), "-");
+                taken
+            } {
+                self.hook.as_mut().expect("recorded hook").what_if_packet_end(
+                    command, flow, (selected_opcode != opcode).then_some(selected_opcode));
             }
         }
-        if D::ENABLED {
+        let restore = if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let (command, selected_opcode, _) = D::packet(&mut self.diagnostic_packet).expect("WhatIf packet entry");
+            let restore = {
+                let (mut evaluation, result) =
+                    evaluate::<P, packet_seal::RestoreContext>(batch, run, || command, D::ENABLED);
+                rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_restore_context.consume", result)
+            };
+            self.reader_source(command, sites::PACKET_RESTORE_CONTEXT, WhatIfOutcome::Policy { pass: restore },
+                Some(u64::from(selected_opcode)), "what_if_enables_replay_diagnostics");
+            restore
+        } else {
+            D::ENABLED
+        };
+        if restore {
             *D::packet(&mut self.diagnostic_packet) = previous;
             self.host.replay_cp_packet(previous);
         }
@@ -1303,91 +1487,339 @@ impl<D: ReplayDiagnostics> Reader<D> {
         flow
     }
 
-    fn packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+    #[inline(always)]
+    fn packet_entry_hook<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        if self.hook.is_some() {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_entry_hook.yes", true)
+        } else {
+            // Run-all acquires its packet evaluation from the installed hook.
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn packet_finish_enabled<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>) -> bool {
+        if const { <D::WhatIf as WhatIfPolicy>::ENABLED } {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_finish_policy.yes", true)
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn packet_finish_hook<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        if self.hook.is_some() {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_finish_hook.yes", true)
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn short_packet_hook<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>) -> bool {
+        if self.hook.is_some() {
+            rdna::decide!(P, evaluation, "translation.reader.packet.short_packet_hook.installed", true)
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn packet_predicate_modelled<P: EvaluationPolicy>(
+        &self,
+        evaluation: &mut Evaluation<'_, P>,
+        opcode: u32,
+        header: u32,
+        words: u64,
+        p: &dyn Fn(u64) -> u32,
+    ) -> bool {
+        if header & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode) && !private_draw(opcode, words, p) {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_pred_unmodelled.no", false)
+        } else {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_pred_unmodelled.yes", true)
+        }
+    }
+
+    #[inline(always)]
+    fn cond_exec_mapped<'a, P: EvaluationPolicy>(
+        &mut self,
+        batch: &'a mut P::Batch,
+        run: Option<SealRun>,
+        at: u64,
+        address: u64,
+    ) -> (Evaluation<'a, P>, Option<u64>) {
+        let mut mapping = packet_seal::begin::<P>(
+            batch, run, || self.reader_at(at), packet_seal::CondMapped::ROW, packet_seal::CondMapped::FACTS,
+        );
+        if self.host.mapped(address, 4) {
+            let mapped = rdna::decide!(P, &mut mapping, "translation.reader.packet.cond_mapped.yes", true);
+            self.adopt_cond_mapping(&mut mapping, at, address, mapped);
+            drop(mapping);
+            let mut read = packet_seal::begin::<P>(
+                batch, run, || self.reader_at(at),
+                packet_seal::CondMappedRead::ROW, packet_seal::CondMappedRead::FACTS,
+            );
+            let address = rdna::decide!(P, &mut read, "translation.reader.packet.cond_mapped_read.taken", Some(address));
+            (read, address)
+        } else {
+            let mapped = rdna::decide!(P, &mut mapping, "translation.reader.packet.cond_mapped.no", false);
+            self.adopt_cond_mapping(&mut mapping, at, address, mapped);
+            drop(mapping);
+            let mut read = packet_seal::begin::<P>(
+                batch, run, || self.reader_at(at),
+                packet_seal::CondMappedRead::ROW, packet_seal::CondMappedRead::FACTS,
+            );
+            let address = rdna::decide!(P, &mut read, "translation.reader.packet.cond_mapped_read.unmapped", None);
+            (read, address)
+        }
+    }
+
+    #[inline(always)]
+    fn adopt_cond_mapping<P: EvaluationPolicy>(
+        &mut self,
+        evaluation: &mut Evaluation<'_, P>,
+        at: u64,
+        address: u64,
+        mapped: bool,
+    ) {
+        let mapped = rdna::consume_decision!(P, evaluation, "translation.reader.packet.cond_mapped.consume", mapped);
+        self.reader_source(self.reader_at(at), sites::COND_MAPPED,
+            WhatIfOutcome::Exact(mapped), Some(address), name::COND_EXEC_UNREADABLE);
+    }
+
+    #[inline(always)]
+    fn adopt_rewind_wait<P: EvaluationPolicy>(
+        evaluation: &mut Evaluation<'_, P>,
+        result: Option<bool>,
+    ) -> Option<bool> {
+        rdna::consume_decision!(P, evaluation, "translation.reader.packet.rewind_wait.consume", result)
+    }
+
+    fn packet_body<P: PacketPolicy>(
+        &mut self,
+        batch: &mut P::Batch,
+        run: Option<SealRun>,
+        opcode: u32,
+        h: u32,
+        at: u64,
+        n: u64,
+        p: &dyn Fn(u64) -> u32,
+    ) -> Flow {
         // A packet with fewer payload dwords than its opcode's minimum (`pm4_min::PAYLOAD_MIN`, PAL's packet sizes) is named
         // `packet_payload_short:<op>` and not run: its handler would read its arguments from the next packet. One table load and one compare.
-        if !self.reader_check(at, sites::PACKET_SIZE, pm4_min::payload_fits(opcode, n), n, name::PACKET_PAYLOAD_SHORT) {
+        if !{
+            let (mut evaluation, pass) =
+                evaluate::<P, packet_seal::PayloadFits>(batch, run, || self.reader_at(at), (opcode, n));
+            let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_size.consume", pass);
+            self.reader_source(self.reader_at(at), sites::PACKET_SIZE,
+                WhatIfOutcome::Exact(pass), Some(n), name::PACKET_PAYLOAD_SHORT);
+            pass
+        } {
+            let flow = {
+                let (mut evaluation, result) =
+                    evaluate::<P, packet_seal::ShortPacketReturn>(batch, run, || self.reader_at(at), ());
+                rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.short_packet_return.consume", result)
+            };
             self.skips.note_detail(name::PACKET_PAYLOAD_SHORT, opcode);
-            if self.reader_static(at, sites::PACKET_SHORT_POLICY, D::ENABLED, u64::from(opcode), "what_if_enables_replay_diagnostics") {
-                let draw = draw_or_dispatch(opcode);
-                if self.reader_static(at, sites::PACKET_SHORT_DRAW, draw, u64::from(opcode), "shared_minimum_never_excludes_draw_or_dispatch") {
+            if {
+                let (mut evaluation, pass) =
+                    evaluate::<P, packet_seal::ShortPacketPolicy>(batch, run, || self.reader_at(at), D::ENABLED);
+                let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_short_policy.consume", pass);
+                self.reader_source(self.reader_at(at), sites::PACKET_SHORT_POLICY,
+                    WhatIfOutcome::Policy { pass }, Some(u64::from(opcode)), "what_if_enables_replay_diagnostics");
+                pass
+            } {
+                if {
+                    let (mut evaluation, pass) =
+                        evaluate::<P, packet_seal::ShortDraw>(batch, run, || self.reader_at(at), opcode);
+                    let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.short_draw.consume", pass);
+                    self.reader_source(self.reader_at(at), sites::PACKET_SHORT_DRAW,
+                        WhatIfOutcome::Policy { pass }, Some(u64::from(opcode)), "shared_minimum_never_excludes_draw_or_dispatch");
+                    pass
+                } {
                     self.replay_reader_skip(at, opcode, Some((name::PACKET_PAYLOAD_SHORT, opcode)));
-                } else if self.reader_selector(at, sites::PACKET_SHORT_OTHER, self.hook.is_some(), u64::from(opcode), "short_cp_finding") {
-                    self.hook.as_mut().unwrap().replay_reader_finding(*D::packet(&mut self.diagnostic_packet), name::PACKET_PAYLOAD_SHORT, opcode);
+                } else {
+                    if {
+                        let mut evaluation = packet_seal::ShortPacketHook::begin::<P>(
+                            batch, run, || self.reader_at(at),
+                            P::SEALED_EVALUATION && self.hook.as_ref().is_some_and(|hook| hook.supplies_short_packet_finding()),
+                        );
+                        let result = self.short_packet_hook(&mut evaluation);
+                        rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.short_packet_hook.consume", result)
+                    } {
+                        self.reader_source(self.reader_at(at), sites::PACKET_SHORT_OTHER,
+                            WhatIfOutcome::Selector { taken: true, route: "short_cp_finding" }, Some(u64::from(opcode)), "-");
+                        self.hook.as_mut().unwrap().replay_reader_finding(*D::packet(&mut self.diagnostic_packet), name::PACKET_PAYLOAD_SHORT, opcode);
+                    }
                 }
             }
-            return Flow::Next;
+            return flow;
         }
         // One compare per packet (the header's predicate bit); the rest only for a predicated packet. The reader tests the predicate for
         // draws and dispatches alone (`draw`, `dispatch`: `predication_not_applied`, then `draw_predicated` in the consumers): every
         // other packet is applied as if it had no predicate bit, so one that carries it under a SET_PREDICATION is named, with its opcode.
-        let unmodelled = h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode) && !private_draw(opcode, n, p);
-        if !self.reader_check(at, sites::PACKET_PRED_UNMODELLED, !unmodelled, u64::from(h), name::PREDICATED_PACKET_UNMODELLED) {
+        if !{
+            let mut evaluation =
+                packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::PacketPredicate::ROW, packet_seal::PacketPredicate::FACTS);
+            let pass = self.packet_predicate_modelled(&mut evaluation, opcode, h, n, p);
+            let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_pred_unmodelled.consume", pass);
+            self.reader_source(self.reader_at(at), sites::PACKET_PRED_UNMODELLED,
+                WhatIfOutcome::Exact(pass), Some(u64::from(h)), name::PREDICATED_PACKET_UNMODELLED);
+            pass
+        } {
             self.note_skip_detail(name::PREDICATED_PACKET_UNMODELLED, opcode);
-        }
-        if <D::WhatIf as WhatIfPolicy>::ENABLED {
-            self.reader_selector(at, sites::PACKET_WAIT32, opcode == op::WAIT_REG_MEM, n, "wait_reg_mem");
-            self.reader_selector(at, sites::PACKET_WAIT64, opcode == op::WAIT_REG_MEM64, n, "wait_reg_mem64");
         }
         match opcode {
             op::NOP => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "nop", u64::from(opcode));
-                let magic = n >= 2 && p(0) == DS_MAGIC;
-                if self.reader_selector(at, sites::PRIVATE_MARKER, magic, n, "agc_private_packet") {
-                    let operation = p(1);
-                    let private_draw = D::ENABLED && operation == pop::DRAW_INDEX_MULTI_INSTANCED;
-                    self.reader_selector(at, sites::PACKET_PRIVATE_CONTEXT, private_draw, u64::from(operation), "retag_private_draw");
-                    if private_draw {
+                let n = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::Nop>(batch, run, || self.reader_at(at), n);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.nop.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "nop", encodings: None }, Some(u64::from(opcode)), "-");
+                if {
+                    let mut evaluation =
+                        packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::PrivateMarker::ROW, packet_seal::PrivateMarker::FACTS);
+                    let taken = private_marker(&mut evaluation, n, p);
+                    let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.private_marker.consume", taken);
+                    self.reader_source(self.reader_at(at), sites::PRIVATE_MARKER,
+                        WhatIfOutcome::Selector { taken, route: "agc_private_packet" }, Some(n), "-");
+                    taken
+                } {
+                    let (operation, words) = {
+                        let mut evaluation = packet_seal::begin::<P>(
+                            batch, run, || self.reader_at(at),
+                            packet_seal::PrivateInvocation::ROW, packet_seal::PrivateInvocation::FACTS,
+                        );
+                        let invocation = rdna::decide!(
+                            P, &mut evaluation, "translation.reader.packet.private_invocation.taken", (p(1), n - 2),
+                        );
+                        rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.private_invocation.consume", invocation)
+                    };
+                    if {
+                        let (mut evaluation, taken) =
+                            evaluate::<P, packet_seal::PrivateContext>(batch, run, || self.reader_at(at), (D::ENABLED, operation));
+                        let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_private_context.consume", taken);
+                        self.reader_source(self.reader_at(at), sites::PACKET_PRIVATE_CONTEXT,
+                            WhatIfOutcome::Selector { taken, route: "retag_private_draw" }, Some(u64::from(operation)), "-");
+                        taken
+                    } {
                         let (_, kind, cp) = D::packet(&mut self.diagnostic_packet).as_mut().expect("counted packet");
                         *kind = operation;
                         *cp = false;
                     }
-                    return self.private(operation, h, at, n - 2, &|i| p(2 + i));
+                    if P::SEALED_EVALUATION && operation == pop::BRANCH {
+                        P::flush(self, batch, run);
+                    }
+                    return self.private(operation, h, at, words, &|i| p(2 + i));
                 }
             }
             // PAL `PM4_PFP_SET_CONTEXT_REG` ordinal2: reg_offset 15:0, reserved1 31:16: a reserved bit set is a write this walk does not carry
             // out, named with the field. SET_CONTEXT_REG_INDEX (0x6A) is in PAL's opcode list only, no packet struct defines its words: every
             // such packet is named and writes nothing (as `reg_index_unmodelled` already does for the SH and UCONFIG forms).
             op::SET_CONTEXT_REG => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_context_reg", u64::from(opcode));
-                let offset = p(0);
-                if !self.reader_check(at, sites::CONTEXT_RESERVED, offset >> 16 == 0, u64::from(offset), name::REG_INDEX_UNMODELLED) {
+                let offset = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::SetContextReg>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_context_reg.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_context_reg", encodings: None }, Some(u64::from(opcode)), "-");
+                if !{
+                    let (mut evaluation, pass) =
+                        evaluate::<P, packet_seal::ContextReserved>(batch, run, || self.reader_at(at), offset);
+                    let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.context_reserved.consume", pass);
+                    self.reader_source(self.reader_at(at), sites::CONTEXT_RESERVED,
+                        WhatIfOutcome::Exact(pass), Some(u64::from(offset)), name::REG_INDEX_UNMODELLED);
+                    pass
+                } {
                     self.note_skip_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_RESERVED_DETAIL | p(0) >> 16);
                 } else {
-                    self.set_range(Space::Ctx, p(0), n, p);
+                    self.set_range(Space::Ctx, {
+                        let mut evaluation = packet_seal::begin::<P>(
+                            batch, run, || self.reader_at(at), packet_seal::ContextWrite::ROW, packet_seal::ContextWrite::FACTS,
+                        );
+                        let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.context_write.taken", p(0));
+                        rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.context_write.consume", result)
+                    }, n, p);
                 }
             }
             op::SET_CONTEXT_REG_INDEX => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_context_reg_index", u64::from(opcode));
-                self.note_skip_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_INDEX_FORM_DETAIL | p(0) >> 16)
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::SetContextRegIndex>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_context_reg_index.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_context_reg_index", encodings: None }, Some(u64::from(opcode)), "-");
+                self.note_skip_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_INDEX_FORM_DETAIL | selected >> 16)
             }
             // PAL `PM4_ME_SET_SH_REG` / `PM4_MEC_SET_SH_REG` ordinal2: reg_offset 15:0, vmid_shift 27:23 (compute engine), index 31:28 (1 insert_vmid,
             // 3 apply_kmd_cu_and_mask: the value is changed by the driver's CU mask or a VMID): any of those bits set is a write this walk does not
             // carry out, named with the field above bit 22.
             op::SET_SH_REG | op::SET_SH_REG_INDEX => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_sh_registers", u64::from(opcode));
-                let offset = p(0);
-                if !self.reader_check(at, sites::SH_RESERVED, offset >> 23 == 0, u64::from(offset), name::REG_INDEX_UNMODELLED) {
+                let offset = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::SetShRegisters>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_sh_registers.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_sh_registers", encodings: None }, Some(u64::from(opcode)), "-");
+                if !{
+                    let (mut evaluation, pass) =
+                        evaluate::<P, packet_seal::ShaderReserved>(batch, run, || self.reader_at(at), offset);
+                    let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.sh_reserved.consume", pass);
+                    self.reader_source(self.reader_at(at), sites::SH_RESERVED,
+                        WhatIfOutcome::Exact(pass), Some(u64::from(offset)), name::REG_INDEX_UNMODELLED);
+                    pass
+                } {
                     self.note_skip_detail(name::REG_INDEX_UNMODELLED, p(0) >> 23);
                     // The registers it would write take values this walk does not compute: they are not proven.
                     let first = p(0) & 0xFFFF;
                     let count = n.saturating_sub(1);
-                    let fits = self.regs.run_fits(Space::Sh, first, count);
-                    if self.reader_check(at, sites::SH_RUN, fits, u64::from(first), name::REG_BEYOND_FILE) {
+                    if {
+                        let mut evaluation =
+                            packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::ShaderRun::ROW, packet_seal::ShaderRun::FACTS);
+                        let pass = self.regs.run_fits_with(&mut evaluation, Space::Sh, first, count);
+                        let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.sh_run.consume", pass);
+                        self.reader_source(self.reader_at(at), sites::SH_RUN,
+                            WhatIfOutcome::Exact(pass), Some(u64::from(first)), name::REG_BEYOND_FILE);
+                        pass
+                    } {
                         self.regs.unprove_range(Space::Sh, first, count as u32);
                     }
                 } else {
-                    self.set_range(Space::Sh, p(0) & 0xFFFF, n, p);
+                    self.set_range(Space::Sh, {
+                        let mut evaluation = packet_seal::begin::<P>(
+                            batch, run, || self.reader_at(at), packet_seal::ShaderWrite::ROW, packet_seal::ShaderWrite::FACTS,
+                        );
+                        let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.shader_write.taken", p(0) & 0xFFFF);
+                        rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.shader_write.consume", result)
+                    }, n, p);
                 }
             }
             // PAL `PM4_ME_SET_UCONFIG_REG` / `PM4_PFP_SET_UCONFIG_REG` ordinal2: reg_offset 15:0, reserved1 31:16: as for SET_CONTEXT_REG.
             op::SET_UCONFIG_REG => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_uconfig_reg", u64::from(opcode));
-                let offset = p(0);
-                if !self.reader_check(at, sites::UCONFIG_RESERVED, offset >> 16 == 0, u64::from(offset), name::REG_INDEX_UNMODELLED) {
+                let offset = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::SetUconfigReg>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_uconfig_reg.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_uconfig_reg", encodings: None }, Some(u64::from(opcode)), "-");
+                if !{
+                    let (mut evaluation, pass) =
+                        evaluate::<P, packet_seal::UconfigReserved>(batch, run, || self.reader_at(at), offset);
+                    let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.uconfig_reserved.consume", pass);
+                    self.reader_source(self.reader_at(at), sites::UCONFIG_RESERVED,
+                        WhatIfOutcome::Exact(pass), Some(u64::from(offset)), name::REG_INDEX_UNMODELLED);
+                    pass
+                } {
                     self.note_skip_detail(name::REG_INDEX_UNMODELLED, p(0) >> 16);
                 } else {
-                    self.set_range(Space::Uc, p(0), n, p);
+                    self.set_range(Space::Uc, {
+                        let mut evaluation = packet_seal::begin::<P>(
+                            batch, run, || self.reader_at(at), packet_seal::UconfigWrite::ROW, packet_seal::UconfigWrite::FACTS,
+                        );
+                        let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.uconfig_write.taken", p(0));
+                        rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.uconfig_write.consume", result)
+                    }, n, p);
                 }
             }
             // PAL `PFP_SET_UCONFIG_REG_INDEX_index_enum`: 0 default, 2 index_type (the register VGT_INDEX_TYPE, written like INDEX_TYPE), 3
@@ -1397,32 +1829,69 @@ impl<D: ReplayDiagnostics> Reader<D> {
             // Cost: one mask test per SET_UCONFIG_REG_INDEX.
             op::SET_UCONFIG_REG_INDEX if {
                 let offset = p(0);
-                !self.reader_check(at, sites::UCONFIG_INDEX_RESERVED, (offset >> 16) & 0xFFF == 0, u64::from(offset), name::REG_INDEX_UNMODELLED)
+                !{
+                    let (mut evaluation, pass) =
+                        evaluate::<P, packet_seal::UconfigIndexReserved>(batch, run, || self.reader_at(at), offset);
+                    let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.uconfig_index_reserved.consume", pass);
+                    self.reader_source(self.reader_at(at), sites::UCONFIG_INDEX_RESERVED,
+                        WhatIfOutcome::Exact(pass), Some(u64::from(offset)), name::REG_INDEX_UNMODELLED);
+                    pass
+                }
             } => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_uconfig_reg_index_reserved", u64::from(opcode));
-                self.note_skip_detail(name::REG_INDEX_UNMODELLED, (p(0) >> 16) & 0xFFF);
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::SetUconfigRegIndexReserved>(batch, run, || self.reader_at(at), (p(0) >> 16) & 0xFFF);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_uconfig_reg_index_reserved.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_uconfig_reg_index_reserved", encodings: None }, Some(u64::from(opcode)), "-");
+                self.note_skip_detail(name::REG_INDEX_UNMODELLED, selected);
             }
             op::SET_UCONFIG_REG_INDEX => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_uconfig_reg_index", u64::from(opcode));
-                let index = p(0) >> 28;
-                self.reader_check(at, sites::UCONFIG_INDEX, matches!(index, 0 | 2 | 3), u64::from(index), name::REG_INDEX_UNMODELLED);
-                match index {
-                0 | 2 => {
+                let index = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::SetUconfigRegIndex>(batch, run, || self.reader_at(at), p(0) >> 28);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_uconfig_reg_index.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_uconfig_reg_index", encodings: None }, Some(u64::from(opcode)), "-");
+                let route = {
+                    let (mut evaluation, route) =
+                        evaluate::<P, packet_seal::UconfigIndex>(batch, run, || self.reader_at(at), index);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.uconfig_index.consume", route)
+                };
+                self.reader_source(self.reader_at(at), sites::UCONFIG_INDEX,
+                    WhatIfOutcome::Exact(!matches!(route, packet_seal::IndexedWrite::Refused(_))),
+                    Some(u64::from(index)), name::REG_INDEX_UNMODELLED);
+                match route {
+                packet_seal::IndexedWrite::Register => {
                     self.set_range(Space::Uc, p(0) & 0xFFFF, n, p);
                 }
-                3 => {
-                    let write_instances = self.set_range(Space::Uc, p(0) & 0xFFFF, n, p) && n >= 2;
-                    if self.reader_selector(at, sites::PACKET_UC_INSTANCES, write_instances, n, "write_instance_count") {
+                packet_seal::IndexedWrite::Instances => {
+                    if {
+                        let mut evaluation =
+                            packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::WriteInstances::ROW, packet_seal::WriteInstances::FACTS);
+                        let taken = self.set_instance_range(&mut evaluation, p(0) & 0xFFFF, n, p);
+                        let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_uc_instances.consume", taken);
+                        self.reader_source(self.reader_at(at), sites::PACKET_UC_INSTANCES,
+                            WhatIfOutcome::Selector { taken, route: "write_instance_count" }, Some(n), "-");
+                        taken
+                    } {
                         self.num_instances = p(1).max(1);
                         self.num_instances_set = true;
                     }
                 }
-                other => {
+                packet_seal::IndexedWrite::Refused(other) => {
                     self.note_skip_detail(name::REG_INDEX_UNMODELLED, other);
                     let first = p(0) & 0xFFFF;
                     let count = n.saturating_sub(1);
-                    let fits = self.regs.run_fits(Space::Uc, first, count);
-                    if self.reader_check(at, sites::UCONFIG_INDEX_RUN, fits, u64::from(first), name::REG_BEYOND_FILE) {
+                    if {
+                        let mut evaluation =
+                            packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::UconfigIndexRun::ROW, packet_seal::UconfigIndexRun::FACTS);
+                        let pass = self.regs.run_fits_with(&mut evaluation, Space::Uc, first, count);
+                        let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.uconfig_index_run.consume", pass);
+                        self.reader_source(self.reader_at(at), sites::UCONFIG_INDEX_RUN,
+                            WhatIfOutcome::Exact(pass), Some(u64::from(first)), name::REG_BEYOND_FILE);
+                        pass
+                    } {
                         self.regs.unprove_range(Space::Uc, first, count as u32);
                     }
                 }
@@ -1430,14 +1899,24 @@ impl<D: ReplayDiagnostics> Reader<D> {
             }
             // (The config registers are in none of the three files.)
             op::SET_CONFIG_REG => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_config_reg", u64::from(opcode));
-                self.note_skip(name::SET_CONFIG_REG)
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::SetConfigReg>(batch, run, || self.reader_at(at), name::SET_CONFIG_REG);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_config_reg.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_config_reg", encodings: None }, Some(u64::from(opcode)), "-");
+                self.note_skip(selected)
             }
             // PAL `PM4_PFP_SET_SH_REG_OFFSET` has reg_offset (ordinal2 15:0) and an offset into a buffer, and no register count: which SH
             // registers it writes is not defined by the packet, so none of them is proven afterwards.
             op::SET_SH_REG_OFFSET => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_sh_reg_offset", u64::from(opcode));
-                self.note_skip(name::SET_SH_REG_OFFSET);
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::SetShRegOffset>(batch, run, || self.reader_at(at), name::SET_SH_REG_OFFSET);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_sh_reg_offset.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_sh_reg_offset", encodings: None }, Some(u64::from(opcode)), "-");
+                self.note_skip(selected);
                 self.regs.unprove(Space::Sh);
             }
             // The three LOAD packets of the title's library (`sceAgcDcbSet{Cx,Sh,Uc}RegistersIndirect`): [address low, address high, pair count] and a table
@@ -1445,122 +1924,271 @@ impl<D: ReplayDiagnostics> Reader<D> {
             // address high, ordinal4 reg_offset and data_format, ordinal5 num_dwords): a packet of another payload length is named and not loaded, and so is an
             // address word whose PAL `index` bits are not 0 (direct_addr). Cost: two compares per LOAD packet.
             op::LOAD_CONTEXT_REG_INDEX => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "load_context_reg_index", u64::from(opcode));
-                self.load_packet(Space::Ctx, n, p)
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::LoadContextRegIndex>(batch, run, || self.reader_at(at), Space::Ctx);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.load_context_reg_index.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "load_context_reg_index", encodings: None }, Some(u64::from(opcode)), "-");
+                self.load_packet(selected, n, p)
             }
             op::LOAD_SH_REG_INDEX => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "load_sh_reg_index", u64::from(opcode));
-                self.load_packet(Space::Sh, n, p)
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::LoadShRegIndex>(batch, run, || self.reader_at(at), Space::Sh);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.load_sh_reg_index.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "load_sh_reg_index", encodings: None }, Some(u64::from(opcode)), "-");
+                self.load_packet(selected, n, p)
             }
             op::LOAD_UCONFIG_REG => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "load_uconfig_reg", u64::from(opcode));
-                self.load_packet(Space::Uc, n, p)
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::LoadUconfigReg>(batch, run, || self.reader_at(at), Space::Uc);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.load_uconfig_reg.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "load_uconfig_reg", encodings: None }, Some(u64::from(opcode)), "-");
+                self.load_packet(selected, n, p)
             }
             // PAL `PFP_CLEAR_STATE_cmd_enum`: 0 clear_state, 1 push_state, 2 pop_state, 3 push_clear_state (the same four operations as the
             // private CONTEXT_STATE packet); the field is bits 3:0 of the one payload dword. Another value is named, nothing is done.
             op::CLEAR_STATE => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "clear_state", u64::from(opcode));
-                self.context_state(p(0) & 0xF, name::CLEAR_STATE_CMD_UNKNOWN)
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::ClearState>(batch, run, || self.reader_at(at), p(0) & 0xF);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.clear_state.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "clear_state", encodings: None }, Some(u64::from(opcode)), "-");
+                self.context_state(selected, name::CLEAR_STATE_CMD_UNKNOWN)
             }
             op::PFP_SYNC_ME => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "pfp_sync_me", u64::from(opcode));
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::PfpSyncMe>(batch, run, || self.reader_at(at), Flow::Next);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.pfp_sync_me.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "pfp_sync_me", encodings: None }, Some(u64::from(opcode)), "-");
+                return selected;
             }
             // PAL `PM4_ME_CONTEXT_CONTROL`: dword 1 the load enables, dword 2 the shadow enables (what the CP loads and saves across a context switch
             // with a shadow area). All zero is a packet that does nothing; any bit set asks for a load or shadow of register state that is not modelled.
             op::CONTEXT_CONTROL => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "context_control", u64::from(opcode));
-                let uses_shadow = p(0) != 0 || (n > 1 && p(1) != 0);
-                if !self.reader_check(at, sites::CONTEXT_SHADOW, !uses_shadow, u64::from(uses_shadow), name::CONTEXT_CONTROL_BITS_UNMODELLED) {
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::ContextControl>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.context_control.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "context_control", encodings: None }, Some(u64::from(opcode)), "-");
+                if !{
+                    let mut evaluation =
+                        packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::ContextShadow::ROW, packet_seal::ContextShadow::FACTS);
+                    let pass = context_shadow_supported(&mut evaluation, selected, n, p);
+                    let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.context_shadow.consume", pass);
+                    self.reader_source(self.reader_at(at), sites::CONTEXT_SHADOW,
+                        WhatIfOutcome::Exact(pass), Some(u64::from(!pass)), name::CONTEXT_CONTROL_BITS_UNMODELLED);
+                    pass
+                } {
                     self.note_skip(name::CONTEXT_CONTROL_BITS_UNMODELLED);
                 }
                 // PM4_ME_CONTEXT_CONTROL ordinal2: load_per_context_state bit 1, load_global_uconfig bit 15, load_gfx_sh_regs bit 16,
                 // load_cs_sh_regs bit 24 (the load of a register file from the shadow area: the values are not known). The shadow enables
                 // (ordinal3) only save, and change no register.
                 let load = p(0);
-                if self.reader_selector(at, sites::CONTEXT_LOAD_CTX, load & (1 << 1) != 0, u64::from(load), "context_shadow_load_ctx") {
+                if {
+                    let (mut evaluation, taken) =
+                        evaluate::<P, packet_seal::LoadContext>(batch, run, || self.reader_at(at), load);
+                    let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.context_load_ctx.consume", taken);
+                    self.reader_source(self.reader_at(at), sites::CONTEXT_LOAD_CTX,
+                        WhatIfOutcome::Selector { taken, route: "context_shadow_load_ctx" }, Some(u64::from(load)), "-");
+                    taken
+                } {
                     self.regs.unprove(Space::Ctx);
                 }
-                if self.reader_selector(at, sites::CONTEXT_LOAD_SH, load & (1 << 16 | 1 << 24) != 0, u64::from(load), "context_shadow_load_sh") {
+                if {
+                    let (mut evaluation, taken) =
+                        evaluate::<P, packet_seal::LoadShader>(batch, run, || self.reader_at(at), load);
+                    let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.context_load_sh.consume", taken);
+                    self.reader_source(self.reader_at(at), sites::CONTEXT_LOAD_SH,
+                        WhatIfOutcome::Selector { taken, route: "context_shadow_load_sh" }, Some(u64::from(load)), "-");
+                    taken
+                } {
                     self.regs.unprove(Space::Sh);
                 }
-                if self.reader_selector(at, sites::CONTEXT_LOAD_UC, load & (1 << 15) != 0, u64::from(load), "context_shadow_load_uc") {
+                if {
+                    let (mut evaluation, taken) =
+                        evaluate::<P, packet_seal::LoadUconfig>(batch, run, || self.reader_at(at), load);
+                    let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.context_load_uc.consume", taken);
+                    self.reader_source(self.reader_at(at), sites::CONTEXT_LOAD_UC,
+                        WhatIfOutcome::Selector { taken, route: "context_shadow_load_uc" }, Some(u64::from(load)), "-");
+                    taken
+                } {
                     self.regs.unprove(Space::Uc);
                 }
             }
             // Partial flushes, cache actions and acquires order GPU work; none runs here.
             op::ACQUIRE_MEM => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "acquire_mem", u64::from(opcode));
-                self.counts.events += 1
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::AcquireMem>(batch, run, || self.reader_at(at), 1);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.acquire_mem.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "acquire_mem", encodings: None }, Some(u64::from(opcode)), "-");
+                self.counts.events += selected
             }
             op::EVENT_WRITE => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "event_write", u64::from(opcode));
                 self.counts.events += 1;
                 // Bits 5:0 of the first payload dword are the event type, bits 11:8 the event index (PAL `PM4_ME_EVENT_WRITE`,
                 // ordinal2 `event_type : 6`, `reserved1 : 2`, `event_index : 4`).
-                let first = p(0);
+                let first = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::EventWrite>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.event_write.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "event_write", encodings: None }, Some(u64::from(opcode)), "-");
                 let event = first & 0x3F;
                 let index = (first >> 8) & 0xF;
                 let mut named = true;
-                if self.reader_selector(at, sites::EVENT_OCCLUSION, occlusion_event(event), u64::from(event), "occlusion_event") {
+                if {
+                    let (mut evaluation, taken) =
+                        evaluate::<P, packet_seal::OcclusionEvent>(batch, run, || self.reader_at(at), event);
+                    let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.event_occlusion.consume", taken);
+                    self.reader_source(self.reader_at(at), sites::EVENT_OCCLUSION,
+                        WhatIfOutcome::Selector { taken, route: "occlusion_event" }, Some(u64::from(event)), "-");
+                    taken
+                } {
                     self.note_skip_detail(name::OCCLUSION_EVENT_UNMODELLED, event);
-                } else if self.reader_selector(at, sites::EVENT_PIPELINE, event == EVENT_SAMPLE_PIPELINESTAT, u64::from(event), "pipeline_statistics_event") {
+                } else if {
+                    let (mut evaluation, taken) =
+                        evaluate::<P, packet_seal::PipelineEvent>(batch, run, || self.reader_at(at), event);
+                    let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.event_pipeline.consume", taken);
+                    self.reader_source(self.reader_at(at), sites::EVENT_PIPELINE,
+                        WhatIfOutcome::Selector { taken, route: "pipeline_statistics_event" }, Some(u64::from(event)), "-");
+                    taken
+                } {
                     self.note_skip(name::PIPELINE_STAT_EVENT_UNMODELLED);
-                } else if self.reader_selector(at, sites::EVENT_STREAMOUT, streamout_stat_event(event), u64::from(event), "streamout_statistics_event") {
+                } else if {
+                    let (mut evaluation, taken) =
+                        evaluate::<P, packet_seal::StreamoutEvent>(batch, run, || self.reader_at(at), event);
+                    let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.event_streamout.consume", taken);
+                    self.reader_source(self.reader_at(at), sites::EVENT_STREAMOUT,
+                        WhatIfOutcome::Selector { taken, route: "streamout_statistics_event" }, Some(u64::from(event)), "-");
+                    taken
+                } {
                     self.note_skip_detail(name::STREAMOUT_STAT_EVENT_UNMODELLED, event);
                 } else {
-                    named = false;
+                    named = {
+                        let mut evaluation = packet_seal::begin::<P>(
+                            batch, run, || self.reader_at(at), packet_seal::OtherEvent::ROW, packet_seal::OtherEvent::FACTS,
+                        );
+                        let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.other_event.taken", false);
+                        rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.other_event.consume", result)
+                    };
                 }
-                self.reader_selector(at, sites::EVENT_UNNAMED, !named, u64::from(event), "other_event_type");
+                self.reader_source(self.reader_at(at), sites::EVENT_UNNAMED,
+                    WhatIfOutcome::Selector { taken: !named, route: "other_event_type" }, Some(u64::from(event)), "-");
                 // The packet's layout is defined only for the indices of PAL `ME_EVENT_WRITE_event_index_enum`: 0 (other) and 4
                 // (cs_vs_ps_partial_flush) carry no address (ordinal3 and ordinal4 are defined for indices 1 to 3 only), so such an event
                 // writes nothing to memory; the event type is a flush, sync, trace or counter control of the GPU itself, which a native
                 // engine does with its own barriers. Any other index with a type that has no rule for it (5 to 7, 12 to 15, GFX11 8 to 11, or
                 // 1 to 3 with a type that does not carry that form) is named. Cost: two compares per EVENT_WRITE.
                 if !named {
-                    let valid = index == 0 || index == 4 || event_address_index(event) == Some(index);
-                    if !self.reader_check(at, sites::EVENT_INDEX, valid, u64::from(index), name::EVENT_INDEX_UNMODELLED) {
+                    if !{
+                        let (mut evaluation, pass) =
+                            evaluate::<P, packet_seal::EventIndex>(batch, run, || self.reader_at(at), (event, index));
+                        let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.event_index.consume", pass);
+                        self.reader_source(self.reader_at(at), sites::EVENT_INDEX,
+                            WhatIfOutcome::Exact(pass), Some(u64::from(index)), name::EVENT_INDEX_UNMODELLED);
+                        pass
+                    } {
                         self.note_skip_detail(name::EVENT_INDEX_UNMODELLED, index);
                     }
                 }
                 // One rule for every event type that carries an address (`event_address_index`): with its index and fewer than 3
                 // payload dwords the address words are missing; with a high dword past bit 47 the address is not one the engine reads.
-                if self.reader_selector(at, sites::EVENT_ADDRESS_FORM, event_address_index(event) == Some(index), u64::from(first), "event_address_form") {
-                    if !self.reader_check(at, sites::EVENT_ADDRESS_SIZE, n >= 3, n, name::OCCLUSION_EVENT_NO_ADDRESS) {
+                if {
+                    let (mut evaluation, taken) =
+                        evaluate::<P, packet_seal::EventAddress>(batch, run, || self.reader_at(at), (event, index));
+                    let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.event_address_form.consume", taken);
+                    self.reader_source(self.reader_at(at), sites::EVENT_ADDRESS_FORM,
+                        WhatIfOutcome::Selector { taken, route: "event_address_form" }, Some(u64::from(first)), "-");
+                    taken
+                } {
+                    if !{
+                        let (mut evaluation, pass) =
+                            evaluate::<P, packet_seal::EventAddressSize>(batch, run, || self.reader_at(at), n);
+                        let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.event_address_size.consume", pass);
+                        self.reader_source(self.reader_at(at), sites::EVENT_ADDRESS_SIZE,
+                            WhatIfOutcome::Exact(pass), Some(n), name::OCCLUSION_EVENT_NO_ADDRESS);
+                        pass
+                    } {
                         self.note_skip_detail(name::OCCLUSION_EVENT_NO_ADDRESS, event);
                     } else {
                         let high = p(2);
-                        if !self.reader_check(at, sites::EVENT_ADDRESS_HIGH, !address_beyond_48_bits(high), u64::from(high), name::EVENT_ADDRESS_HIGH_BITS) {
+                        if !{
+                            let (mut evaluation, pass) =
+                                evaluate::<P, packet_seal::EventAddressHigh>(batch, run, || self.reader_at(at), high);
+                            let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.event_address_high.consume", pass);
+                            self.reader_source(self.reader_at(at), sites::EVENT_ADDRESS_HIGH,
+                                WhatIfOutcome::Exact(pass), Some(u64::from(high)), name::EVENT_ADDRESS_HIGH_BITS);
+                            pass
+                        } {
                             self.note_skip_detail(name::EVENT_ADDRESS_HIGH_BITS, event);
                         }
                     }
                     // PAL `PM4_ME_EVENT_WRITE` ordinal3: reserved1 2:0 below address_lo 31:3. One AND per address-carrying event.
                     if n >= 3 {
                         let low = p(1);
-                        if !self.reader_check(at, sites::EVENT_ADDRESS_LOW, low & 7 == 0, u64::from(low), name::EVENT_WRITE_ADDRESS_RESERVED_BITS) {
+                        if !{
+                            let (mut evaluation, pass) =
+                                evaluate::<P, packet_seal::EventAddressLow>(batch, run, || self.reader_at(at), low);
+                            let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.event_address_low.consume", pass);
+                            self.reader_source(self.reader_at(at), sites::EVENT_ADDRESS_LOW,
+                                WhatIfOutcome::Exact(pass), Some(u64::from(low)), name::EVENT_WRITE_ADDRESS_RESERVED_BITS);
+                            pass
+                        } {
                             self.note_skip_detail(name::EVENT_WRITE_ADDRESS_RESERVED_BITS, event);
                         }
                     }
                 }
             }
             op::INDEX_TYPE => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "index_type", u64::from(opcode));
-                self.regs.set(Space::Uc, REG_VGT_INDEX_TYPE, p(0));
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::IndexType>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.index_type.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "index_type", encodings: None }, Some(u64::from(opcode)), "-");
+                self.regs.set(Space::Uc, REG_VGT_INDEX_TYPE, selected);
             }
             op::INDEX_BASE => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "index_base", u64::from(opcode));
-                self.index_base = addr64(p(0), p(1))
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::IndexBase>(batch, run, || self.reader_at(at), addr64(p(0), p(1)));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.index_base.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "index_base", encodings: None }, Some(u64::from(opcode)), "-");
+                self.index_base = selected
             }
             op::INDEX_BUFFER_SIZE => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "index_buffer_size", u64::from(opcode));
-                self.index_count = p(0)
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::IndexBufferSize>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.index_buffer_size.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "index_buffer_size", encodings: None }, Some(u64::from(opcode)), "-");
+                self.index_count = selected
             }
             op::NUM_INSTANCES => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "num_instances", u64::from(opcode));
-                self.num_instances = p(0).max(1);
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::NumInstances>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.num_instances.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "num_instances", encodings: None }, Some(u64::from(opcode)), "-");
+                self.num_instances = selected.max(1);
                 self.num_instances_set = true;
             }
             op::SET_BASE => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_base", u64::from(opcode));
                 // PAL `PM4_PFP_SET_BASE` (gfx9_plus_merged_f32_pfp_pm4_packets.h): base_index in bits 3:0 of the first word (0
                 // display_list_patch_table_base, 1 patch_table_base, 4 load_reg_index_base, 5 indirect_data_base, 6
                 // execute_indirect_v2), the address in bits 31:3 of the second word and the third (the low 3 bits are reserved),
@@ -1572,153 +2200,376 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 // that is the only packet of base_index 2 it emits: the pair (2, compute) is the dispatch base as well. Any other
                 // pair, or a reserved bit set, is a base this reader does not decode: both indirect bases are then unknown
                 // (`bases_unknown`) until a SET_BASE that sets one, and a command that stands on one refuses.
-                let compute = h & 2 != 0;
-                let data = p(1) & 7 == 0 && p(0) == 5;
-                if self.reader_selector(at, sites::BASE_DATA, data, u64::from(data), "set_base_dma_data") {
+                let compute = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::SetBase>(batch, run, || self.reader_at(at), h & 2 != 0);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_base.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_base", encodings: None }, Some(u64::from(opcode)), "-");
+                if {
+                    let mut evaluation =
+                        packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::DataBase::ROW, packet_seal::DataBase::FACTS);
+                    let taken = data_base(&mut evaluation, p);
+                    let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.base_data.consume", taken);
+                    self.reader_source(self.reader_at(at), sites::BASE_DATA,
+                        WhatIfOutcome::Selector { taken, route: "set_base_dma_data" }, Some(u64::from(taken)), "-");
+                    taken
+                } {
                     // base_index 5, `indirect_data_base`: the base of DMA_DATA's indirect addresses, one per shader type; neither indirect-draw base changes.
                     self.indirect_data_base[compute as usize] = DataBase::Set(addr64(p(1), p(2)));
                 } else if {
-                    let args = p(1) & 7 == 0 && ((p(0) == 1) || (p(0) == 2 && compute));
-                    self.reader_check(at, sites::BASE_ARGS, args, u64::from(args), name::SET_BASE_UNKNOWN)
+                    let mut evaluation =
+                        packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::ArgumentBase::ROW, packet_seal::ArgumentBase::FACTS);
+                    let pass = argument_base(&mut evaluation, p, compute);
+                    let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.base_args.consume", pass);
+                    self.reader_source(self.reader_at(at), sites::BASE_ARGS,
+                        WhatIfOutcome::Exact(pass), Some(u64::from(pass)), name::SET_BASE_UNKNOWN);
+                    pass
                 } {
                     let base = addr64(p(1), p(2));
-                    if self.reader_selector(at, sites::BASE_COMPUTE, compute, u64::from(h), "set_base_compute") {
+                    if {
+                        let (mut evaluation, taken) =
+                            evaluate::<P, packet_seal::ComputeBase>(batch, run, || self.reader_at(at), compute);
+                        let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.base_compute.consume", taken);
+                        self.reader_source(self.reader_at(at), sites::BASE_COMPUTE,
+                            WhatIfOutcome::Selector { taken, route: "set_base_compute" }, Some(u64::from(h)), "-");
+                        taken
+                    } {
                         self.dispatch_indirect_base = base;
                         self.bases_unknown &= !2;
                     } else {
-                        self.draw_indirect_base = base;
+                        self.draw_indirect_base = {
+                            let mut evaluation = packet_seal::begin::<P>(
+                                batch, run, || self.reader_at(at), packet_seal::GraphicsBase::ROW, packet_seal::GraphicsBase::FACTS,
+                            );
+                            let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.graphics_base.taken", base);
+                            rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.graphics_base.consume", result)
+                        };
                         self.bases_unknown &= !1;
                     }
                 } else {
+                    let unknown = {
+                        let mut evaluation = packet_seal::begin::<P>(
+                            batch, run, || self.reader_at(at), packet_seal::UnknownBases::ROW, packet_seal::UnknownBases::FACTS,
+                        );
+                        let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.unknown_bases.taken", 3);
+                        rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.unknown_bases.consume", result)
+                    };
                     self.note_skip_detail(name::SET_BASE_UNKNOWN, p(0) & 0xF | (h >> 1 & 1) << 4);
-                    self.bases_unknown = 3;
+                    self.bases_unknown = unknown;
                 }
             }
             op::SET_PREDICATION => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_predication", u64::from(opcode));
-                self.set_predication(n, p)
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::SetPredication>(batch, run, || self.reader_at(at), n);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.set_predication.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "set_predication", encodings: None }, Some(u64::from(opcode)), "-");
+                self.set_predication(selected, p)
             }
             op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT
             | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "draw", u64::from(opcode));
+                let opcode = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::Draw>(batch, run, || self.reader_at(at), opcode);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.draw.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "draw", encodings: None }, Some(u64::from(opcode)), "-");
                 self.draw(opcode, h);
                 self.notify(opcode, h, at, n, p);
             }
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "dispatch", u64::from(opcode));
+                let opcode = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::Dispatch>(batch, run, || self.reader_at(at), opcode);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.dispatch.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "dispatch", encodings: None }, Some(u64::from(opcode)), "-");
                 self.probe_cmd("dispatch", opcode, self.counts.dispatches + 1);
                 self.dispatch(opcode, h, n, p);
                 self.notify(opcode, h, at, n, p);
             }
             op::WRITE_DATA => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "write_data", u64::from(opcode));
                 self.probe_cmd("cp write_data", opcode, self.counts.write_data + 1);
-                self.write_data(n, p)
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::WriteData>(batch, run, || self.reader_at(at), n);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.write_data.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "write_data", encodings: None }, Some(u64::from(opcode)), "-");
+                self.write_data(selected, p)
             }
             op::COPY_DATA => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "copy_data", u64::from(opcode));
                 self.probe_cmd("cp copy_data", opcode, self.counts.copy_data + 1);
-                self.copy_data(p)
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::CopyData>(batch, run, || self.reader_at(at), p);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.copy_data.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "copy_data", encodings: None }, Some(u64::from(opcode)), "-");
+                self.copy_data(selected)
             }
             op::DMA_DATA => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "dma_data", u64::from(opcode));
                 self.probe_cmd("cp dma_data", opcode, self.counts.dma_data + 1);
-                if <D::WhatIf as super::issue::allwhy::what_if::Policy>::ENABLED && let Some(hook) = &mut self.hook {
-                    let command = At { queue: self.queue, submit: self.counts.submits, packet: at, seq: self.counts.packets };
-                    hook.what_if_dma_form(command, p(0), p(5));
-                }
-                let c1 = p(0);
+                let c1 = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::DmaData>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.dma_data.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "dma_data", encodings: None }, Some(u64::from(opcode)), "-");
                 let c6 = p(5);
-                let defined = self.dma_data_source_defined(c1, c6);
-                if self.reader_check(at, sites::DMA_SOURCE, defined, u64::from(c1) << 32 | u64::from(c6), DMA_DATA_SRC_SEL_SAS_UNMODELLED) {
-                    self.dma_data(p, h & 2 != 0)
+                let source = {
+                    let (mut evaluation, source) =
+                        evaluate::<P, packet_seal::DmaSource>(batch, run, || self.reader_at(at), (c1, c6));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.dma_source.consume", source)
+                };
+                if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some(hook) = &mut self.hook {
+                    let command = At { queue: self.queue, submit: self.counts.submits, packet: at, seq: self.counts.packets };
+                    hook.what_if_dma_form(command, c1, c6);
+                }
+                self.reader_source(self.reader_at(at), sites::DMA_SOURCE,
+                    WhatIfOutcome::Exact(source.is_ok()), Some(u64::from(c1) << 32 | u64::from(c6)), DMA_DATA_SRC_SEL_SAS_UNMODELLED);
+                match source {
+                    Ok(()) => self.dma_data(p, h & 2 != 0),
+                    Err(source) => {
+                        self.counts.dma_data += 1;
+                        self.note_skip_detail(DMA_DATA_SRC_SEL_SAS_UNMODELLED, source);
+                    }
                 }
             }
             op::RELEASE_MEM => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "release_mem", u64::from(opcode));
                 self.probe_cmd("cp release_mem", opcode, self.counts.release_mem + 1);
-                self.release_mem(p)
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::ReleaseMem>(batch, run, || self.reader_at(at), p);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.release_mem.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "release_mem", encodings: None }, Some(u64::from(opcode)), "-");
+                self.release_mem(selected)
             }
             op::WAIT_REG_MEM => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "wait_reg_mem", u64::from(opcode));
-                return self.wait_reg_mem(p(0), addr64(p(1), p(2)), false, p(3) as u64, p(4) as u64);
+                let control = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::WaitRegMem>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.wait_reg_mem.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "wait_reg_mem", encodings: None }, Some(u64::from(opcode)), "-");
+                let address = addr64(p(1), p(2));
+                let wide = {
+                    let mut evaluation = packet_seal::begin::<P>(
+                        batch, run, || self.reader_at(at), packet_seal::WaitWord::ROW, packet_seal::WaitWord::FACTS,
+                    );
+                    let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.wait_word.taken", false);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.wait_word.consume", result)
+                };
+                return self.wait_reg_mem(control, address, wide, p(3) as u64, p(4) as u64);
             }
             op::WAIT_REG_MEM64 => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "wait_reg_mem64", u64::from(opcode));
-                return self.wait_reg_mem(p(0), addr64(p(1), p(2)), true, addr64(p(3), p(4)), addr64(p(5), p(6)));
+                let control = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::WaitRegMem64>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.wait_reg_mem64.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "wait_reg_mem64", encodings: None }, Some(u64::from(opcode)), "-");
+                let address = addr64(p(1), p(2));
+                let wide = {
+                    let mut evaluation = packet_seal::begin::<P>(
+                        batch, run, || self.reader_at(at), packet_seal::WaitDoubleword::ROW, packet_seal::WaitDoubleword::FACTS,
+                    );
+                    let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.wait_doubleword.taken", true);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.wait_doubleword.consume", result)
+                };
+                return self.wait_reg_mem(control, address, wide, addr64(p(3), p(4)), addr64(p(5), p(6)));
             }
             op::COND_EXEC => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "cond_exec", u64::from(opcode));
                 // The word at the address is zero: skip the next `skip` dwords.
-                let a = addr64(p(0), p(1));
+                let address_low = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::CondExec>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.cond_exec.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "cond_exec", encodings: None }, Some(u64::from(opcode)), "-");
+                let a = addr64(address_low, p(1));
                 let skip = p(3) & 0x3FFF;
-                let mapped = self.host.mapped(a, 4);
-                if !self.reader_check(at, sites::COND_MAPPED, mapped, a, name::COND_EXEC_UNREADABLE) {
-                    self.note_skip(name::COND_EXEC_UNREADABLE);
-                    self.reader_rule_predicate(at, TranslationCheck::ReaderControl, false, a, name::COND_EXEC_UNREADABLE);
-                    self.what_if_reader(at, TranslationCheck::Site(sites::COND_WORD), WhatIfOutcome::MaskEqual { mask: u32::MAX, expected: 0 }, None, "-");
+                let read_proof = if let Some(address) = {
+                    let (mut evaluation, address) = self.cond_exec_mapped::<P>(batch, run, at, a);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_mapped_read.consume", address)
+                } {
+                    let mut evaluation = packet_seal::begin::<P>(
+                        batch, run, || self.reader_at(at), packet_seal::CondVisible::ROW, packet_seal::CondVisible::FACTS,
+                    );
+                    let visible = self.before_cpu_read_with(&mut evaluation, address, 4);
+                    Some(rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_visible.consume", visible))
                 } else {
-                    let visible = self.before_cpu_read(a, 4);
-                    self.reader_rule_predicate(at, TranslationCheck::ReaderControl, visible, a, "cond_exec_read_unproved");
-                    if !self.reader_check(at, sites::COND_VISIBLE, visible, a, "cond_exec_read_unproved") {
-                        self.what_if_reader(at, TranslationCheck::Site(sites::COND_WORD), WhatIfOutcome::MaskEqual { mask: u32::MAX, expected: 0 }, None, "-");
-                        return Flow::Stop;
+                    None
+                };
+                let (mut evaluation, read) =
+                    evaluate::<P, packet_seal::CondRead>(batch, run, || self.reader_at(at), read_proof);
+                match {
+                    let adopted = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_read.consume", read);
+                    drop(evaluation);
+                    adopted
+                } {
+                    packet_seal::CondReadiness::Unmapped => {
+                        self.note_skip(name::COND_EXEC_UNREADABLE);
+                        self.what_if_reader(at, TranslationCheck::ReaderControl, WhatIfOutcome::Exact(false), Some(a), name::COND_EXEC_UNREADABLE);
+                        self.what_if_reader(at, TranslationCheck::Site(sites::COND_WORD),
+                            WhatIfOutcome::MaskEqual { mask: u32::MAX, expected: 0 }, None, "-");
                     }
-                    let word = self.host.rd32(a);
-                    if self.reader_selector(at, sites::COND_WORD, word == 0, u64::from(word), "cond_exec_skip") {
-                        return Flow::Skip(skip);
+                    read @ (packet_seal::CondReadiness::Unproved | packet_seal::CondReadiness::Readable) => {
+                        let visible = matches!(read, packet_seal::CondReadiness::Readable);
+                        self.what_if_reader(at, TranslationCheck::ReaderControl, WhatIfOutcome::Exact(visible), Some(a), "cond_exec_read_unproved");
+                        self.reader_source(self.reader_at(at), sites::COND_VISIBLE, WhatIfOutcome::Exact(visible), Some(a), "cond_exec_read_unproved");
+                        if let Some(stop) = {
+                            let (mut evaluation, stop) =
+                                evaluate::<P, packet_seal::CondProofStop>(batch, run, || self.reader_at(at), visible);
+                            rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_proof_stop.consume", stop)
+                        } {
+                            self.packet_assume_cond_read_proof(at, a);
+                            return stop;
+                        }
+                        let word = self.host.rd32(a);
+                        if {
+                            let (mut evaluation, taken) =
+                                evaluate::<P, packet_seal::CondWord>(batch, run, || self.reader_at(at), word);
+                            let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_word.consume", taken);
+                            self.reader_source(self.reader_at(at), sites::COND_WORD,
+                                WhatIfOutcome::Selector { taken, route: "cond_exec_skip" }, Some(u64::from(word)), "-");
+                            taken
+                        } {
+                            return {
+                                let (mut evaluation, result) =
+                                    evaluate::<P, packet_seal::CondSkipReturn>(batch, run, || self.reader_at(at), skip);
+                                rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_skip_return.consume", result)
+                            };
+                        }
                     }
                 }
             }
             op::INDIRECT_BUFFER => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "indirect_buffer", u64::from(opcode));
-                let a = addr64(p(0) & !3, p(1));
+                let address_low = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::IndirectBuffer>(batch, run, || self.reader_at(at), p(0) & !3);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.indirect_buffer.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "indirect_buffer", encodings: None }, Some(u64::from(opcode)), "-");
+                let a = addr64(address_low, p(1));
                 let c = p(2);
                 let size = c & 0xF_FFFF;
                 // PAL `PM4_PFP_INDIRECT_BUFFER` ordinal4: ib_size 19:0, chain 20, pre_ena 21, vmid 27:24, cache_policy 29:28 (a cache hint, all
                 // four values defined), pre_resume 30. pre_ena only enables a preemption the walk never does. A nonzero vmid is another address
                 // space and pre_resume a buffer resumed after a preemption: neither is carried out, the buffer is named and not followed.
-                if !self.reader_check(at, sites::IB_VMID, (c >> 24) & 0xF == 0, u64::from((c >> 24) & 0xF), "indirect_buffer_vmid_unmodelled") {
+                if !{
+                    let (mut evaluation, pass) =
+                        evaluate::<P, packet_seal::IndirectVmid>(batch, run, || self.reader_at(at), c);
+                    let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.ib_vmid.consume", pass);
+                    self.reader_source(self.reader_at(at), sites::IB_VMID,
+                        WhatIfOutcome::Exact(pass), Some(u64::from((c >> 24) & 0xF)), "indirect_buffer_vmid_unmodelled");
+                    pass
+                } {
+                    let flow = {
+                        let (mut evaluation, result) =
+                            evaluate::<P, packet_seal::IndirectVmidReturn>(batch, run, || self.reader_at(at), ());
+                        rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.indirect_vmid_return.consume", result)
+                    };
                     self.note_skip_detail(name::INDIRECT_BUFFER_FIELD_UNMODELLED, 1);
                     self.what_if_suffix(a, 4 * u64::from(size), "indirect_buffer_vmid_unmodelled");
-                    return Flow::Next;
+                    return flow;
                 }
-                if !self.reader_check(at, sites::IB_RESUME, c & (1 << 30) == 0, u64::from(c), "indirect_buffer_pre_resume_unmodelled") {
+                if !{
+                    let (mut evaluation, pass) =
+                        evaluate::<P, packet_seal::IndirectResume>(batch, run, || self.reader_at(at), c);
+                    let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.ib_resume.consume", pass);
+                    self.reader_source(self.reader_at(at), sites::IB_RESUME,
+                        WhatIfOutcome::Exact(pass), Some(u64::from(c)), "indirect_buffer_pre_resume_unmodelled");
+                    pass
+                } {
+                    let flow = {
+                        let (mut evaluation, result) =
+                            evaluate::<P, packet_seal::IndirectResumeReturn>(batch, run, || self.reader_at(at), ());
+                        rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.indirect_resume_return.consume", result)
+                    };
                     self.note_skip_detail(name::INDIRECT_BUFFER_FIELD_UNMODELLED, 2);
                     self.what_if_suffix(a, 4 * u64::from(size), "indirect_buffer_pre_resume_unmodelled");
-                    return Flow::Next;
+                    return flow;
                 }
-                if self.reader_selector(at, sites::IB_CHAIN, c & (1 << 20) != 0, u64::from(c), "indirect_buffer_chain") {
-                    return Flow::Chain(a, size);
+                if {
+                    let (mut evaluation, taken) =
+                        evaluate::<P, packet_seal::IndirectChain>(batch, run, || self.reader_at(at), c);
+                    let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.ib_chain.consume", taken);
+                    self.reader_source(self.reader_at(at), sites::IB_CHAIN,
+                        WhatIfOutcome::Selector { taken, route: "indirect_buffer_chain" }, Some(u64::from(c)), "-");
+                    taken
+                } {
+                    return {
+                        let (mut evaluation, result) =
+                            evaluate::<P, packet_seal::IndirectChainReturn>(batch, run, || self.reader_at(at), (a, size));
+                        rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.indirect_chain_return.consume", result)
+                    };
                 }
+                P::flush(self, batch, run);
                 self.nested(a, size, at);
             }
             op::REWIND => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "rewind", u64::from(opcode));
                 // The parser stalls until the CPU marks the packet valid.
-                let valid = p(0) & (1 << 31) != 0;
-                if !self.reader_selector(at, sites::REWIND_VALID, valid, u64::from(valid), "rewind_already_valid") {
-                    let result = self.wait_rewind_valid(at);
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::Rewind>(batch, run, || self.reader_at(at), p(0));
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.rewind.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "rewind", encodings: None }, Some(u64::from(opcode)), "-");
+                if !{
+                    let (mut evaluation, taken) =
+                        evaluate::<P, packet_seal::RewindValid>(batch, run, || self.reader_at(at), selected);
+                    let taken = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.rewind_valid.consume", taken);
+                    self.reader_source(self.reader_at(at), sites::REWIND_VALID,
+                        WhatIfOutcome::Selector { taken, route: "rewind_already_valid" }, Some(u64::from(taken)), "-");
+                    taken
+                } {
+                    let result = {
+                        let mut evaluation =
+                            packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::RewindWait::ROW, packet_seal::RewindWait::FACTS);
+                        let result = self.wait_rewind_valid(&mut evaluation, at);
+                        Self::adopt_rewind_wait(&mut evaluation, result)
+                    };
                     if let Some(valid) = result {
-                        self.reader_check(at, sites::REWIND_WAIT, valid, at + 4, name::STOP_REWIND_NEVER_VALID);
+                        self.reader_source(self.reader_at(at), sites::REWIND_WAIT,
+                            WhatIfOutcome::Exact(valid), Some(at + 4), name::STOP_REWIND_NEVER_VALID);
                     } else {
                         self.reader_source(self.reader_at(at), sites::REWIND_WAIT, WhatIfOutcome::Unresolved("rewind_wait_interrupted"), Some(at + 4), name::STOP_REWIND_NEVER_VALID);
                     }
-                    self.reader_selector(at, sites::REWIND_TIMEOUT, result == Some(false), 0, "rewind_wait_budget_exhausted");
-                    self.reader_selector(at, sites::REWIND_STOP, result.is_none(), 0, "rewind_wait_interrupted");
+                    self.reader_source(self.reader_at(at), sites::REWIND_TIMEOUT,
+                        WhatIfOutcome::Selector { taken: result == Some(false), route: "rewind_wait_budget_exhausted" }, Some(0), "-");
+                    self.reader_source(self.reader_at(at), sites::REWIND_STOP,
+                        WhatIfOutcome::Selector { taken: result.is_none(), route: "rewind_wait_interrupted" }, Some(0), "-");
                     match result {
                         Some(true) => {}
                         Some(false) => {
+                            let flow = {
+                                let (mut evaluation, result) =
+                                    evaluate::<P, packet_seal::RewindTimeoutReturn>(batch, run, || self.reader_at(at), ());
+                                rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.rewind_timeout_return.consume", result)
+                            };
                             self.stop(name::STOP_REWIND_NEVER_VALID, at);
-                            return Flow::Stop;
+                            return flow;
                         }
-                        None => return Flow::Stop,
+                        None => return {
+                            let (mut evaluation, result) =
+                                evaluate::<P, packet_seal::RewindInterruptedReturn>(batch, run, || self.reader_at(at), ());
+                            rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.rewind_interrupted_return.consume", result)
+                        },
                     }
                 }
             }
             _ => {
-                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "unmodelled", u64::from(opcode));
-                self.note_skip_detail(name::UNKNOWN_OP_PREFIX, opcode)
+                let selected = {
+                    let (mut evaluation, result) =
+                        evaluate::<P, packet_opcode::Unmodelled>(batch, run, || self.reader_at(at), opcode);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.opcode.unmodelled.consume", result)
+                }.0;
+                self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "unmodelled", encodings: None }, Some(u64::from(opcode)), "-");
+                self.note_skip_detail(name::UNKNOWN_OP_PREFIX, selected)
             }
         }
         Flow::Next
@@ -1988,6 +2839,17 @@ impl<D: ReplayDiagnostics> Reader<D> {
         true
     }
 
+    #[inline(always)]
+    fn set_instance_range<P: EvaluationPolicy>(
+        &mut self, evaluation: &mut Evaluation<'_, P>, first: u32, n: u64, p: &dyn Fn(u64) -> u32,
+    ) -> bool {
+        if self.set_range(Space::Uc, first, n, p) && n >= 2 {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_uc_instances.yes", true)
+        } else {
+            rdna::decide!(P, evaluation, "translation.reader.packet.packet_uc_instances.no", false)
+        }
+    }
+
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
     fn load_packet(&mut self, space: Space, payload: u64, p: &dyn Fn(u64) -> u32) {
         let at = self.cur_packet;
@@ -2130,21 +2992,6 @@ impl<D: ReplayDiagnostics> Reader<D> {
         }
         if mode > 1 {
             self.note_skip_detail(name::BRANCH_MODE_UNDEFINED, mode);
-            return false;
-        }
-        true
-    }
-
-    /// DMA_DATA `src_sel` (dword 1 bits 30:29, PAL `ME_DMA_DATA_src_sel_enum`: 0 `src_addr_using_sas`, 1 `gds`, 2 `data`, 3 `src_addr_using_l2`)
-    /// and `sas` (dword 6 bit 26, `ME_DMA_DATA_sas_enum`: 0 memory, 1 register). PAL ties the address space to `src_addr_using_sas` only: with
-    /// `gds` there is no address and no source says what `sas` does. That combination (`sceAgcDcbDmaData` can write it: `src & 3` and
-    /// `(src >> 2) & 1` are independent) refuses by name and carries nothing out. With `src_addr_using_l2` (3) `sas` is not read: `dma_data`
-    /// copies from the memory address and counts `dma_data_sas_ignored:3`. Every other value keeps its behaviour in `dma_data`. Cost: a shift and a compare on the two dwords already read.
-    fn dma_data_source_defined(&mut self, c1: u32, c6: u32) -> bool {
-        let src_sel = (c1 >> 29) & 3;
-        if (c6 >> 26) & 1 != 0 && src_sel == 1 {
-            self.counts.dma_data += 1;
-            self.note_skip_detail(DMA_DATA_SRC_SEL_SAS_UNMODELLED, src_sel);
             return false;
         }
         true

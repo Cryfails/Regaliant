@@ -312,8 +312,31 @@ impl Regs {
         true
     }
 
+    #[inline(always)]
     pub(super) fn run_fits(&mut self, space: Space, first: u32, count: u64) -> bool {
-        u64::from(first).saturating_add(count) <= self.array_mut(space).len() as u64
+        self.run_fits_with::<rdna::seal::Off>(&mut rdna::seal::Evaluation::off(), space, first, count)
+    }
+
+    #[inline(always)]
+    pub(super) fn run_fits_with<P: rdna::seal::EvaluationPolicy>(
+        &mut self,
+        evaluation: &mut rdna::seal::Evaluation<'_, P>,
+        space: Space,
+        first: u32,
+        count: u64,
+    ) -> bool {
+        let fits = u64::from(first).saturating_add(count) <= self.array_mut(space).len() as u64;
+        if const { P::SEALED_EVALUATION } {
+            match (space, fits) {
+                (Space::Sh, true) => rdna::decide!(P, evaluation, "translation.reader.packet.sh_run.yes", true),
+                (Space::Sh, false) => rdna::decide!(P, evaluation, "translation.reader.packet.sh_run.no", false),
+                (Space::Uc, true) => rdna::decide!(P, evaluation, "translation.reader.packet.uconfig_index_run.yes", true),
+                (Space::Uc, false) => rdna::decide!(P, evaluation, "translation.reader.packet.uconfig_index_run.no", false),
+                (Space::Ctx, _) => fits,
+            }
+        } else {
+            fits
+        }
     }
 
     /// The proof bits of `n` writes to the registers `at(0)`, `at(1)`, ... of `space` (those inside the file): set, or cleared (with the reset and

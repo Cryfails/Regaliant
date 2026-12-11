@@ -5607,6 +5607,19 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
     r
 }
 
+fn capture_primary_aspect(format: vk::Format) -> vk::ImageAspectFlags {
+    let mask = aspects(format);
+    if mask.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { mask }
+}
+
+fn capture_plane_owner(old: Option<ImageKey>, new: ImageKey, aspect: vk::ImageAspectFlags, start: u64) {
+    use super::native_frame::savefmt::PlaneChange;
+    if let Some(old) = old {
+        super::replay::note_map_plane(old.base, aspect, start, None, PlaneChange::Retire);
+    }
+    super::replay::note_map_plane(new.base, aspect, start, None, PlaneChange::Register);
+}
+
 impl Images {
     /// The cache with nothing in it; `backing`: armed at boot (`backing_armed`).
     fn assemble(qp: vk::QueryPool, pool: vk::CommandPool, cmd: vk::CommandBuffer, fence: vk::Fence, backing: bool) -> Images {
@@ -7215,7 +7228,7 @@ impl Images {
             }
         }
         if let Some(m) = self.meta_now.remove(&old) {
-            self.meta_now.insert(new_key, m);
+            self.set_active_metadata(new_key, m.0, m.1);
         }
         if let Some(n) = self.pending_clears.remove(&old) {
             self.pending_clears.insert(new_key, n);
@@ -7784,7 +7797,7 @@ impl Images {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        self.meta_now.insert(key, (meta, super::frame_now()));
+        self.set_active_metadata(key, meta, super::frame_now());
         if !others.is_empty() {
             self.pending_change += 1;
         }
@@ -8250,6 +8263,16 @@ impl Images {
         if let Some(lay) = tiling::layout(t.sw_mode, el, k.width, k.height, k.levels, is_block(t.format)) {
             img.span = lay.size(k.layers);
             img.layout = Some(*t);
+            if let Some(end) = k.base.checked_add(img.span).filter(|&end| end > k.base)
+                && super::replay::map_plane_capture_armed()
+            {
+                // Refine the address-only observation as soon as the T#
+                // first proves the guest extent of this image.
+                use super::native_frame::savefmt::PlaneChange;
+                let aspect = capture_primary_aspect(k.format);
+                super::replay::note_map_plane(k.base, aspect, k.base, None, PlaneChange::Retire);
+                super::replay::note_map_plane(k.base, aspect, k.base, Some(end), PlaneChange::Register);
+            }
             self.index_owned(k);
         }
     }
@@ -8993,6 +9016,31 @@ impl Images {
         out
     }
 
+    /// The capture's frame-start evidence. The cache knows each association;
+    /// only a known guest layout supplies a length. In particular a Vulkan
+    /// image allocation or a readback byte count is not a guest plane size.
+    pub(super) fn save_map_planes(&self, generation: u64) -> Vec<super::native_frame::savefmt::MapPlane> {
+        use super::native_frame::savefmt::{MapPlane, PlaneChange};
+        let mut planes = Vec::new();
+        let mut hold = |image, aspect: vk::ImageAspectFlags, start, end| {
+            planes.push(MapPlane { generation, image, aspect: aspect.as_raw(), start, end, change: PlaneChange::Hold });
+        };
+        for (key, img) in &self.map {
+            let end = (img.span != 0).then(|| key.base.checked_add(img.span)).flatten();
+            hold(key.base, capture_primary_aspect(key.format), key.base, end);
+        }
+        for (&start, key) in &self.stencil_of {
+            if self.map.contains_key(key) { hold(key.base, vk::ImageAspectFlags::STENCIL, start, None); }
+        }
+        for (&start, (key, _)) in &self.meta_of {
+            if self.map.contains_key(key) && self.meta_now.get(key).is_some_and(|&(active, _)| active == start) {
+                hold(key.base, vk::ImageAspectFlags::METADATA, start, None);
+            }
+        }
+        planes.sort_unstable();
+        planes
+    }
+
     /// Adds an image (keeps the by-address index).
     fn map_insert(&mut self, key: ImageKey, mut img: Image) {
         if self.backing {
@@ -9003,6 +9051,9 @@ impl Images {
         }
         IMAGE_BYTES.fetch_add(img.bytes, std::sync::atomic::Ordering::Relaxed);
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
+        use super::native_frame::savefmt::PlaneChange;
+        let capture = super::replay::map_plane_capture_armed();
+        let plane_end = (capture && img.span != 0).then(|| key.base.checked_add(img.span)).flatten();
         match self.map.insert(key, img) {
             None => {
                 // (A new image at the address can change what an alias resolves to.)
@@ -9010,10 +9061,17 @@ impl Images {
                 self.by_base.entry(key.base).or_default().push(key)
             }
             Some(old) => {
+                if capture {
+                    let end = (old.span != 0).then(|| key.base.checked_add(old.span)).flatten();
+                    super::replay::note_map_plane(key.base, capture_primary_aspect(key.format), key.base, end, PlaneChange::Retire);
+                }
                 // Replaced: destroyed once no batch can name it.
                 IMAGE_BYTES.fetch_sub(old.bytes, std::sync::atomic::Ordering::Relaxed);
                 super::exec::bury_images(vec![Evicted { image: old.image, mem: old.mem, views: old.views.values().copied().collect() }]);
             }
+        }
+        if capture {
+            super::replay::note_map_plane(key.base, capture_primary_aspect(key.format), key.base, plane_end, PlaneChange::Register);
         }
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -9056,10 +9114,36 @@ impl Images {
         }
     }
 
+    fn set_active_metadata(&mut self, key: ImageKey, meta: u64, frame: u64) {
+        let previous = self.meta_now.insert(key, (meta, frame)).map(|(addr, _)| addr);
+        if previous != Some(meta) && super::replay::map_plane_capture_armed() {
+            use super::native_frame::savefmt::PlaneChange;
+            use vk::ImageAspectFlags as Aspect;
+            let owns = |addr| addr != 0 && self.meta_of.get(&addr).is_some_and(|&(owner, _)| owner == key);
+            if let Some(old) = previous.filter(|&addr| owns(addr)) {
+                super::replay::note_map_plane(key.base, Aspect::METADATA, old, None, PlaneChange::Retire);
+            }
+            if owns(meta) {
+                super::replay::note_map_plane(key.base, Aspect::METADATA, meta, None, PlaneChange::Register);
+            }
+        }
+    }
+
     /// Makes `key` the image of metadata `meta`: whether that changed it (the old and the new
     /// owner's stamps are void then).
     fn set_meta_owner(&mut self, meta: u64, key: ImageKey, clear: [u32; 2]) -> bool {
         let old = self.meta_of.insert(meta, (key, clear));
+        if old.is_none_or(|(owner, _)| owner != key) && super::replay::map_plane_capture_armed() {
+            use super::native_frame::savefmt::PlaneChange;
+            use vk::ImageAspectFlags as Aspect;
+            let active = |owner| self.map.contains_key(&owner) && self.meta_now.get(&owner).is_some_and(|&(addr, _)| addr == meta);
+            if let Some((owner, _)) = old.filter(|&(owner, _)| active(owner)) {
+                super::replay::note_map_plane(owner.base, Aspect::METADATA, meta, None, PlaneChange::Retire);
+            }
+            if active(key) {
+                super::replay::note_map_plane(key.base, Aspect::METADATA, meta, None, PlaneChange::Register);
+            }
+        }
         let changed = old != Some((key, clear));
         if changed {
             self.revoke_owners(old.map(|o| o.0), key);
@@ -9247,6 +9331,7 @@ impl Images {
         if let Some(base) = p.stencil_base {
             let old = self.stencil_of.insert(base, key);
             if old != Some(key) {
+                capture_plane_owner(old, key, vk::ImageAspectFlags::STENCIL, base);
                 self.revoke_owners(old, key);
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                 gpu_images_changed();
@@ -9257,14 +9342,14 @@ impl Images {
         match p.meta {
             Some((base, clear, bind_frame)) => {
                 mark_note_pages(base, 4);
-                self.meta_now.insert(key, (base, bind_frame));
+                self.set_active_metadata(key, base, bind_frame);
                 if self.set_meta_owner(base, key, clear) {
                     self.note_gen += 1;
                     NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
             }
             None => {
-                self.meta_now.insert(key, (0, frame));
+                self.set_active_metadata(key, 0, frame);
             }
         }
         if p.take_clear {
@@ -9278,6 +9363,21 @@ impl Images {
 
     fn map_remove(&mut self, key: &ImageKey) -> Option<Image> {
         let img = self.map.remove(key)?;
+        if super::replay::map_plane_capture_armed() {
+            use super::native_frame::savefmt::PlaneChange;
+            let end = (img.span != 0).then(|| key.base.checked_add(img.span)).flatten();
+            super::replay::note_map_plane(key.base, capture_primary_aspect(key.format), key.base, end, PlaneChange::Retire);
+            for (&stencil, owner) in &self.stencil_of {
+                if owner == key {
+                    super::replay::note_map_plane(key.base, vk::ImageAspectFlags::STENCIL, stencil, None, PlaneChange::Retire);
+                }
+            }
+            if let Some(&(meta, _)) = self.meta_now.get(key)
+                && self.meta_of.get(&meta).is_some_and(|&(owner, _)| owner == *key)
+            {
+                super::replay::note_map_plane(key.base, vk::ImageAspectFlags::METADATA, meta, None, PlaneChange::Retire);
+            }
+        }
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         IMAGE_BYTES.fetch_sub(img.bytes, std::sync::atomic::Ordering::Relaxed);
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -9355,6 +9455,7 @@ impl Images {
         if s.stencil_base != 0 && has_stencil(k.format) {
             let old = self.stencil_of.insert(s.stencil_base, k);
             if old != Some(k) {
+                capture_plane_owner(old, k, vk::ImageAspectFlags::STENCIL, s.stencil_base);
                 self.revoke_owners(old, k);
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                 gpu_images_changed();
@@ -9369,7 +9470,7 @@ impl Images {
         if s.meta != 0 {
             mark_note_pages(s.meta, 4);
         }
-        self.meta_now.insert(k, (s.meta, super::frame_now()));
+        self.set_active_metadata(k, s.meta, super::frame_now());
         // `DS_TRACE_LAYER_BINDS=1` (diagnosis): binds of layered depth surfaces, each distinct
         // (base, slice, layers, metadata) once, with the flip.
         static TRACE_LAYER_BINDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -9422,7 +9523,7 @@ impl Images {
         if s.meta != 0 {
             mark_note_pages(s.meta, 4);
         }
-        self.meta_now.insert(k, (s.meta, super::frame_now()));
+        self.set_active_metadata(k, s.meta, super::frame_now());
         if s.meta != 0 && self.set_meta_owner(s.meta, k, s.clear) {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -9493,6 +9594,10 @@ impl Images {
     /// Removes the surface of a metadata address and its pending clear (`metadrop`, diagnosis).
     pub fn meta_drop(&mut self, meta: u64) -> Option<String> {
         let (k, _) = self.meta_of.remove(&meta)?;
+        if super::replay::map_plane_capture_armed() && self.meta_now.get(&k).is_some_and(|&(addr, _)| addr == meta) {
+            super::replay::note_map_plane(k.base, vk::ImageAspectFlags::METADATA, meta, None,
+                super::native_frame::savefmt::PlaneChange::Retire);
+        }
         self.revoke(&k);
         if self.pending_clears.get(&k).is_some_and(|c| c.0 == meta) {
             self.pending_clears.remove(&k);

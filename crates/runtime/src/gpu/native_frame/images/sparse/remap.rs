@@ -48,10 +48,26 @@ fn observe_remap_layout(
     }
 }
 
+/// The only aspects a staged remap can write are colour, depth or stencil.
+fn copy_aspect_domain(graphics_queue: bool) -> wf::Domain {
+    let pass_bits = (0..8).filter(|&mask| check_map_copy_queue(vk::ImageAspectFlags::from_raw(mask), graphics_queue).is_ok())
+        .fold(0, |bits, mask| bits | (1 << mask));
+    wf::Domain::CopyAspects { graphics_queue, pass_bits }
+}
+
+/// A saved map generation does not identify the queue of the consuming
+/// submission. Test both branches of the real Vulkan copy predicate.
+pub(super) fn replay_copy_queues(aspects: vk::ImageAspectFlags) -> wf::Domain {
+    let pass_bits = [false, true].into_iter().enumerate()
+        .filter(|&(_, graphics)| check_map_copy_queue(aspects, graphics).is_ok())
+        .fold(0, |bits, (index, _)| bits | (1 << index));
+    wf::Domain::CopyQueues { aspects: aspects.as_raw(), pass_bits }
+}
+
 fn observe_remap_copies(v: &mut Visits, aspects: vk::ImageAspectFlags, graphics_queue: bool, result: Result<(), &'static str>) {
     let mask = Some(u64::from(aspects.as_raw()));
     v.native_check(wf::REMAP_COPIES, 0, Predicate::Result(CheckResult::RemapCopies, result), mask, result.err());
-    v.native_check(wf::REMAP_COPIES, 0, Predicate::Domain(wf::Domain::CopyAspects { graphics_queue }), mask, None);
+    v.native_check(wf::REMAP_COPIES, 0, Predicate::Domain(copy_aspect_domain(graphics_queue)), mask, None);
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -129,7 +145,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         // Rebuilds assign a new ID and carry moves the whole
                         // entry. No remap input can repair this invariant.
                         v.native_check(wf::REMAP_LAYOUT, 0, Predicate::Missing("registered_sparse_entry_missing_creation_layout"), Some(base), Some(why.name()));
-                        let domain = wf::Domain::CopyAspects { graphics_queue: io.rec.graphics_queue() };
+                        let domain = copy_aspect_domain(io.rec.graphics_queue());
                         v.native_check(wf::REMAP_COPIES, 0, Predicate::Domain(domain), Some(base), None);
                         wf::residual(v, wf::REMAP_COPIES, "actual_regions_of_missing_native_layout", Some(base));
                     });
@@ -172,7 +188,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     })
                 });
                 if layout_check.is_err() {
-                    let domain = wf::Domain::CopyAspects { graphics_queue: io.rec.graphics_queue() };
+                    let domain = copy_aspect_domain(io.rec.graphics_queue());
                     v.native_check(wf::REMAP_COPIES, 0, Predicate::Domain(domain), Some(base), None);
                     wf::residual(v, wf::REMAP_COPIES, "mapped_regions_and_copy_aspects", Some(base));
                 }

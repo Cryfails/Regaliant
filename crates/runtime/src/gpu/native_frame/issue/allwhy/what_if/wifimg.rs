@@ -270,7 +270,8 @@ impl Scope {
             let reason = visit.reason.unwrap_or(visit.rule.reason);
             let template = super::template_for(visit.outcome, reason);
             let marker = if visit.native.is_some() { " native_predicate=1" } else { "" };
-            let _ = writeln!(text, "frame_check={} scope={scope} origin={:?} part={} occurrence={ordinal} operand={:?} {template} source={:?}{marker}",
+            let branch = visit.native.map_or("", fence::NativePredicate::branch_suffix);
+            let _ = writeln!(text, "frame_check={} scope={scope} origin={:?} part={} occurrence={ordinal} operand={:?} {template} source={:?}{marker}{branch}",
                 visit.rule.id, visit.origin, visit.part, visit.value, visit.rule.source);
             if matches!(visit.outcome, Outcome::Unresolved(_)) { unresolved += 1; } else { exact += 1; }
         }

@@ -2407,10 +2407,12 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.contents.ledger.diagnostics.what_if(|v| {
             for (&base, entry) in &self.active.surfaces {
                 v.replay_planes.register_carried(base, entry);
+                Self::observe_saved_residency_layout(&self.sparse, base, entry, &mut v.replay_planes);
             }
             for (&base, parked) in &self.contents.parked {
                 for entry in parked.iter().filter(|entry| !entry.shadowed) {
                     v.replay_planes.register_carried(base, &entry.e);
+                    Self::observe_saved_residency_layout(&self.sparse, base, &entry.e, &mut v.replay_planes);
                 }
             }
         });

@@ -206,6 +206,12 @@ pub fn cut(spans: &[(u64, u64)], lo: u64, hi: u64) -> Vec<(u64, u64)> {
     out
 }
 
+/// The residency decision common to dense remaps and the saved-map audit.
+pub(in crate::gpu::native_frame) fn layer_action(was: &[(u64, u64)], now: &[(u64, u64)], range: (u64, u64)) -> Option<Action> {
+    if was == now { return None; }
+    Some(if now == [range] { Action::Zero } else { Action::Refill })
+}
+
 /// The layers of `d` whose bytes the move from `d.spans` to `now` (the image's non-resident spans now) changed, with what each needs, in
 /// layer order. A layer that is now wholly unmapped is zeroed; any other changed layer (newly mapped, or its unmapped part moved) is
 /// refilled; a layer whose own unmapped parts are the same is not in the list. Cost: two cuts (binary search) per layer.
@@ -215,10 +221,9 @@ pub fn changes(d: &Dense, now: &[(u64, u64)]) -> Vec<(u32, Action)> {
         let (a, b) = d.interval(layer);
         let was = cut(&d.spans, a, b);
         let is = cut(now, a, b);
-        if was == is {
-            continue;
+        if let Some(action) = layer_action(&was, &is, (a, b)) {
+            out.push((layer, action));
         }
-        out.push((layer, if is.len() == 1 && is[0] == (a, b) { Action::Zero } else { Action::Refill }));
     }
     out
 }
@@ -420,6 +425,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let mut dense = Dense::new(p, layout, fallback, spans);
         dense.depth_runs = p.depth_layout.and_then(|layout| super::depth_remap::depth_runs(layout, generation));
+        self.contents.ledger.diagnostics.what_if(|v| v.replay_planes.register_dense(&dense));
         Some(dense)
     }
 

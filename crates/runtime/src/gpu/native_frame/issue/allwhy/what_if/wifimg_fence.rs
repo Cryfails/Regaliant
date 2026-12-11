@@ -22,6 +22,9 @@ rules! {
     CARRY_UNITS: "image.sparse.carry_units", "sparse::make::carry_units and State::carry";
     DEPTH_FEED: "image.sparse.register_depth_feed", "sparse::feed::register_depth and DepthLayout";
     REPLAY_BACKING: "image.sparse.replay_backing", "savefmt::MapsMeta.gen0, mem::MapRec, and native sparse guest plane layouts";
+    REPLAY_ALIAS: "image.sparse.replay_alias", "mem::MapRec physical ranges and image plane declarations";
+    REPLAY_RESIDENCY: "image.sparse.replay_residency", "mem::unmapped_runs and sparse::units::state_of";
+    REPLAY_DENSE: "image.sparse.replay_dense_layer", "dense::layer_action and saved frame-start residency";
     REMAP_LAYOUT: "image.sparse.remap_layout", "NativeLayout and PlaneLayout::check_map_layout";
     REMAP_COPIES: "image.sparse.remap_copies", "Vulkan VUID-vkCmdCopyBufferToImage-commandBuffer-07739 and VUID-VkBufferImageCopy-aspectMask-09103";
     DENSE_DEPTH: "image.sparse.dense_depth_route", "sparse::depth_remap::depth_meets, depth and stencil layout";
@@ -43,11 +46,137 @@ rules! {
     PICTURE_ENTRIES: "image.fence.picture_batch_entries", "rdna::translate::ring USE ABI and prtpics::descriptor::Ring::drain_after_fence";
 }
 
+pub(crate) const MAP_LOG_RESIDUAL: &str = "kernel map log records generation and range only, mem.rs";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MapCase {
+    Direct, Unmapped, Reserved, Inaccessible, Flexible, Module, Internal, Overflow,
+    Disjoint, Aliased, Resident, NonResident, Mixed, DenseKept, DenseZeroed, DenseRefilled,
+}
+
+impl MapCase {
+    const ALL: &[Self] = &[
+        Self::Direct, Self::Unmapped, Self::Reserved, Self::Inaccessible, Self::Flexible, Self::Module, Self::Internal,
+        Self::Overflow, Self::Disjoint, Self::Aliased, Self::Resident, Self::NonResident, Self::Mixed,
+        Self::DenseKept, Self::DenseZeroed, Self::DenseRefilled,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Direct => "direct_accessible",
+            Self::Unmapped => "unmapped",
+            Self::Reserved => "reserved",
+            Self::Inaccessible => "direct_no_access",
+            Self::Flexible => "flexible",
+            Self::Module => "module",
+            Self::Internal => "internal",
+            Self::Overflow => "backing_offset_overflow",
+            Self::Disjoint => "no_cross_plane_physical_overlap",
+            Self::Aliased => "cross_plane_physical_overlap",
+            Self::Resident => "whole_unit_resident",
+            Self::NonResident => "whole_unit_nonresident",
+            Self::Mixed => "prt_bind_granularity",
+            Self::DenseKept => "dense_layer_unchanged",
+            Self::DenseZeroed => "dense_layer_needs_zero",
+            Self::DenseRefilled => "dense_layer_needs_refill",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapBranch {
+    Direct, BackingRefused, AliasClear, AliasOverlap, UnitCoherent, UnitCut, DenseStable, DenseChanged,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MapDecision {
+    rule: Rule,
+    branch: MapBranch,
+    pass: bool,
+    case: MapCase,
+}
+
+impl MapDecision {
+    pub(crate) fn case(self) -> MapCase { self.case }
+    pub(crate) fn reason(self) -> Option<&'static str> { (!self.pass).then_some(self.case.name()) }
+}
+
+/// These are the deciding branches of the replay checks. The case generator
+/// has no way to construct a decision or mark a branch on its own.
+pub(crate) fn replay_backing(input: Option<(crate::mem::VmaKind, u32, Option<u64>)>, len: u64) -> MapDecision {
+    use crate::mem::VmaKind;
+    let case = match input {
+        Some((VmaKind::Direct, prot, Some(offset))) if prot != 0 && offset.checked_add(len).is_some() => {
+            return MapDecision { rule: REPLAY_BACKING, branch: MapBranch::Direct, pass: true, case: MapCase::Direct };
+        }
+        None => MapCase::Unmapped,
+        Some((VmaKind::Direct, 0, _)) => MapCase::Inaccessible,
+        Some((VmaKind::Direct, _, _)) => MapCase::Overflow,
+        Some((VmaKind::Reserved, _, _)) => MapCase::Reserved,
+        Some((VmaKind::Flexible, _, _)) => MapCase::Flexible,
+        Some((VmaKind::Module, _, _)) => MapCase::Module,
+        Some((VmaKind::Internal, _, _)) => MapCase::Internal,
+    };
+    MapDecision { rule: REPLAY_BACKING, branch: MapBranch::BackingRefused, pass: false, case }
+}
+
+pub(crate) fn replay_alias(first: &[(u64, u64)], second: &[(u64, u64)]) -> MapDecision {
+    if first.iter().any(|&(lo, hi)| second.iter().any(|&(other_lo, other_hi)| lo < other_hi && other_lo < hi)) {
+        MapDecision { rule: REPLAY_ALIAS, branch: MapBranch::AliasOverlap, pass: false, case: MapCase::Aliased }
+    } else {
+        MapDecision { rule: REPLAY_ALIAS, branch: MapBranch::AliasClear, pass: true, case: MapCase::Disjoint }
+    }
+}
+
+pub(crate) fn replay_residency(nonres: &[(u64, u64)], ranges: &[(u64, u64)]) -> MapDecision {
+    use crate::gpu::native_frame::images::sparse::{Residency, units::state_of};
+    match state_of(nonres, 0, ranges) {
+        None => MapDecision { rule: REPLAY_RESIDENCY, branch: MapBranch::UnitCut, pass: false, case: MapCase::Mixed },
+        Some(residency) => MapDecision { rule: REPLAY_RESIDENCY, branch: MapBranch::UnitCoherent, pass: true,
+            case: if residency == Residency::Resident { MapCase::Resident } else { MapCase::NonResident } },
+    }
+}
+
+pub(crate) fn replay_dense(was: &[(u64, u64)], now: &[(u64, u64)], range: (u64, u64)) -> MapDecision {
+    use crate::gpu::native_frame::images::sparse::dense::{Action, layer_action};
+    let case = match layer_action(was, now, range) {
+        None => return MapDecision { rule: REPLAY_DENSE, branch: MapBranch::DenseStable, pass: true, case: MapCase::DenseKept },
+        Some(Action::Zero) => MapCase::DenseZeroed,
+        Some(Action::Refill) => MapCase::DenseRefilled,
+    };
+    MapDecision { rule: REPLAY_DENSE, branch: MapBranch::DenseChanged, pass: false, case }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct MapChecks {
+    passes: u16,
+    fails: u16,
+}
+
+impl MapChecks {
+    pub(crate) fn add(&mut self, decision: MapDecision) {
+        let mask = 1 << decision.case as u16;
+        if decision.pass { self.passes |= mask; } else { self.fails |= mask; }
+    }
+
+    pub(crate) fn depends(self) -> bool { self.passes != 0 && self.fails != 0 }
+    pub(crate) fn fails_for_all(self) -> bool { self.passes == 0 && self.fails != 0 }
+    pub(crate) fn passes_for_all(self) -> bool { self.passes != 0 && self.fails == 0 }
+
+    fn names(bits: u16) -> String {
+        let names = MapCase::ALL.iter().filter(|&&case| bits & (1 << case as u16) != 0).map(|&case| case.name());
+        if bits == 0 { "empty".to_owned() } else { names.collect::<Vec<_>>().join(",") }
+    }
+}
+
 /// A partition of only the missing operand, with the compared value held fixed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Domain {
+    MapResults(MapChecks),
     /// All subsets of the applicable COLOR, DEPTH and STENCIL bits.
-    CopyAspects { graphics_queue: bool },
+    CopyAspects { graphics_queue: bool, pass_bits: u8 },
+    /// A known copy aspect mask; both recorder queue types are possible.
+    CopyQueues { aspects: u32, pass_bits: u8 },
     /// The index is known and the command's note did not supply its entry count.
     TableCount { index: u32 },
     /// The note gives the count and the table gate supplies a u32 index.
@@ -66,18 +195,21 @@ pub(crate) enum Domain {
 }
 
 impl Domain {
-    pub(in super::super) fn depends(self) -> bool {
+    pub(in crate::gpu::native_frame) fn depends(self) -> bool {
         self.class() == "DEPENDS"
     }
 
-    pub(in super::super) fn fails_for_all(self) -> bool {
+    pub(in crate::gpu::native_frame) fn fails_for_all(self) -> bool {
         self.class() == "FAILS-FOR-ALL"
     }
 
     fn class(self) -> &'static str {
         match self {
-            Self::CopyAspects { graphics_queue: true } | Self::FoldIdentity { empty_prefix: true } | Self::RemapColour => "PASSES-FOR-ALL",
-            Self::TableCount { index: u32::MAX } | Self::TableIndex { count: 0 }
+            Self::MapResults(checks) if checks.passes_for_all() => "PASSES-FOR-ALL",
+            Self::MapResults(checks) if checks.fails_for_all() => "FAILS-FOR-ALL",
+            Self::CopyAspects { pass_bits: 0xff, .. } | Self::CopyQueues { pass_bits: 3, .. } | Self::FoldIdentity { empty_prefix: true } | Self::RemapColour => "PASSES-FOR-ALL",
+            Self::CopyAspects { pass_bits: 0, .. } | Self::CopyQueues { pass_bits: 0, .. }
+            | Self::TableCount { index: u32::MAX } | Self::TableIndex { count: 0 }
             | Self::StencilRequirement { guest_plane: false }
             | Self::RemapLayout { matching_layout_possible: false } => "FAILS-FOR-ALL",
             _ => "DEPENDS",
@@ -86,10 +218,11 @@ impl Domain {
 
     pub(in super::super) fn template(self, reason: &str) -> String {
         let partition = match self {
-            Self::CopyAspects { graphics_queue } => {
-                format!("domain=COLOR|DEPTH|STENCIL_subsets pass={} fail={} graphics_queue={graphics_queue}",
-                    if graphics_queue { "all" } else { "mask&6==0" }, if graphics_queue { "empty" } else { "mask&6!=0" })
-            }
+            Self::MapResults(checks) => format!("domain=guest_map_results pass={} fail={}", MapChecks::names(checks.passes), MapChecks::names(checks.fails)),
+            Self::CopyAspects { graphics_queue, pass_bits } =>
+                format!("domain=COLOR|DEPTH|STENCIL_subsets pass_bits={pass_bits:#x} fail_bits={:#x} graphics_queue={graphics_queue}", !pass_bits),
+            Self::CopyQueues { aspects, pass_bits } =>
+                format!("domain=non_graphics,graphics aspects={aspects:#x} pass_bits={pass_bits:#x} fail_bits={:#x} failing_case=depth_stencil_copy_requires_graphics", 3 ^ pass_bits),
             Self::TableCount { index: u32::MAX } => "domain=u32 field=count pass=empty fail=all".to_owned(),
             Self::TableCount { index } => format!("domain=u32 field=count index={index} pass={}..=4294967295 fail=0..={index}", index + 1),
             Self::TableIndex { count: 0 } => "domain=u32 field=index pass=empty fail=all".to_owned(),
@@ -114,7 +247,23 @@ impl Domain {
 
 /// Only the shared predicate can construct the certificate stored on a visit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::gpu::native_frame::issue::allwhy::what_if) struct NativePredicate(Rule);
+pub(in crate::gpu::native_frame::issue::allwhy::what_if) struct NativePredicate(Rule, Option<(MapBranch, bool)>);
+
+impl NativePredicate {
+    pub(super) fn branch_suffix(self) -> &'static str {
+        match self.1 {
+            Some((MapBranch::Direct, true)) => " native_branch=direct_backing native_outcome=pass",
+            Some((MapBranch::BackingRefused, false)) => " native_branch=backing_refused native_outcome=fail",
+            Some((MapBranch::AliasClear, true)) => " native_branch=disjoint_backings native_outcome=pass",
+            Some((MapBranch::AliasOverlap, false)) => " native_branch=overlapping_backings native_outcome=fail",
+            Some((MapBranch::UnitCoherent, true)) => " native_branch=coherent_unit native_outcome=pass",
+            Some((MapBranch::UnitCut, false)) => " native_branch=cut_unit native_outcome=fail",
+            Some((MapBranch::DenseStable, true)) => " native_branch=dense_layer_unchanged native_outcome=pass",
+            Some((MapBranch::DenseChanged, false)) => " native_branch=dense_layer_changed native_outcome=fail",
+            _ => "",
+        }
+    }
+}
 
 /// Operations whose real native result must be reported as an exact observation.
 #[derive(Clone, Copy)]
@@ -163,7 +312,8 @@ pub(crate) enum Predicate {
     HtileFill { present: bool, proof: &'static str },
     Ingest { refusal: Option<&'static str>, specimen: &'static str },
     RefusedRegion(Option<&'static str>),
-    ReplayBacking { refusal: Option<&'static str> },
+    ReplayDecision(MapDecision),
+    ReplayDomain(Rule, MapChecks),
 }
 
 impl Predicate {
@@ -171,7 +321,8 @@ impl Predicate {
         Some(match self {
             Self::Missing(_) | Self::Outside(_) => return None,
             Self::Domain(domain) => match domain {
-                Domain::CopyAspects { .. } => REMAP_COPIES,
+                Domain::MapResults(_) => return None,
+                Domain::CopyAspects { .. } | Domain::CopyQueues { .. } => REMAP_COPIES,
                 Domain::TableCount { .. } | Domain::TableIndex { .. } | Domain::TableMask => TABLE_FORM,
                 Domain::FoldIdentity { .. } => FOLD_DUPLICATE,
                 Domain::StencilRequirement { .. } => STENCIL_GEOMETRY,
@@ -210,7 +361,8 @@ impl Predicate {
             Self::HtileFill { .. } => HTILE_FILL,
             Self::Ingest { .. } => SINGLE_SAMPLE_INGEST,
             Self::RefusedRegion(_) => REFUSED_REGIONS,
-            Self::ReplayBacking { .. } => REPLAY_BACKING,
+            Self::ReplayDecision(decision) => decision.rule,
+            Self::ReplayDomain(rule, _) => rule,
         })
     }
 
@@ -221,7 +373,11 @@ impl Predicate {
         use rdna::translate::ring::{USE_BUFFER, USE_IMAGE, USE_LOAD};
         // Residuals and inapplicable branches cannot satisfy pass/fail coverage.
         // All other predicate results must belong to their declared rule.
-        let native = self.rule().is_none_or(|expected| expected == rule).then_some(NativePredicate(rule));
+        let branch = match self {
+            Self::ReplayDecision(decision) => Some((decision.branch, decision.pass)),
+            _ => None,
+        };
+        let native = self.rule().is_none_or(|expected| expected == rule).then_some(NativePredicate(rule, branch));
         let mut reason = reason;
         let outcome = match self {
             Self::Missing(input) => Outcome::Unresolved(input),
@@ -270,7 +426,8 @@ impl Predicate {
             Self::HtileFill { present, proof } => tainted(present, proof),
             Self::Ingest { refusal, specimen } => tainted(refusal.is_none(), specimen),
             Self::RefusedRegion(refusal) => tainted(refusal.is_none(), "recorded_incoming_regions_and_refusals"),
-            Self::ReplayBacking { refusal } => tainted(refusal.is_none(), "saved_mapping_at_generation_against_replay_plane"),
+            Self::ReplayDecision(decision) => Outcome::Exact(decision.pass),
+            Self::ReplayDomain(_, domain) => Outcome::ImageFenceDomain(Domain::MapResults(domain)),
         };
         super::Visit { origin, rule, part, outcome, value, reason, native }
     }
@@ -350,6 +507,21 @@ impl Witnesses {
                 }
                 _ => continue,
             };
+            let expected_branch = match (rule, pass) {
+                (REPLAY_BACKING, true) => Some(MapBranch::Direct),
+                (REPLAY_BACKING, false) => Some(MapBranch::BackingRefused),
+                (REPLAY_ALIAS, true) => Some(MapBranch::AliasClear),
+                (REPLAY_ALIAS, false) => Some(MapBranch::AliasOverlap),
+                (REPLAY_RESIDENCY, true) => Some(MapBranch::UnitCoherent),
+                (REPLAY_RESIDENCY, false) => Some(MapBranch::UnitCut),
+                (REPLAY_DENSE, true) => Some(MapBranch::DenseStable),
+                (REPLAY_DENSE, false) => Some(MapBranch::DenseChanged),
+                _ => None,
+            };
+            if let Some(branch) = expected_branch {
+                assert_eq!(visit.native.and_then(|marker| marker.1), Some((branch, pass)),
+                    "{}: witness did not reach the deciding branch", rule.id);
+            }
             record.modes.insert(mode);
             record.cases.insert((mode, pass));
         }
@@ -385,7 +557,7 @@ fn wifimg_fence_witness_audit() {
     images::wifimg_fence_witnesses(&mut witnesses);
 
     let owned: std::collections::BTreeSet<_> = OWNED.iter().map(|rule| rule.id).collect();
-    assert_eq!(owned.len(), 29);
+    assert_eq!(owned.len(), 32);
     let mut missing = Vec::new();
     let mut found = std::collections::BTreeSet::new();
     for line in super::CATALOGUE.lines().skip(1) {

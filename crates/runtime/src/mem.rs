@@ -484,25 +484,62 @@ pub fn map_snapshot() -> (u64, Vec<MapRec>) {
     (generation, map_snapshot_in(&g.vmas))
 }
 
-/// The changes a log of (generation, start, end) entries holds after generation `gen`, oldest first, when it holds every one up to
-/// `now` (generations rise by one along it); None when it no longer reaches back to `gen`. Pure.
-fn changes_since_in(log: &std::collections::VecDeque<(u64, u64, u64)>, now: u64, generation: u64) -> Option<Vec<(u64, u64, u64)>> {
+/// What the kernel changed in the guest mapping table. Protection and host
+/// writes preserve physical offsets, including ranges spanning several VMAs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapOperation {
+    Map { kind: VmaKind, prot: u32, physical: Option<u64> },
+    Unmap,
+    ProtectBegin,
+    Protect { prot: u32, end: u64 },
+    HostWrite,
+}
+
+/// One publication on the existing map generation clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapChange {
+    pub generation: u64,
+    pub start: u64,
+    pub end: u64,
+    /// None is a range-only record from an older save.
+    pub operation: Option<MapOperation>,
+}
+
+impl MapChange {
+    pub fn range(self) -> (u64, u64, u64) {
+        (self.generation, self.start, self.end)
+    }
+}
+
+fn changes_since_in<T>(
+    log: &std::collections::VecDeque<MapChange>, now: u64, generation: u64,
+    project: impl Fn(MapChange) -> T,
+) -> Option<Vec<T>> {
     if now == generation {
         return Some(Vec::new());
     }
-    if now < generation || log.front().is_none_or(|&(g, _, _)| g > generation + 1) {
+    if now < generation || log.front().is_none_or(|entry| entry.generation > generation + 1) {
         return None;
     }
-    Some(log.iter().filter(|&&(g, _, _)| g > generation).copied().collect())
+    Some(log.iter().filter(|entry| entry.generation > generation).copied().map(project).collect())
 }
 
-/// The mapping changes made since generation `gen` (the one `map_snapshot` returned) as (generation, start, end), oldest first, and
-/// the generation they end at; None when the latest changes kept (`CHANGES_KEEP`) no longer reach back to `gen`: not known, said so.
+/// The range-only view used by the live feed and its existing callers.
 pub fn changes_since(generation: u64) -> Option<(u64, Vec<(u64, u64, u64)>)> {
-    // (`bump_gen` raises the generation and logs the change under the log's write lock: read both under its read lock.)
+    changes_since_with(generation, MapChange::range)
+}
+
+/// The save holds the guest here. Taking MEM before CHANGES also guarantees
+/// that an in-flight protect writer has published its final prefix.
+pub fn map_changes_since(generation: u64) -> Option<(u64, Vec<MapChange>)> {
+    let _mem = MEM.lock();
+    changes_since_with(generation, |entry| entry)
+}
+
+fn changes_since_with<T>(generation: u64, project: impl Fn(MapChange) -> T) -> Option<(u64, Vec<T>)> {
     let c = CHANGES.read();
     let now = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
-    changes_since_in(&c, now, generation).map(|v| (now, v))
+    changes_since_in(&c, now, generation, project).map(|v| (now, v))
 }
 
 /// The memory type the title allocated the direct memory under `a` with
@@ -604,7 +641,7 @@ pub static MAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// 64 KiB pieces many times per second, and every change used to empty
 /// every command processor's cache (`readable_span` was ~12% of the
 /// graphics thread's busy samples, run 20261011-111123).
-static CHANGES: parking_lot::RwLock<std::collections::VecDeque<(u64, u64, u64)>> = parking_lot::RwLock::new(std::collections::VecDeque::new());
+static CHANGES: parking_lot::RwLock<std::collections::VecDeque<MapChange>> = parking_lot::RwLock::new(std::collections::VecDeque::new());
 const CHANGES_KEEP: usize = 256;
 
 fn observe_memory_lifetime(op: u64, generation: u64, base: u64, bytes: u64, backing: u64) {
@@ -612,26 +649,26 @@ fn observe_memory_lifetime(op: u64, generation: u64, base: u64, bytes: u64, back
 }
 
 /// Notes a mapping change of [start, end) (inside the MEM lock). Every change of the guest map reaches it (`mapsites` lists them).
-fn bump_gen(start: u64, end: u64) -> Option<u64> {
+fn bump_gen(start: u64, end: u64, operation: MapOperation) -> (u64, bool) {
     let mut c = CHANGES.write();
     let generation = MAP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     if c.len() >= CHANGES_KEEP {
         c.pop_front();
     }
-    c.push_back((generation, start, end));
+    c.push_back(MapChange { generation, start, end, operation: Some(operation) });
     crate::gpu::native_pass::mapping_changed(generation, start, end);
     drop(c);
     // The held-copy table learns of the change from this call (`copyfresh::mapchange`): one insert, once per call. A split of one
     // view with its contents kept (`split_at`, `section_split`) does not come here and raises nothing.
     crate::gpu::native_frame::copyfresh::note_protection_change(start, end.saturating_sub(start));
-    let observed = (obs::history(obs::group::RESOURCES)).then(|| {
+    let observed = obs::history(obs::group::RESOURCES);
+    if observed {
         observe_memory_lifetime(publication::MAPPING_CHANGE, generation, start, end - start, obs::U);
-        generation
-    });
+    }
     if let Some(p) = crate::gpu::fe2::traced(start, end) {
         crate::gpu::fe2::trace_event(p, &format!("a mapping change over it: {start:#x}..{end:#x} (generation {generation})"));
     }
-    observed
+    (generation, observed)
 }
 
 /// Brings a thread's cached runs from generation `from` to `to`: drops the
@@ -644,10 +681,11 @@ fn revalidate(runs: &mut Vec<(u64, u64, bool)>, from: u64, to: u64) -> bool {
     // (Read by every recording thread after each change: shared, and only
     // the entries after `from`, newest first: generations rise along it.)
     let c = CHANGES.read();
-    if c.front().is_none_or(|&(g, _, _)| g > from + 1) {
+    if c.front().is_none_or(|entry| entry.generation > from + 1) {
         return false;
     }
-    for &(g, s, e) in c.iter().rev() {
+    for entry in c.iter().rev() {
+        let (g, s, e) = entry.range();
         if g <= from {
             break;
         }
@@ -942,13 +980,14 @@ fn rg_checked(a: u64, len: u64, end: u64, b: bool) -> Option<bool> {
 impl MemState {
     /// Walk readers must skip the generation in which a new grid entry
     /// becomes visible, until the map writer publishes the next generation.
-    fn publish_readable(&self, start: u64, end: u64) -> Option<u64> {
+    fn publish_readable(&self, start: u64, end: u64, operation: MapOperation) -> Option<u64> {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         if WALK_COPY_IP.load(Relaxed) != 0 {
             WALK_PUBLISHING_GEN.store(MAP_GEN.load(Relaxed), Release);
         }
         self.rg_update(start, end);
-        bump_gen(start, end)
+        let (generation, observed) = bump_gen(start, end, operation);
+        observed.then_some(generation)
     }
 
     /// The readability map's granules over [start, end) made again from the
@@ -3175,10 +3214,10 @@ pub fn table_view_held_for(g0: u64, start: u64, end: u64) -> bool {
     }
     let c = CHANGES.read();
     // (Every change after g0 still listed: generations rise by one along the list.)
-    if c.front().is_none_or(|&(g, _, _)| g > g0 + 1) {
+    if c.front().is_none_or(|entry| entry.generation > g0 + 1) {
         return false;
     }
-    !c.iter().rev().take_while(|&&(g, _, _)| g > g0).any(|&(_, s, e)| s < end && start < e)
+    !c.iter().rev().take_while(|entry| entry.generation > g0).any(|entry| entry.start < end && start < entry.end)
 }
 
 /// Exact source instruction of the Native Pass copy. Registered only on a
@@ -3847,7 +3886,7 @@ mod native_pass_walk_copy_tests {
     fn a_generation_miss_with_no_touching_change_copies_once_at_the_current_generation() {
         np12_unarmed_fixture(|base, mapping| {
             // A remap elsewhere (texture streaming) moved the one global counter.
-            bump_gen(base + 0x10_0000, base + 0x10_1000);
+            bump_gen(base + 0x10_0000, base + 0x10_1000, MapOperation::HostWrite);
             let now = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
             assert_ne!(now, mapping);
             let (result, bytes, tried) = rebinding_copy(base, mapping);
@@ -3859,14 +3898,14 @@ mod native_pass_walk_copy_tests {
     fn a_generation_miss_with_a_touching_change_or_a_lost_log_refuses_as_before() {
         np12_unarmed_fixture(|base, mapping| {
             // A change that touches the range (here its second half): refused, no second walk, no bytes.
-            bump_gen(base + 4094, base + 8192);
+            bump_gen(base + 4094, base + 8192, MapOperation::HostWrite);
             let (result, bytes, tried) = rebinding_copy(base, mapping);
             assert_eq!((result, bytes, tried), (Err(GuestCopyError::Generation), [0; 8], vec![mapping]));
         });
         np12_unarmed_fixture(|base, mapping| {
             // Changes elsewhere only, but so many that the log no longer reaches back to `mapping`.
             for _ in 0..CHANGES_KEEP + 1 {
-                bump_gen(base + 0x10_0000, base + 0x10_1000);
+                bump_gen(base + 0x10_0000, base + 0x10_1000, MapOperation::HostWrite);
             }
             let (result, bytes, tried) = rebinding_copy(base, mapping);
             assert_eq!((result, bytes, tried), (Err(GuestCopyError::Generation), [0; 8], vec![mapping]));
@@ -4365,7 +4404,7 @@ pub fn with_host_pages_writable<R>(addr: u64, size: u64, writable: u32, back: u3
     host_protect(addr, size, writable).map_err(|e| ("host_protect writable", e))?;
     let r = f();
     let put_back = host_protect(addr, size, back).map_err(|e| ("host_protect back", e));
-    bump_gen(addr, addr.saturating_add(size));
+    bump_gen(addr, addr.saturating_add(size), MapOperation::HostWrite);
     put_back?;
     Ok(r)
 }
@@ -4738,7 +4777,8 @@ impl MemState {
         crate::memtrail::engine(self, "drop", start, end, format_args!("(split cause {why})"), false);
         note_unmap(self, "unmap", start, end);
         rg_clear(start, end);
-        let observed_generation = bump_gen(start, end);
+        let (generation, observed) = bump_gen(start, end, MapOperation::Unmap);
+        let observed_generation = observed.then_some(generation);
         self.split_at(start, why);
         self.split_at(end, why);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
@@ -4906,8 +4946,10 @@ impl MemState {
             self.flexible_used += size;
         }
         self.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string(), slots, off, born: crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) });
-        if let Some(generation) = self.publish_readable(addr, addr + size).filter(|_| kind != VmaKind::Reserved) {
-            let backing = if kind == VmaKind::Direct { phys } else { obs::U };
+        let physical = (kind == VmaKind::Direct).then_some(phys);
+        let operation = MapOperation::Map { kind, prot, physical };
+        if let Some(generation) = self.publish_readable(addr, addr + size, operation).filter(|_| kind != VmaKind::Reserved) {
+            let backing = physical.unwrap_or(obs::U);
             observe_memory_lifetime(publication::MAPPED, generation, addr, size, backing);
         }
         trace_map("map", addr, addr + size, format_args!("{kind:?} prot {prot:#x} phys {phys:#x} '{name}'"));
@@ -4949,7 +4991,7 @@ impl MemState {
         // Before the pages change too: a bulk reader that checked the table
         // before taking `GUEST_READERS` sees the generation move
         // (`table_view_held`).
-        bump_gen(start, end);
+        let (generation, _) = bump_gen(start, end, MapOperation::ProtectBegin);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
         for k in keys {
             let v = self.vmas.get_mut(&k).unwrap();
@@ -4957,9 +4999,17 @@ impl MemState {
                 continue;
             }
             v.prot = prot;
-            host_protect(v.start, v.size, prot)?;
+            if let Err(err) = host_protect(v.start, v.size, prot) {
+                // The guest table already has the new protection through this VMA.
+                // Keep the same publication and the original failing host behaviour.
+                let changed_end = v.end();
+                if let Some(entry) = CHANGES.write().iter_mut().rev().find(|entry| entry.generation == generation) {
+                    entry.operation = Some(MapOperation::Protect { prot, end: changed_end });
+                }
+                return Err(err);
+            }
         }
-        self.publish_readable(start, end);
+        self.publish_readable(start, end, MapOperation::Protect { prot, end });
         Ok(())
     }
 
@@ -5279,14 +5329,14 @@ mod tests {
         let _mapping_lock = test_state::mem_body();
         let g0 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
         let mut runs = vec![(0x1_0000, 0x2_0000, true), (0x5_0000, 0x6_0000, false)];
-        bump_gen(0x2_0000, 0x3_0000); // adjacent to the first run
-        bump_gen(0x5_8000, 0x5_9000); // inside the second
+        bump_gen(0x2_0000, 0x3_0000, MapOperation::HostWrite); // adjacent to the first run
+        bump_gen(0x5_8000, 0x5_9000, MapOperation::HostWrite); // inside the second
         let g1 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
         assert!(revalidate(&mut runs, g0, g1));
         assert_eq!(runs, vec![(0x1_0000, 0x2_0000, true)]);
         assert!(!revalidate(&mut runs, u64::MAX, g1), "a cache never filled");
         for _ in 0..CHANGES_KEEP + 1 {
-            bump_gen(0x9_0000, 0x9_1000);
+            bump_gen(0x9_0000, 0x9_1000, MapOperation::HostWrite);
         }
         let g2 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
         assert!(!revalidate(&mut runs, g1, g2), "changes no longer all known");
@@ -5427,13 +5477,18 @@ mod tests {
     #[test]
     fn changes_since_knows_what_the_log_holds() {
         use std::collections::VecDeque;
-        let log: VecDeque<(u64, u64, u64)> = (11..=14u64).map(|g| (g, g * 0x1000, g * 0x1000 + 0x1000)).collect();
-        assert_eq!(changes_since_in(&log, 14, 14), Some(vec![]), "nothing changed");
-        assert_eq!(changes_since_in(&log, 14, 12), Some(vec![(13, 0xd000, 0xe000), (14, 0xe000, 0xf000)]));
-        assert_eq!(changes_since_in(&log, 14, 10), Some(log.iter().copied().collect()), "the oldest kept entry is the next generation");
-        assert_eq!(changes_since_in(&log, 14, 9), None, "the ring no longer reaches back");
-        assert_eq!(changes_since_in(&VecDeque::new(), 5, 3), None, "an empty log after changes");
-        assert_eq!(changes_since_in(&log, 14, 15), None, "a generation from the future");
+        let log: VecDeque<_> = (11..=14u64).map(|generation| MapChange {
+            generation, start: generation * 0x1000, end: generation * 0x1000 + 0x1000,
+            operation: Some(MapOperation::Unmap),
+        }).collect();
+        let ranges = |now, from| changes_since_in(&log, now, from, MapChange::range);
+        assert_eq!(ranges(14, 14), Some(vec![]), "nothing changed");
+        assert_eq!(ranges(14, 12), Some(vec![(13, 0xd000, 0xe000), (14, 0xe000, 0xf000)]));
+        assert_eq!(ranges(14, 10), Some(log.iter().copied().map(MapChange::range).collect()), "the oldest kept entry is the next generation");
+        assert_eq!(changes_since_in(&log, 14, 12, |entry| entry), Some(log.iter().skip(2).copied().collect()));
+        assert_eq!(ranges(14, 9), None, "the ring no longer reaches back");
+        assert_eq!(changes_since_in(&VecDeque::new(), 5, 3, MapChange::range), None, "an empty log after changes");
+        assert_eq!(ranges(14, 15), None, "a generation from the future");
     }
 
     /// `vma_bounds` answers as the mapping table does, and a mapping change
@@ -5449,7 +5504,7 @@ mod tests {
             let mut st = MEM.lock();
             st.vmas.insert(a, vma(a, n, VmaKind::Flexible));
             st.vmas.insert(a + n, vma(a + n, 0x1_0000, VmaKind::Reserved));
-            bump_gen(a, a + n + 0x1_0000);
+            bump_gen(a, a + n + 0x1_0000, MapOperation::HostWrite);
         }
         assert_eq!(vma_bounds(a + 0x123), Some((a, a + n)));
         assert_eq!(vma_bounds(a + n - 1), Some((a, a + n)), "cached");
@@ -5460,7 +5515,7 @@ mod tests {
             let mut st = MEM.lock();
             st.vmas.insert(a, vma(a, 0x10_0000, VmaKind::Flexible));
             st.vmas.insert(a + 0x10_0000, vma(a + 0x10_0000, n - 0x10_0000, VmaKind::Flexible));
-            bump_gen(a, a + n);
+            bump_gen(a, a + n, MapOperation::HostWrite);
         }
         assert_eq!(vma_bounds(a + 0x123), Some((a, a + 0x10_0000)));
         assert_eq!(vma_bounds(a + 0x20_0000), Some((a + 0x10_0000, a + n)));
@@ -5469,7 +5524,7 @@ mod tests {
             st.vmas.remove(&a);
             st.vmas.remove(&(a + 0x10_0000));
             st.vmas.remove(&(a + n));
-            bump_gen(a, a + n + 0x1_0000);
+            bump_gen(a, a + n + 0x1_0000, MapOperation::HostWrite);
         }
         assert_eq!(vma_bounds(a + 0x123), None, "unmapped");
     }

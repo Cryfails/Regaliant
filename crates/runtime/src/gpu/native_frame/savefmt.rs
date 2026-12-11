@@ -1,4 +1,4 @@
-//! The saved-frame format NFSAVE3 (NFSAVE2 plus the image record rule, see below; the contract between the save tool and the replay): a directory
+//! The saved-frame format NFSAVE4 (the map event and plane registration extension; earlier versions still load): a directory
 //! holding a run of frames from one screen. NFSAVE1 (the same without `regs-<i>.bin`) is still read: its frames
 //! replay with empty registers and the named hole `regs_not_saved`.
 //!
@@ -73,7 +73,8 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-pub const FORMAT: &str = "NFSAVE3";
+pub const FORMAT: &str = "NFSAVE4";
+pub const FORMAT_V3: &str = "NFSAVE3";
 /// The format before the image record rule (`gimg` records of block-compressed images, `metab` lines, `cpur-<i>.bin`): still read,
 /// with its own loader rules (the uint-view route of `saved_block_fits`, the `gpu_image_contents` name a record's base gets).
 pub const FORMAT_V2: &str = "NFSAVE2";
@@ -997,7 +998,7 @@ pub fn write_frame_blocks(dir: &Path, i: usize, blocks: &[(u64, u64)]) -> std::i
 // The kernel map table at the hold (`maps-<i>.bin`, `cls-<i>.bin`, `prt` and `mapchg` lines)
 // ---------------------------------------------------------------------------------------------
 
-use crate::mem::{MapRec, VmaKind, MAP_FLAG_EXTRA_PROT, MAP_FLAG_FILE, MAP_FLAG_HOST_HOLE, PROT_KNOWN};
+use crate::mem::{MapChange, MapOperation, MapRec, VmaKind, MAP_FLAG_EXTRA_PROT, MAP_FLAG_FILE, MAP_FLAG_HOST_HOLE, PROT_KNOWN};
 
 /// One record of `maps-<i>.bin` before deflate.
 const MAP_REC: usize = 40;
@@ -1080,21 +1081,122 @@ pub fn parse_prt<'a>(i: usize, get: &dyn Fn(&str) -> Option<&'a str>) -> Result<
     Ok(out)
 }
 
-/// Parses frame `i`'s `mapchg.<i>.<k>` lines: a generation and a non-empty range.
-pub fn parse_mapchg<'a>(i: usize, get: &dyn Fn(&str) -> Option<&'a str>) -> Result<Vec<(u64, u64, u64)>, String> {
+/// A captured plane declaration or retirement on the same clock as the kernel
+/// map log. A hold entry establishes existence at the hold. A declaration
+/// without a size supplies chronology by guest base; its extent still needs
+/// the native layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MapPlane {
+    pub generation: u64,
+    pub image: u64,
+    pub aspect: u32,
+    pub start: u64,
+    pub end: Option<u64>,
+    pub change: PlaneChange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PlaneChange {
+    Hold,
+    Register,
+    Retire,
+}
+
+/// NFSAVE1–3 have only three fields. NFSAVE4 appends the operation and
+/// operands; a protection operation preserves the backing of each affected VMA.
+pub fn parse_map_changes<'a>(i: usize, get: &dyn Fn(&str) -> Option<&'a str>) -> Result<Vec<MapChange>, String> {
     let mut out = Vec::new();
     for k in 0.. {
         let Some(v) = get(&format!("mapchg.{i}.{k}")) else { break };
-        let bad = || format!("meta.txt: mapchg.{i}.{k}={v:?} is not <generation> <start hex> <end hex>");
+        let bad = || format!("meta.txt: invalid mapchg.{i}.{k}={v:?}");
         let mut p = v.split_whitespace();
         let (g, lo, hi) = (p.next().ok_or_else(bad)?, p.next().ok_or_else(bad)?, p.next().ok_or_else(bad)?);
-        let (g, lo, hi) = (g.parse::<u64>().map_err(|_| bad())?, u64::from_str_radix(lo, 16).map_err(|_| bad())?, u64::from_str_radix(hi, 16).map_err(|_| bad())?);
-        if p.next().is_some() || lo >= hi {
-            return Err(bad());
-        }
-        out.push((g, lo, hi));
+        let generation = g.parse::<u64>().map_err(|_| bad())?;
+        let hex = |word| u64::from_str_radix(word, 16).map_err(|_| bad());
+        let (start, end) = (hex(lo)?, hex(hi)?);
+        if start >= end { return Err(bad()); }
+        let operation = match p.next() {
+            None => None,
+            Some("map") => {
+                let kind = p.next().and_then(|kind| kind.parse().ok()).and_then(VmaKind::from_code).ok_or_else(bad)?;
+                let prot = u32::try_from(hex(p.next().ok_or_else(bad)?)?).map_err(|_| bad())?;
+                let physical = match p.next().ok_or_else(bad)? {
+                    "-" if kind != VmaKind::Direct => None,
+                    word if kind == VmaKind::Direct => {
+                        let start_phys = hex(word)?;
+                        start_phys.checked_add(end - start).ok_or_else(bad)?;
+                        Some(start_phys)
+                    }
+                    _ => return Err(bad()),
+                };
+                Some(MapOperation::Map { kind, prot, physical })
+            }
+            Some("unmap") => Some(MapOperation::Unmap),
+            Some("protect-begin") => Some(MapOperation::ProtectBegin),
+            Some("protect") => {
+                let prot = u32::try_from(hex(p.next().ok_or_else(bad)?)?).map_err(|_| bad())?;
+                let through = hex(p.next().ok_or_else(bad)?)?;
+                if !(start < through && through <= end) { return Err(bad()); }
+                Some(MapOperation::Protect { prot, end: through })
+            }
+            Some("host-write") => Some(MapOperation::HostWrite),
+            Some(_) => return Err(bad()),
+        };
+        if p.next().is_some() { return Err(bad()); }
+        out.push(MapChange { generation, start, end, operation });
     }
     Ok(out)
+}
+
+fn render_map_change(s: &mut String, frame: usize, index: usize, change: MapChange) {
+    use std::fmt::Write;
+    let MapChange { generation, start, end, operation } = change;
+    write!(s, "mapchg.{frame}.{index}={generation} {start:x} {end:x}").unwrap();
+    match operation {
+        None => (),
+        Some(MapOperation::Map { kind, prot, physical: Some(physical) }) =>
+            write!(s, " map {} {prot:x} {physical:x}", kind.code()).unwrap(),
+        Some(MapOperation::Map { kind, prot, physical: None }) =>
+            write!(s, " map {} {prot:x} -", kind.code()).unwrap(),
+        Some(MapOperation::Unmap) => s.push_str(" unmap"),
+        Some(MapOperation::ProtectBegin) => s.push_str(" protect-begin"),
+        Some(MapOperation::Protect { prot, end }) => write!(s, " protect {prot:x} {end:x}").unwrap(),
+        Some(MapOperation::HostWrite) => s.push_str(" host-write"),
+    }
+    s.push('\n');
+}
+
+pub fn parse_map_planes<'a>(frame: usize, get: &dyn Fn(&str) -> Option<&'a str>) -> Result<Vec<MapPlane>, String> {
+    let mut planes = Vec::new();
+    for index in 0.. {
+        let key = format!("mapplane.{frame}.{index}");
+        let Some(value) = get(&key) else { break };
+        let bad = || format!("meta.txt: invalid {key}={value:?}");
+        let mut words = value.split_whitespace();
+        let generation = words.next().and_then(|word| word.parse().ok()).ok_or_else(bad)?;
+        let mut hex = || words.next().and_then(|word| u64::from_str_radix(word, 16).ok()).ok_or_else(bad);
+        let image = hex()?;
+        let aspect = u32::try_from(hex()?).map_err(|_| bad())?;
+        let start = hex()?;
+        let end = match words.next().ok_or_else(bad)? {
+            "-" => None,
+            word => Some(u64::from_str_radix(word, 16).map_err(|_| bad())?),
+        };
+        let change = match words.next() {
+            Some("hold") => PlaneChange::Hold,
+            Some("register") => PlaneChange::Register,
+            Some("retire") => PlaneChange::Retire,
+            _ => return Err(bad()),
+        };
+        use ash::vk::ImageAspectFlags as Aspect;
+        if end.is_some_and(|end| start >= end) || ![Aspect::COLOR, Aspect::DEPTH, Aspect::STENCIL, Aspect::METADATA]
+            .iter().any(|flag| flag.as_raw() == aspect) || words.next().is_some()
+        {
+            return Err(bad());
+        }
+        planes.push(MapPlane { generation, image, aspect, start, end, change });
+    }
+    Ok(planes)
 }
 
 /// Encodes the map table (sorted, disjoint) as the raw deflate of its 40-byte records.
@@ -1576,7 +1678,8 @@ pub struct FrameMeta {
     /// The apertures the title had set at the hold (`prt.<i>.<k>=<index> <base hex> <size hex>`): (index 0..=2, base, size).
     pub prt: Vec<(u32, u64, u64)>,
     /// The mapping changes between the hold and the frame's end (`mapchg.<i>.<k>=<generation> <start hex> <end hex>`).
-    pub mapchg: Vec<(u64, u64, u64)>,
+    pub mapchg: Vec<MapChange>,
+    pub map_planes: Vec<MapPlane>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1617,8 +1720,17 @@ impl Meta {
             for (k, (index, base, size)) in f.prt.iter().enumerate() {
                 s.push_str(&format!("prt.{i}.{k}={index} {base:x} {size:x}\n"));
             }
-            for (k, (generation, lo, hi)) in f.mapchg.iter().enumerate() {
-                s.push_str(&format!("mapchg.{i}.{k}={generation} {lo:x} {hi:x}\n"));
+            for (k, change) in f.mapchg.iter().copied().enumerate() {
+                render_map_change(&mut s, i, k, change);
+            }
+            for (k, MapPlane { generation, image, aspect, start, end, change }) in f.map_planes.iter().enumerate() {
+                let end = end.map_or_else(|| "-".into(), |end| format!("{end:x}"));
+                let op = match change {
+                    PlaneChange::Hold => "hold",
+                    PlaneChange::Register => "register",
+                    PlaneChange::Retire => "retire",
+                };
+                s.push_str(&format!("mapplane.{i}.{k}={generation} {image:x} {aspect:x} {start:x} {end} {op}\n"));
             }
             if let Some(g) = &f.gimg {
                 s.push_str(&format!("frame.{i}.gimg=gimg-{i}.bin images={} bytes={}\n", g.recs.len(), g.bytes));
@@ -1663,8 +1775,8 @@ impl SaveReader {
     pub fn open(dir: &Path) -> Result<SaveReader, String> {
         let text = std::fs::read_to_string(dir.join("meta.txt")).map_err(|e| format!("meta.txt: {e}"))?;
         let meta: HashMap<String, String> = text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        if !matches!(meta.get("format").map(String::as_str), Some(FORMAT | FORMAT_V2 | FORMAT_V1)) {
-            return Err("not an NFSAVE1, NFSAVE2 or NFSAVE3 save".into());
+        if !matches!(meta.get("format").map(String::as_str), Some(FORMAT | FORMAT_V3 | FORMAT_V2 | FORMAT_V1)) {
+            return Err("not an NFSAVE1, NFSAVE2, NFSAVE3 or NFSAVE4 save".into());
         }
         let raw = std::fs::read(dir.join("blocks.idx")).map_err(|e| format!("blocks.idx: {e}"))?;
         if raw.len() % IDX_BYTES != 0 {
@@ -2274,7 +2386,7 @@ frame.2.cpuv=cpuv-2.bin versions=3
             ..Default::default()
         };
         let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f.clone()] }.render();
-        assert!(text.starts_with("format=NFSAVE3\n"), "{text}");
+        assert!(text.starts_with("format=NFSAVE4\n"), "{text}");
         assert!(text.contains("src=own,chain,tail\n") && text.contains("metab.0.1=a000 2000 htile\n") && text.contains("note.0.0=gpu_image_levels_not_saved 1000 levels 9..=11\n"), "{text}");
         assert!(text.contains("nonres.0.0=1000 4000\n") && text.contains("nonres.0.1=8000 9000\n") && !text.contains("nonres.0.2"), "{text}");
         assert!(text.contains("frame.0.cpur=cpur-0.bin releases=2 versions=5\n"), "{text}");
@@ -2369,6 +2481,62 @@ frame.2.cpuv=cpuv-2.bin versions=3
     }
     // ---- the kernel map table files ----
 
+    #[test]
+    fn nfsave4_round_trips_map_operations_and_plane_generations() {
+        use ash::vk::ImageAspectFlags as Aspect;
+        let start = crate::mem::GUEST_BASE;
+        let end = start + (2 * crate::mem::PAGE);
+        let operations = [
+            MapOperation::Map { kind: VmaKind::Direct, prot: 0, physical: Some(0) },
+            MapOperation::Map { kind: VmaKind::Reserved, prot: 0, physical: None },
+            MapOperation::Map { kind: VmaKind::Flexible, prot: crate::mem::PROT_GPU_READ, physical: None },
+            MapOperation::Map { kind: VmaKind::Module, prot: crate::mem::PROT_CPU_READ, physical: None },
+            MapOperation::Map { kind: VmaKind::Internal, prot: crate::mem::PROT_CPU_WRITE, physical: None },
+            MapOperation::ProtectBegin,
+            MapOperation::Protect { prot: u32::MAX, end: start + crate::mem::PAGE },
+            MapOperation::Protect { prot: 0, end },
+            MapOperation::HostWrite,
+            MapOperation::Unmap,
+        ];
+        let mapchg: Vec<_> = operations.into_iter().enumerate().map(|(i, operation)| MapChange {
+            generation: i as u64 + 1, start, end, operation: Some(operation),
+        }).collect();
+        let map_planes = vec![
+            MapPlane { generation: 0, image: start, aspect: Aspect::DEPTH.as_raw(), start, end: Some(end), change: PlaneChange::Hold },
+            MapPlane { generation: 3, image: start, aspect: Aspect::STENCIL.as_raw(), start: end, end: None, change: PlaneChange::Register },
+            MapPlane { generation: 7, image: start, aspect: Aspect::STENCIL.as_raw(), start: end, end: None, change: PlaneChange::Retire },
+            MapPlane { generation: 8, image: start, aspect: Aspect::METADATA.as_raw(), start: end, end: None, change: PlaneChange::Register },
+            MapPlane { generation: 10, image: start, aspect: Aspect::COLOR.as_raw(), start, end: Some(end), change: PlaneChange::Register },
+        ];
+        let frame = FrameMeta { flip: 1, mapchg: mapchg.clone(), map_planes: map_planes.clone(), ..Default::default() };
+        let text = Meta { screen: "test".into(), exe: "test.exe".into(), frames: vec![frame] }.render();
+        let loaded = super::super::file_host::Meta::parse(&text).unwrap();
+        assert_eq!(loaded.format, FORMAT);
+        assert_eq!(loaded.map_changes[0], mapchg);
+        assert_eq!(loaded.map_planes[0], map_planes);
+        assert_eq!(loaded.mapchg[0], mapchg.iter().copied().map(MapChange::range).collect::<Vec<_>>());
+        for bad in [" map 5 0 -", " map 1 0 -", " map 2 0 0", " map 1 10 ffffffffffffffff",
+            " protect 0 0", " unknown", " unmap extra"]
+        {
+            let record = format!("1 {start:x} {end:x}{bad}");
+            assert!(parse_map_changes(0, &|key| (key == "mapchg.0.0").then_some(record.as_str())).is_err(), "{bad}");
+        }
+        for bad in ["1 1 0 1 2 register", "1 1 1 2 1 hold", "1 1 1 1 - unknown", "1 1 1 1 - retire extra"] {
+            assert!(parse_map_planes(0, &|key| (key == "mapplane.0.0").then_some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pre_nfsave4_loads_the_same_ranges_and_has_no_operation_or_plane_generation() {
+        for format in [FORMAT_V1, FORMAT_V2, FORMAT_V3] {
+            let text = format!("format={format}\nscreen=test\nexe=test.exe\nframes=1\nframe.0.flip=5\nmapchg.0.0=7 10000 14000\n");
+            let loaded = super::super::file_host::Meta::parse(&text).unwrap();
+            assert_eq!(loaded.mapchg[0], vec![(7, 0x10000, 0x14000)]);
+            assert_eq!(loaded.map_changes[0], vec![MapChange { generation: 7, start: 0x10000, end: 0x14000, operation: None }]);
+            assert!(loaded.map_planes[0].is_empty());
+        }
+    }
+
     fn rec(start: u64, size: u64, kind: VmaKind, prot: u32) -> MapRec {
         let flags = if prot & !PROT_KNOWN != 0 { MAP_FLAG_EXTRA_PROT } else { 0 };
         MapRec { start, size, phys: 0, prot, mtype: 0, kind: kind.code(), flags }
@@ -2407,7 +2575,10 @@ frame.2.cpuv=cpuv-2.bin versions=3
             flip: 1,
             maps: Some(MapsMeta { records: recs.len() as u64, gen0: 40, gen1: 43, changes_known: true }),
             prt: vec![(0, 0x10_0000_0000, 0xec_0000_0000), (2, 0x4000, 0x8000)],
-            mapchg: vec![(41, 0x10_0000_0000, 0x10_0001_0000), (43, 0x20_0000, 0x30_0000)],
+            mapchg: vec![
+                MapChange { generation: 41, start: 0x10_0000_0000, end: 0x10_0001_0000, operation: None },
+                MapChange { generation: 43, start: 0x20_0000, end: 0x30_0000, operation: None },
+            ],
             ..Default::default()
         };
         let text = Meta { screen: "t".into(), exe: "x.exe".into(), frames: vec![f.clone()] }.render();
@@ -2417,7 +2588,7 @@ frame.2.cpuv=cpuv-2.bin versions=3
         assert_eq!(kv["mapchg.0.1"], "43 200000 300000");
         assert_eq!(MapsMeta::parse(0, kv["frame.0.maps"]).unwrap(), f.maps.clone().unwrap());
         assert_eq!(parse_prt(0, &|k| kv.get(k).copied()).unwrap(), f.prt);
-        assert_eq!(parse_mapchg(0, &|k| kv.get(k).copied()).unwrap(), f.mapchg);
+        assert_eq!(parse_map_changes(0, &|k| kv.get(k).copied()).unwrap(), f.mapchg);
         let none = Meta { screen: "t".into(), exe: "x.exe".into(), frames: vec![FrameMeta { flip: 1, ..Default::default() }] }.render();
         assert!(!none.contains("maps") && !none.contains("prt.") && !none.contains("mapchg"), "a frame with none names none: {none}");
         let _ = std::fs::remove_dir_all(&dir);

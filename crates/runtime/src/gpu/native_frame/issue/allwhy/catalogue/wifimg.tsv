@@ -144,7 +144,10 @@ images/sparse/feed.rs::replay_changes	census:range_images_empty	-	no map change 
 images/sparse/feed.rs::replay_changes	census:dedup	-	same epoch and saved line tuple	P	live-adapter census-only replay_done
 images/sparse/feed.rs::replay_changes	census:primary_unit_extent	-	followed unit and changed range	V	game mapchg range and native ImageMap.extent
 images/sparse/feed.rs::replay_changes	census:secondary_unit_extent	-	primary unit extent does not meet change	V	game mapchg range and native ImageMap.second_extent
-images/sparse/feed.rs::observe_replay_map_changes	image.sparse.replay_backing	0|1|2|3|4|5	generation, clipped start/end, image base, aspect, resulting direct offset	T	savefmt MapsMeta.gen0 and MapRec; native sparse guest plane layout
+images/sparse/feed_replay.rs::backing_checks	image.sparse.replay_backing	0|1|2|3|4|5	generation, clipped range, plane and direct backing	V	mem MapChange and saved hold map table
+images/sparse/feed_replay.rs::alias_checks	image.sparse.replay_alias	0|1|2|3|4|5	physical overlap of distinct guest planes	V	mem MapRec physical ranges and native plane declarations
+images/sparse/feed_replay.rs::residency_checks	image.sparse.replay_residency	0|1|2|3|4	full, empty or mixed residency of a sparse unit	V	sparse units state_of and mem unmapped_runs
+images/sparse/feed_replay.rs::dense_checks	image.sparse.replay_dense_layer	0|1|2|3|4|5	whether a held dense layer needs zeroing or refill	V	dense layer_action and saved frame-start residency
 images/sparse/remap.rs::apply_map_work	image.sparse.map_work	0	attached feed and pending work	P	native PendingMaps
 images/sparse/remap.rs::apply_map_work	image.sparse.map_apply	0	pending dense events	P	dense_apply
 images/sparse/remap.rs::apply_map_work	image.sparse.map_apply	1	dense work completes before sparse work	P	sparse_remap

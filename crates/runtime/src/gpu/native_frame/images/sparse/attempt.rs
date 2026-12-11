@@ -249,6 +249,16 @@ pub(in crate::gpu::native_frame::images) fn prt_case(slice: Option<u64>, has_spa
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    pub(in crate::gpu::native_frame::images) fn observe_saved_residency_layout(
+        records: &make::State, base: u64, entry: &super::super::Entry, planes: &mut super::feed::ReplayPlanes,
+    ) {
+        let Some(record) = entry.sparse.and_then(|id| records.record(id)) else { return };
+        let Ok(layout) = &entry.layout else { return };
+        let primary = ImageUnits { layout: layout.clone(), base, layers: record.layers, levels: record.levels, fs: record.fs };
+        let geometry = ImagePlanes { primary, stencil: record.stencil.as_deref().cloned(), meta: record.extra.meta };
+        planes.register_units(base, record.units.iter().filter_map(|&(part, _)| units::replay_unit_ranges(&geometry, part)));
+    }
+
     /// Makes the image of `ci` sparse when the rule says so; else the named dense route or the plain path (the caller makes the dense image from the same
     /// `ci`). The returned image has no memory yet: its resident units' binds are queued, not done (every batch not yet submitted waits the bind's
     /// semaphore value, `Spine::queue_bind`, so the frame's uses run after it).
@@ -281,10 +291,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             };
             v.check(w::SPARSE_ROUTE, 0, outcome, Some(p.base), reason);
         });
-        if D::WHAT_IF && case == Case::Prt {
+        if D::WHAT_IF && slice.is_some_and(|bytes| bytes != 0) {
             self.contents.ledger.diagnostics.what_if(|v| {
                 v.replay_planes.register_image(p.base, aspect, whole, stencil_whole,
                     p.depth_layout.and_then(|layout| layout.htile_range()));
+                if case == Case::Prt { v.replay_planes.register_copy_samples(p.base, p.samples); }
             });
         }
         match case {
@@ -464,6 +475,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             _ => None,
         };
+        self.contents.ledger.diagnostics.what_if(|v| {
+            let primary = ImageUnits { layout: layout.clone(), base: p.base, layers: p.layers, levels: p.levels, fs };
+            let geometry = ImagePlanes { primary, stencil: guest.clone(), meta: asp.meta };
+            v.replay_planes.register_units(p.base, units.iter().filter_map(|&(part, _)| units::replay_unit_ranges(&geometry, part)));
+        });
         // The change feed follows the image: the game's map and unmap calls become its binds (`feed`).
         let registers_depth = || DsPlane::of_aspect(copy_aspect).is_some() && p.depth_layout.is_some();
         if let Some(lane) = &self.sparse.lane {

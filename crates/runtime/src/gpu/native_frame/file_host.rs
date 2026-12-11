@@ -32,11 +32,7 @@ use std::time::Duration;
 
 /// The save format's version tag (`format=` in meta.txt): NFSAVE2 adds `regs-<i>.bin`. NFSAVE1 is still read: its
 /// frames replay with empty registers and the named hole `regs_not_saved`.
-pub const FORMAT: &str = "NFSAVE3";
-/// NFSAVE2: the format before the image record rule (see `savefmt`). Its loader rules stay as they were: the uint-view route of
-/// block-compressed textures and the `gpu_image_contents` name a record's base gets.
-pub const FORMAT_V2: &str = "NFSAVE2";
-pub const FORMAT_V1: &str = "NFSAVE1";
+pub use super::savefmt::{FORMAT, FORMAT_V1, FORMAT_V2, FORMAT_V3};
 /// A block is guest memory at an address aligned to this, this long (shorter only at the end of a mapping).
 pub const BLOCK_BYTES: u64 = super::saved_mem::BLOCK as u64;
 const IDX_RECORD: usize = 32;
@@ -108,6 +104,8 @@ pub struct Meta {
     pub prt: Vec<Vec<(u32, u64, u64)>>,
     /// Per frame: the mapping changes between the hold and the frame's end (`mapchg.<i>.<k>=<generation> <start hex> <end hex>`).
     pub mapchg: Vec<Vec<(u64, u64, u64)>>,
+    pub map_changes: Vec<Vec<crate::mem::MapChange>>,
+    pub map_planes: Vec<Vec<super::savefmt::MapPlane>>,
 }
 
 fn parse_num(s: &str) -> Option<u64> {
@@ -138,8 +136,8 @@ impl Meta {
         }
         let get = |k: &str| kv.get(k).copied().ok_or_else(|| format!("meta.txt: missing {k}"));
         let format = get("format")?;
-        if format != FORMAT && format != FORMAT_V2 && format != FORMAT_V1 {
-            return Err(format!("meta.txt: format={format}, this tool reads {FORMAT_V1}, {FORMAT_V2} and {FORMAT}"));
+        if !matches!(format, FORMAT | FORMAT_V3 | FORMAT_V2 | FORMAT_V1) {
+            return Err(format!("meta.txt: format={format}, this tool reads {FORMAT_V1}, {FORMAT_V2}, {FORMAT_V3} and {FORMAT}"));
         }
         let frames: usize = get("frames")?.parse().map_err(|_| "meta.txt: frames is not a number".to_string())?;
         let mut flip = Vec::new();
@@ -151,6 +149,7 @@ impl Meta {
         let mut nonres = Vec::new();
         let (mut metab, mut notes, mut cpur) = (Vec::new(), Vec::new(), Vec::new());
         let (mut maps, mut prt, mut mapchg) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut map_changes, mut map_planes) = (Vec::new(), Vec::new());
         let (mut cpuh, mut gpuw) = (Vec::new(), Vec::new());
         for i in 0..frames {
             let f = get(&format!("frame.{i}.flip"))?;
@@ -201,7 +200,10 @@ impl Meta {
                 Some(v) => Some(super::savefmt::MapsMeta::parse(i, v)?),
             });
             prt.push(super::savefmt::parse_prt(i, &|k| kv.get(k).copied())?);
-            mapchg.push(super::savefmt::parse_mapchg(i, &|k| kv.get(k).copied())?);
+            let changes = super::savefmt::parse_map_changes(i, &|k| kv.get(k).copied())?;
+            mapchg.push(changes.iter().copied().map(crate::mem::MapChange::range).collect());
+            map_changes.push(changes);
+            map_planes.push(super::savefmt::parse_map_planes(i, &|k| kv.get(k).copied())?);
             let g = super::savefmt::parse_gimg(i, &|k| kv.get(k).copied())?;
             let sources = (0..g.as_ref().map_or(0, |m| m.recs.len())).map(|k| {
                 let line = kv[format!("gimg.{i}.{k}").as_str()];
@@ -228,7 +230,7 @@ impl Meta {
             // frame names it `gpu_image_contents` (the guest bytes at the base are not its contents, the texels in `gimg-<i>.bin`
             // are). A save written before the `gpu.<i>.<k>` lines, or one that lost them, reads the same.
             // (NFSAVE3 names every image it covers itself, in its `gpu.<i>.<k>` lines: nothing is added for a record.)
-            if let Some(g) = g.as_ref().filter(|_| format != FORMAT) {
+            if let Some(g) = g.as_ref().filter(|_| matches!(format, FORMAT_V1 | FORMAT_V2)) {
                 for r in &g.recs {
                     if r.base != 0 && !hs.iter().any(|(n, a)| *a == r.base && matches!(n.as_str(), "gpu_image_contents" | "target_contents" | "target_depth" | "target_stencil")) {
                         hs.push(("gpu_image_contents".to_string(), r.base));
@@ -271,7 +273,7 @@ impl Meta {
             }
             notes.push(ns);
         }
-        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg, saved_plane_sources, nonres, metab, notes, cpur, cpuh, gpuw, maps, prt, mapchg })
+        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg, saved_plane_sources, nonres, metab, notes, cpur, cpuh, gpuw, maps, prt, mapchg, map_changes, map_planes })
     }
 }
 
@@ -1680,7 +1682,7 @@ mod tests {
         assert_eq!((m.screen.as_str(), m.frames, m.flip[0]), ("4-2v6", 1, 7));
         assert_eq!(m.display[0], Some(Display { width: 3840, height: 2160, format: 2, address: 0x4_0000_0000 }));
         assert_eq!(Meta::parse(&ok.replace("NFSAVE1", "NFSAVE2")).unwrap().format, "NFSAVE2");
-        assert!(Meta::parse(&ok.replace("NFSAVE1", "NFSAVE4")).unwrap_err().contains("NFSAVE3"));
+        assert!(Meta::parse(&ok.replace("NFSAVE1", "NFSAVE5")).unwrap_err().contains("NFSAVE3"));
 
         // The live save writes the whole 64-bit pixel format word (seen: 9295429631463129088 for a 3840x2160 display).
         let wide = Meta::parse(&ok.replace(":2:", ":9295429631463129088:")).unwrap();

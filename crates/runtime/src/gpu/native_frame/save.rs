@@ -1929,13 +1929,13 @@ pub struct MapsWritten {
     pub unmapped: u64,
     pub mixed: u64,
     pub prt: Vec<(u32, u64, u64)>,
-    pub mapchg: Vec<(u64, u64, u64)>,
+    pub mapchg: Vec<crate::mem::MapChange>,
 }
 
 /// Writes `maps-<i>.bin` and `cls-<i>.bin` beside frame `i` (`blocks`: the frame's blocks as `write_frame` listed them) and returns
 /// their meta lines. `changes`: what `mem::changes_since(maps.generation)` answered at the frame's end (the generation it ends at and
 /// the changes since the hold), None when the change log no longer reached back; `now`: the generation then. Once per saved frame.
-pub fn write_maps(dir: &Path, i: usize, blocks: &[(u64, u32)], maps: &FrameMaps, changes: Option<(u64, Vec<(u64, u64, u64)>)>, now: u64) -> std::io::Result<MapsWritten> {
+pub fn write_maps(dir: &Path, i: usize, blocks: &[(u64, u32)], maps: &FrameMaps, changes: Option<(u64, Vec<crate::mem::MapChange>)>, now: u64) -> std::io::Result<MapsWritten> {
     savefmt::write_maps(dir, i, &maps.recs)?;
     let cls = class_bytes(blocks, &maps.recs);
     savefmt::write_cls(dir, i, &cls)?;
@@ -1974,6 +1974,7 @@ pub fn frame_meta(a: &Analysis, flip: u64, extra_holes: &[(String, u64)]) -> Fra
         maps: None,
         prt: Vec::new(),
         mapchg: Vec::new(),
+        map_planes: Vec::new(),
     }
 }
 
@@ -2283,7 +2284,7 @@ mod tests {
         let records = super::super::trace::parse(&std::fs::read(save.trace_path(0)).unwrap()).unwrap();
         let host = Arc::new(host);
         // (An NFSAVE3 save: the registers come from the file.)
-        assert_eq!(save.meta.format, "NFSAVE3");
+        assert_eq!(save.meta.format, savefmt::FORMAT);
         let seeds = save.regs(0).unwrap().expect("an NFSAVE3 frame has its registers");
         let rep = super::super::trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w), &seeds);
         let q = rep.queue("gfx").unwrap().counts;
@@ -2905,7 +2906,7 @@ mod tests {
         assert_eq!(run.holes, 0, "{}", run.text);
         assert!(!run.text.contains("regs_not_saved"), "{}", run.text);
         // The same save as NFSAVE1: no registers, and the replay says so once.
-        let meta = std::fs::read_to_string(dir.join("meta.txt")).unwrap().replace("format=NFSAVE3", "format=NFSAVE1");
+        let meta = std::fs::read_to_string(dir.join("meta.txt")).unwrap().replace("format=NFSAVE4", "format=NFSAVE1");
         std::fs::write(dir.join("meta.txt"), meta).unwrap();
         std::fs::remove_file(dir.join("regs-0.bin")).unwrap();
         let v1 = Arc::new(Save::open(&dir).unwrap());
@@ -3436,11 +3437,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fm = FrameMaps { generation: 9, recs: maps.clone(), prt: [(0x1000_0000, 0xec00_0000), (0, 0), (0x4000, 0x8000)] };
-        let w = write_maps(&dir, 1, &blocks, &fm, Some((12, vec![(10, 0x10_0000, 0x11_0000)])), 99).unwrap();
+        let change = crate::mem::MapChange { generation: 10, start: 0x10_0000, end: 0x11_0000, operation: Some(crate::mem::MapOperation::Unmap) };
+        let w = write_maps(&dir, 1, &blocks, &fm, Some((12, vec![change])), 99).unwrap();
         assert_eq!(w.maps, savefmt::MapsMeta { records: 4, gen0: 9, gen1: 12, changes_known: true });
         assert_eq!((w.unmapped, w.mixed), (3, 2));
         assert_eq!(w.prt, vec![(0, 0x1000_0000, 0xec00_0000), (2, 0x4000, 0x8000)], "set apertures only");
-        assert_eq!(w.mapchg, vec![(10, 0x10_0000, 0x11_0000)]);
+        assert_eq!(w.mapchg, vec![change]);
         assert_eq!(savefmt::read_maps(&dir, 1).unwrap(), maps);
         assert_eq!(savefmt::read_cls(&dir, 1).unwrap(), want);
         let w = write_maps(&dir, 2, &blocks, &fm, None, 99).unwrap();

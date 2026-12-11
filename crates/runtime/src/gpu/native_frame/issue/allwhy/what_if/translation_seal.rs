@@ -38,6 +38,12 @@ fn owned_entry(check: &str) -> Option<&'static registry::Entry<'static>> {
         predicate.starts_with("pops.")
             || predicate.starts_with("lod.")
             || predicate.starts_with("emit.")
+            || predicate.starts_with("translation.input.")
+            || predicate.starts_with("position.")
+            || predicate.starts_with("float.")
+            || predicate.starts_with("format.")
+            || predicate.starts_with("decoder.")
+            || predicate.starts_with("semantic.")
             || predicate == "draw.program.pixel_interlock_delivery"
     })
 }
@@ -78,16 +84,26 @@ impl ShadowReports {
             Verdict::Projected(domain) => self.partition(entry, domain.fields),
             Verdict::NotApplicable(_) | Verdict::Residual(_) => return false,
             _ => {
-                let operand = "diagnostic visit to the shader operand";
-                if self.seen.insert((visit.site.id, operand, None)) {
-                    self.values.survey(SurveyVisit {
-                        row: entry.row,
-                        operand,
-                    });
-                }
+                self.survey(entry.row);
+
             }
         }
         true
+    }
+
+    pub(super) fn record_named_input(&mut self, group: &str, refusal: &str) -> bool {
+        let check = format!("{group}:{refusal}");
+        let Some(entry) = owned_entry(&check).filter(|entry|
+            entry.proof == "seal_audit::tests::translator_input_seals") else { return false };
+        self.survey(entry.row);
+        true
+    }
+
+    fn survey(&mut self, row: rdna::seal::RowKey<'static>) {
+        let operand = "diagnostic visit to the shader operand";
+        if self.seen.insert((row.check, operand, None)) {
+            self.values.survey(SurveyVisit { row, operand });
+        }
     }
 
     fn partition(&mut self, entry: &registry::Entry<'static>, class: &'static str) {
@@ -346,7 +362,7 @@ fn capture_lowering(
     let frame = modes.frame(flags);
     let lanes = modes.stage_lanes(flags);
     let mut batch = WitnessBatch::default();
-    let result = translate::emission_seal::translate(
+    let result = translate::emission_seal::translate_inputs::<false>(
         code,
         plan,
         spec,
@@ -354,7 +370,10 @@ fn capture_lowering(
         lanes,
         modes.pops_memory_model,
         &mut batch,
-        |decision| input(decision, offer),
+        true,
+        |decision| Some(input(decision, offer)),
+        crate::seal_audit::translation_replay::related_input,
+        |_| {},
     );
     (Pending {
         program,

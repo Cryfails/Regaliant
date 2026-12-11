@@ -6,6 +6,38 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const CROSSWALK: &str = include_str!("../gpu/native_frame/issue/allwhy/catalogue/wiftrans.seal.tsv");
 const OBSERVED: &str = "captured-native-translation";
 
+const INPUT_SEALS: &str = "seal_audit::tests::translator_input_seals";
+
+fn input_alias(check: &str) -> Option<&'static str> {
+    Some(match check {
+        "site.28840bfa027b.1" => "shader.translation.inputs:translation_empty_program",
+        "site.934480649bdc.1" => "shader.translation.inputs:translation_gpu_resolved_addresses",
+        "site.552e444f6206.1" => "shader.translation.inputs:translation_gpu_resolved_resource",
+        "site.dd1d8de148e6.1" => "shader.translation.inputs:pops_wait_sequence_unmatched",
+        "site.1433541d80c2.1" => "shader.translation.inputs:pops_memory_visibility_unoffered",
+        "site.634f1f72f5be.1" => "shader.translation.inputs:translation_ring_batched",
+        "site.23647b584865.1" => "shader.translation.inputs:layout_fixed_unsupported:batched",
+        "site.546915d43042.1" => "shader.translation.inputs:cyl_wrap_unoffered",
+        "site.97a4e4c01101.1" => "shader.translation.inputs:texel_offset_not_element",
+        "site.25ffe33735fe.1" => "shader.translation.inputs:vertex_input_over_limit",
+        "site.d554ee53d352.1" => "shader.translation.inputs:buffer_format_lds_tfe_unsupported",
+        "site.8ed4ffe3f79b.1" => "shader.translation.inputs:buffer_format_d16_unsupported",
+        "site.b96d22d31596.1" => "shader.translation.instruction:translation_flat_scratch_unsupported",
+        "site.18f14f4b193c.1" => "shader.translation.instruction:translation_global_lds_unsupported",
+        "site.9619b36131ae.1" => "site.c8087e113c04.1",
+        _ => return None,
+    })
+}
+
+/// Bind the legacy name for this same predicate before the native branch runs.
+pub(crate) fn related_input(input: &Input) -> Vec<Input> {
+    input_alias(input.row.check).and_then(|check| rows().checks.get(check)).map(|&row| {
+        let mut alias = input.clone();
+        alias.row = row;
+        alias
+    }).into_iter().collect()
+}
+
 struct Rows {
     by_branch: BTreeMap<(RowKey<'static>, &'static str), BranchBinding<'static>>,
     checks: BTreeMap<&'static str, RowKey<'static>>,
@@ -17,8 +49,8 @@ fn rows() -> &'static Rows {
     static ROWS: OnceLock<Rows> = OnceLock::new();
     ROWS.get_or_init(|| {
         let entries: Vec<_> = rdna::seal::registry::parse("wiftrans", CROSSWALK).expect("checked seal registry")
-            .into_iter().filter(|entry| matches!(entry.proof,
-                "seal_audit::tests::wave_reduction_domains" | "seal_audit::tests::translation_seal_domains"))
+            .into_iter().filter(|entry| input_alias(entry.row.check).is_some() || matches!(entry.proof,
+                "seal_audit::tests::wave_reduction_domains" | "seal_audit::tests::translation_seal_domains" | INPUT_SEALS))
             .collect();
         let checks = entries.iter().map(|entry| (entry.row.check, entry.row)).collect();
         let wave = entries.iter().filter(|entry| entry.proof == "seal_audit::tests::wave_reduction_domains")

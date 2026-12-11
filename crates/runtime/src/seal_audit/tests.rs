@@ -541,6 +541,8 @@ fn all_five_catalogues_use_one_audit() {
     emission_checks::validate_domains(&entries);
     let (pops_batch, pops_domains) = pops_checks::fixtures();
     let (emission_batch, emission_domains) = emission_checks::fixtures();
+    let (translator_input_batch, translator_input_domains) =
+        crate::gpu::native_frame::issue::allwhy::what_if::translator_inputs::fixtures();
 
     let mut domains = Vec::from(wifcomp::seal_domain_proofs());
     domains.extend(wifcomp::fixcompa_domain_proofs());
@@ -561,6 +563,7 @@ fn all_five_catalogues_use_one_audit() {
     domains.extend(translation_domains::domains(&translation_entries));
     domains.extend(pops_domains);
     domains.extend(emission_domains);
+    domains.extend(translator_input_domains);
     let mut retired = draw_retired;
     retired.push(translation_retired);
     let proofs = Proofs { domains: &domains, live_only: &live_only, retired: &retired, ..Proofs::default() };
@@ -570,7 +573,8 @@ fn all_five_catalogues_use_one_audit() {
         .chain(&image_map_phases).chain(&image_resolver).chain(&image_pictures)
         .chain(&image_picture_entries).chain(&image_ledger)
         .chain([&range, &range_a, &range_b, table, &memory.batch, &wave_batch, &pops_batch, &emission_batch])
-        .chain(&translation_runtime).chain(&sizing_batches).chain(&translation_batches);
+        .chain(&translation_runtime).chain(&sizing_batches).chain(&translation_batches)
+        .chain([&translator_input_batch]);
     let packet_rows: BTreeSet<_> = rows.iter().filter(|row| reader::fixtrreada::owns(row.key)).map(|row| row.key).collect();
     let audit = verify(rows, &entries, batches, AuditMode::Unit { expected: &expected }, &proofs).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
@@ -612,6 +616,10 @@ fn all_five_catalogues_use_one_audit() {
             gap.contains(&format!(" | {} | {} | ", row.owner, row.check))
         })
     }), "translation packet reader has uncovered rows");
+    let translator_gaps: Vec<_> = audit.missing().iter().filter(|line| {
+        line.starts_with("wiftrans | crates/rdna/")
+    }).collect();
+    assert!(translator_gaps.is_empty(), "uncovered translator rows: {translator_gaps:#?}");
     if REQUIRE_ZERO_GAPS {
         assert_eq!(audit.gap_rows(), 0, "uncovered catalogue rows");
     }
@@ -884,6 +892,23 @@ fn wave_reduction_domains() {
 
 #[path = "translation_domains.rs"]
 mod translation_domains;
+
+#[test]
+fn translator_input_seals() {
+    use crate::gpu::native_frame::issue::allwhy::what_if::translator_inputs;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let catalogue = catalogues::Catalogue::in_tree(root, "wiftrans").unwrap();
+    let entries = catalogue.entries().unwrap();
+    let entries: Vec<_> = entries.into_iter().filter(|entry| entry.proof == translator_inputs::TEST).collect();
+    let keys: BTreeSet<_> = entries.iter().map(|entry| entry.row).collect();
+    assert_eq!(keys.len(), 60);
+    let rows = catalogue.catalogue_rows().unwrap().into_iter().filter(|row| keys.contains(&row.key));
+    let (batch, domains) = translator_inputs::fixtures();
+    let proofs = Proofs { domains: &domains, ..Proofs::default() };
+    let audit = verify(rows, &entries, [&batch], AuditMode::UNIT, &proofs).unwrap();
+    assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
+}
+
 
 const FETCH_COPY_KEYS: &[&str] = &[
     "texture_is_target:predraw_copy",

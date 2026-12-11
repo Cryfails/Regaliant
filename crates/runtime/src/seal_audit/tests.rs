@@ -368,6 +368,7 @@ fn all_five_catalogues_use_one_audit() {
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
+    use crate::gpu::native_frame::issue::sched::fixcompc_fixtures;
     use crate::gpu::native_frame::issue::allwhy::what_if::wifcomp;
     let (mut batches, mut expected) = wifcomp::seal_fixture_batches();
     let (lane_batches, lane_inputs) = wifcomp::fixcompa_seal_fixtures();
@@ -375,8 +376,10 @@ fn all_five_catalogues_use_one_audit() {
     expected.extend(lane_inputs);
     let mut domains = wifcomp::seal_domain_proofs().to_vec();
     domains.extend(wifcomp::fixcompa_domain_proofs());
+    domains.push(fixcompc_fixtures::fill_word_proof());
     let live_only = wifcomp::live_only_proofs(&rows);
-    let audit = verify(rows.iter().copied(), &entries, &batches, AuditMode::Unit { expected: &expected },
+    let batches = batches.iter().chain(fixcompc_fixtures::fixcompc_seal_fixtures());
+    let audit = verify(rows.iter().copied(), &entries, batches, AuditMode::Unit { expected: &expected },
         &Proofs { domains: &domains, live_only: &live_only, ..Proofs::default() }).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()

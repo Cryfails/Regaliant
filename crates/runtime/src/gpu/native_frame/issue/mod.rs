@@ -287,6 +287,9 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         let records = save.records(frame)?;
         let seeds = save.regs(frame)?;
         let mut diagnostics = D::start(&self.allwhy, frame);
+        if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+            D::what_if(&mut diagnostics).start_fixcompc_capture();
+        }
         if !first {
             let changed = arena.begin_frame(frame, &self.dirty)?;
             rec.begin_frame(arena.written.clone());

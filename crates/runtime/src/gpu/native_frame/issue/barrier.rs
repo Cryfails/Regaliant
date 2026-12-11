@@ -7,6 +7,10 @@
 //! after a use puts an image barrier. Nothing is recorded in a way the later work could see differently from the
 //! walk's order: the walk's order is the order on the card.
 
+use super::super::fixcompc as seal;
+use rdna::seal::{Evaluation, EvaluationPolicy};
+#[cfg(test)]
+use crate::gpu::vk::test_failure::{Call as VkTestCall, take as vk_test_failure};
 use super::super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::arena::{RangeSet, Written};
@@ -882,6 +886,17 @@ impl<P: PicturePolicy> VkRecorder<P> {
 
     /// Submits everything recorded and waits for it.
     pub fn submit_wait(&mut self) -> Result<(), &'static str> {
+        self.submit_wait_evaluated(&mut Evaluation::off())
+    }
+
+    pub(in crate::gpu::native_frame) fn submit_wait_evaluated<Q: EvaluationPolicy>(
+        &mut self, evaluation: &mut Evaluation<'_, Q>,
+    ) -> Result<(), &'static str> {
+        let result = self.decide_fence(evaluation);
+        rdna::consume_decision!(Q, evaluation, "wifcomp.fixcompc.fence.use", result)
+    }
+
+    fn decide_fence<Q: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, Q>) -> Result<(), &'static str> {
         self.begin();
         let c = ctx();
         // The ring's shader writes are visible to the host once this submit's fence is waited for.
@@ -890,18 +905,27 @@ impl<P: PicturePolicy> VkRecorder<P> {
             g.on_end(self.cmd);
         }
         unsafe {
-            if let Err(e) = c.device.end_command_buffer(self.cmd).map_err(vk_lost("vkEndCommandBuffer")) {
+            let api = || c.device.end_command_buffer(self.cmd);
+            #[cfg(test)]
+            let api = || vk_test_failure(VkTestCall::CpEndCommand).map_or_else(api, Err);
+            if let Err(e) = api().map_err(vk_lost("vkEndCommandBuffer")) {
                 crate::error!("native issue: vkEndCommandBuffer: {e}");
-                return Err("vk_end_failed");
+                return rdna::decide!(Q, evaluation, "wifcomp.fixcompc.fence.end_failed", Err("vk_end_failed"));
             }
             self.open = false;
-            if let Err(e) = c.device.reset_fences(&[self.fence]).map_err(vk_lost("vkResetFences")) {
+            let api = || c.device.reset_fences(&[self.fence]);
+            #[cfg(test)]
+            let api = || vk_test_failure(VkTestCall::CpResetFence).map_or_else(api, Err);
+            if let Err(e) = api().map_err(vk_lost("vkResetFences")) {
                 crate::error!("native issue: vkResetFences: {e}");
-                return Err("vk_submit_failed");
+                return rdna::decide!(Q, evaluation, "wifcomp.fixcompc.fence.reset_fence_failed", Err("vk_submit_failed"));
             }
-            if let Err(e) = c.submit_typed(self.cmd, &[], &[], self.fence) {
+            let api = || c.submit_typed(self.cmd, &[], &[], self.fence);
+            #[cfg(test)]
+            let api = || vk_test_failure(VkTestCall::CpSubmit).map_or_else(api, Err);
+            if let Err(e) = api() {
                 crate::error!("native issue: submit: vkQueueSubmit2: {e}");
-                return Err(submit_stop(e, super::super::hostlife::device_lost));
+                return rdna::decide!(Q, evaluation, "wifcomp.fixcompc.fence.submit_failed", Err(submit_stop(e, super::super::hostlife::device_lost)));
             }
             self.submits += 1;
             self.recording_epoch = self.recording_epoch.wrapping_add(1);
@@ -922,18 +946,107 @@ impl<P: PicturePolicy> VkRecorder<P> {
             if let Err(e) = result {
                 crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
                 // A loop that never ends is the driver's device loss, named as the live path names it.
-                return Err(wait_stop(e, super::super::hostlife::device_lost));
+                return rdna::decide!(Q, evaluation, "wifcomp.fixcompc.fence.wait_failed", Err(wait_stop(e, super::super::hostlife::device_lost)));
             }
             P::drain(&mut self.picture_descriptors);
             if let Some(g) = self.gpu.as_mut() {
                 g.after_wait();
             }
-            if let Err(e) = c.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).map_err(vk_lost("vkResetCommandBuffer")) {
+            let api = || c.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty());
+            #[cfg(test)]
+            let api = || vk_test_failure(VkTestCall::CpResetCommand).map_or_else(api, Err);
+            if let Err(e) = api().map_err(vk_lost("vkResetCommandBuffer")) {
                 crate::error!("native issue: vkResetCommandBuffer: {e}");
-                return Err("vk_submit_failed");
+                return rdna::decide!(Q, evaluation, "wifcomp.fixcompc.fence.reset_command_failed", Err("vk_submit_failed"));
             }
         }
-        Ok(())
+        rdna::decide!(Q, evaluation, "wifcomp.fixcompc.fence.complete", Ok(()))
+    }
+
+    #[inline(always)]
+    pub(super) fn cp_transfer_with<Q: seal::TracePolicy>(
+        &mut self, dst: BufRef, command: CpTransfer<'_>, trace: &mut seal::Trace<'_, Q>,
+    ) -> Result<(), &'static str> {
+        let command = self.prepare_cp_transfer(dst, command, trace);
+        let evaluation = &mut trace.entry(&seal::CP_RECORD, || self.write_epoch());
+        let recorded = self.decide_cp_record(dst, command, evaluation);
+        rdna::consume_decision!(Q, evaluation, "wifcomp.fixcompc.cp_record.use", recorded)
+    }
+
+    #[inline(always)]
+    fn prepare_cp_transfer<'a, Q: seal::TracePolicy>(
+        &self, dst: BufRef, command: CpTransfer<'a>, trace: &mut seal::Trace<'_, Q>,
+    ) -> Result<Option<CpTransfer<'a>>, &'static str> {
+        match command {
+            CpTransfer::Write(words) => {
+                if words.is_empty() {
+                    return Ok(None);
+                }
+                if !write_alignment_with(dst, words, &mut trace.entry(&seal::WRITE_ALIGNMENT, || self.write_epoch())) {
+                    return Err(CP_UNALIGNED);
+                }
+            }
+            CpTransfer::Copy(src) => {
+                if !copy_length_with(src, dst, &mut trace.entry(&seal::COPY_LENGTH, || self.write_epoch())) {
+                    return Err("cp_copy_length");
+                }
+                if !copy_source_alignment_with(src.offset, &mut trace.entry(&seal::COPY_SOURCE_ALIGNMENT, || self.write_epoch()))
+                    || !copy_destination_alignment_with(dst.offset, &mut trace.entry(&seal::COPY_DESTINATION_ALIGNMENT, || self.write_epoch()))
+                    || !copy_length_alignment_with(src.len, &mut trace.entry(&seal::COPY_LENGTH_ALIGNMENT, || self.write_epoch()))
+                {
+                    return Err(CP_UNALIGNED);
+                }
+                if !copy_overlap_with(src, dst, &mut trace.entry(&seal::COPY_OVERLAP, || self.write_epoch())) {
+                    return Err("cp_copy_overlap");
+                }
+            }
+            CpTransfer::Fill(value) => {
+                if !fill_zero_with(dst.len, &mut trace.entry(&seal::FILL_ZERO, || self.write_epoch())) {
+                    return Ok(None);
+                }
+                // VUID-vkCmdFillBuffer-dstOffset-00025 and size-00028:
+                // dstOffset and an explicit size must be multiples of 4.
+                if !fill_alignment_with(dst, &mut trace.entry(&seal::FILL_ALIGNMENT, || self.write_epoch())) {
+                    return Err(CP_UNALIGNED);
+                }
+                let value = fill_word_with(value, &mut trace.entry(&seal::FILL_WORD, || self.write_epoch()));
+                return Ok(Some(CpTransfer::Fill(value)));
+            }
+        }
+        Ok(Some(command))
+    }
+
+    #[inline(always)]
+    fn decide_cp_record<Q: EvaluationPolicy>(
+        &mut self, dst: BufRef, command: Result<Option<CpTransfer<'_>>, &'static str>, evaluation: &mut Evaluation<'_, Q>,
+    ) -> Result<(), &'static str> {
+        let command = match command {
+            Ok(Some(command)) => command,
+            Ok(None) => return rdna::decide!(Q, evaluation, "wifcomp.fixcompc.cp_record.empty", Ok(())),
+            Err(name) => return rdna::decide!(Q, evaluation, "wifcomp.fixcompc.cp_record.refused", Err(name)),
+        };
+        match command {
+            CpTransfer::Write(words) => {
+                self.buffer_use(dst, Use::TransferDst);
+                let c = ctx();
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                for (k, chunk) in bytes.chunks(65536).enumerate() {
+                    unsafe { c.device.cmd_update_buffer(self.cmd, dst.buffer, dst.offset + 65536 * k as u64, chunk) };
+                }
+            }
+            CpTransfer::Copy(src) => {
+                self.buffer_use(src, Use::TransferSrc);
+                self.buffer_use(dst, Use::TransferDst);
+                let c = ctx();
+                unsafe { c.device.cmd_copy_buffer(self.cmd, src.buffer, dst.buffer, &[vk::BufferCopy { src_offset: src.offset, dst_offset: dst.offset, size: src.len }]) };
+            }
+            CpTransfer::Fill(value) => {
+                self.buffer_use(dst, Use::TransferDst);
+                let c = ctx();
+                unsafe { c.device.cmd_fill_buffer(self.cmd, dst.buffer, dst.offset, dst.len, value) };
+            }
+        }
+        rdna::decide!(Q, evaluation, "wifcomp.fixcompc.cp_record.accepted", Ok(()))
     }
 
     fn staging(&mut self, bytes: u64) -> Result<(vk::Buffer, *mut u8), &'static str> {
@@ -1098,7 +1211,15 @@ fn picture_range_timing(dirty: &RangeSet, unbounded: bool, base: u64, bytes: u64
     }
 }
 
-/// The offset and size of a CP op must be dword aligned (vkCmdUpdateBuffer, vkCmdCopyBuffer, vkCmdFillBuffer).
+#[derive(Clone, Copy)]
+pub(super) enum CpTransfer<'a> {
+    Write(&'a [u32]),
+    Copy(BufRef),
+    Fill(u32),
+}
+
+/// The native CP recorder requires dword geometry. Vulkan requires that
+/// alignment for vkCmdUpdateBuffer and vkCmdFillBuffer.
 pub(super) const CP_UNALIGNED: &str = "cp_unaligned";
 
 #[inline(always)]
@@ -1131,6 +1252,130 @@ pub(super) fn cp_copy_overlaps(src: BufRef, dst: BufRef) -> bool {
     // VUID-vkCmdCopyBuffer-pRegions-00117: each accessed location "must not
     // be accessed by both a source region and a destination region".
     src.buffer == dst.buffer && src.offset < dst.offset + dst.len && dst.offset < src.offset + src.len
+}
+
+
+#[inline(always)]
+fn write_alignment_with<P: EvaluationPolicy>(dst: BufRef, words: &[u32], evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_write_alignment(dst, words, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.write_alignment.use", result)
+}
+
+#[inline(always)]
+fn decide_write_alignment<P: EvaluationPolicy>(dst: BufRef, words: &[u32], evaluation: &mut Evaluation<'_, P>) -> bool {
+    if cp_write_fits(dst.offset, dst.len, words.len()) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.write_alignment.accepted", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.write_alignment.refused", false)
+}
+
+#[inline(always)]
+fn copy_length_with<P: EvaluationPolicy>(src: BufRef, dst: BufRef, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_copy_length(src, dst, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.copy_length.use", result)
+}
+
+#[inline(always)]
+fn decide_copy_length<P: EvaluationPolicy>(src: BufRef, dst: BufRef, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if cp_copy_length(src.len, dst.len) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_length.accepted", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_length.refused", false)
+}
+
+#[inline(always)]
+fn copy_source_alignment_with<P: EvaluationPolicy>(value: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_copy_source_alignment(value, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.copy_source_alignment.use", result)
+}
+
+#[inline(always)]
+fn decide_copy_source_alignment<P: EvaluationPolicy>(value: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if cp_dword_aligned(value) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_source_alignment.accepted", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_source_alignment.refused", false)
+}
+
+#[inline(always)]
+fn copy_destination_alignment_with<P: EvaluationPolicy>(value: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_copy_destination_alignment(value, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.copy_destination_alignment.use", result)
+}
+
+#[inline(always)]
+fn decide_copy_destination_alignment<P: EvaluationPolicy>(value: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if cp_dword_aligned(value) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_destination_alignment.accepted", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_destination_alignment.refused", false)
+}
+
+#[inline(always)]
+fn copy_length_alignment_with<P: EvaluationPolicy>(value: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_copy_length_alignment(value, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.copy_length_alignment.use", result)
+}
+
+#[inline(always)]
+fn decide_copy_length_alignment<P: EvaluationPolicy>(value: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if cp_dword_aligned(value) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_length_alignment.accepted", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_length_alignment.refused", false)
+}
+
+#[inline(always)]
+fn copy_overlap_with<P: EvaluationPolicy>(src: BufRef, dst: BufRef, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_copy_overlap(src, dst, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.copy_overlap.use", result)
+}
+
+#[inline(always)]
+fn decide_copy_overlap<P: EvaluationPolicy>(src: BufRef, dst: BufRef, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if !cp_copy_overlaps(src, dst) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_overlap.accepted", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_overlap.refused", false)
+}
+
+#[inline(always)]
+fn fill_zero_with<P: EvaluationPolicy>(len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_fill_zero(len, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.fill_zero.use", result)
+}
+
+#[inline(always)]
+fn decide_fill_zero<P: EvaluationPolicy>(len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if !cp_fill_empty(len) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.fill_zero.nonempty", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.fill_zero.empty", false)
+}
+
+#[inline(always)]
+fn fill_alignment_with<P: EvaluationPolicy>(dst: BufRef, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_fill_alignment(dst, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.fill_alignment.use", result)
+}
+
+#[inline(always)]
+fn decide_fill_alignment<P: EvaluationPolicy>(dst: BufRef, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if cp_fill_aligned(dst.offset, dst.len) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.fill_alignment.accepted", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.fill_alignment.refused", false)
+}
+
+#[inline(always)]
+pub(super) fn fill_word_with<P: EvaluationPolicy>(value: u32, evaluation: &mut Evaluation<'_, P>) -> u32 {
+    let result = decide_fill_word(value, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.fill_word.use", result)
+}
+
+#[inline(always)]
+fn decide_fill_word<P: EvaluationPolicy>(value: u32, evaluation: &mut Evaluation<'_, P>) -> u32 {
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.fill_word.uint32", value)
 }
 
 impl<P: PicturePolicy> Recorder for VkRecorder<P> {
@@ -1367,51 +1612,15 @@ impl<P: PicturePolicy> Recorder for VkRecorder<P> {
     }
 
     fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str> {
-        if words.is_empty() {
-            return Ok(());
-        }
-        if !cp_write_fits(dst.offset, dst.len, words.len()) {
-            return Err(CP_UNALIGNED);
-        }
-        self.buffer_use(dst, Use::TransferDst);
-        let c = ctx();
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        for (k, chunk) in bytes.chunks(65536).enumerate() {
-            unsafe { c.device.cmd_update_buffer(self.cmd, dst.buffer, dst.offset + 65536 * k as u64, chunk) };
-        }
-        Ok(())
+        self.cp_transfer_with(dst, CpTransfer::Write(words), &mut seal::Trace::off(&mut ()))
     }
 
     fn cp_copy(&mut self, src: BufRef, dst: BufRef) -> Result<(), &'static str> {
-        if !cp_copy_length(src.len, dst.len) {
-            return Err("cp_copy_length");
-        }
-        if !cp_dword_aligned(src.offset) || !cp_dword_aligned(dst.offset) || !cp_dword_aligned(src.len) {
-            return Err(CP_UNALIGNED);
-        }
-        if cp_copy_overlaps(src, dst) {
-            return Err("cp_copy_overlap");
-        }
-        self.buffer_use(src, Use::TransferSrc);
-        self.buffer_use(dst, Use::TransferDst);
-        let c = ctx();
-        unsafe { c.device.cmd_copy_buffer(self.cmd, src.buffer, dst.buffer, &[vk::BufferCopy { src_offset: src.offset, dst_offset: dst.offset, size: src.len }]) };
-        Ok(())
+        self.cp_transfer_with(dst, CpTransfer::Copy(src), &mut seal::Trace::off(&mut ()))
     }
 
     fn cp_fill(&mut self, dst: BufRef, value: u32) -> Result<(), &'static str> {
-        if cp_fill_empty(dst.len) {
-            return Ok(());
-        }
-        // VUID-vkCmdFillBuffer-dstOffset-00025: "dstOffset must be a multiple
-        // of 4". VUID-vkCmdFillBuffer-size-00028 applies to the explicit size.
-        if !cp_fill_aligned(dst.offset, dst.len) {
-            return Err(CP_UNALIGNED);
-        }
-        self.buffer_use(dst, Use::TransferDst);
-        let c = ctx();
-        unsafe { c.device.cmd_fill_buffer(self.cmd, dst.buffer, dst.offset, dst.len, value) };
-        Ok(())
+        self.cp_transfer_with(dst, CpTransfer::Fill(value), &mut seal::Trace::off(&mut ()))
     }
 
     fn settle(&mut self) -> Result<(), &'static str> {

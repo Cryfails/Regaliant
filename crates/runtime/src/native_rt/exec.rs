@@ -1791,7 +1791,12 @@ pub fn set_switch(name: &str, value: u8) -> Result<(), String> {
         "fsrexpo" => &super::upscale::AB_FSR_EXPO,
         "fsrmask" => &super::upscale::AB_FSR_MASK,
         "maskdump" => &super::upscale::AB_MASK_DUMP,
-        _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, fsrmask, maskdump, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
+        "updump" => &super::upscale::AB_UP_DUMP,
+        "mvclean" => &super::upscale::AB_MV_CLEAN,
+        "poke" => &super::upscale::AB_POKE,
+        "pokeat" => &super::upscale::AB_POKE_AT,
+        "pokesize" => &super::upscale::AB_POKE_N,
+        _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, fsrmask, maskdump, updump, mvclean, poke, pokeat, pokesize, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
     };
     v.store(value, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -21598,10 +21603,17 @@ impl Lister {
             Some((_, n)) if n.storage => self.ex.image_view(n, ash::vk::ImageViewType::TYPE_2D, n.desc.format, ash::vk::ComponentMapping::default(), 0, 1, 0, 1, true).ok(),
             _ => None,
         };
-        let t = super::upscale::TaaInputs { color: c, depth: dp, motion: m, output: o, output_view: view, exposure, mask, mask_view };
+        // (A storage view of the motion vectors for the kernel that copies them for the upscalers,
+        // retired the same way.)
+        let motion_view = match at(res[2]).and_then(|i| self.img.image_at(i, false)) {
+            Some((_, n)) if n.storage => self.ex.image_view(n, ash::vk::ImageViewType::TYPE_2D, n.desc.format, ash::vk::ComponentMapping::default(), 0, 1, 0, 1, true).ok(),
+            _ => None,
+        };
+        let t = super::upscale::TaaInputs { color: c, depth: dp, motion: m, output: o, output_view: view, exposure, mask, mask_view, motion_view };
         super::upscale::after_taa(&mut self.ex, &mut self.img, self.flips, &t);
-        if let Some(v) = mask_view {
-            self.ex.retire_views(vec![v]);
+        let done: Vec<ash::vk::ImageView> = mask_view.into_iter().chain(motion_view).collect();
+        if !done.is_empty() {
+            self.ex.retire_views(done);
         }
     }
 

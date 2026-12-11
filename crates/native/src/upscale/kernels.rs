@@ -252,6 +252,99 @@ fn build_mask() -> Result<Vec<u32>, rspirv::dr::Error> {
     Ok(b.module().assemble())
 }
 
+/// The motion kernel's SPIR-V: the title's motion vectors (binding 0) copied to the upscalers'
+/// (binding 1) with each component that is not finite made 0 (the title's vectors hold a few NaN
+/// texels in many frames; the SDKs are owed finite ones, NATIVE-FINDINGS.md 2026-12-11). Push
+/// constants (the mask kernel's count): the size, then 1 to check, 0 not to, then unused.
+pub fn motion_spirv() -> Vec<u32> {
+    build_motion().expect("the upscalers' motion kernel")
+}
+
+fn build_motion() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::StorageImageReadWithoutFormat);
+    b.capability(Capability::StorageImageWriteWithoutFormat);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v2i = b.type_vector(i32t, 2);
+    let v3u = b.type_vector(u32t, 3);
+    let v4f = b.type_vector(f32t, 4);
+    let img = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::Unknown, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
+    let members: Vec<Word> = (0..MASK_PC_DWORDS).map(|_| u32t).collect();
+    let pc = b.type_struct(members);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..MASK_PC_DWORDS {
+        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let mut imgs = Vec::new();
+    for binding in 0..2u32 {
+        let v = global(&mut b, p_img, StorageClass::UniformConstant);
+        b.decorate(v, Decoration::DescriptorSet, [lit(0)]);
+        b.decorate(v, Decoration::Binding, [lit(binding)]);
+        imgs.push(v);
+    }
+    let c: Vec<Word> = (0..MASK_PC_DWORDS).map(|v| b.constant_bit32(u32t, v)).collect();
+    let zero = b.constant_bit32(f32t, 0.0f32.to_bits());
+    let zero_u = b.constant_bit32(u32t, 0);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut pcw = Vec::new();
+    for i in 0..MASK_PC_DWORDS as usize {
+        let p = b.access_chain(p_pcu, None, pcv, [c[i]])?;
+        pcw.push(b.load(u32t, None, p, None, [])?);
+    }
+    let g = b.load(v3u, None, gid, None, [])?;
+    let x = b.composite_extract(u32t, None, g, [0])?;
+    let y = b.composite_extract(u32t, None, g, [1])?;
+    let in_x = b.u_less_than(bool_, None, x, pcw[0])?;
+    let in_y = b.u_less_than(bool_, None, y, pcw[1])?;
+    let inside = b.logical_and(bool_, None, in_x, in_y)?;
+    let (l_body, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    let xi = b.bitcast(i32t, None, x)?;
+    let yi = b.bitcast(i32t, None, y)?;
+    let at = b.composite_construct(v2i, None, [xi, yi])?;
+    let src = b.load(img, None, imgs[0], None, [])?;
+    let m = b.image_read(v4f, None, src, at, None, [])?;
+    let check = b.i_not_equal(bool_, None, pcw[2], zero_u)?;
+    let mut out = Vec::new();
+    for k in 0..2u32 {
+        let v = b.composite_extract(f32t, None, m, [k])?;
+        let n = b.is_nan(bool_, None, v)?;
+        let i = b.is_inf(bool_, None, v)?;
+        let bad = b.logical_or(bool_, None, n, i)?;
+        let bad = b.logical_and(bool_, None, bad, check)?;
+        out.push(b.select(f32t, None, bad, zero, v)?);
+    }
+    let o = b.composite_construct(v4f, None, [out[0], out[1], zero, zero])?;
+    let dst = b.load(img, None, imgs[1], None, [])?;
+    b.image_write(dst, at, o, None, [])?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [MERGE_LOCAL, MERGE_LOCAL, 1]);
+    Ok(b.module().assemble())
+}
+
 /// The merge's pipeline, its layouts and its descriptor sets: one set per three views, written
 /// once and never changed (a set the GPU may still read is never written again); the sets of
 /// views that go are freed with them (`forget`).
@@ -277,6 +370,11 @@ impl Merge {
     /// constants).
     pub fn mask(device: &ash::Device, make: impl FnOnce(&[u32], vk::PipelineLayout) -> Result<vk::Pipeline, String>) -> Result<Merge, String> {
         Self::kernel(device, &mask_spirv(), MASK_PC_DWORDS, make)
+    }
+
+    /// The motion kernel in the merge's kind of layout (the mask kernel's push constants).
+    pub fn motion(device: &ash::Device, make: impl FnOnce(&[u32], vk::PipelineLayout) -> Result<vk::Pipeline, String>) -> Result<Merge, String> {
+        Self::kernel(device, &motion_spirv(), MASK_PC_DWORDS, make)
     }
 
     fn kernel(device: &ash::Device, spirv: &[u32], pc_dwords: u32, make: impl FnOnce(&[u32], vk::PipelineLayout) -> Result<vk::Pipeline, String>) -> Result<Merge, String> {
@@ -419,6 +517,15 @@ mod tests {
         let val = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2));
         if let Err(e) = val.validate(super::mask_spirv(), None) {
             panic!("the mask kernel does not validate: {e}");
+        }
+    }
+
+    #[test]
+    fn the_motion_kernel_validates() {
+        use spirv_tools::val::Validator;
+        let val = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2));
+        if let Err(e) = val.validate(super::motion_spirv(), None) {
+            panic!("the motion kernel does not validate: {e}");
         }
     }
 

@@ -390,6 +390,16 @@ fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
 /// give, or `DS_NATIVE_PRESENT_SHARED=1`; `Gpu::pqueue` None).
 pub static QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Native's queues by name, for other libraries' use of them in the log (`queue_name`): the
+/// executor's, the presenter's, the compute queue and the second compute queue.
+static QUEUE_NAMES: std::sync::Mutex<Vec<(u64, &'static str)>> = std::sync::Mutex::new(Vec::new());
+
+/// What `q` is to native (None: none of its queues).
+pub fn queue_name(q: vk::Queue) -> Option<&'static str> {
+    use ash::vk::Handle;
+    QUEUE_NAMES.lock().ok().and_then(|v| v.iter().find(|x| x.0 == q.as_raw()).map(|x| x.1))
+}
+
 /// Takes `QUEUE_LOCK` (a poisoned lock taken all the same: it guards no data).
 pub fn queue_lock() -> std::sync::MutexGuard<'static, ()> {
     QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -2445,6 +2455,11 @@ impl Gpu {
         let wait_idle_proxy = extras.filter(|_| extras_on).and_then(|x| unsafe { (x.proxies.1)(device.handle(), c"vkDeviceWaitIdle".as_ptr()) }).map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkDeviceWaitIdle>(f) });
         let cqueue = cfam.map(|c| unsafe { device.get_device_queue(c, 0) });
         let jqueue = cfam.filter(|_| cq2).map(|c| unsafe { device.get_device_queue(c, 1) });
+        if let Ok(mut v) = QUEUE_NAMES.lock() {
+            use ash::vk::Handle;
+            v.clear();
+            v.extend([(Some(queue), "the executor's queue"), (pqueue, "the presenter's queue"), (cqueue, "the compute queue"), (jqueue, "the second compute queue")].into_iter().filter_map(|(q, n)| q.map(|q| (q.as_raw(), n))));
+        }
         let share_families: Vec<u32> = cfam.map_or(Vec::new(), |c| vec![family, c]);
         let mem = unsafe { instance.get_physical_device_memory_properties(pick) };
         LOCAL_TYPES.store((0..mem.memory_type_count).filter(|&i| mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)).fold(0, |m, i| m | 1 << i), std::sync::atomic::Ordering::Relaxed);

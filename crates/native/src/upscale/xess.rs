@@ -156,6 +156,260 @@ fn quality(mode: Mode) -> i32 {
     }
 }
 
+// ---- XeSS's Vulkan functions through native's ----
+//
+// libxess loads vulkan-1.dll itself and takes its functions by name, the queue functions among
+// them: it submits work of its own (its guide: the upload of its data while a context is made)
+// to a queue of the device it is given. Vulkan has the host keep a queue's calls apart (external
+// synchronization), which native does with its queue lock (`gpu::queue_lock`). libxess's import
+// of GetProcAddress is pointed at `x_gpa`, which hands it native's wrappers of the queue
+// functions: its submissions under native's queue lock, its waits for a queue to empty made with
+// a fence (no lock held while the GPU works), the queues it takes and its first calls logged.
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+static REAL_GPA: AtomicUsize = AtomicUsize::new(0);
+static REAL_GIPA: AtomicUsize = AtomicUsize::new(0);
+static REAL_GDPA: AtomicUsize = AtomicUsize::new(0);
+/// The device XeSS took a queue of (its waits' fences are made on it).
+static X_DEVICE: AtomicU64 = AtomicU64::new(0);
+/// The functions wrapped, the real ones XeSS was given them for, the calls through each.
+const WRAPPED: [&[u8]; 8] = [b"vkGetDeviceQueue", b"vkGetDeviceQueue2", b"vkQueueSubmit", b"vkQueueSubmit2", b"vkQueueSubmit2KHR", b"vkQueueWaitIdle", b"vkQueueBindSparse", b"vkDeviceWaitIdle"];
+static REAL: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+static CALLS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// The calls logged of each wrapper.
+const CALLS_LOGGED: u64 = 6;
+
+fn wrapper(i: usize) -> usize {
+    match i {
+        0 => x_get_queue as usize,
+        1 => x_get_queue2 as usize,
+        2 => x_submit as usize,
+        3 => x_submit2 as usize,
+        4 => x_submit2_khr as usize,
+        5 => x_wait_idle as usize,
+        6 => x_bind_sparse as usize,
+        _ => x_device_wait_idle as usize,
+    }
+}
+
+/// A call through wrapper `i` counted: true for the first `CALLS_LOGGED`.
+fn first(i: usize) -> bool {
+    CALLS[i].fetch_add(1, Relaxed) < CALLS_LOGGED
+}
+
+fn note(m: String) {
+    if let Ok(mut v) = MESSAGES.lock()
+        && v.len() < 256
+    {
+        v.push(m);
+    }
+}
+
+fn thread_said() -> String {
+    // SAFETY: no arguments.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    match std::thread::current().name() {
+        Some(n) => format!("on {n}, thread {id}"),
+        None => format!("on a thread of XeSS's own, {id}"),
+    }
+}
+
+fn queue_said(q: vk::Queue) -> String {
+    use ash::vk::Handle;
+    gpu::queue_name(q).map_or_else(|| format!("a queue native does not use ({:#x})", q.as_raw()), |n| n.to_string())
+}
+
+/// The function XeSS gets for `n` (`f` the real one): native's wrapper where it is one of
+/// `WRAPPED` (the real one kept for it; the device's own where XeSS asks the device).
+fn route(n: &[u8], f: usize, device: bool) -> usize {
+    match n {
+        b"vkGetInstanceProcAddr" => {
+            REAL_GIPA.store(f, Relaxed);
+            x_gipa as usize
+        }
+        b"vkGetDeviceProcAddr" => {
+            REAL_GDPA.store(f, Relaxed);
+            x_gdpa as usize
+        }
+        _ => match WRAPPED.iter().position(|w| *w == n) {
+            Some(i) => {
+                if device || REAL[i].load(Relaxed) == 0 {
+                    REAL[i].store(f, Relaxed);
+                }
+                wrapper(i)
+            }
+            None => f,
+        },
+    }
+}
+
+type Gpa = unsafe extern "system" fn(windows_sys::Win32::Foundation::HMODULE, *const u8) -> windows_sys::Win32::Foundation::FARPROC;
+
+unsafe extern "system" fn x_gpa(m: windows_sys::Win32::Foundation::HMODULE, name: *const u8) -> windows_sys::Win32::Foundation::FARPROC {
+    // SAFETY: KERNEL32's GetProcAddress, kept before the import was pointed here.
+    let real: Gpa = unsafe { std::mem::transmute::<usize, Gpa>(REAL_GPA.load(Relaxed)) };
+    let f = unsafe { real(m, name) };
+    // (A name, not an ordinal: an address above 0xffff.)
+    match f {
+        Some(fp) if (name as usize) >> 16 != 0 => {
+            // SAFETY: the caller's NUL-terminated name; the address routed is a function of the
+            // name's type.
+            let n = unsafe { CStr::from_ptr(name as *const c_char) }.to_bytes();
+            Some(unsafe { std::mem::transmute::<usize, unsafe extern "system" fn() -> isize>(route(n, fp as usize, false)) })
+        }
+        _ => f,
+    }
+}
+
+unsafe extern "system" fn x_gipa(i: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction {
+    // SAFETY: the loader's vkGetInstanceProcAddr as XeSS took it.
+    let real: vk::PFN_vkGetInstanceProcAddr = unsafe { std::mem::transmute::<usize, vk::PFN_vkGetInstanceProcAddr>(REAL_GIPA.load(Relaxed)) };
+    let f = unsafe { real(i, name) };
+    match f {
+        // SAFETY: as `x_gpa`.
+        Some(fp) if !name.is_null() => Some(unsafe { std::mem::transmute::<usize, unsafe extern "system" fn()>(route(CStr::from_ptr(name).to_bytes(), fp as usize, false)) }),
+        _ => f,
+    }
+}
+
+unsafe extern "system" fn x_gdpa(d: vk::Device, name: *const c_char) -> vk::PFN_vkVoidFunction {
+    // SAFETY: the loader's vkGetDeviceProcAddr as XeSS took it.
+    let real: vk::PFN_vkGetDeviceProcAddr = unsafe { std::mem::transmute::<usize, vk::PFN_vkGetDeviceProcAddr>(REAL_GDPA.load(Relaxed)) };
+    let f = unsafe { real(d, name) };
+    match f {
+        // SAFETY: as `x_gpa`.
+        Some(fp) if !name.is_null() => Some(unsafe { std::mem::transmute::<usize, unsafe extern "system" fn()>(route(CStr::from_ptr(name).to_bytes(), fp as usize, true)) }),
+        _ => f,
+    }
+}
+
+unsafe extern "system" fn x_get_queue(d: vk::Device, family: u32, index: u32, q: *mut vk::Queue) {
+    use ash::vk::Handle;
+    // SAFETY: the real function XeSS was given this wrapper for, of its type.
+    let real: vk::PFN_vkGetDeviceQueue = unsafe { std::mem::transmute::<usize, vk::PFN_vkGetDeviceQueue>(REAL[0].load(Relaxed)) };
+    unsafe { real(d, family, index, q) };
+    X_DEVICE.store(d.as_raw(), Relaxed);
+    if first(0) {
+        let got = if q.is_null() { vk::Queue::null() } else { unsafe { *q } };
+        note(format!("[native] XeSS takes the queue of family {family}, index {index}: {} ({})", queue_said(got), thread_said()));
+    }
+}
+
+unsafe extern "system" fn x_get_queue2(d: vk::Device, info: *const vk::DeviceQueueInfo2<'static>, q: *mut vk::Queue) {
+    use ash::vk::Handle;
+    // SAFETY: as `x_get_queue`.
+    let real: vk::PFN_vkGetDeviceQueue2 = unsafe { std::mem::transmute::<usize, vk::PFN_vkGetDeviceQueue2>(REAL[1].load(Relaxed)) };
+    unsafe { real(d, info, q) };
+    X_DEVICE.store(d.as_raw(), Relaxed);
+    if first(1) && !info.is_null() {
+        let got = if q.is_null() { vk::Queue::null() } else { unsafe { *q } };
+        let i = unsafe { &*info };
+        note(format!("[native] XeSS takes the queue of family {}, index {} (vkGetDeviceQueue2): {} ({})", i.queue_family_index, i.queue_index, queue_said(got), thread_said()));
+    }
+}
+
+/// `real` called under native's queue lock, the call logged where it is among the first.
+fn locked<T: std::fmt::Debug>(i: usize, q: vk::Queue, what: &str, real: impl FnOnce() -> T) -> T {
+    let t = std::time::Instant::now();
+    let r = {
+        let _g = gpu::queue_lock();
+        let waited = t.elapsed();
+        let r = real();
+        (r, waited)
+    };
+    if first(i) {
+        note(format!("[native] XeSS's {what} to {} ({}): {:?}, after {:.2} ms for native's queue lock", queue_said(q), thread_said(), r.0, r.1.as_secs_f64() * 1e3));
+    }
+    r.0
+}
+
+unsafe extern "system" fn x_submit(q: vk::Queue, n: u32, s: *const vk::SubmitInfo<'static>, f: vk::Fence) -> vk::Result {
+    // SAFETY: as `x_get_queue`; XeSS's arguments as given.
+    let real: vk::PFN_vkQueueSubmit = unsafe { std::mem::transmute::<usize, vk::PFN_vkQueueSubmit>(REAL[2].load(Relaxed)) };
+    locked(2, q, &format!("vkQueueSubmit of {n}"), || unsafe { real(q, n, s, f) })
+}
+
+unsafe extern "system" fn x_submit2(q: vk::Queue, n: u32, s: *const vk::SubmitInfo2<'static>, f: vk::Fence) -> vk::Result {
+    // SAFETY: as `x_submit`.
+    let real: vk::PFN_vkQueueSubmit2 = unsafe { std::mem::transmute::<usize, vk::PFN_vkQueueSubmit2>(REAL[3].load(Relaxed)) };
+    locked(3, q, &format!("vkQueueSubmit2 of {n}"), || unsafe { real(q, n, s, f) })
+}
+
+unsafe extern "system" fn x_submit2_khr(q: vk::Queue, n: u32, s: *const vk::SubmitInfo2<'static>, f: vk::Fence) -> vk::Result {
+    // SAFETY: as `x_submit`.
+    let real: vk::PFN_vkQueueSubmit2 = unsafe { std::mem::transmute::<usize, vk::PFN_vkQueueSubmit2>(REAL[4].load(Relaxed)) };
+    locked(4, q, &format!("vkQueueSubmit2KHR of {n}"), || unsafe { real(q, n, s, f) })
+}
+
+unsafe extern "system" fn x_bind_sparse(q: vk::Queue, n: u32, b: *const vk::BindSparseInfo<'static>, f: vk::Fence) -> vk::Result {
+    // SAFETY: as `x_submit`.
+    let real: vk::PFN_vkQueueBindSparse = unsafe { std::mem::transmute::<usize, vk::PFN_vkQueueBindSparse>(REAL[6].load(Relaxed)) };
+    locked(6, q, &format!("vkQueueBindSparse of {n}"), || unsafe { real(q, n, b, f) })
+}
+
+/// XeSS's wait for a queue to empty: an empty submission with a fence under native's queue lock,
+/// then the fence waited for without it (native's submissions go on meanwhile; a wait under the
+/// lock could wait for work that only a later submission of native's lets finish).
+unsafe extern "system" fn x_wait_idle(q: vk::Queue) -> vk::Result {
+    use ash::vk::Handle;
+    let d = vk::Device::from_raw(X_DEVICE.load(Relaxed));
+    let gdpa = REAL_GDPA.load(Relaxed);
+    let get = |n: &CStr| -> usize {
+        if gdpa == 0 || d == vk::Device::null() {
+            return 0;
+        }
+        // SAFETY: the loader's vkGetDeviceProcAddr with XeSS's device.
+        let g: vk::PFN_vkGetDeviceProcAddr = unsafe { std::mem::transmute::<usize, vk::PFN_vkGetDeviceProcAddr>(gdpa) };
+        unsafe { g(d, n.as_ptr()) }.map_or(0, |f| f as usize)
+    };
+    let (create, wait, destroy, submit) = (get(c"vkCreateFence"), get(c"vkWaitForFences"), get(c"vkDestroyFence"), get(c"vkQueueSubmit"));
+    let t = std::time::Instant::now();
+    if create == 0 || wait == 0 || destroy == 0 || submit == 0 {
+        // SAFETY: as `x_get_queue`.
+        let real: vk::PFN_vkQueueWaitIdle = unsafe { std::mem::transmute::<usize, vk::PFN_vkQueueWaitIdle>(REAL[5].load(Relaxed)) };
+        return locked(5, q, "vkQueueWaitIdle (under the lock: no device known)", || unsafe { real(q) });
+    }
+    // SAFETY: the device's own functions of these types; the fence is made, waited for and
+    // destroyed here.
+    let r = unsafe {
+        let create: vk::PFN_vkCreateFence = std::mem::transmute::<usize, vk::PFN_vkCreateFence>(create);
+        let wait: vk::PFN_vkWaitForFences = std::mem::transmute::<usize, vk::PFN_vkWaitForFences>(wait);
+        let destroy: vk::PFN_vkDestroyFence = std::mem::transmute::<usize, vk::PFN_vkDestroyFence>(destroy);
+        let submit: vk::PFN_vkQueueSubmit = std::mem::transmute::<usize, vk::PFN_vkQueueSubmit>(submit);
+        let mut fence = vk::Fence::null();
+        let ci = vk::FenceCreateInfo::default();
+        match create(d, &ci, std::ptr::null(), &mut fence) {
+            vk::Result::SUCCESS => {
+                let r = {
+                    let _g = gpu::queue_lock();
+                    submit(q, 0, std::ptr::null(), fence)
+                };
+                let r = if r == vk::Result::SUCCESS { wait(d, 1, &fence, vk::TRUE, u64::MAX) } else { r };
+                destroy(d, fence, std::ptr::null());
+                r
+            }
+            e => e,
+        }
+    };
+    if first(5) {
+        note(format!("[native] XeSS's vkQueueWaitIdle on {} ({}): {r:?} in {:.2} ms (a fence of native's)", queue_said(q), thread_said(), t.elapsed().as_secs_f64() * 1e3));
+    }
+    r
+}
+
+/// XeSS's wait for the whole device, logged (as it is: native's submissions are not held off).
+unsafe extern "system" fn x_device_wait_idle(d: vk::Device) -> vk::Result {
+    // SAFETY: as `x_get_queue`.
+    let real: vk::PFN_vkDeviceWaitIdle = unsafe { std::mem::transmute::<usize, vk::PFN_vkDeviceWaitIdle>(REAL[7].load(Relaxed)) };
+    let t = std::time::Instant::now();
+    let r = unsafe { real(d) };
+    if first(7) {
+        note(format!("[native] XeSS's vkDeviceWaitIdle ({}): {r:?} in {:.2} ms", thread_said(), t.elapsed().as_secs_f64() * 1e3));
+    }
+    r
+}
+
 /// The library, loaded before the instance is made (its instance's needs, `instance_needs`, and
 /// its device's, `device_needs`, are asked of it then).
 pub struct XessLib {
@@ -186,6 +440,14 @@ impl XessLib {
     /// `libxess.dll` from `dir`, signed by Intel.
     pub fn load(dir: &Path) -> Result<XessLib, String> {
         let lib = Lib::load(&dir.join("libxess.dll"), &[INTEL])?;
+        // (Its Vulkan functions through native's, before it takes any: "XeSS's Vulkan functions
+        // through native's" above.)
+        REAL_GPA.store(windows_sys::Win32::System::LibraryLoader::GetProcAddress as usize, Relaxed);
+        // SAFETY: `x_gpa` has GetProcAddress's signature; no thread of the library runs yet.
+        match unsafe { lib.patch_import("KERNEL32.dll", "GetProcAddress", x_gpa as usize) } {
+            Ok(old) => REAL_GPA.store(old, Relaxed),
+            Err(e) => note(format!("[native] XeSS's Vulkan functions are its own (not routed through native's): {e}")),
+        }
         Ok(XessLib {
             get_version: lib.sym("xessGetVersion")?,
             instance_exts: lib.sym("xessVKGetRequiredInstanceExtensions")?,

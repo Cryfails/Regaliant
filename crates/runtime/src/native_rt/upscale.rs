@@ -140,6 +140,23 @@ pub static AB_FSR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::ne
 /// estimate.
 pub static AB_FSR_EXPO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
+/// The motion vectors the upscalers are given (`native set mvclean 0|1`): 1 native's motion
+/// kernel's copy of the title's with each component that is not finite made 0, 0 the title's as
+/// they are (a test). The title's vectors hold a few NaN texels in many frames, which its own TAA
+/// takes; the SDKs are owed finite vectors (NATIVE-FINDINGS.md 2026-12-11: none of them showed a
+/// fault from NaN vectors put in on purpose).
+pub static AB_MV_CLEAN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// `native set poke <what>` (a test): the next evaluation's input written over in a square
+/// before the upscaler reads it (the title's own image, its motion vectors before the motion
+/// kernel): 1 colour NaN, 2 colour infinite, 3 colour 65504, 4 depth NaN, 5 exposure NaN,
+/// 6 exposure 0, 7 exposure infinite, 8 motion NaN, 9 colour -1, 10 motion 65504, 11 depth
+/// infinite. Where: `pokeat` (0 the centre, 1 the top left corner, 2 the top edge's middle, 3 the
+/// left edge's middle, 4 the bottom right corner), its side `pokesize` (the exposure: its texel).
+pub static AB_POKE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub static AB_POKE_AT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub static AB_POKE_N: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(8);
+
 /// The reactive mask the upscaler is given (`native set fsrmask 0|1`, NATIVE-UPSCALERS.md): 1
 /// native's kernel's from the title's mask (`MASK_WEIGHTS`), 0 none (a test).
 pub static AB_FSR_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
@@ -150,6 +167,11 @@ pub static AB_FSR_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 /// NATIVE-FINDINGS.md 2026-12-11). The same image as FSR's composition mask too erased the
 /// embers (run -010504, docs/NATIVE-TRIED.md).
 const MASK_WEIGHTS: [f32; 5] = [4.0, 0.0, 1.0, 1.0, 0.9];
+
+/// `native set updump 1` (diagnosis): the next evaluation's inputs (at the render size) and the
+/// upscaler's own output (before the merge) written raw to the run's folder, once
+/// (`up-<flip>-<name>-<w>x<h>-<format>.raw`).
+pub static AB_UP_DUMP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// `native set maskdump 1` (diagnosis): the title's mask as the next evaluation reads it written
 /// raw to the run's folder (`taamask-<flip>-<w>x<h>.rgba8`), once.
@@ -624,6 +646,11 @@ pub struct Up {
     mask_k: Option<Merge>,
     mask_failed: bool,
     react: Option<(NImage, vk::ImageView)>,
+    /// The motion kernel (None: not made, the upscalers then take the title's vectors as they
+    /// are) and the copy of the vectors it writes (its storage view).
+    motion_k: Option<Merge>,
+    motion_failed: bool,
+    mclean: Option<(NImage, vk::ImageView)>,
 }
 
 pub static UP: Mutex<Option<Up>> = Mutex::new(None);
@@ -645,6 +672,8 @@ pub struct TaaInputs {
     pub mask: Option<(crate::gpu::images::ImageKey, Img)>,
     /// A storage view of it made for this evaluation (retired after it).
     pub mask_view: Option<vk::ImageView>,
+    /// A storage view of the motion vectors made for this evaluation (retired after it).
+    pub motion_view: Option<vk::ImageView>,
 }
 
 /// The title's TAA's resource that is its mask (R8G8B8A8_UNORM at the render size, written by
@@ -692,7 +721,7 @@ fn input_views(dev: &ash::Device, e: &mut Eval, views: &mut Vec<vk::ImageView>, 
 
 impl Up {
     fn new() -> Up {
-        Up { fsr: None, dlss: None, xess: None, failed: [None, None, None, None], last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, last_cam: None, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None }
+        Up { fsr: None, dlss: None, xess: None, failed: [None, None, None, None], last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, last_cam: None, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None, motion_k: None, motion_failed: false, mclean: None }
     }
 
     /// Upscaler `c` cannot run: said once, the title's TAA from now on while it is chosen.
@@ -868,6 +897,63 @@ impl Up {
         crate::info!("native upscaler: the reactive mask's image made at {}x{} ({:?})", size.0, size.1, d.format);
         let img = img_of(&n);
         self.react = Some((n, v));
+        Ok((img, v))
+    }
+
+    /// The motion kernel and its copy of the motion vectors at `size` (made at the first use and
+    /// at a change of size; R16G16_SFLOAT, the title's, where the device takes it as a storage
+    /// image, else R32G32_SFLOAT).
+    fn motion_for(&mut self, ex: &mut Exec, size: (u32, u32)) -> Result<(Img, vk::ImageView), String> {
+        if self.motion_failed {
+            return Err("the motion kernel could not be made".into());
+        }
+        if self.motion_k.is_none() {
+            let device = ex.gpu.device.clone();
+            let gpu = &ex.gpu;
+            match Merge::motion(&device, |spirv, layout| gpu.compute_pipeline(spirv, layout).map(|(p, _)| p)) {
+                Ok(m) => self.motion_k = Some(m),
+                Err(e) => {
+                    self.motion_failed = true;
+                    return Err(format!("the motion kernel could not be made: {e}"));
+                }
+            }
+        }
+        if let Some((n, v)) = &self.mclean
+            && (n.desc.width, n.desc.height) == size
+        {
+            return Ok((img_of(n), *v));
+        }
+        if let Some((n, v)) = self.mclean.take() {
+            if let Some(m) = self.motion_k.as_mut() {
+                let sets = m.forget(v);
+                if !sets.is_empty() {
+                    let (device, pool) = (ex.gpu.device.clone(), m.pool());
+                    ex.retire_fn(Box::new(move || Merge::free_sets(&device, pool, &sets)));
+                }
+            }
+            ex.retire_image(n, vec![v]);
+        }
+        let mut made = None;
+        for format in [vk::Format::R16G16_SFLOAT, vk::Format::R32G32_SFLOAT] {
+            let d = ImageDesc { format, width: size.0, height: size.1, layers: 1, levels: 1, ty3d: false, cube: false };
+            let n = ex.make_image(&d)?;
+            if n.storage {
+                made = Some((n, d));
+                break;
+            }
+            ex.retire_image(n, Vec::new());
+        }
+        let Some((n, d)) = made else { return Err("no storage image for the motion vectors' copy".into()) };
+        let v = match ex.image_view(&n, vk::ImageViewType::TYPE_2D, d.format, vk::ComponentMapping::default(), 0, 1, 0, 1, true) {
+            Ok(v) => v,
+            Err(e) => {
+                ex.retire_image(n, Vec::new());
+                return Err(e);
+            }
+        };
+        crate::info!("native upscaler: the motion vectors' copy made at {}x{} ({:?})", size.0, size.1, d.format);
+        let img = img_of(&n);
+        self.mclean = Some((n, v));
         Ok((img, v))
     }
 
@@ -1142,6 +1228,39 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     let reactive = kernel.as_ref().map(|k| k.0);
     let mask_rec = kernel.as_ref().map(|k| (k.1, k.2, k.3, k.5));
     let mask_free = kernel.as_ref().map(|k| (k.4, k.1));
+    // (The motion vectors: the motion kernel's copy of the title's, each component that is not
+    // finite made 0; without it the upscalers take the title's as they are.)
+    let motion_kernel = match t.motion_view {
+        Some(mvv) => match up.motion_for(ex, (t.motion.1.width, t.motion.1.height)) {
+            Ok((ci, cv)) => {
+                let k = up.motion_k.as_mut().expect("made by motion_for");
+                match k.set_once([mvv, cv, cv]) {
+                    Ok(set) => Some((ci, set, k.pipeline, k.layout, k.pool(), [t.motion.1.width, t.motion.1.height, u32::from(AB_MV_CLEAN.load(Relaxed) != 0), 0, 0, 0, 0])),
+                    Err(e) => {
+                        crate::warn!("native upscaler: {e}");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    crate::warn!("native upscaler: the title's motion vectors as they are: {e}");
+                }
+                None
+            }
+        },
+        None => {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                crate::warn!("native upscaler: no storage view of the title's motion vectors ({:?}): the title's as they are", t.motion.1.format);
+            }
+            None
+        }
+    };
+    let motion_img = motion_kernel.as_ref().map(|k| k.0);
+    let motion_rec = motion_kernel.as_ref().map(|k| (k.1, k.2, k.3, k.5));
+    let motion_free = motion_kernel.as_ref().map(|k| (k.4, k.1));
     // (`native set maskdump 1`: the mask copied into a buffer the CPU reads once the GPU is past
     // this frame.)
     let dump = match (AB_MASK_DUMP.swap(0, Relaxed), mask) {
@@ -1160,7 +1279,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         exposure: expo.map(|x| x.0),
         color: t.color.1,
         depth: t.depth.1,
-        motion: t.motion.1,
+        motion: motion_img.unwrap_or(t.motion.1),
         output: out,
         render,
         jitter,
@@ -1183,6 +1302,34 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
             cam.map_or("not read (stand-ins: near 0.1, far 3000, 43 degrees)".to_string(), |c| format!("near {}, far {}, {:.1} degrees", c.near, c.far, c.fov_y.to_degrees()))
         );
     }
+    // (`native set updump 1`: every image the upscaler reads and its output copied into buffers
+    // the CPU reads once the GPU is past this frame.)
+    let mut updump: Vec<(SendBuf, &'static str, vk::Format, (u32, u32))> = Vec::new();
+    let mut updump_copy: Vec<(vk::Buffer, vk::Image, vk::ImageAspectFlags, (u32, u32))> = Vec::new();
+    if AB_UP_DUMP.swap(0, Relaxed) != 0 {
+        let mut list: Vec<(&'static str, ::native::upscale::Img, (u32, u32))> = vec![("color", eval.color, render), ("motion", eval.motion, render), ("tmotion", t.motion.1, render), ("depth", eval.depth, render), ("output", eval.output, size)];
+        list.extend(eval.reactive.map(|r| ("mask", r, render)));
+        list.extend(eval.exposure.map(|x| ("exposure", x, (1, 1))));
+        for (name, i, (w, h)) in list {
+            let (Some(bpp), aspect) = texel_bytes(i.format) else {
+                crate::warn!("native upscaler: the dump skips {name} ({:?})", i.format);
+                continue;
+            };
+            match ex.gpu.buffer_cached(u64::from(w) * u64::from(h) * u64::from(bpp)) {
+                Ok((b, _)) => {
+                    updump_copy.push((b.buffer, i.image, aspect, (w, h)));
+                    updump.push((SendBuf(b), name, i.format, (w, h)));
+                }
+                Err(e) => crate::warn!("native upscaler: no buffer for the dump of {name}: {e}"),
+            }
+        }
+    }
+    // (`native set poke <what>`: a square of an input written over, a test.)
+    let poke = match AB_POKE.swap(0, Relaxed) {
+        0 => None,
+        what => poke_for(ex, what, eval.color, eval.depth, t.motion.1, eval.exposure, render, flip),
+    };
+    let poke_copy = poke.as_ref().map(|p| (p.0 .0.buffer, p.1, p.2, p.3));
     up.evals += 1;
     // (Frees this evaluation's sets and views where it ends before its hook.)
     let give_up = |ex: &mut Exec, views: Vec<vk::ImageView>| {
@@ -1190,7 +1337,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         let device = ex.gpu.device.clone();
         ex.retire_fn(Box::new(move || {
             Merge::free_sets(&device, pool, &[set]);
-            if let Some((mpool, mset)) = mask_free {
+            for (mpool, mset) in mask_free.into_iter().chain(motion_free) {
                 Merge::free_sets(&device, mpool, &[mset]);
             }
         }));
@@ -1406,8 +1553,29 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
                     device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb2, &[], &[]);
                 }
             }
+            if let Some((b, image, aspect, [x0, y0, w, h])) = poke_copy {
+                // (The test's square over the input: after every write before it, before every
+                // read after it.)
+                let mb1 = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+                let mb2 = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+                let sub = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+                let r = vk::BufferImageCopy::default().image_subresource(sub).image_offset(vk::Offset3D { x: x0 as i32, y: y0 as i32, z: 0 }).image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+                unsafe {
+                    device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &mb1, &[], &[]);
+                    device.cmd_copy_buffer_to_image(cb, b, image, vk::ImageLayout::GENERAL, &[r]);
+                    device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb2, &[], &[]);
+                }
+            }
             if let Some((set, pipeline, layout, pc)) = mask_rec {
                 // (The reactive mask from the title's mask, written before FSR reads it.)
+                let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                unsafe {
+                    Merge::record_mask(&device, cb, pipeline, layout, set, pc);
+                    device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                }
+            }
+            if let Some((set, pipeline, layout, pc)) = motion_rec {
+                // (The motion vectors' copy, written before the upscaler reads it.)
                 let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ)];
                 unsafe {
                     Merge::record_mask(&device, cb, pipeline, layout, set, pc);
@@ -1448,6 +1616,17 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
                 let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
                 unsafe {
                     device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                    if !updump_copy.is_empty() {
+                        let mb1 = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+                        let mb2 = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
+                        device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &mb1, &[], &[]);
+                        for &(b, image, aspect, (w, h)) in &updump_copy {
+                            let sub = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+                            let r = vk::BufferImageCopy::default().image_subresource(sub).image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+                            device.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, b, &[r]);
+                        }
+                        device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb2, &[], &[]);
+                    }
                     Merge::record(&device, cb, pipeline, layout, set, pc);
                 }
             }
@@ -1467,7 +1646,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         let device = ex.gpu.device.clone();
         ex.retire_fn(Box::new(move || {
             Merge::free_sets(&device, pool, &[set]);
-            if let Some((mpool, mset)) = mask_free {
+            for (mpool, mset) in mask_free.into_iter().chain(motion_free) {
                 Merge::free_sets(&device, mpool, &[mset]);
             }
         }));
@@ -1490,6 +1669,30 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
             ::native::gpu::free_buffer_on(&device, b);
         }));
     }
+    if !updump.is_empty() {
+        let device = ex.gpu.device.clone();
+        let dir = crate::run_dir().map(|d| d.to_path_buf());
+        ex.retire_fn(Box::new(move || {
+            for (b, name, format, (w, h)) in updump {
+                let b = b.into_inner();
+                if let Some(d) = &dir {
+                    let bpp = texel_bytes(format).0.unwrap_or(0);
+                    let p = d.join(format!("up-{flip}-{name}-{w}x{h}-{format:?}.raw"));
+                    // SAFETY: the buffer is mapped, host-coherent and the GPU is past its copy.
+                    let bytes = unsafe { std::slice::from_raw_parts(b.ptr, (w * h * bpp) as usize) };
+                    match std::fs::write(&p, bytes) {
+                        Ok(()) => crate::info!("native upscaler: {name} at flip {flip} written to {}", p.display()),
+                        Err(e) => crate::warn!("native upscaler: the dump {}: {e}", p.display()),
+                    }
+                }
+                ::native::gpu::free_buffer_on(&device, b);
+            }
+        }));
+    }
+    if let Some((b, ..)) = poke {
+        let device = ex.gpu.device.clone();
+        ex.retire_fn(Box::new(move || ::native::gpu::free_buffer_on(&device, b.into_inner())));
+    }
     if let Some((_, ptr, slot)) = watch {
         ex.retire_fn(Box::new(move || {
             // SAFETY: the watch's buffer is mapped and host-coherent, kept for the run, and the
@@ -1502,7 +1705,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     ex.retire_views(views);
     let device = ex.gpu.device.clone();
     ex.retire_fn(Box::new(move || Merge::free_sets(&device, pool, &[set])));
-    if let Some((mpool, mset)) = mask_free {
+    for (mpool, mset) in mask_free.into_iter().chain(motion_free) {
         let device = ex.gpu.device.clone();
         ex.retire_fn(Box::new(move || Merge::free_sets(&device, mpool, &[mset])));
     }
@@ -1513,6 +1716,91 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
 
 /// A buffer the CPU maps, handed to the retire list (its mapping is the one thread's that frees
 /// it).
+/// A format's bytes per texel as a copy to a buffer writes them and the aspect copied (the dump's
+/// formats; None: not known).
+fn texel_bytes(f: vk::Format) -> (Option<u32>, vk::ImageAspectFlags) {
+    match f {
+        vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D32_SFLOAT => (Some(4), vk::ImageAspectFlags::DEPTH),
+        vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32G32_SFLOAT => (Some(8), vk::ImageAspectFlags::COLOR),
+        vk::Format::R16G16_SFLOAT | vk::Format::R32_SFLOAT | vk::Format::R8G8B8A8_UNORM | vk::Format::B10G11R11_UFLOAT_PACK32 | vk::Format::A2B10G10R10_UNORM_PACK32 => (Some(4), vk::ImageAspectFlags::COLOR),
+        vk::Format::R16_SFLOAT | vk::Format::R16_UNORM | vk::Format::R8G8_UNORM => (Some(2), vk::ImageAspectFlags::COLOR),
+        vk::Format::R8_UNORM => (Some(1), vk::ImageAspectFlags::COLOR),
+        _ => (None, vk::ImageAspectFlags::COLOR),
+    }
+}
+
+/// The poke test's buffer, image, aspect and square (`AB_POKE`), its buffer filled.
+#[allow(clippy::too_many_arguments)]
+fn poke_for(ex: &mut Exec, what: u8, color: ::native::upscale::Img, depth: ::native::upscale::Img, motion: ::native::upscale::Img, exposure: Option<::native::upscale::Img>, render: (u32, u32), flip: u64) -> Option<(SendBuf, vk::Image, vk::ImageAspectFlags, [u32; 4])> {
+    const H_NAN: u16 = 0x7e00;
+    const H_INF: u16 = 0x7c00;
+    const H_MAX: u16 = 0x7bff;
+    const H_ONE: u16 = 0x3c00;
+    const H_NEG: u16 = 0xbc00;
+    let col = |v: u16| [v, v, v, H_ONE].iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>();
+    let (name, img, texel): (&str, Option<::native::upscale::Img>, Vec<u8>) = match what {
+        1 => ("colour NaN", Some(color), col(H_NAN)),
+        2 => ("colour infinite", Some(color), col(H_INF)),
+        3 => ("colour 65504", Some(color), col(H_MAX)),
+        9 => ("colour -1", Some(color), col(H_NEG)),
+        4 => ("depth NaN", Some(depth), 0x7fc0_0000u32.to_le_bytes().to_vec()),
+        11 => ("depth infinite", Some(depth), 0x7f80_0000u32.to_le_bytes().to_vec()),
+        5 => ("exposure NaN", exposure, 0x7fc0_0000u32.to_le_bytes().to_vec()),
+        6 => ("exposure 0", exposure, 0u32.to_le_bytes().to_vec()),
+        7 => ("exposure infinite", exposure, 0x7f80_0000u32.to_le_bytes().to_vec()),
+        8 => ("motion NaN", Some(motion), [H_NAN, H_NAN].iter().flat_map(|h| h.to_le_bytes()).collect()),
+        10 => ("motion 65504", Some(motion), [H_MAX, H_MAX].iter().flat_map(|h| h.to_le_bytes()).collect()),
+        _ => {
+            crate::warn!("native upscaler: poke {what} is not a test");
+            return None;
+        }
+    };
+    let Some(img) = img else {
+        crate::warn!("native upscaler: poke {what} ({name}): that input is not used");
+        return None;
+    };
+    let (Some(bpp), aspect) = texel_bytes(img.format) else {
+        crate::warn!("native upscaler: poke {what} ({name}): {:?} not handled", img.format);
+        return None;
+    };
+    let fits = match what {
+        1..=3 | 9 => img.format == vk::Format::R16G16B16A16_SFLOAT,
+        4 | 11 => matches!(img.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT),
+        5..=7 => img.format == vk::Format::R32_SFLOAT,
+        _ => img.format == vk::Format::R16G16_SFLOAT,
+    };
+    if !fits || texel.len() != bpp as usize {
+        crate::warn!("native upscaler: poke {what} ({name}): {:?} not handled", img.format);
+        return None;
+    }
+    let (w, h) = if matches!(what, 5..=7) { (1, 1) } else { render };
+    let n = if matches!(what, 5..=7) { 1 } else { u32::from(AB_POKE_N.load(Relaxed)).clamp(1, w.min(h)) };
+    let at = AB_POKE_AT.load(Relaxed);
+    let (x0, y0) = match at {
+        1 => (0, 0),
+        2 => (w / 2 - n / 2, 0),
+        3 => (0, h / 2 - n / 2),
+        4 => (w - n, h - n),
+        _ => (w / 2 - n / 2, h / 2 - n / 2),
+    };
+    let bytes = (n * n) as usize * texel.len();
+    match ex.gpu.buffer_cached(bytes as u64) {
+        Ok((b, _)) => {
+            // SAFETY: the buffer is mapped, host-coherent and this size, the GPU not yet using it.
+            let dst = unsafe { std::slice::from_raw_parts_mut(b.ptr, bytes) };
+            for c in dst.chunks_exact_mut(texel.len()) {
+                c.copy_from_slice(&texel);
+            }
+            crate::info!("native upscaler: poke: {name} in {n}x{n} at ({x0}, {y0}) of {w}x{h} at flip {flip} (a test)");
+            Some((SendBuf(b), img.image, aspect, [x0, y0, n, n]))
+        }
+        Err(e) => {
+            crate::warn!("native upscaler: poke {what} ({name}): no buffer: {e}");
+            None
+        }
+    }
+}
+
 struct SendBuf(::native::gpu::Buffer);
 // SAFETY: the buffer is read and freed on one thread at a time (the retire list's), after the
 // GPU's copy into it.

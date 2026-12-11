@@ -6524,6 +6524,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
             cx.io.rec.read_unbounded();
             if uses {
+                if W::ENABLED {
+                    resolve::note_writer_prefix(cx, at, c.opcode, evidence.as_deref());
+                }
                 resolve::note_proofs::<OBSERVE>(cx, at, &jobs, evidence.as_deref());
             }
         }

@@ -453,7 +453,7 @@ fn change_text(format: vk::Format, a: &[u8], b: &[u8], w: u32) -> String {
 
 /// Runs the comparison for `frame` and writes `<out>/gimg-compare-f<frame>.txt`. Needs the recorder idle (the frame's final submit
 /// done) and no rendering instance open. Returns the file and a one-line summary.
-pub fn run<P: super::prtpics::policy::Policy>(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStore, rec: &mut VkRecorder<P>, unrun: &Unrun, holes: &[Hole]) -> Result<(PathBuf, String), String> {
+pub fn run<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStore, rec: &mut VkRecorder<P, F>, unrun: &Unrun, holes: &[Hole]) -> Result<(PathBuf, String), String> {
     let empty = BTreeMap::new();
     // The frame-start holes the replay recorded, by surface: the holes named when an image was made (no command, `at` None), and the
     // ones still pending on it (`ImageStore::dump_facts`). They say what the frame-start texels of an image are.

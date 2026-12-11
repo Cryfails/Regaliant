@@ -154,9 +154,9 @@ impl Decoder {
     /// A pair of texel regions, ready for host access after one fence. A view
     /// of a 3D image keeps all its slices. Array views begin at the first layer.
     #[cfg(test)]
-    pub fn read<P: super::policy::Policy>(
+    pub fn read<P: super::policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(
         &mut self,
-        rec: &mut VkRecorder<P>,
+        rec: &mut VkRecorder<P, F>,
         source: Source,
         format: Format,
         rect: Rect,
@@ -168,9 +168,9 @@ impl Decoder {
         self.read_with_fence(rec, source, format, rect, planes, first_sample, reference, max_allocation, |_, _| {})
     }
 
-    pub(super) fn read_with_fence<P: super::policy::Policy>(
+    pub(super) fn read_with_fence<P: super::policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(
         &mut self,
-        rec: &mut VkRecorder<P>,
+        rec: &mut VkRecorder<P, F>,
         source: Source,
         format: Format,
         rect: Rect,

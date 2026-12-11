@@ -10,6 +10,7 @@
 use super::super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::arena::{RangeSet, Written};
+use super::allwhy::writer_log::WriterFence;
 use super::seam::{BufRef, ImageUse, Recorder, Use};
 use crate::gpu::native_frame::msaa;
 use crate::gpu::native_frame::ring::Ring;
@@ -576,7 +577,8 @@ pub fn record_steps(cb: vk::CommandBuffer, steps: &[(vk::Image, vk::ImageAspectF
     unsafe { ctx().device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&barriers)) };
 }
 
-pub struct VkRecorder<P: PicturePolicy = PicturesOff> {
+pub struct VkRecorder<P: PicturePolicy = PicturesOff, F: WriterFence = ()> {
+    pub(super) writer_fence: F,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -637,7 +639,7 @@ struct Snaps {
 const SNAP_BUDGET: u64 = 6 << 30;
 
 // SAFETY: the mapped pointer is the recorder's own staging memory; the walk is the only user.
-unsafe impl<P: PicturePolicy> Send for VkRecorder<P> {}
+unsafe impl<P: PicturePolicy, F: WriterFence> Send for VkRecorder<P, F> {}
 
 impl VkRecorder {
     pub fn new(runs: Vec<(vk::Buffer, u64, u64)>, written: Arc<Written>) -> Result<Self, String> {
@@ -658,6 +660,12 @@ impl VkRecorder<super::super::prtpics::policy::Record> {
 
 impl<P: PicturePolicy> VkRecorder<P> {
     pub(in crate::gpu::native_frame) fn with_pictures(runs: Vec<(vk::Buffer, u64, u64)>, written: Arc<Written>) -> Result<Self, String> {
+        Self::with_writer_fences(runs, written)
+    }
+}
+
+impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
+    pub(in crate::gpu::native_frame) fn with_writer_fences(runs: Vec<(vk::Buffer, u64, u64)>, written: Arc<Written>) -> Result<Self, String> {
         let c = ctx();
         unsafe {
             let pool = c
@@ -686,7 +694,7 @@ impl<P: PicturePolicy> VkRecorder<P> {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, #[cfg(test)] fail_next_cp_wait: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, recording_epoch: 0, ring, picture_descriptors: Default::default(), ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None,
+            Ok(VkRecorder { writer_fence: F::default(), pool, cmd, fence, open: false, submitted: false, #[cfg(test)] fail_next_cp_wait: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, recording_epoch: 0, ring, picture_descriptors: Default::default(), ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None,
                 #[cfg(test)]
                 picture_wait_error: None,
             })
@@ -892,15 +900,18 @@ impl<P: PicturePolicy> VkRecorder<P> {
         unsafe {
             if let Err(e) = c.device.end_command_buffer(self.cmd).map_err(vk_lost("vkEndCommandBuffer")) {
                 crate::error!("native issue: vkEndCommandBuffer: {e}");
+                self.writer_fence.finish(false);
                 return Err("vk_end_failed");
             }
             self.open = false;
             if let Err(e) = c.device.reset_fences(&[self.fence]).map_err(vk_lost("vkResetFences")) {
                 crate::error!("native issue: vkResetFences: {e}");
+                self.writer_fence.finish(false);
                 return Err("vk_submit_failed");
             }
             if let Err(e) = c.submit_typed(self.cmd, &[], &[], self.fence) {
                 crate::error!("native issue: submit: vkQueueSubmit2: {e}");
+                self.writer_fence.finish(false);
                 return Err(submit_stop(e, super::super::hostlife::device_lost));
             }
             self.submits += 1;
@@ -922,8 +933,10 @@ impl<P: PicturePolicy> VkRecorder<P> {
             if let Err(e) = result {
                 crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
                 // A loop that never ends is the driver's device loss, named as the live path names it.
+                self.writer_fence.finish(false);
                 return Err(wait_stop(e, super::super::hostlife::device_lost));
             }
+            self.writer_fence.finish(true);
             P::drain(&mut self.picture_descriptors);
             if let Some(g) = self.gpu.as_mut() {
                 g.after_wait();
@@ -1059,7 +1072,7 @@ impl<P: PicturePolicy> VkRecorder<P> {
     }
 }
 
-impl<P: PicturePolicy> Drop for VkRecorder<P> {
+impl<P: PicturePolicy, F: WriterFence> Drop for VkRecorder<P, F> {
     fn drop(&mut self) {
         let c = ctx();
         unsafe {
@@ -1133,7 +1146,7 @@ pub(super) fn cp_copy_overlaps(src: BufRef, dst: BufRef) -> bool {
     src.buffer == dst.buffer && src.offset < dst.offset + dst.len && dst.offset < src.offset + src.len
 }
 
-impl<P: PicturePolicy> Recorder for VkRecorder<P> {
+impl<P: PicturePolicy, F: WriterFence> Recorder for VkRecorder<P, F> {
     fn what_if_transfer_cmd(&self) -> Option<vk::CommandBuffer> {
         // Only queried outside rendering, after the caller has closed the
         // preceding draw. Never open or submit a canonical recording here.

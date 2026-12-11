@@ -170,7 +170,7 @@ pub fn pattern_bytes(layout: DisplayLayout, x: u32, y: u32) -> [u8; 4] {
 /// A display-sized image in `layout` filled with the hole pattern, read back through the recorder. The device bytes,
 /// 4 a pixel, row after row. The reason it exists: a display buffer nothing in the frame wrote is the pattern, and the
 /// picture takes the same path a drawn buffer takes.
-pub fn pattern_picture<P: super::prtpics::policy::Policy>(rec: &mut VkRecorder<P>, width: u32, height: u32, layout: DisplayLayout) -> Result<Vec<u8>, String> {
+pub fn pattern_picture<P: super::prtpics::policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(rec: &mut VkRecorder<P, F>, width: u32, height: u32, layout: DisplayLayout) -> Result<Vec<u8>, String> {
     use super::issue::seam::{Recorder, Use};
     let c = ctx();
     if layout.bytes_per_pixel() != 4 {

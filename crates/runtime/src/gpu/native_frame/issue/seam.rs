@@ -1066,7 +1066,7 @@ impl<'a> UnrunBook<'a> {
         }
     }
 
-    pub(super) fn what_if_replay_book(&self) -> &Unrun {
+    pub(in crate::gpu::native_frame) fn what_if_replay_book(&self) -> &Unrun {
         match &self.0 {
             Kind::Replay(book) => book,
             _ => unreachable!("WhatIf is selected only for saved replay"),

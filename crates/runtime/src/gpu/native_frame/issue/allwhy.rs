@@ -2,6 +2,9 @@
 #[cfg(test)]
 mod audit;
 pub(crate) mod what_if;
+pub(crate) mod writer_log;
+
+use writer_log::{ExecutedWrite, Execution, Extent, ReadVersion, Reservation, Unrecorded, WriterFence, WriterOwner, WriterPiece, WriterPrefix};
 
 use super::seam::{Hole, Reason};
 use crate::gpu::native_frame::compute::{At, GuestRange, Verdict, cmd_name};
@@ -21,6 +24,7 @@ pub(crate) trait ReplayDiagnostics: 'static {
     type ReaderPacket: Default;
     type CpPacket: Default + Send + Sync;
     type CpWrites: Default;
+    type WriterFence: WriterFence;
 
     fn start(totals: &Self::Totals, index: usize) -> Self::Frame;
     // Called only in a compile-time enabled arm.
@@ -52,6 +56,7 @@ impl ReplayDiagnostics for NoDiag {
     type ReaderPacket = ();
     type CpPacket = ();
     type CpWrites = ();
+    type WriterFence = ();
 
     #[inline(always)]
     fn start(_: &(), _: usize) {}
@@ -114,9 +119,14 @@ impl<C: Census, I: ImageDiagnostics, W: what_if::Policy> ReplayDiagnostics for C
     type ReaderPacket = Option<(At, u32, bool)>;
     type CpPacket = parking_lot::Mutex<Option<(At, u32, bool)>>;
     type CpWrites = Vec<CpWrite>;
+    type WriterFence = W::WriterFence;
 
     fn start(totals: &Self::Totals, index: usize) -> Self::Frame {
-        Collected { canonical: totals.canonical.frame(index), what_if: W::Frame::default() }
+        let canonical = totals.canonical.frame(index);
+        if W::ENABLED {
+            canonical.writes.write().enable_execution();
+        }
+        Collected { canonical, what_if: W::Frame::default() }
     }
 
     fn collecting(frame: &mut Self::Frame) -> &mut Frame { &mut frame.canonical }
@@ -160,6 +170,7 @@ impl ReplayDiagnostics for StrictCensus {
     type ReaderPacket = ();
     type CpPacket = ();
     type CpWrites = ();
+    type WriterFence = ();
 
     fn start(_: &(), _: usize) {}
     fn collecting(_: &mut ()) -> &mut Frame { unreachable!("AllWhy disabled") }
@@ -468,12 +479,21 @@ impl Evidence {
         }
     }
 
+    /// The old resolver mark keeps its Unrun cutoff. Hold the typed cutoff alongside
+    /// it for the same occurrence, only for WhatIf's deferred reads.
+    pub(crate) fn mark_resolver_writer_read(&self, unrun: &super::seam::Unrun, owner: WriterOwner) {
+        if let Some(writes) = &self.writes {
+            let mut index = writes.write();
+            index.import_unrun(&unrun.log, Some(owner));
+            index.mark_resolver_read(owner.at);
+        }
+    }
+
     pub(crate) fn overlapping_writers(&self, range: GuestRange, include_images: bool) -> Vec<u64> {
         let end = range.base.saturating_add(range.len);
         self.writes.as_ref().map_or_else(Vec::new, |writes| {
-            writes
-                .read()
-                .before(usize::MAX, range.base, end, include_images)
+            let index = writes.read();
+            index.before(index.legacy_visible, range.base, end, include_images)
         })
     }
 
@@ -717,7 +737,7 @@ impl Frame {
         Self {
             frame,
             names,
-            writes: Writes::default(),
+            writes: Arc::new(parking_lot::RwLock::new(WriterIndex { frame_number: frame, ..WriterIndex::default() })),
             rows: Vec::new(),
             index: BTreeMap::new(),
             writer_index: BTreeMap::new(),
@@ -740,8 +760,19 @@ impl Frame {
         &mut self.rows[ix]
     }
 
+    #[cfg(test)]
     pub(in crate::gpu::native_frame) fn update_writes(&self, log: &[(u64, u64, u64, bool)]) {
-        self.writes.write().update(log);
+        self.checkpoint_writers::<what_if::Off>(log);
+    }
+
+    pub(super) fn checkpoint_writers<W: what_if::Policy>(&self, log: &[(u64, u64, u64, bool)]) {
+        let mut index = self.writes.write();
+        if W::ENABLED {
+            index.import_unrun(log, None);
+        } else {
+            index.import_notes::<false>(log, None);
+        }
+        index.legacy_visible = log.len();
     }
 
     pub(crate) fn image_finding(&mut self, finding: ImageFinding) {
@@ -754,15 +785,61 @@ impl Frame {
         }
     }
 
-    /// The same index used by the frame audit, held across replay-only consumers.
+    /// Legacy stage test/consumer contract. The typed path uses `writer_read_view`.
     pub(in crate::gpu::native_frame) fn stage_writer_view(&self) -> StageWriterView {
-        let index = self.writes.clone();
-        let prefix = index.read().log_len;
-        StageWriterView { frame: self.frame, index, prefix }
+        let legacy_prefix = self.writes.read().legacy_visible;
+        WriterView { index: self.writes.clone(), frame: self.frame, legacy_prefix, prefix: None }
+    }
+
+    pub(crate) fn import_writer_notes(&self, unrun: &super::seam::Unrun, owner: Option<WriterOwner>) {
+        self.writes.write().import_unrun(&unrun.log, owner);
+    }
+
+    /// Only call through the static WhatIf On arm, before recorder work for a write.
+    /// Drain actual Unrun notes, reserve once per span, and resolve the reservation at the
+    /// native record result. Queued CP slices are resolved together by `finish_cp_writes`.
+    /// Use the native store's exact byte spans, or publish an envelope as MAY. Use `Origin`
+    /// with a held source prefix for copies/materializations. Successful recording is provisional
+    /// until the recorder's existing wait. A later failure in the containing command does not
+    /// undo a successful sub-operation. Callers must hold the scheduler's replay world borrow.
+    pub(crate) fn reserve_writer(&self, unrun: &super::seam::Unrun, extent: Extent<'_>, write: ExecutedWrite, queued_cp: bool) -> Option<Reservation> {
+        let mut index = self.writes.write();
+        index.import_unrun(&unrun.log, write.owner);
+        index.reserve_write(extent, write, queued_cp)
+    }
+
+    pub(crate) fn finish_writer(&self, reservation: Option<Reservation>, success: bool) {
+        if let Some(reservation) = reservation {
+            self.writes.write().finish_write(reservation, success);
+        }
+    }
+
+    pub(super) fn finish_cp_writes(&self, success: bool) {
+        self.writes.write().finish_cp_batch(success);
+    }
+
+    pub(super) fn writer_read_prefix(&self, unrun: &super::seam::Unrun, owner: Option<WriterOwner>) -> WriterPrefix {
+        let mut index = self.writes.write();
+        index.import_unrun(&unrun.log, owner);
+        index.take_prefix().expect("WhatIf writer index")
+    }
+
+    /// Hold at the actual read, after prior placement/close/writeback and before own outputs.
+    pub(crate) fn writer_read_view(&self, unrun: &super::seam::Unrun, owner: Option<WriterOwner>) -> WriterView {
+        WriterView::capture(&self.writes, &unrun.log, owner).expect("WhatIf writer index")
+    }
+
+    /// For the resolver's fence report. `legacy_len` comes from its existing Mark,
+    /// while the typed prefix comes from the native resolver recording site.
+    #[allow(dead_code)] // Typed producer adoption lands in the consumer piece.
+    pub(crate) fn resolver_writer_view(&self, queue: u32, seq: u64, legacy_len: usize) -> Result<WriterView, Unrecorded> {
+        let prefix = self.writes.read().resolver_read(queue, seq)?;
+        Ok(WriterView { index: self.writes.clone(), frame: self.frame, legacy_prefix: legacy_len, prefix: Some(prefix) })
     }
 
     pub(crate) fn prefix_writers(&self, len: usize, base: u64, end: u64) -> Vec<u64> {
-        self.writes.read().before(len, base, end, true)
+        let index = self.writes.read();
+        index.before(len.min(index.legacy_visible), base, end, true)
     }
 
     pub(in crate::gpu::native_frame) fn start(&mut self, at: At, opcode: u32) -> &mut Evidence {
@@ -1195,32 +1272,51 @@ pub(in crate::gpu::native_frame) fn first_hole(holes: &[Hole], at: At, verdict: 
 }
 
 #[derive(Clone)]
-pub(in crate::gpu::native_frame) struct StageWriterView {
+pub(crate) struct WriterView {
     frame: usize,
     index: Writes,
-    prefix: usize,
+    legacy_prefix: usize,
+    prefix: Option<WriterPrefix>,
 }
 
-impl StageWriterView {
+pub(in crate::gpu::native_frame) type StageWriterView = WriterView;
+
+impl WriterView {
+    fn capture(index: &Writes, log: &[(u64, u64, u64, bool)], owner: Option<WriterOwner>) -> Option<Self> {
+        let mut writer = index.write();
+        writer.import_unrun(log, owner);
+        let prefix = writer.take_prefix()?;
+        Some(Self { frame: writer.frame_number, index: index.clone(), legacy_prefix: writer.legacy_visible, prefix: Some(prefix) })
+    }
+
+    pub(crate) fn prefix(&self) -> Option<WriterPrefix> { self.prefix }
+
+    pub(crate) fn visit_attribution(&self, bytes: std::ops::Range<u64>, read: ReadVersion,
+        visit: impl FnMut(WriterPiece<'_>)) -> Result<(), Unrecorded> {
+        // Only one query's scratch can be charged to this frame at once.
+        self.index.write().visit_attribution(self.prefix.ok_or(Unrecorded::StaleFrame)?, bytes, read, visit)
+    }
+
     pub(in crate::gpu::native_frame) fn attribution(&self, bytes: std::ops::Range<u64>) -> Vec<AttributedBytes> {
-        self.index.read().attribution(self.prefix, bytes)
+        self.index.read().attribution(self.legacy_prefix, bytes)
     }
 
-    pub(in crate::gpu::native_frame) fn frame(&self) -> usize {
-        self.frame
-    }
+    pub(in crate::gpu::native_frame) fn frame(&self) -> usize { self.frame }
 }
 
-/// Replay-only interval index. Each write is filed in the smallest aligned power-of-two
-/// block that contains it. A read visits intersecting blocks at each populated scale, then
-/// checks the exact spans and the command-time log prefix.
+/// Both forms live in the same interval buckets. A typed record's variable metadata
+/// is in budgeted storage. Its interval appears here exactly once, as a compact handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WriteSpan {
     start: u64,
     end: u64,
-    position: usize,
-    cmd: u64,
-    image: bool,
+    source: SpanSource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpanSource {
+    Legacy { ordinal: usize, cmd: u64, image: bool },
+    Executed(usize),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1237,37 +1333,63 @@ pub(crate) struct AttributedBytes {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WriterIndex {
+    // The typed cursor advances at every ordered operation. The old Evidence snapshots
+    // advance only at the original command-entry and frame-close checkpoints.
     log_len: usize,
+    legacy_visible: usize,
+    frame_number: usize,
     blocks: BTreeMap<u32, BTreeMap<u64, Vec<WriteSpan>>>,
+    execution: Option<Box<Execution>>,
 }
 
 impl WriterIndex {
-    pub(super) fn update(&mut self, log: &[(u64, u64, u64, bool)]) {
+    fn import_unrun(&mut self, log: &[(u64, u64, u64, bool)], owner: Option<WriterOwner>) {
+        self.import_notes::<true>(log, owner);
+    }
+
+    fn import_notes<const TYPED: bool>(&mut self, log: &[(u64, u64, u64, bool)], owner: Option<WriterOwner>) {
         if self.log_len > log.len() {
-            *self = Self::default();
+            let mut fresh = Self { frame_number: self.frame_number, ..Self::default() };
+            if TYPED && self.execution.is_some() { fresh.enable_execution(); }
+            *self = fresh;
         }
-        for (position, &(start, end, cmd, image)) in log.iter().enumerate().skip(self.log_len) {
-            let last = end.saturating_sub(1).max(start);
-            let bits = u64::BITS - (start ^ last).leading_zeros();
-            let block = Self::block(start, bits);
-            self.blocks
-                .entry(bits)
-                .or_default()
-                .entry(block)
-                .or_default()
-                .push(WriteSpan {
-                    start,
-                    end,
-                    position,
-                    cmd,
-                    image,
-                });
+        for (ordinal, &(start, end, cmd, image)) in log.iter().enumerate().skip(self.log_len) {
+            if TYPED && let Some(execution) = &mut self.execution {
+                let owner = owner.filter(|owner| cmd == owner.at.cmd() || cmd == super::seam::Unrun::NO_CMD);
+                execution.note(ordinal, cmd, image, owner);
+            }
+            self.update(WriteSpan { start, end, source: SpanSource::Legacy { ordinal, cmd, image } });
         }
         self.log_len = log.len();
     }
 
+    fn update(&mut self, span: WriteSpan) {
+        let last = span.end.saturating_sub(1).max(span.start);
+        let bits = u64::BITS - (span.start ^ last).leading_zeros();
+        let block = Self::block(span.start, bits);
+        self.blocks.entry(bits).or_default().entry(block).or_default().push(span);
+    }
+
     fn block(address: u64, bits: u32) -> u64 {
         address.checked_shr(bits).unwrap_or(0)
+    }
+
+    fn blocks(&self, start: u64, end: u64) -> impl Iterator<Item = &[WriteSpan]> {
+        self.blocks.iter().flat_map(move |(&bits, blocks)| {
+            let first = Self::block(start, bits);
+            let last = Self::block(end - 1, bits);
+            blocks.range(first..=last).map(|(_, spans)| spans.as_slice())
+        })
+    }
+
+    fn before_legacy(&self, len: usize, start: u64, end: u64) -> impl Iterator<Item = (&WriteSpan, usize, u64, bool)> {
+        self.blocks(start, end).flat_map(move |spans| {
+            spans.iter().filter_map(|span| match span.source {
+                SpanSource::Legacy { ordinal, cmd, image } => Some((span, ordinal, cmd, image)),
+                SpanSource::Executed(_) => None,
+            }).take_while(move |&(_, ordinal, _, _)| ordinal < len)
+                .filter(move |&(span, _, _, _)| span.start < end && start < span.end)
+        })
     }
 
     /// Split a half-open byte range into adjacent runs attributed to the latest covering
@@ -1279,30 +1401,22 @@ impl WriterIndex {
         if bytes.is_empty() {
             return Vec::new();
         }
-        let mut spans = Vec::new();
-        for (&bits, blocks) in &self.blocks {
-            let first = Self::block(bytes.start, bits);
-            let last = Self::block(bytes.end - 1, bits);
-            for (_, block) in blocks.range(first..=last) {
-                spans.extend(block.iter().take_while(|span| span.position < read_position).filter(|span| {
-                    span.start < span.end && span.start < bytes.end && bytes.start < span.end
-                }));
-            }
-        }
-        spans.sort_unstable_by_key(|span| span.start);
+        let mut spans: Vec<_> = self.before_legacy(read_position, bytes.start, bytes.end)
+            .filter(|(span, _, _, _)| span.start < span.end).collect();
+        spans.sort_unstable_by_key(|(span, _, _, _)| span.start);
         let mut spans = spans.into_iter().peekable();
         let mut active = BinaryHeap::new();
         let mut out: Vec<AttributedBytes> = Vec::new();
         let mut start = bytes.start;
         while start < bytes.end {
-            while spans.peek().is_some_and(|span| span.start <= start) {
-                let span = spans.next().unwrap();
-                active.push((span.position, span.end, span.cmd, span.image));
+            while spans.peek().is_some_and(|(span, _, _, _)| span.start <= start) {
+                let (span, ordinal, cmd, image) = spans.next().unwrap();
+                active.push((ordinal, span.end, cmd, image));
             }
             while active.peek().is_some_and(|&(_, end, _, _)| end <= start) {
                 active.pop();
             }
-            let next_start = spans.peek().map_or(bytes.end, |span| span.start);
+            let next_start = spans.peek().map_or(bytes.end, |(span, _, _, _)| span.start);
             let (end, writer) = active.peek().map_or((next_start, ByteWriter::Unrecorded), |&(position, end, cmd, image)| {
                 let writer = if cmd == super::seam::Unrun::NO_CMD {
                     ByteWriter::Unrecorded
@@ -1331,25 +1445,9 @@ impl WriterIndex {
         if start >= end {
             return Vec::new();
         }
-        let mut out = BTreeSet::new();
-        for (&bits, blocks) in &self.blocks {
-            let first = Self::block(start, bits);
-            let last = Self::block(end - 1, bits);
-            for (_, spans) in blocks.range(first..=last) {
-                out.extend(
-                    spans
-                        .iter()
-                        .take_while(|span| span.position < len)
-                        .filter_map(|span| {
-                            (span.start < end
-                                && start < span.end
-                                && (include_images || !span.image))
-                                .then_some(span.cmd)
-                        }),
-                );
-            }
-        }
-        out.into_iter().collect()
+        self.before_legacy(len, start, end)
+            .filter_map(|(_, _, cmd, image)| (include_images || !image).then_some(cmd))
+            .collect::<BTreeSet<_>>().into_iter().collect()
     }
 }
 
@@ -1368,10 +1466,10 @@ mod tests {
         let log = [(0, 10, 90, false), (2, 6, 3, true), (3, 7, 1, false), (4, 5, 4, true), (6, 6, 5, true)];
         let attributed = |bytes, position, cmd, image| AttributedBytes { bytes, writer: ByteWriter::Recorded { position, cmd, image } };
         let unknown = |bytes| AttributedBytes { bytes, writer: ByteWriter::Unrecorded };
-        index.update(&log[..2]);
+        index.import_unrun(&log[..2], None);
         let at_read = [attributed(1..2, 0, 90, false), attributed(2..6, 1, 3, true), attributed(6..10, 0, 90, false), unknown(10..12)];
         assert_eq!(index.attribution(2, 1..12), at_read);
-        index.update(&log);
+        index.import_unrun(&log, None);
         assert_eq!(index.attribution(2, 1..12), at_read);
         assert_eq!(index.attribution(5, 1..12), [
             attributed(1..2, 0, 90, false), attributed(2..3, 1, 3, true),
@@ -1623,7 +1721,7 @@ mod tests {
             (17, 20, 101, false),
             (30, 40, 102, false),
         ]);
-        index.update(&log);
+        index.import_unrun(&log, None);
         let expect: Vec<_> = (0..80).collect();
         assert_eq!(index.before(81, 10, 20, false), expect);
         assert_eq!(index.before(80, 10, 20, true), expect);

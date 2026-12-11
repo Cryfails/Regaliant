@@ -19,6 +19,7 @@ use super::super::images::NoDiag;
 use super::super::ring::USE_KEYMISS_WORDS;
 use super::arena::{GpuArena, LiveTable, Written};
 use super::barrier::VkRecorder;
+use super::allwhy::writer_log::{ExecutedWrite, Extent, Origin, Predication, ReadVersion, Reservation, Resource, Strength, WriterFence, WriterOwner};
 use super::seam::{Arena, BufRef, CmdNote, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Reasons, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::compute::{At, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook, Words};
@@ -248,7 +249,7 @@ pub struct World<D: ReplayDiagnostics = NoDiag, P: PicturePolicy = PicturesOff> 
     pub shaders: Box<dyn ShaderStore>,
     pub draw: Box<dyn DrawConsumer>,
     pub dispatch: Box<dyn DispatchConsumer>,
-    pub rec: VkRecorder<P>,
+    pub rec: VkRecorder<P, D::WriterFence>,
     // The recorder waits for submitted work on drop, before private readback
     // memory is freed after an aborted frame.
     pub(super) allwhy: D::Frame,
@@ -312,7 +313,10 @@ impl World {
 }
 
 impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
-    pub(super) fn with_diagnostics(arena: GpuArena, rec: VkRecorder<P>, c: Consumers, allwhy: D::Frame, prt_pictures: P::Frame) -> Self {
+    pub(super) fn with_diagnostics(arena: GpuArena, mut rec: VkRecorder<P, D::WriterFence>, c: Consumers, mut allwhy: D::Frame, prt_pictures: P::Frame) -> Self {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            rec.writer_fence.attach(D::collecting(&mut allwhy));
+        }
         Self { allwhy, images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), prt_pictures, tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, pending_cp_writes: Default::default(), arena }
     }
 
@@ -481,6 +485,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         }
         let (result, predicate) = NativePredicate::evaluate(|| self.cp_op(r, |rec, b| rec.cp_write(b, &words)));
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            D::collecting(&mut self.allwhy).finish_cp_writes(result.is_ok());
             let shadow = D::what_if(&mut self.allwhy);
             for span in D::cp_writes(&mut self.pending_cp_writes).iter() {
                 what_if_cp_record_native(shadow, span.at, !words.is_empty(), &result, Some(predicate));
@@ -501,12 +506,15 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
             // The run is not on the device: what a later command reads of this range is not what the CP wrote.
             self.unrun.cmd = Unrun::NO_CMD;
             self.unrun.note(r);
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                self.observe_writer_notes(None);
+            }
         }
     }
 
     /// Runs a CP op on `r`: finds its device place (a new frame-space block is mapped into the recorder), runs `op`,
     /// and notes the bytes as written only after `op` succeeded.
-    fn cp_op(&mut self, r: GuestRange, op: impl FnOnce(&mut VkRecorder<P>, BufRef) -> Result<(), &'static str>) -> Result<bool, CpFailure> {
+    fn cp_op(&mut self, r: GuestRange, op: impl FnOnce(&mut VkRecorder<P, D::WriterFence>, BufRef) -> Result<(), &'static str>) -> Result<bool, CpFailure> {
         // Whatever becomes of the write, a fill proven earlier no longer holds over it.
         self.images.memory_written(r);
         let (b, added) = self.arena.cp_target(r).map_err(|name| CpFailure { name, placed: false })?;
@@ -539,7 +547,29 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
     /// The holes the frame's shaders put in the refusal ring. Called once at frame close, after the final fence (replay
     /// and test builds).
     fn observe_writers(&mut self) {
-        D::collecting(&mut self.allwhy).update_writes(&self.unrun.log);
+        D::collecting(&mut self.allwhy).checkpoint_writers::<D::WhatIf>(&self.unrun.log);
+    }
+
+    fn observe_writer_notes(&mut self, owner: Option<WriterOwner>) {
+        D::collecting(&mut self.allwhy).import_writer_notes(&self.unrun, owner);
+    }
+
+    fn observe_early_dispatch_notes(&mut self, at: At) {
+        let owner = D::what_if(&mut self.allwhy).writer_owner(at);
+        self.observe_writer_notes(owner);
+    }
+
+    fn reserve_cp_writer(&mut self, packet: Option<(At, u32)>, range: GuestRange, source: Option<GuestRange>, queued: bool) -> Option<Reservation> {
+        let extent = Extent::exact(range)?;
+        let owner = packet.map(|(at, opcode)| WriterOwner { at, opcode });
+        let predication = owner.map_or(Predication::Unknown, |owner| D::what_if(&mut self.allwhy).writer_predication(owner.at));
+        let scalar_source = owner.and_then(|owner| D::what_if(&mut self.allwhy).take_writer_source(owner.at));
+        let frame = D::collecting(&mut self.allwhy);
+        let origin = source.map(|source| Origin {
+            prefix: frame.writer_read_prefix(&self.unrun, owner), read: ReadVersion::Ordered(Resource::Buffer), source,
+        }).or(scalar_source);
+        let write = ExecutedWrite { owner, strength: Strength::Definite, resource: Resource::Buffer, predication, origin };
+        frame.reserve_writer(&self.unrun, extent, write, queued)
     }
 
     pub fn holes_after_fence(&mut self) {
@@ -590,8 +620,11 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
 
     /// What a session keeps after a frame: the consumers, the recorder and the arena (the frame's holes and tallies are
     /// read before this).
-    pub(super) fn into_parts(self) -> (Consumers, VkRecorder<P>, GpuArena, D::Frame, P::Frame) {
-        let World { images, shaders, draw, dispatch, rec, arena, allwhy, prt_pictures, .. } = self;
+    pub(super) fn into_parts(self) -> (Consumers, VkRecorder<P, D::WriterFence>, GpuArena, D::Frame, P::Frame) {
+        let World { images, shaders, draw, dispatch, mut rec, arena, allwhy, prt_pictures, .. } = self;
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            rec.writer_fence.detach();
+        }
         (Consumers { images, shaders, draw, dispatch }, rec, arena, allwhy, prt_pictures)
     }
     /// Notes a CP write at its place in the stream, holding adjacent dwords back as one run.
@@ -599,6 +632,10 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         let joins = self.pending.as_ref().is_some_and(|(a, w)| *a + 4 * w.len() as u64 == addr);
         if !joins {
             self.flush_pending();
+        }
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let span = GuestRange { base: addr, len: 4 * words.len() as u64 };
+            self.reserve_cp_writer(packet, span, None, true);
         }
         if D::ENABLED && let Some((at, opcode)) = packet {
             let span = GuestRange { base: addr, len: 4 * words.len() as u64 };
@@ -713,6 +750,16 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
         }
     }
 
+    fn replay_cp_source(&self, base: u64, len: u64) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, opcode)) = self.cp_packet() {
+            let w = &mut *self.sh.world();
+            let owner = WriterOwner { at, opcode };
+            let prefix = D::collecting(&mut w.allwhy).writer_read_prefix(&w.unrun, Some(owner));
+            let origin = Origin { prefix, read: ReadVersion::CpuMirror(Resource::Buffer), source: GuestRange { base, len } };
+            D::what_if(&mut w.allwhy).writer_source = Some((at, origin));
+        }
+    }
+
     fn valid(&self, a: u64, len: u64) -> bool {
         self.sh.host.valid(a, len)
     }
@@ -804,7 +851,13 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
                 shadow.check(at, ShadowRule::FillAlignment, 0, ShadowOutcome::NotApplicable("empty_fill"), None);
             }
         }
+        let reservation = if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            w.reserve_cp_writer(self.cp_packet(), r, None, false)
+        } else { None };
         let (result, predicate) = NativePredicate::evaluate(|| w.cp_op(r, |rec, b| rec.cp_fill(b, v)));
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            D::collecting(&mut w.allwhy).finish_writer(reservation, result.is_ok());
+        }
         if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
             what_if_cp_record_native(D::what_if(&mut w.allwhy), at, r.len != 0, &result, Some(predicate));
         }
@@ -815,6 +868,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
             w.holes.hole(Hole::new(failure.name, a));
             w.unrun.cmd = Unrun::NO_CMD;
             w.unrun.note(r);
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                w.observe_writer_notes(self.cp_packet().map(|(at, opcode)| WriterOwner { at, opcode }));
+            }
         }
     }
 
@@ -849,7 +905,13 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
                 true
             }
             Ok(s) => {
+                let reservation = if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                    w.reserve_cp_writer(self.cp_packet(), target, Some(source), false)
+                } else { None };
                 let (result, predicate) = NativePredicate::evaluate(|| w.cp_op(target, |rec, d| rec.cp_copy(s, d)));
+                if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                    D::collecting(&mut w.allwhy).finish_writer(reservation, result.is_ok());
+                }
                 if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
                     what_if_cp_record_native(D::what_if(&mut w.allwhy), at, true, &result, Some(predicate));
                 }
@@ -869,6 +931,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
             w.unrun.cmd = Unrun::NO_CMD;
             let r = GuestRange { base: dst, len: bytes };
             w.unrun.note(r);
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                w.observe_writer_notes(self.cp_packet().map(|(at, opcode)| WriterOwner { at, opcode }));
+            }
             w.images.memory_written(r);
         }
         // What was copied from a range a shader wrote is that range's device copy, which the CPU view has not seen.
@@ -1263,6 +1328,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let mut w = self.sh.world();
             D::what_if(&mut w.allwhy).packet_end(at, flow, private_opcode);
+            w.observe_writer_notes(None);
         }
     }
 
@@ -1290,7 +1356,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
                 w.with_ctx_and_diagnostics(|cx, draw, _, collected| {
                     let capture = super::allwhy::what_if::wifrange::Capture::new(at, D::what_if(collected), cx.io.rec.write_epoch());
                     draw.what_if_binding_ranges(&at, c, cx, &capture);
-                    let stage_writers = D::collecting(collected).stage_writer_view();
+                    let stage_writers = D::collecting(collected).writer_read_view(
+                        cx.unrun.what_if_replay_book(), Some(WriterOwner { at, opcode }),
+                    );
                     let scope = D::what_if(collected);
                     scope.stage_writers = Some(stage_writers);
                     draw.what_if_stages(at, c, cx, scope);
@@ -1300,6 +1368,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
             } else {
                 w.with_ctx(|cx, draw, _| draw.draw_observed(&at, c, cx, &mut evidence))
             };
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                w.observe_writer_notes(Some(WriterOwner { at, opcode }));
+            }
             let w = &mut *w;
             let holes = &w.holes.0[start..];
             let first = super::allwhy::first_hole(holes, at, verdict);
@@ -1440,6 +1511,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
             }
             dispatch.dispatch(at, d, program, regs, cx)
         });
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            w.observe_writer_notes(Some(WriterOwner { at: *at, opcode }));
+        }
         let tainted = w.unrun.taint.is_tainted(at.cmd());
         note_verdict(&mut w.unrun, at.cmd(), &v, tainted);
         if tainted && v == Verdict::Done {
@@ -1492,6 +1566,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
         w.with_ctx(|cx, _, dispatch| dispatch.packet_refused_before(at, addr, program, regs, why, cx));
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            w.observe_early_dispatch_notes(*at);
+        }
         if D::ENABLED {
             finish_early_dispatch(&mut w, *at, why, "dispatch_launch:packet");
         }
@@ -1534,6 +1611,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
             Some(addr) => dispatch.skipped_before(at, addr, regs, why, cx),
             None => cx.unrun.raise(why),
         });
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            w.observe_early_dispatch_notes(*at);
+        }
         if D::ENABLED {
             let missing = if addr.is_some() { "dispatch_shader:registry" } else { "dispatch_shader:register_proof" };
             finish_early_dispatch(&mut w, *at, why, missing);
@@ -2874,3 +2954,219 @@ mod tests {
 #[cfg(test)]
 #[path = "allwhy/parity_picture_tests.rs"]
 mod parity_pictures;
+
+#[cfg(test)]
+mod writer_log_tests {
+    use super::*;
+    use crate::gpu::native_frame::file_host::testsave::{self, Deflate, TestFrame};
+    use crate::gpu::native_frame::issue::allwhy::{Collect, CollectWithWhatIf, StrictCensus, WriterView};
+    use crate::gpu::native_frame::issue::allwhy::writer_log::{Attribution, Unrecorded};
+    use crate::gpu::native_frame::prtpics::policy::Off;
+
+    const BASE: u64 = 0x4_0000_0000;
+
+    struct Fixture(std::path::PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let fixture = Self(testsave::temp_dir("writer-log"));
+            testsave::write(&fixture.0, "writer-log", &[TestFrame {
+                flip: 1, display: testsave::display(), trace: Vec::new(), blocks: vec![(BASE, vec![0; 0x10000])],
+            }], Deflate::Zlib);
+            fixture
+        }
+
+        fn world<D: ReplayDiagnostics>(&self, queues: usize) -> Arc<Shared<D, Off>> {
+            let save = Arc::new(super::super::super::file_host::Save::open(&self.0).unwrap());
+            let host = Arc::new(FileHost::new(save, 0).unwrap());
+            let arena = GpuArena::build(&host, 0).unwrap();
+            let rec = VkRecorder::<Off, D::WriterFence>::with_writer_fences(arena.buffers(), arena.written.clone()).unwrap();
+            let registry = Arc::new(SavedRegistry::unframed(host.clone(), Vec::new()));
+            let mut world = World::<D, Off>::with_diagnostics(arena, rec, Consumers::not_drawn_yet(), D::start(&Default::default(), 0), ());
+            world.unrun.run_all = true;
+            Shared::new(world, host, queues, registry)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            for file in ["frame-0.blocks", "cmd-0.nftrace", "picture-0.png", "blocks.bin", "blocks.idx", "meta.txt"] {
+                let _ = std::fs::remove_file(self.0.join(file));
+            }
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    fn packet(opcode: u32, payload: &[u32]) -> Vec<u32> {
+        let mut words = vec![(3 << 30) | ((payload.len() as u32 - 1) << 16) | (opcode << 8)];
+        words.extend_from_slice(payload);
+        words
+    }
+
+    fn capture(w: &mut World<CollectWithWhatIf, Off>) -> WriterView {
+        CollectWithWhatIf::collecting(&mut w.allwhy).writer_read_view(&w.unrun, None)
+    }
+
+    fn checked_owner(view: &WriterView, base: u64, len: u64) -> Result<WriterOwner, Unrecorded> {
+        let mut result = None;
+        view.visit_attribution(base..base + len, ReadVersion::Ordered(Resource::Buffer), |part| {
+            let owner = match part.result {
+                Attribution::Known(owner, _) => Ok(owner),
+                Attribution::Unrecorded(reason) => Err(reason),
+                Attribution::Candidates { .. } => panic!("CP writes must have an exact extent"),
+            };
+            assert!(result.is_none_or(|previous| previous == owner));
+            result = Some(owner);
+        }).unwrap();
+        result.unwrap()
+    }
+
+    #[test]
+    fn writer_log_batches_follow_baton_order_and_keep_record_and_fence_failures_separate() {
+        let _one = super::super::super::bindless::one_stream();
+        if let Err(error) = crate::gpu::vk::init() {
+            eprintln!("writer log device fixture unavailable: {error}");
+            return;
+        }
+        let fixture = Fixture::new();
+        let sh = fixture.world::<CollectWithWhatIf>(2);
+        let a = At { queue: 28, submit: 3, packet: BASE, seq: 12 };
+        let b = At { queue: 2, submit: 7, packet: BASE, seq: 1 };
+        let c = At { queue: 28, submit: 3, packet: BASE, seq: 13 };
+        let b_prefix = Mutex::new(None);
+        // The high-numbered queue yields without writing, then queues its next write
+        // after the low-numbered queue. Packet addresses repeat across both queues.
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                sh.baton.start(0);
+                let host = QueueHost::witness_host(sh.clone(), 0);
+                host.replay_cp_packet(Some((a, op::WRITE_DATA, true)));
+                host.wr32(BASE + 0x100, 1);
+                host.pause(0);
+                host.replay_cp_packet(Some((c, op::WRITE_DATA, true)));
+                host.wr32(BASE + 0x104, 3);
+                sh.baton.finish(0);
+            });
+            threads.spawn(|| {
+                sh.baton.start(1);
+                let host = QueueHost::witness_host(sh.clone(), 1);
+                host.replay_cp_packet(Some((b, op::RELEASE_MEM, true)));
+                host.wr32(BASE + 0x100, 2);
+                let view = capture(&mut sh.world());
+                assert_eq!(checked_owner(&view, BASE + 0x100, 4), Err(Unrecorded::PendingRecord));
+                *b_prefix.lock() = Some(view);
+                sh.baton.finish(1);
+            });
+        });
+        let view_before_neighbor = b_prefix.into_inner().unwrap();
+        let mut w = sh.world();
+        let view = capture(&mut w);
+        w.flush_pending();
+        assert_eq!(checked_owner(&view, BASE + 0x104, 4), Err(Unrecorded::PendingFence));
+        w.submit_wait().unwrap();
+        assert_eq!(checked_owner(&view, BASE + 0x100, 4).unwrap().at, b);
+        assert_eq!(checked_owner(&view, BASE + 0x104, 4).unwrap().at, c);
+        assert_eq!(checked_owner(&view_before_neighbor, BASE + 0x104, 4), Err(Unrecorded::NoWriter));
+        let refused = At { queue: 0, submit: 3, packet: BASE + 0x300, seq: 1 };
+        drop(w);
+        DispatchAdapter::<CollectWithWhatIf, Off> { sh: sh.clone() }.packet_refused(&refused, refused.packet, BASE, &Regs::new(), "writer_log_fixture_early_refusal");
+        let mut w = sh.world();
+        w.cp_write(BASE + 0x101, &[19], None);
+        let unrecorded = capture(&mut w);
+        assert_eq!(checked_owner(&unrecorded, BASE + 0x101, 3), Err(Unrecorded::PendingRecord));
+        w.flush_pending();
+        assert_eq!(checked_owner(&unrecorded, BASE + 0x101, 3).unwrap().at, b);
+        assert!(w.unrun.log.iter().any(|&(start, end, cmd, _)| (start, end, cmd) == (BASE + 0x101, BASE + 0x105, Unrun::NO_CMD)));
+        assert!(w.holes.holes().iter().any(|hole| hole.name == "writer_log_fixture_early_refusal"));
+        w.cp_write(BASE + 0x100, &[4], Some((c, op::WRITE_DATA)));
+        w.flush_pending();
+        w.rec.fail_next_cp_wait();
+        assert!(w.submit_wait().is_err());
+        let failed = capture(&mut w);
+        assert_eq!(checked_owner(&failed, BASE + 0x100, 4), Err(Unrecorded::FailedFence));
+        assert_eq!(checked_owner(&view, BASE + 0x100, 4).unwrap().at, b);
+    }
+
+    #[test]
+    fn writer_log_cp_packet_forms_and_what_if_off_parity() {
+        let _one = super::super::super::bindless::one_stream();
+        if let Err(error) = crate::gpu::vk::init() {
+            eprintln!("writer log device fixture unavailable: {error}");
+            return;
+        }
+        // PAL WRITE_DATA, COPY_DATA, DMA_DATA and RELEASE_MEM encodings match
+        // the production packet decoders in effects.rs and the CP4 fixture.
+        let hi = (BASE >> 32) as u32;
+        let mut predicated = packet(op::WRITE_DATA, &[1 << 8, 0x144, hi, 11]);
+        predicated[0] |= 1;
+        let packets = [
+            (packet(op::WRITE_DATA, &[5 << 8, 0x100, hi, 1, 2]), Some((0x100, 8))),
+            (packet(op::WRITE_DATA, &[(5 << 8) | (1 << 16), 0x108, hi, 3, 4]), Some((0x108, 4))),
+            (packet(op::COPY_DATA, &[5 | (5 << 8), 5, 0, 0x10c, hi]), Some((0x10c, 4))),
+            (packet(op::COPY_DATA, &[2 | (5 << 8) | (1 << 16), 0x100, hi, 0x110, hi]), Some((0x110, 8))),
+            (packet(op::DMA_DATA, &[2 << 29, 7, 0, 0x118, hi, 8]), Some((0x118, 8))),
+            (packet(op::DMA_DATA, &[0, 0x118, hi, 0x120, hi, 8]), Some((0x120, 8))),
+            (packet(op::DMA_DATA, &[0, 0x108, hi, 0x128, hi, (1 << 28) | 8]), Some((0x128, 8))),
+            (packet(op::RELEASE_MEM, &[5 << 8, 2 << 29, 0x130, hi, 8, 9, 0]), Some((0x130, 8))),
+            (packet(op::RELEASE_MEM, &[6 << 8, 1 << 29, 0x138, hi, 10, 0, 0]), Some((0x138, 4))),
+            (packet(op::RELEASE_MEM, &[5 << 8, 3 << 29, 0x13c, hi, 0, 0, 0]), None),
+            (packet(op::DMA_DATA, &[0, 0x118, hi, 0x140, hi, 0]), None),
+            (packet(op::WRITE_DATA, &[0, 0x1000, 0, 7]), None),
+            (packet(op::SET_PREDICATION, &[4 << 16, 0x500, hi]), None),
+            (predicated, Some((0x144, 4))),
+        ];
+        let fixture = Fixture::new();
+        fn run<D: ReplayDiagnostics>(fixture: &Fixture, packets: &[(Vec<u32>, Option<(u64, u64)>)]) -> (Vec<u8>, u64, Vec<(u64,u64,u64,bool)>, Vec<String>) {
+            let sh = fixture.world::<D>(1);
+            let host = Arc::new(QueueHost::witness_host(sh.clone(), 0));
+            let mut reader = Reader::<D>::with_diagnostics("writer-log", crate::gpu::GFX, false, host, sh.book.clone());
+            reader.hook = Some(Box::new(Hook { sh: sh.clone() }));
+            let mut addr = BASE + 0x1000;
+            for (words, _) in packets {
+                sh.host.put(addr, words);
+                reader.run(addr, words.len() as u32);
+                addr += 4 * words.len() as u64;
+            }
+            let mut w = sh.world();
+            w.flush_pending();
+            let buf = w.arena.locate(GuestRange { base: BASE + 0x100, len: 0x48 }).unwrap();
+            let mut bytes = vec![0u8; buf.len as usize];
+            w.rec.read_back(buf, &mut bytes).unwrap();
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                let w = &mut *w;
+                let view = D::collecting(&mut w.allwhy).writer_read_view(&w.unrun, None);
+                let mut packet_addr = BASE + 0x1000;
+                for (seq, (words, range)) in packets.iter().enumerate() {
+                    if let Some((base, len)) = range {
+                        let owner = checked_owner(&view, BASE + base, *len).unwrap();
+                        assert_eq!(owner.at.packet, packet_addr);
+                        assert_eq!(owner.at.seq, seq as u64 + 1);
+                        assert_eq!(owner.opcode, (words[0] >> 8) & 0xff);
+                    }
+                    packet_addr += 4 * words.len() as u64;
+                }
+                assert_eq!(checked_owner(&view, BASE + 0x13c, 8), Err(Unrecorded::NoWriter));
+                let mut origin = None;
+                view.visit_attribution(BASE + 0x120..BASE + 0x128, ReadVersion::Ordered(Resource::Buffer), |part| {
+                    origin = part.base.and_then(|base| base.origin);
+                }).unwrap();
+                assert_eq!(origin.unwrap().source, GuestRange { base: BASE + 0x118, len: 8 });
+                view.visit_attribution(BASE + 0x110..BASE + 0x118, ReadVersion::Ordered(Resource::Buffer), |part| {
+                    let origin = part.base.unwrap().origin.unwrap();
+                    assert_eq!(origin.read, ReadVersion::CpuMirror(Resource::Buffer));
+                    assert_eq!(origin.source, GuestRange { base: BASE + 0x100, len: 8 });
+                }).unwrap();
+                view.visit_attribution(BASE + 0x144..BASE + 0x148, ReadVersion::Ordered(Resource::Buffer), |part| {
+                    assert_eq!(part.base.unwrap().predication, Predication::Unproved);
+                }).unwrap();
+            }
+            (bytes, w.rec.submits, w.unrun.log.clone(), w.holes.holes().iter().map(ToString::to_string).collect())
+        }
+        let ordinary = run::<Collect>(&fixture, &packets);
+        assert_eq!(ordinary, run::<CollectWithWhatIf>(&fixture, &packets));
+        assert_eq!(ordinary, run::<NoDiag>(&fixture, &packets));
+        assert_eq!(ordinary, run::<StrictCensus>(&fixture, &packets));
+        assert_eq!(&ordinary.0[8..12], &4u32.to_le_bytes());
+        assert_eq!(&ordinary.0[0x20..0x28], &[7, 0, 0, 0, 7, 0, 0, 0]);
+    }
+}

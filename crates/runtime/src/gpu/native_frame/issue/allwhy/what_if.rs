@@ -36,6 +36,7 @@ pub(crate) trait Policy: sealed::Sealed + EvaluationPolicy {
     type Frame: Default;
     type Totals: Default;
     type Images<I: ImageDiagnostics>: ImageDiagnostics;
+    type WriterFence: super::writer_log::WriterFence;
 
     fn seal_batch(state: &mut Self::Frame) -> &mut Self::Batch;
     fn collecting(state: &mut Self::Frame) -> &mut Scope;
@@ -48,6 +49,7 @@ impl Policy for Off {
     type Frame = ();
     type Totals = ();
     type Images<I: ImageDiagnostics> = I;
+    type WriterFence = ();
 
     #[inline(always)]
     fn seal_batch(state: &mut ()) -> &mut () { state }
@@ -63,6 +65,7 @@ impl Policy for On {
     type Frame = Scope;
     type Totals = Summary;
     type Images<I: ImageDiagnostics> = WithImageWhatIf<I>;
+    type WriterFence = super::writer_log::WriterFences;
 
     fn seal_batch(state: &mut Scope) -> &mut rdna::seal::WitnessBatch { &mut state.sealed }
     fn collecting(state: &mut Scope) -> &mut Scope { state }
@@ -418,6 +421,7 @@ pub(crate) struct Indirect {
 
 #[derive(Default)]
 pub(crate) struct Scope {
+    pub(crate) writer_source: Option<(At, super::writer_log::Origin)>,
     pub(crate) draw_carry: Vec<wifdraw::CarryCheck>,
     draw_rules: wifdraw::RuleTable,
     guards: wifdraw::GuardTable,
@@ -476,6 +480,23 @@ impl Scope {
     fn finish_shader_probes(&mut self) {
         let queue = std::mem::take(&mut self.shader_probes);
         self.private_shader_cost = queue.finish(self.fenced, self);
+    }
+
+    pub(crate) fn take_writer_source(&mut self, at: At) -> Option<super::writer_log::Origin> {
+        self.writer_source.take().and_then(|(owner, origin)| (at == owner).then_some(origin))
+    }
+
+    pub(crate) fn writer_owner(&self, at: At) -> Option<super::writer_log::WriterOwner> {
+        self.packets.get(&at).map(|packet| super::writer_log::WriterOwner { at, opcode: packet.opcode })
+    }
+
+    pub(crate) fn writer_predication(&self, at: At) -> super::writer_log::Predication {
+        use super::writer_log::Predication;
+        match self.packets.get(&at) {
+            Some(packet) if packet.predicated => Predication::Unproved,
+            Some(_) => Predication::Unconditional,
+            None => Predication::Unknown,
+        }
     }
 
     pub(crate) fn packet(&mut self, at: At, opcode: u32, header: u32, words: u64, predicated: bool) {

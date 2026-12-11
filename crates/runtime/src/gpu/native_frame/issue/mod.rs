@@ -198,9 +198,9 @@ pub fn run(host: &Arc<FileHost>, frame: usize, consumers: Consumers) -> Result<I
 }
 
 /// What a session keeps from one frame to the next.
-struct Parts<P: PicturePolicy> {
+struct Parts<P: PicturePolicy, F: allwhy::writer_log::WriterFence> {
     consumers: Consumers,
-    rec: VkRecorder<P>,
+    rec: VkRecorder<P, F>,
     arena: GpuArena,
 }
 
@@ -211,7 +211,7 @@ struct Parts<P: PicturePolicy> {
 /// `images.rs` `first_touch`).
 pub struct Session<D: ReplayDiagnostics = NoDiag, const RUN_ALL: bool = false, P: PicturePolicy = PicturesOff> {
     /// None only while a frame runs (a frame that failed ends the session).
-    parts: Option<Parts<P>>,
+    parts: Option<Parts<P, D::WriterFence>>,
     frames: Vec<usize>,
     /// Frames issued so far.
     done: usize,
@@ -245,7 +245,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             consumers.images.set_run_all(true);
         }
         let arena = GpuArena::build_run(host, frames)?;
-        let rec = VkRecorder::<P>::with_pictures(arena.buffers(), arena.written.clone())?;
+        let rec = VkRecorder::<P, D::WriterFence>::with_writer_fences(arena.buffers(), arena.written.clone())?;
         Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), allwhy: D::Totals::default(), dump: None, compare: None, prt_pictures, registry })
     }
 

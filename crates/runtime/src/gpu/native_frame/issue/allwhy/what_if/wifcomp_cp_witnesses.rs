@@ -455,7 +455,7 @@ impl Drop for SaveFixture {
 fn world(fixture: &SaveFixture, queues: usize) -> Arc<Shared<Diagnostics, Off>> {
     let host = Arc::new(FileHost::new(Arc::new(Save::open(&fixture.0).unwrap()), 0).unwrap());
     let arena = GpuArena::build(&host, 0).unwrap();
-    let rec = VkRecorder::new(arena.buffers(), arena.written.clone()).unwrap();
+    let rec = VkRecorder::<_, _>::with_writer_fences(arena.buffers(), arena.written.clone()).unwrap();
     let consumers = Consumers::not_drawn_yet();
     let registry = Arc::new(SavedRegistry::unframed(host.clone(), Vec::new()));
     let evidence = Diagnostics::start(&Default::default(), 0);

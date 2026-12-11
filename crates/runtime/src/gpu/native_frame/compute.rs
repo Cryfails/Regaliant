@@ -5649,6 +5649,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             // Memory no range names was read by address: a later write waits for it.
             cx.io.rec.read_unbounded();
             if uses {
+                if WHAT_IF {
+                    use crate::hle::libs::agc_cmd::op;
+                    let opcode = if d.groups.is_none() { op::DISPATCH_INDIRECT } else { op::DISPATCH_DIRECT };
+                    super::resolve::note_writer_prefix(cx, at, opcode, evidence.as_deref());
+                }
                 super::resolve::note_proofs::<ALL_WHY>(cx, at, &jobs, evidence.as_deref());
             }
         }

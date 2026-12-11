@@ -132,8 +132,8 @@ impl Ring {
     }
 }
 
-pub(in crate::gpu::native_frame) fn observe_fence_result<P: super::policy::Policy>(
-    rec: &mut super::super::issue::barrier::VkRecorder<P>,
+pub(in crate::gpu::native_frame) fn observe_fence_result<P: super::policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(
+    rec: &mut super::super::issue::barrier::VkRecorder<P, F>,
     scope: &mut super::super::issue::allwhy::what_if::Scope,
     at: crate::gpu::native_frame::compute::At, tainted: bool, waited: Result<(), &'static str>,
 ) {

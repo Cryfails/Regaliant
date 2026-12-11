@@ -868,9 +868,9 @@ mod tests {
         scope.canonical(&Frame::new(0));
         let mut text = String::new();
         scope.report(0, &mut text, &mut Summary::default());
-        let fixed: Vec<_> = text.lines().filter(|line| line.contains("check=site.5b6bf41f51eb.1 ")).collect();
-        assert!(fixed.iter().any(|line| line.contains("outcome=PASS") && line.contains("compute store selects the fixed form")), "{fixed:?}");
-        assert!(fixed.iter().any(|line| line.contains("native_builder_state_unavailable_after_refusal")), "{fixed:?}");
+        let fixed = super::super::wiftrans_rdna::check_templates(&text, "site.5b6bf41f51eb.1");
+        assert!(fixed.iter().any(|&(part, outcome)| part == COMPUTE && outcome.contains("outcome=PASS") && outcome.contains("compute store selects the fixed form")), "{fixed:?}");
+        assert!(fixed.iter().any(|&(part, outcome)| part == COMPUTE && outcome.contains("native_builder_state_unavailable_after_refusal")), "{fixed:?}");
     }
 
     fn indirect() -> Indirect {

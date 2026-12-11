@@ -467,6 +467,19 @@ pub(super) fn category(domain: Projection, conditional: bool) -> Option<u8> {
 }
 
 #[cfg(test)]
+pub(super) fn check_templates<'a>(report: &'a str, id: &str) -> Vec<(u8, &'a str)> {
+    let check_prefix = format!("check={id} ");
+    report.lines().filter_map(|line| {
+        let mut fields = line.strip_prefix(&check_prefix)?.split_whitespace();
+        let part = fields.next()?.strip_prefix("part=")?.parse().ok()?;
+        let template = fields.find_map(|field| field.strip_prefix("template="))?;
+        let template_prefix = format!("template={template} ");
+        let outcome = report.lines().find_map(|line| line.strip_prefix(&template_prefix))?;
+        Some((part, outcome))
+    }).collect()
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::{Frame, Summary};
     use super::*;
@@ -492,9 +505,12 @@ mod tests {
         scope.canonical(&Frame::new(0));
         scope.report(0, &mut text, &mut Summary::default());
         for id in ["rdna.emission.flat.reserved_segment", "rdna.emission.vintrp.op", "rdna.emission.vintrp.attr", "rdna.emission.vintrp.mov_source"] {
-            assert_eq!(text.matches(&format!("check={id} ")).count(), 2, "{id}");
+            let failures: Vec<_> = check_templates(&text, id).into_iter()
+                .filter_map(|(part, outcome)| outcome.contains("actual_pass=false").then_some(part)).collect();
+            assert_eq!(failures, [1, 2], "{id}");
         }
-        assert_eq!(text.matches("outcome=FAILS-FOR-ALL domain=\"FLAT SEG=3").count(), 2);
+        let flat = check_templates(&text, "rdna.emission.flat.reserved_segment");
+        assert!(flat.iter().all(|(_, outcome)| outcome.contains("outcome=FAILS-FOR-ALL domain=\"FLAT SEG=3")));
         assert!(text.contains("stage_or_binding_specialization_unproved"));
     }
 

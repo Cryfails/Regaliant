@@ -710,6 +710,7 @@ pub(super) fn report(batch: &WitnessBatch, text: &mut String) {
 }
 
 fn report_batch(batch: &WitnessBatch, text: &mut String, identity: Option<&Adopted>, at: Option<At>) {
+    let mut cap = crate::seal_audit::replay::LineCap::new("sealed_check");
     for (witness, sequence, input) in batch.events() {
         if input.row.family != "wiftrans" {
             continue;
@@ -721,6 +722,10 @@ fn report_batch(batch: &WitnessBatch, text: &mut String, identity: Option<&Adopt
                 && bindings.iter().any(|entry| entry.row == input.row && entry.binding.branch == witness.branch()),
         };
         if admitted {
+            let command = at.as_ref().map_or(input.occurrence.command, At::cmd);
+            if !cap.admit((input.row.check, input.row.part, input.class, witness.branch(), witness.outcome()), command, input.run) {
+                continue;
+            }
             let _ = write!(
                 text,
                 "sealed_check={} part={} class={} command={} operand_version={} evaluation={} kind={} branch={} outcome={:?}",
@@ -747,7 +752,7 @@ fn report_batch(batch: &WitnessBatch, text: &mut String, identity: Option<&Adopt
             let _ = writeln!(text, "shader_seal_gap command={} check={} class={} branch={} reason=unregistered_operand_or_branch",
                 input.occurrence.command, input.row.check, input.class, witness.branch());
         }
-    }
+    }    cap.report(text, |(check, part, class, branch, outcome)| format!("{check}/{part}/{class}/{branch}/{outcome:?}"));
 }
 
 #[cfg(test)]

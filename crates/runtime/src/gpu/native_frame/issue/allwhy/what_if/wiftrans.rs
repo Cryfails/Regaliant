@@ -386,12 +386,16 @@ pub(crate) fn finite(known: Option<u32>, encodings: u8, passes: impl Fn(u32) -> 
 }
 
 pub(super) fn report_sealed(batch: &rdna::seal::WitnessBatch, text: &mut String) {
+    let mut cap = crate::seal_audit::replay::LineCap::new("shader_seal");
     for (event, sequence, input) in batch.events().filter(|(_, _, input)| input.row.family == "wiftrans") {
+        if !cap.admit((input.row.check, event.branch(), event.outcome(), input.class), input.occurrence.command, input.run) {
+            continue;
+        }
         let _ = writeln!(text,
             "shader_seal check={} branch={} outcome={:?} class={} kind={} command={} version={} generation={:#x} offer={:#x} sequence={} scenario={}",
             input.row.check, event.branch(), event.outcome(), input.class, input.provenance.kind().code(),
             input.occurrence.command, input.occurrence.version, input.occurrence.generation, input.device_offer, sequence, input.scenario);
-    }
+    }    cap.report(text, |(check, branch, outcome, class)| format!("{check}/{branch}/{outcome:?}/{class}"));
 }
 
 pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &mut String) {

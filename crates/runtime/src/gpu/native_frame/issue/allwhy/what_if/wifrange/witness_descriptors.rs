@@ -503,6 +503,11 @@ pub(super) fn coverage() -> BTreeMap<&'static str, DescriptorWitness> {
         table_checks(&capture);
         stage_checks(&capture);
     });
+    {
+        // Vulkan initialization is shared with the registration fixture.
+        let _stream = bindless::one_stream();
+        crate::gpu::vk::init().expect("Vulkan device for the fenced table probe");
+    }
     let (bounds, null) = super::super::table_probe::witness_table_entry(&capture);
     use super::super::{RangeRule as R, selection::Domain};
     for (slots, expected) in [(&[0][..], 0), (&[1, u32::MAX][..], 1), (&[0, 1][..], 2)] {

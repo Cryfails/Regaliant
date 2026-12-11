@@ -1316,7 +1316,10 @@ pub(super) fn collect_texel_witnesses(batch: &mut rdna::seal::WitnessBatch) {
         }
     }
 
-    crate::gpu::vk::init().expect("Vulkan device for the registration witnesses");
+    {
+        let _stream = one_stream();
+        crate::gpu::vk::init().expect("Vulkan device for the registration witnesses");
+    }
     let c = ctx();
     let alignment = c.limits.min_texel_buffer_offset_alignment.max(16);
     let bytes = alignment * 3;

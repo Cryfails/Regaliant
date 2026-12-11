@@ -5,7 +5,6 @@ use super::*;
 use crate::gpu::desc::{Tsharp, Vsharp};
 use crate::gpu::native_frame::compute::{ComputeId, ComputeStore, CsBinding, CsProgram, NoComputeStore, refusal as cs_refusal};
 use crate::gpu::native_frame::images::Must;
-use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Capture as RangeCapture;
 use crate::gpu::native_frame::issue::seam::fakes::{HoleList, OneRun};
 use crate::gpu::native_frame::issue::seam::{self, HoleSink, Io, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::regs::Space;
@@ -902,7 +901,7 @@ impl<C: allwhy::Census, P: PicturePolicy> Rig<C, P> {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_ids_with(&mut self, regs: &Regs, opcode: u32, payload: &[u32], instances: u32, predicated: bool,
-        instance_ids: Option<u64>, capture: Option<&RangeCapture<'_>>,
+        instance_ids: Option<u64>, scope: Option<&mut allwhy::what_if::Scope>,
     ) -> Verdict {
         let at = At { queue: 0, submit: 1, packet: 0x2000, seq: self.seq };
         let c = CommandCtx {
@@ -941,8 +940,8 @@ impl<C: allwhy::Census, P: PicturePolicy> Rig<C, P> {
             Ctx::replay(io, &mut self.imgs, &self.store, &mut self.unrun)
         };
         cx.ring = self.ring;
-        if let Some(capture) = capture {
-            self.lane.draw_what_if(&at, &c, &mut cx, &mut allwhy::Evidence::default(), capture)
+        if let Some(scope) = scope {
+            self.lane.draw_what_if(&at, &c, &mut cx, &mut allwhy::Evidence::default(), scope)
         } else {
             self.lane.draw(&at, &c, &mut cx)
         }
@@ -2510,11 +2509,10 @@ fn wifrange_draw_empty_binding_bypasses_storage_window() {
             let mut strict = setup();
             assert_eq!(strict.auto(&regs), expected);
             let mut replay = setup();
-            let at = At { queue: 0, submit: 1, packet: 0x2000, seq: replay.seq };
             let mut totals = <CollectWithWhatIf as ReplayDiagnostics>::Totals::default();
             let mut frame = CollectWithWhatIf::start(&totals, 0);
-            let capture = RangeCapture::new(at, CollectWithWhatIf::what_if(&mut frame), 0);
-            let verdict = replay.draw_ids_with(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 1, false, None, Some(&capture));
+            let verdict = replay.draw_ids_with(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 1, false, None,
+                Some(CollectWithWhatIf::what_if(&mut frame)));
             assert_eq!(verdict, expected, "global={global}, len={len}, device={nulls:?}");
             assert_eq!(*replay.log.borrow(), *strict.log.borrow());
             assert_eq!(*replay.uploads.borrow(), *strict.uploads.borrow());

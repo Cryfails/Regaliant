@@ -2,7 +2,7 @@
 //! The fixture injects the byte offset where the translated scalar T# load
 //! writes it. It stops at the image array index, before descriptor access.
 
-use super::{Decision, DecisionWatch, Partitions, Watch, windows};
+use super::{DWORD_MAX, Decision, DecisionWatch, Partitions, TABLE_ROW_BYTES, Watch, windows};
 use crate::gpu::native_frame::bindless::TableLayout;
 use crate::gpu::native_frame::compute::decisive_table_visit;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::RangeRule as R;
@@ -227,13 +227,13 @@ pub(super) fn exercise(watch: &DecisionWatch<'_, '_>, partitions: &mut Partition
     let layout = TableLayout::of(&plan, &[], table);
     let fixed = u64::from(tr::IMAGE_TABLE_LEN);
     let max = u64::from(tr::IMAGE_TABLE_MAX);
-    let max_index = u64::from(u32::MAX >> 5);
+    let max_index = DWORD_MAX / TABLE_ROW_BYTES;
 
-    // Count's storage split is the fixed prefix versus the overflow
-    // tail. For each count, the emitted index comparison reads the
-    // unsigned quotient and the load route also tests the prefix limit.
-    // All low-bit residues, both storage intervals, the out-of-range
-    // interval, and the zero/nonzero classes of the full slot are tested.
+    // Quotient classes have cuts at the fixed prefix and the dynamic
+    // count. The order of those cuts is constant for count < fixed,
+    // count == fixed, and count > fixed. Count zero is distinct. Every
+    // offset decomposes into this quotient and one of 32 residues. The
+    // slot guard compares the full loaded u32 only with zero.
     let cases = || {
         windows(max, &[1, fixed, fixed + 1])
             .into_iter()
@@ -241,9 +241,10 @@ pub(super) fn exercise(watch: &DecisionWatch<'_, '_>, partitions: &mut Partition
                 windows(max_index, &[1, fixed, count, count + 1])
                     .into_iter()
                     .flat_map(move |index| {
-                        (0..32).flat_map(move |residue| {
-                            [0, 1 + index, u64::from(u32::MAX)]
-                                .map(|bound| (count, index, residue, bound))
+                        (0..TABLE_ROW_BYTES).flat_map(move |residue| {
+                            // Distinct nonzero words also prove that the
+                            // selected row supplies the actual slot.
+                            [0, 1 + index, DWORD_MAX].map(|bound| (count, index, residue, bound))
                         })
                     })
             })
@@ -254,6 +255,7 @@ pub(super) fn exercise(watch: &DecisionWatch<'_, '_>, partitions: &mut Partition
         partitions.prove(
             watch,
             decision,
+            "Every byte-offset residue; quotient intervals cut at the physical prefix and loaded count, including both orders and equality of the cuts; zero and nonzero loaded slot.",
             cases(),
             |(count, index, residue, bound)| {
                 if !table_data.is_some_and(|(previous, _)| previous == count) {
@@ -265,7 +267,7 @@ pub(super) fn exercise(watch: &DecisionWatch<'_, '_>, partitions: &mut Partition
                     table_data = Some((count, layout.entries(extent)));
                 }
                 let (_, rows) = table_data.unwrap();
-                let byte = (index * 32 + residue) as u32;
+                let byte = (index * TABLE_ROW_BYTES + residue) as u32;
                 data[rows.at(0)] = 37;
                 if index < count {
                     data[rows.at(index as usize)] = bound as u32;

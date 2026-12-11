@@ -2841,6 +2841,22 @@ pub(super) fn read_table_with_offer<const OBSERVE: bool, P>(
     watch.predicate("compute.rs::read_table", || check_table_rows(guest, source, strict, spec, device_offer))
 }
 
+/// Both table readers use this result to admit or reject a complete CPU row.
+/// An unobserved offer cannot decide either way.
+#[inline(always)]
+fn table_row_format_usable(
+    result: Result<super::images::vkformat::NativeFormat, &'static str>,
+    format: u16,
+    watch: impl Watch,
+) -> bool {
+    let usable = result.is_ok();
+    #[cfg(test)]
+    decisive_table_visit(watch, R::TableRowFormat, 0, "table_format_resolves_under_device_offer", usable, Some(u64::from(format)));
+    #[cfg(not(test))]
+    let _ = (format, watch);
+    usable
+}
+
 fn check_table_rows<const OBSERVE: bool, P>(
     guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, source: TableSource<P>, strict: bool, spec: Option<ResSpec>,
     device_offer: impl FnOnce() -> Option<super::bindless::TableFacts>,
@@ -2982,25 +2998,23 @@ fn check_table_rows<const OBSERVE: bool, P>(
             decisive_table_visit(watch, R::TableRowDim, 0, "table_row_dimension_matches_first_usable_row", matches, Some(u64::from(t.ty)));
             matches
         };
-        let usable = complete && t.base != 0 && (if OBSERVE {
-            match observed_format.unwrap_or_else(|| super::images::vkformat::observe_resolve(t.format)) {
-                Ok(Some(_)) => {
-                    decisive_table_visit(watch, R::TableRowFormat, 0, "table_format_resolves_under_device_offer", true, Some(u64::from(t.format)));
-                    true
-                }
-                Ok(None) if watch.enabled() => {
+        let usable = if complete && t.base != 0 {
+            let resolved = if OBSERVE {
+                observed_format.unwrap_or_else(|| super::images::vkformat::observe_resolve(t.format)).transpose()
+            } else {
+                Some(super::images::vkformat::resolve(t.format))
+            };
+            match resolved {
+                Some(result) => table_row_format_usable(result, t.format, watch) && compatible_dim(),
+                None if watch.enabled() => {
                     first_error.get_or_insert_with(|| Why::at("unknown:image_table_format:device_offer", a));
                     false
                 }
-                Ok(None) => return Err(Why::at("unknown:image_table_format:device_offer", a)),
-                Err(_) => {
-                    decisive_table_visit(watch, R::TableRowFormat, 0, "table_format_resolves_under_device_offer", false, Some(u64::from(t.format)));
-                    false
-                }
+                None => return Err(Why::at("unknown:image_table_format:device_offer", a)),
             }
         } else {
-            super::images::vkformat::resolve(t.format).is_ok()
-        }) && compatible_dim();
+            false
+        };
         if watch.enabled() {
             let incomplete = !complete || matches!(observed_format, Some(Ok(None)));
             if incomplete {

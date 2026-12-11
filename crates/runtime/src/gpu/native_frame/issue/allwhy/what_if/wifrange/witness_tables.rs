@@ -51,33 +51,63 @@ impl Decision {
 #[derive(Default)]
 struct Partitions(BTreeMap<Decision, (usize, u8)>);
 
-// Drives every class and compares its expected outcome to a new, exact
-// decision visit. Only a completed proof can enter the audit. A prerequisite
-// that blocks the predicate expects no visit rather than a refusal.
 impl Partitions {
+    // The caller supplies the required classes, derived from the input axes
+    // and comparison cuts. Exercise must reach this exact branch for each
+    // class, except when a production prerequisite prevents the decision.
     fn prove<T: Copy + std::fmt::Debug>(
         &mut self,
         watch: &DecisionWatch<'_, '_>,
         decision: Decision,
-        classes: impl IntoIterator<Item = T>,
+        covering_argument: &str,
+        required: impl IntoIterator<Item = T>,
         mut exercise: impl FnMut(T) -> Option<bool>,
     ) {
         let mut count = 0;
         let mut outcomes = 0;
-        for class in classes {
+        let mut uncovered = 0;
+        let mut examples = Vec::new();
+        for class in required {
             let (expected, seen) = watch.sample(decision, || exercise(class));
             let edges = expected.map_or(0, |pass| 1 << u8::from(pass));
-            assert_eq!(seen, edges, "{decision:?}, class {class:?}");
+            if seen != edges {
+                uncovered += 1;
+                if examples.len() < 8 {
+                    examples.push(format!("{class:?}: expected {edges:02b}, saw {seen:02b}"));
+                }
+            }
             count += 1;
-            outcomes |= edges;
+            outcomes |= seen;
         }
-        assert!(count > 0);
+        assert!(
+            count > 0 && uncovered == 0 && outcomes == 0b11,
+            "{decision:?}: {uncovered} uncovered of {count}, edges {outcomes:02b}\n\
+             Covering argument: {covering_argument}\n{}",
+            examples.join("\n"),
+        );
         assert!(self.0.insert(decision, (count, outcomes)).is_none());
     }
 }
 
-// The cut points are starts of integer intervals and the intervals exhaust
-// [0, max]. Test both endpoints of each, including singleton equality classes.
+struct DecisionAudit;
+
+impl DecisionAudit {
+    fn begin() -> Self {
+        assert!(!compute::TABLE_DECISION_AUDIT.replace(true));
+        Self
+    }
+}
+
+impl Drop for DecisionAudit {
+    fn drop(&mut self) {
+        compute::TABLE_DECISION_AUDIT.set(false);
+    }
+}
+
+// Each cut is the first value of a new comparison class. The disjoint
+// intervals [start, next - 1] and the last interval [start, max] exhaust
+// the unsigned domain. Exercise both ends so adjacent classes cannot share
+// an off-by-one error. Cuts outside the field cannot introduce a class.
 fn windows(max: u64, cuts: &[u64]) -> Vec<u64> {
     let mut starts = vec![0];
     starts.extend(cuts.iter().copied().filter(|&cut| cut <= max));
@@ -92,6 +122,20 @@ fn windows(max: u64, cuts: &[u64]) -> Vec<u64> {
         }
     }
     points
+}
+
+const DWORD_MAX: u64 = u32::MAX as u64;
+const TS_FORMAT_BITS: u32 = 9;
+const TS_TYPE_BITS: u32 = 4;
+const TS_DEPTH_BITS: u32 = 13;
+const TABLE_ROW_BYTES: u64 = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableSpan {
+    Descriptor,
+    IndependentView,
+    Shader,
+    ShaderInView,
 }
 
 const POINTER_FORM: Decision = Decision::new(
@@ -318,12 +362,14 @@ fn guest_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) 
         lax: None,
         watch: (),
     };
-    // The canonical-address decision reads only the upper 17 bits.
-    // The other bits are arbitrary payload, including both endpoint patterns.
-    let address_classes =
-        (0..1u32 << 17).flat_map(|top| [0, (1u64 << 47) - 1].map(|payload| (top, payload)));
-    partitions.prove(watch, POINTER_FORM, address_classes, |(top, payload)| {
-        let encoded = (u64::from(top) << 47) | payload;
+    // Guest canonicality reads bits 63:47, and returns bits 47:0.
+    const PAYLOAD_BITS: u32 = 47;
+    let address_classes = (0..1u32 << (u64::BITS - PAYLOAD_BITS))
+        .flat_map(|top| [0, (1u64 << PAYLOAD_BITS) - 1].map(|payload| (top, payload)));
+    partitions.prove(watch, POINTER_FORM,
+        "Enumerate every high 17-bit pattern. The remaining bits are copied payload, so their two endpoints stand for all payloads.",
+        address_classes, |(top, payload)| {
+        let encoded = (u64::from(top) << PAYLOAD_BITS) | payload;
         let result = guest.ptr_addr(&Ptr::User(0), &[encoded as u32, (encoded >> 32) as u32], 0);
         match top {
             0 | 1 => assert_eq!(result.unwrap(), encoded),
@@ -333,18 +379,25 @@ fn guest_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) 
         Some(matches!(top, 0 | 1 | 0x1ffff))
     });
 
-    // Alignment reads the two low bits. For each offset class, a span
-    // below off+8 lacks a word and one at or above it contains both.
-    let offsets = [0, 1, 2, 3, 64, u32::MAX - 3, u32::MAX];
+    // §7.2.1 requires dword alignment; this slot holds two dwords.
+    // Normalize the length comparison by subtracting the offset. For
+    // every u32 offset, 0 <= off+8 <= GUEST_END-WORDS, so the length
+    // comparison classes exist for every alignment class.
     let slot_classes = || {
-        offsets.into_iter().flat_map(|off| {
-            windows(ranges::GUEST_END - WORDS, &[u64::from(off) + 8])
-                .into_iter()
-                .map(move |len| (off, len))
+        (0..4).flat_map(|low| {
+            [0, 64, u32::MAX & !3].into_iter().flat_map(move |aligned| {
+                let off = aligned | low;
+                let fits = u64::from(off) + 8;
+                windows(ranges::GUEST_END - WORDS, &[fits, fits + 1])
+                    .into_iter()
+                    .map(move |len| (off, len))
+            })
         })
     };
     for decision in [SLOT_ALIGNMENT, SLOT_FITS] {
-        partitions.prove(watch, decision, slot_classes(), |(off, len)| {
+        partitions.prove(watch, decision,
+            "Each low-two-bit offset residue, crossed with length below, at, and above offset + two dwords. The upper offset bits translate the length cut but do not affect either decision.",
+            slot_classes(), |(off, len)| {
             let span = GuestRange { base: WORDS, len };
             let observed = guest
                 .pointer_in_binding(span, off)
@@ -365,7 +418,9 @@ fn guest_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) 
     }
 
     // Table 37: all combinations of swizzle enable, cache swizzle and ADD_TID.
-    partitions.prove(watch, SCALAR_LAYOUT, 0..8u32, |control| {
+    partitions.prove(watch, SCALAR_LAYOUT,
+        "Table 37 has three one-bit layout controls; enumerate their eight combinations. The address, stride and record count do not enter this decision.",
+        0..1u32 << 3, |control| {
         let raw = [
             WORDS as u32,
             (control & 3) << 30,
@@ -411,10 +466,19 @@ fn table(words: Vec<Prov>) -> Resource {
 }
 
 fn vsharp(base: u64, len: u32) -> Vec<Prov> {
-    [base as u32, (base >> 32) as u32, len, 3 << 28]
-        .into_iter()
-        .map(Prov::Const)
-        .collect()
+    strided_vsharp(base, 0, len)
+}
+
+fn strided_vsharp(base: u64, stride: u32, records: u32) -> Vec<Prov> {
+    [
+        base as u32,
+        (base >> 32) as u32 | stride << 16,
+        records,
+        3 << 28,
+    ]
+    .into_iter()
+    .map(Prov::Const)
+    .collect()
 }
 
 fn test_offer(cap: u32) -> TableFacts {
@@ -502,16 +566,22 @@ fn compute_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions
         }
     }
 
-    // A table requests images, with zero samplers. The two flags are
-    // exhaustive and the only numeric discriminator is images <= offered.
-    let offer_cases = [1, u64::from(rdna::translate::IMAGE_TABLE_MAX)]
-        .into_iter()
-        .flat_map(|images| {
-            windows(u64::from(u32::MAX), &[images, images + 1])
-                .into_iter()
-                .flat_map(move |limit| (0..4).map(move |bits| (images, limit, bits)))
-        });
-    partitions.prove(watch, TABLE_OFFER, offer_cases, |(images, limit, bits)| {
+    // A valid source can request every count up to the selector capacity.
+    // The table requests zero samplers, so every unsigned sampler limit
+    // satisfies that comparison. Absence of a device report is unobserved.
+    let offer_cases = (1..=u64::from(rdna::translate::IMAGE_TABLE_MAX)).flat_map(|images| {
+        windows(DWORD_MAX, &[images, images + 1])
+            .into_iter()
+            .flat_map(move |limit| (0..4).map(move |bits| (images, Some((limit, bits)))))
+            .chain(std::iter::once((images, None)))
+    });
+    partitions.prove(watch, TABLE_OFFER,
+        "All reachable counts, absent offer or both feature bits, and the u32 limit intervals cut at images and images + 1. Zero samplers fit every unsigned sampler limit.",
+        offer_cases, |(images, facts)| {
+        let Some((limit, bits)) = facts else {
+            assert!(crate::gpu::native_frame::bindless::record_table_gate(images, 0, None, watch).is_none());
+            return None;
+        };
         let offer = TableFacts {
             nonuniform_sampled: bits & 1 != 0,
             update_after_bind_sampled: bits & 2 != 0,
@@ -586,24 +656,39 @@ fn compute_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions
             source.include_backing_with(&mut TableBackings::new(&plan), &plan, 0, watch);
         }
     }
-    // A present shader reach is an unsigned bound. The independent V#
-    // only contributes its remaining size after the 5-bit byte residue.
-    let reach_cases = [32, 64, u32::MAX].into_iter().flat_map(|len| {
-        (0..32u8).flat_map(move |residue| {
-            let remaining = u64::from(len) - u64::from(residue);
-            windows(u64::from(u32::MAX), &[remaining, remaining + 1])
-                .into_iter()
-                .map(move |reach| (len, residue, reach))
-        })
+    // Remaining is the independent declared span minus the residue, after
+    // the 32-byte minimum guard. It can exceed u32::MAX for a strided V#.
+    // In that case the comparison is true for the entire reach domain.
+    let reach_cases = (0..TABLE_ROW_BYTES as u8).flat_map(|residue| {
+        windows(DWORD_MAX, &[TABLE_ROW_BYTES, DWORD_MAX])
+            .into_iter()
+            .map(|len| (0, len as u32))
+            .chain([(2, u32::MAX)])
+            .flat_map(move |(stride, records)| {
+                let len = u64::from(stride.max(1)) * u64::from(records);
+                let remaining = len.saturating_sub(u64::from(residue));
+                std::iter::once(None)
+                    .chain(
+                        windows(DWORD_MAX, &[remaining, remaining + 1])
+                            .into_iter()
+                            .map(|reach| Some(reach as u32)),
+                    )
+                    .map(move |reach| (stride, records, len, residue, reach))
+            })
     });
-    partitions.prove(watch, TABLE_REACH, reach_cases, |(len, residue, reach)| {
+    partitions.prove(watch, TABLE_REACH,
+        "Each five-bit residue. No visit without both an eligible declared span and a shader reach. Remaining bytes translate the u32 reach cut; beyond u32::MAX the entire reach field fits.",
+        reach_cases, |(stride, records, len, residue, reach)| {
         let mut plan = Plan {
             resources: vec![
                 Resource {
-                    proven_extent: Some(reach as u32),
+                    proven_extent: reach,
                     ..table(vec![Prov::Const(WORDS as u32), Prov::Const(0)])
                 },
-                resource(ResKind::Buffer, vsharp(WORDS, len)),
+                Resource {
+                    scalar: true,
+                    ..resource(ResKind::Buffer, strided_vsharp(WORDS, stride, records))
+                },
             ],
             ..Default::default()
         };
@@ -612,7 +697,8 @@ fn compute_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions
         plan.table_backings.push((0, 1, 0));
         let bindings = RecordedBindings::new(&plan);
         let _ = compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ());
-        Some(reach <= u64::from(len) - u64::from(residue))
+        reach.filter(|_| len >= TABLE_ROW_BYTES)
+            .map(|reach| u64::from(reach) <= len - u64::from(residue))
     });
 
     let mut plan = Plan {
@@ -657,12 +743,10 @@ fn compute_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions
     // Guest canonical decoding precedes this decision. The resolved base
     // is below GUEST_END and the bias is a u32. Thus addition has no u64
     // wrap and the legal bias interval ends at GUEST_END - base - 1.
-    let pointer_cases = [
-        WORDS,
-        ranges::GUEST_END - u64::from(u32::MAX) - 4,
-        ranges::GUEST_END - 64,
-        ranges::GUEST_END - 4,
-    ]
+    let pointer_cases = windows(
+        ranges::GUEST_END - 1,
+        &[ranges::GUEST_END - DWORD_MAX, ranges::GUEST_END - 1],
+    )
     .into_iter()
     .flat_map(|base| {
         let cut = ranges::GUEST_END - base;
@@ -670,7 +754,9 @@ fn compute_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions
             .into_iter()
             .map(move |bias| (base, bias))
     });
-    partitions.prove(watch, BIASED_POINTER, pointer_cases, |(base, bias)| {
+    partitions.prove(watch, BIASED_POINTER,
+        "A 48-bit resolved base and u32 bias cannot overflow u64. The cut GUEST_END - base is outside the bias field or splits it into below, equal and above.",
+        pointer_cases, |(base, bias)| {
         let ptr = Ptr::Pc(0);
         let words = vec![
             Prov::PtrLo(ptr.clone(), bias as u32),
@@ -692,30 +778,84 @@ fn compute_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions
     // A V# declaration is checked before applying the residue. The span
     // is checked after applying it. Floor division by 32 means there is
     // exactly one capacity boundary at the start of the next whole row.
-    let over = 32 * (u64::from(rdna::translate::IMAGE_TABLE_MAX) + 1);
+    let over = TABLE_ROW_BYTES * (u64::from(rdna::translate::IMAGE_TABLE_MAX) + 1);
     let length_cases = || {
-        (0..32u8).flat_map(|residue| {
+        (0..TABLE_ROW_BYTES as u8).flat_map(|residue| {
             let shift = u64::from(residue);
-            windows(u64::from(u32::MAX), &[32, shift + 32, shift + over])
+            // Direct V#, pointer plus independent V#, pointer plus shader
+            // reach, and pointer with both. A supplied shader reach is
+            // already post-residue; the declared span is pre-residue.
+            [
+                TableSpan::Descriptor,
+                TableSpan::IndependentView,
+                TableSpan::Shader,
+                TableSpan::ShaderInView,
+            ]
+            .into_iter()
+            .flat_map(move |source| {
+                let from_declaration =
+                    matches!(source, TableSpan::Descriptor | TableSpan::IndependentView);
+                let deducted = if from_declaration { shift } else { 0 };
+                windows(
+                    DWORD_MAX,
+                    &[TABLE_ROW_BYTES, deducted + TABLE_ROW_BYTES, deducted + over],
+                )
                 .into_iter()
-                .map(move |len| (residue, len))
+                .map(|len| (0, len as u32))
+                .chain(from_declaration.then_some((0x3fff, u32::MAX)))
+                .map(move |(stride, records)| (source, residue, stride, records))
+            })
         })
     };
     for decision in [DECLARED_ROW, REMAINING_ROW, TABLE_CAPACITY] {
-        partitions.prove(watch, decision, length_cases(), |(residue, len)| {
+        partitions.prove(watch, decision,
+            "Every source of bytes and every five-bit residue. Cuts are one declared row, one remaining row and the first byte of the first excess row; spans above u32::MAX are all above capacity.",
+            length_cases(), |(source, residue, stride, records)| {
+            let declaration = strided_vsharp(WORDS, stride, records);
+            let len = u64::from(stride.max(1)) * u64::from(records);
+            let residue = u64::from(residue);
+            let mut table = if source == TableSpan::Descriptor {
+                table(declaration.clone())
+            } else {
+                table(vec![Prov::Const(WORDS as u32), Prov::Const(0)])
+            };
+            // An independently resolved target must contain the pointer.
+            // Length zero cannot supply one. Bound the mixed case with an
+            // independent span long enough for the reach and residue.
+            let backing = match source {
+                TableSpan::IndependentView if len != 0 => Some(declaration),
+                TableSpan::ShaderInView => Some(strided_vsharp(WORDS, 2, u32::MAX)),
+                _ => None,
+            };
+            let (declared, left) = match source {
+                TableSpan::Descriptor => (Some(len), len.saturating_sub(residue)),
+                TableSpan::IndependentView => ((len != 0).then_some(len), len.saturating_sub(residue)),
+                TableSpan::Shader => {
+                    table.proven_extent = Some(records);
+                    (None, len)
+                }
+                TableSpan::ShaderInView => {
+                    table.proven_extent = Some(records);
+                    (Some(2 * DWORD_MAX), len)
+                }
+            };
+            let reaches_count = (source != TableSpan::IndependentView || len != 0)
+                && declared.is_none_or(|len| len >= TABLE_ROW_BYTES);
             let mut plan = Plan {
-                resources: vec![table(vsharp(WORDS, len as u32))],
+                resources: vec![table],
                 ..Default::default()
             };
-            plan.table_grids.insert(4, residue);
+            if let Some(dwords) = backing {
+                plan.resources.push(Resource { scalar: true, ..resource(ResKind::Buffer, dwords) });
+            }
+            plan.table_grids.insert(4, residue as u8);
             let bindings = RecordedBindings::new(&plan);
             let actual = compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ());
-            let left = len.saturating_sub(u64::from(residue));
-            assert_eq!(actual.is_ok(), (32..over).contains(&left));
+            assert_eq!(actual.is_ok(), reaches_count && (TABLE_ROW_BYTES..over).contains(&left));
             match decision {
-                DECLARED_ROW => Some(len >= 32),
-                REMAINING_ROW => (len >= 32).then_some(left >= 32),
-                TABLE_CAPACITY => (left >= 32).then_some(left < over),
+                DECLARED_ROW => declared.map(|bytes| bytes >= TABLE_ROW_BYTES),
+                REMAINING_ROW => reaches_count.then_some(left >= TABLE_ROW_BYTES),
+                TABLE_CAPACITY => (reaches_count && left >= TABLE_ROW_BYTES).then_some(left < over),
                 _ => unreachable!(),
             }
         });
@@ -723,18 +863,14 @@ fn compute_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions
 
     // Once there is room for one more dereference, only the unsigned
     // dword conversion affects the offset decision.
-    let depth_cases = [
-        0,
-        rdna::kernels::RESOLVE_MAX_OPS - 1,
-        rdna::kernels::RESOLVE_MAX_OPS,
-    ]
-    .into_iter()
-    .flat_map(|depth| {
+    let depth_cases = (0..=rdna::kernels::RESOLVE_MAX_OPS + 1).flat_map(|depth| {
         windows(u64::MAX, &[u64::from(u32::MAX), 1 << 32])
             .into_iter()
             .map(move |off| (depth, off))
     });
-    partitions.prove(watch, CHAIN_OFFSET, depth_cases, |(depth, off)| {
+    partitions.prove(watch, CHAIN_OFFSET,
+        "A full resolver chain blocks the offset decision. On every shorter chain, offset fits exactly when its upper u32 is zero.",
+        depth_cases, |(depth, off)| {
         use crate::gpu::native_frame::resolve::{Chain, Op};
         let chain = Chain {
             base: WORDS,
@@ -756,7 +892,9 @@ fn compute_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions
             .into_iter()
             .map(move |bias| (residue, bias))
     });
-    partitions.prove(watch, BACKING_BIAS, bias_cases, |(residue, bias)| {
+    partitions.prove(watch, BACKING_BIAS,
+        "For each of the 32 residues, the checked u32 add cuts the entire bias field after u32::MAX - residue.",
+        bias_cases, |(residue, bias)| {
         let mut plan = Plan {
             resources: vec![
                 Resource {
@@ -779,6 +917,48 @@ fn compute_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions
     swizzled_extent(watch, partitions);
 }
 
+fn check_cpu_table<const OBSERVE: bool>(
+    watch: impl Watch,
+    candidate: [u32; 8],
+    first: Option<[u32; 8]>,
+    spec: ResSpec,
+) -> bool {
+    let stale = RangeSet::default();
+    let mut memory = Memory::new();
+    let n = if let Some(first) = first {
+        memory.put(WORDS, &first);
+        2
+    } else {
+        1
+    };
+    memory.put(WORDS + TABLE_ROW_BYTES * (n - 1), &candidate);
+    let guest = GuestReader::<OBSERVE, _> {
+        arena: &memory,
+        stale: &stale,
+        unrun: None,
+        blanket: false,
+        log: None,
+        sub: None,
+        lax: None,
+        watch,
+    };
+    let mut plan = Plan {
+        resources: vec![table(vsharp(WORDS, (TABLE_ROW_BYTES * n) as u32))],
+        ..Default::default()
+    };
+    plan.table_grids.insert(4, 0);
+    let bindings = RecordedBindings::new(&plan);
+    let source = compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ()).unwrap();
+    let result = compute::read_table_with_offer(&guest, source, false, Some(spec), || {
+        Some(test_offer(n as u32))
+    });
+    let Ok(TableRead::Cpu(rows, gaps)) = result else {
+        panic!("complete CPU table row")
+    };
+    assert!(gaps.is_empty());
+    rows.last().unwrap().is_some()
+}
+
 fn row_domains(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
     let stale = RangeSet::default();
     let d2 = ResSpec::Image {
@@ -788,63 +968,58 @@ fn row_domains(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
     };
     let row = |format: u32, ty: u32, depth: u32| [1, format << 20, 0, ty << 28, depth - 1, 0, 0, 0];
     let check = |candidate: [u32; 8], first: Option<[u32; 8]>, spec: ResSpec| {
-        let mut memory = Memory::new();
-        let n = if let Some(first) = first {
-            memory.put(WORDS, &first);
-            2
-        } else {
-            1
-        };
-        memory.put(WORDS + 32 * (n - 1), &candidate);
-        let guest = GuestReader::<true, _> {
-            arena: &memory,
-            stale: &stale,
-            unrun: None,
-            blanket: false,
-            log: None,
-            sub: None,
-            lax: None,
-            watch,
-        };
-        let mut plan = Plan {
-            resources: vec![table(vsharp(WORDS, 32 * n as u32))],
-            ..Default::default()
-        };
-        plan.table_grids.insert(4, 0);
-        let bindings = RecordedBindings::new(&plan);
-        let source = compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ()).unwrap();
+        let n = if first.is_some() { 2 } else { 1 };
         watch.probe_row.set(Some(n - 1));
-        let result = compute::read_table_with_offer(&guest, source, false, Some(spec), || {
-            Some(test_offer(n as u32))
-        });
+        let result = check_cpu_table::<true>(watch, candidate, first, spec);
         watch.probe_row.set(None);
-        let Ok(TableRead::Cpu(rows, gaps)) = result else {
-            panic!("complete CPU table row")
-        };
-        assert!(gaps.is_empty());
-        rows.last().unwrap().is_some()
+        result
     };
 
     // ISA Table 45 gives all nine FORMAT bits. The descriptor does not
     // encode an offer. For each encoding the row must follow the native
     // format resolver under the very same immutable device facts.
-    let format_cases = [false, true]
-        .into_iter()
-        .flat_map(|extensions| (0..512u32).map(move |format| (extensions, format)));
-    partitions.prove(watch, ROW_FORMAT, format_cases, |(extensions, format)| {
+    let mut shadow = [0; 8];
+    let format_cases = [false, true].into_iter().flat_map(|extensions| {
+        [false, true].into_iter().flat_map(move |strict| {
+            (0..1u32 << TS_FORMAT_BITS).map(move |format| (extensions, strict, format))
+        })
+    });
+    partitions.prove(watch, ROW_FORMAT,
+        "Enumerate all Table 45 FORMAT encodings. A complete non-null row sees only resolved, refused or unobserved, irrespective of why a device candidate passed or failed.",
+        format_cases, |(extensions, strict, format)| {
         // The no-report unit-test resolver offers every feature. The
         // explicit empty feature map drives the extension refusals.
         if format == 0 {
             vkformat::made_up_device((!extensions).then(|| (true, Default::default())));
+            shadow = vkformat::what_if_format_blocks().expect("test device offers are present");
         }
         let available = vkformat::resolve(format as u16).is_ok();
-        assert_eq!(
-            check(row(format, 9, 1), None, d2),
-            available,
-            "format {format}"
-        );
+        let shadow_pass = shadow[(format / 64) as usize] & (1 << (format % 64)) != 0;
+        assert_eq!(shadow_pass, available, "missing-writer FORMAT class {format}");
+        let candidate = row(format, 9, 1);
+        let accepted = if strict {
+            // OBSERVE=false still has to reach the very same marker.
+            check_cpu_table::<false>(watch, candidate, None, d2)
+        } else {
+            check(candidate, None, d2)
+        };
+        assert_eq!(accepted, available, "format {format}, strict {strict}");
+        assert_eq!(accepted, check_cpu_table::<false>((), candidate, None, d2));
         Some(available)
     });
+    for production in [false, true] {
+        let mut null = row(56, 9, 1);
+        null[0] = 0;
+        let (accepted, marked) = watch.sample(ROW_FORMAT, || {
+            if production {
+                check_cpu_table::<false>(watch, null, None, d2)
+            } else {
+                check(null, None, d2)
+            }
+        });
+        assert!(!accepted);
+        assert_eq!(marked, 0, "a null T# must not decide format");
+    }
 
     // These are every TYPE class and both cube layer-count classes
     // (ISA Table 45). Carry each possible first usable dimension as well
@@ -861,24 +1036,27 @@ fn row_domains(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
         15 => Some(ImageDim::D2MsaaArray),
         _ => None,
     };
-    let first_rows = [
-        None,
-        Some((8, 1)),
-        Some((9, 1)),
-        Some((10, 1)),
-        Some((11, 6)),
-        Some((11, 7)),
-        Some((12, 1)),
-        Some((13, 1)),
-        Some((14, 1)),
-        Some((15, 1)),
-    ];
-    let row_forms = || (0..16u32).flat_map(|ty| [1, 6, 7, 8192].map(|depth| (ty, depth)));
-    let dimension_cases =
-        row_forms().flat_map(|(ty, depth)| first_rows.map(|first| (ty, depth, first)));
+    let row_forms = || {
+        (0..1u32 << TS_TYPE_BITS).flat_map(|ty| {
+            // DEPTH encodes layers - 1. Six layers is the last cube.
+            windows((1 << TS_DEPTH_BITS) - 1, &[6])
+                .into_iter()
+                .map(move |raw_depth| (ty, 1 + raw_depth as u32))
+        })
+    };
+    let mut first_rows = vec![(None, None)];
+    for (ty, depth) in row_forms() {
+        let dim = dimension(ty, depth);
+        if first_rows.iter().all(|&(seen, _)| dim != seen) {
+            first_rows.push((dim, Some((ty, depth))));
+        }
+    }
+    let dimension_cases = row_forms()
+        .flat_map(|(ty, depth)| first_rows.iter().map(move |&(_, first)| (ty, depth, first)));
     partitions.prove(
         watch,
         ROW_DIMENSION,
+        "Every four-bit TYPE and both intervals of 13-bit DEPTH at the cube cut. Cross their decoded dimensions with no first row or every possible first dimension.",
         dimension_cases,
         |(ty, depth, first)| {
             let dim = dimension(ty, depth);
@@ -933,7 +1111,7 @@ fn row_domains(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
         ])
         .collect::<Vec<_>>();
     let mut formats_by_class = Vec::new();
-    for raw_format in 0..512u32 {
+    for raw_format in 0..1u32 << TS_FORMAT_BITS {
         // VkFormat's kind table maps FORMAT to a number class or a named
         // refusal without reading any other T# field. Group equal results.
         let class = compute::image_num_class(raw_format as u16);
@@ -957,7 +1135,9 @@ fn row_domains(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
             })
             .collect::<Vec<_>>()
     });
-    partitions.prove(watch, ROW_SPEC, spec_cases, |(ty, depth, format, want)| {
+    partitions.prove(watch, ROW_SPEC,
+        "TYPE and DEPTH classes exhaust row dimensions. Scan every FORMAT and partition by its decoded number class or refusal. Cross with every stored image spec and the other resource kinds.",
+        spec_cases, |(ty, depth, format, want)| {
         let t = Tsharp::decode(&row(format, ty, depth));
         let expected = match (
             dimension(ty, depth),
@@ -1013,8 +1193,13 @@ fn row_domains(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
         plan.table_grids.insert(4, 0);
         let bindings = RecordedBindings::new(&plan);
         let source = compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ()).unwrap();
-        let result =
-            compute::read_table_with_offer(&guest, source, false, Some(d2), || Some(test_offer(1)));
+        let (result, marked) = watch.sample(ROW_FORMAT, || {
+            compute::read_table_with_offer(&guest, source, false, Some(d2), || Some(test_offer(1)))
+        });
+        assert_eq!(
+            marked, 0,
+            "missing dword {omitted} cannot decide row format"
+        );
         assert!(
             matches!(result, Ok(TableRead::Cpu(rows, gaps)) if rows[0].is_none() && gaps.len() == 1)
         );
@@ -1070,6 +1255,15 @@ struct Swizzle {
     select: u32,
 }
 
+// RDNA 2 ISA §8.1.5 and Tables 33–37. INDEX_STRIDE has four
+// encodings, STRIDE has 14 bits, and element size is fixed at 4 bytes.
+const STRIDE_BITS: u32 = 14;
+const INDEX_STRIDE_BITS: u32 = 2;
+const ELEMENT_BYTES: u64 = 4;
+const SWIZZLE_GROUPS: [u64; 1 << INDEX_STRIDE_BITS] = [8, 16, 32, 64];
+const STRIDE_VALUES: u64 = 1 << STRIDE_BITS;
+const SWIZZLE_COVER: &str = "Every legal 14-bit stride, all four INDEX_STRIDE encodings and every effective index residue at the only element size (4 bytes). For a fixed residue, advancing one group adds exactly INDEX_STRIDE * STRIDE. ADD_TID translates the effective index; it does not change the quotient/residue equation.";
+
 impl Swizzle {
     fn index(self, index: u32) -> u64 {
         u64::from(index)
@@ -1089,10 +1283,10 @@ impl Swizzle {
             return scalar + self.stride * index + bytes;
         }
         let group_start = (index - index % self.group) * self.stride;
-        let final_byte = (bytes.saturating_sub(1) & !3) | 3;
-        let stripe_start = (final_byte & !3) * self.group;
-        let dword_start = (index % self.group) << 2;
-        scalar + group_start + stripe_start + dword_start + (final_byte & 3) + 1
+        let stripe = bytes.saturating_sub(1) / ELEMENT_BYTES;
+        let stripe_start = stripe * ELEMENT_BYTES * self.group;
+        let element_start = (index % self.group) * ELEMENT_BYTES;
+        scalar + group_start + stripe_start + element_start + ELEMENT_BYTES
     }
 
     fn expected(
@@ -1101,7 +1295,7 @@ impl Swizzle {
         reach: Option<(u32, u32, u32)>,
     ) -> Result<Option<u64>, &'static str> {
         use crate::gpu::native_frame::fmtbuf::refusal;
-        if self.swizzled && self.stride % 4 != 0 {
+        if self.swizzled && self.stride % ELEMENT_BYTES != 0 {
             return Err(refusal::SWIZZLED_STRIDE);
         }
         if !self.swizzled && self.select == 3 {
@@ -1149,71 +1343,107 @@ impl Swizzle {
 }
 
 fn swizzled_extent(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
-    // Table 37: each layout and OOB_SELECT, INDEX_STRIDE and wave form.
-    // STRIDE has a zero case and four residue classes. Positive multiples
-    // of four include a single dword, multiple dwords and the field limit.
+    // Select 2 (nonzero count) admits every proved index without clamping.
+    // It exposes the same physical extent calculation as selects 0, 1
+    // and 3 once those modes have chosen their effective operands.
+    let geometry = (0..STRIDE_VALUES)
+        .step_by(ELEMENT_BYTES as usize)
+        .flat_map(|stride| {
+            SWIZZLE_GROUPS
+                .into_iter()
+                .enumerate()
+                .flat_map(move |(code, group)| {
+                    let layout = Swizzle {
+                        swizzled: true,
+                        add_tid: false,
+                        wave64: false,
+                        group,
+                        stride,
+                        select: 2,
+                    };
+                    (0..2 * group).map(move |index| {
+                        let reach = (index as u32, stride.max(ELEMENT_BYTES) as u32, 4);
+                        (layout, code as u32, 1, Some(reach), true)
+                    })
+                })
+        });
+
+    // The mode comparisons read: zero/nonzero count and stride, swizzle
+    // and ADD_TID flags, optional finite reach, index below/at/above the
+    // clamp, vector reach below/at/above the stride or payload limit,
+    // and count below/at/above each of the select-3 bounds. Substitute
+    // the actual operands in the cuts before partitioning the count.
+    // Between cuts the comparisons are constant. The extent is affine
+    // within each index group and offset stripe, so their quotient
+    // changes translate the cuts and the remainder classes cover the
+    // within-group/stripe terms. ADD_TID adds 0, 31 or 63 before this.
     let mut layouts = Vec::new();
-    for wave64 in [false, true] {
+    for (code, group) in SWIZZLE_GROUPS.into_iter().enumerate() {
         for select in 0..4 {
-            for index_stride in 0..4u32 {
-                let group = 8 << index_stride;
-                for stride in [0, 1, 2, 3, 4, 8, 16380, 16381, 16382, 16383] {
+            for wave64 in [false, true] {
+                // For guard coverage, 0 is distinct. Nonzero stride
+                // only affects legality modulo 4 and the translated cuts.
+                let strides = (0..ELEMENT_BYTES).flat_map(|residue| {
+                    [
+                        residue,
+                        ELEMENT_BYTES + residue,
+                        STRIDE_VALUES - ELEMENT_BYTES + residue,
+                    ]
+                });
+                for stride in strides {
                     for (swizzled, add_tid) in [(false, true), (true, false), (true, true)] {
-                        layouts.push((
-                            Swizzle {
-                                swizzled,
-                                add_tid,
-                                wave64,
-                                group,
-                                stride,
-                                select,
-                            },
-                            index_stride,
-                        ));
+                        let layout = Swizzle {
+                            swizzled,
+                            add_tid,
+                            wave64,
+                            group,
+                            stride,
+                            select,
+                        };
+                        layouts.push((layout, code as u32));
                     }
                 }
             }
         }
     }
-
-    // The branch and its returned extent read only:
-    // - the effective index quotient/residue and its clamp at count - 1;
-    // - the vector byte quotient/residue and its select-0 clamp;
-    // - the scalar byte addend and the select-3 comparisons.
-    // The endpoints drive both sides of each group, dword and clamp.
-    // The count windows include both sides of *each* bound for the
-    // selected reach. They also work when a cut falls outside the u32
-    // count domain. Missing reach is a distinct case.
-    let cases = layouts.into_iter().flat_map(|(layout, index_stride)| {
+    let bounds = layouts.into_iter().flat_map(|(layout, index_stride)| {
         let group = layout.group as u32;
         let stride = layout.stride as u32;
         let tid = layout.index(0) as u32;
         let next_group = (tid / group + 1) * group - tid;
         let mut case_list = Vec::new();
         for reach in std::iter::once(None).chain(
-            [0, 1, next_group - 1, next_group, next_group + 1, u32::MAX]
+            [
+                0,
+                1,
+                2,
+                next_group - 1,
+                next_group,
+                next_group + 1,
+                u32::MAX,
+            ]
+            .into_iter()
+            .flat_map(|index| {
+                [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    stride.saturating_sub(1),
+                    stride,
+                    stride + 1,
+                    stride + 14,
+                    stride + 15,
+                    stride + 16,
+                    u32::MAX,
+                ]
                 .into_iter()
-                .flat_map(|index| {
-                    [
-                        0,
-                        1,
-                        2,
-                        3,
-                        4,
-                        5,
-                        stride.saturating_sub(1),
-                        stride,
-                        stride + 1,
-                        stride + 14,
-                        stride + 15,
-                        stride + 16,
-                        u32::MAX,
-                    ]
-                    .into_iter()
-                    .flat_map(move |vector| {
-                        [0, 1, u32::MAX].map(|scalar| Some((index, vector, scalar)))
-                    })
-                }),
+                .flat_map(move |vector| {
+                    [0, 1, u32::MAX].map(|scalar| Some((index, vector, scalar)))
+                })
+            }),
         ) {
             let mut cuts = vec![1, 2, layout.group, layout.group + 1];
             if let Some((index, vector, scalar)) = reach {
@@ -1221,26 +1451,32 @@ fn swizzled_extent(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
                 let b = u64::from(vector);
                 let s = u64::from(scalar);
                 let end = layout.end(i, b, s);
-                cuts.extend([i, i + 1, end, end + 1, b + s, b + s + 1]);
+                cuts.extend([i, i + 1, i + 2, end, end + 1, b + s, b + s + 1]);
             }
-            for count in windows(u64::from(u32::MAX), &cuts) {
-                case_list.push((layout, index_stride, count, reach));
+            for count in windows(DWORD_MAX, &cuts) {
+                case_list.push((layout, index_stride, count, reach, false));
             }
         }
         case_list
     });
 
     let mut res = resource(ResKind::Buffer, vec![]);
+    let mut geometry_visits =
+        vec![[[0u64; 2]; SWIZZLE_GROUPS.len()]; (STRIDE_VALUES / ELEMENT_BYTES) as usize];
     partitions.prove(
         watch,
         BYTE_EXTENT,
-        cases,
-        |(layout, index_stride, count, reach)| {
+        SWIZZLE_COVER,
+        geometry.chain(bounds),
+        |(layout, index_stride, count, reach, geometry)| {
             let raw = [
                 WORDS as u32,
                 (u32::from(layout.swizzled) << 31) | ((layout.stride as u32) << 16),
                 count as u32,
-                (layout.select << 28) | (index_stride << 21) | (u32::from(layout.add_tid) << 23),
+                (layout.select << 28)
+                    | (1 << 24)
+                    | (index_stride << 21)
+                    | (u32::from(layout.add_tid) << 23),
             ];
             let v = Vsharp::decode(&raw);
             res.proven_extent = reach.map(|_| 32);
@@ -1248,9 +1484,33 @@ fn swizzled_extent(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
             let actual = compute::buffer_range_with(&v, &res, true, layout.wave64, watch);
             let expected = layout.expected(count, reach);
             assert_eq!(actual, expected, "{raw:?} {layout:?} reach {reach:?}");
+            if geometry {
+                let proof = reach.expect("geometry case has a finite reach");
+                let index = layout.index(proof.0);
+                geometry_visits[(layout.stride / ELEMENT_BYTES) as usize][index_stride as usize]
+                    [(index / layout.group) as usize] |= 1 << (index % layout.group);
+            }
             Some(expected.is_ok())
         },
     );
+    // Independently require a bit for every residue in every legal
+    // stride/group pair, in the initial group and after one group advance.
+    // A shortened fixture iterator must fail even if both edges still fire.
+    for (stride_slot, stride) in geometry_visits.into_iter().enumerate() {
+        for (index_stride, quotients) in stride.into_iter().enumerate() {
+            let group = SWIZZLE_GROUPS[index_stride];
+            let required = u64::MAX >> (64 - group);
+            for (quotient, covered) in quotients.into_iter().enumerate() {
+                let missing = required & !covered;
+                assert_eq!(
+                    missing,
+                    0,
+                    "stride {}, index stride {group}, quotient {quotient}, element {ELEMENT_BYTES}, missing residue mask {missing:#018x}\nCovering argument: {SWIZZLE_COVER}",
+                    stride_slot as u64 * ELEMENT_BYTES
+                );
+            }
+        }
+    }
 
     // A four-dword record in group 1, lane 2, second stripe, plus
     // eight scalar bytes ends at 128 + 8 + 32 + 4 + 8 = 180.
@@ -1325,23 +1585,52 @@ fn survey_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions)
                 .is_err()
         );
 
-        // At this decision lengths are nonzero and the only scalar
-        // input to each comparison is the corresponding fixed limit.
+        // Normalize base and length by the guest aperture cut. For a
+        // valid nonempty span, the storage route adds one device cap;
+        // the shader's dword compare is reached only through that guard.
         // VUID-VkDescriptorBufferInfo-range-00342 and
         // VUID-VkWriteDescriptorSet-descriptorType-00333 apply to storage.
-        for (decision, storage, limit) in [
-            (SHADER_LENGTH, false, u64::from(u32::MAX)),
-            (STORAGE_LENGTH, true, 1 << 28),
-        ] {
-            let lengths = windows(ranges::GUEST_END, &[1, limit, limit + 1]);
-            partitions.prove(watch, decision, lengths, |len| {
-                let result = compute.place_with(&arena, range(0, len), storage, watch);
-                let fits = len <= limit;
-                if len != 0 {
-                    assert_eq!(result.is_ok(), fits);
-                }
-                (len != 0).then_some(fits)
-            });
+        let cap = 1 << 28; // The fixture's reported maxStorageBufferRange.
+        let lengths = || {
+            [false, true].into_iter().flat_map(|storage| {
+                windows(u64::MAX, &[ranges::GUEST_END])
+                    .into_iter()
+                    .flat_map(move |base| {
+                        let available = ranges::GUEST_END.saturating_sub(base);
+                        windows(
+                            u64::MAX,
+                            &[
+                                1,
+                                available,
+                                available + 1,
+                                cap,
+                                cap + 1,
+                                DWORD_MAX,
+                                DWORD_MAX + 1,
+                            ],
+                        )
+                        .into_iter()
+                        .map(move |len| (storage, base, len))
+                    })
+            })
+        };
+        for decision in [SHADER_LENGTH, STORAGE_LENGTH] {
+            partitions.prove(watch, decision,
+                "Lengths are u64. The guest span and empty length guard both decisions. A storage limit translates the first cut, and a passed storage check exposes the u32 length cut.",
+                lengths(), |(storage, base, len)| {
+                    let result = compute.place_with(&arena, range(base, len), storage, watch);
+                    let nonempty = base < ranges::GUEST_END && len != 0 && len <= ranges::GUEST_END - base;
+                    let storage_fits = !storage || len <= cap;
+                    let shader_fits = len <= DWORD_MAX;
+                    if nonempty && base == 0 {
+                        assert_eq!(result.is_ok(), storage_fits && shader_fits);
+                    }
+                    if decision == STORAGE_LENGTH {
+                        nonempty.then_some(storage_fits)
+                    } else {
+                        (nonempty && storage_fits).then_some(shader_fits)
+                    }
+                });
         }
 
         let mut plan = Plan {
@@ -1415,42 +1704,31 @@ fn survey_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions)
         // or resource kind is a third equivalence class for equality.
         let native = rdna::translate::FORMAT_NATIVE;
         let spec_cases = [false, true].into_iter().flat_map(|formatted| {
-            [
-                ResSpec::Buffer {
-                    format: 0,
-                    dst_sel: 0,
-                },
-                ResSpec::Buffer {
-                    format: native,
-                    dst_sel: 0,
-                },
-                ResSpec::Buffer {
-                    format: 0,
-                    dst_sel: 1,
-                },
-                ResSpec::Buffer {
-                    format: native,
-                    dst_sel: 1,
-                },
-                ResSpec::Buffer {
-                    format: 1,
-                    dst_sel: 0,
-                },
-                ResSpec::Buffer {
-                    format: 1,
-                    dst_sel: 1,
-                },
-                ResSpec::Global,
-                ResSpec::Sampler,
-                ResSpec::Image {
-                    dim: ImageDim::D2,
-                    class: NumClass::Float,
-                    depth: false,
-                },
-            ]
-            .map(|spec| (formatted, spec))
+            let native = u64::from(native);
+            windows(u64::from(u8::MAX), &[1, native, native + 1])
+                .into_iter()
+                .flat_map(|format| {
+                    windows(u64::from(u16::MAX), &[1])
+                        .into_iter()
+                        .map(move |dst_sel| ResSpec::Buffer {
+                            format: format as u8,
+                            dst_sel: dst_sel as u16,
+                        })
+                })
+                .chain([
+                    ResSpec::Global,
+                    ResSpec::Sampler,
+                    ResSpec::Image {
+                        dim: ImageDim::D2,
+                        class: NumClass::Float,
+                        depth: false,
+                    },
+                ])
+                .map(move |spec| (formatted, spec))
         });
-        partitions.prove(watch, BUFFER_SPEC, spec_cases, |(formatted, spec)| {
+        partitions.prove(watch, BUFFER_SPEC,
+            "The shader bit chooses raw or native format. Cover both exact format equalities and their complement in u8, zero and nonzero DST_SEL in u16, and every other stored resource variant.",
+            spec_cases, |(formatted, spec)| {
             let mut res = resource(ResKind::Buffer, vsharp(WORDS, 32));
             res.formatted = formatted;
             let plan = Plan {
@@ -1617,6 +1895,50 @@ impl DecisionWatch<'_, '_> {
         self.probe.set(None);
         (expected, self.probe_edges.get())
     }
+}
+
+#[test]
+#[should_panic(expected = "2: expected 10, saw 00")]
+fn table_partition_rejects_an_omitted_class_with_both_edges_present() {
+    let _audit = DecisionAudit::begin();
+    let mut scope = Scope::default();
+    let capture = Capture::new(AT, &mut scope, 11);
+    let watch = DecisionWatch {
+        capture: &capture,
+        producer: Cell::default(),
+        probe: Cell::default(),
+        probe_edges: Cell::default(),
+        probe_row: Cell::default(),
+        row: Cell::default(),
+        seen: RefCell::default(),
+    };
+    // The two genuine visits below both reach the watched branch. An
+    // encoding-only observation for the third required class cannot
+    // substitute for reaching that branch with the third input.
+    Partitions::default().prove(
+        &watch,
+        ROW_FORMAT,
+        "The unsigned input is 0..=2; only zero fails.",
+        0..=2u64,
+        |input| {
+            let pass = input != 0;
+            watch.predicate(ROW_FORMAT.owner, || {
+                if input == 2 {
+                    (&watch).exact(ROW_FORMAT.rule, pass, Some(input));
+                } else {
+                    compute::decisive_table_visit(
+                        &watch,
+                        ROW_FORMAT.rule,
+                        0,
+                        ROW_FORMAT.branch,
+                        pass,
+                        Some(input),
+                    );
+                }
+            });
+            Some(pass)
+        },
+    );
 }
 
 impl Watch for &DecisionWatch<'_, '_> {
@@ -1801,14 +2123,7 @@ fn demonstrated(
 }
 
 pub(super) fn audit() {
-    struct AuditReset;
-    impl Drop for AuditReset {
-        fn drop(&mut self) {
-            compute::TABLE_DECISION_AUDIT.set(false);
-        }
-    }
-    assert!(!compute::TABLE_DECISION_AUDIT.replace(true));
-    let _reset = AuditReset;
+    let _audit = DecisionAudit::begin();
 
     let mut scope = Scope::default();
     let capture = Capture::new(AT, &mut scope, 11);

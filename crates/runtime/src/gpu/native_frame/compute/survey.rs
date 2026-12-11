@@ -637,6 +637,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
             };
             let mut unseen = 0u8;
+            let mut invalid_pointer = 0u8;
             for (k, p) in res.dwords.iter().take(8).enumerate().filter(|_| !matches!(res.kind, ResKind::ImageTable | ResKind::Global)) {
                 let word = guest.prov(p, &user, code_base);
                 if trace.scope().is_some() {
@@ -645,6 +646,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         unseen |= 1 << k;
                     }
                     if registers_known {
+                        if word.as_ref().is_err_and(|err| err.verdict == refusal::POINTER_HIGH_BITS) {
+                            invalid_pointer |= 1 << k;
+                        }
                         trace.native_result(ShadowCheck::DescriptorWord, resource, k as u8, &word.as_ref().map_err(|err| err.verdict));
                     } else {
                         trace.indexed(ShadowCheck::DescriptorWord, resource, k as u8, ShadowOutcome::Unresolved("descriptor_register_words_unproved"), None);
@@ -665,12 +669,59 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     let matches = buffer_spec_of_form(res.formatted) == slot.spec;
                     trace.native(ShadowCheck::BufferSpec, resource, 0, ShadowOutcome::WifComp(ShadowDomain::BufferSpec(matches)), Some(refusal::SPEC_DIFFERS));
                 }
-                if only_buffer_records_unseen(unseen, res) {
+                if invalid_pointer & 0b1110 != 0 {
+                    trace.indexed(ShadowCheck::BufferRange, resource, 0,
+                        ShadowOutcome::NotApplicable("descriptor_source_pointer_encoding_refused"), None);
+                } else if only_buffer_records_unseen(unseen, res) {
                     let domain = buffer_record_domain(&Vsharp::decode(&w), res, addressed, wave64);
-                    trace.native(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::WifComp(domain), None);
+                    if let Some(scope) = trace.scope() {
+                        scope.compute_partition(dispatch_seal::VSHARP_RANGE, "V# NUM_RECORDS");
+                    }
+                    trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::WifComp(domain), None);
                 } else {
-                    trace.native(ShadowCheck::BufferRange, resource, 0,
-                        joint_buffer_range(&w, unseen, res, addressed, wave64), None);
+                    let partition = joint_buffer_range(&w, unseen, res,
+                        |ptr| buffer_pointer_input(&guest, regs, &user, code_base, ptr),
+                        |ptr, offset| buffer_memory_input(&guest, regs, &user, code_base, ptr, offset),
+                        |v| super::buffer_range(v, res, addressed, wave64).is_ok());
+                    match partition {
+                        Ok(BufferPartitions { separated: domain, unknown_aliases: false, .. }) => {
+                            if let Some(scope) = trace.scope() {
+                                scope.compute_partition(dispatch_seal::VSHARP_RANGE, "ordered V# tuple");
+                            }
+                            trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::WifComp(domain), None);
+                        }
+                        Ok(BufferPartitions { separated, overlapping, .. }) => {
+                            if let Some(scope) = trace.scope() {
+                                for (domain, guard) in [
+                                    (Some(separated), "Vsharp_no_additional_source_byte_aliases"),
+                                    (overlapping, "Vsharp_additional_source_byte_aliases"),
+                                ] {
+                                    if let Some(domain) = domain {
+                                        scope.guarded(*at, guard, |scope| {
+                                            scope.compute_partition(dispatch_seal::VSHARP_RANGE, guard);
+                                            scope.named(*at, ShadowCheck::BufferRange.rule(), 0, ShadowOutcome::WifComp(domain),
+                                                Some(resource), None);
+                                        });
+                                    }
+                                }
+                            }
+                            if let Some(evidence) = evidence.as_deref_mut() {
+                                for (word, source) in res.dwords.iter().enumerate().filter(|(_, p)| matches!(p,
+                                    rdna::analysis::Prov::Mem(..) | rdna::analysis::Prov::PtrLo(..) | rdna::analysis::Prov::PtrHi(..)))
+                                {
+                                    evidence.unevaluated(format!("buffer:{i}:V#_dword_{word}:command_entry_source_address:{source:?}"));
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Unresolved(reason), None);
+                            if let Some(evidence) = evidence.as_deref_mut() {
+                                for (word, source) in res.dwords.iter().enumerate().filter(|(i, _)| unseen & (1 << i) != 0) {
+                                    evidence.unevaluated(format!("buffer:{i}:V#_dword_{word}:{reason}:needs_{source:?}"));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if WHAT_IF && !matches!(res.kind, ResKind::ImageTable | ResKind::Global) {
@@ -679,7 +730,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 } else {
                     ShadowOutcome::Exact(readable)
                 };
-                trace.native(ShadowCheck::DescriptorBind, resource, 0, outcome, None);
+                trace.indexed(ShadowCheck::DescriptorBind, resource, 0, outcome, None);
             }
             if !readable {
                 any_unread = true;
@@ -695,14 +746,24 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         if let Some(slot) = slot {
                             let same = buffer_spec(res.formatted, &v) == slot.spec;
                             if descriptor_known {
-                                trace.native(ShadowCheck::BufferSpec, resource, 0, ShadowOutcome::Exact(same), Some(refusal::SPEC_DIFFERS));
+                                if let Some(scope) = trace.scope() {
+                                    scope.compute_estimate(dispatch_seal::BUFFER_SPEC, same, "surveyed V# and store slot");
+                                }
+                                trace.indexed(ShadowCheck::BufferSpec, resource, 0, ShadowOutcome::Exact(same), Some(refusal::SPEC_DIFFERS));
                             }
                             if !same {
                                 out.push(Reason::own(refusal::SPEC_DIFFERS));
                             }
                         }
                         let range = if WHAT_IF && descriptor_known {
-                            super::buffer_range_with(&v, res, addressed, wave64, resource, trace)
+                            let range = super::buffer_range(&v, res, addressed, wave64);
+                            if let Some(scope) = trace.scope() {
+                                scope.compute_estimate(dispatch_seal::VSHARP_RANGE, range.is_ok(),
+                                    "surveyed V#, resource use, and wave size");
+                            }
+                            trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Exact(range.is_ok()),
+                                range.as_ref().err().copied());
+                            range
                         } else {
                             super::buffer_range(&v, res, addressed, wave64)
                         };
@@ -716,9 +777,40 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     } else {
                         let range = recorded.global_range(&guest, res, &user, code_base, table_bytes);
                         descriptor_known = trace.scope().is_none() || res.dwords.iter().all(|p| prov_registers_proved(p, regs));
-                        if descriptor_known {
-                            trace.native_result(ShadowCheck::BufferRange, resource, 0, &range.as_ref().map_err(|err| err.verdict));
-                        } else {
+                        if WHAT_IF && descriptor_known {
+                            let missing = range.as_ref().err().and_then(|err| match err.verdict {
+                                refusal::DESC_GPU_GLOBAL_POINTER => Some("global_range_needs_command_entry_pointer_pair"),
+                                refusal::DESC_NOT_PROVEN | refusal::DESC_GPU_WRITTEN_LOAD | refusal::UNRUN_WRITER_READ
+                                | crate::gpu::native_frame::issue::seam::hole::ARENA_GAP =>
+                                    Some("global_range_needs_command_entry_pointer_dword"),
+                                _ => None,
+                            });
+                            if let Some(reason) = missing {
+                                trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Unresolved(reason), None);
+                                if let (Some(evidence), Err(err)) = (evidence.as_deref_mut(), &range) {
+                                    evidence.unevaluated(format!("global:{i}:range:{reason}:source={:?}:address={:#x?}", res.dwords, err.addr));
+                                }
+                                if let Some(scope) = trace.scope() {
+                                    let proof = self.observe_global_placement(
+                                        &guest, &recorded, plan, res, regs, &user, code_base,
+                                        table_bytes, addressed, *at, resource, scope,
+                                    );
+                                    if let Some(evidence) = evidence.as_deref_mut() {
+                                        match &proof {
+                                            Ok(input) if !input.is_empty() => evidence.unevaluated(format!("global:{i}:actual_lookup_needs:{input}")),
+                                            Err(reason) => evidence.unevaluated(format!("global:{i}:lookup_partition:{reason}")),
+                                            _ => {}
+                                        }
+                                    }
+                                    if let Err(reason) = proof {
+                                        trace.indexed(ShadowCheck::BufferPlace, resource, 1, ShadowOutcome::Unresolved(reason), None);
+                                    }
+                                }
+                            } else {
+                                trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Exact(range.is_ok()),
+                                    range.as_ref().err().map(|err| err.verdict));
+                            }
+                        } else if WHAT_IF {
                             trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Unresolved("global_range_register_words_unproved"), None);
                         }
                         match range {
@@ -732,7 +824,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     };
                     let length = super::super::ranges::require_bytes(size, res.kind);
                     if descriptor_known {
-                        trace.native_result(ShadowCheck::BufferSize, resource, 0, &length);
+                        trace.indexed(ShadowCheck::BufferSize, resource, 0, ShadowOutcome::Exact(length.is_ok()), length.as_ref().err().copied());
                     } else {
                         trace.indexed(ShadowCheck::BufferSize, resource, 0, ShadowOutcome::Unresolved("range_unproved"), None);
                     }
@@ -754,7 +846,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         offer.observe(trace, resource, len, offset);
                     }
                     let placement = self.place_with::<WHAT_IF>(cx.io.arena, resource_range, !addressed,
-                        (WHAT_IF && descriptor_known && res.kind == ResKind::Global).then_some((&mut *trace, resource)), (), ());
+                        (WHAT_IF && descriptor_known && res.kind == ResKind::Global).then_some((&mut *trace, resource, true, None)), (), ());
                     if descriptor_known {
                         trace.native_result(ShadowCheck::BufferPlace, resource, 0, &placement.as_ref().map_err(|err| err.verdict));
                     } else {
@@ -772,7 +864,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             } else {
                                 ShadowOutcome::Exact(!unrun_writer)
                             };
-                            trace.native(ShadowCheck::BufferWriter, resource, 0, writer_outcome, Some(refusal::UNRUN_WRITER_READ));
+                            trace.indexed(ShadowCheck::BufferWriter, resource, 0, writer_outcome, Some(refusal::UNRUN_WRITER_READ));
                             if unrun_writer {
                                 out.push(Reason::with(refusal::UNRUN_WRITER_READ, true, if OBSERVE { evidence.as_deref().expect("run-all evidence").overlapping_writers(placed.range, true) } else { cx.unrun.roots_or_unknown(placed.range) }));
                             }
@@ -806,9 +898,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     if slot.is_some_and(|s| s.mips) {
                         let t = Tsharp::decode(&w);
                         let may_write = storage_mips_write_only(res);
-                        trace.native(ShadowCheck::StorageMipRead, resource, 0, ShadowOutcome::Exact(may_write), Some("storage_mips_read"));
+                        trace.indexed(ShadowCheck::StorageMipRead, resource, 0, ShadowOutcome::Exact(may_write), Some("storage_mips_read"));
                         let span_fits = storage_mips_span_fits(&t);
-                        trace.native(ShadowCheck::StorageMipSpan, resource, 0,
+                        trace.indexed(ShadowCheck::StorageMipSpan, resource, 0,
                             if descriptor_known { ShadowOutcome::Exact(span_fits) } else { ShadowOutcome::WifComp(ShadowDomain::StorageMipSpan) }, Some("storage_mips_views"));
                         // Keep the legacy secondary reasons based on the read flag.
                         if res.read {
@@ -1242,6 +1334,164 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let _ = unknown_writers_done;
     }
 
+    /// Partition the base that would reach the production Arena::locate,
+    /// conditional on decoding the missing command-entry pointer. No probe
+    /// records or uses a speculative binding. The guard separates these
+    /// branch visits from the command's exact lookup.
+    #[allow(clippy::too_many_arguments)]
+    fn observe_global_placement<'plan, const OBSERVE: bool>(
+        &self, guest: &super::super::guest::GuestReader<'_, OBSERVE>,
+        recorded: &super::super::ranges::RecordedBindings<'plan>, plan: &Plan,
+        res: &'plan rdna::analysis::Resource, regs: &Regs, user: &[u32], code_base: u64,
+        table_bytes: Option<Option<u64>>, addressed: bool, at: At, resource: u64,
+        scope: &mut super::super::issue::allwhy::what_if::Scope,
+    ) -> Result<String, &'static str> {
+        use super::super::{guest::Addr, ranges::{GUEST_END, guest_range}};
+        use rdna::analysis::{Prov, Ptr};
+
+        let (ptr, bias) = match res.dwords.as_slice() {
+            [Prov::PtrLo(lo, b), Prov::PtrHi(hi, c)] if lo == hi && b == c => (lo.clone(), u64::from(*b)),
+            [Prov::Mem(lo, a), Prov::Mem(hi, b)] if lo == hi && a.wrapping_add(4) == *b =>
+                (Ptr::Mem(Box::new(lo.clone()), *a), 0),
+            _ => return Err("global_range_needs_command_entry_pointer_dwords"),
+        };
+        let halves = pointer_words(guest, regs, user, code_base, &ptr)?;
+        let runs = guest.arena.device_runs().ok_or("global_lookup_needs_arena_run_table")?;
+        let len = table_bytes.unwrap_or_else(|| super::global_extent(res));
+        let align = if res.scalar || table_bytes.is_some() { 4 } else { 1 };
+        let max_len = if addressed { u64::from(u32::MAX) } else { self.gpu.max_range().min(u64::from(u32::MAX)) };
+        if len.is_some_and(|len| len == 0 || len > max_len) {
+            return Err("global_pointer_no_feasible_span_reaches_guest_lookup");
+        }
+        let mut cuts = vec![0, GUEST_END];
+        // GpuArena::device_runs lists exactly the pieces GpuArena::locate
+        // (FrameSpace::place_read) can place. Keep touching pieces separate:
+        // a range crossing their backing boundary is still a gap.
+        for run in runs.runs.iter() {
+            if run.start >= GUEST_END || run.start >= run.end {
+                continue;
+            }
+            let end = run.end.min(GUEST_END);
+            cuts.extend([run.start, end]);
+            if let Some(len) = len.filter(|&len| len != 0) {
+                if let Some(last) = end.checked_sub(len).filter(|&last| last >= run.start) {
+                    cuts.push(last + 1);
+                }
+            }
+        }
+        if let Some(len) = len.filter(|&len| len != 0) {
+            cuts.push(GUEST_END - len + 1);
+        }
+        if table_bytes.is_none() {
+            for candidate in &plan.resources {
+                if !matches!(candidate.kind, ResKind::Buffer | ResKind::ImageTable)
+                    || res.dwords.iter().any(|half| matches!(half,
+                        Prov::PtrLo(Ptr::Buffer(source, _), _) | Prov::PtrHi(Ptr::Buffer(source, _), _)
+                        if source.as_slice() == candidate.dwords.as_slice()))
+                {
+                    continue;
+                }
+                let Ok(words) = <&[Prov; 4]>::try_from(candidate.dwords.as_slice()) else { continue };
+                if !words.iter().all(|p| prov_registers_proved(p, regs)) {
+                    return Err("global_lookup_needs_command_entry_target_descriptor_sgprs");
+                }
+                // An unresolved declaration can clip the shader extent,
+                // supply its length, or make the target ambiguous. Omitting
+                // it would prove a different input to native placement.
+                let v = guest.binding_vsharp(words, user, code_base)
+                    .map_err(|_| "global_lookup_needs_command_entry_target_descriptor_dwords")?;
+                // Only cuts are needed here. RecordedBindings::target itself
+                // decides which declarations apply, including ambiguous ones.
+                // These two spans include every possible native declaration.
+                let scalar = super::super::ranges::scalar_span(&v);
+                for (start, size) in [(scalar.base, Some(scalar.len)), (v.base, v.isa_bytes())] {
+                    let Some(span) = size.and_then(|size| guest_range(start, size).ok()) else { continue };
+                    let end = span.base + span.len;
+                    cuts.extend([span.base, end]);
+                    if let Some(len) = len.filter(|&len| len != 0) {
+                        if let Some(last) = end.checked_sub(len).filter(|&last| last >= start) {
+                            cuts.push(last + 1);
+                        }
+                    } else {
+                        // Without shader extent the length is end - base.
+                        cuts.push(end.saturating_sub(max_len));
+                    }
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+
+        let mut representatives = [None; 2];
+        for cell in cuts.windows(2) {
+            let Some(base) = global_cell_base([cell[0], cell[1]], halves, bias, align) else { continue };
+            let declared = if table_bytes.is_none() {
+                recorded.target(guest, &res.dwords, user, code_base, base).and_then(|view| view.remaining(base))
+            } else {
+                None
+            };
+            let Some(len) = len.or(declared) else { continue };
+            if len == 0 || len > max_len || declared.is_some_and(|remaining| len > remaining) {
+                continue;
+            }
+            let Ok(range) = guest_range(base, len) else { continue };
+            let mapped = guest.arena.locate(range).is_ok();
+            representatives[usize::from(mapped)].get_or_insert(range);
+            if representatives.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        if representatives.iter().all(Option::is_none) {
+            return Err("global_pointer_no_feasible_span_reaches_guest_lookup");
+        }
+        // Between the cuts, an eligible start stays in the same arena piece
+        // or gap. Its end either moves with the start (fixed length, cut at
+        // each piece's last fitting start) or is the fixed declaration end.
+        // Thus there can be no further lookup outcome in an unvisited cell
+        // once both outcomes have a feasible representative.
+        scope.guarded(at, "global_pointer_over_command_entry_addresses", |scope| {
+            let mut trace = ShadowTrace::<true>::new(Some(scope), at);
+            for range in representatives.into_iter().flatten() {
+                let _ = self.place_with::<true>(guest.arena, range, !addressed, Some((&mut trace, resource, true, None)), (), ());
+            }
+        });
+        if halves.iter().all(Option::is_some) {
+            return Ok(String::new());
+        }
+        let input = match pointer_slot(guest, regs, user, code_base, &ptr)? {
+            Some(slot) => halves.into_iter().enumerate().filter(|(_, half)| half.is_none())
+                .map(|(idx, _)| format!("dword@{:#x}", slot + 4 * idx as u64)).collect::<Vec<_>>().join(","),
+            None => match recorded.pointer(guest, &res.dwords, user, code_base) {
+                Ok((Addr::Gpu(chain), _)) => format!(
+                    "GPU_resident_command_entry_pointer_chain@{:#x}:{:?} (8 bytes per Deref64)", chain.base, chain.ops),
+                _ => format!("command_entry_pointer:{ptr:?}"),
+            },
+        };
+        Ok(input)
+    }
+}
+
+/// Pick an attainable aligned start in a half-open address class. The
+/// native pointer decoder accepts unsigned 48-bit and canonical high
+/// encodings. With neither high word held, the unsigned form alone reaches
+/// every address. The low word, if held, fixes the residue modulo 2^32.
+fn global_cell_base([start, end]: [u64; 2], [lo, hi]: [Option<u32>; 2], bias: u64, align: u64) -> Option<u64> {
+    use super::super::ranges::GUEST_END;
+    let aligned = |n: u64| n.div_ceil(align) * align;
+    let start = aligned(start).max(bias) - bias;
+    let end = aligned(end).checked_sub(bias)?;
+    let (start, end) = match hi {
+        Some(hi) => {
+            let (decoded, _) = super::super::guest::pointer_form(u64::from(hi) << 32).ok()?;
+            (start.max(decoded), end.min(decoded + (1 << 32)))
+        }
+        None => (start, end),
+    };
+    let raw = match lo {
+        Some(lo) => start + u64::from(lo.wrapping_sub(start as u32)),
+        None => start,
+    };
+    (raw < end && raw + bias < GUEST_END).then_some((raw + bias) & !(align - 1))
 }
 
 fn only_buffer_records_unseen(unseen: u8, resource: &rdna::analysis::Resource) -> bool {
@@ -1250,10 +1500,71 @@ fn only_buffer_records_unseen(unseen: u8, resource: &rdna::analysis::Resource) -
         && [0, 1, 3].into_iter().all(|i| resource.dwords[i] != resource.dwords[2])
 }
 
-#[derive(Clone, Copy, Default)]
+/// Read each command-entry pointer dword independently. A missing half must
+/// not hide the half replay still holds (RDNA2 ISA §7.2.1, S_LOAD_DWORDX2
+/// and S_BUFFER_LOAD_DWORDX2). GuestReader applies the normal save version,
+/// forwarded-copy and unrun-writer rules to both reads.
+fn pointer_words<const OBSERVE: bool>(
+    guest: &super::super::guest::GuestReader<'_, OBSERVE>, regs: &Regs, user: &[u32], code_base: u64,
+    ptr: &rdna::analysis::Ptr,
+) -> Result<[Option<u32>; 2], &'static str> {
+    use rdna::analysis::Ptr;
+    if let Ptr::User(index) = ptr {
+        return Ok(std::array::from_fn(|half| {
+            let index = usize::from(*index) + half;
+            user.get(index).copied().filter(|_| regs.proven_addr(sh_address(REG_USER_DATA + index as u32)))
+        }));
+    }
+    if !ptr_registers_proved(ptr, regs) {
+        return Ok([None; 2]);
+    }
+    if let Ptr::Pc(_) = ptr {
+        return Ok(guest.ptr(ptr, user, code_base).ok().map_or([None; 2], |raw| {
+            [Some(raw as u32), Some((raw >> 32) as u32)]
+        }));
+    }
+    let slot = pointer_slot(guest, regs, user, code_base, ptr)?;
+    Ok(std::array::from_fn(|half| slot.and_then(|slot| guest.word(slot + half as u64 * 4).ok())))
+}
+
+fn pointer_slot<const OBSERVE: bool>(
+    guest: &super::super::guest::GuestReader<'_, OBSERVE>, regs: &Regs, user: &[u32], code_base: u64,
+    ptr: &rdna::analysis::Ptr,
+) -> Result<Option<u64>, &'static str> {
+    use rdna::analysis::Ptr;
+    if !ptr_registers_proved(ptr, regs) {
+        return Ok(None);
+    }
+    match ptr {
+        Ptr::Mem(parent, offset) => match guest.ptr_addr(parent, user, code_base) {
+            Ok(base) => Ok(Some(base + u64::from(*offset))),
+            Err(why) if why.verdict == refusal::IMAGE_TABLE_EXTENT => {
+                // Preserve a proved scalar slot refusal through a nested load.
+                pointer_slot(guest, regs, user, code_base, parent)?;
+                Ok(None)
+            }
+            Err(_) => Ok(None),
+        },
+        Ptr::Buffer(words, offset) => match guest.scalar_binding(words, user, code_base) {
+            Ok(range) => guest.pointer_slot(range, *offset).map(Some).map_err(|why| why.verdict),
+            Err(_) => Ok(None),
+        },
+        Ptr::User(_) | Ptr::Pc(_) => Ok(None),
+    }
+}
+
+#[derive(Clone, Copy)]
 struct HeldBits {
     mask: u32,
     bits: u32,
+    low: u32,
+    high: u32,
+}
+
+impl Default for HeldBits {
+    fn default() -> Self {
+        Self { mask: 0, bits: 0, low: 0, high: u32::MAX }
+    }
 }
 
 impl HeldBits {
@@ -1265,46 +1576,645 @@ impl HeldBits {
         self.bits |= bits & mask;
         Some(())
     }
+
+    /// Smallest word at or above the bound that satisfies the fixed bits.
+    fn ceiling(mask: u32, bits: u32, lower: u32) -> Option<u32> {
+        let candidate = (lower & !mask) | bits;
+        if candidate == lower {
+            return Some(lower);
+        }
+        // A smaller candidate must raise the lowest free zero above the
+        // first fixed difference. A larger one already has its lowest pivot.
+        let differing = 1 << (31 - (candidate ^ lower).leading_zeros());
+        let pivot = if candidate > lower {
+            differing
+        } else {
+            let free_zero = !(lower | mask | (differing - 1) | differing);
+            if free_zero == 0 {
+                return None;
+            }
+            1 << free_zero.trailing_zeros()
+        };
+        Some(((candidate | pivot) & !(pivot - 1)) | (bits & (pivot - 1)))
+    }
+
+    fn first(self, minimum: u32) -> Option<u32> {
+        Self::ceiling(self.mask, self.bits, self.low.max(minimum)).filter(|&word| word <= self.high)
+    }
+
+    fn last(self) -> Option<u32> {
+        Self::ceiling(self.mask, !self.bits & self.mask, !self.high).map(|word| !word).filter(|&word| word >= self.low)
+    }
 }
 
-/// Partition raw V# words, preserving every held word and shared source.
-/// RDNA2 ISA 8.1.5 and Table 37 give these fields. The range producer does
-/// not read the base (placement has its own predicate). Base bits can still
-/// constrain the stride or count when their source is shared.
-fn joint_buffer_range(
-    words: &[u32; 8], unseen: u8, res: &rdna::analysis::Resource, addressed: bool, wave64: bool,
-) -> ShadowOutcome {
-    use rdna::analysis::{Prov, Ptr};
-    if res.dwords.len() != 4 {
-        return ShadowOutcome::Unresolved("buffer_descriptor_word_count_unproved");
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ByteOrigin<'a> {
+    User,
+    Guest,
+    Relative(&'a rdna::analysis::Ptr, [Option<u32>; 2]),
+    Pc(u64),
+    Binding(&'a [rdna::analysis::Prov; 4]),
+    Independent(u8),
+}
+
+#[derive(Clone, Copy)]
+struct DwordInput<'a> {
+    origin: ByteOrigin<'a>,
+    offset: u64,
+    saved: Option<u32>,
+}
+
+impl<'a> DwordInput<'a> {
+    fn new(origin: ByteOrigin<'a>, offset: u64) -> Self {
+        Self { origin, offset, saved: None }
     }
-    let same_source = |a: &Prov, b: &Prov| {
-        a == b && matches!(a, Prov::Const(_) | Prov::User(_) | Prov::Mem(Ptr::User(_) | Ptr::Pc(_), _))
+}
+
+fn buffer_memory_input<'a, const OBSERVE: bool>(
+    guest: &super::super::guest::GuestReader<'_, OBSERVE>, regs: &Regs, user: &[u32], code_base: u64,
+    ptr: &'a rdna::analysis::Ptr, offset: u32,
+) -> Result<DwordInput<'a>, &'static str> {
+    let offset = u64::from(offset);
+    let known = ptr_registers_proved(ptr, regs).then(|| guest.ptr_addr(ptr, user, code_base).ok()).flatten();
+    Ok(match known {
+        Some(base) => DwordInput::new(ByteOrigin::Guest, base + offset),
+        None => DwordInput::new(ByteOrigin::Relative(ptr, pointer_words(guest, regs, user, code_base, ptr)?), offset),
+    })
+}
+
+fn buffer_pointer_input<'a, const OBSERVE: bool>(
+    guest: &super::super::guest::GuestReader<'_, OBSERVE>, regs: &Regs, user: &[u32], code_base: u64,
+    ptr: &'a rdna::analysis::Ptr,
+) -> Result<[DwordInput<'a>; 2], &'static str> {
+    use rdna::analysis::Ptr;
+    let base = match ptr {
+        Ptr::User(i) => DwordInput::new(ByteOrigin::User, 4 * u64::from(*i)),
+        // This is an immediate address, not a load at that address.
+        Ptr::Pc(offset) => DwordInput::new(ByteOrigin::Pc(*offset), 0),
+        Ptr::Mem(parent, offset) => buffer_memory_input(guest, regs, user, code_base, parent, *offset)?,
+        Ptr::Buffer(words, offset) => pointer_slot(guest, regs, user, code_base, ptr)?
+            .map_or(DwordInput::new(ByteOrigin::Binding(words), u64::from(*offset)),
+                |slot| DwordInput::new(ByteOrigin::Guest, slot)),
     };
-    let sources: [u8; 4] = std::array::from_fn(|i| {
-        (0..i).find(|&j| same_source(&res.dwords[i], &res.dwords[j])).unwrap_or(i) as u8
-    });
-    // Unknown means the analysis has no source, not that two unknowns are
-    // equal. A pointer-expression result has extra arithmetic constraints
-    // that the whole-word equality model cannot recover.
-    if res.dwords.iter().enumerate().any(|(i, p)| unseen & (1 << i) != 0
-        && matches!(p, Prov::PtrLo(..) | Prov::PtrHi(..) | Prov::Table(..) | Prov::Mem(Ptr::Mem(..) | Ptr::Buffer(..), _)))
-    {
-        return ShadowOutcome::Unresolved("buffer_descriptor_source_relation_unproved");
+    let saved = pointer_words(guest, regs, user, code_base, ptr)?;
+    Ok(std::array::from_fn(|i| DwordInput { offset: base.offset + 4 * i as u64, saved: saved[i], ..base }))
+}
+
+#[derive(Clone, Copy)]
+enum BufferInput<'a> {
+    Word(DwordInput<'a>),
+    Add { halves: [DwordInput<'a>; 2], bias: u32, high: bool },
+}
+
+#[derive(Clone, Copy)]
+struct ByteSet([u64; 4]);
+
+impl ByteSet {
+    const ALL: Self = Self([u64::MAX; 4]);
+
+    fn is_empty(self) -> bool {
+        self.0 == [0; 4]
     }
-    let mut held = [HeldBits::default(); 4];
-    for (i, &source) in sources.iter().enumerate() {
-        if unseen & (1 << i) == 0 && held[source as usize].hold(u32::MAX, words[i]).is_none() {
-            return ShadowOutcome::Unresolved("buffer_descriptor_source_versions_disagree");
+
+    fn intersect(self, other: Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] & other.0[i]))
+    }
+
+    fn masked(mask: u8, bits: u8) -> Self {
+        const LO: [u64; 6] = [0xaaaa_aaaa_aaaa_aaaa, 0xcccc_cccc_cccc_cccc,
+            0xf0f0_f0f0_f0f0_f0f0, 0xff00_ff00_ff00_ff00, 0xffff_0000_ffff_0000, 0xffff_ffff_0000_0000];
+        let mut word = u64::MAX;
+        for (i, ones) in LO.into_iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                word &= if bits & (1 << i) != 0 { ones } else { !ones };
+            }
+        }
+        Self(std::array::from_fn(|i| if ((i as u8 * 64) ^ bits) & mask & 192 == 0 { word } else { 0 }))
+    }
+
+    fn below(limit: u16) -> Self {
+        Self(std::array::from_fn(|i| {
+            let n = limit.saturating_sub(i as u16 * 64);
+            match n {
+                0 => 0,
+                1..=63 => (1 << n) - 1,
+                _ => u64::MAX,
+            }
+        }))
+    }
+
+    fn source(mask: u8, bits: u8, add: u16, carry: bool) -> Self {
+        let result = Self::masked(mask, bits).0;
+        let shift = u32::from(add % 64);
+        let chunk = usize::from(add / 64);
+        let no_carry = Self::below(256 - add).0;
+        Self(std::array::from_fn(|i| {
+            let word = (i + chunk) & 3;
+            let shifted = if shift == 0 { result[word] } else {
+                result[word] >> shift | result[(word + 1) & 3] << (64 - shift)
+            };
+            shifted & if carry { !no_carry[i] } else { no_carry[i] }
+        }))
+    }
+
+    fn first(self) -> u8 {
+        let i = self.0.iter().position(|&w| w != 0).expect("feasible byte");
+        (64 * i + self.0[i].trailing_zeros() as usize) as u8
+    }
+
+    fn last(self) -> u8 {
+        let i = self.0.iter().rposition(|&w| w != 0).expect("feasible byte");
+        (64 * i + 63 - self.0[i].leading_zeros() as usize) as u8
+    }
+
+    fn without_first(self) -> Self {
+        let mut next = self;
+        let word = next.0.iter_mut().find(|w| **w != 0).expect("feasible byte");
+        *word &= *word - 1;
+        next
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ByteStep {
+    raw: usize,
+    bias: u8,
+    first: bool,
+    output: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ByteResult {
+    raw: usize,
+    add: u8,
+}
+
+#[derive(Clone, Copy)]
+struct AddressDomain {
+    first: i64,
+    last: i64,
+    step: i64,
+    residue: i64,
+}
+
+impl AddressDomain {
+    const LAST: i64 = super::super::ranges::GUEST_END as i64 - 1;
+    const GUEST: Self = Self { first: 0, last: Self::LAST, step: 1, residue: 0 };
+    const ABSOLUTE: Self = Self { last: 0, ..Self::GUEST };
+
+    fn for_origin(origin: ByteOrigin<'_>) -> Self {
+        match origin {
+            ByteOrigin::Relative(_, [lo, hi]) => {
+                let (first, last) = match hi {
+                    Some(hi) => match super::super::guest::pointer_form(u64::from(hi) << 32) {
+                        Ok((start, _)) => (start as i64, start as i64 + (1 << 32) - 1),
+                        Err(_) => return Self { last: -1, ..Self::GUEST },
+                    },
+                    None => (0, Self::LAST),
+                };
+                let (step, residue) = lo.map_or((1, 0), |lo| (1 << 32, i64::from(lo)));
+                Self { first, last, step, residue }
+            }
+            ByteOrigin::Binding(_) => Self { step: 4, ..Self::GUEST },
+            _ => unreachable!("only guest address roots have address domains"),
         }
     }
-    let (pass, fail) = joint_range_outcomes(held, sources, |v| super::buffer_range(v, res, addressed, wave64).is_ok());
-    ShadowOutcome::WifComp(ShadowDomain::BufferJointRange { known: !unseen & 15, sources, pass, fail })
+
+    /// Intersect this root with another root plus its displacement.
+    fn constrain(&mut self, other: Self, delta: i64) -> bool {
+        self.first = self.first.max(other.first - delta);
+        self.last = self.last.min(other.last - delta);
+        let residue = (other.residue - delta).rem_euclid(other.step);
+        if (self.residue - residue).rem_euclid(self.step.min(other.step)) != 0 {
+            return false;
+        }
+        if self.step < other.step {
+            self.step = other.step;
+            self.residue = residue;
+        }
+        self.first += (self.residue - self.first).rem_euclid(self.step);
+        self.first <= self.last
+    }
 }
+
+struct BufferBytes {
+    steps: Vec<ByteStep>,
+    held: [ByteSet; 32],
+    independent_words: bool,
+    addresses: Vec<(usize, i64, usize)>,
+    address_domains: Vec<AddressDomain>,
+}
+
+impl BufferBytes {
+    fn new(words: [BufferInput<'_>; 4], sources: [u8; 4]) -> Self {
+        let mut keys = Vec::with_capacity(32);
+        let mut steps = Vec::with_capacity(32);
+        let mut held = [ByteSet::ALL; 32];
+        let mut independent_words = true;
+        for (word, input) in words.into_iter().enumerate() {
+            if usize::from(sources[word]) != word {
+                continue;
+            }
+            let (inputs, add, high) = match input {
+                BufferInput::Word(input) => ([Some(input), None], 0, false),
+                BufferInput::Add { halves, bias, high } => {
+                    independent_words = false;
+                    ([Some(halves[0]), high.then_some(halves[1])], bias, high)
+                }
+            };
+            for (half, input) in inputs.into_iter().enumerate() {
+                let Some(input) = input else { continue };
+                for byte in 0..4 {
+                    let key = (input.origin, input.offset + byte as u64);
+                    let raw = if let Some(prior) = keys.iter().position(|&known| known == key) {
+                        independent_words = false;
+                        prior
+                    } else {
+                        keys.push(key);
+                        keys.len() - 1
+                    };
+                    if let Some(value) = input.saved {
+                        held[raw] = held[raw].intersect(ByteSet::masked(255, value.to_le_bytes()[byte]));
+                    }
+                    let output = (half == usize::from(high)).then_some((word, byte));
+                    steps.push(ByteStep {
+                        raw, bias: if half == 0 { add.to_le_bytes()[byte] } else { 0 },
+                        first: half == 0 && byte == 0, output,
+                    });
+                }
+            }
+        }
+        let mut roots = vec![ByteOrigin::Guest];
+        let mut address_domains = vec![AddressDomain::ABSOLUTE];
+        let mut addresses = Vec::new();
+        for (raw, &(origin, offset)) in keys.iter().enumerate() {
+            if matches!(origin, ByteOrigin::Guest | ByteOrigin::Relative(..) | ByteOrigin::Binding(_)) {
+                let root = roots.iter().position(|&other| other == origin).unwrap_or_else(|| {
+                    roots.push(origin);
+                    address_domains.push(AddressDomain::for_origin(origin));
+                    roots.len() - 1
+                });
+                let offset = offset as i64;
+                address_domains[root].last = address_domains[root].last.min(AddressDomain::LAST - offset);
+                addresses.push((root, offset, raw));
+            }
+        }
+        Self { steps, held, independent_words, addresses, address_domains }
+    }
+
+    fn visit(
+        &self, fields: [HeldBits; 4], sources: [u8; 4], count_matters: bool,
+        mut visit: impl FnMut([u32; 4]) -> bool,
+    ) -> bool {
+        if self.held.iter().any(|set| set.is_empty()) {
+            return false;
+        }
+        let mut held = self.held;
+        self.carry_classes(0, false, &fields, &mut held, &mut [[ByteResult::default(); 4]; 4],
+            &mut |raw, outputs| {
+                byte_representatives(raw, outputs, sources, count_matters, &mut visit)
+            })
+    }
+
+    fn carry_classes(
+        &self, step: usize, carry: bool, fields: &[HeldBits; 4],
+        raw: &mut [ByteSet; 32], outputs: &mut [[ByteResult; 4]; 4],
+        visit: &mut impl FnMut(&[ByteSet; 32], &[[ByteResult; 4]; 4]) -> bool,
+    ) -> bool {
+        let Some(step_info) = self.steps.get(step) else { return visit(raw, outputs) };
+        let add = u16::from(step_info.bias) + u16::from(carry && !step_info.first);
+        let (mask, bits) = match step_info.output {
+            Some((word, byte)) => {
+                outputs[word][byte] = ByteResult { raw: step_info.raw, add: add as u8 };
+                (fields[word].mask.to_le_bytes()[byte], fields[word].bits.to_le_bytes()[byte])
+            }
+            None => (0, 0),
+        };
+        let previous = raw[step_info.raw];
+        // Within a carry class, output and raw byte have a monotone
+        // one-to-one relation. Intersect every use of that raw byte.
+        for carry in [false, true] {
+            if (add == 0 && carry) || (add == 256 && !carry) {
+                continue;
+            }
+            let selected = previous.intersect(ByteSet::source(mask, bits, add, carry));
+            if !selected.is_empty() {
+                raw[step_info.raw] = selected;
+                if self.carry_classes(step + 1, carry, fields, raw, outputs, visit) {
+                    return true;
+                }
+            }
+        }
+        raw[step_info.raw] = previous;
+        false
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ByteAliases {
+    root: [usize; 5],
+    delta: [i64; 5],
+}
+
+impl ByteAliases {
+    const SEPARATE: Self = Self { root: [0, 1, 2, 3, 4], delta: [0; 5] };
+
+    fn join(mut self, a: (usize, i64), b: (usize, i64)) -> Option<Self> {
+        let (a, b) = if self.root[a.0] <= self.root[b.0] { (a, b) } else { (b, a) };
+        let stay = self.root[a.0];
+        let move_root = self.root[b.0];
+        if stay == move_root {
+            return None;
+        }
+        let shift = self.delta[a.0] + a.1 - self.delta[b.0] - b.1;
+        for (root, delta) in self.root.iter_mut().zip(&mut self.delta) {
+            if *root == move_root {
+                *root = stay;
+                *delta += shift;
+            }
+        }
+        Some(self)
+    }
+
+    fn domains(self, inputs: &[AddressDomain]) -> Option<[AddressDomain; 5]> {
+        // At most one effective address root per V# word, plus the
+        // absolute guest address root shared by all resolved reads.
+        let mut roots = [AddressDomain::GUEST; 5];
+        for (i, &input) in inputs.iter().enumerate() {
+            if !roots[self.root[i]].constrain(input, self.delta[i]) {
+                return None;
+            }
+        }
+        Some(roots)
+    }
+}
+
+/// The equalities forced by a joined class may also pin previously
+/// independent groups. Keep only classes admitting distinct byte addresses
+/// across groups. For every group, each cross-group byte pair forbids at
+/// most one base given the other bases. The first N+1 possible bases thus
+/// suffice for N such pairs: in any placement, one of them can replace
+/// that group's base without creating any additional equalities.
+fn group_placements_fit(
+    domains: &[AddressDomain; 5], groups: &[usize], forbidden: &[(usize, usize, i64)],
+    bases: &mut [Option<i64>; 5],
+) -> bool {
+    let Some((&group, rest)) = groups.split_first() else { return true };
+    let domain = domains[group];
+    let choices = 1 + forbidden.iter().filter(|&&(a, b, _)| a == group || b == group).count();
+    (0..choices).any(|i| {
+        let candidate = domain.first + i as i64 * domain.step;
+        if candidate > domain.last || forbidden.iter().any(|&(a, b, shift)| {
+            (a == group && bases[b] == Some(candidate + shift))
+                || (b == group && bases[a] == Some(candidate - shift))
+        }) {
+            return false;
+        }
+        bases[group] = Some(candidate);
+        let fits = group_placements_fit(domains, rest, forbidden, bases);
+        bases[group] = None;
+        fits
+    })
+}
+
+impl BufferBytes {
+    fn with_aliases(&self, aliases: ByteAliases) -> Self {
+        let mut placed = Vec::with_capacity(self.addresses.len());
+        let mut byte = std::array::from_fn::<_, 32, _>(|i| i);
+        let mut held = self.held;
+        for &(root, offset, raw) in &self.addresses {
+            let key = (aliases.root[root], offset + aliases.delta[root]);
+            if let Some((_, real)) = placed.iter().find(|&&(other, _)| other == key) {
+                byte[raw] = *real;
+                held[*real] = held[*real].intersect(held[raw]);
+            } else {
+                placed.push((key, raw));
+            }
+        }
+        let steps = self.steps.iter().map(|step| ByteStep { raw: byte[step.raw], ..*step }).collect();
+        Self { steps, held, independent_words: false, addresses: Vec::new(), address_domains: Vec::new() }
+    }
+
+    /// An alias can occur only at a displacement that equates a byte from
+    /// each of two inputs. All equalities in a connected set follow from a
+    /// spanning tree of such matches. Enumerate those joins, deduplicate
+    /// the relative placements and solve each distinct byte map jointly
+    /// with all carries. Which placement actually occurs requires the
+    /// missing command-entry effective addresses, named in the evidence.
+    fn visit_aliases(&self, mut visit: impl FnMut(Self) -> bool) {
+        use std::collections::HashSet;
+        let separate = ByteAliases::SEPARATE;
+        let mut edges = Vec::new();
+        for (i, &(a, x, _)) in self.addresses.iter().enumerate() {
+            for &(b, y, _) in &self.addresses[..i] {
+                if a != b {
+                    edges.push(if a < b { (a, b, x - y) } else { (b, a, y - x) });
+                }
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        let mut seen = HashSet::from([separate]);
+        let mut work = vec![separate];
+        while let Some(aliases) = work.pop() {
+            for &(a, b, shift) in &edges {
+                let Some(overlapping) = aliases.join((a, shift), (b, 0)) else { continue };
+                let Some(domains) = overlapping.domains(&self.address_domains) else { continue };
+                if !seen.insert(overlapping) {
+                    continue;
+                }
+                let mut forbidden = Vec::new();
+                for &(a, b, shift) in &edges {
+                    let (left, right) = (overlapping.root[a], overlapping.root[b]);
+                    if left != right {
+                        forbidden.push((left, right, shift + overlapping.delta[a] - overlapping.delta[b]));
+                    }
+                }
+                let mut groups: Vec<_> = (0..self.address_domains.len()).filter(|&i| overlapping.root[i] == i).collect();
+                groups.sort_unstable_by_key(|&i| (domains[i].last - domains[i].first) / domains[i].step);
+                if group_placements_fit(&domains, &groups, &forbidden, &mut [None; 5])
+                    && visit(self.with_aliases(overlapping))
+                {
+                    return;
+                }
+                // A feasible equality can force another join. Keep
+                // expanding even when the partial class is too broad.
+                work.push(overlapping);
+            }
+        }
+    }
+}
+
+/// At fixed carries and descriptor flags, all source bytes are independent
+/// after intersection, and each output byte increases with its source byte.
+/// For the only count-dependent decision, keep zero and the minimum and
+/// maximum nonzero count. If zero is feasible, raising one of its source
+/// bytes to the next value attains the minimum nonzero count. This also
+/// holds if several output bytes use the same raw byte.
+fn byte_representatives(
+    raw: &[ByteSet; 32], outputs: &[[ByteResult; 4]; 4], sources: [u8; 4], count_matters: bool,
+    visit: &mut impl FnMut([u32; 4]) -> bool,
+) -> bool {
+    let assemble = |word: usize, bytes: &[u8; 32]| u32::from_le_bytes(outputs[word].map(|term| bytes[term.raw].wrapping_add(term.add)));
+    let count = usize::from(sources[2]);
+    let words = |bytes: &[u8; 32]| sources.map(|source| assemble(usize::from(source), bytes));
+    let min = raw.map(ByteSet::first);
+    if visit(words(&min)) {
+        return true;
+    }
+    if !count_matters {
+        return false;
+    }
+    if assemble(count, &min) == 0 {
+        let next = outputs[count].iter().filter_map(|term| {
+            let values = raw[term.raw].without_first();
+            if values.is_empty() {
+                return None;
+            }
+            let mut next = min;
+            next[term.raw] = values.first();
+            Some(next)
+        }).min_by_key(|bytes| assemble(count, bytes));
+        if let Some(next) = next && visit(words(&next)) {
+            return true;
+        }
+    }
+    let max = raw.map(ByteSet::last);
+    assemble(count, &min) != assemble(count, &max) && visit(words(&max))
+}
+
+/// Use the saved output words and exact command-entry pointer halves where
+/// held. Equal effective byte addresses (including shifted overlaps) share
+/// one input even when the producing expressions are different. A common
+/// unresolved base still proves equality of equal relative offsets. The
+/// carry network applies each bias to those same bytes, so different
+/// thresholds never form an independent cross product. RDNA2 ISA Â§7.2.1,
+/// Â§8.1.5, Table 37 and S_ADD_U32/S_ADDC_U32 define the inputs.
+struct BufferPartitions {
+    separated: ShadowDomain,
+    overlapping: Option<ShadowDomain>,
+    unknown_aliases: bool,
+}
+
+fn joint_buffer_range<'a>(
+    words: &[u32; 8], unseen: u8, res: &'a rdna::analysis::Resource,
+    mut pointer: impl FnMut(&'a rdna::analysis::Ptr) -> Result<[DwordInput<'a>; 2], &'static str>,
+    mut memory: impl FnMut(&'a rdna::analysis::Ptr, u32) -> Result<DwordInput<'a>, &'static str>,
+    mut accepts: impl FnMut(&Vsharp) -> bool,
+) -> Result<BufferPartitions, &'static str> {
+    use rdna::analysis::{Prov, Ptr};
+    let dwords = <&[Prov; 4]>::try_from(res.dwords.as_slice()).map_err(|_| "buffer_descriptor_word_count_unproved")?;
+    if dwords.iter().enumerate().any(|(i, p)| unseen & (1 << i) != 0 && matches!(p, Prov::Table(..))) {
+        return Err("buffer_descriptor_needs_selected_table_dword");
+    }
+    let sources: [u8; 4] = std::array::from_fn(|i| {
+        (0..i).find(|&j| dwords[i] == dwords[j] && !matches!(dwords[i], Prov::Unknown | Prov::Table(..)))
+            .unwrap_or(i) as u8
+    });
+    let mut held = [HeldBits::default(); 4];
+    let mut missing_program_address = false;
+    let mut input = [BufferInput::Word(DwordInput::new(ByteOrigin::Independent(0), 0)); 4];
+    for (i, (source, input)) in dwords.iter().zip(&mut input).enumerate() {
+        *input = match source {
+            Prov::User(index) => BufferInput::Word(DwordInput::new(ByteOrigin::User, 4 * u64::from(*index))),
+            Prov::Mem(ptr, offset) => BufferInput::Word(memory(ptr, *offset)?),
+            Prov::PtrLo(ptr, bias) | Prov::PtrHi(ptr, bias) => {
+                let halves = pointer(ptr)?;
+                // Different s_getpc_b64 sites share the same program base.
+                // Without it, independent raw address values would invent
+                // relationships among immediate PC-derived words.
+                missing_program_address |= matches!(ptr, Ptr::Pc(_)) && halves.iter().any(|half| half.saved.is_none());
+                BufferInput::Add { halves, bias: *bias, high: matches!(source, Prov::PtrHi(..)) }
+            }
+            _ => BufferInput::Word(DwordInput::new(ByteOrigin::Independent(i as u8), 0)),
+        };
+    }
+    if missing_program_address {
+        return Err("buffer_descriptor_needs_command_entry_program_address");
+    }
+    for (i, &source) in sources.iter().enumerate() {
+        if unseen & (1 << i) == 0 && held[source as usize].hold(u32::MAX, words[i]).is_none() {
+            return Err("buffer_descriptor_source_versions_disagree");
+        }
+    }
+    let bytes = BufferBytes::new(input, sources);
+    if ByteAliases::SEPARATE.domains(&bytes.address_domains).is_none() {
+        return Err("buffer_descriptor_source_has_no_valid_guest_address");
+    }
+    let (pass, fail) = if bytes.independent_words {
+        joint_range_outcomes(held, sources, &mut accepts)
+    } else {
+        correlated_range_outcomes(&bytes, held, sources, &mut accepts)
+    };
+    if !pass && !fail {
+        return Err("buffer_descriptor_source_versions_disagree");
+    }
+    let domain = |pass, fail| ShadowDomain::BufferJointRange { known: !unseen & 15, sources, pass, fail };
+    let may_alias = bytes.address_domains.len() > 2
+        || (bytes.address_domains.len() > 1 && bytes.addresses.iter().any(|&(root, _, _)| root == 0));
+    let mut unknown_aliases = false;
+    let mut alias = (false, false);
+    if may_alias {
+        bytes.visit_aliases(|joined| {
+            unknown_aliases = true;
+            let (p, f) = correlated_range_outcomes(&joined, held, sources, &mut accepts);
+            alias.0 |= p;
+            alias.1 |= f;
+            // Additional equalities only narrow the original byte sets.
+            // The remaining overlap classes cannot add another outcome.
+            alias == (pass, fail)
+        });
+    }
+    Ok(BufferPartitions { separated: domain(pass, fail),
+        overlapping: (alias.0 || alias.1).then(|| domain(alias.0, alias.1)), unknown_aliases })
+}
+
+fn correlated_range_outcomes(
+    bytes: &BufferBytes, held: [HeldBits; 4], sources: [u8; 4], mut accepts: impl FnMut(&Vsharp) -> bool,
+) -> (bool, bool) {
+    let (mut pass, mut fail) = (false, false);
+    joint_range_fields(held, sources, |fields, count_matters| {
+        bytes.visit(fields, sources, count_matters, |words| {
+            if accepts(&Vsharp::decode(&words)) { pass = true } else { fail = true }
+            pass && fail
+        })
+    });
+    (pass, fail)
+}
+
 
 fn joint_range_outcomes(
     held: [HeldBits; 4], sources: [u8; 4], mut accepts: impl FnMut(&Vsharp) -> bool,
 ) -> (bool, bool) {
+    let w2 = usize::from(sources[2]);
+    let (mut pass, mut fail) = (false, false);
+    joint_range_fields(held, sources, |field, count_matters| {
+        let mut candidate = field.map(|field| field.first(0));
+        if candidate.iter().any(Option::is_none) {
+            return false;
+        }
+        let count = field[w2];
+        let first = candidate[w2];
+        let mut probe = |count| {
+            candidate[w2] = count;
+            let words = sources.map(|source| candidate[usize::from(source)].expect("feasible word"));
+            if accepts(&Vsharp::decode(&words)) { pass = true } else { fail = true }
+            pass && fail
+        };
+        probe(first)
+            || (count_matters && first == Some(0) && count.first(1).is_some_and(|n| probe(Some(n))))
+            || (count_matters && count.last().is_some_and(|n| Some(n) != first && probe(Some(n))))
+    });
+    (pass, fail)
+}
+
+/// Fix the fields that can change whether buffer_range succeeds. For a
+/// valid descriptor with a fixed swizzled select-3 stride, the only
+/// count-dependent guard is monotone on nonzero NUM_RECORDS.
+fn joint_range_fields(
+    held: [HeldBits; 4], sources: [u8; 4],
+    mut probe: impl FnMut([HeldBits; 4], bool) -> bool,
+) {
     use crate::gpu::desc::V_UNMAPPED_WORD3;
     const TYPE: u32 = 3 << 30;
     const SWIZZLE: u32 = 1 << 31;
@@ -1312,18 +2222,7 @@ fn joint_range_outcomes(
     const ADD_TID: u32 = 1 << 23;
     const SELECT: u32 = 3 << 28;
     const INDEX_STRIDE: u32 = 3 << 21;
-    let [_, w1, w2, w3] = sources.map(usize::from);
-    let (mut pass, mut fail) = (false, false);
-    let mut probe = |field: [HeldBits; 4], count: u32| {
-        let mut words = sources.map(|i| field[i as usize].bits);
-        for (i, source) in sources.into_iter().enumerate() {
-            if usize::from(source) == w2 {
-                words[i] = count;
-            }
-        }
-        if accepts(&Vsharp::decode(&words)) { pass = true } else { fail = true }
-        pass && fail
-    };
+    let [_, w1, _, w3] = sources.map(usize::from);
 
     // First set bit partitions nonzero TYPE and reserved fields. Their
     // result is independent of every other bit, even if those bits alias.
@@ -1331,54 +2230,76 @@ fn joint_range_outcomes(
     let mut prior = 0;
     for bit in (0..32).map(|i| 1 << i).filter(|bit| bad & bit != 0) {
         let mut field = held;
-        if field[w3].hold(prior | bit, bit).is_some() && probe(field, field[w2].bits) {
-            return (true, true);
+        if field[w3].hold(prior | bit, bit).is_some() && probe(field, false) {
+            return;
         }
         prior |= bit;
     }
 
-    // On a valid word 3 the flags exhaust the inputs the range predicate
-    // reads. Hold them first, so a shared word 1/2/3 cannot be varied
-    // independently. With fixed stride the only varying acceptance check
-    // is select 3: zero is special and nonzero records have a monotone
-    // lower bound. Both feasible nonzero extremes suffice even for a sparse
-    // mask left by correlations. Other selects only need stride mod 4.
+    // Other swizzled selects only need stride mod 4 for acceptance.
     for sw in [0, SWIZZLE] {
         for tid in [0, ADD_TID] {
             for select in 0..4 {
-                for index_stride in 0..4 {
+                let bounds = sw != 0 && select == 3;
+                let index_mask = if bounds { INDEX_STRIDE } else { 0 };
+                let index_classes = if bounds { 4 } else { 1 };
+                for index_stride in 0..index_classes {
                     let mut flags = held;
-                    if flags[w3].hold(bad | ADD_TID | SELECT | INDEX_STRIDE, tid | select << 28 | index_stride << 21).is_none()
+                    if flags[w3].hold(bad | ADD_TID | SELECT | index_mask, tid | select << 28 | index_stride << 21).is_none()
                         || flags[w1].hold(SWIZZLE, sw).is_none()
                     {
                         continue;
                     }
-                    let stride_classes = if sw == 0 { 1 } else if select == 3 { 1 << 14 } else { 4 };
-                    let mask = match stride_classes { 1 => 0, 4 => 3 << 16, _ => STRIDE };
-                    let stride_classes = if flags[w1].mask & mask == mask {
-                        let stride = (flags[w1].bits & mask) >> 16;
-                        stride..stride + 1
-                    } else {
-                        0..stride_classes
-                    };
-                    for stride in stride_classes {
-                        let mut field = flags;
-                        if field[w1].hold(mask, stride << 16).is_none() {
+                    if sw == 0 {
+                        if probe(flags, false) { return; }
+                        continue;
+                    }
+                    for residue in 0..4 {
+                        let mut stride = flags;
+                        if stride[w1].hold(3 << 16, residue << 16).is_none() {
                             continue;
                         }
-                        let HeldBits { mask, bits } = field[w2];
-                        if probe(field, bits) { return (true, true); }
-                        let free = !mask;
-                        if bits == 0 && free != 0 && probe(field, 1 << free.trailing_zeros()) {
-                            return (true, true);
+                        if !bounds || residue != 0 {
+                            if probe(stride, false) { return; }
+                            continue;
                         }
-                        if free != 0 && probe(field, bits | free) { return (true, true); }
+                        // The non-multiple-of-four classes above refuse
+                        // before bounds. Only legal select-3 strides need
+                        // their full value and the NUM_RECORDS extrema.
+                        let lo = (stride[w1].bits & STRIDE) >> 16;
+                        let hi = ((stride[w1].bits | !stride[w1].mask) & STRIDE) >> 16;
+                        for value in (lo..=hi).step_by(4) {
+                            let mut field = stride;
+                            if field[w1].hold(STRIDE, value << 16).is_some() && probe(field, true) {
+                                return;
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    (pass, fail)
+}
+
+#[cfg(test)]
+#[test]
+fn pointer_partition_masked_interval_extremes_match_enumeration() {
+    for mask in 0..32 {
+        for bits in (0..32).filter(|bits| bits & !mask == 0) {
+            for low in 0..32 {
+                for high in low..32 {
+                    let held = HeldBits { mask: mask | !31, bits, low, high };
+                    let feasible = || (low..=high).filter(|word| word & held.mask == bits);
+                    assert_eq!(held.first(0), feasible().next());
+                    assert_eq!(held.first(1), feasible().find(|&word| word != 0));
+                    assert_eq!(held.last(), feasible().next_back());
+                }
+            }
+        }
+    }
+    let at_carry = HeldBits { mask: 1, bits: 1, low: u32::MAX - 3, high: u32::MAX };
+    assert_eq!(at_carry.first(0), Some(u32::MAX - 2));
+    assert_eq!(at_carry.last(), Some(u32::MAX));
 }
 
 #[cfg(test)]
@@ -1392,8 +2313,8 @@ fn joint_buffer_range_preserves_affecting_bits_and_source_equalities() {
     // When a swizzled stride word also supplies NUM_RECORDS, the
     // SWIZZLE_ENABLE bit is a lower bound on the raw count. An independent
     // count of one would trigger a refusal, but cannot occur in that case.
-    let sw = HeldBits { mask: 0xBFFF_0000, bits: 0x8004_0000 };
-    let select3 = HeldBits { mask: u32::MAX, bits: 3 << 28 };
+    let sw = HeldBits { mask: 0xBFFF_0000, bits: 0x8004_0000, ..HeldBits::default() };
+    let select3 = HeldBits { mask: u32::MAX, bits: 3 << 28, ..HeldBits::default() };
     let held = [HeldBits::default(), sw, HeldBits::default(), select3];
     assert_eq!(joint_range_outcomes(held, [0, 1, 1, 3], accepts), (true, false));
     assert_eq!(joint_range_outcomes(held, [0, 1, 2, 3], accepts), (true, true));
@@ -1417,15 +2338,155 @@ fn joint_buffer_range_preserves_affecting_bits_and_source_equalities() {
                                 expected.1 |= !result;
                             }
                         }
-                        let fields = [HeldBits { mask: u32::MAX, bits: u32::MAX },
-                            HeldBits { mask: !(3 << 16), bits: base }, HeldBits { mask: !7, bits: 0 },
-                            HeldBits { mask: u32::MAX, bits: word3 }];
+                        let fields = [HeldBits { mask: u32::MAX, bits: u32::MAX, ..HeldBits::default() },
+                            HeldBits { mask: !(3 << 16), bits: base, ..HeldBits::default() }, HeldBits { mask: !7, bits: 0, ..HeldBits::default() },
+                            HeldBits { mask: u32::MAX, bits: word3, ..HeldBits::default() }];
                         assert_eq!(joint_range_outcomes(fields, [0, 1, 2, 3], accepts), expected);
                     }
                 }
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn global_address_classes_preserve_bias_carry_alignment_and_encoding() {
+    // Brute force short cells around both ends of the guest address space,
+    // including the transition between raw low words, signed high and zero
+    // high encodings, and an invalid high word.
+    use super::super::ranges::GUEST_END;
+    for center in [0, 1 << 32, 1 << 47, GUEST_END] {
+        let low = center.saturating_sub(12);
+        let end = (center + 12).min(GUEST_END);
+        let host_high = (center.saturating_sub(1) >> 32) as u32;
+        for hi in [None, Some(host_high), Some(0xffff_0000 | host_high), Some(0xffff_8000), Some(0x10000)] {
+            for lo in [None, Some(u32::MAX - 3), Some(0), Some(9)] {
+                for align in [1, 4] {
+                    for bias in [0, 1, 7] {
+                        for boundary in low..end {
+                            let cell = [boundary, (boundary + 5).min(end)];
+                            let expected = (cell[0].saturating_sub(bias)..cell[1].saturating_add(align))
+                                .filter(|&raw| raw + bias < GUEST_END)
+                                .filter(|&raw| lo.is_none_or(|lo| raw as u32 == lo))
+                                .filter(|&raw| hi.is_none_or(|hi| {
+                                    super::super::guest::pointer_form(u64::from(hi) << 32 | u64::from(raw as u32))
+                                        .is_ok_and(|(address, _)| address == raw)
+                                }))
+                                .map(|raw| (raw + bias) & !(align - 1))
+                                .find(|base| (cell[0]..cell[1]).contains(base));
+                            assert_eq!(global_cell_base(cell, [lo, hi], bias, align), expected, "{cell:?} {lo:?} {hi:?} {align} {bias}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn joint_vsharp_compares_every_alias_shift_and_bias_carry_with_exact_words() {
+    use rdna::analysis::{Prov, ResKind, Resource};
+    let res = Resource { kind: ResKind::Buffer, dwords: vec![Prov::Unknown; 4],
+        read: true, written: false, formatted: false, atomic: false, scalar: false,
+        table: None, extent: None, proven_extent: Some(4), proven_index: 0, proven_voffset: 4, proven_soffset: 0 };
+    let accepts = |v: &Vsharp| super::buffer_range(v, &res, true, false).is_ok();
+    let held = |word| HeldBits { mask: u32::MAX, bits: word, ..HeldBits::default() };
+    let user = |offset| DwordInput::new(ByteOrigin::User, offset);
+    let addr = |offset| DwordInput::new(ByteOrigin::Guest, offset);
+    let caller = [0, 1, 2, 3];
+    let lo = HeldBits { mask: !15, bits: u32::MAX - 15, ..HeldBits::default() };
+    let hi = DwordInput { saved: Some((3 << 28) - 1), ..addr(4) };
+    let ptr = [addr(0), hi];
+    // V# count and flags use distinct biases on the same pointer. Word 0
+    // exposes the raw low word and constrains which joint carries are
+    // possible. Compare every value in the held class, including wrap.
+    for count_bias in [0u32, 1, 4, 8, 15, 256, 0x8000_0000, u32::MAX] {
+        for flags_bias in [0u32, 1, 4, 8, 15, 256, 0x8000_0000, u32::MAX] {
+            let stride = 0x8004_0000;
+            let fields = [lo, held(stride), HeldBits::default(), HeldBits::default()];
+            let bytes = BufferBytes::new([BufferInput::Word(ptr[0]), BufferInput::Word(user(4)),
+                BufferInput::Add { halves: ptr, bias: count_bias, high: false },
+                BufferInput::Add { halves: ptr, bias: flags_bias, high: true }], caller);
+            let mut expect = (false, false);
+            for low in lo.bits..=u32::MAX {
+                let high = hi.saved.unwrap().wrapping_add(u32::from(low.overflowing_add(flags_bias).1));
+                let pass = accepts(&Vsharp::decode(&[low, stride, low.wrapping_add(count_bias), high]));
+                expect.0 |= pass;
+                expect.1 |= !pass;
+            }
+            assert_eq!(correlated_range_outcomes(&bytes, fields, caller, accepts), expect,
+                "count bias {count_bias:#x} / flags bias {flags_bias:#x}");
+        }
+    }
+
+    // Resolve two syntactically different roots at every overlap shift
+    // of a dword, plus disjoint controls. The held unaligned load fixes
+    // all but at most one byte of the observed count/flags relationship.
+    let a = rdna::analysis::Ptr::User(0);
+    let b = rdna::analysis::Ptr::User(2);
+    let source0 = DwordInput::new(ByteOrigin::Relative(&a, [None; 2]), 8);
+    let source1 = DwordInput::new(ByteOrigin::Relative(&b, [None; 2]), 4);
+    let bytes = BufferBytes::new([BufferInput::Word(user(0)), BufferInput::Word(user(4)),
+        BufferInput::Word(source0), BufferInput::Word(source1)], caller);
+    let mut offsets = Vec::new();
+    bytes.visit_aliases(|class| {
+        let count = &class.steps[8..12];
+        let flags = &class.steps[12..16];
+        let (c, f) = count.iter().enumerate().find_map(|(c, count)| {
+            flags.iter().position(|flag| count.raw == flag.raw).map(|f| (c, f))
+        }).expect("overlap class contains a shared byte");
+        let shift = c as i32 - f as i32;
+        for (i, word) in count.iter().enumerate() {
+            for (j, flag) in flags.iter().enumerate() {
+                assert_eq!(word.raw == flag.raw, i as i32 == shift + j as i32);
+            }
+        }
+        offsets.push(shift);
+        false
+    });
+    offsets.sort_unstable();
+    assert_eq!(offsets, (-3..=3).collect::<Vec<_>>());
+    assert!(bytes.steps[8..12].iter().all(|count| bytes.steps[12..16].iter().all(|flags| count.raw != flags.raw)));
+
+    // With the low halves held, only the one exact overlapping shift can
+    // occur. A different held high half eliminates it despite equal lows.
+    let left = DwordInput::new(ByteOrigin::Relative(&a, [Some(16), Some(2)]), 8);
+    for (right_high, expected) in [(None, 1), (Some(3), 0)] {
+        let right = DwordInput::new(ByteOrigin::Relative(&b, [Some(20), right_high]), 4);
+        let bytes = BufferBytes::new([BufferInput::Word(user(0)), BufferInput::Word(user(4)),
+            BufferInput::Word(left), BufferInput::Word(right)], caller);
+        let mut overlaps = 0;
+        bytes.visit_aliases(|class| {
+            overlaps += 1;
+            assert!(class.steps[8..12].iter().zip(&class.steps[12..16]).all(|(a, b)| a.raw == b.raw));
+            false
+        });
+        assert_eq!(overlaps, expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn vsharp_pc_values_do_not_alias_their_instruction_addresses() {
+    use rdna::analysis::{Prov, Ptr, ResKind, Resource};
+    let res = Resource { kind: ResKind::Buffer,
+        dwords: vec![Prov::Unknown, Prov::Const(0), Prov::PtrLo(Ptr::Pc(4), 0), Prov::PtrHi(Ptr::Pc(0), 0)],
+        read: true, written: false, formatted: false, atomic: false, scalar: false, table: None,
+        extent: None, proven_extent: Some(4), proven_index: 0, proven_voffset: 4, proven_soffset: 0 };
+    let ptr = |p: &Ptr| {
+        let Ptr::Pc(offset) = *p else { unreachable!() };
+        let raw = (2u64 << 32) + offset;
+        std::array::from_fn(|i| DwordInput {
+            saved: Some((raw >> (32 * i)) as u32),
+            ..DwordInput::new(ByteOrigin::Pc(offset), 4 * i as u64)
+        })
+    };
+    let partition = joint_buffer_range(&[0, 0, 4, 2, 0, 0, 0, 0], 1, &res, |p| Ok(ptr(p)), |_, _| unreachable!(),
+        |v| super::buffer_range(v, &res, true, false).is_ok()).unwrap();
+    assert!(!partition.unknown_aliases);
+    assert!(matches!(partition.separated, ShadowDomain::BufferJointRange { pass: true, fail: false, .. }));
 }
 
 fn observe_table_rows<const OBSERVE: bool, const WHAT_IF: bool>(

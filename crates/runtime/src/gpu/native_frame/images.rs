@@ -1729,6 +1729,20 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         NativeImages::refill_overwritten(self, base, level, rects)
     }
 
+    fn refill_overwrite_sealed(
+        &mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, CoverRect)>,
+        evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
+    ) {
+        self.refill_overwrite_evaluated::<false, _>(tsharp, rects, &mut |_, _| {}, evaluation);
+    }
+
+    fn refill_overwritten_sealed(
+        &mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, CoverRect)>,
+        evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
+    ) {
+        self.refill_overwritten_evaluated::<false, _>(base, level, rects, &mut |_, _| {}, evaluation);
+    }
+
     fn refill_for_slots(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
         NativeImages::refill_for_slots(self, io)
     }
@@ -2749,6 +2763,8 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::refill::overwrite_request_fixtures;
 #[cfg(test)]
 pub(super) use tests::witness_targets;
 #[cfg(test)]

@@ -407,16 +407,8 @@ fn registers_refusal_with(
 }
 
 fn field_refusal(regs: &Regs, f: &Field, prog: Option<&CsProgram>) -> Option<(&'static str, u32)> {
-    let v = regs.get(Space::Sh, f.index);
-    let field = (v & f.mask()) >> f.lo;
-    match f.rule {
-        FieldRule::Undefined if field != 0 => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
-        FieldRule::AtMost(m) if field > m => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
-        FieldRule::NoEffectWithoutTrap if field != 0 && regs.get(Space::Sh, REG_RSRC2) & rdna::translate::RSRC2_TRAP_PRESENT != 0 => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
-        FieldRule::Unmodeled(want) if field != want => Some((refusal::REG_FIELD_UNMODELED, f.address())),
-        FieldRule::Program if prog.is_some_and(|p| (v ^ p.rsrc1) & f.mask() != 0) => Some((refusal::FLOAT_MODE_DIFFERS, f.address())),
-        _ => None,
-    }
+    dispatch_seal::check_compute_field(&mut Evaluation::off(), regs, f, prog)
+
 }
 
 /// The fields of the compute registers in force that carry a value the dispatch takes without reading it: a nonzero `WaveOnly` field,
@@ -445,7 +437,8 @@ pub fn wave_only_nonzero(regs: &Regs) -> Vec<&'static str> {
 /// the allocation and by nothing the instructions name (see `CsProgram::vgprs`).
 /// Cost per dispatch: one `of_field` (a shift, an add and a round-up) and one compare.
 fn vgpr_refusal(vgprs_field: u32, prog: &CsProgram, wave64: bool) -> Option<(&'static str, u32)> {
-    vgpr_allocation_refusal(vgprs_field, prog.rsrc1, prog.vgprs, wave64)
+    dispatch_seal::check_compute_vgpr(&mut Evaluation::off(), vgprs_field, prog, wave64)
+
 }
 
 #[inline(always)]
@@ -490,6 +483,31 @@ pub(crate) fn registers_refusal_what_if(
 use super::issue::allwhy;
 use allwhy::what_if::{Outcome as ShadowOutcome, Scope as ShadowScope, wifcomp::{self, Check as ShadowCheck, Domain as ShadowDomain, Trace as ShadowTrace}};
 use allwhy::what_if::table_readback as shader_probe;
+
+mod dispatch_seal;
+
+pub(super) const COMPUTE_SHAPE_ROWS: [rdna::seal::RowKey<'static>; 2] =
+    [dispatch_seal::COPY_SHAPE, dispatch_seal::FILL_SHAPE];
+#[cfg(test)]
+pub(crate) mod fixcompb;
+
+use rdna::seal::Evaluation;
+
+/// Use the same decision in the native walk and the replay observer. An exact
+/// replay operand is never relabelled as a missing premise or a varied input.
+macro_rules! compute_decision {
+    ($trace:expr, $epoch:expr, $row:ident, $function:ident($($arg:expr),* $(,)?)) => {{
+        compute_decision!(@scope $trace.seal_scope(), $epoch, $row, $function($($arg),*))
+    }};
+    (@scope $scope:expr, $epoch:expr, $row:ident, $function:ident($($arg:expr),* $(,)?)) => {{
+        if let Some((at, scope)) = $scope {
+            let mut evaluation = scope.compute_evaluation(at, $epoch, dispatch_seal::$row);
+            dispatch_seal::$function(&mut evaluation, $($arg),*)
+        } else {
+            dispatch_seal::$function(&mut Evaluation::off(), $($arg),*)
+        }
+    }};
+}
 
 const fn sh_address(index: u32) -> u32 {
     0xb000 + 4 * index
@@ -742,22 +760,18 @@ pub(super) fn what_if_arguments(
         return None;
     }
     let extent_valid = indirect_extent_valid(range);
-    shadow.native(at, ShadowCheck::IndirectExtent.rule(), 0, Outcome::Exact(extent_valid), Some(range.len), None);
+    shadow.check(at, ShadowCheck::IndirectExtent.rule(), 0, Outcome::Exact(extent_valid), Some(range.len));
     if !extent_valid {
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("indirect_argument_extent_invalid"), None);
         return None;
     }
     let arena = io.arena;
     let placed = arena.locate(range);
-    shadow.native_result(at, Rule::ArgumentPlacement, 0, &placed);
+    shadow.named(at, Rule::ArgumentPlacement, 0, Outcome::Exact(placed.is_ok()), None, placed.as_ref().err().copied());
     let Some(max_groups) = max else {
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("device_group_limits_unavailable"), None);
         return None;
     };
-    if range.len != 12 || range.base.checked_add(range.len).is_none() {
-        shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("indirect_argument_extent_invalid"), None);
-        return None;
-    }
     let (start, local) = what_if_launch_regs(d, regs);
     let image_sync_owed = images.guest_sync_owed(arena, range);
     let partial = std::array::from_fn(|axis| {
@@ -827,8 +841,7 @@ fn observe_local(regs: &Regs, initiator: u32, evidence: &mut allwhy::Evidence) -
 
 /// The dispatch initiator's own refusal: a bit no source defines (`INITIATOR_BITS_UNKNOWN`, the bits as the detail).
 pub fn initiator_refusal(initiator: u32) -> Option<(&'static str, Option<u32>)> {
-    let unknown = initiator & !INITIATOR_KNOWN;
-    (unknown != 0).then_some((refusal::INITIATOR_BITS_UNKNOWN, Some(unknown)))
+    dispatch_seal::check_initiator(&mut Evaluation::off(), initiator)
 }
 
 /// The census rows of the initiator bits that change nothing a program can read (`ORDERED_APPEND_*` here is only called for a program that
@@ -846,18 +859,18 @@ pub fn launch_rule_notes(initiator: u32, mut note: impl FnMut(&'static str)) {
 /// COMPUTE_SHADER_EN clear: the dispatch launches no waves (the bit is the enable of the dispatch itself; Linux gc_10_3_0_sh_mask.h and
 /// Mesa gfx103.json name it). Only when no unknown bit is set: an unknown bit is refused first (`initiator_refusal`).
 pub fn shader_en_clear_noop(initiator: u32) -> bool {
-    initiator & INITIATOR_COMPUTE_SHADER_EN == 0 && initiator & !INITIATOR_KNOWN == 0
+    !dispatch_seal::execute_shader(&mut Evaluation::off(), initiator)
 }
 
 /// PARTIAL_TG_EN is set and the COMPUTE_NUM_THREAD_PARTIAL fields (the high halves of COMPUTE_NUM_THREAD_X/Y/Z) are all zero. The dispatch path
 /// refuses a nonzero partial field (`PARTIAL_GROUP`) before this is asked.
 pub fn partial_tg_en_without_counts(initiator: u32, regs: &Regs) -> bool {
-    initiator & INITIATOR_PARTIAL_TG_EN != 0 && (0..3).all(|k| partial_count_clear(regs.get(Space::Sh, REG_NUM_THREAD_X + k)))
+    !dispatch_seal::check_partial_enable(&mut Evaluation::off(), initiator, regs)
 }
 
 #[inline(always)]
 fn partial_count_clear(word: u32) -> bool {
-    word >> 16 == 0
+    dispatch_seal::partial_count_is_clear(&mut Evaluation::off(), word)
 }
 
 #[inline(always)]
@@ -867,7 +880,7 @@ fn user_sgpr_count(rsrc2: u32) -> u32 {
 
 #[inline(always)]
 fn dispatch_past_end(dim: u32, start: u32) -> bool {
-    dim < start
+    !dispatch_seal::direct_axis_reaches_start(&mut Evaluation::off(), dim, start)
 }
 
 /// A direct dispatch's launch: where it starts and how many groups it runs (`direct_launch`).
@@ -902,16 +915,25 @@ pub struct DirectLaunch {
 ///
 /// Cost: a handful of integer compares per direct dispatch; nothing per frame.
 pub fn direct_launch(dim: [u32; 3], start: [u32; 3], initiator: u32, local: [u32; 3], max: [u32; 3]) -> Result<DirectLaunch, &'static str> {
+    let mut trace = ShadowTrace::<false>::new(None, At { queue: 0, submit: 0, packet: 0, seq: 0 });
+    direct_launch_with(dim, start, initiator, local, max, &mut trace, 0)
+}
+
+#[inline]
+fn direct_launch_with<const WHAT_IF: bool>(
+    dim: [u32; 3], start: [u32; 3], initiator: u32, local: [u32; 3], max: [u32; 3],
+    trace: &mut ShadowTrace<'_, WHAT_IF>, epoch: u64,
+) -> Result<DirectLaunch, &'static str> {
     let thread = initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
     let start = if initiator & INITIATOR_FORCE_START_AT_000 != 0 { [0; 3] } else { start };
     let (mut base, mut end, mut whole_threads) = ([0u32; 3], [0u32; 3], true);
     for k in 0..3 {
         if thread {
             let l = local[k].max(1);
-            if !dispatch_start_aligned(start[k], l) {
+            if !compute_decision!(trace, epoch, ALIGNMENT, direct_start_aligned(start[k], l)) {
                 return Err(refusal::DISPATCH_START_NOT_GROUP_ALIGNED);
             }
-            whole_threads &= dispatch_start_aligned(dim[k], l);
+            whole_threads &= compute_decision!(trace, epoch, WHOLE_THREADS, direct_whole_threads(dim[k], l));
             base[k] = start[k] / l;
             end[k] = dim[k].div_ceil(l);
         } else {
@@ -919,9 +941,9 @@ pub fn direct_launch(dim: [u32; 3], start: [u32; 3], initiator: u32, local: [u32
             end[k] = dim[k];
         }
     }
-    let past_end = (0..3).any(|k| dispatch_past_end(dim[k], start[k]));
+    let past_end = (0..3).any(|k| !compute_decision!(trace, epoch, PAST_END, direct_axis_reaches_start(dim[k], start[k])));
     let count = [end[0].saturating_sub(base[0]), end[1].saturating_sub(base[1]), end[2].saturating_sub(base[2])];
-    if base != [0; 3] && !past_end && !count.contains(&0) && (0..3).any(|k| !dispatch_base_fits(base[k], count[k], max[k])) {
+    if base != [0; 3] && !past_end && !count.contains(&0) && (0..3).any(|k| !compute_decision!(trace, epoch, BASE, direct_base_fits(base[k], count[k], max[k]))) {
         return Err(refusal::DISPATCH_BASE_OVER_LIMIT);
     }
     Ok(DirectLaunch { base, end, count, past_end, whole_threads })
@@ -944,11 +966,7 @@ pub(super) fn dispatch_base_fits(base: u32, count: u32, max: u32) -> bool {
 pub(super) fn indirect_start(start: [u32; 3]) -> Result<(), &'static str> {
     // VkDispatchIndirectCommand: "The members ... have the same meaning as
     // the corresponding parameters of vkCmdDispatch." All three are counts.
-    if start == [0; 3] {
-        Ok(())
-    } else {
-        Err(refusal::INDIRECT_DISPATCH_START_OFFSET)
-    }
+    dispatch_seal::check_indirect_start(&mut Evaluation::off(), start)
 }
 
 /// Refusal names of the dispatch path (stable: lane T's scorer matches them).
@@ -1842,17 +1860,9 @@ pub struct DispatchHeader {
 }
 
 impl DispatchHeader {
-    /// The header of a dispatch's registers, or `PARTIAL_GROUP` when a thread count has bits above 16 (a partial group).
+    /// The header of a dispatch's registers, or \`PARTIAL_GROUP\` when a thread count has bits above 16 (a partial group).
     pub fn read(regs: &Regs) -> Result<Self, &'static str> {
-        let mut local = [0u32; 3];
-        for (k, l) in local.iter_mut().enumerate() {
-            let w = regs.get(Space::Sh, REG_NUM_THREAD_X + k as u32);
-            if w >> 16 != 0 {
-                return Err(refusal::PARTIAL_GROUP);
-            }
-            *l = w & 0xFFFF;
-        }
-        Ok(Self { rsrc2: regs.get(Space::Sh, REG_RSRC2), local })
+        dispatch_seal::decode_store_header(&mut Evaluation::off(), regs)
     }
 }
 
@@ -2156,15 +2166,44 @@ pub(super) fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, a
     let check = if addressed { "descriptor.vsharp.byte_extent" } else { "descriptor.vsharp.swizzled_addressed" };
     super::issue::allwhy::what_if::wifrange::evaluate_range!(
         watch, "compute.rs::buffer_range", check, "the selected shader and actual buffer descriptor",
-        buffer_range_evaluated, v, res, addressed, wave64, watch)
+        buffer_range_ranges, v, res, addressed, wave64, watch)
+}
+#[inline(always)]
+fn buffer_range_ranges<Q: rdna::seal::EvaluationPolicy>(
+    v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch,
+    ranges: &mut Evaluation<'_, Q>,
+) -> Result<Option<u64>, &'static str> {
+    let result = decide_buffer_range(v, res, addressed, wave64, watch, &mut Evaluation::off(), ranges);
+    adopt_swizzled_bytes(result, ranges)
 }
 
 #[inline(always)]
 pub(super) fn buffer_range_evaluated<P: rdna::seal::EvaluationPolicy>(
     v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch,
-    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    evaluation: &mut Evaluation<'_, P>,
 ) -> Result<Option<u64>, &'static str> {
-    super::fmtbuf::v_sharp_fields_watched(v, watch)?;
+    let check = if addressed { "descriptor.vsharp.byte_extent" } else { "descriptor.vsharp.swizzled_addressed" };
+    let result = watch.seal_range_call("compute.rs::buffer_range", check,
+        "the selected shader and actual buffer descriptor", |context| {
+            if let Some((batch, input)) = context {
+                let mut ranges = super::issue::allwhy::what_if::wifrange::command_evaluation(batch, input);
+                let result = decide_buffer_range(v, res, addressed, wave64, watch, evaluation, &mut ranges);
+                adopt_swizzled_bytes(result, &mut ranges)
+            } else {
+                decide_buffer_range(v, res, addressed, wave64, watch, evaluation, &mut Evaluation::off())
+            }
+        });
+    rdna::consume_decision!(P, evaluation, "wifcomp.vsharp.range.use", result)
+}
+
+#[inline(always)]
+fn decide_buffer_range<P: rdna::seal::EvaluationPolicy, Q: rdna::seal::EvaluationPolicy>(
+    v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch,
+    evaluation: &mut Evaluation<'_, P>, ranges: &mut Evaluation<'_, Q>,
+) -> Result<Option<u64>, &'static str> {
+    if let Err(reason) = super::fmtbuf::v_sharp_fields_watched(v, watch) {
+        return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.fields_refused", Err(reason));
+    }
     let linear = !super::fmtbuf::swizzled(v);
     if watch.enabled() {
         if res.scalar {
@@ -2178,29 +2217,32 @@ pub(super) fn buffer_range_evaluated<P: rdna::seal::EvaluationPolicy>(
     }
     if linear {
         if res.scalar {
-            return Ok(Some(super::ranges::scalar_span(v).len));
+            return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.linear_scalar",
+                Ok(Some(super::ranges::scalar_span(v).len)));
         }
-        return Ok(super::ranges::linear_bytes_with(v, || super::ranges::vector_access_with(res, watch), watch));
+        return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.linear_vector",
+            Ok(super::ranges::linear_bytes_with(v, || super::ranges::vector_access_with(res, watch), watch)));
     }
     if watch.enabled() {
         watch.under_predicate("compute.rs::buffer_range", || {
             decisive_table_visit(watch, R::BufferAddressed, 0, "swizzled_buffer_has_device_address", addressed, None);
         });
     }
-    if !swizzled_binding_addressed(addressed, evaluation) {
-        let result = Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING);
-        return adopt_swizzled_bytes(result, evaluation);
+    if !swizzled_binding_addressed(addressed, ranges) {
+        return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.addressing_refused",
+            Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING));
     }
     if res.scalar {
-        return adopt_swizzled_bytes(Err(super::fmtbuf::refusal::SWIZZLED_SCALAR), evaluation);
+        return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.scalar_refused",
+            Err(super::fmtbuf::refusal::SWIZZLED_SCALAR));
     }
     let result = super::fmtbuf::swizzled_bytes_evaluated(v, super::fmtbuf::SwzUse::of(res).reach,
-        if wave64 { 64 } else { 32 }, evaluation);
+        if wave64 { 64 } else { 32 }, ranges);
     if watch.enabled() {
         watch.under_predicate("compute.rs::buffer_range", || {
             watch.result(R::BufferRange, &result);
             decisive_table_visit(watch, R::BufferRange, 0, "swizzled_bytes_result", result.is_ok(), None);
-            // AMD RDNA2 ISA Tables 35, 37 and §8.1.5. The native byte
+            // AMD RDNA2 ISA Tables 35, 37 and Â§8.1.5. The native byte
             // extent requires agreement with the GFX10 Mesa bound for
             // select 3; swizzled_bytes is the production check for both.
             watch.record(R::BufferRange, 1, RangeOutcome::Relation {
@@ -2209,7 +2251,10 @@ pub(super) fn buffer_range_evaluated<P: rdna::seal::EvaluationPolicy>(
             }, None, None);
         });
     }
-    adopt_swizzled_bytes(result, evaluation)
+    match result {
+        Ok(bytes) => rdna::decide!(P, evaluation, "wifcomp.vsharp.range.swizzled_accepted", Ok(bytes)),
+        Err(reason) => rdna::decide!(P, evaluation, "wifcomp.vsharp.range.swizzled_refused", Err(reason)),
+    }
 }
 
 #[inline(always)]
@@ -2286,7 +2331,6 @@ fn buffer_range_with_watch<const WHAT_IF: bool>(
         };
         trace.native(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Selector { taken, route }, reason);
     }
-    range
 }
 
 /// V# NUM_RECORDS is free, with its other words and the program held.
@@ -2481,6 +2525,13 @@ pub trait CsGpu {
     fn upload_resolved(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
         self.upload(cb, words)
     }
+
+    fn upload_replay(
+        &mut self, cb: vk::CommandBuffer, words: &[u32], resolved: bool,
+        _: &mut Evaluation<'_, rdna::seal::On>,
+    ) -> Result<(vk::Buffer, u64), &'static str> {
+        if resolved { self.upload_resolved(cb, words) } else { self.upload(cb, words) }
+    }
     /// The device address of `buffer` (a program that reads its buffers by address, `ComputeObject::addresses`).
     fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {
         let _ = buffer;
@@ -2589,7 +2640,7 @@ pub(super) fn buffer_spec_of_form(formatted: bool) -> ResSpec {
 
 #[inline]
 fn plain_sgpr_block_fits(dwords: u32) -> bool {
-    dwords <= SGPR_BLOCK_MAX
+    dispatch_seal::plain_sgpr_block_fits(&mut Evaluation::off(), dwords)
 }
 
 #[inline]
@@ -2607,17 +2658,17 @@ pub(super) fn sgpr_block_fits<const WHAT_IF: bool>(
 
 #[inline]
 fn storage_mips_write_only(res: &rdna::analysis::Resource) -> bool {
-    res.written && !res.read
+    dispatch_seal::storage_mips_write_only(&mut Evaluation::off(), res)
 }
 
 #[inline]
 fn storage_mips_span_fits(t: &Tsharp) -> bool {
     // RDNA2 ISA Table 45 defines BASE_LEVEL and LAST_LEVEL in the T#.
     // The translation has MIP_VIEWS per-level storage image bindings.
-    t.last_level >= t.base_level && t.last_level - t.base_level < tr::MIP_VIEWS
+    dispatch_seal::storage_mips_span_fits(&mut Evaluation::off(), t)
 }
 
-/// AMD RDNA2 ISA §8.2.6, Table 45, "Image Resource Definition". The
+/// AMD RDNA2 ISA Â§8.2.6, Table 45, "Image Resource Definition". The
 /// replay and dispatch lookup read the same descriptor before specializing
 /// its TYPE and format. A device-owned word cannot prove a CPU spec.
 #[inline]
@@ -2636,6 +2687,31 @@ fn dispatch_descriptor<const OBSERVE: bool>(
         }
     }
     Ok((!gpu).then_some(words))
+}
+
+type DescriptorWords = ([u32; 8], Vec<Src>, bool);
+
+#[inline]
+fn read_compute_binding<const WHAT_IF: bool>(
+    guest: &Guest<'_>, sources: &[rdna::analysis::Prov], user: &[u32], code_base: u64,
+    trace: &mut ShadowTrace<'_, WHAT_IF>, version: u64, watch: impl Watch,
+) -> Result<DescriptorWords, Why> {
+    let mut words = [0u32; 8];
+    let mut device_sources = Vec::new();
+    let mut device_reads = false;
+    for (word, source) in words.iter_mut().zip(sources) {
+        let value = super::issue::allwhy::what_if::wifrange::evaluate_range!(
+            watch, "compute/survey.rs::survey_resources", "binding.resource.word",
+            "resource provenance and recorded user data at the original dword",
+            resource_word_evaluated,
+            || compute_decision!(trace, version, DESCRIPTOR_WORD, read_descriptor_word(guest, source, user, code_base)))?;
+        if let Val::Known(value) = value {
+            *word = value;
+        }
+        device_reads |= matches!(value, Val::Gpu(_));
+        device_sources.push(value.src());
+    }
+    Ok((words, device_sources, device_reads))
 }
 
 /// Only the proof of a user word can supply a descriptor operand. Follow
@@ -2865,18 +2941,43 @@ pub(crate) fn common_table_spec(entries: &[Option<Tsharp>]) -> Result<ResSpec, &
 }
 
 #[inline(always)]
+fn decide_range_plan<Q: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, Q>, plan: impl FnOnce() -> Result<Arc<Analysed>, Why>,
+) -> Result<Arc<Analysed>, Why> {
+    match plan() {
+            Ok(plan) => rdna::decide!(Q, evaluation, "range.compute_plan.accept", Ok(plan)),
+            Err(reason) => rdna::decide!(Q, evaluation, "range.compute_plan.refuse", Err(reason)),
+        }
+}
+
+#[inline(always)]
+fn adopt_range_plan<Q: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, Q>, plan: impl FnOnce() -> Result<Arc<Analysed>, Why>,
+) -> Result<Arc<Analysed>, Why> {
+    let plan = decide_range_plan(evaluation, plan);
+    rdna::consume_decision!(Q, evaluation, "range.compute_plan.use", plan)
+}
+
+#[inline(always)]
 pub(super) fn resource_slot_evaluated<'a, P: rdna::seal::EvaluationPolicy>(
     slots: &'a ComputeSlots, index: usize, evaluation: &mut rdna::seal::Evaluation<'_, P>,
 ) -> Option<&'a ResSlot> {
-    let slot = decide_resource_slot(slots, index, evaluation);
+    adopt_resource_slot(|| slots.res.iter().find(|slot| slot.res as usize == index), evaluation)
+}
+
+#[inline(always)]
+fn adopt_resource_slot<'a, P: rdna::seal::EvaluationPolicy>(
+    find: impl FnOnce() -> Option<&'a ResSlot>, evaluation: &mut Evaluation<'_, P>,
+) -> Option<&'a ResSlot> {
+    let slot = decide_resource_slot(find, evaluation);
     rdna::consume_decision!(P, evaluation, "range.compute_slot.use", slot)
 }
 
 #[inline(always)]
 fn decide_resource_slot<'a, P: rdna::seal::EvaluationPolicy>(
-    slots: &'a ComputeSlots, index: usize, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    find: impl FnOnce() -> Option<&'a ResSlot>, evaluation: &mut Evaluation<'_, P>,
 ) -> Option<&'a ResSlot> {
-    match slots.res.iter().find(|slot| slot.res as usize == index) {
+    match find() {
         Some(slot) => rdna::decide!(P, evaluation, "range.compute_slot.accept", Some(slot)),
         None => rdna::decide!(P, evaluation, "range.compute_slot.refuse", None),
     }
@@ -2886,15 +2987,22 @@ fn decide_resource_slot<'a, P: rdna::seal::EvaluationPolicy>(
 pub(super) fn buffer_spec_evaluated<P: rdna::seal::EvaluationPolicy>(
     formatted: bool, v: &Vsharp, stored: ResSpec, evaluation: &mut rdna::seal::Evaluation<'_, P>,
 ) -> bool {
-    let matches = decide_buffer_spec(formatted, v, stored, evaluation);
+    adopt_buffer_spec(|| buffer_spec(formatted, v) == stored, evaluation)
+}
+
+#[inline(always)]
+fn adopt_buffer_spec<P: rdna::seal::EvaluationPolicy>(
+    matches: impl FnOnce() -> bool, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    let matches = decide_buffer_spec(matches, evaluation);
     rdna::consume_decision!(P, evaluation, "range.compute_buffer_spec.use", matches)
 }
 
 #[inline(always)]
 fn decide_buffer_spec<P: rdna::seal::EvaluationPolicy>(
-    formatted: bool, v: &Vsharp, stored: ResSpec, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    matches: impl FnOnce() -> bool, evaluation: &mut Evaluation<'_, P>,
 ) -> bool {
-    if buffer_spec(formatted, v) == stored {
+    if matches() {
         rdna::decide!(P, evaluation, "range.compute_buffer_spec.accept", true)
     } else {
         rdna::decide!(P, evaluation, "range.compute_buffer_spec.refuse", false)
@@ -3826,7 +3934,7 @@ pub(super) fn read_table_evaluated<const OBSERVE: bool, P, Q: rdna::seal::Evalua
     device_offer: impl FnOnce() -> Option<super::bindless::TableFacts>, evaluation: &mut rdna::seal::Evaluation<'_, Q>,
 ) -> Result<TableRead, Why> {
     let watch = guest.watch;
-    let result = watch.under_predicate("compute.rs::read_table", || check_table_rows(guest, source, strict, spec, device_offer, evaluation));
+    let result = watch.under_predicate("compute.rs::read_table", || check_table_rows::<OBSERVE, false, _, Q>(guest, source, strict, spec, device_offer, None, evaluation));
     rdna::consume_decision!(Q, evaluation, "range.table_read.use", result)
 }
 
@@ -3912,9 +4020,11 @@ fn usable_table_row<P: rdna::seal::EvaluationPolicy>(
     }
 }
 
-fn check_table_rows<const OBSERVE: bool, P, Q: rdna::seal::EvaluationPolicy>(
+fn check_table_rows<const OBSERVE: bool, const SEALED: bool, P, Q: rdna::seal::EvaluationPolicy>(
     guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, source: TableSource<P>, strict: bool, spec: Option<ResSpec>,
-    device_offer: impl FnOnce() -> Option<super::bindless::TableFacts>, evaluation: &mut rdna::seal::Evaluation<'_, Q>,
+    device_offer: impl FnOnce() -> Option<super::bindless::TableFacts>,
+    mut seal: Option<(At, u64, &mut ShadowScope)>,
+    evaluation: &mut rdna::seal::Evaluation<'_, Q>,
 ) -> Result<TableRead, Why> {
     use super::issue::allwhy::what_if::wifrange::selection;
     let watch = guest.watch;
@@ -3937,7 +4047,13 @@ fn check_table_rows<const OBSERVE: bool, P, Q: rdna::seal::EvaluationPolicy>(
         selection::index_domain(n, watch);
         gate.and_then(Result::err)
     } else {
-        super::bindless::table_gate_watched(n, watch).map_err(|name| Why::at(name, base))?;
+        if SEALED {
+            let epoch = seal.as_ref().map_or(0, |(_, epoch, _)| *epoch);
+            compute_decision!(@scope seal.as_mut().map(|(at, _, scope)| (*at, &mut **scope)),
+                epoch, TABLE_EXTENT, table_extent_allowed_watched(n, watch))
+        } else {
+            super::bindless::table_gate_watched(n, watch)
+        }.map_err(|name| Why::at(name, base))?;
         None
     };
     let on_device = table_read_route(&addr, || guest.gpu_written(base, 32 * n), evaluation);
@@ -4019,7 +4135,14 @@ fn check_table_rows<const OBSERVE: bool, P, Q: rdna::seal::EvaluationPolicy>(
         let mut missing_format_writer = false;
         for (j, dw) in d.iter_mut().enumerate() {
             let result = read_table_word(guest, j, &mut missing_format_writer, || {
-                guest.word_with_evidence(R::TableWord, j as u8, || guest.word(a + 4 * j as u64))
+                let address = a + 4 * j as u64;
+                if SEALED {
+                    let epoch = seal.as_ref().map_or(0, |(_, epoch, _)| *epoch);
+                    compute_decision!(@scope seal.as_mut().map(|(at, _, scope)| (*at, &mut **scope)),
+                        epoch, TABLE_WORD, read_cpu_table_word(guest, j as u8, address))
+                } else {
+                    dispatch_seal::read_cpu_table_word(&mut Evaluation::off(), guest, j as u8, address)
+                }
             });
             match table_word_result(result, evaluation) {
                 Ok(v) => {
@@ -4553,7 +4676,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     /// The analysis plan of the program at `addr`, proven to be the program the walk named by its hash, with its image
     /// uses and whether its result can depend on the order its waves run in.
     fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds) -> Result<Arc<Analysed>, Why> {
-        self.plan_evaluated(arena, program, addr, rsrc2, seeds, &mut rdna::seal::Evaluation::off())
+        dispatch_seal::adopt_compute_plan(&mut Evaluation::off(), self, arena, program, addr, rsrc2, seeds)
     }
 
     #[inline(always)]
@@ -4561,28 +4684,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         &mut self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds,
         evaluation: &mut rdna::seal::Evaluation<'_, Q>,
     ) -> Result<Arc<Analysed>, Why> {
-        let plan = self.decide_plan(arena, program, addr, rsrc2, seeds, evaluation);
-        rdna::consume_decision!(Q, evaluation, "range.compute_plan.use", plan)
+        adopt_range_plan(evaluation, || self.plan(arena, program, addr, rsrc2, seeds))
     }
 
-    fn decide_plan<Q: rdna::seal::EvaluationPolicy>(
-        &mut self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds,
-        evaluation: &mut rdna::seal::Evaluation<'_, Q>,
-    ) -> Result<Arc<Analysed>, Why> {
-        let key = (program, addr, rsrc2, seeds);
-        let facts = match self.facts.get(&key) {
-            Some(facts) => facts.clone(),
-            None => {
-                let facts = Self::analyse(arena, program, addr, rsrc2, seeds);
-                self.facts.insert(key, facts.clone());
-                facts
-            }
-        };
-        match facts {
-            Ok(plan) => rdna::decide!(Q, evaluation, "range.compute_plan.accept", Ok(plan)),
-            Err(name) => rdna::decide!(Q, evaluation, "range.compute_plan.refuse", Err(Why::at(name, addr))),
-        }
-    }
+
 
     fn observed_plan(&self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds) -> Result<Arc<Analysed>, Why> {
         let key = (program, addr, rsrc2, seeds);
@@ -4630,6 +4735,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     }
 
     fn analyse(arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds) -> Facts {
+        Self::analyse_evaluated(arena, program, addr, rsrc2, seeds, &mut super::fixcompc::Trace::off(&mut ()))
+    }
+
+    fn analyse_evaluated<F: super::fixcompc::TracePolicy>(
+        arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds,
+        fill_trace: &mut super::fixcompc::Trace<'_, F>,
+    ) -> Facts {
         let user_sgprs = (rsrc2 >> 1) & 0x1F;
         let insts = Self::decode_program(arena, program, addr)?;
         let plan = rdna::analysis::analyze_native(&insts, user_sgprs as u16, 0, &seeds);
@@ -4639,7 +4751,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let order = wave_order(&insts);
         let image_uses = super::images::image_uses(&insts, &plan);
         let fetches = super::images::fetches(&insts, &plan);
-        let fill = super::fillproof::prove(&insts, user_sgprs as u16);
+        let fill = super::fillproof::prove_evaluated(
+            &insts, user_sgprs as u16, &mut wifcomp::ProofTrace::<false>(None), fill_trace,
+        );
         let copy = super::copyproof::prove(&insts, user_sgprs as u16);
         let unbounded_store = rdna::analysis::unbounded_store(&insts);
         let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
@@ -4666,23 +4780,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
 
     fn place_with<const WHAT_IF: bool>(
         &self, arena: &dyn Arena, range: GuestRange, storage: bool,
-        pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>, watch: impl Watch, window: impl Watch,
+        mut diagnostics: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64, bool, Option<u64>)>, watch: impl Watch, window: impl Watch,
     ) -> Result<Placed, Why> {
-        self.place_sealed_with(arena, range, storage, pointer, watch, window, watch)
+        self.place_sealed_with(arena, range, storage, diagnostics, watch, window, watch)
     }
 
     #[inline(always)]
     fn place_sealed_with<const WHAT_IF: bool>(
         &self, arena: &dyn Arena, range: GuestRange, storage: bool,
-        pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>, watch: impl Watch, window: impl Watch, seal: impl Watch,
+        diagnostics: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64, bool, Option<u64>)>, watch: impl Watch, window: impl Watch, seal: impl Watch,
     ) -> Result<Placed, Why> {
         let check = if range.len == 0 { "binding.resource.null" } else { "binding.resource.placement" };
         seal.seal_range_call("compute.rs::SeamCompute::place", check, "native placement of the requested guest range", |context| {
             if let Some((batch, input)) = context {
                 let mut evaluation = super::issue::allwhy::what_if::wifrange::command_evaluation(batch, input);
-                self.place_evaluated(arena, range, storage, pointer, watch, window, &mut evaluation)
+                self.place_evaluated(arena, range, storage, diagnostics, watch, window, &mut evaluation)
             } else {
-                self.place_evaluated(arena, range, storage, pointer, watch, window, &mut rdna::seal::Evaluation::off())
+                self.place_evaluated(arena, range, storage, diagnostics, watch, window, &mut rdna::seal::Evaluation::off())
             }
         })
     }
@@ -4690,19 +4804,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     #[inline(always)]
     pub(super) fn place_evaluated<const WHAT_IF: bool, Q: rdna::seal::EvaluationPolicy>(
         &self, arena: &dyn Arena, range: GuestRange, storage: bool,
-        pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>, watch: impl Watch, window: impl Watch,
+        diagnostics: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64, bool, Option<u64>)>, watch: impl Watch, window: impl Watch,
         evaluation: &mut rdna::seal::Evaluation<'_, Q>,
     ) -> Result<Placed, Why> {
-        let result = self.decide_place(arena, range, storage, pointer, watch, window, evaluation);
+        let result = self.decide_place(arena, range, storage, diagnostics, watch, window, evaluation);
         rdna::consume_decision!(Q, evaluation, "range.compute_place.use", result)
     }
 
     #[inline(always)]
     fn decide_place<const WHAT_IF: bool, Q: rdna::seal::EvaluationPolicy>(
         &self, arena: &dyn Arena, range: GuestRange, storage: bool,
-        pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>, watch: impl Watch, window: impl Watch,
+        mut diagnostics: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64, bool, Option<u64>)>, watch: impl Watch, window: impl Watch,
         evaluation: &mut rdna::seal::Evaluation<'_, Q>,
     ) -> Result<Placed, Why> {
+        let epoch = diagnostics.as_ref().and_then(|(_, _, _, epoch)| *epoch);
         let base = range.base;
         let len = range.len;
         let validated = super::ranges::guest_range_with(base, len, watch);
@@ -4735,14 +4850,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         validated.map_err(|name| Why::at(name, base))?;
         if len == 0 {
-            let allowed = compute_empty_binding(storage, || self.gpu.null_storage(), evaluation);
+            let allowed = compute_decision!(@scope epoch.and_then(|_| diagnostics.as_mut().and_then(|(t, ..)| t.seal_scope())), epoch.unwrap_or_default(),
+                STORAGE_NULL, storage_null_available_with(|| compute_empty_binding(storage, || self.gpu.null_storage(), evaluation)));
             decisive_table_visit(watch, R::ResourceNull, 0, "empty_resource_has_valid_storage_route", allowed, Some(base));
             if !allowed {
                 return Err(Why::at("buffer_null_descriptor_unavailable", base));
             }
             return Ok(Placed { buf: None, range, offset: 0, vk_range: 0, bias: 0 });
         }
-        let storage_fits = compute_storage_length(storage, len, || self.gpu.max_range(), evaluation);
+        let storage_fits = compute_decision!(@scope epoch.and_then(|_| diagnostics.as_mut().and_then(|(t, ..)| t.seal_scope())), epoch.unwrap_or_default(),
+            STORAGE_EXTENT, storage_range_fits_with(|| compute_storage_length(storage, len, || self.gpu.max_range(), evaluation)));
         decisive_table_visit(watch, R::ResourceStorageLength, 0, "nonempty_storage_range_fits_device_limit", storage_fits, Some(len));
         if !storage_fits {
             return Err(Why::named(refusal::BUFFER_UNRESOLVED, "buffer_over_device_range", base));
@@ -4752,13 +4869,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         if !shader_fits {
             return Err(Why::at("buffer_over_shader_range", base));
         }
-        let located = compute_locate(arena, range, evaluation);
-        if WHAT_IF && let Some((trace, resource)) = pointer {
+        let located = compute_decision!(@scope epoch.and_then(|_| diagnostics.as_mut().and_then(|(t, ..)| t.seal_scope())), epoch.unwrap_or_default(),
+            BUFFER_PLACE, locate_compute_buffer_with(|| compute_locate(arena, range, evaluation)));
+        if WHAT_IF && let Some((trace, resource, true, _)) = diagnostics.as_mut() {
             let (taken, route) = match located {
                 Ok(_) => (true, "global_pointer_mapped"),
                 Err(_) => (false, "global_pointer_unmapped"),
             };
-            trace.native(ShadowCheck::BufferPlace, resource, 1, ShadowOutcome::Selector { taken, route },
+            trace.indexed(ShadowCheck::BufferPlace, *resource, 1, ShadowOutcome::Selector { taken, route },
                 located.as_ref().err().copied());
         }
         watch.result(R::ResourcePlace, &located);
@@ -4771,7 +4889,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let buf = located.map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?;
         let (offset, vk_range, bias) = if storage {
             let max = self.gpu.max_range();
-            super::ranges::storage_window_with(buf.offset, len, self.gpu.storage_align().max(4), max, window)
+            compute_decision!(@scope epoch.and_then(|_| diagnostics.as_mut().and_then(|(t, ..)| t.seal_scope())), epoch.unwrap_or_default(),
+                STORAGE_WINDOW, place_storage_window(buf.offset, len, self.gpu.storage_align().max(4), max, window))
                 .map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?
         } else {
             (buf.offset, len, 0)
@@ -4895,18 +5014,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         crate::heapprobe::set_program(program);
         // The recorder's write epoch before this command declares anything (`resolve::Stamp`).
         let epoch0 = cx.io.rec.write_epoch();
+        trace.overwrite_epoch(epoch0);
         let run_all = cx.unrun.run_all();
         self.lax.borrow_mut().clear();
         if run_all {
             // `--run-all`: the image store's stand-ins of an earlier command are not this command's.
             let _ = cx.images.take_stand_ins();
         }
-        if d.predicated {
+        if !compute_decision!(trace, epoch0, PREDICATION, predication_allows(d.predicated)) {
             return Err(Why::new(refusal::PREDICATION_UNPROVEN));
         }
         // COMPUTE_SHADER_EN clear: no waves launch, so there is nothing to look up, bind or record (an unknown initiator bit is refused first,
         // below). Counted: `compute_shader_en_clear_noop`.
-        if shader_en_clear_noop(d.initiator) {
+        if !compute_decision!(trace, epoch0, ENABLE, execute_shader(d.initiator)) {
             if C::ENABLED { cx.images.note_compute_launch(super::images::name::COMPUTE_SHADER_EN_CLEAR_NOOP); }
             return Ok(());
         }
@@ -4943,19 +5063,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // could not name alone (an image's dimension and class) choose among several, by the dispatch's own specs.
         let mut by_header: Option<DispatchHeader> = None;
         let (prog, specs) = {
-            match cx.shaders.compute(&id) {
+            match compute_decision!(trace, epoch0, STORE_ID, lookup_store_id(cx.shaders, &id)) {
                 Ok(p) => (p, None),
                 // One id under several stored headers: the dispatch's own RSRC2 and thread counts choose (one compare per stored
                 // program of the id, only for such an id).
                 Err(refusal::STORE_HEADER_AMBIGUOUS) => {
-                    let header = match DispatchHeader::read(regs) {
+                    let header = compute_decision!(trace, epoch0, HEADER_DECODE, decode_store_header(regs));
+                    let header = match header {
                         Ok(header) => header,
                         Err(name) => {
                             stop_lookup!(name);
                             return Err(Why::new(name));
                         }
                     };
-                    match cx.shaders.compute_by_header(&id, &header) {
+                    match compute_decision!(trace, epoch0, STORE_HEADER, lookup_store_header(cx.shaders, &id, &header)) {
                         Ok(p) => {
                             by_header = Some(header);
                             (p, None)
@@ -4976,7 +5097,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
                 Err(refusal::STORE_SPEC_AMBIGUOUS) => {
                     // A descriptor a shader of the frame wrote has no spec here (`None`): it is checked on the device against the stored one.
-                    let (specs, addresses) = match self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program) {
+                    let (specs, addresses) = match compute_decision!(trace, epoch0, STORE_SPECS,
+                        adopt_dispatch_specs(self, cx.io.arena, cx.unrun.book(), at, regs, program)) {
                         Ok(specs) => specs,
                         Err(why) => {
                             if C::ENABLED {
@@ -4986,7 +5108,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             return Err(why);
                         }
                     };
-                    match cx.shaders.compute_for(&id, &specs, addresses) {
+                    match compute_decision!(trace, epoch0, STORE_SPEC_LOOKUP, lookup_store_specs(cx.shaders, &id, &specs, addresses)) {
                         Ok(p) => (p, Some((specs, addresses))),
                         Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, Some(&specs[..]))).flatten() {
                             Some(l) => {
@@ -5029,36 +5151,48 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         if C::ENABLED && prog.denorm32_left {
             cx.images.note_float_module(ash::vk::Handle::as_raw(prog.object.shader));
         }
-        if let Some((n, detail)) = initiator_refusal(d.initiator) {
+        if let Some((n, detail)) = compute_decision!(trace, epoch0, INITIATOR, check_initiator(d.initiator)) {
             return Err(Why { detail, ..Why::new(n) });
         }
         let mut local = [0u32; 3];
         for (k, l) in local.iter_mut().enumerate() {
             let w = regs.get(Space::Sh, REG_NUM_THREAD_X + k as u32);
-            if !partial_count_clear(w) {
+            if !compute_decision!(trace, epoch0, PARTIAL, partial_count_is_clear(w)) {
                 return Err(Why::new(refusal::PARTIAL_GROUP));
             }
             *l = w & 0xFFFF;
         }
-        if partial_tg_en_without_counts(d.initiator, regs) {
+        if !compute_decision!(trace, epoch0, PARTIAL_ENABLE, check_partial_enable(d.initiator, regs)) {
             return Err(Why::new(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
         }
-        if local != prog.object.local_size || regs.get(Space::Sh, REG_RSRC2) != prog.rsrc2 {
+        if !compute_decision!(trace, epoch0, HEADER_MATCH, check_store_header_match(local, regs, &prog)) {
             return Err(Why::new(refusal::REGS_DIFFER_HEADER));
         }
-        let register_stop = if WHAT_IF && W::ENABLED && let Some(scope) = trace.scope() {
-            registers_refusal_what_if(
-                regs, &prog, wave64, *at, || crate::gpu::offer_modes::current().digest_bits(),
-                W::store_vgpr_inputs(&self.store_vgprs), &mut scope.translation_seal, &mut scope.sealed,
-            )
+        let register_refusal = if WHAT_IF && trace.scope().is_some() {
+            // The fast mask check and the detailed checks share FIELDS.
+            // Replay consumes the detailed decisions in their native
+            // refusal order. Strict and live keep the mask fast path.
+            FIELDS.iter().filter(|f| f.space == Space::Sh).find_map(|f| {
+                compute_decision!(trace, epoch0, REGISTER_FIELD, check_compute_field(regs, f, Some(&prog)))
+            }).or_else(|| {
+                let field = regs.get(Space::Sh, REG_RSRC1) & checks().vgpr_mask;
+                let recorded = compute_decision!(trace, epoch0, REGISTER_VGPR, check_compute_vgpr(field, &prog, wave64));
+                if W::ENABLED && let Some(scope) = trace.scope() {
+                    let _ = registers_refusal_what_if(
+                        regs, &prog, wave64, *at, || crate::gpu::offer_modes::current().digest_bits(),
+                        W::store_vgpr_inputs(&self.store_vgprs), &mut scope.translation_seal, &mut scope.sealed,
+                    );
+                }
+                recorded
+            })
         } else {
             registers_refusal(regs, &prog, wave64)
         };
-        if let Some((n, a)) = register_stop {
+        if let Some((n, a)) = register_refusal {
             return Err(Why { detail: Some(a), ..Why::new(n) });
         }
         let user_sgprs = user_sgpr_count(prog.rsrc2);
-        if user_sgprs > MAX_USER_SGPRS {
+        if !compute_decision!(trace, epoch0, USER_SGPRS, user_sgprs_fit(user_sgprs)) {
             return Err(Why::new(refusal::USER_SGPR_OVER_16));
         }
 
@@ -5076,16 +5210,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let mut past_end = false;
         let groups = match (d.groups, d.indirect) {
             (Some(g), None) => {
-                let l = direct_launch(g, start_of(regs), d.initiator, local, self.gpu.max_group_count()).map_err(Why::new)?;
+                let l = direct_launch_with(g, start_of(regs), d.initiator, local, self.gpu.max_group_count(), trace, epoch0).map_err(Why::new)?;
                 (start, count, past_end, whole_threads) = (l.base, l.count, l.past_end, l.whole_threads);
                 l.end
             }
             (None, Some(r)) => {
                 // An image's bytes the arguments lie in are put in the arena first (the args job reads them there).
                 serve_images(cx, r).map_err(|n| Why::at(n, r.base))?;
-                let buf = cx.io.arena.locate(r).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
+                let buf = compute_decision!(trace, epoch0, INDIRECT_PLACEMENT, place_indirect(cx.io.arena, r))
+                    .map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
                 // The arguments a skipped command may have written are not what the device holds.
-                if cx.unrun.covers(r) {
+                if compute_decision!(trace, epoch0, INDIRECT_WRITER, check_indirect_writer(&cx.unrun, r)) {
                     if !run_all {
                         return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
                     }
@@ -5104,10 +5239,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                 }
                 // Vulkan has no indirect form of vkCmdDispatchBase: a start offset cannot be launched by the arguments.
-                indirect_start(start).map_err(|name| Why::at(name, r.base))?;
+                compute_decision!(trace, epoch0, INDIRECT_START, check_indirect_start(start)).map_err(|name| Why::at(name, r.base))?;
                 // No word of the arguments is read here: the args job copies them to the engine's ring (thread dimensions turned
                 // into groups, counts checked against `maxComputeWorkGroupCount`) and the launch reads them from there.
-                args = Some(BufRef { len: 12, ..buf });
+                args = Some(compute_decision!(trace, epoch0, INDIRECT_EXTENT, adopt_indirect_arguments(buf)));
                 [0; 3]
             }
             _ => return Err(Why::new(refusal::PACKET_SHORT)),
@@ -5118,7 +5253,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 if C::ENABLED { cx.images.note_compute_launch(super::images::name::DISPATCH_START_PAST_END); }
                 return Ok(());
             }
-            if count.contains(&0) {
+            if !compute_decision!(trace, epoch0, ZERO_WORK, direct_count_nonzero(count)) {
                 // Nothing to run (the old core counts a no-op too).
                 return Ok(());
             }
@@ -5131,43 +5266,53 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let code_base = program_address(regs);
         #[cfg(feature = "live5-timing")]
         super::live5time::mark(super::live5time::Part::DSetup);
-        let analysed = watch.seal_range_call(
+        let analyse_without_comp = |this: &mut Self| watch.seal_range_call(
             "compute/survey.rs::binding_ranges_for_dispatch",
             "binding.plan",
             "selected dispatch program, RSRC2 and launch registers",
             |context| match context {
                 Some((batch, input)) => {
                     let mut evaluation = rdna::seal::Evaluation::<rdna::seal::On>::begin(batch, || input);
-                    self.plan_evaluated(cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs), &mut evaluation)
+                    this.plan_evaluated(cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs), &mut evaluation)
                 }
-                None => self.plan(cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs)),
+                None => this.plan(cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs)),
             },
-        )?;
+        );
+        let analysed = if let Some((at, scope)) = trace.seal_scope() {
+            let (mut plan, mut fill) = scope.compute_plan_evaluations(at, epoch0, dispatch_seal::STORE_PLAN);
+            watch.seal_range_call(
+                "compute/survey.rs::binding_ranges_for_dispatch", "binding.plan",
+                "selected dispatch program, RSRC2 and launch registers",
+                |context| {
+                    let mut native = || dispatch_seal::adopt_compute_plan_with(
+                        &mut plan, self, cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs), &mut fill,
+                    );
+                    if let Some((batch, input)) = context {
+                        let mut evaluation = Evaluation::<rdna::seal::On>::begin(batch, || input);
+                        self::adopt_range_plan(&mut evaluation, native)
+                    } else {
+                        native()
+                    }
+                },
+            )
+        } else {
+            analyse_without_comp(self)
+        }?;
         let plan = &analysed.plan;
         // The graphics pipe ignores ORDER_MODE and the ISA promises no launch order, so a program whose result depends on the order of its
         // waves gets a valid result in any order (`WaveOrder::AnyValid`, counted); the forms whose order the ISA defines keep the refusal.
-        match analysed.order {
-            WaveOrder::Free => {}
-            WaveOrder::AnyValid => {
-                if C::ENABLED { cx.images.note_compute_launch(super::images::name::DISPATCH_ORDER_ANY_VALID); }
-            }
-            WaveOrder::Refused if at.queue == crate::gpu::GFX => return Err(Why::at(refusal::GFX_DISPATCH_ORDER_UNPROVEN, code_base)),
-            WaveOrder::Refused if d.initiator & INITIATOR_ORDERED_APPEND != 0 => return Err(Why::at(refusal::ORDERED_APPEND_WITH_ORDERED_COUNT, code_base)),
-            WaveOrder::Refused => {}
+        if !compute_decision!(trace, epoch0, GFX_ORDER, gfx_order_allowed(analysed.order, at.queue)) {
+            return Err(Why::at(refusal::GFX_DISPATCH_ORDER_UNPROVEN, code_base));
+        }
+        if !compute_decision!(trace, epoch0, APPEND_ORDER, append_order_allowed(analysed.order, d.initiator)) {
+            return Err(Why::at(refusal::ORDERED_APPEND_WITH_ORDERED_COUNT, code_base));
+        }
+        if C::ENABLED && analysed.order == WaveOrder::AnyValid {
+            cx.images.note_compute_launch(super::images::name::DISPATCH_ORDER_ANY_VALID);
         }
         // ORDERED_APPEND_* with no ordered-count instruction in the program, and TUNNEL_ENABLE: no effect, counted (`launch_rule_notes`).
         if C::ENABLED { launch_rule_notes(d.initiator, |row| cx.images.note_compute_launch(row)); }
-        let same = plan.resources.len() == prog.bindings.len()
-            && plan.resources.iter().zip(&prog.bindings).enumerate().all(|(i, (r, b))| {
-                let kind = match r.kind {
-                    ResKind::Buffer | ResKind::Global => BindKind::Buffer,
-                    ResKind::Image => BindKind::Image,
-                    ResKind::Sampler => BindKind::Sampler,
-                    ResKind::ImageTable => BindKind::ImageTable,
-                };
-                b.res as usize == i && b.kind == kind && b.writes == r.written
-            });
-        if !same {
+        if !compute_decision!(trace, epoch0, BINDING_COUNT, program_bindings_match(plan, &prog)) {
             // A table is stored only in the bindless form: a plain program of the id has none.
             if !prog.object.bindless && plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
                 return Err(Why::new(refusal::IMAGE_TABLE));
@@ -5179,14 +5324,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // The LOD feedback (`lodfeed`): a program stored with it counts the explicit-LOD samples of the counted T# it reads, into the frame's
         // feedback buffer; one stored without it is named for each counted T# (`FORM_NOT_FIXED`). Nothing more for a program of neither.
         let has_table = plan.resources.iter().any(|r| r.kind == ResKind::ImageTable);
-        let slots = match (&stand_in, &specs) {
-            (Some((l, _)), _) => Ok(l.slots.clone()),
-            (None, Some((s, addresses))) => self.slots.slots_for(&id, s, *addresses),
-            (None, None) => match &by_header {
-                Some(h) => self.slots.slots_by_header(&id, h),
-                None => self.slots.slots(&id),
-            },
-        };
+        let slots = compute_decision!(trace, epoch0, STORE_SLOTS, lookup_store_slots(
+            &*self.slots,
+            stand_in.as_ref().map(|(lax, _)| lax),
+            specs.as_ref().map(|(specs, addresses)| (specs.as_slice(), *addresses)),
+            by_header.as_ref(),
+            &id,
+        ));
         let slots = slots.map_err(|name| {
             if WHAT_IF && let Some(scope) = trace.scope() {
                 let lookup = match (&specs, &by_header) {
@@ -5205,7 +5349,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // block (the index of each entry of each image table): after the block the plain form ends with.
         let block_dwords = if bindless { tr::sgpr_data_dwords_bindless(&plan) } else { tr::sgpr_data_dwords(&plan) };
         // The fixed layout reads the block by its device address: no uniform buffer limit.
-        if !bindless && !plain_sgpr_block_fits(block_dwords) {
+        if !bindless && !compute_decision!(trace, epoch0, SGPR_BLOCK, plain_sgpr_block_fits(block_dwords)) {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
@@ -5279,7 +5423,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // of pointers on the device and writes the block's words (`resolve.rs`). One job for each resource or load.
         let mut jobs: Vec<Job> = Vec::new();
         for (l, off) in plan.loads.iter().zip(tr::load_offsets(&plan)) {
-            let ptr = guest.chain_ptr(&l.ptr, &user, code_base)?;
+            let ptr = compute_decision!(trace, epoch0, SCALAR_POINTER, read_scalar_pointer(&guest, &l.ptr, &user, code_base))?;
             let chain = super::issue::allwhy::what_if::wifrange::evaluate_range!(
                 watch, "compute/survey.rs::observe_dispatch_sgpr", "binding.sgpr.device",
                 "the resolved scalar pointer and ownership of its complete load span",
@@ -5291,7 +5435,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             let Addr::Known(base) = ptr else { unreachable!("the other arms are above") };
             let base = base + l.offset as u64;
             for k in 0..l.dwords as u64 {
-                block[off as usize + k as usize] = guest.word(base + 4 * k)?;
+                block[off as usize + k as usize] = compute_decision!(trace, epoch0, SCALAR_WORD, read_scalar_word(&guest, base + 4 * k))?;
             }
         }
         let cb_at = tr::code_base_offset(&plan) as usize;
@@ -5337,7 +5481,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             super::live5time::mark(super::live5time::Part::DResDesc);
             let slot = super::issue::allwhy::what_if::wifrange::evaluate_range!(
                 watch, "compute/survey.rs::survey_resources", "binding.resource.slot", "the selected resource and stored binding list",
-                resource_slot_evaluated, &slots, i).ok_or(Why::new(refusal::SLOT_MISSING))?;
+                adopt_resource_slot, || compute_decision!(trace, epoch0, RESOURCE_SLOT, lookup_resource_slot(&slots, i))).ok_or(Why::new(refusal::SLOT_MISSING))?;
             // A binding the lowering made that a dispatch cannot fill is refused by its name. The comparing form of a sampler
             // (`compare_sampler`) is bound where the program has a depth-comparing sample through it (`compare.rs`).
             if let Some(n) = compare::unsupported(&slots, i, &analysed.compare_pairs) {
@@ -5349,22 +5493,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // Only empty table pairs read this sampler. The null rows below take care of them.
                 continue;
             }
-            let mut w = [0u32; 8];
-            let mut gpu_words: Vec<Src> = Vec::new();
-            let mut any_gpu = false;
-            if !matches!(res.kind, ResKind::Global | ResKind::ImageTable) {
-                for (k, p) in res.dwords.iter().take(8).enumerate() {
-                    let v = super::issue::allwhy::what_if::wifrange::evaluate_range!(
-                        watch, "compute/survey.rs::survey_resources", "binding.resource.word",
-                        "resource provenance and recorded user data at the original dword",
-                        resource_word_evaluated, || guest.chain_prov(p, &user, code_base))?;
-                    if let Val::Known(x) = v {
-                        w[k] = x;
-                    }
-                    any_gpu |= matches!(v, Val::Gpu(_));
-                    gpu_words.push(v.src());
-                }
-            }
+            let (w, gpu_words, any_gpu) = if !matches!(res.kind, ResKind::Global | ResKind::ImageTable) {
+                let words = read_compute_binding(&guest, &res.dwords, &user, code_base, trace, epoch0, watch);
+                compute_decision!(trace, epoch0, DESCRIPTOR_BIND, adopt_descriptor_binding(words))?
+            } else {
+                ([0; 8], Vec::new(), false)
+            };
             #[cfg(feature = "live5-timing")]
             super::live5time::mark(super::live5time::Part::DResRest);
             if any_gpu {
@@ -5453,22 +5587,27 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         let spec_matches = super::issue::allwhy::what_if::wifrange::evaluate_range!(
                             watch, "compute/survey.rs::survey_resources", "binding.resource.spec",
                             "the buffer form of the selected translation and its stored resource spec",
-                            buffer_spec_evaluated, res.formatted, &v, slot.spec);
+                            adopt_buffer_spec, || compute_decision!(trace, epoch0, BUFFER_SPEC, buffer_spec_matches(res.formatted, &v, slot.spec)));
                         if !spec_matches {
                             return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
-                        let size = buffer_range_with_watch(&v, res, addressed, wave64, i as u64, trace, watch).map_err(|n| Why::at(n, v.base))?;
+                        let size = if let Some((at, scope)) = trace.seal_scope() {
+                            let mut evaluation = scope.compute_evaluation(at, epoch0, dispatch_seal::VSHARP_RANGE);
+                            buffer_range_evaluated(&v, res, addressed, wave64, watch, &mut evaluation)
+                        } else {
+                            buffer_range_watched(&v, res, addressed, wave64, watch)
+                        }.map_err(|n| Why::at(n, v.base))?;
                         if res.scalar {
                             (v.base & !3, size, 0, u32::MAX)
                         } else {
                             (v.base, size, v.stride, v.index_limit())
                         }
                     } else {
-                        let table_bytes = table_backings.bytes_with(i, watch).map_err(Why::new)?;
+                        let table_bytes = compute_decision!(trace, epoch0, RESOURCE_BACKING, require_resource_backing_with(|| table_backings.bytes_with(i, watch))).map_err(Why::new)?;
                         let (base, bytes) = bindings.global_range(&guest, res, &user, code_base, table_bytes)?;
                         (base, bytes, 0, u32::MAX)
                     };
-                    let len = match super::ranges::require_bytes_with(size, res.kind, watch) {
+                    let len = match compute_decision!(trace, epoch0, BUFFER_SIZE, require_buffer_size_with(|| super::ranges::require_bytes_with(size, res.kind, watch))) {
                         Ok(len) => len,
                         Err(name) if run_all && addressed && cx.ring != 0 && !res.written => {
                             taints.push((name, base, Vec::new()));
@@ -5478,7 +5617,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     };
                     let range = GuestRange { base, len };
                     let window = (watch.enabled() && !addressed).then(|| super::ranges::StorageWindowVisits::new(watch));
-                    let pointer = (WHAT_IF && res.kind == ResKind::Global).then_some((&mut *trace, i as u64));
+                    let pointer = WHAT_IF.then_some((&mut *trace, i as u64, res.kind == ResKind::Global, Some(epoch0)));
                     let placed = if let Some(window) = window.as_ref() {
                         self.place_sealed_with::<WHAT_IF>(cx.io.arena, range, true, pointer, (), window, watch)
                     } else {
@@ -5513,7 +5652,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     block[info + 1] = stride;
                     block[info + 2] = placed.range.len as u32;
                     block[info + 3] = limit;
-                    if res.read && placed.range.len > 0 && cx.unrun.covers(placed.range) {
+                    if res.read && placed.range.len > 0 && compute_decision!(trace, epoch0, BUFFER_WRITER, check_buffer_writer(&cx.unrun, placed.range)) {
                         // The detail is the first command that noted a write of the range (none: an unknown writer).
                         unrun_read.get_or_insert((refusal::UNRUN_WRITER_READ, base, cx.unrun.writer(placed.range).map(|c| cmd_seq(c).min(u64::from(u32::MAX - 1)) as u32), None));
                         if run_all {
@@ -5584,11 +5723,22 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             let supports = |fm, ft| gpu.buffer_format_supports(fm, ft);
                             let view = if WHAT_IF {
                                 let tainted = stand_in.is_some() || cx.unrun.tainted_now();
-                                let mut evaluate = || super::fmtbuf::texel_view_with_watch_and_observe(
-                                    &limits, &supports, &v, &mine, class, storage, stride, placed.range.len, buf_offset,
-                                    watch, |checks| trace.texel_view(i as u64, checks, tainted),
-                                );
-                                if tainted { watch.under_taint("texel_range_or_descriptor_unproved", evaluate) } else { evaluate() }
+                                let mut checks = None;
+                                let result = if let Some(mut native) = (!tainted).then(|| trace.native_decision_trace()).flatten() {
+                                    super::fmtbuf::texel_view_sealed_watched(
+                                        &limits, &supports, &v, &mine, class, storage, stride, placed.range.len,
+                                        buf_offset, watch, &mut native, |result| checks = Some(result),
+                                    )
+                                } else {
+                                    super::fmtbuf::texel_view_with_watch_and_observe(
+                                        &limits, &supports, &v, &mine, class, storage, stride, placed.range.len,
+                                        buf_offset, watch, |result| checks = Some(result),
+                                    )
+                                };
+                                if let Some(checks) = checks {
+                                    trace.texel_view(i as u64, checks, tainted);
+                                }
+                                result
                             } else {
                                 super::fmtbuf::texel_view(&limits, &supports, &v, &mine, class, storage, stride, placed.range.len, buf_offset)
                             };
@@ -5682,10 +5832,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         // A read of it, more levels than views, or levels no proof names are refused by name (the dispatch's
                         // writes would not be known).
                         let named = |n: &'static str| Why::named(refusal::STORAGE_MIPS, n, t.base);
-                        if !storage_mips_write_only(res) {
+                        if !compute_decision!(trace, epoch0, MIP_READ, storage_mips_write_only(res)) {
                             return Err(named("storage_mips_read"));
                         }
-                        if !storage_mips_span_fits(&t) {
+                        if !compute_decision!(trace, epoch0, MIP_SPAN, storage_mips_span_fits(&t)) {
                             return Err(named("storage_mips_views"));
                         }
                         let levels = analysed.store_levels.get(i).cloned().ok_or_else(|| named("storage_mips_levels_absent"))?.map_err(named)?;
@@ -5739,7 +5889,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         let sampler = if compare::reads_uses(s) {
                             vk::Sampler::null()
                         } else {
-                            compare::sampler_of(&mut *cx.images, &s, row.compare, SampleUses::default()).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?
+                            compute_decision!(trace, epoch0, SAMPLER_BINDING, make_sampler_binding(&mut *cx.images, &s, row.compare, SampleUses::default()))
+                                .map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?
                         };
                         bound.push(Bound::Sampler { res: i, binding: row.binding, sampler, words: s, border: None, compare: row.compare, perf_mod: None });
                     }
@@ -5753,7 +5904,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         source.as_ref().and_then(|s| matches!(s.addr, Addr::Known(_)).then_some(s.base))
                     } else { None };
                     let read = match source {
-                        Some(source) => read_table(&guest, source, false)?,
+                        Some(source) => {
+                            let seal = trace.seal_scope().map(|(at, scope)| (at, epoch0, scope));
+                            check_table_rows::<false, WHAT_IF, _, _>(&guest, source, false, None, super::bindless::observed_table_facts, seal, &mut Evaluation::off())?
+                        }
                         // Run-all exposes a zero-length table. The translated bounds check sends
                         // every access to the existing null descriptor without reading guest T#s.
                         None => TableRead::Cpu(Vec::new(), Vec::new()),
@@ -6031,7 +6185,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             }
         }
         // The views a depth-comparing sample reads (`compare.rs`): the draw lane's checks, per dispatch a few compares for each pair.
-        compare::check_views(&analysed.compare_pairs, &slots, &bound, &mut *cx.images)?;
+        compute_decision!(trace, epoch0, SAMPLER_VIEW, prove_sampler_view(&analysed.compare_pairs, &slots, &bound, &mut *cx.images))?;
         // A default build binds no watchdog: a program whose translation has one is refused by name.
         #[cfg(not(feature = "loop-watchdog"))]
         if slots.watchdog.is_some() {
@@ -6301,10 +6455,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         if ALL_WHY {
             evidence.as_deref_mut().expect("run-all evidence").evaluated("dispatch_recording:command_buffer");
         }
-        let recording = cx.io.rec.failed().map_or(Ok(()), Err);
+        let recording = if let Some((at, scope)) = trace.seal_scope() {
+            let mut evaluation = scope.compute_device_evaluation(at, epoch0, dispatch_seal::COMMAND_BUFFER);
+            dispatch_seal::recording_command_buffer(&mut evaluation, &*cx.io.rec)
+        } else {
+            dispatch_seal::recording_command_buffer(&mut Evaluation::off(), &*cx.io.rec)
+        };
         if WHAT_IF { trace.record(0, &recording); }
         recording.map_err(Why::new)?;
-        let upload = if jobs.is_empty() { self.gpu.upload(cb, &block) } else { self.gpu.upload_resolved(cb, &block) };
+        let upload = if let Some((at, scope)) = trace.seal_scope() {
+            let result = self.gpu.upload_replay(
+                cb, &block, !jobs.is_empty(), &mut scope.compute_evaluation(at, epoch0, dispatch_seal::SGPR_WINDOW),
+            );
+            let mut evaluation = scope.compute_device_evaluation(at, epoch0, dispatch_seal::SGPR_UPLOAD);
+            dispatch_seal::use_sgpr_upload(&mut evaluation, result)
+        } else {
+            dispatch_seal::upload_dispatch_sgpr(&mut Evaluation::off(), &mut *self.gpu, cb, &block, !jobs.is_empty())
+        };
         if WHAT_IF { trace.record(1, &upload); }
         let (ring, ring_at) = upload.map_err(Why::new)?;
         if ALL_WHY {
@@ -6477,11 +6644,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             let gate = if cx.ring != 0 { cx.gates.take(1) } else { 0 };
             self.gpu.push_fixed(cb, &prog.object, at.seq as u32, at.queue, cx.ring, gate, block_at);
         }
-        let recorded = if WHAT_IF && let (Some(shader), Some(ticket)) = (probe_shader, probe_ticket.as_ref()) {
+        let object = if WHAT_IF && let (Some(shader), Some(ticket)) = (probe_shader, probe_ticket.as_ref()) {
             self.gpu.push_table_probe(cb, &prog.object, ticket.address());
-            self.gpu.dispatch(cb, &ComputeObject { shader: shader.shader, ..prog.object }, &descs, launch)
+            ComputeObject { shader: shader.shader, ..prog.object }
         } else {
-            self.gpu.dispatch(cb, &prog.object, &descs, launch)
+            prog.object
+        };
+        let recorded = if let Some((at, scope)) = trace.seal_scope() {
+            let mut evaluation = scope.compute_device_evaluation(at, epoch0, dispatch_seal::RECORD_LAUNCH);
+            dispatch_seal::record_dispatch_launch(&mut evaluation, &mut *self.gpu, cb, &object, &descs, launch)
+        } else {
+            dispatch_seal::record_dispatch_launch(&mut Evaluation::off(), &mut *self.gpu, cb, &object, &descs, launch)
         };
         if WHAT_IF { trace.record(2, &recorded); }
         recorded.map_err(Why::new)?;
@@ -6587,9 +6760,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // A dispatch the dataflow proves fills memory with one word of its user data (`fillproof`: a straight-line program whose
         // only memory effect is one formatted store at the linear thread index): its bytes are exactly `filled.range`, which is
         // as far as the launch reaches into the descriptor's range. (The proof is run once; the fill below uses its answer.)
-        let filled = match &analysed.fill {
-            Ok(shape) if whole_groups && clean =>
-                Some(super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)),
+        let fill_shape = compute_decision!(trace, epoch0, FILL_SHAPE, use_fill_shape(&analysed.fill));
+        let filled = match fill_shape {
+            Some(shape) if whole_groups && clean => {
+                let result = if let Some((at, scope)) = trace.seal_scope() {
+                    super::fillproof::dispatch_fill_evaluated(
+                        shape, &user, prog.rsrc2, groups, local, whole_groups, &mut scope.fixcompc_trace(Some(at)),
+                    )
+                } else {
+                    super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)
+                };
+                Some(compute_decision!(trace, epoch0, FILL_LAUNCH, use_fill_launch(result)))
+            }
             _ => None,
         };
         for b in &bound {
@@ -6611,7 +6793,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // descriptor the CPU holds. Only words the walk proves are used: a constant buffer or a source it does not hold keeps
         // the destination GPU-written.
         let mut writer_copy = None;
-        if let Ok(shape) = &analysed.copy {
+        if let Some(shape) = compute_decision!(trace, epoch0, COPY_SHAPE, use_copy_shape(&analysed.copy)) {
             let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
             // The first word the walk would not hold, with why: a refusal names it.
             let unread: std::cell::RefCell<Option<(u64, String)>> = std::cell::RefCell::new(None);
@@ -6621,7 +6803,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     e.verdict
                 })
             };
-            let proof = super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word);
+            let result = if let Some(mut native) = clean.then(|| trace.native_decision_trace()).flatten() {
+                super::copyproof::dispatch_copy_with(
+                    shape, &user, prog.rsrc2, groups, local, whole_groups, &word, &mut native,
+                )
+            } else {
+                super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word)
+            };
+            let proof = compute_decision!(trace, epoch0, COPY_LAUNCH, use_copy_launch(result));
             match proof {
                 Ok(c) => {
                     if WHAT_IF { writer_copy = Some((c.dst, c.src)); }
@@ -6647,13 +6836,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         if !clean {
             return Ok(());
         }
-        match (&analysed.fill, filled) {
-            (Ok(_), Some(proof)) => match proof {
+        match (fill_shape, filled) {
+            (Some(_), Some(proof)) => match proof {
                 Ok(f) => {
                     // A target that binds this memory as its DCC or HTILE may be cleared by the word (`metaclear.rs`); the
                     // word need not be one repeated byte for that (an HTILE clear word is not).
                     cx.images.meta_filled(f.range, f.word);
-                    let uniform = super::fillproof::uniform_byte(f.word);
+                    let uniform = if let Some((at, scope)) = trace.seal_scope() {
+                        let mut fill = scope.fixcompc_trace(Some(at));
+                        super::fillproof::uniform_byte_with(f.word, &mut fill.entry(&super::fixcompc::UNIFORM_BYTE, || epoch0))
+                    } else {
+                        super::fillproof::uniform_byte(f.word)
+                    };
                     match uniform {
                         Some(byte) => cx.images.memory_filled(&mut cx.io, f.range, byte),
                         None => cx.images.note_fill(format!("fill {:#x}+{:#x} word {:#010x}: {}", f.range.base, f.range.len, f.word, super::images::name::FILL_VALUE_UNPROVEN)),
@@ -6661,8 +6855,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
                 Err(why) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: {why}")),
             },
-            (Ok(_), None) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: fill_launch_not_one_dimensional_whole_groups")),
-            (Err(_), _) => {}
+            (Some(_), None) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: fill_launch_not_one_dimensional_whole_groups")),
+            (None, _) => {}
         }
         Ok(())
     }
@@ -7112,9 +7306,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DispatchCo
     }
 
     #[cfg(feature = "loop-watchdog")]
-    fn frame_end_with_fence(&mut self, cx: &mut Ctx<'_>) -> Option<(At, Result<(), &'static str>)> {
+    fn frame_end_with_fence(&mut self, cx: &mut Ctx<'_>, shadow: &mut ShadowScope) -> Option<(At, Result<(), &'static str>)> {
         self.log_texel_repeats();
-        self.read_watchdog(cx)
+        self.read_watchdog_replay(cx, Some(shadow))
     }
 }
 
@@ -7129,9 +7323,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
 #[cfg(any(test, feature = "loop-watchdog"))]
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamCompute<C, P, W> {
     pub(super) fn read_watchdog(&mut self, cx: &mut Ctx<'_>) -> Option<(At, Result<(), &'static str>)> {
+        self.read_watchdog_replay(cx, None)
+    }
+
+    pub(super) fn read_watchdog_replay(&mut self, cx: &mut Ctx<'_>, shadow: Option<&mut ShadowScope>) -> Option<(At, Result<(), &'static str>)> {
         let first = *self.watchdog.first()?;
         let mut bytes = vec![0u8; self.watchdog.len() * WATCHDOG_SLOT_BYTES as usize];
-        let read = self.gpu.watchdog().and_then(|buffer| cx.io.rec.read_back(BufRef { buffer, offset: 0, len: bytes.len() as u64 }, &mut bytes));
+        let read = self.gpu.watchdog().and_then(|buffer| {
+            let source = BufRef { buffer, offset: 0, len: bytes.len() as u64 };
+            if let Some(shadow) = shadow {
+                let mut evaluation = shadow.compute_device_evaluation(first, cx.io.rec.write_epoch(), dispatch_seal::WATCHDOG_FENCE);
+                dispatch_seal::read_watchdog_fence(&mut evaluation, cx.io.rec, source, &mut bytes)
+            } else {
+                dispatch_seal::read_watchdog_fence(&mut Evaluation::off(), cx.io.rec, source, &mut bytes)
+            }
+        });
         if read.is_err() {
             cx.io.holes.hole(Hole::new(LOOP_WATCHDOG_UNREAD, 0));
             return Some((first, read));
@@ -7192,14 +7398,15 @@ impl VkGpu {
         self.at.next_multiple_of(SGPR_ALIGN) + bytes <= SGPR_RING_BYTES && self.host_at.next_multiple_of(SGPR_ALIGN) + bytes <= SGPR_RING_BYTES && !self.resolver.pressed()
     }
 
-    fn ring(&mut self) -> Result<vk::Buffer, &'static str> {
+    #[inline]
+    fn ring<P: rdna::seal::EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>) -> Result<vk::Buffer, &'static str> {
         if let Some((b, _)) = self.ring {
             return Ok(b);
         }
         // Addressable and a storage buffer: the descriptor check (`resolve.rs`) zeroes words of a block through its address.
         let c = crate::gpu::vk::ctx();
         // A device that cannot bind the block window is stopped by name here, once, never given a clipped window.
-        if let Some(name) = crate::gpu::offer::current().and_then(|o| o.sgpr_window_refusal()) {
+        if let Some(name) = crate::gpu::offer::current().and_then(|o| o.sgpr_window_with(evaluation)) {
             return Err(name);
         }
         let (buffer, memory, _) = c
@@ -7207,6 +7414,42 @@ impl VkGpu {
             .map_err(|_| refusal::SGPR_RING_FULL)?;
         self.ring = Some((buffer, memory));
         Ok(buffer)
+    }
+}
+
+impl VkGpu {
+    fn upload_device<P: rdna::seal::EvaluationPolicy>(&mut self, cb: vk::CommandBuffer, words: &[u32], evaluation: &mut Evaluation<'_, P>) -> Result<(vk::Buffer, u64), &'static str> {
+        let buffer = self.ring(evaluation)?;
+        let bytes = words.len() as u64 * 4;
+        let at = super::sgprring::place(self.at, bytes, SGPR_RING_BYTES, Some(SGPR_WINDOW_BYTES))?;
+        let c = crate::gpu::vk::ctx();
+        unsafe {
+            let data = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
+            c.device.cmd_update_buffer(cb, buffer, at, data);
+            let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::UNIFORM_READ);
+            c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+        }
+        self.at = at + bytes;
+        Ok((buffer, at))
+    }
+
+    fn upload_host<P: rdna::seal::EvaluationPolicy>(&mut self, words: &[u32], evaluation: &mut Evaluation<'_, P>) -> Result<(vk::Buffer, u64), &'static str> {
+        let c = crate::gpu::vk::ctx();
+        if self.host_ring.is_none() {
+            if let Some(name) = crate::gpu::offer::current().and_then(|o| o.sgpr_window_with(evaluation)) {
+                return Err(name);
+            }
+            // Addressable (the kernel writes the block through its address), uniform and storage like the device ring.
+            let (b, m, p) = c.host_buffer(SGPR_RING_BYTES, vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|_| refusal::SGPR_RING_FULL)?;
+            self.host_ring = Some((b, m, HostMap(p)));
+        }
+        let (buffer, _, map) = self.host_ring.as_ref().expect("made above");
+        let bytes = words.len() as u64 * 4;
+        let at = super::sgprring::place(self.host_at, bytes, SGPR_RING_BYTES, None)?;
+        // SAFETY: `[at, at + bytes)` is inside the mapping (checked above) and no earlier block of the frame overlaps it.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), map.0.add(at as usize), bytes as usize) };
+        self.host_at = at + bytes;
+        Ok((*buffer, at))
     }
 }
 
@@ -7274,6 +7517,19 @@ pub(super) fn device_max_range(dev: &dyn super::live::winhost::WinDevice) -> u64
     dev.max_storage_range()
 }
 
+/// SAFETY: the caller supplies a recording compute command buffer, the
+/// bound shader or pipeline, and a validated launch and indirect buffer.
+#[inline(always)]
+unsafe fn record_vulkan_launch(device: &ash::Device, cb: vk::CommandBuffer, launch: Launch) {
+    unsafe {
+        match launch {
+            Launch::Direct(groups) => device.cmd_dispatch(cb, groups[0], groups[1], groups[2]),
+            Launch::Base { start, count } => device.cmd_dispatch_base(cb, start[0], start[1], start[2], count[0], count[1], count[2]),
+            Launch::Indirect { buffer, offset } => device.cmd_dispatch_indirect(cb, buffer, offset),
+        }
+    }
+}
+
 impl CsGpu for VkGpu {
     fn max_group_count(&self) -> [u32; 3] {
         crate::gpu::vk::ctx().limits.max_compute_work_group_count
@@ -7292,18 +7548,14 @@ impl CsGpu for VkGpu {
     }
 
     fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
-        let buffer = self.ring()?;
-        let bytes = words.len() as u64 * 4;
-        let at = super::sgprring::place(self.at, bytes, SGPR_RING_BYTES, Some(SGPR_WINDOW_BYTES))?;
-        let c = crate::gpu::vk::ctx();
-        unsafe {
-            let data = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
-            c.device.cmd_update_buffer(cb, buffer, at, data);
-            let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::UNIFORM_READ);
-            c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
-        }
-        self.at = at + bytes;
-        Ok((buffer, at))
+        self.upload_device(cb, words, &mut Evaluation::off())
+    }
+
+    fn upload_replay(
+        &mut self, cb: vk::CommandBuffer, words: &[u32], resolved: bool,
+        evaluation: &mut Evaluation<'_, rdna::seal::On>,
+    ) -> Result<(vk::Buffer, u64), &'static str> {
+        if resolved { self.upload_host(words, evaluation) } else { self.upload_device(cb, words, evaluation) }
     }
 
     fn dispatch(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, descs: &[Desc], launch: Launch) -> Result<(), &'static str> {
@@ -7365,11 +7617,7 @@ impl CsGpu for VkGpu {
                     c.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, at_set, &[set], &[]);
                 }
             }
-            match launch {
-                Launch::Direct(g) => c.device.cmd_dispatch(cb, g[0], g[1], g[2]),
-                Launch::Base { start, count } => c.device.cmd_dispatch_base(cb, start[0], start[1], start[2], count[0], count[1], count[2]),
-                Launch::Indirect { buffer, offset } => c.device.cmd_dispatch_indirect(cb, buffer, offset),
-            }
+            record_vulkan_launch(&c.device, cb, launch);
         }
         Ok(())
     }
@@ -7439,22 +7687,7 @@ impl CsGpu for VkGpu {
     }
 
     fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
-        let c = crate::gpu::vk::ctx();
-        if self.host_ring.is_none() {
-            if let Some(name) = crate::gpu::offer::current().and_then(|o| o.sgpr_window_refusal()) {
-                return Err(name);
-            }
-            // Addressable (the kernel writes the block through its address), uniform and storage like the device ring.
-            let (b, m, p) = c.host_buffer(SGPR_RING_BYTES, vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|_| refusal::SGPR_RING_FULL)?;
-            self.host_ring = Some((b, m, HostMap(p)));
-        }
-        let (buffer, _, map) = self.host_ring.as_ref().expect("made above");
-        let bytes = words.len() as u64 * 4;
-        let at = super::sgprring::place(self.host_at, bytes, SGPR_RING_BYTES, None)?;
-        // SAFETY: `[at, at + bytes)` is inside the mapping (checked above) and no earlier block of the frame overlaps it.
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), map.0.add(at as usize), bytes as usize) };
-        self.host_at = at + bytes;
-        Ok((*buffer, at))
+        self.upload_host(words, &mut Evaluation::off())
     }
 
     fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {

@@ -14,6 +14,8 @@ mod dma_stream;
 pub use dma_ranges::Insert as DmaInsert;
 pub(super) use dma_stream::{DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2, what_if_dma_form};
 #[cfg(test)]
+pub(super) use dma_stream::{dma_source_encoding_proof, dma_source_seal_fixtures};
+#[cfg(test)]
 #[path = "effects_dma_tests.rs"]
 mod dma_stream_tests;
 
@@ -34,7 +36,7 @@ pub(super) fn dma_ranges_max() -> usize {
 }
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
-use rdna::seal::{Evaluation, EvaluationPolicy, Off};
+use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -307,6 +309,12 @@ impl LabelBook {
     /// A DMA_DATA or COPY_DATA writes `[dst, dst + len)` at walk time (one interval insert).
     pub fn note_block_write(&self, dst: u64, len: u64) -> DmaInsert {
         self.block_written.lock().insert(dst, len)
+    }
+
+    pub(super) fn note_block_write_with(
+        &self, dst: u64, len: u64, evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
+    ) -> DmaInsert {
+        self.block_written.lock().insert_with(dst, len, evaluation)
     }
 
     /// Whether a DMA_DATA or COPY_DATA may have written a byte of `[a, a + len)`: a word no entry names may be one of theirs.
@@ -1234,11 +1242,18 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                 self.note_skip(name::DMA_DATA_INDIRECT_FROM_BASE5);
             }
         }
-        self.observe_dma_check(Check::DmaEmpty, 0, Outcome::Selector { taken: bytes == 0, route: "empty_dma" }, Some(bytes));
-        if bytes == 0 {
+        let empty = match self.cp_evaluation(DMA_EMPTY_ROW, "DMA_DATA byte_count") {
+            Some(mut evaluation) => dma_empty_with(bytes, &mut evaluation),
+            None => dma_empty_with(bytes, &mut Evaluation::off()),
+        };
+        self.observe_dma_check(Check::DmaEmpty, 0, Outcome::Selector { taken: empty, route: "empty_dma" }, Some(bytes));
+        if empty {
             return;
         }
-        let register = dst_sel == 1 || das;
+        let register = match self.cp_evaluation(DMA_DESTINATION_SPACE_ROW, "DMA_DATA destination space") {
+            Some(mut evaluation) => dma_destination_space_with(dst_sel, das, &mut evaluation),
+            None => dma_destination_space_with(dst_sel, das, &mut Evaluation::off()),
+        };
         self.observe_dma_check(Check::DmaDstSpace, 0, Outcome::Exact(!register), Some(u64::from(dst_sel)));
         if register {
             self.note_skip(name::DMA_DATA_DST_REGISTER_OR_GDS);
@@ -1256,17 +1271,29 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             return;
         }
         // PAL `ME_DMA_DATA_dst_sel_enum` 2 `dst_nowhere`: the data goes nowhere.
-        self.observe_dma_check(Check::DmaNowhere, 0, Outcome::Selector { taken: dst_sel == 2, route: "dma_destination_nowhere" }, None);
-        if dst_sel == 2 {
+        let nowhere = match self.cp_evaluation(DMA_NOWHERE_ROW, "DMA_DATA destination selector") {
+            Some(mut evaluation) => dma_nowhere_with(dst_sel, &mut evaluation),
+            None => dma_nowhere_with(dst_sel, &mut Evaluation::off()),
+        };
+        self.observe_dma_check(Check::DmaNowhere, 0, Outcome::Selector { taken: nowhere, route: "dma_destination_nowhere" }, None);
+        if nowhere {
             return;
         }
         // The source side checked against the PAL layout (`effects_dma.rs`): a form no source defines is named before anything is waited on or written.
-        if let Some(why) = dma_stream::refuse_form(src_sel, sas, bytes, saic, daic) {
+        if let Some(why) = dma_stream::refuse_form_with(src_sel, sas, bytes, saic, daic, Some(self)) {
             self.note_skip(why);
             return;
         }
         let dst_len = if daic { 4 } else { bytes };
-        let (dst_mapped, predicate) = NativePredicate::evaluate(|| self.host.mapped(dst, dst_len));
+        let (dst_mapped, predicate) = NativePredicate::evaluate(|| {
+            if <D::WhatIf as Policy>::ENABLED {
+                let host = self.host.clone();
+                if let Some(mut evaluation) = self.cp_evaluation(DMA_DESTINATION_MAPPED_ROW, "DMA_DATA destination mapping") {
+                    return dma_destination_mapped_with(&*host, dst, dst_len, &mut evaluation);
+                }
+            }
+            dma_destination_mapped_with(&*self.host, dst, dst_len, &mut Evaluation::off())
+        });
         self.observe_native_dma_check(Check::DmaDstMap, 0, Outcome::Exact(dst_mapped), Some(dst), predicate);
         if <D::WhatIf as Policy>::ENABLED {
             self.observe_native_dma_check(Check::DmaDstMap, 1,
@@ -1315,7 +1342,15 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             0 | 3 if !sas => {
                 self.counts.copies += 1;
                 let src_len = if saic { 4 } else { bytes };
-                let src_mapped = self.host.mapped(src, src_len);
+                let src_mapped = if <D::WhatIf as Policy>::ENABLED {
+                    let host = self.host.clone();
+                    match self.cp_evaluation(DMA_SOURCE_MAPPED_ROW, "DMA_DATA source mapping") {
+                        Some(mut evaluation) => dma_source_mapped_with(&*host, src, src_len, &mut evaluation),
+                        None => dma_source_mapped_with(&*host, src, src_len, &mut Evaluation::off()),
+                    }
+                } else {
+                    dma_source_mapped_with(&*self.host, src, src_len, &mut Evaluation::off())
+                };
                 self.observe_dma_check(Check::DmaSrcMap, 0, Outcome::Exact(src_mapped), Some(src));
                 if !src_mapped {
                     self.note_skip(name::DMA_DATA_SRC_OUTSIDE_MEMORY);
@@ -1665,11 +1700,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
         }
         let host = self.host.clone();
         use super::issue::allwhy::what_if::{Outcome, Policy, wifcomp::{Check, NativePredicate}};
-        let read = || NativePredicate::evaluate(|| {
-            host.check_read(a, bytes, name::WAIT_WORD_SHADER_WRITTEN)
-                .then(|| if wide { host.rd64(a) } else { host.rd32(a) as u64 })
-        });
-        let (value, first_read) = read();
+        let (value, first_read) = NativePredicate::evaluate(|| self.poll_word(&*host, a, bytes, wide));
         self.observe_native_dma_check(Check::DmaWaitRead, 0, Outcome::Exact(value.is_some()), Some(a), first_read);
         let Some(mut value) = value else {
             self.observe_dma_check(Check::DmaWaitStop, 0, Outcome::NotApplicable("wait_initial_read_refused"), None);
@@ -1677,8 +1708,8 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
         };
         // A word the CPU rewrote in the frame holds the value from before its write: the wait does not pass on it
         // (`wait_word_cpu_rewritten`); it passes on a write the walk makes of the word, which then holds the frame's own.
-        let mut stale = host.frame_start_stale(a, bytes);
-        let met = !stale && compare(func, value & mask, reference & mask);
+        let mut stale = self.wait_word_stale(&*host, a, bytes);
+        let met = !stale && self.wait_word_met(func, value & mask, reference & mask);
         self.observe_dma_check(Check::DmaWaitStale, 0, Outcome::Exact(!stale), Some(a));
         self.observe_dma_check(Check::DmaWaitCompare, 0, wait_compare_outcome(stale, met), Some(value));
         host.wait_packet(self.cur_packet, a, reference, met);
@@ -1698,7 +1729,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
         let mut stop_check = None;
         let mut read_check = None;
         while !budget.is_zero() {
-            let (shutdown, predicate) = NativePredicate::evaluate(|| host.shutting_down());
+            let (shutdown, predicate) = NativePredicate::evaluate(|| self.poll_stop(&*host));
             if <D::WhatIf as Policy>::ENABLED {
                 stop_check = Some(predicate);
             }
@@ -1708,7 +1739,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             }
             host.pause(spins);
             spins = spins.wrapping_add(1);
-            let (next, predicate) = read();
+            let (next, predicate) = NativePredicate::evaluate(|| self.poll_word(&*host, a, bytes, wide));
             if <D::WhatIf as Policy>::ENABLED {
                 read_check = Some(predicate);
             }
@@ -1718,8 +1749,8 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                 break;
             };
             value = v;
-            stale = host.frame_start_stale(a, bytes);
-            if !stale && compare(func, value & mask, reference & mask) {
+            stale = self.wait_word_stale(&*host, a, bytes);
+            if !stale && self.wait_word_met(func, value & mask, reference & mask) {
                 passed = true;
                 break;
             }
@@ -1764,6 +1795,41 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             self.note_skip(n);
         }
         Flow::Next
+    }
+
+    #[inline(always)]
+    fn poll_word(&mut self, host: &dyn Host, at: u64, bytes: u64, wide: bool) -> Option<u64> {
+        let available = || host.check_read(at, bytes, name::WAIT_WORD_SHADER_WRITTEN);
+        let load = || if wide { host.rd64(at) } else { u64::from(host.rd32(at)) };
+        match self.cp_evaluation(WAIT_WORD_READ_ROW, "WAIT_REG_MEM checked read") {
+            Some(mut evaluation) => wait_word_read_with(available, load, &mut evaluation),
+            None => wait_word_read_with(available, load, &mut Evaluation::off()),
+        }
+    }
+
+    #[inline(always)]
+    fn poll_stop(&mut self, host: &dyn Host) -> bool {
+        let stopped = || host.shutting_down();
+        match self.cp_evaluation(WAIT_WORD_STOP_ROW, "WAIT_REG_MEM shutdown state") {
+            Some(mut evaluation) => wait_word_stop_with(stopped, &mut evaluation),
+            None => wait_word_stop_with(stopped, &mut Evaluation::off()),
+        }
+    }
+
+    #[inline(always)]
+    fn wait_word_stale(&mut self, host: &dyn Host, at: u64, bytes: u64) -> bool {
+        match self.cp_evaluation(WAIT_WORD_STALE_ROW, "WAIT_REG_MEM CPU word lifetime") {
+            Some(mut evaluation) => wait_word_stale_with(host, at, bytes, &mut evaluation),
+            None => wait_word_stale_with(host, at, bytes, &mut Evaluation::off()),
+        }
+    }
+
+    #[inline(always)]
+    fn wait_word_met(&mut self, func: u32, value: u64, reference: u64) -> bool {
+        match self.cp_evaluation(WAIT_WORD_MET_ROW, "WAIT_REG_MEM masked comparison") {
+            Some(mut evaluation) => wait_word_met_with(func, value, reference, &mut evaluation),
+            None => wait_word_met_with(func, value, reference, &mut Evaluation::off()),
+        }
     }
 
     /// The private FLIP packet: queued at the video-out port at once (no GPU work is ahead of it).
@@ -2001,3 +2067,224 @@ pub const EFFECT_OPS: [u32; 6] = [op::WRITE_DATA, op::COPY_DATA, op::DMA_DATA, o
 #[cfg(test)]
 #[path = "cpunote_tests.rs"]
 mod cpunote_tests;
+
+#[path = "fixcompa_capture.rs"]
+pub(crate) mod fixcompa_capture;
+
+pub(super) const DMA_EMPTY_ROW: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "effects.rs::dma_data",
+    check: "cp.dma.form.empty",
+    part: "0",
+    prerequisite: "DMA_DATA effective packet",
+};
+
+#[inline(always)]
+pub(super) fn dma_empty_with<P: EvaluationPolicy>(bytes: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_dma_empty(bytes, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.cp.dma.form.empty.use", result)
+}
+
+#[inline(always)]
+fn decide_dma_empty<P: EvaluationPolicy>(bytes: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if bytes == 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.cp.dma.form.empty.true", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.cp.dma.form.empty.false", false)
+}
+
+pub(super) const DMA_DESTINATION_SPACE_ROW: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "effects.rs::dma_data",
+    check: "cp.dma.form.destination_space",
+    part: "0",
+    prerequisite: "nonempty DMA_DATA",
+};
+
+#[inline(always)]
+pub(super) fn dma_destination_space_with<P: EvaluationPolicy>(dst_sel: u32, das: bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_dma_destination_space(dst_sel, das, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.cp.dma.form.destination_space.use", result)
+}
+
+#[inline(always)]
+fn decide_dma_destination_space<P: EvaluationPolicy>(dst_sel: u32, das: bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if dst_sel == 1 || das {
+        return rdna::decide!(P, evaluation, "wifcomp.cp.dma.form.destination_space.true", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.cp.dma.form.destination_space.false", false)
+}
+
+pub(super) const DMA_NOWHERE_ROW: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "effects.rs::dma_data",
+    check: "cp.dma.form.nowhere",
+    part: "0",
+    prerequisite: "nonempty memory DMA_DATA",
+};
+
+#[inline(always)]
+pub(super) fn dma_nowhere_with<P: EvaluationPolicy>(dst_sel: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_dma_nowhere(dst_sel, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.cp.dma.form.nowhere.use", result)
+}
+
+#[inline(always)]
+fn decide_dma_nowhere<P: EvaluationPolicy>(dst_sel: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if dst_sel == 2 {
+        return rdna::decide!(P, evaluation, "wifcomp.cp.dma.form.nowhere.true", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.cp.dma.form.nowhere.false", false)
+}
+
+pub(super) const DMA_DESTINATION_MAPPED_ROW: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "effects.rs::dma_data",
+    check: "cp.dma.destination_mapped",
+    part: "0",
+    prerequisite: "memory destination DMA_DATA",
+};
+
+#[inline(always)]
+pub(super) fn dma_destination_mapped_with<P: EvaluationPolicy>(host: &dyn Host, base: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_dma_destination_mapped(host, base, len, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.cp.dma.destination_mapped.use", result)
+}
+
+#[inline(always)]
+fn decide_dma_destination_mapped<P: EvaluationPolicy>(host: &dyn Host, base: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if host.mapped(base, len) {
+        return rdna::decide!(P, evaluation, "wifcomp.cp.dma.destination_mapped.true", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.cp.dma.destination_mapped.false", false)
+}
+
+pub(super) const DMA_SOURCE_MAPPED_ROW: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "effects.rs::dma_data",
+    check: "cp.dma.source_mapped",
+    part: "0",
+    prerequisite: "memory source DMA_DATA",
+};
+
+#[inline(always)]
+pub(super) fn dma_source_mapped_with<P: EvaluationPolicy>(host: &dyn Host, base: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_dma_source_mapped(host, base, len, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.cp.dma.source_mapped.use", result)
+}
+
+#[inline(always)]
+fn decide_dma_source_mapped<P: EvaluationPolicy>(host: &dyn Host, base: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if host.mapped(base, len) {
+        return rdna::decide!(P, evaluation, "wifcomp.cp.dma.source_mapped.true", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.cp.dma.source_mapped.false", false)
+}
+
+pub(super) const WAIT_WORD_STALE_ROW: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "effects.rs::wait_reg_mem",
+    check: "cp.dma.wait.stale",
+    part: "0",
+    prerequisite: "memory wait read succeeded",
+};
+
+#[inline(always)]
+pub(super) fn wait_word_stale_with<P: EvaluationPolicy>(host: &dyn Host, at: u64, bytes: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_wait_word_stale(host, at, bytes, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.cp.dma.wait.stale.use", result)
+}
+
+#[inline(always)]
+fn decide_wait_word_stale<P: EvaluationPolicy>(host: &dyn Host, at: u64, bytes: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if host.frame_start_stale(at, bytes) {
+        return rdna::decide!(P, evaluation, "wifcomp.cp.dma.wait.stale.true", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.cp.dma.wait.stale.false", false)
+}
+
+pub(super) const WAIT_WORD_MET_ROW: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "effects.rs::wait_reg_mem",
+    check: "cp.dma.wait.compare",
+    part: "0",
+    prerequisite: "current CPU value supplied",
+};
+
+#[inline(always)]
+pub(super) fn wait_word_met_with<P: EvaluationPolicy>(func: u32, value: u64, reference: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_wait_word_met(func, value, reference, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.cp.dma.wait.compare.use", result)
+}
+
+#[inline(always)]
+fn decide_wait_word_met<P: EvaluationPolicy>(func: u32, value: u64, reference: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if compare(func, value, reference) {
+        return rdna::decide!(P, evaluation, "wifcomp.cp.dma.wait.compare.true", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.cp.dma.wait.compare.false", false)
+}
+
+pub(super) const WAIT_LABEL_KNOWN_ROW: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "effects.rs::wait_reg_mem",
+    check: "cp.dma.wait.label",
+    part: "0",
+    prerequisite: "memory wait exhausted",
+};
+
+#[inline(always)]
+pub(super) fn wait_label_known_with<P: EvaluationPolicy>(book: &LabelBook, at: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_wait_label_known(book, at, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.cp.dma.wait.label.use", result)
+}
+
+#[inline(always)]
+fn decide_wait_label_known<P: EvaluationPolicy>(book: &LabelBook, at: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if book.known(at) {
+        return rdna::decide!(P, evaluation, "wifcomp.cp.dma.wait.label.true", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.cp.dma.wait.label.false", false)
+}
+
+#[cfg(test)]
+#[path = "fixcompa_effects_witnesses.rs"]
+pub(crate) mod fixcompa_effects_witnesses;
+
+const WAIT_WORD_READ_ROW: RowKey<'static> = RowKey {
+    family: "wifcomp", owner: "effects.rs::wait_reg_mem", check: "cp.dma.wait.read",
+    part: "0", prerequisite: "memory wait polling",
+};
+
+#[inline(always)]
+fn wait_word_read_with<P: EvaluationPolicy>(available: impl FnOnce() -> bool, load: impl FnOnce() -> u64, evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+    let result = decide_wait_word_read(available, load, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.cp.dma.wait.read.use", result)
+}
+
+#[inline(always)]
+fn decide_wait_word_read<P: EvaluationPolicy>(available: impl FnOnce() -> bool, load: impl FnOnce() -> u64, evaluation: &mut Evaluation<'_, P>) -> Option<u64> {
+    if available() {
+        return rdna::decide!(P, evaluation, "wifcomp.cp.dma.wait.read.true", Some(load()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.cp.dma.wait.read.false", None)
+}
+
+const WAIT_WORD_STOP_ROW: RowKey<'static> = RowKey {
+    family: "wifcomp", owner: "effects.rs::wait_reg_mem", check: "cp.dma.wait.stop",
+    part: "0", prerequisite: "poll loop finished",
+};
+
+#[inline(always)]
+fn wait_word_stop_with<P: EvaluationPolicy>(stopped: impl FnOnce() -> bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_wait_word_stop(stopped, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.cp.dma.wait.stop.use", result)
+}
+
+#[inline(always)]
+fn decide_wait_word_stop<P: EvaluationPolicy>(stopped: impl FnOnce() -> bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if stopped() {
+        return rdna::decide!(P, evaluation, "wifcomp.cp.dma.wait.stop.true", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.cp.dma.wait.stop.false", false)
+}

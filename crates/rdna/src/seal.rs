@@ -260,6 +260,7 @@ struct CommittedEvaluation {
 #[derive(Default)]
 pub struct WitnessBatch {
     next: u64,
+    replay_attempts: Vec<(u64, Input)>,
     evaluations: Vec<CommittedEvaluation>,
     events: Vec<DecisiveWitness>,
     scratch_evaluations: Vec<CommittedEvaluation>,
@@ -272,12 +273,18 @@ impl WitnessBatch {
     pub fn while_proved<T>(&mut self, run: impl FnOnce(&mut Self) -> T, still_proved: impl FnOnce() -> bool) -> T {
         let previous_evaluations = self.evaluations.len();
         let previous_events = self.events.len();
+        let previous_attempts = self.replay_attempts.len();
         let result = run(self);
         if !still_proved() {
             self.evaluations.truncate(previous_evaluations);
             self.events.truncate(previous_events);
+            self.replay_attempts.truncate(previous_attempts);
         }
         result
+    }
+
+    pub fn replay_attempts(&self) -> impl Iterator<Item = (u64, &Input)> {
+        self.replay_attempts.iter().map(|(sequence, input)| (*sequence, input))
     }
 
     pub fn events(&self) -> impl Iterator<Item = (&DecisiveWitness, u64, &Input)> {
@@ -311,6 +318,7 @@ impl WitnessBatch {
         self.next = sequence
             .checked_add(std::mem::take(&mut scratch.next))
             .expect("seal evaluation sequence exhausted");
+        self.replay_attempts.extend(scratch.replay_attempts.drain(..).map(|(index, input)| (index + sequence, input)));
         let evaluation_base = self.evaluations.len();
         let event_base = self.events.len();
         self.evaluations.extend(scratch.evaluations.drain(..).map(|mut record| {
@@ -622,6 +630,9 @@ impl EvaluationPolicy for On {
     fn begin(batch: &mut WitnessBatch, input: impl FnOnce() -> Input) -> Pending<'_> {
         let input = input();
         let sequence = batch.next_sequence();
+        if matches!(input.run, Run::Replay { .. }) {
+            batch.replay_attempts.push((sequence, input.clone()));
+        }
         let first = batch.events.len();
         Pending { batch, first, inputs: PendingInputs::Single { sequence, input }, related: Vec::new(), command_rows: None }
     }

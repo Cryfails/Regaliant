@@ -18,6 +18,8 @@
 //! kernel follows the chain on the device, through the device run table (`GpuArena::device_runs`, `resolve.rs`).
 
 use crate::gpu::native_frame::hostlife::vk_lost;
+use super::super::fixcompc as seal;
+use rdna::seal::{Evaluation, EvaluationPolicy};
 use super::super::compute::{GuestRange, refusal};
 use super::super::file_host::{BLOCK_BYTES, FileHost, SparseMapEvidence};
 use super::super::savefmt::{CpuVer, SavedPlaneLayouts, SavedStencilLayout, SavedTexels};
@@ -407,6 +409,10 @@ impl Written {
         })
     }
 
+    pub(super) fn version(&self) -> u64 {
+        self.versions.as_ref().map_or(0, |versions| versions.now.load(Ordering::Acquire))
+    }
+
     /// One relaxed load while nothing was written yet.
     #[inline]
     pub fn overlaps(&self, start: u64, end: u64) -> bool {
@@ -656,31 +662,65 @@ pub struct FrameSpace {
 impl FrameSpace {
     /// Where a CP write of `r` goes: a run, or frame space when `r` lies in one block no run touches.
     pub fn place_write(&self, table: &impl Layout, r: GuestRange) -> Result<Place, &'static str> {
+        self.place_write_with(table, r, &mut Evaluation::off())
+    }
+
+    fn place_write_with<P: EvaluationPolicy>(
+        &self, table: &impl Layout, r: GuestRange, evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<Place, &'static str> {
+        let place = self.decide_place_write(table, r, evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.cp_destination.use", place)
+    }
+
+    #[inline(always)]
+    fn decide_place_write<P: EvaluationPolicy>(
+        &self, table: &impl Layout, r: GuestRange, evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<Place, &'static str> {
         if let Ok((i, off)) = table.find(r) {
-            return Ok(Place::Run(i, off));
+            return rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_destination.saved", Ok(Place::Run(i, off)));
         }
-        let end = r.base.checked_add(r.len).ok_or(hole::ARENA_GAP)?;
+        let Some(end) = r.base.checked_add(r.len) else {
+            return rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_destination.overflow", Err(hole::ARENA_GAP));
+        };
         if r.len == 0 {
-            return Err(hole::ARENA_GAP);
+            return rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_destination.empty_unmapped", Err(hole::ARENA_GAP));
         }
         let block = r.base & !(BLOCK_BYTES - 1);
         if end > block + BLOCK_BYTES || table.touches(block, block + BLOCK_BYTES) {
-            return Err(hole::ARENA_GAP);
+            return rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_destination.crosses_or_touches", Err(hole::ARENA_GAP));
         }
-        Ok(Place::Space { block, offset: r.base - block, new: !self.blocks.contains(&block) })
+        rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_destination.frame_space",
+            Ok(Place::Space { block, offset: r.base - block, new: !self.blocks.contains(&block) }))
     }
 
     /// Where a read of `r` goes: a run, or frame space only when every byte was written by the frame.
     pub fn place_read(&self, table: &impl Layout, r: GuestRange) -> Result<Place, &'static str> {
+        self.place_read_with(table, r, &mut Evaluation::off())
+    }
+
+    fn place_read_with<P: EvaluationPolicy>(
+        &self, table: &impl Layout, r: GuestRange, evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<Place, &'static str> {
+        let place = self.decide_place_read(table, r, evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.copy_source.use", place)
+    }
+
+    #[inline(always)]
+    fn decide_place_read<P: EvaluationPolicy>(
+        &self, table: &impl Layout, r: GuestRange, evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<Place, &'static str> {
         if let Ok((i, off)) = table.find(r) {
-            return Ok(Place::Run(i, off));
+            return rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_source.saved", Ok(Place::Run(i, off)));
         }
-        let end = r.base.checked_add(r.len).ok_or(hole::ARENA_GAP)?;
+        let Some(end) = r.base.checked_add(r.len) else {
+            return rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_source.overflow", Err(hole::ARENA_GAP));
+        };
         let block = r.base & !(BLOCK_BYTES - 1);
         if self.blocks.contains(&block) && end <= block + BLOCK_BYTES && self.written.covers(r.base, end) {
-            return Ok(Place::Space { block, offset: r.base - block, new: false });
+            return rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_source.frame_space",
+                Ok(Place::Space { block, offset: r.base - block, new: false }));
         }
-        Err(hole::ARENA_GAP)
+        rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_source.unmapped", Err(hole::ARENA_GAP))
     }
 
     pub fn note_written(&mut self, block: u64, r: GuestRange) {
@@ -907,7 +947,7 @@ pub struct ArenaStats {
     pub problems: Vec<(String, u64, String)>,
 }
 
-fn arena_usage() -> vk::BufferUsageFlags {
+pub(super) fn arena_usage() -> vk::BufferUsageFlags {
     vk::BufferUsageFlags::STORAGE_BUFFER
         | vk::BufferUsageFlags::UNIFORM_BUFFER
         | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
@@ -948,6 +988,8 @@ pub fn changed_blocks(prev: &HashMap<u64, u64>, list: &HashMap<u64, u64>) -> BTr
     }
     out
 }
+
+pub(super) type CpTarget = (BufRef, Option<(vk::Buffer, u64, u64)>);
 
 pub struct GpuArena {
     /// The runs: the blocks of every frame of the session (a one-frame run: the frame's).
@@ -1339,23 +1381,64 @@ impl GpuArena {
         })
     }
 
-    pub fn cp_target(&mut self, r: GuestRange) -> Result<(BufRef, Option<(vk::Buffer, u64, u64)>), &'static str> {
-        match self.space.place_write(&*self.table, r)? {
-            Place::Run(i, off) => Ok((BufRef { buffer: self.runs[i].buffer, offset: off, len: r.len }, None)),
-            Place::Space { block, offset, new } => {
+    pub(super) fn cp_target_evaluated<P: seal::TracePolicy>(
+        &mut self, r: GuestRange, destination: Option<&'static seal::Site>, trace: &mut seal::Trace<'_, P>,
+    ) -> Result<CpTarget, &'static str> {
+        let place = if let Some(site) = destination {
+            self.space.place_write_with(&*self.table, r, &mut trace.entry(site, || self.devver))
+        } else {
+            self.space.place_write(&*self.table, r)
+        };
+        let allocated = match &place {
+            Ok(Place::Space { block, new: true, .. }) if !self.space_bufs.contains_key(block) => {
+                Some(ctx().device_buffer_cp(BLOCK_BYTES, arena_usage(), &mut trace.entry(&seal::CP_HEAP, || self.devver))
+                    .map_err(|error| if error == crate::gpu::vk::CP_HEAP_NO_FIT {
+                        crate::gpu::vk::CP_HEAP_NO_FIT
+                    } else {
+                        ARENA_FRAME_SPACE_ALLOC
+                    }))
+            }
+            _ => None,
+        };
+        let evaluation = &mut trace.entry(&seal::CP_PLACEMENT, || self.devver);
+        let target = self.decide_cp_target(r, place, allocated, evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.cp_placement.use", target)
+    }
+
+    #[inline(always)]
+    fn decide_cp_target<P: EvaluationPolicy>(
+        &mut self, r: GuestRange, place: Result<Place, &'static str>,
+        allocated: Option<Result<(vk::Buffer, vk::DeviceMemory), &'static str>>,
+        evaluation: &mut Evaluation<'_, P>,
+    ) -> Result<CpTarget, &'static str> {
+        match place {
+            Err(name) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_placement.unavailable", Err(name)),
+            Ok(Place::Run(i, off)) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_placement.saved",
+                Ok((BufRef { buffer: self.runs[i].buffer, offset: off, len: r.len }, None))),
+            Ok(Place::Space { block, offset, .. }) => {
                 let mut added = None;
-                // (A later frame of a session finds the block's buffer from an earlier one: made once, and its old bytes
-                // are not readable, the frame space's written set starts empty.)
-                if new && !self.space_bufs.contains_key(&block) {
-                    let (buffer, memory) = ctx().device_buffer(BLOCK_BYTES, arena_usage()).map_err(|_| ARENA_FRAME_SPACE_ALLOC)?;
+                // A later frame can reuse the buffer with an empty written set.
+                if let Some(allocated) = allocated {
+                    let (buffer, memory) = match allocated {
+                        Ok(memory) => memory,
+                        Err(name) => return rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_placement.allocation_refused", Err(name)),
+                    };
                     self.space_bufs.insert(block, (buffer, memory));
                     self.devver += 1;
                     added = Some((buffer, block, BLOCK_BYTES));
                 }
                 let buffer = self.space_bufs[&block].0;
-                Ok((BufRef { buffer, offset, len: r.len }, added))
+                rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_placement.frame_space",
+                    Ok((BufRef { buffer, offset, len: r.len }, added)))
             }
         }
+    }
+
+    pub(super) fn locate_cp<P: seal::TracePolicy>(
+        &self, r: GuestRange, trace: &mut seal::Trace<'_, P>,
+    ) -> Result<BufRef, &'static str> {
+        Ok(self.bufref(self.space.place_read_with(&*self.table, r,
+            &mut trace.entry(&seal::COPY_SOURCE, || self.devver))?, r.len))
     }
 
     /// Records that the frame wrote `r` (call after the CP op succeeded). A range in a saved run needs no note.

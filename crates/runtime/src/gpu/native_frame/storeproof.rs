@@ -801,71 +801,141 @@ fn narrowed(mut shape: StoreShape, guards: &[(u8, u32, Bound)]) -> Option<StoreS
 /// (direct, no start offset: `whole_groups`); `layers`: the view's (first layer, count). A store whose grid, bound, slice or
 /// level the launch does not name proves nothing.
 pub fn dispatch_rects(shapes: &[StoreShape], user: &[u32], groups: [u32; 3], local: [u32; 3], whole_groups: bool, layers: (u32, u32)) -> Vec<(u32, u32, (u32, u32, u32, u32))> {
+    dispatch_rects_with::<false, _>(shapes, user, groups, local, whole_groups, layers, |_, _| {})
+}
+
+pub(super) fn dispatch_rects_with<const OBSERVE: bool, F: FnMut(&'static str, bool)>(
+    shapes: &[StoreShape], user: &[u32], groups: [u32; 3], local: [u32; 3], whole_groups: bool, layers: (u32, u32),
+    mut decide: F,
+) -> Vec<(u32, u32, (u32, u32, u32, u32))> {
     let mut out = Vec::new();
     if !whole_groups {
+        if OBSERVE { decide("rect_launch_not_whole", false); }
         return out;
     }
-    let extent_of = |g: &Grid| -> Option<u32> {
+    let extent_of = |g: &Grid, decide: &mut F| -> Option<u32> {
         let axis = g.axis as usize;
         let l = local[axis].max(1);
-        // The coordinate of the group `w` is `(w << shift) + t`, `t < l`: its groups tile the axis only when `l` is `1 << shift`.
-        if !l.is_power_of_two() || l.trailing_zeros() != g.shift || groups[axis] == 0 {
+        // The coordinate of the group is (group << shift) + thread. Consecutive
+        // groups cover the axis only when their width matches the shift.
+        if !l.is_power_of_two() {
+            if OBSERVE { decide("rect_grid_local_not_power_of_two", false); }
             return None;
         }
-        let mut n = u64::from(groups[axis]) * u64::from(l);
-        match g.bound {
-            None => {}
-            Some(Bound::Const(c)) => n = n.min(u64::from(c)),
-            Some(Bound::User(k)) => n = n.min(u64::from(*user.get(k as usize)?)),
+        if l.trailing_zeros() != g.shift {
+            if OBSERVE { decide("rect_grid_shift_mismatch", false); }
+            return None;
         }
-        // The 24-bit multiplies of the walk are exact below 2^24; no image has a side near that.
-        (n <= 1 << 24).then(|| n as u32).filter(|&n| n > 0)
+        if groups[axis] == 0 {
+            if OBSERVE { decide("rect_grid_no_groups", false); }
+            return None;
+        }
+        let launch_extent = u64::from(groups[axis]) * u64::from(l);
+        let bound = match g.bound {
+            None => launch_extent,
+            Some(Bound::Const(c)) => u64::from(c),
+            Some(Bound::User(k)) => {
+                let Some(&count) = user.get(k as usize) else {
+                    if OBSERVE { decide("rect_grid_bound_word_missing", false); }
+                    return None;
+                };
+                u64::from(count)
+            }
+        };
+        let n = launch_extent.min(bound);
+        if n == 0 {
+            if OBSERVE { decide("rect_grid_zero_extent", false); }
+            return None;
+        }
+        // The 24-bit multiplies of the walk are exact through this endpoint.
+        if n > 1 << 24 {
+            if OBSERVE { decide("rect_grid_outside_exact_extent", false); }
+            return None;
+        }
+        if OBSERVE {
+            decide(if bound < launch_extent { "rect_grid_clamped" } else { "rect_grid_unclamped" }, true);
+        }
+        Some(n as u32)
     };
+    let level_of = |level, decide: &mut F| match level {
+        Level::Base => {
+            if OBSERVE { decide("rect_mip_base", true); }
+            Some(0)
+        }
+        Level::Const(level) => {
+            if OBSERVE { decide("rect_mip_constant", true); }
+            Some(level)
+        }
+        Level::User(k) => match user.get(k as usize) {
+            Some(&level) => {
+                if OBSERVE { decide("rect_mip_user_in_register", true); }
+                Some(level)
+            }
+            None => {
+                if OBSERVE { decide("rect_mip_word_missing", false); }
+                None
+            }
+        },
+    };
+    let count = layers.1.max(1);
     for s in shapes {
-        let Some(nx) = extent_of(&s.x) else { continue };
+        let Some(nx) = extent_of(&s.x, &mut decide) else { continue };
         let ny = match &s.y {
-            Some(y) => match extent_of(y) {
+            Some(y) => match extent_of(y, &mut decide) {
                 Some(n) => n,
                 None => continue,
             },
             None => u32::MAX,
         };
-        // The groups of a slice axis each write their own layer, the same rectangle in each.
-        if let Slice::Group(a) = s.slice {
-            let n = groups[a as usize].min(layers.1.max(1));
-            for g in 0..n {
-                let level = match s.level {
-                    Level::Base => 0,
-                    Level::Const(c) => c,
-                    Level::User(k) => match user.get(k as usize) {
-                        Some(&c) => c,
-                        None => break,
-                    },
-                };
-                out.push((layers.0 + g, level, (0, 0, nx, ny)));
+        // A group slice uses the groups of its independent axis, clipped to
+        // the layer count of the view. A constant or user slice names one layer.
+        let slices = match s.slice {
+            Slice::Group(a) => {
+                let groups = groups[a as usize];
+                if groups == 0 {
+                    if OBSERVE { decide("rect_slice_group_empty", false); }
+                    continue;
+                }
+                if OBSERVE {
+                    decide(if groups > count { "rect_slice_group_clamped" } else { "rect_slice_group_in_range" }, true);
+                }
+                0..groups.min(count)
             }
-            continue;
-        }
-        let layer = match s.slice {
-            Slice::Plane if layers.1 <= 1 => layers.0,
-            Slice::Plane => continue,
-            Slice::Group(_) => continue,
-            Slice::Const(c) if c < layers.1.max(1) => layers.0 + c,
+            Slice::Plane if layers.1 <= 1 => {
+                if OBSERVE { decide("rect_slice_plane", true); }
+                0..1
+            }
+            Slice::Plane => {
+                if OBSERVE { decide("rect_slice_plane_on_array", false); }
+                continue;
+            }
+            Slice::Const(slice) if slice < count => {
+                if OBSERVE { decide("rect_slice_constant_in_range", true); }
+                slice..slice + 1
+            }
+            Slice::Const(_) => {
+                if OBSERVE { decide("rect_slice_constant_outside_view", false); }
+                continue;
+            }
             Slice::User(k) => match user.get(k as usize) {
-                Some(&c) if c < layers.1.max(1) => layers.0 + c,
-                _ => continue,
+                Some(&slice) if slice < count => {
+                    if OBSERVE { decide("rect_slice_user_in_range", true); }
+                    slice..slice + 1
+                }
+                Some(_) => {
+                    if OBSERVE { decide("rect_slice_user_outside_view", false); }
+                    continue;
+                }
+                None => {
+                    if OBSERVE { decide("rect_slice_word_missing", false); }
+                    continue;
+                }
             },
-            Slice::Const(_) => continue,
         };
-        let level = match s.level {
-            Level::Base => 0,
-            Level::Const(c) => c,
-            Level::User(k) => match user.get(k as usize) {
-                Some(&c) => c,
-                None => continue,
-            },
-        };
-        out.push((layer, level, (0, 0, nx, ny)));
+        let Some(level) = level_of(s.level, &mut decide) else { continue };
+        for layer in slices {
+            out.push((layers.0 + layer, level, (0, 0, nx, ny)));
+        }
     }
     out
 }

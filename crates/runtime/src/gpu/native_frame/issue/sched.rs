@@ -12,13 +12,15 @@
 //! What the reader writes to guest memory (WRITE_DATA, COPY_DATA, DMA_DATA, labels) goes to the CPU view at once and,
 //! at its packet, into the recorder: runs of adjacent dwords are one write. Rendering is closed before it.
 
+use super::super::fixcompc as seal;
+use rdna::seal::{Evaluation, EvaluationPolicy};
 use super::super::prtpics::policy::{Off as PicturesOff, Policy as PicturePolicy};
 use super::allwhy::ReplayDiagnostics;
 use super::allwhy::what_if::{Outcome as ShadowOutcome, Policy as WhatIfPolicy, Rule as ShadowRule, Scope, wifcomp::{Check as CpCheck, Domain, NativePredicate}};
 use super::super::images::NoDiag;
 use super::super::ring::USE_KEYMISS_WORDS;
 use super::arena::{GpuArena, LiveTable, Written};
-use super::barrier::VkRecorder;
+use super::barrier::{CpTransfer, VkRecorder};
 use super::allwhy::writer_log::{ExecutedWrite, Extent, Origin, Predication, ReadVersion, Reservation, Resource, Strength, WriterFence, WriterOwner};
 use super::seam::{Arena, BufRef, CmdNote, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Reasons, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::compute::{At, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
@@ -38,6 +40,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub(in crate::gpu::native_frame) mod held_compute;
+
+#[cfg(test)]
+#[path = "fixcompc_fixtures.rs"]
+pub(crate) mod fixcompc_fixtures;
 
 // ---------------------------------------------------------------------------------------------
 // The baton
@@ -329,8 +335,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
     pub(super) fn finish_dispatches(&mut self) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             self.with_ctx_and_diagnostics(|cx, _, dispatch, collected| {
-                if let Some((at, fence)) = dispatch.frame_end_with_fence(cx) {
-                    D::what_if(collected).cp_readback_fence(at, super::allwhy::what_if::wifcomp::Check::WatchdogFence, fence);
+                let shadow = D::what_if(collected);
+                if let Some((at, fence)) = dispatch.frame_end_with_fence(cx, shadow) {
+                    shadow.cp_readback_fence(at, super::allwhy::what_if::wifcomp::Check::WatchdogFence, fence);
                 }
             });
         } else {
@@ -419,11 +426,14 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
                         let pictures = P::collecting(&mut self.prt_pictures);
                         if <D::WhatIf as WhatIfPolicy>::ENABLED {
                             let shadow = D::what_if(&mut self.allwhy);
-                            pictures.capture(key, facts, timing, &mut self.rec, |fence, predicate| {
-                                shadow.cp_native_readback_fence(at, CpCheck::PictureFence, fence, predicate);
-                            });
+                            let mut fences = Vec::new();
+                            pictures.capture(key, facts, timing, &mut self.rec, &mut shadow.fixcompc_trace(Some(at)),
+                                |fence| fences.push(fence));
+                            for fence in fences {
+                                shadow.cp_readback_fence(at, CpCheck::PictureFence, fence);
+                            }
                         } else {
-                            pictures.capture(key, facts, timing, &mut self.rec, |_, _| {});
+                            pictures.capture(key, facts, timing, &mut self.rec, &mut seal::Trace::off(&mut ()), |_| {});
                         }
                     }
                 }
@@ -477,9 +487,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         let r = GuestRange { base: addr, len: 4 * words.len() as u64 };
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let placement = self.arena.what_if_cp_target(r);
-            let (fits, predicate) = NativePredicate::evaluate(|| {
-                placement.ok().map(|(offset, _)| super::barrier::cp_write_fits(offset, r.len, words.len()))
-            });
+            let fits = placement.ok().map(|(offset, _)| super::barrier::cp_write_fits(offset, r.len, words.len()));
             let shadow = D::what_if(&mut self.allwhy);
             for span in D::cp_writes(&mut self.pending_cp_writes).iter() {
                 let outcome = if words.is_empty() {
@@ -487,16 +495,19 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
                 } else {
                     fits.map_or(ShadowOutcome::WifComp(Domain::DwordOffset), ShadowOutcome::Exact)
                 };
-                shadow.native_receipt(span.at, CpCheck::WriteAlignment.rule(), 0, outcome,
-                    placement.ok().map(|(offset, _)| offset), Some(super::barrier::CP_UNALIGNED), predicate);
+                shadow.named(span.at, CpCheck::WriteAlignment.rule(), 0, outcome,
+                    placement.ok().map(|(offset, _)| offset), Some(super::barrier::CP_UNALIGNED));
             }
         }
-        let (result, predicate) = NativePredicate::evaluate(|| self.cp_op(r, |rec, b| rec.cp_write(b, &words)));
+        let at = if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            D::cp_writes(&mut self.pending_cp_writes).first().map(|span| span.at)
+        } else { None };
+        let result = self.cp_op(r, CpTransfer::Write(&words), at);
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             D::collecting(&mut self.allwhy).finish_cp_writes(result.is_ok());
             let shadow = D::what_if(&mut self.allwhy);
             for span in D::cp_writes(&mut self.pending_cp_writes).iter() {
-                what_if_cp_record_native(shadow, span.at, !words.is_empty(), &result, Some(predicate));
+                what_if_cp_record(shadow, span.at, !words.is_empty(), &result);
             }
         }
         if D::ENABLED {
@@ -522,24 +533,38 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
 
     /// Runs a CP op on `r`: finds its device place (a new frame-space block is mapped into the recorder), runs `op`,
     /// and notes the bytes as written only after `op` succeeded.
-    fn cp_op(&mut self, r: GuestRange, op: impl FnOnce(&mut VkRecorder<P, D::WriterFence>, BufRef) -> Result<(), &'static str>) -> Result<bool, CpFailure> {
-        // Whatever becomes of the write, a fill proven earlier no longer holds over it.
-        self.images.memory_written(r);
-        let (b, added) = self.arena.cp_target(r).map_err(|name| CpFailure { name, placed: false })?;
-        let new_run = added.is_some();
-        if let Some((buffer, base, len)) = added {
-            self.rec.add_run(buffer, base, len);
+    #[inline(always)]
+    fn cp_op(&mut self, r: GuestRange, command: CpTransfer<'_>, at: Option<At>) -> Result<bool, CpFailure> {
+        let World { images, arena, rec, allwhy, .. } = self;
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && at.is_some() {
+            let shadow = D::what_if(allwhy);
+            let result = cp_op_evaluated(&mut **images, arena, rec, r, command, &mut shadow.fixcompc_trace(at));
+            if r.len != 0 && result.is_ok() && let Some(at) = at {
+                shadow.fixcompc_note_cp(rec.recording(), at);
+            }
+            result
+        } else {
+            cp_op_evaluated(&mut **images, arena, rec, r, command, &mut seal::Trace::off(&mut ()))
         }
-        op(&mut self.rec, b).map_err(|name| CpFailure { name, placed: true })?;
-        self.arena.note_cp_written(r);
-        Ok(new_run)
     }
 
     pub(super) fn submit_wait(&mut self) -> Result<(), &'static str> {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let visits = if P::ENABLED { self.images.picture_what_if_visits() } else { None };
-            let (result, predicate) = self.rec.submit_wait_draw_observed(D::what_if(&mut self.allwhy), visits);
-            D::what_if(&mut self.allwhy).cp_native_fence(result, predicate);
+            let shadow = D::what_if(&mut self.allwhy);
+            let epoch = self.rec.recording();
+            let (result, predicate) = if let Some(at) = shadow.fixcompc_pending_cp(epoch) {
+                let mut batch = rdna::seal::WitnessBatch::default();
+                let result = {
+                    let mut trace = shadow.fixcompc_trace_in(&mut batch, at);
+                    self.rec.submit_wait_draw_observed(shadow, visits, &mut trace.entry(&seal::FENCE, || epoch))
+                };
+                shadow.sealed.append(batch);
+                result
+            } else {
+                self.rec.submit_wait_draw_observed(shadow, visits, &mut Evaluation::off())
+            };
+            shadow.cp_native_fence(result, predicate);
             result
         } else {
             self.rec.submit_wait()
@@ -668,6 +693,65 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
     }
 }
 
+#[inline(always)]
+fn cp_op_evaluated<P: seal::TracePolicy, Pictures: PicturePolicy, F: WriterFence>(
+    images: &mut dyn ImageStore, arena: &mut GpuArena, recorder: &mut VkRecorder<Pictures, F>,
+    range: GuestRange, command: CpTransfer<'_>, trace: &mut seal::Trace<'_, P>,
+) -> Result<bool, CpFailure> {
+    // An earlier fill proof cannot survive an attempted write.
+    images.memory_written(range);
+    let destination = match command {
+        CpTransfer::Write(_) => None,
+        CpTransfer::Copy(_) => Some(&seal::COPY_DESTINATION),
+        CpTransfer::Fill(_) => Some(&seal::CP_DESTINATION),
+    };
+    let (dst, added) = arena.cp_target_evaluated(range, destination, trace)
+        .map_err(|name| CpFailure { name, placed: false })?;
+    let new_run = cp_new_run_with(recorder, added, &mut trace.entry(&seal::CP_NEW_RUN, || 0));
+    let recorded = recorder.cp_transfer_with(dst, command, trace);
+    cp_written_with(arena, range, recorded, &mut trace.entry(&seal::CP_WRITTEN, || recorder.write_epoch()))
+        .map_err(|name| CpFailure { name, placed: true })?;
+    Ok(new_run)
+}
+
+#[inline(always)]
+fn cp_new_run_with<P: EvaluationPolicy, Pictures: PicturePolicy, F: WriterFence>(
+    rec: &mut VkRecorder<Pictures, F>, added: Option<(ash::vk::Buffer, u64, u64)>, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    let adopted = decide_cp_new_run(rec, added, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.cp_new_run.use", adopted)
+}
+
+#[inline(always)]
+fn decide_cp_new_run<P: EvaluationPolicy, Pictures: PicturePolicy, F: WriterFence>(
+    rec: &mut VkRecorder<Pictures, F>, added: Option<(ash::vk::Buffer, u64, u64)>, evaluation: &mut Evaluation<'_, P>,
+) -> bool {
+    if let Some((buffer, base, len)) = added {
+        rec.add_run(buffer, base, len);
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_new_run.added", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_new_run.existing", false)
+}
+
+#[inline(always)]
+fn cp_written_with<P: EvaluationPolicy>(
+    arena: &mut GpuArena, range: GuestRange, recorded: Result<(), &'static str>, evaluation: &mut Evaluation<'_, P>,
+) -> Result<(), &'static str> {
+    let publication = decide_cp_written(arena, range, recorded, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.cp_written.use", publication)
+}
+
+#[inline(always)]
+fn decide_cp_written<P: EvaluationPolicy>(
+    arena: &mut GpuArena, range: GuestRange, recorded: Result<(), &'static str>, evaluation: &mut Evaluation<'_, P>,
+) -> Result<(), &'static str> {
+    if let Err(name) = recorded {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_written.suppressed", Err(name));
+    }
+    arena.note_cp_written(range);
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_written.published", Ok(()))
+}
+
 #[derive(Clone, Copy)]
 struct CpFailure {
     name: &'static str,
@@ -793,13 +877,17 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
     }
 
     fn check_read(&self, a: u64, len: u64, name: &'static str) -> bool {
-        let (stale, predicate) = NativePredicate::evaluate(|| self.sh.written.overlaps(a, a.saturating_add(len)));
-        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
+        let current = if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
             let mut w = self.sh.world();
-            what_if_cp_proof(D::what_if(&mut w.allwhy), at, CpCheck::CpuRead.rule(), !stale,
-                "cp_cpu_read_source_provided", Some(a), Some(name), predicate);
-        }
-        if stale {
+            let shadow = D::what_if(&mut w.allwhy);
+            let current = cpu_current_with(&self.sh.written, a, len,
+                &mut shadow.fixcompc_trace(Some(at)).entry(&seal::CPU_CURRENT, || self.sh.written.version()));
+            shadow.check(at, CpCheck::CpuRead.rule(), 0, ShadowOutcome::Exact(current), Some(a));
+            current
+        } else {
+            cpu_current_with(&self.sh.written, a, len, &mut Evaluation::off())
+        };
+        if !current {
             let mut w = self.sh.world();
             if D::ENABLED {
                 self.cp_failure(&mut w, GuestRange { base: a, len }, name, "CPU source range", Some("cp_cpu_read:current_bytes"), true);
@@ -846,25 +934,18 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
         w.close_draw();
         let r = GuestRange { base: a, len: 4 * dwords };
         if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
-            let (placed, placement) = NativePredicate::evaluate(|| w.arena.what_if_cp_target(r));
+            let placed = w.arena.what_if_cp_target(r);
             let shadow = D::what_if(&mut w.allwhy);
-            what_if_cp_proof(shadow, at, ShadowRule::FillTarget, placed.is_ok(), "cp_fill_destination_range_provided",
-                None, placed.err(), placement);
-            let (empty, extent) = NativePredicate::evaluate(|| super::barrier::cp_fill_empty(r.len));
-            shadow.native_receipt(at, ShadowRule::FillZero, 0,
-                ShadowOutcome::Selector { taken: empty, route: "empty_fill" }, Some(r.len), None, extent);
+            shadow.result(at, ShadowRule::FillTarget, 0, placed.map(|_| ()));
+            let empty = super::barrier::cp_fill_empty(r.len);
+            shadow.check(at, ShadowRule::FillZero, 0,
+                ShadowOutcome::Selector { taken: empty, route: "empty_fill" }, Some(r.len));
             if !empty {
-                // Vulkan vkCmdFillBuffer declares "uint32_t data" and places
-                // no valid-usage restriction on its value.
-                let (word, data) = NativePredicate::evaluate(|| u32::try_from(u64::from(v)).is_ok());
-                shadow.native_receipt(at, CpCheck::FillWord.rule(), 0, ShadowOutcome::Exact(word), Some(u64::from(v)), None, data);
-                shadow.native_receipt(at, CpCheck::FillWord.rule(), 1, ShadowOutcome::WifComp(Domain::AllFillWords), None, None, data);
-                let (aligned, alignment) = NativePredicate::evaluate(|| {
-                    placed.ok().map(|(offset, _)| super::barrier::cp_fill_aligned(offset, r.len))
-                });
+                shadow.check(at, CpCheck::FillWord.rule(), 1, ShadowOutcome::WifComp(Domain::AllFillWords), None);
+                let aligned = placed.ok().map(|(offset, _)| super::barrier::cp_fill_aligned(offset, r.len));
                 let outcome = aligned.map_or(ShadowOutcome::WifComp(Domain::DwordOffsetAndLength(r.len)), ShadowOutcome::Exact);
-                shadow.native_receipt(at, ShadowRule::FillAlignment, 0, outcome, placed.ok().map(|(offset, _)| offset),
-                    Some(super::barrier::CP_UNALIGNED), alignment);
+                shadow.named(at, ShadowRule::FillAlignment, 0, outcome, placed.ok().map(|(offset, _)| offset),
+                    Some(super::barrier::CP_UNALIGNED));
             } else {
                 shadow.check(at, CpCheck::FillWord.rule(), 0, ShadowOutcome::NotApplicable("empty_fill"), None);
                 shadow.check(at, ShadowRule::FillAlignment, 0, ShadowOutcome::NotApplicable("empty_fill"), None);
@@ -873,12 +954,14 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
         let reservation = if <D::WhatIf as WhatIfPolicy>::ENABLED {
             w.reserve_cp_writer(self.cp_packet(), r, None, false)
         } else { None };
-        let (result, predicate) = NativePredicate::evaluate(|| w.cp_op(r, |rec, b| rec.cp_fill(b, v)));
+        let at = if <D::WhatIf as WhatIfPolicy>::ENABLED { self.cp_packet().map(|(at, _)| at) } else { None };
+        let result = w.cp_op(r, CpTransfer::Fill(v), at);
+        let predicate = NativePredicate::evaluate(|| result).1;
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             D::collecting(&mut w.allwhy).finish_writer(reservation, result.is_ok());
         }
         if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
-            what_if_cp_record_native(D::what_if(&mut w.allwhy), at, r.len != 0, &result, Some(predicate));
+            what_if_cp_record(D::what_if(&mut w.allwhy), at, r.len != 0, &result);
         }
         if let Err(failure) = result {
             if D::ENABLED {
@@ -902,14 +985,17 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
         // A copy that is not recorded leaves its destination as the device had it: the range is on the book.
         let source = GuestRange { base: src, len: bytes };
         let target = GuestRange { base: dst, len: bytes };
-        let (found_source, read_place) = NativePredicate::evaluate(|| w.arena.locate(source));
+        let found_source = if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
+            let World { arena, allwhy, .. } = &mut *w;
+            arena.locate_cp(source, &mut D::what_if(allwhy).fixcompc_trace(Some(at)))
+        } else {
+            w.arena.locate(source)
+        };
         if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
-            let (found_target, write_place) = NativePredicate::evaluate(|| w.arena.what_if_cp_target(target));
+            let found_target = w.arena.what_if_cp_target(target);
             let shadow = D::what_if(&mut w.allwhy);
-            what_if_cp_proof(shadow, at, ShadowRule::CopySource, found_source.is_ok(), "cp_copy_source_range_provided",
-                Some(src), found_source.err(), read_place);
-            what_if_cp_proof(shadow, at, ShadowRule::CopyTarget, found_target.is_ok(), "cp_copy_destination_range_provided",
-                Some(dst), found_target.err(), write_place);
+            shadow.result(at, ShadowRule::CopySource, 0, found_source.map(|_| ()));
+            shadow.result(at, ShadowRule::CopyTarget, 0, found_target.map(|_| ()));
             what_if_copy_checks(shadow, at, bytes, found_source, found_target);
         }
         let not_recorded = match found_source {
@@ -927,12 +1013,14 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
                 let reservation = if <D::WhatIf as WhatIfPolicy>::ENABLED {
                     w.reserve_cp_writer(self.cp_packet(), target, Some(source), false)
                 } else { None };
-                let (result, predicate) = NativePredicate::evaluate(|| w.cp_op(target, |rec, d| rec.cp_copy(s, d)));
+                let at = if <D::WhatIf as WhatIfPolicy>::ENABLED { self.cp_packet().map(|(at, _)| at) } else { None };
+                let result = w.cp_op(target, CpTransfer::Copy(s), at);
+                let predicate = NativePredicate::evaluate(|| result).1;
                 if <D::WhatIf as WhatIfPolicy>::ENABLED {
                     D::collecting(&mut w.allwhy).finish_writer(reservation, result.is_ok());
                 }
                 if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
-                    what_if_cp_record_native(D::what_if(&mut w.allwhy), at, true, &result, Some(predicate));
+                    what_if_cp_record(D::what_if(&mut w.allwhy), at, true, &result);
                 }
                 match result {
                 Ok(_) => false,
@@ -956,17 +1044,17 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
             w.images.memory_written(r);
         }
         // What was copied from a range a shader wrote is that range's device copy, which the CPU view has not seen.
-        let (stale, predicate) = NativePredicate::evaluate(|| self.sh.written.overlaps(src, src + bytes));
-        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
+        let current = if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
             let shadow = D::what_if(&mut w.allwhy);
-            shadow.native_receipt(at, CpCheck::CopyCpuStale.rule(), 0,
-                ShadowOutcome::Selector { taken: stale, route: "copy_marks_cpu_destination_stale" },
-                Some(src), None, predicate);
-            shadow.native_receipt(at, CpCheck::CopyCpuStale.rule(), 1,
-                ShadowOutcome::Assumed { pass: stale, proof: "cp_copy_cpu_mirror_reached" },
-                Some(src), None, predicate);
-        }
-        if stale {
+            let current = copy_cpu_current_with(&self.sh.written, src, bytes,
+                &mut shadow.fixcompc_trace(Some(at)).entry(&seal::COPY_CPU_CURRENT, || self.sh.written.version()));
+            shadow.check(at, CpCheck::CopyCpuStale.rule(), 0,
+                ShadowOutcome::Selector { taken: !current, route: "copy_marks_cpu_destination_stale" }, Some(src));
+            current
+        } else {
+            copy_cpu_current_with(&self.sh.written, src, bytes, &mut Evaluation::off())
+        };
+        if !current {
             self.sh.written.add(dst, dst + bytes);
         }
     }
@@ -1023,33 +1111,37 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
     }
 }
 
-fn what_if_cp_proof(
-    shadow: &mut Scope, at: At, rule: ShadowRule, pass: bool, proof: &'static str,
-    value: Option<u64>, reason: Option<&'static str>, predicate: NativePredicate,
-) {
-    shadow.native_receipt(at, rule, 0, ShadowOutcome::Exact(pass), value, reason, predicate);
-    shadow.native_receipt(at, rule, 1, ShadowOutcome::Assumed { pass, proof }, value, reason, predicate);
+
+#[inline(always)]
+fn cpu_current_with<P: EvaluationPolicy>(written: &Written, base: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_cpu_current(written, base, len, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.cpu_current.use", result)
 }
 
-#[cfg(test)]
-fn what_if_cp_record(shadow: &mut Scope, at: At, nonempty: bool, result: &Result<bool, CpFailure>) {
-    what_if_cp_record_native(shadow, at, nonempty, result, None);
-}
-
-fn what_if_cp_record_native(
-    shadow: &mut Scope, at: At, nonempty: bool, result: &Result<bool, CpFailure>, predicate: Option<NativePredicate>,
-) {
-    use super::allwhy::what_if::wifcomp::{Check, CpDeviceReport};
-    let queue_used = nonempty && result.as_ref().err().is_none_or(|err| err.placed);
-    let allocation = matches!(result, Ok(true)) || result.as_ref().is_err_and(|err| err.name == super::arena::ARENA_FRAME_SPACE_ALLOC);
-    if queue_used || allocation {
-        let offer = *shadow.cp_device.get_or_insert_with(|| {
-            let ctx = crate::gpu::vk::ctx();
-            let queues = unsafe { ctx.instance.get_physical_device_queue_family_properties(ctx.pdev) };
-            CpDeviceReport::from_properties(&queues, ctx.queue_family, &ctx.mem_props, super::super::file_host::BLOCK_BYTES)
-        });
-        offer.observe(shadow, at, queue_used, allocation.then_some(super::super::file_host::BLOCK_BYTES));
+#[inline(always)]
+fn decide_cpu_current<P: EvaluationPolicy>(written: &Written, base: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if !written.overlaps(base, base.saturating_add(len)) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.cpu_current.accepted", true);
     }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.cpu_current.refused", false)
+}
+
+#[inline(always)]
+fn copy_cpu_current_with<P: EvaluationPolicy>(written: &Written, base: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_copy_cpu_current(written, base, len, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.copy_cpu_current.use", result)
+}
+
+#[inline(always)]
+fn decide_copy_cpu_current<P: EvaluationPolicy>(written: &Written, base: u64, len: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if !written.overlaps(base, base + len) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_cpu_current.current", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.copy_cpu_current.stale", false)
+}
+
+fn what_if_cp_record(shadow: &mut Scope, at: At, nonempty: bool, result: &Result<bool, CpFailure>) {
+    use super::allwhy::what_if::wifcomp::Check;
     let outcome = match result {
         Ok(_) if !nonempty => ShadowOutcome::NotApplicable("empty_cp_operation"),
         Ok(_) => ShadowOutcome::Unresolved("cp_completion_pending"),
@@ -1069,18 +1161,10 @@ fn what_if_cp_record_native(
         Ok(new_run) => ShadowOutcome::Selector { taken: *new_run, route: "cp_frame_space_run_added" },
         Err(_) => ShadowOutcome::Unresolved("cp_recording_failed_before_write_publication"),
     };
-    if let Some(predicate) = predicate {
-        what_if_cp_proof(shadow, at, CpCheck::CpPlacement.rule(), placement.is_ok(),
-            "cp_record_destination_range_provided", None, placement.err(), predicate);
-        for (rule, outcome) in [(CpCheck::CpWritten.rule(), publication), (CpCheck::CpNewRun.rule(), new_run), (ShadowRule::CpRecord, recorded)] {
-            shadow.native_receipt(at, rule, 0, outcome, None, result.as_ref().err().map(|failure| failure.name), predicate);
-        }
-    } else {
-        shadow.result(at, CpCheck::CpPlacement.rule(), 0, placement);
-        shadow.check(at, CpCheck::CpWritten.rule(), 0, publication, None);
-        shadow.check(at, CpCheck::CpNewRun.rule(), 0, new_run, None);
-        shadow.named(at, ShadowRule::CpRecord, 0, recorded, None, result.as_ref().err().map(|failure| failure.name));
-    }
+    shadow.result(at, CpCheck::CpPlacement.rule(), 0, placement);
+    shadow.check(at, CpCheck::CpWritten.rule(), 0, publication, None);
+    shadow.check(at, CpCheck::CpNewRun.rule(), 0, new_run, None);
+    shadow.named(at, ShadowRule::CpRecord, 0, recorded, None, result.as_ref().err().map(|failure| failure.name));
 }
 
 #[cfg(test)]
@@ -1113,10 +1197,9 @@ fn what_if_copy_checks(
         }
         return;
     }
-    let (aligned, predicate) = NativePredicate::evaluate(|| cp_dword_aligned(len));
-    shadow.native_receipt(at, ShadowRule::CopyLengthAlignment, 0, ShadowOutcome::Exact(aligned), Some(len), None, predicate);
-    shadow.native_receipt(at, ShadowRule::CopyLengthAlignment, 1, ShadowOutcome::MaskEqual { mask: 3, expected: 0 },
-        None, Some(super::barrier::CP_UNALIGNED), predicate);
+    shadow.check(at, ShadowRule::CopyLengthAlignment, 0, ShadowOutcome::Exact(cp_dword_aligned(len)), Some(len));
+    shadow.named(at, ShadowRule::CopyLengthAlignment, 1, ShadowOutcome::MaskEqual { mask: 3, expected: 0 },
+        None, Some(super::barrier::CP_UNALIGNED));
     let src_offset = src.ok().map(|b| b.offset);
     let dst_offset = dst.ok().map(|(offset, _)| offset);
     for (rule, offset, other, proof) in [

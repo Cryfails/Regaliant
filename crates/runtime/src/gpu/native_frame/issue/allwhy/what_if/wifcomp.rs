@@ -403,7 +403,6 @@ impl NativePredicate {
 /// these immutable visits across occurrences of the same program and SGPR layout.
 #[derive(Clone, Copy)]
 pub(crate) struct ProofVisit {
-    native: NativePredicate,
     rule: Check,
     pc: u64,
     part: u8,
@@ -429,9 +428,8 @@ impl<const ENABLED: bool> ProofTrace<'_, ENABLED> {
 
     #[inline(always)]
     pub(crate) fn check_origin<const COPY: bool>(&mut self, rule: Check, pc: u32, part: u8, pass: bool, reason: &'static str) -> bool {
-        let (pass, native) = NativePredicate::evaluate(|| pass);
         if ENABLED && let Some(visits) = &mut self.0 {
-            visits.push(ProofVisit { native, rule, pc: u64::from(pc), part, outcome: Outcome::Exact(pass), reason: (!pass).then_some(reason), native_copy_predicate: COPY });
+            visits.push(ProofVisit { rule, pc: u64::from(pc), part, outcome: Outcome::Exact(pass), reason: (!pass).then_some(reason), native_copy_predicate: COPY });
         }
         pass
     }
@@ -443,34 +441,33 @@ impl<const ENABLED: bool> ProofTrace<'_, ENABLED> {
 
     #[inline(always)]
     pub(crate) fn capture_origin<const COPY: bool, T>(&mut self, rule: Check, pc: u32, part: u8, result: Result<T, &'static str>) -> Result<T, &'static str> {
-        let (result, native) = NativePredicate::evaluate(|| result);
         if ENABLED && let Some(visits) = &mut self.0 {
-            visits.push(ProofVisit { native, rule, pc: u64::from(pc), part, outcome: Outcome::Exact(result.is_ok()), reason: result.as_ref().err().copied(), native_copy_predicate: COPY });
+            visits.push(ProofVisit { rule, pc: u64::from(pc), part, outcome: Outcome::Exact(result.is_ok()), reason: result.as_ref().err().copied(), native_copy_predicate: COPY });
         }
         result
     }
 
     #[inline(always)]
     pub(crate) fn selector(&mut self, rule: Check, pc: u32, taken: bool, route: &'static str) {
-        let (taken, native) = NativePredicate::evaluate(|| taken);
         if ENABLED && let Some(visits) = &mut self.0 {
-            visits.push(ProofVisit { native, rule, pc: u64::from(pc), part: 0, outcome: Outcome::Selector { taken, route }, reason: None, native_copy_predicate: false });
+            visits.push(ProofVisit { rule, pc: u64::from(pc), part: 0, outcome: Outcome::Selector { taken, route }, reason: None, native_copy_predicate: false });
         }
     }
 }
 
 /// A replay-only observer. Callers select the path before running a command.
-pub(crate) struct Trace<'a, const ENABLED: bool> {
+pub(crate) struct Trace<'a, const ENABLED: bool, const COPY_SEAL: bool = false> {
     scope: Option<&'a mut Scope>,
     at: At,
+    overwrite_epoch: u64,
     reached: u8,
     taint_source: Option<&'static str>,
     assumption: Option<&'static str>,
 }
 
-impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
+impl<'a, const ENABLED: bool, const COPY_SEAL: bool> Trace<'a, ENABLED, COPY_SEAL> {
     pub(crate) fn new(scope: Option<&'a mut Scope>, at: At) -> Self {
-        Self { scope, at, reached: 0, taint_source: None, assumption: None }
+        Self { scope, at, overwrite_epoch: 0, reached: 0, taint_source: None, assumption: None }
     }
 
     pub(crate) fn program_shapes(
@@ -498,15 +495,23 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
                 use crate::gpu::native_frame::{copyproof, fillproof};
                 let copy = copyproof::prove_with(&insts, user_sgprs, &mut trace);
                 let fill = fillproof::prove_with(&insts, user_sgprs, &mut trace);
-                let _ = trace.capture(Check::CopyShape, 0, 0, copy);
-                let _ = trace.capture(Check::FillShape, 0, 0, fill);
+                for (row, pass) in crate::gpu::native_frame::compute::COMPUTE_SHAPE_ROWS
+                    .into_iter().zip([copy.is_ok(), fill.is_ok()])
+                {
+                    scope.compute_shadows.estimate(rdna::seal::Estimate {
+                        row,
+                        outcome: if pass { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail },
+                        premises: "surveyed program analysis without a recorded launch",
+                    });
+                }
                 entry.insert(visits)
             }
         };
         let checks = scope.checks.entry(self.at).or_default();
         checks.extend(visits.iter().map(|v| super::Check {
-            image_native: None, range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: Some(v.native), rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
-            guard: Default::default(), blockers: Vec::new(), records: None, native: None, native_copy_predicate: v.native_copy_predicate,
+            image_native: None, range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: None,
+            rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
+            guard: Default::default(), blockers: Vec::new(), records: None, native: None, native_copy_predicate: cfg!(test) && v.native_copy_predicate,
             #[cfg(test)]
             native_predicate: false,
         }));
@@ -530,7 +535,64 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         if ENABLED { self.scope.as_deref_mut() } else { None }
     }
 
+    #[inline(always)]
+    pub(crate) fn seal_scope(&mut self) -> Option<(At, &mut Scope)> {
+        let at = self.at;
+        self.scope().map(|scope| (at, scope))
+    }
+
+    /// Use sealed evidence with the forwarding path's ordinary copy
+    /// semantics. The survey's more permissive traversal remains separate.
+    #[inline(always)]
+    pub(in crate::gpu::native_frame) fn native_decision_trace(&mut self) -> Option<Trace<'_, false, true>> {
+        if !ENABLED || self.taint_source.is_some() || self.assumption.is_some() {
+            return None;
+        }
+        let at = self.at;
+        let version = self.overwrite_epoch;
+        let mut trace = Trace::new(Some(self.scope()?), at);
+        trace.overwrite_epoch(version);
+        Some(trace)
+    }
+
+    #[inline(always)]
+    pub(in crate::gpu::native_frame) fn native_evaluation(
+        &mut self, row: rdna::seal::RowKey<'static>, specialization: &'static str,
+    ) -> Option<rdna::seal::Evaluation<'_, rdna::seal::On>> {
+        if !COPY_SEAL || self.taint_source.is_some() || self.assumption.is_some() {
+            return None;
+        }
+        let at = self.at;
+        let version = self.overwrite_epoch;
+        let scope = self.scope.as_deref_mut()?;
+        let capture = scope.native_seal_capture?;
+        let provenance = rdna::seal::Provenance::Exact { facts: row.prerequisite };
+        Some(rdna::seal::Evaluation::begin(&mut scope.sealed, || rdna::seal::Input {
+            row,
+            // The speculative copy survey cannot contribute exact evidence.
+            scenario: "native-replay",
+            class: "command_operands",
+            occurrence: rdna::seal::Occurrence { command: at.cmd(), version, generation: at.submit },
+            run: rdna::seal::Run::Replay { capture },
+            provenance,
+            device_offer: 0,
+            specialization,
+        }))
+    }
+
     /// Mark exactly the private checks that read a tainted specimen.
+    pub(crate) fn overwrite_epoch(&mut self, epoch: u64) {
+        if ENABLED {
+            self.overwrite_epoch = epoch;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn overwrite_scope(&mut self) -> Option<(At, u64, &mut Scope)> {
+        let (at, epoch) = (self.at, self.overwrite_epoch);
+        self.scope().map(|scope| (at, epoch, scope))
+    }
+
     pub(crate) fn with_taint(&mut self, source: Option<&'static str>, observe: impl FnOnce(&mut Self)) {
         if ENABLED {
             let previous = self.taint_source;
@@ -638,7 +700,7 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
             if let Some(scope) = &mut self.scope {
                 scope.checks.entry(self.at).or_default().push(super::Check {
                     rule: check.rule(), part, outcome, value: Some(index), reason,
-                    guard: Default::default(), blockers: Vec::new(), records: None, native: None, native_copy_predicate: true, range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: None, image_native: None,
+                    guard: Default::default(), blockers: Vec::new(), records: None, native: None, native_copy_predicate: cfg!(test), range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: None, image_native: None,
                     #[cfg(test)]
                     native_predicate: false,
                 });
@@ -686,11 +748,14 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         if ENABLED {
             self.assuming("recorded_launch_with_clean_fill_inputs", |trace| {
                 crate::gpu::native_frame::fillproof::observe_partial_fill(
-                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name, predicate| {
-                        trace.native_receipt(rule, outcome, name, predicate);
+                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name, _| {
+                        let outcome = trace.classify(outcome);
+                        if let Some(scope) = &mut trace.scope {
+                            scope.named(trace.at, rule.rule(), 0, outcome, None, Some(name));
+                        }
                     });
-                for (rule, domain, name, predicate) in crate::gpu::native_frame::fillproof::fill_group_domains(shape) {
-                    trace.native_receipt(rule, Outcome::WifComp(domain), name, predicate);
+                for (rule, domain, _, _) in crate::gpu::native_frame::fillproof::fill_group_domains(shape) {
+                    trace.note(rule, Outcome::WifComp(domain));
                 }
                 trace.note(Check::FillLaunch, Outcome::Unresolved("fill_register_values_unproved"));
             });
@@ -703,9 +768,13 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
     ) {
         if ENABLED {
             self.assuming("recorded_launch_with_clean_fill_inputs", |trace| {
-                let result = crate::gpu::native_frame::fillproof::dispatch_fill_native(
-                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name, predicate| {
-                        trace.native_receipt(rule, outcome, name, predicate);
+                use crate::gpu::native_frame::fillproof;
+                let result = fillproof::dispatch_fill_native(
+                    shape, user, rsrc2, groups, local, whole, |rule, outcome, name, _| {
+                        let outcome = trace.classify(outcome);
+                        if let Some(scope) = &mut trace.scope {
+                            scope.named(trace.at, rule.rule(), 0, outcome, None, Some(name));
+                        }
                     });
                 trace.result(Check::FillLaunch, &result);
             });
@@ -1023,78 +1092,6 @@ impl Domain {
 }
 
 
-/// Report visit coverage independently of the command verdict and domain closure.
-const CATALOGUE: &str = include_str!("../catalogue/wifcomp.tsv");
-
-struct CatalogueRow<'a> {
-    owner: &'a str,
-    id: &'a str,
-    prerequisite: &'a str,
-    mode: &'a str,
-    source: &'a str,
-    status: &'a str,
-    detail: &'a str,
-}
-
-impl<'a> CatalogueRow<'a> {
-    fn parse(line: &'a str) -> Option<Self> {
-        let mut columns = line.split('\t');
-        let row = Self {
-            owner: columns.next()?,
-            id: columns.next()?,
-            prerequisite: columns.next()?,
-            mode: columns.next()?,
-            source: columns.next()?,
-            status: columns.next()?,
-            detail: columns.next()?,
-        };
-        columns.next().is_none().then_some(row)
-    }
-}
-
-pub(super) fn catalogue_coverage(scope: &Scope, text: &mut String) {
-    use std::{collections::BTreeMap, fmt::Write};
-    let mut observed = BTreeMap::new();
-    for visit in scope.checks.values().flatten() {
-        let id = visit.rule.metadata_with_draw(&scope.draw_rules).0;
-        let (applicable, unresolved) = observed.entry(id).or_insert((false, None));
-        *applicable |= !matches!(visit.outcome, Outcome::NotApplicable(_));
-        if let Outcome::Unresolved(reason) = visit.outcome {
-            *unresolved = Some(reason);
-        }
-    }
-
-    let (mut rows, mut visits, mut open, mut excluded) = (0, 0, 0, 0);
-    for row in CATALOGUE.lines().skip(1).filter_map(CatalogueRow::parse) {
-        rows += 1;
-        let state = observed.get(row.id);
-        visits += usize::from(state.is_some());
-        if row.status == "live-only" && state.is_none_or(|(applicable, _)| !applicable) {
-            excluded += 1;
-            let _ = writeln!(text, "wifcomp_rule={} coverage=inapplicable reason={:?}", row.id, row.detail);
-            continue;
-        }
-        if row.status == "live-only" {
-            open += 1;
-            let _ = writeln!(text, "wifcomp_rule={} coverage=open reason=live_only_route_visited", row.id);
-            continue;
-        }
-        if row.status == "residual" {
-            open += 1;
-            let _ = writeln!(text, "wifcomp_rule={} coverage=open mode={} reason={:?}", row.id, row.mode, row.detail);
-            continue;
-        }
-        let reason = match state {
-            Some((_, None)) => continue,
-            Some((_, Some(reason))) => *reason,
-            None => "check_not_reached",
-        };
-        open += 1;
-        let _ = writeln!(text, "wifcomp_rule={} coverage=open reason={reason}", row.id);
-    }
-    let _ = writeln!(text, "wifcomp_coverage catalogue={rows} visited={visits} open={open} inapplicable={excluded}");
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct StorageReport {
     pub(crate) max_range: u64,
@@ -1131,43 +1128,6 @@ impl StorageReport {
     }
 }
 
-/// These are necessary device-report predicates. The buffer's memoryTypeBits
-/// and the driver's allocation result remain the authority for actual placement.
-#[derive(Clone, Copy)]
-pub(crate) struct CpDeviceReport {
-    pub(crate) transfer: bool,
-    pub(crate) heap_fits: bool,
-}
-
-impl CpDeviceReport {
-    pub(in crate::gpu::native_frame::issue) fn observe(
-        self, scope: &mut Scope, at: At, queue_used: bool, allocation: Option<u64>,
-    ) {
-        if queue_used {
-            scope.check(at, Check::CpQueue.rule(), 0, Outcome::Exact(self.transfer), None);
-        }
-        if let Some(bytes) = allocation {
-            scope.check(at, Check::CpHeap.rule(), 0, Outcome::Exact(self.heap_fits), Some(bytes));
-        }
-    }
-
-    pub(crate) fn from_properties(
-        queues: &[ash::vk::QueueFamilyProperties], family: u32,
-        memory: &ash::vk::PhysicalDeviceMemoryProperties, bytes: u64,
-    ) -> Self {
-        use ash::vk::{MemoryPropertyFlags, QueueFlags};
-        // VUID-vkCmdCopyBuffer-commandBuffer-cmdpool: the command pool must
-        // support "VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, or VK_QUEUE_TRANSFER_BIT".
-        let transfer = queues.get(family as usize).is_some_and(|queue| queue.queue_count > 0
-            && queue.queue_flags.intersects(QueueFlags::COMPUTE | QueueFlags::GRAPHICS | QueueFlags::TRANSFER));
-        let heap_fits = memory.memory_types[..memory.memory_type_count as usize].iter().any(|ty|
-            ty.property_flags.contains(MemoryPropertyFlags::DEVICE_LOCAL)
-                && memory.memory_heaps[..memory.memory_heap_count as usize]
-                    .get(ty.heap_index as usize).is_some_and(|heap| bytes <= heap.size));
-        Self { transfer, heap_fits }
-    }
-}
-
 #[cfg(test)]
 #[path = "wifcomp_witnesses.rs"]
 mod witnesses;
@@ -1175,6 +1135,137 @@ mod witnesses;
 #[cfg(test)]
 #[path = "wifcomp_cp_witnesses.rs"]
 mod cp_witnesses;
+
+pub(super) fn report_replay<'a>(
+    batches: impl IntoIterator<Item = &'a rdna::seal::WitnessBatch>, run: rdna::seal::Run, text: &mut String,
+) {
+    use std::sync::OnceLock;
+    use rdna::seal::{Run, registry::{Entry, parse}};
+    static ENTRIES: OnceLock<Vec<Entry<'static>>> = OnceLock::new();
+    let entries = ENTRIES.get_or_init(|| parse("wifcomp", include_str!("../catalogue/wifcomp.seal.tsv"))
+        .expect("build-validated compute crosswalk"));
+    crate::seal_audit::report_replay(entries, batches, run, Run::Replay { capture: 0 }, crate::gpu::vk::CP_QUEUE, text);
+}
+
+pub(crate) fn live_only_proofs<'a>(rows: &[crate::seal_audit::Row<'a>]) -> Vec<crate::seal_audit::LiveOnlyProof<'a>> {
+    use crate::seal_audit::LiveOnlyProof;
+    use rdna::seal::registry::SiteOwner;
+
+    // QueueHost has neither a LiveCp recorder nor the live held-copy
+    // registration table. These boundaries are reachable in the game.
+    rows.iter().filter_map(|row| {
+        let (file, function, reason) = match (row.key.owner, row.key.check) {
+            ("effects_dma.rs::plan_copy", "cp.dma.stream.plan") =>
+                ("effects_dma", "plan_copy", "the live command stream plans increment-controlled copies"),
+            ("effects_dma.rs::dma_copy_in_stream", "cp.dma.stream.copy_record") =>
+                ("effects_dma", "dma_copy_in_stream", "the live recorder owns the ordered copy commands"),
+            ("effects_dma.rs::dma_fill_in_stream", "cp.dma.stream.fill_record") =>
+                ("effects_dma", "dma_fill_in_stream", "the live recorder owns the ordered fill command"),
+            ("copyfresh.rs::Freshness::reuse", "cp.held_copy.present") =>
+                ("copyfresh", "Freshness::reuse", "only the live host looks up a held-copy registration"),
+            ("copyfresh.rs::Freshness::reuse", "cp.held_copy.label_gap") =>
+                ("copyfresh", "Freshness::reuse", "only the live registration has skipped-label intervals"),
+            ("copyfresh.rs::Inner::verdict", "cp.held_copy.sources") =>
+                ("copyfresh", "Inner::verdict", "only the live registration tracks the wired event masks"),
+            ("copyfresh.rs::Inner::verdict", "cp.held_copy.history") =>
+                ("copyfresh", "Inner::verdict", "only the live registration has a live history floor"),
+            ("copyfresh.rs::Inner::verdict", "cp.held_copy.changed") =>
+                ("copyfresh", "Inner::verdict", "only the live registration tracks later live writes"),
+            ("copyfresh.rs::Inner::verdict", "cp.held_copy.protection") =>
+                ("copyfresh", "Inner::verdict", "only the live registration holds the live read-only page contract"),
+            _ => return None,
+        };
+        let file = match file {
+            "effects_dma" => "crates/runtime/src/gpu/native_frame/effects_dma.rs",
+            "copyfresh" => "crates/runtime/src/gpu/native_frame/copyfresh.rs",
+            _ => unreachable!(),
+        };
+        Some(LiveOnlyProof { row: row.key, boundary: SiteOwner { file, function }, reason,
+            reference: "issue/sched.rs::QueueHost and effects.rs::Reader::live_recording" })
+    }).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn seal_fixture_batches() -> (Vec<rdna::seal::WitnessBatch>, Vec<rdna::seal::Input>) {
+    let (copy, mut expected) = crate::gpu::native_frame::copyproof::copy_witnesses::copy_layout_seal_fixtures();
+    let (fill, fill_inputs) = cp_witnesses::fill_operand_seal_fixtures();
+    let (ranges, range_inputs) = crate::gpu::native_frame::compute_tests::seam_consumer::
+        dispatch_witnesses::vsharp_range_seal_fixtures();
+    let (dma, dma_inputs) = crate::gpu::native_frame::effects::dma_source_seal_fixtures();
+    expected.extend(fill_inputs);
+    expected.extend(range_inputs);
+    expected.extend(dma_inputs);
+    let dispatch = crate::gpu::native_frame::compute::fixcompb::fixcompb_fixture_batch();
+    let overwrite = crate::gpu::native_frame::images::overwrite_request_fixtures();
+    (vec![copy, fill, ranges, dma, dispatch, overwrite], expected)
+}
+
+#[cfg(test)]
+pub(crate) fn seal_domain_proofs() -> [crate::seal_audit::DomainProof<'static>; 3] {
+    [
+        crate::gpu::native_frame::effects::dma_source_encoding_proof(),
+        crate::gpu::native_frame::compute::fixcompb::fixcompb_domain_proof(),
+        crate::gpu::native_frame::compute::fixcompb::fixcompb_indirect_extent_proof(),
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn fixcompa_seal_fixtures() -> (Vec<rdna::seal::WitnessBatch>, Vec<rdna::seal::Input>) {
+    use crate::gpu::native_frame::{
+        copyproof::fixcompa_witnesses,
+        effects::{dma_ranges::fixcompa_dma_ranges_witnesses, fixcompa_effects_witnesses},
+        fmtbuf::fixcompa_fmtbuf_witnesses,
+    };
+    let mut batches = Vec::new();
+    let mut inputs = Vec::new();
+    for (batch, specimens) in [
+        fixcompa_witnesses::copy_operands(),
+        fixcompa_dma_ranges_witnesses::fixtures(),
+        fixcompa_effects_witnesses::fixtures(),
+        fixcompa_fmtbuf_witnesses::fixtures(),
+    ] {
+        batches.push(batch);
+        inputs.extend(specimens);
+    }
+    (batches, inputs)
+}
+
+#[cfg(test)]
+pub(crate) fn fixcompa_domain_proofs() -> Vec<crate::seal_audit::DomainProof<'static>> {
+    use crate::gpu::native_frame::effects;
+    effects::dma_ranges::fixcompa_dma_ranges_witnesses::domain_proofs().into()
+}
+
+#[cfg(test)]
+pub(crate) fn base_domain_proof() -> crate::seal_audit::DomainProof<'static> {
+    crate::gpu::native_frame::effects::dma_source_encoding_proof()
+}
+
+#[cfg(test)]
+#[test]
+fn wifcomp_seal_audit() {
+    use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
+
+    let catalogue = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifcomp").unwrap();
+    let rows = catalogue.catalogue_rows().unwrap();
+    let entries = catalogue.entries().unwrap();
+    let live_only = live_only_proofs(&rows);
+    use crate::gpu::native_frame::issue::sched::fixcompc_fixtures;
+    let mut domains = Vec::from(seal_domain_proofs());
+    domains.extend(fixcompa_domain_proofs());
+    domains.push(fixcompc_fixtures::fill_word_proof());
+    let (mut batches, mut expected) = seal_fixture_batches();
+    let (lane_batches, lane_inputs) = fixcompa_seal_fixtures();
+    batches.extend(lane_batches);
+    expected.extend(lane_inputs);
+    let batches = batches.iter().chain(fixcompc_fixtures::fixcompc_seal_fixtures());
+    let audit = verify(rows.iter().copied(), &entries, batches, AuditMode::Unit { expected: &expected },
+        &Proofs { domains: &domains, live_only: &live_only, ..Proofs::default() }).unwrap();
+    let covered: std::collections::BTreeSet<_> = entries.iter().map(|entry| entry.row)
+        .chain(live_only.iter().map(|proof| proof.row)).collect();
+    println!("{}", audit.report());
+    assert_eq!(audit.gap_rows(), rows.len() - covered.len());
+}
 
 #[cfg(test)]
 mod tests {
@@ -1327,40 +1418,6 @@ mod tests {
             let null = scope.checks[&AT].iter().find(|v| v.rule == Check::StorageNull.rule()).unwrap();
             assert_eq!(null.outcome, Outcome::Exact(null_descriptor));
             record(&scope);
-        }
-    }
-
-    #[test]
-    fn cp_queue_and_heap_each_require_their_reported_support() {
-        cp_queue_and_heap_each_require_their_reported_support_fixture(|_| {});
-    }
-
-    pub(super) fn cp_queue_and_heap_each_require_their_reported_support_fixture(mut record: impl FnMut(&Scope)) {
-        use ash::vk;
-        let mut properties = vk::PhysicalDeviceMemoryProperties::default();
-        properties.memory_type_count = 1;
-        properties.memory_heap_count = 1;
-        for size in [4095, 4096, 4097] {
-            properties.memory_heaps[0].size = size;
-            for device_local in [false, true] {
-                properties.memory_types[0].property_flags = if device_local {
-                    vk::MemoryPropertyFlags::DEVICE_LOCAL
-                } else {
-                    vk::MemoryPropertyFlags::HOST_VISIBLE
-                };
-                for flags in [vk::QueueFlags::empty(), vk::QueueFlags::GRAPHICS, vk::QueueFlags::COMPUTE, vk::QueueFlags::TRANSFER, vk::QueueFlags::SPARSE_BINDING] {
-                    for count in [0, 1] {
-                        let queues = [vk::QueueFamilyProperties { queue_flags: flags, queue_count: count, ..Default::default() }];
-                        let report = CpDeviceReport::from_properties(&queues, 0, &properties, 4096);
-                        assert_eq!(report.heap_fits, device_local && size >= 4096);
-                        assert_eq!(report.transfer, count != 0 && !flags.is_empty() && flags != vk::QueueFlags::SPARSE_BINDING);
-                        assert!(!CpDeviceReport::from_properties(&queues, 1, &properties, 4096).transfer);
-                        let mut scope = Scope::default();
-                        report.observe(&mut scope, AT, true, Some(4096));
-                        record(&scope);
-                    }
-                }
-            }
         }
     }
 

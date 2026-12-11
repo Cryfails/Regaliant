@@ -1113,7 +1113,7 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         Ok(v)
     }
 
-    fn pointer_slot(&self, range: GuestRange, off: u32) -> Result<u64, Why> {
+    pub(super) fn pointer_slot(&self, range: GuestRange, off: u32) -> Result<u64, Why> {
         super::issue::allwhy::what_if::wifrange::evaluate_range!(
             self.watch, "guest.rs::GuestReader::pointer_slot", "guest.pointer.slot_aligned",
             "resolved scalar buffer and pointer offset", Self::pointer_slot_evaluated, self, range, off)

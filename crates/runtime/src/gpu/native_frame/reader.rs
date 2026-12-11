@@ -394,6 +394,7 @@ impl Fetched {
 
 pub struct Reader<D: ReplayDiagnostics = NoDiag> {
     diagnostic_packet: D::ReaderPacket,
+    cp_seal: <D::WhatIf as super::issue::allwhy::what_if::Policy>::CpSealQueue,
     pub name: String,
     pub queue: u32,
     pub compute: bool,
@@ -468,6 +469,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
     pub(super) fn with_diagnostics(name: &str, queue: u32, compute: bool, host: Arc<dyn Host>, book: Arc<LabelBook>) -> Self {
         Self {
             diagnostic_packet: D::ReaderPacket::default(),
+            cp_seal: <D::WhatIf as super::issue::allwhy::what_if::Policy>::cp_seal_queue(&book),
             name: name.to_string(),
             queue,
             compute,
@@ -639,6 +641,28 @@ impl<D: ReplayDiagnostics> Reader<D> {
     }
 
     #[inline(always)]
+    pub(super) fn cp_evaluation(
+        &mut self, row: rdna::seal::RowKey<'static>, specialization: &'static str,
+    ) -> Option<rdna::seal::Evaluation<'_, rdna::seal::On>> {
+        use super::issue::allwhy::what_if::Policy as _;
+        use rdna::seal::{Input, Occurrence, Provenance, Run};
+        if !D::WhatIf::ENABLED {
+            return None;
+        }
+        let (at, _, _) = (*D::packet(&mut self.diagnostic_packet))?;
+        D::WhatIf::cp_evaluation(&mut self.cp_seal, |capture| Input {
+            row,
+            scenario: "cp-replay",
+            class: "command_operands",
+            occurrence: Occurrence { command: at.cmd(), version: at.submit, generation: 0 },
+            run: Run::Replay { capture },
+            provenance: Provenance::Exact { facts: row.prerequisite },
+            device_offer: 0,
+            specialization,
+        })
+    }
+
+    #[inline(always)]
     pub(super) fn observe_dma_check(
         &mut self, check: super::issue::allwhy::what_if::wifcomp::Check, part: u8,
         outcome: super::issue::allwhy::what_if::Outcome, value: Option<u64>,
@@ -676,7 +700,16 @@ impl<D: ReplayDiagnostics> Reader<D> {
     }
 
     pub(super) fn note_dma_range(&mut self, base: u64, len: u64) {
-        let state = self.book.note_block_write(base, len);
+        use super::issue::allwhy::what_if::Policy as _;
+        let state = if D::WhatIf::ENABLED {
+            let book = self.book.clone();
+            match self.cp_evaluation(super::effects::dma_ranges::INSERT, "DMA range booking") {
+                Some(mut evaluation) => book.note_block_write_with(base, len, &mut evaluation),
+                None => book.note_block_write(base, len),
+            }
+        } else {
+            self.book.note_block_write(base, len)
+        };
         if <D::WhatIf as super::issue::allwhy::what_if::Policy>::ENABLED
             && let Some((at, _, _)) = *D::packet(&mut self.diagnostic_packet)
             && let Some(hook) = &mut self.hook
@@ -2781,24 +2814,25 @@ impl<D: ReplayDiagnostics> Reader<D> {
     /// writes them): the packet names their range.
     fn cs_dispatch(&mut self, opcode: u32, predicated: bool, n: u64, p: &dyn Fn(u64) -> u32) -> Option<Verdict> {
         let indirect = opcode == op::DISPATCH_INDIRECT;
-        // Direct: [x, y, z, initiator]. Indirect, compute queues: [address lo, address hi, initiator];
-        // graphics ring: [offset from the SET_BASE base, initiator] (as the old core reads them).
-        let packet = if !indirect {
-            if n >= 4 {
-                Ok(DispatchPacket { groups: Some([p(0), p(1), p(2)]), indirect: None, initiator: p(3), predicated })
-            } else {
-                Err(refusal::PACKET_SHORT)
-            }
-        } else if n >= 3 {
-            Ok(DispatchPacket { groups: None, indirect: Some(GuestRange { base: addr64(p(0), p(1)), len: 12 }), initiator: p(2), predicated })
-        } else if n >= 2 && self.bases_unknown & 2 != 0 {
-            Err(refusal::SET_BASE_UNKNOWN)
-        } else if n >= 2 {
-            Ok(DispatchPacket { groups: None, indirect: Some(GuestRange { base: self.dispatch_indirect_base + p(0) as u64, len: 12 }), initiator: p(1), predicated })
-        } else {
-            Err(refusal::PACKET_SHORT)
-        };
+        use super::issue::allwhy::what_if::Policy as _;
+        use rdna::seal::{Evaluation, Input, Occurrence, Provenance, Run};
+
         let at = At { queue: self.queue, submit: self.counts.submits, packet: self.cur_packet, seq: self.counts.packets };
+        let mut evaluation = D::WhatIf::cp_evaluation(&mut self.cp_seal, |capture| Input {
+            row: DISPATCH_PACKET,
+            scenario: "cp-replay",
+            class: "command_operands",
+            occurrence: Occurrence { command: at.cmd(), version: at.packet, generation: at.submit },
+            run: Run::Replay { capture },
+            provenance: Provenance::Exact { facts: "executed PM4 packet and the reader's SET_BASE state" },
+            device_offer: 0,
+            specialization: "dispatch packet operands",
+        });
+        let packet = if let Some(evaluation) = &mut evaluation {
+            decide_dispatch_packet(evaluation, indirect, predicated, n, p, self.bases_unknown, self.dispatch_indirect_base)
+        } else {
+            decide_dispatch_packet(&mut Evaluation::off(), indirect, predicated, n, p, self.bases_unknown, self.dispatch_indirect_base)
+        };
         if D::ENABLED {
             if let Some(hook) = self.hook.as_mut() {
                 hook.replay_dispatch_packet(at, opcode, &self.regs, &packet);
@@ -2809,6 +2843,11 @@ impl<D: ReplayDiagnostics> Reader<D> {
         if let Err(why) = super::regs::regvalid::dispatch(&self.regs) {
             return cs.register_refused(&at, &self.regs, indirect, why);
         }
+        let packet = if let Some(evaluation) = &mut evaluation {
+            consume_dispatch_packet(evaluation, packet)
+        } else {
+            consume_dispatch_packet(&mut Evaluation::off(), packet)
+        };
         cs.dispatch(&*self.host, &at, packet, super::compute::program_address(&self.regs), &self.regs, indirect)
     }
 
@@ -3162,6 +3201,53 @@ impl<D: ReplayDiagnostics> Reader<D> {
 #[inline]
 fn branch_target_present(target: u64, size: u32) -> bool {
     target != 0 && size != 0
+}
+
+pub(super) const DISPATCH_PACKET: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::observe_packet",
+    check: "dispatch.packet_decode",
+    part: "0",
+    prerequisite: "dispatch packet identified",
+};
+
+#[inline(always)]
+pub(super) fn decide_dispatch_packet<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    indirect: bool, predicated: bool, n: u64, word: &dyn Fn(u64) -> u32,
+    bases_unknown: u8, dispatch_base: u64,
+) -> Result<DispatchPacket, &'static str> {
+    // AMD PAL PM4 DISPATCH_DIRECT: "dim_x", "dim_y", "dim_z", "dispatch_initiator".
+    // PM4_MEC_DISPATCH_INDIRECT carries a full address. PM4_ME_DISPATCH_INDIRECT
+    // carries "data_offset", relative to the dispatch SET_BASE.
+    if !indirect {
+        if n < 4 {
+            return rdna::decide!(P, evaluation, "wifcomp.dispatch.packet.short_direct", Err(refusal::PACKET_SHORT));
+        }
+        let packet = DispatchPacket { groups: Some([word(0), word(1), word(2)]), indirect: None, initiator: word(3), predicated };
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.packet.direct", Ok(packet));
+    }
+    if n >= 3 {
+        let range = GuestRange { base: addr64(word(0), word(1)), len: 12 };
+        let packet = DispatchPacket { groups: None, indirect: Some(range), initiator: word(2), predicated };
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.packet.indirect_address", Ok(packet));
+    }
+    if n < 2 {
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.packet.short_indirect", Err(refusal::PACKET_SHORT));
+    }
+    if bases_unknown & 2 != 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.packet.unknown_base", Err(refusal::SET_BASE_UNKNOWN));
+    }
+    let range = GuestRange { base: dispatch_base + u64::from(word(0)), len: 12 };
+    let packet = DispatchPacket { groups: None, indirect: Some(range), initiator: word(1), predicated };
+    rdna::decide!(P, evaluation, "wifcomp.dispatch.packet.indirect_offset", Ok(packet))
+}
+
+#[inline(always)]
+pub(super) fn consume_dispatch_packet<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, packet: Result<DispatchPacket, &'static str>,
+) -> Result<DispatchPacket, &'static str> {
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.packet.use", packet)
 }
 
 #[inline(always)]

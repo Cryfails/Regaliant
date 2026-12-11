@@ -1,0 +1,2943 @@
+use super::*;
+use crate::gpu::native_frame::issue::seam::Recorder;
+use rdna::seal::{Evaluation, EvaluationPolicy, RowKey};
+
+pub(super) const PREDICATION: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::observe_packet",
+    check: "dispatch.predication",
+    part: "0",
+    prerequisite: "packet decoded",
+};
+
+#[inline(always)]
+fn decide_predication_allows<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    predicated: bool,
+) -> bool {
+    if !predicated {
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.predication.accepted", true)
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.predication.predicated",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn predication_allows<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    predicated: bool,
+) -> bool {
+    let decision = decide_predication_allows(evaluation, predicated);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.predication.use", decision)
+}
+
+pub(super) const ENABLE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::observe_packet",
+    check: "dispatch.shader_enable",
+    part: "0",
+    prerequisite: "packet decoded",
+};
+
+#[inline(always)]
+fn decide_execute_shader<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    initiator: u32,
+) -> bool {
+    if initiator & INITIATOR_COMPUTE_SHADER_EN != 0 || initiator & !INITIATOR_KNOWN != 0 {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.shader_enable.accepted",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.shader_enable.no_launch",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn execute_shader<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    initiator: u32,
+) -> bool {
+    let decision = decide_execute_shader(evaluation, initiator);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.shader_enable.use",
+        decision
+    )
+}
+
+pub(super) const USER_SGPRS: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::observe_packet",
+    check: "dispatch.user_sgpr_count",
+    part: "0",
+    prerequisite: "dispatch selected",
+};
+
+#[inline(always)]
+fn decide_user_sgprs_fit<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    count: u32,
+) -> bool {
+    if count <= MAX_USER_SGPRS {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.user_sgpr_count.accepted",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.user_sgpr_count.over_limit",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn user_sgprs_fit<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    count: u32,
+) -> bool {
+    let decision = decide_user_sgprs_fit(evaluation, count);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.user_sgpr_count.use",
+        decision
+    )
+}
+
+pub(super) const PARTIAL: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::observe_local",
+    check: "dispatch.partial",
+    part: "0",
+    prerequisite: "dispatch selected per axis",
+};
+
+#[inline(always)]
+fn decide_partial_count_is_clear<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    word: u32,
+) -> bool {
+    if word >> 16 == 0 {
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial.accepted", true)
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.partial.partial_count",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn partial_count_is_clear<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    word: u32,
+) -> bool {
+    let decision = decide_partial_count_is_clear(evaluation, word);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.partial.use", decision)
+}
+
+pub(super) const PAST_END: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::direct_launch",
+    check: "dispatch.direct.past_end",
+    part: "0",
+    prerequisite: "direct launch per axis",
+};
+
+#[inline(always)]
+fn decide_direct_axis_reaches_start<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    dim: u32,
+    start: u32,
+) -> bool {
+    if dim >= start {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.direct.past_end.accepted",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.direct.past_end.past_end",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn direct_axis_reaches_start<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    dim: u32,
+    start: u32,
+) -> bool {
+    let decision = decide_direct_axis_reaches_start(evaluation, dim, start);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.direct.past_end.use",
+        decision
+    )
+}
+
+pub(super) const ALIGNMENT: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::direct_launch",
+    check: "dispatch.direct.alignment",
+    part: "0",
+    prerequisite: "direct thread dimensions per axis",
+};
+
+#[inline(always)]
+fn decide_direct_start_aligned<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    start: u32,
+    local: u32,
+) -> bool {
+    if dispatch_start_aligned(start, local) {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.direct.alignment.accepted",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.direct.alignment.unaligned",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn direct_start_aligned<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    start: u32,
+    local: u32,
+) -> bool {
+    let decision = decide_direct_start_aligned(evaluation, start, local);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.direct.alignment.use",
+        decision
+    )
+}
+
+pub(super) const WHOLE_THREADS: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::direct_launch",
+    check: "dispatch.direct.whole_threads",
+    part: "0",
+    prerequisite: "thread dimensions per axis",
+};
+
+#[inline(always)]
+fn decide_direct_whole_threads<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    dim: u32,
+    local: u32,
+) -> bool {
+    if dispatch_start_aligned(dim, local) {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.direct.whole_threads.accepted",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.direct.whole_threads.rounded",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn direct_whole_threads<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    dim: u32,
+    local: u32,
+) -> bool {
+    let decision = decide_direct_whole_threads(evaluation, dim, local);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.direct.whole_threads.use",
+        decision
+    )
+}
+
+pub(super) const BASE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::direct_launch",
+    check: "dispatch.direct.base",
+    part: "0",
+    prerequisite: "aligned nonempty direct dispatch with a base per axis",
+};
+
+#[inline(always)]
+fn decide_direct_base_fits<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    base: u32,
+    count: u32,
+    max: u32,
+) -> bool {
+    if dispatch_base_fits(base, count, max) {
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.direct.base.accepted", true)
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.direct.base.over_limit",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn direct_base_fits<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    base: u32,
+    count: u32,
+    max: u32,
+) -> bool {
+    let decision = decide_direct_base_fits(evaluation, base, count, max);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.direct.base.use", decision)
+}
+
+pub(super) const ZERO_WORK: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::direct_launch",
+    check: "dispatch.zero_work",
+    part: "0",
+    prerequisite: "dispatch dimensions",
+};
+
+#[inline(always)]
+fn decide_direct_count_nonzero<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    count: [u32; 3],
+) -> bool {
+    if !count.contains(&0) {
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.zero_work.accepted", true)
+    } else {
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.zero_work.empty", false)
+    }
+}
+
+#[inline(always)]
+pub(super) fn direct_count_nonzero<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    count: [u32; 3],
+) -> bool {
+    let decision = decide_direct_count_nonzero(evaluation, count);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.zero_work.use", decision)
+}
+
+pub(super) const INDIRECT_EXTENT: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::what_if_arguments",
+    check: "dispatch.indirect.extent",
+    part: "0",
+    prerequisite: "indirect launch",
+};
+
+#[inline(always)]
+fn decide_indirect_arguments<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    buffer: BufRef,
+) -> BufRef {
+    // Vulkan VkDispatchIndirectCommand is exactly the three u32 group
+    // counts. The preceding arena lookup supplies their placement.
+    rdna::decide!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.indirect.extent.accepted",
+        BufRef { len: 12, ..buffer }
+    )
+}
+
+#[inline(always)]
+pub(super) fn adopt_indirect_arguments<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    buffer: BufRef,
+) -> BufRef {
+    let arguments = decide_indirect_arguments(evaluation, buffer);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.indirect.extent.use",
+        arguments
+    )
+}
+
+pub(super) const SGPR_BLOCK: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.store.sgpr_block",
+    part: "0",
+    prerequisite: "plain program and analysed plan",
+};
+
+#[inline(always)]
+fn decide_plain_sgpr_block_fits<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    dwords: u32,
+) -> bool {
+    if dwords <= SGPR_BLOCK_MAX {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.sgpr_block.accepted",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.sgpr_block.over_limit",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn plain_sgpr_block_fits<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    dwords: u32,
+) -> bool {
+    let decision = decide_plain_sgpr_block_fits(evaluation, dwords);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.store.sgpr_block.use",
+        decision
+    )
+}
+
+pub(super) const MIP_READ: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.storage_mip_read",
+    part: "0",
+    prerequisite: "storage image uses per-level views",
+};
+
+#[inline(always)]
+fn decide_storage_mips_write_only<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    res: &rdna::analysis::Resource,
+) -> bool {
+    if res.written && !res.read {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.storage_mip_read.accepted",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.storage_mip_read.reads_or_no_write",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn storage_mips_write_only<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    res: &rdna::analysis::Resource,
+) -> bool {
+    let decision = decide_storage_mips_write_only(evaluation, res);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.storage_mip_read.use",
+        decision
+    )
+}
+
+pub(super) const MIP_SPAN: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.storage_mip_span",
+    part: "0",
+    prerequisite: "storage image uses per-level views",
+};
+
+#[inline(always)]
+fn decide_storage_mips_span_fits<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    t: &Tsharp,
+) -> bool {
+    if t.last_level >= t.base_level && t.last_level - t.base_level < tr::MIP_VIEWS {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.storage_mip_span.accepted",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.storage_mip_span.invalid_span",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn storage_mips_span_fits<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    t: &Tsharp,
+) -> bool {
+    let decision = decide_storage_mips_span_fits(evaluation, t);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.storage_mip_span.use",
+        decision
+    )
+}
+
+pub(super) const BUFFER_SPEC: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.buffer_spec",
+    part: "0",
+    prerequisite: "decoded V# and stored slot",
+};
+
+#[inline(always)]
+fn decide_buffer_spec_matches<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    formatted: bool,
+    v: &Vsharp,
+    actual: ResSpec,
+) -> bool {
+    if buffer_spec(formatted, v) == actual {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.buffer_spec.accepted",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.buffer_spec.differs",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn buffer_spec_matches<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    formatted: bool,
+    v: &Vsharp,
+    actual: ResSpec,
+) -> bool {
+    let decision = decide_buffer_spec_matches(evaluation, formatted, v, actual);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.buffer_spec.use",
+        decision
+    )
+}
+
+pub(super) const INITIATOR: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::observe_packet",
+    check: "dispatch.initiator",
+    part: "0",
+    prerequisite: "dispatch selected",
+};
+
+#[inline(always)]
+fn decide_check_initiator<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    initiator: u32,
+) -> Option<(&'static str, Option<u32>)> {
+    let unknown = initiator & !INITIATOR_KNOWN;
+    if unknown != 0 {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.initiator.unknown_bits",
+            Some((refusal::INITIATOR_BITS_UNKNOWN, Some(unknown)))
+        )
+    } else {
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.initiator.accepted", None)
+    }
+}
+
+#[inline(always)]
+pub(super) fn check_initiator<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    initiator: u32,
+) -> Option<(&'static str, Option<u32>)> {
+    let decision = decide_check_initiator(evaluation, initiator);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.initiator.use", decision)
+}
+
+pub(super) const PARTIAL_ENABLE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::observe_local",
+    check: "dispatch.partial_enable",
+    part: "0",
+    prerequisite: "dispatch selected",
+};
+
+#[inline(always)]
+fn decide_check_partial_enable<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    initiator: u32,
+    regs: &Regs,
+) -> bool {
+    if initiator & INITIATOR_PARTIAL_TG_EN == 0 {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.partial_enable.disabled",
+            true
+        )
+    } else if (0..3).all(|k| partial_count_clear(regs.get(Space::Sh, REG_NUM_THREAD_X + k))) {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.partial_enable.no_counts",
+            false
+        )
+    } else {
+        true
+    }
+}
+
+#[inline(always)]
+pub(super) fn check_partial_enable<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    initiator: u32,
+    regs: &Regs,
+) -> bool {
+    let decision = decide_check_partial_enable(evaluation, initiator, regs);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.partial_enable.use",
+        decision
+    )
+}
+
+pub(super) const INDIRECT_START: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::run_observation",
+    check: "dispatch.indirect.start",
+    part: "0",
+    prerequisite: "indirect launch per axis",
+};
+
+#[inline(always)]
+fn decide_check_indirect_start<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    start: [u32; 3],
+) -> Result<(), &'static str> {
+    if start == [0; 3] {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.indirect.start.from_origin",
+            Ok(())
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.indirect.start.offset",
+            Err(refusal::INDIRECT_DISPATCH_START_OFFSET)
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn check_indirect_start<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    start: [u32; 3],
+) -> Result<(), &'static str> {
+    let decision = decide_check_indirect_start(evaluation, start);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.indirect.start.use",
+        decision
+    )
+}
+
+pub(super) const INDIRECT_WRITER: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::run_observation",
+    check: "dispatch.indirect.writer",
+    part: "0",
+    prerequisite: "indirect launch",
+};
+
+#[inline(always)]
+fn decide_check_indirect_writer<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    unrun: &super::super::issue::seam::UnrunBook<'_>,
+    range: GuestRange,
+) -> bool {
+    if unrun.covers(range) {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.indirect.writer.unrun",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.indirect.writer.clear",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn check_indirect_writer<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    unrun: &super::super::issue::seam::UnrunBook<'_>,
+    range: GuestRange,
+) -> bool {
+    let decision = decide_check_indirect_writer(evaluation, unrun, range);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.indirect.writer.use",
+        decision
+    )
+}
+
+pub(super) const INDIRECT_PLACEMENT: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::what_if_arguments",
+    check: "dispatch.indirect.placement",
+    part: "0",
+    prerequisite: "indirect launch",
+};
+
+#[inline(always)]
+fn decide_place_indirect<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    arena: &dyn Arena,
+    range: GuestRange,
+) -> Result<BufRef, &'static str> {
+    match arena.locate(range) {
+        result @ Ok(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.indirect.placement.mapped",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.indirect.placement.unmapped",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn place_indirect<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    arena: &dyn Arena,
+    range: GuestRange,
+) -> Result<BufRef, &'static str> {
+    let decision = decide_place_indirect(evaluation, arena, range);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.indirect.placement.use",
+        decision
+    )
+}
+
+pub(super) const HEADER_MATCH: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.store.header_match",
+    part: "0",
+    prerequisite: "store program and register operands",
+};
+
+#[inline(always)]
+fn decide_check_store_header_match<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    local: [u32; 3],
+    regs: &Regs,
+    prog: &CsProgram,
+) -> bool {
+    if local == prog.object.local_size && regs.get(Space::Sh, REG_RSRC2) == prog.rsrc2 {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.header_match.matches",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.header_match.differs",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn check_store_header_match<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    local: [u32; 3],
+    regs: &Regs,
+    prog: &CsProgram,
+) -> bool {
+    let decision = decide_check_store_header_match(evaluation, local, regs, prog);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.store.header_match.use",
+        decision
+    )
+}
+
+pub(super) const HEADER_DECODE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.store.header_decode",
+    part: "0",
+    prerequisite: "store id has multiple headers",
+};
+
+#[inline(always)]
+fn decide_decode_store_header<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    regs: &Regs,
+) -> Result<DispatchHeader, &'static str> {
+    let mut local = [0u32; 3];
+    for (k, l) in local.iter_mut().enumerate() {
+        let w = regs.get(Space::Sh, REG_NUM_THREAD_X + k as u32);
+        if w >> 16 != 0 {
+            return rdna::decide!(
+                P,
+                evaluation,
+                "wifcomp.dispatch.store.header_decode.partial",
+                Err(refusal::PARTIAL_GROUP)
+            );
+        }
+        *l = w & 0xffff;
+    }
+    rdna::decide!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.store.header_decode.decoded",
+        Ok(DispatchHeader {
+            rsrc2: regs.get(Space::Sh, REG_RSRC2),
+            local
+        })
+    )
+}
+
+#[inline(always)]
+pub(super) fn decode_store_header<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    regs: &Regs,
+) -> Result<DispatchHeader, &'static str> {
+    let decision = decide_decode_store_header(evaluation, regs);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.store.header_decode.use",
+        decision
+    )
+}
+
+pub(super) const GFX_ORDER: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.store.gfx_order",
+    part: "0",
+    prerequisite: "analysed program on graphics queue",
+};
+
+#[inline(always)]
+fn decide_gfx_order_allowed<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    order: WaveOrder,
+    queue: u32,
+) -> bool {
+    if order == WaveOrder::Refused && queue == crate::gpu::GFX {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.gfx_order.unproved",
+            false
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.gfx_order.allowed",
+            true
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn gfx_order_allowed<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    order: WaveOrder,
+    queue: u32,
+) -> bool {
+    let decision = decide_gfx_order_allowed(evaluation, order, queue);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.store.gfx_order.use",
+        decision
+    )
+}
+
+pub(super) const APPEND_ORDER: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.store.append_order",
+    part: "0",
+    prerequisite: "analysed program and ordered append set",
+};
+
+#[inline(always)]
+fn decide_append_order_allowed<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    order: WaveOrder,
+    initiator: u32,
+) -> bool {
+    if order == WaveOrder::Refused && initiator & INITIATOR_ORDERED_APPEND != 0 {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.append_order.unproved",
+            false
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.append_order.allowed",
+            true
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn append_order_allowed<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    order: WaveOrder,
+    initiator: u32,
+) -> bool {
+    let decision = decide_append_order_allowed(evaluation, order, initiator);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.store.append_order.use",
+        decision
+    )
+}
+
+pub(super) const BINDING_COUNT: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.store.binding_count",
+    part: "0",
+    prerequisite: "analysed plan and strict stored bindings",
+};
+
+#[inline(always)]
+fn decide_program_bindings_match<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    plan: &Plan,
+    prog: &CsProgram,
+) -> bool {
+    let same = plan.resources.len() == prog.bindings.len()
+        && plan
+            .resources
+            .iter()
+            .zip(&prog.bindings)
+            .enumerate()
+            .all(|(i, (r, b))| {
+                let kind = match r.kind {
+                    ResKind::Buffer | ResKind::Global => BindKind::Buffer,
+                    ResKind::Image => BindKind::Image,
+                    ResKind::Sampler => BindKind::Sampler,
+                    ResKind::ImageTable => BindKind::ImageTable,
+                };
+                b.res as usize == i && b.kind == kind && b.writes == r.written
+            });
+    if same {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.binding_count.matches",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.binding_count.differs",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn program_bindings_match<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    plan: &Plan,
+    prog: &CsProgram,
+) -> bool {
+    let decision = decide_program_bindings_match(evaluation, plan, prog);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.store.binding_count.use",
+        decision
+    )
+}
+
+pub(super) const SCALAR_POINTER: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.scalar_pointer",
+    part: "0",
+    prerequisite: "scalar load uses a pointer",
+};
+
+#[inline(always)]
+fn decide_read_scalar_pointer<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    guest: &Guest<'_>,
+    ptr: &rdna::analysis::Ptr,
+    user: &[u32],
+    code_base: u64,
+) -> Result<Addr, Why> {
+    match guest.chain_ptr(ptr, user, code_base) {
+        result @ Ok(Addr::Known(_)) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.scalar_pointer.host",
+            result
+        ),
+        result @ Ok(Addr::Gpu(_)) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.scalar_pointer.deferred",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.scalar_pointer.refused",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn read_scalar_pointer<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    guest: &Guest<'_>,
+    ptr: &rdna::analysis::Ptr,
+    user: &[u32],
+    code_base: u64,
+) -> Result<Addr, Why> {
+    let decision = decide_read_scalar_pointer(evaluation, guest, ptr, user, code_base);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.scalar_pointer.use",
+        decision
+    )
+}
+
+pub(super) const SCALAR_WORD: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.scalar_word",
+    part: "0",
+    prerequisite: "scalar load pointer known",
+};
+
+#[inline(always)]
+fn decide_read_scalar_word<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    guest: &Guest<'_>,
+    address: u64,
+) -> Result<u32, Why> {
+    match guest.word(address) {
+        result @ Ok(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.scalar_word.read",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.scalar_word.refused",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn read_scalar_word<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    guest: &Guest<'_>,
+    address: u64,
+) -> Result<u32, Why> {
+    let decision = decide_read_scalar_word(evaluation, guest, address);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.scalar_word.use",
+        decision
+    )
+}
+
+pub(super) const DESCRIPTOR_WORD: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.descriptor_word",
+    part: "0",
+    prerequisite: "V# T# or S# operand word",
+};
+
+#[inline(always)]
+fn decide_read_descriptor_word<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    guest: &Guest<'_>,
+    prov: &rdna::analysis::Prov,
+    user: &[u32],
+    code_base: u64,
+) -> Result<Val, Why> {
+    match guest.chain_prov(prov, user, code_base) {
+        result @ Ok(Val::Known(_)) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.descriptor_word.host",
+            result
+        ),
+        result @ Ok(Val::Gpu(_)) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.descriptor_word.deferred",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.descriptor_word.refused",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn read_descriptor_word<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    guest: &Guest<'_>,
+    prov: &rdna::analysis::Prov,
+    user: &[u32],
+    code_base: u64,
+) -> Result<Val, Why> {
+    let decision = decide_read_descriptor_word(evaluation, guest, prov, user, code_base);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.descriptor_word.use",
+        decision
+    )
+}
+
+pub(super) const RESOURCE_SLOT: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.slot",
+    part: "0",
+    prerequisite: "analysed resource and store entries",
+};
+
+#[inline(always)]
+fn decide_lookup_resource_slot<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    slots: &'a ComputeSlots,
+    index: usize,
+) -> Option<&'a ResSlot> {
+    match slots.res.iter().find(|slot| slot.res as usize == index) {
+        result @ Some(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.slot.found",
+            result
+        ),
+        None => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.slot.missing",
+            None
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn lookup_resource_slot<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    slots: &'a ComputeSlots,
+    index: usize,
+) -> Option<&'a ResSlot> {
+    let decision = decide_lookup_resource_slot(evaluation, slots, index);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.slot.use",
+        decision
+    )
+}
+
+pub(super) const BUFFER_SIZE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.buffer_size",
+    part: "0",
+    prerequisite: "access range proved",
+};
+
+#[inline(always)]
+fn decide_require_buffer_size<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    require: impl FnOnce() -> Result<u64, &'static str>,
+) -> Result<u64, &'static str> {
+    match require() {
+        result @ Ok(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.buffer_size.proved",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.buffer_size.unproved",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn require_buffer_size<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    size: Option<u64>,
+    kind: ResKind,
+) -> Result<u64, &'static str> {
+    require_buffer_size_with(evaluation, || super::super::ranges::require_bytes(size, kind))
+}
+
+#[inline(always)]
+pub(super) fn require_buffer_size_with<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    require: impl FnOnce() -> Result<u64, &'static str>,
+) -> Result<u64, &'static str> {
+    let decision = decide_require_buffer_size(evaluation, require);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.buffer_size.use",
+        decision
+    )
+}
+
+pub(super) const RESOURCE_BACKING: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.backing",
+    part: "0",
+    prerequisite: "analysed resource",
+};
+
+#[inline(always)]
+fn decide_require_resource_backing<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    require: impl FnOnce() -> Result<Option<Option<u64>>, &'static str>,
+) -> Result<Option<Option<u64>>, &'static str> {
+    match require() {
+        result @ Ok(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.backing.proved",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.backing.conflict",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn require_resource_backing<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    backings: &super::super::ranges::TableBackings,
+    index: usize,
+) -> Result<Option<Option<u64>>, &'static str> {
+    require_resource_backing_with(evaluation, || backings.bytes(index))
+}
+
+#[inline(always)]
+pub(super) fn require_resource_backing_with<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    require: impl FnOnce() -> Result<Option<Option<u64>>, &'static str>,
+) -> Result<Option<Option<u64>>, &'static str> {
+    let decision = decide_require_resource_backing(evaluation, require);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.backing.use",
+        decision
+    )
+}
+
+pub(super) const STORAGE_NULL: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::SeamCompute::place",
+    check: "dispatch.device.storage_null",
+    part: "0",
+    prerequisite: "zero-byte storage binding",
+};
+
+#[inline(always)]
+fn decide_storage_null_available<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    allowed: impl FnOnce() -> bool,
+) -> bool {
+    if allowed() {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.device.storage_null.available",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.device.storage_null.unsupported",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn storage_null_available<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    storage: bool,
+    gpu: &dyn CsGpu,
+) -> bool {
+    storage_null_available_with(evaluation, || !storage || gpu.null_storage())
+}
+
+#[inline(always)]
+pub(super) fn storage_null_available_with<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    allowed: impl FnOnce() -> bool,
+) -> bool {
+    let decision = decide_storage_null_available(evaluation, allowed);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.device.storage_null.use",
+        decision
+    )
+}
+
+pub(super) const STORAGE_EXTENT: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::SeamCompute::place",
+    check: "dispatch.device.storage_extent",
+    part: "0",
+    prerequisite: "positive storage binding length",
+};
+
+#[inline(always)]
+fn decide_storage_range_fits<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    fits: impl FnOnce() -> bool,
+) -> bool {
+    if fits() {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.device.storage_extent.fits",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.device.storage_extent.over_limit",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn storage_range_fits<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    storage: bool,
+    len: u64,
+    gpu: &dyn CsGpu,
+) -> bool {
+    storage_range_fits_with(evaluation, || !storage || len <= gpu.max_range())
+}
+
+#[inline(always)]
+pub(super) fn storage_range_fits_with<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    fits: impl FnOnce() -> bool,
+) -> bool {
+    let decision = decide_storage_range_fits(evaluation, storage, len, gpu);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.device.storage_extent.use",
+        decision
+    )
+}
+
+pub(super) const STORAGE_WINDOW: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::SeamCompute::place",
+    check: "dispatch.device.storage_window",
+    part: "0",
+    prerequisite: "storage buffer placement",
+};
+
+#[inline(always)]
+fn decide_place_storage_window<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    offset: u64,
+    len: u64,
+    alignment: u64,
+    max: u64,
+    watch: impl Watch,
+) -> Result<(u64, u64, u32), &'static str> {
+    match super::super::ranges::storage_window_with(offset, len, alignment, max, watch) {
+        result @ Ok(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.device.storage_window.placed",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.device.storage_window.refused",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn place_storage_window<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    offset: u64,
+    len: u64,
+    alignment: u64,
+    max: u64,
+    watch: impl Watch,
+) -> Result<(u64, u64, u32), &'static str> {
+    let decision = decide_place_storage_window(evaluation, offset, len, alignment, max, watch);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.device.storage_window.use",
+        decision
+    )
+}
+
+pub(super) const BUFFER_PLACE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.buffer_place",
+    part: "0",
+    prerequisite: "known range and size",
+};
+
+#[inline(always)]
+fn decide_locate_compute_buffer<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    locate: impl FnOnce() -> Result<BufRef, &'static str>,
+) -> Result<BufRef, &'static str> {
+    match locate() {
+        result @ Ok(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.buffer_place.mapped",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.buffer_place.unmapped",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn locate_compute_buffer<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    arena: &dyn Arena,
+    range: GuestRange,
+) -> Result<BufRef, &'static str> {
+    locate_compute_buffer_with(evaluation, || arena.locate(range))
+}
+
+#[inline(always)]
+pub(super) fn locate_compute_buffer_with<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    locate: impl FnOnce() -> Result<BufRef, &'static str>,
+) -> Result<BufRef, &'static str> {
+    let decision = decide_locate_compute_buffer(evaluation, locate);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.buffer_place.use",
+        decision
+    )
+}
+
+pub(super) const STORE_ID: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.store.id",
+    part: "0",
+    prerequisite: "registered compute program",
+};
+
+#[inline(always)]
+fn decide_lookup_store_id<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    store: &dyn ComputeStore,
+    id: &ComputeId,
+) -> Result<CsProgram, &'static str> {
+    match store.compute(id) {
+        result @ Ok(_) => rdna::decide!(P, evaluation, "wifcomp.dispatch.store.id.unique", result),
+        result @ Err(refusal::STORE_HEADER_AMBIGUOUS) => {
+            rdna::decide!(P, evaluation, "wifcomp.dispatch.store.id.by_header", result)
+        }
+        result @ Err(refusal::STORE_SPEC_AMBIGUOUS) => {
+            rdna::decide!(P, evaluation, "wifcomp.dispatch.store.id.by_specs", result)
+        }
+        result @ Err(_) => {
+            rdna::decide!(P, evaluation, "wifcomp.dispatch.store.id.refused", result)
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) fn lookup_store_id<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    store: &dyn ComputeStore,
+    id: &ComputeId,
+) -> Result<CsProgram, &'static str> {
+    let decision = decide_lookup_store_id(evaluation, store, id);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.store.id.use", decision)
+}
+
+pub(super) const STORE_HEADER: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.store.header",
+    part: "0",
+    prerequisite: "store header decoded",
+};
+
+#[inline(always)]
+fn decide_lookup_store_header<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    store: &dyn ComputeStore,
+    id: &ComputeId,
+    header: &DispatchHeader,
+) -> Result<CsProgram, &'static str> {
+    match store.compute_by_header(id, header) {
+        result @ Ok(_) => {
+            rdna::decide!(P, evaluation, "wifcomp.dispatch.store.header.found", result)
+        }
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.header.refused",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn lookup_store_header<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    store: &dyn ComputeStore,
+    id: &ComputeId,
+    header: &DispatchHeader,
+) -> Result<CsProgram, &'static str> {
+    let decision = decide_lookup_store_header(evaluation, store, id, header);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.store.header.use", decision)
+}
+
+pub(super) const STORE_SPEC_LOOKUP: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.store.spec_lookup",
+    part: "0",
+    prerequisite: "resource specs known",
+};
+
+#[inline(always)]
+fn decide_lookup_store_specs<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    store: &dyn ComputeStore,
+    id: &ComputeId,
+    specs: &DispatchSpecs,
+    addresses: bool,
+) -> Result<CsProgram, &'static str> {
+    match store.compute_for(id, specs, addresses) {
+        result @ Ok(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.spec_lookup.found",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.spec_lookup.refused",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn lookup_store_specs<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    store: &dyn ComputeStore,
+    id: &ComputeId,
+    specs: &DispatchSpecs,
+    addresses: bool,
+) -> Result<CsProgram, &'static str> {
+    let decision = decide_lookup_store_specs(evaluation, store, id, specs, addresses);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.store.spec_lookup.use",
+        decision
+    )
+}
+
+pub(super) const STORE_SLOTS: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.store.slots",
+    part: "0",
+    prerequisite: "strict store program identified",
+};
+
+#[inline(always)]
+fn decide_lookup_store_slots<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    slots: &dyn ComputeSlotSource,
+    stand_in: Option<&LaxProgram>,
+    specs: Option<(&DispatchSpecs, bool)>,
+    by_header: Option<&DispatchHeader>,
+    id: &ComputeId,
+) -> Result<ComputeSlots, &'static str> {
+    let result = match (stand_in, specs) {
+        (Some(lax), _) => {
+            return rdna::decide!(
+                P,
+                evaluation,
+                "wifcomp.dispatch.store.slots.stand_in",
+                Ok(lax.slots.clone())
+            );
+        }
+        (None, Some((specs, addresses))) => slots.slots_for(id, specs, addresses),
+        (None, None) => match by_header {
+            Some(header) => slots.slots_by_header(id, header),
+            None => slots.slots(id),
+        },
+    };
+    match result {
+        result @ Ok(_) => {
+            rdna::decide!(P, evaluation, "wifcomp.dispatch.store.slots.found", result)
+        }
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.slots.refused",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn lookup_store_slots<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    slots: &dyn ComputeSlotSource,
+    stand_in: Option<&LaxProgram>,
+    specs: Option<(&DispatchSpecs, bool)>,
+    by_header: Option<&DispatchHeader>,
+    id: &ComputeId,
+) -> Result<ComputeSlots, &'static str> {
+    let decision = decide_lookup_store_slots(evaluation, slots, stand_in, specs, by_header, id);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.store.slots.use", decision)
+}
+
+pub(super) const STORE_PLAN: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.store.plan",
+    part: "0",
+    prerequisite: "code and input registers known",
+};
+
+#[inline(always)]
+fn decide_adopt_compute_plan<
+    P: EvaluationPolicy,
+    C: allwhy::Census,
+    Pic: PicturePolicy,
+    W: allwhy::what_if::Policy,
+    F: super::super::fixcompc::TracePolicy,
+>(
+    evaluation: &mut Evaluation<'_, P>,
+    compute: &mut SeamCompute<C, Pic, W>,
+    arena: &dyn Arena,
+    program: u64,
+    address: u64,
+    rsrc2: u32,
+    seeds: rdna::analysis::Seeds,
+    fill_trace: &mut super::super::fixcompc::Trace<'_, F>,
+) -> Result<Arc<Analysed>, Why> {
+    let key = (program, address, rsrc2, seeds);
+    if let Some(cached) = compute.facts.get(&key) {
+        // Do not issue a new origin for a cached plan without the original
+        // evaluation identity.
+        return cached.clone().map_err(|reason| Why::at(reason, address));
+    }
+    let analysed = SeamCompute::<C, Pic, W>::analyse_evaluated(arena, program, address, rsrc2, seeds, fill_trace);
+    compute.facts.insert(key, analysed.clone());
+    match analysed.map_err(|reason| Why::at(reason, address)) {
+        result @ Ok(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.plan.analysed",
+            result
+        ),
+        result @ Err(_) => {
+            rdna::decide!(P, evaluation, "wifcomp.dispatch.store.plan.refused", result)
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) fn adopt_compute_plan_with<
+    P: EvaluationPolicy,
+    C: allwhy::Census,
+    Pic: PicturePolicy,
+    W: allwhy::what_if::Policy,
+    F: super::super::fixcompc::TracePolicy,
+>(
+    evaluation: &mut Evaluation<'_, P>,
+    compute: &mut SeamCompute<C, Pic, W>,
+    arena: &dyn Arena,
+    program: u64,
+    address: u64,
+    rsrc2: u32,
+    seeds: rdna::analysis::Seeds,
+    fill_trace: &mut super::super::fixcompc::Trace<'_, F>,
+) -> Result<Arc<Analysed>, Why> {
+    let decision =
+        decide_adopt_compute_plan(evaluation, compute, arena, program, address, rsrc2, seeds, fill_trace);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.store.plan.use", decision)
+}
+
+
+#[inline(always)]
+pub(super) fn adopt_compute_plan<
+    P: EvaluationPolicy,
+    C: allwhy::Census,
+    Pic: PicturePolicy,
+    W: allwhy::what_if::Policy,
+>(
+    evaluation: &mut Evaluation<'_, P>,
+    compute: &mut SeamCompute<C, Pic, W>,
+    arena: &dyn Arena,
+    program: u64,
+    address: u64,
+    rsrc2: u32,
+    seeds: rdna::analysis::Seeds,
+) -> Result<Arc<Analysed>, Why> {
+    adopt_compute_plan_with(
+        evaluation, compute, arena, program, address, rsrc2, seeds,
+        &mut super::super::fixcompc::Trace::off(&mut ()),
+    )
+}
+
+pub(super) const STORE_SPECS: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.store.specs",
+    part: "0",
+    prerequisite: "store id has multiple specs",
+};
+
+#[inline(always)]
+fn decide_adopt_dispatch_specs<
+    P: EvaluationPolicy,
+    C: allwhy::Census,
+    Pic: PicturePolicy,
+    W: allwhy::what_if::Policy,
+>(
+    evaluation: &mut Evaluation<'_, P>,
+    compute: &mut SeamCompute<C, Pic, W>,
+    arena: &dyn Arena,
+    unrun: Option<super::super::issue::seam::BookRef<'_>>,
+    at: &At,
+    regs: &Regs,
+    program: u64,
+) -> Result<(Vec<Option<ResSpec>>, bool), Why> {
+    match compute.dispatch_specs(arena, unrun, at, regs, program) {
+        result @ Ok(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.specs.decoded",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.store.specs.refused",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn adopt_dispatch_specs<
+    P: EvaluationPolicy,
+    C: allwhy::Census,
+    Pic: PicturePolicy,
+    W: allwhy::what_if::Policy,
+>(
+    evaluation: &mut Evaluation<'_, P>,
+    compute: &mut SeamCompute<C, Pic, W>,
+    arena: &dyn Arena,
+    unrun: Option<super::super::issue::seam::BookRef<'_>>,
+    at: &At,
+    regs: &Regs,
+    program: u64,
+) -> Result<(Vec<Option<ResSpec>>, bool), Why> {
+    let decision =
+        decide_adopt_dispatch_specs(evaluation, compute, arena, unrun, at, regs, program);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.store.specs.use", decision)
+}
+
+pub(super) const BUFFER_WRITER: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.buffer_writer",
+    part: "0",
+    prerequisite: "buffer range read",
+};
+
+#[inline(always)]
+fn decide_check_buffer_writer<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    unrun: &super::super::issue::seam::UnrunBook<'_>,
+    range: GuestRange,
+) -> bool {
+    if unrun.covers(range) {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.buffer_writer.unrun",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.buffer_writer.clean",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn check_buffer_writer<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    unrun: &super::super::issue::seam::UnrunBook<'_>,
+    range: GuestRange,
+) -> bool {
+    let decision = decide_check_buffer_writer(evaluation, unrun, range);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.buffer_writer.use",
+        decision
+    )
+}
+
+pub(super) const VSHARP_RANGE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.buffer_range",
+    part: "0",
+    prerequisite: "decoded V# or known global access",
+};
+
+pub(super) const OVERWRITE_WRITE_ONLY: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/overwrite.rs::stores_only",
+    check: "dispatch.overwrite.write_only",
+    part: "0",
+    prerequisite: "analysed resource per kind/write/read/atomic",
+};
+
+#[inline(always)]
+fn decide_overwrite_write_only<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    res: &rdna::analysis::Resource,
+) -> bool {
+    if res.kind == ResKind::Image && res.written && !res.read && !res.atomic {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.overwrite.write_only.write_only",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.overwrite.write_only.ineligible",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn overwrite_write_only<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    res: &rdna::analysis::Resource,
+) -> bool {
+    let decision = decide_overwrite_write_only(evaluation, res);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.overwrite.write_only.use",
+        decision
+    )
+}
+
+pub(super) const OVERWRITE_SHAPE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/overwrite.rs::stores_only",
+    check: "dispatch.overwrite.shape",
+    part: "0",
+    prerequisite: "storage-only image resource",
+};
+
+#[inline(always)]
+fn decide_overwrite_shapes<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    stores: Option<&'a Result<Vec<super::super::storeproof::StoreShape>, &'static str>>,
+) -> Option<&'a [super::super::storeproof::StoreShape]> {
+    match stores {
+        Some(Ok(shapes)) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.overwrite.shape.proved",
+            Some(shapes.as_slice())
+        ),
+        Some(Err(_)) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.overwrite.shape.refused",
+            None
+        ),
+        None => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.overwrite.shape.missing",
+            None
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn overwrite_shapes<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    stores: Option<&'a Result<Vec<super::super::storeproof::StoreShape>, &'static str>>,
+) -> Option<&'a [super::super::storeproof::StoreShape]> {
+    let decision = decide_overwrite_shapes(evaluation, stores);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.overwrite.shape.use",
+        decision
+    )
+}
+
+pub(super) const OVERWRITE_ELIGIBLE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/overwrite.rs::stores_only",
+    check: "dispatch.overwrite.eligible",
+    part: "0",
+    prerequisite: "analysed image resource",
+};
+
+#[inline(always)]
+fn decide_overwrite_eligibility<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    shapes: Option<&'a [super::super::storeproof::StoreShape]>,
+) -> Option<&'a [super::super::storeproof::StoreShape]> {
+    match shapes {
+        Some(shapes) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.overwrite.eligible.eligible",
+            Some(shapes)
+        ),
+        None => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.overwrite.eligible.ineligible",
+            None
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn overwrite_eligibility<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    shapes: Option<&'a [super::super::storeproof::StoreShape]>,
+) -> Option<&'a [super::super::storeproof::StoreShape]> {
+    let decision = decide_overwrite_eligibility(evaluation, shapes);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.overwrite.eligible.use",
+        decision
+    )
+}
+
+pub(super) const OVERWRITE_WHOLE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/overwrite.rs::arm_with/done_with",
+    check: "dispatch.overwrite.whole",
+    part: "0",
+    prerequisite: "proved storage-only image and launch",
+};
+
+#[inline(always)]
+fn decide_overwrite_whole_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    launch: &super::overwrite::Launch<'_>,
+) -> bool {
+    if launch.whole_groups {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.overwrite.whole.whole",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.overwrite.whole.partial",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn overwrite_whole_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    launch: &super::overwrite::Launch<'_>,
+) -> bool {
+    let decision = decide_overwrite_whole_launch(evaluation, launch);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.overwrite.whole.use",
+        decision
+    )
+}
+
+pub(super) const OVERWRITE_ARM: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/overwrite.rs::arm",
+    check: "dispatch.overwrite.arm",
+    part: "0",
+    prerequisite: "write-only image before binding",
+};
+
+#[inline(always)]
+fn decide_overwrite_notification<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    shapes: Option<&'a [super::super::storeproof::StoreShape]>,
+    whole: bool,
+) -> Option<&'a [super::super::storeproof::StoreShape]> {
+    match shapes {
+        Some(shapes) if whole => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.overwrite.arm.notify",
+            Some(shapes)
+        ),
+        _ => rdna::decide!(P, evaluation, "wifcomp.dispatch.overwrite.arm.skip", None),
+    }
+}
+
+#[inline(always)]
+pub(super) fn overwrite_notification<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    shapes: Option<&'a [super::super::storeproof::StoreShape]>,
+    whole: bool,
+) -> Option<&'a [super::super::storeproof::StoreShape]> {
+    let decision = decide_overwrite_notification(evaluation, shapes, whole);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.overwrite.arm.use",
+        decision
+    )
+}
+
+pub(super) const OVERWRITE_RECTANGLES: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/overwrite.rs::rects_at",
+    check: "dispatch.overwrite.rectangles",
+    part: "0",
+    prerequisite: "store shape and launch geometry",
+};
+
+#[inline(always)]
+fn decide_overwrite_matches_level<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    store_level: u32,
+    view_level: u32,
+) -> bool {
+    if store_level == view_level {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.overwrite.rectangles.selected",
+            true
+        )
+    } else {
+        rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.overwrite.rectangles.other_level",
+            false
+        )
+    }
+}
+
+#[inline(always)]
+pub(super) fn overwrite_matches_level<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    store_level: u32,
+    view_level: u32,
+) -> bool {
+    let decision = decide_overwrite_matches_level(evaluation, store_level, view_level);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.overwrite.rectangles.use",
+        decision
+    )
+}
+
+pub(super) const OVERWRITE_DONE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/overwrite.rs::done",
+    check: "dispatch.overwrite.done",
+    part: "0",
+    prerequisite: "write-only image after recording",
+};
+
+pub(super) const REGISTER_FIELD: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::observe_register_fields",
+    check: "dispatch.register.field",
+    part: "0",
+    prerequisite: "strict compute register field",
+};
+
+#[inline(always)]
+fn decide_check_compute_field<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    regs: &Regs,
+    f: &Field,
+    prog: Option<&CsProgram>,
+) -> Option<(&'static str, u32)> {
+    let v = regs.get(Space::Sh, f.index);
+    let field = (v & f.mask()) >> f.lo;
+    match f.rule {
+        FieldRule::Undefined if field != 0 => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.register.field.undefined",
+            Some((refusal::REG_FIELD_UNDEFINED, f.address()))
+        ),
+        FieldRule::AtMost(m) if field > m => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.register.field.above_limit",
+            Some((refusal::REG_FIELD_UNDEFINED, f.address()))
+        ),
+        FieldRule::NoEffectWithoutTrap
+            if field != 0
+                && regs.get(Space::Sh, REG_RSRC2) & rdna::translate::RSRC2_TRAP_PRESENT != 0 =>
+        {
+            rdna::decide!(
+                P,
+                evaluation,
+                "wifcomp.dispatch.register.field.exceptions",
+                Some((refusal::REG_FIELD_UNDEFINED, f.address()))
+            )
+        }
+        FieldRule::Unmodeled(want) if field != want => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.register.field.unmodelled",
+            Some((refusal::REG_FIELD_UNMODELED, f.address()))
+        ),
+        FieldRule::Program if prog.is_some_and(|p| (v ^ p.rsrc1) & f.mask() != 0) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.register.field.different_program",
+            Some((refusal::FLOAT_MODE_DIFFERS, f.address()))
+        ),
+        _ => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.register.field.allowed",
+            None
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn check_compute_field<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    regs: &Regs,
+    f: &Field,
+    prog: Option<&CsProgram>,
+) -> Option<(&'static str, u32)> {
+    let decision = decide_check_compute_field(evaluation, regs, f, prog);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.register.field.use",
+        decision
+    )
+}
+
+pub(super) const REGISTER_VGPR: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::observe_register_fields",
+    check: "dispatch.register.vgpr",
+    part: "0",
+    prerequisite: "stored program extent and wave size",
+};
+
+#[inline(always)]
+fn decide_check_compute_vgpr<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    vgprs_field: u32,
+    prog: &CsProgram,
+    wave64: bool,
+) -> Option<(&'static str, u32)> {
+    let need = match prog.vgprs {
+        Ok(e) => e.fixed,
+        Err(name) => {
+            return rdna::decide!(
+                P,
+                evaluation,
+                "wifcomp.dispatch.register.vgpr.unread_extent",
+                Some((name, 0xB848))
+            );
+        }
+    };
+    if need > rdna::vgprs::Allocation::of_field(vgprs_field, wave64).allocated {
+        return rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.register.vgpr.beyond",
+            Some((refusal::VGPR_BEYOND_ALLOCATION, 0xB848))
+        );
+    }
+    if prog.vgprs.is_ok_and(|e| e.relative) && vgprs_field != prog.rsrc1 & rdna::vgprs::FIELD_MASK {
+        return rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.register.vgpr.differs",
+            Some((refusal::VGPR_ALLOCATION_DIFFERS, 0xB848))
+        );
+    }
+    rdna::decide!(P, evaluation, "wifcomp.dispatch.register.vgpr.fits", None)
+}
+
+#[inline(always)]
+pub(super) fn check_compute_vgpr<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    vgprs_field: u32,
+    prog: &CsProgram,
+    wave64: bool,
+) -> Option<(&'static str, u32)> {
+    let decision = decide_check_compute_vgpr(evaluation, vgprs_field, prog, wave64);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.register.vgpr.use",
+        decision
+    )
+}
+
+pub(super) const FILL_SHAPE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::run_observation",
+    check: "dispatch.proof.fill_shape",
+    part: "0",
+    prerequisite: "recorded launch",
+};
+
+#[inline(always)]
+fn decide_use_fill_shape<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    proof: &'a Result<super::super::fillproof::FillShape, &'static str>,
+) -> Option<&'a super::super::fillproof::FillShape> {
+    match proof {
+        Ok(shape) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.proof.fill_shape.proved",
+            Some(shape)
+        ),
+        Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.proof.fill_shape.refused",
+            None
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn use_fill_shape<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    proof: &'a Result<super::super::fillproof::FillShape, &'static str>,
+) -> Option<&'a super::super::fillproof::FillShape> {
+    let decision = decide_use_fill_shape(evaluation, proof);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.proof.fill_shape.use",
+        decision
+    )
+}
+
+pub(super) const COPY_SHAPE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::run_observation",
+    check: "dispatch.proof.copy_shape",
+    part: "0",
+    prerequisite: "recorded launch",
+};
+
+#[inline(always)]
+fn decide_use_copy_shape<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    proof: &'a Result<super::super::copyproof::CopyShape, &'static str>,
+) -> Option<&'a super::super::copyproof::CopyShape> {
+    match proof {
+        Ok(shape) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.proof.copy_shape.proved",
+            Some(shape)
+        ),
+        Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.proof.copy_shape.refused",
+            None
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn use_copy_shape<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    proof: &'a Result<super::super::copyproof::CopyShape, &'static str>,
+) -> Option<&'a super::super::copyproof::CopyShape> {
+    let decision = decide_use_copy_shape(evaluation, proof);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.proof.copy_shape.use",
+        decision
+    )
+}
+
+pub(super) const FILL_LAUNCH: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::run_observation",
+    check: "dispatch.proof.fill_launch",
+    part: "0",
+    prerequisite: "fill shape and whole clean dispatch",
+};
+
+#[inline(always)]
+fn decide_prove_fill_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    proof: Result<super::super::fillproof::Filled, &'static str>,
+) -> Result<super::super::fillproof::Filled, &'static str> {
+    match proof {
+        result @ Ok(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.proof.fill_launch.proved",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.proof.fill_launch.refused",
+            result
+        ),
+    }
+}
+
+#[cfg(test)]
+#[inline(always)]
+pub(super) fn prove_fill_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    shape: &super::super::fillproof::FillShape,
+    user: &[u32],
+    rsrc2: u32,
+    groups: [u32; 3],
+    local: [u32; 3],
+    whole: bool,
+) -> Result<super::super::fillproof::Filled, &'static str> {
+    use_fill_launch(
+        evaluation, super::super::fillproof::dispatch_fill(shape, user, rsrc2, groups, local, whole),
+    )
+}
+
+#[inline(always)]
+pub(super) fn use_fill_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    proof: Result<super::super::fillproof::Filled, &'static str>,
+) -> Result<super::super::fillproof::Filled, &'static str> {
+    let decision = decide_prove_fill_launch(evaluation, proof);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.proof.fill_launch.use",
+        decision
+    )
+}
+
+pub(super) const COPY_LAUNCH: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::run_observation",
+    check: "dispatch.proof.copy_launch",
+    part: "0",
+    prerequisite: "copy shape",
+};
+
+#[inline(always)]
+fn decide_prove_copy_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    proof: Result<super::super::copyproof::Copied, &'static str>,
+) -> Result<super::super::copyproof::Copied, &'static str> {
+    match proof {
+        result @ Ok(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.proof.copy_launch.proved",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.proof.copy_launch.refused",
+            result
+        ),
+    }
+}
+
+#[cfg(test)]
+#[inline(always)]
+pub(super) fn prove_copy_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    shape: &super::super::copyproof::CopyShape,
+    user: &[u32],
+    rsrc2: u32,
+    groups: [u32; 3],
+    local: [u32; 3],
+    whole: bool,
+    word: &dyn Fn(u64) -> Result<u32, &'static str>,
+) -> Result<super::super::copyproof::Copied, &'static str> {
+    use_copy_launch(
+        evaluation, super::super::copyproof::dispatch_copy(shape, user, rsrc2, groups, local, whole, word),
+    )
+}
+
+#[inline(always)]
+pub(super) fn use_copy_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    proof: Result<super::super::copyproof::Copied, &'static str>,
+) -> Result<super::super::copyproof::Copied, &'static str> {
+    let decision = decide_prove_copy_launch(evaluation, proof);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.proof.copy_launch.use",
+        decision
+    )
+}
+
+pub(super) const SAMPLER_VIEW: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.sampler_view",
+    part: "0",
+    prerequisite: "sampler rules read view use",
+};
+
+#[inline(always)]
+fn decide_prove_sampler_view<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    pairs: &[(usize, usize)],
+    slots: &ComputeSlots,
+    bound: &[Bound],
+    images: &mut dyn ImageStore,
+) -> Result<(), Why> {
+    match super::compare::check_views(pairs, slots, bound, images) {
+        Ok(()) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.sampler_view.valid",
+            Ok(())
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.sampler_view.refused",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn prove_sampler_view<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    pairs: &[(usize, usize)],
+    slots: &ComputeSlots,
+    bound: &[Bound],
+    images: &mut dyn ImageStore,
+) -> Result<(), Why> {
+    let decision = decide_prove_sampler_view(evaluation, pairs, slots, bound, images);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.sampler_view.use",
+        decision
+    )
+}
+
+pub(super) const SAMPLER_BINDING: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.sampler_binding",
+    part: "0",
+    prerequisite: "sampler rows known",
+};
+
+#[inline(always)]
+fn decide_make_sampler_binding<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    images: &mut dyn ImageStore,
+    words: &[u32; 4],
+    compare: bool,
+    uses: SampleUses,
+) -> Result<vk::Sampler, &'static str> {
+    match super::compare::sampler_of(images, words, compare, uses) {
+        result @ Ok(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.sampler_binding.made",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.sampler_binding.refused",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn make_sampler_binding<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    images: &mut dyn ImageStore,
+    words: &[u32; 4],
+    compare: bool,
+    uses: SampleUses,
+) -> Result<vk::Sampler, &'static str> {
+    let decision = decide_make_sampler_binding(evaluation, images, words, compare, uses);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.sampler_binding.use",
+        decision
+    )
+}
+
+pub(super) const COMMAND_BUFFER: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::run_observation",
+    check: "dispatch.record.command_buffer",
+    part: "0",
+    prerequisite: "launch and resources prepared",
+};
+
+#[inline(always)]
+fn decide_recording_command_buffer<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    recorder: &dyn super::super::issue::seam::Recorder,
+) -> Result<(), &'static str> {
+    match recorder.failed() {
+        None => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.record.command_buffer.acquired",
+            Ok(())
+        ),
+        Some(reason) => Err(reason),
+    }
+}
+
+#[inline(always)]
+pub(super) fn recording_command_buffer<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    recorder: &dyn super::super::issue::seam::Recorder,
+) -> Result<(), &'static str> {
+    let decision = decide_recording_command_buffer(evaluation, recorder);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.record.command_buffer.use",
+        decision
+    )
+}
+
+pub(super) const SGPR_UPLOAD: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::run_observation",
+    check: "dispatch.record.sgpr_upload",
+    part: "0",
+    prerequisite: "command buffer acquired",
+};
+
+pub(super) const SGPR_WINDOW: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.device.sgpr_window",
+    part: "0",
+    prerequisite: "replay dispatch candidate for a compute SGPR ring",
+};
+
+#[inline(always)]
+fn decide_upload_dispatch_sgpr<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    upload: Result<(vk::Buffer, u64), &'static str>,
+) -> Result<(vk::Buffer, u64), &'static str> {
+    match upload {
+        result @ Ok(_) => rdna::decide!(P, evaluation, "wifcomp.dispatch.record.sgpr_upload.uploaded", result),
+        result @ Err(_) => rdna::decide!(P, evaluation, "wifcomp.dispatch.record.sgpr_upload.refused", result),
+    }
+}
+
+#[inline(always)]
+pub(super) fn use_sgpr_upload<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    upload: Result<(vk::Buffer, u64), &'static str>,
+) -> Result<(vk::Buffer, u64), &'static str> {
+    let decision = decide_upload_dispatch_sgpr(evaluation, upload);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.record.sgpr_upload.use", decision)
+}
+
+#[inline(always)]
+pub(super) fn upload_dispatch_sgpr<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, gpu: &mut dyn CsGpu, cb: vk::CommandBuffer,
+    block: &[u32], gpu_resolves: bool,
+) -> Result<(vk::Buffer, u64), &'static str> {
+    let result = if gpu_resolves { gpu.upload_resolved(cb, block) } else { gpu.upload(cb, block) };
+    use_sgpr_upload(evaluation, result)
+}
+
+pub(super) const DESCRIPTOR_BIND: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.descriptor_bind",
+    part: "0",
+    prerequisite: "descriptor word sources known",
+};
+
+#[inline(always)]
+fn decide_descriptor_binding<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    words: Result<DescriptorWords, Why>,
+) -> Result<DescriptorWords, Why> {
+    // RDNA2 ISA descriptor definitions, Tables 33, 45 and 46. The native
+    // dispatch can bind only after the guest reader resolves each source.
+    match words {
+        result @ Ok(_) => rdna::decide!(P, evaluation, "wifcomp.dispatch.descriptor_bind.ready", result),
+        result @ Err(_) => rdna::decide!(P, evaluation, "wifcomp.dispatch.descriptor_bind.unreadable", result),
+    }
+}
+
+#[inline(always)]
+pub(super) fn adopt_descriptor_binding<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, words: Result<DescriptorWords, Why>,
+) -> Result<DescriptorWords, Why> {
+    let decision = decide_descriptor_binding(evaluation, words);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.descriptor_bind.use", decision)
+}
+
+pub(super) const TABLE_EXTENT: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::observe_table_rows",
+    check: "dispatch.resource.table_extent",
+    part: "0",
+    prerequisite: "image table source has known extent",
+};
+
+#[inline(always)]
+fn decide_table_extent_allowed<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    entries: u64, watch: impl Watch,
+) -> Result<(), &'static str> {
+    match super::super::bindless::table_gate_watched(entries, watch) {
+        Ok(()) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.table_extent.fits",
+            Ok(())
+        ),
+        result @ Err(super::super::bindless::NONUNIFORM_MISSING) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.table_extent.feature",
+            result
+        ),
+        result @ Err(super::super::bindless::TABLE_OVER_LIMIT) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.table_extent.over_limit",
+            result
+        ),
+        other => other,
+    }
+}
+
+#[inline(always)]
+pub(super) fn table_extent_allowed<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    entries: u64,
+) -> Result<(), &'static str> {
+    table_extent_allowed_watched(evaluation, entries, ())
+}
+
+#[inline(always)]
+pub(super) fn table_extent_allowed_watched<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    entries: u64, watch: impl Watch,
+) -> Result<(), &'static str> {
+    let decision = decide_table_extent_allowed(evaluation, entries, watch);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.table_extent.use",
+        decision
+    )
+}
+
+pub(super) const TABLE_WORD: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::observe_table_rows",
+    check: "dispatch.resource.table_word",
+    part: "0",
+    prerequisite: "CPU-visible table entry",
+};
+
+#[inline(always)]
+fn decide_read_cpu_table_word<P: EvaluationPolicy, const OBSERVE: bool>(
+    evaluation: &mut Evaluation<'_, P>,
+    guest: &super::super::guest::GuestReader<'_, OBSERVE, impl Watch>,
+    dword: u8,
+    address: u64,
+) -> Result<u32, Why> {
+    match guest.word_with_evidence(R::TableWord, dword, || guest.word(address)) {
+        result @ Ok(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.table_word.held",
+            result
+        ),
+        result @ Err(_) => rdna::decide!(
+            P,
+            evaluation,
+            "wifcomp.dispatch.resource.table_word.unreadable",
+            result
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn read_cpu_table_word<P: EvaluationPolicy, const OBSERVE: bool>(
+    evaluation: &mut Evaluation<'_, P>,
+    guest: &super::super::guest::GuestReader<'_, OBSERVE, impl Watch>,
+    dword: u8,
+    address: u64,
+) -> Result<u32, Why> {
+    let decision = decide_read_cpu_table_word(evaluation, guest, dword, address);
+    rdna::consume_decision!(
+        P,
+        evaluation,
+        "wifcomp.dispatch.resource.table_word.use",
+        decision
+    )
+}
+
+pub(super) const RECORD_LAUNCH: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::run_observation",
+    check: "dispatch.record.launch",
+    part: "0",
+    prerequisite: "resources and SGPR upload ready",
+};
+
+#[inline(always)]
+fn decide_record_dispatch_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, gpu: &mut dyn CsGpu, cb: vk::CommandBuffer,
+    object: &ComputeObject, descriptors: &[Desc], launch: Launch,
+) -> Result<(), &'static str> {
+    // VkGpu::dispatch records vkCmdDispatch, vkCmdDispatchBase or
+    // vkCmdDispatchIndirect only after descriptor set acquisition succeeds.
+    if let Err(reason) = gpu.dispatch(cb, object, descriptors, launch) {
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.record.launch.refused", Err(reason));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.dispatch.record.launch.recorded", Ok(()))
+}
+
+#[inline(always)]
+pub(super) fn record_dispatch_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, gpu: &mut dyn CsGpu, cb: vk::CommandBuffer,
+    object: &ComputeObject, descriptors: &[Desc], launch: Launch,
+) -> Result<(), &'static str> {
+    let recorded = decide_record_dispatch_launch(evaluation, gpu, cb, object, descriptors, launch);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.record.launch.use", recorded)
+}
+
+pub(super) const WATCHDOG_FENCE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::read_watchdog",
+    check: "cp.record.watchdog_fence",
+    part: "0",
+    prerequisite: "loop-watchdog build with a nonempty readback",
+};
+
+#[inline(always)]
+fn decide_watchdog_fence<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, recorder: &mut dyn Recorder, source: BufRef, bytes: &mut [u8],
+) -> Result<(), &'static str> {
+    // VkRecorder::read_back returns successfully after vkWaitForFences
+    // and the coherent host read. On refusal, the slots cannot be parsed.
+    if let Err(reason) = recorder.read_back(source, bytes) {
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.watchdog.unread", Err(reason));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.dispatch.watchdog.completed", Ok(()))
+}
+
+#[inline(always)]
+pub(super) fn read_watchdog_fence<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, recorder: &mut dyn Recorder, source: BufRef, bytes: &mut [u8],
+) -> Result<(), &'static str> {
+    let result = decide_watchdog_fence(evaluation, recorder, source, bytes);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.watchdog.use", result)
+}

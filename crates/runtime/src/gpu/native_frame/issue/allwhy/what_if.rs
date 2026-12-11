@@ -31,7 +31,9 @@ pub(crate) mod wiftrans_stage;
 pub(crate) mod translation_seal;
 
 pub(crate) use rdna::seal::{Off, On};
-use rdna::seal::EvaluationPolicy;
+use rdna::seal::{Evaluation, EvaluationPolicy, Input, WitnessBatch};
+use crate::gpu::native_frame::effects::{LabelBook, fixcompa_capture};
+use std::sync::Arc;
 
 mod sealed {
     pub trait Sealed {}
@@ -44,6 +46,8 @@ pub(crate) trait Policy: sealed::Sealed + EvaluationPolicy {
     type Frame: Default;
     type Totals: Default;
     type StoreVgprs: Default;
+    type CpSealFrame;
+    type CpSealQueue;
     type Images<I: ImageDiagnostics>: ImageDiagnostics;
     type WriterFence: super::writer_log::WriterFence;
 
@@ -51,6 +55,14 @@ pub(crate) trait Policy: sealed::Sealed + EvaluationPolicy {
     fn store_vgpr_inputs(state: &Self::StoreVgprs) -> &crate::seal_audit::translation_replay::StoreVgprInputs;
 
     fn start(_: usize) -> Self::Frame { Self::Frame::default() }
+    fn cp_seal_frame(book: &Arc<LabelBook>, capture: u64) -> Self::CpSealFrame;
+    fn finish_cp_seal(frame: Self::CpSealFrame) -> Vec<WitnessBatch>;
+    fn cp_seal_queue(book: &Arc<LabelBook>) -> Self::CpSealQueue;
+    fn cp_evaluation(
+        queue: &mut Self::CpSealQueue, input: impl FnOnce(u64) -> Input,
+    ) -> Option<Evaluation<'_, On>>;
+    fn set_device_seal(batch: WitnessBatch) -> Self::Batch;
+    fn attach_device_seal(state: &mut Scope, batch: Self::Batch);
     fn seal_batch(state: &mut Self::Frame) -> &mut Self::Batch;
     fn collecting(state: &mut Self::Frame) -> &mut Scope;
     fn finish(state: Self::Frame, frame: &Frame, totals: &mut Self::Totals, text: &mut String);
@@ -62,6 +74,8 @@ impl Policy for Off {
     type Frame = ();
     type Totals = ();
     type StoreVgprs = ();
+    type CpSealFrame = ();
+    type CpSealQueue = ();
     type Images<I: ImageDiagnostics> = I;
     type WriterFence = ();
 
@@ -72,7 +86,19 @@ impl Policy for Off {
     }
 
     #[inline(always)]
+    fn cp_seal_frame(_: &Arc<LabelBook>, _: u64) {}
+    #[inline(always)]
+    fn finish_cp_seal(_: ()) -> Vec<WitnessBatch> { Vec::new() }
+    #[inline(always)]
+    fn cp_seal_queue(_: &Arc<LabelBook>) {}
+    #[inline(always)]
+    fn cp_evaluation(_: &mut (), _: impl FnOnce(u64) -> Input) -> Option<Evaluation<'_, On>> { None }
+    #[inline(always)]
     fn seal_batch(state: &mut ()) -> &mut () { state }
+    #[inline(always)]
+    fn set_device_seal(_: WitnessBatch) {}
+    #[inline(always)]
+    fn attach_device_seal(_: &mut Scope, _: ()) {}
     fn collecting(_: &mut ()) -> &mut Scope { unreachable!("WhatIf is disabled") }
     #[inline(always)]
     fn finish(_: (), _: &Frame, _: &mut (), _: &mut String) {}
@@ -85,6 +111,8 @@ impl Policy for On {
     type Frame = Scope;
     type Totals = Summary;
     type StoreVgprs = crate::seal_audit::translation_replay::StoreVgprInputs;
+    type CpSealFrame = fixcompa_capture::Capture;
+    type CpSealQueue = fixcompa_capture::Queue;
     type Images<I: ImageDiagnostics> = WithImageWhatIf<I>;
     type WriterFence = super::writer_log::WriterFences;
 
@@ -100,7 +128,20 @@ impl Policy for On {
             ..Scope::default()
         }
     }
+    fn cp_seal_frame(book: &Arc<LabelBook>, capture: u64) -> Self::CpSealFrame {
+        fixcompa_capture::Capture::start(book, capture)
+    }
+    fn finish_cp_seal(frame: Self::CpSealFrame) -> Vec<WitnessBatch> { frame.finish() }
+    fn cp_seal_queue(book: &Arc<LabelBook>) -> Self::CpSealQueue {
+        fixcompa_capture::Queue::attach(book)
+    }
+    fn cp_evaluation(
+        queue: &mut Self::CpSealQueue, input: impl FnOnce(u64) -> Input,
+    ) -> Option<Evaluation<'_, On>> { queue.begin(input) }
+
     fn seal_batch(state: &mut Scope) -> &mut rdna::seal::WitnessBatch { &mut state.sealed }
+    fn set_device_seal(batch: WitnessBatch) -> Self::Batch { batch }
+    fn attach_device_seal(state: &mut Scope, batch: Self::Batch) { state.device_seal = batch; }
     fn collecting(state: &mut Scope) -> &mut Scope { state }
     fn finish(mut state: Scope, frame: &Frame, totals: &mut Summary, text: &mut String) {
         let probes = std::mem::take(&mut state.table_probes);
@@ -475,6 +516,14 @@ pub(crate) struct Scope {
     range_seal_capture: Option<(u64, u64)>,
     range_call_batches: Vec<rdna::seal::WitnessBatch>,
     range_expected: Vec<rdna::seal::Input>,
+    fill_program_sealed: WitnessBatch,
+    overwrite_requests: WitnessBatch,
+    device_seal: WitnessBatch,
+    compute_shadows: rdna::seal::Shadows,
+    pub(in crate::gpu::native_frame) native_seal_capture: Option<u64>,
+    pub(in crate::gpu::native_frame) cp_seal_batches: Vec<WitnessBatch>,
+    fixcompc_offer: u64,
+    fixcompc_completion: Option<(u64, At)>,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,
@@ -488,7 +537,6 @@ pub(crate) struct Scope {
     snapshots: Vec<Snapshot>,
     pub(in crate::gpu::native_frame) shader_probe: table_readback::Probe,
     cp_completion: Vec<(At, usize)>,
-    pub(in crate::gpu::native_frame::issue) cp_device: Option<wifcomp::CpDeviceReport>,
     proof_shapes: BTreeMap<(u64, u64, u16), Vec<wifcomp::ProofVisit>>,
     early_indirect: BTreeMap<At, (GuestRange, Indirect)>,
     image_visits: Vec<wifimg::Visit>,
@@ -564,11 +612,110 @@ impl Scope {
     pub(crate) fn range_call_scope(&self) -> Self {
         Self { range_seal_capture: self.range_seal_capture, ..Self::default() }
     }
+    pub(in crate::gpu::native_frame) fn compute_evaluation(
+        &mut self, at: At, epoch: u64, row: rdna::seal::RowKey<'static>,
+    ) -> rdna::seal::Evaluation<'_, On> {
+        self.compute_evaluation_for(at, epoch, row, rdna::seal::Provenance::Exact {
+            facts: "values used by the ordered replay dispatch",
+        }, 0)
+    }
+
+    pub(in crate::gpu::native_frame) fn compute_device_evaluation(
+        &mut self, at: At, epoch: u64, row: rdna::seal::RowKey<'static>,
+    ) -> rdna::seal::Evaluation<'_, On> {
+        let offer = crate::gpu::offer::current()
+            .map(|offer| u64::from(offer.report.limits.max_uniform_buffer_range)).unwrap_or(0);
+        self.compute_evaluation_for(at, epoch, row, rdna::seal::Provenance::Device {
+            offer, observation: "recording on the replay device",
+        }, offer)
+    }
+
+    fn compute_evaluation_for(
+        &mut self, at: At, epoch: u64, row: rdna::seal::RowKey<'static>,
+        provenance: rdna::seal::Provenance, device_offer: u64,
+    ) -> rdna::seal::Evaluation<'_, On> {
+        use rdna::seal::{Evaluation, Input, Occurrence};
+        let run = self.compute_run();
+        Evaluation::begin(&mut self.sealed, || Input {
+            row,
+            scenario: "dispatch",
+            class: "input",
+            occurrence: Occurrence { command: at.cmd(), version: epoch, generation: at.submit },
+            run,
+            provenance,
+            device_offer,
+            specialization: "native compute",
+        })
+    }
+
+    pub(in crate::gpu::native_frame) fn compute_plan_evaluations(
+        &mut self, at: At, epoch: u64, row: rdna::seal::RowKey<'static>,
+    ) -> (Evaluation<'_, On>, crate::gpu::native_frame::fixcompc::Trace<'_, On>) {
+        let run = self.compute_run();
+        let proof = crate::gpu::native_frame::fixcompc::Trace::new(
+            &mut self.fill_program_sealed, run, Some(at), self.fixcompc_offer,
+        );
+        let plan = Evaluation::begin(&mut self.sealed, || Input {
+            row,
+            scenario: "dispatch",
+            class: "input",
+            occurrence: rdna::seal::Occurrence { command: at.cmd(), version: epoch, generation: at.submit },
+            run,
+            provenance: rdna::seal::Provenance::Exact { facts: "native plan inputs" },
+            device_offer: self.fixcompc_offer,
+            specialization: "native compute",
+        });
+        (plan, proof)
+    }
+
+    pub(in crate::gpu::native_frame) fn take_compute_overwrite_request(
+        &mut self, at: At, epoch: u64, row: rdna::seal::RowKey<'static>, stage: &'static str,
+    ) -> (WitnessBatch, Input) {
+        let input = Input {
+            row, scenario: "overwrite-refill", class: stage,
+            occurrence: rdna::seal::Occurrence { command: at.cmd(), version: epoch, generation: at.submit },
+            run: self.compute_run(),
+            provenance: rdna::seal::Provenance::Exact { facts: "storage view and current image refill debt" },
+            device_offer: self.fixcompc_offer,
+            specialization: stage,
+        };
+        (std::mem::take(&mut self.overwrite_requests), input)
+    }
+
+    pub(in crate::gpu::native_frame) fn restore_compute_overwrite_request(&mut self, batch: WitnessBatch) {
+        self.overwrite_requests = batch;
+    }
+
+    pub(in crate::gpu::native_frame) fn compute_partition(
+        &mut self, row: rdna::seal::RowKey<'static>, class: &'static str,
+    ) {
+        self.compute_shadows.partition(rdna::seal::PartitionVisit {
+            row, class, kind: "compute input partition",
+        });
+    }
+
+    pub(in crate::gpu::native_frame) fn compute_estimate(
+        &mut self, row: rdna::seal::RowKey<'static>, pass: bool, premises: &'static str,
+    ) {
+        self.compute_shadows.estimate(rdna::seal::Estimate {
+            row, premises,
+            outcome: if pass { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail },
+        });
+    }
+
     #[cfg(test)]
     pub(in crate::gpu::native_frame) fn native_outcomes(
         &self, rule: Rule, part: u8,
     ) -> impl Iterator<Item = Outcome> + '_ {
         self.checks.values().flatten().filter(move |visit| visit.native_predicate
+            && visit.rule == rule && visit.part == part).map(|visit| visit.outcome)
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn survey_outcomes(
+        &self, rule: Rule, part: u8,
+    ) -> impl Iterator<Item = Outcome> + '_ {
+        self.checks.values().flatten().filter(move |visit| !visit.native_predicate
             && visit.rule == rule && visit.part == part).map(|visit| visit.outcome)
     }
 
@@ -620,6 +767,50 @@ impl Scope {
         self.tails.insert((at, end, cause));
     }
 
+    pub(in crate::gpu::native_frame) fn start_fixcompc_capture(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static CAPTURE: AtomicU64 = AtomicU64::new(1);
+        self.native_seal_capture = Some(CAPTURE.fetch_add(1, Ordering::Relaxed));
+        self.fixcompc_offer = crate::gpu::native_frame::fixcompc::device_offer();
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::issue) fn prepare_fixcompc_fixture_offer(&mut self) {
+        self.fixcompc_offer = crate::gpu::native_frame::fixcompc::device_offer();
+    }
+
+    pub(in crate::gpu::native_frame) fn fixcompc_trace(
+        &mut self, at: Option<At>,
+    ) -> crate::gpu::native_frame::fixcompc::Trace<'_, On> {
+        let run = self.compute_run();
+        crate::gpu::native_frame::fixcompc::Trace::new(&mut self.sealed, run, at, self.fixcompc_offer)
+    }
+
+    pub(in crate::gpu::native_frame::issue) fn fixcompc_trace_in<'a>(
+        &self, batch: &'a mut WitnessBatch, at: At,
+    ) -> crate::gpu::native_frame::fixcompc::Trace<'a, On> {
+        crate::gpu::native_frame::fixcompc::Trace::new(batch, self.compute_run(), Some(at), self.fixcompc_offer)
+    }
+
+    fn compute_run(&self) -> rdna::seal::Run {
+        self.native_seal_capture.map_or(rdna::seal::Run::Fixture, |capture| rdna::seal::Run::Replay { capture })
+    }
+
+    pub(in crate::gpu::native_frame::issue) fn fixcompc_note_cp(&mut self, recording: u64, at: At) {
+        if self.fixcompc_completion.is_none_or(|(previous, _)| recording != previous) {
+            self.fixcompc_completion = Some((recording, at));
+        }
+    }
+
+    pub(in crate::gpu::native_frame::issue) fn fixcompc_pending_cp(&mut self, recording: u64) -> Option<At> {
+        self.fixcompc_completion.take().and_then(|(epoch, at)| (epoch == recording).then_some(at))
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::issue) fn take_fixcompc_fixture_events(&mut self) -> rdna::seal::WitnessBatch {
+        std::mem::take(&mut self.sealed)
+    }
+
     /// Defer completion to the same native fence the recorded operation uses.
     pub(crate) fn cp_completion(&mut self, at: At, outcome: Outcome) {
         let visits = self.checks.entry(at).or_default();
@@ -644,11 +835,10 @@ impl Scope {
         self.finish_cp_fence(result, Some(predicate));
     }
 
-    fn finish_cp_fence(&mut self, result: Result<(), &'static str>, native: Option<wifcomp::NativePredicate>) {
+    fn finish_cp_fence(&mut self, result: Result<(), &'static str>, _: Option<wifcomp::NativePredicate>) {
         for (at, index) in self.cp_completion.drain(..) {
             let visit = &mut self.checks.get_mut(&at).expect("CP visits retained")[index];
             visit.outcome = result.map_or_else(Outcome::Unresolved, |()| Outcome::Exact(true));
-            visit.compute_native = native;
         }
     }
 
@@ -888,14 +1078,9 @@ impl Scope {
 
     pub(crate) fn native_receipt(
         &mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>,
-        reason: Option<&'static str>, predicate: wifcomp::NativePredicate,
+        reason: Option<&'static str>, _: wifcomp::NativePredicate,
     ) {
-        self.checks.entry(at).or_default().push(Check {
-            range_guard: None, assumption: None, site: None, range_native: None,
-            image_native: None, predicate: None, translation_native: None, compute_native: Some(predicate), native: None, records: None, rule, part, outcome, value, reason, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
-            #[cfg(test)]
-            native_predicate: false,
-        });
+        self.named(at, rule, part, outcome, value, reason);
     }
 
     pub(crate) fn guarded(&mut self, at: At, guard: &'static str, visit: impl FnOnce(&mut Scope)) {
@@ -1086,6 +1271,14 @@ impl Scope {
                 Err(name) => { let _ = writeln!(text, "range seal audit failed: {name}"); }
             }
         }
+        let _ = writeln!(text, "compute_shadow estimates={} partitions={}",
+            self.compute_shadows.estimates().len(), self.compute_shadows.partitions().len());
+        wifcomp::report_replay(
+            std::iter::once(&self.sealed)
+                .chain([&self.fill_program_sealed, &self.overwrite_requests, &self.device_seal])
+                .chain(&self.cp_seal_batches),
+            self.compute_run(), text,
+        );
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();
@@ -1141,9 +1334,6 @@ impl Scope {
                 if let Some(native) = check.native {
                     text.push_str(" survey_predicate=yes");
                     native.write_branch(text);
-                }
-                if check.compute_native.is_some() {
-                    text.push_str(" predicate=native");
                 }
                 if let Some(native) = check.image_native {
                     let _ = write!(text, " native_predicate=1{}", native.branch_suffix());
@@ -1218,7 +1408,6 @@ impl Scope {
             let _ = writeln!(text, "subtree=UNRESOLVED families={family} coverage=inventory_open");
             open += 1;
         }
-        wifcomp::catalogue_coverage(&self, text);
         let range_rules = wifrange::RangeRule::ALL.iter().copied().map(Rule::Range).chain([Rule::TextureSelect]);
         let unvisited = range_rules.filter(|rule| !used.contains(rule)).map(|rule| rule.metadata().0).collect::<Vec<_>>();
         let count = wifrange::RangeRule::ALL.len() + 1;

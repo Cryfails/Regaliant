@@ -24,9 +24,11 @@ pub(super) mod descriptor;
 pub(crate) use descriptor::fiximgc_witnesses as fiximgc_descriptor_witnesses;
 mod gpu;
 
+use super::fixcompc as seal;
+#[cfg(test)]
 use super::issue::allwhy::what_if::wifcomp::NativePredicate;
 #[cfg(test)]
-pub(in crate::gpu::native_frame) use gpu::picture_fence_witness;
+pub(in crate::gpu::native_frame) use gpu::{picture_fence_sealed, picture_fence_witness};
 mod label;
 pub(crate) mod policy;
 mod region;
@@ -275,13 +277,14 @@ impl FramePictures {
         );
     }
 
-    pub fn capture<P: policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(
+    pub(super) fn capture<P: policy::Policy, Q: seal::TracePolicy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(
         &mut self,
         key: ImageKey,
         facts: Facts,
         timing: ReferenceTiming,
         rec: &mut VkRecorder<P, F>,
-        observe_fence: impl FnMut(Result<(), &'static str>, NativePredicate),
+        trace: &mut seal::Trace<'_, Q>,
+        observe_fence: impl FnMut(Result<(), &'static str>),
     ) {
         let picture = self.pictures.get_mut(&key).expect("noted PRT read");
         let folder = self.out.join(&picture.name);
@@ -299,6 +302,7 @@ impl FramePictures {
                     timing,
                     &mut self.decoder,
                     rec,
+                    trace,
                     observe_fence,
                 )
             });
@@ -707,7 +711,7 @@ fn readback_route(
     }
 }
 
-fn render<P: policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(
+fn render<P: policy::Policy, Q: seal::TracePolicy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(
     folder: &Path,
     save: &Save,
     frame: usize,
@@ -716,7 +720,8 @@ fn render<P: policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_
     timing: ReferenceTiming,
     decoder: &mut gpu::Decoder,
     rec: &mut VkRecorder<P, F>,
-    mut observe_fence: impl FnMut(Result<(), &'static str>, NativePredicate),
+    trace: &mut seal::Trace<'_, Q>,
+    mut observe_fence: impl FnMut(Result<(), &'static str>),
 ) -> Result<String, String> {
     let aspect = vk::ImageAspectFlags::from_raw(key.aspect);
     let format = Format::of(facts.format, aspect)?;
@@ -799,7 +804,7 @@ fn render<P: policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_
             };
             let raw = reference.bytes().filter(|_| reference_issue.is_none());
             let mut read = |raw| {
-                decoder.read_with_fence(
+                decoder.read_with_fence_evaluated(
                     rec,
                     source,
                     format,
@@ -808,6 +813,7 @@ fn render<P: policy::Policy, F: crate::gpu::native_frame::issue::allwhy::writer_
                     first_plane % facts.samples,
                     raw,
                     max_allocation,
+                    trace,
                     &mut observe_fence,
                 )
             };

@@ -363,7 +363,23 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
     // The native draws use the shader-object device (`direct::device`): its switch is set before Vulkan comes up.
     crate::gpu::native_pass::direct::device::enable_tool();
-    crate::gpu::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
+    use rdna::seal::{Evaluation, Input, Occurrence, Provenance, Run, WitnessBatch};
+    let mut device_batch = WitnessBatch::default();
+    let mut queue = D::WhatIf::ENABLED.then(|| Evaluation::begin(&mut device_batch, || Input {
+        row: crate::gpu::vk::CP_QUEUE,
+        scenario: "device-init",
+        class: "queue-family",
+        occurrence: Occurrence { command: 0, version: 0, generation: 0 },
+        run: Run::Replay { capture: 0 },
+        provenance: Provenance::Exact { facts: "device initialization's reported queue families" },
+        device_offer: 0,
+        specialization: "graphics and compute CP command pool",
+    }));
+    if let Some(queue) = &mut queue {
+        crate::gpu::vk::init_with_cp_queue(queue)
+    } else {
+        crate::gpu::vk::init()
+    }.map_err(|e| format!("Vulkan: {e}"))?;
     super::memstat::start_trace();
     laps.lap("vulkan");
     let host = Arc::new(FileHost::new(save.clone(), frames[0])?);
@@ -430,11 +446,21 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
     // (nothing of the frame is mapped into this process), on each frame's own blocks.
     // The host's block memory takes the same inflate (the walk's first reads of a block then inflate nothing).
     host.set_adopt_inflated(true);
-    let session = issue::Session::<D, RUN_ALL, P>::with_diagnostics(&host, &frames, consumers, registry, P::output(&a.out));
+    let session = if D::WhatIf::ENABLED {
+        issue::Session::<D, RUN_ALL, P>::with_diagnostics_queue(
+            &host, &frames, consumers, registry, P::output(&a.out), queue.as_mut(),
+        )
+    } else {
+        issue::Session::<D, RUN_ALL, P>::with_diagnostics(&host, &frames, consumers, registry, P::output(&a.out))
+    };
+    drop(queue);
     host.set_adopt_inflated(false);
     let mut session = session.map_err(|e| format!("native issue: {e}"))?;
     if draws {
         session.attach_sparse_replay(&host);
+    }
+    if D::WhatIf::ENABLED {
+        session.set_device_seal(D::WhatIf::set_device_seal(device_batch));
     }
     if !a.dump.is_empty() {
         session.set_dump(super::dump::DumpPlan { out: a.out.clone(), what: a.dump.clone() });

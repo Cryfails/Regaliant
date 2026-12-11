@@ -1052,26 +1052,31 @@ fn operands<const WHAT_IF: bool, T>(
 
 impl<'a> Env<'a> {
     fn user_word<const WHAT_IF: bool>(&self, slot: u16) -> Result<u32, &'static str> {
-        let at = usize::from(slot);
-        if WHAT_IF && let Some(words) = self.known_user {
-            return words.get(at).ok_or(why::USER_SHORT)?.ok_or(why::USER_ABSENT);
-        }
-        self.user.get(at).copied().ok_or(why::USER_SHORT)
+        user_word_with(self.user, if WHAT_IF { self.known_user } else { None }, slot, &mut Evaluation::off())
     }
 
-    fn user_v<const WHAT_IF: bool>(&self, vs: u16) -> Result<Vsharp, &'static str> {
-        if WHAT_IF && self.known_user.is_some() {
-            let words = [self.user_word::<WHAT_IF>(vs)?, self.user_word::<WHAT_IF>(vs + 1)?,
-                self.user_word::<WHAT_IF>(vs + 2)?, self.user_word::<WHAT_IF>(vs + 3)?];
-            return Ok(Vsharp::decode(&words));
+    fn address_word<const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &self, slot: u16, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Result<u32, &'static str> {
+        let known = if WHAT_IF { self.known_user } else { None };
+        match trace.native_evaluation(COPY_ADDRESS_INPUT, "copy user SGPR word") {
+            Some(mut evaluation) => user_word_with(self.user, known, slot, &mut evaluation),
+            None => user_word_with(self.user, known, slot, &mut Evaluation::off()),
         }
-        let at = usize::from(vs);
-        let words = self.user.get(at..at + 4).ok_or(why::USER_SHORT)?;
-        Ok(Vsharp::decode(words))
     }
 
-    fn observe_missing_store_stride<const WHAT_IF: bool>(
-        &self, store: &StoreRec, index: usize, ext: [u64; 6], trace: &mut Trace<'_, WHAT_IF>,
+    fn user_v<const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &self, vs: u16, row: RowKey<'static>, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Result<Vsharp, &'static str> {
+        let known = if WHAT_IF { self.known_user } else { None };
+        match trace.native_evaluation(row, "copy user V# words") {
+            Some(mut evaluation) => user_descriptor_with(self.user, known, vs, &mut evaluation),
+            None => user_descriptor_with(self.user, known, vs, &mut Evaluation::off()),
+        }
+    }
+
+    fn observe_missing_store_stride<const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &self, store: &StoreRec, index: usize, ext: [u64; 6], trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
     ) {
         let Req::Buf { vs, idx: true, .. } = store.req else { return };
         if self.user_word::<true>(vs + 1) != Err(why::USER_ABSENT) {
@@ -1140,8 +1145,8 @@ impl<'a> Env<'a> {
 
     /// With the base, stride, flags and layout known, the record count is
     /// the only missing operand of the first-store extent check.
-    fn observe_missing_store_extent<const WHAT_IF: bool>(
-        &self, vs: u16, address: u64, typed: bool, dwords: u8, index: u64, trace: &mut Trace<'_, WHAT_IF>,
+    fn observe_missing_store_extent<const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &self, vs: u16, address: u64, typed: bool, dwords: u8, index: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
     ) {
         let (Ok(lo), Ok(hi), Err(why::USER_ABSENT), Ok(format)) = (
             self.user_word::<true>(vs), self.user_word::<true>(vs + 1),
@@ -1165,36 +1170,45 @@ impl<'a> Env<'a> {
     }
 
     /// A value the same in every lane.
-    fn uni<const WHAT_IF: bool>(&mut self, id: Id, trace: &mut Trace<'_, WHAT_IF>) -> Result<u64, &'static str> {
+    fn uni<const WHAT_IF: bool, const COPY_SEAL: bool>(&mut self, id: Id, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<u64, &'static str> {
         if let Some(&v) = self.vals.get(&id) {
             return Ok(v);
         }
         let v = match self.shape.nodes[id as usize] {
             Nd::Const(c) => c,
-            Nd::User(n) => u64::from(trace.capture(Check::CopyAddressInput, u64::from(id), 0,
-                self.user_word::<WHAT_IF>(n))?),
+            Nd::User(n) => {
+                let result = self.address_word(n, trace);
+                u64::from(trace.capture(Check::CopyAddressInput, u64::from(id), 0, result)?)
+            }
             Nd::User64(n) => {
                 let (lo, hi) = operands::<WHAT_IF, _>(u32::from(n), u32::from(n) + 1, |slot| {
-                    trace.capture(Check::CopyAddressInput, u64::from(id), (slot - u32::from(n)) as u8,
-                        self.user_word::<WHAT_IF>(slot as u16))
+                    let result = self.address_word(slot as u16, trace);
+                    trace.capture(Check::CopyAddressInput, u64::from(id), (slot - u32::from(n)) as u8, result)
                 })?;
                 u64::from(lo) | u64::from(hi) << 32
             }
             Nd::VBase(vs) if WHAT_IF && self.known_user.is_some() => {
                 // RDNA2 ISA Table 37: BASE_ADDRESS occupies only words 0 and 1.
                 let (lo, hi) = operands::<WHAT_IF, _>(u32::from(vs), u32::from(vs) + 1, |slot| {
-                    trace.capture(Check::CopyAddressInput, u64::from(id), (slot - u32::from(vs)) as u8,
-                        self.user_word::<WHAT_IF>(slot as u16))
+                    let result = self.address_word(slot as u16, trace);
+                    trace.capture(Check::CopyAddressInput, u64::from(id), (slot - u32::from(vs)) as u8, result)
                 })?;
                 crate::gpu::desc::buffer_address(lo, hi)
             }
             Nd::VStride(vs) if WHAT_IF && self.known_user.is_some() => {
                 // RDNA2 ISA Table 37: STRIDE is word 1 bits 29:16.
-                let hi = trace.capture(Check::CopyAddressInput, u64::from(id), 1, self.user_word::<WHAT_IF>(vs + 1))?;
+                let result = self.address_word(vs + 1, trace);
+                let hi = trace.capture(Check::CopyAddressInput, u64::from(id), 1, result)?;
                 u64::from((hi >> 16) & 0x3fff)
             }
-            Nd::VBase(vs) => trace.capture(Check::CopyAddressInput, u64::from(id), 0, self.user_v::<WHAT_IF>(vs))?.base,
-            Nd::VStride(vs) => u64::from(trace.capture(Check::CopyAddressInput, u64::from(id), 0, self.user_v::<WHAT_IF>(vs))?.stride),
+            Nd::VBase(vs) => {
+                let result = self.user_v(vs, COPY_ADDRESS_INPUT, trace);
+                trace.capture(Check::CopyAddressInput, u64::from(id), 0, result)?.base
+            }
+            Nd::VStride(vs) => {
+                let result = self.user_v(vs, COPY_ADDRESS_INPUT, trace);
+                u64::from(trace.capture(Check::CopyAddressInput, u64::from(id), 0, result)?.stride)
+            }
             Nd::Bin(op, a, c) => {
                 let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.uni(child, trace))?;
                 u64::from(alu(op, a as u32, c as u32))
@@ -1205,19 +1219,21 @@ impl<'a> Env<'a> {
                     return x;
                 }
                 let divisor = self.uni(d, trace).and_then(|d| {
-                    trace.capture(Check::CopyAddressDivisor, u64::from(id), 0,
-                        (d != 0).then_some(d).ok_or(why::MODULUS_ZERO))
+                    let result = uniform_nonzero_divisor_traced(d, trace);
+                    trace.capture(Check::CopyAddressDivisor, u64::from(id), 0, result)
                 });
                 let (x, d) = (x?, divisor?);
                 if matches!(node, Nd::Mod(..)) { x % d } else { x / d }
             }
             Nd::Add64(a, c) => {
                 let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.uni(child, trace))?;
-                trace.capture(Check::CopyAddressArithmetic, u64::from(id), 0, a.checked_add(c).ok_or(why::WRAP))?
+                let result = uniform_add_traced(a, c, trace);
+                trace.capture(Check::CopyAddressArithmetic, u64::from(id), 0, result)?
             },
             Nd::Mul64(a, c) => {
                 let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.uni(child, trace))?;
-                trace.capture(Check::CopyAddressArithmetic, u64::from(id), 0, a.checked_mul(c).ok_or(why::WRAP))?
+                let result = uniform_mul_traced(a, c, trace);
+                trace.capture(Check::CopyAddressArithmetic, u64::from(id), 0, result)?
             },
             Nd::Rd(a, r) => {
                 let address = self.uni(a, trace);
@@ -1228,7 +1244,10 @@ impl<'a> Env<'a> {
                 let at = address?;
                 bounds?;
                 // A failed address or access proof must never cause a read.
-                let word = (self.word)(at).map_err(|_| why::CONSTANT_UNREAD);
+                let word = match trace.native_evaluation(COPY_UNIFORM_WORD, "command-entry uniform load") {
+                    Some(mut evaluation) => uniform_word_with(self.word, at, &mut evaluation),
+                    None => uniform_word_with(self.word, at, &mut Evaluation::off()),
+                };
                 if WHAT_IF {
                     // This asks whether the replay source supplies the command-entry word.
                     // The value remains unavailable on refusal.
@@ -1244,35 +1263,40 @@ impl<'a> Env<'a> {
         Ok(v)
     }
 
-    fn uniform_read_bounds<const WHAT_IF: bool>(
-        &mut self, id: Id, req: Req, trace: &mut Trace<'_, WHAT_IF>,
+    fn uniform_read_bounds<const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &mut self, id: Id, req: Req, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
     ) -> Result<(), &'static str> {
         let node = u64::from(id);
         match req {
             Req::None => Ok(()),
             Req::SBuf { vs, off, dwords } => {
-                let v = trace.capture(Check::CopyAddressInput, node, 0, self.user_v::<WHAT_IF>(vs))?;
-                let flags = (!v.add_tid && v.raw[1] >> 30 == 0).then_some(()).ok_or(why::ADDRESSING);
+                let result = self.user_v(vs, COPY_ADDRESS_INPUT, trace);
+                let v = trace.capture(Check::CopyAddressInput, node, 0, result)?;
+                let flags = buffer_flags_with(&v, false, dwords, Check::CopyAddressFlags, node, trace);
                 if !WHAT_IF {
                     flags?;
                 }
                 trace.indexed_result(Check::CopyAddressFlags, node, 0, &flags);
                 // RDNA2 ISA 8.1, Table 35: out-of-range scalar buffer reads
                 // get zero, which cannot prove the uniform address.
-                let bytes = trace.capture(Check::CopyAddressExtent, node, 0,
-                    v.isa_bytes().ok_or(why::CONSTANT_BUFFER));
+                let bytes = match trace.native_evaluation(COPY_UNIFORM_SCALAR_SIZE, "uniform scalar V# bound") {
+                    Some(mut evaluation) => uniform_scalar_size_with(&v, &mut evaluation),
+                    None => uniform_scalar_size_with(&v, &mut Evaluation::off()),
+                };
+                let bytes = trace.capture(Check::CopyAddressExtent, node, 0, bytes);
                 let bytes = match (flags, bytes) {
                     (_, Ok(bytes)) => bytes,
                     (Err(err), _) | (_, Err(err)) => return Err(err),
                 };
-                let extent = trace.capture(Check::CopyAddressExtent, node, 1,
-                    (u64::from(off) + 4 * u64::from(dwords) <= bytes)
-                        .then_some(()).ok_or(why::CONSTANT_BUFFER));
+                let extent = uniform_scalar_extent_traced(off, dwords, bytes, trace);
+                let extent = trace.capture(Check::CopyAddressExtent, node, 1, extent);
                 flags.and(extent)
             }
             Req::Buf { vs, off, inner, dwords, idx, typed } => {
-                let v = trace.capture(Check::CopyAddressInput, node, 0, self.user_v::<WHAT_IF>(vs))?;
-                let flags = trace.capture(Check::CopyAddressFlags, node, 0, buffer_flags(&v, typed, dwords));
+                let result = self.user_v(vs, COPY_ADDRESS_INPUT, trace);
+                let v = trace.capture(Check::CopyAddressInput, node, 0, result)?;
+                let flags = buffer_flags_with(&v, typed, dwords, Check::CopyAddressFlags, node, trace);
+                let flags = trace.capture(Check::CopyAddressFlags, node, 0, flags);
                 if !WHAT_IF {
                     flags?;
                 }
@@ -1282,16 +1306,14 @@ impl<'a> Env<'a> {
                     (Err(err), _) | (_, Err(err)) => return Err(err),
                 };
                 let size = 4 * u128::from(dwords);
-                let extent = trace.capture(Check::CopyAddressExtent, node, 1,
-                    (u128::from(off) + size <= u128::from(v.extent()))
-                        .then_some(()).ok_or(why::SOURCE_RANGE));
+                let extent = uniform_vector_extent_traced(off, size, v.extent(), trace);
+                let extent = trace.capture(Check::CopyAddressExtent, node, 1, extent);
                 if !WHAT_IF {
                     extent?;
                 }
                 let stride = if v.stride != 0 && (idx || v.oob_select == 0) {
-                    trace.capture(Check::CopyAddressStride, node, 0,
-                        (u128::from(inner) + size <= u128::from(v.stride))
-                            .then_some(()).ok_or(why::SOURCE_RANGE))
+                    let result = uniform_read_stride_traced(inner, size, v.stride, trace);
+                    trace.capture(Check::CopyAddressStride, node, 0, result)
                 } else {
                     Ok(())
                 };
@@ -1309,7 +1331,7 @@ impl<'a> Env<'a> {
     }
 
     /// The expression of `id` with every value the dispatch fixes a constant.
-    fn lower<const WHAT_IF: bool>(&mut self, id: Id, trace: &mut Trace<'_, WHAT_IF>) -> Result<u32, &'static str> {
+    fn lower<const WHAT_IF: bool, const COPY_SEAL: bool>(&mut self, id: Id, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<u32, &'static str> {
         if let Some(&l) = self.lowered.get(&id) {
             return Ok(l);
         }
@@ -1319,13 +1341,13 @@ impl<'a> Env<'a> {
         } else {
             match self.shape.nodes[id as usize] {
                 Nd::Tid(a) => {
-                    trace.capture(Check::CopyAddressLane, u64::from(id), 0,
-                        (a < self.tid_comps).then_some(()).ok_or(why::THREAD_ID))?;
+                    let axis = thread_axis_traced(a, self.tid_comps, trace);
+                    trace.capture(Check::CopyAddressLane, u64::from(id), 0, axis)?;
                     self.add_low(Fnd::Leaf(a))
                 }
                 Nd::Sys(n) => {
-                    let axis = trace.capture(Check::CopyAddressLane, u64::from(id), 0,
-                        self.sys.iter().position(|&s| s == Some(n)).ok_or(why::THREAD_ID))?;
+                    let axis = system_axis_traced(self.sys, n, trace);
+                    let axis = trace.capture(Check::CopyAddressLane, u64::from(id), 0, axis)?;
                     self.add_low(Fnd::Leaf(3 + axis as u8))
                 },
                 Nd::Bin(op, a, c) => {
@@ -1338,10 +1360,9 @@ impl<'a> Env<'a> {
                         return x;
                     }
                     let divisor = self.lower(d, trace).and_then(|d| {
-                        let fixed = match self.low[d as usize] {
-                            Fnd::Const(0) => Err(why::MODULUS_ZERO),
-                            Fnd::Const(_) => Ok(d),
-                            _ => Err(why::NOT_UNIFORM),
+                        let fixed = match trace.native_evaluation(COPY_LOWERED_DIVISOR, "lowered unsigned divisor") {
+                            Some(mut evaluation) => lowered_divisor_with(self.low[d as usize], d, &mut evaluation),
+                            None => lowered_divisor_with(self.low[d as usize], d, &mut Evaluation::off()),
                         };
                         trace.capture(Check::CopyAddressDivisor, u64::from(id), 1, fixed)
                     });
@@ -1377,7 +1398,7 @@ struct Spans<'a> {
 const U32: u128 = u32::MAX as u128;
 
 impl Spans<'_> {
-    fn iv<const WHAT_IF: bool>(&mut self, id: u32, trace: &mut Trace<'_, WHAT_IF>) -> Result<(u128, u128), &'static str> {
+    fn iv<const WHAT_IF: bool, const COPY_SEAL: bool>(&mut self, id: u32, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(u128, u128), &'static str> {
         if let Some(&r) = self.memo.get(&id) {
             return Ok(r);
         }
@@ -1391,23 +1412,30 @@ impl Spans<'_> {
                 }
                 let right = self.iv(b, trace).and_then(|(lo, hi)| {
                     if matches!(op, Op::Shl | Op::Shr) {
-                        trace.capture(Check::CopyIntervalShift, u64::from(id), 0,
-                            (lo == hi).then_some((lo, hi)).ok_or(why::SHIFT))
+                        let result = interval_shift_count_traced(lo, hi, trace);
+                        trace.capture(Check::CopyIntervalShift, u64::from(id), 0, result)
                     } else {
                         Ok((lo, hi))
                     }
                 });
                 let ((la, ha), (lb, hb)) = (left?, right?);
                 match op {
-                    Op::Add => trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, wrap32((la + lb, ha + hb)))?,
+                    Op::Add => {
+                        let result = interval_bound_traced((la + lb, ha + hb), U32, trace);
+                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, result)?
+                    },
                     Op::Sub => {
-                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0,
-                            (la >= hb).then(|| (la - hb, ha - lb)).ok_or(why::WRAP))?
+                        let result = interval_subtract_traced((la, ha), (lb, hb), trace);
+                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, result)?
                     }
-                    Op::Mul => trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, wrap32((la * lb, ha * hb)))?,
+                    Op::Mul => {
+                        let result = interval_bound_traced((la * lb, ha * hb), U32, trace);
+                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, result)?
+                    },
                     Op::MulHi => ((la * lb) >> 32, (ha * hb) >> 32),
                     Op::Shl => {
-                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, wrap32((la << (lb & 31), ha << (lb & 31))))?
+                        let result = interval_bound_traced((la << (lb & 31), ha << (lb & 31)), U32, trace);
+                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, result)?
                     }
                     Op::Shr => {
                         (la >> (lb & 31), ha >> (lb & 31))
@@ -1428,11 +1456,13 @@ impl Spans<'_> {
             }
             Fnd::Add64(a, b) => {
                 let ((la, ha), (lb, hb)) = operands::<WHAT_IF, _>(a, b, |child| self.iv(child, trace))?;
-                trace.capture(Check::CopyIntervalWrap, u64::from(id), 1, wrap64((la + lb, ha + hb)))?
+                let result = interval_bound_traced((la + lb, ha + hb), u128::from(u64::MAX), trace);
+                trace.capture(Check::CopyIntervalWrap, u64::from(id), 1, result)?
             }
             Fnd::Mul64(a, b) => {
                 let ((la, ha), (lb, hb)) = operands::<WHAT_IF, _>(a, b, |child| self.iv(child, trace))?;
-                trace.capture(Check::CopyIntervalWrap, u64::from(id), 1, wrap64((la * lb, ha * hb)))?
+                let result = interval_bound_traced((la * lb, ha * hb), u128::from(u64::MAX), trace);
+                trace.capture(Check::CopyIntervalWrap, u64::from(id), 1, result)?
             }
         };
         for &(n, hi) in &self.clip {
@@ -1444,14 +1474,6 @@ impl Spans<'_> {
         self.memo.insert(id, r);
         Ok(r)
     }
-}
-
-fn wrap32(r: (u128, u128)) -> Result<(u128, u128), &'static str> {
-    if r.1 > U32 { Err(why::WRAP) } else { Ok(r) }
-}
-
-fn wrap64(r: (u128, u128)) -> Result<(u128, u128), &'static str> {
-    if r.1 > u128::from(u64::MAX) { Err(why::WRAP) } else { Ok(r) }
 }
 
 /// The exact linear form of a lowered expression over the six leaves: `terms[leaf] * leaf + konst`, or None (not affine).
@@ -1541,40 +1563,40 @@ mod partition;
 pub(in crate::gpu::native_frame) use partition::CopyPartition;
 use partition::StrideSet;
 
-pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
+pub(super) fn dispatch_copy_with<const WHAT_IF: bool, const COPY_SEAL: bool>(
     shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
-    word: &dyn Fn(u64) -> Result<u32, &'static str>, trace: &mut Trace<'_, WHAT_IF>,
+    word: &dyn Fn(u64) -> Result<u32, &'static str>, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
 ) -> Result<Copied, &'static str> {
     dispatch_copy_inputs(shape, user, None, rsrc2, groups, local, whole_groups, word, trace)
 }
 
-pub(super) fn dispatch_copy_known<const WHAT_IF: bool>(
+pub(super) fn dispatch_copy_known<const WHAT_IF: bool, const COPY_SEAL: bool>(
     shape: &CopyShape, user: &[Option<u32>], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
-    word: &dyn Fn(u64) -> Result<u32, &'static str>, trace: &mut Trace<'_, WHAT_IF>,
+    word: &dyn Fn(u64) -> Result<u32, &'static str>, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
 ) -> Result<Copied, &'static str> {
     dispatch_copy_inputs(shape, &[], Some(user), rsrc2, groups, local, whole_groups, word, trace)
 }
 
-fn dispatch_copy_inputs<const WHAT_IF: bool>(
+fn dispatch_copy_inputs<const WHAT_IF: bool, const COPY_SEAL: bool>(
     shape: &CopyShape, user: &[u32], known_user: Option<&[Option<u32>]>, rsrc2: u32,
     groups: [u32; 3], local: [u32; 3], whole_groups: bool, word: &dyn Fn(u64) -> Result<u32, &'static str>,
-    trace: &mut Trace<'_, WHAT_IF>,
+    trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
 ) -> Result<Copied, &'static str> {
     if WHAT_IF && shape.nodes.len() > 512 {
         return Err("copy_observation_budget");
     }
-    let whole = if whole_groups { Ok(()) } else { Err(why::LAUNCH) };
+    let whole = whole_groups_traced(whole_groups, trace);
     // Vulkan VkDispatchIndirectCommand: "uint32_t x; uint32_t y; uint32_t z;"
     // COMPUTE_NUM_THREAD full counts are clamped to at least one below.
-    let nonzero = || if groups.contains(&0) { Err(why::EMPTY) } else { Ok(()) };
     if WHAT_IF {
         trace.result(Check::CopyWhole, &whole);
-        let lanes = copy_partition(trace, Check::CopyLanes, 0, 0, CopyPartition::Groups, nonzero());
+        let lanes = lanes_traced(groups, trace);
+        let lanes = copy_partition(trace, Check::CopyLanes, 0, 0, CopyPartition::Groups, lanes);
         whole?;
         lanes?;
     } else {
         whole?;
-        nonzero()?;
+        lanes_traced(groups, trace)?;
     }
     let l = [local[0].max(1), local[1].max(1), local[2].max(1)];
     // The system SGPRs follow the user data, one per enabled axis (RDNA2 ISA 3.12.2); VGPR0 to 2 hold the thread ids of the first
@@ -1611,7 +1633,10 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
             let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
             let span = sp.iv(a, trace);
             copy_decision(trace, Check::CopyStoreSpan, index as u64, 0, "store_address_span", span)?;
-            let address = affine::<WHAT_IF>(&env.low, a).filter(|&(_, constant)| constant >= 0).ok_or(why::STORE_LAYOUT);
+            let address = match trace.native_evaluation(COPY_AFFINE_STORE, "affine store address") {
+                Some(mut evaluation) => affine_store_with::<WHAT_IF, _>(&env.low, a, &mut evaluation),
+                None => affine_store_with::<WHAT_IF, _>(&env.low, a, &mut Evaluation::off()),
+            };
             let (terms, konst) = copy_decision(trace, Check::CopyStoreAffine, index as u64, 0, "store_address_affine", address)?;
             Ok(Shaped { base: konst as u64, terms, addr: a, req: s.req, data: s.data.clone() })
         };
@@ -1626,13 +1651,16 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
     }
     // The layout: the steps of the leaves that count more than one value form a dense mixed-radix address, the smallest step first.
     let first = trace.copy_capture(Check::CopyStoreNonempty, 0, 0, shaped.first().ok_or(why::STORE_LAYOUT))?;
-    let agreement = if shaped.iter().any(|s| s.terms != first.terms) { Err(why::STORES_DIFFER) } else { Ok(()) };
+    let agreement = shaped.iter().try_for_each(|s| store_agree_traced(&s.terms, &first.terms, trace));
     copy_partition(trace, Check::CopyStoreAgree, 0, 0, CopyPartition::Agreement(shaped.len() > 1), agreement)?;
     let mut digits: Vec<Digit> = Vec::new();
     for leaf in 0..6usize {
         if ext[leaf] > 1 {
             let c = first.terms[leaf];
-            let aligned = store_coefficient(c).then_some(()).ok_or(why::STORE_LAYOUT);
+            let aligned = match trace.native_evaluation(COPY_COEFFICIENT, "affine lane coefficient") {
+                Some(mut evaluation) => store_coefficient_with(c, &mut evaluation),
+                None => store_coefficient(c),
+            }.then_some(()).ok_or(why::STORE_LAYOUT);
             copy_decision(trace, Check::CopyStoreCoeff, leaf as u64, 0, "store_dword_coefficient", aligned)?;
             digits.push(Digit { leaf: leaf as u8, coeff: c as u64, extent: ext[leaf] });
         }
@@ -1650,9 +1678,9 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
     };
     let mut step = elem;
     for d in &digits {
-        let dense = if d.coeff == step { Ok(()) } else { Err(why::STORE_LAYOUT) };
+        let dense = store_dense_step_traced(d.coeff, step, trace);
         copy_partition(trace, Check::CopyStoreStep, u64::from(d.leaf), 0, CopyPartition::Coefficient(step), dense)?;
-        let next = step.checked_mul(d.extent).ok_or(why::WRAP);
+        let next = store_next_step_traced(step, d.extent, trace);
         step = copy_partition(trace, Check::CopyStoreStep, u64::from(d.leaf), 1, CopyPartition::StepExtent(step), next)?;
     }
     // The dwords of one element are tiled exactly by the stores' dwords.
@@ -1671,7 +1699,10 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
             } else {
                 owner.get_mut((pos / 4) as usize)
             };
-            let vacant = slot.filter(|slot| pos % 4 == 0 && slot.is_none()).ok_or(why::STORES_GAP);
+            let vacant = match trace.native_evaluation(COPY_TILE_VACANCY, "store dword tile vacancy") {
+                Some(mut evaluation) => tile_vacancy_with(slot, pos, &mut evaluation),
+                None => tile_vacancy_with(slot, pos, &mut Evaluation::off()),
+            };
             *copy_partition(trace, Check::CopyStoreTile, (si as u64) << 32 | k as u64, 0,
                 CopyPartition::Tile(slots), vacant)? = Some((si, k));
         }
@@ -1685,7 +1716,7 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
     // The rank of a lane in that layout: an expression equal to it (a guard, a buffer index) is the lane's place.
     let rank_terms: Vec<i128> = (0..6).map(|k| digits.iter().find(|d| d.leaf as usize == k).map_or(0, |d| i128::from(d.coeff / elem))).collect();
     // An expression is the lane's rank when it is that linear form and its 32-bit operations cannot wrap.
-    let is_rank = |nodes: &[Fnd], id: u32, trace: &mut Trace<'_, WHAT_IF>| {
+    let is_rank = |nodes: &[Fnd], id: u32, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>| {
         // A leaf that counts one value (a launch of one group, say) is 0 whatever its step: only the leaves that count more matter.
         // A refused interval leaves no safe affine arithmetic for the replay
         // visitor. Keep the native order for the strict copy proof.
@@ -1717,13 +1748,14 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
         copy_decision(trace, Check::CopyGuardRank, index, 0, "guard_uses_store_lane_rank", rank)?;
         let bound = env.uni(bound, trace);
         let bound = trace.copy_capture(Check::CopyGuardBound, index, 0, bound)?;
-        let bound = trace.copy_capture(Check::CopyGuardBoundEnd, index, 0, bound.checked_add(u64::from(inclusive)).ok_or(why::WRAP))?;
+        let end = guard_bound_end_traced(bound, inclusive, trace);
+        let bound = trace.copy_capture(Check::CopyGuardBoundEnd, index, 0, end)?;
         elements = elements.min(bound);
     }
     for (index, s) in shaped.iter().enumerate() {
         let index = index as u64;
         if let Req::Buf { vs, dwords, typed, inner, idx, .. } = s.req {
-            let descriptor = env.user_v::<WHAT_IF>(vs);
+            let descriptor = env.user_v(vs, COPY_STORE_DESCRIPTOR, trace);
             if WHAT_IF && matches!(descriptor, Err(why::USER_ABSENT)) {
                 env.observe_missing_store_extent(vs, s.base, typed, dwords, index, trace);
             }
@@ -1734,11 +1766,14 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
             // its offset in the record fits the stride.
             let (_, konst) = (0, s.base);
             let reach = konst.saturating_sub(v.base);
-            let base = if konst >= v.base { Ok(()) } else { Err(why::STORE_RANGE) };
+            let base = store_descriptor_base_traced(v.base, konst, trace);
             copy_decision(trace, Check::CopyStoreBase, index, 0, "store_at_or_above_base", base)?;
             let ext_bytes = v.extent();
             let last_dw = 4 * u64::from(dwords);
-            let starts_in_extent = first_store_in_extent(reach, last_dw, ext_bytes);
+            let starts_in_extent = match trace.native_evaluation(COPY_FIRST_STORE, "first descriptor store") {
+                Some(mut evaluation) => first_store_in_extent_with(reach, last_dw, ext_bytes, &mut evaluation),
+                None => first_store_in_extent(reach, last_dw, ext_bytes),
+            };
             if WHAT_IF {
                 trace.copy_predicate(Check::CopyStoreExtent, index, 0,
                     Outcome::Selector { taken: starts_in_extent, route: "first_store_in_descriptor" }, None);
@@ -1759,7 +1794,7 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
                 let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
                 let span = sp.iv(inner, trace);
                 let (_, hi) = copy_decision(trace, Check::CopyStoreStride, index, 1, "store_record_offset_span", span)?;
-                let inside = if hi + u128::from(last_dw) <= u128::from(v.stride) { Ok(()) } else { Err(why::STORE_RANGE) };
+                let inside = store_record_end_traced(hi, last_dw, v.stride, trace);
                 copy_decision(trace, Check::CopyStoreStride, index, 2, "store_fits_record_stride", inside)?;
             } else if WHAT_IF {
                 trace.copy_predicate(Check::CopyStoreStride, index, 0,
@@ -1767,7 +1802,7 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
             }
         }
     }
-    let populated = if elements == 0 { Err(why::EMPTY) } else { Ok(()) };
+    let populated = elements_traced(elements, trace);
     copy_partition(trace, Check::CopyElements, 0, 0, CopyPartition::Elements, populated)?;
     let len = if WHAT_IF {
         elements.checked_mul(elem).ok_or("copy_observation_budget")?
@@ -1778,7 +1813,7 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
         return Err("copy_observation_budget");
     }
     let dst = GuestRange { base: dmin, len };
-    let within_budget = if dst.len > FORWARD_BYTES_MAX { Err(why::TOO_LARGE) } else { Ok(()) };
+    let within_budget = limit_traced(dst.len, trace);
     copy_partition(trace, Check::CopyLimit, 0, 0, CopyPartition::Limit, within_budget)?;
     // The lanes that run, as clips on every expression equal to the rank.
     let mut clips: Vec<(u32, u128)> = Vec::new();
@@ -1812,16 +1847,23 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
         match shape.reqs[r as usize] {
             Req::None => {}
             Req::SBuf { vs, off, dwords } => {
-                let v = trace.copy_capture(Check::CopySourceDesc, index, 0, env.user_v::<WHAT_IF>(vs))?;
-                let addressing = if !v.add_tid && v.raw[1] >> 30 == 0 { Ok(()) } else { Err(why::ADDRESSING) };
+                let result = env.user_v(vs, COPY_SOURCE_DESCRIPTOR, trace);
+                let v = trace.copy_capture(Check::CopySourceDesc, index, 0, result)?;
+                let addressing = buffer_flags_with(&v, false, dwords, Check::CopySourceDescFlags, index, trace);
                 trace.copy_capture(Check::CopySourceDescFlags, index, 0, addressing)?;
-                let bytes = trace.copy_capture(Check::CopySourceBufferSize, index, 0, v.isa_bytes().ok_or(why::CONSTANT_BUFFER))?;
-                let inside = if u64::from(off) + 4 * u64::from(dwords) <= bytes { Ok(()) } else { Err(why::CONSTANT_BUFFER) };
+                let bytes = match trace.native_evaluation(COPY_SOURCE_SCALAR_SIZE, "source scalar V# bound") {
+                    Some(mut evaluation) => source_scalar_size_with(&v, &mut evaluation),
+                    None => source_scalar_size_with(&v, &mut Evaluation::off()),
+                };
+                let bytes = trace.copy_capture(Check::CopySourceBufferSize, index, 0, bytes)?;
+                let inside = source_scalar_extent_traced(off, dwords, bytes, trace);
                 trace.copy_capture(Check::CopySourceExtent, index, 0, inside)?;
             }
             Req::Buf { vs, off, inner, dwords, idx, typed } => {
-                let v = trace.copy_capture(Check::CopySourceDesc, index, 0, env.user_v::<WHAT_IF>(vs))?;
-                trace.copy_capture(Check::CopySourceDescFlags, index, 0, buffer_flags(&v, typed, dwords))?;
+                let result = env.user_v(vs, COPY_SOURCE_DESCRIPTOR, trace);
+                let v = trace.copy_capture(Check::CopySourceDesc, index, 0, result)?;
+                let flags = buffer_flags_with(&v, typed, dwords, Check::CopySourceDescFlags, index, trace);
+                trace.copy_capture(Check::CopySourceDescFlags, index, 0, flags)?;
                 let off = env.lower(off, trace);
                 let off = trace.copy_capture(Check::CopySourceBufferOffset, index, 0, off)?;
                 let inner = env.lower(inner, trace);
@@ -1833,10 +1875,10 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
                 let (_, inner_hi) = trace.copy_capture(Check::CopySourceBufferOffset, index, 3, span)?;
                 // A read in range returns the memory's words, anything else returns zero (RDNA2 ISA 8.1.5, Table 35): every lane's
                 // access must end inside the descriptor, and inside its record when the range rule checks the offset against the stride.
-                let inside = if off_hi + 4 * u128::from(dwords) <= u128::from(v.extent()) { Ok(()) } else { Err(why::SOURCE_RANGE) };
+                let inside = source_vector_extent_traced(off_hi, dwords, v.extent(), trace);
                 trace.copy_capture(Check::CopySourceExtent, index, 1, inside)?;
                 if v.stride != 0 && (idx || v.oob_select == 0) {
-                    let inside = if inner_hi + 4 * u128::from(dwords) <= u128::from(v.stride) { Ok(()) } else { Err(why::SOURCE_RANGE) };
+                    let inside = source_record_end_traced(inner_hi, dwords, v.stride, trace);
                     trace.copy_capture(Check::CopySourceStride, index, 0, inside)?;
                 } else if WHAT_IF {
                     trace.copy_predicate(Check::CopySourceStride, index, 0,
@@ -1855,8 +1897,7 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
     }
     source_nonempty(lo, hi, trace)?;
     let src = GuestRange { base: lo, len: hi - lo };
-    let disjoint = dst.base >= src.base + src.len || src.base >= dst.base + dst.len;
-    let overlap = if disjoint { Ok(()) } else { Err(why::OVERLAP) };
+    let overlap = overlap_traced(dst, src, trace);
     copy_partition(trace, Check::CopyOverlap, 0, 0, CopyPartition::Overlap, overlap)?;
     let _ = shaped.iter().map(|s| s.addr).count();
     Ok(Copied { dst, src, elem, digits, words, nodes: env.low })
@@ -1866,8 +1907,8 @@ fn dispatch_copy_inputs<const WHAT_IF: bool>(
 // predicate's input. The partition is conditioned on reaching the predicate;
 // it does not claim any otherwise unproved launch or address is legal.
 #[inline(always)]
-fn copy_partition<const WHAT_IF: bool, T>(
-    trace: &mut Trace<'_, WHAT_IF>, rule: Check, index: u64, part: u8, partition: CopyPartition,
+fn copy_partition<const WHAT_IF: bool, const COPY_SEAL: bool, T>(
+    trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>, rule: Check, index: u64, part: u8, partition: CopyPartition,
     result: Result<T, &'static str>,
 ) -> Result<T, &'static str> {
     if WHAT_IF {
@@ -1883,8 +1924,8 @@ fn copy_partition<const WHAT_IF: bool, T>(
 /// Rule and part identify the predicate even when replay qualifies its
 /// verdict as assumed or tainted. The selector names the actual decision.
 #[inline(always)]
-fn copy_decision<const WHAT_IF: bool, T>(
-    trace: &mut Trace<'_, WHAT_IF>, rule: Check, index: u64, part: u8, route: &'static str,
+fn copy_decision<const WHAT_IF: bool, const COPY_SEAL: bool, T>(
+    trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>, rule: Check, index: u64, part: u8, route: &'static str,
     result: Result<T, &'static str>,
 ) -> Result<T, &'static str> {
     if WHAT_IF {
@@ -1897,48 +1938,964 @@ fn copy_decision<const WHAT_IF: bool, T>(
     result
 }
 
+use rdna::seal::{Evaluation, EvaluationPolicy, RowKey};
+
+const fn copy_site(owner: &'static str, check: &'static str, prerequisite: &'static str) -> RowKey<'static> {
+    RowKey { family: "wifcomp", owner, check, part: "0", prerequisite }
+}
+
+const COPY_INTERVAL_BOUND: RowKey<'static> = copy_site(
+    "copyproof.rs::Spans::iv", "dispatch.proof.copy.interval.wrap", "lowered address has a representable child interval",
+);
+
+#[inline(always)]
+fn interval_bound_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(range: (u128, u128), limit: u128, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(u128, u128), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_INTERVAL_BOUND, "interval_bound") {
+        return interval_bound_with(range, limit, &mut evaluation);
+    }
+    interval_bound_with(range, limit, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn interval_bound_with<P: EvaluationPolicy>(range: (u128, u128), limit: u128, evaluation: &mut Evaluation<'_, P>) -> Result<(u128, u128), &'static str> {
+    let result = decide_interval_bound(range, limit, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.interval_bound.use", result)
+}
+
+#[inline(always)]
+fn decide_interval_bound<P: EvaluationPolicy>(range: (u128, u128), limit: u128, evaluation: &mut Evaluation<'_, P>) -> Result<(u128, u128), &'static str> {
+    if let Some(value) = (range.1 <= limit).then_some(range) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.interval_bound.pass", Ok(value));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.interval_bound.fail", Err(why::WRAP))
+}
+
+const COPY_INTERVAL_SUBTRACT: RowKey<'static> = copy_site(
+    "copyproof.rs::Spans::iv", "dispatch.proof.copy.interval.wrap", "lowered address has a representable child interval",
+);
+
+#[inline(always)]
+fn interval_subtract_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(lhs: (u128, u128), rhs: (u128, u128), trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(u128, u128), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_INTERVAL_SUBTRACT, "interval_subtract") {
+        return interval_subtract_with(lhs, rhs, &mut evaluation);
+    }
+    interval_subtract_with(lhs, rhs, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn interval_subtract_with<P: EvaluationPolicy>(lhs: (u128, u128), rhs: (u128, u128), evaluation: &mut Evaluation<'_, P>) -> Result<(u128, u128), &'static str> {
+    let result = decide_interval_subtract(lhs, rhs, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.interval_subtract.use", result)
+}
+
+#[inline(always)]
+fn decide_interval_subtract<P: EvaluationPolicy>(lhs: (u128, u128), rhs: (u128, u128), evaluation: &mut Evaluation<'_, P>) -> Result<(u128, u128), &'static str> {
+    if let Some(value) = (lhs.0 >= rhs.1).then(|| (lhs.0 - rhs.1, lhs.1 - rhs.0)) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.interval_subtract.pass", Ok(value));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.interval_subtract.fail", Err(why::WRAP))
+}
+
+const COPY_INTERVAL_SHIFT_COUNT: RowKey<'static> = copy_site(
+    "copyproof.rs::Spans::iv", "dispatch.proof.copy.interval.shift", "lowered shift has a representable count interval",
+);
+
+#[inline(always)]
+fn interval_shift_count_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(lo: u128, hi: u128, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(u128, u128), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_INTERVAL_SHIFT_COUNT, "interval_shift_count") {
+        return interval_shift_count_with(lo, hi, &mut evaluation);
+    }
+    interval_shift_count_with(lo, hi, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn interval_shift_count_with<P: EvaluationPolicy>(lo: u128, hi: u128, evaluation: &mut Evaluation<'_, P>) -> Result<(u128, u128), &'static str> {
+    let result = decide_interval_shift_count(lo, hi, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.interval_shift_count.use", result)
+}
+
+#[inline(always)]
+fn decide_interval_shift_count<P: EvaluationPolicy>(lo: u128, hi: u128, evaluation: &mut Evaluation<'_, P>) -> Result<(u128, u128), &'static str> {
+    if let Some(value) = (lo == hi).then_some((lo, hi)) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.interval_shift_count.pass", Ok(value));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.interval_shift_count.fail", Err(why::SHIFT))
+}
+
+const COPY_UNIFORM_ADD: RowKey<'static> = copy_site(
+    "copyproof.rs::Env::lower/uni", "dispatch.proof.copy.address.arithmetic", "lane-uniform address uses 64-bit addition or multiplication",
+);
+
+#[inline(always)]
+fn uniform_add_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(a: u64, c: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<u64, &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_UNIFORM_ADD, "uniform_add") {
+        return uniform_add_with(a, c, &mut evaluation);
+    }
+    uniform_add_with(a, c, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn uniform_add_with<P: EvaluationPolicy>(a: u64, c: u64, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    let result = decide_uniform_add(a, c, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.uniform_add.use", result)
+}
+
+#[inline(always)]
+fn decide_uniform_add<P: EvaluationPolicy>(a: u64, c: u64, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    if let Some(value) = a.checked_add(c) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.uniform_add.pass", Ok(value));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.uniform_add.fail", Err(why::WRAP))
+}
+
+const COPY_UNIFORM_MUL: RowKey<'static> = copy_site(
+    "copyproof.rs::Env::lower/uni", "dispatch.proof.copy.address.arithmetic", "lane-uniform address uses 64-bit addition or multiplication",
+);
+
+#[inline(always)]
+fn uniform_mul_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(a: u64, c: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<u64, &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_UNIFORM_MUL, "uniform_mul") {
+        return uniform_mul_with(a, c, &mut evaluation);
+    }
+    uniform_mul_with(a, c, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn uniform_mul_with<P: EvaluationPolicy>(a: u64, c: u64, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    let result = decide_uniform_mul(a, c, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.uniform_mul.use", result)
+}
+
+#[inline(always)]
+fn decide_uniform_mul<P: EvaluationPolicy>(a: u64, c: u64, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    if let Some(value) = a.checked_mul(c) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.uniform_mul.pass", Ok(value));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.uniform_mul.fail", Err(why::WRAP))
+}
+
+const COPY_UNIFORM_NONZERO_DIVISOR: RowKey<'static> = copy_site(
+    "copyproof.rs::Env::lower/uni", "dispatch.proof.copy.address.divisor", "address node uses the proved quotient or remainder",
+);
+
+#[inline(always)]
+fn uniform_nonzero_divisor_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(d: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<u64, &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_UNIFORM_NONZERO_DIVISOR, "uniform_nonzero_divisor") {
+        return uniform_nonzero_divisor_with(d, &mut evaluation);
+    }
+    uniform_nonzero_divisor_with(d, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn uniform_nonzero_divisor_with<P: EvaluationPolicy>(d: u64, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    let result = decide_uniform_nonzero_divisor(d, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.uniform_nonzero_divisor.use", result)
+}
+
+#[inline(always)]
+fn decide_uniform_nonzero_divisor<P: EvaluationPolicy>(d: u64, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    if let Some(value) = (d != 0).then_some(d) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.uniform_nonzero_divisor.pass", Ok(value));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.uniform_nonzero_divisor.fail", Err(why::MODULUS_ZERO))
+}
+
+const COPY_UNIFORM_READ_STRIDE: RowKey<'static> = copy_site(
+    "copyproof.rs::Env::lower/uni", "dispatch.proof.copy.address.read_stride", "lane-uniform strided access with record-offset check",
+);
+
+#[inline(always)]
+fn uniform_read_stride_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(inner: u64, size: u128, stride: u32, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_UNIFORM_READ_STRIDE, "uniform_read_stride") {
+        return uniform_read_stride_with(inner, size, stride, &mut evaluation);
+    }
+    uniform_read_stride_with(inner, size, stride, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn uniform_read_stride_with<P: EvaluationPolicy>(inner: u64, size: u128, stride: u32, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_uniform_read_stride(inner, size, stride, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.uniform_read_stride.use", result)
+}
+
+#[inline(always)]
+fn decide_uniform_read_stride<P: EvaluationPolicy>(inner: u64, size: u128, stride: u32, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if let Some(value) = (u128::from(inner) + size <= u128::from(stride)).then_some(()) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.uniform_read_stride.pass", Ok(value));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.uniform_read_stride.fail", Err(why::SOURCE_RANGE))
+}
+
+const COPY_UNIFORM_SCALAR_EXTENT: RowKey<'static> = copy_site(
+    "copyproof.rs::Env::lower/uni", "dispatch.proof.copy.address.read_extent", "lane-uniform descriptor or offset available",
+);
+
+#[inline(always)]
+fn uniform_scalar_extent_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(off: u32, dwords: u8, bytes: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_UNIFORM_SCALAR_EXTENT, "uniform_scalar_extent") {
+        return uniform_scalar_extent_with(off, dwords, bytes, &mut evaluation);
+    }
+    uniform_scalar_extent_with(off, dwords, bytes, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn uniform_scalar_extent_with<P: EvaluationPolicy>(off: u32, dwords: u8, bytes: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_uniform_scalar_extent(off, dwords, bytes, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.uniform_scalar_extent.use", result)
+}
+
+#[inline(always)]
+fn decide_uniform_scalar_extent<P: EvaluationPolicy>(off: u32, dwords: u8, bytes: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if let Some(value) = (u64::from(off) + 4 * u64::from(dwords) <= bytes).then_some(()) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.uniform_scalar_extent.pass", Ok(value));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.uniform_scalar_extent.fail", Err(why::CONSTANT_BUFFER))
+}
+
+const COPY_UNIFORM_VECTOR_EXTENT: RowKey<'static> = copy_site(
+    "copyproof.rs::Env::lower/uni", "dispatch.proof.copy.address.read_extent", "lane-uniform descriptor or offset available",
+);
+
+#[inline(always)]
+fn uniform_vector_extent_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(off: u64, size: u128, bytes: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_UNIFORM_VECTOR_EXTENT, "uniform_vector_extent") {
+        return uniform_vector_extent_with(off, size, bytes, &mut evaluation);
+    }
+    uniform_vector_extent_with(off, size, bytes, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn uniform_vector_extent_with<P: EvaluationPolicy>(off: u64, size: u128, bytes: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_uniform_vector_extent(off, size, bytes, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.uniform_vector_extent.use", result)
+}
+
+#[inline(always)]
+fn decide_uniform_vector_extent<P: EvaluationPolicy>(off: u64, size: u128, bytes: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if let Some(value) = (u128::from(off) + size <= u128::from(bytes)).then_some(()) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.uniform_vector_extent.pass", Ok(value));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.uniform_vector_extent.fail", Err(why::SOURCE_RANGE))
+}
+
+const COPY_THREAD_AXIS: RowKey<'static> = copy_site(
+    "copyproof.rs::Env::lower/uni", "dispatch.proof.copy.address.lane", "address node reads a system SGPR or thread ID",
+);
+
+#[inline(always)]
+fn thread_axis_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(axis: u8, components: u8, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_THREAD_AXIS, "thread_axis") {
+        return thread_axis_with(axis, components, &mut evaluation);
+    }
+    thread_axis_with(axis, components, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn thread_axis_with<P: EvaluationPolicy>(axis: u8, components: u8, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_thread_axis(axis, components, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.thread_axis.use", result)
+}
+
+#[inline(always)]
+fn decide_thread_axis<P: EvaluationPolicy>(axis: u8, components: u8, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if let Some(value) = (axis < components).then_some(()) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.thread_axis.pass", Ok(value));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.thread_axis.fail", Err(why::THREAD_ID))
+}
+
+const COPY_SYSTEM_AXIS: RowKey<'static> = copy_site(
+    "copyproof.rs::Env::lower/uni", "dispatch.proof.copy.address.lane", "address node reads a system SGPR or thread ID",
+);
+
+#[inline(always)]
+fn system_axis_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(sys: [Option<u16>; 3], sgpr: u16, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<usize, &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_SYSTEM_AXIS, "system_axis") {
+        return system_axis_with(sys, sgpr, &mut evaluation);
+    }
+    system_axis_with(sys, sgpr, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn system_axis_with<P: EvaluationPolicy>(sys: [Option<u16>; 3], sgpr: u16, evaluation: &mut Evaluation<'_, P>) -> Result<usize, &'static str> {
+    let result = decide_system_axis(sys, sgpr, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.system_axis.use", result)
+}
+
+#[inline(always)]
+fn decide_system_axis<P: EvaluationPolicy>(sys: [Option<u16>; 3], sgpr: u16, evaluation: &mut Evaluation<'_, P>) -> Result<usize, &'static str> {
+    if let Some(value) = sys.iter().position(|&slot| slot == Some(sgpr)) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.system_axis.pass", Ok(value));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.system_axis.fail", Err(why::THREAD_ID))
+}
+
+const COPY_AFFINE_STORE: RowKey<'static> = copy_site("copyproof.rs::dispatch_copy", "dispatch.proof.copy.store_affine", "known operand of proved copy shape");
+
+#[inline(always)]
+fn affine_store_with<const WHAT_IF: bool, P: EvaluationPolicy>(nodes: &[Fnd], id: u32, evaluation: &mut Evaluation<'_, P>) -> Result<Linear, &'static str> {
+    let result = decide_affine_store::<WHAT_IF, P>(nodes, id, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.affine_store.use", result)
+}
+
+#[inline(always)]
+fn decide_affine_store<const WHAT_IF: bool, P: EvaluationPolicy>(nodes: &[Fnd], id: u32, evaluation: &mut Evaluation<'_, P>) -> Result<Linear, &'static str> {
+    match affine::<WHAT_IF>(nodes, id) {
+        Some((terms, constant)) if constant >= 0 =>
+            rdna::decide!(P, evaluation, "wifcomp.copy.affine_store.nonnegative", Ok((terms, constant))),
+        // With a proved unsigned span at the unshifted launch origin,
+        // the affine intercept is its value at that origin. Keep the
+        // original defensive rejection for direct callers.
+        Some(_) => Err(why::STORE_LAYOUT),
+        None => rdna::decide!(P, evaluation, "wifcomp.copy.affine_store.nonlinear", Err(why::STORE_LAYOUT)),
+    }
+}
+
+const COPY_TILE_VACANCY: RowKey<'static> = copy_site("copyproof.rs::dispatch_copy", "dispatch.proof.copy.store_tile", "known operand of proved copy shape");
+
+#[inline(always)]
+fn tile_vacancy_with<'s, P: EvaluationPolicy>(slot: Option<&'s mut Option<(usize, usize)>>, pos: u64, evaluation: &mut Evaluation<'_, P>) -> Result<&'s mut Option<(usize, usize)>, &'static str> {
+    let result = decide_tile_vacancy::<P>(slot, pos, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.tile_vacancy.use", result)
+}
+
+#[inline(always)]
+fn decide_tile_vacancy<'s, P: EvaluationPolicy>(slot: Option<&'s mut Option<(usize, usize)>>, pos: u64, evaluation: &mut Evaluation<'_, P>) -> Result<&'s mut Option<(usize, usize)>, &'static str> {
+    match slot {
+        Some(slot) if pos % 4 == 0 && slot.is_none() =>
+            rdna::decide!(P, evaluation, "wifcomp.copy.tile_vacancy.vacant", Ok(slot)),
+        Some(_) => rdna::decide!(P, evaluation, "wifcomp.copy.tile_vacancy.occupied_or_unaligned", Err(why::STORES_GAP)),
+        None => rdna::decide!(P, evaluation, "wifcomp.copy.tile_vacancy.outside", Err(why::STORES_GAP)),
+    }
+}
+
+const COPY_UNIFORM_WORD: RowKey<'static> = copy_site("copyproof.rs::Env::lower/uni", "dispatch.proof.copy.address.read_word", "address and lane-uniform access are proved");
+
+#[inline(always)]
+fn uniform_word_with<P: EvaluationPolicy>(word: &dyn Fn(u64) -> Result<u32, &'static str>, at: u64, evaluation: &mut Evaluation<'_, P>) -> Result<u32, &'static str> {
+    let result = decide_uniform_word(word, at, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.uniform_word.use", result)
+}
+
+#[inline(always)]
+fn decide_uniform_word<P: EvaluationPolicy>(word: &dyn Fn(u64) -> Result<u32, &'static str>, at: u64, evaluation: &mut Evaluation<'_, P>) -> Result<u32, &'static str> {
+    match word(at) {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.uniform_word.supply", Ok(value)),
+        Err(_) => rdna::decide!(P, evaluation, "wifcomp.copy.uniform_word.unread", Err(why::CONSTANT_UNREAD)),
+    }
+}
+
+const COPY_LOWERED_DIVISOR: RowKey<'static> = copy_site("copyproof.rs::Env::lower/uni", "dispatch.proof.copy.address.divisor", "address node uses the proved quotient or remainder");
+
+#[inline(always)]
+fn lowered_divisor_with<P: EvaluationPolicy>(node: Fnd, id: u32, evaluation: &mut Evaluation<'_, P>) -> Result<u32, &'static str> {
+    let result = decide_lowered_divisor(node, id, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.lowered_divisor.use", result)
+}
+
+#[inline(always)]
+fn decide_lowered_divisor<P: EvaluationPolicy>(node: Fnd, id: u32, evaluation: &mut Evaluation<'_, P>) -> Result<u32, &'static str> {
+    match node {
+        Fnd::Const(0) => rdna::decide!(P, evaluation, "wifcomp.copy.lowered_divisor.zero", Err(why::MODULUS_ZERO)),
+        Fnd::Const(_) => rdna::decide!(P, evaluation, "wifcomp.copy.lowered_divisor.fixed", Ok(id)),
+        _ => rdna::decide!(P, evaluation, "wifcomp.copy.lowered_divisor.varying", Err(why::NOT_UNIFORM)),
+    }
+}
+
+const COPY_SOURCE_SCALAR_SIZE: RowKey<'static> = copy_site("copyproof.rs::dispatch_copy", "dispatch.proof.copy.source_buffer_size", "plain scalar buffer descriptor");
+
+#[inline(always)]
+fn source_scalar_size_with<P: EvaluationPolicy>(v: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    let result = decide_source_scalar_size(v, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.source_scalar_size.use", result)
+}
+
+#[inline(always)]
+fn decide_source_scalar_size<P: EvaluationPolicy>(v: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    match v.isa_bytes() {
+        Some(bytes) => rdna::decide!(P, evaluation, "wifcomp.copy.source_scalar_size.known", Ok(bytes)),
+        None => rdna::decide!(P, evaluation, "wifcomp.copy.source_scalar_size.unproved", Err(why::CONSTANT_BUFFER)),
+    }
+}
+
+const COPY_UNIFORM_SCALAR_SIZE: RowKey<'static> = copy_site("copyproof.rs::Env::lower/uni", "dispatch.proof.copy.address.read_extent", "lane-uniform descriptor or offset available");
+
+#[inline(always)]
+fn uniform_scalar_size_with<P: EvaluationPolicy>(v: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    let result = decide_uniform_scalar_size(v, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.uniform_scalar_size.use", result)
+}
+
+#[inline(always)]
+fn decide_uniform_scalar_size<P: EvaluationPolicy>(v: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    match v.isa_bytes() {
+        Some(bytes) => rdna::decide!(P, evaluation, "wifcomp.copy.uniform_scalar_size.known", Ok(bytes)),
+        None => rdna::decide!(P, evaluation, "wifcomp.copy.uniform_scalar_size.unproved", Err(why::CONSTANT_BUFFER)),
+    }
+}
+
+const fn copy_row(check: &'static str, prerequisite: &'static str) -> RowKey<'static> {
+    RowKey { family: "wifcomp", owner: "copyproof.rs::dispatch_copy", check, part: "0", prerequisite }
+}
+
+const COPY_WHOLE_GROUPS: RowKey<'static> = copy_row("dispatch.proof.copy.whole_groups", "known operand of proved copy shape");
+
+#[inline(always)]
+fn whole_groups_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(whole_groups: bool, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_WHOLE_GROUPS, "whole_groups") {
+        return whole_groups_with(whole_groups, &mut evaluation);
+    }
+    whole_groups_with(whole_groups, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn whole_groups_with<P: EvaluationPolicy>(whole_groups: bool, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_whole_groups(whole_groups, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.whole_groups.use", result)
+}
+
+#[inline(always)]
+fn decide_whole_groups<P: EvaluationPolicy>(whole_groups: bool, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if whole_groups {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.whole_groups.pass", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.whole_groups.fail", Err(why::LAUNCH))
+}
+
+const COPY_LANES: RowKey<'static> = copy_row("dispatch.proof.copy.lanes", "known operand of proved copy shape");
+
+#[inline(always)]
+fn lanes_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(groups: [u32; 3], trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_LANES, "lanes") {
+        return lanes_with(groups, &mut evaluation);
+    }
+    lanes_with(groups, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn lanes_with<P: EvaluationPolicy>(groups: [u32; 3], evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_lanes(groups, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.lanes.use", result)
+}
+
+#[inline(always)]
+fn decide_lanes<P: EvaluationPolicy>(groups: [u32; 3], evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if !groups.contains(&0) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.lanes.pass", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.lanes.fail", Err(why::EMPTY))
+}
+
+const COPY_ELEMENTS: RowKey<'static> = copy_row("dispatch.proof.copy.elements", "known operand of proved copy shape");
+
+#[inline(always)]
+fn elements_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(elements: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_ELEMENTS, "elements") {
+        return elements_with(elements, &mut evaluation);
+    }
+    elements_with(elements, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn elements_with<P: EvaluationPolicy>(elements: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_elements(elements, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.elements.use", result)
+}
+
+#[inline(always)]
+fn decide_elements<P: EvaluationPolicy>(elements: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if elements != 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.elements.pass", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.elements.fail", Err(why::EMPTY))
+}
+
+const COPY_LIMIT: RowKey<'static> = copy_row("dispatch.proof.copy.limit", "known operand of proved copy shape");
+
+#[inline(always)]
+fn limit_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(bytes: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_LIMIT, "limit") {
+        return limit_with(bytes, &mut evaluation);
+    }
+    limit_with(bytes, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn limit_with<P: EvaluationPolicy>(bytes: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_limit(bytes, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.limit.use", result)
+}
+
+#[inline(always)]
+fn decide_limit<P: EvaluationPolicy>(bytes: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if bytes <= FORWARD_BYTES_MAX {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.limit.pass", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.limit.fail", Err(why::TOO_LARGE))
+}
+
+const COPY_OVERLAP: RowKey<'static> = copy_row("dispatch.proof.copy.overlap", "known operand of proved copy shape");
+
+#[inline(always)]
+fn overlap_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(dst: GuestRange, src: GuestRange, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_OVERLAP, "overlap") {
+        return overlap_with(dst, src, &mut evaluation);
+    }
+    overlap_with(dst, src, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn overlap_with<P: EvaluationPolicy>(dst: GuestRange, src: GuestRange, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_overlap(dst, src, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.overlap.use", result)
+}
+
+#[inline(always)]
+fn decide_overlap<P: EvaluationPolicy>(dst: GuestRange, src: GuestRange, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if dst.base >= src.base + src.len || src.base >= dst.base + dst.len {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.overlap.pass", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.overlap.fail", Err(why::OVERLAP))
+}
+
+const COPY_STORE_DESCRIPTOR_BASE: RowKey<'static> = copy_row("dispatch.proof.copy.store_descriptor_base", "store descriptor accepted");
+
+#[inline(always)]
+fn store_descriptor_base_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(base: u64, address: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_STORE_DESCRIPTOR_BASE, "store_descriptor_base") {
+        return store_descriptor_base_with(base, address, &mut evaluation);
+    }
+    store_descriptor_base_with(base, address, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn store_descriptor_base_with<P: EvaluationPolicy>(base: u64, address: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_store_descriptor_base(base, address, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.store_descriptor_base.use", result)
+}
+
+#[inline(always)]
+fn decide_store_descriptor_base<P: EvaluationPolicy>(base: u64, address: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if address >= base {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.store_descriptor_base.pass", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.store_descriptor_base.fail", Err(why::STORE_RANGE))
+}
+
+const COPY_GUARD_BOUND_END: RowKey<'static> = copy_row("dispatch.proof.copy.guard_bound_end", "uniform comparison bound known");
+
+#[inline(always)]
+fn guard_bound_end_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(bound: u64, inclusive: bool, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<u64, &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_GUARD_BOUND_END, "guard_bound_end") {
+        return guard_bound_end_with(bound, inclusive, &mut evaluation);
+    }
+    guard_bound_end_with(bound, inclusive, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn guard_bound_end_with<P: EvaluationPolicy>(bound: u64, inclusive: bool, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    let result = decide_guard_bound_end(bound, inclusive, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.guard_bound_end.use", result)
+}
+
+#[inline(always)]
+fn decide_guard_bound_end<P: EvaluationPolicy>(bound: u64, inclusive: bool, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    if let Some(end) = bound.checked_add(u64::from(inclusive)) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.guard_bound_end.pass", Ok(end));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.guard_bound_end.fail", Err(why::WRAP))
+}
+
+const COPY_STORE_AGREE: RowKey<'static> = copy_row("dispatch.proof.copy.store_agree", "known operand of proved copy shape");
+
+#[inline(always)]
+fn store_agree_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(terms: &[i128; 6], first: &[i128; 6], trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_STORE_AGREE, "store_agree") {
+        return store_agree_with(terms, first, &mut evaluation);
+    }
+    store_agree_with(terms, first, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn store_agree_with<P: EvaluationPolicy>(terms: &[i128; 6], first: &[i128; 6], evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_store_agree(terms, first, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.store_agree.use", result)
+}
+
+#[inline(always)]
+fn decide_store_agree<P: EvaluationPolicy>(terms: &[i128; 6], first: &[i128; 6], evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if let Some(_) = (terms == first).then_some(()) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.store_agree.pass", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.store_agree.fail", Err(why::STORES_DIFFER))
+}
+
+const COPY_STORE_DENSE_STEP: RowKey<'static> = copy_row("dispatch.proof.copy.store_step", "known operand of proved copy shape");
+
+#[inline(always)]
+fn store_dense_step_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(coefficient: u64, step: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_STORE_DENSE_STEP, "store_dense_step") {
+        return store_dense_step_with(coefficient, step, &mut evaluation);
+    }
+    store_dense_step_with(coefficient, step, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn store_dense_step_with<P: EvaluationPolicy>(coefficient: u64, step: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_store_dense_step(coefficient, step, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.store_dense_step.use", result)
+}
+
+#[inline(always)]
+fn decide_store_dense_step<P: EvaluationPolicy>(coefficient: u64, step: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if let Some(_) = (coefficient == step).then_some(()) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.store_dense_step.pass", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.store_dense_step.fail", Err(why::STORE_LAYOUT))
+}
+
+const COPY_STORE_NEXT_STEP: RowKey<'static> = copy_row("dispatch.proof.copy.store_step", "known operand of proved copy shape");
+
+#[inline(always)]
+fn store_next_step_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(step: u64, extent: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<u64, &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_STORE_NEXT_STEP, "store_next_step") {
+        return store_next_step_with(step, extent, &mut evaluation);
+    }
+    store_next_step_with(step, extent, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn store_next_step_with<P: EvaluationPolicy>(step: u64, extent: u64, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    let result = decide_store_next_step(step, extent, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.store_next_step.use", result)
+}
+
+#[inline(always)]
+fn decide_store_next_step<P: EvaluationPolicy>(step: u64, extent: u64, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    if let Some(next) = step.checked_mul(extent) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.store_next_step.pass", Ok(next));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.store_next_step.fail", Err(why::WRAP))
+}
+
+const COPY_STORE_RECORD_END: RowKey<'static> = copy_row("dispatch.proof.copy.store_record_stride", "strided store with record-offset check");
+
+#[inline(always)]
+fn store_record_end_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(highest: u128, bytes: u64, stride: u32, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_STORE_RECORD_END, "store_record_end") {
+        return store_record_end_with(highest, bytes, stride, &mut evaluation);
+    }
+    store_record_end_with(highest, bytes, stride, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn store_record_end_with<P: EvaluationPolicy>(highest: u128, bytes: u64, stride: u32, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_store_record_end(highest, bytes, stride, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.store_record_end.use", result)
+}
+
+#[inline(always)]
+fn decide_store_record_end<P: EvaluationPolicy>(highest: u128, bytes: u64, stride: u32, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if let Some(_) = (highest + u128::from(bytes) <= u128::from(stride)).then_some(()) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.store_record_end.pass", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.store_record_end.fail", Err(why::STORE_RANGE))
+}
+
+const COPY_SOURCE_RECORD_END: RowKey<'static> = copy_row("dispatch.proof.copy.source_record_stride", "strided load with record-offset check");
+
+#[inline(always)]
+fn source_record_end_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(highest: u128, dwords: u8, stride: u32, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_SOURCE_RECORD_END, "source_record_end") {
+        return source_record_end_with(highest, dwords, stride, &mut evaluation);
+    }
+    source_record_end_with(highest, dwords, stride, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn source_record_end_with<P: EvaluationPolicy>(highest: u128, dwords: u8, stride: u32, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_source_record_end(highest, dwords, stride, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.source_record_end.use", result)
+}
+
+#[inline(always)]
+fn decide_source_record_end<P: EvaluationPolicy>(highest: u128, dwords: u8, stride: u32, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if let Some(_) = (highest + 4 * u128::from(dwords) <= u128::from(stride)).then_some(()) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.source_record_end.pass", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.source_record_end.fail", Err(why::SOURCE_RANGE))
+}
+
+const COPY_SOURCE_SCALAR_EXTENT: RowKey<'static> = copy_row("dispatch.proof.copy.source_descriptor_extent", "buffer read extent known");
+
+#[inline(always)]
+fn source_scalar_extent_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(off: u32, dwords: u8, bytes: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_SOURCE_SCALAR_EXTENT, "source_scalar_extent") {
+        return source_scalar_extent_with(off, dwords, bytes, &mut evaluation);
+    }
+    source_scalar_extent_with(off, dwords, bytes, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn source_scalar_extent_with<P: EvaluationPolicy>(off: u32, dwords: u8, bytes: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_source_scalar_extent(off, dwords, bytes, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.source_scalar_extent.use", result)
+}
+
+#[inline(always)]
+fn decide_source_scalar_extent<P: EvaluationPolicy>(off: u32, dwords: u8, bytes: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if let Some(_) = (u64::from(off) + 4 * u64::from(dwords) <= bytes).then_some(()) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.source_scalar_extent.pass", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.source_scalar_extent.fail", Err(why::CONSTANT_BUFFER))
+}
+
+const COPY_SOURCE_VECTOR_EXTENT: RowKey<'static> = copy_row("dispatch.proof.copy.source_descriptor_extent", "buffer read extent known");
+
+#[inline(always)]
+fn source_vector_extent_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(highest: u128, dwords: u8, bytes: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_SOURCE_VECTOR_EXTENT, "source_vector_extent") {
+        return source_vector_extent_with(highest, dwords, bytes, &mut evaluation);
+    }
+    source_vector_extent_with(highest, dwords, bytes, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn source_vector_extent_with<P: EvaluationPolicy>(highest: u128, dwords: u8, bytes: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_source_vector_extent(highest, dwords, bytes, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.source_vector_extent.use", result)
+}
+
+#[inline(always)]
+fn decide_source_vector_extent<P: EvaluationPolicy>(highest: u128, dwords: u8, bytes: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if let Some(_) = (highest + 4 * u128::from(dwords) <= u128::from(bytes)).then_some(()) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.source_vector_extent.pass", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.source_vector_extent.fail", Err(why::SOURCE_RANGE))
+}
+
+const COPY_SOURCE_END_WORD: RowKey<'static> = copy_row("dispatch.proof.copy.source_endpoint", "source address span proved");
+
+#[inline(always)]
+fn source_end_word_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(endpoint: u128, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<u64, &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_SOURCE_END_WORD, "source_end_word") {
+        return source_end_word_with(endpoint, &mut evaluation);
+    }
+    source_end_word_with(endpoint, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn source_end_word_with<P: EvaluationPolicy>(endpoint: u128, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    let result = decide_source_end_word(endpoint, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.source_end_word.use", result)
+}
+
+#[inline(always)]
+fn decide_source_end_word<P: EvaluationPolicy>(endpoint: u128, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    if let Some(word) = u64::try_from(endpoint).ok() {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.source_end_word.pass", Ok(word));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.source_end_word.fail", Err(why::WRAP))
+}
+
+const COPY_NATIVE_SOURCE_NONEMPTY: RowKey<'static> = copy_row("dispatch.proof.copy.source_nonempty", "source spans collected");
+
+#[inline(always)]
+fn native_source_nonempty_traced<const WHAT_IF: bool, const COPY_SEAL: bool>(lo: u64, hi: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    if let Some(mut evaluation) = trace.native_evaluation(COPY_NATIVE_SOURCE_NONEMPTY, "native_source_nonempty") {
+        return native_source_nonempty_with(lo, hi, &mut evaluation);
+    }
+    native_source_nonempty_with(lo, hi, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn native_source_nonempty_with<P: EvaluationPolicy>(lo: u64, hi: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_native_source_nonempty(lo, hi, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.native_source_nonempty.use", result)
+}
+
+#[inline(always)]
+fn decide_native_source_nonempty<P: EvaluationPolicy>(lo: u64, hi: u64, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if let Some(_) = (lo < hi).then_some(()) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.native_source_nonempty.pass", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.native_source_nonempty.fail", Err(why::EMPTY))
+}
+
+
+
+const COPY_ADDRESS_INPUT: RowKey<'static> = copy_site(
+    "copyproof.rs::Env::lower/uni", "dispatch.proof.copy.address.input", "address node reads a user operand or descriptor",
+);
+const COPY_STORE_DESCRIPTOR: RowKey<'static> =
+    copy_row("dispatch.proof.copy.store_descriptor", "each MUBUF store");
+const COPY_SOURCE_DESCRIPTOR: RowKey<'static> =
+    copy_row("dispatch.proof.copy.source_descriptor", "scalar or vector buffer load");
+
+#[inline(always)]
+fn user_word_with<P: EvaluationPolicy>(
+    user: &[u32], known: Option<&[Option<u32>]>, slot: u16, evaluation: &mut Evaluation<'_, P>,
+) -> Result<u32, &'static str> {
+    let result = decide_user_word(user, known, slot, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.user_word.use", result)
+}
+
+#[inline(always)]
+fn decide_user_word<P: EvaluationPolicy>(
+    user: &[u32], known: Option<&[Option<u32>]>, slot: u16, evaluation: &mut Evaluation<'_, P>,
+) -> Result<u32, &'static str> {
+    let at = usize::from(slot);
+    let word = if let Some(known) = known {
+        let Some(word) = known.get(at) else {
+            return rdna::decide!(P, evaluation, "wifcomp.copy.user_word.short", Err(why::USER_SHORT));
+        };
+        let Some(word) = *word else {
+            return rdna::decide!(P, evaluation, "wifcomp.copy.user_word.unproved", Err(why::USER_ABSENT));
+        };
+        Some(word)
+    } else {
+        user.get(at).copied()
+    };
+    if let Some(word) = word {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.user_word.read", Ok(word));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.user_word.direct_short", Err(why::USER_SHORT))
+}
+
+#[inline(always)]
+fn user_descriptor_with<P: EvaluationPolicy>(
+    user: &[u32], known: Option<&[Option<u32>]>, vs: u16, evaluation: &mut Evaluation<'_, P>,
+) -> Result<Vsharp, &'static str> {
+    let result = decide_user_descriptor(user, known, vs, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.user_descriptor.use", result)
+}
+
+#[inline(always)]
+fn decide_user_descriptor<P: EvaluationPolicy>(
+    user: &[u32], known: Option<&[Option<u32>]>, vs: u16, evaluation: &mut Evaluation<'_, P>,
+) -> Result<Vsharp, &'static str> {
+    let at = usize::from(vs);
+    let words: [u32; 4];
+    let slice = if let Some(known) = known {
+        let mut read = [0; 4];
+        for (offset, value) in read.iter_mut().enumerate() {
+            let Some(word) = known.get(at + offset) else {
+                return rdna::decide!(P, evaluation, "wifcomp.copy.user_descriptor.short", Err(why::USER_SHORT));
+            };
+            let Some(word) = *word else {
+                return rdna::decide!(P, evaluation, "wifcomp.copy.user_descriptor.unproved", Err(why::USER_ABSENT));
+            };
+            *value = word;
+        }
+        words = read;
+        &words[..]
+    } else {
+        let Some(words) = user.get(at..at + 4) else {
+            return rdna::decide!(P, evaluation, "wifcomp.copy.user_descriptor.direct_short", Err(why::USER_SHORT));
+        };
+        words
+    };
+    rdna::decide!(P, evaluation, "wifcomp.copy.user_descriptor.read", Ok(Vsharp::decode(slice)))
+}
+
+const COPY_COEFFICIENT: RowKey<'static> =
+    copy_row("dispatch.proof.copy.store_coefficient", "each varying lane axis");
+const COPY_FIRST_STORE: RowKey<'static> =
+    copy_row("dispatch.proof.copy.store_descriptor_extent", "store starts within its address space");
+const COPY_TILE_COMPLETION: RowKey<'static> =
+    copy_row("dispatch.proof.copy.store_tile_complete", "each store dword assigned to a slot");
+
 #[inline(always)]
 fn store_coefficient(coefficient: i128) -> bool {
-    coefficient > 0 && coefficient % 4 == 0
+    store_coefficient_with(coefficient, &mut Evaluation::off())
+}
+
+#[inline(always)]
+fn store_coefficient_with<P: EvaluationPolicy>(coefficient: i128, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let aligned = decide_store_coefficient(coefficient, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.store_coefficient.use", aligned)
+}
+
+#[inline(always)]
+fn decide_store_coefficient<P: EvaluationPolicy>(coefficient: i128, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if coefficient <= 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.store_coefficient.nonpositive", false);
+    }
+    if coefficient % 4 != 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.store_coefficient.unaligned", false);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.store_coefficient.dword", true)
 }
 
 #[inline(always)]
 fn first_store_in_extent(offset: u64, bytes: u64, extent: u64) -> bool {
-    offset + bytes <= extent
+    first_store_in_extent_with(offset, bytes, extent, &mut Evaluation::off())
 }
 
 #[inline(always)]
-fn store_tiles_complete<const WHAT_IF: bool>(
-    owner: &[Option<(usize, usize)>], trace: &mut Trace<'_, WHAT_IF>,
+fn first_store_in_extent_with<P: EvaluationPolicy>(offset: u64, bytes: u64, extent: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let in_extent = decide_first_store_in_extent(offset, bytes, extent, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.first_store_extent.use", in_extent)
+}
+
+#[inline(always)]
+fn decide_first_store_in_extent<P: EvaluationPolicy>(offset: u64, bytes: u64, extent: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if offset + bytes <= extent {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.first_store_extent.fits", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.first_store_extent.outside", false)
+}
+
+#[inline(always)]
+fn store_tiles_complete<const WHAT_IF: bool, const COPY_SEAL: bool>(
+    owner: &[Option<(usize, usize)>], trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
 ) -> Result<(), &'static str> {
     store_tile_completion(owner.iter().all(Option::is_some), trace)
 }
 
 #[inline(always)]
-fn store_tile_completion<const WHAT_IF: bool>(complete: bool, trace: &mut Trace<'_, WHAT_IF>) -> Result<(), &'static str> {
-    let result = complete.then_some(()).ok_or(why::STORES_GAP);
+fn store_tile_completion<const WHAT_IF: bool, const COPY_SEAL: bool>(complete: bool, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(), &'static str> {
+    let result = match trace.native_evaluation(COPY_TILE_COMPLETION, "assigned tile dwords") {
+        Some(mut evaluation) => store_tile_completion_with(complete, &mut evaluation),
+        None => store_tile_completion_with(complete, &mut Evaluation::off()),
+    };
     copy_decision(trace, Check::CopyStoreHoles, 0, 0, "store_tile_complete", result)
 }
 
 #[inline(always)]
-fn source_slot<const WHAT_IF: bool>(
-    slot: Option<(usize, usize)>, index: u64, trace: &mut Trace<'_, WHAT_IF>,
+fn store_tile_completion_with<P: EvaluationPolicy>(complete: bool, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    let result = decide_store_tile_completion(complete, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.store_tile_completion.use", result)
+}
+
+#[inline(always)]
+fn decide_store_tile_completion<P: EvaluationPolicy>(complete: bool, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    if complete {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.store_tile_completion.full", Ok(()));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.store_tile_completion.hole", Err(why::STORES_GAP))
+}
+
+#[inline(always)]
+fn source_slot<const WHAT_IF: bool, const COPY_SEAL: bool>(
+    slot: Option<(usize, usize)>, index: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
 ) -> Result<(usize, usize), &'static str> {
     trace.copy_capture(Check::CopySourceSlot, index, 0, slot.ok_or(why::STORES_GAP))
 }
 
 #[inline(always)]
-fn source_endpoint<const WHAT_IF: bool>(
-    endpoint: u128, index: u64, part: u8, trace: &mut Trace<'_, WHAT_IF>,
+fn source_endpoint<const WHAT_IF: bool, const COPY_SEAL: bool>(
+    endpoint: u128, index: u64, part: u8, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
 ) -> Result<u64, &'static str> {
-    trace.copy_capture(Check::CopySourceEnd, index, part, u64::try_from(endpoint).map_err(|_| why::WRAP))
+    let result = source_end_word_traced(endpoint, trace);
+    trace.copy_capture(Check::CopySourceEnd, index, part, result)
 }
 
 #[inline(always)]
-fn source_nonempty<const WHAT_IF: bool>(
-    lo: u64, hi: u64, trace: &mut Trace<'_, WHAT_IF>,
+fn source_nonempty<const WHAT_IF: bool, const COPY_SEAL: bool>(
+    lo: u64, hi: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
 ) -> Result<(), &'static str> {
-    let nonempty = if lo < hi { Ok(()) } else { Err(why::EMPTY) };
+    let nonempty = native_source_nonempty_traced(lo, hi, trace);
     trace.copy_capture(Check::CopySourceNonempty, 0, 0, nonempty)
 }
 
@@ -1949,29 +2906,72 @@ fn buffer_flags(v: &Vsharp, typed: bool, dwords: u8) -> Result<(), &'static str>
 }
 
 #[inline(always)]
-fn buffer_flags_with<const WHAT_IF: bool>(
-    v: &Vsharp, typed: bool, dwords: u8, check: Check, index: u64, trace: &mut Trace<'_, WHAT_IF>,
+fn buffer_flags_with<const WHAT_IF: bool, const COPY_SEAL: bool>(
+    v: &Vsharp, typed: bool, dwords: u8, check: Check, index: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
+) -> Result<(), &'static str> {
+    let row = match check {
+        Check::CopyStoreDescFlags => COPY_STORE_FLAGS,
+        Check::CopySourceDescFlags => COPY_SOURCE_FLAGS,
+        _ => COPY_UNIFORM_FLAGS,
+    };
+    let result = match trace.native_evaluation(row, "copy V# use") {
+        Some(mut evaluation) => buffer_layout_with(v, typed, dwords, &mut evaluation),
+        None => buffer_layout_with(v, typed, dwords, &mut Evaluation::off()),
+    };
+    if WHAT_IF && check == Check::CopyStoreDescFlags {
+        // The older partition matrix still checks the intermediate fields.
+        // Its visits are shadows. Only the native layout result above seals.
+        let linear = if result == Err(why::ADDRESSING) { result } else { Ok(()) };
+        copy_decision(trace, check, index, 1, "plain_buffer_addressing", linear)?;
+        if typed && matches!(result, Ok(()) | Err(why::STRIDE)) {
+            copy_decision(trace, check, index, 2, "typed_buffer_fills_stride", result)?;
+        }
+    }
+    result
+}
+
+const COPY_STORE_FLAGS: RowKey<'static> =
+    copy_row("dispatch.proof.copy.store_descriptor_flags", "store descriptor supplied");
+const COPY_SOURCE_FLAGS: RowKey<'static> =
+    copy_row("dispatch.proof.copy.source_descriptor_flags", "source descriptor supplied");
+const COPY_UNIFORM_FLAGS: RowKey<'static> = copy_site(
+    "copyproof.rs::Env::lower/uni", "dispatch.proof.copy.address.read_flags", "lane-uniform address reads a buffer descriptor",
+);
+
+#[inline(always)]
+fn buffer_layout_with<P: EvaluationPolicy>(
+    v: &Vsharp, typed: bool, dwords: u8, evaluation: &mut Evaluation<'_, P>,
+) -> Result<(), &'static str> {
+    let layout = decide_buffer_layout(v, typed, dwords, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.buffer_layout.use", layout)
+}
+
+#[inline(always)]
+fn decide_buffer_layout<P: EvaluationPolicy>(
+    v: &Vsharp, typed: bool, dwords: u8, evaluation: &mut Evaluation<'_, P>,
 ) -> Result<(), &'static str> {
     // RDNA2 ISA Tables 33 and 37: ADD_TID and the two swizzle bits
     // are distinct from the 14-bit linear byte stride.
-    let linear = (!v.add_tid && v.raw[1] >> 30 == 0).then_some(()).ok_or(why::ADDRESSING);
-    copy_decision(trace, check, index, 1, "plain_buffer_addressing", linear)?;
+    if v.add_tid || v.raw[1] >> 30 != 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.buffer_layout.addressing", Err(why::ADDRESSING));
+    }
     if typed {
         let n = u32::from(dwords);
-        // 32-bit integer components convert to themselves (RDNA2 ISA, typed buffer loads and stores); a float is not proven to keep
-        // every bit (a NaN payload), so it is not a copy.
-        let f = rdna::format::gfx10(v.format as u16).ok_or(why::FORMAT)?;
+        // Keep the original integer width and DST_SEL proofs, in that order.
+        let Some(f) = rdna::format::gfx10(v.format as u16) else {
+            return rdna::decide!(P, evaluation, "wifcomp.copy.buffer_layout.unknown_format", Err(why::FORMAT));
+        };
         if f.components() as u32 != n || f.bits.iter().take(n as usize).any(|&b| b != 32) || f.num.is_float() {
-            return Err(why::FORMAT);
+            return rdna::decide!(P, evaluation, "wifcomp.copy.buffer_layout.format_not_dwords", Err(why::FORMAT));
         }
-        // Component k of the element is the descriptor's component k (selects 4 + k, RDNA2 ISA: DST_SEL).
         if (0..n).any(|k| (v.dst_sel >> (3 * k)) & 7 != 4 + k as u16) {
-            return Err(why::SWIZZLE);
+            return rdna::decide!(P, evaluation, "wifcomp.copy.buffer_layout.component_select", Err(why::SWIZZLE));
         }
-        let stride = (v.stride == 4 * n).then_some(()).ok_or(why::STRIDE);
-        copy_decision(trace, check, index, 2, "typed_buffer_fills_stride", stride)?;
+        if v.stride != 4 * n {
+            return rdna::decide!(P, evaluation, "wifcomp.copy.buffer_layout.stride", Err(why::STRIDE));
+        }
     }
-    Ok(())
+    rdna::decide!(P, evaluation, "wifcomp.copy.buffer_layout.linear", Ok(()))
 }
 
 /// The most destination bytes one forwarded copy may name: a descriptor heap or a table, not a buffer of data. The forward is
@@ -2613,3 +3613,7 @@ mod tests {
         assert_eq!(dispatch_copy(&s, &v, RSRC2, [1, 1, 1], [64, 1, 1], true, &mem).unwrap_err(), why::STORES_DIFFER);
     }
 }
+
+#[cfg(test)]
+#[path = "issue/allwhy/what_if/fixcompa_witnesses.rs"]
+pub(crate) mod fixcompa_witnesses;

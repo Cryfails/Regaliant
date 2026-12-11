@@ -12,8 +12,9 @@
 //! [`dispatch_fill`] then checks one dispatch against the proved shape: the descriptor's words, the launch, and that
 //! the stored components are one 32-bit word. It answers the guest range every byte of which holds that word.
 
-use super::compute::GuestRange;
+use super::{compute::GuestRange, fixcompc as seal};
 use crate::gpu::desc::Vsharp;
+use rdna::seal::{Evaluation, EvaluationPolicy};
 use rdna::{Enc, Ext, Inst};
 
 /// What the program does, in terms of user data (every index below is a user SGPR number).
@@ -62,6 +63,13 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<FillShape, &'static str>
 pub(super) fn prove_with<const WHAT_IF: bool>(
     insts: &[Inst], user_sgprs: u16, proof: &mut ProofTrace<'_, WHAT_IF>,
 ) -> Result<FillShape, &'static str> {
+    prove_evaluated(insts, user_sgprs, proof, &mut seal::Trace::off(&mut ()))
+}
+
+pub(super) fn prove_evaluated<P: seal::TracePolicy, const WHAT_IF: bool>(
+    insts: &[Inst], user_sgprs: u16, proof: &mut ProofTrace<'_, WHAT_IF>,
+    seal: &mut seal::Trace<'_, P>,
+) -> Result<FillShape, &'static str> {
     let mut sgpr = vec![Sym::Unknown; 128];
     for (n, s) in sgpr.iter_mut().enumerate().take(106) {
         *s = if (n as u16) < user_sgprs { Sym::User(n as u16) } else { Sym::Sys(n as u16) };
@@ -81,76 +89,59 @@ pub(super) fn prove_with<const WHAT_IF: bool>(
     let mut shape: Option<FillShape> = None;
     let mut ended = false;
     for i in insts {
-        if !proof.check(Check::FillProgEnd, i.pc, 0, !ended, NO_BRANCH) {
+        if !proof.check(Check::FillProgEnd, i.pc, 0, program_end_with(EndCheck::Next(ended), &mut seal.entry(&seal::PROGRAM_END, || u64::from(i.pc) << 2)), NO_BRANCH) {
             return Err(NO_BRANCH);
         }
-        let name = proof.capture(Check::FillProgOpcode, i.pc, 0, i.name().ok_or(UNLISTED))?;
-        match (i.enc, name) {
-            (Enc::Sopp, "s_endpgm") => ended = true,
-            (Enc::Sopp, "s_nop" | "s_waitcnt") | (Enc::Sopk, "s_waitcnt_vscnt" | "s_waitcnt_vmcnt") => {}
-            (Enc::Sopp, _) => return proof.capture(Check::FillProgEnd, i.pc, 1, Err(NO_BRANCH)),
-            (Enc::Vop1, "v_mov_b32") => {
-                if !proof.check(Check::FillProgModifiers, i.pc, 0, i.ext == Ext::None, MODIFIERS) {
+        let op = proof.capture(Check::FillProgOpcode, i.pc, 0,
+            program_opcode_with(i, &mut seal.entry(&seal::PROGRAM_OPCODE, || u64::from(i.pc))))?;
+        match op {
+            FillOp::End => ended = true,
+            FillOp::Nop => {}
+            FillOp::Branch => {
+                if !program_end_with(EndCheck::Branch, &mut seal.entry(&seal::PROGRAM_END, || (u64::from(i.pc) << 2) | 1)) {
+                    return proof.capture(Check::FillProgEnd, i.pc, 1, Err(NO_BRANCH));
+                }
+            }
+            FillOp::Move => {
+                if !proof.check(Check::FillProgModifiers, i.pc, 0, program_modifiers_with(i, &mut seal.entry(&seal::PROGRAM_MODIFIERS, || u64::from(i.pc))), MODIFIERS) {
                     return Err(MODIFIERS);
                 }
                 let v = value(i.src(0), i, &sgpr, &vgpr);
                 vgpr[i.vdst() as usize] = v;
             }
-            (Enc::Vop3, "v_lshl_add_u32") => {
-                let plain = i.vop3_abs() == 0 && i.vop3_neg() == 0 && !i.vop3_clamp() && i.vop3_omod() == 0 && i.vop3_opsel() == 0;
-                if !proof.check(Check::FillProgModifiers, i.pc, 1, plain, MODIFIERS) {
+            FillOp::Index => {
+                if !proof.check(Check::FillProgModifiers, i.pc, 1, program_modifiers_with(i, &mut seal.entry(&seal::PROGRAM_MODIFIERS, || u64::from(i.pc))), MODIFIERS) {
                     return Err(MODIFIERS);
                 }
                 let (a, b, c) = (value(i.src(0), i, &sgpr, &vgpr), value(i.src(1), i, &sgpr, &vgpr), value(i.src(2), i, &sgpr, &vgpr));
-                vgpr[i.vdst() as usize] = match (a, b, c) {
-                    (Sym::Sys(sys), Sym::Const(k), Sym::Tid) if k < 32 => Sym::Lin { shift: k, sys },
-                    _ => Sym::Unknown,
-                };
+                vgpr[i.vdst() as usize] = program_linear_with(a, b, c, &mut seal.entry(&seal::PROGRAM_LINEAR, || u64::from(i.pc)));
                 proof.selector(Check::FillProgLinear, i.pc, vgpr[i.vdst() as usize] != Sym::Unknown, "fill_linear_index");
             }
-            (Enc::Mubuf, n) if n.starts_with("buffer_store_format_") => {
-                if !proof.check(Check::FillProgStores, i.pc, 0, shape.is_none(), ONE_STORE) {
+            FillOp::Store(n) => {
+                if !proof.check(Check::FillProgStores, i.pc, 0, program_stores_with(shape, false, &mut seal.entry(&seal::PROGRAM_STORES, || u64::from(i.pc))).is_ok(), ONE_STORE) {
                     return Err(ONE_STORE);
                 }
-                let comps = match &n["buffer_store_format_".len()..] {
-                    "x" => 1u16,
-                    "xy" => 2,
-                    "xyz" => 3,
-                    "xyzw" => 4,
-                    _ => return proof.capture(Check::FillProgForm, i.pc, 0, Err(STORE_FORM)),
-                };
-                proof.check(Check::FillProgForm, i.pc, 0, true, STORE_FORM);
-                let index_only = i.buf_idxen() && !i.buf_offen() && i.buf_offset() == 0 && matches!(i.buf_soffset(), 128 | rdna::OP_NULL);
-                if !proof.check(Check::FillProgForm, i.pc, 1, index_only, STORE_FORM) {
-                    return Err(STORE_FORM);
-                }
-                let index = match vgpr[i.buf_vaddr() as usize] {
-                    Sym::Lin { shift, sys } => Ok((sys, shift)),
-                    _ => Err(STORE_INDEX),
-                };
+                let comps = proof.capture(Check::FillProgForm, i.pc, 1, program_form_with(i, n, &mut seal.entry(&seal::PROGRAM_FORM, || u64::from(i.pc))))?;
+                let index = program_index_with(vgpr[i.buf_vaddr() as usize], &mut seal.entry(&seal::PROGRAM_INDEX, || u64::from(i.pc)));
                 let (sys, shift) = proof.capture(Check::FillProgIndex, i.pc, 0, index)?;
                 let mut data = [0u16; 4];
                 for (k, d) in data.iter_mut().enumerate().take(comps as usize) {
-                    let word = match vgpr[(i.vdst() as usize + k).min(255)] {
-                        Sym::User(n) => Ok(n),
-                        _ => Err(STORE_DATA),
-                    };
+                    let word = program_data_with(vgpr[(i.vdst() as usize + k).min(255)], &mut seal.entry(&seal::PROGRAM_DATA, || (u64::from(i.pc) << 2) | k as u64));
                     *d = proof.capture(Check::FillProgData, i.pc, k as u8, word)?;
                 }
                 let vsharp = i.buf_srsrc();
-                let desc = (0..4).all(|k| sgpr[vsharp as usize + k] == Sym::User(vsharp + k as u16));
+                let desc = program_descriptor_with(&sgpr, vsharp, &mut seal.entry(&seal::PROGRAM_DESCRIPTOR, || u64::from(i.pc)));
                 if !proof.check(Check::FillProgDesc, i.pc, 0, desc, STORE_DESC) {
                     return Err(STORE_DESC);
                 }
                 shape = Some(FillShape { vsharp, comps: comps as u8, data, shift, sys });
             }
-            _ => return proof.capture(Check::FillProgOpcode, i.pc, 1, Err(UNLISTED)),
         }
     }
-    if !proof.check(Check::FillProgEnd, u32::MAX, 2, ended, NO_BRANCH) {
+    if !proof.check(Check::FillProgEnd, u32::MAX, 2, program_end_with(EndCheck::Finish(ended), &mut seal.entry(&seal::PROGRAM_END, || (u64::from(u32::MAX) << 2) | 2)), NO_BRANCH) {
         return Err(NO_BRANCH);
     }
-    proof.capture(Check::FillProgStores, u32::MAX, 1, shape.ok_or(NO_STORE))
+    proof.capture(Check::FillProgStores, u32::MAX, 1, program_stores_with(shape, true, &mut seal.entry(&seal::PROGRAM_STORES, || u64::from(u32::MAX))).map(|shape| shape.expect("terminal store decision")))
 }
 
 /// The words a fill dispatch stores, from one dispatch.
@@ -181,7 +172,7 @@ pub mod why {
 /// COMPUTE_PGM_RSRC2; `groups` and `local`: the launch; `whole_groups`: the thread count the launch asked for is a
 /// whole number of groups (no partial group) and no start offset was set.
 pub fn dispatch_fill(shape: &FillShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool) -> Result<Filled, &'static str> {
-    dispatch_fill_with::<false>(shape, user, rsrc2, groups, local, whole_groups, |_, _, _, _| {})
+    dispatch_fill_evaluated(shape, user, rsrc2, groups, local, whole_groups, &mut seal::Trace::off(&mut ()))
 }
 
 use super::issue::allwhy::what_if::{Outcome, wifcomp::{Check, Domain, FillEquality, NativePredicate, ProofTrace}};
@@ -200,12 +191,20 @@ pub(super) fn dispatch_fill_native(
     shape: &FillShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
     emit: impl FnMut(Check, Outcome, &'static str, NativePredicate),
 ) -> Result<Filled, &'static str> {
-    dispatch_fill_with::<true>(shape, user, rsrc2, groups, local, whole_groups, emit)
+    dispatch_fill_with::<_, true>(shape, user, rsrc2, groups, local, whole_groups, emit, &mut seal::Trace::off(&mut ()))
 }
 
-fn dispatch_fill_with<const OBSERVE: bool>(
+pub(super) fn dispatch_fill_evaluated<P: seal::TracePolicy>(
+    shape: &FillShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
+    seal: &mut seal::Trace<'_, P>,
+) -> Result<Filled, &'static str> {
+    dispatch_fill_with::<P, false>(shape, user, rsrc2, groups, local, whole_groups, |_, _, _, _| {}, seal)
+}
+
+fn dispatch_fill_with<P: seal::TracePolicy, const OBSERVE: bool>(
     shape: &FillShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
     mut emit: impl FnMut(Check, Outcome, &'static str, NativePredicate),
+    seal: &mut seal::Trace<'_, P>,
 ) -> Result<Filled, &'static str> {
     let mut first = Ok(());
     let mut check = |rule, pass: Option<bool>, name| {
@@ -220,39 +219,39 @@ fn dispatch_fill_with<const OBSERVE: bool>(
     };
 
     let at = shape.vsharp as usize;
-    let desc_words = user.get(at..at + 4);
+    let desc_words = user_descriptor_with(user, at, &mut seal.entry(&seal::USER_DESCRIPTOR, || 0));
     check(Check::FillUserDesc, Some(desc_words.is_some()), why::USER_SHORT)?;
-    let data_known = shape.data[..shape.comps as usize].iter().all(|&k| usize::from(k) < user.len());
+    let data_known = user_values_with(shape, user, &mut seal.entry(&seal::USER_VALUES, || 0));
     check(Check::FillUserData, Some(data_known), why::USER_SHORT)?;
     let d = desc_words.map(Vsharp::decode);
     // AMD RDNA2 ISA 8.1.8: typed stores convert according to the descriptor format.
-    let format = d.as_ref().and_then(|d| fill_format(d.format));
+    let format = d.as_ref().and_then(|d| fill_format_with(d.format, &mut seal.entry(&seal::FILL_FORMAT, || 0)));
     check(Check::FillFormat, d.as_ref().map(|_| format.is_some()), why::FORMAT)?;
-    check(Check::FillSwizzle, d.as_ref().map(|d| d.dst_sel == 0xFAC), why::SWIZZLE)?;
-    check(Check::FillAddressing, d.as_ref().map(|d| !d.add_tid && d.raw[1] >> 30 == 0), why::ADDRESSING)?;
-    check(Check::FillOob, d.as_ref().map(|d| d.oob_select <= 1), why::UNCHECKED)?;
+    check(Check::FillSwizzle, d.as_ref().map(|d| swizzle_with(d, &mut seal.entry(&seal::SWIZZLE, || 0))), why::SWIZZLE)?;
+    check(Check::FillAddressing, d.as_ref().map(|d| addressing_with(d, &mut seal.entry(&seal::ADDRESSING, || 0))), why::ADDRESSING)?;
+    check(Check::FillOob, d.as_ref().map(|d| oob_with(d, &mut seal.entry(&seal::OOB, || 0))), why::UNCHECKED)?;
     let n = format.as_ref().map(|f| f.components() as u32);
-    check(Check::FillStride, d.as_ref().zip(n).map(|(d, n)| fill_stride(shape, d.stride, n)), why::STRIDE)?;
+    check(Check::FillStride, d.as_ref().zip(n).map(|(d, n)| fill_stride_with(shape, d.stride, n, &mut seal.entry(&seal::FILL_STRIDE, || 0))), why::STRIDE)?;
     let lx = local[0].max(1);
-    let launch = whole_groups && groups[1] <= 1 && groups[2] <= 1 && local[1] <= 1 && local[2] <= 1 && lx.is_power_of_two();
+    let launch = topology_with(groups, local, lx, whole_groups, &mut seal.entry(&seal::TOPOLOGY, || 0));
     check(Check::FillTopology, Some(launch), why::LAUNCH)?;
-    check(Check::FillGroupSize, Some(fill_group_size(shape, lx)), why::GROUP_SIZE)?;
+    check(Check::FillGroupSize, Some(fill_group_size_with(shape, lx, &mut seal.entry(&seal::FILL_GROUP_SIZE, || 0))), why::GROUP_SIZE)?;
     // Mesa gfx103 COMPUTE_PGM_RSRC2: TGID_X_EN bit 7 and USER_SGPR bits 5:1.
-    let group_id = fill_group_id(shape, rsrc2);
+    let group_id = fill_group_id_with(shape, rsrc2, &mut seal.entry(&seal::FILL_GROUP_ID, || 0));
     check(Check::FillGroupId, Some(group_id), why::WORKGROUP_ID)?;
 
     let word = data_known.then(|| user[shape.data[0] as usize]);
     let components = n.filter(|&n| n <= u32::from(shape.comps)).zip(word).map(|(n, word)| {
-        shape.data[..n as usize].iter().all(|&k| user[k as usize] == word)
+        components_with(shape, user, n, word, &mut seal.entry(&seal::COMPONENTS, || 0))
     });
     check(Check::FillComponents, components, why::COMPONENTS)?;
     // A float component is proved to preserve its bits for the word +0.0.
     let is_float = format.map(|f| matches!(f.num, rdna::format::Num::Float));
-    let float = is_float.zip(word).map(|(is_float, word)| fill_float_word(is_float, word));
+    let float = is_float.zip(word).map(|(is_float, word)| fill_float_word_with(is_float, word, &mut seal.entry(&seal::FILL_FLOAT_WORD, || 0)));
     check(Check::FillFloat, float, why::FLOAT_WORD)?;
     let threads = u64::from(groups[0]) * u64::from(lx);
     let elements = d.as_ref().map(|d| threads.min(u64::from(d.num_records)));
-    check(Check::FillEmpty, elements.map(|n| n != 0), why::EMPTY)?;
+    check(Check::FillEmpty, elements.map(|n| nonempty_with(n, &mut seal.entry(&seal::NONEMPTY, || 0))), why::EMPTY)?;
     if OBSERVE {
         let uniform = if first.is_ok() {
             Outcome::Exact(word.is_some_and(|w| uniform_byte(w).is_some()))
@@ -281,25 +280,350 @@ fn dispatch_fill_with<const OBSERVE: bool>(
 
 #[inline(always)]
 fn fill_stride(shape: &FillShape, stride: u32, components: u32) -> bool {
-    stride == 4 * components && u32::from(shape.comps) >= components
+    fill_stride_with(shape, stride, components, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn fill_stride_with<P: EvaluationPolicy>(shape: &FillShape, stride: u32, components: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let accepted = decide_fill_stride(shape, stride, components, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fill.stride.use", accepted)
+}
+
+#[inline(always)]
+fn decide_fill_stride<P: EvaluationPolicy>(shape: &FillShape, stride: u32, components: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if stride == 4 * components && u32::from(shape.comps) >= components {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.stride.full", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fill.stride.partial", false)
 }
 
 // RDNA2 ISA 3.12.2 and V_LSHL_ADD_U32. The topology check separately
 // requires a power of two. This predicate sees exactly the low-bit run.
 #[inline(always)]
 fn fill_group_size(shape: &FillShape, lx: u32) -> bool {
-    lx.trailing_zeros() == shape.shift
+    fill_group_size_with(shape, lx, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn fill_group_size_with<P: EvaluationPolicy>(shape: &FillShape, lx: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let accepted = decide_fill_group_size(shape, lx, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fill.group_size.use", accepted)
+}
+
+#[inline(always)]
+fn decide_fill_group_size<P: EvaluationPolicy>(shape: &FillShape, lx: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if lx.trailing_zeros() == shape.shift {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.group_size.matching_shift", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fill.group_size.different_shift", false)
 }
 
 // gfx103 COMPUTE_PGM_RSRC2: TGID_X_EN bit 7; USER_SGPR bits 5:1.
 #[inline(always)]
 fn fill_group_id(shape: &FillShape, rsrc2: u32) -> bool {
-    rsrc2 & (1 << 7) != 0 && ((rsrc2 >> 1) & 0x1f) as u16 == shape.sys
+    fill_group_id_with(shape, rsrc2, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn fill_group_id_with<P: EvaluationPolicy>(shape: &FillShape, rsrc2: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let accepted = decide_fill_group_id(shape, rsrc2, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fill.group_id.use", accepted)
+}
+
+#[inline(always)]
+fn decide_fill_group_id<P: EvaluationPolicy>(shape: &FillShape, rsrc2: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if rsrc2 & (1 << 7) != 0 && ((rsrc2 >> 1) & 0x1f) as u16 == shape.sys {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.group_id.enabled_match", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fill.group_id.unavailable", false)
 }
 
 #[inline(always)]
 fn fill_float_word(float: bool, word: u32) -> bool {
-    !float || word == 0
+    fill_float_word_with(float, word, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn fill_float_word_with<P: EvaluationPolicy>(float: bool, word: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let accepted = decide_fill_float_word(float, word, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fill.float_word.use", accepted)
+}
+
+#[inline(always)]
+fn decide_fill_float_word<P: EvaluationPolicy>(float: bool, word: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if !float || word == 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.float_word.preserved", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fill.float_word.unproved", false)
+}
+
+enum EndCheck { Next(bool), Finish(bool), Branch }
+
+#[inline(always)]
+fn program_end_with<P: EvaluationPolicy>(check: EndCheck, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_program_end(check, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.program_end.use", result)
+}
+
+#[inline(always)]
+fn decide_program_end<P: EvaluationPolicy>(check: EndCheck, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if match check { EndCheck::Next(ended) => !ended, EndCheck::Finish(ended) => ended, EndCheck::Branch => false } {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_end.in_order", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_end.invalid_order", false)
+}
+
+enum FillOp {
+    End,
+    Nop,
+    Branch,
+    Move,
+    Index,
+    Store(&'static str),
+}
+
+#[inline(always)]
+fn program_opcode_with<P: EvaluationPolicy>(i: &Inst, evaluation: &mut Evaluation<'_, P>) -> Result<FillOp, &'static str> {
+    let result = decide_program_opcode(i, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.program_opcode.use", result)
+}
+
+#[inline(always)]
+fn decide_program_opcode<P: EvaluationPolicy>(i: &Inst, evaluation: &mut Evaluation<'_, P>) -> Result<FillOp, &'static str> {
+    match (i.enc, i.name()) {
+        (Enc::Sopp, Some("s_endpgm")) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_opcode.end", Ok(FillOp::End)),
+        (Enc::Sopp, Some("s_nop" | "s_waitcnt"))
+        | (Enc::Sopk, Some("s_waitcnt_vscnt" | "s_waitcnt_vmcnt")) =>
+            rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_opcode.wait_or_nop", Ok(FillOp::Nop)),
+        (Enc::Sopp, Some(_)) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_opcode.branch", Ok(FillOp::Branch)),
+        (Enc::Vop1, Some("v_mov_b32")) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_opcode.move", Ok(FillOp::Move)),
+        (Enc::Vop3, Some("v_lshl_add_u32")) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_opcode.index", Ok(FillOp::Index)),
+        (Enc::Mubuf, Some(name)) if name.starts_with("buffer_store_format_") =>
+            rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_opcode.typed_store", Ok(FillOp::Store(name))),
+        _ => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_opcode.unlisted", Err(UNLISTED)),
+    }
+}
+
+#[inline(always)]
+fn program_modifiers_with<P: EvaluationPolicy>(i: &Inst, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_program_modifiers(i, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.program_modifiers.use", result)
+}
+
+#[inline(always)]
+fn decide_program_modifiers<P: EvaluationPolicy>(i: &Inst, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if match i.enc {
+        Enc::Vop1 => i.ext == Ext::None,
+        _ => i.vop3_abs() == 0 && i.vop3_neg() == 0 && !i.vop3_clamp() && i.vop3_omod() == 0 && i.vop3_opsel() == 0,
+    } {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_modifiers.plain", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_modifiers.modified", false)
+}
+
+#[inline(always)]
+fn program_linear_with<P: EvaluationPolicy>(a: Sym, b: Sym, c: Sym, evaluation: &mut Evaluation<'_, P>) -> Sym {
+    let result = decide_program_linear(a, b, c, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.program_linear.use", result)
+}
+
+#[inline(always)]
+fn decide_program_linear<P: EvaluationPolicy>(a: Sym, b: Sym, c: Sym, evaluation: &mut Evaluation<'_, P>) -> Sym {
+    match (a, b, c) {
+        (Sym::Sys(sys), Sym::Const(shift), Sym::Tid) if shift < 32 => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_linear.linear", Sym::Lin { shift, sys }),
+        _ => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_linear.unknown", Sym::Unknown),
+    }
+}
+
+#[inline(always)]
+fn program_stores_with<P: EvaluationPolicy>(shape: Option<FillShape>, end: bool, evaluation: &mut Evaluation<'_, P>) -> Result<Option<FillShape>, &'static str> {
+    let result = decide_program_stores(shape, end, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.program_stores.use", result)
+}
+
+#[inline(always)]
+fn decide_program_stores<P: EvaluationPolicy>(shape: Option<FillShape>, end: bool, evaluation: &mut Evaluation<'_, P>) -> Result<Option<FillShape>, &'static str> {
+    match (shape, end) {
+        (None, false) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_stores.vacant", Ok(None)),
+        (Some(_), false) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_stores.repeated", Err(ONE_STORE)),
+        (None, true) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_stores.no_store", Err(NO_STORE)),
+        (shape @ Some(_), true) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_stores.one_store", Ok(shape)),
+    }
+}
+
+#[inline(always)]
+fn program_form_with<P: EvaluationPolicy>(i: &Inst, name: &str, evaluation: &mut Evaluation<'_, P>) -> Result<u16, &'static str> {
+    let result = decide_program_form(i, name, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.program_form.use", result)
+}
+
+#[inline(always)]
+fn decide_program_form<P: EvaluationPolicy>(i: &Inst, name: &str, evaluation: &mut Evaluation<'_, P>) -> Result<u16, &'static str> {
+    let comps = match &name["buffer_store_format_".len()..] {
+        "x" => 1,
+        "xy" => 2,
+        "xyz" => 3,
+        "xyzw" => 4,
+        _ => return rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_form.component_form", Err(STORE_FORM)),
+    };
+    if i.buf_idxen() && !i.buf_offen() && i.buf_offset() == 0 && matches!(i.buf_soffset(), 128 | rdna::OP_NULL) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_form.indexed", Ok(comps));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_form.address_form", Err(STORE_FORM))
+}
+
+#[inline(always)]
+fn program_index_with<P: EvaluationPolicy>(index: Sym, evaluation: &mut Evaluation<'_, P>) -> Result<(u16, u32), &'static str> {
+    let result = decide_program_index(index, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.program_index.use", result)
+}
+
+#[inline(always)]
+fn decide_program_index<P: EvaluationPolicy>(index: Sym, evaluation: &mut Evaluation<'_, P>) -> Result<(u16, u32), &'static str> {
+    match index {
+        Sym::Lin { shift, sys } => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_index.linear", Ok((sys, shift))),
+        _ => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_index.unknown", Err(STORE_INDEX)),
+    }
+}
+
+#[inline(always)]
+fn program_data_with<P: EvaluationPolicy>(word: Sym, evaluation: &mut Evaluation<'_, P>) -> Result<u16, &'static str> {
+    let result = decide_program_data(word, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.program_data.use", result)
+}
+
+#[inline(always)]
+fn decide_program_data<P: EvaluationPolicy>(word: Sym, evaluation: &mut Evaluation<'_, P>) -> Result<u16, &'static str> {
+    match word {
+        Sym::User(n) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_data.user", Ok(n)),
+        _ => rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_data.other", Err(STORE_DATA)),
+    }
+}
+
+#[inline(always)]
+fn program_descriptor_with<P: EvaluationPolicy>(sgpr: &[Sym], vsharp: u16, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_program_descriptor(sgpr, vsharp, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.program_descriptor.use", result)
+}
+
+#[inline(always)]
+fn decide_program_descriptor<P: EvaluationPolicy>(sgpr: &[Sym], vsharp: u16, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if (0..4).all(|k| sgpr[vsharp as usize + k] == Sym::User(vsharp + k as u16)) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_descriptor.user", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.program_descriptor.other", false)
+}
+
+#[inline(always)]
+fn user_descriptor_with<'a, P: EvaluationPolicy>(user: &'a [u32], at: usize, evaluation: &mut Evaluation<'_, P>) -> Option<&'a [u32]> {
+    let result = decide_user_descriptor(user, at, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.user_descriptor.use", result)
+}
+
+#[inline(always)]
+fn decide_user_descriptor<'a, P: EvaluationPolicy>(user: &'a [u32], at: usize, evaluation: &mut Evaluation<'_, P>) -> Option<&'a [u32]> {
+    match user.get(at..at + 4) {
+        Some(words) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.user_descriptor.available", Some(words)),
+        None => rdna::decide!(P, evaluation, "wifcomp.fixcompc.user_descriptor.short", None),
+    }
+}
+
+#[inline(always)]
+fn user_values_with<P: EvaluationPolicy>(shape: &FillShape, user: &[u32], evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_user_values(shape, user, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.user_values.use", result)
+}
+
+#[inline(always)]
+fn decide_user_values<P: EvaluationPolicy>(shape: &FillShape, user: &[u32], evaluation: &mut Evaluation<'_, P>) -> bool {
+    if shape.data[..shape.comps as usize].iter().all(|&k| usize::from(k) < user.len()) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.user_values.available", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.user_values.short", false)
+}
+
+#[inline(always)]
+fn swizzle_with<P: EvaluationPolicy>(d: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_swizzle(d, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.swizzle.use", result)
+}
+
+#[inline(always)]
+fn decide_swizzle<P: EvaluationPolicy>(d: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if d.dst_sel == 0xFAC {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.swizzle.accepted", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.swizzle.refused", false)
+}
+
+#[inline(always)]
+fn addressing_with<P: EvaluationPolicy>(d: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_addressing(d, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.addressing.use", result)
+}
+
+#[inline(always)]
+fn decide_addressing<P: EvaluationPolicy>(d: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if !d.add_tid && d.raw[1] >> 30 == 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.addressing.accepted", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.addressing.refused", false)
+}
+
+#[inline(always)]
+fn oob_with<P: EvaluationPolicy>(d: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_oob(d, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.oob.use", result)
+}
+
+#[inline(always)]
+fn decide_oob<P: EvaluationPolicy>(d: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if d.oob_select <= 1 {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.oob.accepted", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.oob.refused", false)
+}
+
+#[inline(always)]
+fn topology_with<P: EvaluationPolicy>(groups: [u32; 3], local: [u32; 3], lx: u32, whole_groups: bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_topology(groups, local, lx, whole_groups, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.topology.use", result)
+}
+
+#[inline(always)]
+fn decide_topology<P: EvaluationPolicy>(groups: [u32; 3], local: [u32; 3], lx: u32, whole_groups: bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if whole_groups && groups[1] <= 1 && groups[2] <= 1 && local[1] <= 1 && local[2] <= 1 && lx.is_power_of_two() {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.topology.accepted", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.topology.refused", false)
+}
+
+#[inline(always)]
+fn components_with<P: EvaluationPolicy>(shape: &FillShape, user: &[u32], n: u32, word: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_components(shape, user, n, word, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.components.use", result)
+}
+
+#[inline(always)]
+fn decide_components<P: EvaluationPolicy>(shape: &FillShape, user: &[u32], n: u32, word: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if shape.data[..n as usize].iter().all(|&k| user[k as usize] == word) {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.components.equal", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.components.different", false)
+}
+
+#[inline(always)]
+fn nonempty_with<P: EvaluationPolicy>(elements: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    let result = decide_nonempty(elements, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.nonempty.use", result)
+}
+
+#[inline(always)]
+fn decide_nonempty<P: EvaluationPolicy>(elements: u64, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if elements != 0 {
+        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.nonempty.nonempty", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fixcompc.nonempty.empty", false)
 }
 
 struct FillFormatDomain {
@@ -351,10 +675,25 @@ pub(super) fn fill_group_domains(shape: &FillShape) -> [(Check, Domain, &'static
 }
 
 fn fill_format(code: u8) -> Option<rdna::format::Format> {
-    rdna::format::gfx10(u16::from(code)).filter(|f| {
-        let n = f.components();
-        n != 0 && f.bits.iter().take(n as usize).all(|&bits| bits == 32)
-    })
+    fill_format_with(code, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn fill_format_with<P: EvaluationPolicy>(code: u8, evaluation: &mut Evaluation<'_, P>) -> Option<rdna::format::Format> {
+    let format = decide_fill_format(code, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fill.format.use", format)
+}
+
+#[inline(always)]
+fn decide_fill_format<P: EvaluationPolicy>(code: u8, evaluation: &mut Evaluation<'_, P>) -> Option<rdna::format::Format> {
+    let Some(format) = rdna::format::gfx10(u16::from(code)) else {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.format.unlisted", None);
+    };
+    let components = format.components();
+    if components == 0 || !format.bits[..components].iter().all(|&bits| bits == 32) {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.format.wrong_width", None);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fill.format.dwords", Some(format))
 }
 
 /// Evaluate the independent predicates of a known fill shape with absent user
@@ -494,8 +833,22 @@ pub(super) fn observe_partial_fill(
 
 /// The byte every byte of `word` is, if they are all one value.
 pub fn uniform_byte(word: u32) -> Option<u8> {
-    let b = (word & 0xFF) as u8;
-    (word == u32::from_ne_bytes([b; 4])).then_some(b)
+    uniform_byte_with(word, &mut Evaluation::off())
+}
+
+#[inline(always)]
+pub(super) fn uniform_byte_with<P: EvaluationPolicy>(word: u32, evaluation: &mut Evaluation<'_, P>) -> Option<u8> {
+    let byte = decide_uniform_byte(word, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.fill.uniform_byte.use", byte)
+}
+
+#[inline(always)]
+fn decide_uniform_byte<P: EvaluationPolicy>(word: u32, evaluation: &mut Evaluation<'_, P>) -> Option<u8> {
+    let byte = (word & 0xFF) as u8;
+    if word == u32::from_ne_bytes([byte; 4]) {
+        return rdna::decide!(P, evaluation, "wifcomp.fill.uniform_byte.repeated", Some(byte));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.fill.uniform_byte.mixed", None)
 }
 
 #[cfg(test)]

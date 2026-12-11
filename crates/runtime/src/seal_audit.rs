@@ -428,6 +428,58 @@ fn matching_instances<'a>(mode: AuditMode<'a>, want: &Entry<'_>) -> Vec<Option<&
     }
 }
 
+pub(crate) fn report_replay<'a>(
+    entries: &[Entry<'_>],
+    batches: impl IntoIterator<Item = &'a WitnessBatch>,
+    frame_run: Run,
+    device_run: Run,
+    device_row: RowKey<'_>,
+    text: &mut String,
+) {
+    let mut registry = BTreeMap::<_, Vec<_>>::new();
+    for entry in entries {
+        registry.entry(entry.row).or_default().push(entry);
+    }
+    let mut matched = 0;
+    let mut invalid = 0;
+    let mut unobserved = 0;
+    for (batch_id, batch) in batches.into_iter().enumerate() {
+        let mut attempts: BTreeMap<_, _> = batch.replay_attempts()
+            .filter(|(_, input)| input.row.family == "wifcomp")
+            .map(|(sequence, input)| (sequence, (input, false)))
+            .collect();
+        for (witness, sequence, input) in batch.events().filter(|(_, _, input)| input.row.family == "wifcomp") {
+            let run = if input.row == device_row { device_run } else { frame_run };
+            let accepted = attempts.get_mut(&sequence).is_some_and(|(expected, adopted)| {
+                if *expected == input && input.run == run && provenance_valid(input)
+                    && registry.get(&input.row).is_some_and(|rows| {
+                        rows.iter().any(|row| admit_binding(witness, row).is_ok())
+                    })
+                {
+                    *adopted = true;
+                    true
+                } else {
+                    false
+                }
+            });
+            if accepted { matched += 1; } else { invalid += 1; }
+            let (file, line, column) = witness.site();
+            let _ = writeln!(text,
+                "compute_seal accepted={accepted} batch={batch_id} evaluation={sequence} row={:?} scenario={} class={} capture={:?} occurrence={:?} offer={} specialization={:?} provenance={:?} predicate={} branch={} outcome={:?} consumer={} site={file}:{line}:{column}",
+                input.row, input.scenario, input.class, input.run, input.occurrence, input.device_offer,
+                input.specialization, input.provenance, witness.predicate(), witness.branch(), witness.outcome(), witness.consumption());
+        }
+        for (sequence, (input, observed)) in attempts {
+            if !observed {
+                unobserved += 1;
+                let _ = writeln!(text, "compute_seal unobserved batch={batch_id} evaluation={sequence} row={:?} scenario={} class={} capture={:?} occurrence={:?}",
+                    input.row, input.scenario, input.class, input.run, input.occurrence);
+            }
+        }
+    }
+    let _ = writeln!(text, "compute_seal_replay matched={matched} invalid={invalid} unobserved={unobserved}");
+}
+
 fn display_key<'a>(key: RowKey<'a>) -> impl fmt::Display + 'a {
     struct Key<'a>(RowKey<'a>);
     impl fmt::Display for Key<'_> {

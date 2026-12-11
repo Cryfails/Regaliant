@@ -11,6 +11,9 @@ pub(in crate::gpu::native_frame) fn fixtures(mut visit: impl FnMut(&Scope)) {
     recording_witnesses(&mut visit);
     store_witnesses(&mut visit);
     resource_witnesses(&mut visit);
+    pointer_range_witnesses(&mut visit);
+    gpu_only_global_placement_witnesses(&mut visit);
+    joint_vsharp_alias_witnesses(&mut visit);
     sgpr_block_witnesses(&mut visit);
     table_witnesses(&mut visit);
     sampler_view_witnesses(&mut visit);
@@ -18,6 +21,49 @@ pub(in crate::gpu::native_frame) fn fixtures(mut visit: impl FnMut(&Scope)) {
     snapshot_witnesses(&mut visit);
     crate::gpu::native_frame::issue::allwhy::what_if::table_readback::tests::table_readback_witnesses(&mut visit);
     compute::overwrite::tests::overwrite_witnesses(visit);
+}
+
+pub(in crate::gpu::native_frame) fn vsharp_range_seal_fixtures() -> (rdna::seal::WitnessBatch, Vec<rdna::seal::Input>) {
+    use crate::gpu::desc::Vsharp;
+    use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey, Run, WitnessBatch};
+
+    let mut batch = WitnessBatch::default();
+    let mut expected = Vec::new();
+    let cases = [
+        (["fields_refused:wave32", "fields_refused:wave64"], 0, 1 << 30, false, true, false),
+        (["linear_scalar:wave32", "linear_scalar:wave64"], 0, 3 << 28, true, true, true),
+        (["linear_vector:wave32", "linear_vector:wave64"], 0, 3 << 28, false, true, true),
+        (["addressing_refused:wave32", "addressing_refused:wave64"], 16 << 16 | 1 << 31, 0, false, false, false),
+        (["scalar_refused:wave32", "scalar_refused:wave64"], 16 << 16 | 1 << 31, 0, true, true, false),
+        (["swizzled_accepted:wave32", "swizzled_accepted:wave64"], 16 << 16 | 1 << 31, 0, false, true, true),
+        (["swizzled_refused:wave32", "swizzled_refused:wave64"], 6 << 16 | 1 << 31, 0, false, true, false),
+    ];
+    for (classes, word1, word3, scalar, addressed, pass) in cases {
+        for (class, wave64) in classes.into_iter().zip([false, true]) {
+            let mut res = resource(ResKind::Buffer, constants(&vsharp(BUFFER, 20)));
+            res.scalar = scalar;
+            let words = [BUFFER as u32, (BUFFER >> 32) as u32 | word1, 20, word3];
+            let v = Vsharp::decode(&words);
+            let input = Input {
+                row: RowKey { family: "wifcomp", owner: "compute/survey.rs::survey_resources",
+                    check: "dispatch.resource.buffer_range", part: "0", prerequisite: "decoded V# or known global access" },
+                scenario: "vsharp-range",
+                class,
+                occurrence: Occurrence { command: expected.len() as u64 + 1, version: 0, generation: 0 },
+                run: Run::Fixture,
+                provenance: Provenance::Varied { domain: "V# validity, native layout, addressing, scalar use and wave size",
+                    representative: "descriptor and resource tuple", preserved: "independently decoded four-word descriptor" },
+                device_offer: 0,
+                specialization: if wave64 { "wave64" } else { "wave32" },
+            };
+            expected.push(input.clone());
+            let mut evaluation = Evaluation::<On>::begin(&mut batch, || input);
+            let result = compute::buffer_range_evaluated(&v, &res, addressed, wave64, (), &mut evaluation);
+            assert_eq!(result.is_ok(), pass, "{class}");
+            assert_eq!(result, compute::buffer_range(&v, &res, addressed, wave64));
+        }
+    }
+    (batch, expected)
 }
 
 fn packet_witnesses(visit: &mut impl FnMut(&Scope)) {
@@ -318,7 +364,12 @@ fn constants(words: &[u32]) -> Vec<Prov> {
 }
 
 fn observe_resources(t: &mut Rig, plan: &Plan, regs: &Regs, slots: Option<&ComputeSlots>, visit: &mut impl FnMut(&Scope)) {
-    let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes },
+    observe_resources_in(t, None, plan, regs, slots, false, visit);
+}
+
+fn observe_resources_in(t: &mut Rig, arena: Option<&dyn Arena>, plan: &Plan, regs: &Regs, slots: Option<&ComputeSlots>,
+    addressed: bool, visit: &mut impl FnMut(&Scope)) {
+    let mut cx = Ctx::replay(Io { arena: arena.unwrap_or(&t.arena), rec: &mut t.rec, holes: &mut t.holes },
         &mut t.images, &t.store, &mut t.unrun);
     let (mut exact, mut assumed) = (Scope::default(), Scope::default());
     for (scope, proof) in [(&mut exact, None), (&mut assumed, Some("command_entry_descriptor_sources"))] {
@@ -326,7 +377,7 @@ fn observe_resources(t: &mut Rig, plan: &Plan, regs: &Regs, slots: Option<&Compu
         let mut observe = |trace: &mut Trace<'_, true>| {
             let mut evidence = Default::default();
             t.c.survey_resources::<true, true>(&at(), regs, &mut cx, plan, &[], &[], slots, 2, READER_AT,
-                false, true, &mut Vec::new(), Some(&mut evidence), trace);
+                addressed, true, &mut Vec::new(), Some(&mut evidence), trace);
         };
         if let Some(proof) = proof {
             trace.assuming(proof, observe);
@@ -336,6 +387,296 @@ fn observe_resources(t: &mut Rig, plan: &Plan, regs: &Regs, slots: Option<&Compu
     }
     visit(&exact);
     visit(&assumed);
+}
+
+fn record_pointer_low_write(t: &mut Rig, addr: u64) {
+    writer_over(t, addr, 4);
+    let verdict = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800));
+    assert_eq!(verdict, Verdict::Done);
+}
+
+fn pointer_range_witnesses(visit: &mut impl FnMut(&Scope)) {
+    let regs = regs_for(READER_AT, ARGS);
+    for (ptr, addr) in [
+        (Ptr::Mem(Box::new(Ptr::User(0)), 0), ARGS),
+        (Ptr::Buffer(Box::new(vsharp(ARGS, 16).map(Prov::Const)), 4), ARGS + 4),
+    ] {
+        let mut t = rig(vec![]);
+        let bias = 4;
+        let halves = [Prov::PtrLo(ptr.clone(), bias), Prov::PtrHi(ptr, bias)];
+        let descriptor = resource(ResKind::Buffer, [Prov::Const(0), Prov::Const(0),
+            halves[0].clone(), halves[1].clone()].into());
+        let plan = Plan { resources: vec![descriptor], ..Default::default() };
+        let branch = |pass| Outcome::Selector { taken: pass,
+            route: if pass { "buffer_range_accepted" } else { "buffer_range_refused" } };
+
+        // Hold the same high dword while exercising both carry classes
+        // through the actual guest read and V# check. Only the low dword changes.
+        let hi = (3 << 28) - 1;
+        for (lo, pass) in [(0, false), (u32::MAX - 4, false), (u32::MAX - 3, true), (u32::MAX, true)] {
+            put(&mut t.arena.bytes, addr, &[lo, hi]);
+            let mut exact = false;
+            observe_resources(&mut t, &plan, &regs, None, &mut |scope| {
+                exact |= scope.native_outcomes(Check::BufferRange.rule(), 0).any(|outcome| outcome == branch(pass));
+                visit(scope);
+            });
+            assert!(exact, "saved dwords must reach the deciding V# branch for low={lo:#x}");
+        }
+
+        // If the saved low dword is stale or the writer was skipped, the
+        // partition may still read the held high dword. High = 3<<28-1
+        // straddles the V# format guard, while high = 1<<30 cannot reach
+        // a good word 3 on either side. The saved low dword is poison here.
+        for (writer_ran, hi, pass) in [(true, hi, true), (false, hi, true), (true, 1 << 30, false)] {
+            let mut partial = rig(vec![]);
+            put(&mut partial.arena.bytes, addr, &[u32::MAX, hi]);
+            if writer_ran {
+                record_pointer_low_write(&mut partial, addr);
+            } else {
+                partial.unrun.note(GuestRange { base: addr, len: 4 });
+            }
+            observe_resources(&mut partial, &plan, &regs, None, &mut |scope| {
+                assert!(scope.native_outcomes(Check::BufferRange.rule(), 0).any(|outcome|
+                    matches!(outcome, Outcome::WifComp(Domain::BufferJointRange {
+                        known: 3, sources: [0, 0, 2, 3], pass: actual, fail: true,
+                    }) if actual == pass)));
+                assert!(!scope.native_outcomes(Check::BufferRange.rule(), 0)
+                    .any(|outcome| matches!(outcome, Outcome::Selector { .. })));
+                visit(scope);
+            });
+        }
+
+        let mut global = resource(ResKind::Global, halves.into());
+        global.proven_extent = Some(4);
+        let plan = Plan { resources: vec![global], ..Default::default() };
+        let end = MEM + t.arena.bytes.len() as u64;
+        // Bias makes each saved pointer resolve inside, outside or across
+        // the real backing. With the same four-byte reach, an unaligned
+        // base inside it still reaches the mapped branch.
+        for (base, mapped) in [(BUFFER, true), (BUFFER + 1, true), (end - 4, true),
+            (end - 3, false), (end, false), (MEM - 1, false)]
+        {
+            let raw = base - u64::from(bias);
+            put(&mut t.arena.bytes, addr, &[raw as u32, (raw >> 32) as u32]);
+            let mut exact = false;
+            let route = if mapped { "global_pointer_mapped" } else { "global_pointer_unmapped" };
+            let expected = Outcome::Selector { taken: mapped, route };
+            observe_resources(&mut t, &plan, &regs, None, &mut |scope| {
+                exact |= scope.native_outcomes(Check::BufferPlace.rule(), 1).any(|outcome| outcome == expected);
+                visit(scope);
+            });
+            assert!(exact, "{base:#x} must reach the {route} branch of Arena::locate");
+        }
+        // An encoding failure is not evidence for the unmapped branch.
+        put(&mut t.arena.bytes, addr, &[0, 1 << 16]);
+        observe_resources(&mut t, &plan, &regs, None, &mut |scope| {
+            assert!(scope.native_outcomes(Check::BufferPlace.rule(), 1).next().is_none());
+            visit(scope);
+        });
+        put(&mut t.arena.bytes, addr, &[BUFFER as u32, (BUFFER >> 32) as u32]);
+        record_pointer_low_write(&mut t, addr);
+        // OneRun's DeviceRuns is a stub. Give the shadow a replay layout
+        // that describes the same memory its lookup can actually place.
+        let arena = PointerLookupArena::full_run(t.arena.bytes.clone());
+        observe_resources_in(&mut t, Some(&arena), &plan, &regs, None, false, &mut |scope| {
+            assert_global_lookups(scope, true, true);
+            visit(scope);
+        });
+    }
+}
+
+struct PointerLookupArena {
+    memory: OneRun,
+    table: crate::gpu::native_frame::issue::arena::LiveTable,
+    space: crate::gpu::native_frame::issue::arena::FrameSpace,
+    runs: crate::gpu::native_frame::issue::arena::DeviceRuns,
+    written: GuestRange,
+}
+
+impl PointerLookupArena {
+    fn full_run(bytes: Vec<u8>) -> Self {
+        use crate::gpu::native_frame::issue::arena::{DevRun, DeviceRuns, LiveTable, RangeSet, RunTable};
+        let len = bytes.len() as u64;
+        let mut live = RangeSet::default();
+        live.add(MEM, MEM + len);
+        let table = LiveTable::new(Arc::new(RunTable::new(vec![(MEM, len)])), live);
+        let runs = DeviceRuns { version: 0, runs: Arc::new(vec![DevRun { start: MEM, end: MEM + len, dev: 0 }]) };
+        Self { memory: OneRun { base: MEM, bytes, save_holes: vec![] }, table, space: Default::default(),
+            runs, written: GuestRange { base: 0, len: 0 } }
+    }
+}
+
+fn assert_global_lookups(scope: &Scope, mapped: bool, gap: bool) {
+    let outcomes: Vec<_> = scope.native_outcomes(Check::BufferPlace.rule(), 1).collect();
+    assert_eq!(outcomes.contains(&Outcome::Selector { taken: true, route: "global_pointer_mapped" }), mapped, "{outcomes:?}");
+    assert_eq!(outcomes.contains(&Outcome::Selector { taken: false, route: "global_pointer_unmapped" }), gap, "{outcomes:?}");
+    assert_eq!(outcomes.len(), usize::from(mapped) + usize::from(gap));
+}
+
+impl Arena for PointerLookupArena {
+    fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+        use crate::gpu::native_frame::issue::arena::Place;
+        let offset = match self.space.place_read(&self.table, r)? {
+            Place::Run(_, offset) | Place::Space { offset, .. } => offset,
+        };
+        Ok(BufRef { buffer: vk::Buffer::null(), offset, len: r.len })
+    }
+
+    fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.memory.read(r, out)
+    }
+
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.memory.save_hole(r)
+    }
+
+    fn gpu_written(&self, r: GuestRange) -> bool {
+        crate::gpu::native_frame::guest::overlaps(self.written, r)
+    }
+
+    fn device_runs(&self) -> Option<crate::gpu::native_frame::issue::arena::DeviceRuns> {
+        Some(self.runs.clone())
+    }
+}
+
+fn gpu_only_global_placement_witnesses(visit: &mut impl FnMut(&Scope)) {
+    use crate::gpu::native_frame::issue::arena::{DevRun, DeviceRuns, FrameSpace, LiveTable, RangeSet, RunTable};
+    let mut t = rig(vec![]);
+    let end = MEM + t.arena.bytes.len() as u64;
+    let (gap_start, gap_end) = (MEM + 0x2800, MEM + 0x2900);
+    let block = MEM + 0x10000;
+    let written = GuestRange { base: block + 8, len: 16 };
+    let mut space = FrameSpace::default();
+    space.note_written(block, written);
+    let runs = DeviceRuns { version: 0, runs: Arc::new(vec![
+        DevRun { start: MEM, end: gap_start, dev: 0 },
+        DevRun { start: gap_end, end: ARGS, dev: 0 },
+        DevRun { start: ARGS, end, dev: 0 },
+        DevRun { start: written.base, end: written.base + written.len, dev: 0 },
+    ]) };
+    let mut live = RangeSet::default();
+    live.add(MEM, gap_start);
+    live.add(gap_end, end);
+    let table = LiveTable::new(Arc::new(RunTable::new(vec![(MEM, ARGS - MEM), (ARGS, end - ARGS)])), live);
+    let mut arena = PointerLookupArena { memory: memory(vec![]), table, space, runs,
+        written: GuestRange { base: ARGS, len: 4 } };
+    let regs = regs_for(READER_AT, ARGS);
+    let source = Ptr::Mem(Box::new(Ptr::User(0)), 0);
+    let mut g = resource(ResKind::Global, vec![Prov::PtrLo(source.clone(), 4), Prov::PtrHi(source, 4)]);
+    g.proven_extent = Some(4);
+
+    for (hidden, hidden_len, pair, mapped, gap) in [
+        // Same high word can name any in-run, frame-space, crossing, or
+        // unmapped span. The held poison low word cannot select one.
+        (ARGS, 4, [u32::MAX, (MEM >> 32) as u32], true, true),
+        // Neither half is held. No stale byte constrains the address.
+        (ARGS, 8, [u32::MAX, 1 << 16], true, true),
+        // Only the high half is hidden; the residue after bias fits.
+        (ARGS + 4, 4, [4, 0x12345678], true, true),
+        // Only the FrameSpace written interval can resolve this residue.
+        (ARGS + 4, 4, [written.base as u32 - 4, 0], true, true),
+        (ARGS + 4, 4, [(written.base + written.len) as u32 - 7, 0], false, true),
+        // Only the high half is hidden; the residue crosses a run end
+        // even when it names the one mapped high-word class.
+        (ARGS + 4, 4, [(ARGS - MEM - 7) as u32, 0], false, true),
+        // A physically backed span can cross into a hole in the current frame.
+        (ARGS + 4, 4, [gap_start as u32 - 7, 0], false, true),
+        (ARGS, 4, [0, ((MEM >> 32) + 1) as u32], false, true),
+        // A fixed invalid encoding never reaches the memory lookup.
+        (ARGS, 4, [0, 1 << 16], false, false),
+    ] {
+        arena.written = GuestRange { base: hidden, len: hidden_len };
+        put(&mut arena.memory.bytes, ARGS, &pair);
+        let plan = Plan { resources: vec![g.clone()], ..Default::default() };
+        observe_resources_in(&mut t, Some(&arena), &plan, &regs, None, false, &mut |scope| {
+            assert_global_lookups(scope, mapped, gap);
+            visit(scope);
+        });
+    }
+
+    // The active declaration supplies the unknown global span. Its end
+    // stays fixed across candidate bases. Cover a wholly backed declaration
+    // and one crossing a device-buffer boundary into the next run.
+    g.proven_extent = None;
+    arena.written = GuestRange { base: ARGS, len: 4 };
+    put(&mut arena.memory.bytes, ARGS, &[0, (MEM >> 32) as u32]);
+    for (start, len, gap) in [(BUFFER, 16, false), (ARGS - 8, 16, true)] {
+        let declaration = resource(ResKind::Buffer, constants(&vsharp(start, len)));
+        let plan = Plan { resources: vec![g.clone(), declaration], ..Default::default() };
+        observe_resources_in(&mut t, Some(&arena), &plan, &regs, None, true, &mut |scope| {
+            assert_global_lookups(scope, true, gap);
+            visit(scope);
+        });
+    }
+    // The target's record count shares the GPU-written dword. Even with
+    // the shader's fixed reach, a declaration could cut it short. A second
+    // known declaration makes ambiguity observable if the first is omitted.
+    g.proven_extent = Some(4);
+    let mut unknown = constants(&vsharp(BUFFER, 16));
+    unknown[2] = Prov::Mem(Ptr::User(0), 0);
+    let plan = Plan { resources: vec![g.clone(), resource(ResKind::Buffer, unknown),
+        resource(ResKind::Buffer, constants(&vsharp(BUFFER, 16)))], ..Default::default() };
+    observe_resources_in(&mut t, Some(&arena), &plan, &regs, None, true, &mut |scope| {
+        assert_global_lookups(scope, false, false);
+        visit(scope);
+    });
+
+    g.proven_extent = None;
+    let plan = Plan { resources: vec![g], ..Default::default() };
+    observe_resources_in(&mut t, Some(&arena), &plan, &regs, None, true, &mut |scope| {
+        assert_global_lookups(scope, false, false);
+        visit(scope);
+    });
+}
+
+fn joint_vsharp_alias_witnesses(visit: &mut impl FnMut(&Scope)) {
+    let mut t = rig(vec![]);
+    let mut regs = regs_for(READER_AT, ARGS);
+    let root = Ptr::User(0);
+    let address = Ptr::Pc(ARGS - READER_AT);
+    let pointer = Ptr::Mem(Box::new(address), 0);
+    // The raw lower word is read through a user SGPR. The bias sum reads
+    // the very same bytes through a program-relative pointer. The write
+    // removes both views of the low word, but the high dword is still held.
+    put(&mut t.arena.bytes, ARGS, &[0, (3 << 28) - 1]);
+    record_pointer_low_write(&mut t, ARGS);
+    let dwords = vec![Prov::Mem(root, 0), Prov::Const(0x8004_0000),
+        Prov::PtrLo(pointer.clone(), 4), Prov::PtrHi(pointer, 8)];
+    let mut b = resource(ResKind::Buffer, dwords);
+    b.proven_extent = Some(4);
+    b.proven_voffset = 4;
+    let plan = Plan { resources: vec![b], ..Default::default() };
+    for classes in [1, 2] {
+        observe_resources_in(&mut t, None, &plan, &regs, None, true, &mut |scope| {
+            let domains = scope.native_outcomes(Check::BufferRange.rule(), 0).filter(|outcome| matches!(outcome,
+                Outcome::WifComp(Domain::BufferJointRange { known: 2, pass: true, fail: true, .. }))).count();
+            assert_eq!(domains, classes);
+            visit(scope);
+        });
+        // Without the source SGPR's proof, include both additional-alias
+        // and separate-address classes for the same two bias expressions.
+        regs.unprove_addr(0xb000 + 4 * REG_USER_DATA);
+    }
+}
+
+#[test]
+fn proved_pointer_slot_refusal_precedes_vsharp_alias_and_carry_classes() {
+    let regs = regs_for(READER_AT, ARGS);
+    for (offset, may_vary) in [(8, true), (12, false), (9, false)] {
+        let mut t = rig(vec![]);
+        let ptr = Ptr::Buffer(Box::new(vsharp(ARGS, 16).map(Prov::Const)), offset);
+        let descriptor = resource(ResKind::Buffer, vec![Prov::Const(0), Prov::Const(0),
+            Prov::PtrLo(ptr.clone(), 4), Prov::PtrHi(ptr, 4)]);
+        let plan = Plan { resources: vec![descriptor], ..Default::default() };
+        put(&mut t.arena.bytes, ARGS + 8, &[u32::MAX, (3 << 28) - 1]);
+        record_pointer_low_write(&mut t, ARGS + 8);
+        let mut varied = false;
+        observe_resources(&mut t, &plan, &regs, None, &mut |scope| {
+            varied |= scope.survey_outcomes(Check::BufferRange.rule(), 0)
+                .any(|outcome| matches!(outcome, Outcome::WifComp(Domain::BufferJointRange { .. })));
+        });
+        assert_eq!(varied, may_vary, "16-byte declaration, pointer offset {offset}");
+    }
 }
 
 fn resource_witnesses(visit: &mut impl FnMut(&Scope)) {

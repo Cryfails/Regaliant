@@ -1461,6 +1461,46 @@ fn the_layers_whose_rectangles_cover_their_whole_level_are_the_overwritten_ones(
 }
 
 #[test]
+fn overwrite_coverage_decides_empty_disjoint_partial_and_full_at_the_real_refill() {
+    let (mut store, arena) = rgba(BASE);
+    let view = t_of(1, 1, 1);
+    let (lo, hi) = span(&store, BASE, 1, 0);
+    write(&mut store, &arena, lo, hi);
+    let half = (0, 0, 128, 256);
+    let right = (128, 0, 256, 256);
+    for (rects, route, full) in [
+        (vec![], "refill_cover_no_rectangles", false),
+        (vec![(0, (0, 0, 0, 256))], "refill_cover_no_intersection", false),
+        (vec![(0, (256, 0, 512, 256))], "refill_cover_no_intersection", false),
+        (vec![(0, half)], "refill_cover_partial", false),
+        (vec![(0, half), (1, right)], "refill_cover_partial", false),
+        (vec![(0, half), (0, right)], "refill_cover_full", true),
+        (vec![(0, L1)], "refill_cover_full", true),
+    ] {
+        let mut decisions = Vec::new();
+        let mut record = |route, pass| decisions.push((route, pass));
+        store.refill_overwrite_with::<true>(&view, &|| rects.clone(), &mut record);
+        assert_eq!(!store.refills.refill.armed.is_empty(), full, "{rects:?}");
+        assert!(decisions.contains(&(route, full)), "{rects:?}: {decisions:?}");
+        assert!(decisions.contains(&("refill_arm_request", true)));
+        assert_eq!(marked(&store, BASE), vec![(1, 0)], "arming never clears the mark");
+    }
+    let mut decisions = Vec::new();
+    store.refill_overwrite_with::<true>(&view, &|| vec![(0, L1), (1, L1)], &mut |route, pass| decisions.push((route, pass)));
+    assert_eq!(store.refills.refill.armed, vec![(BASE, 1, 0)]);
+    assert!(decisions.contains(&("refill_arm_layer_in_view", true)));
+    assert!(decisions.contains(&("refill_arm_layer_outside_view", false)));
+    for (rect, full) in [(half, false), (L1, true)] {
+        let mut decisions = Vec::new();
+        store.refill_overwritten_with::<true>(BASE, 1, &|| vec![(0, rect)], &mut |route, pass| decisions.push((route, pass)));
+        assert!(decisions.contains(&("refill_done_request", true)));
+        assert!(decisions.contains(&(if full { "refill_cover_full" } else { "refill_cover_partial" }, full)));
+        assert_eq!(marked(&store, BASE).is_empty(), full);
+    }
+    done(store);
+}
+
+#[test]
 fn a_dispatch_that_stores_a_whole_level_has_the_owed_cell_of_a_compressed_surface_neither_served_nor_refused_and_then_dropped() {
     // The root-trace case: a guest write over the data of a DCC surface, then the first use is a store of the whole level.
     let (mut s, a) = compressed(false);
@@ -1655,6 +1695,102 @@ fn what_cannot_be_overwritten_whole_asks_for_nothing_a_read_bind_takes_the_armin
     done(s);
     done(d);
     done(v);
+}
+
+pub(in crate::gpu::native_frame) fn overwrite_request_fixtures() -> rdna::seal::WitnessBatch {
+    use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, Run, WitnessBatch};
+    use crate::gpu::native_frame::compute::overwrite::REQUEST;
+
+    let (mut store, arena) = rgba(BASE);
+    let view = t_of(1, 1, 1);
+    let calls = std::cell::Cell::new(0);
+    let rectangles = || {
+        calls.set(calls.get() + 1);
+        vec![(0, L1)]
+    };
+    let mut batch = WitnessBatch::default();
+    let mut ordinal = 0;
+    macro_rules! evaluation {
+        ($phase:literal) => {{
+            ordinal += 1;
+            Evaluation::<On>::begin(&mut batch, || Input {
+                row: REQUEST, scenario: "overwrite-refill", class: $phase,
+                occurrence: Occurrence { command: ordinal, version: 0, generation: 0 },
+                run: Run::Fixture, provenance: Provenance::Exact { facts: "recorded image age, view and mip" },
+                device_offer: 0, specialization: $phase,
+            })
+        }};
+    }
+    store.refill_overwrite_evaluated::<false, _>(&view, &rectangles, &mut |_, _| {}, &mut evaluation!("arm"));
+    store.refill_overwritten_evaluated::<false, _>(BASE, 1, &rectangles, &mut |_, _| {}, &mut evaluation!("done"));
+    assert_eq!(calls.get(), 0);
+    let (lo, hi) = span(&store, BASE, 1, 0);
+    write(&mut store, &arena, lo, hi);
+    for view in [[0; 8], t_of(2, 2, 1)] {
+        store.refill_overwrite_evaluated::<false, _>(&view, &rectangles, &mut |_, _| {}, &mut evaluation!("arm"));
+    }
+    for (base, level) in [(BASE + 0x1000_0000, 1), (BASE, 3)] {
+        store.refill_overwritten_evaluated::<false, _>(base, level, &rectangles, &mut |_, _| {}, &mut evaluation!("done"));
+    }
+    store.active.surfaces.get_mut(&BASE).unwrap().volume = true;
+    store.refill_overwrite_evaluated::<false, _>(&view, &rectangles, &mut |_, _| {}, &mut evaluation!("arm"));
+    store.active.surfaces.get_mut(&BASE).unwrap().volume = false;
+    assert_eq!(calls.get(), 0);
+    store.refill_overwrite_evaluated::<false, _>(&view, &rectangles, &mut |_, _| {}, &mut evaluation!("arm"));
+    store.refill_overwritten_evaluated::<false, _>(BASE, 1, &rectangles, &mut |_, _| {}, &mut evaluation!("done"));
+    assert_eq!(calls.get(), 2);
+    assert!(marked(&store, BASE).is_empty());
+    done(store);
+    batch
+}
+
+#[test]
+fn overwrite_refill_witnesses_the_guards_and_actual_mip_chain() {
+    let (mut store, arena) = rgba(BASE);
+    let view = t_of(1, 1, 1);
+    let no_rects = || panic!("the refill guard must decide before requesting rectangles");
+    let mut decisions = Vec::new();
+    let mut record = |route, pass| decisions.push((route, pass));
+    store.refill_overwrite_with::<true>(&view, &no_rects, &mut record);
+    store.refill_overwritten_with::<true>(BASE, 1, &no_rects, &mut record);
+    let (lo, hi) = span(&store, BASE, 1, 0);
+    write(&mut store, &arena, lo, hi);
+    store.refill_overwrite_with::<true>(&[0; 8], &no_rects, &mut record);
+    store.refill_overwrite_with::<true>(&t_of(0, 1, 1), &no_rects, &mut record);
+    store.refill_overwrite_with::<true>(&t_of(2, 2, 1), &no_rects, &mut record);
+    store.refill_overwritten_with::<true>(BASE + 0x1000_0000, 1, &no_rects, &mut record);
+    store.refill_overwritten_with::<true>(BASE, 3, &no_rects, &mut record);
+    assert_eq!(store.refill_overwrite_extent_with::<true>(BASE, 2, &mut record), Some((128, 128)));
+    assert_eq!(store.refill_overwrite_extent_with::<true>(BASE + 0x1000_0000, 0, &mut record), None);
+
+    let layout = layout_of(27, 56, 256, 256, 3, 2);
+    for volume in [false, true] {
+        let mut other = NativeImages::new();
+        let mut e = if volume {
+            entry(BASE, layout.clone(), vk::Format::R8G8B8A8_UNORM, Made::Texture, 3, 1)
+        } else {
+            entry(BASE, layout.clone(), vk::Format::D32_SFLOAT, Made::Depth, 3, 2)
+        };
+        e.volume = volume;
+        other.surf_insert(BASE, e);
+        assert_eq!(other.refill_overwrite_extent_with::<true>(BASE, 0, &mut record), None);
+        done(other);
+    }
+    assert_eq!(decisions, [
+        ("refill_arm_idle", false),
+        ("refill_done_idle", false),
+        ("refill_arm_view_without_cells", false),
+        ("refill_arm_view_not_owed", false),
+        ("refill_arm_view_not_owed", false),
+        ("refill_done_image_not_owed", false),
+        ("refill_extent_mip_outside_chain", false),
+        ("refill_extent_mip_in_chain", true),
+        ("refill_extent_image_absent", false),
+        ("refill_extent_depth_stencil", false),
+        ("refill_extent_volume", false),
+    ]);
+    assert_eq!(marked(&store, BASE), vec![(1, 0)]);
+    done(store);
 }
 
 #[test]

@@ -134,6 +134,10 @@ pub(crate) struct VkPools;
 impl PoolDevice for VkPools {
     fn create(&mut self, sets: u32, sizes: &[vk::DescriptorPoolSize]) -> Result<vk::DescriptorPool, vk::Result> {
         let info = vk::DescriptorPoolCreateInfo::default().max_sets(sets).pool_sizes(sizes);
+        #[cfg(test)]
+        if let Some(error) = crate::gpu::vk::test_failure::take(crate::gpu::vk::test_failure::Call::CpDescriptorPool) {
+            return Err(error);
+        }
         unsafe { crate::gpu::vk::ctx().device.create_descriptor_pool(&info, None).map_err(vk_lost("vkCreateDescriptorPool")) }
     }
 

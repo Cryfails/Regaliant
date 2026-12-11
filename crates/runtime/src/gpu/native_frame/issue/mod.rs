@@ -221,6 +221,7 @@ pub struct Session<D: ReplayDiagnostics = NoDiag, const RUN_ALL: bool = false, P
     prev: seam::PrevWrites,
     /// Per-save diagnostic totals in the selected replay; zero-sized in ordinary replay.
     allwhy: D::Totals,
+    device_seal: <D::WhatIf as rdna::seal::EvaluationPolicy>::Batch,
     /// `--dump-image` (the replay's test side): the images dumped after each frame's final submit.
     dump: Option<super::dump::DumpPlan>,
     /// `--compare-gimg` (the replay's test side): the saved images compared after each frame's final submit.
@@ -241,13 +242,24 @@ impl Session {
 }
 
 impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN_ALL, P> {
-    pub(super) fn with_diagnostics(host: &Arc<FileHost>, frames: &[usize], mut consumers: Consumers, registry: Arc<sched::SavedRegistry>, prt_pictures: P::Output) -> Result<Self, String> {
+    pub(super) fn with_diagnostics(host: &Arc<FileHost>, frames: &[usize], consumers: Consumers, registry: Arc<sched::SavedRegistry>, prt_pictures: P::Output) -> Result<Self, String> {
+        Self::with_diagnostics_queue(host, frames, consumers, registry, prt_pictures, None)
+    }
+
+    pub(super) fn with_diagnostics_queue(
+        host: &Arc<FileHost>, frames: &[usize], mut consumers: Consumers, registry: Arc<sched::SavedRegistry>,
+        prt_pictures: P::Output, queue: Option<&mut rdna::seal::Evaluation<'_, rdna::seal::On>>,
+    ) -> Result<Self, String> {
         if RUN_ALL {
             consumers.images.set_run_all(true);
         }
         let arena = GpuArena::build_run(host, frames)?;
-        let rec = VkRecorder::<P, D::WriterFence>::with_writer_fences(arena.buffers(), arena.written.clone())?;
-        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), allwhy: D::Totals::default(), dump: None, compare: None, prt_pictures, registry, sparse_replay: None })
+        let rec = if queue.is_some() {
+            VkRecorder::<P, D::WriterFence>::with_writer_fences_and_queue(arena.buffers(), arena.written.clone(), queue)
+        } else {
+            VkRecorder::<P, D::WriterFence>::with_writer_fences(arena.buffers(), arena.written.clone())
+        }?;
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), allwhy: D::Totals::default(), device_seal: Default::default(), dump: None, compare: None, prt_pictures, registry, sparse_replay: None })
     }
 
     pub(super) fn attach_sparse_replay(&mut self, host: &FileHost) {
@@ -279,6 +291,10 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         self.parts.as_mut().ok_or("session: an earlier frame failed")?.rec.enable_gpu_time()
     }
 
+    pub(super) fn set_device_seal(&mut self, batch: <D::WhatIf as rdna::seal::EvaluationPolicy>::Batch) {
+        self.device_seal = batch;
+    }
+
     /// The guest ranges the last frame's recorded work wrote (the device bytes there are not the save's).
     pub(crate) fn all_reasons(&self) -> Option<String> {
         D::text(&self.allwhy)
@@ -307,6 +323,11 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             let capture = NEXT_SEAL_CAPTURE.fetch_add(1, Ordering::Relaxed);
             D::what_if(&mut diagnostics).shader_checks.start_sealed_replay();
             D::what_if(&mut diagnostics).seal_replay = Some((capture, frame as u64));
+            D::what_if(&mut diagnostics).start_fixcompc_capture();
+            if first {
+                use allwhy::what_if::Policy as _;
+                D::WhatIf::attach_device_seal(D::what_if(&mut diagnostics), std::mem::take(&mut self.device_seal));
+            }
         }
         if !first {
             let changed = arena.begin_frame(frame, &self.dirty)?;
@@ -348,6 +369,11 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         }
         let mut world = World::<D, P>::with_diagnostics(arena, rec, consumers, diagnostics, pictures);
         world.unrun.run_all = RUN_ALL;
+        let capture = if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+            D::what_if(&mut world.allwhy).native_seal_capture.expect("compute replay capture")
+        } else {
+            0
+        };
         if self.compare.is_some() {
             world.unrun.notes = Some(std::collections::BTreeMap::new());
         }
@@ -358,8 +384,14 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             seam::HoleSink::hole(&mut world.holes, Hole::new(kind.as_str(), *addr));
         }
         let sh = Shared::new(world, host.clone(), plan.len(), self.registry.clone());
+        use allwhy::what_if::Policy as _;
+        let cp_seal = D::WhatIf::cp_seal_frame(&sh.book, capture);
         let seeds = seeds.as_deref().unwrap_or(&[]);
         let ends = walk(&sh, &plan, seeds);
+        if D::WhatIf::ENABLED {
+            let batches = D::WhatIf::finish_cp_seal(cp_seal);
+            D::what_if(&mut sh.world().allwhy).cp_seal_batches = batches;
+        }
         let display = save.meta.display[frame];
         let mut picture = None;
         let mut display_written = false;

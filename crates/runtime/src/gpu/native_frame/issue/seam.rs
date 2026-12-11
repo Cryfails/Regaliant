@@ -2269,6 +2269,20 @@ pub trait ImageStore {
     fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, super::super::images::CoverRect)>) {
         let _ = (base, level, rects);
     }
+    /// Replay-only observation at the native lazy-refill guards.
+    fn refill_overwrite_sealed(
+        &mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, super::super::images::CoverRect)>,
+        _: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
+    ) {
+        self.refill_overwrite(tsharp, rects);
+    }
+    fn refill_overwritten_sealed(
+        &mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, super::super::images::CoverRect)>,
+        _: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
+    ) {
+        self.refill_overwritten(base, level, rects);
+    }
+
     /// Whether a buffer reader of `r` is owed a [`ImageStore::sync_to_arena`]: an image whose guest memory meets `r` holds the newest bytes,
     /// or the save names GPU-image memory in `r` that no image of the store covers. A pure query (nothing is recorded); false by default.
     fn guest_sync_owed(&self, arena: &dyn Arena, r: GuestRange) -> bool {
@@ -2637,7 +2651,7 @@ pub trait DispatchConsumer {
     /// device that only the CPU can name (a hole per finding). Nothing by default.
     fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
     /// Replay WhatIf can receive the watchdog's existing readback result.
-    fn frame_end_with_fence(&mut self, cx: &mut Ctx<'_>) -> Option<(At, Result<(), &'static str>)> {
+    fn frame_end_with_fence(&mut self, cx: &mut Ctx<'_>, _: &mut super::allwhy::what_if::Scope) -> Option<(At, Result<(), &'static str>)> {
         self.frame_end(cx);
         None
     }

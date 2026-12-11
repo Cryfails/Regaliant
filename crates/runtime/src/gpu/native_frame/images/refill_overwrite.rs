@@ -33,6 +33,15 @@ use crate::gpu::native_frame::images::*;
 
 /// The layers of `rects` (layer, rectangle in texels of one level of `extent`) that cover their whole level, in order of layer.
 pub fn covered_layers(extent: (u32, u32), rects: &[(u32, CoverRect)]) -> Vec<u32> {
+    covered_layers_with::<false>(extent, rects, &mut |_, _| {})
+}
+
+pub(in crate::gpu::native_frame::images) fn covered_layers_with<const OBSERVE: bool>(
+    extent: (u32, u32), rects: &[(u32, CoverRect)], decide: &mut impl FnMut(&'static str, bool),
+) -> Vec<u32> {
+    if OBSERVE && rects.is_empty() {
+        decide("refill_cover_no_rectangles", false);
+    }
     let mut layers: Vec<u32> = rects.iter().map(|r| r.0).collect();
     layers.sort_unstable();
     layers.dedup();
@@ -43,7 +52,16 @@ pub fn covered_layers(extent: (u32, u32), rects: &[(u32, CoverRect)]) -> Vec<u32
             for (_, rect) in rects.iter().filter(|r| r.0 == y) {
                 cover = Cover::with(cover, &Must::Rect { rect: *rect, extent });
             }
-            cover.is_some_and(|c| c.is_full())
+            let full = cover.as_ref().is_some_and(Cover::is_full);
+            if OBSERVE {
+                let route = match cover {
+                    Some(Cover::Full) => "refill_cover_full",
+                    Some(Cover::Rects { .. }) => "refill_cover_partial",
+                    None => "refill_cover_no_intersection",
+                };
+                decide(route, full);
+            }
+            full
         })
         .collect()
 }
@@ -51,34 +69,145 @@ pub fn covered_layers(extent: (u32, u32), rects: &[(u32, CoverRect)]) -> Vec<u32
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// The level extent of the cells of the image at `base` a dispatch can overwrite whole: None for a volume, a depth or stencil image or a level the
     /// image does not have (their cells are served or refused as before).
+    #[cfg(test)]
     pub(in crate::gpu::native_frame::images) fn refill_overwrite_extent(&self, base: u64, level: u32) -> Option<(u32, u32)> {
-        let e = self.active.surfaces.get(&base)?;
-        (!e.volume && !vkformat::is_depth_stencil(e.format) && level < e.levels).then(|| ((e.width >> level).max(1), (e.height >> level).max(1)))
+        self.refill_overwrite_extent_with::<false>(base, level, &mut |_, _| {})
     }
 
-    /// See [`ImageStore::refill_overwrite`].
+    pub(in crate::gpu::native_frame::images) fn refill_overwrite_extent_with<const OBSERVE: bool>(
+        &self, base: u64, level: u32, decide: &mut impl FnMut(&'static str, bool),
+    ) -> Option<(u32, u32)> {
+        let Some(e) = self.active.surfaces.get(&base) else {
+            if OBSERVE { decide("refill_extent_image_absent", false); }
+            return None;
+        };
+        if e.volume {
+            if OBSERVE { decide("refill_extent_volume", false); }
+            return None;
+        }
+        if vkformat::is_depth_stencil(e.format) {
+            if OBSERVE { decide("refill_extent_depth_stencil", false); }
+            return None;
+        }
+        if level >= e.levels {
+            if OBSERVE { decide("refill_extent_mip_outside_chain", false); }
+            return None;
+        }
+        if OBSERVE { decide("refill_extent_mip_in_chain", true); }
+        Some(((e.width >> level).max(1), (e.height >> level).max(1)))
+    }
+
+    /// Before binding a write-only image, arm only the owed cells it overwrites whole.
     pub(in crate::gpu::native_frame::images) fn refill_overwrite(&mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
+        self.refill_overwrite_with::<false>(tsharp, rects, &mut |_, _| {});
+    }
+
+    pub(in crate::gpu::native_frame::images) fn refill_overwrite_with<const OBSERVE: bool>(
+        &mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, CoverRect)>,
+        decide: &mut impl FnMut(&'static str, bool),
+    ) {
+        self.refill_overwrite_evaluated::<OBSERVE, _>(tsharp, rects, decide, &mut rdna::seal::Evaluation::off());
+    }
+
+    fn decide_arm_request<const OBSERVE: bool, P: rdna::seal::EvaluationPolicy>(
+        &mut self, tsharp: &[u32; 8], decide: &mut impl FnMut(&'static str, bool),
+        evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Option<(u64, u32, (u32, u32), (u32, u32))> {
         self.refills.refill.armed.clear();
         if self.refills.refill.is_idle() {
-            return;
+            if OBSERVE { decide("refill_arm_idle", false); }
+            return rdna::decide!(P, evaluation, "wifcomp.overwrite.request.arm_idle", None);
         }
-        let Some(TextureUse::Cells(base, (lo, hi), layers)) = self.refill_texture_view(tsharp, true, ImageUses::default()) else { return };
-        if lo != hi || !self.refill_view_owed(base, (lo, hi), layers) {
-            return;
+        let Some(TextureUse::Cells(base, (lo, hi), layers)) = self.refill_texture_view(tsharp, true, ImageUses::default()) else {
+            if OBSERVE { decide("refill_arm_view_without_cells", false); }
+            return rdna::decide!(P, evaluation, "wifcomp.overwrite.request.arm_no_cells", None);
+        };
+        // The write view always supplies (base_level, base_level).
+        if lo != hi {
+            return None;
         }
-        let Some(extent) = self.refill_overwrite_extent(base, lo) else { return };
+        if !self.refill_view_owed(base, (lo, hi), layers) {
+            if OBSERVE { decide("refill_arm_view_not_owed", false); }
+            return rdna::decide!(P, evaluation, "wifcomp.overwrite.request.arm_current", None);
+        }
+        let Some(extent) = self.refill_overwrite_extent_with::<OBSERVE>(base, lo, decide) else {
+            return rdna::decide!(P, evaluation, "wifcomp.overwrite.request.arm_no_extent", None);
+        };
+        if OBSERVE { decide("refill_arm_request", true); }
+        rdna::decide!(P, evaluation, "wifcomp.overwrite.request.arm_needed", Some((base, lo, layers, extent)))
+    }
+
+    #[inline]
+    fn arm_request<const OBSERVE: bool, P: rdna::seal::EvaluationPolicy>(
+        &mut self, tsharp: &[u32; 8],
+        decide: &mut impl FnMut(&'static str, bool), evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Option<(u64, u32, (u32, u32), (u32, u32))> {
+        let request = self.decide_arm_request::<OBSERVE, P>(tsharp, decide, evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.overwrite.request.arm_use", request)
+    }
+
+    pub(in crate::gpu::native_frame::images) fn refill_overwrite_evaluated<const OBSERVE: bool, P: rdna::seal::EvaluationPolicy>(
+        &mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, CoverRect)>,
+        decide: &mut impl FnMut(&'static str, bool), evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) {
+        let Some((base, lo, layers, extent)) = self.arm_request::<OBSERVE, P>(tsharp, decide, evaluation) else { return };
         let (first, count) = (layers.0, layers.1.max(1));
-        let cells: Vec<(u64, u32, u32)> = covered_layers(extent, &rects()).into_iter().filter(|&y| y >= first && y - first < count).map(|y| (base, lo, y)).collect();
+        let cells = covered_layers_with::<OBSERVE>(extent, &rects(), decide).into_iter().filter_map(|y| {
+            let in_view = y >= first && y - first < count;
+            if OBSERVE {
+                decide(if in_view { "refill_arm_layer_in_view" } else { "refill_arm_layer_outside_view" }, in_view);
+            }
+            in_view.then_some((base, lo, y))
+        }).collect();
         self.refills.refill.armed = cells;
     }
 
-    /// See [`ImageStore::refill_overwritten`].
+    /// Once the dispatch is recorded, clear the marks for the cells it overwrites whole.
     pub(in crate::gpu::native_frame::images) fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
-        if self.refills.refill.stale.is_empty() || !self.refills.refill.stale.contains_key(&base) {
-            return;
+        self.refill_overwritten_with::<false>(base, level, rects, &mut |_, _| {});
+    }
+
+    pub(in crate::gpu::native_frame::images) fn refill_overwritten_with<const OBSERVE: bool>(
+        &mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, CoverRect)>,
+        decide: &mut impl FnMut(&'static str, bool),
+    ) {
+        self.refill_overwritten_evaluated::<OBSERVE, _>(base, level, rects, decide, &mut rdna::seal::Evaluation::off());
+    }
+
+    fn decide_done_request<const OBSERVE: bool, P: rdna::seal::EvaluationPolicy>(
+        &self, base: u64, level: u32, decide: &mut impl FnMut(&'static str, bool),
+        evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Option<(u32, u32)> {
+        if self.refills.refill.stale.is_empty() {
+            if OBSERVE { decide("refill_done_idle", false); }
+            return rdna::decide!(P, evaluation, "wifcomp.overwrite.request.done_idle", None);
         }
-        let Some(extent) = self.refill_overwrite_extent(base, level) else { return };
-        for y in covered_layers(extent, &rects()) {
+        if !self.refills.refill.stale.contains_key(&base) {
+            if OBSERVE { decide("refill_done_image_not_owed", false); }
+            return rdna::decide!(P, evaluation, "wifcomp.overwrite.request.done_current", None);
+        }
+        let Some(extent) = self.refill_overwrite_extent_with::<OBSERVE>(base, level, decide) else {
+            return rdna::decide!(P, evaluation, "wifcomp.overwrite.request.done_no_extent", None);
+        };
+        if OBSERVE { decide("refill_done_request", true); }
+        rdna::decide!(P, evaluation, "wifcomp.overwrite.request.done_needed", Some(extent))
+    }
+
+    #[inline]
+    fn done_request<const OBSERVE: bool, P: rdna::seal::EvaluationPolicy>(
+        &mut self, base: u64, level: u32,
+        decide: &mut impl FnMut(&'static str, bool), evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Option<(u32, u32)> {
+        let request = self.decide_done_request::<OBSERVE, P>(base, level, decide, evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.overwrite.request.done_use", request)
+    }
+
+    pub(in crate::gpu::native_frame::images) fn refill_overwritten_evaluated<const OBSERVE: bool, P: rdna::seal::EvaluationPolicy>(
+        &mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, CoverRect)>,
+        decide: &mut impl FnMut(&'static str, bool), evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) {
+        let Some(extent) = self.done_request::<OBSERVE, P>(base, level, decide, evaluation) else { return };
+        for y in covered_layers_with::<OBSERVE>(extent, &rects(), decide) {
             self.refill_cleared(base, level, level, (y, 1));
         }
     }

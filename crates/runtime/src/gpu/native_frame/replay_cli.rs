@@ -340,6 +340,16 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     }
 }
 
+fn attach_sparse_for_run_all<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: super::prtpics::policy::Policy>(
+    session: &mut issue::Session<D, RUN_ALL, P>, host: &FileHost, draws: bool,
+) {
+    // Attachment imports the saved PRT apertures and changes image creation choices.
+    // Keep strict replay on the pre-binder path, including its original named fallbacks.
+    if RUN_ALL && draws {
+        session.attach_sparse_replay(host);
+    }
+}
+
 fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: super::prtpics::policy::Policy>(a: &ReplayArgs) -> Result<(), String> {
     use issue::allwhy::what_if::Policy as WhatIfPolicy;
     // The save load's phases (one line after the first frame's map, `save_load_line`).
@@ -456,9 +466,7 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
     drop(queue);
     host.set_adopt_inflated(false);
     let mut session = session.map_err(|e| format!("native issue: {e}"))?;
-    if draws {
-        session.attach_sparse_replay(&host);
-    }
+    attach_sparse_for_run_all(&mut session, &host, draws);
     if D::WhatIf::ENABLED {
         session.set_device_seal(D::WhatIf::set_device_seal(device_batch));
     }
@@ -867,6 +875,10 @@ fn compare(args: &[String]) -> Result<bool, String> {
     }
     Ok(d.differing_pixels == 0)
 }
+
+#[cfg(test)]
+#[path = "replay_sparse_parity_tests.rs"]
+mod sparse_parity_tests;
 
 #[cfg(test)]
 mod tests {

@@ -68,6 +68,11 @@ fn image_checks(watch: impl Watch) {
     vkformat::made_up_device(None);
 
     let offered = texture_words(9, 56, 64, 16);
+    // Table 45 has a nine-bit T# format. Table 47 gives no encoding
+    // for 511, so the native format lookup has no candidate to offer.
+    let reserved_format = texture_words(9, 511, 64, 16);
+    assert!(images::texture_spec(&reserved_format).is_err());
+    images::observe_texture_fields(reserved_format.map(Some), Some(ImageUses::default()), false, watch);
     let mut no_base = offered;
     no_base[0] = 0;
     let mut bad_bits = offered;
@@ -129,6 +134,11 @@ fn sampler_checks(watch: impl Watch) {
             max_anisotropy: if offer { 16.0 } else { 1.0 },
         };
         let uses = SampleUses { perf_mod: Some(2), degamma_view: offer, ..Default::default() };
+        // Table 46, DISABLE_CUBE_WRAP. The strict sampler accepts the flag
+        // only with the Vulkan non-seamless cube-map feature.
+        let disable_cube_wrap = [1 << 28, 0, 0, 0];
+        assert_eq!(sampler::decode_for(disable_cube_wrap, false, caps, uses).is_ok(), offer);
+        sampler::observe_native_fields_with_caps(disable_cube_wrap.map(Some), Some(uses), Some(caps), watch);
         sampler::observe_native_fields_with_caps([None; 4], Some(uses), Some(caps), watch);
         sampler::observe_native_fields_with_caps([None; 4], Some(SampleUses::default()), Some(caps), watch);
         for (raw, uses) in [

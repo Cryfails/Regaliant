@@ -431,7 +431,6 @@ const GRAPHICS_BASE: &str = "the admitted argument base has the graphics shader 
 const UNKNOWN_BASES: &str = "SET_BASE missed both admitted base routes";
 const WAIT_WORD: &str = "the opcode arm is WAIT_REG_MEM";
 const WAIT_DOUBLEWORD: &str = "the opcode arm is WAIT_REG_MEM64";
-const COND_MAPPED_READ: &str = "the COND_EXEC address has a mapped host interval of four bytes";
 const SHORT_DRAW: &str = "the packet failed PAYLOAD_MIN under the type-3 opcode";
 const SHORT_HOOK: &str = "the run-all replay supplies its installed hook for a short CP packet";
 
@@ -605,10 +604,6 @@ fn prove_exit_domain(classes: &[(&str, &str)], premises: &str) -> bool {
             readers.packet(op::WAIT_REG_MEM64, 0, &[0, 0, 0, 0, 1, 0, 1, 0]),
             Flow::Next
         ),
-        COND_MAPPED_READ => assert_eq!(
-            readers.packet(op::COND_EXEC, 0, &[DATA, 0, 0, 1]),
-            Flow::Skip(1)
-        ),
         _ => return false,
     }
     readers.assert_same_state();
@@ -755,14 +750,6 @@ pub(crate) fn domain_proofs() -> Vec<DomainProof<'static>> {
             "AMD PAL PM4_ME_WAIT_REG_MEM64",
             WAIT_DOUBLEWORD,
             "The WAIT_REG_MEM64 opcode uses two dwords for each compare operand for all legal wait controls. Only the separate WAIT_REG_MEM opcode can select the dword form.",
-            pass,
-        ),
-        proof(CondMappedRead::ROW,
-            "translation.reader.packet.cond_mapped_read",
-            "translation.reader.packet.cond_mapped_read.taken",
-            "AMD PAL PM4_PFP_COND_EXEC",
-            COND_MAPPED_READ,
-            "The successful host mapping for the four-byte COND_EXEC interval is the only prerequisite. Every decoded address that passes mapping reaches before_cpu_read. An unproved read is handled by the next predicate.",
             pass,
         ),
         proof(NoContext::ROW,
@@ -1148,6 +1135,39 @@ fn packet_exit_reports_cannot_credit_unreached_handlers() {
     assert!(batch.events().all(|(witness, _, input)|
         input.occurrence.command != 1 || witness.predicate() != "translation.reader.packet.opcode"
     ));
+}
+
+#[test]
+fn cond_exec_mapping_admits_only_mapped_intervals() {
+    use rdna::seal::Outcome;
+    const MAPPED: &str = "translation.reader.packet.cond_mapped_read.taken";
+    const UNMAPPED: &str = "translation.reader.packet.cond_mapped_read.unmapped";
+    for (mapped, read_unproved, flow, branch, outcome, proof_checked) in [
+        (false, false, Flow::Next, UNMAPPED, Outcome::Fail, false),
+        (true, true, Flow::Stop, MAPPED, Outcome::Pass, true),
+        (true, false, Flow::Skip(1), MAPPED, Outcome::Pass, true),
+    ] {
+        let batch = Arc::new(Mutex::new(WitnessBatch::default()));
+        let mut readers = Readers::new(&batch, || {
+            host(0, 0, mapped, read_unproved.then_some(u64::from(DATA)))
+        });
+        assert_eq!(readers.packet(op::COND_EXEC, 0, &[DATA, 0, 0, 1]), flow);
+        let cond_command = readers.on.reader_at(COMMAND).cmd();
+        // A matching address on an unrelated packet cannot earn this receipt.
+        assert_eq!(readers.packet(op::NOP, 0, &[DATA]), Flow::Next);
+        readers.assert_same_state();
+
+        let batch = batch.lock().unwrap();
+        let mappings: Vec<_> = batch.events()
+            .filter(|(_, _, input)| input.row == packet_seal::CondMappedRead::ROW)
+            .map(|(witness, _, input)| (witness.branch(), witness.outcome(), input.occurrence.command))
+            .collect();
+        assert_eq!(mappings, [(branch, outcome, cond_command)]);
+        assert_eq!(
+            batch.events().filter(|(_, _, input)| input.row == packet_seal::CondVisible::ROW).count(),
+            usize::from(proof_checked),
+        );
+    }
 }
 
 #[test]

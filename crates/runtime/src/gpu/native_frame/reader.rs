@@ -1014,8 +1014,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
             taken
         } {
             return {
-                let (mut evaluation, result) =
-                    evaluate::<P, packet_seal::NestedEmptyReturn>(batch, run, || self.reader_at(at), ());
+                let mut evaluation = packet_seal::begin::<P>(
+                    batch, run, || self.reader_at(at), packet_seal::NestedEmptyReturn::ROW, packet_seal::NestedEmptyReturn::FACTS,
+                );
+                let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.nested_empty_return.taken", false);
                 rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.nested_empty_return.consume", result)
             };
         }
@@ -1028,8 +1030,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
             pass
         } {
             let admit = {
-                let (mut evaluation, result) =
-                    evaluate::<P, packet_seal::NestedDepthReturn>(batch, run, || self.reader_at(at), ());
+                let mut evaluation = packet_seal::begin::<P>(
+                    batch, run, || self.reader_at(at), packet_seal::NestedDepthReturn::ROW, packet_seal::NestedDepthReturn::FACTS,
+                );
+                let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.nested_depth_return.taken", false);
                 rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.nested_depth_return.consume", result)
             };
             self.stop_range(name::STOP_INDIRECT_DEPTH, at, base, 4 * u64::from(size));
@@ -1381,8 +1385,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
         } else {
             let command = At { queue: self.queue, submit: self.counts.submits, packet: at, seq: self.counts.packets };
             let current = {
-                let (mut evaluation, result) =
-                    evaluate::<P, packet_seal::SaveContext>(batch, run, || self.reader_at(at), (command, opcode, !draw_or_dispatch(opcode)));
+                let mut evaluation = packet_seal::begin::<P>(
+                    batch, run, || self.reader_at(at), packet_seal::SaveContext::ROW, packet_seal::SaveContext::FACTS,
+                );
+                let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.packet_save_context.yes", (command, opcode, !draw_or_dispatch(opcode)));
                 rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.packet_save_context.consume", result)
             };
             self.host.replay_cp_packet(Some(current));
@@ -1491,12 +1497,50 @@ impl<D: ReplayDiagnostics> Reader<D> {
     }
 
     #[inline(always)]
-    fn cond_exec_mapped<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>, address: u64) -> bool {
+    fn cond_exec_mapped<'a, P: EvaluationPolicy>(
+        &mut self,
+        batch: &'a mut P::Batch,
+        run: Option<SealRun>,
+        at: u64,
+        address: u64,
+    ) -> (Evaluation<'a, P>, Option<u64>) {
+        let mut mapping = packet_seal::begin::<P>(
+            batch, run, || self.reader_at(at), packet_seal::CondMapped::ROW, packet_seal::CondMapped::FACTS,
+        );
         if self.host.mapped(address, 4) {
-            rdna::decide!(P, evaluation, "translation.reader.packet.cond_mapped.yes", true)
+            let mapped = rdna::decide!(P, &mut mapping, "translation.reader.packet.cond_mapped.yes", true);
+            self.adopt_cond_mapping(&mut mapping, at, address, mapped);
+            drop(mapping);
+            let mut read = packet_seal::begin::<P>(
+                batch, run, || self.reader_at(at),
+                packet_seal::CondMappedRead::ROW, packet_seal::CondMappedRead::FACTS,
+            );
+            let address = rdna::decide!(P, &mut read, "translation.reader.packet.cond_mapped_read.taken", Some(address));
+            (read, address)
         } else {
-            rdna::decide!(P, evaluation, "translation.reader.packet.cond_mapped.no", false)
+            let mapped = rdna::decide!(P, &mut mapping, "translation.reader.packet.cond_mapped.no", false);
+            self.adopt_cond_mapping(&mut mapping, at, address, mapped);
+            drop(mapping);
+            let mut read = packet_seal::begin::<P>(
+                batch, run, || self.reader_at(at),
+                packet_seal::CondMappedRead::ROW, packet_seal::CondMappedRead::FACTS,
+            );
+            let address = rdna::decide!(P, &mut read, "translation.reader.packet.cond_mapped_read.unmapped", None);
+            (read, address)
         }
+    }
+
+    #[inline(always)]
+    fn adopt_cond_mapping<P: EvaluationPolicy>(
+        &mut self,
+        evaluation: &mut Evaluation<'_, P>,
+        at: u64,
+        address: u64,
+        mapped: bool,
+    ) {
+        let mapped = rdna::consume_decision!(P, evaluation, "translation.reader.packet.cond_mapped.consume", mapped);
+        self.reader_source(self.reader_at(at), sites::COND_MAPPED,
+            WhatIfOutcome::Exact(mapped), Some(address), name::COND_EXEC_UNREADABLE);
     }
 
     #[inline(always)]
@@ -1598,7 +1642,16 @@ impl<D: ReplayDiagnostics> Reader<D> {
                         WhatIfOutcome::Selector { taken, route: "agc_private_packet" }, Some(n), "-");
                     taken
                 } {
-                    let operation = p(1);
+                    let (operation, words) = {
+                        let mut evaluation = packet_seal::begin::<P>(
+                            batch, run, || self.reader_at(at),
+                            packet_seal::PrivateInvocation::ROW, packet_seal::PrivateInvocation::FACTS,
+                        );
+                        let invocation = rdna::decide!(
+                            P, &mut evaluation, "translation.reader.packet.private_invocation.taken", (p(1), n - 2),
+                        );
+                        rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.private_invocation.consume", invocation)
+                    };
                     if {
                         let (mut evaluation, taken) =
                             evaluate::<P, packet_seal::PrivateContext>(batch, run, || self.reader_at(at), (D::ENABLED, operation));
@@ -1611,11 +1664,6 @@ impl<D: ReplayDiagnostics> Reader<D> {
                         *kind = operation;
                         *cp = false;
                     }
-                    let (operation, words) = {
-                        let (mut evaluation, result) =
-                            evaluate::<P, packet_seal::PrivateInvocation>(batch, run, || self.reader_at(at), (operation, n - 2));
-                        rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.private_invocation.consume", result)
-                    };
                     if P::SEALED_EVALUATION && operation == pop::BRANCH {
                         P::flush(self, batch, run);
                     }
@@ -1643,8 +1691,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     self.note_skip_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_RESERVED_DETAIL | p(0) >> 16);
                 } else {
                     self.set_range(Space::Ctx, {
-                        let (mut evaluation, result) =
-                            evaluate::<P, packet_seal::ContextWrite>(batch, run, || self.reader_at(at), p(0));
+                        let mut evaluation = packet_seal::begin::<P>(
+                            batch, run, || self.reader_at(at), packet_seal::ContextWrite::ROW, packet_seal::ContextWrite::FACTS,
+                        );
+                        let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.context_write.taken", p(0));
                         rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.context_write.consume", result)
                     }, n, p);
                 }
@@ -1693,8 +1743,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     }
                 } else {
                     self.set_range(Space::Sh, {
-                        let (mut evaluation, result) =
-                            evaluate::<P, packet_seal::ShaderWrite>(batch, run, || self.reader_at(at), p(0) & 0xFFFF);
+                        let mut evaluation = packet_seal::begin::<P>(
+                            batch, run, || self.reader_at(at), packet_seal::ShaderWrite::ROW, packet_seal::ShaderWrite::FACTS,
+                        );
+                        let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.shader_write.taken", p(0) & 0xFFFF);
                         rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.shader_write.consume", result)
                     }, n, p);
                 }
@@ -1718,8 +1770,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     self.note_skip_detail(name::REG_INDEX_UNMODELLED, p(0) >> 16);
                 } else {
                     self.set_range(Space::Uc, {
-                        let (mut evaluation, result) =
-                            evaluate::<P, packet_seal::UconfigWrite>(batch, run, || self.reader_at(at), p(0));
+                        let mut evaluation = packet_seal::begin::<P>(
+                            batch, run, || self.reader_at(at), packet_seal::UconfigWrite::ROW, packet_seal::UconfigWrite::FACTS,
+                        );
+                        let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.uconfig_write.taken", p(0));
                         rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.uconfig_write.consume", result)
                     }, n, p);
                 }
@@ -1979,8 +2033,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     self.note_skip_detail(name::STREAMOUT_STAT_EVENT_UNMODELLED, event);
                 } else {
                     named = {
-                        let (mut evaluation, result) =
-                            evaluate::<P, packet_seal::OtherEvent>(batch, run, || self.reader_at(at), ());
+                        let mut evaluation = packet_seal::begin::<P>(
+                            batch, run, || self.reader_at(at), packet_seal::OtherEvent::ROW, packet_seal::OtherEvent::FACTS,
+                        );
+                        let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.other_event.taken", false);
                         rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.other_event.consume", result)
                     };
                 }
@@ -2139,16 +2195,20 @@ impl<D: ReplayDiagnostics> Reader<D> {
                         self.bases_unknown &= !2;
                     } else {
                         self.draw_indirect_base = {
-                            let (mut evaluation, result) =
-                                evaluate::<P, packet_seal::GraphicsBase>(batch, run, || self.reader_at(at), base);
+                            let mut evaluation = packet_seal::begin::<P>(
+                                batch, run, || self.reader_at(at), packet_seal::GraphicsBase::ROW, packet_seal::GraphicsBase::FACTS,
+                            );
+                            let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.graphics_base.taken", base);
                             rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.graphics_base.consume", result)
                         };
                         self.bases_unknown &= !1;
                     }
                 } else {
                     let unknown = {
-                        let (mut evaluation, result) =
-                            evaluate::<P, packet_seal::UnknownBases>(batch, run, || self.reader_at(at), ());
+                        let mut evaluation = packet_seal::begin::<P>(
+                            batch, run, || self.reader_at(at), packet_seal::UnknownBases::ROW, packet_seal::UnknownBases::FACTS,
+                        );
+                        let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.unknown_bases.taken", 3);
                         rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.unknown_bases.consume", result)
                     };
                     self.note_skip_detail(name::SET_BASE_UNKNOWN, p(0) & 0xF | (h >> 1 & 1) << 4);
@@ -2253,8 +2313,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "wait_reg_mem", encodings: None }, Some(u64::from(opcode)), "-");
                 let address = addr64(p(1), p(2));
                 let wide = {
-                    let (mut evaluation, result) =
-                        evaluate::<P, packet_seal::WaitWord>(batch, run, || self.reader_at(at), ());
+                    let mut evaluation = packet_seal::begin::<P>(
+                        batch, run, || self.reader_at(at), packet_seal::WaitWord::ROW, packet_seal::WaitWord::FACTS,
+                    );
+                    let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.wait_word.taken", false);
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.wait_word.consume", result)
                 };
                 return self.wait_reg_mem(control, address, wide, p(3) as u64, p(4) as u64);
@@ -2268,8 +2330,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "wait_reg_mem64", encodings: None }, Some(u64::from(opcode)), "-");
                 let address = addr64(p(1), p(2));
                 let wide = {
-                    let (mut evaluation, result) =
-                        evaluate::<P, packet_seal::WaitDoubleword>(batch, run, || self.reader_at(at), ());
+                    let mut evaluation = packet_seal::begin::<P>(
+                        batch, run, || self.reader_at(at), packet_seal::WaitDoubleword::ROW, packet_seal::WaitDoubleword::FACTS,
+                    );
+                    let result = rdna::decide!(P, &mut evaluation, "translation.reader.packet.wait_doubleword.taken", true);
                     rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.wait_doubleword.consume", result)
                 };
                 return self.wait_reg_mem(control, address, wide, addr64(p(3), p(4)), addr64(p(5), p(6)));
@@ -2284,28 +2348,18 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 self.reader_source(self.reader_at(at), sites::PACKET_OPCODE, WhatIfOutcome::Disposition { route: "cond_exec", encodings: None }, Some(u64::from(opcode)), "-");
                 let a = addr64(address_low, p(1));
                 let skip = p(3) & 0x3FFF;
-                let read_proof =
-                    if {
-                        let mut evaluation =
-                            packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::CondMapped::ROW, packet_seal::CondMapped::FACTS);
-                        let pass = self.cond_exec_mapped(&mut evaluation, a);
-                        let pass = rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_mapped.consume", pass);
-                        self.reader_source(self.reader_at(at), sites::COND_MAPPED,
-                            WhatIfOutcome::Exact(pass), Some(a), name::COND_EXEC_UNREADABLE);
-                        pass
-                    } {
-                        let address = {
-                            let (mut evaluation, result) =
-                                evaluate::<P, packet_seal::CondMappedRead>(batch, run, || self.reader_at(at), a);
-                            rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_mapped_read.consume", result)
-                        };
-                        let mut evaluation =
-                            packet_seal::begin::<P>(batch, run, || self.reader_at(at), packet_seal::CondVisible::ROW, packet_seal::CondVisible::FACTS);
-                        let visible = self.before_cpu_read_with(&mut evaluation, address, 4);
-                        Some(rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_visible.consume", visible))
-                    } else {
-                        None
-                    };
+                let read_proof = if let Some(address) = {
+                    let (mut evaluation, address) = self.cond_exec_mapped::<P>(batch, run, at, a);
+                    rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_mapped_read.consume", address)
+                } {
+                    let mut evaluation = packet_seal::begin::<P>(
+                        batch, run, || self.reader_at(at), packet_seal::CondVisible::ROW, packet_seal::CondVisible::FACTS,
+                    );
+                    let visible = self.before_cpu_read_with(&mut evaluation, address, 4);
+                    Some(rdna::consume_decision!(P, &mut evaluation, "translation.reader.packet.cond_visible.consume", visible))
+                } else {
+                    None
+                };
                 let (mut evaluation, read) =
                     evaluate::<P, packet_seal::CondRead>(batch, run, || self.reader_at(at), read_proof);
                 match {

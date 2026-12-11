@@ -1018,24 +1018,9 @@ impl Decision for NoContext {
 }
 
 pub(super) struct SaveContext;
-impl Decision for SaveContext {
-    type Operand = (At, u32, bool);
-    type Output = (At, u32, bool);
-    const ROW: RowKey<'static> = row(PACKET, "site.a5c71dd9f9ea.1", REACHED);
-    const FACTS: &'static str = "enabled replay diagnostics and current packet context";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        context: Self::Operand,
-    ) -> Self::Output {
-        rdna::decide!(
-            P,
-            evaluation,
-            "translation.reader.packet.packet_save_context.yes",
-            context
-        )
-    }
+impl SaveContext {
+    pub(super) const ROW: RowKey<'static> = row(PACKET, "site.a5c71dd9f9ea.1", REACHED);
+    pub(super) const FACTS: &'static str = "enabled replay diagnostics and current packet context";
 }
 
 pub(super) struct ShortPacketPolicy;
@@ -1417,256 +1402,76 @@ impl Decision for ShortDraw {
     }
 }
 pub(super) struct NestedEmptyReturn;
-impl Decision for NestedEmptyReturn {
-    type Operand = ();
-    type Output = bool;
-    const ROW: RowKey<'static> = row(NESTED, "site.3175aa268d35.1", REACHED);
-    const FACTS: &'static str = "INDIRECT_BUFFER or AGC BRANCH empty nested target";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        (): Self::Operand,
-    ) -> Self::Output {
-        rdna::decide!(
-            P,
-            evaluation,
-            "translation.reader.packet.nested_empty_return.taken",
-            false
-        )
-    }
+impl NestedEmptyReturn {
+    pub(super) const ROW: RowKey<'static> = row(NESTED, "site.3175aa268d35.1", REACHED);
+    pub(super) const FACTS: &'static str = "INDIRECT_BUFFER or AGC BRANCH empty nested target";
 }
 
 pub(super) struct NestedDepthReturn;
-impl Decision for NestedDepthReturn {
-    type Operand = ();
-    type Output = bool;
-    const ROW: RowKey<'static> = row(NESTED, "site.3175aa268d35.2", REACHED);
-    const FACTS: &'static str = "native nested-buffer depth refusal";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        (): Self::Operand,
-    ) -> Self::Output {
-        rdna::decide!(
-            P,
-            evaluation,
-            "translation.reader.packet.nested_depth_return.taken",
-            false
-        )
-    }
+impl NestedDepthReturn {
+    pub(super) const ROW: RowKey<'static> = row(NESTED, "site.3175aa268d35.2", REACHED);
+    pub(super) const FACTS: &'static str = "native nested-buffer depth refusal";
 }
 
 pub(super) struct PrivateInvocation;
-impl Decision for PrivateInvocation {
-    type Operand = (u32, u64);
-    type Output = (u32, u64);
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.4a68d262f9e8.1", REACHED);
-    const FACTS: &'static str = "opcode and argument count from the admitted AGC wrapper";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        invocation: Self::Operand,
-    ) -> Self::Output {
-        rdna::decide!(
-            P,
-            evaluation,
-            "translation.reader.packet.private_invocation.taken",
-            invocation
-        )
-    }
+impl PrivateInvocation {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.4a68d262f9e8.1", REACHED);
+    pub(super) const FACTS: &'static str = "opcode and argument count from the admitted AGC wrapper";
 }
 
 pub(super) struct ContextWrite;
-impl Decision for ContextWrite {
-    type Operand = u32;
-    type Output = u32;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.1", REACHED);
-    const FACTS: &'static str = "SET_CONTEXT_REG ordinal 2 in the regular write arm";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        first: Self::Operand,
-    ) -> Self::Output {
-        rdna::decide!(
-            P,
-            evaluation,
-            "translation.reader.packet.context_write.taken",
-            first
-        )
-    }
+impl ContextWrite {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.1", REACHED);
+    pub(super) const FACTS: &'static str = "SET_CONTEXT_REG ordinal 2 in the regular write arm";
 }
 
 pub(super) struct ShaderWrite;
-impl Decision for ShaderWrite {
-    type Operand = u32;
-    type Output = u32;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.2", REACHED);
-    const FACTS: &'static str = "SET_SH_REG ordinal 2 in the regular write arm";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        first: Self::Operand,
-    ) -> Self::Output {
-        rdna::decide!(
-            P,
-            evaluation,
-            "translation.reader.packet.shader_write.taken",
-            first
-        )
-    }
+impl ShaderWrite {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.2", REACHED);
+    pub(super) const FACTS: &'static str = "SET_SH_REG ordinal 2 in the regular write arm";
 }
 
 pub(super) struct UconfigWrite;
-impl Decision for UconfigWrite {
-    type Operand = u32;
-    type Output = u32;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.3", REACHED);
-    const FACTS: &'static str = "SET_UCONFIG_REG ordinal 2 in the regular write arm";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        first: Self::Operand,
-    ) -> Self::Output {
-        rdna::decide!(
-            P,
-            evaluation,
-            "translation.reader.packet.uconfig_write.taken",
-            first
-        )
-    }
+impl UconfigWrite {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.3", REACHED);
+    pub(super) const FACTS: &'static str = "SET_UCONFIG_REG ordinal 2 in the regular write arm";
 }
 
 pub(super) struct OtherEvent;
-impl Decision for OtherEvent {
-    type Operand = ();
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.4", REACHED);
-    const FACTS: &'static str = "EVENT_WRITE type after the three named alternatives";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        (): Self::Operand,
-    ) -> Self::Output {
-        rdna::decide!(
-            P,
-            evaluation,
-            "translation.reader.packet.other_event.taken",
-            false
-        )
-    }
+impl OtherEvent {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.4", REACHED);
+    pub(super) const FACTS: &'static str = "EVENT_WRITE type after the three named alternatives";
 }
 
 pub(super) struct GraphicsBase;
-impl Decision for GraphicsBase {
-    type Operand = u64;
-    type Output = u64;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.5", REACHED);
-    const FACTS: &'static str = "SET_BASE address in the graphics argument branch";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        base: Self::Operand,
-    ) -> Self::Output {
-        rdna::decide!(
-            P,
-            evaluation,
-            "translation.reader.packet.graphics_base.taken",
-            base
-        )
-    }
+impl GraphicsBase {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.5", REACHED);
+    pub(super) const FACTS: &'static str = "SET_BASE address in the graphics argument branch";
 }
 
 pub(super) struct UnknownBases;
-impl Decision for UnknownBases {
-    type Operand = ();
-    type Output = u8;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.6", REACHED);
-    const FACTS: &'static str =
+impl UnknownBases {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.6", REACHED);
+    pub(super) const FACTS: &'static str =
         "SET_BASE request rejected by both supported argument and DMA base routes";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        (): Self::Operand,
-    ) -> Self::Output {
-        rdna::decide!(
-            P,
-            evaluation,
-            "translation.reader.packet.unknown_bases.taken",
-            3
-        )
-    }
 }
 
 pub(super) struct WaitWord;
-impl Decision for WaitWord {
-    type Operand = ();
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.b7c76f876af5.1", REACHED);
-    const FACTS: &'static str = "WAIT_REG_MEM opcode, selection of dword wait";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        (): Self::Operand,
-    ) -> Self::Output {
-        rdna::decide!(
-            P,
-            evaluation,
-            "translation.reader.packet.wait_word.taken",
-            false
-        )
-    }
+impl WaitWord {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.b7c76f876af5.1", REACHED);
+    pub(super) const FACTS: &'static str = "WAIT_REG_MEM opcode, selection of dword wait";
 }
 
 pub(super) struct WaitDoubleword;
-impl Decision for WaitDoubleword {
-    type Operand = ();
-    type Output = bool;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.12a361a299e5.1", REACHED);
-    const FACTS: &'static str = "WAIT_REG_MEM64 opcode, selection of doubleword wait";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        (): Self::Operand,
-    ) -> Self::Output {
-        rdna::decide!(
-            P,
-            evaluation,
-            "translation.reader.packet.wait_doubleword.taken",
-            true
-        )
-    }
+impl WaitDoubleword {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.12a361a299e5.1", REACHED);
+    pub(super) const FACTS: &'static str = "WAIT_REG_MEM64 opcode, selection of doubleword wait";
 }
 
 pub(super) struct CondMappedRead;
-impl Decision for CondMappedRead {
-    type Operand = u64;
-    type Output = u64;
-    const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.7", REACHED);
-    const FACTS: &'static str = "COND_EXEC target address admitted by the host mapping lookup";
-
-    #[inline(always)]
-    fn decide<P: EvaluationPolicy>(
-        evaluation: &mut Evaluation<'_, P>,
-        address: Self::Operand,
-    ) -> Self::Output {
-        rdna::decide!(
-            P,
-            evaluation,
-            "translation.reader.packet.cond_mapped_read.taken",
-            address
-        )
-    }
+impl CondMappedRead {
+    pub(super) const ROW: RowKey<'static> = row(PACKET_BODY, "site.ded360017975.7", REACHED);
+    pub(super) const FACTS: &'static str = "COND_EXEC four-byte target lookup against the host mapping";
 }
 
 const COND_READ_PROOF: &str = "cond_exec_word_cpu_read_proved";

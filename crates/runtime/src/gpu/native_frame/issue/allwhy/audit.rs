@@ -179,7 +179,9 @@ const BOUNDARIES: &[Boundary] = &[
         witness: cpu_failures_keep_packet_identity_and_blocked_children,
     },
     Boundary {
-        file: "issue/sched.rs", owner: "cp_op", predicate: "self.arena.cp_target(r)",
+        // 07a61ce12 (sealed CP placement) moved the placement call out of `cp_op` into `cp_op_evaluated`, which `cp_op` calls on both
+        // its sealed and its plain trace; the destination placement is still the first step and still returns before the recording.
+        file: "issue/sched.rs", owner: "cp_op_evaluated", predicate: "arena.cp_target_evaluated(range,destination,trace)",
         route: Route::Blocked("the recording needs a placed destination"),
         witness: cpu_failures_keep_packet_identity_and_blocked_children,
     },
@@ -305,6 +307,9 @@ const TARGET_GUARDS: &[(&str, &str, &str)] = &[
     ("images/target_spec.rs", "depth_target_view_checked", "\"DB_Z_INFO.MAXMIP\""),
     ("images/target_spec.rs", "depth_target_view_checked", "\"DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START\""),
     ("images/target_spec.rs", "format", "\"format selection\""),
+    // `require_field` forwards its `field` argument to `require` unchanged (c1c77a0b5): the one forwarding call is classified here, and
+    // every caller of `require_field` is its own entry above or below, by the field it names.
+    ("images/target_spec.rs", "require_field", "field"),
     ("images/target_spec.rs", "color_target_spec_checked", "\"CB_COLOR_INFO.ENDIAN\""),
     ("images/target_spec.rs", "color_target_spec_checked", "\"CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS\""),
     ("images/target_spec.rs", "color_target_spec_checked", "\"CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments\""),
@@ -321,8 +326,12 @@ fn check_target_guards(sources: &BTreeMap<String, String>, guards: &[(&str, &str
     for (file, source) in sources.iter().filter(|(file, _)| file.starts_with("images/")) {
         for f in functions(&production(source)) {
             for (i, tokens) in f.body.windows(4).enumerate() {
+                // `require_field` (c1c77a0b5, sealed draw admissions) is the same guard with its operand typed: the call site names
+                // the register field as its last argument, as `require` does.
                 if !matches!(tokens[0].text, "checks" | "self")
-                    || !tokens[1..].iter().map(|token| token.text).eq([".", "require", "("])
+                    || tokens[1].text != "."
+                    || !matches!(tokens[2].text, "require" | "require_field")
+                    || tokens[3].text != "("
                 { continue; }
                 let end = until(f.body, i + 4, &[")"]);
                 let field = f.body.get(end.saturating_sub(1)).map_or("", |t| t.text);
@@ -368,6 +377,19 @@ fn target_guard_inventory_rejects_new_and_repeated_predicates() {
     assert!(errors.iter().any(|e| e.contains("unclassified target guard")));
     fixture.clear();
     assert!(check_target_guards(&fixture, &guards)[0].contains("stale target guard"));
+
+    // The typed form `require_field(operand, name, field)` is a guard too: its last argument is the field (also behind a nested call in
+    // the operand), a classified one passes and a new one is unclassified.
+    let typed = BTreeMap::from([(file.into(), r#"
+        fn target() {
+            checks.require_field(Operand::Mip(view), refusal, "typed known")?;
+            checks.require_field(Operand::Order(first, last), refusal, "typed new")?;
+        }
+    "#.into())]);
+    let guards = [(file, "target", "\"typed known\"")];
+    let errors = check_target_guards(&typed, &guards);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("unclassified target guard target \"typed new\""), "{errors:?}");
 }
 
 fn late_image_findings_keep_command_scope() {

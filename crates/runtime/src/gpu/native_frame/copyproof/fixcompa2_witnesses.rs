@@ -359,7 +359,9 @@ fn copyproof_audit_requires_the_deciding_expression() {
     let domains = domain_proofs();
     let audit = verify(rows.iter().copied(), &entries, [&batch], AuditMode::Unit { expected: &inputs },
         &Proofs { domains: &domains, ..Proofs::default() }).unwrap();
-    assert!(audit.report().lines().any(|line| line == "wifcomp | 23 | 18 | 5 | 0 | 0 | 0"),
+    // Columns: family | rows | witnessed | one-sided | residual | LIVE-ONLY | retired | gaps (the gaps column came with 8d90f50be; the
+    // counts are the ones this test always pinned and the new column is 0).
+    assert!(audit.report().lines().any(|line| line == "wifcomp | 23 | 18 | 5 | 0 | 0 | 0 | 0"),
         "{}", audit.report());
 
     let rows: Vec<_> = rows.into_iter().filter(|row| row.key == COPY_STORE_SPAN).collect();

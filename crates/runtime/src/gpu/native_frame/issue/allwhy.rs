@@ -448,6 +448,9 @@ impl ImageFinding {
 #[derive(Clone, Default)]
 pub(crate) struct Evidence {
     strict: BTreeMap<Name, Failure>,
+    /// The failing rules of `strict` in the order they were first written (`NativeStop::nested` takes the first of them as the stop;
+    /// the map's own order is alphabetical). Cost: one clone of an interned name per new failing rule, nothing per repeat.
+    strict_order: Vec<Name>,
     taint: BTreeSet<Name>,
     unknown: BTreeSet<Name>,
     /// Research lines: what a rule's own predicate found after the command's native stop (`research`). Diagnostic only: never a
@@ -491,7 +494,15 @@ impl Evidence {
 
     fn strict_entry(&mut self, value: &str) -> &mut Failure {
         let name = self.named(value);
+        if !self.strict.contains_key(&name) {
+            self.strict_order.push(name.clone());
+        }
         self.strict.entry(name).or_default()
+    }
+
+    /// The first failing rule in the order it was written, not the alphabetical first.
+    pub(crate) fn first_failure(&self) -> Option<&Name> {
+        self.strict_order.first()
     }
 
     pub(crate) fn related(&self) -> Self {
@@ -568,16 +579,17 @@ impl Evidence {
 
     /// Merges a nested observer's evidence of the same command (`related()` scratch) into this one, as if it had been written here.
     pub(crate) fn absorb(&mut self, later: Evidence) {
-        let Evidence { strict, taint, unknown, research, pending_images, image_fallbacks, emitted_attachments, names: _, writes: _,
+        let Evidence { strict, strict_order, taint, unknown, research, pending_images, image_fallbacks, emitted_attachments, names: _, writes: _,
             observe_table_slots, want_table_probe, table_slot_domains, table_probe } = later;
+        let mut strict = strict;
+        for name in strict_order {
+            if let Some(failure) = strict.remove(&name) {
+                self.absorb_failure(name, failure);
+            }
+        }
+        // A rule with no recorded order (cannot happen through `strict_entry`) keeps the map's order after the recorded ones.
         for (name, failure) in strict {
-            let target = self.strict.entry(name).or_default();
-            target.observed_cause |= failure.observed_cause;
-            target.missing_writer |= failure.missing_writer;
-            target.independent |= failure.independent;
-            target.cascade |= failure.cascade;
-            target.writers.extend(failure.writers);
-            target.details.extend(failure.details);
+            self.absorb_failure(name, failure);
         }
         self.taint.extend(taint);
         self.unknown.extend(unknown);
@@ -596,10 +608,27 @@ impl Evidence {
         }
     }
 
+    fn absorb_failure(&mut self, name: Name, failure: Failure) {
+        if !self.strict.contains_key(&name) {
+            self.strict_order.push(name.clone());
+        }
+        {
+            let target = self.strict.entry(name).or_default();
+            target.observed_cause |= failure.observed_cause;
+            target.missing_writer |= failure.missing_writer;
+            target.independent |= failure.independent;
+            target.cascade |= failure.cascade;
+            target.writers.extend(failure.writers);
+            target.details.extend(failure.details);
+        }
+    }
+
     /// A nested observer's evidence written after the command's native stop `stop`: its failing rules come back as research lines (each
     /// with its details), never as a failing rule or a root of the command; everything else (unevaluated and pending checks, taints,
     /// fallbacks) keeps its own meaning, as `absorb`. Nothing is dropped.
     pub(crate) fn absorb_research(&mut self, mut later: Evidence, stop: &str) {
+        later.strict_order.clear();
+        // The research lines are a set: the order the rules were written in does not matter here.
         for (name, failure) in std::mem::take(&mut later.strict) {
             // The stop's own refusal reached again by a later observer is the same refusal, not a new finding.
             if &*name == stop { continue; }
@@ -2015,12 +2044,13 @@ impl NativeStop {
         }
     }
 
-    /// A nested observer that stops at its own first refusal (it writes at most the one failing rule of its own decision). Before the
-    /// stop its evidence is the command's and its refusal becomes the stop; after the stop it is research. Returns whether it refused.
+    /// A nested observer that stops at its own first refusal. When it writes several failing rules the stop is the first one it wrote
+    /// (`Evidence::first_failure`, writing order), never the alphabetical first; the others are the command's own failing rules as
+    /// before the stop. Before the stop its evidence is the command's and that refusal becomes the stop; after the stop it is research. Returns whether it refused.
     pub(crate) fn nested(&mut self, evidence: &mut Evidence, observe: impl FnOnce(&mut Evidence)) -> bool {
         let mut scratch = evidence.related();
         observe(&mut scratch);
-        let refused = scratch.strict.keys().next().cloned();
+        let refused = scratch.first_failure().cloned();
         match &self.at {
             None => {
                 self.at = refused.clone();
@@ -2066,4 +2096,40 @@ fn fixm4tgt_native_stop_credits_only_the_first_refusal() {
     assert_eq!(stop.at(), Some("nested_rule"));
     assert!(evidence.contains("nested_rule") && !evidence.contains("later_rule"));
     assert_eq!(evidence.reason_lines().len(), 2, "{:#?}", evidence.reason_lines());
+}
+
+/// fixm4tgtb: a nested observer that writes two failing rules whose names sort the other way round takes the first one it wrote as the
+/// stop (writing order), also through an intermediate scratch absorbed into it, and a repeat of a rule does not move it.
+#[cfg(test)]
+#[test]
+fn fixm4tgtb_nested_stop_is_the_first_rule_written() {
+    let mut evidence = Evidence::default();
+    let mut stop = NativeStop::default();
+    assert!(stop.nested(&mut evidence, |e| {
+        e.failure("zz_written_first");
+        e.failure("aa_written_second");
+        e.failure("zz_written_first");
+        e.detail("aa_written_second", "d");
+    }));
+    assert_eq!(stop.at(), Some("zz_written_first"));
+    assert!(evidence.contains("zz_written_first") && evidence.contains("aa_written_second"));
+    // A nested observer's own scratch absorbed into its evidence keeps the order it was written in.
+    let mut evidence = Evidence::default();
+    let mut stop = NativeStop::default();
+    assert!(stop.nested(&mut evidence, |e| {
+        let mut inner = e.related();
+        inner.failure("zz_inner_first");
+        inner.failure("aa_inner_second");
+        e.absorb(inner);
+    }));
+    assert_eq!(stop.at(), Some("zz_inner_first"));
+    // After a stop the later observer's rules are research lines, whatever their order.
+    stop.nested(&mut evidence, |e| {
+        e.failure("zz_late");
+        e.failure("aa_late");
+    });
+    assert_eq!(stop.at(), Some("zz_inner_first"));
+    assert!(!evidence.contains("zz_late") && !evidence.contains("aa_late"));
+    assert!(evidence.reason_lines().contains(&"research zz_late: after native stop at zz_inner_first".to_owned()));
+    assert!(evidence.reason_lines().contains(&"research aa_late: after native stop at zz_inner_first".to_owned()));
 }

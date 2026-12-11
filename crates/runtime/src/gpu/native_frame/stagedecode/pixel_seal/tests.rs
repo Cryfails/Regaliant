@@ -136,6 +136,20 @@ pub(crate) fn stage_pixel_plan_fixtures() -> WitnessBatch {
         }
         wiftrans::seal_pixel_partitions(&stages, &partial, at, Run::Fixture, &mut batch);
     }
+    for count in [0, 32, 33, 63] {
+        let mut partial = base.clone();
+        set(&mut partial, SPI_PS_IN_CONTROL, count);
+        partial.unprove_addr(SPI_PS_INPUT_ENA);
+        let before = batch.events().count();
+        wiftrans::seal_pixel_partitions(&stages, &partial, at, Run::Fixture, &mut batch);
+        for &(row, _) in COUNT {
+            let mut reached = batch.events().skip(before)
+                .filter(|(_, _, input)| input.row == row).map(|(event, _, _)| event.branch());
+            let branch = if count <= 32 { count_pass } else { count_fail };
+            assert_eq!(reached.next(), branch, "{} NUM_INTERP={count}", row.check);
+            assert!(reached.all(|actual| Some(actual) == branch));
+        }
+    }
     batch
 }
 

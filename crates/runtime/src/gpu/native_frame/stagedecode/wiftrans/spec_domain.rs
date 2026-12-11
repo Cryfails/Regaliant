@@ -463,13 +463,18 @@ fn pixel_mode_proved(regs: &Regs) -> bool {
         || context(regs, EQAA).is_some_and(|word| word >> 4 & 7 != 0 || regs.proven_addr(SPI_PS_INPUT_ADDR)))
 }
 
+fn count_prefix_proved(regs: &Regs) -> bool {
+    let f = folded();
+    pixel_mode_proved(regs)
+        && [SPI_PS_INPUT_ADDR, SPI_PS_INPUT_ENA].into_iter().all(|addr| regs.proven_addr(addr))
+        && f.pixel.iter().all(|pin| regs.proven_addr(pin.addr))
+        && f.pixel_choices.iter().all(|choice| regs.proven_addr(choice.addr))
+}
+
 pub(super) fn exact_pixel_prefix(regs: &Regs) -> pixel_seal::Inputs {
     let mode = pixel_mode_proved(regs);
-    let folded = folded();
-    let slots = if mode && [SPI_PS_INPUT_ADDR, SPI_PS_INPUT_ENA, SPI_PS_IN_CONTROL, SPI_SHADER_COL_FORMAT, SPI_BARYC_CNTL]
-        .into_iter().all(|addr| regs.proven_addr(addr))
-        && folded.pixel.iter().all(|pin| regs.proven_addr(pin.addr))
-        && folded.pixel_choices.iter().all(|choice| regs.proven_addr(choice.addr))
+    let slots = if count_prefix_proved(regs)
+        && [SPI_PS_IN_CONTROL, SPI_SHADER_COL_FORMAT].into_iter().all(|addr| regs.proven_addr(addr))
     {
         pixel_input_count(regs.by_addr(SPI_PS_IN_CONTROL))
     } else {
@@ -518,7 +523,9 @@ pub(super) fn pixel_partitions(regs: &Regs, mut visit: impl FnMut(&Regs, pixel_s
 
     let count = context(regs, SPI_PS_IN_CONTROL).map(|word| word & 63);
     let control_addr = |slot| SPI_PS_INPUT_CNTL_0 + 4 * slot;
-    if count.is_some_and(|count| count > 32 || (0..count).all(|slot| regs.proven_addr(control_addr(slot)))) {
+    let prefix_proved = count_prefix_proved(regs);
+    if prefix_proved && count.is_some_and(|count| count > 32
+        || (regs.proven_addr(SPI_SHADER_COL_FORMAT) && (0..count).all(|slot| regs.proven_addr(control_addr(slot))))) {
         return;
     }
     let reserved = folded().cntl_mask;
@@ -526,13 +533,25 @@ pub(super) fn pixel_partitions(regs: &Regs, mut visit: impl FnMut(&Regs, pixel_s
         let Some((raster, shader)) = pair else { continue };
         let Some(mut trial) = pixel_prefix(regs, per_sample != 0, raster, shader) else { continue };
         let control = trial.by_addr(SPI_PS_IN_CONTROL) & !63;
-        // NUM_INTERP's six bits enter this guard only as <=32. Larger
-        // values stop before the control array. Smaller ones declare a prefix.
-        if count.is_none() {
-            for (value, class) in [(0, "num_interp_in_bounds"), (33, "num_interp_out_of_bounds")] {
+        // AMD gc_10_3_0_sh_mask.h: NUM_INTERP is six bits. The native
+        // count guard projects those bits to 0..=32 and 33..=63. For a
+        // captured count, only that value is feasible. The mode
+        // representatives and the joint interface prefix above cover
+        // every way to reach the same count branch without changing it.
+        match count {
+            Some(value) if !prefix_proved => visit(&trial, Guard::Count, if value <= 32 {
+                "held_num_interp_in_bounds"
+            } else {
+                "held_num_interp_out_of_bounds"
+            }),
+            Some(_) => {}
+            None => for (value, class) in [(0, "num_interp_in_bounds"), (33, "num_interp_out_of_bounds")] {
                 set_unknown(regs, &mut trial, SPI_PS_IN_CONTROL, control | value);
                 visit(&trial, Guard::Count, class);
-            }
+            },
+        }
+        if count.is_some_and(|value| value > 32) {
+            continue;
         }
         // All-zero formats pass every native MRT nibble if the word is missing.
         // A held refusal stays in place and blocks the subsequent guards.
@@ -541,14 +560,16 @@ pub(super) fn pixel_partitions(regs: &Regs, mut visit: impl FnMut(&Regs, pixel_s
         for addr in (0..last).map(control_addr) {
             set_unknown(regs, &mut trial, addr, 0);
         }
+        let mut earlier_control_unproved = !prefix_proved || count.is_none() || !regs.proven_addr(SPI_SHADER_COL_FORMAT);
         for slot in 0..last {
             let addr = control_addr(slot);
             set_unknown(regs, &mut trial, SPI_PS_IN_CONTROL, control | (slot + 1));
             if regs.proven_addr(addr) {
-                if count.is_none() {
+                if earlier_control_unproved {
                     visit(&trial, Guard::Control(slot), "declared_held_control");
                 }
             } else {
+                earlier_control_unproved = true;
                 // The native order is reserved bits, then the joint OFFSET/
                 // FLAT_SHADE predicate. Any set reserved bit takes the first
                 // exit. With those clear, an invalid pair or a valid pair
@@ -816,7 +837,7 @@ pub(super) fn domain<C: Census>(
         ).is_ok();
         let count = context(regs, SPI_PS_IN_CONTROL);
         if count.is_some_and(|word| pixel_input_count(word).is_none()) {
-            fail = !native(regs);
+            fail = true;
         } else {
             if count.is_none() {
                 let mut bad = regs.clone();

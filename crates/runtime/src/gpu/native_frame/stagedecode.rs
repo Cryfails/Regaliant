@@ -1685,10 +1685,6 @@ pub trait StageObjects: Send + Sync {
     fn inspect_held_header(&self, _addr: u64, _read: &dyn Fn(u64, &mut [u8]) -> Option<()>) -> Option<StageObject> {
         None
     }
-    /// Diagnostic inspection may also read metadata held outside the normal registry view.
-    fn inspect_replay(&self, addr: u64, _extra: &dyn Arena) -> Option<(StageObject, Lookup)> {
-        self.inspect(addr)
-    }
     /// The header record (`capture::saved_header`) of the header at `header` for a stage whose program register is `program_lo`.
     /// Err names why there is none: `refusal::SHADER_HEADER_UNREAD` when a word the record is made of is not in the memory, `store_miss`
     /// when the words are there and do not lay out as a record.
@@ -2519,11 +2515,6 @@ impl<C: Census> NativeStages<C> {
     #[inline]
     fn inspect_object(&self, addr: u64) -> Option<(StageObject, Lookup)> {
         self.objects.inspect(addr)
-    }
-
-    #[inline]
-    fn inspect_replay_object(&self, addr: u64, extra: &dyn Arena) -> Option<(StageObject, Lookup)> {
-        self.objects.inspect_replay(addr, extra)
     }
 
     fn observe_program(&self, mem: &StageMem<'_>, addr: u64, lookup: Lookup) -> Result<Arc<Code>, &'static str> {
@@ -3701,32 +3692,59 @@ impl<C: Census> NativeStages<C> {
 impl<C: Census> NativeStages<C> {
     fn observe_unprepared_with(&self, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, evidence: &mut Evidence, watch: impl Watch) {
         use super::regs::Space;
-        for (stage, pgm, rsrc, data, base) in [
+        // Registration precedes either program read in prepare_stages.
+        // A refusal of the pixel object also blocks the vertex survey.
+        let mut registered = [None; 2];
+        for (index, (stage, pgm, rsrc, data, base)) in [
             ("vertex", ES_PGM_LO, GS_RSRC2, GS_USER_DATA, NGG_USER_BASE),
             ("pixel", PS_PGM_LO, PS_RSRC2, PS_USER_DATA, 0),
-        ] {
+        ].into_iter().enumerate() {
             watch.stage(stage);
-            let sh_proof = |reg| regs.proven(Space::Sh, reg);
             if !predicate::program_proof(regs, pgm).passes() {
                 watch.unknown(R::ResourcePlan, "stage_program_address_unproved");
                 evidence.unevaluated(format!("{stage}_stage_program:register_address"));
-                continue;
+                // The range survey can inspect a supplied independent
+                // stage's operands. No registration result was returned.
+                if watch.enabled() { continue; }
+                return;
             }
             let addr = program_addr(sh(regs, pgm), sh(regs, pgm + 1));
             if stage == "pixel" && !predicate::pixel_enable(addr).passes() {
                 watch.record(R::ResourcePlan, 0, RangeOutcome::NotApplicable("pixel_stage_disabled"), None, None);
                 continue;
             }
-            let object = self.inspect_object(addr);
-            let Some((object, lookup)) = object else {
+            let inspection = if addr == 0 { Some((StageObject::Absent, None)) }
+                else { self.inspect_object(addr).map(|(object, lookup)| (object, Some(lookup))) };
+            let Some((object, lookup)) = inspection else {
                 watch.unknown(R::ResourcePlan, "stage_program_registration_unproved");
                 evidence.unevaluated(format!("{stage}_stage_program:shader_registration"));
-                continue;
+                return;
             };
-            if let (Some(name), _) = predicate::registration(object) {
-                evidence.failure(name);
-                evidence.detail(name, format!("{stage}:shader_object"));
+            let instance = match outcome_seal::adopt_object(&mut rdna::seal::Evaluation::off(), object) {
+                Ok(registered) => match registered.instance { Instance::Slot(slot) => Some(u16::from(slot)), _ => None },
+                Err(name) => {
+                    evidence.failure(name);
+                    evidence.detail(name, format!("{stage}:shader_object"));
+                    return;
+                }
+            };
+            registered[index] = Some((stage, addr, lookup, instance, rsrc, data, base));
+        }
+        for (stage, addr, lookup, instance, rsrc, data, base) in registered.into_iter().flatten() {
+            watch.stage(stage);
+            let sh_proof = |reg| regs.proven(Space::Sh, reg);
+            if !watch.enabled() {
+                let spec = if stage == "vertex" {
+                    self.vertex_spec(regs, instance)
+                } else {
+                    self.pixel_spec_impl::<false>(regs, crate::gpu::offer_modes::current())
+                };
+                if let Err(error) = spec {
+                    stage_failure(error, stage, evidence);
+                    return;
+                }
             }
+            let lookup = lookup.unwrap_or_else(|| self.registry.lookup(addr));
             let code = match stage_program_sealed(self.observe_program(mem, addr, lookup).map_err(failed)) {
                 Ok(code) => code,
                 Err(error) => {
@@ -3737,21 +3755,13 @@ impl<C: Census> NativeStages<C> {
                     for check in ["shader_plan", "descriptor_words", "scalar_loads", "translation_key"] {
                         evidence.unevaluated(format!("{stage}_{check}:program"));
                     }
-                    continue;
+                    return;
                 }
             };
-            if !predicate::program_stable(self.book.seen.get(&addr).copied(), code.hash, self.book.frame).passes() {
-                evidence.failure(refusal::STAGE_CODE_CHANGED);
-            }
-            if stage == "vertex" && predicate::context_proof(regs, PA_CL_VS_OUT_CNTL).passes() {
-                if let Err(error) = vs_out_spec(&code.insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device) {
-                    stage_failure(error, "vertex:output_layout", evidence);
-                }
-            }
             if !predicate::user_count_proof(regs, rsrc).passes() {
                 watch.unknown(R::ResourcePlan, "stage_sgpr_count_unproved");
                 evidence.unevaluated(format!("{stage}_shader_plan:user_sgpr_count"));
-                continue;
+                return;
             }
             let count = user_count(sh(regs, rsrc));
             let key = (code.hash, count, base);
@@ -3764,7 +3774,7 @@ impl<C: Census> NativeStages<C> {
                     watch.unknown(R::ResourcePlan, name);
                     stage_failure(failed(name), stage, evidence);
                     evidence.unevaluated(format!("{stage}_descriptors_and_scalar_loads:shader_plan"));
-                    continue;
+                    return;
                 }
             };
             if let Some(name) = observed_format_refusal(&planned) {
@@ -3776,7 +3786,7 @@ impl<C: Census> NativeStages<C> {
             }
             if !watch.enabled() && !predicate::user_words(regs, data, count).passes() {
                 evidence.unevaluated(format!("{stage}_descriptors_and_scalar_loads:user_sgprs"));
-                continue;
+                return;
             }
             let user = stage_user(regs, data, count);
             let guest = super::guest::GuestReader::<true, _> { arena: mem.arena, stale: &Default::default(), unrun, blanket: false, log: None, sub: mem.sub, lax: None, watch };

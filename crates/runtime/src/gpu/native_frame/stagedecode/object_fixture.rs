@@ -118,13 +118,13 @@ pub(crate) fn stage_object_seal_fixtures() -> rdna::seal::WitnessBatch {
     ] {
         let fixture: ShaderFixture<super::super::images::NoDiag> = ShaderFixture::new(program, &[END_PGM], header, DeviceFacts::default());
         let native = register(&*fixture.objects, program);
-        let (object, lookup) = fixture.inspect_replay_object(program, &extra).unwrap();
+        let (object, lookup) = fixture.inspect_object(program).unwrap();
         assert_eq!(fixture.inspect_object(program), Some((object, lookup)));
         assert_eq!(lookup, fixture.registry.lookup(program));
         assert_eq!(native.as_ref().err().copied(), detail);
         for &row in OBJECT_E {
             let result = scenario(&mut batch, Run::Fixture, at, row,
-                Provenance::Exact { facts: "AGC object bytes resolved by SavedRegistry::inspect_replay" },
+                Provenance::Exact { facts: "AGC object bytes resolved by SavedRegistry::inspect" },
                 |evaluation| adopt_object(evaluation, object));
             assert_eq!(result, native, "{}", row.check);
             let (receipt, _, input) = batch.events().last().unwrap();

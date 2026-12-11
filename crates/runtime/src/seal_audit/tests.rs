@@ -420,7 +420,7 @@ fn all_five_catalogues_use_one_audit() {
     writeln!(std::io::stdout().lock(), "wiftrans stage receipt sweep | {} rows | {} gaps",
         STAGE_RECEIPT_SWEEP.len(), sweep_gaps.len()).unwrap();
     assert!(sweep_gaps.is_empty(), "stage receipt sweep: {sweep_gaps:#?}");
-    const FIXWRITER4: &[&str] = &[
+    const FIXWRITER5: &[&str] = &[
         "stage.pixel.sample_mode", "site.d661de2999b5.1", "site.75aa0ca0eaba.1", "site.1ca5613b7342.1",
         "stage.pixel.input_count", "site.ca53407c26c5.1", "site.e892b4b39b54.1", "site.302200e8c317.1", "site.6ef8caf1382c.3",
         "stage.pixel.input_bits", "site.b18165fec6c5.1", "site.f30ea49aa576.1",
@@ -434,11 +434,11 @@ fn all_five_catalogues_use_one_audit() {
     let fixture_gaps: Vec<_> = audit.missing().iter().filter(|diagnostic| {
         let mut fields = diagnostic.split(" | ");
         fields.next() == Some("wiftrans")
-            && fields.nth(1).is_some_and(|check| FIXWRITER4.contains(&check) || PROGRAM_FIXTURES.contains(&check))
+            && fields.nth(1).is_some_and(|check| FIXWRITER5.contains(&check) || PROGRAM_FIXTURES.contains(&check))
     }).collect();
-    assert!(fixture_gaps.is_empty(), "stage fixture faithfulness: {fixture_gaps:#?}");
-    writeln!(std::io::stdout().lock(), "wiftrans fixwriter4 | {} rows | {} witnessed | 0 one-sided | 0 absent | 0 LIVE-ONLY | 0 gaps",
-        FIXWRITER4.len(), FIXWRITER4.len()).unwrap();
+    assert!(fixture_gaps.is_empty(), "ordered stage fixture coverage: {fixture_gaps:#?}");
+    writeln!(std::io::stdout().lock(), "wiftrans fixwriter5 | {} rows | {} witnessed | 0 one-sided | 0 absent | 0 LIVE-ONLY | 0 gaps",
+        FIXWRITER5.len(), FIXWRITER5.len()).unwrap();
     if REQUIRE_ZERO_GAPS {
         assert_eq!(audit.gap_rows(), 0, "uncovered catalogue rows");
     }

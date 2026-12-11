@@ -245,7 +245,7 @@ pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
                 ShaderFixture::new(program, words, Header::Registered, DeviceFacts::default());
             let arena = OneRun { base: program, bytes: words.iter().flat_map(|word| word.to_le_bytes()).collect(), save_holes: Vec::new() };
             let mem = StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None };
-            let lookup = stages.inspect_replay_object(program, &arena).unwrap().1;
+            let lookup = stages.inspect_object(program).unwrap().1;
             let code = stages.observe_program(&mem, program, lookup).map_err(failed);
             let got = scenario(&mut batch, Run::Fixture, at, key, exact.clone(),
                 |evaluation| adopt_program(evaluation, code));

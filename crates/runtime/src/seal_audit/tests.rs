@@ -374,7 +374,7 @@ fn all_five_catalogues_use_one_audit() {
     let (lane_batches, lane_inputs) = wifcomp::fixcompa_seal_fixtures();
     batches.extend(lane_batches);
     expected.extend(lane_inputs);
-    let mut domains = wifcomp::seal_domain_proofs().to_vec();
+    let mut domains = Vec::from(wifcomp::seal_domain_proofs());
     domains.extend(wifcomp::fixcompa_domain_proofs());
     domains.push(fixcompc_fixtures::fill_word_proof());
     let live_only = wifcomp::live_only_proofs(&rows);

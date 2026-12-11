@@ -730,9 +730,9 @@ type NativeTexelTrace<'a> = super::issue::allwhy::what_if::wifcomp::Trace<'a, fa
 pub(super) fn texel_view_sealed(
     l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp,
     mine: &[&rdna::translate::fmtplan::TexelAccess], class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
-    trace: &mut NativeTexelTrace<'_>,
+    trace: &mut NativeTexelTrace<'_>, observe: impl FnOnce(TexelViewChecks),
 ) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
-    texel_view_observed::<true>(l, supports, v, mine, class, storage, stride, len, offset, |_| {}, (), Some(trace))
+    texel_view_observed::<true>(l, supports, v, mine, class, storage, stride, len, offset, observe, (), Some(trace))
 }
 
 #[allow(clippy::too_many_arguments)]

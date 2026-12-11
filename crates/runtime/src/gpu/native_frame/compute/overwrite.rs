@@ -45,6 +45,14 @@ macro_rules! overwrite_decision {
     }};
 }
 
+pub(in crate::gpu::native_frame) const REQUEST: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifcomp",
+    owner: "compute/overwrite.rs::arm_with/done_with",
+    check: "dispatch.overwrite.request",
+    part: "0",
+    prerequisite: "store notified",
+};
+
 fn branch<const WHAT_IF: bool>(
     trace: &mut Option<&mut ShadowTrace<'_, WHAT_IF>>, check: ShadowCheck,
     instance: u64, part: u8, taken: bool, pass: &'static str, fail: &'static str,
@@ -118,7 +126,7 @@ fn apply<const WHAT_IF: bool>(
     res: &Resource, stores: Option<&Result<Vec<StoreShape>, &'static str>>,
     words: &[u32; 8], rel: u32, launch: &Launch<'_>, resource: usize,
     part: u8, mut trace: Option<&mut ShadowTrace<'_, WHAT_IF>>,
-    notify: impl FnOnce(&dyn Fn() -> Vec<(u32, CoverRect)>),
+    notify: impl FnOnce(&dyn Fn() -> Vec<(u32, CoverRect)>, Option<&mut Evaluation<'_, rdna::seal::On>>),
 ) {
     let instance = (resource as u64) << 32 | u64::from(rel);
     let shapes = stores_only(res, stores, &mut trace, instance, part);
@@ -144,6 +152,13 @@ fn apply<const WHAT_IF: bool>(
     // when many layers or stores reach the same decision.
     let decisions = std::cell::RefCell::new(Vec::new());
     let observing = WHAT_IF && trace.as_deref_mut().is_some_and(|trace| trace.scope().is_some());
+    let request = if WHAT_IF {
+        trace.as_deref_mut().and_then(ShadowTrace::overwrite_scope).map(|(at, epoch, scope)| {
+            scope.take_compute_overwrite_request(at, epoch, REQUEST, if part == 0 { "arm" } else { "done" })
+        })
+    } else { None };
+    let (mut request_batch, input) = request.unzip();
+    let mut evaluation = request_batch.as_mut().zip(input).map(|(batch, input)| Evaluation::begin(batch, || input));
     let rectangle_trace = std::cell::RefCell::new(if WHAT_IF { trace.as_deref_mut() } else { None });
     notify(&|| {
         let rectangles = if observing {
@@ -159,8 +174,14 @@ fn apply<const WHAT_IF: bool>(
         };
         if WHAT_IF { count.set(Some(rectangles.len())); }
         rectangles
-    });
+    }, evaluation.as_mut());
     drop(rectangle_trace);
+    drop(evaluation);
+    if let Some(batch) = request_batch
+        && let Some(scope) = trace.as_deref_mut().and_then(ShadowTrace::scope)
+    {
+        scope.restore_compute_overwrite_request(batch);
+    }
     if WHAT_IF {
         for (route, taken) in decisions.into_inner() {
             branch(&mut trace, ShadowCheck::OverwriteRects, instance, 2 + part, taken, route, route);
@@ -187,7 +208,13 @@ pub(super) fn arm_with<const WHAT_IF: bool>(
     images: &mut dyn ImageStore, res: &Resource, stores: Option<&Result<Vec<StoreShape>, &'static str>>,
     words: &[u32; 8], rel: u32, l: &Launch<'_>, resource: usize, trace: Option<&mut ShadowTrace<'_, WHAT_IF>>,
 ) {
-    apply(res, stores, words, rel, l, resource, 0, trace, |rects| images.refill_overwrite(words, rects));
+    apply(res, stores, words, rel, l, resource, 0, trace, |rects, evaluation| {
+        if let Some(evaluation) = evaluation {
+            images.refill_overwrite_sealed(words, rects, evaluation);
+        } else {
+            images.refill_overwrite(words, rects);
+        }
+    });
 }
 
 /// After the dispatch that stored through level `level` (an absolute level of the image at `base`; `rel` above the resource's T#) was recorded: the
@@ -201,7 +228,13 @@ pub(super) fn done_with<const WHAT_IF: bool>(
     images: &mut dyn ImageStore, res: &Resource, stores: Option<&Result<Vec<StoreShape>, &'static str>>,
     base: u64, level: u32, words: &[u32; 8], rel: u32, l: &Launch<'_>, resource: usize, trace: Option<&mut ShadowTrace<'_, WHAT_IF>>,
 ) {
-    apply(res, stores, words, rel, l, resource, 1, trace, |rects| images.refill_overwritten(base, level, rects));
+    apply(res, stores, words, rel, l, resource, 1, trace, |rects, evaluation| {
+        if let Some(evaluation) = evaluation {
+            images.refill_overwritten_sealed(base, level, rects, evaluation);
+        } else {
+            images.refill_overwritten(base, level, rects);
+        }
+    });
 }
 
 #[cfg(test)]

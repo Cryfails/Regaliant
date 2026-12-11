@@ -1696,6 +1696,53 @@ fn what_cannot_be_overwritten_whole_asks_for_nothing_a_read_bind_takes_the_armin
     done(v);
 }
 
+pub(in crate::gpu::native_frame) fn overwrite_request_fixtures() -> rdna::seal::WitnessBatch {
+    use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, Run, WitnessBatch};
+    use crate::gpu::native_frame::compute::overwrite::REQUEST;
+
+    let (mut store, arena) = rgba(BASE);
+    let view = t_of(1, 1, 1);
+    let calls = std::cell::Cell::new(0);
+    let rectangles = || {
+        calls.set(calls.get() + 1);
+        vec![(0, L1)]
+    };
+    let mut batch = WitnessBatch::default();
+    let mut ordinal = 0;
+    macro_rules! evaluation {
+        ($phase:literal) => {{
+            ordinal += 1;
+            Evaluation::<On>::begin(&mut batch, || Input {
+                row: REQUEST, scenario: "overwrite-refill", class: $phase,
+                occurrence: Occurrence { command: ordinal, version: 0, generation: 0 },
+                run: Run::Fixture, provenance: Provenance::Exact { facts: "recorded image age, view and mip" },
+                device_offer: 0, specialization: $phase,
+            })
+        }};
+    }
+    store.refill_overwrite_evaluated::<false, _>(&view, &rectangles, &mut |_, _| {}, &mut evaluation!("arm"));
+    store.refill_overwritten_evaluated::<false, _>(BASE, 1, &rectangles, &mut |_, _| {}, &mut evaluation!("done"));
+    assert_eq!(calls.get(), 0);
+    let (lo, hi) = span(&store, BASE, 1, 0);
+    write(&mut store, &arena, lo, hi);
+    for view in [[0; 8], t_of(2, 2, 1)] {
+        store.refill_overwrite_evaluated::<false, _>(&view, &rectangles, &mut |_, _| {}, &mut evaluation!("arm"));
+    }
+    for (base, level) in [(BASE + 0x1000_0000, 1), (BASE, 3)] {
+        store.refill_overwritten_evaluated::<false, _>(base, level, &rectangles, &mut |_, _| {}, &mut evaluation!("done"));
+    }
+    store.active.surfaces.get_mut(&BASE).unwrap().volume = true;
+    store.refill_overwrite_evaluated::<false, _>(&view, &rectangles, &mut |_, _| {}, &mut evaluation!("arm"));
+    store.active.surfaces.get_mut(&BASE).unwrap().volume = false;
+    assert_eq!(calls.get(), 0);
+    store.refill_overwrite_evaluated::<false, _>(&view, &rectangles, &mut |_, _| {}, &mut evaluation!("arm"));
+    store.refill_overwritten_evaluated::<false, _>(BASE, 1, &rectangles, &mut |_, _| {}, &mut evaluation!("done"));
+    assert_eq!(calls.get(), 2);
+    assert!(marked(&store, BASE).is_empty());
+    done(store);
+    batch
+}
+
 #[test]
 fn overwrite_refill_witnesses_the_guards_and_actual_mip_chain() {
     let (mut store, arena) = rgba(BASE);

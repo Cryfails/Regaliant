@@ -97,7 +97,7 @@ fn fixcompa_texel_seal_keeps_native_binding_and_refusal() {
         let mut trace = Trace::<true>::new(Some(&mut scope), at);
         let mut native = trace.native_decision_trace().unwrap();
         let supports = |_, _| true;
-        let sealed = texel_view_sealed(&limits, &supports, &v, &[], NumClass::Any, false, 4, 16, offset, &mut native);
+        let sealed = texel_view_sealed(&limits, &supports, &v, &[], NumClass::Any, false, 4, 16, offset, &mut native, |_| {});
         let off = texel_view(&limits, &supports, &v, &[], NumClass::Any, false, 4, 16, offset);
         assert_eq!(sealed.as_ref().err(), off.as_ref().err());
         if let (Ok((a, class_a, info_a)), Ok((b, class_b, info_b))) = (sealed, off) {

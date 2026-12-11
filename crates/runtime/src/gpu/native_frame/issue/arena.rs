@@ -1366,27 +1366,45 @@ impl GpuArena {
         } else {
             self.space.place_write(&*self.table, r)
         };
+        let allocated = match &place {
+            Ok(Place::Space { block, new: true, .. }) if !self.space_bufs.contains_key(block) => {
+                let device = ctx();
+                let result = if P::SEALED_EVALUATION {
+                    device.device_buffer_cp(BLOCK_BYTES, arena_usage(), &mut trace.entry(&seal::CP_HEAP, || self.devver))
+                        .map_err(|error| if error == crate::gpu::vk::CP_HEAP_NO_FIT {
+                            crate::gpu::vk::CP_HEAP_NO_FIT
+                        } else {
+                            ARENA_FRAME_SPACE_ALLOC
+                        })
+                } else {
+                    device.device_buffer(BLOCK_BYTES, arena_usage()).map_err(|_| ARENA_FRAME_SPACE_ALLOC)
+                };
+                Some(result)
+            }
+            _ => None,
+        };
         let evaluation = &mut trace.entry(&seal::CP_PLACEMENT, || self.devver);
-        let target = self.decide_cp_target(r, place, evaluation);
+        let target = self.decide_cp_target(r, place, allocated, evaluation);
         rdna::consume_decision!(P, evaluation, "wifcomp.fixcompc.cp_placement.use", target)
     }
 
     #[inline(always)]
     fn decide_cp_target<P: EvaluationPolicy>(
-        &mut self, r: GuestRange, place: Result<Place, &'static str>, evaluation: &mut Evaluation<'_, P>,
+        &mut self, r: GuestRange, place: Result<Place, &'static str>,
+        allocated: Option<Result<(vk::Buffer, vk::DeviceMemory), &'static str>>,
+        evaluation: &mut Evaluation<'_, P>,
     ) -> Result<CpTarget, &'static str> {
         match place {
             Err(name) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_placement.unavailable", Err(name)),
             Ok(Place::Run(i, off)) => rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_placement.saved",
                 Ok((BufRef { buffer: self.runs[i].buffer, offset: off, len: r.len }, None))),
-            Ok(Place::Space { block, offset, new }) => {
+            Ok(Place::Space { block, offset, .. }) => {
                 let mut added = None;
-                // (A later frame of a session finds the block's buffer from an earlier one: made once, and its old bytes
-                // are not readable, the frame space's written set starts empty.)
-                if new && !self.space_bufs.contains_key(&block) {
-                    let Ok((buffer, memory)) = ctx().device_buffer(BLOCK_BYTES, arena_usage()) else {
-                        return rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_placement.allocation_refused",
-                            Err(ARENA_FRAME_SPACE_ALLOC));
+                // A later frame can reuse the buffer with an empty written set.
+                if let Some(allocated) = allocated {
+                    let (buffer, memory) = match allocated {
+                        Ok(memory) => memory,
+                        Err(name) => return rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_placement.allocation_refused", Err(name)),
                     };
                     self.space_bufs.insert(block, (buffer, memory));
                     self.devver += 1;

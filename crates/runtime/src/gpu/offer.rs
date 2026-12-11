@@ -705,7 +705,27 @@ impl Offer {
     /// (`SGPR_WINDOW_BYTES`, the 64 KiB the translator's batched blocks are declared with): the window is never clipped to what the
     /// device can bind. None where the device's range holds the window. Decided once when the ring is made, not per dispatch.
     pub fn sgpr_window_refusal(&self) -> Option<&'static str> {
-        (u64::from(self.report.limits.max_uniform_buffer_range) < SGPR_WINDOW_BYTES).then_some(UNIFORM_RANGE_BELOW_SGPR_WINDOW)
+        self.sgpr_window_with(&mut rdna::seal::Evaluation::off())
+    }
+
+    #[inline(always)]
+    pub(crate) fn sgpr_window_with<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Option<&'static str> {
+        let refusal = self.decide_sgpr_window(evaluation);
+        rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.sgpr_window.use", refusal)
+    }
+
+    #[inline(always)]
+    fn decide_sgpr_window<P: rdna::seal::EvaluationPolicy>(
+        &self, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Option<&'static str> {
+        // VUID-VkWriteDescriptorSet-descriptorType-00332: "range must be less than
+        // or equal to VkPhysicalDeviceLimits::maxUniformBufferRange".
+        if u64::from(self.report.limits.max_uniform_buffer_range) < SGPR_WINDOW_BYTES {
+            return rdna::decide!(P, evaluation, "wifcomp.dispatch.sgpr_window.too_small", Some(UNIFORM_RANGE_BELOW_SGPR_WINDOW));
+        }
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.sgpr_window.fits", None)
     }
 
     /// What the engine cannot run without, by name; empty when the device offers all of it. Each name is a stop: the pick takes a

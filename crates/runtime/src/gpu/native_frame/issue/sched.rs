@@ -329,8 +329,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
     pub(super) fn finish_dispatches(&mut self) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             self.with_ctx_and_diagnostics(|cx, _, dispatch, collected| {
-                if let Some((at, fence)) = dispatch.frame_end_with_fence(cx) {
-                    D::what_if(collected).cp_readback_fence(at, super::allwhy::what_if::wifcomp::Check::WatchdogFence, fence);
+                let shadow = D::what_if(collected);
+                if let Some((at, fence)) = dispatch.frame_end_with_fence(cx, shadow) {
+                    shadow.cp_readback_fence(at, super::allwhy::what_if::wifcomp::Check::WatchdogFence, fence);
                 }
             });
         } else {
@@ -1047,17 +1048,7 @@ fn decide_copy_cpu_current<P: EvaluationPolicy>(written: &Written, base: u64, le
 }
 
 fn what_if_cp_record(shadow: &mut Scope, at: At, nonempty: bool, result: &Result<bool, CpFailure>) {
-    use super::allwhy::what_if::wifcomp::{Check, CpDeviceReport};
-    let queue_used = nonempty && result.as_ref().err().is_none_or(|err| err.placed);
-    let allocation = matches!(result, Ok(true)) || result.as_ref().is_err_and(|err| err.name == super::arena::ARENA_FRAME_SPACE_ALLOC);
-    if queue_used || allocation {
-        let offer = *shadow.cp_device.get_or_insert_with(|| {
-            let ctx = crate::gpu::vk::ctx();
-            let queues = unsafe { ctx.instance.get_physical_device_queue_family_properties(ctx.pdev) };
-            CpDeviceReport::from_properties(&queues, ctx.queue_family, &ctx.mem_props, super::super::file_host::BLOCK_BYTES)
-        });
-        offer.observe(shadow, at, queue_used, allocation.then_some(super::super::file_host::BLOCK_BYTES));
-    }
+    use super::allwhy::what_if::wifcomp::Check;
     let outcome = match result {
         Ok(_) if !nonempty => ShadowOutcome::NotApplicable("empty_cp_operation"),
         Ok(_) => ShadowOutcome::Unresolved("cp_completion_pending"),

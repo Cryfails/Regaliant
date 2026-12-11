@@ -672,7 +672,7 @@ fn proved_pointer_slot_refusal_precedes_vsharp_alias_and_carry_classes() {
         record_pointer_low_write(&mut t, ARGS + 8);
         let mut varied = false;
         observe_resources(&mut t, &plan, &regs, None, &mut |scope| {
-            varied |= scope.native_outcomes(Check::BufferRange.rule(), 0)
+            varied |= scope.survey_outcomes(Check::BufferRange.rule(), 0)
                 .any(|outcome| matches!(outcome, Outcome::WifComp(Domain::BufferJointRange { .. })));
         });
         assert_eq!(varied, may_vary, "16-byte declaration, pointer offset {offset}");

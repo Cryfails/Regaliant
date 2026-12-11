@@ -662,12 +662,23 @@ impl VkRecorder<super::super::prtpics::policy::Record> {
 
 impl<P: PicturePolicy> VkRecorder<P> {
     pub(in crate::gpu::native_frame) fn with_pictures(runs: Vec<(vk::Buffer, u64, u64)>, written: Arc<Written>) -> Result<Self, String> {
+        Self::with_pictures_and_queue(runs, written, None)
+    }
+
+    pub(in crate::gpu::native_frame) fn with_pictures_and_queue(
+        runs: Vec<(vk::Buffer, u64, u64)>, written: Arc<Written>,
+        queue: Option<&mut rdna::seal::Evaluation<'_, rdna::seal::On>>,
+    ) -> Result<Self, String> {
         let c = ctx();
         unsafe {
             let pool = c
                 .device
                 .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(vk_lost("vkCreateCommandPool"))
                 .map_err(|e| format!("recorder command pool: {e}"))?;
+            if let Some(queue) = queue {
+                // This CP command pool accepted the queue chosen at device initialization.
+                let _ = crate::gpu::vk::adopt_cp_queue_family(Ok(c.queue_family), queue);
+            }
             let cmd = match c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(vk_lost("vkAllocateCommandBuffers")) {
                 Ok(v) => v[0],
                 Err(e) => {

@@ -114,6 +114,11 @@ const fn site(owner: &'static str, check: &'static str, prerequisite: &'static s
     Site { row: RowKey { family: "wifcomp", owner, check, part: "0", prerequisite }, kind, class: "operands" }
 }
 
+pub(super) static UNIFORM_BYTE: Site = site(
+    "fillproof.rs::uniform_byte", "dispatch.proof.fill_byte",
+    "identified clean fill proof or fixed word under fill premises", "V",
+);
+
 pub(super) static PROGRAM_END: Site = site(
     "fillproof.rs::prove", "dispatch.proof.fill.program.end",
     "identified decoded fill program", "E",
@@ -246,6 +251,11 @@ pub(super) static FENCE: Site = site(
 pub(super) static PICTURE_FENCE: Site = site(
     "prtpics/gpu.rs::Decoder::read_with_fence", "cp.record.picture_fence",
     "picture batch attempted native submit and wait", "G",
+);
+
+pub(super) static CP_HEAP: Site = site(
+    "issue/sched.rs::cp_op", "cp.device.heap",
+    "frame-space block allocation attempted", "E",
 );
 
 pub(super) static CP_DESTINATION: Site = site(

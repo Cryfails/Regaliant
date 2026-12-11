@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpu::native_frame::issue::seam::Recorder;
 use rdna::seal::{Evaluation, EvaluationPolicy, RowKey};
 
 pub(super) const PREDICATION: RowKey<'static> = RowKey {
@@ -1727,6 +1728,7 @@ fn decide_adopt_compute_plan<
     C: allwhy::Census,
     Pic: PicturePolicy,
     W: allwhy::what_if::Policy,
+    F: super::super::fixcompc::TracePolicy,
 >(
     evaluation: &mut Evaluation<'_, P>,
     compute: &mut SeamCompute<C, Pic, W>,
@@ -1735,6 +1737,7 @@ fn decide_adopt_compute_plan<
     address: u64,
     rsrc2: u32,
     seeds: rdna::analysis::Seeds,
+    fill_trace: &mut super::super::fixcompc::Trace<'_, F>,
 ) -> Result<Arc<Analysed>, Why> {
     let key = (program, address, rsrc2, seeds);
     if let Some(cached) = compute.facts.get(&key) {
@@ -1742,7 +1745,7 @@ fn decide_adopt_compute_plan<
         // evaluation identity.
         return cached.clone().map_err(|reason| Why::at(reason, address));
     }
-    let analysed = SeamCompute::<C, Pic, W>::analyse(arena, program, address, rsrc2, seeds);
+    let analysed = SeamCompute::<C, Pic, W>::analyse_evaluated(arena, program, address, rsrc2, seeds, fill_trace);
     compute.facts.insert(key, analysed.clone());
     match analysed.map_err(|reason| Why::at(reason, address)) {
         result @ Ok(_) => rdna::decide!(
@@ -1756,6 +1759,29 @@ fn decide_adopt_compute_plan<
         }
     }
 }
+
+#[inline(always)]
+pub(super) fn adopt_compute_plan_with<
+    P: EvaluationPolicy,
+    C: allwhy::Census,
+    Pic: PicturePolicy,
+    W: allwhy::what_if::Policy,
+    F: super::super::fixcompc::TracePolicy,
+>(
+    evaluation: &mut Evaluation<'_, P>,
+    compute: &mut SeamCompute<C, Pic, W>,
+    arena: &dyn Arena,
+    program: u64,
+    address: u64,
+    rsrc2: u32,
+    seeds: rdna::analysis::Seeds,
+    fill_trace: &mut super::super::fixcompc::Trace<'_, F>,
+) -> Result<Arc<Analysed>, Why> {
+    let decision =
+        decide_adopt_compute_plan(evaluation, compute, arena, program, address, rsrc2, seeds, fill_trace);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.store.plan.use", decision)
+}
+
 
 #[inline(always)]
 pub(super) fn adopt_compute_plan<
@@ -1772,9 +1798,10 @@ pub(super) fn adopt_compute_plan<
     rsrc2: u32,
     seeds: rdna::analysis::Seeds,
 ) -> Result<Arc<Analysed>, Why> {
-    let decision =
-        decide_adopt_compute_plan(evaluation, compute, arena, program, address, rsrc2, seeds);
-    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.store.plan.use", decision)
+    adopt_compute_plan_with(
+        evaluation, compute, arena, program, address, rsrc2, seeds,
+        &mut super::super::fixcompc::Trace::off(&mut ()),
+    )
 }
 
 pub(super) const STORE_SPECS: RowKey<'static> = RowKey {
@@ -2400,14 +2427,9 @@ pub(super) const FILL_LAUNCH: RowKey<'static> = RowKey {
 #[inline(always)]
 fn decide_prove_fill_launch<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
-    shape: &super::super::fillproof::FillShape,
-    user: &[u32],
-    rsrc2: u32,
-    groups: [u32; 3],
-    local: [u32; 3],
-    whole: bool,
+    proof: Result<super::super::fillproof::Filled, &'static str>,
 ) -> Result<super::super::fillproof::Filled, &'static str> {
-    match super::super::fillproof::dispatch_fill(shape, user, rsrc2, groups, local, whole) {
+    match proof {
         result @ Ok(_) => rdna::decide!(
             P,
             evaluation,
@@ -2423,6 +2445,7 @@ fn decide_prove_fill_launch<P: EvaluationPolicy>(
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub(super) fn prove_fill_launch<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
@@ -2433,7 +2456,17 @@ pub(super) fn prove_fill_launch<P: EvaluationPolicy>(
     local: [u32; 3],
     whole: bool,
 ) -> Result<super::super::fillproof::Filled, &'static str> {
-    let decision = decide_prove_fill_launch(evaluation, shape, user, rsrc2, groups, local, whole);
+    use_fill_launch(
+        evaluation, super::super::fillproof::dispatch_fill(shape, user, rsrc2, groups, local, whole),
+    )
+}
+
+#[inline(always)]
+pub(super) fn use_fill_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    proof: Result<super::super::fillproof::Filled, &'static str>,
+) -> Result<super::super::fillproof::Filled, &'static str> {
+    let decision = decide_prove_fill_launch(evaluation, proof);
     rdna::consume_decision!(
         P,
         evaluation,
@@ -2453,15 +2486,9 @@ pub(super) const COPY_LAUNCH: RowKey<'static> = RowKey {
 #[inline(always)]
 fn decide_prove_copy_launch<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
-    shape: &super::super::copyproof::CopyShape,
-    user: &[u32],
-    rsrc2: u32,
-    groups: [u32; 3],
-    local: [u32; 3],
-    whole: bool,
-    word: &dyn Fn(u64) -> Result<u32, &'static str>,
+    proof: Result<super::super::copyproof::Copied, &'static str>,
 ) -> Result<super::super::copyproof::Copied, &'static str> {
-    match super::super::copyproof::dispatch_copy(shape, user, rsrc2, groups, local, whole, word) {
+    match proof {
         result @ Ok(_) => rdna::decide!(
             P,
             evaluation,
@@ -2477,6 +2504,7 @@ fn decide_prove_copy_launch<P: EvaluationPolicy>(
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub(super) fn prove_copy_launch<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
@@ -2488,8 +2516,17 @@ pub(super) fn prove_copy_launch<P: EvaluationPolicy>(
     whole: bool,
     word: &dyn Fn(u64) -> Result<u32, &'static str>,
 ) -> Result<super::super::copyproof::Copied, &'static str> {
-    let decision =
-        decide_prove_copy_launch(evaluation, shape, user, rsrc2, groups, local, whole, word);
+    use_copy_launch(
+        evaluation, super::super::copyproof::dispatch_copy(shape, user, rsrc2, groups, local, whole, word),
+    )
+}
+
+#[inline(always)]
+pub(super) fn use_copy_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    proof: Result<super::super::copyproof::Copied, &'static str>,
+) -> Result<super::super::copyproof::Copied, &'static str> {
+    let decision = decide_prove_copy_launch(evaluation, proof);
     rdna::consume_decision!(
         P,
         evaluation,
@@ -2642,50 +2679,70 @@ pub(super) const SGPR_UPLOAD: RowKey<'static> = RowKey {
     prerequisite: "command buffer acquired",
 };
 
+pub(super) const SGPR_WINDOW: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_into",
+    check: "dispatch.device.sgpr_window",
+    part: "0",
+    prerequisite: "replay dispatch candidate for a compute SGPR ring",
+};
+
 #[inline(always)]
 fn decide_upload_dispatch_sgpr<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
-    gpu: &mut dyn CsGpu,
-    cb: vk::CommandBuffer,
-    block: &[u32],
-    gpu_resolves: bool,
+    upload: Result<(vk::Buffer, u64), &'static str>,
 ) -> Result<(vk::Buffer, u64), &'static str> {
-    let upload = if gpu_resolves {
-        gpu.upload_resolved(cb, block)
-    } else {
-        gpu.upload(cb, block)
-    };
     match upload {
-        result @ Ok(_) => rdna::decide!(
-            P,
-            evaluation,
-            "wifcomp.dispatch.record.sgpr_upload.uploaded",
-            result
-        ),
-        result @ Err(_) => rdna::decide!(
-            P,
-            evaluation,
-            "wifcomp.dispatch.record.sgpr_upload.refused",
-            result
-        ),
+        result @ Ok(_) => rdna::decide!(P, evaluation, "wifcomp.dispatch.record.sgpr_upload.uploaded", result),
+        result @ Err(_) => rdna::decide!(P, evaluation, "wifcomp.dispatch.record.sgpr_upload.refused", result),
     }
 }
 
 #[inline(always)]
-pub(super) fn upload_dispatch_sgpr<P: EvaluationPolicy>(
+pub(super) fn use_sgpr_upload<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
-    gpu: &mut dyn CsGpu,
-    cb: vk::CommandBuffer,
-    block: &[u32],
-    gpu_resolves: bool,
+    upload: Result<(vk::Buffer, u64), &'static str>,
 ) -> Result<(vk::Buffer, u64), &'static str> {
-    let decision = decide_upload_dispatch_sgpr(evaluation, gpu, cb, block, gpu_resolves);
-    rdna::consume_decision!(
-        P,
-        evaluation,
-        "wifcomp.dispatch.record.sgpr_upload.use",
-        decision
-    )
+    let decision = decide_upload_dispatch_sgpr(evaluation, upload);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.record.sgpr_upload.use", decision)
+}
+
+#[inline(always)]
+pub(super) fn upload_dispatch_sgpr<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, gpu: &mut dyn CsGpu, cb: vk::CommandBuffer,
+    block: &[u32], gpu_resolves: bool,
+) -> Result<(vk::Buffer, u64), &'static str> {
+    let result = if gpu_resolves { gpu.upload_resolved(cb, block) } else { gpu.upload(cb, block) };
+    use_sgpr_upload(evaluation, result)
+}
+
+pub(super) const DESCRIPTOR_BIND: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute/survey.rs::survey_resources",
+    check: "dispatch.resource.descriptor_bind",
+    part: "0",
+    prerequisite: "descriptor word sources known",
+};
+
+#[inline(always)]
+fn decide_descriptor_binding<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    words: Result<DescriptorWords, Why>,
+) -> Result<DescriptorWords, Why> {
+    // RDNA2 ISA descriptor definitions, Tables 33, 45 and 46. The native
+    // dispatch can bind only after the guest reader resolves each source.
+    match words {
+        result @ Ok(_) => rdna::decide!(P, evaluation, "wifcomp.dispatch.descriptor_bind.ready", result),
+        result @ Err(_) => rdna::decide!(P, evaluation, "wifcomp.dispatch.descriptor_bind.unreadable", result),
+    }
+}
+
+#[inline(always)]
+pub(super) fn adopt_descriptor_binding<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, words: Result<DescriptorWords, Why>,
+) -> Result<DescriptorWords, Why> {
+    let decision = decide_descriptor_binding(evaluation, words);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.descriptor_bind.use", decision)
 }
 
 pub(super) const TABLE_EXTENT: RowKey<'static> = RowKey {
@@ -2783,4 +2840,62 @@ pub(super) fn read_cpu_table_word<P: EvaluationPolicy, const OBSERVE: bool>(
         "wifcomp.dispatch.resource.table_word.use",
         decision
     )
+}
+
+pub(super) const RECORD_LAUNCH: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::run_observation",
+    check: "dispatch.record.launch",
+    part: "0",
+    prerequisite: "resources and SGPR upload ready",
+};
+
+#[inline(always)]
+fn decide_record_dispatch_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, gpu: &mut dyn CsGpu, cb: vk::CommandBuffer,
+    object: &ComputeObject, descriptors: &[Desc], launch: Launch,
+) -> Result<(), &'static str> {
+    // VkGpu::dispatch records vkCmdDispatch, vkCmdDispatchBase or
+    // vkCmdDispatchIndirect only after descriptor set acquisition succeeds.
+    if let Err(reason) = gpu.dispatch(cb, object, descriptors, launch) {
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.record.launch.refused", Err(reason));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.dispatch.record.launch.recorded", Ok(()))
+}
+
+#[inline(always)]
+pub(super) fn record_dispatch_launch<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, gpu: &mut dyn CsGpu, cb: vk::CommandBuffer,
+    object: &ComputeObject, descriptors: &[Desc], launch: Launch,
+) -> Result<(), &'static str> {
+    let recorded = decide_record_dispatch_launch(evaluation, gpu, cb, object, descriptors, launch);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.record.launch.use", recorded)
+}
+
+pub(super) const WATCHDOG_FENCE: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::read_watchdog",
+    check: "cp.record.watchdog_fence",
+    part: "0",
+    prerequisite: "loop-watchdog build with a nonempty readback",
+};
+
+#[inline(always)]
+fn decide_watchdog_fence<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, recorder: &mut dyn Recorder, source: BufRef, bytes: &mut [u8],
+) -> Result<(), &'static str> {
+    // VkRecorder::read_back returns successfully after vkWaitForFences
+    // and the coherent host read. On refusal, the slots cannot be parsed.
+    if let Err(reason) = recorder.read_back(source, bytes) {
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.watchdog.unread", Err(reason));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.dispatch.watchdog.completed", Ok(()))
+}
+
+#[inline(always)]
+pub(super) fn read_watchdog_fence<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, recorder: &mut dyn Recorder, source: BufRef, bytes: &mut [u8],
+) -> Result<(), &'static str> {
+    let result = decide_watchdog_fence(evaluation, recorder, source, bytes);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.watchdog.use", result)
 }

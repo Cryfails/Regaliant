@@ -21,10 +21,64 @@ type FixtureWorld = World<Diagnostics>;
 pub(crate) fn fixcompc_seal_fixtures() -> &'static [WitnessBatch] {
     static FIXTURES: OnceLock<Vec<WitnessBatch>> = OnceLock::new();
     FIXTURES.get_or_init(|| {
-        let mut batches = vec![fill()];
+        let mut batches = vec![fill(), device_reports()];
         batches.extend(transfers_and_fences());
         batches
     })
+}
+
+fn device_reports() -> WitnessBatch {
+    use ash::vk::{self, MemoryPropertyFlags as Memory, QueueFlags as Queue};
+    use crate::gpu::vk::{self as device, CP_HEAP_NO_FIT, CP_QUEUE};
+    use rdna::seal::{Evaluation, Input, Occurrence, Provenance};
+
+    let mut batch = WitnessBatch::default();
+    let mut seq = 0;
+    for flags in [vec![], vec![Queue::TRANSFER], vec![Queue::GRAPHICS, Queue::COMPUTE],
+                  vec![Queue::TRANSFER, Queue::GRAPHICS | Queue::COMPUTE],
+                  vec![Queue::GRAPHICS | Queue::COMPUTE, Queue::GRAPHICS | Queue::COMPUTE | Queue::TRANSFER]] {
+        let reports = flags.iter().map(|&queue_flags| vk::QueueFamilyProperties {
+            queue_flags, queue_count: 1, ..Default::default()
+        }).collect::<Vec<_>>();
+        let expected = if reports.len() == 2 && flags[1].contains(Queue::GRAPHICS | Queue::COMPUTE) {
+            Ok(if flags[0].contains(Queue::GRAPHICS | Queue::COMPUTE) { 0 } else { 1 })
+        } else { Err("no Vulkan device with graphics+compute") };
+        seq += 1;
+        let mut evaluation = Evaluation::<On>::begin(&mut batch, || Input {
+            row: CP_QUEUE, scenario: "fixcompc", class: "operands",
+            occurrence: Occurrence { command: seq, version: 0, generation: 0 },
+            run: Run::Fixture, provenance: Provenance::Exact { facts: "Vulkan queue family reports" },
+            device_offer: 0, specialization: "CP pool",
+        });
+        let choice = device::decide_cp_queue_family(&reports, &mut evaluation);
+        assert_eq!(device::adopt_cp_queue_family(choice, &mut evaluation), expected);
+        assert_eq!(device::decide_cp_queue_family(&reports, &mut Evaluation::off()), expected);
+    }
+    let mut memory = vk::PhysicalDeviceMemoryProperties {
+        memory_type_count: 3, memory_heap_count: 2, ..Default::default()
+    };
+    memory.memory_heaps[0].size = 128;
+    memory.memory_heaps[1].size = 256;
+    memory.memory_types[0] = vk::MemoryType { property_flags: Memory::HOST_VISIBLE, heap_index: 1 };
+    memory.memory_types[1] = vk::MemoryType { property_flags: Memory::DEVICE_LOCAL, heap_index: 0 };
+    memory.memory_types[2] = vk::MemoryType { property_flags: Memory::DEVICE_LOCAL, heap_index: 1 };
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    budget.heap_budget[..2].copy_from_slice(&[100, 200]);
+    budget.heap_usage[..2].copy_from_slice(&[40, 10]);
+    for (reported, bits, size, expected) in [
+        (false, 0b111, 128, Ok(1)), (false, 0b111, 129, Ok(2)),
+        (false, 0b111, 257, Err(CP_HEAP_NO_FIT)), (false, 0b001, 1, Err(CP_HEAP_NO_FIT)),
+        (true, 0b111, 60, Ok(1)), (true, 0b111, 61, Ok(2)),
+        (true, 0b100, 190, Ok(2)), (true, 0b100, 191, Err(CP_HEAP_NO_FIT)),
+        (true, 0b010, 61, Err(CP_HEAP_NO_FIT)), (true, 0, 1, Err(CP_HEAP_NO_FIT)),
+    ] {
+        let requirement = vk::MemoryRequirements { size, alignment: 1, memory_type_bits: bits };
+        let offer = reported.then_some(&budget);
+        let mut trace = seal::Trace::<On>::new(&mut batch, Run::Fixture, Some(AT), 0);
+        assert_eq!(device::cp_heap_type(&memory, offer, requirement, &mut trace.entry(&seal::CP_HEAP, || size)), expected);
+        assert_eq!(device::cp_heap_type(&memory, offer, requirement, &mut Evaluation::off()), expected);
+    }
+    batch
 }
 
 fn fill() -> WitnessBatch {

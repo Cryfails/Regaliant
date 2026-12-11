@@ -9,6 +9,7 @@ pub(crate) enum Call {
     HostBuffer(vk::BufferUsageFlags),
     AddressedBuffer(vk::BufferUsageFlags),
     DeviceBuffer(vk::BufferUsageFlags),
+    CpDescriptorPool,
     CpEndCommand,
     CpResetFence,
     CpSubmit,

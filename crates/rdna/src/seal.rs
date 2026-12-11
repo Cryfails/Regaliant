@@ -182,11 +182,16 @@ struct CommittedEvaluation {
 #[derive(Default)]
 pub struct WitnessBatch {
     next: u64,
+    replay_attempts: Vec<(u64, Input)>,
     evaluations: Vec<CommittedEvaluation>,
     events: Vec<DecisiveWitness>,
 }
 
 impl WitnessBatch {
+    pub fn replay_attempts(&self) -> impl Iterator<Item = (u64, &Input)> {
+        self.replay_attempts.iter().map(|(sequence, input)| (*sequence, input))
+    }
+
     pub fn events(&self) -> impl Iterator<Item = (&DecisiveWitness, u64, &Input)> {
         self.events.iter().map(|event| {
             let evaluation = &self.evaluations[event.evaluation];
@@ -373,6 +378,9 @@ impl EvaluationPolicy for On {
         batch.next = sequence
             .checked_add(1)
             .expect("seal evaluation sequence exhausted");
+        if matches!(input.run, Run::Replay { .. }) {
+            batch.replay_attempts.push((sequence, input.clone()));
+        }
         let candidate = Some((batch.events.len(), sequence, input));
         Pending { batch, candidate }
     }

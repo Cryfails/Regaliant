@@ -432,6 +432,12 @@ fn init_stage(k: u8) {
 }
 
 pub fn init() -> Result<(), String> {
+    init_with_cp_queue(&mut rdna::seal::Evaluation::off())
+}
+
+pub(in crate::gpu) fn init_with_cp_queue<P: rdna::seal::EvaluationPolicy>(
+    queue: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<(), String> {
     // The limit exists only in a build with the `loop-watchdog` feature (default builds translate loops unchanged).
     #[cfg(feature = "loop-watchdog")]
     {
@@ -454,7 +460,7 @@ pub fn init() -> Result<(), String> {
             crate::warn!("Vulkan initialization still {} after {} s", INIT_STAGES[k], 10 * s);
         }
     });
-    let r = init_inner();
+    let r = init_inner(queue);
     init_stage(INIT_STAGES.len() as u8 - 1);
     r
 }
@@ -711,7 +717,9 @@ fn local_layer_dir() -> Option<std::path::PathBuf> {
     dirs.pop()
 }
 
-fn init_inner() -> Result<(), String> {
+fn init_inner<P: rdna::seal::EvaluationPolicy>(
+    cp_queue: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<(), String> {
     unsafe {
         init_stage(0);
         // DS_VK_VALIDATION without a layer path of its own: the project's
@@ -836,10 +844,10 @@ fn init_inner() -> Result<(), String> {
             return Err(format!("the Vulkan device {} ({}) lacks what the engine needs: {} (DS_VK_DEVICE=<index> takes another of the listed devices)", picked.index, offer.report.name, lacks.join(", ")));
         }
         let queue_family_properties = instance.get_physical_device_queue_family_properties(pdev);
-        let qf = queue_family_properties
-            .iter()
-            .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
-            .ok_or("no Vulkan device with graphics+compute")? as u32;
+        let qf = match decide_cp_queue_family(&queue_family_properties, cp_queue) {
+            Ok(family) => family,
+            Err(reason) => return adopt_cp_queue_family(Err(reason), cp_queue).map(|_| ()).map_err(str::to_string),
+        };
         let props = instance.get_physical_device_properties(pdev);
         let device_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
         // (The card's adapter id: other programs' video memory is counted on this card only,
@@ -2469,6 +2477,74 @@ pub fn checkpoint_report() -> String {
     }
 }
 
+pub(in crate::gpu) const CP_QUEUE: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifcomp",
+    owner: "issue/sched.rs::cp_op",
+    check: "cp.device.queue",
+    part: "0",
+    prerequisite: "nonempty CP operation after placement",
+};
+
+pub(in crate::gpu) fn decide_cp_queue_family<P: rdna::seal::EvaluationPolicy>(
+    families: &[vk::QueueFamilyProperties], evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<u32, &'static str> {
+    // VkQueueFamilyProperties: "Each queue family must support at least one
+    // queue". VUID-vkCmdCopyBuffer-commandBuffer-cmdpool accepts compute or
+    // graphics. The native recorder also records both on the same queue.
+    if let Some(family) = families.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)) {
+        return rdna::decide!(P, evaluation, "wifcomp.cp.queue.selected", Ok(family as u32));
+    }
+    rdna::decide!(P, evaluation, "wifcomp.cp.queue.unavailable", Err("no Vulkan device with graphics+compute"))
+}
+
+pub(in crate::gpu) fn adopt_cp_queue_family<P: rdna::seal::EvaluationPolicy>(
+    family: Result<u32, &'static str>, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<u32, &'static str> {
+    rdna::consume_decision!(P, evaluation, "wifcomp.cp.queue.use", family)
+}
+
+pub(in crate::gpu) const CP_HEAP_NO_FIT: &str = "cp_heap_no_fit";
+
+fn decide_cp_heap_type<P: rdna::seal::EvaluationPolicy>(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    budget: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
+    requirements: vk::MemoryRequirements,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<u32, &'static str> {
+    // VkMemoryAllocateInfo: "allocationSize is the size of the allocation in bytes".
+    // VK_EXT_memory_budget: "A heap's budget provides a guideline". This
+    // diagnostic allocator uses that guideline as its admission limit.
+    // Vulkan allocation can still refuse the selected type.
+    for i in 0..memory.memory_type_count {
+        let ty = memory.memory_types[i as usize];
+        let heap = ty.heap_index as usize;
+        if requirements.memory_type_bits & (1 << i) == 0
+            || !ty.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            || heap >= memory.memory_heap_count as usize
+        {
+            continue;
+        }
+        let size = memory.memory_heaps[heap].size;
+        let available = budget.map_or(size, |report| {
+            size.min(report.heap_budget[heap]).saturating_sub(report.heap_usage[heap])
+        });
+        if requirements.size <= available {
+            return rdna::decide!(P, evaluation, "wifcomp.cp.heap.fits", Ok(i));
+        }
+    }
+    rdna::decide!(P, evaluation, "wifcomp.cp.heap.no_fit", Err(CP_HEAP_NO_FIT))
+}
+
+pub(in crate::gpu) fn cp_heap_type<P: rdna::seal::EvaluationPolicy>(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    budget: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
+    requirements: vk::MemoryRequirements,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> Result<u32, &'static str> {
+    let choice = decide_cp_heap_type(memory, budget, requirements, evaluation);
+    rdna::consume_decision!(P, evaluation, "wifcomp.cp.heap.use", choice)
+}
+
 impl Ctx {
     pub fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.mem_props.memory_type_count)
@@ -2585,6 +2661,10 @@ impl Ctx {
 
     pub fn alloc(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory, String> {
         let ty = self.memory_type(req.memory_type_bits, want).ok_or("no suitable memory type")?;
+        self.alloc_for_type(req, ty)
+    }
+
+    fn alloc_for_type(&self, req: vk::MemoryRequirements, ty: u32) -> Result<vk::DeviceMemory, String> {
         if self.refuse_alloc(ty, req.size) {
             return Err(format!("vkAllocateMemory({}): {SIM_OOM} (refused: video memory ran out in the last {GATE_MS} ms, or DS_SIM_VRAM_MIB)", req.size));
         }
@@ -2601,10 +2681,14 @@ impl Ctx {
     /// `alloc` for buffer memory: with bufferDeviceAddress the buffers bound
     /// to it may be addressed by shaders (`buffer_address`).
     pub fn alloc_buffer_mem(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory, String> {
-        if !self.device_addresses {
-            return self.alloc(req, want);
-        }
         let ty = self.memory_type(req.memory_type_bits, want).ok_or("no suitable memory type")?;
+        self.alloc_buffer_for_type(req, ty)
+    }
+
+    fn alloc_buffer_for_type(&self, req: vk::MemoryRequirements, ty: u32) -> Result<vk::DeviceMemory, String> {
+        if !self.device_addresses {
+            return self.alloc_for_type(req, ty);
+        }
         if self.refuse_alloc(ty, req.size) {
             return Err(format!("vkAllocateMemory({}): {SIM_OOM} (refused: video memory ran out in the last {GATE_MS} ms, or DS_SIM_VRAM_MIB)", req.size));
         }
@@ -2688,6 +2772,28 @@ impl Ctx {
 
     /// Device-local buffer (not host-visible).
     pub fn device_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
+        self.device_buffer_with(size, usage, |req| self.alloc_buffer_mem(req, vk::MemoryPropertyFlags::DEVICE_LOCAL))
+    }
+
+    pub(in crate::gpu) fn device_buffer_cp<P: rdna::seal::EvaluationPolicy>(
+        &self, size: u64, usage: vk::BufferUsageFlags, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
+        self.device_buffer_with(size, usage, |req| {
+            let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            if self.memory_budget {
+                let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+                unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut props) };
+            }
+            let memory_type = cp_heap_type(&self.mem_props, self.memory_budget.then_some(&budget), req, evaluation)?;
+            self.alloc_buffer_for_type(req, memory_type)
+        })
+    }
+
+    #[inline]
+    fn device_buffer_with(
+        &self, size: u64, usage: vk::BufferUsageFlags,
+        allocate: impl FnOnce(vk::MemoryRequirements) -> Result<vk::DeviceMemory, String>,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
             let create = || self.device.create_buffer(&bi, None).map_err(vk_lost("vkCreateBuffer"));
@@ -2697,7 +2803,7 @@ impl Ctx {
             let req = self.device.get_buffer_memory_requirements(buf);
             // (The buffer destroyed when its memory fails: a refused allocation retried by every
             // batch had left one buffer behind each time.)
-            let mem = match self.alloc_buffer_mem(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            let mem = match allocate(req) {
                 Ok(m) => m,
                 Err(e) => {
                     self.device.destroy_buffer(buf, None);

@@ -62,6 +62,43 @@ macro_rules! check {
     }};
 }
 
+
+fn dispatch_packets(cases: &mut Cases) {
+    use super::super::reader::{DISPATCH_PACKET, consume_dispatch_packet, decide_dispatch_packet};
+    for predicated in [false, true] {
+        for (indirect, words, unknown) in [
+            (false, 0, false), (false, 1, false), (false, 2, false),
+            (false, 3, false), (false, 4, false), (false, 5, false),
+            (true, 0, false), (true, 1, false), (true, 2, false),
+            (true, 2, true), (true, 3, false), (true, 3, true), (true, 4, false),
+        ] {
+            let payload = [4, 7, 13, 11, 9];
+            let read = |i: u64| {
+                assert!(i < words);
+                payload[i as usize]
+            };
+            let mut on = cases.next(DISPATCH_PACKET, premise("packet payload"));
+            let unknown = if unknown { 2 } else { 0 };
+            let result = decide_dispatch_packet(&mut on, indirect, predicated, words, &read, unknown, 0x1000);
+            let result = consume_dispatch_packet(&mut on, result);
+            let mut off = Evaluation::off();
+            let control = decide_dispatch_packet(&mut off, indirect, predicated, words, &read, unknown, 0x1000);
+            let describe = |result: Result<DispatchPacket, &'static str>| {
+                result.map(|packet| (packet.groups, packet.indirect, packet.initiator, packet.predicated))
+            };
+            assert_eq!(describe(result), describe(control));
+            let expected = match (indirect, words, unknown) {
+                (false, 4.., _) => Ok((Some([4, 7, 13]), None, 11, predicated)),
+                (true, 3.., _) => Ok((None, Some(GuestRange { base: (7u64 << 32) | 4, len: 12 }), 13, predicated)),
+                (true, 2, 2) => Err(refusal::SET_BASE_UNKNOWN),
+                (true, 2, _) => Ok((None, Some(GuestRange { base: 0x1004, len: 12 }), 7, predicated)),
+                _ => Err(refusal::PACKET_SHORT),
+            };
+            assert_eq!(describe(control), expected);
+        }
+    }
+}
+
 fn packet_and_geometry(cases: &mut Cases) {
     for predicated in [false, true] {
         check!(
@@ -409,12 +446,15 @@ fn guest_inputs(cases: &mut Cases) {
         ] {
             let mut eval = cases.next(seal::DESCRIPTOR_WORD, premise("descriptor source dword"));
             let actual = seal::read_descriptor_word(&mut eval, &guest, &prov, &user, origin);
-            assert_eq!(
-                actual.map_err(|why| why.verdict),
-                guest
-                    .chain_prov(&prov, &user, origin)
-                    .map_err(|why| why.verdict)
-            );
+            drop(eval);
+            let expected = guest.chain_prov(&prov, &user, origin);
+            assert_eq!(actual.map_err(|why| why.verdict), expected.as_ref().map(Clone::clone).map_err(|why| why.verdict));
+            let operands = [prov];
+            let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
+            let binding = read_compute_binding(&guest, &operands, &user, origin, &mut ShadowTrace::<false>::new(None, at), 0);
+            let mut evaluation = cases.next(seal::DESCRIPTOR_BIND, premise("shader descriptor source words"));
+            assert_eq!(seal::adopt_descriptor_binding(&mut evaluation, binding).map(|_| ()).map_err(|why| why.verdict),
+                expected.map(|_| ()).map_err(|why| why.verdict));
         }
     }
 }
@@ -751,6 +791,7 @@ fn device_limits(cases: &mut Cases) {
 
 pub(crate) fn fixcompb_fixture_batch() -> WitnessBatch {
     let mut cases = Cases::default();
+    dispatch_packets(&mut cases);
     packet_and_geometry(&mut cases);
     guest_inputs(&mut cases);
     store_and_resources(&mut cases);
@@ -762,6 +803,7 @@ pub(crate) fn fixcompb_fixture_batch() -> WitnessBatch {
     proof_operands(&mut cases);
     native_sampler_inputs(&mut cases);
     native_recording_inputs(&mut cases);
+    launch_recording_inputs(&mut cases);
     table_reader_inputs(&mut cases);
     cases.batch
 }
@@ -1471,6 +1513,15 @@ fn native_recording_inputs(cases: &mut Cases) {
     crate::gpu::vk::init().expect("native Vulkan dispatch fixture");
     let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
     let offer = crate::gpu::offer::current().unwrap();
+    for limit in [0, (SGPR_WINDOW_BYTES - 1) as u32, SGPR_WINDOW_BYTES as u32, u32::MAX] {
+        let mut report = offer.report.clone();
+        report.limits.max_uniform_buffer_range = limit;
+        let offer = crate::gpu::offer::Offer::from_report(report);
+        let mut evaluation = cases.next(seal::SGPR_WINDOW, EXACT);
+        let expected = (u64::from(limit) < SGPR_WINDOW_BYTES).then_some(crate::gpu::offer::UNIFORM_RANGE_BELOW_SGPR_WINDOW);
+        assert_eq!(offer.sgpr_window_with(&mut evaluation), expected);
+        assert_eq!(offer.sgpr_window_refusal(), expected);
+    }
     let provenance = Provenance::Device {
         offer: u64::from(offer.report.limits.max_uniform_buffer_range),
         observation: "Vulkan ledger and the offered SGPR window",
@@ -1498,6 +1549,108 @@ fn native_recording_inputs(cases: &mut Cases) {
         assert!(seal::upload_dispatch_sgpr(&mut eval, &mut gpu, cb, &[0; 4], resolved).is_err());
     }
     recorder.submit_wait().unwrap();
+
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+    let device = crate::gpu::vk::ctx();
+    let (buffer, memory) = device.device_buffer(WATCHDOG_SLOT_BYTES, usage).unwrap();
+    let source = BufRef { buffer, offset: 0, len: WATCHDOG_SLOT_BYTES };
+    recorder.cp_fill(source, 0).unwrap();
+    let mut bytes = [0; WATCHDOG_SLOT_BYTES as usize];
+    let mut evaluation = cases.next(seal::WATCHDOG_FENCE, provenance.clone());
+    assert_eq!(seal::read_watchdog_fence(&mut evaluation, &mut recorder, source, &mut bytes), Ok(()));
+    drop(evaluation);
+    recorder.fail_next_cp_wait();
+    let mut evaluation = cases.next(seal::WATCHDOG_FENCE, provenance);
+    assert!(seal::read_watchdog_fence(&mut evaluation, &mut recorder, source, &mut bytes).is_err());
+    drop(recorder);
+    unsafe {
+        device.device.destroy_buffer(buffer, None);
+        device.device.free_memory(memory, None);
+    }
+}
+
+fn launch_recording_inputs(cases: &mut Cases) {
+    use super::super::issue::{arena::Written, barrier::VkRecorder, seam::Recorder};
+    use crate::gpu::vk::test_failure::{Call, with_failures};
+    use rspirv::{binary::Assemble, dr::Builder, spirv};
+
+    // The ordinary Vulkan pipeline runs the same launch calls on devices
+    // where the unit-test setup did not enable shader objects.
+    struct PipelineGpu<'a> {
+        device: &'a ash::Device,
+        pipeline: vk::Pipeline,
+    }
+    impl CsGpu for PipelineGpu<'_> {
+        fn storage_align(&self) -> u64 { unreachable!("launch fixture uses no bound storage") }
+        fn max_range(&self) -> u64 { unreachable!("launch fixture uses no bound storage") }
+        fn upload(&mut self, _: vk::CommandBuffer, _: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
+            unreachable!("launch fixture uses no SGPR upload")
+        }
+        fn dispatch(&mut self, cb: vk::CommandBuffer, _: &ComputeObject, descs: &[Desc], launch: Launch) -> Result<(), &'static str> {
+            assert!(descs.is_empty());
+            unsafe {
+                self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+                record_vulkan_launch(self.device, cb, launch);
+            }
+            Ok(())
+        }
+        #[cfg(feature = "loop-watchdog")]
+        fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
+            unreachable!("launch fixture has no watchdog buffer")
+        }
+        fn reset(&mut self) {}
+    }
+
+    let _stream = super::super::bindless::one_stream();
+    let device = crate::gpu::vk::ctx();
+    let mut builder = Builder::new();
+    builder.set_version(1, 0);
+    builder.capability(spirv::Capability::Shader);
+    builder.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let unit = builder.type_void();
+    let signature = builder.type_function(unit, vec![]);
+    let main = builder.begin_function(unit, None, spirv::FunctionControl::NONE, signature).unwrap();
+    builder.begin_block(None).unwrap();
+    builder.ret().unwrap();
+    builder.end_function().unwrap();
+    builder.entry_point(spirv::ExecutionModel::GLCompute, main, "main", []);
+    builder.execution_mode(main, spirv::ExecutionMode::LocalSize, [1, 1, 1]);
+    let words = builder.module().assemble();
+    let shader = unsafe { device.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }.unwrap();
+    let layout = unsafe { device.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None) }.unwrap();
+    let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(shader).name(c"main");
+    let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(vk::PipelineCreateFlags::DISPATCH_BASE);
+    let pipeline = unsafe { device.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) }.unwrap()[0];
+    let mut gpu = PipelineGpu { device: &device.device, pipeline };
+    let mut native = VkGpu::new();
+    let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
+    let (buffer, memory) = device.device_buffer(12, vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+    let args = BufRef { buffer, offset: 0, len: 12 };
+    recorder.cp_write(args, &[1, 1, 1]).unwrap();
+    recorder.buffer_use(args, Use::Indirect);
+    let cb = recorder.cmd();
+    let object = ComputeObject {
+        shader: vk::ShaderEXT::null(), set_layout: vk::DescriptorSetLayout::null(), pipeline_layout: layout,
+        push: false, sgpr_pc: false, bindless: false, addresses: false, lod_stats: false, local_size: [1; 3],
+    };
+    let provenance = Provenance::Device { offer: 0, observation: "Vulkan launch and descriptor-pool result" };
+    for launch in [Launch::Direct([1; 3]), Launch::Base { start: [1, 0, 0], count: [1; 3] }, Launch::Indirect { buffer, offset: 0 }] {
+        let mut evaluation = cases.next(seal::RECORD_LAUNCH, provenance.clone());
+        assert_eq!(seal::record_dispatch_launch(&mut evaluation, &mut gpu, cb, &object, &[], launch), Ok(()));
+        drop(evaluation);
+        let mut evaluation = cases.next(seal::RECORD_LAUNCH, provenance.clone());
+        with_failures(&[Call::CpDescriptorPool], || {
+            assert!(seal::record_dispatch_launch(&mut evaluation, &mut native, cb, &object, &[], launch).is_err());
+        });
+    }
+    recorder.submit_wait().unwrap();
+    unsafe {
+        device.device.destroy_pipeline(pipeline, None);
+        device.device.destroy_pipeline_layout(layout, None);
+        device.device.destroy_shader_module(shader, None);
+        device.device.destroy_buffer(buffer, None);
+        device.device.free_memory(memory, None);
+    }
 }
 
 fn table_reader_inputs(cases: &mut Cases) {

@@ -972,9 +972,10 @@ impl Scope {
     }
 
     fn table_probe_complete(&mut self, at: At, resource: usize) {
-        // A table probe's command stays unfolded until its job runs; a fold before the job was queued is named.
-        if self.check_fold.as_ref().is_some_and(|fold| fold.has_chunks(at)) {
-            self.events.insert(format!("check_fold_late_removal q{} #{} table_probe_complete", at.queue, at.seq));
+        // A table probe's command stays unfolded until its job runs; if a fold came first, a tombstone
+        // withdraws the folded slot domain line, as the held path's retain below does.
+        if let Some(fold) = self.check_fold.as_mut() {
+            fold.forget_slot(at, resource);
         }
         if let Some(checks) = self.checks.get_mut(&at) {
             checks.retain(|check| !(check.rule == Rule::Range(wifrange::RangeRule::TableNullSelected)

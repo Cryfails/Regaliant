@@ -149,6 +149,8 @@ impl Chunks {
 const NO_CATEGORY: u8 = 0xff;
 const EXECUTABLE: u8 = 1;
 const PLACEHOLDER: u8 = 2;
+/// The line is a table probe's compute slot domain (TableNullSelected part 2); its resource follows.
+const PROBE_SLOT: u8 = 4;
 
 pub(super) struct CheckFold {
     spool: Spool,
@@ -166,6 +168,8 @@ pub(super) struct CheckFold {
     indirect_groups: BTreeSet<At>,
     table_sites: BTreeMap<At, BTreeMap<(&'static str, usize), SiteSummary>>,
     tombstones: BTreeMap<At, Vec<(Rule, u64, u32)>>,
+    /// Per command: (compute slot, chunks before) withdrawn by a finished table probe.
+    slot_tombstones: BTreeMap<At, Vec<(usize, u32)>>,
     folded: usize,
     buf: Vec<u8>,
     tail: String,
@@ -180,15 +184,13 @@ impl CheckFold {
             spool, written, index: BTreeMap::new(), key_ids: BTreeMap::new(), keys: Vec::new(),
             template_ids: BTreeMap::new(), template_keys: Vec::new(), blocker_ids: BTreeMap::new(), blockers: Vec::new(),
             image_parts: BTreeSet::new(), indirect_groups: BTreeSet::new(), table_sites: BTreeMap::new(),
-            tombstones: BTreeMap::new(), folded: 0, buf: Vec::new(), tail: String::new(),
+            tombstones: BTreeMap::new(), slot_tombstones: BTreeMap::new(), folded: 0, buf: Vec::new(), tail: String::new(),
             masks: BTreeMap::new(), occurrences: BTreeMap::new(),
         }
     }
 
     #[cfg(test)]
     pub(super) fn folded(&self) -> usize { self.folded }
-
-    pub(super) fn has_chunks(&self, at: At) -> bool { self.index.contains_key(&at) }
 
     pub(super) fn commands(&self) -> impl Iterator<Item = &At> + '_ { self.index.keys() }
 
@@ -207,7 +209,8 @@ impl CheckFold {
             .map(|site| size_of::<((&str, usize), SiteSummary)>() + site.placeholders.capacity() * size_of::<(u64, u32)>()).sum::<usize>();
         let tombs = self.tombstones.values().map(|t| size_of::<(At, Vec<(Rule, u64, u32)>)>() + t.capacity() * size_of::<(Rule, u64, u32)>()).sum::<usize>();
         let spool = match &self.spool { Spool::Memory(bytes) => bytes.capacity(), Spool::File { .. } => 1 << 20 };
-        index + keys + sites + tombs + spool + self.buf.capacity() + self.tail.capacity()
+        let slot_tombs = self.slot_tombstones.values().map(|t| size_of::<(At, Vec<(usize, u32)>)>() + t.capacity() * size_of::<(usize, u32)>()).sum::<usize>();
+        index + keys + sites + tombs + slot_tombs + spool + self.buf.capacity() + self.tail.capacity()
             + (self.image_parts.len() + self.indirect_groups.len()) * size_of::<(At, u8)>()
     }
 
@@ -216,6 +219,17 @@ impl CheckFold {
         if let Some(chunks) = self.index.get(&at) {
             self.tombstones.entry(at).or_default().push((rule, value, chunks.len() as u32));
         }
+    }
+
+    /// A finished table probe's withdrawal of the compute slot domain line at `at`: lines folded before now are not written.
+    pub(super) fn forget_slot(&mut self, at: At, resource: usize) {
+        if let Some(chunks) = self.index.get(&at) {
+            self.slot_tombstones.entry(at).or_default().push((resource, chunks.len() as u32));
+        }
+    }
+
+    fn slot_withdrawn(&self, at: At, resource: usize, chunk: u32) -> bool {
+        self.slot_tombstones.get(&at).is_some_and(|tombs| tombs.iter().any(|&(r, before)| r == resource && chunk < before))
     }
 
     fn withdrawn(&self, at: At, rule: Rule, value: u64, chunk: u32) -> bool {
@@ -277,14 +291,18 @@ impl CheckFold {
                     _ => summary.unproved = true,
                 }
             }
+            let probe_slot = probe_slot_of(check);
             self.tail.clear();
             write_tail(check, executable, class, reason, guards, &mut self.tail);
             self.buf.extend_from_slice(&key.to_le_bytes());
             self.buf.extend_from_slice(&template.to_le_bytes());
             self.buf.push(class.unwrap_or(NO_CATEGORY));
-            self.buf.push(if executable { EXECUTABLE } else { 0 } | if placeholder.is_some() { PLACEHOLDER } else { 0 });
+            self.buf.push(if executable { EXECUTABLE } else { 0 } | if placeholder.is_some() { PLACEHOLDER } else { 0 } | if probe_slot.is_some() { PROBE_SLOT } else { 0 });
             if let Some(value) = placeholder {
                 self.buf.extend_from_slice(&value.to_le_bytes());
+            }
+            if let Some(resource) = probe_slot {
+                self.buf.extend_from_slice(&(resource as u64).to_le_bytes());
             }
             self.buf.extend_from_slice(&(check.blockers.len() as u32).to_le_bytes());
             for blocker in &check.blockers {
@@ -335,6 +353,11 @@ impl CheckFold {
                     cursor += 8;
                     value
                 });
+                let probe_slot = (flags & PROBE_SLOT != 0).then(|| {
+                    let resource = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap()) as usize;
+                    cursor += 8;
+                    resource
+                });
                 let blockers = read_u32(&bytes, &mut cursor) as usize;
                 let blocker_start = cursor;
                 cursor += 4 * blockers;
@@ -343,6 +366,9 @@ impl CheckFold {
                 cursor += tail_len;
                 let (rule, part, id) = self.keys[key as usize];
                 if let Some(value) = value && self.withdrawn(at, rule, value, chunk as u32) {
+                    continue;
+                }
+                if let Some(resource) = probe_slot && self.slot_withdrawn(at, resource, chunk as u32) {
                     continue;
                 }
                 let (outcome, reason) = self.template_keys[template_key as usize];
@@ -378,6 +404,12 @@ impl CheckFold {
             section.reasons.entry(reason).or_default().add_mask(mask);
         }
     }
+}
+
+/// The compute slot of a table probe's slot domain line, the one `table_probe_complete` withdraws.
+fn probe_slot_of(check: &Check) -> Option<usize> {
+    let site = check.site?;
+    (check.rule == Rule::Range(wifrange::RangeRule::TableNullSelected) && check.part == 2 && site.stage == "compute").then_some(site.resource).flatten()
 }
 
 fn read_u32(bytes: &[u8], cursor: &mut usize) -> u32 {
@@ -726,6 +758,148 @@ mod tests {
             for (h, f) in held.lines().zip(folded.lines()) {
                 assert_eq!(h, f);
             }
+        }
+        assert_eq!(held, folded);
+    }
+
+    /// The lines of one command in a report: from its `command=` line to the next one.
+    fn command_block<'a>(report: &'a str, n: u64) -> Vec<&'a str> {
+        let head = format!("command=q1:s{}:#{n} ", n / 50, n = n);
+        let mut lines = report.lines().skip_while(|line| !line.starts_with(&head));
+        let first = lines.next().unwrap_or_else(|| panic!("no {head} in\n{report}"));
+        std::iter::once(first).chain(lines.take_while(|line| !line.starts_with("command="))).collect()
+    }
+
+    /// fixm4mem5 (1): `canonical()`'s indirect residual after a fold. A row whose only unknown is
+    /// `indirect_args_words` is blocked unless the command has an IndirectGroups check, and that check may
+    /// be folded (command 0), unfolded (command 2) or pushed late to a folded command (command 3). Command 1
+    /// has none, so its residual line stays; a different unknown (command 0) stays too.
+    fn indirect_frame(held_reference: bool) -> (String, bool) {
+        use crate::gpu::native_frame::compute::Verdict;
+        use crate::hle::libs::agc_cmd::op;
+        let mut scope = Scope { held_reference, ..Scope::default() };
+        let mut canonical = Collect::start(&Default::default(), 3);
+        for n in 0..4u64 {
+            let a = at(n);
+            scope.packet(a, op::DISPATCH_INDIRECT, 0, 4, false);
+            scope.check(a, Rule::PacketLength, 0, Outcome::Exact(true), None);
+            if n == 0 {
+                for axis in 0..3u8 {
+                    scope.named(a, Rule::IndirectGroups, axis, Outcome::Exact(true), Some(u64::from(axis)), None);
+                }
+            }
+            let frame = Collect::collecting(&mut canonical);
+            frame.start(a, op::DISPATCH_INDIRECT).unevaluated("indirect_args_words");
+            if n == 0 {
+                frame.start(a, op::DISPATCH_INDIRECT).unevaluated("other_unknown");
+            }
+            frame.finish(a, op::DISPATCH_INDIRECT, Verdict::Done, None, false, false);
+            if n == 2 {
+                scope.named(a, Rule::IndirectGroups, 0, Outcome::Exact(true), Some(0), None);
+            }
+            if n == 1 {
+                scope.cp_fence(Ok(()));
+            }
+            scope.command_end();
+            if n == 3 {
+                // A late IndirectGroups check to command 3 itself is the unfolded path; command 1's folded
+                // lines get none, which is why its residual stays.
+            }
+        }
+        scope.fence();
+        let folded_zero = scope.check_fold.as_ref().is_some_and(|fold| fold.has_indirect_groups(at(0)))
+            && scope.checks.get(&at(0)).is_none_or(Vec::is_empty);
+        let mut report = String::new();
+        On::finish(scope, Collect::collecting(&mut canonical), &mut Summary::default(), &mut report);
+        (report, folded_zero)
+    }
+
+    #[test]
+    fn fixm4mem5_indirect_residual_after_a_fold_is_the_held_residual() {
+        let (held, held_folded) = indirect_frame(true);
+        let (folded, fold_folded) = indirect_frame(false);
+        assert!(!held_folded, "the held reference folds nothing");
+        assert!(fold_folded, "command 0's IndirectGroups checks were folded and freed before canonical()");
+        let residual = |report: &str, n| command_block(report, n).into_iter()
+            .filter(|line| line.contains("mode=unvisited")).map(str::to_owned).collect::<Vec<_>>();
+        for report in [&held, &folded] {
+            assert_eq!(residual(report, 0).len(), 1, "{report}");
+            assert!(residual(report, 0)[0].contains("other_unknown"), "{report}");
+            assert_eq!(residual(report, 1).len(), 1, "command 1 has no IndirectGroups check\n{report}");
+            assert!(residual(report, 1)[0].contains("indirect_args_words"), "{report}");
+            assert!(residual(report, 2).is_empty(), "unfolded IndirectGroups check\n{report}");
+            assert!(residual(report, 3).len() == 1, "command 3 has none\n{report}");
+        }
+        assert_eq!(held, folded);
+    }
+
+    /// fixm4mem5 (2): removals that reach a command after a fence folded it. Command 0 is folded with
+    /// table placeholders (values 9 and 10), a probe slot domain line (slot 3) and a second slot (4);
+    /// a readback `forget` then withdraws value 9 and a finished probe withdraws slot 3 (when `removals`);
+    /// a late check of the same value 9 after the `forget` stays, in a later chunk. Command 1 is not folded:
+    /// the same removals take the held `retain` path.
+    fn late_removal_frame(held_reference: bool, removals: bool) -> (String, usize) {
+        let mut scope = Scope { held_reference, ..Scope::default() };
+        let table = wifcomp::Check::TableSelection;
+        for n in 0..3u64 {
+            let a = at(n);
+            scope.packet(a, 0xc0, 0, 4, false);
+            scope.check(a, Rule::PacketLength, 0, Outcome::Exact(true), None);
+            scope.check(a, table.rule(), 0, Outcome::Unresolved("device_table_address"), Some(9));
+            scope.check(a, table.rule(), 0, Outcome::Unresolved("device_table_words"), Some(10));
+            scope.table_slot_domain(a, 3, Outcome::Unresolved("table_slot_domain_fixture"));
+            scope.table_slot_domain(a, 4, Outcome::Unresolved("table_slot_domain_fixture"));
+            if n == 0 {
+                scope.cp_fence(Ok(()));
+            }
+            scope.command_end();
+        }
+        let before = scope.check_fold.as_ref().map_or(0, |fold| fold.folded());
+        if removals {
+            // Command 0 was folded at the fence; command 1 and 2 are still held (no fence since their end).
+            for n in 0..2 {
+                super::super::table_readback::forget(&mut scope, at(n), table, 9);
+                scope.table_probe_complete(at(n), 3);
+            }
+            // A late check of the withdrawn value, after the withdrawal, is a new line.
+            scope.check(at(0), table.rule(), 0, Outcome::Unresolved("device_table_address"), Some(9));
+            scope.cp_fence(Ok(()));
+            scope.command_end();
+        }
+        scope.fence();
+        let mut report = String::new();
+        let mut canonical = Collect::start(&Default::default(), 3);
+        On::finish(scope, Collect::collecting(&mut canonical), &mut Summary::default(), &mut report);
+        (report, before)
+    }
+
+    #[test]
+    fn fixm4mem5_late_removals_on_folded_commands_are_the_held_removals() {
+        let count = |report: &str, n, needle: &str| command_block(report, n).into_iter().filter(|line| line.contains(needle)).count();
+        // Control, must change nothing: no removal, the fold's report is the held one and carries every line.
+        let (held, _) = late_removal_frame(true, false);
+        let (folded, before) = late_removal_frame(false, false);
+        assert!(before > 0, "command 0 was folded");
+        assert_eq!(held, folded);
+        assert_eq!(count(&folded, 0, "operand=9"), 1, "{folded}");
+        assert_eq!(count(&folded, 0, "slot=3"), 1, "{folded}");
+        assert_eq!(count(&folded, 0, "slot=4"), 1, "{folded}");
+
+        let (held, _) = late_removal_frame(true, true);
+        let (folded, _) = late_removal_frame(false, true);
+        for report in [&held, &folded] {
+            // Command 0 (folded) and command 1 (held): value 9 and slot 3 are withdrawn, the rest stays.
+            for n in [0, 1] {
+                let late = usize::from(n == 0);
+                assert_eq!(count(report, n, "operand=9"), late, "command {n}\n{report}");
+                assert_eq!(count(report, n, "operand=10"), 1, "command {n}\n{report}");
+                assert_eq!(count(report, n, "slot=3"), 0, "command {n}\n{report}");
+                assert_eq!(count(report, n, "slot=4"), 1, "command {n}\n{report}");
+            }
+            // Command 2 had no removal.
+            assert_eq!(count(report, 2, "operand=9"), 1, "{report}");
+            assert_eq!(count(report, 2, "slot=3"), 1, "{report}");
+            assert!(!report.contains("check_fold_late_removal"), "{report}");
         }
         assert_eq!(held, folded);
     }

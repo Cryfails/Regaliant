@@ -2883,13 +2883,14 @@ mod tests {
         };
         let exact = report(compute_memory_inputs(&regs, &packet(0), None));
         for expected in [
-            "mode=EXACT outcome=PASS reason=tg_size_subgroup_waves",
-            "mode=EXACT outcome=PASS reason=tg_size_waves_over_field",
-            "mode=EXACT outcome=PASS reason=ds_lds_unemitted",
-            "mode=EXACT outcome=FAIL reason=lds_size_over_limit",
+            "mode=ASSUMED(memory_lowering_survey) outcome=PASS reason=tg_size_subgroup_waves",
+            "mode=ASSUMED(memory_lowering_survey) outcome=PASS reason=tg_size_waves_over_field",
+            "mode=ASSUMED(memory_lowering_survey) outcome=PASS reason=ds_lds_unemitted",
+            "mode=ASSUMED(memory_lowering_survey) outcome=FAIL reason=lds_size_over_limit",
         ] {
             assert!(exact.contains(expected), "missing {expected}: {exact}");
         }
+        assert!(!exact.contains("sealed_check=site.7051c1c58ffe.1"), "{exact}");
         assert!(!exact.contains("domain=\"COMPUTE_PGM_RSRC2.LDS_SIZE"), "{exact}");
         let missing = report(missing);
         assert!(missing.contains("domain=\"COMPUTE_PGM_RSRC2.TG_SIZE_EN\""), "{missing}");

@@ -85,7 +85,7 @@ pub(super) type ResolvedResources = (Vec<super::ResSpec>, Vec<super::Resolved>, 
 
 #[inline(always)]
 fn check_resources<C: Census, P: EvaluationPolicy, S: super::TableCounter>(
-    evaluation: &mut Evaluation<'_, P>, stages: &super::NativeStages<C>, guest: &super::Guest<'_>,
+    evaluation: &mut Evaluation<'_, P>, stages: &super::NativeStages<C>, guest: &super::super::guest::GuestReader<'_, false, impl super::Watch>,
     plan: &super::Planned, user: &[u32], addr: u64, table_extents: &mut S, stood: &mut Vec<super::StandIn>,
 ) -> Result<ResolvedResources, Refuse> {
     match stages.resolve(guest, plan, user, addr, table_extents, stood, None, None) {
@@ -96,7 +96,7 @@ fn check_resources<C: Census, P: EvaluationPolicy, S: super::TableCounter>(
 
 #[inline(always)]
 pub(super) fn adopt_resources<C: Census, P: EvaluationPolicy, S: super::TableCounter>(
-    evaluation: &mut Evaluation<'_, P>, stages: &super::NativeStages<C>, guest: &super::Guest<'_>,
+    evaluation: &mut Evaluation<'_, P>, stages: &super::NativeStages<C>, guest: &super::super::guest::GuestReader<'_, false, impl super::Watch>,
     plan: &super::Planned, user: &[u32], addr: u64, table_extents: &mut S, stood: &mut Vec<super::StandIn>,
     select: impl FnOnce(&Result<ResolvedResources, Refuse>, &mut Vec<super::StandIn>)
         -> (Option<Result<ResolvedResources, Refuse>>, bool),

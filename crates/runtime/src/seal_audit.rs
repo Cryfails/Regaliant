@@ -281,6 +281,11 @@ impl Audit {
     pub(crate) fn gap_rows(&self) -> usize {
         self.families.values().map(|family| family.gaps).sum()
     }
+    #[cfg(test)]
+    pub(crate) fn family_gap_rows(&self, family: &str) -> usize {
+        self.families.get(family).map_or(0, |count| count.gaps)
+    }
+
     pub(crate) fn missing(&self) -> &[String] {
         &self.gaps
     }

@@ -1118,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn native_predicate_report_keeps_reused_analysis_and_the_proved_pops_domain() {
+    fn native_predicate_report_keeps_reused_analysis_and_pops_survey() {
         use crate::gpu::native_frame::stagedecode::{DeviceFacts, common_spec_of};
         let at = At { queue: 0, submit: 1, seq: 1, packet: 0x1000 };
         let next = At { seq: 2, packet: 0x1004, ..at };
@@ -1151,19 +1151,11 @@ mod tests {
         let mut report = String::new();
         scope.canonical(&Frame::new(0));
         scope.report(0, &mut report, &mut Summary::default());
-        let templates = |id: &'static str| {
-            report.lines().filter(move |row| row.starts_with(id)).map(|row| {
-                let id = row.split_ascii_whitespace().find(|word| word.starts_with("template=")).unwrap();
-                report.lines().find(|line| line.strip_prefix(id).is_some_and(|rest| rest.starts_with(' '))).unwrap()
-            })
-        };
         assert!(report.contains("seal_translation_check=site.2f1b0ac324d6.1 branch=analysis.scalar_base.pass outcome=Pass occurrences=1"), "{report}");
         assert!(report.contains("seal_translation_check=site.2f1b0ac324d6.1 branch=analysis.scalar_base.fail outcome=Fail occurrences=1"), "{report}");
-        assert!(templates("check=site.c46f020341c4.1 ").any(|line| {
-            line.contains("outcome=PASSES-FOR-ALL native_predicate=true")
-                && line.contains("USER_SGPR_and_USER_SGPR_MSB_cover_0..63")
-        }), "{report}");
         assert!(report.contains("shader_survey=site.f8a4d4d749ce.1 "), "{report}");
+        assert!(report.contains("shader_partition=site.f8a4d4d749ce.1 kind=encoding"), "{report}");
+        assert!(!report.contains("check=site.c46f020341c4.1 "), "{report}");
         assert!(!report.contains("sealed_check=site.c46f020341c4.1 "), "{report}");
         assert!(report.contains("visited_unregistered=0"), "{report}");
     }

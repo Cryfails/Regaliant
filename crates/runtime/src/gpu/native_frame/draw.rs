@@ -63,7 +63,7 @@ use crate::gpu::native_pass::direct::part::{
     BiasUnit, DsFacts, EmitState, EmitViewport as Viewport, RasterEmission, RasterFacts, Seven, StencilWords, scissor_of, POINT_SIZE_ONE,
 };
 use crate::gpu::native_pass::direct::shaders::GraphicsShaders;
-use crate::gpu::native_pass::{rres_sampler::SampleUses, tables};
+use crate::gpu::native_pass::{rres_sampler::{self, SampleUses}, tables};
 use crate::gpu::desc::Tsharp;
 use crate::gpu::desc::Resolved;
 use crate::gpu::shaders::Translated;

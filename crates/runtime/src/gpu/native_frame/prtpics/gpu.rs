@@ -181,11 +181,11 @@ impl Decoder {
         first_sample: u32,
         reference: Option<&[u8]>,
         max_allocation: u64,
-        observe: impl FnOnce(Result<(), &'static str>, super::NativePredicate),
+        observe: impl FnOnce(Result<(), &'static str>, crate::gpu::native_frame::issue::allwhy::what_if::wifcomp::NativePredicate),
     ) -> Result<Decoded, ReadError> {
         self.read_with_fence_evaluated(rec, source, format, rect, planes, first_sample, reference,
             max_allocation, &mut seal::Trace::off(&mut ()), |result| {
-                let (value, diagnostic) = super::NativePredicate::evaluate(|| result);
+                let (value, diagnostic) = crate::gpu::native_frame::issue::allwhy::what_if::wifcomp::NativePredicate::evaluate(|| result);
                 observe(value, diagnostic);
             })
     }
@@ -997,15 +997,15 @@ mod tests {
 
     pub(in crate::gpu::native_frame) fn picture_fence_witness(
         fail: bool,
-        observe: impl FnOnce(Result<(), &'static str>, super::super::NativePredicate),
+        observe: impl FnOnce(Result<(), &'static str>, crate::gpu::native_frame::issue::allwhy::what_if::wifcomp::NativePredicate),
     ) -> Result<(), String> {
         picture_fence_sealed(fail, &mut seal::Trace::off(&mut ()), |result| {
-            let (value, diagnostic) = super::super::NativePredicate::evaluate(|| result);
+            let (value, diagnostic) = crate::gpu::native_frame::issue::allwhy::what_if::wifcomp::NativePredicate::evaluate(|| result);
             observe(value, diagnostic);
         })
     }
 
-    pub(in crate::gpu::native_frame) fn picture_fence_sealed<Q: seal::TracePolicy, F: crate::gpu::native_frame::issue::allwhy::writer_log::WriterFence>(
+    pub(in crate::gpu::native_frame) fn picture_fence_sealed<Q: seal::TracePolicy>(
         fail: bool,
         trace: &mut seal::Trace<'_, Q>,
         observe: impl FnOnce(Result<(), &'static str>),

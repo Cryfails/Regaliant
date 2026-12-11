@@ -567,7 +567,7 @@ pub(crate) fn depth_target_layouts() -> WitnessBatch {
     for (held, next, pass) in [(Some(proof), proof, true), (Some(proof), moved_layout, false), (None, proof, false)] {
         entry.depth_layout = held;
         let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(rebind, "assume_depth_rebind", "held_depth", "depth_target_bind", premise()));
-        assert_eq!(admit_target_rebind(&mut evaluation, &entry, next).is_ok(), pass);
+        assert_eq!(admit_target_rebind(&mut evaluation, &entry, next, &NoDiag::default()).is_ok(), pass);
     }
     let mut adjacent = regs.clone();
     let bytes = target_bytes(&target, true).unwrap();

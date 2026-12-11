@@ -632,7 +632,7 @@ pub(crate) mod tests {
         crate::gpu::vk::init().expect("device for table probe witness");
         let c = ctx();
         let mut scope = Scope::default();
-        scope.seal_capture = Some((1, 1));
+        scope.range_seal_capture = Some((1, 1));
         scope.shader_probe.fixture = true;
         let mut gpu = VkGpu::new();
         let mut rec = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();

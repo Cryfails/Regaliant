@@ -511,7 +511,7 @@ impl<'a> Evaluation<'a, On> {
     /// Several native guards may feed one consumer. Bind their inputs
     /// before evaluating any of them and publish only the selected guards
     /// when that same consumer adopts the result.
-    pub fn begin_routed<'a>(
+    pub fn begin_routed(
         batch: &'a mut WitnessBatch, mut inputs: Vec<(&'static str, Input)>,
     ) -> Evaluation<'a, On> {
         inputs.sort_unstable_by_key(|(predicate, _)| *predicate);

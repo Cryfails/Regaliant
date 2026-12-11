@@ -510,6 +510,7 @@ pub(crate) use crate::gpu::native_frame::draw::tests::witness_draw::fixdrawsc::{
 
 #[cfg(test)]
 pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
+    crate::gpu::native_pass::direct::device::enable_tool();
     let mut batches = crate::gpu::native_frame::draw::tests::witness_survey::resolve_seal_fixtures();
     batches.extend(writer_seal_fixtures());
     batches.push(crate::gpu::native_frame::draw::tests::seal_exact_draw_guards_fixture());
@@ -2038,7 +2039,7 @@ mod tests {
         draw::vgt::what_if_vgt_witnesses(&mut |_| {});
         draw::tests::what_if_indirect_witnesses(&mut |_| {});
         draw::tests::witness_survey::collect(&mut |_| {});
-        regvalid::what_if_register_witnesses(&mut |_| {});
+        let _ = crate::gpu::native_frame::regs::regvalid::seal_fixtures();
         let fixture_failures = draw::tests::witness_draw::collect(&mut |_| {});
         assert!(fixture_failures.is_empty(), "draw witness fixtures failed: {fixture_failures:?}");
     }

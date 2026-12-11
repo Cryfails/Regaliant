@@ -3286,7 +3286,7 @@ mod writer_log_tests {
             let sh = fixture.world::<D>(1);
             let host = Arc::new(QueueHost::witness_host(sh.clone(), 0));
             let mut reader = Reader::<D>::with_diagnostics("writer-log", crate::gpu::GFX, false, host, sh.book.clone());
-            reader.hook = Some(Box::new(Hook { sh: sh.clone() }));
+            reader.hook = Some(Box::new(Hook { sh: sh.clone(), reader_seal: () }));
             let mut addr = BASE + 0x1000;
             for (words, _) in packets {
                 sh.host.put(addr, words);

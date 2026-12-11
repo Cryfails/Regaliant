@@ -560,7 +560,9 @@ fn inspect_what_if_routes(sources: &BTreeMap<String, String>, roots: &[&str], ro
         }
         let calls = function.body.windows(2).enumerate().filter_map(|(i, p)| {
             let unqualified = i == 0 || !matches!(function.body[i - 1].text, "." | "::");
-            (unqualified && p[1].text == "(" && p[0].text != owner && owners.contains_key(p[0].text))
+            let call = p[1].text == "("
+                || (p[1].text == "::" && function.body.get(i + 2).is_some_and(|token| token.text == "<"));
+            (unqualified && call && p[0].text != owner && owners.contains_key(p[0].text))
                 .then_some(p[0].text)
         }).collect::<Vec<_>>();
         match route.disposition {
@@ -585,6 +587,7 @@ fn what_if_shared_leaf_routes_keep_their_reviewed_predicates() {
     use super::super::barrier::{cp_copy_length, cp_dword_aligned};
     use crate::gpu::native_frame::{compute::{dispatch_base_fits, dispatch_start_aligned}, pm4_min::payload_fits};
     use crate::hle::libs::agc_cmd::op;
+    let packet_extent = || (payload_fits(op::SET_BASE, 3), !payload_fits(op::SET_BASE, 2));
     let leaves = [
         WhatIfRoute { file: "issue/barrier.rs", owner: "cp_copy_length", body: "src == dst && src != 0",
             disposition: WhatIfDisposition::Rule { witness: || (cp_copy_length(4, 4), !cp_copy_length(0, 0) && !cp_copy_length(4, 8)) } },
@@ -594,8 +597,16 @@ fn what_if_shared_leaf_routes_keep_their_reviewed_predicates() {
             disposition: WhatIfDisposition::Rule { witness: || (dispatch_base_fits(1, 5, 6), !dispatch_base_fits(1, 6, 6) && !dispatch_base_fits(6, 0, 6)) } },
         WhatIfRoute { file: "compute.rs", owner: "dispatch_start_aligned", body: "start % local == 0",
             disposition: WhatIfDisposition::Rule { witness: || (dispatch_start_aligned(14, 7), !dispatch_start_aligned(15, 7)) } },
-        WhatIfRoute { file: "pm4_min.rs", owner: "payload_fits", body: "words >= u64::from(PAYLOAD_MIN[opcode as usize & 255])",
-            disposition: WhatIfDisposition::Rule { witness: || (payload_fits(op::SET_BASE, 3), !payload_fits(op::SET_BASE, 2)) } },
+        WhatIfRoute { file: "pm4_min.rs", owner: "payload_fits",
+            body: "payload_fits_with::<rdna::seal::Off>(&mut rdna::seal::Evaluation::off(), opcode, words)",
+            disposition: WhatIfDisposition::Forward },
+        WhatIfRoute { file: "pm4_min.rs", owner: "payload_fits_with",
+            body: r#"if words >= u64::from(PAYLOAD_MIN[opcode as usize & 255]) {
+                rdna::decide!(P, evaluation, "translation.reader.packet.packet_size.yes", true)
+            } else {
+                rdna::decide!(P, evaluation, "translation.reader.packet.packet_size.no", false)
+            }"#,
+            disposition: WhatIfDisposition::Rule { witness: packet_extent } },
     ];
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/native_frame");
     let mut sources = BTreeMap::new();

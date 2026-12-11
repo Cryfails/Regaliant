@@ -337,6 +337,24 @@ fn independent_roster_rejects_deleted_and_duplicate_rows() {
 
 #[test]
 fn all_five_catalogues_use_one_audit() {
+    // The native draw fixtures need a shader-object device even when an
+    // earlier test has already initialized the process's plain Vulkan device.
+    let test = concat!(module_path!(), "::all_five_catalogues_use_one_audit");
+    let (_, test) = test.split_once("::").unwrap();
+    const CHILD: &str = "DS_SHARED_SEAL_AUDIT_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok(test) {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, test)
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&run.stdout);
+        print!("{output}");
+        assert!(run.status.success() && output.contains("running 1 test"),
+            "{test}: {}", String::from_utf8_lossy(&run.stderr));
+        return;
+    }
+
     use crate::gpu::native_frame::{copyproof::fixcompa2_witnesses, draw, images::{fiximgb, fixdrawsb}, reader, stagedecode};
     use crate::gpu::native_frame::issue::{
         sched::fixcompc_fixtures,
@@ -422,7 +440,6 @@ fn all_five_catalogues_use_one_audit() {
     draw_batches.push(crate::gpu::native_frame::images::fixdrawsb::plane_overlap_partitions());
     draw_batches.push(crate::gpu::native_frame::images::fixdrawsb::attachment_load_domains());
     draw_batches.push(crate::gpu::native_frame::images::fixdrawsb::attachment_view_cells());
-    use crate::gpu::native_frame::images::fixdrawsb;
     draw_batches.extend(fixdrawsb::held_saved_target_states());
     draw_batches.push(fixdrawsb::target_extent_offers());
     draw_batches.push(fixdrawsb::target_description_routes());

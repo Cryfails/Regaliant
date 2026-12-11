@@ -66,12 +66,12 @@ fn check_delivery_with<P: crate::seal::EvaluationPolicy, const REPLAY: bool>(
 ) -> Result<(), &'static str> {
     if required & !control == 0 {
         if REPLAY {
-            visit(Visit { site: DELIVERY, operand: Some(u64::from(control)), verdict: Verdict::Native(NativePredicate::decided(DELIVERY, true)) });
+            visit(Visit::exact(DELIVERY, control, Some(true), "-"));
         }
         crate::decide!(P, evaluation, "draw.program.pixel_interlock_delivery.delivered", Ok(()))
     } else {
         if REPLAY {
-            visit(Visit { site: DELIVERY, operand: Some(u64::from(control)), verdict: Verdict::Native(NativePredicate::decided(DELIVERY, false)) });
+            visit(Visit::exact(DELIVERY, control, Some(false), INPUT_UNAVAILABLE));
         }
         crate::decide!(P, evaluation, "draw.program.pixel_interlock_delivery.unavailable", Err(INPUT_UNAVAILABLE))
     }
@@ -590,6 +590,7 @@ fn observe_preparation(
         }
     });
     let prepared = prepare_with(code, spec, &mut proofs, trace);
+    #[cfg(test)]
     wave_checks::pops_alu(code, spec.stage, prepared.as_ref().ok().copied(), &mut visit);
     prepared
 }

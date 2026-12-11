@@ -331,6 +331,7 @@ pub(crate) fn fixtures() -> (WitnessBatch, [DomainProof<'static>; 5]) {
                 key: entry.row,
                 kinds: entry.kind.code(),
                 source: entry.source,
+                retired: false,
             });
         }
     }

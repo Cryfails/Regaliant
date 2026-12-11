@@ -2,7 +2,6 @@
 
 use super::{Projection, Site, Verdict, Visit};
 use crate::analysis::Plan;
-use crate::seal::{Evaluation, EvaluationPolicy, Off};
 use crate::translate::{
     self, Binding, BindingKind, NumClass, Output, R, SgFrame, Spec, Stage, Types, fmtplan,
 };

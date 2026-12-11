@@ -1548,7 +1548,7 @@ fn wifrange_fixrangeb_observed_draw_extent() {
     let at = At { queue: 1, submit: 0, packet: 0, seq: 7 };
     let mut scope = Scope::default();
     let replay_id = 1;
-    scope.seal_capture = Some((replay_id, 2));
+    scope.range_seal_capture = Some((replay_id, 2));
     let mut draw = scope.range_call_scope();
     let bounded = Vsharp::decode(&[BASE as u32, 0, 32, 0]);
     let unbounded = Vsharp::decode(&[BASE as u32, 0, 32, 2 << 28]);

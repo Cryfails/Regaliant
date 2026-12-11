@@ -451,7 +451,7 @@ fn guest_inputs(cases: &mut Cases) {
             assert_eq!(actual.map_err(|why| why.verdict), expected.as_ref().map(Clone::clone).map_err(|why| why.verdict));
             let operands = [prov];
             let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
-            let binding = read_compute_binding(&guest, &operands, &user, origin, &mut ShadowTrace::<false>::new(None, at), 0);
+            let binding = read_compute_binding(&guest, &operands, &user, origin, &mut ShadowTrace::<false>::new(None, at), 0, ());
             let mut evaluation = cases.next(seal::DESCRIPTOR_BIND, premise("shader descriptor source words"));
             assert_eq!(seal::adopt_descriptor_binding(&mut evaluation, binding).map(|_| ()).map_err(|why| why.verdict),
                 expected.map(|_| ()).map_err(|why| why.verdict));

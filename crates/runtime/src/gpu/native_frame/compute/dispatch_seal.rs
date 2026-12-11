@@ -1061,7 +1061,7 @@ pub(super) const SCALAR_POINTER: RowKey<'static> = RowKey {
 #[inline(always)]
 fn decide_read_scalar_pointer<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
-    guest: &Guest<'_>,
+    guest: &super::super::guest::GuestReader<'_, false, impl Watch>,
     ptr: &rdna::analysis::Ptr,
     user: &[u32],
     code_base: u64,
@@ -1091,7 +1091,7 @@ fn decide_read_scalar_pointer<P: EvaluationPolicy>(
 #[inline(always)]
 pub(super) fn read_scalar_pointer<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
-    guest: &Guest<'_>,
+    guest: &super::super::guest::GuestReader<'_, false, impl Watch>,
     ptr: &rdna::analysis::Ptr,
     user: &[u32],
     code_base: u64,
@@ -1116,7 +1116,7 @@ pub(super) const SCALAR_WORD: RowKey<'static> = RowKey {
 #[inline(always)]
 fn decide_read_scalar_word<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
-    guest: &Guest<'_>,
+    guest: &super::super::guest::GuestReader<'_, false, impl Watch>,
     address: u64,
 ) -> Result<u32, Why> {
     match guest.word(address) {
@@ -1138,7 +1138,7 @@ fn decide_read_scalar_word<P: EvaluationPolicy>(
 #[inline(always)]
 pub(super) fn read_scalar_word<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
-    guest: &Guest<'_>,
+    guest: &super::super::guest::GuestReader<'_, false, impl Watch>,
     address: u64,
 ) -> Result<u32, Why> {
     let decision = decide_read_scalar_word(evaluation, guest, address);
@@ -1161,7 +1161,7 @@ pub(super) const DESCRIPTOR_WORD: RowKey<'static> = RowKey {
 #[inline(always)]
 fn decide_read_descriptor_word<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
-    guest: &Guest<'_>,
+    guest: &super::super::guest::GuestReader<'_, false, impl Watch>,
     prov: &rdna::analysis::Prov,
     user: &[u32],
     code_base: u64,
@@ -1191,7 +1191,7 @@ fn decide_read_descriptor_word<P: EvaluationPolicy>(
 #[inline(always)]
 pub(super) fn read_descriptor_word<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
-    guest: &Guest<'_>,
+    guest: &super::super::guest::GuestReader<'_, false, impl Watch>,
     prov: &rdna::analysis::Prov,
     user: &[u32],
     code_base: u64,

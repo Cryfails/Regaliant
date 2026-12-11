@@ -179,8 +179,11 @@ fn packets_and_ranges(record: Record<'_>) {
         ] {
             r.index_base = address;
             prefix(&mut r, &regs, op::DRAW_INDEX_OFFSET_2, &[count, 0, count, 0], &mut |scope| {
+                let len = u64::from(count) * width;
+                let range = GuestRange { base: address, len };
+                assert_eq!(admit_draw_range_shape(&mut rdna::seal::Evaluation::off(), range).is_ok(), pass);
                 assert_eq!(test_checks(scope, AT, "draw.range.shape"),
-                    [(0, Outcome::Exact(pass), Some(u64::from(count) * width))]);
+                    [(0, Outcome::Unresolved("survey_estimate"), Some(len))]);
                 record(scope);
             });
         }
@@ -696,8 +699,9 @@ fn stage_resources(record: Record<'_>) {
             stage.addressing.on = matches!(kind, BindingKind::Address(_));
             for (part, name) in [(0, "vertex"), (1, "pixel")] {
                 run(&mut r, &stage, &mut |scope| {
+                    assert_eq!(stage.buffer(0).is_ok(), pass);
                     assert_eq!(test_checks(scope, AT, "draw.stage.buffer_descriptor"),
-                        [(part, Outcome::Exact(pass), Some(0))]);
+                        [(part, Outcome::Unresolved("survey_estimate"), Some(0))]);
                     record(scope);
                 }, name);
             }

@@ -462,6 +462,18 @@ pub(crate) fn vgpr_allocation_refusal(
 
 use crate::seal_audit::translation_replay::{Capture as TranslationCapture, StoreVgprInputs};
 
+/// The real dispatch VGPRS guard has reached the selected store record.
+/// Its bounded result (or the original sizing refusal) controls admission.
+pub(crate) fn admit_vgpr_sizing(
+    words: &[u32], field: u32, program_rsrc1: u32, wave64: bool,
+    evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
+) -> Option<(&'static str, u32)> {
+    type P = rdna::seal::On;
+    let extent = rdna::vgprs::vgpr_extent_bounded_sealed_words(words, evaluation).map_err(|r| r.name);
+    let result = vgpr_allocation_refusal(field, program_rsrc1, extent, wave64);
+    rdna::consume_decision!(P, evaluation, "vgpr.sizing.consume", result)
+}
+
 pub(crate) fn registers_refusal_what_if(
     regs: &Regs, prog: &CsProgram, wave64: bool, at: At, offer: impl FnOnce() -> u64,
     records: &StoreVgprInputs, capture: &mut TranslationCapture, batch: &mut rdna::seal::WitnessBatch,
@@ -474,7 +486,7 @@ pub(crate) fn registers_refusal_what_if(
             return vgpr_refusal(field, prog, wave64);
         };
         let mut evaluation = rdna::seal::Evaluation::begin_routed(batch, inputs);
-        crate::gpu::native_pass::direct::store::compute::admit_vgpr_sizing(
+        admit_vgpr_sizing(
             &record.words, field, prog.rsrc1, wave64, &mut evaluation,
         )
     })
@@ -2169,7 +2181,7 @@ pub(super) fn buffer_range_watched(v: &Vsharp, res: &rdna::analysis::Resource, a
         buffer_range_ranges, v, res, addressed, wave64, watch)
 }
 #[inline(always)]
-fn buffer_range_ranges<Q: rdna::seal::EvaluationPolicy>(
+pub(in crate::gpu::native_frame) fn buffer_range_ranges<Q: rdna::seal::EvaluationPolicy>(
     v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch,
     ranges: &mut Evaluation<'_, Q>,
 ) -> Result<Option<u64>, &'static str> {
@@ -2331,6 +2343,7 @@ fn buffer_range_with_watch<const WHAT_IF: bool>(
         };
         trace.native(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Selector { taken, route }, reason);
     }
+    range
 }
 
 /// V# NUM_RECORDS is free, with its other words and the program held.
@@ -2693,7 +2706,7 @@ type DescriptorWords = ([u32; 8], Vec<Src>, bool);
 
 #[inline]
 fn read_compute_binding<const WHAT_IF: bool>(
-    guest: &Guest<'_>, sources: &[rdna::analysis::Prov], user: &[u32], code_base: u64,
+    guest: &super::guest::GuestReader<'_, false, impl Watch>, sources: &[rdna::analysis::Prov], user: &[u32], code_base: u64,
     trace: &mut ShadowTrace<'_, WHAT_IF>, version: u64, watch: impl Watch,
 ) -> Result<DescriptorWords, Why> {
     let mut words = [0u32; 8];
@@ -3235,7 +3248,7 @@ pub(super) fn saved_table_source<'a>(
     guest: &super::guest::Guest<'_>, plan: &'a rdna::analysis::Plan, index: usize,
     bindings: &super::ranges::RecordedBindings<'a>, user: &[u32], code_base: u64, backing_sources_known: bool,
 ) -> Result<TableSource, Why> {
-    prove_table_source_with_limit::<false, (), false>(guest, plan, index, bindings, user, code_base, backing_sources_known)
+    prove_table_source_with_limit::<false, (), false, _>(guest, plan, index, bindings, user, code_base, backing_sources_known, &mut Evaluation::off())
 }
 
 impl<P> TableSource<P> {
@@ -3379,12 +3392,12 @@ fn check_table_source<'a, const OBSERVE: bool, S: TableCounter, P: rdna::seal::E
     guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
     user: &[u32], code_base: u64, evaluation: &mut rdna::seal::Evaluation<'_, P>,
 ) -> Result<TableSource<S::Proof>, Why> {
-    prove_table_source_with_limit::<OBSERVE, S, true>(guest, plan, index, bindings, user, code_base, true)
+    prove_table_source_with_limit::<OBSERVE, S, true, P>(guest, plan, index, bindings, user, code_base, true, evaluation)
 }
 
-fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const STAGE_LIMIT: bool>(
+fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const STAGE_LIMIT: bool, P: rdna::seal::EvaluationPolicy>(
     guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
-    user: &[u32], code_base: u64, backing_sources_known: bool,
+    user: &[u32], code_base: u64, backing_sources_known: bool, evaluation: &mut Evaluation<'_, P>,
 ) -> Result<TableSource<S::Proof>, Why> {
     let res = &plan.resources[index];
     let watch = guest.watch;
@@ -5027,17 +5040,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     }
 
     fn stopped_receipt_selector(&self, at: &At, id: &ComputeId, regs: &Regs, cx: &Ctx<'_>) -> Option<u64> {
-        use crate::gpu::native_pass::direct::store::compute::{ComputeRegs, receipt_selector};
         if cx.unrun.tainted_now() || [REG_RSRC1, REG_RSRC2, REG_NUM_THREAD_X, REG_NUM_THREAD_X + 1, REG_NUM_THREAD_X + 2]
             .into_iter().any(|reg| !regs.proven(Space::Sh, reg))
         {
             return None;
         }
         let header = DispatchHeader::read(regs).ok()?;
-        let actual = ComputeRegs { rsrc1: regs.get(Space::Sh, REG_RSRC1), rsrc2: header.rsrc2, num_thread: header.local };
         let resources = self.what_if_compute_specs(at, id.cs.get(), regs, cx).ok()?;
         let specs = resources.specs.into_iter().collect::<Option<_>>()?;
-        Some(receipt_selector(&actual, id.spec.wave64, specs, resources.needs_addresses))
+        Some(super::savedstore::compute_receipt_selector(
+            regs.get(Space::Sh, REG_RSRC1), header, id.spec.wave64, specs, resources.needs_addresses,
+        ))
     }
 
     fn run_observation<const ALL_WHY: bool, const WHAT_IF: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>, mut evidence: Option<&mut allwhy::Evidence>, trace: &mut ShadowTrace<'_, WHAT_IF>, watch: impl Watch) -> Result<(), Why> {

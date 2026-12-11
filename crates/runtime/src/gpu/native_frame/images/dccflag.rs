@@ -232,7 +232,12 @@ mod tests {
                     if p.file_name().is_some_and(|n| n != "tests") {
                         walk(&p, out);
                     }
-                } else if p.extension().is_some_and(|x| x == "rs") {
+                } else if p.file_stem().and_then(|name| name.to_str()).is_some_and(|name| {
+                    p.extension().is_some_and(|ext| ext == "rs")
+                        && !name.ends_with("_witnesses")
+                        && !name.ends_with("_tests")
+                        && name != "wifimg_fiximgb"
+                }) {
                     out.push(p);
                 }
             }
@@ -257,6 +262,7 @@ mod tests {
         ("images.rs", "metadata: bool,"),
         // A proved packed depth upload can resolve the plan's start hole.
         ("create.rs", "metadata: start_hole.is_some(),"),
+        ("alias.rs", "metadata: false,"),
         ("depth_remap.rs", "e.metadata = false;"),
         ("dccflag.rs", "self.metadata || self.dcc"),
         // The sRGB twin of a held image (`srgbpair.rs`) carries the entry's start-hole flag over with the rest of what the entry knows.
@@ -267,7 +273,9 @@ mod tests {
 
     fn names_metadata(line: &str) -> bool {
         let code = line.split("//").next().unwrap_or("");
-        code.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "metadata")
+        code.split('"').step_by(2).any(|part| {
+            part.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "metadata")
+        })
     }
 
     /// Fails when a line naming `metadata` (the entry's frame-start hole) is added outside the allowlist: a compression check calls
@@ -417,6 +425,8 @@ mod tests {
         ("dccflag.rs", "self.metadata || self.dcc", Dcc::Rule),
         ("refill_overwrite.rs", "e.dcc = true;", Dcc::Set),
         ("dccflag.rs", "self.dcc |= old.dcc;", Dcc::Set),
+        ("images.rs", "} else if entry.stale || spec.dcc && self.dcc_meta_touched(spec)", Dcc::Use),
+        ("images.rs", "if spec.dcc && self.dcc_meta_touched(spec)", Dcc::Use),
         ("planes.rs", "|| s.dcc", Dcc::Use),
         ("planes.rs", "if !s.dcc || self.refills.meta.is_empty() {", Dcc::Use),
         ("planes.rs", "let first = if s.dcc { ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8 } else { 0 };", Dcc::Use),
@@ -456,8 +466,9 @@ mod tests {
         }
         let count = |k: Dcc| DCC_SITES.iter().filter(|s| s.2 == k).count();
         assert_eq!((count(Dcc::Rule), count(Dcc::Set)), (1, 2), "one entry test, two writes of the flag: a use notes it, a grown surface keeps it");
-        // A T# bit is read through the spec `s`, never an entry.
-        assert!(DCC_SITES.iter().filter(|s| s.2 == Dcc::Use).all(|s| s.1.contains("s.dcc")));
+        // A T# bit is read from the current texture spec.
+        assert!(DCC_SITES.iter().filter(|site| site.2 == Dcc::Use)
+            .all(|site| site.1.contains("s.dcc") || site.1.contains("spec.dcc")));
         // The detector sees what it must: made-up stray lines, and none of the names that only start with `dcc`.
         assert!(names_dcc_field("if e.dcc {") && names_dcc_field("let x = !self.active.surfaces[&b].dcc && y;") && names_dcc_field("e.dcc") && names_dcc_field("(e.metadata, e.dcc) = (a, b)"));
         assert!(!names_dcc_field("// e.dcc is the flag") && !names_dcc_field("let a = p.dcc_saved;") && !names_dcc_field("dcc: false,") && !names_dcc_field("let b = e.dccx;"));

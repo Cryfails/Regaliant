@@ -527,7 +527,7 @@ fn targets_and_device_offer(record: &mut dyn FnMut(&Scope)) {
         let selected = format != 0 || stencil;
         expect_report(&scope, AT, "draw.depth.attachment_selected", 8, selected);
         if selected {
-            expect(&scope, AT, "draw.depth.attachment_form", 8, format != 2);
+            expect_report(&scope, AT, "draw.depth.attachment_form", 8, format != 2);
         }
         record(&scope);
     }

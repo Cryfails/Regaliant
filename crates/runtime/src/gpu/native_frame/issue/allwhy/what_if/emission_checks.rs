@@ -924,6 +924,7 @@ fn fixtrem3_sealed_rows_have_no_gaps() {
                 key,
                 kinds: fields.next()?,
                 source: fields.next()?,
+                retired: false,
             };
             keys.contains(&key).then_some(row)
         })

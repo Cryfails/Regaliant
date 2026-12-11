@@ -52,7 +52,7 @@ impl Fixtures {
 
     fn sizing(&mut self) {
         use crate::gpu::native_frame::compute::vgpr_allocation_refusal;
-        use crate::gpu::native_pass::direct::store::compute::admit_vgpr_sizing;
+        use crate::gpu::native_frame::compute::admit_vgpr_sizing;
 
         let mut seen = BTreeSet::new();
         rdna::translate::what_if::vgpr_sizing_inputs(|words| {

@@ -5862,9 +5862,11 @@ mod r8_tests {
         use crate::gpu::native_frame::regs::Space;
         use rdna::translate::{
             RSRC2_LOAD_COLLISION_WAVEID as WAVE, RSRC2_LOAD_INTRAWAVE_COLLISION as QUAD,
-            what_if::{self, Verdict},
+            pops,
         };
-        const RANGE: &str = "site.c46f020341c4.1";
+        use rdna::seal::{Evaluation, Input, Occurrence, On, Outcome, Provenance, Run, WitnessBatch};
+        let row = rdna::seal::registry::parse("wiftrans", include_str!("issue/allwhy/catalogue/wiftrans.seal.tsv"))
+            .unwrap().into_iter().find(|entry| entry.row.check == "site.c46f020341c4.1").unwrap().row;
         let lane = lane();
         let mut regs = iface_baseline();
         let ordinary_end = rdna::decode_native_program(&[0xbf81_0000]).unwrap();
@@ -5888,15 +5890,24 @@ mod r8_tests {
                     assert_eq!(wave, (loads & WAVE != 0).then_some(first));
                     assert_eq!(quad, (loads & QUAD != 0).then_some(first + u32::from(wave.is_some())));
                     for (code, reaches) in [(&ordinary_end, loads != 0), (&ordered_end, true)] {
-                        let mut decisions = 0;
-                        what_if::pops_protocol(code, &spec, |row| {
-                            if row.site.id == RANGE && let Verdict::Native(witness) = row.verdict {
-                                assert_eq!(witness.branch_id(), Some(RANGE));
-                                assert!(witness.passed() && witness.uniform_domain());
-                                decisions += 1;
-                            }
+                        let mut batch = WitnessBatch::default();
+                        let mut evaluation = Evaluation::<On>::begin(&mut batch, || Input {
+                            row, scenario: "pixel", class: "packed-collision-inputs",
+                            occurrence: Occurrence { command: 1, version: 0, generation: 0 },
+                            run: Run::Fixture,
+                            provenance: Provenance::Varied {
+                                domain: "six-bit user-data count, both collision enables and both wave sizes",
+                                representative: "packed-collision-inputs",
+                                preserved: "native pixel stage from the register decoder",
+                            },
+                            device_offer: 0, specialization: "native pixel inputs",
                         });
-                        assert_eq!(decisions, usize::from(reaches));
+                        assert_eq!(pops::delivery_mask_evaluated(&mut evaluation, code, &spec),
+                            pops::delivery_mask(code, &spec));
+                        drop(evaluation);
+                        let decisions = batch.events().filter(|(event, _, _)| event.predicate() == "pops.collision_range");
+                        assert_eq!(decisions.map(|(event, _, _)| (event.branch(), event.outcome())).collect::<Vec<_>>(),
+                            if reaches { vec![("pops.collision_range.pass", Outcome::Pass)] } else { Vec::new() });
                     }
                 }
             }

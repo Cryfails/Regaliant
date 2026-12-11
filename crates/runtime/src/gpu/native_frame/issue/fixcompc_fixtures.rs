@@ -372,7 +372,7 @@ impl SyntheticMemory {
     fn world_for<D: ReplayDiagnostics>(&self) -> Arc<Shared<D>> {
         let host = Arc::new(FileHost::new(Arc::new(Save::open(&self.0).unwrap()), 0).unwrap());
         let arena = GpuArena::build(&host, 0).unwrap();
-        let rec = VkRecorder::new(arena.buffers(), arena.written.clone()).unwrap();
+        let rec = VkRecorder::<PicturesOff, D::WriterFence>::with_writer_fences(arena.buffers(), arena.written.clone()).unwrap();
         let registry = Arc::new(SavedRegistry::unframed(host.clone(), Vec::new()));
         let mut state = D::start(&Default::default(), 0);
         if <D::WhatIf as WhatIfPolicy>::ENABLED {

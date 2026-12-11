@@ -1168,18 +1168,6 @@ pub(crate) struct ComputeIndex {
 /// The SGPR block's descriptor slot, and (slot, resource index, why a dispatch cannot fill it) of each binding.
 type DispatchSlots = (u32, Vec<(u32, u32, Option<&'static str>, bool, bool)>);
 
-/// The real dispatch VGPRS guard has reached the selected store record.
-/// Its bounded result (or the original sizing refusal) controls admission.
-pub(crate) fn admit_vgpr_sizing(
-    words: &[u32], field: u32, program_rsrc1: u32, wave64: bool,
-    evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
-) -> Option<(&'static str, u32)> {
-    type P = rdna::seal::On;
-    let extent = rdna::vgprs::vgpr_extent_bounded_sealed_words(words, evaluation).map_err(|r| r.name);
-    let result = crate::gpu::native_frame::compute::vgpr_allocation_refusal(field, program_rsrc1, extent, wave64);
-    rdna::consume_decision!(P, evaluation, "vgpr.sizing.consume", result)
-}
-
 impl ComputeIndex {
     pub(crate) fn new() -> Self {
         Self { by_id: HashMap::new(), objects: HashMap::new(), slots: HashMap::new() }
@@ -1760,9 +1748,17 @@ mod tests {
         for (words, wave64) in [(&control[..], false), (&read[..], false), (&control[..], true)] {
             let captured = ComputeCapture::new(header(&regs(rsrc2(2, 0), [64, 1, 1])), words, 0x12).unwrap();
             let baseline = lower_offered(&captured, wave64, None, false, false, true, &offer).unwrap();
-            let mut visits = Vec::new();
+            let modes = crate::gpu::offer_modes::current();
+            let mut batch = rdna::seal::WitnessBatch::default();
+            let mut capture = crate::seal_audit::translation_replay::Capture::default();
+            let operands = capture.operands(1, 2, modes.digest_bits(), "compute-store parity");
             let observed = lower_offered_with(&captured, wave64, None, false, false, true, &offer,
-                |words, hash, spec| translate_specialization_observed(words, hash, spec, &mut visits),
+                |words, hash, spec| specialize(spec, |spec| {
+                    batch = rdna::seal::WitnessBatch::default();
+                    shaders::translate_native_code_unkept_with(words, hash, spec, |code, plan, spec| {
+                        modes.translate_sealed::<true>(code, plan, spec, &mut batch, operands, |_| {})
+                    })
+                }),
             ).unwrap();
 
             assert_eq!(observed.spirv, baseline.spirv);
@@ -1770,12 +1766,9 @@ mod tests {
             assert_eq!(observed.program, baseline.program);
             assert_eq!(observed.program.id(), baseline.program.id());
             assert_eq!(observed.program.cs.id(), baseline.program.cs.id());
-            assert_eq!(visits.iter().any(|row| row.operand == Some(0)), words == read);
-            for row in visits {
-                let tr::what_if::Verdict::Native(predicate) = row.verdict else { panic!("{row:?}") };
-                assert_eq!(predicate.branch(), Some(row.site.id));
-                assert!(predicate.passed());
-            }
+            let frame_decisions: Vec<_> = batch.events().filter(|(event, _, _)| event.predicate() == "wave.frame")
+                .map(|(event, _, input)| (event.branch(), input.occurrence.version)).collect();
+            assert_eq!(frame_decisions, if words == read { vec![("wave.frame.pass", 0)] } else { Vec::new() });
         }
     }
 

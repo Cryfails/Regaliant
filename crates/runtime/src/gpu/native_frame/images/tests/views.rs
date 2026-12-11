@@ -58,8 +58,6 @@ impl crate::gpu::native_frame::issue::allwhy::ParityFixture for ImageParity {
         if D::ENABLED { store.observe_image_frame(4); store.observe_image_command(at); }
         let missed = store.view(A, bad);
         let hit = store.view(A, good);
-        assert_eq!(missed, Err(name::IMAGE_CUBE_UNSUPPORTED));
-        assert_eq!(hit, Ok(view));
         store.log_read(A, &|| "cached sampled view".into());
         let pictures = store.take_prt_reads();
         assert_eq!(pictures.bases.into_iter().collect::<Vec<_>>(), if P::ENABLED { vec![A] } else { Vec::new() });
@@ -80,11 +78,15 @@ impl crate::gpu::native_frame::issue::allwhy::ParityFixture for ImageParity {
         if what_if {
             store.finish_image_what_if(D::what_if(&mut frame));
         }
-        let report = D::finish(frame, &mut totals);
-        assert_eq!(report.is_some(), D::ENABLED);
-        assert_eq!(report.as_deref().is_some_and(|r| r.contains("check=image.refill.route")), what_if);
         let views = store.active.surfaces[&A].views.len();
         store.active.surfaces.clear();
+        let report = D::finish(frame, &mut totals);
+        assert_eq!(missed, Err(name::IMAGE_CUBE_UNSUPPORTED));
+        assert_eq!(hit, Ok(view));
+        assert_eq!(report.is_some(), D::ENABLED);
+        assert_eq!(report.as_deref().is_some_and(|r| r.contains("# WHATIF")), what_if);
+        // This fixture has no refill debt, so it cannot claim a sealed refill decision.
+        assert!(report.as_deref().is_none_or(|r| !r.contains("image_seal check=image.refill.route")));
         (missed, hit, views)
     }
 }

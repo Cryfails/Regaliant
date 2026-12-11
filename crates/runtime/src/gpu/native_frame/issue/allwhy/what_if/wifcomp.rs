@@ -1356,9 +1356,17 @@ fn wifcomp_seal_audit() {
     use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
 
     let catalogue = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifcomp").unwrap();
-    let rows = catalogue.catalogue_rows().unwrap();
-    let entries = catalogue.entries().unwrap();
+    let mut rows = catalogue.catalogue_rows().unwrap();
+    let mut entries = catalogue.entries().unwrap();
     let live_only = live_only_proofs(&rows);
+    // The recorder fault fixture also reaches the shared draw recording guards.
+    let draw = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifdraw").unwrap();
+    let compute_rows = rows.len();
+    let covered: std::collections::BTreeSet<_> = entries.iter().map(|entry| entry.row)
+        .chain(live_only.iter().map(|proof| proof.row)).collect();
+    let covered = covered.len();
+    rows.extend(draw.catalogue_rows().unwrap());
+    entries.extend(draw.entries().unwrap());
     use crate::gpu::native_frame::issue::sched::fixcompc_fixtures;
     let mut domains = Vec::from(seal_domain_proofs());
     domains.extend(fixcompa_domain_proofs());
@@ -1375,10 +1383,7 @@ fn wifcomp_seal_audit() {
     let batches = batches.iter().chain(fixcompc_fixtures::fixcompc_seal_fixtures());
     let audit = verify(rows.iter().copied(), &entries, batches, AuditMode::Unit { expected: &expected },
         &Proofs { domains: &domains, live_only: &live_only, ..Proofs::default() }).unwrap();
-    let covered: std::collections::BTreeSet<_> = entries.iter().map(|entry| entry.row)
-        .chain(live_only.iter().map(|proof| proof.row)).collect();
-    println!("{}", audit.report());
-    assert_eq!(audit.gap_rows(), rows.len() - covered.len());
+    assert_eq!(audit.family_gap_rows("wifcomp"), compute_rows - covered, "{}", audit.report());
 }
 
 #[cfg(test)]

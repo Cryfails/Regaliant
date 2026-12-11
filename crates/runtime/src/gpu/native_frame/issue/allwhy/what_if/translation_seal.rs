@@ -38,6 +38,7 @@ fn owned_entry(check: &str) -> Option<&'static registry::Entry<'static>> {
         predicate.starts_with("pops.")
             || predicate.starts_with("lod.")
             || predicate.starts_with("emit.")
+            || predicate == "draw.program.pixel_interlock_delivery"
     })
 }
 

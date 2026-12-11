@@ -2869,10 +2869,16 @@ pub(super) mod seam_consumer {
 
     #[test]
     fn the_compute_consumer_does_not_read_back() {
-        let src = include_str!("compute.rs");
-        // The one read back is the loop watchdog's own buffer at the frame's end (not guest memory).
-        assert_eq!(src.matches(".read_back(").count(), 1, "a consumer asks the walk or names a hole");
-        assert!(src.contains("self.gpu.watchdog().and_then(|buffer| cx.io.rec.read_back("));
+        let compute = include_str!("compute.rs");
+        let dispatch = include_str!("compute/dispatch_seal.rs");
+        // The only read back is the loop watchdog's own buffer at the frame's end.
+        assert_eq!(compute.matches(".read_back(").count(), 0);
+        assert_eq!(dispatch.matches(".read_back(").count(), 1);
+        assert!(compute.contains("self.gpu.watchdog().and_then(|buffer|"));
+        assert!(compute.contains("dispatch_seal::read_watchdog_fence"));
+        assert!(dispatch.split_once("fn decide_watchdog_fence").unwrap().1
+            .split_once("pub(super) fn read_watchdog_fence").unwrap().0
+            .contains("recorder.read_back(source, bytes)"));
     }
 
     #[test]

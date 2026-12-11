@@ -16,7 +16,7 @@ use super::issue::allwhy::what_if::translation_seal::{Adopted, stored};
 use crate::gpu::native_pass::direct::store::receipts::ReceiptFiles;
 use super::compute::{BindKind, ComputeId, ComputeLookup, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, LaxProgram, WhatIfComputeResources};
 use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
-use crate::gpu::native_pass::direct::store::compute::ComputeIndex;
+use crate::gpu::native_pass::direct::store::compute::{ComputeIndex, ComputeRegs, receipt_selector};
 use crate::gpu::native_pass::direct::store::startup::{self, BindingClass, GraphicsEntry, NativeStore, StoredBinding};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
@@ -26,6 +26,13 @@ use std::sync::Arc;
 /// The per-thread cache in front of the graphics lookup (`SavedStore::graphics`).
 #[path = "pipecache.rs"]
 pub mod pipecache;
+
+pub(super) fn compute_receipt_selector(
+    rsrc1: u32, header: DispatchHeader, wave64: bool, specs: Vec<rdna::translate::ResSpec>, addresses: bool,
+) -> u64 {
+    let regs = ComputeRegs { rsrc1, rsrc2: header.rsrc2, num_thread: header.local };
+    receipt_selector(&regs, wave64, specs, addresses)
+}
 
 /// The store folders of a saved frame by the layout the lanes use: `<perf-runs>/saves/<name>` is stored in
 /// `<perf-runs>/m1-store/<name>` and built from `<perf-runs>/m1-store/<name>-input`.

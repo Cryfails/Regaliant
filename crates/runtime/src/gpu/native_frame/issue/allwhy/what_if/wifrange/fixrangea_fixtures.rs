@@ -433,7 +433,7 @@ fn compute_ranges(batch: &mut WitnessBatch) {
         for wave64 in [false, true] {
             let mut evaluation = exercise(batch, "compute.rs::buffer_range", "descriptor.vsharp.swizzled_addressed",
                 class(addressed), "selected translation has a device-address path", "swizzled vector descriptor and wave mode", 0);
-            assert_eq!(compute::buffer_range_evaluated(&v, &r, addressed, wave64, (), &mut evaluation),
+            assert_eq!(compute::buffer_range_ranges(&v, &r, addressed, wave64, (), &mut evaluation),
                 if addressed { Ok(Some(0)) } else { Err(fmtbuf::refusal::SWIZZLED_ADDRESSING) });
         }
     }

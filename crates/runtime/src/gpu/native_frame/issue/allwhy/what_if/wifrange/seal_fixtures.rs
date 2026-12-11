@@ -586,7 +586,7 @@ fn swizzled_extent(batch: &mut WitnessBatch) {
                 "descriptor.vsharp.byte_extent", class, "RDNA2 Table 35 bounds routes and Table 37 swizzle fields",
                 "native vector address route and command-local reach", (10 * wave + i) as u64,
             ));
-            assert_eq!(compute::buffer_range_evaluated(&v, &res, true, wave64, (), &mut evaluation), expected, "{class}");
+            assert_eq!(compute::buffer_range_ranges(&v, &res, true, wave64, (), &mut evaluation), expected, "{class}");
             assert_eq!(compute::buffer_range(&v, &res, true, wave64), expected, "{class}");
         }
     }

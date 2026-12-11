@@ -320,13 +320,13 @@ const SPARSE_CARRY_ROW: RowKey<'static> = RowKey {
 #[inline(always)]
 fn decide_replay_map_order<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena, whole: GuestRange, depth: bool,
-    stencil: Option<GuestRange>, metadata: impl FnOnce() -> Option<GuestRange>,
+    stencil: Option<GuestRange>, metadata_range: impl FnOnce() -> Option<GuestRange>,
 ) -> Result<(), &'static str> {
     // NFSAVE4 records map generations and submission ordinals on separate clocks.
     // A touching change cannot be ordered against the submission using any of these planes.
     if arena.unordered_sparse_map(whole, depth)
         || stencil.is_some_and(|range| arena.unordered_sparse_map(range, true))
-        || metadata().is_some_and(|range| arena.unordered_sparse_map(range, true))
+        || metadata_range().is_some_and(|range| arena.unordered_sparse_map(range, true))
     {
         return rdna::decide!(P, evaluation, "image.sparse.map_order.dense", Err(name::PRT_REPLAY_MAP_ORDER_UNPROVEN));
     }
@@ -336,9 +336,9 @@ fn decide_replay_map_order<P: EvaluationPolicy>(
 #[inline(always)]
 fn take_replay_map_order<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena, whole: GuestRange, depth: bool,
-    stencil: Option<GuestRange>, metadata: impl FnOnce() -> Option<GuestRange>,
+    stencil: Option<GuestRange>, metadata_range: impl FnOnce() -> Option<GuestRange>,
 ) -> Result<(), &'static str> {
-    let order = decide_replay_map_order(evaluation, arena, whole, depth, stencil, metadata);
+    let order = decide_replay_map_order(evaluation, arena, whole, depth, stencil, metadata_range);
     rdna::consume_decision!(P, evaluation, "image.sparse.map_order.consume", order)
 }
 
@@ -786,7 +786,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     #[inline(always)]
     fn replay_map_fallback(
         &mut self, arena: &dyn Arena, whole: GuestRange, depth: bool, stencil: Option<GuestRange>,
-        metadata: impl Fn() -> Option<GuestRange>,
+        metadata_range: impl Fn() -> Option<GuestRange>,
     ) -> Option<Made> {
         if !D::SAVED_REPLAY {
             return None;
@@ -794,8 +794,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::with_image_evaluation;
         let order = with_image_evaluation(&self.contents.ledger.diagnostics, REPLAY_MAP_ORDER_ROW,
             REPLAY_MAP_ORDER_ROW.prerequisite,
-            |evaluation| take_replay_map_order(evaluation, arena, whole, depth, stencil, &metadata),
-            || take_replay_map_order(&mut Evaluation::<Off>::off(), arena, whole, depth, stencil, &metadata));
+            |evaluation| take_replay_map_order(evaluation, arena, whole, depth, stencil, &metadata_range),
+            || take_replay_map_order(&mut Evaluation::<Off>::off(), arena, whole, depth, stencil, &metadata_range));
         order.err().map(|why| self.sparse_dense(why))
     }
 

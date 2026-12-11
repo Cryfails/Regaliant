@@ -560,7 +560,7 @@ pub(crate) struct Scope {
     snapshots: Vec<Snapshot>,
     draw_snapshots: Vec<wifdraw::indirect::Snapshot>,
     pub(in crate::gpu::native_frame) shader_probe: table_readback::Probe,
-    cp_completion: Vec<(At, usize)>,
+    cp_completion: Vec<(At, check_fold::CpSlot)>,
     proof_shapes: BTreeMap<(u64, u64, u16), Vec<wifcomp::ProofVisit>>,
     early_indirect: BTreeMap<At, (GuestRange, Indirect)>,
     image_visits: Vec<wifimg::Visit>,
@@ -586,8 +586,6 @@ pub(crate) struct Scope {
     pub(in crate::gpu::native_frame) cp_seal_source: Option<fixcompa_capture::Source>,
     /// The check records folded at each fence (fixm4mem4); built at the first fold.
     check_fold: Option<Box<check_fold::CheckFold>>,
-    /// A CP fence has completed since the last check fold.
-    fence_since_fold: bool,
     /// Test reference: the held path writes the check lines from the records (no fold at all).
     #[cfg(test)]
     held_reference: bool,
@@ -905,7 +903,7 @@ impl Scope {
     pub(crate) fn cp_completion(&mut self, at: At, outcome: Outcome) {
         let visits = self.checks.entry(at).or_default();
         if outcome == Outcome::Unresolved("cp_completion_pending") {
-            self.cp_completion.push((at, visits.len()));
+            self.cp_completion.push((at, check_fold::CpSlot::Held(visits.len())));
         }
         visits.push(Check {
             range_guard: None, assumption: None, site: None, range_native: None,
@@ -926,11 +924,15 @@ impl Scope {
     }
 
     fn finish_cp_fence(&mut self, result: Result<(), &'static str>, _: Option<wifcomp::NativePredicate>) {
-        // fixm4mem4: the next command end folds every ended command's checks.
-        self.fence_since_fold = true;
-        for (at, index) in self.cp_completion.drain(..) {
-            let visit = &mut self.checks.get_mut(&at).expect("CP visits retained")[index];
-            visit.outcome = result.map_or_else(Outcome::Unresolved, |()| Outcome::Exact(true));
+        // fixm4mem6: a visit folded at its command end is a deferred line, resolved here and encoded.
+        let outcome = result.map_or_else(Outcome::Unresolved, |()| Outcome::Exact(true));
+        for (at, slot) in std::mem::take(&mut self.cp_completion) {
+            match slot {
+                check_fold::CpSlot::Held(index) => self.checks.get_mut(&at).expect("CP visits retained")[index].outcome = outcome,
+                check_fold::CpSlot::Folded(id) => if let Some(fold) = self.check_fold.as_mut() {
+                    fold.resolve_deferred(id, outcome, &self.draw_rules, &self.guards);
+                },
+            }
         }
     }
 
@@ -1121,8 +1123,10 @@ impl Scope {
                 let out = indirect_group_outcome(Some(word), (u32::MAX, word),
                     snap.facts.threads, snap.facts.local[axis], snap.facts.max_groups[axis]);
                 if let Outcome::Exact(pass) = out {
-                    let mut blockers = checks.iter().find(|check| check.rule == Rule::IndirectGroups && check.part == axis as u8)
-                        .map_or_else(Vec::new, |check| check.blockers.clone());
+                    // fixm4mem6: the command's first IndirectGroups check of the axis may be folded (its blockers summary).
+                    let folded = self.check_fold.as_ref().and_then(|fold| fold.indirect_blockers(snap.at, axis as u8));
+                    let mut blockers = folded.cloned().or_else(|| checks.iter().find(|check| check.rule == Rule::IndirectGroups && check.part == axis as u8)
+                        .map(|check| check.blockers.clone())).unwrap_or_default();
                     blockers.push(Blocker {
                         source: "observed_versioned_buffer", writer: None, base: snap.range.base + 4 * axis as u64,
                         len: 4, epoch: snap.facts.epoch,
@@ -1389,19 +1393,22 @@ impl Scope {
     /// check records, cost O(held) per 1,000 commands.
     pub(crate) fn command_end(&mut self) {
         self.fold_command();
-        // fixm4mem4: after a fence every ended command's checks are folded and freed.
+        // fixm4mem6: every ended command's checks are folded and freed at its end (fixm4mem4 waited for a
+        // CP fence, and 1-1 and 4-2 run thousands of commands between two).
         #[cfg(test)]
         let fold = !self.held_reference;
         #[cfg(not(test))]
         let fold = true;
-        if fold && std::mem::take(&mut self.fence_since_fold) {
-            self.fold_checks(true);
+        if fold {
+            self.fold_checks(false);
         }
         self.command_ends += 1;
         if self.command_ends % seal_fold::HELD_LINE_EVERY == 0 {
             let held = self.held();
             let (folds, folded) = self.fold_counts();
-            eprintln!("whatif_held commands={} events={} bytes={} folds={folds} folded_events={folded} checks={} check_bytes={}",
+            let mut other = String::new();
+            self.other_held(&mut other);
+            eprintln!("whatif_held commands={} events={} bytes={} folds={folds} folded_events={folded} checks={} check_bytes={}{other}",
                 self.command_ends, held.events, held.bytes, held.checks, held.check_bytes);
         }
     }
@@ -1440,7 +1447,7 @@ impl Scope {
         #[cfg(not(test))]
         let held_reference = false;
         if !held_reference {
-            self.fold_checks(false);
+            self.fold_checks(true);
         }
         let mut section = check_fold::CheckSection::default();
         #[cfg(test)]
@@ -1502,7 +1509,7 @@ impl Scope {
         for (reason, commands) in per_reason {
             section.reasons.insert(reason, CategoryCounts::of(commands.into_values()));
         }
-        let check_fold::CheckSection { used, templates, reverse, reasons: per_reason, shader_visits, classified: checked, unresolved: unchecked } = section;
+        let check_fold::CheckSection { used, templates, reverse, reasons: per_reason, shader_visits, classified: checked, unresolved: unchecked, sites } = section;
         classified += checked;
         unresolved += unchecked;
         let range_rules = wifrange::RangeRule::ALL.iter().copied().map(Rule::Range).chain([Rule::TextureSelect]);
@@ -1525,6 +1532,7 @@ impl Scope {
         for ((outcome, reason), id) in choices {
             let _ = writeln!(text, "template={id} {}", template_for(outcome, reason));
         }
+        check_fold::CheckSection::write_sites(&sites, text);
         for (blocker, waiters) in reverse {
             let _ = write!(text, "blocker={} waiters=[", DescribeBlocker(blocker));
             for (at, rule, part, occurrence) in waiters {

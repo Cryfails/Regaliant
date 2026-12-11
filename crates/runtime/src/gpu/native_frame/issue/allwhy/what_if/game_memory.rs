@@ -87,6 +87,11 @@ pub(crate) struct GameMemory {
 }
 
 impl GameMemory {
+    /// The commands with a counter (fixm4mem6: a whatif_held bucket).
+    pub(crate) fn commands(&self) -> usize {
+        self.commands.len()
+    }
+
     /// Feed one query's unrecorded pieces to the command's counter (`None`: no command, the frame's).
     pub(crate) fn add(&mut self, at: Option<At>, tally: &Tally) {
         if tally.is_empty() {

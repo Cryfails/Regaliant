@@ -54,14 +54,14 @@ pub fn dynamic_range() -> u32 {
         CHECKED_MS.store(now.max(1), Ordering::Relaxed);
         let monitor = crate::gpu::vk::window::current_monitor();
         let hdr_screen = crate::pcsettings::hdr_allowed() && monitor.as_ref().and_then(|(_, dev)| crate::display::hdr_now(dev)).is_some();
-        // (The native renderer shows the title's pictures through a swapchain of its own, SDR
-        // only so far: told HDR, the title draws HDR10 values the window showed as SDR ones, a
-        // wrong picture on every HDR desktop (players' HDR screens, issues #1, #4 and #6 with
-        // main; NATIVE-HARDWARE.md 6). SDR until its HDR10 output is made.)
-        let native_sdr = hdr_screen && crate::native_rt::own();
+        // (The native renderer shows the title's pictures through a swapchain of its own, HDR10
+        // where the window's surface offers it: told HDR without it, the title would draw HDR10
+        // values the window shows as SDR ones, a wrong picture on an HDR desktop (players' HDR
+        // screens, issues #1, #4 and #6 with main; NATIVE-HARDWARE.md 6). SDR there.)
+        let native_sdr = hdr_screen && crate::native_rt::own() && !crate::native_rt::present::hdr10_offered();
         if native_sdr {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| crate::info!("videoout: the screen is in HDR, the output reported as SDR (the native renderer's own output is SDR so far)"));
+            ONCE.call_once(|| crate::info!("videoout: the screen is in HDR, the output reported as SDR (the native renderer's window offers no HDR10 format)"));
         }
         let hdr = hdr_screen && !native_sdr;
         let v = if hdr { RANGE_HDR } else { RANGE_SDR };

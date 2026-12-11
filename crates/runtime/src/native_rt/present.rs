@@ -442,9 +442,10 @@ struct OwnHalf {
 /// picture submitted there once its copy is done (a wait on a later submission of the same queue
 /// would never end); the pictures' slots read where the executor copied
 /// them (`Exec::share_open_local`). The frame keeps its aspect as main's presenter keeps it
-/// (`gpu::vk::present::fit`, halvings while beyond 2:1). Not yet: HDR10 output (HDR frames shown
-/// as SDR values), exclusive fullscreen (borderless instead), the PC settings' sharpening, the
-/// system text box, the frame watch, window shots and present statistics.
+/// (`gpu::vk::present::fit`, halvings while beyond 2:1). HDR10 output where the surface offers
+/// it (`hdr10_offered`), the performance overlay and sharpening its own. Not yet: exclusive
+/// fullscreen (borderless instead), the system text box, the frame watch, window shots and present
+/// statistics.
 struct Own {
     instance: ash::Instance,
     pdev: vk::PhysicalDevice,
@@ -505,23 +506,58 @@ struct Own {
     /// FSR frame generation's slots beside the pictures' slots (`attach_fgx`): each picture's
     /// depth and motion vectors, and the vectors' format.
     fgx_slots: Option<(Vec<vk::Image>, Vec<vk::Image>, vk::Format)>,
-    /// The performance overlay's pixels (`own_perf`).
-    perf: Option<OwnPerf>,
+    /// The pictures put over the frame (`own_box_put`): the performance overlay's and the text
+    /// box's (`BOX_PERF`, `BOX_TEXT`).
+    boxes: [Option<OwnBox>; 2],
     /// The sharpening pass (`own_sharp`).
     sharp: Option<OwnSharp>,
+    /// HDR10 output (the PC setting HDR): the swapchain made in HDR10's colour space (`hdr`)
+    /// while the title's pictures are HDR10 (`want_hdr`), its mastering metadata through `hdr_md`
+    /// where the device offers it.
+    hdr: bool,
+    want_hdr: bool,
+    hdr_md: Option<ash::ext::hdr_metadata::Device>,
+}
+
+/// The window's surface offers an HDR10 format (ST 2084, 10 bits a channel): set at each
+/// swapchain's making. The title is told the output is HDR only then (`hdr10_offered`,
+/// `hle::libs::videoout::dynamic_range`).
+static HDR10_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether native's presenter can show the title's HDR10 pictures as HDR10 (its surface offers
+/// the format; false before its first swapchain).
+pub fn hdr10_offered() -> bool {
+    HDR10_OK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// HDR10's mastering metadata for the swapchain: BT.2020's primaries and D65's white, a 1,000-nit
+/// display (the title's own peak is the player's, set in its Display Adjustment).
+fn hdr10_metadata() -> vk::HdrMetadataEXT<'static> {
+    let xy = |x: f32, y: f32| vk::XYColorEXT { x, y };
+    vk::HdrMetadataEXT::default()
+        .display_primary_red(xy(0.708, 0.292))
+        .display_primary_green(xy(0.170, 0.797))
+        .display_primary_blue(xy(0.131, 0.046))
+        .white_point(xy(0.3127, 0.3290))
+        .max_luminance(1000.0)
+        .min_luminance(0.001)
+        .max_content_light_level(1000.0)
+        .max_frame_average_light_level(400.0)
 }
 
 unsafe impl Send for Own {}
 
-/// The performance overlay's pixels (`crate::perfhud`) for each frame in flight: a host buffer
-/// of `w` x `h` texels each, and the overlay picture's generation it holds (0 none).
-struct OwnPerf {
+/// A picture put over the frame from host memory (`own_box_put`): for each frame in flight a
+/// host buffer of `w` x `h` texels and the key of the picture it holds (u64::MAX none).
+struct OwnBox {
     w: u32,
     h: u32,
+    /// How its pixels are written for the swapchain's format (`own_box_put`).
+    pack: u8,
     bufs: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
 }
 
-fn own_perf_free(d: &ash::Device, p: OwnPerf) {
+fn own_box_free(d: &ash::Device, p: OwnBox) {
     for (b, m, _, _) in p.bufs {
         unsafe {
             d.destroy_buffer(b, None);
@@ -638,52 +674,56 @@ unsafe fn own_sharp_run(o: &Own, cmd: vk::CommandBuffer, amount: f32, dst: vk::I
     own_blit(d, cmd, b.0, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (0, 0, rw, rh), dst, (rx, ry, rw, rh));
 }
 
-/// The performance overlay (`crate::perfhud`, the PC setting Performance Overlay) copied into the
-/// window's picture `dst` (in TRANSFER_DST_OPTIMAL, at `rect` in it) at the picture's bottom-right
-/// corner, clear of the HUD's health bar, souls and items, from frame `f`'s host buffer (its fence
-/// waited): its bytes as drawn into a BGRA swapchain, red and blue swapped into an RGBA one. None
-/// while the overlay is off or not drawn yet for this picture's height, or where it does not fit.
-unsafe fn own_perf(o: &mut Own, cmd: vk::CommandBuffer, f: usize, dst: vk::Image, (rx, ry, rw, rh): (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)> {
-    let pic = crate::perfhud::picture(rh, false)?;
-    let (w, h) = (pic.w, pic.h);
-    let margin = (rh / 90).max(6);
-    if w == 0 || h == 0 || w + 2 * margin > rw || h + 2 * margin > rh || pic.px.len() < w as usize * h as usize * 4 {
-        return None;
+/// A picture over the frame (`Own::boxes`): the performance overlay's and the system text box's.
+const BOX_PERF: usize = 0;
+const BOX_TEXT: usize = 1;
+
+/// Picture `px` (top-down BGRA, `w` x `h`, keyed `key`) copied into the window's picture `dst`
+/// (in TRANSFER_DST_OPTIMAL) at `(x, y)` from frame `f`'s host buffer of box `i` (its fence
+/// waited): its bytes as they are into a BGRA swapchain, red and blue swapped into an RGBA one,
+/// packed into 10 bits a channel into a 10-bit one. False where it could not be (said once).
+unsafe fn own_box_put(o: &mut Own, i: usize, cmd: vk::CommandBuffer, f: usize, dst: vk::Image, key: u64, px: &[u8], (w, h): (u32, u32), (x, y): (u32, u32), what: &str) -> bool {
+    if w == 0 || h == 0 || px.len() < w as usize * h as usize * 4 {
+        return false;
     }
-    let swap = match o.format {
-        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => false,
-        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => true,
+    let pack = match o.format {
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => 0u8,
+        vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => 1,
+        vk::Format::A2B10G10R10_UNORM_PACK32 => 2,
+        vk::Format::A2R10G10B10_UNORM_PACK32 => 3,
         other => {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| crate::warn!("native present: the performance overlay is not drawn into a {other:?} swapchain"));
-            return None;
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_or(1 << i, std::sync::atomic::Ordering::Relaxed) & (1 << i) == 0 {
+                crate::warn!("native present: {what} is not drawn into a {other:?} swapchain");
+            }
+            return false;
         }
     };
     unsafe {
-        if o.perf.as_ref().is_none_or(|p| (p.w, p.h) != (w, h)) {
+        if o.boxes[i].as_ref().is_none_or(|p| (p.w, p.h) != (w, h)) {
             // (The other frames' buffers may still be read: their fences waited first.)
-            if let Some(old) = o.perf.take() {
-                let others: Vec<vk::Fence> = o.fences.iter().enumerate().filter(|&(i, _)| i != f).map(|(_, &x)| x).collect();
+            if let Some(old) = o.boxes[i].take() {
+                let others: Vec<vk::Fence> = o.fences.iter().enumerate().filter(|&(k, _)| k != f).map(|(_, &x)| x).collect();
                 if !others.is_empty() {
                     o.device.wait_for_fences(&others, true, u64::MAX).ok();
                 }
-                own_perf_free(&o.device, old);
+                own_box_free(&o.device, old);
             }
-            let mut p = OwnPerf { w, h, bufs: Vec::new() };
+            let mut p = OwnBox { w, h, pack, bufs: Vec::new() };
             let bytes = w as u64 * h as u64 * 4;
             for _ in 0..OWN_FRAMES {
                 let d = &o.device;
                 let Ok(b) = d.create_buffer(&vk::BufferCreateInfo::default().size(bytes).usage(vk::BufferUsageFlags::TRANSFER_SRC), None) else { break };
                 let req = d.get_buffer_memory_requirements(b);
                 let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-                let mt = (0..o.mem.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && o.mem.memory_types[i as usize].property_flags.contains(host));
+                let mt = (0..o.mem.memory_type_count).find(|&k| req.memory_type_bits & (1 << k) != 0 && o.mem.memory_types[k as usize].property_flags.contains(host));
                 let mem = mt.and_then(|mt| d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None).ok());
                 let Some(mem) = mem else {
                     d.destroy_buffer(b, None);
                     break;
                 };
                 match d.bind_buffer_memory(b, mem, 0).and_then(|_| d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())) {
-                    Ok(ptr) => p.bufs.push((b, mem, ptr as *mut u8, 0)),
+                    Ok(ptr) => p.bufs.push((b, mem, ptr as *mut u8, u64::MAX)),
                     Err(_) => {
                         d.destroy_buffer(b, None);
                         d.free_memory(mem, None);
@@ -694,33 +734,108 @@ unsafe fn own_perf(o: &mut Own, cmd: vk::CommandBuffer, f: usize, dst: vk::Image
             if p.bufs.len() < OWN_FRAMES {
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                    crate::warn!("native present: no host buffers for the performance overlay at {w}x{h}");
+                    crate::warn!("native present: no host buffers for {what} at {w}x{h}");
                 }
-                own_perf_free(&o.device, p);
-                return None;
+                own_box_free(&o.device, p);
+                return false;
             }
-            o.perf = Some(p);
+            o.boxes[i] = Some(p);
         }
-        let p = o.perf.as_mut()?;
+        let Some(p) = o.boxes[i].as_mut() else { return false };
+        if p.pack != pack {
+            // (The swapchain's format changed: every buffer written again.)
+            p.pack = pack;
+            for b in &mut p.bufs {
+                b.3 = u64::MAX;
+            }
+        }
         let b = &mut p.bufs[f];
-        if b.3 != pic.generation {
+        if b.3 != key {
             let out = std::slice::from_raw_parts_mut(b.2, w as usize * h as usize * 4);
-            out.copy_from_slice(&pic.px[..out.len()]);
-            if swap {
-                for px in out.chunks_exact_mut(4) {
-                    px.swap(0, 2);
+            let src = &px[..out.len()];
+            match pack {
+                0 => out.copy_from_slice(src),
+                1 => {
+                    out.copy_from_slice(src);
+                    for q in out.chunks_exact_mut(4) {
+                        q.swap(0, 2);
+                    }
+                }
+                _ => {
+                    let ten = |v: u8| (v as u32 * 1023 + 127) / 255;
+                    for (d, s) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                        let (b, g, r) = (ten(s[0]), ten(s[1]), ten(s[2]));
+                        let v = if pack == 2 { r | g << 10 | b << 20 } else { b | g << 10 | r << 20 } | 3 << 30;
+                        d.copy_from_slice(&v.to_le_bytes());
+                    }
                 }
             }
-            b.3 = pic.generation;
+            b.3 = key;
         }
-        let (x, y) = (rx + rw - margin - w, ry + rh - margin - h);
         let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
         let region = vk::BufferImageCopy::default().image_subresource(layers).image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 }).image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
-        // (After the picture's blit into `dst`: the two writes in order.)
+        // (After the picture's blit into `dst` and what was put over it: the writes in order.)
         own_barrier(&o.device, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         o.device.cmd_copy_buffer_to_image(cmd, b.0, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
-        Some((x, y, w, h))
+        true
     }
+}
+
+/// The performance overlay (`crate::perfhud`, the PC setting Performance Overlay) over the
+/// window's picture `dst` (at `rect` in it) at the picture's bottom-right corner, clear of the
+/// HUD's health bar, souls and items (`own_box_put`). None while the overlay is off or not drawn
+/// yet for this picture's height, or where it does not fit.
+unsafe fn own_perf(o: &mut Own, cmd: vk::CommandBuffer, f: usize, dst: vk::Image, (rx, ry, rw, rh): (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)> {
+    let pic = crate::perfhud::picture(rh, o.hdr)?;
+    let (w, h) = (pic.w, pic.h);
+    let margin = (rh / 90).max(6);
+    if w == 0 || h == 0 || w + 2 * margin > rw || h + 2 * margin > rh {
+        return None;
+    }
+    let (x, y) = (rx + rw - margin - w, ry + rh - margin - h);
+    // SAFETY: as `own_box_put`'s.
+    unsafe { own_box_put(o, BOX_PERF, cmd, f, dst, pic.generation, &pic.px, (w, h), (x, y), "the performance overlay") }.then_some((x, y, w, h))
+}
+
+/// The system text box (`crate::textbox`: the character's name, `hle::libs::ime_dialog`, or the
+/// save list, `hle::libs::savedata`) over the window's picture `dst` (at `rect` in it), centred
+/// across it at 38% of its height as the console's keyboard sits (`own_box_put`); drawn again
+/// with GDI only when its content, the picture's height or HDR changes. None while no dialog is
+/// open or where it does not fit.
+unsafe fn own_text(o: &mut Own, cmd: vk::CommandBuffer, f: usize, dst: vk::Image, (rx, ry, rw, rh): (u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)> {
+    use std::hash::{Hash, Hasher};
+    static DRAWN: Mutex<Option<(u64, std::sync::Arc<Vec<u8>>)>> = Mutex::new(None);
+    let (generation, content) = crate::hle::libs::ime_dialog::overlay().or_else(crate::hle::libs::savedata::overlay)?;
+    let (w, h) = crate::textbox::size_for(rh, &content);
+    if w == 0 || h == 0 || w > rw || h > rh {
+        return None;
+    }
+    let mut hs = std::collections::hash_map::DefaultHasher::new();
+    (generation, rh, o.hdr, w, h).hash(&mut hs);
+    let key = hs.finish() & !(1 << 63);
+    let px = {
+        let mut g = DRAWN.lock();
+        match g.as_ref() {
+            Some((k, px)) if *k == key => px.clone(),
+            _ => {
+                let (mut px, pw, ph) = crate::textbox::render(&content, rh);
+                if (pw, ph) != (w, h) {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| crate::warn!("native present: the text box drawn at {pw}x{ph} for {w}x{h}: not shown"));
+                    return None;
+                }
+                if o.hdr {
+                    crate::textbox::to_pq(&mut px, 203.0);
+                }
+                let px = std::sync::Arc::new(px);
+                *g = Some((key, px.clone()));
+                px
+            }
+        }
+    };
+    let (x, y) = (rx + (rw - w) / 2, (ry + rh * 38 / 100).saturating_sub(h / 2).max(ry));
+    // SAFETY: as `own_box_put`'s.
+    unsafe { own_box_put(o, BOX_TEXT, cmd, f, dst, key, &px, (w, h), (x, y), "the text box") }.then_some((x, y, w, h))
 }
 
 /// FSR frame generation while it is on (`own_ffx_switch`): AMD's swapchain and the frame
@@ -965,12 +1080,12 @@ fn cap_writer() -> &'static Mutex<std::sync::mpsc::Sender<(CapShot, Vec<u8>)>> {
                     for c in px.chunks_exact_mut(4) {
                         c.swap(0, 2);
                     }
-                } else if s.format == vk::Format::A2B10G10R10_UNORM_PACK32 {
+                } else if matches!(s.format, vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32) {
+                    let red_low = s.format == vk::Format::A2B10G10R10_UNORM_PACK32;
                     for c in px.chunks_exact_mut(4) {
                         let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                        c[0] = ((v & 0x3ff) >> 2) as u8;
-                        c[1] = (((v >> 10) & 0x3ff) >> 2) as u8;
-                        c[2] = (((v >> 20) & 0x3ff) >> 2) as u8;
+                        let (lo, mid, hi) = (((v & 0x3ff) >> 2) as u8, (((v >> 10) & 0x3ff) >> 2) as u8, (((v >> 20) & 0x3ff) >> 2) as u8);
+                        (c[0], c[1], c[2]) = if red_low { (lo, mid, hi) } else { (hi, mid, lo) };
                         c[3] = 255;
                     }
                 }
@@ -1516,8 +1631,11 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
             ffx_lib: None,
             ffx: None,
             fgx_slots: None,
-            perf: None,
+            boxes: [None, None],
             sharp: None,
+            hdr: false,
+            want_hdr: false,
+            hdr_md: gpu.hdr_md.clone(),
         };
         let r = (|| -> Result<(), String> {
             if !o.surface_i.get_physical_device_surface_support(o.pdev, gpu.family, o.surface).unwrap_or(false) {
@@ -1630,8 +1748,8 @@ fn own_free(mut o: Own) {
         if let Some(c) = cap {
             own_cap_free(d, c);
         }
-        if let Some(p) = o.perf.take() {
-            own_perf_free(d, p);
+        for p in o.boxes.iter_mut().filter_map(Option::take) {
+            own_box_free(d, p);
         }
         if let Some(sh) = o.sharp.take() {
             own_sharp_free(d, sh);
@@ -1695,6 +1813,14 @@ unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
         }
         o.format = fmt.format;
         o.extent = sci.image_extent;
+        o.hdr = fmt.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT;
+        // (Its metadata where the device takes it; with DLSS-G the swapchain is Streamline's,
+        // which is left with its own.)
+        if o.hdr && !super::framegen::loaded() {
+            if let Some(m) = &o.hdr_md {
+                m.set_hdr_metadata(&[sc], &[hdr10_metadata()]);
+            }
+        }
         for _ in 0..o.images.len() {
             o.done.push(o.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?);
         }
@@ -1707,7 +1833,8 @@ unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
 const MINIMIZED: &str = "window minimized";
 
 /// The presenter's swapchain description for the window as it is now, and its surface format and
-/// whether its images can be read. SDR at 8 bits a channel; `fg`: frame generation's, without
+/// whether its images can be read. SDR at 8 bits a channel, HDR10 while the title's pictures are
+/// (`Own::want_hdr`); `fg`: frame generation's, without
 /// vertical sync (DLSS-G's requirement on Vulkan, and AMD's own advice for a window: its swapchain
 /// paces the frames itself, NATIVE-UPSCALERS.md).
 unsafe fn own_swapchain_info(o: &Own, fg: bool) -> Result<(vk::SwapchainCreateInfoKHR<'static>, vk::SurfaceFormatKHR, bool), String> {
@@ -1717,12 +1844,12 @@ unsafe fn own_swapchain_info(o: &Own, fg: bool) -> Result<(vk::SwapchainCreateIn
         let caps = o.surface_i.get_physical_device_surface_capabilities(o.pdev, o.surface).map_err(|e| format!("surface caps: {e}"))?;
         let formats = o.surface_i.get_physical_device_surface_formats(o.pdev, o.surface).map_err(|e| format!("surface formats: {e}"))?;
         let srgb = |f: &&vk::SurfaceFormatKHR| f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR;
-        let fmt = [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM, vk::Format::A2B10G10R10_UNORM_PACK32]
-            .iter()
-            .find_map(|&want| formats.iter().filter(srgb).find(|f| f.format == want))
-            .or_else(|| formats.first())
-            .copied()
-            .ok_or("no surface format")?;
+        // (HDR10 while the title's pictures are HDR10: their values are ST 2084's already, shown
+        // as they are. A2B10G10R10 first, the pictures' own order.)
+        let hdr10 = |f: &&vk::SurfaceFormatKHR| f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT && matches!(f.format, vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32);
+        HDR10_OK.store(formats.iter().any(|f| hdr10(&f)), Relaxed);
+        let sdr = [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM, vk::Format::A2B10G10R10_UNORM_PACK32].iter().find_map(|&want| formats.iter().filter(srgb).find(|f| f.format == want)).or_else(|| formats.first()).copied();
+        let fmt = o.want_hdr.then(|| formats.iter().filter(hdr10).min_by_key(|f| f.format != vk::Format::A2B10G10R10_UNORM_PACK32).copied()).flatten().or(sdr).ok_or("no surface format")?;
         if !caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_DST) {
             return Err("the swapchain's images cannot be blitted to".into());
         }
@@ -1853,6 +1980,10 @@ unsafe fn own_ffx_switch(o: &mut Own, on: bool) -> Result<(), String> {
                 return Err(e);
             }
         };
+        o.hdr = sc.hdr;
+        if sc.hdr && !sc.set_hdr_metadata(o.device.handle(), &hdr10_metadata()) {
+            crate::info!("native framegen: AMD's swapchain takes no HDR10 metadata");
+        }
         crate::info!(
             "native framegen: FSR frame generation on: AMD's swapchain {}x{} {:?} ({} images, {:?}, its memory {:.0} MiB), {} for renders up to {}x{} (its memory {:.0} MiB); queues: the presenter's (family {}{}), AMD's present {:?}, image acquire {:?}, async compute {:?}",
             sci.image_extent.width,
@@ -1904,7 +2035,7 @@ unsafe fn own_ffx_make(o: &Own, lib: &::native::upscale::fsrfg::FsrFg, sci: &vk:
         Ok(v) => v,
         Err(e) => return Err(undo(sc, e)),
     };
-    let generation = match lib.make_generation((sci.image_extent.width, sci.image_extent.height), (o.slot.0.max(1), o.slot.1.max(1)), sci.image_format) {
+    let generation = match lib.make_generation((sci.image_extent.width, sci.image_extent.height), (o.slot.0.max(1), o.slot.1.max(1)), sci.image_format, sc.hdr) {
         Ok(g) => g,
         Err(e) => return Err(undo(sc, e)),
     };
@@ -2079,7 +2210,7 @@ unsafe fn own_ffx_frame(o: &mut Own, cmd: vk::CommandBuffer, p: &Picture, slot: 
             }
         }
         x.enabled = false;
-        match lib.make_generation(extent, (sw.max(1), sh.max(1)), format) {
+        match lib.make_generation(extent, (sw.max(1), sh.max(1)), format, x.sc.hdr) {
             Ok(g) => {
                 crate::info!("native framegen: FSR frame generation's context made again for renders up to {sw}x{sh}");
                 x.generation = Some(g);
@@ -2480,9 +2611,13 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         STALE_UPTO.fetch_max(n, AcqRel);
         return None;
     }
-    if hdr {
+    // (HDR10 output: the title's pictures turned HDR10 or back (the PC setting HDR and Windows'
+    // HDR on the window's monitor), the swapchain made again in that colour space below where
+    // the surface offers HDR10; without it the values are shown as SDR ones, said once.)
+    o.want_hdr = hdr;
+    if hdr && !HDR10_OK.load(Relaxed) {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| crate::warn!("native present: the title's frames are HDR10: the own presenter shows them as SDR values (no HDR10 swapchain yet)"));
+        ONCE.call_once(|| crate::warn!("native present: the title's frames are HDR10 and the window's surface offers no HDR10 format: shown as SDR values"));
     }
     if window::exclusive_wanted().is_some() {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2502,7 +2637,12 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         }
     }
     unsafe {
-        if window::RESIZED.swap(false, SeqCst) {
+        let resized = window::RESIZED.swap(false, SeqCst);
+        let hdr_change = o.want_hdr != o.hdr && (o.hdr || HDR10_OK.load(Relaxed)) && (o.swapchain != vk::SwapchainKHR::null() || o.ffx.is_some());
+        if hdr_change {
+            crate::info!("native present: the title's pictures are {}: the swapchain made again", if o.want_hdr { "HDR10" } else { "SDR" });
+        }
+        if resized || hdr_change {
             // (With FSR frame generation on, AMD's swapchain and context made again.)
             let ffx = o.ffx.is_some();
             let r = if ffx { own_ffx_remake(o) } else { own_swapchain(o) };
@@ -2648,7 +2788,9 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         if o.ffx.is_some() {
             own_ffx_frame(o, cmd, &p, slot, fg_in.map(|x| x.0), (rx, ry, rw, rh));
         }
-        // (The performance overlay over the picture, in what reaches the screen and its bursts.)
+        // (The system text box, then the performance overlay, over the picture: in what reaches
+        // the screen and its bursts.)
+        own_text(o, cmd, f, dst, (rx, ry, rw, rh));
         own_perf(o, cmd, f, dst, (rx, ry, rw, rh));
         // (The picture handed to the present in the layout its swapchain takes: AMD's replacement
         // images in SHADER_READ_ONLY_OPTIMAL, as its swapchain samples them and moves them

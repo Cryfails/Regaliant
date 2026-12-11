@@ -39,8 +39,10 @@ const CREATE_SC_VERSION_VK: u64 = EFFECT_SC_VK | 0x0a;
 /// FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION of the headers (4.0.0).
 const SC_VK_VERSION: u32 = 4 << 22;
 
-/// Its context's flags: the depth reversed (1 near, 0 far), as the title's is.
+/// Its context's flags: the depth reversed (1 near, 0 far), as the title's is; the colours HDR
+/// (the swapchain's HDR10, as AMD's guide sets it for an HDR swapchain).
 const FG_DEPTH_INVERTED: u32 = 1 << 3;
+const FG_HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 
 /// Its resource state for an image in GENERAL (the backend's barriers start and end there).
 const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
@@ -263,12 +265,23 @@ pub struct Swapchain {
     destroy_sc: Option<PfnDestroySwapchainFfx>,
     /// Its video memory as the API gives it (bytes; 0: not given).
     pub memory: u64,
+    /// Made in HDR10's colour space; AMD's replacement of vkSetHdrMetadataEXT.
+    pub hdr: bool,
+    set_hdr: Option<vk::PFN_vkSetHdrMetadataEXT>,
 }
 
 // SAFETY: plain handles and functions, used from the presenter's thread under its lock.
 unsafe impl Send for Swapchain {}
 
 impl Swapchain {
+    /// Its HDR10 mastering metadata through AMD's replacement function: whether it took it.
+    pub fn set_hdr_metadata(&self, device: vk::Device, md: &vk::HdrMetadataEXT<'_>) -> bool {
+        let Some(f) = self.set_hdr else { return false };
+        // SAFETY: AMD's own function with its swapchain and a description alive through the call.
+        unsafe { f(device, 1, &self.handle, md) };
+        true
+    }
+
     /// The presents its threads made since it was made.
     pub fn presents(&self) -> Option<u64> {
         // SAFETY: the swapchain's own function with its handle.
@@ -397,12 +410,13 @@ impl FsrFg {
         let mut qm = QueryMemory { header: Header::new(QUERY_SC_MEMORY_VK), usage: &mut usage };
         // SAFETY: as above.
         let memory = if unsafe { (self.query)(&mut ctx, &mut qm.header) } == 0 { usage.total } else { 0 };
-        Ok(Swapchain { ctx, handle: sc, get_images, acquire, present, last_present_count: fns.last_present_count, destroy_sc: fns.destroy, memory })
+        let hdr = ci.image_color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT;
+        Ok(Swapchain { ctx, handle: sc, get_images, acquire, present, last_present_count: fns.last_present_count, destroy_sc: fns.destroy, memory, hdr, set_hdr: fns.set_hdr })
     }
 
-    /// The frame generation context for the window's size `display` (the swapchain's `format`),
-    /// taking render sizes up to `max_render`.
-    pub fn make_generation(&self, display: (u32, u32), max_render: (u32, u32), format: vk::Format) -> Result<Generation, String> {
+    /// The frame generation context for the window's size `display` (the swapchain's `format`,
+    /// `hdr` its colours HDR10), taking render sizes up to `max_render`.
+    pub fn make_generation(&self, display: (u32, u32), max_render: (u32, u32), format: vk::Format, hdr: bool) -> Result<Generation, String> {
         let f = surface_format(format);
         if f == 0 {
             return Err(format!("FSR has no format for {format:?}"));
@@ -410,7 +424,8 @@ impl FsrFg {
         let mut be = CreateBackendVk { header: Header::new(CREATE_BACKEND_VK), ctx: DeviceContext { device: self.device, pdev: self.pdev, gdpa: self.gdpa } };
         let mut version = Version { header: Header::new(CREATE_FG_VERSION), version: FG_VERSION };
         version.header.next = &mut be.header;
-        let mut cd = CreateFg { header: Header::new(CREATE_FG), flags: FG_DEPTH_INVERTED, display: Dims { width: display.0, height: display.1 }, max_render: Dims { width: max_render.0, height: max_render.1 }, format: f };
+        let flags = FG_DEPTH_INVERTED | if hdr { FG_HIGH_DYNAMIC_RANGE } else { 0 };
+        let mut cd = CreateFg { header: Header::new(CREATE_FG), flags, display: Dims { width: display.0, height: display.1 }, max_render: Dims { width: max_render.0, height: max_render.1 }, format: f };
         cd.header.next = &mut version.header;
         let mut ctx: Ctx = std::ptr::null_mut();
         // SAFETY: the descriptions are alive through the call; the device is this one.

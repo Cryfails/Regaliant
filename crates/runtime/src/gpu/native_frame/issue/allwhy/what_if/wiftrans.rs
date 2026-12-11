@@ -49,12 +49,14 @@ pub(crate) enum Check {
     ReaderLoadIndex,
     ReaderLoadCount,
     ReaderControl,
+    Site(super::wiftrans_stage::Site),
 }
 
 impl Check {
     pub(super) fn metadata(self) -> (&'static str, &'static str, &'static str) {
         use Check::*;
         let (id, source) = match self {
+            Site(site) => (site.id, site.source),
             Route => (
                 "stage.route",
                 "Mesa gfx103 CB_COLOR_CONTROL.MODE; targets::cb_mode",
@@ -331,19 +333,43 @@ impl ShaderChecks {
 
 #[cfg(test)]
 mod tests {
+    use super::super::wiftrans_stage as sites;
     use super::*;
     use crate::gpu::native_frame::{
         SparseHost,
+        effects::{Host, Words},
         issue::allwhy::{CollectWithWhatIf, Frame},
         reader::{CommandCtx, CommandHook, Reader},
+        savefmt::RegSeed,
     };
-    use crate::hle::libs::agc_cmd::op;
+    use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
     use std::sync::Mutex;
 
     struct Capture(Arc<Mutex<Scope>>);
 
     impl CommandHook for Capture {
         fn command(&mut self, _: &CommandCtx<'_>) {}
+        fn what_if_packet(
+            &mut self,
+            at: At,
+            opcode: u32,
+            header: u32,
+            words: u64,
+            predicated: bool,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .packet(at, opcode, header, words, predicated);
+        }
+        fn what_if_packet_end(
+            &mut self,
+            at: At,
+            flow: crate::gpu::native_frame::reader::Flow,
+            private_opcode: Option<u32>,
+        ) {
+            self.0.lock().unwrap().packet_end(at, flow, private_opcode);
+        }
         fn what_if_tail(&mut self, at: At, end: Option<u128>, reason: &'static str) {
             self.0.lock().unwrap().tail(at, end, reason);
         }
@@ -368,26 +394,161 @@ mod tests {
     }
 
     fn read(words: &[u32], dwords: u32, limit: u64) -> String {
+        read_fixture(words, dwords, limit, &[])
+    }
+
+    fn read_fixture(words: &[u32], dwords: u32, limit: u64, data: &[(u64, &[u32])]) -> String {
+        read_with_proof(words, dwords, limit, data, None, None)
+    }
+
+    struct ReadProof {
+        memory: SparseHost,
+        hidden: Option<u64>,
+        invalid_span: Option<(u64, u64)>,
+        view_base: u64,
+        view: Vec<u32>,
+    }
+
+    impl Host for ReadProof {
+        fn valid(&self, a: u64, n: u64) -> bool {
+            self.invalid_span != Some((a, n)) && self.memory.valid(a, n)
+        }
+        fn mapped(&self, a: u64, n: u64) -> bool {
+            self.memory.mapped(a, n)
+        }
+        fn view(&self, a: u64, n: u64) -> Option<Words> {
+            let first = usize::try_from(a.checked_sub(self.view_base)? / 4).ok()?;
+            let len = usize::try_from(n).ok()?;
+            let slice = self.view.get(first..first.checked_add(len)?)?;
+            Some(Words::new(slice.as_ptr().cast(), slice.len()))
+        }
+        fn check_read(&self, a: u64, _: u64, _: &'static str) -> bool {
+            self.hidden != Some(a)
+        }
+        fn rd32(&self, a: u64) -> u32 {
+            assert_ne!(Some(a), self.hidden, "unproved CPU read");
+            self.memory.rd32(a)
+        }
+        fn rd64(&self, a: u64) -> u64 {
+            assert_ne!(Some(a), self.hidden, "unproved CPU read");
+            self.memory.rd64(a)
+        }
+        fn wr32(&self, a: u64, v: u32) {
+            self.memory.wr32(a, v);
+        }
+        fn wr64(&self, a: u64, v: u64) {
+            self.memory.wr64(a, v);
+        }
+        fn copy(&self, dst: u64, src: u64, n: u64) {
+            self.memory.copy(dst, src, n);
+        }
+        fn clock(&self) -> u64 {
+            self.memory.clock()
+        }
+        fn shutting_down(&self) -> bool {
+            false
+        }
+        fn eop(&self, _: u32) {
+            unreachable!("reader fixture does not signal interrupts")
+        }
+        fn flip(&self, _: i32, _: i32, _: i64) -> Result<crate::gpu::native_frame::FlipInfo, i32> {
+            unreachable!("reader fixture does not flip")
+        }
+        fn display_busy(&self, _: i32, _: i32) -> bool {
+            false
+        }
+        fn note_flip(&self) -> u64 {
+            unreachable!("reader fixture does not flip")
+        }
+        fn pause(&self, _: u32) {}
+        fn wait_budget(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+    }
+
+    fn read_with_proof(
+        words: &[u32],
+        dwords: u32,
+        limit: u64,
+        data: &[(u64, &[u32])],
+        hidden: Option<u64>,
+        invalid_span: Option<(u64, u64)>,
+    ) -> String {
         let base = 0x1000;
-        let host = Arc::new(SparseHost::new());
-        host.put(base, words);
-        host.set_limits(limit, limit);
+        let run_host = || {
+            let memory = SparseHost::new();
+            memory.put(base, words);
+            for &(addr, payload) in data {
+                memory.put(addr, payload);
+            }
+            memory.set_limits(limit, limit);
+            let view = if dwords > crate::gpu::native_frame::reader::FETCH_DWORDS {
+                words.to_vec()
+            } else {
+                Vec::new()
+            };
+            Arc::new(ReadProof {
+                memory,
+                hidden,
+                invalid_span,
+                view_base: base,
+                view,
+            })
+        };
+        let mut plain = Reader::new("reader-control", 0, true, run_host(), Default::default());
         let evidence = Arc::new(Mutex::new(Scope::default()));
         let mut reader = Reader::<CollectWithWhatIf>::with_diagnostics(
             "wiftrans-reader",
             0,
             true,
-            host,
+            run_host(),
             Default::default(),
         );
         reader.hook = Some(Box::new(Capture(evidence.clone())));
         reader.run(base, dwords);
+        plain.run(base, dwords);
+        let state: RegSeed = reader.state();
+        assert_eq!(state, plain.state());
+        assert_eq!(reader.stops, plain.stops);
+        assert_eq!(reader.counts.packets, plain.counts.packets);
         let mut text = String::new();
         let mut totals = super::super::Summary::default();
         let mut scope = std::mem::take(&mut *evidence.lock().unwrap());
         scope.canonical(&Frame::new(0));
         scope.report(0, &mut text, &mut totals);
         text
+    }
+
+    fn outcome<'a>(report: &'a str, site: sites::Site) -> &'a str {
+        let row = report
+            .lines()
+            .find(|line| line.starts_with(&format!("check={} ", site.id)))
+            .unwrap_or_else(|| panic!("missing {} in {report}", site.id));
+        let template = row.split_whitespace().nth(3).unwrap();
+        report
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(template)
+                    .and_then(|line| line.strip_prefix(' '))
+            })
+            .unwrap_or_else(|| panic!("missing {template} in {report}"))
+    }
+
+    fn check(report: &str, site: sites::Site, pass: bool) {
+        let label = if pass {
+            "outcome=PASS "
+        } else {
+            "outcome=FAIL "
+        };
+        assert!(
+            outcome(report, site).contains(label),
+            "{}",
+            outcome(report, site)
+        );
+    }
+
+    fn whole(words: &[u32]) -> String {
+        read(words, words.len() as u32, 0x2000)
     }
 
     fn packet(opcode: u32, payload: u32) -> u32 {
@@ -439,6 +600,423 @@ mod tests {
             assert_eq!(out.contains("empty_register_load"), index == 0, "{out}");
             assert!(!out.contains("stream_tail="), "{out}");
         }
+    }
+
+    #[test]
+    fn reader_source_sites_share_packet_and_register_guards() {
+        for (size, fits) in [(1, false), (2, false), (3, true), (4, true)] {
+            let mut words = vec![packet(op::SET_BASE, size), 5, 0, 0, 0];
+            words.truncate(size as usize + 1);
+            check(&whole(&words), sites::PACKET_SIZE, fits);
+        }
+        for (op, site, high) in [
+            (op::SET_CONTEXT_REG, sites::CONTEXT_RESERVED, 16),
+            (op::SET_SH_REG, sites::SH_RESERVED, 23),
+            (op::SET_SH_REG_INDEX, sites::SH_RESERVED, 23),
+            (op::SET_UCONFIG_REG, sites::UCONFIG_RESERVED, 16),
+            (op::SET_UCONFIG_REG_INDEX, sites::UCONFIG_INDEX_RESERVED, 16),
+        ] {
+            check(&whole(&[packet(op, 2), 1, 777]), site, true);
+            let high_bits = if op == op::SET_UCONFIG_REG_INDEX {
+                12
+            } else {
+                32 - high
+            };
+            for bit in high..high + high_bits {
+                check(&whole(&[packet(op, 2), 1 << bit | 1, 777]), site, false);
+            }
+        }
+        let short = whole(&[packet(op::NOP, 2), DS_MAGIC, pop::BRANCH]);
+        check(&short, sites::PRIVATE_SIZE, false);
+        for size in [1, 2, 4] {
+            let mut words = vec![packet(op::LOAD_SH_REG_INDEX, size)];
+            words.resize(size as usize + 1, 0);
+            check(&whole(&words), sites::LOAD_SIZE, false);
+        }
+        for index in 0..4 {
+            let out = whole(&[packet(op::LOAD_SH_REG_INDEX, 3), index, 0, 0]);
+            check(&out, sites::LOAD_SIZE, true);
+            check(&out, sites::LOAD_FLAGS, index == 0);
+            if index == 0 {
+                assert!(outcome(&out, sites::LOAD_PAIRS).contains("taken=true"));
+            }
+        }
+        let cmd = [packet(op::LOAD_SH_REG_INDEX, 3), 0x1800, 0, 1];
+        for (offset, pass) in [(0x3ff, true), (0x400, false)] {
+            let out = read_fixture(&cmd, 4, 0x2000, &[(0x1800, &[offset, 123])]);
+            assert!(outcome(&out, sites::LOAD_PAIRS).contains("taken=false"));
+            check(&out, sites::LOAD_MAPPED, true);
+            check(&out, sites::LOAD_VISIBLE, true);
+            check(&out, sites::LOAD_REG_RANGE, pass);
+        }
+        let missing = read(&cmd, 4, 0x1804);
+        check(&missing, sites::LOAD_MAPPED, false);
+        assert!(
+            outcome(&missing, sites::LOAD_REG_RANGE)
+                .contains("domain=1xu16 pass=all_offsets<=1023")
+        );
+        let mut pairs = [0, 123].repeat(64);
+        let large = [packet(op::LOAD_SH_REG_INDEX, 3), 0x1800, 0, 64];
+        let check_table = |pairs: &[u32]| read_fixture(&large, 4, 0x2000, &[(0x1800, pairs)]);
+        check(&check_table(&pairs), sites::LOAD_REG_RANGE, true);
+        pairs[2 * 47] = 0x400;
+        check(&check_table(&pairs), sites::LOAD_REG_RANGE, false);
+    }
+
+    #[test]
+    fn reader_source_sites_preserve_event_forms_and_indirect_buffer_routes() {
+        // PAL EVENT_WRITE: index 1 and ZPASS_DONE (0x15).
+        let event = 1 << 8 | 0x15;
+        check(
+            &whole(&[packet(op::EVENT_WRITE, 1), event]),
+            sites::EVENT_ADDRESS_SIZE,
+            false,
+        );
+        for low in 0..8 {
+            let out = whole(&[packet(op::EVENT_WRITE, 3), event, low, 1 << 16]);
+            check(&out, sites::EVENT_ADDRESS_SIZE, true);
+            check(&out, sites::EVENT_ADDRESS_HIGH, false);
+            check(&out, sites::EVENT_ADDRESS_LOW, low == 0);
+        }
+        check(
+            &whole(&[packet(op::EVENT_WRITE, 3), event, 0, 0xffff]),
+            sites::EVENT_ADDRESS_HIGH,
+            true,
+        );
+
+        let ib = |control| [packet(op::INDIRECT_BUFFER, 3), 0x1800, 0, control];
+        for vmid in 0..16 {
+            check(&whole(&ib(vmid << 24)), sites::IB_VMID, vmid == 0);
+        }
+        check(&whole(&ib(1 << 30)), sites::IB_RESUME, false);
+        let empty = whole(&ib(0));
+        check(&empty, sites::IB_RESUME, true);
+        assert!(outcome(&empty, sites::IB_CHAIN).contains("taken=false"));
+        assert!(outcome(&empty, sites::NESTED_SIZE).contains("taken=true"));
+
+        let filler = [2 << 30];
+        let chained = read_fixture(&ib(1 << 20 | 1), 4, 0x2000, &[(0x1800, &filler)]);
+        assert!(outcome(&chained, sites::IB_CHAIN).contains("taken=true"));
+        check(&chained, sites::WALK_CHAIN_MAPPED, true);
+        check(
+            &read(&ib(1 << 20 | 1), 4, 0x1800),
+            sites::WALK_CHAIN_MAPPED,
+            false,
+        );
+        let called = read_fixture(&ib(1), 4, 0x2000, &[(0x1800, &filler)]);
+        assert!(outcome(&called, sites::NESTED_SIZE).contains("taken=false"));
+        check(&called, sites::NESTED_DEPTH, true);
+        let recursive = read_fixture(&ib(4), 4, 0x2000, &[(0x1800, &ib(4))]);
+        assert!(
+            recursive.contains("outcome=FAIL reason=indirect_buffer_nesting_too_deep"),
+            "{recursive}"
+        );
+    }
+
+    #[test]
+    fn reader_source_sites_bound_address_and_length_without_inventing_commands() {
+        assert!(outcome(&read(&[], 0, 0x2000), sites::WALK_SIZE).contains("taken=true"));
+        let unmapped = read(&[0, 0, 0], 3, 0x1008);
+        check(&unmapped, sites::WALK_MAPPED, false);
+        assert!(unmapped.contains("bytes=[0x1000,0x100c)"));
+
+        for kind in 0..4 {
+            let header = kind << 30;
+            let out = whole(&[header, 0]);
+            check(&out, sites::WALK_MAPPED, true);
+            check(&out, sites::WALK_HEADER_VALID, true);
+            check(&out, sites::WALK_HEADER_TYPE, kind != 1);
+        }
+        let normal = whole(&[packet(op::NOP, 1), 0]);
+        assert!(outcome(&normal, sites::WALK_NOP).contains("taken=false"));
+        check(&normal, sites::WALK_IN_RANGE, true);
+        check(&normal, sites::WALK_PACKET_VALID, true);
+        assert!(!normal.contains("stream_tail="));
+        assert!(outcome(&whole(&[0xffff_1000]), sites::WALK_NOP).contains("taken=true"));
+        let truncated = [packet(op::NOP, 4), 0];
+        for (limit, valid) in [(0x1008, false), (0x2000, true)] {
+            let out = read(&truncated, 2, limit);
+            check(&out, sites::WALK_IN_RANGE, false);
+            check(&out, sites::WALK_OVERRUN_VALID, valid);
+            assert!(out.contains("bytes=[0x1000,0x1008)"));
+            assert!(!out.contains("reader_flow="));
+        }
+    }
+
+    #[test]
+    fn reader_payload_route_and_structural_exits_link_to_the_canonical_packet() {
+        let filler = 2 << 30;
+        let mut words = vec![filler; 513];
+        words[0..3].copy_from_slice(&[packet(op::SET_SH_REG, 2), 1, 777]);
+        let report = whole(&words);
+        assert!(outcome(&report, sites::WALK_VIEW_ROUTE).contains("taken=true"));
+        assert!(outcome(&report, sites::WALK_VIEW_INDEX).contains("taken=true"));
+        assert!(outcome(&report, sites::WALK_FETCH_ROUTE).contains("taken=false"));
+        assert!(outcome(&report, sites::WALK_FLOW).contains("selector=next_packet"));
+        assert!(report.contains("packet=0x1000 opcode="));
+
+        // A copied buffer reads the same packet arguments from its saved prefix.
+        let report = whole(&words[..3]);
+        assert!(outcome(&report, sites::WALK_VIEW_ROUTE).contains("taken=false"));
+        assert!(outcome(&report, sites::WALK_FETCH_INDEX).contains("taken=false"));
+        assert!(outcome(&report, sites::WALK_FETCH_ROUTE).contains("taken=true"));
+        assert!(outcome(&report, sites::PACKET_SH_WRITE).contains("taken=true"));
+        assert!(outcome(&report, sites::PACKET_RESTORE_CONTEXT).contains("taken=true"));
+        let short = whole(&[packet(op::SET_BASE, 1), 0]);
+        assert!(outcome(&short, sites::PACKET_SHORT_RETURN).contains("taken=true"));
+        assert!(outcome(&short, sites::PACKET_SHORT_OTHER).contains("taken=true"));
+        let type1 = whole(&[1 << 30]);
+        assert!(outcome(&type1, sites::WALK_TYPE1_BREAK).contains("taken=true"));
+        assert!(type1.contains("bytes=[0x1000,0x1004)"));
+    }
+
+    #[test]
+    fn reader_proof_losses_keep_ranges_and_do_not_read_hidden_words() {
+        let load = [packet(op::LOAD_SH_REG_INDEX, 3), 0x1800, 0, 1];
+        let cond = [packet(op::COND_EXEC, 4), 0x1800, 0, 0, 0];
+        let branch = [
+            packet(op::NOP, 15),
+            DS_MAGIC,
+            pop::BRANCH,
+            3 << 8,
+            0x1800,
+            0,
+            u32::MAX,
+            u32::MAX,
+            3,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        for (words, site) in [
+            (&load[..], sites::LOAD_VISIBLE),
+            (&cond[..], sites::COND_VISIBLE),
+            (&branch[..], sites::BRANCH_VISIBLE),
+        ] {
+            let data: [(u64, &[u32]); 1] = [(0x1800, &[3, 0])];
+            for hidden in [None, Some(0x1800)] {
+                let out = read_with_proof(words, words.len() as u32, 0x2000, &data, hidden, None);
+                check(&out, site, hidden.is_none());
+            }
+        }
+        let cmd = [packet(op::NOP, 1), 0];
+        let missing_header = read_with_proof(&cmd, 2, 0x2000, &[], None, Some((0x1000, 4)));
+        check(&missing_header, sites::WALK_HEADER_VALID, false);
+        assert!(missing_header.contains("bytes=[0x1000,0x1008)"));
+        let missing_payload = read_with_proof(&cmd, 2, 0x2000, &[], None, Some((0x1000, 8)));
+        check(&missing_payload, sites::WALK_PACKET_VALID, false);
+        assert!(missing_payload.contains("bytes=[0x1000,0x1008)"));
+    }
+
+    #[test]
+    fn reader_routes_cover_register_control_context_shadow_and_packet_forms() {
+        let cmd = |op, data: &[u32]| {
+            let mut words = vec![packet(op, data.len() as u32)];
+            words.extend_from_slice(data);
+            whole(&words)
+        };
+        let agc = |op, data: &[u32]| {
+            let mut words = vec![DS_MAGIC, op];
+            words.extend_from_slice(data);
+            cmd(crate::hle::libs::agc_cmd::op::NOP, &words)
+        };
+        let taken = |out: &str, site, expect| {
+            assert_eq!(
+                outcome(out, site).contains("taken=true"),
+                expect,
+                "{}",
+                outcome(out, site)
+            );
+        };
+        taken(&cmd(op::NOP, &[0]), sites::PRIVATE_MARKER, false);
+        taken(&agc(pop::ACB_RESET, &[0]), sites::PRIVATE_MARKER, true);
+        for index in 0..16 {
+            let out = cmd(op::SET_UCONFIG_REG_INDEX, &[index << 28, 1]);
+            check(&out, sites::UCONFIG_INDEX, matches!(index, 0 | 2 | 3));
+        }
+        for (offset, valid) in [(0x03ff, true), (0x0400, false)] {
+            check(
+                &cmd(op::SET_SH_REG_INDEX, &[1 << 28 | offset, 1]),
+                sites::SH_RUN,
+                valid,
+            );
+        }
+        for (offset, valid) in [(0x3fff, true), (0x4000, false)] {
+            check(
+                &cmd(op::SET_UCONFIG_REG_INDEX, &[1 << 28 | offset, 1]),
+                sites::UCONFIG_INDEX_RUN,
+                valid,
+            );
+        }
+        for load in [0, 1 << 1, 1 << 15, 1 << 16, 1 << 24, 0x101_8002] {
+            let out = cmd(op::CONTEXT_CONTROL, &[load, 0]);
+            check(&out, sites::CONTEXT_SHADOW, load == 0);
+            taken(&out, sites::CONTEXT_LOAD_CTX, load & (1 << 1) != 0);
+            taken(
+                &out,
+                sites::CONTEXT_LOAD_SH,
+                load & (1 << 16 | 1 << 24) != 0,
+            );
+            taken(&out, sites::CONTEXT_LOAD_UC, load & (1 << 15) != 0);
+        }
+
+        for event in 0..64 {
+            let out = cmd(op::EVENT_WRITE, &[event]);
+            let occlusion = matches!(event, 0x15 | 0x38..=0x3a);
+            taken(&out, sites::EVENT_OCCLUSION, occlusion);
+            if !occlusion {
+                taken(&out, sites::EVENT_PIPELINE, event == 0x1e);
+                if event != 0x1e {
+                    taken(&out, sites::EVENT_STREAMOUT, matches!(event, 1..=3 | 0x20));
+                }
+            }
+        }
+        for index in 0..16 {
+            check(
+                &cmd(op::EVENT_WRITE, &[index << 8]),
+                sites::EVENT_INDEX,
+                matches!(index, 0 | 4),
+            );
+        }
+        taken(
+            &cmd(op::EVENT_WRITE, &[0x15]),
+            sites::EVENT_ADDRESS_FORM,
+            false,
+        );
+        taken(
+            &cmd(op::EVENT_WRITE, &[1 << 8 | 0x15, 0, 0]),
+            sites::EVENT_ADDRESS_FORM,
+            true,
+        );
+
+        for shader_type in 0..2 {
+            for index in 0..16 {
+                for low in 0..8 {
+                    let out = whole(&[packet(op::SET_BASE, 3) | shader_type << 1, index, low, 0]);
+                    let data = index == 5 && low == 0;
+                    let args = low == 0 && (index == 1 || index == 2 && shader_type == 1);
+                    taken(&out, sites::BASE_DATA, data);
+                    if !data {
+                        check(&out, sites::BASE_ARGS, args);
+                    }
+                    if args {
+                        taken(&out, sites::BASE_COMPUTE, shader_type == 1);
+                    }
+                }
+            }
+        }
+        for source in 0..4 {
+            for sas in 0..2 {
+                let control = source << 29;
+                let out = cmd(op::DMA_DATA, &[control, 0, 0, 0, 0, sas << 26]);
+                check(&out, sites::DMA_SOURCE, !(source == 1 && sas == 1));
+            }
+        }
+        taken(&cmd(op::REWIND, &[1 << 31]), sites::REWIND_VALID, true);
+        taken(&cmd(op::REWIND, &[0]), sites::REWIND_VALID, false);
+        check(&agc(pop::LOD_STATS, &[0; 3]), sites::LOD_SIZE, false);
+        check(&agc(pop::LOD_STATS, &[0; 5]), sites::LOD_SIZE, false);
+        let nil = agc(pop::LOD_STATS, &[0; 4]);
+        check(&nil, sites::LOD_SIZE, true);
+        taken(&nil, sites::LOD_BUFFER, false);
+        let active = agc(pop::LOD_STATS, &[0x1800, 0, 1, 0]);
+        taken(&active, sites::LOD_BUFFER, true);
+        check(&active, sites::LOD_ROUTE, false);
+        taken(&agc(pop::PUSH_MARKER, &[1, 0]), sites::PUSH_MARKER, true);
+        taken(&agc(pop::SET_MARKER, &[1, 0]), sites::PUSH_MARKER, false);
+    }
+
+    #[test]
+    fn reader_branches_keep_the_exact_masked_domain_and_rare_interior_witness() {
+        let rare = 0xa123_4567_89ab_cdefu64;
+        let branch = |func: u32, mode: u32, reserved: u32, pass_size: u32| {
+            [
+                packet(op::NOP, 15),
+                DS_MAGIC,
+                pop::BRANCH,
+                func << 8 | mode | reserved,
+                0x1800,
+                0,
+                u32::MAX,
+                u32::MAX,
+                rare as u32,
+                (rare >> 32) as u32,
+                0x1900,
+                0,
+                pass_size,
+                0,
+                0,
+                0,
+            ]
+        };
+        for func in 0..8 {
+            for mode in 0..4 {
+                let out = whole(&branch(func, mode, 0, 0));
+                check(&out, sites::PRIVATE_SIZE, true);
+                check(&out, sites::BRANCH_FIELDS, func < 7 && mode < 2);
+            }
+        }
+        check(
+            &whole(&branch(4, 0, 1 << 11, 0)),
+            sites::BRANCH_RESERVED,
+            false,
+        );
+        for actual in [0, rare, u64::MAX] {
+            let word = [actual as u32, (actual >> 32) as u32];
+            let filler = [2 << 30];
+            for mode in 0..2 {
+                let out = read_fixture(
+                    &branch(4, mode, 0, 1),
+                    16,
+                    0x2000,
+                    &[(0x1800, &word), (0x1900, &filler)],
+                );
+                check(&out, sites::BRANCH_RESERVED, true);
+                check(&out, sites::BRANCH_MAPPED, true);
+                check(&out, sites::BRANCH_VISIBLE, true);
+                assert_eq!(
+                    outcome(&out, sites::BRANCH_COMPARE).contains("taken=false"),
+                    actual == rare
+                );
+                assert_eq!(
+                    outcome(&out, sites::BRANCH_CHAIN).contains("taken=true"),
+                    mode == 1
+                );
+                if mode == 1 {
+                    check(&out, sites::BRANCH_CHAIN_TARGET, actual != rare);
+                } else {
+                    assert_eq!(
+                        outcome(&out, sites::BRANCH_CALL_TARGET).contains("taken=false"),
+                        actual == rare
+                    );
+                }
+            }
+        }
+        let missing = read(&branch(4, 1, 0, 1), 16, 0x1800);
+        check(&missing, sites::BRANCH_MAPPED, false);
+        assert!(outcome(&missing, sites::BRANCH_COMPARE).contains("outcome=DEPENDS"));
+        assert!(
+            outcome(&missing, sites::BRANCH_CHAIN_TARGET)
+                .contains("branch_selected_target_unproved")
+        );
+
+        let cond = [packet(op::COND_EXEC, 4), 0x1800, 0, 0, 0];
+        for word in [0, 1, 0x8000_0000] {
+            let out = read_fixture(&cond, 5, 0x2000, &[(0x1800, &[word])]);
+            check(&out, sites::COND_MAPPED, true);
+            check(&out, sites::COND_VISIBLE, true);
+            assert_eq!(
+                outcome(&out, sites::COND_WORD).contains("taken=true"),
+                word == 0
+            );
+        }
+        let missing = read(&cond, 5, 0x1800);
+        check(&missing, sites::COND_MAPPED, false);
+        assert!(outcome(&missing, sites::COND_WORD).contains("coverage=exact_partition"));
     }
 
     #[test]

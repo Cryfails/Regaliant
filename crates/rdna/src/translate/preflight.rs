@@ -29,7 +29,7 @@ pub(super) fn global_lds(inst: &Inst) -> bool {
 
 // AMD RDNA2 ISA, MUBUF/MTBUF instruction encodings. Check the same fields
 // read by the translator, including encodings for which it issues a warning.
-pub(super) fn buffer_lds_tfe(inst: &Inst) -> bool {
+pub fn buffer_lds_tfe(inst: &Inst) -> bool {
     bits(inst.w0, 16, 1) != 0 || bits(inst.w1, 23, 1) != 0
 }
 
@@ -80,8 +80,9 @@ pub(super) fn write_marks(spec: &Spec, plan: &Plan) -> bool {
 }
 
 pub(super) fn debug_binding(spec: &Spec) -> bool {
-    spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex)
-        || spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex)
+    spec.dump.is_some_and(|(_, selection)| {
+        spec.stage != Stage::Fragment || selection == super::DUMP_FRAGMENT_PIXEL
+    }) || spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex)
 }
 
 pub(super) fn requires_buffer_descriptor(spec: &Spec, plan: &Plan) -> bool {

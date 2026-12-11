@@ -142,6 +142,14 @@ pub(in crate::gpu) unsafe fn create_compute(
     unsafe { device.create_compute_pipelines(cache, infos, alloc).map_err(vk_lost_pair("vkCreateComputePipelines")) }
 }
 
+/// Private replay probes own their pipeline and accounting.
+pub(in crate::gpu) unsafe fn create_graphics(
+    device: &ash::Device, cache: vk::PipelineCache, infos: &[vk::GraphicsPipelineCreateInfo<'_>],
+    alloc: Option<&vk::AllocationCallbacks<'_>>,
+) -> Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)> {
+    unsafe { device.create_graphics_pipelines(cache, infos, alloc).map_err(vk_lost_pair("vkCreateGraphicsPipelines")) }
+}
+
 pub(in crate::gpu) unsafe fn shader_objects(
     loader: &shader_object::Device,
     infos: &[vk::ShaderCreateInfoEXT<'_>],

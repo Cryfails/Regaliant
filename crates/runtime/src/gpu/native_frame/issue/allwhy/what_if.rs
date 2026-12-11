@@ -10,6 +10,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 mod tests;
 mod transfer;
 pub(crate) mod wiftrans;
+pub(crate) mod wiftrans_stage;
 pub(crate) mod shader_probe;
 
 pub(crate) struct Off;
@@ -151,7 +152,11 @@ pub(crate) enum Outcome {
     MaskEqual { mask: u32, expected: u32 },
     /// Two independently missing dwords compared by the real predicate.
     WordEquality,
-    ProbeObserved,
+    /// Each missing AGC register pair independently carries a 16-bit offset.
+    PairOffsets { pairs: u32, last_register: u32 },
+    /// Exact partition of a missing AGC BRANCH operand after masking.
+    MaskedBranch { func: u32, mask: u64, reference: u64, can_take: bool, can_skip: bool },
+    ProbeObserved { groups: [u32; 3], pc: u32, register: u32, missing_users: u32 },
     /// A boolean guard on independently missing u32 counts. Both outcomes are possible.
     ZeroDepends,
     NotApplicable(&'static str),
@@ -564,8 +569,8 @@ impl Scope {
         let _ = writeln!(text, "snapshot_cost copies={} payload_bytes={transfer_bytes} recordings={transfer_batches} allocation_bytes={allocation} additional_submits=0",
             self.transfer_budget.recorded_count());
         let cost = self.private_shader_cost;
-        let _ = writeln!(text, "shader_probe_cost jobs={} submits={} invocations={} bytes={} elapsed_us={}",
-            cost.jobs, cost.submits, cost.jobs, cost.bytes, cost.elapsed_us);
+        let _ = writeln!(text, "shader_probe_cost jobs={} submits={} invocations={} vertex_requests={} pixel_requests={} bytes={} elapsed_us={}",
+            cost.jobs, cost.submits, cost.compute_invocations, cost.vertices, cost.covered_pixels, cost.bytes, cost.elapsed_us);
         totals.frames += 1;
         totals.classified += classified;
         totals.unresolved += unresolved;
@@ -639,8 +644,18 @@ fn template_for(result: Outcome, reason: &str) -> String {
             format!("mode=OVER-VALUES outcome=DEPENDS domain=u32 pass=(word&{mask:#x})=={expected:#x} fail=(word&{mask:#x})!={expected:#x} coverage=exact_partition reason={reason}"),
         Outcome::WordEquality =>
             format!("mode=OVER-VALUES outcome=DEPENDS domain=u32xu32 pass=left==right fail=left!=right coverage=exact_partition reason={reason}"),
-        Outcome::ProbeObserved =>
-            "mode=OVER-VALUES outcome=PASSES-FOR-ALL domain=groups:{(1,1,1)} coverage=sampled residual=other_feasible_groups".to_owned(),
+        Outcome::PairOffsets { pairs, last_register } =>
+            format!("mode=OVER-VALUES outcome=DEPENDS domain={pairs}xu16 pass=all_offsets<={last_register} fail=any_offset>{last_register} coverage=exact_partition reason={reason}"),
+        Outcome::MaskedBranch { func, mask, reference, can_take, can_skip } => {
+            let result = match (can_take, can_skip) {
+                (true, true) => "DEPENDS",
+                (true, false) => "PASSES-FOR-ALL",
+                _ => "FAILS-FOR-ALL",
+            };
+            format!("mode=OVER-VALUES outcome={result} domain=u64 guard=agc_compare_{func}(word&{mask:#x},{reference:#x}) coverage=exact_partition reason={reason}")
+        }
+        Outcome::ProbeObserved { groups, pc, register, missing_users } =>
+            format!("mode=OVER-VALUES outcome=OBSERVED groups={groups:?} pc={pc:#x} register_word={register} zero_filled_user_mask={missing_users:#x} coverage=sampled"),
         Outcome::ZeroDepends =>
             "mode=OVER-VALUES outcome=DEPENDS guard=any_count_zero pass=any_missing_word_zero fail=all_missing_words_nonzero coverage=encoded_domain".to_owned(),
         Outcome::NotApplicable(selector) => format!("mode=EXACT outcome=N/A selector={selector}"),
@@ -662,9 +677,10 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
             Some(if known_value > pass_through && conditional { 2 } else if known_value > pass_through { 1 } else { 4 }),
         Outcome::Finite { encodings, pass_bits } if pass_bits == 0 || pass_bits != bit_set(encodings) =>
             Some(if pass_bits == 0 { if conditional { 2 } else { 1 } } else { 4 }),
-        Outcome::MaskEqual { .. } | Outcome::WordEquality => Some(4),
+        Outcome::MaskEqual { .. } | Outcome::WordEquality | Outcome::PairOffsets { .. } => Some(4),
+        Outcome::MaskedBranch { can_take: true, can_skip: true, .. } => Some(4),
         Outcome::Tainted { pass: false } => Some(8),
-        Outcome::ProbeObserved => Some(8),
+        Outcome::ProbeObserved { .. } => Some(8),
         Outcome::Unresolved(_) => Some(8),
         _ => None,
     }

@@ -1,6 +1,5 @@
-//! A small executable subset for a missing compute dispatch count. Jobs use
-//! the saved program and exact user SGPRs. The only writable binding is the
-//! translator's existing register dump, redirected to a private allocation.
+//! Bounded execution witnesses for replay WhatIf. Only the original decoded
+//! program goes to the translator. All bindings and submissions are private.
 
 use super::{
     Indirect, Outcome, Scope,
@@ -23,8 +22,8 @@ use crate::gpu::{
 use ash::vk;
 use rdna::{
     Enc, Inst,
-    analysis::{self, Plan},
-    translate::{self, BindingKind, Spec},
+    analysis::{self, Plan, ResKind},
+    translate::{self, BindingKind, ResSpec, Spec, Stage},
 };
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -33,6 +32,10 @@ use std::{
 
 const COMPUTE: u8 = 2;
 const MAX_JOBS: usize = 8;
+const MAX_GROUP_INVOCATIONS: u32 = 64;
+const MAX_LOOP_TRIPS: u32 = 32;
+const INPUT_WORDS: usize = 16;
+const INPUT_BYTES: u64 = (INPUT_WORDS * 4) as u64;
 const MAX_WORDS: usize = 64;
 const MAX_PROGRAM_BYTES: usize = compute::CODE_READS[compute::CODE_READS.len() - 1] as usize;
 const MAX_ALLOCATION: u64 = 64 << 10;
@@ -48,6 +51,9 @@ pub(crate) struct Queue(Vec<(Job, Vec<At>)>);
 pub(super) struct Cost {
     pub jobs: usize,
     pub submits: usize,
+    pub compute_invocations: u32,
+    pub vertices: u32,
+    pub covered_pixels: u32,
     pub bytes: u64,
     pub elapsed_us: u128,
 }
@@ -59,59 +65,162 @@ struct Job {
     spec: Spec,
     user: [u32; translate::SGPR_DATA_USER as usize],
     result_word: usize,
+    groups: [u32; 3],
+    missing_users: u32,
 }
 
-fn scenario(args: &Indirect) -> Result<(), &'static str> {
+fn scenarios(args: &Indirect) -> Result<Vec<[u32; 3]>, &'static str> {
     if args.values.into_iter().all(|value| value.is_some()) {
         return Err("probe_no_missing_group_count");
     }
     if args.threads || args.start != [Some(0); 3] || args.local != [Some(1); 3] {
         return Err("probe_launch_not_proved_one_invocation");
     }
-    // A candidate must satisfy all known bits, including partially observed
-    // dwords, and the actual Vulkan maxComputeWorkGroupCount for each axis.
-    if args.max_groups.contains(&0)
-        || args
-            .partial
-            .into_iter()
-            .any(|(mask, value)| 1 & mask != value)
-    {
-        return Err("probe_singleton_groups_not_feasible");
+    // VkCmdDispatch limits each axis to the device's maxComputeWorkGroupCount.
+    // The private batch also caps the product. No known axis is ever clamped.
+    let fits = |axis: usize, n| {
+        let (mask, value) = args.partial[axis];
+        args.values[axis].is_none_or(|known| n == known) && n & mask == value
+    };
+    let mut minimum = [1; 3];
+    for axis in 0..3 {
+        minimum[axis] = (1..=args.max_groups[axis].min(MAX_GROUP_INVOCATIONS))
+            .find(|&n| fits(axis, n))
+            .ok_or("probe_nonzero_groups_outside_envelope")?;
     }
-    Ok(())
+    let product = minimum.iter().product::<u32>();
+    if product > MAX_GROUP_INVOCATIONS {
+        return Err("probe_invocation_budget");
+    }
+    let mut cases = vec![minimum];
+    for axis in 0..3 {
+        let cap = args.max_groups[axis].min(MAX_GROUP_INVOCATIONS / (product / minimum[axis]));
+        if let Some(n) = (minimum[axis] + 1..=cap).rev().find(|&n| fits(axis, n)) {
+            let mut groups = minimum;
+            groups[axis] = n;
+            cases.push(groups);
+        }
+    }
+    Ok(cases)
 }
 
-fn envelope(code: &[Inst], users: u32) -> Option<(u32, usize)> {
+fn uint_constant(ins: &Inst, operand: u16) -> Option<u32> {
+    match operand {
+        128..=192 => Some(u32::from(operand - 128)),
+        rdna::OP_LITERAL => ins.lit,
+        _ => None,
+    }
+}
+
+fn bounded_loop(code: &[Inst], branch: usize, header: usize) -> bool {
+    // RDNA2 ISA SOP2/SOPC/SOPP: reset to 0 once, increment by 1, compare
+    // unsigned against a literal, and branch on SCC=1. The loop body cannot
+    // assign the counter or alter the induction control flow.
+    let Some(init) = header.checked_sub(1).and_then(|i| code.get(i)) else {
+        return false;
+    };
+    if branch < header + 2 || code[branch].name() != Some("s_cbranch_scc1") {
+        return false;
+    }
+    let (step, cmp) = (&code[branch - 2], &code[branch - 1]);
+    let reg = u16::from(init.sdst());
+    if init.name() != Some("s_mov_b32")
+        || uint_constant(init, init.ssrc0()) != Some(0)
+        || step.name() != Some("s_add_u32")
+        || u16::from(step.sdst()) != reg
+        || step.ssrc0() != reg
+        || uint_constant(step, step.ssrc1()) != Some(1)
+        || cmp.name() != Some("s_cmp_lt_u32")
+        || cmp.ssrc0() != reg
+        || uint_constant(cmp, cmp.ssrc1()).is_none_or(|n| !(1..=MAX_LOOP_TRIPS).contains(&n))
+    {
+        return false;
+    }
+    let region = code[header].pc..=code[branch].pc;
+    !code[header..branch - 2].iter().any(|ins| {
+        ins.branch_target().is_some()
+            || matches!(ins.enc, Enc::Sop1 | Enc::Sop2) && u16::from(ins.sdst()) == reg
+    }) && !code
+        .iter()
+        .enumerate()
+        .any(|(i, ins)| i != branch && ins.branch_target().is_some_and(|pc| region.contains(&pc)))
+}
+
+fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Option<(u32, usize)> {
     let (last, body) = code.split_last()?;
-    if last.name() != Some("s_endpgm") || body.is_empty() {
+    if last.name() != Some("s_endpgm")
+        || body.is_empty()
+        || !plan.loads.is_empty()
+        || !plan.errors.is_empty()
+        || plan.resources.len() > 1
+        || plan
+            .resources
+            .iter()
+            .any(|r| r.kind != ResKind::Buffer || r.written || r.formatted || r.atomic)
+    {
         return None;
     }
-    // AMD RDNA2 ISA §§3.6 and 3.12.2. Only straight-line moves from
-    // initialized user SGPRs, inline integer constants or decoded literals
-    // can enter this probe. No guest instruction can address any memory,
-    // write an execution mask, change control flow or use a subgroup.
-    let mut result_word = 0;
-    for ins in body {
-        let src = match (ins.enc, ins.name()) {
-            (Enc::Sop1, Some("s_mov_b32")) if u32::from(ins.sdst()) < users => {
-                result_word = 256 + usize::from(ins.sdst());
-                ins.ssrc0()
+    let users = spec.user_base..spec.user_base.checked_add(spec.user_sgprs)?;
+    let read = |ins: &Inst, src: u16| {
+        users.contains(&src)
+            || (128..=208).contains(&src)
+            || src == rdna::OP_LITERAL && ins.lit.is_some()
+    };
+    let mut back_edge = false;
+    let mut result = None;
+    for (i, ins) in body.iter().enumerate() {
+        let dest = match (ins.enc, ins.name()) {
+            (Enc::Sop1, Some("s_mov_b32"))
+                if users.contains(&u16::from(ins.sdst())) && read(ins, ins.ssrc0()) =>
+            {
+                Some(256 + usize::from(ins.sdst()))
             }
-            // The single work-item always has VGPR0 allocated and initialized.
-            (Enc::Vop1, Some("v_mov_b32")) if ins.vdst() == 0 => {
-                result_word = 0;
-                ins.src(0)
+            (Enc::Vop1, Some("v_mov_b32")) if ins.vdst() == 0 && read(ins, ins.src(0)) => Some(0),
+            (Enc::Sop2, Some("s_add_u32"))
+                if users.contains(&u16::from(ins.sdst()))
+                    && read(ins, ins.ssrc0())
+                    && read(ins, ins.ssrc1()) =>
+            {
+                Some(256 + usize::from(ins.sdst()))
+            }
+            (Enc::Sopc, Some("s_cmp_lt_u32" | "s_cmp_eq_u32" | "s_cmp_lg_u32"))
+                if read(ins, ins.ssrc0()) && read(ins, ins.ssrc1()) =>
+            {
+                None
+            }
+            (Enc::Sopp, Some("s_branch" | "s_cbranch_scc0" | "s_cbranch_scc1")) => {
+                let pc = ins.branch_target()?;
+                let target = code.binary_search_by_key(&pc, |ins| ins.pc).ok()?;
+                if target <= i {
+                    if back_edge || !bounded_loop(code, i, target) {
+                        return None;
+                    }
+                    back_edge = true;
+                }
+                None
+            }
+            // RDNA2 ISA 8.1.5 and MUBUF opcode 12. In the plain native
+            // translation, a descriptor-backed read with no index, VGPR
+            // offset, or SOFFSET reads precisely this private byte offset.
+            (Enc::Mubuf, Some("buffer_load_dword"))
+                if !ins.buf_idxen()
+                    && !ins.buf_offen()
+                    && ins.buf_soffset() == 128
+                    && ins.buf_offset() & 3 == 0
+                    && u64::from(ins.buf_offset()) < INPUT_BYTES
+                    && ins.vdst() == 0
+                    && plan.inst_res.get(&ins.pc) == Some(&(0, None))
+                    && !translate::preflight::buffer_lds_tfe(ins) =>
+            {
+                Some(0)
             }
             _ => return None,
         };
-        if !(u32::from(src) < users
-            || (128..=208).contains(&src)
-            || src == rdna::OP_LITERAL && ins.lit.is_some())
-        {
-            return None;
-        }
+        result = dest;
     }
-    body.last().map(|ins| (ins.pc, result_word))
+    // The last ordinary instruction is outside any admitted back edge.
+    // A path that bypasses it leaves the result marker absent.
+    Some((body.last()?.pc, result?))
 }
 
 pub(in crate::gpu::native_frame) fn dispatch(
@@ -183,7 +292,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
                 "-",
             );
             if args.is_some_and(|args| args.values.contains(&None)) {
-                residual(scope, at, reason);
+                residual(scope, at, COMPUTE, reason);
             }
             return;
         }
@@ -243,12 +352,15 @@ pub(in crate::gpu::native_frame) fn dispatch(
         _ => Err("probe_compute_plan_unproved"),
     };
     match job {
-        Ok(job) => {
-            if !scope.shader_probes.enqueue(job, at) {
-                residual(scope, at, "probe_frame_budget");
+        Ok(jobs) => {
+            for job in jobs {
+                if !scope.shader_probes.enqueue(job, at) {
+                    residual(scope, at, COMPUTE, "probe_frame_budget");
+                    break;
+                }
             }
         }
-        Err(reason) => residual(scope, at, reason),
+        Err(reason) => residual(scope, at, COMPUTE, reason),
     }
 }
 
@@ -319,8 +431,8 @@ fn capture(
     words: Vec<u32>,
     code: Vec<Inst>,
     plan: Plan,
-) -> Result<Job, &'static str> {
-    scenario(args)?;
+) -> Result<Vec<Job>, &'static str> {
+    let candidates = scenarios(args)?;
     if packet.predicated
         || compute::initiator_refusal(packet.initiator).is_some()
         || compute::shader_en_clear_noop(packet.initiator)
@@ -349,40 +461,116 @@ fn capture(
     if words.len() > MAX_WORDS {
         return Err("probe_instruction_budget");
     }
-    let (pc, result_word) =
-        envelope(&code, users).ok_or("probe_shader_access_envelope_unproved")?;
-    if !plan.resources.is_empty() || !plan.loads.is_empty() || !plan.errors.is_empty() {
-        return Err("probe_shader_resource_envelope_unproved");
-    }
     let wave64 = packet.initiator & compute::INITIATOR_W32 == 0;
-    let mut spec = native_spec(&regs_of_code, wave64, Vec::new());
-    spec.dump = Some((pc, [0; 3]));
-    Ok(Job {
-        code,
-        words,
-        plan,
-        spec,
-        user,
-        result_word,
-    })
+    let resources = (0..plan.resources.len())
+        .map(|_| ResSpec::Buffer {
+            format: 0,
+            dst_sel: 0xfac,
+        })
+        .collect();
+    let spec = native_spec(&regs_of_code, wave64, resources);
+    let (pc, result_word) =
+        envelope(&code, &spec, &plan).ok_or("probe_shader_access_envelope_unproved")?;
+    Ok(candidates
+        .into_iter()
+        .map(|groups| {
+            let mut spec = spec.clone();
+            spec.dump = Some((pc, groups.map(|n| n - 1)));
+            Job {
+                code: code.clone(),
+                words: words.clone(),
+                plan: plan.clone(),
+                spec,
+                user,
+                result_word,
+                groups,
+                missing_users: 0,
+            }
+        })
+        .collect())
 }
 
-fn residual(scope: &mut Scope, at: At, reason: &'static str) {
+fn stage_part(stage: Stage) -> u8 {
+    match stage {
+        Stage::Vertex => 0,
+        Stage::Fragment => 1,
+        Stage::Compute => COMPUTE,
+    }
+}
+
+fn residual(scope: &mut Scope, at: At, part: u8, reason: &'static str) {
     record(
         scope,
         at,
         Check::Probe,
-        COMPUTE,
+        part,
         Outcome::Unresolved(reason),
         None,
-        "private_compute_execution",
+        "private_shader_execution",
     );
+}
+
+/// Use the exact stage spec and known user words. Only missing words are
+/// filled, independently of the canonical register book.
+pub(in crate::gpu::native_frame) fn graphics(
+    scope: &mut Scope,
+    at: At,
+    words: &[u32],
+    code: &[Inst],
+    plan: &Plan,
+    mut spec: Spec,
+    user: [u32; translate::SGPR_DATA_USER as usize],
+    missing_users: u32,
+) {
+    let part = stage_part(spec.stage);
+    if words.len() > MAX_WORDS
+        || !plan.resources.is_empty()
+        || spec.bindless
+        || spec.addresses
+        || spec.ps_input_addr != 0
+        || !spec.ps_inputs.is_empty()
+        || spec.pops_interlock
+        || spec.bary_gs
+        || spec.sample_mode != translate::SampleMode::Single
+    {
+        residual(scope, at, part, "probe_graphics_interface_unproved");
+        return;
+    }
+    let Some((pc, result_word)) = envelope(code, &spec, plan) else {
+        residual(scope, at, part, "probe_shader_access_envelope_unproved");
+        return;
+    };
+    let selection = if spec.stage == Stage::Fragment {
+        translate::DUMP_FRAGMENT_PIXEL
+    } else {
+        [0, 0, 1]
+    };
+    spec.dump = Some((pc, selection));
+    if !scope.shader_probes.enqueue(
+        Job {
+            code: code.to_vec(),
+            words: words.to_vec(),
+            plan: plan.clone(),
+            spec,
+            user,
+            result_word,
+            groups: [1; 3],
+            missing_users,
+        },
+        at,
+    ) {
+        residual(scope, at, part, "probe_frame_budget");
+    }
 }
 
 impl Queue {
     fn enqueue(&mut self, job: Job, at: At) -> bool {
         if let Some((_, entries)) = self.0.iter_mut().find(|(cached, _)| {
-            cached.words == job.words && cached.spec == job.spec && cached.user == job.user
+            cached.words == job.words
+                && cached.spec == job.spec
+                && cached.user == job.user
+                && cached.groups == job.groups
+                && cached.missing_users == job.missing_users
         }) {
             entries.push(at);
             return true;
@@ -402,6 +590,7 @@ impl Queue {
         let start = Instant::now();
         let mut jobs = Vec::new();
         for (job, waiters) in self.0 {
+            let part = stage_part(job.spec.stage);
             match if fenced {
                 prepare(job)
             } else {
@@ -410,7 +599,7 @@ impl Queue {
                 Ok(prepared) => jobs.push((prepared, waiters)),
                 Err(reason) => {
                     for at in waiters {
-                        residual(scope, at, reason);
+                        residual(scope, at, part, reason);
                     }
                 }
             }
@@ -427,14 +616,28 @@ impl Queue {
                                 scope,
                                 at,
                                 Check::Probe,
-                                COMPUTE,
-                                Outcome::ProbeObserved,
+                                stage_part(job.stage),
+                                Outcome::ProbeObserved {
+                                    groups: job.groups,
+                                    pc: job.pc,
+                                    register: job.result_word as u32,
+                                    missing_users: job.missing_users,
+                                },
                                 Some(u64::from(value)),
-                                "private_compute_execution",
+                                "private_shader_execution",
                             );
-                            residual(scope, at, "probe_other_feasible_group_values_untested");
+                            residual(
+                                scope,
+                                at,
+                                stage_part(job.stage),
+                                if job.stage == Stage::Compute {
+                                    "probe_other_feasible_group_values_untested"
+                                } else {
+                                    "probe_other_legal_draw_and_user_inputs_untested"
+                                },
+                            );
                         }
-                        Err(reason) => residual(scope, at, reason),
+                        Err(reason) => residual(scope, at, stage_part(job.stage), reason),
                     }
                 }
             }
@@ -449,34 +652,84 @@ impl Queue {
     }
 }
 
-fn offer_fits(limits: &vk::PhysicalDeviceLimits, sgpr_bytes: u64) -> bool {
-    // RuntimeSpirv-x-06432: the local-size product must be at most
-    // maxComputeWorkGroupInvocations. VkWriteDescriptorSet-00332/00333:
-    // the descriptor ranges obey maxUniformBufferRange and maxStorageBufferRange.
-    !limits.max_compute_work_group_size.contains(&0)
-        && !limits.max_compute_work_group_count.contains(&0)
-        && limits.max_compute_work_group_invocations >= 1
+fn offer_fits(
+    limits: &vk::PhysicalDeviceLimits,
+    stage: Stage,
+    groups: [u32; 3],
+    sgpr_bytes: u64,
+    storage: u32,
+    result_bytes: u64,
+) -> bool {
+    // RuntimeSpirv-x-06432: LocalSize product is limited by
+    // maxComputeWorkGroupInvocations. VkWriteDescriptorSet-00332/00333
+    // cap the uniform and storage descriptor ranges.
+    let launch = if stage == Stage::Compute {
+        !limits.max_compute_work_group_size.contains(&0)
+            && groups
+                .into_iter()
+                .zip(limits.max_compute_work_group_count)
+                .all(|(n, max)| n != 0 && n <= max)
+            && limits.max_compute_work_group_invocations >= 1
+    } else {
+        limits.max_framebuffer_width >= 1
+            && limits.max_framebuffer_height >= 1
+            && limits.max_framebuffer_layers >= 1
+            && limits.max_viewports >= 1
+            && !limits.max_viewport_dimensions.contains(&0)
+            && limits
+                .framebuffer_no_attachments_sample_counts
+                .contains(vk::SampleCountFlags::TYPE_1)
+    };
+    launch
         && limits.max_bound_descriptor_sets >= 1
-        && limits.max_per_stage_resources >= 2
+        && limits.max_per_stage_resources > storage
         && limits.max_per_stage_descriptor_uniform_buffers >= 1
-        && limits.max_per_stage_descriptor_storage_buffers >= 1
+        && limits.max_per_stage_descriptor_storage_buffers >= storage
         && limits.max_descriptor_set_uniform_buffers >= 1
-        && limits.max_descriptor_set_storage_buffers >= 1
+        && limits.max_descriptor_set_storage_buffers >= storage
         && u64::from(limits.max_uniform_buffer_range) >= sgpr_bytes
-        && u64::from(limits.max_storage_buffer_range) >= DUMP_BYTES
+        && u64::from(limits.max_storage_buffer_range) >= result_bytes
 }
 
 fn prepare(job: Job) -> Result<Prepared, &'static str> {
     let c = device::try_ctx().ok_or("probe_device_unavailable")?;
+    let stage = job.spec.stage;
+    let (queue, storage, result_bytes) = match stage {
+        Stage::Compute => (
+            vk::QueueFlags::COMPUTE,
+            1 + job.plan.resources.len() as u32,
+            DUMP_BYTES,
+        ),
+        Stage::Vertex => (vk::QueueFlags::GRAPHICS, 1, 3 * DUMP_BYTES),
+        Stage::Fragment => (vk::QueueFlags::GRAPHICS, 1, DUMP_BYTES),
+    };
     let sgpr_bytes = u64::from(translate::sgpr_data_dwords(&job.plan).next_multiple_of(4)) * 4;
     if hostlife::is_lost()
         || UNCONFIRMED_BATCH.load(Ordering::Acquire)
-        || !offer_fits(&c.limits, sgpr_bytes)
+        || !offer_fits(
+            &c.limits,
+            stage,
+            job.groups,
+            sgpr_bytes,
+            storage,
+            result_bytes,
+        )
         || !c.queue_family_properties[c.queue_family as usize]
             .queue_flags
-            .contains(vk::QueueFlags::COMPUTE)
+            .contains(queue)
     {
-        return Err("probe_compute_offer_unavailable");
+        return Err("probe_stage_offer_unavailable");
+    }
+    // Vulkan RuntimeSpirv: storage writes from vertex or fragment require
+    // vertexPipelineStoresAndAtomics or fragmentStoresAndAtomics respectively.
+    if stage != Stage::Compute
+        && crate::gpu::offer::current().is_none_or(|offer| {
+            offer
+                .stage_stores_refusal(stage == Stage::Vertex, stage == Stage::Fragment, true)
+                .is_some()
+        })
+    {
+        return Err("probe_stage_storage_unoffered");
     }
     let out = offer_modes::translate_stage(&job.code, &job.plan, &job.spec)
         .map_err(|_| "probe_translation_refused")?;
@@ -486,20 +739,31 @@ fn prepare(job: Job) -> Result<Prepared, &'static str> {
     {
         return Err("probe_translation_or_offer_refused");
     }
-    let [uniform, debug] = out.bindings.as_slice() else {
+    let mut bindings = [None; 3];
+    for binding in &out.bindings {
+        let index = match binding.kind {
+            BindingKind::SgprUniform => 0,
+            BindingKind::Debug => 1,
+            BindingKind::Buffer(0) if storage == 2 => 2,
+            _ => return Err("probe_private_bindings_unproved"),
+        };
+        if bindings[index].replace(binding.binding).is_some() {
+            return Err("probe_private_bindings_unproved");
+        }
+    }
+    let [Some(uniform), Some(debug), input] = bindings else {
         return Err("probe_private_bindings_unproved");
     };
-    if uniform.kind != BindingKind::SgprUniform || debug.kind != BindingKind::Debug {
+    if input.is_some() != (storage == 2) {
         return Err("probe_private_bindings_unproved");
     }
     Prepared::create(
         c,
         &out.spirv,
-        uniform.binding,
-        debug.binding,
-        &job.user,
+        [Some(uniform), Some(debug), input],
         sgpr_bytes,
-        job.result_word,
+        result_bytes,
+        job,
     )
 }
 
@@ -507,24 +771,29 @@ struct Prepared {
     device: &'static ash::Device,
     uniform: Buffer,
     debug: Buffer,
+    input: Option<Buffer>,
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     module: vk::ShaderModule,
+    vertex: vk::ShaderModule,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     result_word: usize,
+    stage: Stage,
+    groups: [u32; 3],
+    pc: u32,
+    missing_users: u32,
 }
 
 impl Prepared {
     fn create(
         c: &'static device::Ctx,
         spirv: &[u32],
-        sgpr_binding: u32,
-        debug_binding: u32,
-        user: &[u32],
+        slots: [Option<u32>; 3],
         sgpr_bytes: u64,
-        result_word: usize,
+        result_bytes: u64,
+        job: Job,
     ) -> Result<Self, &'static str> {
         let uniform = Buffer::private(
             sgpr_bytes,
@@ -533,43 +802,81 @@ impl Prepared {
         )
         .map_err(|_| "probe_uniform_allocation_unavailable")?;
         let debug = Buffer::private(
-            DUMP_BYTES,
+            result_bytes,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MAX_ALLOCATION,
         )
         .map_err(|_| "probe_result_allocation_unavailable")?;
+        let input = slots[2]
+            .map(|_| {
+                Buffer::private(
+                    INPUT_BYTES,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MAX_ALLOCATION,
+                )
+            })
+            .transpose()
+            .map_err(|_| "probe_input_allocation_unavailable")?;
         let mut made = Self {
             device: &c.device,
             uniform,
             debug,
+            input,
             layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
             module: vk::ShaderModule::null(),
+            vertex: vk::ShaderModule::null(),
             pool: vk::DescriptorPool::null(),
             set: vk::DescriptorSet::null(),
-            result_word,
+            result_word: job.result_word,
+            stage: job.spec.stage,
+            groups: job.groups,
+            pc: job.spec.dump.expect("probe dump").0,
+            missing_users: job.missing_users,
         };
-        let stage = vk::ShaderStageFlags::COMPUTE;
-        let bindings = [
-            (sgpr_binding, vk::DescriptorType::UNIFORM_BUFFER),
-            (debug_binding, vk::DescriptorType::STORAGE_BUFFER),
+        let flags = match made.stage {
+            Stage::Compute => vk::ShaderStageFlags::COMPUTE,
+            Stage::Vertex => vk::ShaderStageFlags::VERTEX,
+            Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
+        };
+        let types = [
+            vk::DescriptorType::UNIFORM_BUFFER,
+            vk::DescriptorType::STORAGE_BUFFER,
+            vk::DescriptorType::STORAGE_BUFFER,
         ];
-        let layouts = bindings.map(|(slot, ty)| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(slot)
-                .descriptor_type(ty)
-                .descriptor_count(1)
-                .stage_flags(stage)
-        });
-        let pools =
-            bindings.map(|(_, ty)| vk::DescriptorPoolSize::default().ty(ty).descriptor_count(1));
+        let layouts = slots
+            .iter()
+            .zip(types)
+            .filter_map(|(&slot, ty)| {
+                Some(
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(slot?)
+                        .descriptor_type(ty)
+                        .descriptor_count(1)
+                        .stage_flags(flags),
+                )
+            })
+            .collect::<Vec<_>>();
+        let pools = [
+            vk::DescriptorPoolSize::default()
+                .ty(types[0])
+                .descriptor_count(1),
+            vk::DescriptorPoolSize::default()
+                .ty(types[1])
+                .descriptor_count(if made.input.is_some() { 2 } else { 1 }),
+        ];
         let d = made.device;
         unsafe {
             made.uniform
                 .mapped()
                 .cast::<u32>()
-                .copy_from_nonoverlapping(user.as_ptr(), user.len());
+                .copy_from_nonoverlapping(job.user.as_ptr(), job.user.len());
+            if let Some(input) = &made.input {
+                for i in 0..INPUT_WORDS {
+                    input.mapped().cast::<u32>().add(i).write(input_word(i));
+                }
+            }
             made.layout = d
                 .create_descriptor_set_layout(
                     &vk::DescriptorSetLayoutCreateInfo::default().bindings(&layouts),
@@ -601,15 +908,28 @@ impl Prepared {
                     .range(sgpr_bytes)],
                 [vk::DescriptorBufferInfo::default()
                     .buffer(made.debug.handle())
-                    .range(DUMP_BYTES)],
+                    .range(result_bytes)],
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(
+                        made.input
+                            .as_ref()
+                            .map_or(vk::Buffer::null(), Buffer::handle),
+                    )
+                    .range(INPUT_BYTES)],
             ];
-            let writes = std::array::from_fn::<_, 2, _>(|i| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(made.set)
-                    .dst_binding(bindings[i].0)
-                    .descriptor_type(bindings[i].1)
-                    .buffer_info(&ranges[i])
-            });
+            let writes = slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &slot)| {
+                    Some(
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(made.set)
+                            .dst_binding(slot?)
+                            .descriptor_type(types[i])
+                            .buffer_info(&ranges[i]),
+                    )
+                })
+                .collect::<Vec<_>>();
             d.update_descriptor_sets(&writes, &[]);
             made.pipeline_layout = d
                 .create_pipeline_layout(
@@ -623,32 +943,89 @@ impl Prepared {
                     .map_err(|_| "probe_module_create_failed")?;
             let mut required = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
                 .required_subgroup_size(32);
-            let mut stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(stage)
+            let mut shader = vk::PipelineShaderStageCreateInfo::default()
+                .stage(flags)
                 .module(made.module)
                 .name(c"main");
-            if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) {
-                stage = stage.push_next(&mut required);
+            if c.wants_subgroup32(flags) {
+                shader = shader.push_next(&mut required);
             }
-            let ci = vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(made.pipeline_layout);
-            let pipelines = work::create_compute(d, vk::PipelineCache::null(), &[ci], None)
-                .map_err(|(pipelines, _)| {
-                    if hostlife::free_allowed() {
-                        for pipe in pipelines {
-                            d.destroy_pipeline(pipe, None);
-                        }
+            let pipelines = if made.stage == Stage::Compute {
+                let ci = vk::ComputePipelineCreateInfo::default()
+                    .stage(shader)
+                    .layout(made.pipeline_layout);
+                work::create_compute(d, vk::PipelineCache::null(), &[ci], None)
+            } else {
+                if made.stage == Stage::Fragment {
+                    let fullscreen = fullscreen_triangle();
+                    made.vertex = work::create_module(
+                        d,
+                        &vk::ShaderModuleCreateInfo::default().code(&fullscreen),
+                        None,
+                    )
+                    .map_err(|_| "probe_private_vertex_module_failed")?;
+                }
+                made.graphics_pipeline(shader)
+            }
+            .map_err(|(pipelines, _)| {
+                if hostlife::free_allowed() {
+                    for pipe in pipelines {
+                        d.destroy_pipeline(pipe, None);
                     }
-                    "probe_pipeline_create_failed"
-                })?;
+                }
+                "probe_pipeline_create_failed"
+            })?;
             made.pipeline = pipelines[0];
         }
         Ok(made)
     }
 
+    unsafe fn graphics_pipeline(
+        &self,
+        shader: vk::PipelineShaderStageCreateInfo<'_>,
+    ) -> Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)> {
+        let vertex = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(self.vertex)
+            .name(c"main");
+        let stages = [shader, vertex];
+        let stages = &stages[..if self.stage == Stage::Fragment { 2 } else { 1 }];
+        let vi = vk::PipelineVertexInputStateCreateInfo::default();
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let area = [probe_area()];
+        let view = [vk::Viewport::default()
+            .width(1.0)
+            .height(1.0)
+            .max_depth(1.0)];
+        let viewport = vk::PipelineViewportStateCreateInfo::default()
+            .viewports(&view)
+            .scissors(&area);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .rasterizer_discard_enable(self.stage == Stage::Vertex)
+            .line_width(1.0);
+        let samples = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend = vk::PipelineColorBlendStateCreateInfo::default();
+        // VkPipelineRenderingCreateInfo specifies "the view mask and
+        // format of attachments" for a pipeline without a VkRenderPass.
+        // Both the scope and the pipeline have no attachments.
+        let mut rendering = vk::PipelineRenderingCreateInfo::default();
+        let ci = vk::GraphicsPipelineCreateInfo::default()
+            .stages(stages)
+            .vertex_input_state(&vi)
+            .input_assembly_state(&ia)
+            .viewport_state(&viewport)
+            .rasterization_state(&raster)
+            .multisample_state(&samples)
+            .color_blend_state(&blend)
+            .layout(self.pipeline_layout)
+            .push_next(&mut rendering);
+        unsafe { work::create_graphics(self.device, vk::PipelineCache::null(), &[ci], None) }
+    }
+
     fn witness(&self) -> Result<u32, &'static str> {
-        // Called only after the private fence and the COMPUTE_SHADER-to-HOST
+        // Called only after the private fence and the shader-to-host
         // memory dependency over this coherent allocation.
         let ptr = self.debug.mapped().cast::<u32>();
         let count = unsafe { ptr.add(DUMP_HIT_COUNT).read() };
@@ -668,11 +1045,69 @@ impl Drop for Prepared {
         unsafe {
             d.destroy_pipeline(self.pipeline, None);
             d.destroy_shader_module(self.module, None);
+            d.destroy_shader_module(self.vertex, None);
             d.destroy_pipeline_layout(self.pipeline_layout, None);
             d.destroy_descriptor_pool(self.pool, None);
             d.destroy_descriptor_set_layout(self.layout, None);
         }
     }
+}
+
+fn fullscreen_triangle() -> Vec<u32> {
+    use rspirv::{binary::Assemble, dr::{Builder, Operand}, spirv};
+
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(spirv::Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let t_void = b.type_void();
+    let t_fn = b.type_function(t_void, []);
+    let t_u32 = b.type_int(32, 0);
+    let t_f32 = b.type_float(32, None);
+    let t_v4f = b.type_vector(t_f32, 4);
+    let t_p_in_u = b.type_pointer(None, spirv::StorageClass::Input, t_u32);
+    let t_p_out_v4 = b.type_pointer(None, spirv::StorageClass::Output, t_v4f);
+    let v_vi = b.variable(t_p_in_u, None, spirv::StorageClass::Input, None);
+    let v_pos = b.variable(t_p_out_v4, None, spirv::StorageClass::Output, None);
+    b.decorate(v_vi, spirv::Decoration::BuiltIn, [Operand::BuiltIn(spirv::BuiltIn::VertexIndex)]);
+    b.decorate(v_pos, spirv::Decoration::BuiltIn, [Operand::BuiltIn(spirv::BuiltIn::Position)]);
+    let c1 = b.constant_bit32(t_u32, 1);
+    let c2 = b.constant_bit32(t_u32, 2);
+    let f2 = b.constant_bit32(t_f32, 2.0f32.to_bits());
+    let fm1 = b.constant_bit32(t_f32, (-1.0f32).to_bits());
+    let f0 = b.constant_bit32(t_f32, 0.0f32.to_bits());
+    let f1 = b.constant_bit32(t_f32, 1.0f32.to_bits());
+    let f = b.begin_function(t_void, None, spirv::FunctionControl::NONE, t_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let vi = b.load(t_u32, None, v_vi, None, []).unwrap();
+    let sh = b.shift_left_logical(t_u32, None, vi, c1).unwrap();
+    let xb = b.bitwise_and(t_u32, None, sh, c2).unwrap();
+    let yb = b.bitwise_and(t_u32, None, vi, c2).unwrap();
+    let xf = b.convert_u_to_f(t_f32, None, xb).unwrap();
+    let yf = b.convert_u_to_f(t_f32, None, yb).unwrap();
+    let x = b.f_mul(t_f32, None, xf, f2).unwrap();
+    let x = b.f_add(t_f32, None, x, fm1).unwrap();
+    let y = b.f_mul(t_f32, None, yf, f2).unwrap();
+    let y = b.f_add(t_f32, None, y, fm1).unwrap();
+    let pos = b.composite_construct(t_v4f, None, [x, y, f0, f1]).unwrap();
+    b.store(v_pos, pos, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(spirv::ExecutionModel::Vertex, f, "main", [v_vi, v_pos]);
+    b.module().assemble()
+}
+
+fn probe_area() -> vk::Rect2D {
+    vk::Rect2D::default().extent(vk::Extent2D {
+        width: 1,
+        height: 1,
+    })
+}
+
+/// Private fixture words, distinct across offsets. The probe never supplies
+/// raw guest descriptors or binds an address from the guest arena.
+fn input_word(index: usize) -> u32 {
+    0xa71f_0000 | index as u32
 }
 
 struct Batch {
@@ -725,17 +1160,39 @@ impl Batch {
             )
             .map_err(vk_lost("vkBeginCommandBuffer"))
             .map_err(|_| "probe_begin_failed")?;
+            let mut stages = vk::PipelineStageFlags2::empty();
             for (job, _) in jobs {
-                let compute = vk::PipelineBindPoint::COMPUTE;
-                d.cmd_bind_pipeline(cmd, compute, job.pipeline);
-                d.cmd_bind_descriptor_sets(cmd, compute, job.pipeline_layout, 0, &[job.set], &[]);
-                d.cmd_dispatch(cmd, 1, 1, 1);
+                if job.stage == Stage::Compute {
+                    let point = vk::PipelineBindPoint::COMPUTE;
+                    d.cmd_bind_pipeline(cmd, point, job.pipeline);
+                    d.cmd_bind_descriptor_sets(cmd, point, job.pipeline_layout, 0, &[job.set], &[]);
+                    let [x, y, z] = job.groups;
+                    d.cmd_dispatch(cmd, x, y, z);
+                    stages |= vk::PipelineStageFlags2::COMPUTE_SHADER;
+                } else {
+                    let point = vk::PipelineBindPoint::GRAPHICS;
+                    d.cmd_begin_rendering(
+                        cmd,
+                        &vk::RenderingInfo::default()
+                            .render_area(probe_area())
+                            .layer_count(1),
+                    );
+                    d.cmd_bind_pipeline(cmd, point, job.pipeline);
+                    d.cmd_bind_descriptor_sets(cmd, point, job.pipeline_layout, 0, &[job.set], &[]);
+                    d.cmd_draw(cmd, 3, 1, 0, 0);
+                    d.cmd_end_rendering(cmd);
+                    stages |= if job.stage == Stage::Vertex {
+                        vk::PipelineStageFlags2::VERTEX_SHADER
+                    } else {
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    };
+                }
             }
             // Vulkan Synchronization and Cache Control: "A memory barrier or
             // other memory dependency must be used" for host visibility after
             // a fence. The only storage writes target private result buffers.
             let after = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_stage_mask(stages)
                 .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::HOST)
                 .dst_access_mask(vk::AccessFlags2::HOST_READ)];
@@ -751,9 +1208,25 @@ impl Batch {
                 .map_err(|_| "probe_submit_failed")?;
             cost.submits = 1;
             cost.jobs = jobs.len();
+            for (job, _) in jobs {
+                match job.stage {
+                    Stage::Compute => {
+                        cost.compute_invocations += job.groups.iter().product::<u32>()
+                    }
+                    Stage::Vertex => cost.vertices += 3,
+                    Stage::Fragment => {
+                        cost.vertices += 3;
+                        cost.covered_pixels += 1;
+                    }
+                }
+            }
             cost.bytes = jobs
                 .iter()
-                .map(|(job, _)| job.uniform.allocation + job.debug.allocation)
+                .map(|(job, _)| {
+                    job.uniform.allocation
+                        + job.debug.allocation
+                        + job.input.as_ref().map_or(0, |b| b.allocation)
+                })
                 .sum();
             if d.wait_for_fences(&[self.fence], true, u64::MAX)
                 .map_err(vk_lost("vkWaitForFences"))
@@ -806,31 +1279,49 @@ mod tests {
 
     #[test]
     fn probe_rejects_known_conflicting_bits_unknown_launch_and_each_tight_device_limit() {
-        assert_eq!(scenario(&indirect()), Ok(()));
+        assert_eq!(scenarios(&indirect()), Ok(vec![[1; 3]]));
         assert_eq!(
-            scenario(&Indirect {
+            scenarios(&Indirect {
                 partial: [(0x80, 0x80), (u32::MAX, 1), (u32::MAX, 1)],
                 ..indirect()
             }),
-            Err("probe_singleton_groups_not_feasible")
+            Err("probe_nonzero_groups_outside_envelope")
         );
         assert_eq!(
-            scenario(&Indirect {
+            scenarios(&Indirect {
                 start: [None, Some(0), Some(0)],
                 ..indirect()
             }),
             Err("probe_launch_not_proved_one_invocation")
         );
         assert_eq!(
-            scenario(&Indirect {
+            scenarios(&Indirect {
                 max_groups: [1, 0, 1],
                 ..indirect()
             }),
-            Err("probe_singleton_groups_not_feasible")
+            Err("probe_nonzero_groups_outside_envelope")
         );
+        assert_eq!(
+            scenarios(&Indirect {
+                partial: [(2, 2), (u32::MAX, 1), (u32::MAX, 1)],
+                max_groups: [7, 1, 1],
+                ..indirect()
+            }),
+            Ok(vec![[2, 1, 1], [7, 1, 1]])
+        );
+        assert_eq!(
+            scenarios(&Indirect {
+                values: [None, Some(8), Some(9)],
+                partial: [(0, 0), (u32::MAX, 8), (u32::MAX, 9)],
+                max_groups: [64, 64, 64],
+                ..indirect()
+            }),
+            Err("probe_invocation_budget")
+        );
+
         let good = vk::PhysicalDeviceLimits {
             max_compute_work_group_size: [1; 3],
-            max_compute_work_group_count: [1; 3],
+            max_compute_work_group_count: [3, 1, 1],
             max_compute_work_group_invocations: 1,
             max_bound_descriptor_sets: 1,
             max_per_stage_resources: 2,
@@ -840,64 +1331,132 @@ mod tests {
             max_descriptor_set_storage_buffers: 1,
             max_uniform_buffer_range: 256,
             max_storage_buffer_range: DUMP_BYTES as u32,
+            max_framebuffer_width: 1,
+            max_framebuffer_height: 1,
+            max_framebuffer_layers: 1,
+            max_viewports: 1,
+            max_viewport_dimensions: [1; 2],
+            framebuffer_no_attachments_sample_counts: vk::SampleCountFlags::TYPE_1,
             ..Default::default()
         };
-        assert!(offer_fits(&good, 256));
-        assert!(!offer_fits(&good, 257));
-        assert!(!offer_fits(
+        let fits =
+            |limits: &_, groups| offer_fits(limits, Stage::Compute, groups, 256, 1, DUMP_BYTES);
+        assert!(fits(&good, [3, 1, 1]));
+        assert!(!fits(&good, [4, 1, 1]));
+        assert!(!fits(
             &vk::PhysicalDeviceLimits {
                 max_storage_buffer_range: DUMP_BYTES as u32 - 1,
                 ..good
             },
-            256
+            [1; 3]
         ));
-        assert!(!offer_fits(
+        assert!(!fits(
             &vk::PhysicalDeviceLimits {
                 max_compute_work_group_invocations: 0,
                 ..good
             },
-            256
+            [1; 3]
         ));
-        assert!(!offer_fits(
+        assert!(!fits(
             &vk::PhysicalDeviceLimits {
                 max_per_stage_resources: 1,
                 ..good
             },
-            256
+            [1; 3]
+        ));
+        assert!(offer_fits(
+            &good,
+            Stage::Fragment,
+            [1; 3],
+            256,
+            1,
+            DUMP_BYTES
+        ));
+        assert!(!offer_fits(
+            &vk::PhysicalDeviceLimits {
+                framebuffer_no_attachments_sample_counts: vk::SampleCountFlags::TYPE_2,
+                ..good
+            },
+            Stage::Fragment,
+            [1; 3],
+            256,
+            1,
+            DUMP_BYTES
         ));
     }
 
-    fn job() -> Job {
-        // AMD RDNA2 ISA SOP1: S_MOV_B32 s0, inline constant 42; S_ENDPGM.
-        let words = vec![0xbe80_03aa, 0xbf81_0000];
-        let code = rdna::decode_native_program(&words).unwrap();
+    fn fixture(words: &[u32], stage: Stage, users: u16, groups: [u32; 3]) -> Option<Job> {
+        let code = rdna::decode_native_program(words).unwrap();
         let regs = ComputeRegs {
             rsrc1: 0,
-            rsrc2: 2,
+            rsrc2: u32::from(users) << 1,
             num_thread: [1; 3],
         };
-        let plan = analysis::analyze_native(&code, 1, 0, &regs.seeds());
-        let (pc, result_word) = envelope(&code, 1).unwrap();
-        let mut spec = native_spec(&regs, false, Vec::new());
-        spec.dump = Some((pc, [0; 3]));
-        Job {
+        let plan = analysis::analyze_native(&code, users, 0, &regs.seeds());
+        let resources = plan
+            .resources
+            .iter()
+            .map(|_| ResSpec::Buffer {
+                format: 0,
+                dst_sel: 0xfac,
+            })
+            .collect();
+        let mut spec = native_spec(&regs, false, resources);
+        spec.stage = stage;
+        let (pc, result_word) = envelope(&code, &spec, &plan)?;
+        let selection = match stage {
+            Stage::Compute => groups.map(|n| n - 1),
+            Stage::Vertex => [0, 0, 1],
+            Stage::Fragment => translate::DUMP_FRAGMENT_PIXEL,
+        };
+        spec.dump = Some((pc, selection));
+        Some(Job {
             code,
-            words,
+            words: words.to_vec(),
             plan,
             spec,
             user: [0; 32],
             result_word,
-        }
+            groups,
+            missing_users: 0,
+        })
     }
+
+    // AMD RDNA2 ISA SOP1: S_MOV_B32 s0, inline constant 42; S_ENDPGM.
+    const MOVE: [u32; 2] = [0xbe80_03aa, 0xbf81_0000];
+
+    // AMD RDNA2 ISA SOP2, SOPC and SOPP: initialize the counter; skip
+    // an alternate add; add 1 until 5; copy to s1; end.
+    const LOOP: [u32; 8] = [
+        0xbe80_0380,
+        0x8000_8100,
+        0xbf0a_8500,
+        0xbf85_fffd,
+        0xbf82_0001,
+        0x8000_8100,
+        0xbe81_0300,
+        0xbf81_0000,
+    ];
+    // AMD RDNA2 ISA MUBUF: load v0 from user s[0:3], immediate byte
+    // offset 12, no vector address, SOFFSET inline zero.
+    const LOAD: [u32; 3] = [0xe030_000c, 0x8000_0000, 0xbf81_0000];
 
     #[test]
     fn probe_requires_a_closed_shader_envelope_and_never_runs_an_unfenced_batch() {
-        let good = job();
-        assert!(envelope(&good.code, 1).is_some());
-        assert!(envelope(&good.code, 0).is_none());
-        assert!(envelope(&good.code[..1], 1).is_none());
-        let not_safe = rdna::decode_native_program(&[0xe000_0000, 0, 0xbf81_0000]).unwrap();
-        assert!(envelope(&not_safe, 1).is_none());
+        let good = fixture(&MOVE, Stage::Compute, 1, [1; 3]).unwrap();
+        assert!(fixture(&MOVE, Stage::Compute, 0, [1; 3]).is_none());
+        assert!(fixture(&[0xe000_0000, 0, 0xbf81_0000], Stage::Compute, 1, [1; 3]).is_none());
+        assert!(fixture(&LOOP, Stage::Compute, 2, [5, 1, 1]).is_some());
+        let mut infinite = LOOP;
+        infinite[1] = 0x8000_8000; // add 0 instead of 1
+        assert!(fixture(&infinite, Stage::Compute, 2, [1; 3]).is_none());
+        let mut enter_mid_loop = LOOP;
+        enter_mid_loop[4] = 0xbf82_fffc;
+        assert!(fixture(&enter_mid_loop, Stage::Compute, 2, [1; 3]).is_none());
+        let mut beyond = LOAD;
+        beyond[0] = (beyond[0] & !0xfff) | INPUT_BYTES as u32;
+        assert!(fixture(&beyond, Stage::Compute, 4, [1; 3]).is_none());
+
         let mut queue = Queue::default();
         let mut scope = Scope::default();
         let at = At {
@@ -915,36 +1474,53 @@ mod tests {
     }
 
     #[test]
-    fn private_probe_reads_the_original_translated_move_after_its_own_fence() {
+    fn private_probe_reads_translated_compute_vertex_and_pixel_results_after_one_fence() {
         let _lock = crate::gpu::native_frame::bindless::one_stream();
         if device::init().is_err() {
             eprintln!("private shader witness not available: device initialization");
             return;
         }
-        let prepared = match prepare(job()) {
-            Ok(prepared) => prepared,
-            Err(
-                why @ ("probe_compute_offer_unavailable"
-                | "probe_uniform_allocation_unavailable"
-                | "probe_result_allocation_unavailable"
-                | "probe_translation_or_offer_refused"),
-            ) => {
-                eprintln!("private shader witness not available: {why}");
-                return;
+        let cases = [
+            (&MOVE[..], Stage::Compute, 1, [1; 3], 42),
+            (&LOOP[..], Stage::Compute, 2, [5, 1, 1], 5),
+            (&LOAD[..], Stage::Compute, 4, [3, 1, 1], input_word(3)),
+            (&MOVE[..], Stage::Vertex, 1, [1; 3], 42),
+            (&MOVE[..], Stage::Fragment, 1, [1; 3], 42),
+        ];
+        let mut jobs = Vec::new();
+        let mut results = Vec::new();
+        for (words, stage, users, groups, value) in cases {
+            let job = fixture(words, stage, users, groups).expect("closed fixture shader");
+            match prepare(job) {
+                Ok(prepared) => {
+                    assert_eq!(
+                        prepared.witness(),
+                        Err("probe_execution_marker_missing_or_repeated")
+                    );
+                    jobs.push((prepared, Vec::new()));
+                    results.push(value);
+                }
+                Err(
+                    why @ ("probe_stage_offer_unavailable"
+                    | "probe_stage_storage_unoffered"
+                    | "probe_uniform_allocation_unavailable"
+                    | "probe_result_allocation_unavailable"
+                    | "probe_input_allocation_unavailable"),
+                ) => eprintln!("private {stage:?} witness unavailable: {why}"),
+                Err(why) => panic!("private {stage:?} probe: {why}"),
             }
-            Err(why) => panic!("probe: {why}"),
-        };
-        assert_eq!(
-            prepared.witness(),
-            Err("probe_execution_marker_missing_or_repeated")
-        );
-        let jobs = [(prepared, Vec::new())];
+        }
+        if jobs.is_empty() {
+            return;
+        }
         let mut cost = Cost::default();
         Batch::create(device::ctx())
             .unwrap()
             .run(&jobs, &mut cost)
             .unwrap();
-        assert_eq!((cost.submits, cost.jobs), (1, 1));
-        assert_eq!(jobs[0].0.witness(), Ok(42));
+        assert_eq!((cost.submits, cost.jobs), (1, jobs.len()));
+        for ((job, _), expected) in jobs.iter().zip(results) {
+            assert_eq!(job.witness(), Ok(expected), "{:?}", job.stage);
+        }
     }
 }

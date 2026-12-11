@@ -706,7 +706,8 @@ pub struct Spec {
     /// the first one do (8192 / n slots per instance; n 0 counts as 1). With
     /// [`DUMP_POS`] in n, at a position export: only the exported position,
     /// four dwords per slot, 64 vertex slots per instance (n & !DUMP_POS
-    /// instances, up to 16384).
+    /// instances, up to 16384). Fragment probes use [DUMP_FRAGMENT_PIXEL]
+    /// and publish one register slot. They require a single-sample private draw.
     pub dump: Option<(u32, [u32; 3])>,
     /// The loop-and-switch dispatcher instead of structured control flow:
     /// for every program, or for programs with loops only (A/B comparisons).
@@ -1424,6 +1425,8 @@ pub const DUMP_STRIDE: u32 = 512;
 pub const DUMP_DWORDS: u32 = 8192 * DUMP_STRIDE;
 /// Flag in a vertex dump's instance count: positions only (see `Spec::dump`).
 pub const DUMP_POS: u32 = 1 << 31;
+/// A private, attachment-less fragment draw with exactly one covered pixel.
+pub const DUMP_FRAGMENT_PIXEL: [u32; 3] = [0, 0, 1 << 30];
 /// Vertex slots per instance of a positions-only dump.
 pub const DUMP_POS_VERTICES: u32 = 64;
 
@@ -4853,7 +4856,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         tr.decorate_binding(v, bnd);
         tr.watchdog = Some(v);
     }
-    if !spec.bindless && ((spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex)) || (spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex))) {
+    if !spec.bindless && preflight::debug_binding(spec) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Debug);
         tr.decorate_binding(v, bnd);
@@ -6735,6 +6738,19 @@ fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
             let kp = e(tr.b.i_mul(u, None, k, pn))?;
             let slot = e(tr.b.i_add(u, None, kp, v))?;
             (buf, slot, cond)
+        }
+        (Some(buf), _, _, _) if tr.spec.stage == Stage::Fragment && g == DUMP_FRAGMENT_PIXEL => {
+            // Vulkan Shaders, Helper Invocations: "can be identified by a
+            // non-zero value in the HelperInvocation built-in". The private
+            // draw supplies just one covered single-sample pixel.
+            let var = tr.helper_var.unwrap_or_else(|| {
+                let var = tr.input(bt, Some(BuiltIn::HelperInvocation), None);
+                tr.helper_var = Some(var);
+                var
+            });
+            let helper = e(tr.b.load(bt, None, var, None, []))?;
+            let covered = e(tr.b.logical_not(bt, None, helper))?;
+            (buf, tr.u(0), covered)
         }
         _ => return Ok(()),
     };

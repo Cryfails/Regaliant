@@ -740,6 +740,18 @@ fn choice_accepts(choice: &Choice, value: u32) -> bool {
     choice.values.contains(&value)
 }
 
+fn pixel_mrt_class(info: u32) -> u8 {
+    match (info >> 8) & 7 {
+        4 => 2,
+        5 => 1,
+        _ => 0,
+    }
+}
+
+fn stage_atomic(inst: &rdna::Inst) -> bool {
+    inst.name().is_some_and(|name| name.starts_with("buffer_atomic_") || name.starts_with("global_atomic_"))
+}
+
 fn vertex_legacy_stages(stages: u32) -> bool {
     stages & VGT_STAGES_LEGACY != 0 || stages & VGT_STAGES_PRIMGEN_EN == 0
 }
@@ -763,6 +775,18 @@ fn pixel_input_count(control: u32) -> Option<u32> {
 
 fn pixel_export_bad(col: u32, slot: u32) -> bool {
     (col >> (4 * slot)) & 0xf > 9
+}
+
+fn pixel_input_layout_matches(enable: u32, address: u32) -> bool {
+    enable == address
+}
+
+fn pixel_control_valid(word: u32, reserved: u32) -> bool {
+    word & reserved == 0
+}
+
+fn pixel_wrap_supported(barycentric: bool, needs_wrap: bool) -> bool {
+    barycentric || !needs_wrap
 }
 
 fn pixel_input_offset_bad(control: u32) -> bool {
@@ -1105,6 +1129,18 @@ struct Planned {
     table_layouts: Arc<[Option<super::bindless::TableLayout>]>,
 }
 
+fn has_buffer_resources(plan: &Plan) -> bool {
+    plan.resources.iter().any(|r| r.kind == ResKind::Buffer)
+}
+
+fn has_image_resources(plan: &Plan) -> bool {
+    plan.resources.iter().any(|r| matches!(r.kind, ResKind::Image | ResKind::ImageTable))
+}
+
+fn image_table(kind: ResKind) -> bool {
+    kind == ResKind::ImageTable
+}
+
 /// Why a stage did not prepare: the draw's refusal name and the detail (the old core's text is gone: the detail names
 /// the branch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1322,7 +1358,7 @@ pub(crate) fn compared_images(insts: &[rdna::Inst], plan: &Plan) -> u64 {
 pub(super) fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: Spec) -> Translated {
     let mut atomic_res: Vec<usize> = insts
         .iter()
-        .filter(|i| i.name().is_some_and(|n| n.starts_with("buffer_atomic_") || n.starts_with("global_atomic_")))
+        .filter(|i| stage_atomic(i))
         .filter_map(|i| plan.inst_res.get(&i.pc).map(|r| r.0))
         .collect();
     atomic_res.sort_unstable();
@@ -2273,9 +2309,9 @@ impl<C: Census> NativeStages<C> {
     fn make_plan(code: &Code, user_sgprs: u16, user_base: u16) -> Result<Arc<Planned>, &'static str> {
         let plan = rdna::analysis::analyze_native(&code.insts, user_sgprs, user_base, &Default::default());
         if plan.errors.is_empty() {
-            let formats = if plan.resources.iter().any(|r| r.kind == ResKind::Buffer) { crate::gpu::desc::format_resources(&code.insts, &plan) } else { 0 };
+            let formats = if has_buffer_resources(&plan) { crate::gpu::desc::format_resources(&code.insts, &plan) } else { 0 };
             let compared = compared_images(&code.insts, &plan);
-            let (images, table_images): (Vec<_>, Vec<_>) = if plan.resources.iter().any(|r| matches!(r.kind, ResKind::Image | ResKind::ImageTable)) {
+            let (images, table_images): (Vec<_>, Vec<_>) = if has_image_resources(&plan) {
                 rdna::translate::mimg_facts(&code.insts, &plan).into_iter().partition(|(i, _)| plan.resources[*i].kind == ResKind::Image)
             } else {
                 (Vec::new(), Vec::new())
@@ -2285,7 +2321,7 @@ impl<C: Census> NativeStages<C> {
             } else {
                 let pairs = translate::sampler_pairs(&plan);
                 plan.resources.iter().enumerate().map(|(res, r)| {
-                    (r.kind == ResKind::ImageTable).then(|| super::bindless::TableLayout::of(&plan, &pairs, res))
+                    image_table(r.kind).then(|| super::bindless::TableLayout::of(&plan, &pairs, res))
                 }).collect()
             };
             let fmt = if formats != 0 { translate::fmtplan::format_plan(&code.insts, &plan, user_base == NGG_USER_BASE).map(Arc::new) } else { Ok(Arc::new(translate::fmtplan::FormatPlan::default())) };
@@ -2356,7 +2392,7 @@ impl<C: Census> NativeStages<C> {
             }
         }
         // The enabled inputs are the laid-out ones, and an interpolant count above the 32 words there are is no count.
-        if ctx(SPI_PS_INPUT_ENA) != ctx(SPI_PS_INPUT_ADDR) {
+        if !pixel_input_layout_matches(ctx(SPI_PS_INPUT_ENA), ctx(SPI_PS_INPUT_ADDR)) {
             return Err(failed("ps_input_ena"));
         }
         let Some(input_count) = pixel_input_count(in_control) else {
@@ -2385,7 +2421,7 @@ impl<C: Census> NativeStages<C> {
         for n in 0..input_count {
             let c = ctx(SPI_PS_INPUT_CNTL_0 + 4 * n);
             let off = c & 0x3F;
-            if c & f.cntl_mask != 0 {
+            if !pixel_control_valid(c, f.cntl_mask) {
                 return Err(failed("ps_input_control_bits"));
             }
             controls.push(c);
@@ -2399,7 +2435,7 @@ impl<C: Census> NativeStages<C> {
         }
         spec.ps_words = ps_words_of(baryc, spec.ps_input_addr, &controls);
         // The wrapped channels are interpolated from the per-vertex values, which only VK_KHR_fragment_shader_barycentric gives.
-        if !spec.ps_words.cyl_wrap.is_empty() && !self.device.barycentric {
+        if !pixel_wrap_supported(self.device.barycentric, !spec.ps_words.cyl_wrap.is_empty()) {
             return Err(failed(translate::CYL_WRAP_UNOFFERED));
         }
         if COUNT && C::ENABLED {
@@ -2407,11 +2443,7 @@ impl<C: Census> NativeStages<C> {
         }
         for (m, slot) in spec.mrt.iter_mut().enumerate() {
             let info = ctx(CB_COLOR0_INFO + CB_COLOR_STRIDE * m as u32);
-            let class = match (info >> 8) & 7 {
-                4 => 2,
-                5 => 1,
-                _ => 0,
-            };
+            let class = pixel_mrt_class(info);
             *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class };
         }
         spec.early_tests = ctx(DB_SHADER_CONTROL) & (1 << 12) != 0;

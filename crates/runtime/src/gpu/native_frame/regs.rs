@@ -270,7 +270,7 @@ impl Regs {
     #[inline]
     pub fn apply_pairs(&mut self, space: Space, pairs: &[(u32, u32)]) -> bool {
         let len = self.array_mut(space).len();
-        if pairs.iter().any(|&(offset, _)| (offset & 0xFFFF) as usize >= len) {
+        if pairs.iter().any(|&(offset, _)| Self::pair_offset(offset) as usize >= len) {
             return false;
         }
         self.proof_run(space, pairs.len(), |i| pairs[i].0 & 0xFFFF);
@@ -280,6 +280,19 @@ impl Regs {
             self.mark_written(space, offset & 0xFFFF);
         }
         true
+    }
+
+    /// AGC register tables use the low 16 bits of each offset word.
+    const fn pair_offset(word: u32) -> u32 {
+        word & 0xffff
+    }
+
+    pub(super) fn register_count(&self, space: Space) -> usize {
+        match space {
+            Space::Ctx => self.ctx.len(),
+            Space::Sh => self.sh.len(),
+            Space::Uc => self.uc.len(),
+        }
     }
 
     /// PAL CmdUtil::BuildSetSeqContextRegs describes one inclusive run. Validate its end before

@@ -1,6 +1,7 @@
 //! Replay-only visits for resolver, picture batches, residency and refill.
 
 use super::{Rule, Visits};
+use crate::mem::{AliasBranch, AliasMarker, BackingBranch, BackingMarker};
 use crate::gpu::native_frame::issue::allwhy::what_if::Outcome;
 
 macro_rules! rules {
@@ -21,7 +22,7 @@ rules! {
     STENCIL_GEOMETRY: "image.sparse.stencil_geometry", "Vulkan VkSparseImageMemoryRequirements.formatProperties and native StencilPlane";
     CARRY_UNITS: "image.sparse.carry_units", "sparse::make::carry_units and State::carry";
     DEPTH_FEED: "image.sparse.register_depth_feed", "sparse::feed::register_depth and DepthLayout";
-    REPLAY_BACKING: "image.sparse.replay_backing", "mem::check_direct_backing, MemState::direct_lifetime and savefmt::MapsMeta.gen0";
+    REPLAY_BACKING: "image.sparse.replay_backing", "mem::observe_direct_backing, MemState::direct_lifetime and savefmt::MapsMeta.gen0";
     REPLAY_ALIAS: "image.sparse.replay_alias", "mem::direct_physical_alias as used by MemState::map";
     REPLAY_RESIDENCY: "image.sparse.replay_residency", "mem::unmapped_runs and sparse::units::state_of";
     REPLAY_DENSE: "image.sparse.replay_dense_layer", "dense::layer_action and saved frame-start residency";
@@ -90,13 +91,18 @@ impl MapCase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MapBranch {
-    Direct, BackingRefused, AliasClear, AliasOverlap, UnitCoherent, UnitCut, DenseStable, DenseChanged,
+    Backing(BackingMarker),
+    Alias(AliasMarker),
+    UnitCoherent,
+    UnitCut,
+    DenseStable,
+    DenseChanged,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct MapDecision {
     rule: Rule,
-    branch: MapBranch,
+    branch: Option<MapBranch>,
     pass: bool,
     case: MapCase,
 }
@@ -107,11 +113,11 @@ impl MapDecision {
 }
 
 /// Convert the production predicate's result to the image audit's vocabulary.
-pub(crate) fn backing_decision(check: crate::mem::DirectBackingCheck) -> MapDecision {
+pub(crate) fn backing_decision(check: crate::mem::DirectBackingCheck, marker: Option<BackingMarker>) -> MapDecision {
     use crate::mem::{DirectBackingRefusal as Refusal, VmaKind};
     let case = match check.result() {
         Ok(_) => {
-            return MapDecision { rule: REPLAY_BACKING, branch: MapBranch::Direct, pass: true, case: MapCase::Direct };
+            return MapDecision { rule: REPLAY_BACKING, branch: marker.map(MapBranch::Backing), pass: true, case: MapCase::Direct };
         }
         Err(Refusal::Unmapped) => MapCase::Unmapped,
         Err(Refusal::Inaccessible) => MapCase::Inaccessible,
@@ -125,22 +131,22 @@ pub(crate) fn backing_decision(check: crate::mem::DirectBackingCheck) -> MapDeci
         Err(Refusal::Discontinuous) => MapCase::Discontinuous,
         Err(Refusal::AllocationLifetime) => MapCase::AllocationLifetime,
     };
-    MapDecision { rule: REPLAY_BACKING, branch: MapBranch::BackingRefused, pass: false, case }
+    MapDecision { rule: REPLAY_BACKING, branch: marker.map(MapBranch::Backing), pass: false, case }
 }
 
-pub(crate) fn alias_decision(check: crate::mem::DirectPhysicalAlias<()>) -> MapDecision {
+pub(crate) fn alias_decision(check: crate::mem::DirectPhysicalAlias<()>, marker: Option<AliasMarker>) -> MapDecision {
     if check.existing().is_some() {
-        MapDecision { rule: REPLAY_ALIAS, branch: MapBranch::AliasOverlap, pass: false, case: MapCase::Aliased }
+        MapDecision { rule: REPLAY_ALIAS, branch: marker.map(MapBranch::Alias), pass: false, case: MapCase::Aliased }
     } else {
-        MapDecision { rule: REPLAY_ALIAS, branch: MapBranch::AliasClear, pass: true, case: MapCase::Disjoint }
+        MapDecision { rule: REPLAY_ALIAS, branch: marker.map(MapBranch::Alias), pass: true, case: MapCase::Disjoint }
     }
 }
 
 pub(crate) fn replay_residency(nonres: &[(u64, u64)], ranges: &[(u64, u64)]) -> MapDecision {
     use crate::gpu::native_frame::images::sparse::{Residency, units::state_of};
     match state_of(nonres, 0, ranges) {
-        None => MapDecision { rule: REPLAY_RESIDENCY, branch: MapBranch::UnitCut, pass: false, case: MapCase::Mixed },
-        Some(residency) => MapDecision { rule: REPLAY_RESIDENCY, branch: MapBranch::UnitCoherent, pass: true,
+        None => MapDecision { rule: REPLAY_RESIDENCY, branch: Some(MapBranch::UnitCut), pass: false, case: MapCase::Mixed },
+        Some(residency) => MapDecision { rule: REPLAY_RESIDENCY, branch: Some(MapBranch::UnitCoherent), pass: true,
             case: if residency == Residency::Resident { MapCase::Resident } else { MapCase::NonResident } },
     }
 }
@@ -148,11 +154,11 @@ pub(crate) fn replay_residency(nonres: &[(u64, u64)], ranges: &[(u64, u64)]) -> 
 pub(crate) fn replay_dense(was: &[(u64, u64)], now: &[(u64, u64)], range: (u64, u64)) -> MapDecision {
     use crate::gpu::native_frame::images::sparse::dense::{Action, layer_action};
     let case = match layer_action(was, now, range) {
-        None => return MapDecision { rule: REPLAY_DENSE, branch: MapBranch::DenseStable, pass: true, case: MapCase::DenseKept },
+        None => return MapDecision { rule: REPLAY_DENSE, branch: Some(MapBranch::DenseStable), pass: true, case: MapCase::DenseKept },
         Some(Action::Zero) => MapCase::DenseZeroed,
         Some(Action::Refill) => MapCase::DenseRefilled,
     };
-    MapDecision { rule: REPLAY_DENSE, branch: MapBranch::DenseChanged, pass: false, case }
+    MapDecision { rule: REPLAY_DENSE, branch: Some(MapBranch::DenseChanged), pass: false, case }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -255,23 +261,48 @@ impl Domain {
     }
 }
 
-/// Only the shared predicate can construct the certificate stored on a visit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::gpu::native_frame::issue::allwhy::what_if) struct NativePredicate(Rule, Option<(MapBranch, bool)>);
+enum NativeKind {
+    Predicate,
+    Decisive(MapBranch, bool),
+    ShadowDomain,
+}
+
+/// Captures provenance independently of the outcome printed for this visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::issue::allwhy::what_if) struct NativePredicate(Rule, NativeKind);
 
 impl NativePredicate {
     pub(super) fn branch_suffix(self) -> &'static str {
         match self.1 {
-            Some((MapBranch::Direct, true)) => " native_branch=direct_backing native_outcome=pass",
-            Some((MapBranch::BackingRefused, false)) => " native_branch=backing_refused native_outcome=fail",
-            Some((MapBranch::AliasClear, true)) => " native_branch=disjoint_backings native_outcome=pass",
-            Some((MapBranch::AliasOverlap, false)) => " native_branch=overlapping_backings native_outcome=fail",
-            Some((MapBranch::UnitCoherent, true)) => " native_branch=coherent_unit native_outcome=pass",
-            Some((MapBranch::UnitCut, false)) => " native_branch=cut_unit native_outcome=fail",
-            Some((MapBranch::DenseStable, true)) => " native_branch=dense_layer_unchanged native_outcome=pass",
-            Some((MapBranch::DenseChanged, false)) => " native_branch=dense_layer_changed native_outcome=fail",
+            NativeKind::ShadowDomain => " native_kind=shadow_domain",
+            NativeKind::Decisive(MapBranch::Backing(marker), _) => match marker.branch() {
+                BackingBranch::Direct => " native_branch=direct_backing native_outcome=pass",
+                BackingBranch::EmptyRange => " native_branch=empty_backing_extent native_outcome=fail",
+                BackingBranch::MissingMapping => " native_branch=missing_mapping native_outcome=fail",
+                BackingBranch::OtherKind => " native_branch=non_direct_mapping native_outcome=fail",
+                BackingBranch::Inaccessible => " native_branch=inaccessible_mapping native_outcome=fail",
+                BackingBranch::MissingOffset => " native_branch=missing_physical_offset native_outcome=fail",
+                BackingBranch::OffsetOverflow => " native_branch=physical_offset_overflow native_outcome=fail",
+                BackingBranch::Discontinuous => " native_branch=discontinuous_backing native_outcome=fail",
+                BackingBranch::MissingBase => " native_branch=missing_physical_base native_outcome=fail",
+                BackingBranch::EndOverflow => " native_branch=physical_end_overflow native_outcome=fail",
+                BackingBranch::AllocationLifetime => " native_branch=allocation_lifetime native_outcome=fail",
+            },
+            NativeKind::Decisive(MapBranch::Alias(marker), _) => match marker.branch() {
+                AliasBranch::Disjoint => " native_branch=disjoint_backings native_outcome=pass",
+                AliasBranch::Overlap => " native_branch=overlapping_backings native_outcome=fail",
+            },
+            NativeKind::Decisive(MapBranch::UnitCoherent, true) => " native_branch=coherent_unit native_outcome=pass",
+            NativeKind::Decisive(MapBranch::UnitCut, false) => " native_branch=cut_unit native_outcome=fail",
+            NativeKind::Decisive(MapBranch::DenseStable, true) => " native_branch=dense_layer_unchanged native_outcome=pass",
+            NativeKind::Decisive(MapBranch::DenseChanged, false) => " native_branch=dense_layer_changed native_outcome=fail",
             _ => "",
         }
+    }
+
+    pub(super) fn is_decision(self) -> bool {
+        self.1 != NativeKind::ShadowDomain
     }
 }
 
@@ -383,15 +414,19 @@ impl Predicate {
         use rdna::translate::ring::{USE_BUFFER, USE_IMAGE, USE_LOAD};
         // Residuals and inapplicable branches cannot satisfy pass/fail coverage.
         // All other predicate results must belong to their declared rule.
-        let branch = match self {
-            Self::ReplayDecision(decision) => Some((decision.branch, decision.pass)),
-            _ => None,
-        };
-        let native = match self {
+        let native_kind = match self {
             Self::Missing(_) | Self::Outside(_) => None,
-            Self::ReplayDomain(declared, _) if declared != rule || self.rule() != Some(rule) => None,
-            _ => self.rule().is_none_or(|expected| expected == rule).then_some(NativePredicate(rule, branch)),
+            Self::ReplayDecision(decision) => Some(match decision.branch {
+                Some(branch) => NativeKind::Decisive(branch, decision.pass),
+                None => NativeKind::Predicate,
+            }),
+            Self::ReplayDomain(declared, _) if declared != rule => None,
+            Self::ReplayDomain(_, _) | Self::Domain(_) | Self::StencilModes(_) => Some(NativeKind::ShadowDomain),
+            _ => Some(NativeKind::Predicate),
         };
+        let native = native_kind
+            .filter(|_| self.rule().is_none_or(|expected| expected == rule))
+            .map(|kind| NativePredicate(rule, kind));
         let mut reason = reason;
         let outcome = match self {
             Self::Missing(input) => Outcome::Unresolved(input),
@@ -443,6 +478,13 @@ impl Predicate {
             Self::ReplayDecision(decision) => Outcome::Exact(decision.pass),
             Self::ReplayDomain(_, domain) => Outcome::ImageFenceDomain(Domain::MapResults(domain)),
         };
+        let native = native.map(|marker| {
+            if matches!(outcome, Outcome::ImageFenceDomain(_) | Outcome::Finite { .. }) {
+                NativePredicate(marker.0, NativeKind::ShadowDomain)
+            } else {
+                marker
+            }
+        });
         super::Visit { origin, rule, part, outcome, value, reason, native }
     }
 }
@@ -519,26 +561,27 @@ impl Witnesses {
                 Outcome::Assumed { pass, .. } => ('P', pass),
                 Outcome::ImageTainted { pass, .. } => ('T', pass),
                 Outcome::ImageFenceDomain(_) | Outcome::Finite { .. } => {
+                    assert_eq!(visit.native.unwrap().1, NativeKind::ShadowDomain);
                     record.modes.insert('V');
                     continue;
                 }
                 _ => continue,
             };
-            let expected_branch = match (rule, pass) {
-                (REPLAY_BACKING, true) => Some(MapBranch::Direct),
-                (REPLAY_BACKING, false) => Some(MapBranch::BackingRefused),
-                (REPLAY_ALIAS, true) => Some(MapBranch::AliasClear),
-                (REPLAY_ALIAS, false) => Some(MapBranch::AliasOverlap),
-                (REPLAY_RESIDENCY, true) => Some(MapBranch::UnitCoherent),
-                (REPLAY_RESIDENCY, false) => Some(MapBranch::UnitCut),
-                (REPLAY_DENSE, true) => Some(MapBranch::DenseStable),
-                (REPLAY_DENSE, false) => Some(MapBranch::DenseChanged),
-                _ => None,
+            let kind = visit.native.unwrap().1;
+            let witnessed = match (rule, kind) {
+                (REPLAY_BACKING, NativeKind::Decisive(MapBranch::Backing(marker), outcome)) =>
+                    marker.pass() == pass && outcome == pass && (marker.branch() == BackingBranch::Direct) == pass,
+                (REPLAY_ALIAS, NativeKind::Decisive(MapBranch::Alias(marker), outcome)) =>
+                    marker.pass() == pass && outcome == pass && (marker.branch() == AliasBranch::Disjoint) == pass,
+                (REPLAY_RESIDENCY, NativeKind::Decisive(branch, outcome)) =>
+                    outcome == pass && branch == if pass { MapBranch::UnitCoherent } else { MapBranch::UnitCut },
+                (REPLAY_DENSE, NativeKind::Decisive(branch, outcome)) =>
+                    outcome == pass && branch == if pass { MapBranch::DenseStable } else { MapBranch::DenseChanged },
+                (REPLAY_BACKING | REPLAY_ALIAS | REPLAY_RESIDENCY | REPLAY_DENSE, _) => false,
+                (_, NativeKind::Predicate) => true,
+                _ => false,
             };
-            if let Some(branch) = expected_branch {
-                assert_eq!(visit.native.and_then(|marker| marker.1), Some((branch, pass)),
-                    "{}: witness did not reach the deciding branch", rule.id);
-            }
+            assert!(witnessed, "{}: witness did not reach the deciding branch", rule.id);
             record.modes.insert(mode);
             record.cases.insert((mode, pass));
         }
@@ -561,6 +604,42 @@ fn witness_rejects_outcomes_from_another_rule() {
     let mut visits = Visits::default();
     visits.native_check(REMAP_LAYOUT, 0, Predicate::TableMask(1), None, None);
     Witnesses::default().record(REMAP_LAYOUT, &visits);
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "witness did not reach the deciding branch")]
+fn witness_rejects_a_branch_name_assigned_after_the_memory_check() {
+    let check = crate::mem::direct_physical_alias(
+        [(0, 8)].into_iter(),
+        || [((), (8, 16))].into_iter(),
+    );
+    let mut visits = Visits::default();
+    visits.native_check(REPLAY_ALIAS, 0, Predicate::ReplayDecision(alias_decision(check, None)),
+        None, Some("disjoint_backings"));
+    Witnesses::default().record(REPLAY_ALIAS, &visits);
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_memory_partitions_count_as_domain_evaluations_only() {
+    let mut marker = None;
+    let check = crate::mem::observe_direct_physical_alias(
+        [(0, 8)].into_iter(),
+        || [((), (8, 16))].into_iter(),
+        |branch| marker = Some(branch),
+    );
+    let mut checks = MapChecks::default();
+    checks.add(alias_decision(check, marker));
+    let mut visits = Visits::default();
+    visits.native_check(REPLAY_ALIAS, 0, Predicate::ReplayDomain(REPLAY_ALIAS, checks), None, None);
+    let marker = visits.items[0].native.unwrap();
+    assert_eq!(marker.1, NativeKind::ShadowDomain);
+    let mut witnesses = Witnesses::default();
+    witnesses.record(REPLAY_ALIAS, &visits);
+    let record = &witnesses.0[REPLAY_ALIAS.id];
+    assert!(record.modes.contains(&'V'));
+    assert!(record.cases.is_empty());
 }
 
 #[cfg(test)]

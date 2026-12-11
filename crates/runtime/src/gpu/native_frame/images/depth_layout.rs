@@ -835,18 +835,60 @@ impl SavedDbTarget {
         }
         Ok(p)
     }
+    /// Diagnostic read of the same producer proof from a GimgRec header.
+    /// The byte count checks the packed record's identity only.
+    fn gimg_proof(self, which: DsPlane, record: &savefmt::GimgRec) -> Result<PlaneLayout, &'static str> {
+        let plane = self.layout.plane(which)?;
+        let target = self.spec;
+        let format = vk::Format::from_raw(record.vkformat);
+        let element = match (which, format) {
+            (DsPlane::Stencil, vk::Format::R8_UINT) => 1,
+            (DsPlane::Depth, vk::Format::R16_UNORM) if vkformat::depth_family(format).contains(&target.format) => 2,
+            (DsPlane::Depth, vk::Format::R32_SFLOAT) if vkformat::depth_family(format).contains(&target.format) => 4,
+            _ => return Err(which.layout_error()),
+        };
+        let packed = u64::from(record.width).checked_mul(u64::from(record.height))
+            .and_then(|size| size.checked_mul(u64::from(record.layers)))
+            .and_then(|size| size.checked_mul(element));
+        if (record.base, record.width, record.height, record.layers, record.levels, record.depth)
+            != (plane.base, target.width, target.height, target.layers, 1, 1)
+            || packed != Some(record.bytes)
+        {
+            return Err(which.layout_error());
+        }
+        Ok(plane)
+    }
+
 }
 
 pub(in crate::gpu::native_frame) fn saved_db_evidence(
     db: Option<Result<SavedDbTarget, &'static str>>, record: &SavedTexels,
+    producer: savefmt::SavedDbProducer, evidence: SavedPlaneLayouts,
+) -> SavedPlaneLayouts {
+    apply_saved_db_evidence(producer, evidence, |which| {
+        db.ok_or(which.producer_error())??.proof(which, record)
+    })
+}
+
+pub(in crate::gpu::native_frame) fn saved_gimg_db_evidence(
+    db: Option<Result<SavedDbTarget, &'static str>>, record: &savefmt::GimgRec,
+    producer: savefmt::SavedDbProducer, evidence: SavedPlaneLayouts,
+) -> SavedPlaneLayouts {
+    apply_saved_db_evidence(producer, evidence, |which| {
+        db.ok_or(which.producer_error())??.gimg_proof(which, record)
+    })
+}
+
+fn apply_saved_db_evidence(
     producer: savefmt::SavedDbProducer, mut evidence: SavedPlaneLayouts,
+    proof: impl FnOnce(DsPlane) -> Result<PlaneLayout, &'static str>,
 ) -> SavedPlaneLayouts {
     let which = match producer {
         savefmt::SavedDbProducer::Depth => DsPlane::Depth,
         savefmt::SavedDbProducer::Stencil => DsPlane::Stencil,
     };
-    let mut apply = || -> Result<(), &'static str> {
-        let p = db.ok_or(which.producer_error())??.proof(which, record)?;
+    let apply = || -> Result<(), &'static str> {
+        let p = proof(which)?;
         let meta = p.htile.zip(p.meta_range()).map(|(h, r)| (
             SavedStencilHtile { base: r.base, bytes: r.len, depth_sw_mode: h.depth_sw_mode, pipe_aligned: h.pipe_aligned },
             h.stencil,

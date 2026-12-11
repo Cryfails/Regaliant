@@ -721,6 +721,11 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 evidence.failure(name);
                 evidence.unevaluated("draw_state:target_decode");
                 evidence.unevaluated("draw_attachment_load:target_decode");
+                if super::super::regs::regvalid::draw(regs, c.opcode).is_ok() {
+                    targets::observe_bound_image_specs(regs, sel, evidence);
+                } else {
+                    evidence.unevaluated("draw_target_bindings:register_proof");
+                }
             }
         }
         let sub = cx.io.arena.submission(at.queue, at.submit);

@@ -35,7 +35,7 @@
 //! and the same copy. A draw whose images have no marked cell pays nothing more.
 
 use super::*;
-use super::super::issue::allwhy::{Evidence, ImageWork};
+use super::super::issue::allwhy::{Evidence, ImageCheck, ImageRegion, ImageResult, ImageStage, ImageWork};
 use ash::vk::Handle;
 
 /// The cells of one image whose newest bytes are the arena's.
@@ -390,9 +390,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Ok(Some(plan)) => {
                 for cell in plan.cells {
                     let work = ImageWork::Refill(base, cell.level, cell.layer);
-                    evidence.image_pending(work, "image_refill:source_after_sync");
-                    evidence.image_pending(work, "image_refill:staging_allocation");
-                    evidence.image_pending(work, "image_refill:recorded_upload");
+                    evidence.image_pending(work, ImageCheck::RefillSource);
+                    evidence.image_pending(work, ImageCheck::RefillStaging);
+                    evidence.image_pending(work, ImageCheck::RefillUpload);
                 }
             }
             _ => {}
@@ -502,7 +502,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     let evidence = evidence.as_deref_mut().expect("run-all evidence");
                     match super::gpudetile::observed_available() {
                         Some(false) => evidence.failure(name::IMAGE_GPU_DETILE_UNAVAILABLE),
-                        None => evidence.image_pending(ImageWork::Refill(base, level, layer), "image_refill:device_detile_pipeline"),
+                        None => evidence.image_pending(ImageWork::Refill(base, level, layer), ImageCheck::RefillDeviceDetile),
                         Some(true) => {}
                     }
                 } else if !detile_ok() {
@@ -532,7 +532,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// source is known to be readable, so a refusal leaves no half-served image.
     pub(super) fn refill_run(&mut self, io: &mut Io<'_>, base: u64, plan: Plan) -> Result<(), &'static str> {
         for r in &plan.sync {
-            self.sync_to_arena_of(io, *r)?;
+            let synced = self.sync_to_arena_of(io, *r);
+            self.observe_image_result(ImageStage::RefillSync, &synced, || None);
+            synced?;
             self.refill.counts[3] += 1;
         }
         // The sources, as the arena stands now (a sync may have made a cell device-written).
@@ -546,15 +548,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             for c in &plan.cells {
                 let view = ViewFill { lo: c.window.0, hi: c.window.1, base_level: c.level, last_level: c.level };
                 let abs = GuestRange { base: lo + u64::from(c.layer) * layout.slice_size + c.window.0, len: c.window.1 - c.window.0 };
+                let region = || ImageRegion { base, image: e.image, aspect: copy_aspect.as_raw(), levels: (c.level, 1),
+                    layers: (c.layer, 1), rect: None, samples: None };
                 if io.arena.gpu_written(abs) {
                     if !super::gpudetile::available() {
+                        self.ledger.diagnostics.record(|out| out.image_finding(ImageStage::RefillDetile, Some(region()), ImageResult::Failed(name::IMAGE_GPU_DETILE_UNAVAILABLE)));
                         return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
                     }
-                    device.push(device_layer(io.arena, base, layout, Some(&view), c.layer)?);
+                    let source = device_layer(io.arena, base, layout, Some(&view), c.layer);
+                    self.ledger.diagnostics.record(|out| {
+                        if let Err(why) = source.as_ref() {
+                            out.image_finding(ImageStage::RefillSource, Some(region()), ImageResult::Failed(why));
+                        }
+                    });
+                    device.push(source?);
                 } else {
                     let mut names = BTreeSet::new();
                     let done = upload_layers_from(c.layer, base, c.layer + 1, layout, Some(&view), io.arena, &mut names, &mut staging, &mut cpu_regions);
                     if !done.contains(&c.layer) {
+                        self.ledger.diagnostics.record(|out| {
+                            out.image_finding(ImageStage::RefillSource, Some(region()), ImageResult::Failed(name::IMAGE_MEMORY_WRITE_NOT_APPLIED));
+                        });
                         // The reasons the bytes could not be read are the holes of this use.
                         for n in names {
                             io.holes.hole(Hole { name: n, addr: base, at: None, area: None, detail: None, span: None });
@@ -575,10 +589,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     at += super::gpudetile::slot_bytes(w[7]);
                 }
             }
-            let (buffer, memory, addr) = c.device_buffer_addressed(at, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+            let staged = c.device_buffer_addressed(at, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
                 crate::warn!("native images: refill staging {at} bytes: {e}");
                 name::IMAGE_UPLOAD
-            })?;
+            });
+            self.observe_image_result(ImageStage::RefillStaging, &staged, || None);
+            let (buffer, memory, addr) = staged?;
             self.hold(super::memstat::Kind::Upload, buffer, memory, at);
             let mut jobs = Vec::new();
             let mut regions = Vec::new();
@@ -590,16 +606,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     regions.push(*r);
                 }
             }
-            super::gpudetile::record(io.rec.cmd(), &jobs)?;
+            let recorded = super::gpudetile::record(io.rec.cmd(), &jobs);
+            self.observe_image_result(ImageStage::RefillDetile, &recorded, || None);
+            recorded?;
+            self.ledger.diagnostics.record(|out| {
+                out.completed.extend(regions.iter().map(|r| (ImageWork::Refill(base, r.mip, r.layer), ImageCheck::RefillDeviceDetile)));
+            });
             bytes += at;
             device_stage = Some((buffer, regions));
         }
         let mut host_stage = None;
         if !cpu_regions.is_empty() {
-            let (buffer, memory, ptr) = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+            let staged = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
                 crate::warn!("native images: refill staging {} bytes: {e}", staging.len());
                 name::IMAGE_UPLOAD
-            })?;
+            });
+            self.observe_image_result(ImageStage::RefillStaging, &staged, || None);
+            let (buffer, memory, ptr) = staged?;
             unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };
             self.hold(super::memstat::Kind::Upload, buffer, memory, staging.len() as u64);
             bytes += staging.len() as u64;
@@ -609,6 +632,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         io.rec.image_use(image, aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
         if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
+            self.ledger.diagnostics.record(|out| out.image_finding(ImageStage::RefillRecord, None, ImageResult::Failed(why)));
             return Err(why);
         }
         for (buffer, regions) in device_stage.into_iter().chain(host_stage) {
@@ -745,7 +769,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 impl<D: ImageDiagnostics> NativeImages<D> {
     #[inline(always)]
     pub(super) fn note_refill<I: Iterator<Item = (u32, u32)>>(&mut self, base: u64, copied: impl FnOnce() -> I) {
-        self.ledger.diagnostics.record(|out| out.completed.extend(copied().map(|(level, layer)| ImageWork::Refill(base, level, layer))));
+        self.ledger.diagnostics.record(|out| {
+            for (level, layer) in copied() {
+                let work = ImageWork::Refill(base, level, layer);
+                out.completed.extend([ImageCheck::RefillSource, ImageCheck::RefillStaging, ImageCheck::RefillUpload].map(|check| (work, check)));
+            }
+        });
     }
 
     /// See [`ImageStore::refill_watch_begin`].

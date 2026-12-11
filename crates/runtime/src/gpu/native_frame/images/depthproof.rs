@@ -51,13 +51,44 @@ pub(in crate::gpu::native_frame::images) fn bases_proven(t: &TargetSpec) -> Resu
     Ok(())
 }
 
+pub(super) fn observe_bases<const OBSERVE: bool>(checks: &mut TargetChecks<OBSERVE>, depth: Option<(u64, u32)>, stencil: Option<(u64, u32)>) -> Result<(), &'static str> {
+    for (plane, field) in [(depth, "depth base and swizzle block"), (stencil, "stencil base and swizzle block")] {
+        if let Some((base, mode)) = plane {
+            checks.require(base_ok(base, mode), DEPTH_BASE_UNPROVEN, field)?;
+        }
+    }
+    Ok(())
+}
+
+fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
 /// Whether any two of the half-open byte ranges `[base, end)` that are known overlap. A range that is not known (its size is not
 /// proven) is not compared: that plane is refused by its own name where its size is asked for.
 pub(in crate::gpu::native_frame::images) fn ranges_overlap(spans: &[Option<(u64, u64)>]) -> bool {
     spans.iter().enumerate().any(|(i, a)| match a {
-        Some(a) => spans[i + 1..].iter().flatten().any(|b| a.0 < b.1 && b.0 < a.1),
+        Some(a) => spans[i + 1..].iter().flatten().any(|b| overlap(*a, *b)),
         None => false,
     })
+}
+
+pub(super) fn observe_overlaps<const OBSERVE: bool>(checks: &mut TargetChecks<OBSERVE>, t: &TargetSpec, htile: u64, pipe_aligned: bool) -> Result<(), &'static str> {
+    let [mut depth, mut stencil, meta] = spans_of(t, htile, pipe_aligned);
+    if !base_ok(t.base, t.sw_mode) { depth = None; }
+    if t.stencil && !base_ok(t.stencil_base, t.stencil_sw_mode) { stencil = None; }
+    for (pair, field) in [
+        (t.stencil.then_some((depth, stencil)), "depth+stencil"),
+        (t.compressed.then_some((depth, meta)), "depth+HTILE"),
+        ((t.stencil && t.compressed).then_some((stencil, meta)), "stencil+HTILE"),
+    ] {
+        match pair {
+            Some((Some(a), Some(b))) => { checks.require(!overlap(a, b), DEPTH_RANGES_OVERLAP, field)?; }
+            Some(_) => checks.blocked(field, "proved plane spans"),
+            None => {}
+        }
+    }
+    Ok(())
 }
 
 /// The question `planes_disjoint` was last asked and its answer: the target, the HTILE base and PIPE_ALIGNED.

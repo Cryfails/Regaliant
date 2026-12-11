@@ -27,6 +27,65 @@ use crate::gpu::vk as gvk;
 
 mod join;
 
+struct ImageParity;
+
+impl crate::gpu::native_frame::issue::allwhy::ParityFixture for ImageParity {
+    type Outcome = (Result<vk::ImageView, &'static str>, Result<vk::ImageView, &'static str>, usize);
+
+    fn run<D, P>(&self, run_all: bool) -> Self::Outcome
+    where
+        D: crate::gpu::native_frame::issue::allwhy::ReplayDiagnostics,
+        P: crate::gpu::native_frame::prtpics::policy::Policy,
+    {
+        use ash::vk::Handle as _;
+        use crate::gpu::native_frame::compute::{At, Verdict};
+        let mut store = NativeImages::<WithPictures<D::Images, P>>::with_diagnostics();
+        store.lax_unread = run_all;
+        if P::ENABLED { store.log_writers(); }
+        let layout = super::refill::layout_of(0, 56, 16, 16, 1, 6);
+        let mut e = super::refill::entry(A, layout, vk::Format::R8G8B8A8_UNORM, Made::Texture, 1, 6);
+        e.image = vk::Image::from_raw(1);
+        let bad = ViewKey { ty: vk::ImageViewType::CUBE.as_raw(), format: vk::Format::D32_SFLOAT.as_raw(),
+            aspect: vk::ImageAspectFlags::COLOR.as_raw(), comps: [0; 4], levels: (0, 1), layers: (0, 6), min_lod: 0, purpose: Purpose::Sampled };
+        let good = ViewKey { ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), layers: (0, 1), ..bad };
+        let view = vk::ImageView::from_raw(2);
+        e.views.insert(good, view);
+        store.surfaces.insert(A, e);
+        let at = At { queue: 1, submit: 2, packet: 0x2000, seq: 3 };
+        store.set_command(at.cmd());
+        let mut totals = D::Totals::default();
+        let mut frame = D::start(&totals, 4);
+        if D::ENABLED { store.observe_image_frame(4); store.observe_image_command(at); }
+        let missed = store.view(A, bad);
+        let hit = store.view(A, good);
+        assert_eq!(missed, Err(name::IMAGE_CUBE_UNSUPPORTED));
+        assert_eq!(hit, Ok(view));
+        store.log_read(A, &|| "cached sampled view".into());
+        let pictures = store.take_prt_reads();
+        assert_eq!(pictures.bases.into_iter().collect::<Vec<_>>(), if P::ENABLED { vec![A] } else { Vec::new() });
+        assert!(!pictures.resolver);
+        assert_eq!(store.census_on(), <D::Census as crate::gpu::native_frame::issue::allwhy::Census>::ENABLED);
+        if D::ENABLED {
+            let frame = D::collecting(&mut frame);
+            let opcode = crate::hle::libs::agc_cmd::op::DRAW_INDEX_AUTO;
+            let evidence = frame.start(at, opcode);
+            store.observe_image_writes(at.cmd(), false, evidence, None);
+            assert!(evidence.contains(name::IMAGE_CUBE_UNSUPPORTED));
+            assert!(evidence.contains(name::IMAGE_FORMAT_USAGE));
+            frame.finish(at, opcode, Verdict::Skip(name::IMAGE_CUBE_UNSUPPORTED), Some(name::IMAGE_CUBE_UNSUPPORTED.into()), false, false);
+        }
+        assert_eq!(D::finish(frame, &mut totals).is_some(), D::ENABLED);
+        let views = store.surfaces[&A].views.len();
+        store.surfaces.clear();
+        (missed, hit, views)
+    }
+}
+
+#[test]
+fn allwhy_image_view_miss_and_cache_hit_preserve_native_outcomes_across_replay_policies() {
+    crate::gpu::native_frame::issue::allwhy::check_parity(ImageParity);
+}
+
 /// Where the test arena starts and how far it goes: every base below is inside it.
 const ARENA: u64 = 0x1000_0000;
 const ARENA_LEN: usize = 0x40_0000;

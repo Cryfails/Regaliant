@@ -13,6 +13,8 @@ mod sealed {
     pub trait Sealed {}
     impl<const CENSUS: bool> Sealed for super::WithoutAllWhy<CENSUS> {}
     impl Sealed for super::Observed {}
+    #[cfg(test)]
+    impl Sealed for super::WithoutCensus {}
     impl<D: super::Diagnostics, P: super::Policy> Sealed for super::WithPictures<D, P> {}
 }
 
@@ -74,6 +76,26 @@ impl Diagnostics for Observed {
 
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct WithoutCensus(Observed);
+
+#[cfg(test)]
+impl Diagnostics for WithoutCensus {
+    const ENABLED: bool = true;
+    const CENSUS: bool = false;
+    type Parked = ObservedRows;
+    type Pictures = Off;
+
+    fn record(&mut self, event: impl FnOnce(&mut Observed)) { self.0.record(event); }
+    fn state(&self) -> Option<&Observed> { self.0.state() }
+    fn park(&mut self, base: u64) -> Self::Parked { self.0.park(base) }
+    fn restore(&mut self, rows: Self::Parked) { self.0.restore(rows); }
+    fn advance_parked(&self, rows: &mut Self::Parked, base: u64, image: ash::vk::Image) {
+        self.0.advance_parked(rows, base, image);
+    }
+}
+
 /// Replay can select picture evidence independently of census and writer evidence.
 pub(crate) struct WithPictures<D, P>(D, std::marker::PhantomData<P>);
 
@@ -127,6 +149,6 @@ mod tests {
         let mut replay = NativeImages::<<Collect as ReplayDiagnostics>::Images>::with_diagnostics();
         replay.note_bind(0, || true, || ImageWork::Target(None));
         replay.note_refill(0, || [(1, 2)].into_iter());
-        assert_eq!(replay.ledger.diagnostics.completed.len(), 2);
+        assert_eq!(replay.ledger.diagnostics.completed.len(), 4);
     }
 }

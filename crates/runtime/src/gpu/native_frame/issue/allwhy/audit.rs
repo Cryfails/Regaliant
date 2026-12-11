@@ -198,6 +198,11 @@ const BOUNDARIES: &[Boundary] = &[
         route: Route::Outside("accepted encodings belong to legacy reader counters"),
         witness: reader_counts_and_named_details_are_distinct,
     },
+    Boundary {
+        file: "issue/sched.rs", owner: "holes_after_fence", predicate: "self.images.finish_image_findings(D::collecting(&mutself.allwhy))",
+        route: Route::Continue("each image finding belongs to its explicit command or to the frame event list"),
+        witness: late_image_findings_keep_command_scope,
+    },
 ];
 
 struct Function<'a> {
@@ -287,6 +292,101 @@ fn finalized_outcome_boundaries_are_classified() {
     for route in BOUNDARIES {
         (route.witness)();
     }
+}
+
+/// Image target guard arguments name the register fields, or the owning plane
+/// rule for a table of pairs. Scope here is the guards shared with strict target decode.
+const TARGET_GUARDS: &[(&str, &str, &str)] = &[
+    ("images/target_spec.rs", "color_target_view_checked", "\"CB_COLOR_VIEW.MIP_LEVEL\""),
+    ("images/target_spec.rs", "color_target_view_checked", "\"CB_COLOR_ATTRIB2.MAX_MIP\""),
+    ("images/target_spec.rs", "color_target_view_checked", "\"CB_COLOR_ATTRIB3.RESOURCE_TYPE\""),
+    ("images/target_spec.rs", "color_target_view_checked", "\"CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START\""),
+    ("images/target_spec.rs", "depth_target_view_checked", "\"DB_DEPTH_VIEW.MIPID\""),
+    ("images/target_spec.rs", "depth_target_view_checked", "\"DB_Z_INFO.MAXMIP\""),
+    ("images/target_spec.rs", "depth_target_view_checked", "\"DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START\""),
+    ("images/target_spec.rs", "format", "\"format selection\""),
+    ("images/target_spec.rs", "color_target_spec_checked", "\"CB_COLOR_INFO.ENDIAN\""),
+    ("images/target_spec.rs", "color_target_spec_checked", "\"CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS\""),
+    ("images/target_spec.rs", "color_target_spec_checked", "\"CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments\""),
+    ("images/colorproof.rs", "observe_bases", "\"color base and swizzle block\""),
+    ("images/colorproof.rs", "observe_bases", "\"DCC base\""),
+    ("images/colorproof.rs", "observe_overlaps", "\"overlapping color target planes\""),
+    ("images/depthproof.rs", "observe_bases", "field"),
+    ("images/depthproof.rs", "observe_overlaps", "field"),
+];
+
+fn check_target_guards(sources: &BTreeMap<String, String>, guards: &[(&str, &str, &str)]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut errors = Vec::new();
+    for (file, source) in sources.iter().filter(|(file, _)| file.starts_with("images/")) {
+        for f in functions(&production(source)) {
+            for (i, tokens) in f.body.windows(4).enumerate() {
+                if !matches!(tokens[0].text, "checks" | "self")
+                    || !tokens[1..].iter().map(|token| token.text).eq([".", "require", "("])
+                { continue; }
+                let end = until(f.body, i + 4, &[")"]);
+                let field = f.body.get(end.saturating_sub(1)).map_or("", |t| t.text);
+                let key = (file.as_str(), f.name, field);
+                if !guards.contains(&key) {
+                    errors.push(format!("{file}:{} unclassified target guard {} {field}", tokens[0].line, f.name));
+                } else if !seen.insert(key) {
+                    errors.push(format!("{file}:{} duplicate target guard {} {field}", tokens[0].line, f.name));
+                }
+            }
+        }
+    }
+    for &rule in guards {
+        if !seen.contains(&rule) { errors.push(format!("stale target guard {rule:?}")); }
+    }
+    errors
+}
+
+#[test]
+fn target_guard_inventory_rejects_new_and_repeated_predicates() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/native_frame");
+    let mut sources = BTreeMap::new();
+    rust_sources(&root, &root.join("images"), &mut sources);
+    let errors = check_target_guards(&sources, TARGET_GUARDS);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+
+    let file = "images/fixture.rs";
+    let mut fixture = BTreeMap::from([(file.into(), r#"
+        fn target() {
+            checks.require(first, refusal, "known")?;
+            checks.require(second, refusal, "known")?;
+            checks.require(third, other, "another input")?;
+            helper()?;
+        }
+        #[cfg(test)] mod decoy { fn target() { checks.require(foo, refusal, "test only"); } }
+    "#.into())]);
+    let guards = [(file, "target", "\"known\"")];
+    let errors = check_target_guards(&fixture, &guards);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("duplicate target guard")));
+    assert!(errors.iter().any(|e| e.contains("unclassified target guard")));
+    fixture.clear();
+    assert!(check_target_guards(&fixture, &guards)[0].contains("stale target guard"));
+}
+
+fn late_image_findings_keep_command_scope() {
+    use crate::hle::libs::agc_cmd::op::{DISPATCH_DIRECT, DRAW_INDEX_AUTO};
+    let draw = At { queue: 0, submit: 1, packet: 0x2000, seq: 7 };
+    let dispatch = At { queue: 1, submit: 2, packet: 0x3000, seq: 7 };
+    let mut frame = Frame::new(9);
+    frame.finish(draw, DRAW_INDEX_AUTO, Verdict::Done, None, false, false);
+    frame.finish(dispatch, DISPATCH_DIRECT, Verdict::Done, None, false, false);
+    let finding = ImageFinding { owner: Some(ImageOrigin { frame: 9, at: draw }), occurrence: 4,
+        stage: ImageStage::DepthRestoreClear, region: None, result: ImageResult::Failed("late_depth_fixture") };
+    frame.image_finding(finding.clone());
+    frame.image_finding(ImageFinding { owner: None, result: ImageResult::Failed("no_image_owner_fixture"), ..finding });
+    let holes = [Hole::new("map_without_packet", 0x4000), Hole::new("dispatch_actual", 0x5000)];
+    frame.start(dispatch, DISPATCH_DIRECT).actual_image_command_holes(CommandHoles { at: dispatch, start: 7, holes: &holes }, &BTreeSet::from([7]));
+    assert!(frame.start(draw, DRAW_INDEX_AUTO).contains("late_depth_fixture"));
+    assert!(!frame.start(dispatch, DISPATCH_DIRECT).contains("late_depth_fixture"));
+    assert!(!frame.start(dispatch, DISPATCH_DIRECT).contains("no_image_owner_fixture"));
+    assert!(!frame.start(dispatch, DISPATCH_DIRECT).contains("map_without_packet"));
+    assert!(frame.start(dispatch, DISPATCH_DIRECT).contains("dispatch_actual"));
+    assert!(frame.report(&mut Totals::default()).contains("no_image_owner_fixture"));
 }
 
 #[test]

@@ -1910,7 +1910,13 @@ pub trait ImageStore {
 
     fn observe_image_frame(&mut self, _frame: usize) {}
 
-    fn observe_image_writes(&mut self, _cmd: u64, _ran: bool, _evidence: &mut super::allwhy::Evidence) {}
+    fn observe_image_command(&mut self, _at: At) {}
+
+    fn finish_image_findings(&mut self, _allwhy: &mut super::allwhy::Frame) {}
+
+    fn observe_image_writes(&mut self, _cmd: u64, _ran: bool, evidence: &mut super::allwhy::Evidence, holes: Option<super::allwhy::CommandHoles<'_>>) {
+        if let Some(holes) = holes { evidence.actual_holes(holes.at, holes.holes); }
+    }
 
     fn observed_attachment_refused(&self, _base: u64, _layer: u32) -> bool {
         false

@@ -846,8 +846,7 @@ fn depth_of(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, DsFacts)
     }
     // A plane the draw only bounds-tests is still bound: the depth bounds test reads the stored depth (Vulkan, Fragment Operations: it
     // is skipped only with no depth attachment), and DEPTH_BOUNDS_ENABLE is independent of Z_ENABLE (PAL `SetupDbDepthControl`).
-    let bounds_only = has_depth && ctx(regs, 0x28800) & (1 << 3) != 0;
-    if !(facts.z_test || facts.s_test || facts.z_write || facts.s_write || bounds_only) {
+    if !uses_depth_attachment(regs, has_depth, &facts) {
         return Ok((None, facts));
     }
     // The exported test and op values reach a result only through the stencil test and its operations. With both faces
@@ -1082,6 +1081,28 @@ pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) 
 }
 
 use super::issue::allwhy::Evidence;
+
+#[inline]
+fn uses_depth_attachment(regs: &Regs, has_depth: bool, facts: &DsFacts) -> bool {
+    let bounds_only = has_depth && ctx(regs, 0x28800) & (1 << 3) != 0;
+    facts.z_test || facts.s_test || facts.z_write || facts.s_write || bounds_only
+}
+
+/// Inspect just the bound descriptions when another part of draw-state decode refused.
+/// The caller has proved the draw's register inputs. Native binding is still blocked.
+pub(super) fn observe_bound_image_specs(regs: &Regs, select: ColorSelect, evidence: &mut Evidence) {
+    if cb_mode(regs) == 1 {
+        for slot in 0..MAX_COLOR {
+            if select.mask(slot) != 0 && (ctx(regs, super::images::color_info_addr(slot as u32)) >> 2) & 31 != 0 {
+                let _ = super::images::observe_target_spec(regs, Some(slot as u32), evidence);
+            }
+        }
+    }
+    let facts = ds_facts_of(regs);
+    if uses_depth_attachment(regs, ctx(regs, 0x28040) & 3 != 0, &facts) {
+        let _ = super::images::observe_target_spec(regs, None, evidence);
+    }
+}
 
 /// Called with the geometry register proof. A rejected slot leaves the others' inputs intact.
 pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: &Modes, evidence: &mut Evidence) {

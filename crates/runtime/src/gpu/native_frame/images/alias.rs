@@ -730,6 +730,36 @@ mod tests {
         done(std::mem::ManuallyDrop::into_inner(images));
     }
 
+    #[test]
+    fn allwhy_clear_claim_reports_both_failed_jobs_without_taking_other_fills() {
+        use crate::gpu::native_frame::issue::allwhy::{ImageResult, ImageStage};
+        use super::super::target_spec::{MetaBind, MetaKind};
+
+        let mut images = NativeImages::<ImageDiagnosticsOn>::with_diagnostics();
+        let mut held = entry(A, chain(), 4, 2, Made::Color);
+        held.image = vk::Image::null();
+        images.surfaces.insert(A, held);
+        let target = TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 2,
+            slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0,
+            stencil_tiled: false, stencil_sw_mode: 0, samples: 1 };
+        let meta = |base| MetaBind { base, size: Ok(0x200), pipe_aligned: true,
+            kind: MetaKind::Dcc { comp_swap: 0, words: [0, 0], shared: false } };
+        let mut clear = |base| {
+            images.meta.add(base, base + 0x200, 0x0000_0000);
+            images.color_clear_job(&Regs::unwritten(), 0, target, vk::Image::null(), meta(base)).unwrap().unwrap()
+        };
+        let first = clear(A + 0x1000_0000);
+        let unaffected = clear(A + 0x2000_0000);
+        assert!(images.validate_color_clears(&[first, unaffected]).is_ok());
+        images.meta.take(A + 0x1000_0000, A + 0x1000_0200);
+        assert!(images.claim_attachment_clears(&[first, first, unaffected], None).is_err());
+        let observations = &images.ledger.diagnostics.image_boundary_findings;
+        assert_eq!(observations.iter().filter(|entry| entry.stage == ImageStage::ColorClearFill).count(), 2);
+        assert!(observations.iter().any(|entry| entry.stage == ImageStage::ColorClearOverlap && matches!(entry.result, ImageResult::Failed(_))));
+        assert!(images.validate_color_clears(&[unaffected]).is_ok());
+        images.surfaces.clear();
+    }
+
     /// 512x512 RGBA8 (64 KiB R_X), 4 levels: levels 0 to 2 lie in blocks of their own, level 3 is in the tail block.
     fn chain() -> NativeLayout {
         layout_of(27, 512, 512, 4, 1)
@@ -1093,6 +1123,48 @@ mod tests {
         s.surfaces.get_mut(&A).unwrap().deferred.clear();
         assert_eq!(s.take_deferred_holes(A, A, 1, 1, (0, 1)), None);
         done(s);
+    }
+
+    #[test]
+    fn allwhy_delayed_uncovered_read_retains_the_original_initializer_across_frames() {
+        use crate::gpu::native_frame::issue::allwhy::{Collect, ReplayDiagnostics};
+        use crate::hle::libs::agc_cmd::op::DRAW_INDEX_AUTO;
+        use ash::vk::Handle as _;
+
+        let mut store = NativeImages::<ImageDiagnosticsOn>::with_diagnostics();
+        let producer = At { queue: 0, submit: 5, packet: 0x2000, seq: 4 };
+        let consumer = At { queue: 1, submit: 2, packet: 0x3000, seq: 4 };
+        let mut held = entry(A, chain(), 4, 2, Made::Texture);
+        held.image = vk::Image::from_raw(1);
+        held.created_holes = true;
+        held.deferred = vec![name::GPU_IMAGE_SAVED_SPEC_DIFFERS.into()];
+        store.observe_image_frame(0);
+        store.observe_image_command(producer);
+        store.ledger.diagnostics.record(|out| out.note_initial_contents(held.image, &held.deferred));
+        store.surf_insert(A, held);
+        store.ledger.named.insert(A);
+        store.ledger.record_levels(A, 0, 0, (0, 1));
+        let mut totals = <Collect as ReplayDiagnostics>::Totals::default();
+        let mut frame = Collect::start(&totals, 0);
+        let evidence = frame.start(producer, DRAW_INDEX_AUTO);
+        store.observe_image_writes(producer.cmd(), true, evidence, None);
+        frame.finish(producer, DRAW_INDEX_AUTO, compute::Verdict::Done, None, false, false);
+        assert!(!Collect::finish(frame, &mut totals).unwrap().contains(name::GPU_IMAGE_SAVED_SPEC_DIFFERS));
+
+        store.observe_image_frame(1);
+        store.observe_image_command(consumer);
+        assert!(store.take_deferred_holes(A, A, 0, 0, (0, 1)).is_none());
+        assert!(store.take_deferred_holes(A, A, 1, 1, (0, 1)).is_some());
+        assert!(store.take_deferred_holes(A, A, 1, 1, (0, 1)).is_none());
+        let mut frame = Collect::start(&totals, 1);
+        let evidence = frame.start(consumer, DRAW_INDEX_AUTO);
+        store.observe_image_writes(consumer.cmd(), true, evidence, None);
+        assert!(evidence.contains(name::GPU_IMAGE_SAVED_SPEC_DIFFERS));
+        frame.finish(consumer, DRAW_INDEX_AUTO, compute::Verdict::Done, None, false, false);
+        let report = Collect::finish(frame, &mut totals).unwrap();
+        assert!(report.contains("initial contents frame=0 q0 submit=5 packet=0x2000 seq=4"), "{report}");
+        assert!(store.ledger.diagnostics.deferred_contents.is_empty());
+        store.surfaces.clear();
     }
 
     /// The bytes of (level, layer) of the surface at `b` (its own layout's span).

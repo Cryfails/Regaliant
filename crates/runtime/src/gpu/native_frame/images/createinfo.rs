@@ -184,6 +184,10 @@ pub(super) fn observe_usage_and_extent(usage: Option<vk::ImageUsageFlags>, featu
     if let Some(why) = usage.and_then(|usage| crate::gpu::offer::Offer::image_usage_refusal(usage, features)) {
         evidence.failure(why);
     }
+    observe_extent(extent_fits, evidence);
+}
+
+pub(super) fn observe_extent(extent_fits: Option<bool>, evidence: &mut Evidence) {
     match extent_fits {
         Some(false) => evidence.failure(name::IMAGE_OVER_LIMIT),
         None => evidence.unevaluated("image_create:device_extent_limits"),

@@ -42,6 +42,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn sparse_remap(&mut self, io: &mut Io<'_>, changes: &[ImageChange]) -> Result<(), &'static str> {
         self.depth_moves.finish(changes);
         for ch in changes {
+            let generations = || (ch.generation, ch.generation);
             let Some(base) = self.surfaces.iter().find(|(_, e)| e.sparse == Some(ch.id)).map(|(b, _)| *b) else { continue };
             let Some(rec) = self.sparse.records.get(&ch.id) else { continue };
             let e = &self.surfaces[&base];
@@ -62,7 +63,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let aspect = copy_aspect(e.format, e.aspect);
             if DsPlane::of_aspect(aspect).is_some() && ch.depth_tracked {
                 if let Err(why) = self.remap_depth(io, base, ch) {
-                    self.refuse_map_copy(io, base, why);
+                    self.refuse_map_copy(io, base, why, generations);
                 }
                 continue;
             }
@@ -70,7 +71,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Ok(l) => l.clone(),
                 Err(why) => {
                     if DsPlane::of_aspect(aspect).is_some() {
-                        self.refuse_map_copy(io, base, why.name());
+                        self.refuse_map_copy(io, base, why.name(), generations);
                     }
                     continue;
                 }
@@ -95,9 +96,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             } else {
                 e.check_map_plane(ch.image, base, &layout, aspect, rec.levels, rec.layers)
             };
+            let independent_stencil = (D::ENABLED && combined && primary_check.is_err()).then(&stencil_check);
             let layout_check = primary_check.and_then(|()| if combined { stencil_check() } else { Ok(()) });
             if let Err(why) = layout_check {
-                self.refuse_map_copy(io, base, why);
+                if let Some(Err(stencil)) = independent_stencil {
+                    self.observe_map_failure(base, Some(vk::ImageAspectFlags::STENCIL), stencil, generations);
+                }
+                self.refuse_map_copy(io, base, why, generations);
                 continue;
             }
             let rec = self.sparse.records.get_mut(&ch.id).expect("live sparse record");
@@ -140,7 +145,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             });
             let format = self.surfaces[&base].format;
             if let Err(why) = check_copy_depth_range(format, aspect, &upload.bytes[..primary_bytes], &|| self.transfer_caps()) {
-                self.refuse_map_copy(io, base, why);
+                self.refuse_map_copy(io, base, why, generations);
                 continue;
             }
             let Some(e) = self.surfaces.get_mut(&base) else { continue };
@@ -169,7 +174,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let copies = match upload.copies(aspect, io.rec.graphics_queue()) {
                 Ok(copies) => copies,
                 Err(why) => {
-                    self.refuse_map_copy(io, base, why);
+                    self.refuse_map_copy(io, base, why, generations);
                     continue;
                 }
             };

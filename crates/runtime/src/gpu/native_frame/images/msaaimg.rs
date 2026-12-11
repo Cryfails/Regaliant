@@ -54,10 +54,23 @@ pub(super) fn count_flag(samples: u32) -> Option<vk::SampleCountFlags> {
 /// ? util_logbase2(samples) : levels - 1)` (`S_00A014_MAX_MIP` before gfx11, `S_00A004_MAX_MIP` from it). So MAX_MIP is the log2 and equals
 /// LAST_LEVEL (best evidence, G391); 0, the count and any other value stay `texture_msaa_range_unmodeled`. Any other field is the same refusal.
 pub fn samples_of_tsharp(base_level: u32, last_level: u32, max_mip: u32) -> Result<u32, &'static str> {
-    if base_level != 0 || !(1..=3).contains(&last_level) || max_mip != last_level {
-        return Err(name::TEXTURE_MSAA_RANGE);
-    }
+    check_tsharp_sample_fields(base_level, last_level, max_mip, |_| Err(name::TEXTURE_MSAA_RANGE))?;
     Ok(1u32 << last_level)
+}
+
+fn check_tsharp_sample_fields(base_level: u32, last_level: u32, max_mip: u32, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    if base_level != 0 { refuse("BASE_LEVEL")?; }
+    if !(1..=3).contains(&last_level) { refuse("LAST_LEVEL")?; }
+    if max_mip != last_level { refuse("MAX_MIP differs from LAST_LEVEL")?; }
+    Ok(())
+}
+
+pub(super) fn observe_tsharp_sample_fields(base_level: u32, last_level: u32, max_mip: u32, evidence: &mut super::super::issue::allwhy::Evidence) {
+    let _ = check_tsharp_sample_fields(base_level, last_level, max_mip, |field| {
+        evidence.failure(name::TEXTURE_MSAA_RANGE);
+        evidence.detail(name::TEXTURE_MSAA_RANGE, field);
+        Ok(())
+    });
 }
 
 /// The decision for one multisampled image: the sample count flag to make it with, and whether its contents can be moved at all.
@@ -393,14 +406,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn msaa_storage_view(&mut self, base: u64) -> Result<vk::ImageView, &'static str> {
         let e = self.surfaces.get_mut(&base).ok_or(name::IMAGE_CREATE)?;
         let key = storage_key(e.format, e.layers)?;
-        Self::view_in(e, base, key)
+        Self::view_recorded(e, base, key, &mut self.ledger.diagnostics)
     }
 
     /// The first contents of a multisampled colour image just made: one `msaa_image_store` dispatch per layer from the planes at `fills`. The image
     /// is moved to the layout a storage write needs (`Use::Write`), which orders it after the pattern clear recorded before.
     pub(super) fn record_msaa_store(&mut self, io: &mut Io<'_>, e: &mut Entry, base: u64, ms: &detile::MsaaLayout, fills: &[Fill]) -> Result<(), &'static str> {
         let key = storage_key(e.format, e.layers)?;
-        let view = Self::view_in(e, base, key)?;
+        let view = Self::view_recorded(e, base, key, &mut self.ledger.diagnostics)?;
         io.rec.image_use(e.image, e.aspect, Use::Write);
         let stride = plane_stride(ms.width, ms.height, ms.elem_log2);
         let jobs: Vec<Job> = fills.iter().map(|f| Job { view, addr: f.addr, width: ms.width, height: ms.height, frags: ms.frags, elem_log2: ms.elem_log2, layer: f.layer, stride }).collect();

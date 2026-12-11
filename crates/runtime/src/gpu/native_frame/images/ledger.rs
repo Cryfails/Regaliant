@@ -121,6 +121,7 @@ pub(super) type WriteLedger = Ledger<NoDiag>;
 type Cell = (u64, u32, u32);
 type WriterRef = super::issue::allwhy::WriterRef;
 type ImageWork = super::issue::allwhy::ImageWork;
+use super::issue::allwhy::{ImageCheck, ImageFinding, ImageOrigin, ImageRegion, ImageResult, ImageSource, ImageStage};
 type CarriedWriters = BTreeMap<(u64, u64, u32, u32), CarriedCell>;
 
 #[derive(Default)]
@@ -129,8 +130,59 @@ pub(crate) struct Observed {
     pub(super) cells: BTreeMap<Cell, ObservedCell>,
     pub(super) carry: CarriedWriters,
     pending: Vec<(Span, Must)>,
-    pub(super) completed: Vec<ImageWork>,
+    pub(super) completed: Vec<(ImageWork, ImageCheck)>,
     pub(super) taints: Vec<String>,
+    pub(super) image_owner: Option<ImageOrigin>,
+    pub(super) image_occurrence: usize,
+    pub(super) image_findings: Vec<ImageFinding>,
+    pub(super) image_boundary_findings: Vec<ImageFinding>,
+    pub(super) unowned_image_holes: BTreeSet<usize>,
+    pub(super) deferred_contents: BTreeMap<vk::Image, BTreeMap<String, BTreeSet<ImageSource>>>,
+    pub(super) format_features: BTreeMap<i32, vk::FormatFeatureFlags>,
+}
+
+impl Observed {
+    pub(super) fn image_finding(&mut self, stage: ImageStage, region: Option<ImageRegion>, result: ImageResult) {
+        self.image_finding_at(self.image_owner, stage, region, result);
+    }
+
+    pub(super) fn image_finding_at(&mut self, owner: Option<ImageOrigin>, stage: ImageStage, region: Option<ImageRegion>, result: ImageResult) {
+        let occurrence = self.image_occurrence;
+        self.image_occurrence += 1;
+        let finding = ImageFinding { owner, occurrence, stage, region, result };
+        if owner.is_some() {
+            self.image_findings.push(finding);
+        } else {
+            self.image_boundary_findings.push(finding);
+        }
+    }
+
+    pub(super) fn note_initial_contents(&mut self, image: vk::Image, names: &[String]) {
+        let Some(origin) = self.image_owner.filter(|_| !names.is_empty()) else { return; };
+        let occurrence = self.image_occurrence;
+        self.image_occurrence += 1;
+        let debts = self.deferred_contents.entry(image).or_default();
+        for name in names {
+            debts.entry(name.clone()).or_default().insert(ImageSource { origin, occurrence });
+        }
+    }
+
+    pub(super) fn copy_initial_contents(&mut self, old: vk::Image, new: vk::Image, names: &[String]) {
+        let Some(mut prior) = self.deferred_contents.remove(&old) else { return; };
+        for name in names {
+            if let Some(sources) = prior.remove(name) {
+                self.deferred_contents.entry(new).or_default().entry(name.clone()).or_default().extend(sources);
+            }
+        }
+    }
+
+    pub(super) fn use_initial_contents(&mut self, region: ImageRegion, names: &[String]) {
+        let mut debts = self.deferred_contents.remove(&region.image).unwrap_or_default();
+        for name in names {
+            let sources = debts.remove(name).unwrap_or_default();
+            self.image_finding(ImageStage::InitialContents, Some(region), ImageResult::DeferredContents { name: name.clone(), sources });
+        }
+    }
 }
 
 #[derive(Default)]
@@ -338,6 +390,7 @@ impl Observed {
             }
         }
         self.pending.clear();
+        self.unowned_image_holes.clear();
         self.completed.clear();
         self.taints.clear();
     }

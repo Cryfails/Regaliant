@@ -64,7 +64,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The views the image had, made again on the new image (the representative surface of the base points at one of them).
         let mut moved: Vec<(vk::ImageView, vk::ImageView)> = Vec::new();
         for (key, v) in &old.views {
-            match Self::view_in(&mut new, base, *key) {
+            match Self::view_recorded(&mut new, base, *key, &mut self.ledger.diagnostics) {
                 Ok(nv) => moved.push((*v, nv)),
                 Err(e) => {
                     for nv in new.views.values() {
@@ -93,6 +93,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         unsafe { c.device.cmd_copy_image(cmd, old_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
         self.srgb_family.insert(base);
         // The new image takes the base's place; the old one is retired (a use of it from now on is refused by name when live).
+        self.ledger.diagnostics.record(|out| out.copy_initial_contents(old_image, image, &new.deferred));
         if let Some(gone) = self.surf_insert(base, new) {
             self.bury(gone);
         }

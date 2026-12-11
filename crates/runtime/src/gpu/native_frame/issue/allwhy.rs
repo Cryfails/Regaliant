@@ -65,12 +65,14 @@ impl ReplayDiagnostics for NoDiag {
     fn cp_writes(_: &mut ()) -> &mut Vec<CpWrite> { unreachable!("AllWhy disabled") }
 }
 
-pub(in crate::gpu::native_frame) struct Collect;
+pub(in crate::gpu::native_frame) type Collect = Collector<ReplayCensus, ImageDiagnosticsOn>;
 
-impl ReplayDiagnostics for Collect {
+pub(in crate::gpu::native_frame) struct Collector<C, I>(std::marker::PhantomData<(C, I)>);
+
+impl<C: Census, I: ImageDiagnostics> ReplayDiagnostics for Collector<C, I> {
     const ENABLED: bool = true;
-    type Images = ImageDiagnosticsOn;
-    type Census = ReplayCensus;
+    type Images = I;
+    type Census = C;
     type Frame = Frame;
     type Totals = Totals;
     type ReaderPacket = Option<(At, u32, bool)>;
@@ -156,6 +158,29 @@ impl Census for ReplayCensus {
     fn take(rows: &mut Self::Rows) -> CensusRows { std::mem::take(rows.get_mut()) }
 }
 
+#[cfg(test)]
+pub(crate) trait ParityFixture {
+    type Outcome: PartialEq + std::fmt::Debug;
+
+    fn run<D: ReplayDiagnostics, P: super::super::prtpics::policy::Policy>(&self, run_all: bool) -> Self::Outcome;
+}
+
+#[cfg(test)]
+pub(crate) fn check_parity(fixture: impl ParityFixture) {
+    use super::super::{images::ImageAllWhyOnly, prtpics::policy::{Off, Record}};
+    type AllWhyOnly = Collector<NoDiag, ImageAllWhyOnly>;
+    for run_all in [false, true] {
+        let baseline = fixture.run::<NoDiag, Off>(run_all);
+        assert_eq!(baseline, fixture.run::<NoDiag, Record>(run_all));
+        assert_eq!(baseline, fixture.run::<StrictCensus, Off>(run_all));
+        assert_eq!(baseline, fixture.run::<StrictCensus, Record>(run_all));
+        assert_eq!(baseline, fixture.run::<AllWhyOnly, Off>(run_all));
+        assert_eq!(baseline, fixture.run::<AllWhyOnly, Record>(run_all));
+        assert_eq!(baseline, fixture.run::<Collect, Off>(run_all));
+        assert_eq!(baseline, fixture.run::<Collect, Record>(run_all));
+    }
+}
+
 type Name = Arc<str>;
 type Names = Arc<parking_lot::Mutex<HashSet<Name>>>;
 type Writes = Arc<parking_lot::RwLock<WriterIndex>>;
@@ -200,12 +225,139 @@ pub(crate) enum ImageWork {
     Refill(u64, u32, u32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ImageCheck {
+    StorageOverwrite,
+    TextureInitialContents,
+    TextureMemoryBind,
+    TextureRebind,
+    TargetInitialContents,
+    TargetMemoryBind,
+    SampleCountOffer,
+    CubeOffer,
+    RefillSource,
+    RefillStaging,
+    RefillUpload,
+    RefillDeviceDetile,
+}
+
+impl ImageCheck {
+    fn label(self) -> &'static str {
+        match self {
+            Self::StorageOverwrite => "storage_refill:whole_overwrite_proof",
+            Self::TextureInitialContents => "texture_create:initial_contents",
+            Self::TextureMemoryBind => "texture_create:image_memory_bind",
+            Self::TextureRebind => "texture_rebind:allocation_and_contents",
+            Self::TargetInitialContents => "target_create:initial_contents",
+            Self::TargetMemoryBind => "target_create:image_memory_bind",
+            Self::SampleCountOffer => "image_create:sample_count_offer",
+            Self::CubeOffer => "image_create:cube_compatible_offer",
+            Self::RefillSource => "image_refill:source_after_sync",
+            Self::RefillStaging => "image_refill:staging_allocation",
+            Self::RefillUpload => "image_refill:recorded_upload",
+            Self::RefillDeviceDetile => "image_refill:device_detile_pipeline",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ImageOrigin {
+    pub frame: usize,
+    pub at: At,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageStage {
+    CreateImage,
+    PlaceImageMemory,
+    BindImageMemory,
+    ViewImage,
+    ViewCube,
+    ViewFormat,
+    CreateView,
+    SavedPlane,
+    InitialContents,
+    ResidencyRoute,
+    MapCopy { first_generation: u64, last_generation: u64 },
+    ColorClearImage,
+    ColorClearFill,
+    ColorClearRefill,
+    ColorClearOverlap,
+    DepthClearClaim,
+    RefillSync,
+    RefillSource,
+    RefillStaging,
+    RefillDetile,
+    RefillRecord,
+    DepthRestoreSetup,
+    DepthRestoreSource,
+    DepthRestoreCpu,
+    DepthRestoreDevice,
+    DepthRestoreClear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImageRegion {
+    pub base: u64,
+    pub image: ash::vk::Image,
+    pub aspect: u32,
+    pub levels: (u32, u32),
+    pub layers: (u32, u32),
+    pub rect: Option<(i32, i32, u32, u32)>,
+    pub samples: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ImageSource {
+    pub origin: ImageOrigin,
+    pub occurrence: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImageResult {
+    Failed(&'static str),
+    Blocked(ImageStage),
+    Fallback(&'static str),
+    DeferredContents { name: String, sources: BTreeSet<ImageSource> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImageFinding {
+    pub owner: Option<ImageOrigin>,
+    pub occurrence: usize,
+    pub stage: ImageStage,
+    pub region: Option<ImageRegion>,
+    pub result: ImageResult,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CommandHoles<'a> {
+    pub at: At,
+    pub start: usize,
+    pub holes: &'a [Hole],
+}
+
+impl ImageFinding {
+    fn location(&self) -> String {
+        use ash::vk::Handle as _;
+        let mut detail = format!("image operation {} {:?}", self.occurrence, self.stage);
+        if let Some(r) = self.region {
+            let _ = write!(detail, " base={:#x} image={:#x} aspect={:#x} mips={}+{} layers={}+{}",
+                r.base, r.image.as_raw(), r.aspect, r.levels.0, r.levels.1, r.layers.0, r.layers.1);
+            if let Some((x, y, w, h)) = r.rect { let _ = write!(detail, " rect={x},{y}+{w}x{h}"); }
+            if let Some(mask) = r.samples { let _ = write!(detail, " samples={mask:#x}"); }
+        }
+        detail
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Evidence {
     strict: BTreeMap<Name, Failure>,
     taint: BTreeSet<Name>,
     unknown: BTreeSet<Name>,
-    pending_images: BTreeMap<ImageWork, BTreeSet<&'static str>>,
+    pending_images: BTreeMap<(ImageWork, ImageCheck), usize>,
+    image_fallbacks: BTreeSet<String>,
     emitted_attachments: BTreeSet<Hole>,
     names: Option<Names>,
     writes: Option<Writes>,
@@ -296,12 +448,45 @@ impl Evidence {
         self.unknown.remove(check);
     }
 
-    pub(crate) fn image_pending(&mut self, work: ImageWork, check: &'static str) {
-        self.pending_images.entry(work).or_default().insert(check);
+    pub(crate) fn image_pending(&mut self, work: ImageWork, check: ImageCheck) {
+        let uses = self.pending_images.entry((work, check)).or_default();
+        // An upload fulfills the physical cell for every caller of that cell.
+        // Binds with identical inputs can still fail at different points.
+        *uses = if matches!(work, ImageWork::Refill(..)) { 1 } else { *uses + 1 };
     }
 
-    pub(crate) fn image_completed(&mut self, work: ImageWork) {
-        self.pending_images.remove(&work);
+    pub(crate) fn image_completed(&mut self, work: ImageWork, check: ImageCheck) {
+        let key = (work, check);
+        if self.pending_images.get(&key) == Some(&1) {
+            self.pending_images.remove(&key);
+        }
+    }
+
+    pub(crate) fn image_finding(&mut self, finding: ImageFinding) {
+        match &finding.result {
+            ImageResult::Failed(name) => {
+                self.actual_failure(name);
+                self.strict_entry(name).observed_cause = true;
+                self.detail(name, finding.location());
+            }
+            ImageResult::Blocked(by) => self.unevaluated(format!("{}:requires {by:?}", finding.location())),
+            ImageResult::Fallback(name) => {
+                self.image_fallbacks.insert(format!("{name} {}", finding.location()));
+            }
+            ImageResult::DeferredContents { name, sources } => {
+                self.actual_failure(name);
+                self.strict_entry(name).observed_cause = true;
+                self.detail(name, finding.location());
+                if sources.is_empty() {
+                    self.unevaluated("image_initial_contents:originating_operation");
+                }
+                for source in sources {
+                    let at = source.origin.at;
+                    self.detail(name, format!("initial contents frame={} q{} submit={} packet={:#x} seq={} operation={}",
+                        source.origin.frame, at.queue, at.submit, at.packet, at.seq, source.occurrence));
+                }
+            }
+        }
     }
 
     pub(crate) fn reason(&mut self, reason: Reason) {
@@ -380,7 +565,12 @@ impl Evidence {
     }
 
     pub(in crate::gpu::native_frame) fn actual_holes(&mut self, at: At, holes: &[Hole]) {
-        for hole in holes.iter().filter(|hole| hole.at.is_none() || hole.at == Some(at)) {
+        self.actual_image_command_holes(CommandHoles { at, start: 0, holes }, &BTreeSet::new());
+    }
+
+    pub(crate) fn actual_image_command_holes(&mut self, range: CommandHoles<'_>, unowned: &BTreeSet<usize>) {
+        for (index, hole) in range.holes.iter().enumerate() {
+            if unowned.contains(&(range.start + index)) || hole.at.is_some_and(|at| at != range.at) { continue; }
             if self.emitted_attachments.contains(hole) {
                 continue;
             }
@@ -476,6 +666,16 @@ impl Frame {
 
     pub(in crate::gpu::native_frame) fn update_writes(&self, log: &[(u64, u64, u64, bool)]) {
         self.writes.write().update(log);
+    }
+
+    pub(crate) fn image_finding(&mut self, finding: ImageFinding) {
+        let row = finding.owner.filter(|owner| owner.frame == self.frame)
+            .and_then(|owner| self.index.get(&(owner.at.queue, owner.at.seq)).copied());
+        if let Some(row) = row {
+            self.rows[row].evidence.image_finding(finding);
+        } else {
+            self.events.insert(format!("{} owner={:?} result={:?}", finding.location(), finding.owner, finding.result));
+        }
     }
 
     pub(crate) fn prefix_writers(&self, len: usize, base: u64, end: u64) -> Vec<u64> {
@@ -695,7 +895,7 @@ impl Frame {
                 rules.insert(name, (roots, missing_root, failure.details));
             }
             let mut unknown = row.evidence.unknown;
-            unknown.extend(row.evidence.pending_images.into_values().flatten().map(|check| intern(&self.names, check)));
+            unknown.extend(row.evidence.pending_images.into_keys().map(|(_, check)| intern(&self.names, check.label())));
             let no_verdict = row.verdict.is_none();
             if no_verdict {
                 unknown.insert(intern(&self.names, "verdict"));
@@ -766,6 +966,9 @@ impl Frame {
             );
             if let Some(Verdict::SkipDetail(_, detail)) = row.verdict {
                 let _ = write!(line, " detail={detail:#x}");
+            }
+            for fallback in row.evidence.image_fallbacks {
+                let _ = write!(line, " image_fallback:{fallback:?}");
             }
             let mut findings = 0;
             for (name, (roots, incomplete, details)) in rules {
@@ -1199,14 +1402,28 @@ mod tests {
         let evidence = frame.start(at, op::DRAW_INDEX_AUTO);
         let first = ImageWork::Refill(0x1000, 0, 0);
         let second = ImageWork::Refill(0x1000, 1, 0);
-        evidence.image_pending(first, "image_refill:source_after_sync");
-        evidence.image_pending(second, "image_refill:source_after_sync");
-        evidence.image_pending(first, "image_refill:staging_allocation");
-        evidence.image_completed(first);
+        evidence.image_pending(first, ImageCheck::RefillSource);
+        evidence.image_pending(second, ImageCheck::RefillSource);
+        evidence.image_pending(first, ImageCheck::RefillStaging);
+        evidence.image_completed(first, ImageCheck::RefillStaging);
+        assert!(evidence.pending_images.contains_key(&(first, ImageCheck::RefillSource)));
+        assert!(evidence.pending_images.contains_key(&(second, ImageCheck::RefillSource)));
         frame.finish(at, op::DRAW_INDEX_AUTO, Verdict::Done, None, false, false);
         let text = frame.report(&mut Totals::default());
         assert!(text.contains("unevaluated:\"image_refill:source_after_sync\""));
         assert!(!text.contains("image_refill:staging_allocation"));
+    }
+
+    #[test]
+    fn identical_binding_inputs_do_not_prove_another_operations_pending_stage() {
+        let mut evidence = Evidence::default();
+        let bind = ImageWork::Texture([0; 8], false);
+        evidence.image_pending(bind, ImageCheck::TextureMemoryBind);
+        evidence.image_pending(bind, ImageCheck::TextureMemoryBind);
+        evidence.image_pending(bind, ImageCheck::TextureInitialContents);
+        evidence.image_completed(bind, ImageCheck::TextureMemoryBind);
+        assert_eq!(evidence.pending_images.get(&(bind, ImageCheck::TextureMemoryBind)), Some(&2));
+        assert_eq!(evidence.pending_images.get(&(bind, ImageCheck::TextureInitialContents)), Some(&1));
     }
 
     #[test]

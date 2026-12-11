@@ -14,7 +14,7 @@ const BASE: u64 = 0x10_0000;
 
 #[test]
 fn allwhy_completes_only_real_binds_and_recorded_refill_cells() {
-    use crate::gpu::native_frame::issue::allwhy::{Evidence, ImageWork};
+    use crate::gpu::native_frame::issue::allwhy::{Evidence, ImageCheck, ImageWork};
     let mut store = NativeImages::<ImageDiagnosticsOn>::with_diagnostics();
     let t = good();
     let works = [
@@ -31,9 +31,15 @@ fn allwhy_completes_only_real_binds_and_recorded_refill_cells() {
         store.note_bind(2, || true, || work);
     }
     store.note_refill(BASE, || [(0, 0), (1, 2)].into_iter());
-    assert!(store.ledger.diagnostics.completed.iter().copied().eq(works));
+    assert_eq!(store.ledger.diagnostics.completed.len(), 11);
+    assert!(store.ledger.diagnostics.completed.iter().take(5).map(|(work, _)| *work).eq(works[..5].iter().copied()));
+    for work in works[5..].iter().copied() {
+        for check in [ImageCheck::RefillSource, ImageCheck::RefillStaging, ImageCheck::RefillUpload] {
+            assert!(store.ledger.diagnostics.completed.contains(&(work, check)));
+        }
+    }
     let mut evidence = Evidence::default();
-    store.observe_image_writes(1, false, &mut evidence);
+    store.observe_image_writes(1, false, &mut evidence, None);
     assert!(evidence.contains(name::SURFACE_ALIAS));
     assert!(store.ledger.diagnostics.completed.is_empty());
 }
@@ -71,7 +77,7 @@ fn allwhy_carries_only_history_of_the_retained_image_and_keeps_parked_shapes_sep
     assert!(store.observed_carried_writers(BASE, 1, 1, (1, 1)).is_empty());
     store.set_command(first);
     store.ledger.record_command_write(BASE, 1, 1, (0, 1), Must::Nothing);
-    store.observe_image_writes(first, true, &mut Evidence::default());
+    store.observe_image_writes(first, true, &mut Evidence::default(), None);
     assert_eq!(store.observed_carried_writers(BASE, 1, 1, (0, 1)).len(), 1);
 
     store.refused_write_levels(BASE, 1, 1, (1, 1));
@@ -124,7 +130,7 @@ impl Arena for Arn {
     }
 }
 
-fn layout_of(sw_mode: u32, format: u16, width: u32, height: u32, levels: u32, slices: u32) -> NativeLayout {
+pub(super) fn layout_of(sw_mode: u32, format: u16, width: u32, height: u32, levels: u32, slices: u32) -> NativeLayout {
     NativeLayout::new_evidence(&SurfaceDesc { sw_mode, format, width, height, levels, slices, linear_pitch: (sw_mode == 0).then(|| width.next_multiple_of(64)) }, GAME_PIPES).expect("layout")
 }
 

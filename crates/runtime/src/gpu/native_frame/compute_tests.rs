@@ -1632,8 +1632,8 @@ mod seam_consumer {
         }
     }
 
-    struct Rig<C: allwhy::Census = allwhy::ReplayCensus> {
-        c: SeamCompute<C>,
+    struct Rig<C: allwhy::Census = allwhy::ReplayCensus, P: PicturePolicy = PicturesOff> {
+        c: SeamCompute<C, P>,
         gpu: Arc<Mutex<GpuLog>>,
         store: Store,
         arena: OneRun,
@@ -1661,6 +1661,10 @@ mod seam_consumer {
     }
 
     fn rig_with<C: allwhy::Census>(holes: Vec<(GuestRange, String)>) -> Rig<C> {
+        rig_with_pictures(holes)
+    }
+
+    fn rig_with_pictures<C: allwhy::Census, P: PicturePolicy>(holes: Vec<(GuestRange, String)>) -> Rig<C, P> {
         let gpu = Arc::new(Mutex::new(GpuLog::default()));
         let mut store = Store::default();
         let mut slots = Slots::default();
@@ -1672,7 +1676,7 @@ mod seam_consumer {
         Rig { c, gpu, store, arena: memory(holes), rec: LogRec::default(), holes: HoleList::default(), images: Imgs::default(), unrun: Default::default(), live: false, ring: 0, notes: None }
     }
 
-    impl<C: allwhy::Census> Rig<C> {
+    impl<C: allwhy::Census, P: PicturePolicy> Rig<C, P> {
         fn dispatch(&mut self, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
             self.dispatch_at(&at(), d, program, regs)
         }
@@ -3944,22 +3948,24 @@ mod seam_consumer {
     }
 
     /// The writer's V# (in its table at +0x800) pointed at `base`, `bytes` long.
-    fn writer_over(t: &mut Rig, base: u64, bytes: u32) {
+    fn writer_over<C: allwhy::Census, P: PicturePolicy>(t: &mut Rig<C, P>, base: u64, bytes: u32) {
         put(&mut t.arena.bytes, TABLE + 0x800, &vsharp(base, bytes));
     }
 
-    #[test]
-    fn allwhy_cascade_keeps_dispatch_outcomes_and_recording_for_both_execution_policies() {
-        use super::super::issue::allwhy::{Collect, ReplayDiagnostics, Totals, first_hole};
-        use super::super::issue::sched::Tally;
+    struct DispatchParity { cascade: bool }
 
-        let run = |run_all, observe| {
-            let mut t = rig(vec![]);
+    impl allwhy::ParityFixture for DispatchParity {
+        type Outcome = (Vec<Verdict>, crate::gpu::native_frame::issue::sched::Tally, Vec<String>, Vec<(String, String)>,
+            Vec<(u64, u64, u64, bool)>, crate::gpu::native_frame::issue::taint::Taint, Vec<&'static str>, Vec<String>, GpuLog);
+
+        fn run<D: allwhy::ReplayDiagnostics, P: PicturePolicy>(&self, run_all: bool) -> Self::Outcome {
+            use crate::gpu::native_frame::issue::{allwhy::first_hole, sched::Tally};
+            let mut t = rig_with_pictures::<D::Census, P>(vec![]);
             writer_over(&mut t, BUFFER, 0x40);
-            t.store.0.remove(&hash_of(&WRITER));
+            if self.cascade { t.store.0.remove(&hash_of(&WRITER)); }
             t.unrun.run_all = run_all;
-            let mut totals = Totals::default();
-            let mut frame = Collect::start(&totals, 2);
+            let mut totals = D::Totals::default();
+            let mut frame = D::start(&totals, 2);
             let mut tally = Tally::default();
             let mut verdicts = Vec::new();
             let opcode = crate::hle::libs::agc_cmd::op::DISPATCH_DIRECT;
@@ -3968,12 +3974,13 @@ mod seam_consumer {
                     put(&mut t.arena.bytes, TABLE, &vsharp(BUFFER + 0x80, 64));
                 }
                 let writer = seq == 1;
-                let packet = DispatchPacket { predicated: writer, ..direct_packet([1, 1, 1], 0) };
+                let packet = DispatchPacket { predicated: writer && self.cascade, ..direct_packet([1, 1, 1], 0) };
                 let program = if writer { hash_of(&WRITER) } else { hash_of(&READER) };
                 let at = At { queue: if writer { 0 } else { 1 }, seq, packet: MEM + 4 * seq, ..at() };
                 t.unrun.cmd = at.cmd();
                 let start = t.holes.0.len();
-                let verdict = if observe {
+                let verdict = if D::ENABLED {
+                    let frame = D::collecting(&mut frame);
                     frame.update_writes(&t.unrun.log);
                     let evidence = frame.start(at, opcode);
                     let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
@@ -3988,27 +3995,34 @@ mod seam_consumer {
                 tally.note_taint(verdict, t.unrun.taint.is_tainted(at.cmd()));
                 verdicts.push(verdict);
             }
-            if observe {
-                frame.include_actual_holes(&t.holes.0);
-                let report = Collect::finish(frame, &mut totals).unwrap();
+            if D::ENABLED {
+                D::collecting(&mut frame).include_actual_holes(&t.holes.0);
+            }
+            let report = D::finish(frame, &mut totals);
+            assert_eq!(report.is_some(), D::ENABLED);
+            if let Some(report) = report.filter(|_| self.cascade) {
                 assert!(report.contains(&format!("strict:{:?}", refusal::STORE_MISS)), "{report}");
                 assert!(report.contains(&format!("root:{:?}", refusal::PREDICATION_UNPROVEN)), "{report}");
-                assert!(totals.text().contains(&format!("root_writer {:?}", refusal::PREDICATION_UNPROVEN)));
+                assert!(D::text(&totals).unwrap().contains(&format!("root_writer {:?}", refusal::PREDICATION_UNPROVEN)));
             }
+            if self.cascade {
+                assert_eq!(verdicts[0], Verdict::Skip(refusal::PREDICATION_UNPROVEN));
+                assert_eq!(tally.refused(), if run_all { 1 } else { 2 });
+                assert_eq!(tally.tainted, u64::from(run_all));
+            }
+            assert_eq!(verdicts[2], Verdict::Done);
+            assert_eq!(t.c.take_table_census().is_some(), <D::Census as allwhy::Census>::ENABLED);
             let named = t.holes.0.iter().map(ToString::to_string).collect::<Vec<_>>();
             let legacy = t.holes.1.iter().map(|r| (r.first_text(), r.text())).collect::<Vec<_>>();
             let gpu = std::mem::take(&mut *t.gpu.lock());
             (verdicts, tally, named, legacy, t.unrun.log, t.unrun.taint, t.images.launch_notes, t.rec.log, gpu)
-        };
-
-        for run_all in [false, true] {
-            let ordinary = run(run_all, false);
-            assert_eq!(ordinary.0[0], Verdict::Skip(refusal::PREDICATION_UNPROVEN));
-            assert_eq!(ordinary.0[2], Verdict::Done);
-            assert_eq!(ordinary.1.refused(), if run_all { 1 } else { 2 });
-            assert_eq!(ordinary.1.tainted, u64::from(run_all));
-            assert_eq!(ordinary, run(run_all, true));
         }
+    }
+
+    #[test]
+    fn allwhy_dispatch_and_writer_cascade_preserve_native_operations_across_replay_policies() {
+        allwhy::check_parity(DispatchParity { cascade: false });
+        allwhy::check_parity(DispatchParity { cascade: true });
     }
 
     #[test]

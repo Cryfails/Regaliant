@@ -232,38 +232,50 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Copies"). Cost: once per plane when the depth image is first bound over a written plane image, one device-local
     /// buffer of the plane's bytes and two transfer commands; a carried frame pays nothing.
     pub(super) fn preflight_imports(&self, t: &TargetSpec, proof: DepthLayout) -> Result<(), &'static str> {
-        for (base, which) in [(t.base, DsPlane::Depth), (t.stencil_base, DsPlane::Stencil)] {
-            if which == DsPlane::Stencil && !t.stencil {
-                continue;
-            }
-            let Some(f) = self.facts(base) else { continue };
-            let matches = match which {
-                DsPlane::Depth => holds_depth_plane(&f, t),
-                DsPlane::Stencil => holds_stencil_plane(&f, t),
-            };
-            if !matches {
-                if which == DsPlane::Stencil && self.stencil_of.get(&base) != Some(&t.base) {
-                    return Err(name::SURFACE_ALIAS);
-                }
-                continue;
-            }
-            let e = &self.surfaces[&base];
-            if e.bound_writer == Some((self.frame_no, self.ledger.cmd)) {
+        self.preflight_import(t, proof, t.base, DsPlane::Depth)?;
+        if t.stencil { self.preflight_import(t, proof, t.stencil_base, DsPlane::Stencil)?; }
+        Ok(())
+    }
+
+    fn preflight_import(&self, t: &TargetSpec, proof: DepthLayout, base: u64, which: DsPlane) -> Result<(), &'static str> {
+        let Some(f) = self.facts(base) else { return Ok(()); };
+        let matches = match which {
+            DsPlane::Depth => holds_depth_plane(&f, t),
+            DsPlane::Stencil => holds_stencil_plane(&f, t),
+        };
+        if !matches {
+            if which == DsPlane::Stencil && self.stencil_of.get(&base) != Some(&t.base) {
                 return Err(name::SURFACE_ALIAS);
             }
-            if self.wrote(base, e) {
-                if t.samples != 1 {
-                    return Err(name::IMAGE_MSAA_COPY);
-                }
-                // Vulkan Copy Commands, Depth/Stencil Aspect Copy: D32 is
-                // packed 32-bit float, and the stencil plane is S8_UINT.
-                if which == DsPlane::Depth && t.format != vk::Format::D16_UNORM && !self.transfer_caps().depth_range_unrestricted {
-                    return Err(IMAGE_REFILL_DEPTH_RANGE);
-                }
-                proof.plane(which)?.colour_source(which, base, e)?;
+            return Ok(());
+        }
+        let e = &self.surfaces[&base];
+        if e.bound_writer == Some((self.frame_no, self.ledger.cmd)) {
+            return Err(name::SURFACE_ALIAS);
+        }
+        if self.wrote(base, e) {
+            if t.samples != 1 {
+                return Err(name::IMAGE_MSAA_COPY);
             }
+            // Vulkan Copy Commands, Depth/Stencil Aspect Copy: D32 is
+            // packed 32-bit float, and the stencil plane is S8_UINT.
+            if which == DsPlane::Depth && t.format != vk::Format::D16_UNORM && !self.transfer_caps().depth_range_unrestricted {
+                return Err(IMAGE_REFILL_DEPTH_RANGE);
+            }
+            proof.plane(which)?.colour_source(which, base, e)?;
         }
         Ok(())
+    }
+
+    pub(super) fn observe_preflight_imports(&self, t: &TargetSpec, proof: DepthLayout, evidence: &mut super::super::issue::allwhy::Evidence) {
+        for (base, which) in [(t.base, DsPlane::Depth), (t.stencil_base, DsPlane::Stencil)] {
+            if which == DsPlane::Stencil && !t.stencil { continue; }
+            if let Err(why) = self.preflight_import(t, proof, base, which) {
+                evidence.failure(why);
+                evidence.detail(why, format!("{which:?} import base={base:#x}"));
+                evidence.unevaluated(format!("{which:?} import:source and transfer prerequisites"));
+            }
+        }
     }
 
     pub(super) fn import_planes(&mut self, io: &mut Io<'_>, t: &TargetSpec, planes: Vec<(u64, PlaneOf, Entry)>) -> Result<(), &'static str> {
@@ -713,6 +725,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let image = new.image;
         let (from, to, bytes) = (old.layers, layers, old.range.map_or(0, |(_, l)| l));
         let old_image = old.image;
+        self.ledger.diagnostics.record(|out| out.copy_initial_contents(old_image, image, &old.deferred));
         self.bury(old);
         self.grown += 1;
         self.refill_carry_growth(base, old_image, image);

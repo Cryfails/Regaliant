@@ -1,4 +1,5 @@
 use super::*;
+use super::super::issue::allwhy::{Evidence, ImageCheck, ImageRegion, ImageResult, ImageStage};
 
 #[path = "depthproof.rs"]
 pub(in crate::gpu::native_frame::images) mod depthproof;
@@ -76,22 +77,77 @@ pub(in crate::gpu::native_frame) fn depth_view_slices(view: u32) -> (u32, u32) {
 
 /// Validate the view at draw decode as well as at bind, since a draw can reuse an open rendering instance.
 pub(in crate::gpu::native_frame) fn color_target_view(view: u32, attrib2: u32, attrib3: u32) -> Result<(u32, u32), &'static str> {
+    color_target_view_checked(view, attrib2, attrib3, &mut TargetChecks::<false>::default())?.ok_or(name::TARGET_VIEW)
+}
+
+fn color_target_view_checked<const OBSERVE: bool>(view: u32, attrib2: u32, attrib3: u32, checks: &mut TargetChecks<OBSERVE>) -> Result<Option<(u32, u32)>, &'static str> {
     let (first, last) = color_view_slices(view);
     // AMD gc_10_3_0_sh_mask.h: CB_COLORn_VIEW.MIP_LEVEL (29:26), CB_COLORn_ATTRIB2.MAX_MIP (31:28)
     // and CB_COLORn_ATTRIB3.RESOURCE_TYPE (25:24).
-    if view & 0x3C00_0000 != 0 || attrib2 >> 28 != 0 || (attrib3 >> 24) & 3 == 2 || last < first {
-        return Err(name::TARGET_VIEW);
-    }
-    Ok((first, last))
+    let mip = checks.require(view & 0x3C00_0000 == 0, name::TARGET_VIEW, "CB_COLOR_VIEW.MIP_LEVEL")?;
+    let max_mip = checks.require(attrib2 >> 28 == 0, name::TARGET_VIEW, "CB_COLOR_ATTRIB2.MAX_MIP")?;
+    let resource = checks.require((attrib3 >> 24) & 3 != 2, name::TARGET_VIEW, "CB_COLOR_ATTRIB3.RESOURCE_TYPE")?;
+    let slices = checks.require(last >= first, name::TARGET_VIEW, "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START")?;
+    Ok((mip && max_mip && resource && slices).then_some((first, last)))
 }
 
 pub(in crate::gpu::native_frame) fn depth_target_view(view: u32, zinfo: u32) -> Result<(u32, u32), &'static str> {
+    depth_target_view_checked(view, zinfo, &mut TargetChecks::<false>::default())?.ok_or(name::TARGET_VIEW)
+}
+
+fn depth_target_view_checked<const OBSERVE: bool>(view: u32, zinfo: u32, checks: &mut TargetChecks<OBSERVE>) -> Result<Option<(u32, u32)>, &'static str> {
     let (first, last) = depth_view_slices(view);
     // AMD gc_10_3_0_sh_mask.h: DB_DEPTH_VIEW.MIPID (bits 29:26) and DB_Z_INFO.MAXMIP (bits 19:16).
-    if view & 0x3C00_0000 != 0 || zinfo & 0xF_0000 != 0 || last < first {
-        return Err(name::TARGET_VIEW);
+    let mip = checks.require(view & 0x3C00_0000 == 0, name::TARGET_VIEW, "DB_DEPTH_VIEW.MIPID")?;
+    let max_mip = checks.require(zinfo & 0xF_0000 == 0, name::TARGET_VIEW, "DB_Z_INFO.MAXMIP")?;
+    let slices = checks.require(last >= first, name::TARGET_VIEW, "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START")?;
+    Ok((mip && max_mip && slices).then_some((first, last)))
+}
+
+#[derive(Default)]
+struct TargetChecks<'a, const OBSERVE: bool> {
+    evidence: Option<&'a mut Evidence>,
+    first: Option<&'static str>,
+    slot: Option<u32>,
+}
+
+impl<const OBSERVE: bool> TargetChecks<'_, OBSERVE> {
+    #[inline(always)]
+    fn require(&mut self, passed: bool, name: &'static str, field: &'static str) -> Result<bool, &'static str> {
+        if passed {
+            return Ok(true);
+        }
+        if !OBSERVE {
+            return Err(name);
+        }
+        self.first.get_or_insert(name);
+        if let Some(evidence) = &mut self.evidence {
+            evidence.failure(name);
+            evidence.detail(name, match self.slot {
+                Some(slot) => format!("color slot {slot}: {field}"),
+                None => format!("depth target: {field}"),
+            });
+        }
+        Ok(false)
     }
-    Ok((first, last))
+
+    #[inline(always)]
+    fn format(&mut self, result: Result<vk::Format, &'static str>) -> Result<Option<vk::Format>, &'static str> {
+        match result {
+            Ok(format) => Ok(Some(format)),
+            Err(name) => {
+                self.require(false, name, "format selection")?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn blocked(&mut self, check: &str, prerequisite: &str) {
+        if let Some(evidence) = &mut self.evidence {
+            let target = self.slot.map_or_else(|| "depth target".to_owned(), |slot| format!("color slot {slot}"));
+            evidence.unevaluated(format!("{target}:{check}:{prerequisite}"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +206,10 @@ pub(in crate::gpu::native_frame) fn color_dcc_inputs(slot: u32) -> [u32; 2] {
 /// Colour target `slot` from CB_COLORn_*: a named refusal, or the spec. A 2D surface with a view of its first mip
 /// (a 3D surface or another mip is [`name::TARGET_VIEW`]). The image has the layers the slots on this base name.
 pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static str> {
+    color_target_spec_checked(regs, slot, &mut TargetChecks::<false>::default())
+}
+
+fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks: &mut TargetChecks<OBSERVE>) -> Result<TargetSpec, &'static str> {
     if slot >= 8 {
         return Err(name::TARGET_UNBOUND);
     }
@@ -165,43 +225,64 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
     let (base, info, view, a3_layers) = one(slot).ok_or(name::TARGET_UNBOUND)?;
     // CB_COLORn_INFO bits 1:0 are ENDIAN (Linux gc_10_3_0_sh_mask.h `CB_COLOR0_INFO__ENDIAN_MASK` 0x3): a swapped colour
     // is not a Vulkan format, so any value but 0 is refused before the format is looked up.
-    if info & 3 != 0 {
-        return Err(name::TARGET_ENDIAN);
-    }
+    checks.require(info & 3 == 0, name::TARGET_ENDIAN, "CB_COLOR_INFO.ENDIAN")?;
     // NUMBER_TYPE 6 (SRGB) with the 8 or 8_8 formats (CB format 1, 3): the old core's table maps them, nothing proves them.
-    if (info >> 8) & 7 == 6 && matches!((info >> 2) & 0x1F, 1 | 3) {
-        return Err(name::TARGET_FORMAT);
-    }
-    let format = format_table::color_target((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3).map_err(|_| name::TARGET_FORMAT)?;
+    let format = checks.format(if (info >> 8) & 7 == 6 && matches!((info >> 2) & 0x1F, 1 | 3) {
+        Err(name::TARGET_FORMAT)
+    } else {
+        format_table::color_target((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3).map_err(|_| name::TARGET_FORMAT)
+    })?;
     let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
     let a2 = ctx_reg(regs, 0x28EC0 + 4 * slot);
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
-    let (first, last) = color_target_view(view, a2, a3)?;
+    let slices = color_target_view_checked(view, a2, a3, checks)?;
     // The image must hold every slice any slot on this base views.
     // CB_COLORn_ATTRIB (0x28C74 + 0x3C n) NUM_SAMPLES bits 14:12 and NUM_FRAGMENTS bits 16:15 (AMD's gfx10.3 register database, `CB_COLOR0_ATTRIB`): each
     // the log2 of its count. One fragment per sample is plain multisampling (`MsaaLayout`: one plane per sample); more samples than fragments is EQAA,
     // whose FMASK maps them (its own mechanism). FAST_CLEAR (INFO bit 13) and COMPRESSION (bit 14) mean CMASK and FMASK bytes, not planes of samples.
     let attrib = r(0x14);
     let (log_samples, log_frags) = ((attrib >> 12) & 7, (attrib >> 15) & 3);
-    if log_samples != log_frags {
-        return Err(name::TARGET_MSAA_EQAA);
+    let plain_msaa = checks.require(log_samples == log_frags, name::TARGET_MSAA_EQAA, "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS")?;
+    checks.require(log_frags == 0 || info & ((1 << 13) | (1 << 14)) == 0,
+        name::TARGET_MSAA_METADATA, "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments")?;
+    let sw_mode = (a3 >> 14) & 0x1F;
+    let compressed = info & (1 << 28) != 0;
+    if OBSERVE {
+        colorproof::observe_bases(regs, slot, checks, base, sw_mode, compressed)?;
     }
-    if log_frags != 0 && info & ((1 << 13) | (1 << 14)) != 0 {
-        return Err(name::TARGET_MSAA_METADATA);
-    }
+    let (Some(format), Some((first, last)), true) = (format, slices, plain_msaa) else {
+        if OBSERVE {
+            colorproof::observe_overlaps(regs, slot, checks, base, compressed, None)?;
+            checks.blocked("color_plane_spans", "mapped format, valid view and plain multisampling");
+            checks.blocked("image_bind", "valid CB target description");
+        }
+        return Err(checks.first.unwrap_or(name::TARGET_VIEW));
+    };
     let layers = (0..8)
         .filter_map(one)
         .filter(|o| o.0 == base)
         .map(|(_, _, view, layers)| (color_view_slices(view).1 + 1).max(layers))
         .max().unwrap_or(1).max(last + 1).max(a3_layers);
-    let spec = TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags };
+    let spec = TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode, compressed, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags };
     // The colour plane's base and the slot's planes (colour, CMASK, FMASK, DCC) are proven as the depth target's are (`colorproof.rs`).
-    colorproof::proven(regs, slot, &spec)?;
+    if OBSERVE {
+        colorproof::observe_overlaps(regs, slot, checks, base, compressed, Some(&spec))?;
+        if let Some(first) = checks.first {
+            checks.blocked("image_bind", "valid CB target description");
+            return Err(first);
+        }
+    } else {
+        colorproof::proven(regs, slot, &spec)?;
+    }
     Ok(spec)
 }
 
 /// The depth (and stencil) target from DB_*: D16, D32, or D32 with the stencil plane.
 pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
+    depth_target_spec_checked(regs, &mut TargetChecks::<false>::default())
+}
+
+fn depth_target_spec_checked<const OBSERVE: bool>(regs: &Regs, checks: &mut TargetChecks<OBSERVE>) -> Result<TargetSpec, &'static str> {
     let zinfo = ctx_reg(regs, 0x28040);
     let sinfo = ctx_reg(regs, 0x28044);
     let zfmt = zinfo & 3;
@@ -209,14 +290,26 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
     if zfmt == 0 && !stencil {
         return Err(name::TARGET_UNBOUND);
     }
-    let format = match format_table::depth_target(zfmt, stencil) {
-        Ok(f @ (vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT)) => f,
-        _ => return Err(if stencil { name::TARGET_ZS_FORMAT } else { name::TARGET_FORMAT }),
-    };
+    let format = checks.format(match format_table::depth_target(zfmt, stencil) {
+        Ok(f @ (vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT)) => Ok(f),
+        _ => Err(if stencil { name::TARGET_ZS_FORMAT } else { name::TARGET_FORMAT }),
+    })?;
     let stencil_base = ((ctx_reg(regs, 0x2804C) as u64) << 8) | ((ctx_reg(regs, 0x2806C) as u64 & 0xFF) << 40);
     let base = if zinfo & 3 != 0 { ((ctx_reg(regs, 0x28048) as u64) << 8) | ((ctx_reg(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
     let size = ctx_reg(regs, 0x2801C);
-    let (slice, slice_max) = depth_target_view(ctx_reg(regs, 0x28008), zinfo)?;
+    let slices = depth_target_view_checked(ctx_reg(regs, 0x28008), zinfo, checks)?;
+    let sw_mode = (zinfo >> 4) & 0x1F;
+    let stencil_sw_mode = (sinfo >> 4) & 0x1F;
+    if OBSERVE {
+        depthproof::observe_bases(checks, (zfmt != 0).then_some((base, sw_mode)), stencil.then_some((stencil_base, stencil_sw_mode)))?;
+    }
+    let (Some(format), Some((slice, slice_max))) = (format, slices) else {
+        if OBSERVE {
+            checks.blocked("depth_plane_spans", "mapped depth format and valid view");
+            checks.blocked("image_bind", "valid DB target description");
+        }
+        return Err(checks.first.unwrap_or(name::TARGET_VIEW));
+    };
     let spec = TargetSpec {
         base,
         format,
@@ -226,7 +319,7 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
         slice,
         slice_count: slice_max - slice + 1,
         // DB_Z_INFO bits 8:4: the swizzle mode (gfx10 layout).
-        sw_mode: (zinfo >> 4) & 0x1F,
+        sw_mode,
         compressed: depth_htile_enabled(zinfo),
         stencil: sinfo & 1 != 0,
         stencil_base: if sinfo & 1 != 0 { stencil_base } else { 0 },
@@ -236,14 +329,22 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
         // radv_get_htile_initial_value selects HTILE_Z_UNCOMPRESSED then, and HTILE_ZS_UNCOMPRESSED for regular Z/S HTILE.
         stencil_tiled: depth_htile_enabled(zinfo) && !htile_stencil_disabled(sinfo),
         // DB_STENCIL_INFO bits 8:4: the stencil plane's own swizzle mode (Mesa gfx103.json DB_STENCIL_INFO.SW_MODE).
-        stencil_sw_mode: if sinfo & 1 != 0 { (sinfo >> 4) & 0x1F } else { 0 },
+        stencil_sw_mode: if stencil { stencil_sw_mode } else { 0 },
         // DB_Z_INFO NUM_SAMPLES (bits 3:2, Mesa gfx103.json `DB_Z_INFO`): the log2 of the sample count.
         samples: 1 << ((zinfo >> 2) & 3),
     };
     // Rows L1-im1-0299, 0314 and 0327: every bound plane has a base (non-zero, on its swizzle block), and the planes and the HTILE are
     // disjoint memory (`depthproof.rs`).
-    depthproof::bases_proven(&spec)?;
-    depthproof::planes_disjoint(&spec, htile_base(regs), ctx_reg(regs, 0x28ABC) & (1 << 18) != 0)?;
+    if OBSERVE {
+        depthproof::observe_overlaps(checks, &spec, htile_base(regs), ctx_reg(regs, 0x28ABC) & (1 << 18) != 0)?;
+        if let Some(first) = checks.first {
+            checks.blocked("image_bind", "valid DB target description");
+            return Err(first);
+        }
+    } else {
+        depthproof::bases_proven(&spec)?;
+        depthproof::planes_disjoint(&spec, htile_base(regs), ctx_reg(regs, 0x28ABC) & (1 << 18) != 0)?;
+    }
     Ok(spec)
 }
 
@@ -349,16 +450,19 @@ pub struct DepthClearJob {
     pub(super) value: metaclear::DepthClear,
 }
 
+pub(in crate::gpu::native_frame) fn observe_target_spec(regs: &Regs, slot: Option<u32>, evidence: &mut Evidence) -> Result<TargetSpec, &'static str> {
+    let mut checks = TargetChecks::<true> { evidence: Some(evidence), first: None, slot };
+    let result = match slot {
+        Some(slot) => color_target_spec_checked(regs, slot, &mut checks),
+        None => depth_target_spec_checked(regs, &mut checks),
+    };
+    if let Err(name) = result { evidence.failure(name); }
+    result
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
-    pub(super) fn observe_target_bind(&self, arena: &dyn Arena, rec: &dyn Recorder, regs: &Regs, slot: Option<u32>, locations: Option<bool>, evidence: &mut super::super::issue::allwhy::Evidence) {
-        let target = match slot {
-            Some(slot) => color_target_spec(regs, slot),
-            None => depth_target_spec(regs),
-        };
-        let t = match target {
-            Ok(t) => t,
-            Err(name) => { evidence.failure(name); return; }
-        };
+    pub(super) fn observe_target_bind(&self, arena: &dyn Arena, rec: &dyn Recorder, regs: &Regs, slot: Option<u32>, locations: Option<bool>, evidence: &mut Evidence) {
+        let Ok(t) = observe_target_spec(regs, slot, evidence) else { return; };
         let layers = (t.slice, t.slice_count.max(1));
         let held = self.surfaces.get(&t.base);
         self.observe_refill_view(arena, t.base, (0, 0), layers, false, evidence);
@@ -385,8 +489,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         }
                     }
                     let layers = self.facts(t.base).filter(|f| holds_depth_plane(f, &t)).map_or(t.layers, |f| t.layers.max(f.layers));
-                    if let Err(n) = layout.resized(layers).and_then(|layout| self.preflight_imports(&t, layout)) {
-                        evidence.failure(n);
+                    match layout.resized(layers) {
+                        Ok(layout) => self.observe_preflight_imports(&t, layout, evidence),
+                        Err(n) => {
+                            evidence.failure(n);
+                            evidence.unevaluated("depth_target:import_layout_extent");
+                        }
                     }
                 }
                 Err(name) => {
@@ -403,8 +511,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             } else {
                 evidence.unevaluated("depth_target_create:sample_locations");
             }
-            evidence.image_pending(work, "target_create:image_memory_bind");
-            evidence.image_pending(work, "target_create:initial_contents");
+            evidence.image_pending(work, ImageCheck::TargetMemoryBind);
+            evidence.image_pending(work, ImageCheck::TargetInitialContents);
         }
     }
 
@@ -413,6 +521,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 impl DepthClearJob {
     pub(in crate::gpu::native_frame) fn load(&self) -> super::super::targets::DepthLoad {
         super::super::targets::DepthLoad { depth: Some(self.value.depth.to_bits()), stencil: self.value.stencil }
+    }
+
+    pub(super) fn region(&self) -> ImageRegion {
+        let mut aspects = vk::ImageAspectFlags::DEPTH;
+        if self.value.stencil.is_some() { aspects |= vk::ImageAspectFlags::STENCIL; }
+        ImageRegion { base: self.target.base, image: self.image, aspect: aspects.as_raw(), levels: (0, 1),
+            layers: self.slices, rect: None, samples: None }
     }
 }
 
@@ -435,9 +550,14 @@ impl ColorClearJob {
     pub(in crate::gpu::native_frame) fn bits(&self) -> [u32; 4] {
         self.bits
     }
+
+    fn region(&self) -> ImageRegion {
+        ImageRegion { base: self.target.base, image: self.image, aspect: vk::ImageAspectFlags::COLOR.as_raw(),
+            levels: (0, 1), layers: self.layers, rect: None, samples: None }
+    }
 }
 
-const COLOR_CLEAR_CHANGED: &str = "color_attachment_clear_changed_before_recording";
+pub(super) const COLOR_CLEAR_CHANGED: &str = "color_attachment_clear_changed_before_recording";
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn bind_color(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
@@ -561,16 +681,62 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(super) fn validate_color_clears(&self, clears: &[ColorClearJob]) -> Result<(), &'static str> {
+        self.check_color_clears(clears, |_, _| Err(COLOR_CLEAR_CHANGED))
+    }
+
+    fn check_color_clears(&self, clears: &[ColorClearJob], mut failure: impl FnMut(ImageStage, &ColorClearJob) -> Result<(), &'static str>) -> Result<(), &'static str> {
         for (i, clear) in clears.iter().enumerate() {
-            if !self.surfaces.get(&clear.target.base).is_some_and(|e| e.image == clear.image)
-                || self.meta.find(clear.range.0, clear.range.1) != metaclear::Found::Whole(clear.fill)
-                || self.refill_view_owed(clear.target.base, (0, 0), clear.layers)
-                || clears[..i].iter().any(|other| clear.range.0 < other.range.1 && other.range.0 < clear.range.1)
-            {
-                return Err(COLOR_CLEAR_CHANGED);
+            let same_image = self.surfaces.get(&clear.target.base).is_some_and(|e| e.image == clear.image);
+            if !same_image {
+                failure(ImageStage::ColorClearImage, clear)?;
+            }
+            if self.meta.find(clear.range.0, clear.range.1) != metaclear::Found::Whole(clear.fill) {
+                failure(ImageStage::ColorClearFill, clear)?;
+            }
+            if same_image && self.refill_view_owed(clear.target.base, (0, 0), clear.layers) {
+                failure(ImageStage::ColorClearRefill, clear)?;
+            }
+            for other in &clears[..i] {
+                if clear.overlaps(other.range.0, other.range.1) {
+                    failure(ImageStage::ColorClearOverlap, clear)?;
+                }
             }
         }
         Ok(())
+    }
+
+    pub(super) fn observe_clear_claims(&mut self, colors: &[ColorClearJob], depth: Option<&DepthClearJob>) {
+        let mut failed = Vec::new();
+        let _ = self.check_color_clears(colors, |stage, clear| {
+            failed.push((stage, clear.region(), COLOR_CLEAR_CHANGED));
+            Ok(())
+        });
+        if let Some(clear) = depth {
+            let (lo, hi) = clear.meta.void_range();
+            for color in colors.iter().filter(|c| c.overlaps(lo, hi)) {
+                failed.push((ImageStage::ColorClearOverlap, color.region(), COLOR_CLEAR_CHANGED));
+            }
+            if let Err(name) = self.validate_depth_clear_claim(clear) {
+                failed.push((ImageStage::DepthClearClaim, clear.region(), name));
+            }
+        }
+        self.ledger.diagnostics.record(|out| {
+            for (stage, region, name) in failed {
+                out.image_finding(stage, Some(region), ImageResult::Failed(name));
+                if stage == ImageStage::ColorClearImage {
+                    out.image_finding(ImageStage::ColorClearRefill, Some(region), ImageResult::Blocked(ImageStage::ColorClearImage));
+                }
+            }
+        });
+    }
+
+    pub(super) fn validate_depth_clear_claim(&self, clear: &DepthClearJob) -> Result<(), &'static str> {
+        let e = self.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image)
+            .ok_or("msaa_depth_clear_changed_before_recording")?;
+        if clear.meta.depth_clear(&self.meta, &clear.target, e.layers) != Some((clear.fill, clear.slices, clear.value)) {
+            return Err("msaa_depth_clear_changed_before_recording");
+        }
+        e.check_htile_clear(clear.meta, &clear.target, clear.slices, clear.value)
     }
 
     pub(super) fn take_color_clear(&mut self, clear: &ColorClearJob) {

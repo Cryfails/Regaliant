@@ -70,16 +70,41 @@ pub(super) fn meet(a: (u64, Option<u64>), b: (u64, Option<u64>)) -> bool {
 
 /// The first pair of the four planes (in `PLANES` order) that overlaps, by name.
 pub(super) fn first_overlap(spans: &[Span; 4]) -> Option<&'static str> {
-    for i in 0..4 {
-        for j in i + 1..4 {
-            if let (Some(a), Some(b)) = (spans[i], spans[j]) {
-                if meet(a, b) {
-                    return Some(overlap_name(PLANES[i], PLANES[j]));
-                }
-            }
-        }
+    overlaps(spans).next()
+}
+
+fn overlaps(spans: &[Span; 4]) -> impl Iterator<Item = &'static str> + '_ {
+    (0..4).flat_map(move |i| (i + 1..4).filter_map(move |j| {
+        let (a, b) = (spans[i]?, spans[j]?);
+        meet(a, b).then(|| overlap_name(PLANES[i], PLANES[j]))
+    }))
+}
+
+pub(super) fn observe_bases<const OBSERVE: bool>(regs: &Regs, slot: u32, checks: &mut TargetChecks<OBSERVE>, base: u64, sw_mode: u32, compressed: bool) -> Result<(), &'static str> {
+    checks.require(depthproof::base_ok(base, sw_mode), TARGET_BASE_UNPROVEN_COLOUR, "color base and swizzle block")?;
+    if compressed {
+        checks.require(color_dcc_base(regs, slot) != 0, TARGET_BASE_UNPROVEN_DCC, "DCC base")?;
     }
-    None
+    Ok(())
+}
+
+pub(super) fn observe_overlaps<const OBSERVE: bool>(regs: &Regs, slot: u32, checks: &mut TargetChecks<OBSERVE>, base: u64, compressed: bool, spec: Option<&TargetSpec>) -> Result<(), &'static str> {
+    let [_, _, _, attrib3] = color_view_inputs(slot);
+    let base_valid = depthproof::base_ok(base, (ctx_reg(regs, attrib3) >> 14) & 0x1F);
+    let colour = base_valid.then(|| (base, spec.and_then(|t| target_bytes(t, false).ok()).map(|r| r.base.saturating_add(r.len))));
+    let cmask = aux_base(regs, 0x28C7C + 0x3C * slot, 0x28E60 + 4 * slot);
+    let fmask = aux_base(regs, 0x28C84 + 0x3C * slot, 0x28E80 + 4 * slot);
+    let dcc = compressed.then(|| color_dcc_base(regs, slot)).filter(|base| *base != 0).map(|base| {
+        (base, spec.and_then(|t| dcc_bind(regs, slot, t).size.ok()).map(|size| base.saturating_add(size)))
+    });
+    let aux = |base| (base != 0).then_some((base, None));
+    for name in overlaps(&[colour, aux(cmask), aux(fmask), dcc]) {
+        checks.require(false, name, "overlapping color target planes")?;
+    }
+    if !base_valid || (compressed && dcc.is_none()) {
+        checks.blocked("color_plane_overlap", "valid base for each compared plane");
+    }
+    Ok(())
 }
 
 /// The base a CMASK or FMASK pair of registers names (the register << 8, the extension in bits 47:40).

@@ -1,6 +1,45 @@
 use super::*;
 
 #[test]
+fn allwhy_target_decode_keeps_independent_slot_and_plane_errors() {
+    use crate::gpu::native_frame::issue::allwhy::Evidence;
+    let mut regs = Regs::new();
+    set(&mut regs, 0x28808, 1 << 4);
+    for slot in 0..2 {
+        set(&mut regs, 0x28C60 + slot * 0x3C, 0x100 + slot * 0x100);
+        set(&mut regs, color_info_addr(slot), (10 << 2) | (4 << 8));
+        set(&mut regs, 0x28EC0 + 4 * slot, 63 << 14 | 63);
+    }
+    let sibling = color_target_spec(&regs, 1).unwrap();
+    let mut clean = Evidence::default();
+    assert_eq!(observe_target_spec(&regs, Some(1), &mut clean), Ok(sibling));
+    assert!(!clean.has_failure());
+
+    set(&mut regs, color_info_addr(0), (10 << 2) | (4 << 8) | 1);
+    set(&mut regs, 0x28C74, (2 << 12) | (1 << 15));
+    let mut evidence = Evidence::default();
+    let selection = targets::ColorSelect { write_masks: 0xFF, col_format: 0x11, mrt_mask: 3 };
+    targets::observe_bound_image_specs(&regs, selection, &mut evidence);
+    assert_eq!(color_target_spec(&regs, 0), Err(name::TARGET_ENDIAN));
+    assert!(evidence.contains(name::TARGET_ENDIAN));
+    assert!(evidence.contains(name::TARGET_MSAA_EQAA));
+    assert!(!evidence.contains(name::TARGET_MSAA_METADATA));
+    assert_eq!(observe_target_spec(&regs, Some(1), &mut Evidence::default()), Ok(sibling));
+
+    // DB_Z_INFO selects an unadmitted depth/stencil format independently of
+    // DB_DEPTH_VIEW's request and the two disabled backing addresses.
+    set(&mut regs, 0x28040, 1 | (2 << 16));
+    set(&mut regs, 0x28044, 1);
+    set(&mut regs, 0x28008, (1 << 26) | 3);
+    let mut depth = Evidence::default();
+    assert_eq!(depth_target_spec(&regs), Err(name::TARGET_ZS_FORMAT));
+    assert_eq!(observe_target_spec(&regs, None, &mut depth), Err(name::TARGET_ZS_FORMAT));
+    assert!(depth.contains(name::TARGET_ZS_FORMAT));
+    assert!(depth.contains(name::TARGET_VIEW));
+    assert!(depth.contains(DEPTH_BASE_UNPROVEN));
+}
+
+#[test]
 fn color_target_from_cb_registers() {
     let mut r = Regs::new();
     // Slot 1: RGBA16F (format 12, float 7), base 0x10bf900000 >> 8, 3840x2160, swizzle mode 27, DCC.

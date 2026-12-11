@@ -345,7 +345,20 @@ pub(super) fn copy_of(r: &Region, aspect: vk::ImageAspectFlags) -> vk::BufferIma
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
-    pub(super) fn refuse_map_copy(&mut self, io: &mut Io<'_>, base: u64, why: &'static str) {
+    pub(super) fn observe_map_failure(&mut self, base: u64, aspect: Option<vk::ImageAspectFlags>, why: &'static str, generations: impl FnOnce() -> (u64, u64)) {
+        use crate::gpu::native_frame::issue::allwhy::{ImageRegion, ImageResult, ImageStage};
+        self.ledger.diagnostics.record(|out| {
+            let (first_generation, last_generation) = generations();
+            let region = self.surfaces.get(&base).map(|e| ImageRegion { base, image: e.image,
+                aspect: aspect.unwrap_or(e.aspect).as_raw(), levels: (0, e.levels), layers: (0, e.layers), rect: None, samples: None });
+            // A map-feed interval has no guest packet. The next command only discovers it.
+            out.image_finding_at(None, ImageStage::MapCopy { first_generation, last_generation }, region, ImageResult::Failed(why));
+        });
+    }
+
+    pub(super) fn refuse_map_copy(&mut self, io: &mut Io<'_>, base: u64, why: &'static str, generations: impl FnOnce() -> (u64, u64)) {
+        self.observe_map_failure(base, None, why, generations);
+        self.ledger.diagnostics.record(|out| { out.unowned_image_holes.insert(io.holes.emitted()); });
         let e = &self.surfaces[&base];
         io.holes.hole(Hole {
             name: why.into(), addr: base, at: None,
@@ -384,6 +397,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if events.is_empty() {
             return Ok(done);
         }
+        let generations = || (events[0].map_gen, events[events.len() - 1].map_gen);
         // What each image needs, before anything is recorded (the store is borrowed here, recording takes it mutably).
         let mut jobs: Vec<Job> = Vec::new();
         let mut refused = Vec::new();
@@ -458,7 +472,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             jobs.push(Job { base: *base, image: e.image, aspect, zero: zero_plan, zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: None });
         }
         for (base, why) in refused {
-            self.refuse_map_copy(io, base, why);
+            self.refuse_map_copy(io, base, why, generations);
         }
         self.preserve_dense_departures(io, &depth, events);
         for base in depth {
@@ -468,7 +482,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     done.zeroed += zeroed;
                     done.refilled += refilled;
                 }
-                Err(why) => self.refuse_map_copy(io, base, why),
+                Err(why) => self.refuse_map_copy(io, base, why, generations),
             }
         }
         if jobs.is_empty() {

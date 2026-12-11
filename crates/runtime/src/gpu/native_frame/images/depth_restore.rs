@@ -1,6 +1,7 @@
 //! Restore distinct saved DB samples through ordinary Vulkan attachment operations.
 
 use super::*;
+use super::super::issue::allwhy::{ImageRegion, ImageResult, ImageStage};
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_pass::direct::{device::set_sample_locations, work::{DeviceWork, Site}};
 use crate::gpu::native_frame::issue::barrier::{ClearEvidence, Held, LocChain, Subresources};
@@ -431,6 +432,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(scratch) = scratch { self.depth_moves.retire_uint(scratch); }
         result
     }
+
+    fn finish_msaa_restore(&mut self, cpu: Result<(), &'static str>, clear: Result<(), &'static str>, region: impl FnOnce() -> ImageRegion) -> Result<(), &'static str> {
+        self.ledger.diagnostics.record(|out| {
+            if cpu.is_err() || clear.is_err() {
+                let region = region();
+                for (stage, result) in [(ImageStage::DepthRestoreCpu, cpu), (ImageStage::DepthRestoreClear, clear)] {
+                    if let Err(why) = result {
+                        out.image_finding(stage, Some(region), ImageResult::Failed(why));
+                    }
+                }
+            }
+        });
+        cpu.and(clear)
+    }
+
     /// Make each aspect independently. Missing bytes in one aspect never
     /// overwrite the independently restored aspect or the grown image's prefix.
     pub(super) fn restore_saved_depth(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
@@ -505,6 +521,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                             TileSource::Unproven(why) => Err(why),
                                         };
                                         if let Err(why) = next {
+                                            self.observe_image_result(ImageStage::DepthRestoreSource, &next, || Some(depth_region(p, e, region)));
                                             names.insert(why);
                                             complete = false;
                                         }
@@ -550,7 +567,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         match result {
                             Ok(Some(job)) => jobs.push(job),
                             Ok(None) => {}
-                            Err(why) => { names.insert(why); }
+                            Err(why) => {
+                                self.observe_image_result(ImageStage::DepthRestoreSource, &result, || {
+                                    Some(depth_region(p, e, Rectangle { plane: which, layer, level: 0, rect: rect(p.width, p.height) }))
+                                });
+                                names.insert(why);
+                            }
                         }
                     }
                 }
@@ -568,18 +590,32 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     }
                 } else { Ok(()) };
                 if !device_sources.is_empty() {
-                    match self.restore_device_sources(io.rec, e, cache, pattern, device_sources, device_bytes) {
+                    let result = self.restore_device_sources(io.rec, e, cache, pattern, device_sources, device_bytes);
+                    self.observe_image_result(ImageStage::DepthRestoreDevice, &result, || Some(depth_batch_region(p, e)));
+                    match result {
                         Ok(layers) => written.extend(layers),
                         Err(why) => { names.insert(why); }
                     }
                 }
                 let clear_result = record_clear_regions(io.rec, e, p.base, &clears, Some(pattern));
-                match cpu_result.and(clear_result) {
+                if D::ENABLED && clear_result.is_err() {
+                    self.observe_clear_inputs(p, e, &clears);
+                }
+                match self.finish_msaa_restore(cpu_result, clear_result, || depth_batch_region(p, e)) {
                     Ok(()) => written.extend(mixed_complete),
                     Err(why) => { names.insert(why); }
                 }
             }
-            Err(why) => { names.insert(why); }
+            Err(why) => {
+                self.ledger.diagnostics.record(|out| {
+                    let region = Some(depth_batch_region(p, e));
+                    out.image_finding(ImageStage::DepthRestoreSetup, region, ImageResult::Failed(why));
+                    for stage in [ImageStage::DepthRestoreCpu, ImageStage::DepthRestoreDevice, ImageStage::DepthRestoreClear] {
+                        out.image_finding(stage, region, ImageResult::Blocked(ImageStage::DepthRestoreSetup));
+                    }
+                });
+                names.insert(why);
+            }
         }
         let Some(contents) = &mut e.depth_contents else { return };
         for (layer, aspect) in written {
@@ -592,6 +628,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if e.stencil_hole { names.insert(name::TARGET_STENCIL); }
         e.created_holes = missing_depth || e.stencil_hole;
         e.pending = names.into_iter().map(str::to_string).collect();
+    }
+
+    pub(super) fn observe_clear_inputs(&mut self, p: &Plan, e: &Entry, clears: &[ClearRegion]) {
+        self.ledger.diagnostics.record(|out| {
+            for &ClearRegion { region, value } in clears {
+                if let Err(why) = clear_value(e.format, region.plane, value) {
+                    out.image_finding(ImageStage::DepthRestoreClear, Some(depth_region(p, e, region)), ImageResult::Failed(why));
+                }
+            }
+        });
     }
 
     pub(super) fn raw_source_check(&self, arena: &dyn Arena, range: GuestRange) -> Result<(), &'static str> {
@@ -694,6 +740,34 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 }
 
+pub(super) fn depth_batch_region(p: &Plan, e: &Entry) -> ImageRegion {
+    ImageRegion { base: p.base, image: e.image, aspect: e.aspect.as_raw(), levels: (0, p.levels),
+        layers: (p.skip_layers, p.layers.saturating_sub(p.skip_layers)), rect: None, samples: None }
+}
+
+pub(super) fn depth_region(p: &Plan, e: &Entry, region: Rectangle) -> ImageRegion {
+    ImageRegion { aspect: aspect(region.plane).as_raw(), levels: (region.level, 1), layers: (region.layer, 1),
+        rect: Some((region.rect.offset.x, region.rect.offset.y, region.rect.extent.width, region.rect.extent.height)),
+        ..depth_batch_region(p, e) }
+}
+
+fn clear_value(format: vk::Format, plane: DsPlane, value: u32) -> Result<vk::ClearDepthStencilValue, &'static str> {
+    // Vulkan Clear Commands take a depth value in [0,1], absent an unrestricted
+    // route. This restore additionally requires an exact saved sample value.
+    match plane {
+        DsPlane::Depth => {
+            let depth = f32::from_bits(value);
+            if !((0.0..=1.0).contains(&depth)) || depth.is_subnormal() || value == (-0.0f32).to_bits() {
+                return Err(IMAGE_REFILL_DEPTH_RANGE);
+            }
+            if format == vk::Format::D16_UNORM && !matches!(depth, 0.0 | 1.0) { return Err(PRECISION) }
+            Ok(vk::ClearDepthStencilValue { depth, stencil: 0 })
+        }
+        DsPlane::Stencil if value <= 255 => Ok(vk::ClearDepthStencilValue { depth: 0.0, stencil: value }),
+        DsPlane::Stencil => Err(name::TARGET_STENCIL),
+    }
+}
+
 pub(super) fn record_clear_regions(
     rec: &mut dyn Recorder, e: &mut Entry, base: u64, jobs: &[ClearRegion], pattern: Option<Held>,
 ) -> Result<(), &'static str> {
@@ -702,18 +776,7 @@ pub(super) fn record_clear_regions(
     let mut planned = Vec::with_capacity(jobs.len());
     for &ClearRegion { region, value } in jobs {
         let plane = region.plane;
-        let clear = match plane {
-            DsPlane::Depth => {
-                let depth = f32::from_bits(value);
-                if !((0.0..=1.0).contains(&depth)) || depth.is_subnormal() || value == (-0.0f32).to_bits() {
-                    return Err(IMAGE_REFILL_DEPTH_RANGE);
-                }
-                if e.format == vk::Format::D16_UNORM && !matches!(depth, 0.0 | 1.0) { return Err(PRECISION) }
-                vk::ClearDepthStencilValue { depth, stencil: 0 }
-            }
-            DsPlane::Stencil if value <= 255 => vk::ClearDepthStencilValue { depth: 0.0, stencil: value },
-            DsPlane::Stencil => return Err(name::TARGET_STENCIL),
-        };
+        let clear = clear_value(e.format, plane, value)?;
         if let Some(pattern) = pattern {
             rec.depth_pattern_check(e.image, subresource(region.layer), pattern, ClearEvidence::PendingUnproven)?;
         }
@@ -885,6 +948,40 @@ fn stencil_passes(fallback: bool) -> &'static [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allwhy_restore_keeps_both_attempted_errors_at_their_origin_and_preserves_the_first() {
+        use crate::gpu::native_frame::issue::allwhy::{Collect, ReplayDiagnostics};
+        use crate::hle::libs::agc_cmd::op::DRAW_INDEX_AUTO;
+
+        let mut images = NativeImages::<<Collect as ReplayDiagnostics>::Images>::with_diagnostics();
+        let at = At { queue: 1, submit: 9, packet: 0x2100, seq: 7 };
+        images.observe_image_frame(3);
+        images.observe_image_command(at);
+        let region = ImageRegion { base: 0x8000, image: vk::Image::null(), aspect: vk::ImageAspectFlags::DEPTH.as_raw(),
+            levels: (0, 1), layers: (1, 2), rect: None, samples: None };
+        for (cpu, clear) in [
+            (Ok(()), Ok(())), (Err(name::IMAGE_UPLOAD), Ok(())),
+            (Ok(()), Err(PRECISION)), (Err(name::IMAGE_UPLOAD), Err(PRECISION)),
+        ] {
+            let expected = cpu.and(clear);
+            assert_eq!(images.finish_msaa_restore(cpu, clear, || region), expected);
+            let mut totals = <Collect as ReplayDiagnostics>::Totals::default();
+            let mut frame = Collect::start(&totals, 3);
+            let evidence = frame.start(at, DRAW_INDEX_AUTO);
+            images.observe_image_writes(at.cmd(), true, evidence, None);
+            assert_eq!(evidence.contains(name::IMAGE_UPLOAD), cpu.is_err());
+            assert_eq!(evidence.contains(PRECISION), clear.is_err());
+            frame.finish(at, DRAW_INDEX_AUTO, Verdict::Done, None, false, false);
+            let report = Collect::finish(frame, &mut totals).unwrap();
+            assert_eq!(report.contains("DepthRestoreCpu"), cpu.is_err());
+            assert_eq!(report.contains("DepthRestoreClear"), clear.is_err());
+            images.observe_image_command(at);
+        }
+
+        let mut off = NativeImages::new();
+        assert_eq!(off.finish_msaa_restore(Err(name::IMAGE_UPLOAD), Err(PRECISION), || panic!("built disabled observation")), Err(name::IMAGE_UPLOAD));
+    }
 
     #[test]
     fn depthslice8_d16_float_export_admits_only_exact_endpoints() {

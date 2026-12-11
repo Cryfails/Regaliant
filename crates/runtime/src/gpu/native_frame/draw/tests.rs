@@ -661,8 +661,8 @@ fn bindless_program(bindings: Vec<(GfxStage, CsBinding)>, slots: Vec<(GfxStage, 
 // A frame of the lane
 // ---------------------------------------------------------------------------------------------
 
-struct Rig {
-    lane: DrawLane,
+struct Rig<C: allwhy::Census = super::super::images::NoDiag, P: PicturePolicy = PicturesOff> {
+    lane: DrawLane<C, P>,
     passes: Rc<RefCell<Vec<PassViews>>>,
     log: Log,
     uploads: Rc<RefCell<Vec<Vec<u32>>>>,
@@ -716,6 +716,10 @@ struct Rig {
 const PS_INVOKE_DISABLE: u32 = super::super::targetstate::PS_INVOKE_DISABLE;
 
 fn rig() -> Rig {
+    rig_with::<super::super::images::NoDiag, PicturesOff>()
+}
+
+fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
     let log: Log = Default::default();
     let uploads: Rc<RefCell<Vec<Vec<u32>>>> = Default::default();
     let image_table_jobs: Rc<RefCell<Vec<Job>>> = Default::default();
@@ -733,7 +737,7 @@ fn rig() -> Rig {
     let (open, start, splits) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(None)), Rc::new(Cell::new(0u32)));
     let passes = Rc::new(RefCell::new(Vec::new()));
     Rig {
-        lane: DrawLane::new(
+        lane: DrawLane::with_census(
             Box::new(FakeDev {
                 log: log.clone(),
                 passes: passes.clone(),
@@ -789,7 +793,7 @@ fn rig() -> Rig {
     }
 }
 
-impl Rig {
+impl<C: allwhy::Census, P: PicturePolicy> Rig<C, P> {
     fn draw(&mut self, regs: &Regs, opcode: u32, payload: &[u32], instances: u32, predicated: bool) -> Verdict {
         self.draw_ids(regs, opcode, payload, instances, predicated, None)
     }
@@ -991,7 +995,7 @@ fn textured(texture_word: u32, buffer_at: u64) -> (StageIo, Option<StageIo>, Vec
     (vs, Some(ps), named)
 }
 
-fn script_textured(r: &mut Rig, texture_word: u32, buffer_at: u64) {
+fn script_textured<C: allwhy::Census, P: PicturePolicy>(r: &mut Rig<C, P>, texture_word: u32, buffer_at: u64) {
     let (vs, ps, named) = textured(texture_word, buffer_at);
     *r.script.borrow_mut() = Some(Ok((vs, ps)));
     r.store = Store(Ok(program(named, true)));
@@ -7278,4 +7282,64 @@ fn allwhy_a_predicated_draw_also_names_unset_instances_and_keeps_its_verdict() {
     assert_eq!(strict.0.total(), 2);
     assert_eq!(strict, run(false, true));
     assert_eq!(baseline, run(true, true));
+}
+
+struct DrawParity { depth: bool }
+
+impl allwhy::ParityFixture for DrawParity {
+    type Outcome = (Vec<Verdict>, Vec<Hole>, Vec<(String, String)>, Vec<String>,
+        Vec<(&'static str, u64)>, Vec<(u64, (u32, u32), super::super::images::Must)>, super::super::issue::taint::Taint,
+        Vec<PassViews>, Vec<Vec<u32>>);
+
+    fn run<D: allwhy::ReplayDiagnostics, P: PicturePolicy>(&self, run_all: bool) -> Self::Outcome {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let regs = if self.depth { regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false) } else { regs_with(0x10d0980000) };
+        let mut r = rig_with::<D::Census, P>();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        r.lane.set_run_all(run_all);
+        r.unrun.run_all = run_all;
+        let mut totals = D::Totals::default();
+        let mut frame = D::start(&totals, 0);
+        let mut verdicts = Vec::new();
+        for (seq, predicated) in [(1, true), (2, false)] {
+            let at = At { queue: 0, submit: 1, packet: 0x2000 + 4 * seq, seq };
+            let c = CommandCtx { queue: at.queue, submit: at.submit, seq, opcode: op::DRAW_INDEX_AUTO, at: at.packet,
+                payload: &[3, 2], regs: &regs, index_base: 0, index_count: 0, draw_indirect_base: 0, dispatch_indirect_base: 0,
+                bases_unknown: 0, num_instances: 1, num_instances_set: !predicated, predicated, instance_ids: None };
+            let start = r.holes.0.len();
+            r.unrun.cmd = at.cmd();
+            let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
+            let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
+            let verdict = if D::ENABLED {
+                let frame = D::collecting(&mut frame);
+                let evidence = frame.start(at, c.opcode);
+                let verdict = r.lane.draw_observed(&at, &c, &mut cx, evidence);
+                let holes = &r.holes.0[start..];
+                evidence.actual_holes(at, holes);
+                frame.finish(at, c.opcode, verdict, allwhy::first_hole(holes, at, verdict), r.unrun.taint.is_tainted(at.cmd()), false);
+                verdict
+            } else {
+                r.lane.draw(&at, &c, &mut cx)
+            };
+            verdicts.push(verdict);
+        }
+        assert_eq!(verdicts, [Verdict::Skip(refusal::DRAW_PREDICATED), Verdict::Done]);
+        let report = D::finish(frame, &mut totals);
+        assert_eq!(report.is_some(), D::ENABLED);
+        if let Some(report) = report { assert!(report.contains(refusal::NUM_INSTANCES_UNSET)); }
+        r.close();
+        let census = r.lane.take_census_rows();
+        if !<D::Census as allwhy::Census>::ENABLED { assert!(census.cover.is_empty()); }
+        let operations = r.take();
+        let reasons = r.holes.1.iter().map(|reason| (reason.first_text(), reason.text())).collect();
+        let passes = r.passes.borrow().clone();
+        let uploads = r.uploads.borrow().clone();
+        (verdicts, r.holes.0, reasons, operations, r.imgs.writes, r.imgs.covers, r.unrun.taint, passes, uploads)
+    }
+}
+
+#[test]
+fn allwhy_draw_and_depth_preserve_recorded_work_across_replay_policies() {
+    allwhy::check_parity(DrawParity { depth: false });
+    allwhy::check_parity(DrawParity { depth: true });
 }

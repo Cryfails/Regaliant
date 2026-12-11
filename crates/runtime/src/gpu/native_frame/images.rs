@@ -51,6 +51,8 @@ pub(crate) use diagnostics::WithPictures;
 mod ledger;
 pub(crate) use diagnostics::{Diagnostics as ImageDiagnostics, ImageCensusOnly, NoDiag};
 pub(super) use ledger::Observed as ImageDiagnosticsOn;
+#[cfg(test)]
+pub(super) use diagnostics::WithoutCensus as ImageAllWhyOnly;
 mod memplace;
 mod msaaimg;
 pub(crate) use memplace::SharedPlacer;
@@ -84,7 +86,7 @@ use cover::Cover;
 use createinfo::*;
 pub use cover::{Must, Rect as CoverRect};
 
-use super::compute::GuestRange;
+use super::compute::{At, GuestRange};
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
 use super::issue::arena::RangeSet;
@@ -1151,10 +1153,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     #[inline(always)]
+    fn observe_image_result<T>(&mut self, stage: issue::allwhy::ImageStage, result: &Result<T, &'static str>, region: impl FnOnce() -> Option<issue::allwhy::ImageRegion>) {
+        self.ledger.diagnostics.record(|out| {
+            if let Err(name) = result {
+                out.image_finding(stage, region(), issue::allwhy::ImageResult::Failed(name));
+            }
+        });
+    }
+
+    #[inline(always)]
     fn note_bind(&mut self, stand_before: usize, succeeded: impl FnOnce() -> bool, work: impl FnOnce() -> issue::allwhy::ImageWork) {
+        use issue::allwhy::{ImageCheck, ImageWork};
         self.ledger.diagnostics.record(|out| {
             if succeeded() && self.stand.notes.len() == stand_before {
-                out.completed.push(work());
+                let work = work();
+                let check = match work {
+                    ImageWork::Texture(..) => ImageCheck::TextureMemoryBind,
+                    ImageWork::Target(..) => ImageCheck::TargetMemoryBind,
+                    ImageWork::Refill(..) => return,
+                };
+                out.completed.push((work, check));
             }
         });
     }
@@ -1189,6 +1207,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// keys) out (a slot is handed out again only after the last frame that used it is finished, `bindless::Slots`) and frees the
     /// image in `reap` once every queue has finished its last use.
     fn bury(&mut self, e: Entry) {
+        self.ledger.diagnostics.record(|out| { out.deferred_contents.remove(&e.image); });
         // The change feed stops following it (a sparse image's units, a dense image's layers).
         self.sparse_unfollow(&e);
         if let Some(bytes) = format_table::retirement_block(e.format)
@@ -1647,13 +1666,15 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn claim_attachment_clears(&mut self, colors: &[ColorClearJob], depth: Option<&DepthClearJob>) -> Result<super::targets::DepthLoad, &'static str> {
-        self.validate_color_clears(colors)?;
-        if let Some(clear) = depth {
-            let (lo, hi) = clear.meta.void_range();
-            if colors.iter().any(|color| color.overlaps(lo, hi)) {
-                return Err("color_attachment_clear_changed_before_recording");
+        let validate = self.validate_color_clears(colors).and_then(|()| {
+            if let Some(clear) = depth {
+                let (lo, hi) = clear.meta.void_range();
+                if colors.iter().any(|color| color.overlaps(lo, hi)) { return Err(COLOR_CLEAR_CHANGED); }
             }
-        }
+            Ok(())
+        });
+        if D::ENABLED && validate.is_err() { self.observe_clear_claims(colors, depth); }
+        validate?;
         let depth = depth.map_or(Ok(Default::default()), |clear| self.claim_depth_clear(clear))?;
         for clear in colors {
             self.take_color_clear(clear);
@@ -1827,12 +1848,9 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn claim_depth_clear(&mut self, clear: &DepthClearJob) -> Result<super::targets::DepthLoad, &'static str> {
-        let e = self.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image)
-            .ok_or("msaa_depth_clear_changed_before_recording")?;
-        if clear.meta.depth_clear(&self.meta, &clear.target, e.layers) != Some((clear.fill, clear.slices, clear.value)) {
-            return Err("msaa_depth_clear_changed_before_recording");
-        }
-        e.check_htile_clear(clear.meta, &clear.target, clear.slices, clear.value)?;
+        let result = self.validate_depth_clear_claim(clear);
+        self.observe_image_result(issue::allwhy::ImageStage::DepthClearClaim, &result, || Some(clear.region()));
+        result?;
         let (lo, hi) = clear.meta.void_range();
         self.meta.take(lo, hi);
         Ok(clear.load())
@@ -2234,17 +2252,16 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn observe_texture(&self, arena: &dyn Arena, tsharp: &[u32; 8], write: bool, uses: ImageUses, evidence: &mut super::issue::allwhy::Evidence) {
-        use super::issue::allwhy::ImageWork;
+        use super::issue::allwhy::{ImageCheck, ImageWork};
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
-        let Some(spec) = tsharp::observe_spec(tsharp, uses, write, evidence) else { return };
+        let spec = tsharp::observe_spec(tsharp, uses, write, evidence);
+        self.observe_texture_planes(arena, tsharp, write, spec.as_ref(), evidence);
+        let Some(spec) = spec else { return };
         let key = self.canon(spec.t.base);
         self.observe_texture_refill(arena, &spec, write, evidence);
         let work = ImageWork::Texture(*tsharp, write);
         if write && self.refill_will_serve(key) && self.refill_view_owed(key, (spec.base_level, spec.base_level), (spec.base_layer, spec.view_layers)) {
-            evidence.image_pending(work, "storage_refill:whole_overwrite_proof");
-        }
-        if let Err(name) = self.preflight_texture_planes(arena, tsharp, write, uses) {
-            evidence.failure(name);
+            evidence.image_pending(work, ImageCheck::StorageOverwrite);
         }
         if self.surfaces.get(&key).is_none() {
             let cube = matches!(spec.dim, Dim::Cube | Dim::CubeArray);
@@ -2252,11 +2269,11 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             let format = self.observed_texture_format(&spec, write, uses);
             self.observe_create_request(&Request { format, cube, volume, width: spec.t.width, height: spec.t.height, depth: spec.depth, levels: spec.levels, layers: spec.layers }, spec.samples, false, work, evidence);
             if !write || uses.fetch || uses.sample || uses.gather || uses.other {
-                evidence.image_pending(work, "texture_create:initial_contents");
+                evidence.image_pending(work, ImageCheck::TextureInitialContents);
             }
-            evidence.image_pending(work, "texture_create:image_memory_bind");
+            evidence.image_pending(work, ImageCheck::TextureMemoryBind);
         } else if self.surfaces.get(&key).is_some_and(|e| e.touched != self.frame_no || e.layers < spec.layers || family_of(e) != family_of_spec(&spec)) {
-            evidence.image_pending(work, "texture_rebind:allocation_and_contents");
+            evidence.image_pending(work, ImageCheck::TextureRebind);
         }
         for name in self.survey_texture_impl::<true>(tsharp, write, uses, Some(spec)) {
             evidence.failure(name);
@@ -2276,18 +2293,45 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn observe_image_frame(&mut self, frame: usize) {
-        self.ledger.diagnostics.record(|out| out.frame = frame);
+        self.ledger.diagnostics.record(|out| {
+            out.frame = frame;
+            out.image_owner = None;
+            out.image_occurrence = 0;
+        });
     }
 
-    fn observe_image_writes(&mut self, cmd: u64, ran: bool, evidence: &mut super::issue::allwhy::Evidence) {
+    fn observe_image_command(&mut self, at: At) {
+        self.ledger.diagnostics.record(|out| {
+            out.image_owner = Some(issue::allwhy::ImageOrigin { frame: out.frame, at });
+        });
+    }
+
+    fn finish_image_findings(&mut self, allwhy: &mut issue::allwhy::Frame) {
+        self.ledger.diagnostics.record(|out| {
+            for finding in out.image_boundary_findings.drain(..).chain(out.image_findings.drain(..)) {
+                allwhy.image_finding(finding);
+            }
+        });
+    }
+
+    fn observe_image_writes(&mut self, cmd: u64, ran: bool, evidence: &mut issue::allwhy::Evidence, holes: Option<issue::allwhy::CommandHoles<'_>>) {
         self.ledger.diagnostics.record(|observed| {
-            for work in observed.completed.drain(..) {
-                evidence.image_completed(work);
+            if let Some(holes) = holes { evidence.actual_image_command_holes(holes, &observed.unowned_image_holes); }
+            for (work, check) in observed.completed.drain(..) {
+                evidence.image_completed(work, check);
             }
             for name in observed.taints.drain(..) {
                 evidence.taint_name(&name, false);
             }
             observed.finish(&self.surfaces, cmd, ran && evidence.has_failure());
+            let owner = observed.image_owner.take().filter(|owner| owner.at.cmd() == cmd);
+            for finding in observed.image_findings.drain(..) {
+                if owner.is_some() && finding.owner == owner {
+                    evidence.image_finding(finding);
+                } else {
+                    observed.image_boundary_findings.push(finding);
+                }
+            }
         });
     }
 

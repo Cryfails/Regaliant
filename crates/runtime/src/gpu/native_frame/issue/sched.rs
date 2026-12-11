@@ -455,6 +455,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
     pub fn holes_after_fence(&mut self) {
         if D::ENABLED {
             self.observe_writers();
+            self.images.finish_image_findings(D::collecting(&mut self.allwhy));
         }
         let (found, uses) = if D::ENABLED {
             let (found, uses, exact) = self.rec.ring().after_fence_with_diagnostics();
@@ -806,13 +807,13 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
             w.observe_writers();
             let start = w.holes.0.len();
             let mut evidence = std::mem::take(D::collecting(&mut w.allwhy).start(at, opcode));
+            w.images.observe_image_command(at);
             let verdict = w.with_ctx(|cx, draw, _| draw.draw_observed(&at, c, cx, &mut evidence));
+            let w = &mut *w;
             let holes = &w.holes.0[start..];
             let first = super::allwhy::first_hole(holes, at, verdict);
-            evidence.actual_holes(at, holes);
             let tainted = w.unrun.taint.is_tainted(at.cmd());
-            w.images.observe_image_writes(at.cmd(), verdict == Verdict::Done, &mut evidence);
-            let w = &mut *w;
+            w.images.observe_image_writes(at.cmd(), verdict == Verdict::Done, &mut evidence, Some(super::allwhy::CommandHoles { at, start, holes }));
             let observed = D::collecting(&mut w.allwhy);
             observed.own_command_holes(start, &w.holes.0[start..]);
             *observed.start(at, opcode) = evidence;
@@ -910,6 +911,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
             if D::ENABLED {
                 // A hole from closing the previous draw belongs to that draw.
                 start = cx.io.holes.emitted();
+                cx.images.observe_image_command(*at);
                 return dispatch.dispatch_observed(at, d, program, regs, cx, evidence.as_mut().expect("run-all evidence"));
             }
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
@@ -932,12 +934,11 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
             w.tainted_at.push((*at, true));
         }
         if D::ENABLED {
+            let w = &mut *w;
             let holes = &w.holes.0[start..];
             let first = super::allwhy::first_hole(holes, *at, v);
             let mut evidence = evidence.expect("run-all evidence");
-            evidence.actual_holes(*at, holes);
-            w.images.observe_image_writes(at.cmd(), v == Verdict::Done, &mut evidence);
-            let w = &mut *w;
+            w.images.observe_image_writes(at.cmd(), v == Verdict::Done, &mut evidence, Some(super::allwhy::CommandHoles { at: *at, start, holes }));
             let observed = D::collecting(&mut w.allwhy);
             observed.own_command_holes(start, &w.holes.0[start..]);
             *observed.start(*at, opcode) = evidence;

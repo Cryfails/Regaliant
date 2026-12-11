@@ -545,9 +545,7 @@ pub(super) fn observe_spec(words: &[u32; 8], uses: ImageUses, storage: bool, evi
         if storage {
             evidence.failure(name::TEXTURE_MSAA_STORE);
         }
-        if let Err(name) = super::msaaimg::samples_of_tsharp(t.base_level, t.last_level, t.max_mip) {
-            evidence.failure(name);
-        }
+        super::msaaimg::observe_tsharp_sample_fields(t.base_level, t.last_level, t.max_mip, evidence);
     } else {
         let longest = if dim == Dim::D3 { t.width.max(t.height).max(t.depth) } else { t.width.max(t.height) };
         let levels = if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
@@ -566,7 +564,10 @@ pub(super) fn observe_spec(words: &[u32; 8], uses: ImageUses, storage: bool, evi
             evidence.failure(name::TEXTURE_3D_MIPS);
         }
     }
-    let format = format?;
+    let Some(format) = format else {
+        evidence.unevaluated("texture_bind:mapped_device_format");
+        return None;
+    };
     match texture_spec_mapped(words, false, false, storage, uses, |_| Ok(format)) {
         Ok(spec) => Some(spec),
         Err(_) => {
@@ -832,6 +833,11 @@ pub(super) fn cube_compatible(p: &Plan) -> bool {
     super::createinfo::cube_shape(p.cube, p.volume, p.depth, p.layers, p.width, p.height)
 }
 
+fn view_region(base: u64, image: vk::Image, key: ViewKey) -> super::super::issue::allwhy::ImageRegion {
+    super::super::issue::allwhy::ImageRegion { base, image, aspect: key.aspect, levels: key.levels,
+        layers: key.layers, rect: None, samples: None }
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     fn texture_compare_candidate(s: &TextureSpec, write: bool, uses: ImageUses) -> Option<vk::Format> {
         if uses.compared && !write && !s.dcc && matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::Cube | Dim::CubeArray) {
@@ -946,19 +952,47 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(super) fn view(&mut self, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {
-        let e = self.surfaces.get_mut(&base).ok_or(name::IMAGE_CREATE)?;
-        Self::view_in(e, base, key)
+        use super::super::issue::allwhy::{ImageResult, ImageStage};
+        let Some(e) = self.surfaces.get_mut(&base) else {
+            self.ledger.diagnostics.record(|out| {
+                let region = Some(view_region(base, vk::Image::null(), key));
+                out.image_finding(ImageStage::ViewImage, region, ImageResult::Failed(name::IMAGE_CREATE));
+                out.image_finding(ImageStage::CreateView, region, ImageResult::Blocked(ImageStage::ViewImage));
+            });
+            return Err(name::IMAGE_CREATE);
+        };
+        Self::view_recorded(e, base, key, &mut self.ledger.diagnostics)
+    }
+
+    pub(super) fn view_recorded(e: &mut Entry, base: u64, key: ViewKey, diagnostics: &mut D) -> Result<vk::ImageView, &'static str> {
+        use super::super::issue::allwhy::ImageResult;
+        if D::ENABLED {
+            Self::view_in_with::<true>(e, base, key, |stage, why, image| {
+                diagnostics.record(|out| {
+                    out.image_finding(stage, Some(view_region(base, image, key)), ImageResult::Failed(why));
+                });
+            })
+        } else {
+            Self::view_in(e, base, key)
+        }
     }
 
     /// The view `key` of an entry's image, made once.
     pub(super) fn view_in(e: &mut Entry, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {
+        Self::view_in_with::<false>(e, base, key, |_, _, _| {})
+    }
+
+    fn view_in_with<const OBSERVE: bool>(e: &mut Entry, base: u64, key: ViewKey, mut failure: impl FnMut(super::super::issue::allwhy::ImageStage, &'static str, vk::Image)) -> Result<vk::ImageView, &'static str> {
+        use super::super::issue::allwhy::ImageStage;
         if let Some(&v) = e.views.get(&key) {
             return Ok(v);
         }
         // Vulkan spec, VkImageViewCreateInfo valid usage: a `CUBE` or `CUBE_ARRAY` view needs an image created with
         // `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT`.
-        if matches!(vk::ImageViewType::from_raw(key.ty), vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY) && !e.cube_ok {
-            return Err(name::IMAGE_CUBE_UNSUPPORTED);
+        let cube_invalid = matches!(vk::ImageViewType::from_raw(key.ty), vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY) && !e.cube_ok;
+        if cube_invalid {
+            if !OBSERVE { return Err(name::IMAGE_CUBE_UNSUPPORTED); }
+            failure(ImageStage::ViewCube, name::IMAGE_CUBE_UNSUPPORTED, e.image);
         }
         let format = vk::Format::from_raw(key.format);
         if format != e.format {
@@ -967,9 +1001,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let storage = e.msaa_storage && key.purpose == Purpose::Storage
                 && msaaimg::storage_key(e.format, e.layers).is_ok_and(|k| k.format == key.format);
             if !format_table::view_compatible(e.format, format) || (e.srgb_pair != Some(format) && !storage) {
-                return Err(name::IMAGE_FORMAT_USAGE);
+                if OBSERVE { failure(ImageStage::ViewFormat, name::IMAGE_FORMAT_USAGE, e.image); }
+                return Err(if cube_invalid { name::IMAGE_CUBE_UNSUPPORTED } else { name::IMAGE_FORMAT_USAGE });
             }
         }
+        if OBSERVE && cube_invalid { return Err(name::IMAGE_CUBE_UNSUPPORTED); }
         let comps = vk::ComponentMapping { r: vk::ComponentSwizzle::from_raw(key.comps[0]), g: vk::ComponentSwizzle::from_raw(key.comps[1]), b: vk::ComponentSwizzle::from_raw(key.comps[2]), a: vk::ComponentSwizzle::from_raw(key.comps[3]) };
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(match key.purpose {
             Purpose::Sampled => vk::ImageUsageFlags::SAMPLED,
@@ -990,6 +1026,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let ci = if key.min_lod != 0 { ci.push_next(&mut min_lod) } else { ci };
         let v = unsafe { ctx().device.create_image_view(&ci, None).map_err(vk_lost("vkCreateImageView")) }.map_err(|er| {
             crate::warn!("native images: vkCreateImageView {key:?}: {er}");
+            if OBSERVE { failure(ImageStage::CreateView, name::IMAGE_CREATE, e.image); }
             name::IMAGE_CREATE
         })?;
         e.views.insert(key, v);

@@ -467,9 +467,15 @@ impl SharedPlacer {
 
     /// [`SharedPlacer::place_on`] and `vkBindImageMemory`. The memory handle is the block's or the dedicated allocation's.
     pub(crate) fn bind_on(&self, c: &crate::gpu::vk::Ctx, image: vk::Image) -> Result<vk::DeviceMemory, String> {
-        let placed = self.place_on(c, image)?;
+        self.bind_on_with(c, image, |_| {})
+    }
+
+    pub(super) fn bind_on_with(&self, c: &crate::gpu::vk::Ctx, image: vk::Image, mut failure: impl FnMut(super::createinfo::CreateStage)) -> Result<vk::DeviceMemory, String> {
+        use super::createinfo::CreateStage;
+        let placed = self.place_on(c, image).inspect_err(|_| failure(CreateStage::Memory))?;
         if let Err(e) = unsafe { c.device.bind_image_memory(image, placed.memory, placed.offset).map_err(vk_lost("vkBindImageMemory")) } {
             self.release_on(c, image);
+            failure(CreateStage::Bind);
             return Err(format!("bind image memory: {e}"));
         }
         Ok(placed.memory)

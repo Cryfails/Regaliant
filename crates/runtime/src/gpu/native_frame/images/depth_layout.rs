@@ -488,17 +488,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?.resized(layers).map(Some)
     }
 
+    fn texture_plane_owner(&self, base: u64) -> Option<(DsPlane, u64)> {
+        if let Some(&owner) = self.stencil_of.get(&base) {
+            Some((DsPlane::Stencil, owner))
+        } else if self.surfaces.get(&base).is_some_and(|e| e.aspect.contains(vk::ImageAspectFlags::DEPTH)) {
+            Some((DsPlane::Depth, base))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn preflight_texture_planes(&self, arena: &dyn Arena, words: &[u32; 8], write: bool, uses: ImageUses) -> Result<Option<TextureSpec>, &'static str> {
         let base = Tsharp::decode(words).base;
-        let (which, owner) = if let Some(&owner) = self.stencil_of.get(&base) {
-            (DsPlane::Stencil, owner)
-        } else if self.surfaces.get(&base).is_some_and(|e| e.aspect.contains(vk::ImageAspectFlags::DEPTH)) {
-            (DsPlane::Depth, base)
-        } else {
-            return Ok(None);
-        };
+        let Some((which, owner)) = self.texture_plane_owner(base) else { return Ok(None); };
         let e = self.surfaces.get(&owner).ok_or(which.layout_error())?;
-        if which == DsPlane::Stencil && !e.stencil_tiled && words[6] & DCC_ENABLE != 0 {
+        if plain_stencil_conflict(which, e, words) {
             return Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE);
         }
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
@@ -514,6 +518,43 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             e.check_stencil_read(arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))?;
         }
         Ok(Some(s))
+    }
+
+    pub(super) fn observe_texture_planes(&self, arena: &dyn Arena, words: &[u32; 8], write: bool, spec: Option<&TextureSpec>, evidence: &mut super::super::issue::allwhy::Evidence) {
+        let base = Tsharp::decode(words).base;
+        let Some((which, owner)) = self.texture_plane_owner(base) else { return; };
+        let Some(e) = self.surfaces.get(&owner) else {
+            evidence.failure(which.layout_error());
+            evidence.unevaluated("texture_plane_view:held_image");
+            return;
+        };
+        if plain_stencil_conflict(which, e, words) {
+            evidence.failure(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE);
+            evidence.detail(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE, format!("stencil={base:#x} owner={owner:#x}"));
+        }
+        let Some(s) = spec else {
+            evidence.unevaluated("texture_plane_view:valid_descriptor");
+            return;
+        };
+        match which {
+            DsPlane::Depth if self.facts(base).is_some_and(|f| reads_depth_plane(&f, s)) => {
+                if let Err(why) = e.texture_plane_range(which, s, write, e.native_only_depth_read(s, write)) {
+                    evidence.failure(why);
+                }
+            }
+            DsPlane::Stencil => match e.check_texture_plane(which, s, write) {
+                Err(why) => {
+                    evidence.failure(why);
+                    evidence.unevaluated("texture_stencil_read:proved_plane_view");
+                }
+                Ok(()) => {
+                    if let Err(why) = e.check_stencil_read(arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers)) {
+                        evidence.failure(why);
+                    }
+                }
+            },
+            _ => {}
+        }
     }
 
     /// A plain sampled descriptor can select texels already held in a native
@@ -551,6 +592,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         Ok(())
     }
+}
+
+// Mesa gfx10-rsrc.json SQ_IMG_RSRC_WORD6.COMPRESSION_EN. A plain stencil plane
+// has no compressed metadata representation for that descriptor to name.
+fn plain_stencil_conflict(which: DsPlane, e: &Entry, words: &[u32; 8]) -> bool {
+    which == DsPlane::Stencil && !e.stencil_tiled && words[6] & DCC_ENABLE != 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

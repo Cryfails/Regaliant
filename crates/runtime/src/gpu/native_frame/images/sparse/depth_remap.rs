@@ -668,12 +668,33 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                 if let Err(why) = result { upload.refused.push((r, why)); }
             }
         }
+        use crate::gpu::native_frame::issue::allwhy::{ImageResult, ImageStage};
+        self.ledger.diagnostics.record(|out| {
+            for &(region, why) in &upload.refused {
+                out.image_finding(ImageStage::DepthRestoreSource, Some(depth_restore::depth_region(p, e, region)), ImageResult::Failed(why));
+            }
+        });
         let record = (|| {
             if !upload.transfers.is_empty() {
-                super::dense::check_map_copy_queue(e.aspect, io.rec.graphics_queue())?;
-                self.upload_single_sample_remap(io, e.image, e.aspect, &upload.staged, &upload.transfers)?;
+                let result = super::dense::check_map_copy_queue(e.aspect, io.rec.graphics_queue()).and_then(|()| {
+                    self.upload_single_sample_remap(io, e.image, e.aspect, &upload.staged, &upload.transfers)
+                });
+                if let Err(why) = result {
+                    if D::ENABLED { self.observe_clear_inputs(p, e, &upload.clears); }
+                    self.ledger.diagnostics.record(|out| {
+                        let region = Some(depth_restore::depth_batch_region(p, e));
+                        out.image_finding(ImageStage::DepthRestoreCpu, region, ImageResult::Failed(why));
+                        if !upload.clears.is_empty() {
+                            out.image_finding(ImageStage::DepthRestoreClear, region, ImageResult::Blocked(ImageStage::DepthRestoreCpu));
+                        }
+                    });
+                    return Err(why);
+                }
             }
-            depth_restore::record_clear_regions(io.rec, e, p.base, &upload.clears, None)
+            let result = depth_restore::record_clear_regions(io.rec, e, p.base, &upload.clears, None);
+            if D::ENABLED && result.is_err() { self.observe_clear_inputs(p, e, &upload.clears); }
+            self.observe_image_result(ImageStage::DepthRestoreClear, &result, || Some(depth_restore::depth_batch_region(p, e)));
+            result
         })();
         if let Err(why) = record {
             e.pending.push(why.into());

@@ -752,11 +752,26 @@ pub fn clip_plane_bits(clip: u32) -> u32 {
 /// twice), so a state whose four masks differ has no Vulkan mask. The mask returned is the two Vulkan words: the 16 bits
 /// (the hardware has at most 16 samples) with the bits above them set, which Vulkan ignores for a sample count of at most 16.
 pub fn sample_mask(w0: u32, w1: u32) -> Result<[u32; 2], &'static str> {
+    admit_sample_mask(&mut rdna::seal::Evaluation::off(), w0, w1)
+}
+
+#[inline]
+pub(super) fn admit_sample_mask<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, w0: u32, w1: u32,
+) -> Result<[u32; 2], &'static str> {
+    let result = sample_mask_predicate(evaluation, w0, w1);
+    rdna::consume_decision!(P, evaluation, "draw.state.sample_mask.consume", result)
+}
+
+#[inline]
+fn sample_mask_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, w0: u32, w1: u32,
+) -> Result<[u32; 2], &'static str> {
     let m = w0 & 0xFFFF;
     if [w0 >> 16, w1 & 0xFFFF, w1 >> 16].iter().any(|&x| x != m) {
-        return Err(refusal::SAMPLE_MASK_PIXELS);
+        return rdna::decide!(P, evaluation, "draw.state.sample_mask.nonuniform", Err(refusal::SAMPLE_MASK_PIXELS));
     }
-    Ok([m | 0xFFFF_0000, !0])
+    rdna::decide!(P, evaluation, "draw.state.sample_mask.uniform", Ok([m | 0xFFFF_0000, !0]))
 }
 
 /// Alpha to coverage from DB_ALPHA_TO_MASK (0x28B70). ALPHA_TO_MASK_ENABLE (bit 0) clear is off whatever the dither words are.
@@ -764,14 +779,29 @@ pub fn sample_mask(w0: u32, w1: u32) -> Result<[u32; 2], &'static str> {
 /// state as offsets 3, 1, 0, 2 and OFFSET_ROUND 1 (`radv_emit_alpha_to_coverage_enable`, and radeonsi's `si_state.c` the same
 /// words). Any other dither is a coverage pattern Vulkan does not specify and is refused.
 pub fn alpha_to_coverage(word: u32) -> Result<bool, &'static str> {
+    admit_alpha_to_coverage(&mut rdna::seal::Evaluation::off(), word)
+}
+
+#[inline]
+pub(super) fn admit_alpha_to_coverage<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32,
+) -> Result<bool, &'static str> {
+    let result = alpha_to_coverage_predicate(evaluation, word);
+    rdna::consume_decision!(P, evaluation, "draw.state.alpha_to_coverage.consume", result)
+}
+
+#[inline]
+fn alpha_to_coverage_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32,
+) -> Result<bool, &'static str> {
     if word & 1 == 0 {
-        return Ok(false);
+        return rdna::decide!(P, evaluation, "draw.state.alpha_to_coverage.disabled", Ok(false));
     }
     let rada = (3 << 8) | (1 << 10) | (2 << 14) | (1 << 16);
     if word & !1 == rada {
-        Ok(true)
+        rdna::decide!(P, evaluation, "draw.state.alpha_to_coverage.ordered_dither", Ok(true))
     } else {
-        Err(refusal::ALPHA_TO_MASK_DITHER)
+        rdna::decide!(P, evaluation, "draw.state.alpha_to_coverage.unknown_dither", Err(refusal::ALPHA_TO_MASK_DITHER))
     }
 }
 
@@ -780,9 +810,24 @@ pub fn alpha_to_coverage(word: u32) -> Result<bool, &'static str> {
 /// `si_translate_blend_logic_op`'s inverse (each Vulkan op to its ROP3 of the same name); the unnamed values of the enum
 /// (X_0X05 and the like) are not a Vulkan op.
 pub fn logic_op(rop3: u32) -> Result<Option<vk::LogicOp>, &'static str> {
+    admit_logic_op(&mut rdna::seal::Evaluation::off(), rop3)
+}
+
+#[inline]
+pub(super) fn admit_logic_op<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, rop3: u32,
+) -> Result<Option<vk::LogicOp>, &'static str> {
+    let result = logic_op_predicate(evaluation, rop3);
+    rdna::consume_decision!(P, evaluation, "draw.state.logic_operation.consume", result)
+}
+
+#[inline]
+fn logic_op_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, rop3: u32,
+) -> Result<Option<vk::LogicOp>, &'static str> {
     use vk::LogicOp as L;
-    Ok(Some(match rop3 & 0xFF {
-        0xCC => return Ok(None),
+    let mapped = match rop3 & 0xFF {
+        0xCC => return rdna::decide!(P, evaluation, "draw.state.logic_operation.copy", Ok(None)),
         0x00 => L::CLEAR,
         0x11 => L::NOR,
         0x22 => L::AND_INVERTED,
@@ -798,15 +843,36 @@ pub fn logic_op(rop3: u32) -> Result<Option<vk::LogicOp>, &'static str> {
         0xDD => L::OR_REVERSE,
         0xEE => L::OR,
         0xFF => L::SET,
-        _ => return Err(refusal::LOGIC_OP_UNNAMED),
-    }))
+        _ => return rdna::decide!(P, evaluation, "draw.state.logic_operation.unnamed", Err(refusal::LOGIC_OP_UNNAMED)),
+    };
+    rdna::decide!(P, evaluation, "draw.state.logic_operation.named", Ok(Some(mapped)))
 }
 
 /// Whether a colour format takes a logic op in Vulkan: the specification says logic operations are not applied to
 /// floating-point or sRGB attachments, so a draw with one on such a target has no Vulkan meaning here.
 pub fn takes_logic_op(format: vk::Format) -> bool {
-    super::images::format_table::color(format)
+    admit_logic_format(&mut rdna::seal::Evaluation::off(), format)
+}
+
+#[inline]
+pub(super) fn admit_logic_format<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: vk::Format,
+) -> bool {
+    let result = logic_format_predicate(evaluation, format);
+    rdna::consume_decision!(P, evaluation, "draw.state.logic_format.consume", result)
+}
+
+#[inline]
+fn logic_format_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: vk::Format,
+) -> bool {
+    if super::images::format_table::color(format)
         .is_some_and(|c| !matches!(c.kind, rdna::format::Num::Float | rdna::format::Num::Srgb))
+    {
+        rdna::decide!(P, evaluation, "draw.state.logic_format.supported", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.state.logic_format.unsupported", false)
+    }
 }
 
 /// Whether the device lets a colour attachment of `format` blend (`COLOR_ATTACHMENT_BLEND` in its optimal tiling features,
@@ -862,14 +928,29 @@ pub fn dual_source(f: vk::BlendFactor) -> bool {
 /// here and `EmitState::validate` names the draw's state on a device without the extension. A NaN bound is refused. With the
 /// test off the range is not read.
 pub fn depth_bounds(dctl: u32, min: u32, max: u32) -> Result<(bool, [u32; 2]), &'static str> {
+    admit_depth_bounds(&mut rdna::seal::Evaluation::off(), dctl, min, max)
+}
+
+#[inline]
+pub(super) fn admit_depth_bounds<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, dctl: u32, min: u32, max: u32,
+) -> Result<(bool, [u32; 2]), &'static str> {
+    let result = depth_bounds_predicate(evaluation, dctl, min, max);
+    rdna::consume_decision!(P, evaluation, "draw.state.depth_bounds.consume", result)
+}
+
+#[inline]
+fn depth_bounds_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, dctl: u32, min: u32, max: u32,
+) -> Result<(bool, [u32; 2]), &'static str> {
     if dctl & (1 << 3) == 0 {
-        return Ok((false, [0; 2]));
+        return rdna::decide!(P, evaluation, "draw.state.depth_bounds.disabled", Ok((false, [0; 2])));
     }
     let ok = |w: u32| !f32::from_bits(w).is_nan();
     if ok(min) && ok(max) {
-        Ok((true, [min, max]))
+        rdna::decide!(P, evaluation, "draw.state.depth_bounds.range", Ok((true, [min, max])))
     } else {
-        Err(refusal::DEPTH_BOUNDS_RANGE)
+        rdna::decide!(P, evaluation, "draw.state.depth_bounds.nan", Err(refusal::DEPTH_BOUNDS_RANGE))
     }
 }
 
@@ -902,15 +983,30 @@ pub fn depth_bounds(dctl: u32, min: u32, max: u32) -> Result<(bool, [u32; 2]), &
 /// Cost (CPU, per draw): two bit tests; GPU: none beyond one `vkCmdSetLineRasterizationModeEXT` when the mode changes from the
 /// command buffer's last (`emit::State::visit`).
 pub fn line_mode(word: u32, lines: bool) -> Result<vk::LineRasterizationModeEXT, &'static str> {
+    admit_line_mode(&mut rdna::seal::Evaluation::off(), word, lines)
+}
+
+#[inline]
+pub(super) fn admit_line_mode<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, lines: bool,
+) -> Result<vk::LineRasterizationModeEXT, &'static str> {
+    let result = line_mode_predicate(evaluation, word, lines);
+    rdna::consume_decision!(P, evaluation, "draw.state.line_mode.consume", result)
+}
+
+#[inline]
+fn line_mode_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, lines: bool,
+) -> Result<vk::LineRasterizationModeEXT, &'static str> {
     use vk::LineRasterizationModeEXT as M;
     if !lines {
-        return Ok(M::DEFAULT);
+        return rdna::decide!(P, evaluation, "draw.state.line_mode.not_lines", Ok(M::DEFAULT));
     }
     match (word & (1 << 12) != 0, word & (1 << 11) != 0) {
-        (false, false) => Ok(M::DEFAULT),
-        (true, false) => Ok(M::BRESENHAM),
-        (false, true) => Ok(M::RECTANGULAR),
-        (true, true) => Err(refusal::LINE_MODE_COMBINED),
+        (false, false) => rdna::decide!(P, evaluation, "draw.state.line_mode.default", Ok(M::DEFAULT)),
+        (true, false) => rdna::decide!(P, evaluation, "draw.state.line_mode.diamond", Ok(M::BRESENHAM)),
+        (false, true) => rdna::decide!(P, evaluation, "draw.state.line_mode.endcaps", Ok(M::RECTANGULAR)),
+        (true, true) => rdna::decide!(P, evaluation, "draw.state.line_mode.combined", Err(refusal::LINE_MODE_COMBINED)),
     }
 }
 
@@ -918,12 +1014,27 @@ pub fn line_mode(word: u32, lines: bool) -> Result<vk::LineRasterizationModeEXT,
 /// radeonsi a 12.4 fixed point of half the width, the same number). Only a draw that rasterizes lines has one (line
 /// topologies, or the line polygon mode); any other draw leaves Vulkan's 1.0. A width of zero is not one Vulkan takes.
 pub fn line_width(word: u32, lines: bool) -> Result<u32, &'static str> {
+    admit_line_width(&mut rdna::seal::Evaluation::off(), word, lines)
+}
+
+#[inline]
+pub(super) fn admit_line_width<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, lines: bool,
+) -> Result<u32, &'static str> {
+    let result = line_width_predicate(evaluation, word, lines);
+    rdna::consume_decision!(P, evaluation, "draw.state.line_width.consume", result)
+}
+
+#[inline]
+fn line_width_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, lines: bool,
+) -> Result<u32, &'static str> {
     if !lines {
-        return Ok(1f32.to_bits());
+        return rdna::decide!(P, evaluation, "draw.state.line_width.not_lines", Ok(1f32.to_bits()));
     }
     match word & 0xFFFF {
-        0 => Err(refusal::LINE_WIDTH_ZERO),
-        w => Ok((w as f32 / 8.0).to_bits()),
+        0 => rdna::decide!(P, evaluation, "draw.state.line_width.zero", Err(refusal::LINE_WIDTH_ZERO)),
+        w => rdna::decide!(P, evaluation, "draw.state.line_width.width", Ok((w as f32 / 8.0).to_bits())),
     }
 }
 
@@ -1113,10 +1224,25 @@ pub fn gfx10_only_register(regs: &Regs) -> Option<&'static str> {
 /// DB_SHADER_CONTROL bits the translated pixel stage does not honour: COVERAGE_TO_MASK_ENABLE (bit 7) is refused by name (`PS_COVERAGE_TO_MASK`);
 /// MASK_EXPORT_ENABLE (bit 8) is `mask_export`'s, decided where the program is known.
 pub fn shader_control(word: u32) -> Result<(), &'static str> {
+    admit_shader_control(&mut rdna::seal::Evaluation::off(), word)
+}
+
+#[inline]
+pub(super) fn admit_shader_control<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32,
+) -> Result<(), &'static str> {
+    let result = shader_control_predicate(evaluation, word);
+    rdna::consume_decision!(P, evaluation, "draw.state.shader_control.consume", result)
+}
+
+#[inline]
+fn shader_control_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32,
+) -> Result<(), &'static str> {
     if word & 0x80 != 0 {
-        Err(refusal::PS_COVERAGE_TO_MASK)
+        rdna::decide!(P, evaluation, "draw.state.shader_control.unsupported", Err(refusal::PS_COVERAGE_TO_MASK))
     } else {
-        Ok(())
+        rdna::decide!(P, evaluation, "draw.state.shader_control.supported", Ok(()))
     }
 }
 

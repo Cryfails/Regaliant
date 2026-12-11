@@ -1809,7 +1809,13 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     // output is the rendering's layer count (`Targets::layered`, decoded with the targets) and its viewport index output the draw's sixteen
     // viewports and scissors (`viewport_set`, below).
     state_predicate::vertex_outputs::<false>(ctx(regs, 0x2881C), polygon == vk::PolygonMode::FILL).value?;
-    state_predicate::shader_control::<false>(ctx(regs, 0x2880C)).value?;
+    if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.shader_control", 0, None))
+    {
+        ds::admit_shader_control(&mut evaluation, ctx(regs, 0x2880C))
+    } else {
+        ds::shader_control(ctx(regs, 0x2880C))
+    }?;
     state_predicate::raster_registers_ms::<false>(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1).value?;
     let dctl = ctx(regs, 0x28800);
     let restart = indexed && ds::restart(ctx(regs, 0x28A94), true);
@@ -1875,12 +1881,36 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         }
     }
     // The seven fields: what the registers prove, or a refusal.
-    let (bounds_on, depth_bounds) = state_predicate::depth_bounds::<false>(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024)).value?;
+    let (bounds_on, depth_bounds) = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.depth_bounds", 0, None))
+    {
+        ds::admit_depth_bounds(&mut evaluation, dctl, ctx(regs, 0x28020), ctx(regs, 0x28024))
+    } else {
+        ds::depth_bounds(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024))
+    }?;
     let rop3 = (ctx(regs, 0x28808) >> 16) & 0xFF;
-    let logic = state_predicate::logic_operation::<false>(rop3).value?;
+    let logic = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.logic_operation", 0, None))
+    {
+        ds::admit_logic_op(&mut evaluation, rop3)
+    } else {
+        ds::logic_op(rop3)
+    }?;
     let seven = Seven {
-        sample_mask: state_predicate::sample_mask::<false>(ctx(regs, 0x28C38), ctx(regs, 0x28C3C)).value?,
-        alpha_to_coverage: state_predicate::alpha_to_coverage::<false>(ctx(regs, 0x28B70)).value?,
+        sample_mask: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+            .and_then(|visit| visit.exact_guard_evaluation("draw.state.sample_mask", 0, None))
+        {
+            ds::admit_sample_mask(&mut evaluation, ctx(regs, 0x28C38), ctx(regs, 0x28C3C))
+        } else {
+            ds::sample_mask(ctx(regs, 0x28C38), ctx(regs, 0x28C3C))
+        }?,
+        alpha_to_coverage: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+            .and_then(|visit| visit.exact_guard_evaluation("draw.state.alpha_to_coverage", 0, None))
+        {
+            ds::admit_alpha_to_coverage(&mut evaluation, ctx(regs, 0x28B70))
+        } else {
+            ds::alpha_to_coverage(ctx(regs, 0x28B70))
+        }?,
         alpha_to_one: false,
         logic_enable: logic.is_some(),
         logic_op: logic,
@@ -1894,7 +1924,13 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     let emission = RasterEmission {
         discard,
         polygon,
-        line_width: state_predicate::line_width::<false>(ctx(regs, 0x28A08), lines).value?,
+        line_width: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+            .and_then(|visit| visit.exact_guard_evaluation("draw.state.line_width", 0, Some(if lines { "lines" } else { "non_line" })))
+        {
+            ds::admit_line_width(&mut evaluation, ctx(regs, 0x28A08), lines)
+        } else {
+            ds::line_width(ctx(regs, 0x28A08), lines)
+        }?,
         // The rasterizer's samples (`msaa::decide`, in `Targets::raster`): the count of the bound attachments, one for every draw of the saved frames.
         samples: vk::SampleCountFlags::from_raw(t.raster.samples),
     };
@@ -1902,7 +1938,13 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     state.extra = extra;
     state.clip_negative_one = negative_one;
     state.provoking_last = ds::provoking_last(mode);
-    state.line_mode = state_predicate::line_mode::<false>(ctx(regs, 0x28BDC), lines).value?;
+    state.line_mode = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.line_mode", 0, Some(if lines { "lines" } else { "non_line" })))
+    {
+        ds::admit_line_mode(&mut evaluation, ctx(regs, 0x28BDC), lines)
+    } else {
+        ds::line_mode(ctx(regs, 0x28BDC), lines)
+    }?;
     state.clamp_range = clamp_range;
     state.sample_locations = t.raster.locations;
     state.depth_attached = t.depth.is_some();
@@ -1959,7 +2001,14 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
                 if !logic_blend_fits {
                     return Err(ds::refusal::LOGIC_OP_BLEND);
                 }
-                if !state_predicate::logic_format::<false>(slot.format).value {
+                let logic_format_supported = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
+                    .and_then(|visit| visit.exact_guard_evaluation("draw.state.logic_format", 0, Some(LOGIC_BLEND_SLOTS[i])))
+                {
+                    ds::admit_logic_format(&mut evaluation, slot.format)
+                } else {
+                    ds::takes_logic_op(slot.format)
+                };
+                if !logic_format_supported {
                     return Err(ds::refusal::LOGIC_OP_FLOAT);
                 }
             } else {

@@ -7784,3 +7784,62 @@ pub(in crate::gpu::native_frame) fn seal_draw_recording_guards_fixture() -> rdna
     }
     scope.take_sealed()
 }
+
+pub(in crate::gpu::native_frame) fn seal_fixed_draw_state_fixture() -> rdna::seal::WitnessBatch {
+    use super::super::drawstate as ds;
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+
+    for (w0, w1, valid) in [(0, 0, true), (u32::MAX, u32::MAX, true),
+        (0x8000_8000, 0x8000_8000, true), (1, 0, false), (1 << 16, 0, false), (0, 1, false), (0, 1 << 16, false)] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.sample_mask", 0, None).unwrap();
+        assert_eq!(ds::admit_sample_mask(&mut evaluation, w0, w1).is_ok(), valid);
+    }
+    let valid_dither = 0x18700;
+    for (word, expected) in [(0, Ok(false)), (u32::MAX & !1, Ok(false)), (valid_dither | 1, Ok(true)),
+        (1, Err(ds::refusal::ALPHA_TO_MASK_DITHER)), ((valid_dither ^ 0x100) | 1, Err(ds::refusal::ALPHA_TO_MASK_DITHER))] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.alpha_to_coverage", 0, None).unwrap();
+        assert_eq!(ds::admit_alpha_to_coverage(&mut evaluation, word), expected);
+    }
+    for word in [0, 0x100, 0x80, u32::MAX] {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.shader_control", 0, None).unwrap();
+        assert_eq!(ds::admit_shader_control(&mut evaluation, word).is_ok(), word & 0x80 == 0);
+    }
+    for active in [false, true] {
+        for (lo, hi) in [(0.0, 1.0), (-1.0, 2.0), (f32::NEG_INFINITY, f32::INFINITY), (f32::NAN, 1.0), (0.0, -f32::NAN)] {
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.depth_bounds", 0, None).unwrap();
+            let bounds = ds::admit_depth_bounds(&mut evaluation, u32::from(active) << 3, lo.to_bits(), hi.to_bits());
+            assert_eq!(bounds.is_ok(), !active || (!lo.is_nan() && !hi.is_nan()));
+        }
+    }
+    for lines in [false, true] {
+        let class = Some(if lines { "lines" } else { "non_line" });
+        for bits in 0..4 {
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.line_mode", 0, class).unwrap();
+            let expected = if lines {
+                [Ok(vk::LineRasterizationModeEXT::DEFAULT), Ok(vk::LineRasterizationModeEXT::RECTANGULAR),
+                 Ok(vk::LineRasterizationModeEXT::BRESENHAM), Err(ds::refusal::LINE_MODE_COMBINED)][bits]
+            } else { Ok(vk::LineRasterizationModeEXT::DEFAULT) };
+            assert_eq!(ds::admit_line_mode(&mut evaluation, (bits as u32) << 11, lines), expected);
+        }
+        for width in [0, 1, 8, 0xffff, 0xffff_0000] {
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.line_width", 0, class).unwrap();
+            assert_eq!(ds::admit_line_width(&mut evaluation, width, lines).is_ok(), !lines || width & 0xffff != 0);
+        }
+    }
+    for rop3 in 0..256 {
+        let mut evaluation = visit.exact_guard_evaluation("draw.state.logic_operation", 0, None).unwrap();
+        let op = ds::admit_logic_op(&mut evaluation, rop3);
+        assert_eq!(op.is_ok(), rop3 >> 4 == rop3 & 15);
+        if rop3 == 0xCC { assert_eq!(op, Ok(None)); }
+    }
+    for class in LOGIC_BLEND_SLOTS {
+        for (format, valid) in [(vk::Format::R8G8B8A8_UNORM, true), (vk::Format::R8_UINT, true),
+            (vk::Format::R8G8B8A8_SRGB, false), (vk::Format::R32_SFLOAT, false)] {
+            let mut evaluation = visit.exact_guard_evaluation("draw.state.logic_format", 0, Some(class)).unwrap();
+            assert_eq!(ds::admit_logic_format(&mut evaluation, format), valid);
+        }
+    }
+    scope.take_sealed()
+}

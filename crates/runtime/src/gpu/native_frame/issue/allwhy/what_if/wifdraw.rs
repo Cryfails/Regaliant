@@ -492,6 +492,7 @@ pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     batches.extend(writer_seal_fixtures());
     batches.push(crate::gpu::native_frame::draw::tests::seal_exact_draw_guards_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_draw_recording_guards_fixture());
+    batches.push(crate::gpu::native_frame::draw::tests::seal_fixed_draw_state_fixture());
     batches.push(crate::gpu::native_frame::draw::seal_ordered_writer_states_fixture());
     batches.push(crate::gpu::native_frame::targets::seal_attachment_selection_fixture());
     batches.push(crate::gpu::native_frame::draw::color_pass::seal_color_load_fixtures());
@@ -867,6 +868,46 @@ impl Visit<'_> {
                 RowKey { family: "wifdraw", owner: "draw/color_pass.rs::Plan::open", check: "draw.color_pass.preferred_area",
                     part: "predicate part", prerequisite: "preferred and needed areas plus slot loads" },
                 input_class?, "actual candidate render areas and ordered coverage holes of all attachment loads",
+            ),
+            "draw.state.sample_mask" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::sample_mask", check: "draw.state.sample_mask", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "same_mask", "decoded PA_SC_AA_MASK words for all four pixel positions",
+            ),
+            "draw.state.alpha_to_coverage" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::alpha_to_coverage", check: "draw.state.alpha_to_coverage", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "alpha_dither", "decoded DB_ALPHA_TO_MASK enable and dither pattern",
+            ),
+            "draw.state.shader_control" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::shader_control", check: "draw.state.shader_control", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "pixel_shader_control", "decoded DB_SHADER_CONTROL coverage export control",
+            ),
+            "draw.state.depth_bounds" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::depth_bounds", check: "draw.state.depth_bounds", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "depth_bounds", "decoded depth bound enable and its two f32 endpoints",
+            ),
+            "draw.state.line_mode" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::line_mode", check: "draw.state.line_mode", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                input_class?, "actual raster primitive and decoded line rasterization control",
+            ),
+            "draw.state.line_width" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::line_width", check: "draw.state.line_width", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                input_class?, "actual raster primitive and fixed-point PA_SU_LINE_CNTL width",
+            ),
+            "draw.state.logic_operation" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::logic_operation", check: "draw.state.logic_operation", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                "rop3", "decoded ROP3 for the actual color mode",
+            ),
+            "draw.state.logic_format" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::logic_format", check: "draw.state.logic_format", part: "occurrence",
+                    prerequisite: "draw state descendant with proved register and route inputs" },
+                input_class?, "actual held color format of an active ROP3 slot",
             ),
             _ => return None,
         };

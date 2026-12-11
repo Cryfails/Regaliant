@@ -169,15 +169,27 @@ pub(crate) trait ParityFixture {
 pub(crate) fn check_parity(fixture: impl ParityFixture) {
     use super::super::{images::ImageAllWhyOnly, prtpics::policy::{Off, Record}};
     type AllWhyOnly = Collector<NoDiag, ImageAllWhyOnly>;
+    fn cell<F: ParityFixture, D: ReplayDiagnostics, P: super::super::prtpics::policy::Policy>(
+        fixture: &F, run_all: bool, baseline: Option<&F::Outcome>,
+    ) -> F::Outcome {
+        let label = format!("run_all={run_all} census={} allwhy={} pictures={}", <D::Census as Census>::ENABLED, D::ENABLED, P::ENABLED);
+        eprintln!("parity cell {label}");
+        let observed = fixture.run::<D, P>(run_all);
+        if let Some(baseline) = baseline {
+            assert_eq!(*baseline, observed, "recorder parity differs in {label}");
+        }
+        observed
+    }
+
     for run_all in [false, true] {
-        let baseline = fixture.run::<NoDiag, Off>(run_all);
-        assert_eq!(baseline, fixture.run::<NoDiag, Record>(run_all));
-        assert_eq!(baseline, fixture.run::<StrictCensus, Off>(run_all));
-        assert_eq!(baseline, fixture.run::<StrictCensus, Record>(run_all));
-        assert_eq!(baseline, fixture.run::<AllWhyOnly, Off>(run_all));
-        assert_eq!(baseline, fixture.run::<AllWhyOnly, Record>(run_all));
-        assert_eq!(baseline, fixture.run::<Collect, Off>(run_all));
-        assert_eq!(baseline, fixture.run::<Collect, Record>(run_all));
+        let baseline = cell::<_, NoDiag, Off>(&fixture, run_all, None);
+        cell::<_, NoDiag, Record>(&fixture, run_all, Some(&baseline));
+        cell::<_, StrictCensus, Off>(&fixture, run_all, Some(&baseline));
+        cell::<_, StrictCensus, Record>(&fixture, run_all, Some(&baseline));
+        cell::<_, AllWhyOnly, Off>(&fixture, run_all, Some(&baseline));
+        cell::<_, AllWhyOnly, Record>(&fixture, run_all, Some(&baseline));
+        cell::<_, Collect, Off>(&fixture, run_all, Some(&baseline));
+        cell::<_, Collect, Record>(&fixture, run_all, Some(&baseline));
     }
 }
 

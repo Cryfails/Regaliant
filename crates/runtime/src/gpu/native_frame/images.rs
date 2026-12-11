@@ -43,6 +43,9 @@ pub mod sparse;
 pub mod stagingretire;
 mod target_spec;
 mod tsharp;
+#[cfg(test)]
+#[path = "images/tests/parity_pictures.rs"]
+mod parity_pictures;
 
 use create::{createinfo, memplace};
 use depth_layout::{msaaimg, planes};

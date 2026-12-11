@@ -111,11 +111,56 @@ pub(crate) fn replay_table_shader(
     Ok(crate::gpu::native_frame::compute::ReplayTableShader { shader, seal })
 }
 
+pub(crate) fn replay_graphics_table_shader(
+    objects: &super::vulkan::PreparedObjects, code: &[rdna::Inst], spec: &rdna::translate::Spec,
+) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
+    use rdna::translate::Stage;
+    let c = runtime_vk::ctx();
+    let direct = c.direct.as_ref().ok_or("table_probe_shader_objects_disabled")?;
+    let stage = table_probe_stage(spec.stage);
+    let next = if spec.stage == Stage::Vertex && objects.shaders.fragment != vk::ShaderEXT::null() {
+        vk::ShaderStageFlags::FRAGMENT
+    } else {
+        vk::ShaderStageFlags::empty()
+    };
+    let (words, seal) = table_probe_words(code, spec)?;
+    let shader = unsafe { direct.create_stage(&objects.interface(), stage, next, vk::ShaderCodeTypeEXT::SPIRV,
+        words_as_bytes(&words), c.wants_subgroup32(stage).then_some(32)) }
+        .map_err(|_| "table_probe_shader_unavailable")?;
+    Ok(crate::gpu::native_frame::compute::ReplayTableShader { shader, seal })
+}
+
+fn table_probe_stage(stage: rdna::translate::Stage) -> vk::ShaderStageFlags {
+    use rdna::translate::Stage;
+    match stage {
+        Stage::Vertex => vk::ShaderStageFlags::VERTEX,
+        Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
+        Stage::Compute => vk::ShaderStageFlags::COMPUTE,
+    }
+}
+
+pub(crate) fn graphics_table_probe_offer(
+    stage: rdna::translate::Stage, offer: Option<&crate::gpu::offer::Offer>,
+) -> Result<(), &'static str> {
+    use rdna::translate::Stage;
+    // Vulkan "Features": fragmentStoresAndAtomics "specifies whether storage
+    // buffers and images support stores and atomic operations in the fragment
+    // shader stage". vertexPipelineStoresAndAtomics covers the vertex stage.
+    let offer = offer.ok_or("table_probe_graphics_device_offer_unavailable")?;
+    if offer.stage_stores_refusal(stage == Stage::Vertex, stage == Stage::Fragment, true).is_some() {
+        return Err("table_probe_graphics_stage_atomics_unavailable");
+    }
+    Ok(())
+}
+
 pub(crate) fn table_probe_words(
     code: &[rdna::Inst], spec: &rdna::translate::Spec,
 ) -> Result<(Vec<u32>, rdna::seal::TableProbeSeal), &'static str> {
     let modes = crate::gpu::offer_modes::current();
-    let stage = vk::ShaderStageFlags::COMPUTE;
+    let stage = table_probe_stage(spec.stage);
+    if stage != vk::ShaderStageFlags::COMPUTE {
+        graphics_table_probe_offer(spec.stage, crate::gpu::offer::shader_current())?;
+    }
     let plan = rdna::analysis::analyze_native(code, spec.user_sgprs, spec.user_base, &Default::default());
     if !plan.errors.is_empty() {
         return Err("table_probe_analysis_failed");

@@ -40,6 +40,19 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+pub(super) fn adopt_table_probe(
+    observation: &allwhy::what_if::table_readback::FencedSelection,
+    predicate: &'static str,
+    evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
+) {
+    let (seal, mask) = observation.marker();
+    // The observation can only originate from the assigned command region
+    // queued by the draw or dispatch that adopted the shader, then read
+    // after the shared replay fence.
+    unsafe { rdna::seal::stage_table_probe_readback(seal, evaluation, mask, predicate) };
+    rdna::consume_decision!(rdna::seal::On, evaluation, "range.shader_table.use", ())
+}
+
 /// A draw or a dispatch no consumer has drawn yet (the stand-in consumers).
 pub const NOT_DRAWN_YET: &str = "not_drawn_yet";
 

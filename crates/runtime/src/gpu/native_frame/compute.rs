@@ -4159,18 +4159,6 @@ fn table_jobs(row: TableRow, binding: u32, spec: ResSpec, entries: Vec<[Src; 8]>
         })
 }
 
-pub(super) fn adopt_table_probe(
-    observation: &super::issue::allwhy::what_if::table_readback::FencedSelection,
-    predicate: &'static str,
-    evaluation: &mut rdna::seal::Evaluation<'_, rdna::seal::On>,
-) {
-    let (seal, mask) = observation.marker();
-    // The observation can only originate from the assigned command region
-    // read after the probe dispatch was recorded and its fence completed.
-    unsafe { rdna::seal::stage_table_probe_readback(seal, evaluation, mask, predicate) };
-    rdna::consume_decision!(rdna::seal::On, evaluation, "range.shader_table.use", ())
-}
-
 fn table_probe_requests<const WHAT_IF: bool>(
     trace: &mut ShadowTrace<'_, WHAT_IF>, requests: &mut Vec<shader_probe::Request>, capacity: usize,
     table: usize, entries: usize, first_job: Option<usize>, known_base: Option<u64>, block_word: impl Fn(usize) -> usize,

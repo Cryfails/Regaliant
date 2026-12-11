@@ -213,6 +213,15 @@ impl FormService {
         self.shared.waits.store(waits, Ordering::Relaxed);
     }
 
+    /// Find the specialization request of the exact fragment object the draw
+    /// adopted, when WhatIf builds its private marker variant.
+    pub(super) fn replay_form_key(&self, shader: ash::vk::ShaderEXT) -> Option<FormKey> {
+        self.shared.forms.lock().iter().find_map(|(key, state)| match state {
+            State::Ready(program) if program.pixel == Some(shader) => Some(*key),
+            _ => None,
+        })
+    }
+
     /// The form of `req`: ready, being built (live play), or refused. The first request of a key starts its build; a replay
     /// waits for it. One hash lookup once the form is known.
     pub fn lookup(&self, req: &FormRequest<'_>) -> Form {

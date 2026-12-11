@@ -7,7 +7,7 @@ use crate::gpu::vk::ctx;
 use ash::vk::{self, Handle};
 use crate::gpu::native_frame::resolve::TexturePublication;
 use std::sync::Arc;
-use rdna::translate::{TABLE_PROBE_ENTRY_BYTES as ENTRY_BYTES, TABLE_PROBE_HEADER_BYTES as HEADER_BYTES,
+use rdna::translate::{Stage, TABLE_PROBE_ENTRY_BYTES as ENTRY_BYTES, TABLE_PROBE_HEADER_BYTES as HEADER_BYTES,
     TABLE_PROBE_LOOKUP_BYTES as LOOKUP_BYTES, TABLE_PROBE_MAX_JOBS as MAX_JOBS,
     TABLE_PROBE_INSIDE_BIT, TABLE_PROBE_NULL_BIT, TABLE_PROBE_OUTSIDE_BIT, TABLE_PROBE_SUCCESS};
 use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, Run, TablePartition, TableProbeSeal};
@@ -18,6 +18,7 @@ pub(in crate::gpu::native_frame) const OVERFLOW: &str = "table_probe_frame_budge
 const SLAB_BYTES: u64 = 4 * 1024 * 1024;
 const ENTRY_WORDS: usize = ENTRY_BYTES as usize / 4;
 const PENDING: u32 = u32::MAX;
+const GRAPHICS_ADDRESS_BYTES: u64 = 16;
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::gpu::native_frame) struct Request {
@@ -65,6 +66,7 @@ impl LookupRegion {
 
 pub(in crate::gpu::native_frame) struct Ticket {
     at: At,
+    stage: Stage,
     slab: usize,
     offset: u64,
     bytes: u64,
@@ -82,6 +84,11 @@ pub(in crate::gpu::native_frame) struct Ticket {
 
 impl Ticket {
     pub fn address(&self) -> u64 { self.address }
+
+    pub fn graphics_address(&self) -> u64 {
+        debug_assert!(self.stage != Stage::Compute);
+        self.address - GRAPHICS_ADDRESS_BYTES
+    }
 
     pub fn selection(&mut self, result: Result<TableProbeSeal, &'static str>) {
         self.selection = result;
@@ -128,8 +135,28 @@ impl Probe {
 
     pub fn begin(
         &mut self, at: At, cb: vk::CommandBuffer, requests: Vec<Request>, block: &[u32], epoch: u64,
+        lookups: &[Lookup], device_requests: Vec<DeviceRequest>,
+    ) -> Result<Ticket, &'static str> {
+        self.begin_stage(at, cb, None, requests, block, epoch, lookups, device_requests)
+    }
+
+    pub fn begin_graphics(
+        &mut self, at: At, cb: vk::CommandBuffer, stage: Stage, sgpr: u64, epoch: u64,
+        lookups: &[Lookup], seal: TableProbeSeal,
+    ) -> Result<Ticket, &'static str> {
+        if sgpr == 0 || stage == Stage::Compute { return Err("table_probe_graphics_block_unavailable"); }
+        let mut ticket = self.begin_stage(at, cb, Some((stage, sgpr)), Vec::new(), &[], epoch, lookups, Vec::new())?;
+        ticket.selection(Ok(seal));
+        Ok(ticket)
+    }
+
+    fn begin_stage(
+        &mut self, at: At, cb: vk::CommandBuffer, graphics: Option<(Stage, u64)>, requests: Vec<Request>, block: &[u32], epoch: u64,
         lookups: &[Lookup], mut device_requests: Vec<DeviceRequest>,
     ) -> Result<Ticket, &'static str> {
+        let stage = graphics.map_or(Stage::Compute, |(stage, _)| stage);
+        let prefix = if graphics.is_some() { GRAPHICS_ADDRESS_BYTES } else { 0 };
+        let alignment = if graphics.is_some() { 8 } else { 4 };
         if cb == vk::CommandBuffer::null() { return Err("table_probe_command_buffer_missing"); }
         if (requests.is_empty() && lookups.is_empty() && device_requests.is_empty()) || requests.len() > self.remaining() {
             return Err(OVERFLOW);
@@ -155,9 +182,10 @@ impl Probe {
         }
         let device_offset = bytes;
         bytes += ENTRY_BYTES * device_requests.len() as u64;
-        if header > 65536 || bytes > u64::from(u32::MAX) { return Err(OVERFLOW); }
-        if self.buffers.last().is_none_or(|slab| bytes > slab.bytes - self.used) {
-            match Buffers::new(bytes.max(SLAB_BYTES)) {
+        if header + prefix > 65536 || bytes > u64::from(u32::MAX) { return Err(OVERFLOW); }
+        let total = prefix + bytes;
+        if self.buffers.last().is_none_or(|slab| self.used.next_multiple_of(alignment) + total > slab.bytes) {
+            match Buffers::new(total.max(SLAB_BYTES)) {
                 Ok(buffer) => {
                     self.buffers.push(buffer);
                     self.used = 0;
@@ -170,10 +198,16 @@ impl Probe {
         }
         let slab = self.buffers.len() - 1;
         let buffers = &self.buffers[slab];
-        let offset = self.used;
-        self.used += bytes;
+        let start = self.used.next_multiple_of(alignment);
+        let offset = start + prefix;
+        let address = buffers.device.2 + offset;
+        self.used = offset + bytes;
         self.jobs += requests.len();
-        let mut initial = vec![0u32; header as usize / 4];
+        let mut upload = vec![0u32; (prefix + header) as usize / 4];
+        let (addresses, initial) = upload.split_at_mut(prefix as usize / 4);
+        if let Some((_, sgpr)) = graphics {
+            addresses.copy_from_slice(&[sgpr as u32, (sgpr >> 32) as u32, address as u32, (address >> 32) as u32]);
+        }
         initial[0] = requests.len() as u32;
         initial[1] = directory.len() as u32;
         for (i, request) in requests.iter().enumerate() {
@@ -187,27 +221,27 @@ impl Probe {
         for (word, lookup) in initial[at_directory..].iter_mut().zip(&directory) {
             *word = lookup.offset;
         }
-        let raw = unsafe { std::slice::from_raw_parts(initial.as_ptr().cast::<u8>(), header as usize) };
+        let raw = unsafe { std::slice::from_raw_parts(upload.as_ptr().cast::<u8>(), (prefix + header) as usize) };
         // Vulkan vkCmdUpdateBuffer requires a 4-byte aligned offset and
         // length. Each region is disjoint and belongs to this command.
         let initialized = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_stage_mask(probe_stage(stage))
             .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE);
         unsafe {
             let device = &ctx().device;
-            device.cmd_update_buffer(cb, buffers.device.0, offset, raw);
+            device.cmd_update_buffer(cb, buffers.device.0, start, raw);
             if bytes > header {
                 device.cmd_fill_buffer(cb, buffers.device.0, offset + header, bytes - header, 0);
             }
             device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&[initialized]));
         }
         Ok(Ticket {
-            at, slab, offset, bytes, requests, lookups: directory, epoch,
+            at, stage, slab, offset, bytes, requests, lookups: directory, epoch,
             device: device_requests, device_offset, texture_publications: HashMap::new(),
             #[cfg(test)]
             writer: None,
-            selection: Err("table_probe_shader_unavailable"), address: buffers.device.2 + offset,
+            selection: Err("table_probe_shader_unavailable"), address,
         })
     }
 
@@ -220,8 +254,10 @@ impl Probe {
         if self.queued.is_empty() || self.copies_recorded { return; }
         let cb = cmd();
         let mut ends = vec![0; self.buffers.len()];
+        let mut stages = vk::PipelineStageFlags2::ALL_TRANSFER;
         for ticket in &self.queued {
             ends[ticket.slab] = ends[ticket.slab].max(ticket.offset + ticket.bytes);
+            stages |= probe_stage(ticket.stage);
         }
         // Vulkan synchronization examples, "CPU read back of data written
         // by a compute shader": the dependency to HOST_READ is recorded
@@ -230,7 +266,7 @@ impl Probe {
         // accessed by this command must not be accessed by both a source
         // region and a destination region". The buffers own separate memory.
         let produced = vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_stage_mask(stages)
             .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::COPY).dst_access_mask(vk::AccessFlags2::TRANSFER_READ);
         let copied = vk::MemoryBarrier2::default()
@@ -256,7 +292,7 @@ impl Probe {
         for ticket in self.queued.drain(..) {
             let buffers = &self.buffers[ticket.slab];
             // The mapping is aligned and host coherent. Ticket owns the
-            // disjoint region, copied after this dispatch in the command stream.
+            // disjoint region, copied after this draw or dispatch in the command stream.
             let base = unsafe { buffers.host.2.add(ticket.offset as usize) };
             let words = unsafe { std::slice::from_raw_parts(base.cast::<u32>(), ticket.bytes as usize / 4) };
             #[cfg(test)]
@@ -329,7 +365,7 @@ impl Probe {
                     let [mask, payload] = region.mark(words, entry);
                     if mask == 0 { continue; }
                     FencedSelection { seal, mask }.record(
-                        scope, ticket.at, ticket.epoch, &region, entry, payload, fixture,
+                        scope, ticket.at, ticket.epoch, ticket.stage, &region, entry, payload, fixture,
                     );
                 }
             }
@@ -363,6 +399,22 @@ impl Drop for Probe {
     }
 }
 
+fn probe_stage(stage: Stage) -> vk::PipelineStageFlags2 {
+    match stage {
+        Stage::Vertex => vk::PipelineStageFlags2::VERTEX_SHADER,
+        Stage::Fragment => vk::PipelineStageFlags2::FRAGMENT_SHADER,
+        Stage::Compute => vk::PipelineStageFlags2::COMPUTE_SHADER,
+    }
+}
+
+pub(in crate::gpu::native_frame) fn graphics_unresolved(scope: &mut Scope, at: At, stage: Stage, name: &'static str) {
+    use super::wifrange::RangeRule::{TableIndexRejected, TableNullSelected};
+    let part = if stage == Stage::Vertex { 3 } else { 4 };
+    for rule in [TableIndexRejected, TableNullSelected] {
+        scope.check(at, super::Rule::Range(rule), part, Outcome::Unresolved(name), None);
+    }
+}
+
 struct Observation {
     at: At,
     request: Request,
@@ -381,7 +433,7 @@ impl FencedSelection {
         (&self.seal, self.mask)
     }
     fn record(
-        &self, scope: &mut Scope, at: At, epoch: u64, region: &LookupRegion, entry: usize, payload: u32, fixture: bool,
+        &self, scope: &mut Scope, at: At, epoch: u64, stage: Stage, region: &LookupRegion, entry: usize, payload: u32, fixture: bool,
     ) {
         use super::wifrange::replay_row;
         let lookup = region.lookup;
@@ -401,9 +453,15 @@ impl FencedSelection {
         let occurrence = Occurrence { command: at.cmd(), version: epoch, generation: 0 };
         let index = if inside { entry as u32 } else { payload };
         let run = if fixture { Run::Fixture } else { Run::Replay { capture } };
+        let (scenario, specialization) = match stage {
+            Stage::Compute => ("native", "compute"),
+            Stage::Vertex => ("graphics-vertex", "vertex"),
+            Stage::Fragment => ("graphics-pixel", "pixel"),
+        };
+        let compute = stage == Stage::Compute;
         let rows = [
-            ("compute.rs::read_table", "table.read.selected_slot", "table.read.selected_slot", Some(selection), inside),
-            ("compute.rs::read_table", "table.select.index_domain", "table.select.index_domain", Some(extent), inside || outside),
+            ("compute.rs::read_table", "table.read.selected_slot", "table.read.selected_slot", Some(selection), compute && inside),
+            ("compute.rs::read_table", "table.select.index_domain", "table.select.index_domain", Some(extent), compute && (inside || outside)),
             ("issue/allwhy/what_if.rs::Scope::fence", "table.select.index_rejected", "table.select.index_domain", None, inside || outside),
             ("issue/allwhy/what_if.rs::Scope::fence", "table.select.null_selected", "table.read.selected_slot", Some(selection), inside),
         ];
@@ -415,14 +473,14 @@ impl FencedSelection {
                     slot: inside.then_some(payload), partition,
                 };
                 let input = Input {
-                    row: replay_row(owner, check), scenario: "native",
-                    class, occurrence, run, provenance, device_offer, specialization: "compute",
+                    row: replay_row(owner, check), scenario,
+                    class, occurrence, run, provenance, device_offer, specialization,
                 };
                 if !fixture {
                     scope.range_expected.push(input.clone());
                 }
                 let mut evaluation = Evaluation::<On>::begin(&mut scope.sealed, || input);
-                crate::gpu::native_frame::compute::adopt_table_probe(&FencedSelection { seal: self.seal, mask }, predicate, &mut evaluation);
+                crate::gpu::native_frame::issue::adopt_table_probe(&FencedSelection { seal: self.seal, mask }, predicate, &mut evaluation);
             };
             if predicate == "table.read.selected_slot" {
                 adopt(mask, if bound { "bound" } else { "null" });
@@ -469,7 +527,7 @@ fn record_texture(
         specialization: "compute",
     });
     let observed = FencedSelection { seal: publication.seal, mask: r[17] };
-    crate::gpu::native_frame::compute::adopt_table_probe(&observed, key, &mut evaluation);
+    crate::gpu::native_frame::issue::adopt_table_probe(&observed, key, &mut evaluation);
 }
 
 impl Observation {
@@ -599,6 +657,9 @@ impl Drop for Buffers {
 }
 
 #[cfg(test)]
+mod graphics_fixture;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::gpu::native_frame::{
@@ -615,18 +676,49 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     pub(in crate::gpu::native_frame) fn table_readback_witnesses(visit: &mut impl FnMut(&Scope)) {
-        visit(&capture_table_readback().0);
+        visit(&capture_table_readback(false).0);
     }
 
     pub(crate) fn sealed_table_decisions() -> &'static (rdna::seal::WitnessBatch, Vec<Input>) {
         static CAPTURE: std::sync::OnceLock<(rdna::seal::WitnessBatch, Vec<Input>)> = std::sync::OnceLock::new();
         CAPTURE.get_or_init(|| {
-            let (scope, expected) = capture_table_readback();
+            let (scope, expected) = capture_table_readback(true);
             (scope.sealed, expected)
         })
     }
 
-    fn capture_table_readback() -> (Scope, Vec<Input>) {
+    #[test]
+    fn graphics_table_lookup_markers_reach_all_arms() {
+        let (receipts, expected) = sealed_table_decisions();
+        let inputs: Vec<_> = expected.iter().filter(|input| input.scenario.starts_with("graphics-")).collect();
+        assert_eq!(inputs.len(), graphics_fixture::EXPECTED_INPUTS);
+        for input in inputs {
+            let branch = match input.class {
+                "inside" => "range.table.index.inside",
+                "outside" => "range.table.index.outside",
+                "bound" => "range.table.slot.bound",
+                "null" => "range.table.slot.null",
+                _ => unreachable!(),
+            };
+            assert!(receipts.events().any(|(receipt, _, actual)| actual == input && receipt.branch() == branch), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn graphics_table_lookup_requires_the_stage_atomic_offer() {
+        use crate::gpu::native_pass::direct::store::computevk::graphics_table_probe_offer as check;
+        use crate::gpu::offer::{Features, Offer, Report};
+
+        for (vertex, fragment) in [(false, false), (true, false), (false, true), (true, true)] {
+            let features = Features { vertex_pipeline_stores_and_atomics: vertex, fragment_stores_and_atomics: fragment, ..Default::default() };
+            let offer = Offer::from_report(Report { features, ..Default::default() });
+            assert_eq!(check(Stage::Vertex, Some(&offer)), if vertex { Ok(()) } else { Err("table_probe_graphics_stage_atomics_unavailable") });
+            assert_eq!(check(Stage::Fragment, Some(&offer)), if fragment { Ok(()) } else { Err("table_probe_graphics_stage_atomics_unavailable") });
+        }
+        assert_eq!(check(Stage::Vertex, None), Err("table_probe_graphics_device_offer_unavailable"));
+    }
+
+    fn capture_table_readback(graphics: bool) -> (Scope, Vec<Input>) {
         let _device = crate::mem::test_state::DEVICE.lock();
         let _stream = bindless::one_stream();
         crate::gpu::vk::init().expect("device for table probe witness");
@@ -846,9 +938,14 @@ pub(crate) mod tests {
         // A later write to the same GPU bytes must not replace the words
         // consumed by the resolver or the selected slot in an older command.
         rec.cp_fill(BufRef { buffer: guest, offset: 0, len: 256 }, u32::MAX).unwrap();
+        let graphics = graphics.then(|| graphics_fixture::record(
+            &mut scope, &mut audit_inputs, &mut gpu, &mut rec, set_layout, slot,
+        ));
+        assert_eq!(scope.sealed.events().count(), 0);
         scope.shader_probe.record_copies(|| rec.cmd());
         rec.submit_wait().unwrap();
         scope.fence();
+        drop(graphics);
         let probes = &scope.shader_probe.observations;
         assert_eq!(probes.len(), expected.len());
         for (observed, (at, source, table_base, selected, binding)) in probes.iter().zip(expected) {

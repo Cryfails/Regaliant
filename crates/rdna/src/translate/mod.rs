@@ -4599,13 +4599,14 @@ pub(crate) fn translate_with<const REPLAY: bool>(code: &[Inst], plan: &Plan, spe
     translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, None, None, NoEmissionVisits, &mut Observer(|_| {}))
 }
 
-/// Replay-only compute module. Uses the same stage translator, descriptor
-/// layout and device offer as the stored compute module.
+/// Replay-only module. Uses the stored stage's translator, descriptor layout
+/// and device offer. A graphics stage receives a private address pair in its
+/// ordinary SGPR-address push field: the real SGPR block and its marker region.
 pub fn translate_table_probe(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, pops_memory_model: bool,
 ) -> R<(Output, crate::seal::TableProbeSeal)> {
-    if !spec.bindless || spec.stage != Stage::Compute {
-        return Err("table probe requires a bindless compute module".into());
+    if !spec.bindless || spec.batched {
+        return Err("table probe requires an unbatched bindless module".into());
     }
     let (bits, seal) = mem::table_probe_seal();
     let output = translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes,
@@ -5697,7 +5698,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         // members at these offsets): the stage's SGPR data offset (when it has one), the command's sequence number, the refusal
         // ring's address and the SGPR data's device address (one for the vertex or compute stage, one for the pixel stage).
         let st = tr.b.id();
-        if probe_table {
+        let compute_probe = probe_table && spec.stage == Stage::Compute;
+        if compute_probe {
             tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64, tr.t.u64, tr.t.u64]);
         } else if ring_writes {
             tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64, tr.t.u64]);
@@ -5710,12 +5712,12 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         tr.b.member_decorate(st, 2, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_QUEUE)]);
         tr.b.member_decorate(st, 3, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_ADDR)]);
         tr.b.member_decorate(st, 4, Decoration::Offset, [Operand::LiteralBit32(push_sgpr_addr_offset(spec.stage))]);
-        if ring_writes || probe_table {
-            tr.b.member_decorate(st, if probe_table { 6 } else { 5 }, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_GATE)]);
+        if ring_writes || compute_probe {
+            tr.b.member_decorate(st, if compute_probe { 6 } else { 5 }, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_GATE)]);
         }
         // The ordinary compute block uses offsets 24 and 40. Offset 32
         // is the fragment stage's own address and is unused by compute.
-        if probe_table {
+        if compute_probe {
             tr.b.member_decorate(st, 5, Decoration::Offset, [Operand::LiteralBit32(32)]);
         }
         let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
@@ -5728,16 +5730,29 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
             tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, p, None, []))?);
         }
         let p = e(tr.b.access_chain(p64, None, var, [four]))?;
-        tr.sgpr_addr = Some(e(tr.b.load(tr.t.u64, None, p, None, []))?);
-        if probe_table {
-            let field = tr.u(5);
-            let p = e(tr.b.access_chain(p64, None, var, [field]))?;
-            tr.table_probe_address = Some((e(tr.b.load(tr.t.u64, None, p, None, []))?, table_probe_bits.unwrap()));
+        let address = e(tr.b.load(tr.t.u64, None, p, None, []))?;
+        tr.sgpr_addr = Some(address);
+        if let Some(bits) = table_probe_bits {
+            let marker = if compute_probe {
+                let field = tr.u(5);
+                let p = e(tr.b.access_chain(p64, None, var, [field]))?;
+                e(tr.b.load(tr.t.u64, None, p, None, []))?
+            } else {
+                let physical = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, tr.t.u64);
+                let p = e(tr.b.convert_u_to_ptr(physical, None, address))?;
+                let aligned = Some(spirv::MemoryAccess::ALIGNED);
+                tr.sgpr_addr = Some(e(tr.b.load(tr.t.u64, None, p, aligned, [Operand::LiteralBit32(8)]))?);
+                let eight = tr.u64c(8);
+                let marker_address = e(tr.b.i_add(tr.t.u64, None, address, eight))?;
+                let p = e(tr.b.convert_u_to_ptr(physical, None, marker_address))?;
+                e(tr.b.load(tr.t.u64, None, p, aligned, [Operand::LiteralBit32(8)]))?
+            };
+            tr.table_probe_address = Some((marker, bits));
         }
         if ring_writes {
             tr.ring_push = Some((var, 1, 3));
             tr.ring_queue = Some(2);
-            tr.ring_gate = Some(if probe_table { 6 } else { 5 });
+            tr.ring_gate = Some(if compute_probe { 6 } else { 5 });
         }
     } else if let Some(off) = spec.sgpr_pc {
         // A struct type of its own (rspirv merges identical ones, and
@@ -11122,7 +11137,11 @@ mod tests {
                 spec.bindless = true;
                 spec.addresses = true;
                 spec.resources = vec![ResSpec::Global, ResSpec::Image { dim: ImageDim::D2, class, depth: false }, ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
-                let out = translate(&code, &plan, &spec).unwrap();
+                let canonical = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 0, false).unwrap();
+                let (probe, _) = translate_table_probe(&code, &plan, &spec, SgFrame::Exact32, 0, false).unwrap();
+                let out = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 0, false).unwrap();
+                assert_eq!(out.spirv, canonical.spirv);
+                assert_ne!(probe.spirv, out.spirv);
                 let module = rspirv::dr::load_words(&out.spirv).unwrap();
                 let insts: Vec<_> = module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).collect();
                 let defs: HashMap<_, _> = module.types_global_values.iter().chain(insts.iter().copied()).filter_map(|i| Some((i.result_id?, i))).collect();

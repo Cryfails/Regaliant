@@ -2365,6 +2365,13 @@ impl GraphicsProgram {
 pub trait ShaderStore: ComputeStore {
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str>;
 
+    fn what_if_graphics_table_shader(
+        &self, _key: &GraphicsKey, _program: &GraphicsProgram, _stage: rdna::translate::Stage,
+        _code: &super::super::stagedecode::Code, _form: Option<&super::super::forms::FormSource>,
+    ) -> Result<super::super::compute::ReplayTableShader, &'static str> {
+        Err("table_probe_graphics_spec_unavailable")
+    }
+
     fn observe_compute(&self, _id: &ComputeId, _lookup: super::super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
         Err("unknown:compute_store_lookup")
     }

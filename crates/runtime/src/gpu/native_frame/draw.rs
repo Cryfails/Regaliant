@@ -4975,7 +4975,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         result
     }
 
-    fn run<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch) -> Result<Drawn, Skip> {
+    fn run<const OBSERVE: bool, const WHAT_IF: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch) -> Result<Drawn, Skip> {
         self.start_draw::<OBSERVE>(shadow.as_deref_mut())?;
         if !draw_opcode_supported(c.opcode) {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
@@ -5113,7 +5113,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             return Err(Skip::of(refusal::STAGE_PREPARE_FAILED));
         }
         self.bind_instance_ids(c, cx, pair, &mut issue)?;
-        self.issue::<OBSERVE>(at, c, cx, pair, issue, pops, proof, evidence, shadow, watch)
+        self.issue::<OBSERVE, WHAT_IF>(at, c, cx, pair, issue, pops, proof, evidence, shadow, watch)
     }
 
     /// A CB RESOLVE as Vulkan's own resolve: a rendering instance of the multisampled source (slot 0, contents kept) whose colour attachment resolves
@@ -5305,7 +5305,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
     }
 
-    fn issue<const OBSERVE: bool>(
+    fn issue<const OBSERVE: bool, const WHAT_IF: bool>(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair,
         issue: Issue, pops: targets::PopsForm, proof: super::regs::regvalid::DrawProof, evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch,
     ) -> Result<Drawn, Skip> {
@@ -5372,7 +5372,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         } else {
             (pair, &program)
         };
-        match self.draw_checked::<OBSERVE>(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops, evidence, shadow, watch) {
+        match self.draw_checked::<OBSERVE, WHAT_IF>(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops, evidence, shadow, watch) {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
             Ok(Recorded::Nothing) => {
                 // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
@@ -5457,7 +5457,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// Records the draw: what was recorded for it (`Recorded::Nothing`: nothing of it is inside the scissor).
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
-    fn draw_checked<const OBSERVE: bool>(
+    fn draw_checked<const OBSERVE: bool, const WHAT_IF: bool>(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, tgt: &Targets, facts: &DsFacts,
         sel: ColorSelect, issue: &Issue, pops: targets::PopsForm, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch,
     ) -> Result<Recorded, &'static str> {
@@ -5785,7 +5785,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.records_uses())
         });
-        let joins = self.group.as_ref().is_some_and(|g| {
+        let mut table_probes = if WHAT_IF && program.bindless && cx.unrun.run_all()
+            && let Some(visit) = &mut shadow
+        {
+            graphics_table_probes(*at, key, pair, program, cx.shaders, visit.scope)
+        } else {
+            None
+        };
+        // Vulkan vkCmdUpdateBuffer and vkCmdFillBuffer must be recorded outside
+        // rendering. The normal group transition orders the previous STORE
+        // before the LOAD for a draw which has private table blocks to initialize.
+        let joins = (!WHAT_IF || table_probes.is_none()) && self.group.as_ref().is_some_and(|g| {
             (job_count == 0 || joinable) && g.rendering && g.cb == cb && g.rec == rec0 && self.dev.rendering_open(cb)
                 && !(image_jobs && cx.io.rec.would_sync_unbounded_images(storage_jobs))
                 && g.targets == *tgt
@@ -6387,6 +6397,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     resolve::Kind::Load | resolve::Kind::Args => return Err(resolve::refusal::NOT_ADDRESSED),
                 });
             }
+            if WHAT_IF && let Some(probe) = table_probes.as_mut().and_then(|probes| probes[si].as_mut()) {
+                probe.lookups.extend(io.table_layouts.iter().enumerate().filter_map(|(table, layout)| {
+                    let entries = super::bindless::TableExtent::read(&data, layout.as_ref()?.bind).len;
+                    Some(table_readback::Lookup { table, entries })
+                }));
+            }
             if let Some((binding, uniform)) = sgpr_item {
                 // Keep the fixed-form check. Table overflow is read through the bindless stage's device address,
                 // so the plain translation's uniform limit does not constrain those extra dwords.
@@ -6552,7 +6568,26 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         self.dev.set_state(cb, old, &state);
         self.last = Some((cb, state));
         let split = back.is_some();
-        self.dev.bind_shaders(cb, program.vertex, pair.bound_pixel(program));
+        let mut vertex = program.vertex;
+        let mut pixel = pair.bound_pixel(program);
+        let mut table_tickets = [None, None];
+        if WHAT_IF && let (Some(probes), Some(visit)) = (table_probes, &mut shadow) {
+            for (index, probe) in probes.into_iter().enumerate() {
+                let Some(probe) = probe else { continue };
+                let ticket = visit.scope.shader_probe.begin_graphics(
+                    *at, cb, probe.stage, sgpr_addrs[index], cx.io.rec.write_epoch(), &probe.lookups, probe.shader.seal,
+                );
+                match ticket {
+                    Ok(ticket) => {
+                        sgpr_addrs[index] = ticket.graphics_address();
+                        if index == 0 { vertex = probe.shader.shader; } else { pixel = Some(probe.shader.shader); }
+                        table_tickets[index] = Some(ticket);
+                    }
+                    Err(name) => table_readback::graphics_unresolved(visit.scope, *at, probe.stage, name),
+                }
+            }
+        }
+        self.dev.bind_shaders(cb, vertex, pixel);
         // The vertex input: the vertex stage's attribute loads (`vtxin`), set when it or its buffers differ from what the command
         // buffer holds (a command buffer's first draw has the empty input `set_state` gave it).
         {
@@ -6634,6 +6669,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             self.dev.set_state(cb, Some(&front), &back);
             self.last = Some((cb, back));
             self.record_draw(cb, c, issue, first, indirect_at);
+        }
+        if WHAT_IF && let Some(visit) = &mut shadow {
+            // Only a recorded draw adopts the variant and publishes its ticket
+            // to the shared fence, including both faces of a split draw.
+            for ticket in table_tickets.into_iter().flatten() {
+                visit.scope.shader_probe.queue(ticket);
+            }
         }
         let group = self.group.as_mut().expect("a group is open");
         if let (Some(draw), Some(surface)) = (group.depth_draw, group.depth) {
@@ -7397,7 +7439,41 @@ pub(super) fn place_buffer_evaluated<P: rdna::seal::EvaluationPolicy>(
 
 use super::issue::allwhy;
 use super::issue::allwhy::what_if::wifrange::{Watch as RangeWatch};
+use allwhy::what_if::table_readback;
 use allwhy::what_if::wifdraw::{DecisionForm, DrawRule, Edge, Visit as DrawVisit, decide};
+
+struct GraphicsTableProbe {
+    stage: tr::Stage,
+    shader: super::compute::ReplayTableShader,
+    lookups: Vec<table_readback::Lookup>,
+}
+
+fn graphics_table_probes(
+    at: At, key: &GraphicsKey, pair: &StagePair, program: &GraphicsProgram,
+    store: &dyn super::issue::seam::ShaderStore, scope: &mut allwhy::what_if::Scope,
+) -> Option<[Option<GraphicsTableProbe>; 2]> {
+    let stages = [
+        (tr::Stage::Vertex, Some(&pair.vertex), Some(program.vertex)),
+        (tr::Stage::Fragment, pair.pixel.as_ref(), pair.bound_pixel(program)),
+    ];
+    let probes = stages.map(|(stage, io, shader)| {
+        let io = io?;
+        let shader = shader?;
+        if !io.table_layouts.iter().any(Option::is_some) { return None; }
+        let result = scope.shader_probe.shader(shader, || {
+            let code = io.fetch.src.as_deref().ok_or("table_probe_graphics_code_unavailable")?;
+            store.what_if_graphics_table_shader(key, program, stage, code, io.form.as_ref())
+        });
+        match result {
+            Ok(shader) => Some(GraphicsTableProbe { stage, shader, lookups: Vec::new() }),
+            Err(name) => {
+                table_readback::graphics_unresolved(scope, at, stage, name);
+                None
+            }
+        }
+    });
+    probes.iter().any(Option::is_some).then_some(probes)
+}
 
 fn distinct_resolve_images<const REPORT: bool>(source: vk::Image, dest: vk::Image, visit: Option<&mut DrawVisit<'_>>) -> bool {
     decide::<REPORT>(visit, survey::RESOLVE_ALIAS, 0, source != dest, None, None, DecisionForm::Exact)
@@ -7517,7 +7593,7 @@ fn lookup_draw_program<const REPORT: bool>(cx: &Ctx<'_>, key: &GraphicsKey, visi
 }
 
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C, P, W> {
-    fn draw_with<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch) -> Verdict {
+    fn draw_with<const OBSERVE: bool, const WHAT_IF: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch) -> Verdict {
         let applicable = OBSERVE && self.observe_prefix(at, c, cx, evidence.as_deref_mut().expect("run-all evidence"), shadow.as_deref_mut());
         if applicable {
             self.stages.observe_registers(c.regs, evidence.as_deref_mut().expect("run-all evidence"));
@@ -7525,7 +7601,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         self.stood.clear();
         let mut prepared = None;
         cx.unrun.taint_begin();
-        let result = self.run::<OBSERVE>(at, c, cx, &mut prepared, evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
+        let result = self.run::<OBSERVE, WHAT_IF>(at, c, cx, &mut prepared, evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
         if OBSERVE && let Some(visit) = &mut shadow {
             let proved = !cx.unrun.tainted_now() && self.stood.is_empty();
             let select = prepared.as_ref().filter(|_| proved).map(|pair| ColorSelect::of(c.regs, pair.pixel.as_ref().map_or(0, |pixel| pixel.mrt_mask)));
@@ -7717,11 +7793,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsum
     }
 
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
-        self.draw_with::<false>(at, c, cx, None, None, ())
+        self.draw_with::<false, false>(at, c, cx, None, None, ())
     }
 
     fn draw_observed(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence) -> Verdict {
-        self.draw_with::<true>(at, c, cx, Some(evidence), None, ())
+        self.draw_with::<true, false>(at, c, cx, Some(evidence), None, ())
     }
 
     fn draw_what_if(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence, scope: &mut allwhy::what_if::Scope) -> Verdict {
@@ -7731,7 +7807,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsum
         self.what_if_prefix(c, cx, &mut visit);
         let capture = allwhy::what_if::wifrange::Capture::native(*at, &mut range_scope, cx.io.rec.write_epoch());
         capture.set_context("draw_reaches_resource_binding");
-        let verdict = self.draw_with::<true>(at, c, cx, Some(evidence), Some(&mut visit), &capture);
+        let verdict = self.draw_with::<true, true>(at, c, cx, Some(evidence), Some(&mut visit), &capture);
         scope.append_range_checks(*at, range_scope);
         verdict
     }

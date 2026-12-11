@@ -747,6 +747,28 @@ impl NativeStore {
         }
     }
 
+    /// Exact specialization of a shader accepted by this store. WhatIf
+    /// requests it once per shader object to build the private marker variant.
+    pub(in crate::gpu) fn replay_graphics_table_spec(
+        &self, shader: vk::ShaderEXT, stage: rdna::translate::Stage, code_hash: u64, keys: Option<[Option<u64>; 2]>,
+    ) -> Option<&Spec> {
+        let exact = |ready: &Ready| match stage {
+            rdna::translate::Stage::Vertex => Some((ready.prepared.shaders.vertex, ready.vs_key)),
+            rdna::translate::Stage::Fragment => ready.ps_key.map(|key| (ready.prepared.shaders.fragment, key)),
+            rdna::translate::Stage::Compute => None,
+        }.is_some_and(|(handle, key)| handle == shader && key.code_hash == code_hash);
+        let ready = if let Some(keys) = keys {
+            keys.into_iter().flatten().filter_map(|key| self.programs.get(&key)).find(|ready| exact(ready))
+        } else {
+            self.programs.values().find(|ready| exact(ready))
+        }?;
+        match stage {
+            rdna::translate::Stage::Vertex => Some(&ready.vs_spec),
+            rdna::translate::Stage::Fragment => ready.ps_spec.as_ref(),
+            rdna::translate::Stage::Compute => None,
+        }
+    }
+
     pub(super) fn note_conflicts(&mut self, keys: BTreeSet<u64>) {
         self.conflicts = keys;
     }

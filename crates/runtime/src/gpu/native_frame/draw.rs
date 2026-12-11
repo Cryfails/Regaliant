@@ -7558,7 +7558,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     return Verdict::Skip(s.name);
                 }
                 // Fixed CB resolve does not prepare stages, including after an early failure.
-                if targets::cb_mode(c.regs) == targets::CB_MODE_RESOLVE {
+                if !adopt_stage_route(&mut rdna::seal::Evaluation::off(), targets::cb_mode(c.regs)) {
                     let reasons = (cx.unrun.records_uses() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, None, None, s.name));
                     Self::note_unproven_resolve(cx, c.regs);
                     report_writers(cx, shadow);
@@ -7638,16 +7638,68 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     }
 }
 
+#[inline]
+fn check_stage_route<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32) -> bool {
+    if targets::is_cb_resolve_mode(mode) {
+        return rdna::decide!(P, evaluation, "translation.stage.route.resolve", false);
+    }
+    rdna::decide!(P, evaluation, "translation.stage.route.geometry", true)
+}
+
+#[inline]
+fn adopt_stage_route<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, mode: u32) -> bool {
+    let geometry = check_stage_route(evaluation, mode);
+    rdna::consume_decision!(P, evaluation, "translation.stage.route.consume", geometry)
+}
+
+const STAGE_ROUTE_CLASSES: [&str; 8] = ["mode_0", "mode_1", "mode_2", "mode_3", "mode_4", "mode_5", "mode_6", "mode_7"];
+
+fn trial_stage_route(batch: &mut rdna::seal::WitnessBatch, run: rdna::seal::Run, at: At, mode: u32, exact: bool) -> bool {
+    use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey};
+    let class = STAGE_ROUTE_CLASSES[mode as usize];
+    let mut evaluation = Evaluation::<On>::begin(batch, || Input {
+        row: RowKey {
+            family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/draw.rs::what_if_stages",
+            check: "stage.route", part: "0", prerequisite: "CB_COLOR_CONTROL known or conditional",
+        },
+        scenario: "color_control_mode", class, run,
+        occurrence: Occurrence { command: at.cmd(), version: at.submit, generation: at.packet },
+        provenance: if exact {
+            Provenance::Exact { facts: "proven CB_COLOR_CONTROL.MODE" }
+        } else {
+            Provenance::Varied {
+                domain: "all eight encodings of the three-bit CB_COLOR_CONTROL.MODE field",
+                representative: class, preserved: "draw packet, other register fields and device offer",
+            }
+        },
+        device_offer: 0, specialization: "draw_stage_route",
+    });
+    adopt_stage_route(&mut evaluation, mode)
+}
+
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsumer for DrawLane<C, P, W> {
     fn what_if_stages(&mut self, at: At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, scope: &mut allwhy::what_if::Scope) {
         use allwhy::what_if::{Outcome, wiftrans::{Check, record}};
         let mode = c.regs.proven_addr(targets::CB_COLOR_CONTROL).then(|| targets::cb_mode(c.regs));
-        if mode == Some(targets::CB_MODE_RESOLVE) {
+        let run = scope.shader_checks.seal_run();
+        let mut geometry = |mode, exact| {
+            use allwhy::what_if::{On, Policy};
+            if let Some(run) = run {
+                trial_stage_route(On::seal_batch(scope), run, at, mode, exact)
+            } else {
+                adopt_stage_route(&mut rdna::seal::Evaluation::off(), mode)
+            }
+        };
+        if mode.is_some_and(|mode| !geometry(mode, true)) {
             record(scope, at, Check::Route, 0, Outcome::NotApplicable("fixed_color_resolve"), mode.map(u64::from), "-");
             return;
         }
-        let route = mode.map_or(Outcome::Finite { encodings: 8, pass_bits: !(1 << targets::CB_MODE_RESOLVE) & 0xff },
-            |_| Outcome::Selector { taken: true, route: "geometry" });
+        let route = if mode.is_some() {
+            Outcome::Selector { taken: true, route: "geometry" }
+        } else {
+            let pass_bits = (0..8).filter(|&mode| geometry(mode, false)).fold(0, |bits, mode| bits | 1 << mode);
+            Outcome::Finite { encodings: 8, pass_bits }
+        };
         record(scope, at, Check::Route, 0, route, mode.map(u64::from), "-");
         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
         let instance_table = c.instance_ids.is_some_and(|table| table != 0);
@@ -7666,6 +7718,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsum
         }
         if scope.shader_probes.needs_capture(at) {
             self.close(cx);
+            allwhy::what_if::shader_probe::Queue::capture_graphics_descriptors(scope, at, cx);
             scope.shader_probes.capture_graphics(at, cx.io.rec);
         }
     }
@@ -7774,6 +7827,8 @@ pub(in crate::gpu::native_frame) mod survey;
 pub(in crate::gpu::native_frame) mod color_pass;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) mod tests;
+#[cfg(test)]
+pub(crate) mod fixtrreadc;
 #[cfg(test)]
 pub(super) use tests::witness_storage_binding;
 

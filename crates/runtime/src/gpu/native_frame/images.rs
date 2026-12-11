@@ -56,6 +56,7 @@ mod tsharp;
 mod parity_pictures;
 
 use create::{createinfo, memplace};
+pub(super) use createinfo::{CUBE_EXTENT_NOT_SQUARE, image_create_shape_violation};
 use depth_layout::{msaaimg, planes};
 pub(in crate::gpu) use depth_layout::depth_restore;
 pub(crate) use depth_layout::depth_restore::RestoreProof;

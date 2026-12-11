@@ -21,6 +21,9 @@ const MAX_BYTES_PER_JOB: u64 = 16 << 10;
 const MAX_COPY_REGIONS: u32 = 32;
 const COLOR: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
 
+#[cfg(test)]
+mod fixtrreadc;
+
 #[derive(Debug)]
 pub(in crate::gpu::native_frame) struct Missing {
     pub reason: &'static str,
@@ -85,6 +88,19 @@ struct ImageSpec {
     bytes: u64,
 }
 
+impl ImageSpec {
+    fn create_info(&self) -> Result<vk::ImageCreateInfo<'static>, &'static str> {
+        let info = vk::ImageCreateInfo::default().image_type(self.kind).format(self.format).extent(self.extent)
+            .mip_levels(self.levels).array_layers(self.layers).samples(vk::SampleCountFlags::TYPE_1).flags(self.flags)
+            .tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
+        match images::image_create_shape_violation(&info) {
+            None => Ok(info),
+            Some(images::CUBE_EXTENT_NOT_SQUARE) => Err("probe_sampled_image_cube_extent_not_square"),
+            Some(_) => Err("probe_sampled_image_create_shape_invalid"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct Sampler {
     spec: sampler::SamplerSpec,
@@ -144,7 +160,8 @@ fn image(t: &Tsharp, dim: ImageDim, class: NumClass, uses: crate::gpu::native_fr
     let range = images::texture_bytes(&t.raw).map_err(|why| Missing::at(why, GuestRange { base: t.base, len: 0 }))?;
     let missing = |why| Missing::at(why, range);
     let texture = images::texture_spec_for(&t.raw, uses).map_err(missing)?;
-    if class == NumClass::Any || uses.sample && class != NumClass::Float || texture.samples != 1 || t.min_lod != 0 || uses.compared {
+    private_image_samples(texture.samples).map_err(missing)?;
+    if class == NumClass::Any || uses.sample && class != NumClass::Float || t.min_lod != 0 || uses.compared {
         return Err(missing("probe_sampled_image_class_sample_or_min_lod_unproved"));
     }
     let (kind, view, flags) = match (texture.dim, dim) {
@@ -239,6 +256,51 @@ fn image(t: &Tsharp, dim: ImageDim, class: NumClass, uses: crate::gpu::native_fr
     Ok(Input::Image { spec, source, range })
 }
 
+fn private_image_samples(samples: u32) -> Result<(), &'static str> {
+    // VUID-vkCmdCopyImageToBuffer-srcImage-07973:
+    // "srcImage must have a sample count equal to VK_SAMPLE_COUNT_1_BIT".
+    // Resolving would discard sample identities consumed by MIMG MS loads.
+    if samples != 1 {
+        return Err("probe_multisample_image_has_no_sample_preserving_copy");
+    }
+    Ok(())
+}
+
+fn private_image_access(depth: bool, written: bool, atomic: bool) -> Result<(), &'static str> {
+    if depth {
+        // VkImageSubresourceRange: for a sampled depth/stencil descriptor
+        // the aspect selects depth or stencil. The private copy, transition
+        // and view in this pass own only the addressed color aspect.
+        return Err("probe_depth_comparison_view_unproved");
+    }
+    if atomic {
+        return Err("probe_image_atomic_private_access_unproved");
+    }
+    if written {
+        return Err("probe_writable_image_view_unproved");
+    }
+    Ok(())
+}
+
+fn private_buffer_access(atomic: bool, swizzled: bool) -> Result<(), &'static str> {
+    if atomic {
+        return Err("probe_buffer_atomic_private_access_unproved");
+    }
+    if swizzled {
+        return Err("probe_buffer_swizzle_unproved");
+    }
+    Ok(())
+}
+
+fn private_write_alias(range: GuestRange, mut others: impl Iterator<Item = GuestRange>) -> Result<(), &'static str> {
+    // Private allocations are per binding. An overlapping writable
+    // interval would require the two bindings to use the same storage.
+    if others.any(|other| crate::gpu::native_frame::guest::overlaps(range, other)) {
+        return Err("probe_writable_buffer_alias_unproved");
+    }
+    Ok(())
+}
+
 fn sampler_for(c: &device::Ctx, index: usize, words: [u32; 4], code: &[Inst], plan: &Plan, resolved: &[Resolved]) -> Result<Sampler, Missing> {
     let mut paired = Vec::new();
     let mut border = None;
@@ -288,9 +350,7 @@ impl GraphicsInputs {
                     if range.len == 0 || range.base.checked_add(range.len).is_none() {
                         return Err(invalid("probe_buffer_extent_unproved"));
                     }
-                    if resource.atomic || fmtbuf::swizzled(v) {
-                        return Err(invalid("probe_buffer_atomic_or_swizzle_unproved"));
-                    }
+                    private_buffer_access(resource.atomic, fmtbuf::swizzled(v)).map_err(invalid)?;
                     used += range.len.min(MAX_BYTES_PER_JOB + 1);
                     if used > MAX_BYTES_PER_JOB {
                         return Err(invalid("probe_graphics_resource_byte_budget"));
@@ -343,10 +403,8 @@ impl GraphicsInputs {
                     Input::Buffer { desc: *v, range, source, texel, written: resource.written }
                 }
                 (Resolved::Image(t), ResSpec::Image { dim, class, depth }) => {
-                    if depth || resource.written || resource.atomic {
-                        let reason = if depth { "probe_depth_comparison_view_unproved" } else { "probe_writable_image_view_unproved" };
-                        return Err(Missing { reason, bytes: images::texture_bytes(&t.raw).ok() });
-                    }
+                    private_image_access(depth, resource.written, resource.atomic)
+                        .map_err(|reason| Missing { reason, bytes: images::texture_bytes(&t.raw).ok() })?;
                     let uses = images::image_uses(code, plan)[i];
                     let uses = crate::gpu::native_frame::issue::seam::ImageUses { array_form: t.ty == 9 && dim == ImageDim::D2Array, ..uses };
                     image(t, dim, class, uses, mem, unrun, &mut used)?
@@ -362,11 +420,8 @@ impl GraphicsInputs {
         // cannot stand for a write another binding might observe.
         for (i, input) in entries.iter().enumerate() {
             let Input::Buffer { range, written: true, .. } = input else { continue; };
-            if entries.iter().enumerate().filter(|(j, _)| i != *j).filter_map(|(_, e)| e.range())
-                .any(|other| crate::gpu::native_frame::guest::overlaps(*range, other))
-            {
-                return Err(Missing::at("probe_writable_buffer_alias_unproved", *range));
-            }
+            let others = entries.iter().enumerate().filter(|(j, _)| i != *j).filter_map(|(_, e)| e.range());
+            private_write_alias(*range, others).map_err(|why| Missing::at(why, *range))?;
         }
         // An incompatible image/sampler pair produces poison (Vulkan Image
         // Operations, Instruction/Format/Sampler/Image View Validation).
@@ -710,16 +765,13 @@ pub(super) struct ImageBinding {
 
 impl ImageBinding {
     fn create(c: &'static device::Ctx, spec: ImageSpec, source: Source) -> Result<Self, &'static str> {
-        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let offer = unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, spec.format, spec.kind, vk::ImageTiling::OPTIMAL, usage, spec.flags) }
+        let info = spec.create_info()?;
+        let offer = unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, info.format, info.image_type, info.tiling, info.usage, info.flags) }
             .map_err(|_| "probe_sampled_image_format_usage_unoffered")?;
         if !image_fits(&spec, offer) { return Err("probe_sampled_image_offer_limits"); }
         let staging = source.prepare(spec.bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
         let mut made = Self { staging, spec, image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), allocation: 0, device: &c.device };
         let s = &made.spec;
-        let info = vk::ImageCreateInfo::default().image_type(s.kind).format(s.format).extent(s.extent)
-            .mip_levels(s.levels).array_layers(s.layers).samples(vk::SampleCountFlags::TYPE_1).flags(s.flags)
-            .tiling(vk::ImageTiling::OPTIMAL).usage(usage);
         unsafe {
             made.image = c.device.create_image(&info, None).map_err(vk_lost("vkCreateImage")).map_err(|_| "probe_sampled_image_create_failed")?;
             let req = c.device.get_image_memory_requirements(made.image);

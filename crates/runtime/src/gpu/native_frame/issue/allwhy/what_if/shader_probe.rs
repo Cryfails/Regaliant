@@ -40,6 +40,8 @@ use std::{
 
 mod descriptor_snapshot;
 mod readback;
+#[cfg(test)]
+pub(crate) mod fixtrreadc;
 pub(in crate::gpu::native_frame) use readback::GraphicsInputs;
 use readback::{Bound, Descriptor};
 
@@ -65,8 +67,57 @@ pub(crate) struct Queue {
     jobs: Vec<(Job, Vec<At>)>,
     readback: descriptor_snapshot::Probe,
     descriptors: Vec<PendingEmission>,
+    graphics_descriptor_requests: Vec<GraphicsDescriptorRequest>,
+    graphics_descriptors: Vec<GraphicsDescriptorCapture>,
     graphics_input_checks: usize,
     sampler_count: Option<usize>,
+}
+
+struct GraphicsDescriptorRequest {
+    at: At,
+    part: u8,
+    kind: ResKind,
+    image_uses: crate::gpu::native_frame::issue::seam::ImageUses,
+    index: usize,
+    words: compute::ReplayImageSources,
+}
+
+struct GraphicsDescriptorCapture {
+    at: At,
+    part: u8,
+    kind: ResKind,
+    image_uses: crate::gpu::native_frame::issue::seam::ImageUses,
+    index: usize,
+    source: descriptor_snapshot::Resource,
+}
+
+fn validate_graphics_descriptor(
+    kind: ResKind, uses: crate::gpu::native_frame::issue::seam::ImageUses, row: CapturedImageWords,
+) -> Result<&'static str, &'static str> {
+    let mut words = [0; 8];
+    let dwords = match kind {
+        ResKind::Image => 8,
+        ResKind::Buffer | ResKind::ImageTable | ResKind::Sampler => 4,
+        ResKind::Global => 2,
+    };
+    for (dst, word) in words.iter_mut().zip(row).take(dwords) {
+        *dst = word?;
+    }
+    match kind {
+        ResKind::Buffer | ResKind::ImageTable => {
+            let view = crate::gpu::desc::Vsharp::decode(&words[..4]);
+            if let Some(reason) = view.unmapped_field() {
+                return Err(reason);
+            }
+            Ok(if kind == ResKind::Buffer { "vsharp_fields" } else { "table_vsharp_fields" })
+        }
+        ResKind::Image => {
+            let spec = crate::gpu::native_frame::images::texture_spec_for(&words, uses)?;
+            Ok(if spec.samples == 1 { "tsharp_single_sample_fields" } else { "tsharp_multisample_fields" })
+        }
+        ResKind::Sampler => Ok("ssharp_bytes"),
+        ResKind::Global => Ok("global_address_words"),
+    }
 }
 
 struct PendingEmission {
@@ -806,12 +857,19 @@ fn observe_emission(scope: &mut Scope, at: At, words: &[u32], code: &[Inst], pla
         let mut spec = Spec { bindless, addresses, ..base.clone() };
         spec.lod_stats = crate::gpu::native_frame::lodfeed::stage_wants(&modes.lod_offer(), bindless, code, Stage::Compute);
         if resources.iter().any(|domain| domain.len() > 1) {
-            let (passed, failed) = super::wiftrans_rdna::compute_descriptor_classes(
-                scope, words, code, plan, plan_key, spec, &resources, modes.pops_memory_model,
-            );
+            let trials = super::wiftrans_rdna::compute_descriptor_classes(scope, words, code, plan, plan_key, spec, &resources);
             scope.guarded(at, proof, |scope| {
-                record(scope, at, Check::Translation, COMPUTE, Outcome::DescriptorClasses { passed, failed },
-                    None, DESCRIPTOR_PARTITION);
+                match trials {
+                    Ok(trials) => {
+                        scope.shader_checks.detail(at, COMPUTE, &[format!(
+                            "descriptor_class_trials order=first_resource_fastest M=translation.stage.lowering.module R=translation.stage.lowering.refusal branches={}",
+                            trials.branches,
+                        ).into()]);
+                        record(scope, at, Check::Translation, COMPUTE,
+                            Outcome::DescriptorClasses { passed: trials.passed, failed: trials.failed }, None, DESCRIPTOR_PARTITION);
+                    }
+                    Err(reason) => record(scope, at, Check::Translation, COMPUTE, Outcome::Unresolved(reason), None, reason),
+                }
             });
             continue;
         }
@@ -1216,9 +1274,45 @@ impl Queue {
     }
 
     pub(in crate::gpu::native_frame) fn needs_capture(&self, at: At) -> bool {
-        self.jobs.iter().any(|(job, waiters)| {
+        self.graphics_descriptor_requests.iter().any(|request| request.at == at)
+            || self.jobs.iter().any(|(job, waiters)| {
             waiters.first() == Some(&at) && job.graphics.as_ref().is_some_and(GraphicsInputs::needs_capture)
         })
+    }
+
+    pub(in crate::gpu::native_frame) fn request_graphics_descriptor(
+        &mut self, at: At, part: u8, index: usize, kind: ResKind,
+        image_uses: crate::gpu::native_frame::issue::seam::ImageUses, words: compute::ReplayImageSources,
+    ) -> bool {
+        if self.readback.batches >= MAX_JOBS || self.graphics_descriptor_requests.len() >= MAX_DESCRIPTOR_ROWS as usize {
+            return false;
+        }
+        self.graphics_descriptor_requests.push(GraphicsDescriptorRequest { at, part, index, kind, image_uses, words });
+        true
+    }
+
+    pub(in crate::gpu::native_frame) fn capture_graphics_descriptors(scope: &mut Scope, at: At, cx: &Ctx<'_>) {
+        let queue = &mut scope.shader_probes;
+        let requests: Vec<_> = queue.graphics_descriptor_requests.extract_if(.., |request| request.at == at).collect();
+        if requests.is_empty() {
+            return;
+        }
+        let sources: Vec<_> = requests.iter().map(|request| ReplayResourceSpec::Device(vec![request.words.clone()])).collect();
+        match queue.readback.record(cx, &sources) {
+            Ok(snapshots) => {
+                queue.graphics_descriptors.extend(requests.into_iter().zip(snapshots).map(|(request, source)| {
+                    GraphicsDescriptorCapture {
+                        at, part: request.part, kind: request.kind, image_uses: request.image_uses,
+                        index: request.index, source,
+                    }
+                }));
+            }
+            Err(reason) => {
+                for request in requests {
+                    residual(scope, at, request.part, reason);
+                }
+            }
+        }
     }
 
     pub(in crate::gpu::native_frame) fn capture_graphics(&mut self, at: At, rec: &mut dyn crate::gpu::native_frame::issue::seam::Recorder) {
@@ -1259,20 +1353,35 @@ impl Queue {
         true
     }
 
-    pub(super) fn finish(self, fenced: bool, scope: &mut Scope) -> Cost {
+    pub(super) fn finish(mut self, fenced: bool, scope: &mut Scope) -> Cost {
         let mut cost = Cost {
             descriptor_batches: self.readback.batches,
             descriptor_rows: self.readback.rows,
             descriptor_allocation: self.readback.allocation(),
             ..Cost::default()
         };
-        if self.jobs.is_empty() && self.descriptors.is_empty() {
+        if self.jobs.is_empty() && self.descriptors.is_empty() && self.graphics_descriptors.is_empty() {
             return cost;
         }
         let start = Instant::now();
         for pending in self.descriptors {
             pending.finish(scope, &self.readback, fenced);
         }
+        for captured in self.graphics_descriptors {
+            let descriptor_snapshot::Resource::Device(rows) = captured.source else { continue; };
+            for row in rows {
+                match validate_graphics_descriptor(captured.kind, captured.image_uses, self.readback.words(fenced, row)) {
+                    Ok(form) => {
+                        scope.shader_checks.detail(captured.at, captured.part, &[format!(
+                            "graphics_descriptor_snapshot resource={} validation={form}", captured.index,
+                        ).into()]);
+                        residual(scope, captured.at, captured.part, "probe_graphics_descriptor_capture_requires_command_time_bound_payload");
+                    }
+                    Err(reason) => residual(scope, captured.at, captured.part, reason),
+                }
+            }
+        }
+        self.readback.retire(fenced);
         let mut jobs = Vec::new();
         let mut samplers = readback::SamplerCache::new(self.sampler_count);
         for (mut job, waiters) in self.jobs {
@@ -1302,6 +1411,18 @@ impl Queue {
                     match &witness {
                         Ok(Observations::Complete(rows)) => {
                             for (slot, row) in rows.iter().enumerate() {
+                                use super::{On, Policy};
+                                use crate::gpu::native_frame::probe_seal::{adopt_probe_slot, observed_probe_slot};
+                                // A shared job ran once. Its sealed origin
+                                // belongs to the command that enqueued it.
+                                let run = scope.shader_checks.seal_run().filter(|_| {
+                                    job.stage == Stage::Compute && waiters.first() == Some(&at)
+                                });
+                                let value = if let Some(run) = run {
+                                    observed_probe_slot(On::seal_batch(scope), run, at, row.hits, row.value)
+                                } else {
+                                    adopt_probe_slot(&mut rdna::seal::Evaluation::off(), row.hits, row.value)
+                                };
                                 record(
                                     scope,
                                     at,
@@ -1316,7 +1437,7 @@ impl Queue {
                                         hits: row.hits,
                                         identity: row.identity,
                                     },
-                                    (row.hits != 0).then_some(u64::from(row.value)),
+                                    value.map(u64::from),
                                     "private_shader_execution",
                                 );
                             }

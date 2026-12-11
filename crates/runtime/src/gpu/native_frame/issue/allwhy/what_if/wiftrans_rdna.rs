@@ -104,7 +104,14 @@ struct Program {
     pops: Vec<(Spec, Arc<[Visit]>, Option<u32>)>,
     subgroup_waves: Vec<(ComputeMemoryInputs, Option<SubgroupOffer>, Arc<[Arc<str>]>)>,
     emission: Vec<(EmissionCacheKey, Arc<[Visit]>)>,
-    image_classes: Vec<(DescriptorClassKey, (u128, u128))>,
+    image_classes: Vec<(DescriptorClassKey, DescriptorTrials)>,
+}
+
+#[derive(Clone)]
+pub(super) struct DescriptorTrials {
+    pub passed: u128,
+    pub failed: u128,
+    pub branches: Arc<str>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -225,25 +232,38 @@ pub(super) fn compute_descriptor_classes(
     plan_key: Option<(u16, rdna::analysis::Seeds)>,
     mut spec: Spec,
     resources: &[Vec<rdna::translate::ResSpec>],
-    pops_memory_model: bool,
-) -> (u128, u128) {
+) -> Result<DescriptorTrials, &'static str> {
+    use crate::gpu::native_frame::stagedecode::lowering_seal::{Inputs, adopt_lowering};
+
+    let modes = crate::gpu::offer_modes::current();
+    let pops_memory_model = modes.pops_memory_model;
     let program = scope.rdna_programs.program(words);
     if let Some((_, result)) = program.image_classes.iter().find(|(key, _)| {
         key.spec == spec && key.plan_key == plan_key && key.resources == resources
             && key.pops_memory_model == pops_memory_model
     }) {
-        return *result;
+        return Ok(result.clone());
     }
     let key = DescriptorClassKey { spec: spec.clone(), plan_key, resources: resources.to_vec(), pops_memory_model };
-    let modes = crate::gpu::offer_modes::current();
-    let stage = ash::vk::ShaderStageFlags::COMPUTE;
+    const MAX_TRIALS: usize = 4096;
+    let trials = resources.iter().try_fold(1usize, |product, domain| {
+        domain.len().checked_mul(product).filter(|&size| size != 0 && size <= MAX_TRIALS)
+    }).ok_or("probe_descriptor_trial_budget")?;
     let mut choices = vec![0; resources.len()];
     spec.resources = resources.iter().map(|domain| domain[0]).collect();
     let mut passing = 0u128;
     let mut failing = 0u128;
+    let mut branches = String::with_capacity(trials);
     loop {
-        let result = rdna::translate::translate_for_stage(
-            code, plan, &spec, modes.frame(stage), modes.stage_lanes(stage), pops_memory_model,
+        let inputs = Inputs { modes, code, plan, spec: &spec };
+        let result = adopt_lowering(
+            &mut rdna::seal::Evaluation::off(), inputs, None::<fn(Visit)>, |branch| {
+                branches.push(match branch {
+                    "translation.stage.lowering.module" => 'M',
+                    "translation.stage.lowering.refusal" => 'R',
+                    _ => unreachable!("unregistered native lowering branch"),
+                });
+            },
         );
         if result.is_ok() {
             passing = passing.saturating_add(1);
@@ -268,9 +288,9 @@ pub(super) fn compute_descriptor_classes(
             break;
         }
     }
-    let result = (passing, failing);
-    program.image_classes.push((key, result));
-    result
+    let result = DescriptorTrials { passed: passing, failed: failing, branches: branches.into() };
+    program.image_classes.push((key, result.clone()));
+    Ok(result)
 }
 
 pub(crate) fn analysis(

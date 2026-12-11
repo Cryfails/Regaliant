@@ -327,12 +327,35 @@ pub(crate) fn record_stage(
             value,
             reason,
         );
-        use super::wiftrans_stage::{PIXEL_EXPORT, PS_EXPORT_EXIT};
-        if !matches!(check, Check::Offer | Check::StageSpec | Check::ExportFormat | Check::Site(PIXEL_EXPORT | PS_EXPORT_EXIT)) {
+        if !stage_seal_owns(check.metadata().0) {
             scope.checks.get_mut(&at).unwrap().last_mut().unwrap().translation_native =
                 Some(super::TranslationPredicate::Stage(visit));
         }
     }
+}
+
+fn stage_seal_owns(id: &str) -> bool {
+    matches!(id,
+        "shader.probe" | "shader.translation.output" | "site.011f09ed1c94.1" | "site.0888d137f07f.1" | "site.0a65e2fa520a.1"
+        | "site.0ad7a1c40140.1" | "site.0cd1bb63ccc3.1" | "site.107b9798a078.1" | "site.107b9798a078.2" | "site.107b9798a078.3"
+        | "site.107b9798a078.4" | "site.107b9798a078.5" | "site.107b9798a078.6" | "site.107b9798a078.7" | "site.1bf537ab6850.1"
+        | "site.1ca5613b7342.1" | "site.1d55d6b1bb0e.1" | "site.1dc1b6550a45.1" | "site.1dc1b6550a45.2" | "site.1dc1b6550a45.3"
+        | "site.292cb97c3e04.1" | "site.2b49ed1e7fe5.1" | "site.2c6dcbcf3097.1" | "site.2eb979c4be29.1" | "site.302200e8c317.1"
+        | "site.33a0b824ce44.1" | "site.36a0bdc41c29.1" | "site.37346a6d50c8.1" | "site.3e7c7c092487.1" | "site.41ae13868221.1"
+        | "site.46c0302eea49.1" | "site.4a41153498a7.1" | "site.4c6266e028f1.1" | "site.4d092eec2244.1" | "site.5e6155cb608f.1"
+        | "site.62daf0982e2b.1" | "site.66ec0bdb564b.1" | "site.67fafe0f3920.1" | "site.6ef8caf1382c.1" | "site.6ef8caf1382c.2"
+        | "site.6ef8caf1382c.3" | "site.7002fa6227ce.1" | "site.75aa0ca0eaba.1" | "site.7b82e1ea889f.1" | "site.7f9e0e3a691a.1"
+        | "site.8398f5eb52ac.1" | "site.8fb6a63f63b4.1" | "site.a328b60732e3.1" | "site.a3fd7853eda3.1" | "site.a5aeb80fe119.1"
+        | "site.aab03c0340d9.1" | "site.aec204626de5.1" | "site.b18165fec6c5.1" | "site.b4d263650b42.1" | "site.c419b43ebd47.1"
+        | "site.c94506ca2482.1" | "site.c95f8de7e236.1" | "site.ca53407c26c5.1" | "site.cc16e4cd942b.1" | "site.ce30bf9c8bab.1"
+        | "site.d5f72c6890f1.1" | "site.d661de2999b5.1" | "site.d7bfeb832f9f.1" | "site.db38f6822cc3.1" | "site.dfe0db6c2345.1"
+        | "site.e33ec101c200.1" | "site.e892b4b39b54.1" | "site.f30ea49aa576.1" | "site.f6a96e4e43ce.1" | "stage.interface.choice"
+        | "stage.interface.pin" | "stage.pixel.enable" | "stage.pixel.input_bits" | "stage.pixel.input_count" | "stage.pixel.input_enable"
+        | "stage.pixel.input_offset" | "stage.pixel.input_wrap" | "stage.pixel.sample_coverage" | "stage.pixel.sample_mode" | "stage.pixel.sample_position"
+        | "stage.plan" | "stage.plan.format" | "stage.program.address" | "stage.program.changed" | "stage.program.registration"
+        | "stage.route" | "stage.vertex.legacy" | "stage.vertex.output" | "stage.spec" | "stage.pixel.export_format"
+        | "shader.translation.device_offer" | "site.675ad07e1f12.1"
+    )
 }
 
 /// Quantify exactly the field consumed by the predicate. `known` is a proved
@@ -456,6 +479,14 @@ pub(crate) fn graphics_translation(
 ) -> Arc<Translation> {
     let batch = &mut scope.sealed;
     scope.shader_checks.translation(route, hash, words, spec, |spec| build(spec, batch))
+}
+
+pub(crate) fn graphics_plan_domain(
+    scope: &mut Scope, hash: u64, words: &[u32], base: u16,
+    evaluate: impl FnOnce(&mut rdna::seal::WitnessBatch) -> (u64, u64),
+) -> (u64, u64) {
+    let batch = &mut scope.sealed;
+    scope.shader_checks.plan_domain(hash, words, base, || evaluate(batch))
 }
 
 impl ShaderChecks {

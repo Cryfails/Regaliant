@@ -14,7 +14,7 @@ use crate::gpu::{
 };
 use ash::vk;
 use rdna::kernels;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, atomic::{AtomicBool, Ordering}};
 
 use super::Buffer;
 
@@ -25,6 +25,7 @@ const RESULT_BYTES: u64 = 8 * WORD_RESULT_BYTES;
 const RUN_BYTES: u64 = kernels::RESOLVE_RUN_DWORDS as u64 * 4;
 const RANGE_QUERIES: usize = 1024;
 pub(super) const MAX_ROWS: u64 = (MAX_ALLOCATION - HEADER_BYTES) / (JOB_BYTES + RESULT_BYTES);
+static UNCONFIRMED_SNAPSHOT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 pub(super) struct Probe {
@@ -66,6 +67,9 @@ impl Probe {
         cx: &Ctx<'_>,
         observed: &[ReplayResourceSpec],
     ) -> Result<Vec<Resource>, &'static str> {
+        if UNCONFIRMED_SNAPSHOT.load(Ordering::Relaxed) {
+            return Err("descriptor_snapshot_previous_fence_unconfirmed");
+        }
         let cmd = cx
             .io
             .rec
@@ -292,6 +296,15 @@ impl Probe {
 
     pub(super) fn allocation(&self) -> u64 {
         self.buffer.as_ref().map_or(0, |b| b.allocation)
+    }
+
+    pub(super) fn retire(&mut self, fenced: bool) {
+        if !fenced && self.batches != 0 && let Some(buffer) = self.buffer.take() {
+            // A recorded command may still write this buffer. No later
+            // probe can allocate a second uncertain buffer in this process.
+            UNCONFIRMED_SNAPSHOT.store(true, Ordering::Relaxed);
+            std::mem::forget(buffer);
+        }
     }
 
     pub(super) fn words(&self, fenced: bool, row: Row) -> CapturedImageWords {

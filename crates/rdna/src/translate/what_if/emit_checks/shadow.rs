@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::analysis::ResKind;
-use crate::translate::{ResSpec, TestsDeclare, fmtplan::Form, mem, pops};
+use crate::translate::{ResSpec, fmtplan::Form, mem, pops};
 use std::collections::BTreeSet;
 
 pub struct EmissionInputs<'a> {

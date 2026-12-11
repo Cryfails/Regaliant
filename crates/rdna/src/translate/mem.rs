@@ -4820,7 +4820,7 @@ pub fn image<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
             ok(tr.b.branch_conditional(is3d, then_b, else_b, []))?;
             e(tr.b.begin_block(Some(then_b)))?;
-            image_with(tr, ins)?;
+            image_with(tr, ins, name)?;
             ok(tr.b.branch(merge))?;
             e(tr.b.begin_block(Some(else_b)))?;
             tr.images.insert(ri, alt);

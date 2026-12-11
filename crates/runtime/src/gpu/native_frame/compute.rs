@@ -6095,12 +6095,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         cx.unrun.taint_begin();
         let result = self.run_observation::<ALL_WHY, WHAT_IF>(at, d, program, regs, cx, &mut notes, evidence.as_deref_mut(), &mut trace, watch);
         if WHAT_IF {
-            if let Some(scope) = trace.scope() {
-                let receipt = scope.translation_compute.take();
-                if let (Err(why), Some(selected)) = (&result, receipt) {
-                    let substitute = selected.substitute.or_else(|| cx.unrun.tainted_now().then_some("compute_resource_substitute"));
-                    allwhy::what_if::translation_seal::stopped_selected_compute(scope, *at, cx.shaders, &selected.id,
-                        why.verdict, selected.form(), selected.shader, substitute);
+            if let Some(scope) = trace.scope() && let Some(selected) = scope.translation_compute.take() {
+                let substitute = selected.substitute.or_else(|| cx.unrun.tainted_now().then_some("compute_resource_substitute"));
+                match &result {
+                    // Recording already took its selection. A successful selection still here was accepted as zero work.
+                    Ok(()) => allwhy::what_if::translation_seal::admitted_compute(
+                        scope, *at, cx.shaders, &selected.id, selected.form(), substitute, selected.shader,
+                    ),
+                    Err(why) => allwhy::what_if::translation_seal::stopped_selected_compute(
+                        scope, *at, cx.shaders, &selected.id, why.verdict, selected.form(), selected.shader, substitute,
+                    ),
                 }
             }
             let route = if shader_en_clear_noop(d.initiator) && !d.predicated {

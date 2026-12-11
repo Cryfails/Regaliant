@@ -492,7 +492,17 @@ fn adopted_origin(
     receipt_selection::adopt(&mut eval, request, &mut selections.graphics)
 }
 
-pub(crate) fn bound_graphics(
+pub(crate) fn adopted_graphics(
+    scope: &mut super::Scope, at: At, store: &dyn ShaderStore, key: &GraphicsKey,
+    program: &GraphicsProgram, pixel: Option<vk::ShaderEXT>, substitute: bool,
+) {
+    bound_graphics(scope, at, store, key, program, GfxStage::Vertex, program.vertex, substitute);
+    if let Some(shader) = pixel {
+        bound_graphics(scope, at, store, key, program, GfxStage::Pixel, shader, substitute);
+    }
+}
+
+fn bound_graphics(
     scope: &mut super::Scope, at: At, store: &dyn ShaderStore, key: &GraphicsKey, program: &GraphicsProgram,
     stage: GfxStage, shader: vk::ShaderEXT, substitute: bool,
 ) {
@@ -678,7 +688,7 @@ fn report_batch(batch: &WitnessBatch, text: &mut String, identity: Option<&Adopt
 }
 
 #[cfg(test)]
-pub(crate) use tests::receipt_lookup_fixtures;
+pub(crate) use tests::{receipt_lookup_fixtures, test_lowering_receipt};
 
 #[cfg(test)]
 mod tests {
@@ -720,6 +730,13 @@ mod tests {
             stored::decode(self.receipt.as_deref().ok_or(stored::ABSENT)?, self.identity)
                 .map(std::sync::Arc::new)
         }
+    }
+
+    pub(crate) fn test_lowering_receipt(
+        words: &[u32], spec: translate::Spec, shader: vk::ShaderEXT,
+    ) -> (u64, std::sync::Arc<Adopted>) {
+        let store = ArtifactStore::native(words, spec, shader);
+        (store.program, store.lookup().unwrap())
     }
 
     impl ComputeStore for ArtifactStore {

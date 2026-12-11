@@ -5404,7 +5404,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             (pair, &program)
         };
         let recorded = self.draw_checked::<OBSERVE>(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops, evidence, shadow.as_deref_mut(), watch);
-        if OBSERVE && let Some(visit) = shadow {
+        if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
             let receipt = std::mem::take(&mut visit.scope.translation_draw);
             if let Err(name) = recorded && !receipt.bound {
                 let selected = receipt.form.as_deref().unwrap_or(program);
@@ -5418,6 +5418,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         match recorded {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
             Ok(Recorded::Nothing) => {
+                // The empty-scissor exit accepts the base selection before looking for a second form.
+                if OBSERVE && let Some(visit) = shadow {
+                    allwhy::what_if::translation_seal::adopted_graphics(
+                        visit.scope, *at, cx.shaders, &key, program, pair.bound_pixel(program),
+                        cx.unrun.tainted_now() || !self.stood.is_empty(),
+                    );
+                }
                 // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
                 let mut unknown = None;
                 note_stage_writes(&pair.vertex, cx, &mut unknown);
@@ -6611,12 +6618,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         self.dev.bind_shaders(cb, program.vertex, pair.bound_pixel(program));
         if OBSERVE && let Some(visit) = &mut shadow {
             visit.scope.translation_draw.bound = true;
-            for (stage, shader) in [(GfxStage::Vertex, Some(program.vertex)), (GfxStage::Pixel, pair.bound_pixel(program))] {
-                if let Some(shader) = shader {
-                    allwhy::what_if::translation_seal::bound_graphics(visit.scope, *at,
-                        cx.shaders, key, program, stage, shader, cx.unrun.tainted_now() || !self.stood.is_empty());
-                }
-            }
+            allwhy::what_if::translation_seal::adopted_graphics(
+                visit.scope, *at, cx.shaders, key, program, pair.bound_pixel(program),
+                cx.unrun.tainted_now() || !self.stood.is_empty(),
+            );
         }
         // The vertex input: the vertex stage's attribute loads (`vtxin`), set when it or its buffers differ from what the command
         // buffer holds (a command buffer's first draw has the empty input `set_state` gave it).

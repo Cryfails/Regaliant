@@ -343,6 +343,66 @@ pub(crate) fn fixtures() -> (WitnessBatch, Vec<Input>) {
     (f.batch, f.inputs)
 }
 
+#[test]
+fn copyproof_audit_requires_the_deciding_expression() {
+    use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
+    use rdna::seal::{Estimate, On, Shadows, SurveyVisit};
+
+    let catalogue = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifcomp").unwrap();
+    let entries: Vec<_> = catalogue.entries().unwrap().into_iter()
+        .filter(|entry| entry.proof == "fixcompa2_witnesses")
+        .collect();
+    let rows: Vec<_> = catalogue.catalogue_rows().unwrap().into_iter()
+        .filter(|row| entries.iter().any(|entry| entry.row == row.key))
+        .collect();
+    let (batch, inputs) = fixtures();
+    let domains = domain_proofs();
+    let audit = verify(rows.iter().copied(), &entries, [&batch], AuditMode::Unit { expected: &inputs },
+        &Proofs { domains: &domains, ..Proofs::default() }).unwrap();
+    assert!(audit.report().lines().any(|line| line == "wifcomp | 23 | 18 | 5 | 0 | 0 | 0"),
+        "{}", audit.report());
+
+    let rows: Vec<_> = rows.into_iter().filter(|row| row.key == COPY_STORE_SPAN).collect();
+    let entries: Vec<_> = entries.into_iter().filter(|entry| entry.row == COPY_STORE_SPAN).collect();
+    let mut native = WitnessBatch::default();
+    let mut late = WitnessBatch::default();
+    let mut shadows = Shadows::default();
+    let mut expected = Vec::new();
+    for (lanes, class, result) in [
+        (2, "store_span", Ok((0, 1 << 31))),
+        (3, "store_span_refused", Err(why::WRAP)),
+    ] {
+        let input = inputs.iter().find(|input| input.row == COPY_STORE_SPAN && input.class == class)
+            .unwrap().clone();
+        expected.push(input.clone());
+        let nodes = [Fnd::Leaf(0), Fnd::Const(31), Fnd::Bin(Op::Shl, 0, 1)];
+        let spans = || Spans {
+            nodes: &nodes, ext: [lanes, 1, 1, 1, 1, 1], clip: Vec::new(), memo: HashMap::new(),
+        };
+        let mut provide = |row: RowKey<'static>, predicate: &'static str, index: u64| {
+            assert_eq!((row, predicate, index), (COPY_STORE_SPAN, "wifcomp.copy.store_span", 0));
+            Some(input.clone())
+        };
+        let mut trace = Trace::<false, true>::with_copy_fixture(&mut native, &mut provide);
+        assert_eq!(spans().operand_interval(2, Some(CopyOperand::Store(0)), &mut trace), result);
+
+        let mut trace = Trace::<false>::new(None, At { queue: 0, submit: 0, seq: 0, packet: 0 });
+        let prior = spans().iv(2, &mut trace);
+        assert_eq!(prior, result);
+        let mut evaluation = Evaluation::<On>::begin(&mut late, || input.clone());
+        assert_eq!(adopt_copy_step(&mut evaluation, prior), result);
+        shadows.survey(SurveyVisit { row: COPY_STORE_SPAN, operand: "completed interval" });
+        let outcome = if prior.is_ok() { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail };
+        shadows.estimate(Estimate { row: COPY_STORE_SPAN, outcome, premises: "completed interval" });
+    }
+    let mode = AuditMode::Unit { expected: &expected };
+    let proofs = Proofs::default();
+    assert_eq!(verify(rows.iter().copied(), &entries, [&native], mode, &proofs).unwrap().gap_rows(), 0);
+    assert_eq!(late.events().count(), 0);
+    assert_eq!(shadows.estimates().len(), 2);
+    assert_eq!(verify(rows, &entries, [&late], mode, &proofs).unwrap().gap_rows(), 1);
+}
+
 
 const STORE_CLASSES: &[(&str, &str)] = &[("copy-dispatch", "nonempty_stores")];
 const GUARD_CLASSES: &[(&str, &str)] = &[("copy-dispatch", "compare_guard")];

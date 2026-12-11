@@ -214,6 +214,19 @@ impl Modes {
         rdna::translate::translate_for_stage(code, plan, spec, self.frame(flags), self.stage_lanes(flags), self.pops_memory_model)
     }
 
+    pub(super) fn translate_observed(
+        &self,
+        code: &[rdna::Inst],
+        plan: &rdna::analysis::Plan,
+        spec: &rdna::translate::Spec,
+        visits: &mut Vec<rdna::translate::what_if::Visit>,
+    ) -> Result<rdna::translate::Output, String> {
+        let flags = stage_flags(spec.stage);
+        rdna::translate::what_if::translate_observed(
+            code, plan, spec, self.frame(flags), self.stage_lanes(flags), self.pops_memory_model, visits,
+        )
+    }
+
     /// The words the LOD offer adds to the digest: none where no stage kind is offered the feedback (the default, so a store made on a
     /// device without the offer keeps the digest it had), else a tag and the stage bits (bit 0 vertex, 1 fragment, 2 compute).
     fn lod_words(&self) -> Option<[u32; 2]> {

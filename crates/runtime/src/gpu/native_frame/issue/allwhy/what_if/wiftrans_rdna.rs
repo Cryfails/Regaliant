@@ -506,8 +506,11 @@ mod tests {
         let code = rdna::decode_native_program(&words).unwrap();
         let spec = common_spec_of(&DeviceFacts::default(), Stage::Vertex);
         let plan = rdna::analysis::analyze(&code, 0, 0);
-        let out = rdna::translate::translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap();
-        what_if::lowering_warnings(&code, &spec, SgFrame::Exact32, 32, Some(&out), |v| record(&mut scope, at, 1, v));
+        let mut visits = Vec::new();
+        what_if::translate_observed(&code, &plan, &spec, SgFrame::Exact32, 32, false, &mut visits).unwrap();
+        for visit in visits {
+            record(&mut scope, at, 1, visit);
+        }
         what_if::lowering_unavailable(&code, "test_stage_unproved", |v| {
             record(&mut scope, At { seq: 3, ..at }, 1, v)
         });

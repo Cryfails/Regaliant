@@ -121,6 +121,8 @@ pub(super) fn first_lane_warning(lanes: u32, pc: u32) -> String {
     }
 }
 
+use super::what_if::wave_checks::{OUTSIDE_EXCHANGE, WITHIN_32};
+
 /// The lane read `wave_read` makes when the workgroup exchange does not take it: a shuffle in the subgroup, with the route's warning.
 pub(super) fn unexchanged_read(tr: &mut T, ins: &Inst, v: Word, lane: Word) -> R<Word> {
     let u = tr.t.u32;
@@ -131,13 +133,19 @@ pub(super) fn unexchanged_read(tr: &mut T, ins: &Inst, v: Word, lane: Word) -> R
         LaneRead::Subgroup { mask } => mask,
         LaneRead::Within32 => {
             if !named {
+                tr.lowering_branch(WITHIN_32, Some(ins.pc), false);
                 tr.warn(format!("{:#x}: {WITHIN_32_WARNING}", ins.pc));
+            } else {
+                tr.lowering_branch(WITHIN_32, Some(ins.pc), true);
             }
             31
         }
         LaneRead::Refused(name) => {
             if !named {
+                tr.lowering_branch(OUTSIDE_EXCHANGE, Some(ins.pc), false);
                 tr.warn(format!("{name}: {:#x}: {UNEXCHANGED_WARNING} on a {}-lane subgroup", ins.pc, tr.subgroup_lanes));
+            } else {
+                tr.lowering_branch(OUTSIDE_EXCHANGE, Some(ins.pc), true);
             }
             31
         }

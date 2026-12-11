@@ -4266,14 +4266,30 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
 /// of which only the pipelines are kept (all translations of the game's
 /// files are ~566 million SPIR-V words).
 pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Translated, String> {
-    translate_code_unkept_with_plan(code, code_hash, key_spec, false)
+    translate_code_unkept_with_plan(code, code_hash, key_spec, false, super::offer_modes::translate_stage)
 }
 
 pub(crate) fn translate_native_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Translated, String> {
-    translate_code_unkept_with_plan(code, code_hash, key_spec, true)
+    translate_code_unkept_with_plan(code, code_hash, key_spec, true, |insts, plan, spec| {
+        super::offer_modes::translate_stage(insts, plan, spec)
+    })
 }
 
-fn translate_code_unkept_with_plan(code: &[u32], code_hash: u64, key_spec: Spec, native: bool) -> Result<Translated, String> {
+pub(super) fn translate_native_code_observed(
+    code: &[u32], code_hash: u64, key_spec: Spec, visits: &mut Vec<rdna::translate::what_if::Visit>,
+) -> Result<Translated, String> {
+    translate_code_unkept_with_plan(code, code_hash, key_spec, true, |code, plan, spec| {
+        super::offer_modes::current().translate_observed(code, plan, spec, visits)
+    })
+}
+
+fn translate_code_unkept_with_plan(
+    code: &[u32],
+    code_hash: u64,
+    key_spec: Spec,
+    native: bool,
+    translate: impl FnOnce(&[rdna::Inst], &Plan, &Spec) -> Result<Output, String>,
+) -> Result<Translated, String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
@@ -4300,7 +4316,7 @@ fn translate_code_unkept_with_plan(code: &[u32], code_hash: u64, key_spec: Spec,
     work::translate_entry();
     // The guest's cross-lane code on the subgroup size this device gives the stage (`offer_modes::Modes::translate`: its frame and size;
     // where the device gives 32 lanes the module is the translation as it was).
-    let out = super::offer_modes::translate_stage(&insts, &plan, &key_spec).map_err(|e| match rdna::translate::pops::refusal(&e) {
+    let out = translate(&insts, &plan, &key_spec).map_err(|e| match rdna::translate::pops::refusal(&e) {
         Some(name) => format!("{name}: {:?} shader {code_hash:#x}", key_spec.stage),
         None => format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage),
     })?;

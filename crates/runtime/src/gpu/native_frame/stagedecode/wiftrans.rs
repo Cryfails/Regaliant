@@ -1225,19 +1225,14 @@ impl Visit<'_, '_> {
             .shader_checks
             .translation(code.hash, &code.words, spec, |spec| {
                 let modes = crate::gpu::offer_modes::current();
-                let flags = if spec.stage == StageKind::Vertex {
-                    ash::vk::ShaderStageFlags::VERTEX
-                } else {
-                    ash::vk::ShaderStageFlags::FRAGMENT
-                };
-                let result = modes.translate(&code.insts, plan, spec);
                 let mut lowering = Vec::new();
-                translate::what_if::lowering_warnings(
-                    &code.insts, spec, modes.frame(flags), modes.stage_lanes(flags),
-                    result.as_ref().ok(), |row| lowering.push(row),
-                );
-                match result {
-                    Err(error) => Translation { translated: false, offer: None, detail: vec![error.into()], lowering },
+                match modes.translate_observed(&code.insts, plan, spec, &mut lowering) {
+                    Err(error) => {
+                        translate::what_if::lowering_unavailable(
+                            &code.insts, "native_translation_incomplete", |row| lowering.push(row),
+                        );
+                        Translation { translated: false, offer: None, detail: vec![error.into()], lowering }
+                    }
                     Ok(out) => {
                         let offer = crate::gpu::offer::shader_current()
                             .map(|offer| {

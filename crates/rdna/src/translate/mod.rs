@@ -2309,6 +2309,7 @@ pub(crate) struct T<'a> {
     pub glsl: Word,
     pub spec: &'a Spec,
     pub strict_pops: bool,
+    lowering_visits: Option<&'a mut Vec<what_if::Visit>>,
     pops_region: Option<pops::Region>,
     pub plan: &'a Plan,
     /// Register files as arrays (programs with relative addressing,
@@ -3011,6 +3012,13 @@ impl<'a> T<'a> {
         let z = self.u(0);
         e(self.b.select(self.t.u32, None, c, one, z))
     }
+    #[inline]
+    fn lowering_branch(&mut self, site: &'static what_if::Site, pc: Option<u32>, passed: bool) {
+        if let Some(visits) = &mut self.lowering_visits {
+            what_if::wave_checks::lowering_branch(visits, site, pc, passed);
+        }
+    }
+
     pub fn warn(&mut self, s: String) {
         if !self.warnings.contains(&s) {
             self.warnings.push(s);
@@ -4470,7 +4478,7 @@ pub(crate) fn pops_end(tr: &mut T) -> R<()> {
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
-    translate_with(code, plan, spec, SgFrame::Exact32, 0, false, false)
+    translate_with(code, plan, spec, SgFrame::Exact32, 0, false, false, None)
 }
 
 /// [`translate`] for a stage that runs in subgroups of `subgroup_lanes` invocations (the device's reported `subgroupSize`, or the
@@ -4478,11 +4486,14 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
 /// [`SgFrame`] ([`SgFrame::for_size`]: 32 lanes the guest wave as it was, 64 or 128 a window of it, any other size a named refusal at
 /// the first guest cross-lane form), and a wave64 lane read outside the workgroup exchange ([`wlane::LaneRead`]).
 pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_lanes: u32) -> R<Output> {
-    translate_with(code, plan, spec, if subgroup_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(subgroup_lanes) }, subgroup_lanes, false, false)
+    translate_with(code, plan, spec, if subgroup_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(subgroup_lanes) }, subgroup_lanes, false, false, None)
 }
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
-pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
+fn translate_with(
+    code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
+    strict_pops: bool, pops_memory_model: bool, lowering_visits: Option<&mut Vec<what_if::Visit>>,
+) -> R<Output> {
     if preflight::empty_program(code) {
         return Err("empty program".into());
     }
@@ -4635,6 +4646,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         glsl,
         spec,
         strict_pops,
+        lowering_visits,
         pops_region,
         plan,
         sgpr: 0,

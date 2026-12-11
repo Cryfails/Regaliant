@@ -583,6 +583,14 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
 /// itself: a store tool run without Vulkan lowers with the modes it was given, a made-up report's). A program with an explicit-LOD sample is translated with the feedback only where the device offers it
 /// to a compute stage.
 pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool, addresses: bool, check_lanes: bool, offer: &rdna::translate::lodfeed::LodOffer) -> Result<Lowered, Refusal> {
+    lower_offered_with(capture, wave64, resources, bindless, addresses, check_lanes, offer, translate_specialization)
+}
+
+fn lower_offered_with(
+    capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool,
+    addresses: bool, check_lanes: bool, offer: &tr::lodfeed::LodOffer,
+    translate: impl FnOnce(&[u32], u64, Spec) -> Result<(Spec, shaders::Translated), Refusal>,
+) -> Result<Lowered, Refusal> {
     if addresses && !bindless {
         return Err(Refusal::new(refusal::BINDING_UNSUPPORTED));
     }
@@ -611,7 +619,7 @@ pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: O
         }).collect::<Result<_, _>>()?,
     };
     let spec = specialization_spec(&regs, wave64, specs, bindless, addresses, &insts, &plan, offer);
-    let (spec, translated) = translate_specialization(&capture.code, capture.code_hash, spec)?;
+    let (spec, translated) = translate(&capture.code, capture.code_hash, spec)?;
     let spec_words = spec.to_words();
     // The first-lane reads the scan left to the translation: each must have been translated by the path that is proven.
     if let Some(form) = super::lanes::first_lane_unproven(&lanes.first_lane, &lanes.first_lane_uniform, &translated.out.first_lane) {
@@ -731,8 +739,25 @@ pub(crate) fn specialization_spec(regs: &ComputeRegs, wave64: bool, specs: Vec<R
 
 /// The store and the replay survey use the same final translation, before
 /// store acceptance checks and without loading or writing any stored shader.
-pub(crate) fn translate_specialization(words: &[u32], hash: u64, mut spec: Spec) -> Result<(Spec, shaders::Translated), Refusal> {
-    let translate = |spec: &Spec| shaders::translate_native_code_unkept(words, hash, spec.clone())
+pub(crate) fn translate_specialization(words: &[u32], hash: u64, spec: Spec) -> Result<(Spec, shaders::Translated), Refusal> {
+    specialize(spec, |spec| shaders::translate_native_code_unkept(words, hash, spec))
+}
+
+pub(crate) fn translate_specialization_observed(
+    words: &[u32], hash: u64, spec: Spec, visits: &mut Vec<tr::what_if::Visit>,
+) -> Result<(Spec, shaders::Translated), Refusal> {
+    specialize(spec, |spec| {
+        // A padded translation replaces the preliminary module and its visits.
+        visits.clear();
+        shaders::translate_native_code_observed(words, hash, spec, visits)
+    })
+}
+
+fn specialize(
+    mut spec: Spec,
+    mut translate: impl FnMut(Spec) -> Result<shaders::Translated, String>,
+) -> Result<(Spec, shaders::Translated), Refusal> {
+    let mut translate = |spec: &Spec| translate(spec.clone())
         .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)));
     let mut translated = translate(&spec)?;
     // Vulkan Shader Execution, Full Subgroups: "subgroups must be launched
@@ -1597,6 +1622,36 @@ mod tests {
         assert_eq!(ok(rsrc2(2, 0) | RSRC2_TG_SIZE_EN, [64, 1, 1]), refusal::TG_SIZE_SGPR);
         assert_eq!(ok(rsrc2(2, 96), [64, 1, 1]), "");
         assert_eq!(ok(rsrc2(2, 97), [64, 1, 1]), refusal::LDS_OVER_LIMIT);
+    }
+
+    #[test]
+    fn what_if_preserves_compute_store_spirv_and_ids() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let offer = crate::gpu::offer_modes::current().lod_offer();
+        // RDNA2 ISA §12.5: S_NOP and S_ENDPGM. §12.12:
+        // V_READLANE_B32 reads v1 at lane 1 into s2; wave32 admits it.
+        let read = [0xd760_0002, 257 | 129 << 9, END];
+        let control = [0xbf80_0000, END];
+        for (words, wave64) in [(&control[..], false), (&read[..], false), (&control[..], true)] {
+            let captured = ComputeCapture::new(header(&regs(rsrc2(2, 0), [64, 1, 1])), words, 0x12).unwrap();
+            let baseline = lower_offered(&captured, wave64, None, false, false, true, &offer).unwrap();
+            let mut visits = Vec::new();
+            let observed = lower_offered_with(&captured, wave64, None, false, false, true, &offer,
+                |words, hash, spec| translate_specialization_observed(words, hash, spec, &mut visits),
+            ).unwrap();
+
+            assert_eq!(observed.spirv, baseline.spirv);
+            assert_eq!(observed.warnings, baseline.warnings);
+            assert_eq!(observed.program, baseline.program);
+            assert_eq!(observed.program.id(), baseline.program.id());
+            assert_eq!(observed.program.cs.id(), baseline.program.cs.id());
+            assert_eq!(visits.iter().any(|row| row.operand == Some(0)), words == read);
+            for row in visits {
+                let tr::what_if::Verdict::Native(predicate) = row.verdict else { panic!("{row:?}") };
+                assert_eq!(predicate.branch(), Some(row.site.id));
+                assert!(predicate.passed());
+            }
+        }
     }
 
     /// Row proof-0132, the code bound: a program of `MAX_CODE_WORDS` words is captured and one word more is `compute_code_too_large`

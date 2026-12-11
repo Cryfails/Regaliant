@@ -218,12 +218,8 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
 }
 
 fn unsupported(tr: &mut T, ins: &Inst) {
-    tr.warn(unsupported_message(ins));
-}
-
-#[inline]
-pub(super) fn unsupported_message(ins: &Inst) -> String {
-    format!("{:#x}: unsupported {}", ins.pc, ins.name().unwrap_or("<unknown>"))
+    tr.lowering_branch(super::what_if::wave_checks::UNSUPPORTED_ALU, Some(ins.pc), false);
+    tr.warn(format!("{:#x}: unsupported {}", ins.pc, ins.name().unwrap_or("<unknown>")));
 }
 
 #[inline]

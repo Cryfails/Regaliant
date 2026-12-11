@@ -1,7 +1,7 @@
 //! Replay evaluations for the wave, POPS and VGPR predicates.
 
 use super::{Bounded, Masked, Projection, Site, Verdict, Visit};
-use crate::translate::{Output, SgFrame, Spec, Stage, alu, pops, semantic, sgframe, wlane};
+use crate::translate::{Stage, alu, pops, semantic, sgframe, wlane};
 use crate::{Enc, Inst, vgprs};
 use std::sync::OnceLock;
 
@@ -44,8 +44,13 @@ impl NativePredicate {
         }
     }
 
-    pub(crate) fn at_branch(branch: &'static str, pass: bool) -> Self {
+    pub(in crate::translate) fn at_branch(branch: &'static str, pass: bool) -> Self {
         Self { branch: Some(branch), ..Self::evaluated(pass) }
+    }
+
+    pub(in crate::translate) fn with_structure(mut self, structure: &'static str) -> Self {
+        self.structure = Some(structure);
+        self
     }
 
     pub fn branch(self) -> Option<&'static str> {
@@ -476,27 +481,27 @@ pub(in crate::translate) const PACKER_MODE: &Site = &vgpr_site(
     pops::COLLISION_STATE,
     "AMD RDNA2 ISA §5.8, §§12.2 and 13.1.2 SOPK HWREG; native POPS prepare retained body",
 );
-const UNSUPPORTED_ALU: &Site = &vgpr_site(
+pub(in crate::translate) const UNSUPPORTED_ALU: &Site = &vgpr_site(
     "site.bed5f3f65497.1",
     "rdna_alu_unsupported",
     "AMD RDNA2 ISA §§13.1 and 13.3 scalar and vector ALU encodings; alu::unsupported",
 );
-const WITHIN_32: &Site = &vgpr_site(
+pub(in crate::translate) const WITHIN_32: &Site = &vgpr_site(
     "site.788213c52898.1",
     wlane::WITHIN_32_WARNING,
     "AMD RDNA2 ISA §12.12 V_READLANE_B32; Vulkan Shader Execution, Subgroup Size",
 );
-const OUTSIDE_EXCHANGE: &Site = &vgpr_site(
+pub(in crate::translate) const OUTSIDE_EXCHANGE: &Site = &vgpr_site(
     "site.fd890757d1bf.1",
     wlane::UNEXCHANGED,
     "AMD RDNA2 ISA §12.12 V_READLANE_B32; Vulkan Shader Execution, Subgroup Size",
 );
-const FRAME_SITE: &Site = &vgpr_site(
+pub(in crate::translate) const FRAME_SITE: &Site = &vgpr_site(
     "site.d63de71c4f83.1",
     "rdna_cross_lane_frame_refused",
     "Vulkan Shader Execution, Subgroup Size; SPIR-V OpGroupNonUniformBallot",
 );
-const LANE_MODE: &Site = &vgpr_site(
+pub(in crate::translate) const LANE_MODE: &Site = &vgpr_site(
     "site.13ea251592b8.1",
     sgframe::refusal::LANE_MODE_NEEDS_32,
     "Vulkan Shader Execution, Subgroup Size; native translate::sgframe lane-mode contract",
@@ -587,149 +592,33 @@ fn alu_encoding(enc: Enc) -> bool {
     )
 }
 
-fn warning_pc(message: &str) -> Option<u32> {
-    let (first, _) = message.split_once(": ")?;
-    u32::from_str_radix(first.strip_prefix("0x")?, 16).ok()
-}
-
-/// Use the completed native translation already made by the replay survey.
-/// A caught warning witnesses the exact emitter. A pure predicate that
-/// can be reached by several lowerings reports its answer under the named
-/// route assumption when the warning does not prove which path was taken.
-/// A failed/missing translation does not establish absence of warnings.
-pub fn lowering_warnings(
-    code: &[Inst],
-    spec: &Spec,
-    frame: SgFrame,
-    lanes: u32,
-    output: Option<&Output>,
-    mut visit: impl FnMut(Visit),
+/// Called on the deciding branch of native stage lowering, with an
+/// explicitly supplied replay sink. The compiler's output is not an input.
+pub(in crate::translate) fn lowering_branch(
+    visits: &mut Vec<Visit>,
+    site: &'static Site,
+    pc: Option<u32>,
+    passed: bool,
 ) {
-    let Some(output) = output else {
-        return lowering_unavailable(code, "native_translation_incomplete", visit);
-    };
-    let mut emit = |site, pc: Option<u32>, verdict| {
-        visit(Visit {
+    let operand = pc.map(u64::from);
+    visits.push(Visit {
+        site,
+        operand,
+        verdict: Verdict::Native(NativePredicate::at_branch(site.id, passed)),
+    });
+    if site == UNSUPPORTED_ALU {
+        // Every decoded scalar or vector instruction that reaches this
+        // fallback warns. OP and operands can change which instructions
+        // arrive or what name is printed, but not this outcome.
+        visits.push(Visit {
             site,
-            operand: pc.map(u64::from),
-            verdict,
-        })
-    };
-    let detected = |site: &Site, pass| Verdict::Native(NativePredicate::at_branch(site.id, pass));
-    let assumed = |pass, proof| Verdict::Native(NativePredicate::with_proof(pass, proof));
-    let frame_ok = frame.refusal().is_none();
-    let lane_route = if matches!(frame, SgFrame::Wide(_)) && !output.sg_waves {
-        None // wave_read_lane uses the guest window before the fallback
-    } else {
-        Some(wlane::lane_read(
-            spec.wave64,
-            output.sg_waves,
-            spec.stage == Stage::Compute,
-            lanes,
-        ))
-    };
-    let mut framed_reads = crate::HashSet::default();
-    let mut framed_forms = crate::HashSet::default();
-    for warning in &output.warnings {
-        if let Some(name) = frame.refusal() {
-            if let Some(local) = warning
-                .strip_prefix(name)
-                .and_then(|s| s.strip_prefix(": "))
-            {
-                if let Some(form) = local.strip_suffix(sgframe::FRAME_WARNING) {
-                    let pc = warning_pc(local);
-                    emit(FRAME_SITE, pc, detected(FRAME_SITE, false));
-                    framed_forms.insert(pc);
-                    if form.ends_with(": a lane read") {
-                        framed_reads.insert(pc);
-                    }
-                    continue;
-                }
-            }
-        }
-        if warning.ends_with(wlane::WITHIN_32_WARNING) {
-            let pc = warning_pc(warning);
-            emit(WITHIN_32, pc, detected(WITHIN_32, false));
-            continue;
-        }
-        for name in [wlane::UNEXCHANGED, wlane::OVER_64] {
-            if let Some(local) = warning
-                .strip_prefix(name)
-                .and_then(|s| s.strip_prefix(": "))
-            {
-                if local
-                    .split_once(": ")
-                    .is_some_and(|(_, detail)| detail.starts_with(wlane::UNEXCHANGED_WARNING))
-                {
-                    let pc = warning_pc(local);
-                    emit(OUTSIDE_EXCHANGE, pc, detected(OUTSIDE_EXCHANGE, false));
-                }
-            }
-        }
-        if warning.contains(": unsupported ") {
-            if let Some(pc) = warning_pc(warning) {
-                if let Ok(index) = code.binary_search_by_key(&pc, |i| i.pc) {
-                    let i = &code[index];
-                    if alu_encoding(i.enc) && *warning == alu::unsupported_message(i) {
-                        emit(UNSUPPORTED_ALU, Some(pc), detected(UNSUPPORTED_ALU, false));
-                        emit(
-                            UNSUPPORTED_ALU,
-                            Some(pc),
-                            one_class(
-                                "all callers of alu::unsupported: a decoded scalar/vector ALU with a name or unknown opcode; body always emits a warning",
-                                false,
-                            ),
-                        );
-                    }
-                }
-            }
-        }
+            operand,
+            verdict: one_class(
+                "all callers of alu::unsupported: the fallback warns for every decoded scalar or vector ALU instruction",
+                false,
+            ),
+        });
     }
-    for i in code {
-        let pc = Some(i.pc);
-        let name = i.base_name();
-        if (crate::cross_lane(i)
-            || matches!(
-                name,
-                Some("v_writelane_b32" | "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32")
-            ))
-            && !framed_forms.contains(&pc)
-        {
-            let verdict = if frame_ok {
-                assumed(true, "instruction reaches guest subgroup frame_site")
-            } else {
-                Verdict::NotApplicable(
-                    "completed lowering emitted no refused frame warning at this PC",
-                )
-            };
-            emit(FRAME_SITE, pc, verdict);
-        }
-        if name == Some("v_readlane_b32") {
-            // Wide frames, the workgroup exchange, spill, atomic and
-            // reduction routes can all bypass unexchanged_read. A
-            // suppressed warning on a refused frame is already reported
-            // by frame_site. S1's constant/register form changes the lane
-            // selected, and does not change either warning predicate.
-            let site = match lane_route {
-                Some(wlane::LaneRead::Within32) => WITHIN_32,
-                Some(wlane::LaneRead::Refused(_)) => OUTSIDE_EXCHANGE,
-                _ => continue,
-            };
-            if framed_reads.contains(&pc) {
-                let verdict = if spec.stage == Stage::Compute {
-                    assumed(true, "framed lane read outside the workgroup exchange")
-                } else {
-                    detected(site, true)
-                };
-                emit(site, pc, verdict);
-            }
-        }
-    }
-    // An admitted Appends has one leader per recognized aggregation;
-    // an empty leader set returns Err or Appends::default in translate_with.
-    let mode_ok = frame == SgFrame::Exact32
-        || sgframe::lane_mode(output.sg_waves, output.sg_appends != 0, spec).is_none();
-    emit(LANE_MODE, None, detected(LANE_MODE, mode_ok));
 }
 
 pub fn lowering_unavailable(code: &[Inst], reason: &'static str, visit: impl FnMut(Visit)) {
@@ -894,18 +783,25 @@ pub fn semantic_inputs(
 pub(crate) mod witnesses {
     use super::*;
     use std::collections::BTreeMap;
+    use crate::translate::{Output, SgFrame, Spec, translate_for_stage};
 
     #[derive(Default)]
     struct Witness {
         pass: bool,
         fail: bool,
-        one_class: Option<bool>,
+        one_class_pass: bool,
+        one_class_fail: bool,
+        invalid_marker: bool,
     }
 
     #[derive(Default)]
-    pub(crate) struct Audit(BTreeMap<&'static str, Witness>);
+    pub(crate) struct WitnessAudit<const DECISIVE: bool>(BTreeMap<&'static str, Witness>);
 
-    impl Audit {
+    // Other predicate families still audit their separate observations.
+    pub(crate) type Audit = WitnessAudit<false>;
+    pub(crate) type BranchAudit = WitnessAudit<true>;
+
+    impl<const DECISIVE: bool> WitnessAudit<DECISIVE> {
         pub(crate) fn visit(&mut self, row: Visit) {
             match row.verdict {
                 Verdict::Native(result) => self.predicate(row.site, result),
@@ -913,7 +809,13 @@ pub(crate) mod witnesses {
                     if domain.encodings == 1 && domain.applicable_bits == 1 =>
                 {
                     assert!(!domain.fields.is_empty());
-                    self.0.entry(row.site.id).or_default().one_class = Some(domain.pass_bits == 1);
+                    let witness = self.0.entry(row.site.id).or_default();
+                    assert!(domain.pass_bits <= 1);
+                    witness.one_class_pass |= domain.pass_bits == 1;
+                    witness.one_class_fail |= domain.pass_bits == 0;
+                }
+                Verdict::Exact(_) | Verdict::Assumed { .. } if DECISIVE => {
+                    self.0.entry(row.site.id).or_default().invalid_marker = true;
                 }
                 _ => {}
             }
@@ -921,6 +823,10 @@ pub(crate) mod witnesses {
 
         pub(crate) fn predicate(&mut self, site: &Site, result: NativePredicate) {
             let witnessed = self.0.entry(site.id).or_default();
+            if DECISIVE && result.branch() != Some(site.id) {
+                witnessed.invalid_marker = true;
+                return;
+            }
             witnessed.pass |= result.passed();
             witnessed.fail |= !result.passed();
         }
@@ -929,16 +835,14 @@ pub(crate) mod witnesses {
             let missing: Vec<_> = sites
                 .iter()
                 .filter_map(|site| {
-                    let (pass, fail) = self
-                        .0
-                        .get(site.id)
-                        .map_or((false, false), |w| (w.pass, w.fail));
-                    (!(pass && fail)).then_some((site.id, pass, fail))
+                    let (pass, fail, invalid) = self.0.get(site.id)
+                        .map_or((false, false, false), |w| (w.pass, w.fail, w.invalid_marker));
+                    (!(pass && fail) || invalid).then_some((site.id, pass, fail, invalid))
                 })
                 .collect();
             assert!(
                 missing.is_empty(),
-                "Missing native witnesses (check_id, pass, fail): {missing:?}"
+                "Missing or invalid native witnesses (check_id, pass, fail, invalid_marker): {missing:?}"
             );
         }
 
@@ -949,8 +853,8 @@ pub(crate) mod witnesses {
                     .get(site.id)
                     .unwrap_or_else(|| panic!("No native witness for {}", site.id));
                 assert_eq!(
-                    (witness.pass, witness.fail, witness.one_class),
-                    (pass, !pass, Some(pass)),
+                    (witness.pass, witness.fail, witness.one_class_pass, witness.one_class_fail, witness.invalid_marker),
+                    (pass, !pass, pass, !pass, false),
                     "{}",
                     site.id
                 );
@@ -1042,42 +946,57 @@ pub(crate) mod witnesses {
         assert_eq!(vgprs::vgpr_extent_bounded(&[control]).unwrap(), before);
     }
 
-    #[test]
-    fn replay_warning_rows_match_native_lowering() {
-        use crate::translate::{
-            tests::{cs_spec, ps_spec},
-            translate_for_stage,
-        };
+    fn observed(words: &[u32], spec: &Spec, frame: SgFrame, lanes: u32) -> (Output, Vec<Visit>) {
+        let code = crate::decode_native_program(words).unwrap();
+        let plan = crate::analysis::analyze(&code, spec.user_sgprs, spec.user_base);
+        let before = translate_for_stage(&code, &plan, spec, frame, lanes, false).unwrap();
+        let mut visits = Vec::new();
+        let out = crate::translate::what_if::translate_observed(
+            &code, &plan, spec, frame, lanes, false, &mut visits,
+        ).unwrap();
+        assert_eq!(out.spirv, before.spirv);
+        assert_eq!(out.warnings, before.warnings);
+        (out, visits)
+    }
 
-        // V_READLANE_B32: AMD RDNA2 ISA §12.12. S1 is a scalar
-        // register or inline selector, masking to the guest wave size.
+    fn outcome(visits: &[Visit], site: &Site, pc: Option<u32>) -> Option<bool> {
+        let mut rows = visits.iter().filter_map(|row| match row.verdict {
+            Verdict::Native(result) if row.site == site && row.operand == pc.map(u64::from) => {
+                assert_eq!(result.branch(), Some(site.id));
+                Some(result.passed())
+            }
+            _ => None,
+        });
+        let decision = rows.next();
+        assert!(rows.next().is_none(), "multiple decisions for {} at {pc:?}", site.id);
+        decision
+    }
+
+    #[test]
+    fn replay_lane_rows_witness_the_branch_that_emits_or_suppresses_each_warning() {
+        use crate::translate::tests::{cs_spec, ps_spec};
+
+        // RDNA2 ISA §12.12 V_READLANE_B32. S1 selects a lane via
+        // a scalar operand modulo wave size. The warning branches
+        // read no S1 bits. Test SGPR and both inline integer ranges.
         const END: u32 = 0xbf81_0000;
-        const MOV: u32 = 0x7e02_0280;
-        let summarize = |words: &[u32], spec: &Spec, frame, lanes| {
-            let code = crate::decode_native_program(words).unwrap();
-            let plan = crate::analysis::analyze(&code, spec.user_sgprs, spec.user_base);
-            let before = translate_for_stage(&code, &plan, spec, frame, lanes, false).unwrap();
-            let mut rows = Vec::new();
-            lowering_warnings(&code, spec, frame, lanes, Some(&before), |r| rows.push(r));
-            (before, rows)
-        };
-        let exact = |rows: &[Visit], site| {
-            rows.iter()
-                .find(|r| r.site == site)
-                .and_then(|r| r.verdict.exact_result())
-        };
-        let mut audit = Audit::default();
+        const READ: u32 = 0xd760_0004;
+        let mut audit = BranchAudit::default();
         for stage in [Stage::Vertex, Stage::Fragment, Stage::Compute] {
             for wave64 in [false, true] {
-                for s1 in [4, 128, 159, 160, 191, 192, 193] {
-                    let mut spec = if stage == Stage::Compute {
-                        cs_spec([64, 1, 1])
-                    } else {
-                        ps_spec(&[])
-                    };
-                    spec.stage = stage;
-                    spec.wave64 = wave64;
-                    let words = [0xd760_0004, 273 | s1 << 9, END];
+                let mut spec = if stage == Stage::Compute {
+                    cs_spec([64, 1, 1])
+                } else {
+                    ps_spec(&[])
+                };
+                spec.stage = stage;
+                spec.wave64 = wave64;
+                for s1 in [4, 128, 159, 160, 191, 192, 193, 208] {
+                    let words = [READ, 273 | s1 << 9, END];
+                    // for_size partitions the offer into Exact32, the
+                    // two Wide sizes, non-power-of-two, too small and
+                    // too large. Zero as the separate lanes argument
+                    // means the caller has no subgroup size.
                     for (lanes, frame) in [
                         (0, SgFrame::Exact32),
                         (32, SgFrame::Exact32),
@@ -1086,134 +1005,133 @@ pub(crate) mod witnesses {
                         (16, SgFrame::for_size(16)),
                         (48, SgFrame::for_size(48)),
                         (256, SgFrame::for_size(256)),
+                        (0, SgFrame::for_size(16)),
+                        (128, SgFrame::Exact32),
+                        (64, SgFrame::Exact32),
                     ] {
-                        let (out, rows) = summarize(&words, &spec, frame, lanes);
+                        let (out, visits) = observed(&words, &spec, frame, lanes);
                         let warning = |s: &str| out.warnings.iter().any(|w| w.contains(s));
-                        assert_eq!(exact(&rows, FRAME_SITE), Some(frame.refusal().is_none()));
-                        assert_eq!(
-                            exact(&rows, WITHIN_32) == Some(false),
-                            warning(wlane::WITHIN_32_WARNING),
-                        );
-                        assert_eq!(
-                            exact(&rows, OUTSIDE_EXCHANGE) == Some(false),
-                            warning(wlane::UNEXCHANGED_WARNING),
-                        );
-                        assert_eq!(exact(&rows, LANE_MODE), Some(true));
-                        for row in rows {
+                        let frame_pass = frame.refusal().is_none();
+                        assert_eq!(outcome(&visits, FRAME_SITE, Some(0)), Some(frame_pass));
+                        assert_eq!(outcome(&visits, LANE_MODE, None), Some(true));
+
+                        // Compute takes the workgroup exchange for
+                        // this uniform block. Wide frames take the
+                        // window; wave32 takes the exact shuffle.
+                        let fallback = stage != Stage::Compute && wave64
+                            && !matches!(frame, SgFrame::Wide(_));
+                        let within = fallback && lanes == 0;
+                        let outside = fallback && lanes != 0 && lanes != 64;
+                        assert_eq!(outcome(&visits, WITHIN_32, Some(0)), within.then_some(!frame_pass));
+                        assert_eq!(outcome(&visits, OUTSIDE_EXCHANGE, Some(0)), outside.then_some(!frame_pass));
+                        assert_eq!(warning(wlane::WITHIN_32_WARNING), within && frame_pass);
+                        assert_eq!(warning(wlane::UNEXCHANGED_WARNING), outside && frame_pass);
+                        for row in visits {
                             audit.visit(row);
                         }
                     }
                 }
             }
         }
+        audit.require_both(&[FRAME_SITE, WITHIN_32, OUTSIDE_EXCHANGE]);
+
+        // The spill path can lower the instruction without entering
+        // the subgroup-frame predicate at the read's PC.
+        let write = crate::tables::VOP3.iter()
+            .find(|&&(_, name)| name == "v_writelane_b32_e64").unwrap().0;
         let mut spec = ps_spec(&[]);
         spec.wave64 = true;
-        // The public translator can be given a refused frame independently
-        // of the optional size argument. The frame warning suppresses
-        // the fallback warning in both of its routes.
-        let (_, rows) = summarize(
-            &[0xd760_0004, 273 | 4 << 9, END],
-            &spec,
-            SgFrame::for_size(16),
-            0,
+        let (_, visits) = observed(
+            &[0xd500_0000 | u32::from(write) << 16 | 17, 131 << 9, READ, 273 | 131 << 9, END],
+            &spec, SgFrame::Exact32, 32,
         );
-        assert_eq!(exact(&rows, WITHIN_32), Some(true));
-        for row in rows {
-            audit.visit(row);
-        }
-        // Force the unexchanged >64 route without a wide window, as
-        // translate_for_stage permits when the caller supplies the frame.
-        let (out, rows) = summarize(
-            &[0xd760_0004, 273 | 4 << 9, END],
-            &spec,
-            SgFrame::Exact32,
-            128,
-        );
-        assert!(out.warnings.iter().any(|w| w.starts_with(wlane::OVER_64)));
-        assert_eq!(exact(&rows, OUTSIDE_EXCHANGE), Some(false));
-        for row in rows {
-            audit.visit(row);
+        for site in [FRAME_SITE, WITHIN_32, OUTSIDE_EXCHANGE] {
+            assert_eq!(outcome(&visits, site, Some(8)), None);
         }
 
-        // Proof classes for the stage predicate: Exact32 always admits;
-        // otherwise the source mode priority selects waves, appends, per
-        // lane, votes, lockstep-off or no mode. The last three are native
-        // Spec supplied flags. sg_waves and sg_appends are taken from the
-        // completed native output, and their recognition has its own tests.
+        // Per-lane, lane votes and lockstep-off are the three direct
+        // Spec inputs. Wave and append modes are produced by their
+        // recognizers and have precedence over these flags.
+        const MOV: u32 = 0x7e02_0280;
         for flags in 0..8 {
             spec.per_lane = flags & 1 != 0;
             spec.lane_votes = flags & 2 != 0;
             spec.lockstep_off = flags & 4 != 0;
-            for frame in [
-                SgFrame::Exact32,
-                SgFrame::Wide(64),
-                SgFrame::Wide(128),
-                SgFrame::for_size(16),
-            ] {
-                let (out, rows) = summarize(&[MOV, END], &spec, frame, frame.lanes());
-                assert_eq!(
-                    exact(&rows, LANE_MODE),
-                    Some(flags == 0 || frame == SgFrame::Exact32)
-                );
-                assert_eq!(
-                    exact(&rows, LANE_MODE),
-                    Some(
-                        !out.warnings
-                            .iter()
-                            .any(|w| w.starts_with(sgframe::refusal::LANE_MODE_NEEDS_32))
-                    )
-                );
-                assert_eq!(exact(&rows, FRAME_SITE), None);
-                for row in rows {
+            for frame in [SgFrame::Exact32, SgFrame::Wide(64), SgFrame::Wide(128), SgFrame::for_size(16)] {
+                let (out, visits) = observed(&[MOV, END], &spec, frame, frame.lanes());
+                let expected = flags == 0 || frame == SgFrame::Exact32;
+                assert_eq!(outcome(&visits, LANE_MODE, None), Some(expected));
+                assert_eq!(out.warnings.iter().any(|w| w.starts_with(sgframe::refusal::LANE_MODE_NEEDS_32)), !expected);
+                assert!(visits.iter().all(|row| row.site != FRAME_SITE));
+                for row in visits {
                     audit.visit(row);
                 }
             }
         }
-        for (waves, appends, mode) in [
-            (true, true, "subgroup waves"),
-            (false, true, "subgroup appends"),
-        ] {
-            assert_eq!(sgframe::lane_mode(waves, appends, &spec), Some(mode));
+        let mut spec = cs_spec([8, 8, 1]);
+        spec.wave64 = true;
+        spec.sg_waves = true;
+        // v_cmp_eq_u32 vcc, v0, v1; s_bcnt1_i32_b64 s2, vcc.
+        let words = [0x7d84_0300, 0xbe82_106a, END];
+        for frame in [SgFrame::Exact32, SgFrame::Wide(64)] {
+            let (out, visits) = observed(&words, &spec, frame, frame.lanes());
+            assert!(out.sg_waves);
+            assert_eq!(outcome(&visits, LANE_MODE, None), Some(frame == SgFrame::Exact32));
         }
-        audit.require_both(&[FRAME_SITE, LANE_MODE, WITHIN_32, OUTSIDE_EXCHANGE]);
+        audit.require_both(&[LANE_MODE]);
+    }
 
-        // Distinct scalar and vector fallback call sites, both of which
-        // are unconditional warnings once the emitter calls unsupported.
-        let mut fallback = Audit::default();
+    #[test]
+    fn unsupported_alu_fails_for_all_instructions_reaching_the_fallback() {
+        use crate::translate::tests::ps_spec;
+
+        let mut audit = BranchAudit::default();
         let spec = ps_spec(&[]);
-        for word in [
-            0xbf8d_0001,
-            0x7c00_0000 | 0xa8 << 17 | 256,
-            0x7e00_0000 | 0xff << 9 | 128,
+        // SOPP S_SETHALT and scalar fallback with all SIMM16 encodings
+        // grouped by the emitter's empty read set for the verdict.
+        // VOPC and VOP1 take the vector fallback. No instruction name
+        // or operand changes the outcome once the fallback is reached.
+        for word in [0xbf8d_0000, 0xbf8d_0001, 0xbf8d_ffff,
+            0x7c00_0000 | 0xa8 << 17 | 256, 0x7e00_0000 | 0xff << 9 | 128,
         ] {
-            let (out, rows) = summarize(&[word, END], &spec, SgFrame::Exact32, 32);
-            assert_eq!(
-                exact(&rows, UNSUPPORTED_ALU),
-                Some(false),
-                "{word:#x}: {:?}",
-                out.warnings
-            );
-            for row in rows {
-                fallback.visit(row);
+            let (out, visits) = observed(&[word, 0xbf81_0000], &spec, SgFrame::Exact32, 32);
+            assert_eq!(outcome(&visits, UNSUPPORTED_ALU, Some(0)), Some(false), "{word:#x}: {:?}", out.warnings);
+            for row in visits {
+                audit.visit(row);
             }
         }
-        fallback.require_one_sided(&[UNSUPPORTED_ALU], false);
-        let words = [MOV, END];
-        let (before, rows) = summarize(&words, &spec, SgFrame::Exact32, 32);
-        let (after, _) = summarize(&words, &spec, SgFrame::Exact32, 32);
-        assert_eq!(before.spirv, after.spirv);
-        assert!(rows.iter().all(|r| r.site != UNSUPPORTED_ALU));
+        audit.require_one_sided(&[UNSUPPORTED_ALU], false);
+        let words = [0x7e02_0280, 0xbf81_0000];
+        let (_, visits) = observed(&words, &spec, SgFrame::Exact32, 32);
+        assert!(visits.iter().all(|row| row.site != UNSUPPORTED_ALU));
         let mut unavailable = Vec::new();
         lowering_unavailable(
             &crate::decode_native_program(&words).unwrap(),
             "test_unavailable",
             |r| unavailable.push(r),
         );
-        assert!(
-            unavailable
-                .iter()
-                .all(|r| matches!(r.verdict, Verdict::Residual("test_unavailable")))
-        );
+        assert!(unavailable.iter().all(|r| matches!(r.verdict, Verdict::Residual("test_unavailable"))));
+    }
+
+    #[test]
+    fn branch_audit_rejects_another_branch_and_after_the_fact_answers() {
+        let spec = crate::translate::tests::ps_spec(&[]);
+        let (_, visits) = observed(&[0xbf81_0000], &spec, SgFrame::Exact32, 32);
+        let proven_pass = visits.into_iter().find(|row| row.site == LANE_MODE).unwrap();
+        let (_, visits) = observed(&[0xbf8d_0001, 0xbf81_0000], &spec, SgFrame::Exact32, 32);
+        let other_fail = visits.into_iter().find(|row|
+            row.site == UNSUPPORTED_ALU && matches!(row.verdict, Verdict::Native(_))).unwrap();
+        for incorrect in [
+            other_fail.verdict, // A real failure of a different production predicate.
+            Verdict::Native(NativePredicate::evaluated(false)), // Inferred after translation.
+            Verdict::Exact(false),
+            one_class("a partition alone has no production visit", false),
+        ] {
+            let mut audit = BranchAudit::default();
+            audit.visit(proven_pass);
+            audit.visit(Visit { site: LANE_MODE, verdict: incorrect, ..other_fail });
+            assert!(std::panic::catch_unwind(|| audit.require_both(&[LANE_MODE])).is_err());
+        }
     }
 
     #[test]

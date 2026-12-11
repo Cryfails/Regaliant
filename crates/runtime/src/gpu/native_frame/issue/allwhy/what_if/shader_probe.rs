@@ -337,13 +337,11 @@ fn compute_lowering(
     let modes = offer_modes::current();
     let spec = native_store::specialization_spec(&regs, wave64, resources, bindless, false, code, plan, &modes.lod_offer());
     let result = scope.shader_checks.translation(hash, words, spec, |spec| {
-        let result = native_store::lowering_lanes(code, &regs, wave64, threads, true)
-            .and_then(|_| native_store::translate_specialization(words, hash, spec.clone()));
         let mut lowering = Vec::new();
+        let result = native_store::lowering_lanes(code, &regs, wave64, threads, true)
+            .and_then(|_| native_store::translate_specialization_observed(words, hash, spec.clone(), &mut lowering));
         match result {
-            Ok((spec, compiled)) => {
-                let stage = vk::ShaderStageFlags::COMPUTE;
-                translate::what_if::lowering_warnings(code, &spec, modes.frame(stage), modes.stage_lanes(stage), Some(&compiled.out), |row| lowering.push(row));
+            Ok((_, compiled)) => {
                 Translation { translated: true, offer: None, detail: compiled.out.warnings.into_iter().map(Into::into).collect(), lowering }
             }
             Err(error) => {

@@ -97,12 +97,14 @@ impl SgFrame {
     }
 }
 
-pub(super) const FRAME_WARNING: &str = " needs a guest wave the subgroup cannot hold";
+use super::what_if::wave_checks::{FRAME_SITE, LANE_MODE};
+
+const FRAME_WARNING: &str = " needs a guest wave the subgroup cannot hold";
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`Modes::frame`), the subgroup size not told (see
 /// [`translate_for_stage`]). `translate` is this with `Exact32`.
 pub fn translate_in_frame(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame) -> R<Output> {
-    super::translate_with(code, plan, spec, frame, 0, false, false)
+    super::translate_with(code, plan, spec, frame, 0, false, false, None)
 }
 
 /// `translate` for a stage whose subgroups the device gives `frame` and that run in subgroups of `subgroup_lanes` invocations (the
@@ -113,7 +115,7 @@ pub fn translate_in_frame(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFram
 pub fn translate_for_stage(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, pops_memory_model: bool,
 ) -> R<Output> {
-    super::translate_with(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model)
+    super::translate_with(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model, None)
 }
 
 impl T<'_> {
@@ -174,7 +176,10 @@ impl T<'_> {
     /// refusal first. A warning is a refusal in the native store.
     pub(super) fn frame_site(&mut self, pc: u32, what: &str) {
         if let Some(name) = self.frame.refusal() {
+            self.lowering_branch(FRAME_SITE, Some(pc), false);
             self.warn(format!("{name}: {pc:#x}: {what}{FRAME_WARNING}"));
+        } else {
+            self.lowering_branch(FRAME_SITE, Some(pc), true);
         }
     }
 }
@@ -183,11 +188,15 @@ impl T<'_> {
 /// not `Exact32`.
 pub(super) fn note_lane_modes(tr: &mut T<'_>) {
     if tr.frame == SgFrame::Exact32 {
+        tr.lowering_branch(LANE_MODE, None, true);
         return;
     }
     let sg_used = !(tr.sg.leaders.is_empty() && tr.sg.ballots.is_empty() && tr.sg.results.is_empty() && tr.sg.ranks.is_empty() && tr.sg.lane0.is_empty());
     if let Some(m) = lane_mode(tr.sg_waves, sg_used, tr.spec) {
+        tr.lowering_branch(LANE_MODE, None, false);
         tr.warn(format!("{}: {m} is written for 32-lane subgroups", refusal::LANE_MODE_NEEDS_32));
+    } else {
+        tr.lowering_branch(LANE_MODE, None, true);
     }
 }
 

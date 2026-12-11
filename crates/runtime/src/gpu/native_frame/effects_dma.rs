@@ -238,7 +238,6 @@ pub(super) fn wait_compare_outcome(stale: bool, met: bool) -> super::super::issu
 impl<D: super::super::issue::allwhy::ReplayDiagnostics> Reader<D> {
     /// The range ledger describes possible writers, even when a booked copy later refused.
     pub(super) fn classify_dma_timeout(&mut self, a: u64, bytes: u64, stale: bool) -> &'static str {
-        use super::dma_ranges::Coverage;
         use super::super::issue::allwhy::what_if::{Outcome, Policy, wifcomp::Check};
         use crate::gpu::native_frame::name;
 
@@ -253,17 +252,9 @@ impl<D: super::super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             return name::WAIT_TIMEOUT;
         }
         let may_cover = if <D::WhatIf as Policy>::ENABLED {
-            let (coverage, end, nonempty) = self.book.block_written.lock().timeout_checks(a, bytes);
-            self.observe_dma_check(Check::DmaRangeOverflow, 0, Outcome::Exact(coverage != Coverage::Overflowed), Some(a));
-            self.observe_dma_check(Check::DmaRangeEnd, 0, Outcome::Exact(end), Some(bytes));
-            self.observe_dma_check(Check::DmaRangeNonempty, 0, Outcome::Exact(nonempty), Some(bytes));
-            let outcome = match coverage {
-                Coverage::Overflowed => Outcome::Unresolved("dma_history_overflowed"),
-                Coverage::Wrapped => Outcome::Unresolved("dma_range_wraps"),
-                _ => Outcome::Exact(coverage.may_cover()),
-            };
-            self.observe_dma_check(Check::DmaRangeCovers, 0, outcome, Some(a));
-            coverage.may_cover()
+            let checks = self.book.block_written.lock().timeout_checks(a, bytes);
+            self.observe_dma_timeout(a, bytes, checks);
+            checks.may_cover()
         } else {
             self.book.block_written(a, bytes)
         };

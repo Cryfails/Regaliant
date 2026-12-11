@@ -23,7 +23,7 @@ use super::submit::{Effect, Stop, WaitEnd, WaitReq};
 use super::name;
 use super::savefmt::DataBase;
 #[path = "dma_ranges.rs"]
-mod dma_ranges;
+pub(super) mod dma_ranges;
 use dma_ranges::DmaRanges;
 use dma_stream::wait_compare_outcome;
 

@@ -1090,19 +1090,16 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
     }
 
     fn what_if_dma_range(&mut self, at: At, base: u64, len: u64, state: super::super::effects::DmaInsert) {
-        use super::allwhy::what_if::wifcomp::Check;
-        use super::super::effects::DmaInsert;
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
-            let outcome = match state {
-                DmaInsert::Empty => ShadowOutcome::NotApplicable("empty_dma_range"),
-                DmaInsert::Wrapped => ShadowOutcome::Unresolved("wrapping_dma_range_ledger_overflow"),
-                DmaInsert::AlreadyOverflowed | DmaInsert::CapacityOverflow => ShadowOutcome::Unresolved("dma_range_ledger_overflow"),
-                DmaInsert::Merged | DmaInsert::Disjoint => ShadowOutcome::Exact(true),
-            };
             let mut w = self.sh.world();
-            let shadow = D::what_if(&mut w.allwhy);
-            shadow.check(at, Check::DmaRangeInsert.rule(), 0, outcome, Some(base));
-            shadow.check(at, Check::DmaRangeInsert.rule(), 1, outcome, Some(len));
+            state.record(D::what_if(&mut w.allwhy), at, base, len);
+        }
+    }
+
+    fn what_if_dma_timeout(&mut self, at: At, base: u64, len: u64, checks: super::super::effects::dma_ranges::TimeoutChecks) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let mut w = self.sh.world();
+            checks.record(D::what_if(&mut w.allwhy), at, base, len);
         }
     }
 

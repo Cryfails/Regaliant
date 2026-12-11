@@ -224,6 +224,9 @@ pub trait CommandHook: Send {
     fn what_if_dma_form(&mut self, _at: At, _control: u32, _command: u32) {}
     fn what_if_dma_check(&mut self, _at: At, _check: super::issue::allwhy::what_if::wifcomp::Check,
         _part: u8, _outcome: super::issue::allwhy::what_if::Outcome, _value: Option<u64>) {}
+    fn what_if_dma_timeout(&mut self, at: At, base: u64, len: u64, checks: super::effects::dma_ranges::TimeoutChecks) {
+        checks.visits(base, len, |check, outcome, value| self.what_if_dma_check(at, check, 0, outcome, Some(value)));
+    }
     fn what_if_packet_end(&mut self, _at: At, _flow: Flow, _private_opcode: Option<u32>) {}
     fn what_if_tail(&mut self, _at: At, _name: &'static str) {}
     fn replay_dispatch_packet(&mut self, _at: At, _opcode: u32, _regs: &Regs, _packet: &Result<DispatchPacket, &'static str>) {}
@@ -524,6 +527,16 @@ impl<D: ReplayDiagnostics> Reader<D> {
             && let Some(hook) = &mut self.hook
         {
             hook.what_if_dma_check(at, check, part, outcome, value);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn observe_dma_timeout(&mut self, base: u64, len: u64, checks: super::effects::dma_ranges::TimeoutChecks) {
+        if <D::WhatIf as super::issue::allwhy::what_if::Policy>::ENABLED
+            && let Some((at, _, _)) = *D::packet(&mut self.diagnostic_packet)
+            && let Some(hook) = &mut self.hook
+        {
+            hook.what_if_dma_timeout(at, base, len, checks);
         }
     }
 

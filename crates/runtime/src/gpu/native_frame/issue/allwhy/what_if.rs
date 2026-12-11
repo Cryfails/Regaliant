@@ -168,6 +168,7 @@ struct Check {
     rule: Rule,
     part: u8,
     outcome: Outcome,
+    native_copy_predicate: bool,
     value: Option<u64>,
     reason: Option<&'static str>,
     guard: Vec<&'static str>,
@@ -248,7 +249,7 @@ impl Scope {
         }
         visits.push(Check {
             rule: wifcomp::Check::CpCompletion.rule(), part: 0, outcome, value: None,
-            reason: None, guard: Vec::new(), blockers: Vec::new(),
+            reason: None, guard: Vec::new(), native_copy_predicate: false, blockers: Vec::new(),
         });
     }
 
@@ -283,7 +284,7 @@ impl Scope {
                     checks.push(Check {
                         rule: Rule::IndirectGroups, part: axis as u8, outcome: Outcome::Tainted { pass, source: "versioned_indirect_argument" },
                         value: Some(u64::from(word)), reason: None, guard: Vec::new(),
-                        blockers: vec![Blocker {
+                        native_copy_predicate: false, blockers: vec![Blocker {
                             source: "observed_versioned_buffer", writer: None, base: snap.range.base + 4 * axis as u64,
                             len: 4, epoch: snap.facts.epoch,
                         }],
@@ -332,7 +333,7 @@ impl Scope {
     }
 
     pub(crate) fn named(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
-        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason, guard: Vec::new(), blockers: Vec::new() });
+        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason, guard: Vec::new(), native_copy_predicate: false, blockers: Vec::new() });
     }
 
     pub(crate) fn guarded(&mut self, at: At, guard: &'static str, visit: impl FnOnce(&mut Scope)) {
@@ -385,12 +386,12 @@ impl Scope {
         });
         let writer = unrun.map_or(Outcome::Unresolved("packet_refused_before_argument_read"), |book| Outcome::Exact(!book.covers(range)));
         let checks = self.checks.entry(at).or_default();
-        checks.push(Check { rule: Rule::ArgumentWriter, part: 0, outcome: writer, value: None, reason: None, guard: Vec::new(), blockers: writer_blockers.clone() });
+        checks.push(Check { rule: Rule::ArgumentWriter, part: 0, outcome: writer, value: None, reason: None, guard: Vec::new(), native_copy_predicate: false, blockers: writer_blockers.clone() });
         for (axis, start) in facts.start.into_iter().enumerate() {
             checks.push(Check {
                 rule: Rule::DispatchStart, part: axis as u8,
                 outcome: start.map_or(Outcome::Interval { pass_through: 0 }, |n| Outcome::Exact(n == 0)),
-                value: start.map(u64::from), reason: None, guard: Vec::new(), blockers: Vec::new(),
+                value: start.map(u64::from), reason: None, guard: Vec::new(), native_copy_predicate: false, blockers: Vec::new(),
             });
         }
         // The argument job checks every dimension even when a different dimension is zero.
@@ -402,7 +403,7 @@ impl Scope {
         } else {
             Outcome::ZeroDepends
         };
-        checks.push(Check { rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Vec::new(), blockers: Vec::new() });
+        checks.push(Check { rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Vec::new(), native_copy_predicate: false, blockers: Vec::new() });
         for axis in 0..3 {
             let value = facts.values[axis];
             let span = GuestRange { base: range.base + axis as u64 * 4, len: 4 };
@@ -429,7 +430,7 @@ impl Scope {
                     _ => outcome,
                 }
             };
-            checks.push(Check { rule: Rule::IndirectGroups, part: axis as u8, outcome, value: value.map(u64::from), reason: None, guard: Vec::new(), blockers: sources });
+            checks.push(Check { rule: Rule::IndirectGroups, part: axis as u8, outcome, value: value.map(u64::from), reason: None, guard: Vec::new(), native_copy_predicate: false, blockers: sources });
         }
     }
 

@@ -9,6 +9,9 @@
 //! here either. It holds at most `MAX_RANGES` intervals; one more disjoint write sets `overflowed`, after which every word answers as
 //! written by a copy (the name the reader gave before this set existed): a fact the set cannot hold is never dropped into the weaker name.
 
+use super::super::compute::At;
+use super::super::issue::allwhy::what_if::{Outcome, Scope, wifcomp::{Check, Trace}};
+
 /// The most disjoint intervals kept.
 pub const MAX_RANGES: usize = 1024;
 
@@ -34,6 +37,55 @@ pub(super) enum Coverage {
 impl Coverage {
     pub(super) fn may_cover(self) -> bool {
         matches!(self, Self::Overflowed | Self::Wrapped | Self::Overlap)
+    }
+}
+
+/// The length predicates come from the same checked interval as coverage.
+#[derive(Clone, Copy)]
+pub struct TimeoutChecks {
+    coverage: Coverage,
+    end: bool,
+    nonempty: bool,
+}
+
+impl TimeoutChecks {
+    pub(in crate::gpu::native_frame) fn may_cover(self) -> bool {
+        self.coverage.may_cover()
+    }
+
+    pub(in crate::gpu::native_frame) fn visits(self, at: u64, len: u64, mut check: impl FnMut(Check, Outcome, u64)) {
+        check(Check::DmaRangeOverflow, Outcome::Exact(self.coverage != Coverage::Overflowed), at);
+        check(Check::DmaRangeEnd, Outcome::Exact(self.end), len);
+        check(Check::DmaRangeNonempty, Outcome::Exact(self.nonempty), len);
+        let outcome = match self.coverage {
+            Coverage::Overflowed => Outcome::Unresolved("dma_history_overflowed"),
+            Coverage::Wrapped => Outcome::Unresolved("dma_range_wraps"),
+            _ => Outcome::Exact(self.coverage.may_cover()),
+        };
+        check(Check::DmaRangeCovers, outcome, at);
+    }
+
+    pub(in crate::gpu::native_frame) fn record(self, scope: &mut Scope, at: At, base: u64, len: u64) {
+        let mut trace = Trace::<true>::new(Some(scope), at);
+        self.visits(base, len, |check, outcome, value| {
+            trace.copy_predicate(check, value, 0, outcome, None);
+        });
+    }
+}
+
+impl Insert {
+    /// Report whether the booking retained the write as an interval. A loss of
+    /// precision keeps the native conservative timeout route.
+    pub(in crate::gpu::native_frame) fn record(self, scope: &mut Scope, at: At, base: u64, len: u64) {
+        let (outcome, reason) = match self {
+            Self::Empty => (Outcome::NotApplicable("empty_dma_range"), None),
+            Self::Wrapped => (Outcome::Exact(false), Some("wrapping_dma_range_ledger_overflow")),
+            Self::AlreadyOverflowed | Self::CapacityOverflow => (Outcome::Exact(false), Some("dma_range_ledger_overflow")),
+            Self::Merged | Self::Disjoint => (Outcome::Exact(true), None),
+        };
+        let mut trace = Trace::<true>::new(Some(scope), at);
+        trace.copy_predicate(Check::DmaRangeInsert, base, 0, outcome, reason);
+        trace.copy_predicate(Check::DmaRangeInsert, len, 1, outcome, reason);
     }
 }
 
@@ -85,8 +137,13 @@ impl DmaRanges {
         if self.overflowed {
             return Coverage::Overflowed;
         }
-        let Some(end) = at.checked_add(len) else { return Coverage::Wrapped };
-        if len == 0 {
+        self.coverage_for(at, at.checked_add(len), len != 0)
+    }
+
+    #[inline]
+    fn coverage_for(&self, at: u64, end: Option<u64>, nonempty: bool) -> Coverage {
+        let Some(end) = end else { return Coverage::Wrapped };
+        if !nonempty {
             return Coverage::Empty;
         }
         if self.intersects(at, end) { Coverage::Overlap } else { Coverage::Disjoint }
@@ -99,9 +156,11 @@ impl DmaRanges {
 
     /// Endpoint and emptiness do not read the range history. A lost history
     /// only blocks the overlap check, even when the native fallback says yes.
-    pub(super) fn timeout_checks(&self, at: u64, len: u64) -> (Coverage, bool, bool) {
+    pub(in crate::gpu::native_frame) fn timeout_checks(&self, at: u64, len: u64) -> TimeoutChecks {
         let end = at.checked_add(len);
-        (self.coverage(at, len), end.is_some(), len != 0)
+        let nonempty = len != 0;
+        let coverage = if self.overflowed { Coverage::Overflowed } else { self.coverage_for(at, end, nonempty) };
+        TimeoutChecks { coverage, end: end.is_some(), nonempty }
     }
 
     #[cfg(test)]

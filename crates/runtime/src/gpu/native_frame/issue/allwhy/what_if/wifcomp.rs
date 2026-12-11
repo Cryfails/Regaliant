@@ -397,6 +397,7 @@ pub(crate) struct ProofVisit {
     part: u8,
     outcome: Outcome,
     reason: Option<&'static str>,
+    native_copy_predicate: bool,
 }
 
 #[cfg(test)]
@@ -411,16 +412,26 @@ pub(crate) struct ProofTrace<'a, const ENABLED: bool>(pub(crate) Option<&'a mut 
 impl<const ENABLED: bool> ProofTrace<'_, ENABLED> {
     #[inline(always)]
     pub(crate) fn check(&mut self, rule: Check, pc: u32, part: u8, pass: bool, reason: &'static str) -> bool {
+        self.check_origin::<false>(rule, pc, part, pass, reason)
+    }
+
+    #[inline(always)]
+    pub(crate) fn check_origin<const COPY: bool>(&mut self, rule: Check, pc: u32, part: u8, pass: bool, reason: &'static str) -> bool {
         if ENABLED && let Some(visits) = &mut self.0 {
-            visits.push(ProofVisit { rule, pc: u64::from(pc), part, outcome: Outcome::Exact(pass), reason: (!pass).then_some(reason) });
+            visits.push(ProofVisit { rule, pc: u64::from(pc), part, outcome: Outcome::Exact(pass), reason: (!pass).then_some(reason), native_copy_predicate: COPY });
         }
         pass
     }
 
     #[inline(always)]
     pub(crate) fn capture<T>(&mut self, rule: Check, pc: u32, part: u8, result: Result<T, &'static str>) -> Result<T, &'static str> {
+        self.capture_origin::<false, T>(rule, pc, part, result)
+    }
+
+    #[inline(always)]
+    pub(crate) fn capture_origin<const COPY: bool, T>(&mut self, rule: Check, pc: u32, part: u8, result: Result<T, &'static str>) -> Result<T, &'static str> {
         if ENABLED && let Some(visits) = &mut self.0 {
-            visits.push(ProofVisit { rule, pc: u64::from(pc), part, outcome: Outcome::Exact(result.is_ok()), reason: result.as_ref().err().copied() });
+            visits.push(ProofVisit { rule, pc: u64::from(pc), part, outcome: Outcome::Exact(result.is_ok()), reason: result.as_ref().err().copied(), native_copy_predicate: COPY });
         }
         result
     }
@@ -428,7 +439,7 @@ impl<const ENABLED: bool> ProofTrace<'_, ENABLED> {
     #[inline(always)]
     pub(crate) fn selector(&mut self, rule: Check, pc: u32, taken: bool, route: &'static str) {
         if ENABLED && let Some(visits) = &mut self.0 {
-            visits.push(ProofVisit { rule, pc: u64::from(pc), part: 0, outcome: Outcome::Selector { taken, route }, reason: None });
+            visits.push(ProofVisit { rule, pc: u64::from(pc), part: 0, outcome: Outcome::Selector { taken, route }, reason: None, native_copy_predicate: false });
         }
     }
 }
@@ -480,7 +491,7 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
         let checks = scope.checks.entry(self.at).or_default();
         checks.extend(visits.iter().map(|v| super::Check {
             rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
-            guard: Vec::new(), blockers: Vec::new(),
+            guard: Vec::new(), blockers: Vec::new(), native_copy_predicate: v.native_copy_predicate,
         }));
     }
 
@@ -557,6 +568,39 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
     pub(crate) fn capture<T>(&mut self, check: Check, index: u64, part: u8, result: Result<T, &'static str>) -> Result<T, &'static str> {
         if ENABLED {
             self.indexed_result(check, index, part, &result);
+        }
+        result
+    }
+
+    /// Only copyproof and the DMA range ledger call this with native predicate results.
+    /// The ordinary note/indexed paths deliberately leave the origin unstamped.
+    #[inline(always)]
+    pub(in crate::gpu::native_frame) fn copy_predicate(
+        &mut self, check: Check, index: u64, part: u8, outcome: Outcome, reason: Option<&'static str>,
+    ) {
+        if ENABLED {
+            let outcome = self.classify(outcome);
+            if let Some(scope) = &mut self.scope {
+                scope.checks.entry(self.at).or_default().push(super::Check {
+                    rule: check.rule(), part, outcome, value: Some(index), reason,
+                    guard: Vec::new(), blockers: Vec::new(), native_copy_predicate: true,
+                });
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::gpu::native_frame) fn copy_capture<T>(
+        &mut self, check: Check, index: u64, part: u8, result: Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        if ENABLED {
+            let reason = result.as_ref().err().copied();
+            let outcome = match reason {
+                Some(missing @ ("copy_observation_budget" | crate::gpu::native_frame::copyproof::why::CONSTANT_UNREAD
+                    | crate::gpu::native_frame::copyproof::why::USER_ABSENT)) => Outcome::Unresolved(missing),
+                _ => Outcome::Exact(result.is_ok()),
+            };
+            self.copy_predicate(check, index, part, outcome, reason);
         }
         result
     }
@@ -658,6 +702,7 @@ impl<'a, const ENABLED: bool> Trace<'a, ENABLED> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Domain {
+    CopyProof(crate::gpu::native_frame::copyproof::CopyPartition),
     /// Alignment of an unknown u32 START with a known nonzero local size.
     StartMultiple(u32),
     /// Which explicit u32 START does not exceed DIM for a known DIM.
@@ -682,6 +727,7 @@ pub(crate) enum Domain {
 impl Domain {
     fn varies(self) -> bool {
         match self {
+            Self::CopyProof(partition) => partition.varies(),
             Self::FillFormats(allowed) => allowed != 0 && allowed != u128::MAX,
             Self::NonzeroFillCount | Self::EqualFillWords { .. } => true,
             Self::StartMultiple(local) => local > 1,
@@ -697,6 +743,7 @@ impl Domain {
 
     pub(super) fn category(self, conditional: bool) -> Option<u8> {
         match self {
+            Self::CopyProof(partition) => partition.category(conditional),
             Self::FillFormats(0) => Some(if conditional { 2 } else { 1 }),
             Self::DwordOffsetAndLength(len) if len % 4 != 0 => Some(if conditional { 2 } else { 1 }),
             Self::EndFits { dim, limit } if u64::from(dim) > u64::from(limit) * u64::from(u16::MAX) =>
@@ -708,6 +755,7 @@ impl Domain {
 
     pub(super) fn template(self, reason: &str) -> String {
         let (domain, pass, fail) = match self {
+            Self::CopyProof(partition) => return partition.template(reason),
             Self::TrapOrZero { trap, field } => ("COMPUTE_PGM_RSRC2:u32", format!("word&{trap:#x}==0||word&{field:#x}==0"), format!("word&{trap:#x}!=0&&word&{field:#x}!=0")),
             Self::FillFormats(allowed) => return format!(
                 "mode=OVER-VALUES outcome={} domain=Vsharp_FORMAT:0..127 pass_bits={allowed:#034x} fail_bits={:#034x} coverage=exhaustive reason={reason}",

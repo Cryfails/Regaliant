@@ -35,6 +35,54 @@ impl Witnesses {
             self.visit(check.rule, check.outcome, fixture);
         }
     }
+
+    fn native_copy_scope(&mut self, scope: &Scope) {
+        for check in scope.checks.values().flatten().filter(|check| check.native_copy_predicate) {
+            self.visit(check.rule, check.outcome, COPY_FIXTURE);
+        }
+    }
+}
+
+const COPY_FIXTURE: &str = "native_copy_predicates";
+
+fn copy_lane_owner(owner: &str) -> bool {
+    owner.starts_with("copyproof.rs::") || owner.starts_with("dma_ranges.rs::")
+}
+
+/// Residuals identify a specific missing input and the save field, native
+/// producer, or readback that would supply it.
+fn names_absent_input(detail: &str) -> bool {
+    let Some((kind, pair)) = detail.strip_prefix("absent-input:").and_then(|s| s.split_once(':')) else {
+        return false;
+    };
+    let Some((input, source)) = pair.split_once('@') else {
+        return false;
+    };
+    matches!(kind, "save" | "producer" | "readback")
+        && [input, source].into_iter().all(|field| {
+            let field = field.trim();
+            !field.is_empty() && field != "-" && !field.contains('@') &&
+                !matches!(field, "fixture" | "witness" | "result pair" | "recording attempt" | "unknown")
+        })
+}
+
+#[test]
+fn copy_audit_requires_origin_and_residual_input_provenance() {
+    let mut scope = Scope::default();
+    scope.check(AT, Check::CopyStoreAddress.rule(), 0, Outcome::Exact(true), None);
+    scope.check(AT, Check::CopyStoreAddress.rule(), 0, Outcome::Exact(false), None);
+    let mut book = Witnesses::default();
+    book.native_copy_scope(&scope);
+    assert!(book.0.is_empty(), "scripted outcomes cannot satisfy the native audit");
+    for invalid in ["fixture missing", "result pair missing", "absent-input:producer:witness@fixture",
+        "absent-input:save:copy-source", "absent-input:readback:@readback", "absent-input:other:foo@bar"] {
+        assert!(!names_absent_input(invalid), "{invalid}");
+    }
+    for valid in ["absent-input:save:entry-sgpr9@NFSAVE3.queue_seed",
+        "absent-input:producer:copy-timestamp@Reader::dispatch",
+        "absent-input:readback:gpu-written-address@command-entry-snapshot"] {
+        assert!(names_absent_input(valid), "{valid}");
+    }
 }
 
 #[test]
@@ -42,7 +90,8 @@ fn catalogue_requires_witnesses_or_named_residuals() {
     let witnesses = fixtures();
     let mut seen = BTreeSet::new();
     let mut missing = Vec::new();
-    let (mut witnessed, mut residual, mut live) = (0, 0, 0);
+    let (mut witnessed, mut residual, mut live, mut parallel_unproved) = (0, 0, 0, 0);
+    let mut copy_count = 0;
     for line in CATALOGUE.lines().skip(1) {
         let Some(row) = CatalogueRow::parse(line) else {
             missing.push(format!("malformed row: {line}"));
@@ -55,9 +104,14 @@ fn catalogue_requires_witnesses_or_named_residuals() {
             missing.push(format!("{}: invalid evaluation mode {}", row.id, row.mode));
         }
         match row.status {
-            "residual" if !row.detail.is_empty() && row.detail != "-" => {
-                residual += 1;
+            "residual" if names_absent_input(row.detail) => residual += 1,
+            "residual" if !copy_lane_owner(row.owner) => {
+                // Independent pieces still carry the base catalogue in this
+                // worktree. These rows are unresolved work and count as no
+                // validated residual. The merging audit owns those pieces.
+                parallel_unproved += 1;
             }
+            "residual" => missing.push(format!("{}: residual needs absent-input provenance", row.id)),
             "live-only" if row.detail.contains("replay=") && row.detail.contains("live=") => {
                 if witnesses.0.contains_key(row.id) {
                     missing.push(format!("{}: live-only rule emitted by a replay fixture", row.id));
@@ -65,6 +119,10 @@ fn catalogue_requires_witnesses_or_named_residuals() {
                 live += 1;
             }
             "paired" => {
+                if row.detail == COPY_FIXTURE {
+                    assert!(copy_lane_owner(row.owner), "{} belongs to another piece", row.id);
+                    copy_count += 1;
+                }
                 let Some(samples) = witnesses.0.get(row.id) else {
                     missing.push(format!("{}: no fixture visited this check", row.id));
                     continue;
@@ -89,11 +147,13 @@ fn catalogue_requires_witnesses_or_named_residuals() {
         missing.push(format!("{id}: fixture rule absent from catalogue"));
     }
     assert!(missing.is_empty(), "wifcomp audit missing:\n{}", missing.join("\n"));
-    println!("wifcomp audit: {} rules, {witnessed} paired, {residual} residual, {live} live-only", seen.len());
+    assert_eq!(copy_count, 49, "every copy lane row must have a native predicate fixture");
+    println!("wifcomp audit: {} rules, {witnessed} paired, {residual} residual, {live} live-only, {parallel_unproved} parallel rows still unproved", seen.len());
 }
 
 fn fixtures() -> Witnesses {
     let mut book = Witnesses::default();
+    copyproof::copy_witnesses::visit(|scope| book.native_copy_scope(scope));
     packet_witnesses(&mut book);
     cp_overlap_witnesses(&mut book);
     dma_mapping_witnesses(&mut book);

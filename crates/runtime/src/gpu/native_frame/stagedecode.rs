@@ -3668,24 +3668,16 @@ impl<C: Census> Stages for NativeStages<C> {
             if !proved {
                 return lower_checked_stage(code, plan, spec, proved);
             }
-            let result = lower_checked_stage(code, plan, spec, proved)?;
-            if let Err(expected) = &result {
-                // A plain module is needed only for stage preparation. Its
-                // lowering can supply evidence only if its refusal stops the draw.
-                let candidate = translation_seal::lower(visit.scope.sealed_capture, visit.at,
-                    code.hash, &code.insts, plan, spec, "draw stage preparation");
-                *translation_stop = candidate.confirm_refusal(expected);
-            }
-            Ok(result)
+            let candidate = translation_seal::lower(visit.scope.sealed_capture, visit.at,
+                code.hash, &code.insts, plan, spec, "draw stage preparation");
+            let (result, refusal) = candidate.into_stage_result(|out| accept_stage_translation(out, plan, spec));
+            *translation_stop = refusal;
+            result
         })?;
         if depth_cover && self.stand_now.is_empty() && let Some(vs) = vs.as_ref() {
             self.attachment_cover.get_or_insert_with(Box::default).attach(&mut pair, vs, ps.as_ref());
         }
         Ok(pair)
-    }
-
-    fn what_if_bound_code(&self, program: u64) -> Option<&[u32]> {
-        self.decoded.get(&program).map(|code| code.words.as_slice())
     }
 
     fn last_refusal(&self) -> Option<&'static str> {
@@ -4640,6 +4632,36 @@ mod tests {
         let b = decode(&mut warm, &mem, &regs).unwrap();
         assert!(mem.reads.get() > reads, "the descriptors are read again");
         assert_eq!(facts_of(&a), facts_of(&b));
+    }
+
+    #[test]
+    fn fixtrem5_device_refusal_keeps_the_original_stage_lowering() {
+        use crate::gpu::native_frame::issue::allwhy::what_if::translation_seal;
+        use crate::gpu::offer::{Offer, Report};
+
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        // RDNA EXP POS0, then S_ENDPGM. The fixed layout uses buffer device addresses.
+        let words = [0xf800_08cf, 0x0302_0100, 0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let spec = Spec { bindless: true, ..common_spec_of(&DeviceFacts::default(), StageKind::Vertex) };
+        let plan = rdna::analysis::analyze_native(&code, spec.user_sgprs, spec.user_base, &Default::default());
+        let at = compute::At { queue: 0, submit: 0, packet: 0, seq: 0 };
+        let output = lower_stage(&code, &plan, &spec).unwrap();
+        for offered in [false, true] {
+            let mut report = Report::everything();
+            report.features.buffer_device_address = offered;
+            let offer = Offer::from_report(report);
+            let accept = |out: &Output| stage_translation_offer(&out.spirv, spec.stage, &plan, Some(&offer), None);
+            let native = accept(&output);
+            assert_eq!(native.as_ref().is_ok(), offered);
+            let candidate = translation_seal::lower(None, at, content_hash(&words), &code, &plan, &spec, "device admission fixture");
+            let (result, stop) = candidate.into_stage_result(accept);
+            assert_eq!(stop.is_none(), offered);
+            assert_eq!(result.as_ref().err().map(|why| why.detail), native.as_ref().err().map(|why| why.detail));
+            if let Ok(result) = result {
+                assert_eq!(result.unwrap().spirv, output.spirv);
+            }
+        }
     }
 
     pub(super) fn audit_stage_resource_and_device_branches() {

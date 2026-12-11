@@ -21,6 +21,7 @@
 //! names it `form_pending` until the form is ready, then draws it (play never stalls; the frame lacks that one draw's pixels meanwhile).
 //! At most [`BUDGET`] forms a session; the next draw that needs a new one is refused `second_form_budget`, never dropped silently.
 
+use super::issue::allwhy::what_if::translation_seal::{self, Adopted};
 use super::issue::seam::GraphicsProgram;
 use super::stagedecode::Code;
 use crate::gpu::shaders::Translated;
@@ -274,57 +275,52 @@ impl Drop for FormService {
 /// fragment object against the stored program's layouts, and return the stored program with its pixel object and colour map
 /// replaced. Logs `form_ready` with the translate and create times (the cost of a second form, once per key, on the worker).
 pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> {
-    build_with(key, src, base, translate_form, |_, _, _| {})
+    build_with(key, src, base, translate_form)
 }
 
-// WhatIf records the builder's actual lowering operands, admitted module, or
-// lowering refusal. The owning draw may adopt them only from the returned form.
-#[derive(Clone)]
-pub(crate) struct FormOrigin<T> {
-    pub src: FormSource,
-    pub spec: translate::Spec,
-    pub result: T,
-}
-
+// Only the WhatIf worker keeps lowering receipts. The live and strict
+// builder use build() and do not allocate form receipt state.
 #[derive(Default)]
 pub(crate) struct FormOrigins {
-    ready: Mutex<HashMap<usize, Arc<FormOrigin<u64>>>>,
-    refused: Mutex<HashMap<FormKey, Arc<FormOrigin<String>>>>,
+    ready: Mutex<HashMap<usize, Arc<Adopted>>>,
+    refused: Mutex<HashMap<FormKey, Arc<Adopted>>>,
 }
 
 impl FormOrigins {
-    pub(crate) fn ready(&self, program: &GraphicsProgram) -> Option<Arc<FormOrigin<u64>>> {
+    pub(crate) fn ready(&self, program: &GraphicsProgram) -> Option<Arc<Adopted>> {
         self.ready.lock().get(&(std::ptr::from_ref(program) as usize)).cloned()
     }
 
-    pub(crate) fn refused(&self, key: &FormKey) -> Option<Arc<FormOrigin<String>>> {
+    pub(crate) fn refused(&self, key: &FormKey) -> Option<Arc<Adopted>> {
         self.refused.lock().get(key).cloned()
     }
 
     pub(crate) fn build(
         &self, key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>,
     ) -> Result<Arc<GraphicsProgram>, &'static str> {
-        build_with(key, src, base, |key, src| translate_form_with(key, src, |spec| {
-            let result = crate::gpu::offer_modes::translate_stage(&src.code.insts, &src.tr.plan, spec);
-            if let Err(reason) = &result {
-                self.refused.lock().insert(*key, Arc::new(FormOrigin {
-                    src: src.clone(), spec: spec.clone(), result: reason.clone(),
-                }));
-            }
+        let mut origin = None;
+        let built = build_with(key, src, base, |key, src| translate_form_with(key, src, |spec| {
+            let (adopted, result) = translation_seal::lower_in_process(src.code.hash, &src.code.insts, &src.tr.plan, spec);
+            origin = Some(adopted);
             result
-        }), |program, spec, words| {
-            let hash = crate::gpu::native_pass::direct::store::words_hash(words);
-            self.ready.lock().insert(std::ptr::from_ref(program) as usize, Arc::new(FormOrigin {
-                src: src.clone(), spec: spec.clone(), result: hash,
-            }));
-        })
+        }));
+        if let Some(origin) = origin {
+            match &built {
+                Ok(program) => {
+                    self.ready.lock().insert(std::ptr::from_ref(program.as_ref()) as usize, Arc::new(origin));
+                }
+                Err(_) => {
+                    self.refused.lock().insert(*key, Arc::new(origin));
+                }
+            }
+        }
+        built
     }
 }
 
 fn build_with(
     key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>,
     translate: impl FnOnce(&FormKey, &FormSource) -> Result<(translate::Spec, translate::Output), &'static str>,
-    origin: impl FnOnce(&GraphicsProgram, &translate::Spec, &[u32]),
 ) -> Result<Arc<GraphicsProgram>, &'static str> {
     let objects = base.objects.ok_or(refusal::NO_SOURCE)?;
     let start = Instant::now();
@@ -350,7 +346,6 @@ fn build_with(
     p.mrt = form_classes(&base.mrt, &spec.mrt, key);
     p.form = Some(map);
     let p = Arc::new(p);
-    origin(&p, &spec, &words);
     eprintln!("form_ready pixel={:#x} classes={:#06x} dual={} translate_ms={:.2} create_ms={:.2}", key.pixel, key.classes, key.dual, translate_us as f64 / 1000.0, create_us as f64 / 1000.0);
     Ok(p)
 }

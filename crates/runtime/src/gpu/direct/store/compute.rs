@@ -16,6 +16,7 @@ use super::{
     put_bytes, put_u32, put_u64, read_limited, seal,
 };
 use super::recipe::{self, RecipeRow};
+use crate::gpu::native_frame::issue::allwhy::what_if::translation_seal::{Adopted, stored};
 use crate::gpu::native_pass::direct::bindings::ResourceWriteBits;
 use crate::gpu::native_pass::direct::store_id::Fnv;
 use crate::gpu::desc::{Tsharp, Vsharp};
@@ -584,6 +585,19 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
 /// to a compute stage.
 pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool, addresses: bool, check_lanes: bool, offer: &rdna::translate::lodfeed::LodOffer) -> Result<Lowered, Refusal> {
     lower_offered_with(capture, wave64, resources, bindless, addresses, check_lanes, offer, translate_specialization)
+}
+
+/// Store builds keep the original final specialization, including a padded
+/// result if it replaced an earlier candidate.
+pub(super) fn lower_for_store(
+    capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, addresses: bool,
+) -> (Result<Lowered, Refusal>, Option<Adopted>) {
+    let mut receipt = None;
+    let result = lower_offered_with(capture, wave64, resources, super::tool::bindless_records(),
+        addresses, true, &crate::gpu::offer_modes::current().lod_offer(), |words, hash, spec| {
+            specialize(spec, |spec| stored::translate(words, hash, spec, &mut receipt))
+        });
+    (result, receipt)
 }
 
 fn lower_offered_with(
@@ -1556,6 +1570,10 @@ impl ComputeShape {
 
     pub(crate) fn read(path: &Path) -> Result<Self, String> {
         Self::decode(&read_limited(path, 2 * MAX_PROGRAM_BYTES + 256 * 1024).map_err(|e| e.to_string())?)
+    }
+
+    pub(super) fn lower_for_store(&self) -> (Result<Lowered, Refusal>, Option<Adopted>) {
+        lower_for_store(&self.capture, self.wave64, Some(&self.resources), self.addresses)
     }
 
     /// The lowering of the shape.

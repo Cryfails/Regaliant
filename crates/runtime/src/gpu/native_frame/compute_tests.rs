@@ -4067,6 +4067,75 @@ pub(super) mod seam_consumer {
     }
 
     #[test]
+    fn translation_seal_compute_reports_the_consumed_lookup_stop() {
+        use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+
+        struct LookupStop {
+            id: Result<CsProgram, &'static str>,
+        }
+
+        impl ComputeStore for LookupStop {
+            fn compute(&self, _: &ComputeId) -> Result<CsProgram, &'static str> {
+                self.id.clone()
+            }
+
+            fn compute_by_header(&self, _: &ComputeId, _: &DispatchHeader) -> Result<CsProgram, &'static str> {
+                Err(refusal::STORE_HEADER_UNMATCHED)
+            }
+
+            fn compute_for(&self, _: &ComputeId, _: &DispatchSpecs, _: bool) -> Result<CsProgram, &'static str> {
+                Err(refusal::STORE_SPEC_UNMATCHED)
+            }
+        }
+
+        impl ShaderStore for LookupStop {
+            fn graphics(&self, _: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
+                unreachable!()
+            }
+        }
+
+        for (lookup, expected) in [
+            (Err(refusal::STORE_MISS), refusal::STORE_MISS),
+            (Err(refusal::STORE_HEADER_AMBIGUOUS), refusal::STORE_HEADER_UNMATCHED),
+            (Err(refusal::STORE_SPEC_AMBIGUOUS), refusal::STORE_SPEC_UNMATCHED),
+            (Ok(program(vec![buffer(0, false)])), refusal::STORE_MISS),
+        ] {
+            let run = |observe: bool| {
+                let mut t = rig(vec![]);
+                t.c = SeamCompute::with_census(Arc::new(Slots::default()), Box::new(FakeGpu(t.gpu.clone())));
+                let store = LookupStop { id: lookup.clone() };
+                let mut cx = Ctx::replay(
+                    Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes },
+                    &mut t.images, &store, &mut t.unrun,
+                );
+                let regs = regs_for(READER_AT, TABLE);
+                let packet = direct_packet([1, 1, 1], 0);
+                let p = hash_of(&READER);
+                let mut totals = <CollectWithWhatIf as ReplayDiagnostics>::Totals::default();
+                let mut frame = CollectWithWhatIf::start(&totals, 0);
+                let verdict = if observe {
+                    t.c.dispatch_what_if(&at(), &packet, p, &regs, &mut cx, &mut allwhy::Evidence::default(),
+                        CollectWithWhatIf::what_if(&mut frame))
+                } else {
+                    t.c.dispatch(&at(), &packet, p, &regs, &mut cx)
+                };
+                let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+                assert!(t.gpu.lock().runs.is_empty());
+                (verdict, report)
+            };
+            let (strict, strict_report) = run(false);
+            let (observed, report) = run(true);
+            assert_eq!(strict, Verdict::Skip(expected));
+            assert_eq!(observed, strict);
+            let stop = format!("stage=Compute refusal={expected}");
+            assert!(report.lines().any(|line| line.starts_with("shader_seal_stop") && line.contains(&stop)),
+                "{report}");
+            assert!(!report.contains("sealed_check="));
+            assert!(!strict_report.contains("shader_seal_stop"));
+        }
+    }
+
+    #[test]
     fn a_dispatch_the_store_cannot_tell_apart_runs_the_candidate_its_own_descriptor_matches() {
         // The reader's buffer is raw: the rule gives (0, 0) whatever the V# holds. The candidate of that spec is the
         // second one; its binding (11) is the one filled.

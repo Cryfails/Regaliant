@@ -971,7 +971,6 @@ pub trait Stages {
             self.prepare(regs, mem)
         }
     }
-    fn what_if_bound_code(&self, _program: u64) -> Option<&[u32]> { None }
 
     /// The detail of the last refusal of `prepare`, when the lane keeps one.
     fn last_refusal(&self) -> Option<&'static str> {
@@ -5362,7 +5361,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if let Ok((t, _)) = &decoded {
             sample_shading_check::<false>(t.raster.per_sample, self.dev.caps()).value?;
         }
-        let program = lookup_draw_program::<OBSERVE>(cx, &key, shadow.as_deref_mut())?;
+        let program = lookup_draw_program::<OBSERVE>(cx, &key, shadow.as_deref_mut());
+        if OBSERVE && let Err(name) = &program && let Some(visit) = shadow.as_deref_mut() {
+            allwhy::what_if::translation_seal::stopped_graphics(
+                visit.scope, *at, cx.shaders, &key, name, cx.unrun.tainted_now() || !self.stood.is_empty(),
+            );
+        }
+        let program = program?;
         let (tgt, facts) = decoded?;
         // A draw with EXEC_ON_NOOP clear and no consumer of its pixel program is built with no fragment stage (`targets::ps_no_consumer`, the
         // hardware turns the stage off with its memory writes; Vulkan defines a pipeline with no fragment shader): the pair and the program
@@ -5458,7 +5463,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             forms::Form::Ready(f) => Ok(Some(f)),
             forms::Form::Pending => Err(forms::refusal::PENDING),
             forms::Form::Refused(name) => {
-                if OBSERVE && name == forms::refusal::TRANSLATE && let Some(visit) = shadow {
+                if OBSERVE && self.stood.is_empty() && !cx.unrun.tainted_now() && let Some(visit) = shadow {
                     allwhy::what_if::translation_seal::refused_form(visit.scope, *at, cx.shaders, &key, name);
                 }
                 Err(name)
@@ -5612,7 +5617,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
                 if program.pops_delivery_mask != 0 && !ps.no_stage {
-                    if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
+                    if OBSERVE && self.stood.is_empty() && !cx.unrun.tainted_now() && let Some(visit) = shadow.as_deref_mut() {
                         targets::pops_delivery_what_if(regs, program.pops_delivery_mask, key, program.pixel, visit)?;
                     } else {
                         targets::pops_delivery(regs, program.pops_delivery_mask)?;
@@ -6566,7 +6571,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             for (stage, shader) in [(GfxStage::Vertex, Some(program.vertex)), (GfxStage::Pixel, pair.bound_pixel(program))] {
                 if let Some(shader) = shader {
                     allwhy::what_if::translation_seal::bound_graphics(visit.scope, *at,
-                        cx.shaders, key, program, stage, shader, |hash| self.stages.what_if_bound_code(hash));
+                        cx.shaders, key, program, stage, shader, cx.unrun.tainted_now() || !self.stood.is_empty());
                 }
             }
         }

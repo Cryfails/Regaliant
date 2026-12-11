@@ -331,7 +331,9 @@ fn driver_input(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Option<Vec<u8>
 /// Saves `lowered`'s driver binary under the card's folder and proves it by reading it back and having the
 /// driver create the object from it. Returns the microseconds the first creation took. With a reuse source
 /// (`reuse`) a stage whose driver input and SPIR-V an old store holds takes its payload from there instead of the driver's compile.
-pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowered: &Lowered) -> Result<u128, Refusal> {
+pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowered: &Lowered,
+    receipt: Option<&crate::gpu::native_frame::issue::allwhy::what_if::translation_seal::Adopted>,
+) -> Result<u128, Refusal> {
     let program = &lowered.program;
     let spirv = words_as_bytes(&lowered.spirv);
     if let Some(missing) = crate::gpu::offer::shader_current().and_then(|offer| offer.module_missing(&lowered.spirv)) {
@@ -346,6 +348,10 @@ pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowe
     // Every binary has a SPIR-V witness for load. The optional driver input also lets a later build reuse the payload.
     let spv = folder.module_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY, e))?;
     super::atomic_write(&spv, spirv).map_err(|e| Refusal::with(refusal::BINARY, format!("spv: {e}")))?;
+    if let Some(receipt) = receipt {
+        folder.write_lowering_receipt(program.id(), rdna::translate::Stage::Compute, &program.cs,
+            program.cs.spirv_hash, receipt).map_err(|e| Refusal::with(refusal::BINARY, e))?;
+    }
     if let Some(dri) = &input {
         folder.write_dri(program.id(), "cs", dri).map_err(|e| Refusal::with(refusal::BINARY, format!("dri: {e}")))?;
     }
@@ -481,7 +487,7 @@ pub(crate) fn build(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, input: &Pa
     let mut done: std::collections::HashMap<u64, Result<u128, Refusal>> = std::collections::HashMap::new();
     for shape in &shapes {
         let mut row = BuildRow { shape: shape.id(), cs: shape.capture.code_hash, wave64: shape.wave64, program: None, result: Ok(String::new()), create_us: 0 };
-        let lowered = shape.lower();
+        let (lowered, receipt) = shape.lower_for_store();
         census.note(&lowered);
         row.result = match lowered {
             Err(r) => Err(r),
@@ -490,7 +496,7 @@ pub(crate) fn build(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, input: &Pa
                 row.program = Some(id);
                 let made = done.entry(id).or_insert_with(|| {
                     lowered.program.write(store).map_err(|e| Refusal::with(refusal::RECORD_WRITE, e))
-                        .and_then(|()| make_binary(c, d, folder, &lowered))
+                        .and_then(|()| make_binary(c, d, folder, &lowered, receipt.as_ref()))
                 }).clone();
                 match made {
                     Ok(us) => {

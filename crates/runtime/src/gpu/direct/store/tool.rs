@@ -178,6 +178,14 @@ impl Folder {
         if let Some(words) = &source.fs {
             save("fs", words)?;
         }
+        for (stage, record, hash, receipt) in [
+            (rdna::translate::Stage::Vertex, Some(&program.vs), Some(modules.vs_hash), &source.receipts[0]),
+            (rdna::translate::Stage::Fragment, program.ps.as_ref(), modules.fs.map(|(hash, _)| hash), &source.receipts[1]),
+        ] {
+            if let (Some(record), Some(hash), Some(receipt)) = (record, hash, receipt) {
+                self.write_lowering_receipt(id, stage, record, hash, receipt)?;
+            }
+        }
         let ps = modules.fs.map_or_else(|| "-".into(), |(hash, facts)| format!("{hash:016x}:{:03x}", facts.word()));
         let ids = super::native::encode(&program.store_ids);
         let index = format!("{} {id:016x} {:016x} {ps} {ids}\n", super::binary_magic_name(), modules.vs_hash);
@@ -751,7 +759,7 @@ fn check_sources(
     let mut sources = Vec::with_capacity(programs.len());
     let mut max_rows = 0;
     for (row, program) in programs {
-        let checked = match Sources::check(program) {
+        let checked = match Sources::check_for_store(program) {
             Ok(checked) => checked,
             Err(reason) => {
                 refuse(&format!("A7 SOURCE_REFUSED prog={:016x} reason={reason}", row.id));

@@ -9,6 +9,8 @@ use rdna::seal::{
 };
 use rdna::translate::what_if::{NativeEmissionMode, Verdict, Visit};
 use rdna::translate::{self, emission_seal::TranslationDecision};
+pub(crate) mod stored;
+
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
@@ -184,6 +186,7 @@ pub(crate) fn delivery(
         result: digest(result),
         refusal: result.err(),
         batch,
+        stored: None,
     });
     result
 }
@@ -209,6 +212,7 @@ pub(crate) struct Adopted {
     result: u64,
     refusal: Option<&'static str>,
     batch: WitnessBatch,
+    stored: Option<stored::Receipt>,
 }
 
 fn digest(value: impl Hash) -> u64 {
@@ -235,12 +239,14 @@ impl Pending {
             result,
             refusal: None,
             batch: self.batch,
+            stored: None,
         }
     }
 }
 
+#[cfg(test)]
 impl Candidate {
-    pub(crate) fn confirm_refusal(self, expected: &str) -> Option<Refused> {
+    fn confirm_refusal(self, expected: &str) -> Option<Refused> {
         let Err(reason) = &self.result else { return None };
         if reason != expected {
             return None;
@@ -272,6 +278,63 @@ pub(crate) fn lower(
     spec: &translate::Spec,
     specialization: &'static str,
 ) -> Candidate {
+    let (pending, result) = capture_lowering(program, code, plan, spec, |decision, offer| {
+        let (check, version, class) = operand(decision, code, plan);
+        observed(capture, at, class, check, version, offer, specialization)
+    });
+    Candidate { pending, result }
+}
+
+impl Candidate {
+    pub(crate) fn into_stage_result<E>(
+        self, accept: impl FnOnce(&translate::Output) -> Result<(), E>,
+    ) -> (Result<translate::R<translate::Output>, E>, Option<Refused>) {
+        match self.result {
+            Ok(output) => match accept(&output) {
+                Ok(()) => (Ok(Ok(output)), None),
+                Err(reason) => {
+                    let origin = self.pending.evidence(module_identity(&output.spirv));
+                    (Err(reason), Some(Refused(origin)))
+                }
+            },
+            Err(error) => {
+                let origin = self.pending.evidence(digest(&error));
+                (Ok(Err(error)), Some(Refused(origin)))
+            }
+        }
+    }
+}
+
+pub(crate) fn lower_in_process(
+    program: u64, code: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &translate::Spec,
+) -> (Adopted, translate::R<translate::Output>) {
+    let (pending, result) = capture_lowering(program, code, plan, spec, |decision, offer| {
+        let (check, version, class) = operand(decision, code, plan);
+        canonical_input(class, check, version, offer, "native form lowering")
+    });
+    let identity = result.as_ref().map(|output| module_identity(&output.spirv))
+        .unwrap_or_else(|error| digest(error));
+    (pending.evidence(identity), result)
+}
+
+fn canonical_input(
+    class: &'static str, check: &str, version: u64, device_offer: u64, specialization: &'static str,
+) -> Input {
+    let row = owned_entry(check).expect("native lowering has a seal crosswalk entry").row;
+    Input {
+        row, scenario: "captured", class,
+        occurrence: Occurrence { command: 0, version, generation: 0 },
+        run: Run::Fixture,
+        provenance: Provenance::Exact { facts: "canonical lowering operands" },
+        device_offer, specialization,
+    }
+}
+
+fn capture_lowering(
+    program: u64, code: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &translate::Spec,
+    input: impl FnMut(TranslationDecision, u64) -> Input,
+) -> (Pending, translate::R<translate::Output>) {
+    let mut input = input;
     let modes = crate::gpu::offer_modes::current();
     let flags = match spec.stage {
         translate::Stage::Vertex => vk::ShaderStageFlags::VERTEX,
@@ -290,20 +353,14 @@ pub(crate) fn lower(
         lanes,
         modes.pops_memory_model,
         &mut batch,
-        |decision| {
-            let (check, version, class) = operand(decision, code, plan);
-            observed(capture, at, class, check, version, offer, specialization)
-        },
+        |decision| input(decision, offer),
     );
-    Candidate {
-        pending: Pending {
-            program,
-            stage: spec.stage,
-            specialization: digest((spec, offer, frame, lanes)),
-            batch,
-        },
-        result,
-    }
+    (Pending {
+        program,
+        stage: spec.stage,
+        specialization: digest((spec, offer, frame, lanes)),
+        batch,
+    }, result)
 }
 
 pub(super) fn operand(
@@ -342,12 +399,22 @@ pub(super) struct Selections {
     // Retrying on a new frame gives an unavailable input a new opportunity.
     attempts: HashMap<SelectedIdentity, Selection>,
     reused: Vec<(At, At, translate::Stage, u64)>,
+    carried: Vec<(At, std::sync::Arc<Adopted>)>,
+    stops: Vec<Stop>,
+    substitutes: Vec<(At, translate::Stage, &'static str)>,
+}
+
+struct Stop {
+    at: At,
+    stage: translate::Stage,
+    name: &'static str,
+    origin: Option<Result<std::sync::Arc<Adopted>, &'static str>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum SelectedIdentity {
     Graphics(GraphicsKey, translate::Stage, vk::ShaderEXT, Option<usize>),
-    Compute(ComputeId, vk::ShaderEXT, Option<u64>, bool),
+    Compute(ComputeId, vk::ShaderEXT),
 }
 
 impl SelectedIdentity {
@@ -367,11 +434,30 @@ struct Selection {
 
 impl Selections {
     pub(super) fn report(&self, text: &mut String) {
+        for (at, adopted) in &self.carried {
+            report_at(adopted, Some(*at), text);
+        }
+        for Stop { at, stage, name, origin } in &self.stops {
+            let _ = writeln!(text, "shader_seal_stop command={} stage={stage:?} refusal={name}", at.cmd());
+            match origin {
+                Some(Ok(adopted)) => report_at(adopted, Some(*at), text),
+                Some(Err(reason)) => {
+                    let _ = writeln!(text, "shader_seal_gap command={} stage={stage:?} reason={reason}", at.cmd());
+                }
+                None => {}
+            }
+        }
+        for (at, stage, reason) in &self.substitutes {
+            let _ = writeln!(text, "shader_seal_substitute command={} stage={stage:?} provenance=substitute reason={reason}", at.cmd());
+        }
         let mut failed: Vec<_> = self.attempts.iter()
             .filter_map(|(identity, selection)| Some((selection.at, identity.stage(), selection.missing?)))
             .collect();
         failed.sort_by_key(|&(at, stage, _)| (at, stage as u8));
         for (at, stage, reason) in failed {
+            if reason == stored::ABSENT {
+                let _ = writeln!(text, "shader_seal_stop command={} stage={stage:?} refusal={reason}", at.cmd());
+            }
             let _ = writeln!(text, "shader_seal_gap command={} stage={stage:?} reason={reason}", at.cmd());
         }
         for &(at, origin, stage, module) in &self.reused {
@@ -381,27 +467,23 @@ impl Selections {
     }
 }
 
-pub(crate) fn bound_graphics<'a>(
+pub(crate) fn bound_graphics(
     scope: &mut super::Scope, at: At, store: &dyn ShaderStore, key: &GraphicsKey, program: &GraphicsProgram,
-    stage: GfxStage, shader: vk::ShaderEXT, words: impl FnOnce(u64) -> Option<&'a [u32]>,
+    stage: GfxStage, shader: vk::ShaderEXT, substitute: bool,
 ) {
     let stage_kind = match stage { GfxStage::Vertex => translate::Stage::Vertex, GfxStage::Pixel => translate::Stage::Fragment };
     let form = (stage == GfxStage::Pixel && program.form.is_some()).then(|| std::ptr::from_ref(program) as usize);
     let identity = SelectedIdentity::Graphics(*key, stage_kind, shader, form);
-    selected(scope, at, identity, |capture| {
+    if substitute {
+        scope.translation_selections.substitutes.push((at, stage_kind, "draw_stand_in"));
+        return;
+    }
+    selected(scope, at, identity, || {
         if form.is_some() {
-            let origin = store.what_if_form_origin(program).ok_or("selected_fragment_form_origin_unavailable")?;
-            return lower(capture, at, origin.src.code.hash, &origin.src.code.insts,
-                &origin.src.tr.plan, &origin.spec, "bound second fragment form")
-                .confirm_module(origin.result);
+            let origin = store.what_if_form_origin(program).ok_or(stored::ABSENT)?;
+            return Ok(origin);
         }
-        let (program, spec, module) = store.what_if_bound_graphics(key, stage, shader)
-            .ok_or("selected_graphics_artifact_unavailable")?;
-        if spec.stage != stage_kind {
-            return Err("selected_graphics_specialization_invalid");
-        }
-        let words = words(program).ok_or("selected_graphics_source_unavailable")?;
-        check_selected(capture, at, program, words, spec, module, "bound graphics shader")
+        store.what_if_bound_graphics(key, stage, shader)
     });
 }
 
@@ -409,37 +491,64 @@ pub(crate) fn refused_form(
     scope: &mut super::Scope, at: At, store: &dyn ShaderStore,
     key: &crate::gpu::native_frame::forms::FormKey, name: &'static str,
 ) {
-    let Some(origin) = store.what_if_form_refusal(key) else { return };
-    if let Some(refused) = lower(scope.sealed_capture, at, origin.src.code.hash, &origin.src.code.insts,
-        &origin.src.tr.plan, &origin.spec, "stopping second fragment form")
-        .confirm_refusal(&origin.result)
-    {
-        refused.publish(name, scope);
-    }
+    let origin = store.what_if_form_refusal(key).map(Ok);
+    scope.translation_selections.stops.push(Stop {
+        at, stage: translate::Stage::Fragment, name, origin,
+    });
 }
 
 pub(crate) fn admitted_compute(
     scope: &mut super::Scope, at: At, store: &dyn ShaderStore, id: &ComputeId,
-    lookup: ComputeLookup<'_>, lax: bool, shader: vk::ShaderEXT, words: impl FnOnce() -> Option<Vec<u32>>,
+    lookup: ComputeLookup<'_>, substitute: Option<&'static str>, shader: vk::ShaderEXT,
 ) {
-    let Some((record, spec, module)) = store.what_if_bound_compute(id, lookup, lax, shader) else {
-        selected(scope, at, SelectedIdentity::Compute(*id, shader, None, lax),
-            |_| Err("selected_compute_artifact_unavailable"));
+    if let Some(reason) = substitute {
+        scope.translation_selections.substitutes.push((at, translate::Stage::Compute, reason));
         return;
-    };
-    let identity = SelectedIdentity::Compute(*id, shader, Some(record), lax);
-    selected(scope, at, identity, |capture| {
-        let spec = translate::Spec::from_words(spec)
-            .filter(|spec| spec.stage == translate::Stage::Compute && spec.wave64 == id.spec.wave64)
-            .ok_or("selected_compute_specialization_invalid")?;
-        let words = words().ok_or("selected_compute_source_unavailable")?;
-        check_selected(capture, at, id.cs.get(), &words, &spec, module, "admitted compute shader")
+    }
+    let identity = SelectedIdentity::Compute(*id, shader);
+    selected(scope, at, identity, || {
+        store.what_if_bound_compute(id, lookup, shader)
     });
+}
+
+pub(crate) fn substituted(scope: &mut super::Scope, at: At, stage: translate::Stage, reason: &'static str) {
+    scope.translation_selections.substitutes.push((at, stage, reason));
+}
+
+pub(crate) fn stopped_compute(
+    scope: &mut super::Scope, at: At, store: &dyn ShaderStore, id: &ComputeId, name: &'static str,
+    bound: Option<(ComputeLookup<'_>, vk::ShaderEXT)>,
+) {
+    let origin = if let Some((lookup, shader)) = bound {
+        Some(store.what_if_bound_compute(id, lookup, shader))
+    } else {
+        store.what_if_stopped_compute(id, name)
+    };
+    scope.translation_selections.stops.push(Stop { at, stage: translate::Stage::Compute, name, origin });
+}
+
+pub(crate) fn stopped_graphics(
+    scope: &mut super::Scope, at: At, store: &dyn ShaderStore, key: &GraphicsKey,
+    name: &'static str, substitute: bool,
+) {
+    if substitute {
+        substituted(scope, at, translate::Stage::Vertex, "draw_stand_in");
+        return;
+    }
+    if let Some(receipts) = store.what_if_stopped_graphics(key, name) {
+        for (stage, origin) in [translate::Stage::Vertex, translate::Stage::Fragment].into_iter().zip(receipts) {
+            if stage == translate::Stage::Vertex || key.pixel.is_some() {
+                // A pair can stop before its later stage ever lowers.
+                let origin = (origin.as_ref().err() != Some(&stored::ABSENT)).then_some(origin);
+                scope.translation_selections.stops.push(Stop { at, stage, name, origin });
+            }
+        }
+    }
 }
 
 fn selected(
     scope: &mut super::Scope, at: At, identity: SelectedIdentity,
-    check: impl FnOnce(Option<u64>) -> Result<Adopted, &'static str>,
+    check: impl FnOnce() -> Result<std::sync::Arc<Adopted>, &'static str>,
 ) {
     use std::collections::hash_map::Entry;
     match scope.translation_selections.attempts.entry(identity) {
@@ -450,11 +559,11 @@ fn selected(
             }
         }
         Entry::Vacant(slot) => {
-            let result = check(scope.sealed_capture);
+            let result = check();
             let (module, missing) = match result {
                 Ok(adopted) => {
                     let module = adopted.result;
-                    scope.sealed_translations.push(adopted);
+                    scope.translation_selections.carried.push((at, adopted));
                     (module, None)
                 }
                 Err(reason) => (0, Some(reason)),
@@ -464,35 +573,23 @@ fn selected(
     }
 }
 
-fn check_selected(
-    capture: Option<u64>, at: At, program: u64, words: &[u32], spec: &translate::Spec,
-    module: u64, source: &'static str,
-) -> Result<Adopted, &'static str> {
-    // The store build uses this same native decode/plan/lower entry. Only the
-    // exact canonical spec and matching admitted module can supply evidence.
-    let mut candidate = None;
-    let translated = crate::gpu::shaders::translate_native_code_unkept_with(words, program, spec.clone(), |code, plan, spec| {
-        let Candidate { pending, result } = lower(capture, at, program, code, plan, spec, source);
-        // The surrounding store translation consumes the actual output. Keep
-        // the witness batch pending until the resulting module is checked.
-        candidate = Some(pending);
-        result
-    }).map_err(|_| "selected_translation_no_longer_lowers")?;
-    if module_identity(&translated.out.spirv) != module {
-        return Err("selected_translation_words_differ");
-    }
-    Ok(candidate.expect("a successful translation ran the native lowerer").evidence(module))
+pub(super) fn report_adopted(adopted: &Adopted, text: &mut String) {
+    report_batch(&adopted.batch, text, Some(adopted), None);
 }
 
-pub(super) fn report_adopted(adopted: &Adopted, text: &mut String) {
-    report_batch(&adopted.batch, text, Some(adopted));
+fn report_at(adopted: &Adopted, at: Option<At>, text: &mut String) {
+    if let Some(receipt) = &adopted.stored {
+        receipt.report(at.expect("a stored receipt is reported only when adopted"), text);
+    } else {
+        report_batch(&adopted.batch, text, Some(adopted), at);
+    }
 }
 
 pub(super) fn report(batch: &WitnessBatch, text: &mut String) {
-    report_batch(batch, text, None);
+    report_batch(batch, text, None, None);
 }
 
-fn report_batch(batch: &WitnessBatch, text: &mut String, identity: Option<&Adopted>) {
+fn report_batch(batch: &WitnessBatch, text: &mut String, identity: Option<&Adopted>, at: Option<At>) {
     for (witness, sequence, input) in batch.events() {
         if input.row.family != "wiftrans" {
             continue;
@@ -508,7 +605,7 @@ fn report_batch(batch: &WitnessBatch, text: &mut String, identity: Option<&Adopt
                 text,
                 "sealed_check={} part={} class={} command={} operand_version={} evaluation={} kind={} branch={} outcome={:?}",
                 input.row.check, input.row.part, input.class,
-                input.occurrence.command,
+                at.as_ref().map_or(input.occurrence.command, At::cmd),
                 input.occurrence.version,
                 sequence,
                 input.provenance.kind().code(),
@@ -550,9 +647,9 @@ mod tests {
     struct ArtifactStore {
         selected: vk::ShaderEXT,
         program: u64,
-        spec: translate::Spec,
-        serialized: String,
         module: u64,
+        identity: stored::Identity,
+        receipt: Option<Vec<u8>>,
     }
 
     impl ArtifactStore {
@@ -560,8 +657,18 @@ mod tests {
             let program = content_hash(words);
             let strict = crate::gpu::shaders::translate_native_code_unkept(words, program, spec.clone())
                 .expect("the production store lowering accepts the fixture");
-            let module = module_identity(&strict.out.spirv);
-            Self { selected, program, serialized: spec.to_words(), spec, module }
+            let mut receipt = None;
+            let original = stored::translate(words, program, spec.clone(), &mut receipt).unwrap();
+            assert_eq!(original.out.spirv, strict.out.spirv);
+            let module = module_identity(&original.out.spirv);
+            let identity = stored::Identity::new(4, program, spec.stage, &spec.to_words(), module);
+            let receipt = Some(stored::encode(identity, &receipt.unwrap()).unwrap());
+            Self { selected, program, module, identity, receipt }
+        }
+
+        fn lookup(&self) -> Result<std::sync::Arc<Adopted>, &'static str> {
+            stored::decode(self.receipt.as_deref().ok_or(stored::ABSENT)?, self.identity)
+                .map(std::sync::Arc::new)
         }
     }
 
@@ -576,14 +683,20 @@ mod tests {
             unreachable!("the fixture calls the consumer with an already selected object")
         }
 
-        fn what_if_bound_graphics(&self, key: &GraphicsKey, stage: GfxStage, shader: vk::ShaderEXT) -> Option<(u64, &translate::Spec, u64)> {
-            (stage == GfxStage::Vertex && key.vertex == self.program && shader == self.selected)
-                .then_some((self.program, &self.spec, self.module))
+        fn what_if_bound_graphics(&self, key: &GraphicsKey, stage: GfxStage, shader: vk::ShaderEXT) -> Result<std::sync::Arc<Adopted>, &'static str> {
+            if stage == GfxStage::Vertex && key.vertex == self.program && shader == self.selected {
+                self.lookup()
+            } else {
+                Err("selected_graphics_artifact_unavailable")
+            }
         }
 
-        fn what_if_bound_compute(&self, id: &ComputeId, lookup: ComputeLookup<'_>, lax: bool, shader: vk::ShaderEXT) -> Option<(u64, &str, u64)> {
-            (matches!(lookup, ComputeLookup::Id) && !lax && id.cs.get() == self.program && shader == self.selected)
-                .then_some((0, self.serialized.as_str(), self.module))
+        fn what_if_bound_compute(&self, id: &ComputeId, lookup: ComputeLookup<'_>, shader: vk::ShaderEXT) -> Result<std::sync::Arc<Adopted>, &'static str> {
+            if matches!(lookup, ComputeLookup::Id) && id.cs.get() == self.program && shader == self.selected {
+                self.lookup()
+            } else {
+                Err("selected_compute_artifact_unavailable")
+            }
         }
     }
 
@@ -635,21 +748,55 @@ mod tests {
 
         let key = GraphicsKey { vertex: store.program, pixel: None, instance_slot: None, key: None, rt: None };
         let graphics = forms::tests::base();
-        bound_graphics(&mut scope, at(), &store, &key, &graphics, GfxStage::Vertex, vk::ShaderEXT::from_raw(99), |_| Some(&words[..]));
-        assert!(scope.sealed_translations.is_empty());
-        bound_graphics(&mut scope, at(), &store, &key, &graphics, GfxStage::Vertex, shader, |_| Some(&words[..]));
-        let adopted = &scope.sealed_translations[0];
+        bound_graphics(&mut scope, at(), &store, &key, &graphics, GfxStage::Vertex, vk::ShaderEXT::from_raw(99), false);
+        assert!(scope.translation_selections.carried.is_empty());
+        bound_graphics(&mut scope, at(), &store, &key, &graphics, GfxStage::Vertex, shader, true);
+        assert!(scope.translation_selections.carried.is_empty());
+        bound_graphics(&mut scope, at(), &store, &key, &graphics, GfxStage::Vertex, shader, false);
+        let (_, adopted) = &scope.translation_selections.carried[0];
         assert_eq!((adopted.program, adopted.stage, adopted.result), (store.program, translate::Stage::Vertex, store.module));
-        assert!(adopted.batch.events().any(|(witness, _, input)| {
-            witness.predicate() == "emit.fixed_batched" && input.class == "fixed-single"
-        }));
+        assert!(adopted.batch.events().next().is_none(), "reading a receipt cannot mint a seal");
         let next = At {seq: 4, ..at()};
-        bound_graphics(&mut scope, next, &store, &key, &graphics, GfxStage::Vertex, shader, |_| panic!("reuse the sealed origin"));
+        bound_graphics(&mut scope, next, &store, &key, &graphics, GfxStage::Vertex, shader, false);
         assert_eq!(scope.translation_selections.reused, [(next, at(), translate::Stage::Vertex, store.module)]);
-        assert_eq!(scope.sealed_translations.len(), 1);
+        assert_eq!(scope.translation_selections.carried.len(), 1);
         let mut report = String::new();
-        report_adopted(&scope.sealed_translations[0], &mut report);
+        scope.translation_selections.report(&mut report);
         assert!(report.contains("class=fixed-single"));
+        assert!(report.contains("origin=store:0000000000000004"));
+        assert!(report.contains("provenance=substitute"));
+    }
+
+    #[test]
+    fn translation_seal_named_absence_and_invalid_record_do_not_relower() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let words = [0xf800_08cf, 0x0302_0100, 0xbf81_0000];
+        let spec = common_spec_of(&DeviceFacts::default(), translate::Stage::Vertex);
+        let shader = vk::ShaderEXT::from_raw(1);
+        let mut store = ArtifactStore::native(&words, spec, shader);
+        let key = GraphicsKey { vertex: store.program, pixel: None, instance_slot: None, key: None, rt: None };
+        let graphics = forms::tests::base();
+        let mut scope = super::super::Scope::default();
+        let bytes = store.receipt.take().unwrap();
+        bound_graphics(&mut scope, at(), &store, &key, &graphics, GfxStage::Vertex, shader, false);
+        assert!(scope.translation_selections.carried.is_empty());
+        let mut report = String::new();
+        scope.translation_selections.report(&mut report);
+        assert!(report.contains("refusal=lowering_receipts_absent"));
+        assert!(!report.contains("sealed_check="));
+
+        let id = store.identity;
+        for different in [
+            stored::Identity { id: id.id ^ 1, ..id }, stored::Identity { program: id.program ^ 1, ..id },
+            stored::Identity { spec: id.spec ^ 1, ..id }, stored::Identity { module: id.module ^ 1, ..id },
+            stored::Identity { offer: id.offer ^ 1, ..id }, stored::Identity { stage: translate::Stage::Compute, ..id },
+        ] {
+            assert_eq!(stored::decode(&bytes, different).err(), Some(stored::DIFFERENT));
+        }
+        assert_eq!(stored::decode(&bytes[..bytes.len()-1], id).err(), Some(stored::INVALID));
+        let mut corrupt = bytes;
+        corrupt[1] ^= 1;
+        assert_eq!(stored::decode(&corrupt, id).err(), Some(stored::INVALID));
     }
 
     #[test]
@@ -692,26 +839,32 @@ mod tests {
             let id = ComputeId { cs: std::num::NonZeroU64::new(store.program).unwrap(),
                 spec: ComputeSpec { wave64: spec.wave64 } };
             let mut scope = super::super::Scope::default();
-            admitted_compute(&mut scope, at(), &store, &id, ComputeLookup::Id, false, vk::ShaderEXT::from_raw(9), || panic!("probe has no stored origin"));
-            assert!(scope.sealed_translations.is_empty());
+            admitted_compute(&mut scope, at(), &store, &id, ComputeLookup::Id, None, vk::ShaderEXT::from_raw(9));
+            assert!(scope.translation_selections.carried.is_empty());
             let header = crate::gpu::native_frame::compute::DispatchHeader { rsrc2: 0, local: [1, 1, 1] };
-            admitted_compute(&mut scope, at(), &store, &id, ComputeLookup::Header(&header), false, shader,
-                || panic!("a missing record is not record zero"));
-            admitted_compute(&mut scope, at(), &store, &id, ComputeLookup::Id, false, shader, || Some(words.clone()));
-            let adopted = &scope.sealed_translations[0];
+            admitted_compute(&mut scope, at(), &store, &id, ComputeLookup::Header(&header), None, shader);
+            assert!(scope.translation_selections.carried.is_empty());
+
+            let mut scope = super::super::Scope::default();
+            admitted_compute(&mut scope, at(), &store, &id, ComputeLookup::Id, Some("lax_program"), shader);
+            assert!(scope.translation_selections.carried.is_empty());
+            admitted_compute(&mut scope, at(), &store, &id, ComputeLookup::Id, None, shader);
+            let (_, adopted) = &scope.translation_selections.carried[0];
             assert_eq!((adopted.stage, adopted.result), (translate::Stage::Compute, store.module));
-            assert!(adopted.batch.events().any(|(event, _, input)| {
-                event.branch() == "lod.table_offset.pass" && input.class == class
-                    && crate::seal_audit::admits_captured(event, input, &entries()[input.row.check])
-            }), "{load}");
-            assert!(adopted.batch.events().any(|(event, _, input)| {
-                event.branch() == "lod.table_write.pass" && input.class == "sampled-table"
-            }));
+            let mut report = String::new();
+            scope.translation_selections.report(&mut report);
+            assert!(report.lines().any(|line| line.contains("branch=lod.table_offset.pass")
+                && line.contains(&format!("class={class}"))), "{load}: {report}");
+            assert!(report.lines().any(|line| line.contains("branch=lod.table_write.pass")
+                && line.contains("class=sampled-table")));
+            assert!(report.contains("provenance=substitute reason=lax_program"));
 
             let without_lod = ArtifactStore::native(&words, translate::Spec { lod_stats: false, ..spec }, shader);
             let mut scope = super::super::Scope::default();
-            admitted_compute(&mut scope, at(), &without_lod, &id, ComputeLookup::Id, false, shader, || Some(words));
-            assert!(scope.sealed_translations[0].batch.events().all(|(event, _, _)| event.predicate() != "lod.table_offset"));
+            admitted_compute(&mut scope, at(), &without_lod, &id, ComputeLookup::Id, None, shader);
+            let mut report = String::new();
+            scope.translation_selections.report(&mut report);
+            assert!(!report.contains("branch=lod.table_offset"));
         }
     }
 }

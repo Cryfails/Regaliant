@@ -1,6 +1,11 @@
 // The program icon (`link_icon`), shared with the launcher's build script.
 include!("../icon_res.rs");
 
+#[path = "../rdna/src/seal/registry.rs"]
+mod registry;
+#[path = "../rdna/build_support/seal_check.rs"]
+mod seal_check;
+
 fn git(workspace: &std::path::Path, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("git")
         .current_dir(workspace)
@@ -65,6 +70,7 @@ fn main() {
     // crate's own version stays fixed (its Cargo.toml says why).
     let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2)
         .expect("the runtime crate is inside the workspace");
+    seal_check::run(workspace, "dsport");
     native_revision(workspace);
     let root = workspace.join("Cargo.toml");
     println!("cargo:rerun-if-changed={}", root.display());

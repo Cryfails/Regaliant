@@ -88,6 +88,9 @@ windows-sys = { version = "0.61", features = [
 
 [build-dependencies]
 cc = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+syn = { version = "2", features = ["full", "visit"] }
 
 [dev-dependencies]
 # Test builds only: `rdna::translate::set_swz_marks_unrolled` (the swizzled marks in the form before the counted loop, for the device test that compares both).

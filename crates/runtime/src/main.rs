@@ -13,6 +13,11 @@ mod audio;
 mod cpucheck;
 mod exception;
 mod gpu;
+mod seal_audit;
+mod seal_example;
+mod __seal_sites {
+    include!(concat!(env!("OUT_DIR"), "/seal_adapters.rs"));
+}
 mod guestprof;
 mod hostprof;
 mod heap;

@@ -22,8 +22,8 @@ pub(crate) mod wifrange;
 pub(crate) mod wiftrans;
 pub(crate) mod wiftrans_stage;
 
-pub(crate) struct Off;
-pub(crate) struct On;
+pub(crate) use rdna::seal::{Off, On};
+use rdna::seal::EvaluationPolicy;
 
 mod sealed {
     pub trait Sealed {}
@@ -31,12 +31,13 @@ mod sealed {
     impl Sealed for super::On {}
 }
 
-pub(crate) trait Policy: sealed::Sealed + 'static {
+pub(crate) trait Policy: sealed::Sealed + EvaluationPolicy {
     const ENABLED: bool;
     type Frame: Default;
     type Totals: Default;
     type Images<I: ImageDiagnostics>: ImageDiagnostics;
 
+    fn seal_batch(state: &mut Self::Frame) -> &mut Self::Batch;
     fn collecting(state: &mut Self::Frame) -> &mut Scope;
     fn finish(state: Self::Frame, frame: &Frame, totals: &mut Self::Totals, text: &mut String);
     fn text(totals: &Self::Totals, text: &mut String);
@@ -48,6 +49,8 @@ impl Policy for Off {
     type Totals = ();
     type Images<I: ImageDiagnostics> = I;
 
+    #[inline(always)]
+    fn seal_batch(state: &mut ()) -> &mut () { state }
     fn collecting(_: &mut ()) -> &mut Scope { unreachable!("WhatIf is disabled") }
     #[inline(always)]
     fn finish(_: (), _: &Frame, _: &mut (), _: &mut String) {}
@@ -61,6 +64,7 @@ impl Policy for On {
     type Totals = Summary;
     type Images<I: ImageDiagnostics> = WithImageWhatIf<I>;
 
+    fn seal_batch(state: &mut Scope) -> &mut rdna::seal::WitnessBatch { &mut state.sealed }
     fn collecting(state: &mut Scope) -> &mut Scope { state }
     fn finish(mut state: Scope, frame: &Frame, totals: &mut Summary, text: &mut String) {
         let probes = std::mem::take(&mut state.table_probes);
@@ -417,6 +421,7 @@ pub(crate) struct Scope {
     pub(crate) draw_carry: Vec<wifdraw::CarryCheck>,
     draw_rules: wifdraw::RuleTable,
     guards: wifdraw::GuardTable,
+    sealed: rdna::seal::WitnessBatch,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,

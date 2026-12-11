@@ -222,11 +222,16 @@ impl From<Option<bool>> for ExtentCheck {
 
 pub(super) const FORMAT_NOT_OFFERED: &str = "image_format_not_supported_by_device_report";
 
+/// The create request as the native creation (`create.rs`, `create_with`) decides it: the multisample shape, then the format and cube
+/// flags (`create_spec`), then the device's extent limits, then the format's features against the usage, stopping at the first
+/// refusal. Only that stop is a failing rule; a later rule is the research pass's: its survey row is `earlier_create_predicate_refused`
+/// and a refusal it finds is a research line (`Evidence::research`), never a failing rule, a root or a sealed outcome.
 pub(in crate::gpu::native_frame::images) fn observe_request_with<E: Into<ExtentCheck>>(
     req: &Request, features: vk::FormatFeatureFlags, cube_limits: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>,
     extent_fits: impl FnOnce(bool) -> E, msaa: Option<Result<msaaimg::Shape, &'static str>>, evidence: &mut Evidence,
     mut visit: impl FnMut(w::Rule, Outcome, Option<&'static str>),
 ) {
+    let mut stop = None;
     let usage = match msaa {
         Some(Ok(shape)) => {
             visit(w::CREATE_MSAA, Outcome::Exact(true), None);
@@ -248,13 +253,14 @@ pub(in crate::gpu::native_frame::images) fn observe_request_with<E: Into<ExtentC
                 visit(w::CREATE_FORMAT, Outcome::Exact(cube_failure), None);
                 if cube_failure { visit(w::CREATE_CUBE, Outcome::Exact(false), Some(why)); }
                 evidence.failure(why);
-                // Cube compatibility does not change the usage requirement.
+                stop = Some(why);
+                // Cube compatibility does not change the usage requirement: the research pass asks the later rules on it.
                 (why == name::IMAGE_CUBE_UNSUPPORTED).then(|| (usage_by_features(features, req.format, req.volume), true))
             }
         }
     };
     if let Some((usage, cube)) = usage {
-        observe_usage_and_extent(Some(usage), features, extent_fits(cube), evidence, visit);
+        observe_usage_and_extent_after(stop, Some(usage), features, extent_fits(cube), evidence, visit);
     } else {
         visit(w::CREATE_USAGE, Outcome::Unresolved("image_create_usage_flags"), None);
         visit(w::CREATE_EXTENT, Outcome::Unresolved("image_create_extent_route"), None);
@@ -262,33 +268,74 @@ pub(in crate::gpu::native_frame::images) fn observe_request_with<E: Into<ExtentC
     }
 }
 
+/// The extent and usage rules in the native order (`create_with`: the device's limits, then the format's features against the usage).
 pub(in crate::gpu::native_frame::images) fn observe_usage_and_extent(usage: Option<vk::ImageUsageFlags>, features: vk::FormatFeatureFlags, extent_fits: impl Into<ExtentCheck>, evidence: &mut Evidence,
-    mut visit: impl FnMut(w::Rule, Outcome, Option<&'static str>),
+    visit: impl FnMut(w::Rule, Outcome, Option<&'static str>),
 ) {
-    let refusal = usage.and_then(|usage| crate::gpu::offer::Offer::image_usage_refusal(usage, features));
-    visit(w::CREATE_USAGE, usage.map_or(Outcome::Unresolved("image_create_usage_flags"), |_| Outcome::Exact(refusal.is_none())), refusal);
-    if let Some(why) = refusal {
-        evidence.failure(why);
-    }
-    observe_extent(extent_fits, evidence, visit);
+    observe_usage_and_extent_after(None, usage, features, extent_fits, evidence, visit);
 }
+
+/// `stop`: the native refusal already made (the rules here are then the research pass's).
+fn observe_usage_and_extent_after(stop: Option<&'static str>, usage: Option<vk::ImageUsageFlags>, features: vk::FormatFeatureFlags,
+    extent_fits: impl Into<ExtentCheck>, evidence: &mut Evidence, mut visit: impl FnMut(w::Rule, Outcome, Option<&'static str>),
+) {
+    let stop = observe_extent_after(stop, extent_fits, evidence, &mut visit).or(stop);
+    let refusal = usage.and_then(|usage| crate::gpu::offer::Offer::image_usage_refusal(usage, features));
+    match (usage, stop) {
+        (None, _) => visit(w::CREATE_USAGE, Outcome::Unresolved("image_create_usage_flags"), refusal),
+        (Some(_), None) => {
+            visit(w::CREATE_USAGE, Outcome::Exact(refusal.is_none()), refusal);
+            if let Some(why) = refusal {
+                evidence.failure(why);
+            }
+        }
+        (Some(_), Some(native)) => {
+            visit(w::CREATE_USAGE, Outcome::Unresolved(EARLIER_CREATE_REFUSED), refusal);
+            if let Some(why) = refusal {
+                evidence.research(format!("{why}: image create usage: after native stop at {native}"));
+            }
+        }
+    }
+}
+
+/// The survey row of a create rule after the creation's native stop.
+const EARLIER_CREATE_REFUSED: &str = "earlier_create_predicate_refused";
 
 pub(in crate::gpu::native_frame::images) fn observe_extent(extent_fits: impl Into<ExtentCheck>, evidence: &mut Evidence,
     mut visit: impl FnMut(w::Rule, Outcome, Option<&'static str>),
 ) {
-    match extent_fits.into() {
-        ExtentCheck::Fits => visit(w::CREATE_EXTENT, Outcome::Exact(true), None),
-        ExtentCheck::OverLimit => {
-            visit(w::CREATE_EXTENT, Outcome::Exact(false), None);
-            evidence.failure(name::IMAGE_OVER_LIMIT);
-        }
-        ExtentCheck::FormatUnsupported => {
-            visit(w::CREATE_EXTENT, Outcome::Exact(false), Some(FORMAT_NOT_OFFERED));
-            evidence.failure(FORMAT_NOT_OFFERED);
-        }
+    let _ = observe_extent_after(None, extent_fits, evidence, &mut visit);
+}
+
+/// The extent rule; returns its refusal when it is the native stop (`stop` is `None`). After a stop the row is
+/// `earlier_create_predicate_refused` and a refusal is a research line.
+fn observe_extent_after(stop: Option<&'static str>, extent_fits: impl Into<ExtentCheck>, evidence: &mut Evidence,
+    visit: &mut impl FnMut(w::Rule, Outcome, Option<&'static str>),
+) -> Option<&'static str> {
+    let (refusal, reason) = match extent_fits.into() {
+        ExtentCheck::Fits => (None, None),
+        ExtentCheck::OverLimit => (Some(name::IMAGE_OVER_LIMIT), None),
+        ExtentCheck::FormatUnsupported => (Some(FORMAT_NOT_OFFERED), Some(FORMAT_NOT_OFFERED)),
         ExtentCheck::Missing => {
             visit(w::CREATE_EXTENT, Outcome::Unresolved("device_extent_or_cube_limits"), None);
             evidence.unevaluated("image_create:device_extent_limits");
+            return None;
+        }
+    };
+    match stop {
+        None => {
+            visit(w::CREATE_EXTENT, Outcome::Exact(refusal.is_none()), reason);
+            if let Some(why) = refusal {
+                evidence.failure(why);
+            }
+            refusal
+        }
+        Some(native) => {
+            visit(w::CREATE_EXTENT, Outcome::Unresolved(EARLIER_CREATE_REFUSED), reason);
+            if let Some(why) = refusal {
+                evidence.research(format!("{why}: image create extent: after native stop at {native}"));
+            }
+            None
         }
     }
 }

@@ -53,8 +53,6 @@ pub(crate) use fixm3b1_attachments::{AttachmentRig as Fixm3b1AttachmentRig, carr
 #[cfg(test)]
 pub(crate) use fixm3b1_attachments::{absent_span_input as fixm3b1b_absent_span_input, other_cell_input as fixm3b1b_other_cell_input,
     attachment_view as fixm3b1b_attachment_view};
-#[cfg(test)]
-pub(crate) use fixm2a2_writers::sparse_layout_refused_batch as fixm2a2_sparse_layout_refused;
 mod diagnostics;
 pub(super) mod depth_layout;
 mod evict;
@@ -2275,11 +2273,19 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     fn observe_texture(&self, arena: &dyn Arena, tsharp: &[u32; 8], write: bool, uses: ImageUses, evidence: &mut super::issue::allwhy::Evidence) {
         use super::issue::allwhy::{ImageCheck, ImageWork};
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
-        let spec = tsharp::observe_spec(tsharp, uses, write, evidence);
-        self.observe_texture_planes(arena, tsharp, write, spec.as_ref(), evidence);
+        // The use in the native order (`texture_used`): the decode and the depth or stencil plane checks (`preflight_texture_planes`), the
+        // refill, then the surface's own checks (`texture_surface_of`) and its creation. The first refusal is the native stop; a later
+        // step's refusals are research lines (`NativeStop`).
+        let mut stop = super::issue::allwhy::NativeStop::default();
+        let spec = tsharp::observe_spec(tsharp, uses, write, &mut stop, evidence);
+        self.observe_texture_planes(arena, tsharp, write, spec.as_ref(), &mut stop, evidence);
         let Some(spec) = spec else { return };
         let key = self.canon(spec.t.base);
-        self.observe_texture_refill(arena, &spec, write, evidence);
+        stop.nested(evidence, |evidence| self.observe_texture_refill(arena, &spec, write, evidence));
+        // `texture_surface_of`'s checks come before it makes the image.
+        for name in self.survey_texture_impl::<true>(tsharp, write, uses, Some(spec.clone())) {
+            stop.refuse(evidence, name, None);
+        }
         let work = ImageWork::Texture(*tsharp, write);
         if write && self.refill_will_serve(key) && self.refill_view_owed(key, (spec.base_level, spec.base_level), (spec.base_layer, spec.view_layers)) {
             evidence.image_pending(work, ImageCheck::StorageOverwrite);
@@ -2289,17 +2295,14 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             let volume = spec.dim == Dim::D3;
             let format = self.observed_texture_format(&spec, write, uses);
             let wants_twin = D::WHAT_IF && ((uses.degamma && !uses.no_degamma && !write) || self.srgb_views.srgb_family.contains(&spec.t.base));
-            self.observe_create_request(&Request { format, cube, volume, width: spec.t.width, height: spec.t.height, depth: spec.depth, levels: spec.levels, layers: spec.layers },
-                spec.samples, false, wants_twin, work, evidence);
+            stop.nested(evidence, |evidence| self.observe_create_request(&Request { format, cube, volume, width: spec.t.width, height: spec.t.height, depth: spec.depth, levels: spec.levels, layers: spec.layers },
+                spec.samples, false, wants_twin, work, evidence));
             if !write || uses.fetch || uses.sample || uses.gather || uses.other {
                 evidence.image_pending(work, ImageCheck::TextureInitialContents);
             }
             evidence.image_pending(work, ImageCheck::TextureMemoryBind);
         } else if self.active.surfaces.get(&key).is_some_and(|e| e.touched != self.contents.frame_no || e.layers < spec.layers || family_of(e) != family_of_spec(&spec)) {
             evidence.image_pending(work, ImageCheck::TextureRebind);
-        }
-        for name in self.survey_texture_impl::<true>(tsharp, write, uses, Some(spec)) {
-            evidence.failure(name);
         }
     }
 

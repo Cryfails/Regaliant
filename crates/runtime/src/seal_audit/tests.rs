@@ -515,7 +515,6 @@ fn all_five_catalogues_use_one_audit() {
     image_batches_inner.push(crate::gpu::native_frame::images::cube_extent_domains());
     let (image_writers, image_writer_inputs) = crate::gpu::native_frame::images::fixm2a2_writer_batches();
     image_batches_inner.extend(image_writers);
-    image_batches_inner.push(crate::gpu::native_frame::images::fixm2a2_sparse_layout_refused());
     expected.extend(image_writer_inputs);
     let image_feed = crate::gpu::native_frame::images::sparse::feed::tests::feed_census_batch();
     use crate::gpu::native_frame::images::sparse::dense::fiximgk_witnesses as dense_witnesses;
@@ -618,8 +617,9 @@ fn all_five_catalogues_use_one_audit() {
     retired.push(translation_retired);
     let retired_kinds = fixdrawsb::target_kind_retirements();
     let live_only_branches = [crate::gpu::native_frame::images::DEVICE_VIEW_LIVE_ONLY];
+    let branches = [crate::gpu::native_frame::images::sparse::attempt::fixm3b4_proof::branch_proof()];
     let proofs = Proofs { domains: &domains, absent: &absent, live_only: &live_only, retired: &retired,
-        retired_kinds: &retired_kinds, live_only_branches: &live_only_branches };
+        retired_kinds: &retired_kinds, live_only_branches: &live_only_branches, branches: &branches };
     let batches = compute_batches.iter().chain(fixcompc_fixtures::fixcompc_seal_fixtures())
         .chain(&draw_batches)
         .chain(&image_batches_inner).chain(image_batches)

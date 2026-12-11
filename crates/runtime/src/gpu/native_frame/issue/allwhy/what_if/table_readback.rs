@@ -142,6 +142,24 @@ fn args_input(
     }
 }
 
+/// The refusal an indirect argument word takes when the log names no single writer: its own named refusal, or none for bytes no
+/// command wrote (the game's own memory). `None` for the log's refusal is a word with several recorded versions.
+fn indirect_writer_refusal(refusal: Option<&'static str>) -> Option<&'static str> {
+    match refusal {
+        Some("writer_unrecorded") => None,
+        Some(reason) => Some(reason),
+        None => Some("writer_multiple_versions"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn indirect_groups_take_the_logs_named_refusal() {
+    assert_eq!(indirect_writer_refusal(Some("writer_ambiguous")), Some("writer_ambiguous"));
+    assert_eq!(indirect_writer_refusal(Some("writer_unrecorded")), None);
+    assert_eq!(indirect_writer_refusal(None), Some("writer_multiple_versions"));
+}
+
 fn record_args(
     scope: &mut Scope, at: At, epoch: u64, publication: &TexturePublication, record: &[u32; ENTRY_WORDS],
     request: &ArgsRequest, fixture: bool,
@@ -163,6 +181,13 @@ fn record_args(
         let writer = if attribution.refusal.is_none() && attribution.known.len() == 1 {
             attribution.known.into_iter().next()
         } else {
+            // The log named no single writer of this argument word: the consumer takes the log's own refusal
+            // (never a witness for it). A replay reports it; bytes no command wrote stay the game's own memory.
+            let reason = indirect_writer_refusal(attribution.refusal);
+            if let (Run::Replay { .. }, Some(reason)) = (run, reason) {
+                scope.replay_finding(at, Some(INDIRECT_GROUPS), "ordered_replay_writer", reason,
+                    format_args!("axis={axis} bytes={:#x}..{:#x}", range.base, range.base + range.len));
+            }
             None
         };
         let observed = FencedSelection { seal: publication.seal, mask };

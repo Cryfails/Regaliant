@@ -365,12 +365,15 @@ pub fn decide(regs: &Regs, log2: u32, depth: bool, z_log2: u32) -> Result<Raster
     decide_into(regs, log2, depth, z_log2, Err)
 }
 
-pub(super) fn observe(regs: &Regs, log2: u32, depth: bool, z_log2: u32, evidence: &mut super::issue::allwhy::Evidence) {
+/// The raster sample decision in the native order (`decide` stops at its first refusal); the first refusal is the native stop unless an
+/// earlier rule of the draw decode made it, every later one a research line (`NativeStop`).
+pub(super) fn observe(regs: &Regs, log2: u32, depth: bool, z_log2: u32, stop: &mut super::issue::allwhy::NativeStop,
+    evidence: &mut super::issue::allwhy::Evidence) {
     if let Err(name) = decide_into(regs, log2, depth, z_log2, |name| {
-        evidence.failure(name);
+        stop.refuse(evidence, name, None);
         Ok(())
     }) {
-        evidence.failure(name);
+        stop.refuse(evidence, name, None);
     }
 }
 
@@ -871,22 +874,28 @@ mod tests {
     }
 }
 
+/// fixm4tgt: the raster decision credits only its native stop (`decide`'s first refusal); a later field is a research line after it.
 #[cfg(test)]
 #[test]
 fn allwhy_keeps_the_first_multisample_error_and_visits_independent_fields() {
+    use super::issue::allwhy::{Evidence, NativeStop};
     use super::regs::Space;
     let mut regs = Regs::default();
     radv_words(&mut regs, 2);
     let aa = ctx(&regs, 0x28be0);
-    let mut clean = super::issue::allwhy::Evidence::default();
-    observe(&regs, 2, false, 0, &mut clean);
-    assert!(!clean.contains(refusal::MSAA_DISABLED));
-    assert!(!clean.contains(refusal::EXPOSED_SAMPLES));
+    let mut clean = Evidence::default();
+    observe(&regs, 2, false, 0, &mut NativeStop::default(), &mut clean);
+    assert!(!clean.has_failure());
+    assert!(clean.reason_lines().is_empty(), "{:#?}", clean.reason_lines());
     regs.set(Space::Ctx, (0x28a48 - 0x28000) / 4, 0);
     regs.set(Space::Ctx, (0x28be0 - 0x28000) / 4, aa & !(7 << 20));
     assert_eq!(decide(&regs, 2, false, 0).err(), Some(refusal::MSAA_DISABLED));
-    let mut evidence = super::issue::allwhy::Evidence::default();
-    observe(&regs, 2, false, 0, &mut evidence);
+    let mut evidence = Evidence::default();
+    let mut stop = NativeStop::default();
+    observe(&regs, 2, false, 0, &mut stop, &mut evidence);
+    assert_eq!(stop.at(), Some(refusal::MSAA_DISABLED));
     assert!(evidence.contains(refusal::MSAA_DISABLED));
-    assert!(evidence.contains(refusal::EXPOSED_SAMPLES));
+    assert!(!evidence.contains(refusal::EXPOSED_SAMPLES));
+    let research = format!("research {}: after native stop at {}", refusal::EXPOSED_SAMPLES, refusal::MSAA_DISABLED);
+    assert!(evidence.reason_lines().contains(&research), "{:#?}", evidence.reason_lines());
 }

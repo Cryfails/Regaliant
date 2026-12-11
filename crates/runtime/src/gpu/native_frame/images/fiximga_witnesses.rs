@@ -1509,6 +1509,16 @@ fn refill_writer_batch() -> (WitnessBatch, Vec<Input>) {
     let unknown = writer_recorder(GuestRange { base: end, len: range.len }, None);
     assert_eq!(read(&images, &arena, &unknown).unwrap().unwrap().cells[0].route, Route::Device);
 
+    // The cell's bytes can also come from the held image's own resident version of the cell. The log is asked for that kind too:
+    // with only the image's writer recorded (the arena buffer has none), both decisions are witnessed on that writer.
+    let cell_image = ImageVersion { mip: levels.0, ..image };
+    let resident = writer_recorder_for(range, Resource::Image(cell_image), None);
+    writer_case(&images.contents.ledger.diagnostics, REFILL_NEWER_ROW, "arena_not_newer");
+    assert_eq!(read(&images, &arena, &resident).unwrap().unwrap().cells[0].route, Route::Device);
+    writer_case(&images.contents.ledger.diagnostics, REFILL_HOME_ROW, "arena_device_written");
+    assert_eq!(read(&images, &arena, &resident).unwrap().unwrap().cells[0].route, Route::Device);
+    cases += 2;
+
     // The sync a layer owes: nothing when the arena holds the newest bytes, the layer when the image does, a refusal
     // when the order of the two homes cannot be proven. The writer is the held image's own recorded write.
     // A one-level image: its resident version is named by one (incarnation, aspect, mip, layer).

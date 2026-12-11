@@ -102,46 +102,68 @@ pub(crate) fn with_image_writer<D: crate::gpu::native_frame::images::ImageDiagno
     read: super::super::writer_log::ReadVersion,
     decide: impl FnOnce(Option<&mut rdna::seal::Evaluation<'_, rdna::seal::On>>) -> T,
 ) -> T {
+    let mut decision = Some(decide);
+    with_image_writers(diagnostics, recorder, row, range, &[read], |evaluation| decision.take().expect("one read, one decision")(evaluation))
+}
+
+/// The same association for a decision whose bytes can come from more than one kind of resource: the decision is
+/// witnessed once for every read position whose command-time writer the log names, and its result is the one the
+/// production consumer adopts. Reads after the first stay silent when the log holds no writer of that kind for the bytes
+/// (the common case); an ambiguous or otherwise unnamed writer is recorded as the named refusal it is. A read with no
+/// recorded writer anywhere runs the decision once, unwitnessed, as `with_image_writer` always did.
+#[inline(always)]
+pub(crate) fn with_image_writers<D: crate::gpu::native_frame::images::ImageDiagnostics, T>(
+    diagnostics: &D,
+    recorder: Option<&dyn super::super::super::seam::Recorder>,
+    row: rdna::seal::RowKey<'static>,
+    range: super::super::super::super::compute::GuestRange,
+    reads: &[super::super::writer_log::ReadVersion],
+    mut decide: impl FnMut(Option<&mut rdna::seal::Evaluation<'_, rdna::seal::On>>) -> T,
+) -> T {
     use rdna::seal::{Evaluation, Occurrence, Provenance, Run};
 
     if !D::WHAT_IF {
         return decide(None);
     }
-    let mut decision = Some(decide);
     let mut result = None;
     diagnostics.what_if(|visits| {
-        let Some(mut input) = visits.image_input(row, row.prerequisite) else { return };
-        let mut game = super::game_memory::Tally::default();
-        let writer = recorder.and_then(|rec| rec.writer_log())
-            .ok_or("writer_unrecorded").and_then(|log| log.image_source_counted(range, read, &mut game));
-        // The read's bytes no executed command wrote are the game's own memory: one counted line of the command.
-        visits.game_memory.add(visits.owner, &game);
-        let (owner, version, read_position) = match writer {
-            Ok(source) => source,
-            Err(reason) => {
-                visits.check(Rule { id: row.check, reason, source: "executed image writer index" },
-                    0, Outcome::Unresolved(reason), Some(range.base), Some(reason));
-                return;
+        for (position, &read) in reads.iter().enumerate() {
+            let Some(mut input) = visits.image_input(row, row.prerequisite) else { return };
+            let mut game = super::game_memory::Tally::default();
+            let writer = recorder.and_then(|rec| rec.writer_log())
+                .ok_or("writer_unrecorded").and_then(|log| log.image_source_counted(range, read, &mut game));
+            // The read's bytes no executed command wrote are the game's own memory: one counted line of the command.
+            visits.game_memory.add(visits.owner, &game);
+            let (owner, version, read_position) = match writer {
+                Ok(source) => source,
+                Err(reason) => {
+                    if position == 0 || reason != "writer_unrecorded" {
+                        visits.check(Rule { id: row.check, reason, source: "executed image writer index" },
+                            0, Outcome::Unresolved(reason), Some(range.base), Some(reason));
+                    }
+                    continue;
+                }
+            };
+            if input.run != Run::Fixture {
+                input.scenario = "ordered_image_writer";
+                input.class = "command_time_range";
             }
-        };
-        if input.run != Run::Fixture {
-            input.scenario = "ordered_image_writer";
-            input.class = "command_time_range";
+            input.occurrence.generation = version.frame;
+            input.provenance = Provenance::OrderedImageWriter {
+                writer: Occurrence { command: owner.at.cmd(), version: version.position, generation: version.frame },
+                bytes: range.base..range.base + range.len,
+                read_position,
+            };
+            #[cfg(test)]
+            if input.run == Run::Fixture {
+                visits.writer_fixture_inputs.push(input.clone());
+            }
+            let mut evaluation = Evaluation::begin(&mut visits.sealed, || input);
+            let decided = decide(Some(&mut evaluation));
+            result.get_or_insert(decided);
         }
-        input.occurrence.generation = version.frame;
-        input.provenance = Provenance::OrderedImageWriter {
-            writer: Occurrence { command: owner.at.cmd(), version: version.position, generation: version.frame },
-            bytes: range.base..range.base + range.len,
-            read_position,
-        };
-        #[cfg(test)]
-        if input.run == Run::Fixture {
-            visits.writer_fixture_inputs.push(input.clone());
-        }
-        let mut evaluation = Evaluation::begin(&mut visits.sealed, || input);
-        result = Some(decision.take().unwrap()(Some(&mut evaluation)));
     });
-    result.unwrap_or_else(|| decision.take().unwrap()(None))
+    result.unwrap_or_else(|| decide(None))
 }
 
 #[derive(Default)]
@@ -477,18 +499,8 @@ impl Visits {
     pub(crate) fn native_check(&mut self, rule: Rule, part: u8, predicate: fence::Predicate,
         value: Option<u64>, reason: Option<&'static str>,
     ) {
-        let shadow = match predicate {
-            fence::Predicate::ArenaCoverage { newer } => fence::tainted(newer, "arena_write_coverage_at_image_layer_stamp"),
-            fence::Predicate::ArenaRoute { device } => fence::tainted(device, "arena_source_equals_command_time_writer"),
-            fence::Predicate::SyncRefusal { refusal, proof } => fence::tainted(refusal.is_none(), proof),
-            fence::Predicate::SyncOwed { owed, proof } => fence::tainted(owed, proof),
-            _ => {
-                let origin = self.owner.map_or(Origin::Frame, Origin::Command);
-                self.items.push(predicate.visit(origin, rule, part, value, reason));
-                return;
-            }
-        };
-        self.image_shadow(rule, part, shadow, value, reason);
+        let origin = self.owner.map_or(Origin::Frame, Origin::Command);
+        self.items.push(predicate.visit(origin, rule, part, value, reason));
     }
 
     pub(in crate::gpu::native_frame) fn image_shadow(&mut self, rule: Rule, part: u8, outcome: Outcome,

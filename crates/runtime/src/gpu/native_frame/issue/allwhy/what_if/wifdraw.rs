@@ -2341,11 +2341,21 @@ mod tests {
     #[test]
     fn target_type_partition_matches_real_views_including_the_interior_encoding() {
         let mut regs = Regs::unwritten();
-        // A bound colour format while RESOURCE_TYPE itself has no write.
-        regs.set(Space::Ctx, (0x28c70 - 0x28000) / 4, 0x1a << 2);
         let at = At { queue: 0, submit: 0, seq: 1, packet: 0 };
-        let mut scope = Scope::default();
-        images::what_if_target_spec(&regs, Some(0), &mut Visit { at, scope: &mut scope });
+        let rows = |regs: &Regs| {
+            let mut scope = Scope::default();
+            images::what_if_target_spec(regs, Some(0), &mut Visit { at, scope: &mut scope });
+            scope
+        };
+        // fixm4tgt: an unmapped format (0x1a) is a proved native stop before the view, so the view rows after it are the research pass's
+        // `earlier_target_predicate_refused`, never a partition.
+        regs.set(Space::Ctx, (0x28c70 - 0x28000) / 4, 0x1a << 2);
+        let stopped = rows(&regs);
+        let record = stopped.checks[&at].iter().find(|c| matches!(c.rule, Rule::DrawCoverage(rule) if stopped.draw_rules.get(rule).id == "draw.color.resource_type")).unwrap();
+        assert_eq!(record.outcome, Outcome::Unresolved("earlier_target_predicate_refused"));
+        // A bound, mapped colour format (8_8_8_8 UNORM) while RESOURCE_TYPE itself has no write.
+        regs.set(Space::Ctx, (0x28c70 - 0x28000) / 4, 10 << 2);
+        let scope = rows(&regs);
         let checks = &scope.checks[&at];
         let record = checks.iter().find(|c| matches!(c.rule, Rule::DrawCoverage(rule) if scope.draw_rules.get(rule).id == "draw.color.resource_type")).unwrap();
         let Outcome::Finite { encodings: 4, pass_bits } = record.outcome else { panic!("{:?}", record.outcome) };

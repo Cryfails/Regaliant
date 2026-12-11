@@ -39,6 +39,8 @@ fn never_asked(_: U) -> Option<CubeLimits> {
 
 const BASE: U = U::from_raw(U::SAMPLED.as_raw() | U::TRANSFER_SRC.as_raw() | U::TRANSFER_DST.as_raw());
 
+/// fixm4tgt: the create rules in the native order (`create_with`: the cube flags, the device's extent limits, the format's features
+/// against the usage), stopping at the first refusal: only that stop is a failing rule, every later refusal is a research line.
 #[test]
 fn allwhy_reports_available_extent_usage_and_cube_rules_independently() {
     use crate::gpu::native_frame::issue::allwhy::Evidence;
@@ -52,9 +54,25 @@ fn allwhy_reports_available_extent_usage_and_cube_rules_independently() {
             assert!(flag);
             Some(fits)
         }, None, &mut evidence);
-        assert_eq!(evidence.contains(name::IMAGE_CUBE_UNSUPPORTED), offered.is_none());
-        assert_eq!(evidence.contains(name::IMAGE_FORMAT_USAGE), !features.contains(Feat::SAMPLED_IMAGE));
-        assert_eq!(evidence.contains(name::IMAGE_OVER_LIMIT), !fits);
+        let cube_stop = offered.is_none();
+        let extent_stop = !cube_stop && !fits;
+        let usage_refused = !features.contains(Feat::SAMPLED_IMAGE);
+        assert_eq!(evidence.contains(name::IMAGE_CUBE_UNSUPPORTED), cube_stop);
+        assert_eq!(evidence.contains(name::IMAGE_OVER_LIMIT), extent_stop);
+        assert_eq!(evidence.contains(name::IMAGE_FORMAT_USAGE), !cube_stop && !extent_stop && usage_refused);
+        let stop = if cube_stop { Some(name::IMAGE_CUBE_UNSUPPORTED) } else if extent_stop { Some(name::IMAGE_OVER_LIMIT) } else { None };
+        let mut research = Vec::new();
+        if let Some(stop) = stop {
+            if cube_stop && !fits {
+                research.push(format!("research {}: image create extent: after native stop at {stop}", name::IMAGE_OVER_LIMIT));
+            }
+            if usage_refused {
+                research.push(format!("research {}: image create usage: after native stop at {stop}", name::IMAGE_FORMAT_USAGE));
+            }
+        }
+        research.sort();
+        let lines: Vec<_> = evidence.reason_lines().into_iter().filter(|line| line.starts_with("research ")).collect();
+        assert_eq!(lines, research, "features {features:?} offered {offered:?} fits {fits}");
     }
     let plain = req(F::R8G8B8A8_UNORM, 64, 32, 1, 1);
     let mut evidence = Evidence::default();
@@ -79,8 +97,12 @@ fn wifimg_known_cube_request_sees_both_device_limits_when_native_refuses() {
                 &mut evidence, |rule, outcome, _| visits.push((rule, outcome)));
             let cube_result = if native.is_ok() { Outcome::Selector { taken: true, route: "cube_compatible" } } else { Outcome::Exact(false) };
             assert!(visits.contains(&(w::CREATE_CUBE, cube_result)));
-            assert!(visits.contains(&(w::CREATE_USAGE, Outcome::Exact(feature != NONE))));
-            assert!(visits.contains(&(w::CREATE_EXTENT, Outcome::Exact(extent >= 64))));
+            // fixm4tgt: a rule after the native stop is never an exact row of its own.
+            let after = Outcome::Unresolved("earlier_create_predicate_refused");
+            let extent_row = if native.is_err() { after } else { Outcome::Exact(extent >= 64) };
+            let usage_row = if native.is_err() || extent < 64 { after } else { Outcome::Exact(feature != NONE) };
+            assert!(visits.contains(&(w::CREATE_USAGE, usage_row)));
+            assert!(visits.contains(&(w::CREATE_EXTENT, extent_row)));
         }
     }
 }

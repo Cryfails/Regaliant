@@ -11,7 +11,7 @@
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch;
 use super::issue::allwhy::what_if::{Outcome as RangeOutcome, wifrange::{RangeRule as R, Watch}};
 use super::compute::{self, AgcRegistry, GuestRange, Lookup, ProgramRegistry, content_hash, program_extent, refusal as cs_refusal};
-use super::draw::{CodeStore, Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
+use super::draw::{CodeRefusal, CodeStore, Instance, MissingProgram, ProgramStage, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
 use super::guest::{Addr, Guest, Val, Why};
 use super::coverproof::{self, StageCover};
 use super::issue::seam::{Arena, BufRef, Unrun};
@@ -1437,11 +1437,13 @@ fn atomic_resources(insts: &[rdna::Inst], plan: &Plan, mut select: impl FnMut(&r
 struct Tried<'a> {
     inner: &'a dyn Arena,
     ranges: RefCell<Vec<(u64, u64)>>,
+    /// Whether any read through it was answered (one flag write a read).
+    read_any: std::cell::Cell<bool>,
 }
 
 impl<'a> Tried<'a> {
     fn new(inner: &'a dyn Arena) -> Tried<'a> {
-        Tried { inner, ranges: RefCell::new(Vec::new()) }
+        Tried { inner, ranges: RefCell::new(Vec::new()), read_any: std::cell::Cell::new(false) }
     }
 
     fn note(&self, r: GuestRange) {
@@ -1460,7 +1462,11 @@ impl Arena for Tried<'_> {
     }
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.note(r);
-        self.inner.read(r, out)
+        let read = self.inner.read(r, out);
+        if read.is_ok() {
+            self.read_any.set(true);
+        }
+        read
     }
     fn gpu_written(&self, r: GuestRange) -> bool {
         let written = self.inner.gpu_written(r);
@@ -1519,6 +1525,8 @@ struct ProgramRead {
     result: Result<Arc<Code>, &'static str>,
     lookup: Lookup,
     seen: Option<(u64, Vec<(u64, u64)>)>,
+    /// The length of the program's bytes the arena could not supply at all (`missing_program_len`).
+    missing: Option<u64>,
 }
 
 enum ProgramSource<'a> {
@@ -1528,7 +1536,25 @@ enum ProgramSource<'a> {
         stamp: Option<u64>,
         tried: Vec<(u64, u64)>,
         words: Result<Vec<u32>, &'static str>,
+        missing: Option<u64>,
     },
+}
+
+/// The length of a stage program's bytes the arena could not supply at all, from what `program_words` already tried
+/// (no read of its own): a registered program whose one read of its registered size failed (`registered_words`; the
+/// size is the game's `sceAgcCreateShader` size), or an unregistered address where no read answered, down to the
+/// one-dword read `compute::read_prefix` ends with (`unregistered_words`): the program's first dword is absent. None:
+/// bytes were read and refused for what they hold, or the registration itself refused (`Moving`, `Refused`, a
+/// registered size under one dword).
+fn missing_program_len(lookup: Lookup, read_any: bool) -> Option<u64> {
+    if read_any {
+        return None;
+    }
+    match lookup {
+        Lookup::Registered { size, .. } if size >= 4 => Some(size as u64),
+        Lookup::Absent => Some(4),
+        _ => None,
+    }
 }
 
 impl ProgramSource<'_> {
@@ -2396,13 +2422,13 @@ impl<C: Census> NativeStages<C> {
     /// The program at `addr`, read through the arena: the registered size's words, cut at the last decoded
     /// instruction (`program_extent`).
     fn program(&mut self, mem: &StageMem<'_>, addr: u64) -> Result<Arc<Code>, Refuse> {
-        let (lookup, stamp, tried, words) = match self.program_source(mem, addr, || self.registry.lookup(addr)) {
+        let (lookup, stamp, tried, words, missing) = match self.program_source(mem, addr, || self.registry.lookup(addr)) {
             ProgramSource::Cached(found) => return found.result.clone().map_err(failed),
-            ProgramSource::Read { lookup, stamp, tried, words } => (lookup, stamp, tried, words),
+            ProgramSource::Read { lookup, stamp, tried, words, missing } => (lookup, stamp, tried, words, missing),
         };
         let made = words.and_then(|words| self.decode_program(words));
         let seen = stamp.map(|stamp| (stamp, tried));
-        self.code.insert(addr, ProgramRead { result: made.clone(), lookup, seen });
+        self.code.insert(addr, ProgramRead { result: made.clone(), lookup, seen, missing });
         made.map_err(failed)
     }
 
@@ -2415,7 +2441,8 @@ impl<C: Census> NativeStages<C> {
         let lookup = lookup();
         let tried = Tried::new(mem.arena);
         let words = Self::program_words(&tried, addr, lookup);
-        ProgramSource::Read { lookup, stamp, tried: tried.ranges.into_inner(), words }
+        let missing = if words.is_err() { missing_program_len(lookup, tried.read_any.get()) } else { None };
+        ProgramSource::Read { lookup, stamp, tried: tried.ranges.into_inner(), words, missing }
     }
 
     #[inline]
@@ -3957,29 +3984,33 @@ impl<C: Census> Stages for NativeStages<C> {
         self.stand_now.clone()
     }
 
-    fn code_only(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<Vec<CodeStore>, &'static str> {
+    fn code_only(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<Vec<CodeStore>, CodeRefusal> {
         let vs_addr = program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI));
         let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
         // The vertex stage's user data and counts as `vertex_spec` and `pixel_spec` take them.
-        let mut stages = vec![(vs_addr, user_count(sh(regs, GS_RSRC2)), NGG_USER_BASE, GS_USER_DATA)];
+        let mut stages = vec![(ProgramStage::Vertex, vs_addr, user_count(sh(regs, GS_RSRC2)), NGG_USER_BASE, GS_USER_DATA)];
         if ps_addr != 0 {
-            stages.push((ps_addr, user_count(sh(regs, PS_RSRC2)), 0, PS_USER_DATA));
+            stages.push((ProgramStage::Pixel, ps_addr, user_count(sh(regs, PS_RSRC2)), 0, PS_USER_DATA));
         }
         let mut stores = Vec::new();
-        for (addr, user_sgprs, user_base, user_data) in stages {
-            let code = self.program(mem, addr).map_err(|r| r.detail)?;
+        for (stage, addr, user_sgprs, user_base, user_data) in stages {
+            // The refusal of a program the arena could not supply names its range: what the read already held.
+            let code = self.program(mem, addr).map_err(|r| CodeRefusal {
+                refusal: r.detail,
+                missing: self.code.get(&addr).and_then(|read| read.missing).map(|len| MissingProgram { stage, base: addr, len }),
+            })?;
             // Code that jumps or calls through a register, or branches out of what was read, runs code not read here:
             // what that code writes is not known.
             if !closed_prefix(&code.insts) {
-                return Err("stage_code_leaves");
+                return Err(CodeRefusal::from("stage_code_leaves"));
             }
             if let Some(why) = rdna::analysis::unbounded_store(&code.insts) {
-                return Err(why);
+                return Err(CodeRefusal::from(why));
             }
             if !rdna::analysis::has_store(&code.insts) {
                 continue;
             }
-            let planned = self.plan(&code, user_sgprs, user_base).map_err(|r| r.detail)?;
+            let planned = self.plan(&code, user_sgprs, user_base).map_err(|r| CodeRefusal::from(r.detail))?;
             let user = stage_user(regs, user_data, user_sgprs);
             for res in planned.plan.resources.iter().filter(|r| r.written) {
                 stores.push(CodeStore { kind: res.kind, proven_extent: res.proven_extent, proven_index: res.proven_index, dwords: res.dwords.clone(), user: user.to_vec(), code_base: addr });

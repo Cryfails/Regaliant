@@ -70,12 +70,19 @@ pub(crate) enum SearchResult<'a> {
     Inconclusive(&'a str),
 }
 
+/// Closes one missing-input obligation of one occurrence. The production stop
+/// arm must have committed a sealed failure whose input carries
+/// `Provenance::Absent` for this operand. The proof itself never stands in for
+/// that event: it only names the absent operand and what was searched.
 pub(crate) struct AbsentInputProof<'a> {
     pub row: RowKey<'a>,
     pub run: Run,
     pub operand: &'a str,
+    /// Guest bytes of the absent operand. An unreached native result has none.
     pub bytes: Option<std::ops::Range<u64>>,
     pub consumer: Occurrence,
+    /// The writer occurrence that would have produced it. An unreached native
+    /// operation of the consumer's own command has no earlier writer.
     pub writer: Option<Occurrence>,
     pub expected_writer: &'a str,
     pub searched: &'a [(SearchSource, SearchResult<'a>)],
@@ -147,6 +154,8 @@ enum Missing {
     WrongOutcome,
     WrongBranch,
     WrongConsumption,
+    /// A sealed stop named an absent operand that no valid proof covers.
+    UnprovedAbsence,
 }
 
 struct Evidence<'a> {
@@ -228,6 +237,8 @@ fn provenance_valid(input: &Input) -> bool {
         Provenance::Device { offer, observation } => {
             *offer == input.device_offer && !observation.is_empty()
         }
+        Provenance::Absent { operand, stop, bytes } => nonempty(operand) && nonempty(stop)
+            && bytes.as_ref().is_none_or(|bytes| !bytes.is_empty()),
     }
 }
 
@@ -244,6 +255,7 @@ fn admit(
     want: &Entry<'_>,
     mode: AuditMode<'_>,
     exact: Option<&Input>,
+    absent: &[AbsentInputProof<'_>],
 ) -> Result<(), Missing> {
     let input = event.input;
     if input.scenario != want.scenario {
@@ -261,7 +273,18 @@ fn admit(
     {
         return Err(Missing::WrongInputIdentity);
     }
-    admit_binding(event.witness, want)
+    admit_binding(event.witness, want)?;
+    if let Provenance::Absent { operand, stop, .. } = input.provenance {
+        // Only the failing arm of the named stop leaves the operand
+        // unproduced. A passing stop means the input is present.
+        if event.witness.predicate() != stop || event.witness.outcome() != Outcome::Fail {
+            return Err(Missing::WrongOutcome);
+        }
+        if !absent.iter().any(|proof| valid_absence(proof, mode, want, input, operand)) {
+            return Err(Missing::UnprovedAbsence);
+        }
+    }
+    Ok(())
 }
 
 fn admit_binding(witness: &DecisiveWitness, want: &Entry<'_>) -> Result<(), Missing> {
@@ -411,32 +434,28 @@ fn valid_domain(proof: &DomainProof<'_>, rows: &[&Entry<'_>], direction: Directi
 fn valid_absence(
     proof: &AbsentInputProof<'_>,
     mode: AuditMode<'_>,
-    missing: &Entry<'_>,
-    occurrence: Option<&Input>,
+    want: &Entry<'_>,
+    input: &Input,
+    operand: &str,
 ) -> bool {
-    // A residual never substitutes for a missing premise, a varying class or an
-    // actual device observation. A GPU-resident resource is present.
-    if missing.kind != InputKind::Tainted
+    // A missing premise, a varying class or a device observation is never
+    // absent. A GPU-resident resource is present: every source must be searched
+    // and found empty. An unreached native result has no guest bytes and no
+    // earlier writer to name; an absent guest operand names exactly the bytes
+    // the native stop carried.
+    let Provenance::Absent { bytes, .. } = &input.provenance else {
+        return false;
+    };
+    if want.kind != InputKind::Tainted
         || proof.run != mode.run()
-        || !nonempty(proof.operand)
-        || !nonempty(proof.expected_writer)
-        || !nonempty(proof.reference)
-        || proof.bytes.as_ref().is_some_and(|bytes| bytes.is_empty())
-    {
-        return false;
-    }
-    let Some(input) = occurrence else {
-        return false;
-    };
-    let Provenance::Tainted(writer) = &input.provenance else {
-        return false;
-    };
-    if input.run != mode.run()
+        || proof.run != input.run
         || proof.row != input.row
         || proof.consumer != input.occurrence
-        || proof.writer != Some(writer.writer)
-        || proof.bytes.as_ref() != Some(&writer.bytes)
-        || proof.reference != missing.proof
+        || proof.operand != operand
+        || proof.bytes.as_ref() != bytes.as_ref()
+        || proof.writer.is_some()
+        || !nonempty(proof.expected_writer)
+        || proof.reference != want.proof
     {
         return false;
     }
@@ -717,7 +736,8 @@ pub(crate) fn verify_with_recording_gaps<'a>(
             ));
         }
         let mut row_gaps = Vec::new();
-        let mut missing = Vec::new();
+        // Obligations closed by a sealed stop over a proved absent operand.
+        let mut absent_closed = Vec::new();
         let mut classes = BTreeSet::new();
         let mut missing_classes = BTreeSet::new();
         for want in &requirements {
@@ -727,7 +747,6 @@ pub(crate) fn verify_with_recording_gaps<'a>(
             audit.expected_branches += instances.len().max(1);
             if instances.is_empty() {
                 audit.missing_branches += 1;
-                missing.push((*want, None));
                 missing_classes.insert(class);
                 missing_evidence(&mut row_gaps, want, None, None);
             }
@@ -736,8 +755,13 @@ pub(crate) fn verify_with_recording_gaps<'a>(
                 let committed =
                     row_events
                         .iter()
-                        .any(|event| match admit(event, want, mode, instance) {
-                            Ok(()) => true,
+                        .any(|event| match admit(event, want, mode, instance, proofs.absent) {
+                            Ok(()) => {
+                                if matches!(event.input.provenance, Provenance::Absent { .. }) {
+                                    absent_closed.push(*want);
+                                }
+                                true
+                            }
                             Err(reason) => {
                                 if nearest.is_none_or(|(prior, _)| reason > prior) {
                                     nearest = Some((reason, event));
@@ -747,7 +771,6 @@ pub(crate) fn verify_with_recording_gaps<'a>(
                         });
                 if !committed {
                     audit.missing_branches += 1;
-                    missing.push((*want, instance));
                     missing_classes.insert(class);
                     missing_evidence(
                         &mut row_gaps,
@@ -817,6 +840,22 @@ pub(crate) fn verify_with_recording_gaps<'a>(
             audit.gaps.extend(gaps.into_iter().map(|gap| format!("{} | {gap}", display_key(key))));
         } else if inaccessible {
             count.one_sided += 1;
+        } else if row_gaps.is_empty() && !absent_closed.is_empty() {
+            // The present case must fall to the stop's own witnessed pass arm.
+            let unpaired: Vec<_> = absent_closed.iter().filter(|want| {
+                !entries.iter().any(|other| other.row != key
+                    && other.binding.predicate == want.binding.predicate
+                    && other.binding.outcome == ExpectedOutcome::Pass)
+            }).map(|want| want.binding.predicate).collect();
+            if unpaired.is_empty() {
+                count.residual += 1;
+            } else {
+                count.gaps += 1;
+                audit.gaps.push(format!(
+                    "{} | absent input stop has no registered present witness: {}",
+                    display_key(key), unpaired.join(", "),
+                ));
+            }
         } else if row_gaps.is_empty() {
             if let Some(direction) = direction {
                 if domain.is_some_and(|proof| valid_domain(proof, &requirements, direction)) {
@@ -848,16 +887,6 @@ pub(crate) fn verify_with_recording_gaps<'a>(
                     }
                 }
             }
-        } else if unregistered.is_empty()
-            && !missing.is_empty()
-            && missing.iter().all(|&(want, occurrence)| {
-                proofs
-                    .absent
-                    .iter()
-                    .any(|proof| proof.row == key && valid_absence(proof, mode, want, occurrence))
-            })
-        {
-            count.residual += 1;
         } else if requirements.is_empty()
             && proofs.live_only.iter().any(|proof| {
                 proof.row == key

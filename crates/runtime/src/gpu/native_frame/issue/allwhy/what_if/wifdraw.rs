@@ -459,6 +459,29 @@ mod native {
 
 pub(super) use native::NativePredicate;
 
+/// One registered missing-input obligation: the row, its class and the operand
+/// that the failing arm of the named stop predicate leaves unproduced.
+#[derive(Clone, Copy)]
+pub(crate) struct AbsentOperand {
+    pub(crate) row: RowKey<'static>,
+    pub(crate) class: &'static str,
+    pub(crate) operand: &'static str,
+    pub(crate) stop: &'static str,
+}
+
+impl AbsentOperand {
+    pub(crate) const SCENARIO: &'static str = "absent_input";
+
+    pub(crate) fn input(self, at: At, run: rdna::seal::Run, specialization: &'static str) -> Input {
+        Input {
+            row: self.row, scenario: Self::SCENARIO, class: self.class,
+            occurrence: Occurrence { command: at.cmd(), version: at.seq, generation: 0 },
+            run, provenance: Provenance::Absent { operand: self.operand, stop: self.stop, bytes: None },
+            device_offer: 0, specialization,
+        }
+    }
+}
+
 pub(crate) struct Visit<'a> {
     pub(crate) at: At,
     pub(crate) scope: &'a mut Scope,
@@ -499,6 +522,8 @@ pub(super) fn report_sealed_draw(batch: &rdna::seal::WitnessBatch, text: &mut St
 #[cfg(test)]
 pub(crate) use crate::gpu::native_frame::draw::tests::witness_draw::fixdrawsc::{
     batches as fixdrawsc_batches, domains as fixdrawsc_domains, retirements as fixdrawsc_retirements,
+    absent_resolve_stops as fixm3b2_absent_resolve_stops, ABSENT_RESOLVE_AT as FIXM3B2_ABSENT_RESOLVE_AT,
+    absent_program_stops as fixm3b2b_absent_program_stops,
 };
 #[cfg(test)]
 pub(crate) use crate::gpu::native_frame::draw::tests::witness_fixdrawsa::domains as fixdrawsa_domains;
@@ -1316,6 +1341,12 @@ impl Visit<'_> {
         };
         let evaluation = self.evaluation(reader.row(), scenario, reader.class(), provenance, 0, "ordered_guest_writer")?;
         Some(if let Some(input) = range_row { evaluation.with_related_inputs(vec![input]) } else { evaluation })
+    }
+
+    /// The missing-input obligation a native stop of this command carries as a
+    /// related input. It names the operand left unproduced by the stop's failing arm.
+    pub(crate) fn absent_input(&self, absent: AbsentOperand, specialization: &'static str) -> Option<Input> {
+        Some(absent.input(self.at, self.scope.sealed_run?, specialization))
     }
 
     pub(crate) fn evaluation(

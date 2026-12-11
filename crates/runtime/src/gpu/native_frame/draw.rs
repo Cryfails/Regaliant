@@ -985,6 +985,37 @@ pub struct CodeStore {
     pub code_base: u64,
 }
 
+/// The stage of a draw program `Stages::code_only` reads: the vertex (NGG) program of `SPI_SHADER_PGM_LO_ES`/`HI_ES`
+/// or the pixel program of `SPI_SHADER_PGM_LO_PS`/`HI_PS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramStage {
+    Vertex,
+    Pixel,
+}
+
+/// A stage program whose bytes the arena could not supply at all: its stage, guest address and the length the read
+/// asked for (`stagedecode::missing_program_len`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MissingProgram {
+    pub stage: ProgramStage,
+    pub base: u64,
+    pub len: u64,
+}
+
+/// Why `Stages::code_only` has no answer: the refusal's name and, when it is a program the arena could not supply,
+/// that program's range. The range is what the read already held; it changes no refusal and no order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeRefusal {
+    pub refusal: &'static str,
+    pub missing: Option<MissingProgram>,
+}
+
+impl From<&'static str> for CodeRefusal {
+    fn from(refusal: &'static str) -> Self {
+        Self { refusal, missing: None }
+    }
+}
+
 /// Where a draw's stages come from.
 pub trait Stages {
     fn take_table_census(&mut self) -> Option<super::compute::TableExtentCounts> { None }
@@ -1024,8 +1055,8 @@ pub trait Stages {
     /// What the draw's stages write, from their code alone (no resolved descriptors, no translation): the program of
     /// each stage is read, and a write no descriptor bounds names its cause. A stage whose code stores nothing is
     /// absent from the answer. Used for a draw whose stages did not prepare (`note_skipped_writes`).
-    fn code_only(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<Vec<CodeStore>, &'static str> {
-        Err("draw_stages_unprepared")
+    fn code_only(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<Vec<CodeStore>, CodeRefusal> {
+        Err(CodeRefusal::from("draw_stages_unprepared"))
     }
     /// Whether the code of every stage of the draw is a closed program that stores nothing (no store, atomic or write of any
     /// kind, bounded or not): such a draw writes nothing through its stages, whatever it binds. False when a stage cannot be read
@@ -6471,7 +6502,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let stores = match self.stages.code_only(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) }) {
             Ok(s) => s,
             Err(why) => {
-                *unknown = Some(why);
+                *unknown = Some(why.refusal);
                 return;
             }
         };
@@ -6966,12 +6997,27 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 let code_inert = match code {
                     Some(Ok(stores)) => {
                         let inert = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(inert_code_evaluation) {
-                            use_inert_code(&mut evaluation, &stores)
+                            use_inert_code(&mut evaluation, Ok(&stores))
                         } else {
-                            use_inert_code(&mut rdna::seal::Evaluation::off(), &stores)
+                            use_inert_code(&mut rdna::seal::Evaluation::off(), Ok(&stores))
                         };
                         if OBSERVE && let Some(visit) = &mut shadow {
                             visit.check(survey::INERT_STAGE_CODE, 0, allwhy::what_if::Outcome::Exact(inert), None);
+                        }
+                        inert
+                    }
+                    // A stage program the arena could not supply stops the code-only route on its failing arm: the
+                    // range names the bytes that exist nowhere for this command (the same refusal, nothing read again).
+                    Some(Err(CodeRefusal { refusal, missing: Some(program) })) => {
+                        let inert = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut()
+                            .and_then(|visit| missing_program_evaluation(visit, program))
+                        {
+                            use_inert_code(&mut evaluation, Err(program))
+                        } else {
+                            use_inert_code(&mut rdna::seal::Evaluation::off(), Err(program))
+                        };
+                        if OBSERVE && let Some(visit) = &mut shadow {
+                            visit.check(survey::INERT_STAGE_CODE, 0, allwhy::what_if::Outcome::Unresolved(refusal), None);
                         }
                         inert
                     }
@@ -6979,7 +7025,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         if OBSERVE && let Some(visit) = &mut shadow {
                             use allwhy::what_if::Outcome;
                             let outcome = match absent {
-                                Some(Err(why)) => Outcome::Unresolved(why),
+                                Some(Err(why)) => Outcome::Unresolved(why.refusal),
                                 _ => Outcome::NotApplicable("registers_can_write"),
                             };
                             visit.check(survey::INERT_STAGE_CODE, 0, outcome, None);
@@ -10241,13 +10287,27 @@ fn adopt_resolve_views<P: rdna::seal::EvaluationPolicy>(
     rdna::consume_decision!(P, evaluation, "draw.resolve.target_view.consume", pair)
 }
 
+/// A refused resolve view stops `resolve_cb` before its image uses, command
+/// buffer and begin pass run, so their results exist nowhere for this command.
+pub(crate) const RESOLVE_UNREACHED_AFTER_VIEWS: allwhy::what_if::wifdraw::AbsentOperand =
+    allwhy::what_if::wifdraw::AbsentOperand {
+        row: rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::resolve_cb",
+            check: "draw.resolve.unreached_environment", part: "missing input",
+            prerequisite: "actual image-use, command-buffer or begin-pass result absent; known geometry and device extent are evaluated independently" },
+        class: "after_view_stop",
+        operand: "resolve image-use, command-buffer and begin-pass results",
+        stop: "draw.resolve.target_view",
+    };
+
 fn resolve_view_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
     let row = rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::resolve_cb",
         check: "draw.resolve.target_view", part: "predicate part",
         prerequisite: "CB resolve and actual view-bind attempt" };
-    visit.evaluation(row, "observed", "resolve_view_pair", rdna::seal::Provenance::Exact {
+    let unreached = visit.absent_input(RESOLVE_UNREACHED_AFTER_VIEWS, "fixed_color_resolve");
+    let evaluation = visit.evaluation(row, "observed", "resolve_view_pair", rdna::seal::Provenance::Exact {
         facts: "ordered native resolve source and destination attachment binding results",
-    }, 0, "fixed_color_resolve")
+    }, 0, "fixed_color_resolve")?;
+    Some(evaluation.with_related_inputs(unreached.into_iter().collect()))
 }
 
 const RESOLVE_LOAD_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
@@ -10605,22 +10665,54 @@ fn inert_code_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal:
     }, 0, "inert_stage_code")
 }
 
+/// The missing-input row of the code-only route: its stop is `draw.inert_stage_code`, whose failing arm a stage
+/// program the arena could not supply takes.
+pub(crate) const INERT_CODE_MISSING_PROGRAM_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
+    family: "wifdraw", owner: "draw.rs::run", check: "draw.inert_stage_code_missing_program", part: "missing input",
+    prerequisite: "game program bytes or program address absent; no closed instruction set to analyze",
+};
+pub(crate) const INERT_CODE_STOP: &str = "draw.inert_stage_code";
+
+/// The class and operand name of a missing program, by stage (the two programs `Stages::code_only` reads).
+pub(crate) fn missing_program_operand(stage: ProgramStage) -> (&'static str, &'static str) {
+    match stage {
+        ProgramStage::Vertex => ("vertex_program", "vertex (NGG) stage program bytes at SPI_SHADER_PGM_LO_ES/HI_ES"),
+        ProgramStage::Pixel => ("pixel_program", "pixel stage program bytes at SPI_SHADER_PGM_LO_PS/HI_PS"),
+    }
+}
+
+/// The absent input the code-only stop carries: the missing program's operand and range, before the stop decides.
+pub(crate) fn missing_program_input(program: MissingProgram) -> (&'static str, rdna::seal::Provenance) {
+    let (class, operand) = missing_program_operand(program.stage);
+    (class, rdna::seal::Provenance::Absent {
+        operand, stop: INERT_CODE_STOP, bytes: Some(program.base..program.base + program.len),
+    })
+}
+
+fn missing_program_evaluation<'a>(visit: &'a mut DrawVisit<'_>, program: MissingProgram) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    let (class, provenance) = missing_program_input(program);
+    visit.evaluation(INERT_CODE_MISSING_PROGRAM_ROW, allwhy::what_if::wifdraw::AbsentOperand::SCENARIO, class,
+        provenance, 0, "inert_stage_code")
+}
+
+/// The code-only route: a draw whose stages' code stores nothing is inert. A program the arena could not supply has
+/// no instruction set to scan: the route stops on its failing arm, as it does for code that stores.
 #[inline]
 fn inert_code_predicate<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, stores: &[CodeStore],
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, code: Result<&[CodeStore], MissingProgram>,
 ) -> bool {
-    if stores.is_empty() {
-        rdna::decide!(P, evaluation, "draw.inert_stage_code.no_stores", true)
-    } else {
-        rdna::decide!(P, evaluation, "draw.inert_stage_code.stores", false)
+    match code {
+        Ok(stores) if stores.is_empty() => rdna::decide!(P, evaluation, "draw.inert_stage_code.no_stores", true),
+        Ok(_) => rdna::decide!(P, evaluation, "draw.inert_stage_code.stores", false),
+        Err(_) => rdna::decide!(P, evaluation, "draw.inert_stage_code.program_absent", false),
     }
 }
 
 #[inline]
 fn use_inert_code<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, stores: &[CodeStore],
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, code: Result<&[CodeStore], MissingProgram>,
 ) -> bool {
-    let inert = inert_code_predicate(evaluation, stores);
+    let inert = inert_code_predicate(evaluation, code);
     rdna::consume_decision!(P, evaluation, "draw.inert_stage_code.consume", inert)
 }
 

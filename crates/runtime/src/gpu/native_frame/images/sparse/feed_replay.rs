@@ -14,11 +14,11 @@ use crate::gpu::native_frame::{
 };
 use crate::mem::{self, BackingMapping, MapChange, MapOperation, MapRec, VmaKind};
 use ash::vk;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 #[path = "feed_replay/saved_planes.rs"]
 mod saved_planes;
-use saved_planes::{SavedPlaneIndex, SavedPlaneKey};
+use saved_planes::{CommandJoin, PlaneSource, Residual, SavedPlaneIndex, SavedPlaneKey};
 
 type Span = (u64, u64);
 
@@ -28,15 +28,6 @@ struct Plane {
     end: u64,
     image: u64,
     aspect: u32,
-}
-
-impl Plane {
-    fn matches(self, captured: MapPlane) -> bool {
-        self.start == captured.start
-            && self.image == captured.image
-            && self.aspect == captured.aspect
-            && captured.end.is_none_or(|end| self.end == end)
-    }
 }
 
 #[derive(Default)]
@@ -454,6 +445,28 @@ struct MapCounts {
     conflicts: usize,
     planes: BTreeMap<SavedPlaneKey, SavedPlaneCounts>,
     unindexed_events: usize,
+    extent_matches: usize,
+    command_extents: usize,
+    command_joins: CommandJoinCounts,
+    residuals: BTreeMap<Residual, usize>,
+    input_gaps: BTreeMap<Residual, usize>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct CommandJoinCounts {
+    exact: BTreeMap<SavedPlaneKey, usize>,
+    depends: BTreeMap<Residual, usize>,
+    residual: BTreeMap<Residual, usize>,
+}
+
+impl CommandJoinCounts {
+    fn note(&mut self, join: CommandJoin) {
+        match join {
+            CommandJoin::Exact(lifetime) => *self.exact.entry(lifetime).or_default() += 1,
+            CommandJoin::Depends(reason) => *self.depends.entry(reason).or_default() += 1,
+            CommandJoin::Residual(reason) => *self.residual.entry(reason).or_default() += 1,
+        }
+    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -495,7 +508,8 @@ fn check_backing(
     mapping: impl FnMut(u64) -> Option<BackingMapping>,
     allocated: bool,
 ) -> wf::MapDecision {
-    wf::backing_decision(mem::check_direct_backing(
+    let mut marker = None;
+    let check = mem::observe_direct_backing(
         range.0,
         range.1,
         mapping,
@@ -504,13 +518,19 @@ fn check_backing(
             // covered byte belongs to one allocation with the same exposure.
             allocated.then_some((1, 0))
         },
-    ))
+        |branch| marker = Some(branch),
+    );
+    wf::backing_decision(check, marker)
 }
 
 fn alias_decision(first: &[Span], second: &[Span]) -> wf::MapDecision {
-    wf::alias_decision(mem::direct_physical_alias(first.iter().copied(), || {
-        second.iter().copied().map(|span| ((), span))
-    }))
+    let mut marker = None;
+    let check = mem::observe_direct_physical_alias(
+        first.iter().copied(),
+        || second.iter().copied().map(|span| ((), span)),
+        |branch| marker = Some(branch),
+    );
+    wf::alias_decision(check, marker)
 }
 
 /// A passing completion requires a nonzero-protection Direct run at every
@@ -1176,70 +1196,49 @@ fn observe_map_changes(
     apertures: &[Span],
     registrations: &[MapPlane],
     planes: &ReplayPlanes,
+    saved: &SavedPlaneIndex,
     scope: &mut Scope,
 ) -> MapCounts {
+    let mut counts = MapCounts { input_gaps: saved.gaps.clone(), ..MapCounts::default() };
+    let mut holds_at_address = BTreeMap::new();
+    for hold in registrations.iter().filter(|row| row.change == PlaneChange::Hold) {
+        *holds_at_address.entry((hold.image, hold.aspect, hold.start)).or_insert(0usize) += 1;
+    }
+    let chronology = saved_planes::lifetimes(registrations, |observation| {
+        // At the hold the maps and guest layout evidence share a clock.
+        if observation.change == PlaneChange::Hold
+            && holds_at_address.get(&(observation.image, observation.aspect, observation.start)) == Some(&1)
+        {
+            saved.hold_plane(observation)
+        } else {
+            None
+        }
+    });
+    let mut by_address = BTreeMap::<_, Vec<_>>::new();
+    for &lifetime in &chronology {
+        by_address.entry(lifetime.key.address()).or_default().push(lifetime);
+    }
+    for &evidence in &saved.planes {
+        if matches!(evidence.key.source, PlaneSource::Command { .. }) {
+            counts.command_extents += usize::from(evidence.key.end.is_some());
+            let at_address = by_address.get(&evidence.key.address()).map_or(&[][..], Vec::as_slice);
+            counts.command_joins.note(saved_planes::join_command(evidence, saved.clock, at_address));
+        }
+    }
+    if changes.is_empty() {
+        return counts;
+    }
     let mut table = MappingTable::from_hold(hold);
     let mut history = ResidencyDomain::new(hold);
-    let mut counts = MapCounts::default();
-    let mut candidates: BTreeMap<Plane, bool> = planes
-        .by_start
-        .values()
-        .flatten()
+    let candidates: Vec<_> = planes.by_start.values().flatten()
+        .filter(|(plane, _)| !by_address.contains_key(&(plane.image, plane.aspect, plane.start)))
         .map(|(&plane, &carried)| (plane, carried))
         .collect();
-    for observation in registrations {
-        if let Some(end) = observation.end {
-            candidates
-                .entry(Plane {
-                    start: observation.start,
-                    end,
-                    image: observation.image,
-                    aspect: observation.aspect,
-                })
-                .or_default();
-        }
-    }
-    // A base-only observation attaches only when it names one candidate
-    // shape. Extents always come from a captured span or a native layout.
-    let mut by_plane = BTreeMap::<Plane, Vec<MapPlane>>::new();
-    for &observation in registrations {
-        let mut matching = candidates
-            .keys()
-            .filter(|&&plane| plane.matches(observation));
-        if let Some(&plane) = matching.next()
-            && matching.next().is_none()
-        {
-            by_plane.entry(plane).or_default().push(observation);
-        }
-    }
-    let mut variant_counts = BTreeMap::<u64, usize>::new();
-    for plane in candidates.keys().filter(|plane| plane.start == plane.image) {
-        *variant_counts.entry(plane.image).or_default() += 1;
-    }
-    let distinct_geometry =
-        |plane: Plane| variant_counts.get(&plane.image).copied().unwrap_or(0) <= 1;
-    let at = |p: Plane, carried: bool, generation: u64| -> Option<bool> {
-        let Some(records) = by_plane.get(&p) else {
-            return carried.then_some(true);
-        };
-        let has_hold = records
-            .iter()
-            .any(|record| record.change == PlaneChange::Hold);
-        let mut present =
-            usize::from(!has_hold && (carried || records[0].change == PlaneChange::Retire));
-        for obs in records {
-            // A registration carrying generation N follows publication N.
-            // Multiple old cache entries can hold the exact same guest
-            // extent. Retiring one removes only that observation.
-            if obs.generation < generation {
-                match obs.change {
-                    PlaneChange::Retire => present = present.saturating_sub(1),
-                    PlaneChange::Hold | PlaneChange::Register => present += 1,
-                }
-            }
-        }
-        Some(present != 0)
-    };
+    // A joined command uses the chronology's existing plane checks. For an
+    // undeclared plane, keep the conditional map-event overlap diagnostics.
+    let saved_candidates: Vec<_> = saved.planes.iter()
+        .filter(|p| !by_address.contains_key(&p.key.address()))
+        .collect();
     for &change in changes {
         let event = (change.start, change.end);
         let dense_before = dense_before(&table, &history, event, apertures, &planes.dense);
@@ -1278,43 +1277,72 @@ fn observe_map_changes(
             counts.exact += 1;
         }
         let mut checked_units = BTreeSet::new();
-        let active: Vec<_> = candidates
-            .iter()
-            .filter_map(|(&plane, &carried)| {
-                let status = at(plane, carried, change.generation);
-                (status != Some(false)).then_some((plane, status.is_some()))
-            })
+        let active_lifetimes: Vec<_> = chronology.iter()
+            .filter(|lifetime| lifetime.possibly_contains(change.generation))
             .collect();
+        let active: Vec<_> = active_lifetimes.iter()
+            .filter(|lifetime| lifetime.contains(change.generation))
+            .filter_map(|lifetime| lifetime.key.plane().map(|plane| (lifetime.key, plane)))
+            .chain(candidates.iter().filter(|(_, carried)| *carried).map(|&(plane, _)| {
+                (SavedPlaneKey::replay(plane), plane)
+            }))
+            .collect();
+        let mut variant_counts = BTreeMap::<u64, usize>::new();
+        for (_, plane) in &active {
+            if plane.start == plane.image {
+                *variant_counts.entry(plane.image).or_default() += 1;
+            }
+        }
+        let distinct_geometry =
+            |plane: Plane| variant_counts.get(&plane.image).copied().unwrap_or(0) <= 1;
         let mut indexed_event = false;
-        for &(plane, exact_registration) in &active {
+        let mut matched_extent = false;
+        for lifetime in active_lifetimes {
+            let key = lifetime.key;
+            if key.possibly_touches(event) {
+                if key.end.is_none() {
+                    note_plane_residual(&mut counts, key, Residual::PlaneIdentity, scope);
+                } else if !lifetime.contains(change.generation) {
+                    matched_extent = true;
+                    note_plane_residual(&mut counts, key, Residual::RetiredVariant, scope);
+                }
+            }
+        }
+        for &(plane, _) in candidates.iter().filter(|(_, carried)| !carried) {
+            let key = SavedPlaneKey::replay(plane);
+            if key.possibly_touches(event) {
+                matched_extent = true;
+                note_unjoined_plane(&mut counts, key, change.generation, scope);
+            }
+        }
+        for evidence in &saved_candidates {
+            let key = evidence.key;
+            if !key.possibly_touches(event) {
+                continue;
+            }
+            if let Some(reason) = evidence.missing {
+                note_plane_residual(&mut counts, key, reason, scope);
+            } else {
+                // The extent intersects exactly. Membership is conditional
+                // on where the registration and retirement fall on the map
+                // clock. Within the frame these two orders cover all cases:
+                // the event is outside the lifetime, or inside its interval.
+                matched_extent = true;
+                note_unjoined_plane(&mut counts, key, change.generation, scope);
+            }
+        }
+        for &(key, plane) in &active {
             let Some(range) = intersect(event, (plane.start, plane.end)) else {
                 continue;
             };
-            indexed_event |= exact_registration;
-            let key = SavedPlaneKey::chronology(
-                by_plane
-                    .get(&plane)
-                    .map_or(0, |records| records[0].generation),
-                plane,
-            );
-            if !exact_registration {
-                record_case(
-                    scope,
-                    wf::REPLAY_BACKING,
-                    change.generation,
-                    range,
-                    Some(plane),
-                    Predicate::Missing("saved_native_plane_registration_generation"),
-                    None,
-                    None,
-                );
-            }
+            indexed_event = true;
+            matched_extent = true;
             let mut depends =
                 backing_checks(&table, change, (plane.start, plane.end), Some(plane), scope);
             if domain {
                 note_frame_start_backings(&table, &history, change, range, Some(plane), scope);
             }
-            for &(other, _) in &active {
+            for &(_, other) in &active {
                 if other != plane {
                     depends |= alias_checks(&table, &history, change, plane, other, scope);
                 }
@@ -1377,45 +1405,107 @@ fn observe_map_changes(
                     );
                 }
             }
-            let result = counts.planes.entry(key).or_default();
-            if !exact_registration || missing_geometry {
-                result.residual += 1;
+            if missing_geometry {
+                counts.planes.entry(key).or_default().residual += 1;
+                *counts.residuals.entry(Residual::SparseUnits).or_default() += 1;
             } else if depends || domain {
-                result.depends += 1;
+                counts.planes.entry(key).or_default().depends += 1;
             } else {
-                result.exact += 1;
+                counts.planes.entry(key).or_default().exact += 1;
             }
         }
-        if !indexed_event {
-            counts.unindexed_events += 1;
+        counts.unindexed_events += usize::from(!indexed_event);
+        counts.extent_matches += usize::from(matched_extent);
+        if !matched_extent {
+            *counts.input_gaps.entry(Residual::PlaneIdentity).or_default() += 1;
+        }
+        if domain {
+            *counts.input_gaps.entry(Residual::MapOperation).or_default() += 1;
+        }
+        if event_checks {
+            *counts.input_gaps.entry(Residual::Allocation).or_default() += 1;
         }
     }
     counts
 }
 
+fn note_unjoined_plane(counts: &mut MapCounts, key: SavedPlaneKey, generation: u64, scope: &mut Scope) {
+    if saved_planes::clock_depends(generation) {
+        let row = counts.planes.entry(key).or_default();
+        if row.depends == 0 {
+            // This is a conditional overlap in the census. No production
+            // backing visit can witness it until the clock is joined.
+            scope.native_image_ring(None, wf::REPLAY_BACKING, 3, Predicate::Missing(Residual::ClockJoin.name()), Some(key.image), None);
+        }
+        row.depends += 1;
+        *counts.input_gaps.entry(Residual::ClockJoin).or_default() += 1;
+    } else {
+        note_plane_residual(counts, key, Residual::ClockJoin, scope);
+    }
+}
+
+fn note_plane_residual(counts: &mut MapCounts, key: SavedPlaneKey, reason: Residual, scope: &mut Scope) {
+    let row = counts.planes.entry(key).or_default();
+    // One diagnostic row per plane and residual class. The census keeps the
+    // number of event comparisons, including repeated changes of a range.
+    if row.residual == 0 {
+        scope.native_image_ring(None, wf::REPLAY_BACKING, 3, Predicate::Missing(reason.name()), Some(key.image), None);
+    }
+    row.residual += 1;
+    *counts.residuals.entry(reason).or_default() += 1;
+}
+
 pub(in crate::gpu::native_frame) fn observe_saved_map_changes(
-    save: &Save,
+    save: &Arc<Save>,
     frame: usize,
     planes: &ReplayPlanes,
     scope: &mut Scope,
 ) {
-    observe_saved_frame(save, frame, planes, scope);
+    let counts = observe_saved_frame(save, frame, planes, scope);
+    if counts.exact + counts.domain == 0 && counts.command_joins == CommandJoinCounts::default()
+        && counts.input_gaps.is_empty()
+    {
+        return;
+    }
+    let joins = &counts.command_joins;
+    let all = counts.planes.values().fold(SavedPlaneCounts::default(), |mut all, plane| {
+        all.exact += plane.exact;
+        all.depends += plane.depends;
+        all.residual += plane.residual;
+        all
+    });
+    crate::info!(
+        "wifimg saved planes frame={frame} events={} exact={} DEPENDS={} residual={} command_extents={} command_exact={} command_DEPENDS={} command_residual={} joined_lifetimes={}",
+        counts.exact + counts.domain, all.exact, all.depends, all.residual, counts.command_extents,
+        joins.exact.values().sum::<usize>(), joins.depends.values().sum::<usize>(),
+        joins.residual.values().sum::<usize>(), joins.exact.len(),
+    );
+    for (outcome, classes) in [
+        ("command_DEPENDS", &joins.depends),
+        ("command_residual", &joins.residual),
+        ("plane_residual", &counts.residuals),
+        ("input_gap", &counts.input_gaps),
+    ] {
+        // Report every missing-byte class, with a saved address/word example
+        // when provided, without a separate log line for each command.
+        let mut by_name = BTreeMap::new();
+        for (&reason, &count) in classes {
+            let (total, _) = by_name.entry(reason.name()).or_insert((0usize, reason));
+            *total += count;
+        }
+        for (name, (count, example)) in by_name {
+            crate::info!("wifimg saved planes frame={frame} {outcome} class={name} count={count} missing={}", example.evidence());
+        }
+    }
 }
 
 fn observe_saved_frame(
-    save: &Save,
+    save: &Arc<Save>,
     frame: usize,
     planes: &ReplayPlanes,
     scope: &mut Scope,
 ) -> MapCounts {
-    let Some(changes) = save
-        .meta
-        .map_changes
-        .get(frame)
-        .filter(|changes| !changes.is_empty())
-    else {
-        return MapCounts::default();
-    };
+    let changes = &save.meta.map_changes[frame];
     let needed: BTreeSet<_> = changes.iter().map(|e| e.generation).collect();
     let mut exact = BTreeMap::new();
     for (i, meta) in save.meta.maps.iter().enumerate() {
@@ -1427,47 +1517,23 @@ fn observe_saved_frame(
             exact.insert(meta.gen0, rows);
         }
     }
-    let hold = save.maps(frame).ok().flatten();
+    let hold = (!changes.is_empty()).then(|| save.maps(frame).ok().flatten()).flatten();
     let ranges: Vec<_> = save.meta.prt[frame]
         .iter()
         .map(|&(_, base, size)| (base, base + size))
         .collect();
-    let mut counts = observe_map_changes(
+    let gen0 = save.meta.maps[frame].as_ref().map_or(0, |meta| meta.gen0);
+    let saved = SavedPlaneIndex::read(save, frame, gen0);
+    observe_map_changes(
         changes,
         hold.as_deref(),
         &exact,
         &ranges,
         &save.meta.map_planes[frame],
         planes,
+        &saved,
         scope,
-    );
-    if save.meta.map_planes[frame].is_empty()
-        && let Some(meta) = &save.meta.maps[frame]
-    {
-        let index = SavedPlaneIndex::read(save, [frame]);
-        for &plane in index.at_hold(meta.gen0) {
-            let result = counts.planes.entry(plane).or_default();
-            let residual = if plane.end.is_some() {
-                "saved_native_plane_registration_generation"
-            } else {
-                "saved_native_plane_guest_extent"
-            };
-            for &change in changes {
-                if SavedPlaneIndex::possibly_touches(plane, (change.start, change.end)) {
-                    result.residual += 1;
-                    scope.native_image_ring(
-                        None,
-                        wf::REPLAY_BACKING,
-                        3,
-                        Predicate::Missing(residual),
-                        Some(plane.image),
-                        None,
-                    );
-                }
-            }
-        }
-    }
-    counts
+    )
 }
 
 #[cfg(test)]
@@ -1550,7 +1616,9 @@ pub(super) mod tests {
         let mut visits =
             crate::gpu::native_frame::issue::allwhy::what_if::wifimg::Visits::default();
         let mut check = |mem: &mem::MemState, end, expected| {
-            let decision = wf::backing_decision(mem.direct_backing_check(BASE, end));
+            let mut marker = None;
+            let check = mem.observe_direct_backing(BASE, end, |branch| marker = Some(branch));
+            let decision = wf::backing_decision(check, marker);
             assert_eq!(decision.case(), expected);
             visits.native_check(
                 wf::REPLAY_BACKING,
@@ -1648,6 +1716,7 @@ pub(super) mod tests {
                 &apertures,
                 &observations,
                 &planes,
+                &SavedPlaneIndex::default(),
                 &mut scope
             ),
             MapCounts::default()
@@ -1660,6 +1729,7 @@ pub(super) mod tests {
             &apertures,
             &observations,
             &planes,
+            &SavedPlaneIndex::default(),
             &mut scope,
         );
         assert_eq!((counts.exact, counts.domain, counts.depends), (4, 2, 2));
@@ -1699,6 +1769,7 @@ pub(super) mod tests {
             &apertures,
             &observations,
             &dense_planes,
+            &SavedPlaneIndex::default(),
             &mut dense_scope,
         );
         let dense_outcomes = dense_scope.fence_outcomes(wf::REPLAY_DENSE);
@@ -1769,6 +1840,7 @@ pub(super) mod tests {
             &[],
             &registrations,
             &ReplayPlanes::default(),
+            &SavedPlaneIndex::default(),
             &mut scope,
         );
         assert_eq!(
@@ -1798,6 +1870,7 @@ pub(super) mod tests {
             &[],
             &[],
             &ReplayPlanes::default(),
+            &SavedPlaneIndex::default(),
             &mut Scope::default(),
         );
         assert_eq!((counts.cross_checked, counts.conflicts), (1, 1));
@@ -1830,6 +1903,7 @@ pub(super) mod tests {
             &[(BASE, BASE + PAGE)],
             &[plane(BASE, PAGE, 0, PlaneChange::Hold)],
             &planes,
+            &SavedPlaneIndex::default(),
             &mut scope,
         );
         let generations: Vec<_> = scope
@@ -1869,6 +1943,7 @@ pub(super) mod tests {
             &[],
             &[],
             &ReplayPlanes::default(),
+            &SavedPlaneIndex::default(),
             &mut scope,
         );
         assert_eq!((counts.domain, counts.depends, counts.fails), (2, 1, 1));
@@ -1899,6 +1974,7 @@ pub(super) mod tests {
             &[(BASE, BASE + 3 * PAGE)],
             &[plane],
             &planes,
+            &SavedPlaneIndex::default(),
             &mut scope,
         );
         assert!(
@@ -1915,6 +1991,7 @@ pub(super) mod tests {
             &[],
             &[plane],
             &planes,
+            &SavedPlaneIndex::default(),
             &mut scope,
         );
         assert!(
@@ -1955,6 +2032,7 @@ pub(super) mod tests {
             &[],
             &observations,
             &ReplayPlanes::default(),
+            &SavedPlaneIndex::default(),
             &mut Scope::default(),
         );
         assert_eq!(counts.unindexed_events, 1);
@@ -1977,13 +2055,85 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn command_layout_join_counts_the_proven_lifetime_and_names_each_shortfall() {
+        use saved_planes::PlaneEvidence;
+
+        let occurrence = |seq, start, end, missing| PlaneEvidence {
+            key: SavedPlaneKey { generation: 2, source: PlaneSource::Command { queue: 5, seq, ordinal: 0 },
+                image: start, aspect: vk::ImageAspectFlags::COLOR.as_raw(), start, end },
+            missing,
+        };
+        let fixed = BASE;
+        let late = fixed + 2 * PAGE;
+        let unbounded = late + 2 * PAGE;
+        let unbounded_late = unbounded + 2 * PAGE;
+        let reused = unbounded_late + 2 * PAGE;
+        let absent = reused + 2 * PAGE;
+        let unknown = Residual::ContextWord(0x28ec0);
+        let mut saved = SavedPlaneIndex::default();
+        saved.clock = Some((2, 5));
+        saved.planes = vec![
+            occurrence(1, fixed, Some(fixed + PAGE), None),
+            occurrence(2, late, Some(late + PAGE), None),
+            occurrence(3, unbounded, Some(unbounded + PAGE), None),
+            occurrence(4, unbounded_late, Some(unbounded_late + PAGE), None),
+            occurrence(5, reused, Some(reused + PAGE), None),
+            occurrence(6, fixed, Some(fixed + 3 * PAGE), None),
+            occurrence(7, absent, Some(absent + PAGE), None),
+            occurrence(8, fixed, None, Some(unknown)),
+        ];
+        let mut open = plane(unbounded, PAGE, 2, PlaneChange::Hold);
+        open.end = None;
+        let mut open_late = plane(unbounded_late, PAGE, 2, PlaneChange::Register);
+        open_late.end = None;
+        let registered = [
+            plane(fixed, PAGE, 2, PlaneChange::Hold),
+            plane(fixed, 2 * PAGE, 2, PlaneChange::Hold), // same base, unequal extent
+            open,
+            plane(reused, PAGE, 2, PlaneChange::Hold),
+            open_late,
+            plane(reused, PAGE, 3, PlaneChange::Retire),
+            plane(reused, PAGE, 3, PlaneChange::Register), // equal extent, new lifetime
+            plane(late, PAGE, 5, PlaneChange::Register),
+        ];
+        let compare = |saved: &SavedPlaneIndex| {
+            observe_map_changes(&[], None, &BTreeMap::new(), &[], &registered,
+                &ReplayPlanes::default(), saved, &mut Scope::default()).command_joins
+        };
+        let result = compare(&saved);
+        let key = SavedPlaneKey { generation: 2, source: PlaneSource::Chronology(0),
+            image: fixed, aspect: vk::ImageAspectFlags::COLOR.as_raw(), start: fixed, end: Some(fixed + PAGE) };
+        assert_eq!(result.exact, [(key, 1)].into());
+        assert_eq!(result.depends, [(Residual::ClockJoin, 1), (Residual::RegistrationExtent, 1),
+            (Residual::RegistrationExtentAndClock, 1), (Residual::RegistrationVariant, 1)].into());
+        assert_eq!(result.residual, [(Residual::RegistrationMismatch, 1), (Residual::RegistrationAbsent, 1), (unknown, 1)].into());
+        assert!(result.depends.keys().chain(result.residual.keys()).all(|reason| !reason.evidence().is_empty()));
+
+        // A change outside the command's identity does not alter the join.
+        let change = [change(4, absent + PAGE, absent + 2 * PAGE, None)];
+        let with_event = observe_map_changes(&change, None, &BTreeMap::new(), &[], &registered,
+            &ReplayPlanes::default(), &saved, &mut Scope::default());
+        assert_eq!(with_event.command_joins, result);
+
+        // Legacy trace with no clock window and a post-retirement window.
+        saved.clock = None;
+        let legacy = compare(&saved);
+        assert!(legacy.exact.is_empty());
+        assert_eq!(legacy.depends[&Residual::ClockJoin], 2);
+        saved.clock = Some((4, 5));
+        let newer = compare(&saved);
+        assert!(newer.exact.keys().any(|key| key.start == reused && key.generation == 3));
+    }
+
+    #[test]
     fn map_domain_reads_the_real_4_2_capture_without_replaying() {
         use std::io::Write;
         let Some(path) = std::env::var_os("NFSAVE_MAP_DOMAIN_CAPTURE") else {
             return;
         };
-        let save = Save::open(std::path::Path::new(&path)).unwrap();
-        let mut report = std::io::stdout().lock();
+        let save = Arc::new(Save::open(std::path::Path::new(&path)).unwrap());
+        crate::hle::kernel::time::init_fixture_once(4_000_000_000);
+        let mut report = Vec::new();
         let mut total = MapCounts::default();
         for frame in 0..save.meta.frames {
             let stats = observe_saved_frame(
@@ -2000,6 +2150,13 @@ pub(super) mod tests {
             total.cross_checked += stats.cross_checked;
             total.conflicts += stats.conflicts;
             total.unindexed_events += stats.unindexed_events;
+            total.extent_matches += stats.extent_matches;
+            total.command_extents += stats.command_extents;
+            for (source, target) in [(stats.residuals, &mut total.residuals), (stats.input_gaps, &mut total.input_gaps)] {
+                for (reason, count) in source {
+                    *target.entry(reason).or_default() += count;
+                }
+            }
             for (key, result) in stats.planes {
                 writeln!(report,
                     "4-2 plane frame={frame} hold={} source={:?} image={:#x} aspect={:#x} start={:#x} end={:?} exact={} DEPENDS={} residual={}",
@@ -2010,6 +2167,9 @@ pub(super) mod tests {
                 aggregate.depends += result.depends;
                 aggregate.residual += result.residual;
             }
+            writeln!(report, "4-2 census frame={frame} command-extents={} extent-matches={}", stats.command_extents, stats.extent_matches).unwrap();
+            std::io::stdout().lock().write_all(&report).unwrap();
+            report.clear();
         }
         assert!(
             !total.planes.is_empty(),
@@ -2026,7 +2186,7 @@ pub(super) mod tests {
             });
         writeln!(
             report,
-            "4-2 map events: exact={} domain={} FAILS-FOR-ALL={} PASSES-FOR-ALL={} DEPENDS={} cross-checked={} conflicts={} unindexed={}",
+            "4-2 map events: exact={} domain={} FAILS-FOR-ALL={} PASSES-FOR-ALL={} DEPENDS={} cross-checked={} conflicts={} unindexed={} extent-matches={}",
             total.exact,
             total.domain,
             total.fails,
@@ -2034,22 +2194,31 @@ pub(super) mod tests {
             total.depends,
             total.cross_checked,
             total.conflicts,
-            total.unindexed_events
+            total.unindexed_events,
+            total.extent_matches
         ).unwrap();
         writeln!(
             report,
-            "4-2 plane observations: identities={} exact={} DEPENDS={} residual={}",
+            "4-2 plane observations: identities={} exact={} DEPENDS={} residual={} command-extents={}",
             total.planes.len(),
             totals.exact,
             totals.depends,
-            totals.residual
+            totals.residual,
+            total.command_extents
         )
         .unwrap();
+        for (kind, counts) in [("residual", total.residuals), ("input-gap", total.input_gaps)] {
+            for (reason, count) in counts {
+                writeln!(report, "4-2 {kind}: class={} count={count} evidence={}", reason.name(), reason.evidence()).unwrap();
+            }
+        }
         if save.meta.format == "NFSAVE3" {
             assert_eq!((total.exact, total.domain, total.cross_checked), (3, 45, 3));
             assert!(totals.residual > 0, "legacy hold gaps must be named");
+            assert!(total.command_extents > 0, "the saved commands supplied no guest plane extents");
         }
         assert_eq!(total.passes + total.fails + total.depends, total.domain);
         assert_eq!(total.conflicts, 0);
+        std::io::stdout().lock().write_all(&report).unwrap();
     }
 }

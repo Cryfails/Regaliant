@@ -275,6 +275,23 @@ impl Meta {
         }
         Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg, saved_plane_sources, nonres, metab, notes, cpur, cpuh, gpuw, maps, prt, mapchg, map_changes, map_planes })
     }
+
+    /// The offline census needs only the record header to verify which DB
+    /// producer layout it names, even for a multi-gigabyte packed image file.
+    pub(super) fn saved_plane_layouts(
+        &self, frame: usize, record: usize,
+        db: Option<Result<super::images::depth_layout::SavedDbTarget, &'static str>>,
+    ) -> super::savefmt::SavedPlaneLayouts {
+        let source = self.saved_plane_sources[frame][record];
+        let image = &self.gimg[frame].as_ref().unwrap().recs[record];
+        let evidence = super::savefmt::SavedPlaneLayouts {
+            depth: source.depth, stencil: image.stencil_layout, ..Default::default()
+        };
+        match source.producer {
+            Some(producer) => super::images::depth_layout::saved_gimg_db_evidence(db, image, producer, evidence),
+            None => evidence,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1008,7 +1025,31 @@ impl FileHost {
         self.gather(a, out, None);
     }
 
-    /// A resident byte for the dispatch proof path.
+    /// The offline plane scan requires all bytes of each operand. It uses
+    /// an isolated host so these reads do not change the replay's hole ledger.
+    pub(super) fn read_saved_exact(&self, a: u64, out: &mut [u8]) -> Result<(), &'static str> {
+        if !self.valid(a, out.len() as u64) {
+            return Err(HOLE_UNSAVED_READ);
+        }
+        if out.len() <= 32 {
+            let mut known = [false; 32];
+            let known = &mut known[..out.len()];
+            self.gather(a, out, Some(known));
+            return known.iter().all(|&byte| byte).then_some(()).ok_or(HOLE_UNSAVED_READ);
+        }
+        let mut known = vec![false; out.len().min(BLOCK_BYTES as usize)];
+        for (i, chunk) in out.chunks_mut(BLOCK_BYTES as usize).enumerate() {
+            let present = &mut known[..chunk.len()];
+            self.gather(a + i as u64 * BLOCK_BYTES, chunk, Some(present));
+            if !present.iter().all(|&byte| byte) {
+                return Err(HOLE_UNSAVED_READ);
+            }
+        }
+        Ok(())
+    }
+
+    /// Replay diagnostic input already resident in the host. Leave the block
+    /// cache and canonical hole ledger untouched when data is missing.
     pub(super) fn what_if_byte(&self, addr: u64) -> Option<u8> {
         self.fast::<1>(addr).map(|[byte]| byte)
     }

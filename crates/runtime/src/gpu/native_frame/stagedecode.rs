@@ -63,6 +63,8 @@ mod predicate;
 pub use predicate::StagePredicateVisit;
 #[cfg(test)]
 pub(crate) use wiftrans::tests::audit_stage_fixtures;
+mod saved_images;
+pub(super) use saved_images::{SavedImageGap, SavedImages};
 
 // ---------------------------------------------------------------------------------------------
 // Registers (every offset cited)

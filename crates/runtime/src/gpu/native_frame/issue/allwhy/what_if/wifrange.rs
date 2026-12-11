@@ -875,7 +875,7 @@ impl Watch for &Capture<'_> {
             rule: Rule::Range(RangeRule::GuestContents), predicate: None, part: 0, value: Some(address), reason: None,
             outcome: Outcome::Assumed { pass, proof: "skipped_writers_leave_this_dword_unchanged" },
             guard: Default::default(), range_guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.visit_site()), range_native: None, blockers,
-            compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false,
+            translation_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
         });
@@ -892,7 +892,7 @@ impl Capture<'_> {
         };
         self.scope.borrow_mut().checks.entry(self.at).or_default().push(super::Check {
             rule: Rule::Range(rule), part, outcome, value, reason, range_native: native_predicate, predicate,
-            compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false,
+            translation_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
             guard: Default::default(), range_guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.visit_site()),

@@ -70,6 +70,7 @@ mod batchshrink;
 pub mod export_class;
 pub mod floatmode;
 pub mod fmtplan;
+pub mod preflight;
 pub mod gs;
 mod mem;
 pub mod lodfeed;
@@ -1474,6 +1475,18 @@ pub const DUMP_STRIDE: u32 = 512;
 pub const DUMP_DWORDS: u32 = 8192 * DUMP_STRIDE;
 /// Flag in a vertex dump's instance count: positions only (see `Spec::dump`).
 pub const DUMP_POS: u32 = 1 << 31;
+/// Private replay result layout: a counter followed by this many words per
+/// slot: hit count, register value, and three invocation identity words.
+pub const PRIVATE_PROBE_SLOT_WORDS: u32 = 5;
+pub const PRIVATE_PROBE_MAX_SLOTS: u32 = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivateProbe {
+    pub pc: u32,
+    /// VGPRs 0..256, followed by SGPRs 0..128.
+    pub register_word: u32,
+    pub slots: u32,
+}
 /// Vertex slots per instance of a positions-only dump.
 pub const DUMP_POS_VERTICES: u32 = 64;
 
@@ -2632,6 +2645,8 @@ pub(crate) struct T<'a> {
     pub dump_buf: Option<Word>,
     table_probe: Option<(u32, u32)>,
     table_probe_output: Option<Word>,
+    private_probe: Option<PrivateProbe>,
+    private_probe_slot: Option<Word>,
     /// The LOD-statistics binding (`Spec::lod_stats`).
     pub lod_stats_var: Option<Word>,
     /// gl_HelperInvocation (fragment LOD statistics skip helper lanes).
@@ -4482,23 +4497,23 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
     s
 }
 
-fn emit_body<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst]) -> R<()> {
+fn emit_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst]) -> R<()> {
     pops_begin(tr)?;
     let starts = block_starts(code);
     if starts.len() == 1 {
         for ins in code {
             pops::boundary(tr, ins.pc)?;
             if ins.is_endpgm() { break; }
-            translate_inst::<TABLE_PROBE>(tr, ins)?;
+            translate_inst::<TABLE_PROBE, PRIVATE_PROBE>(tr, ins)?;
         }
         pops_end(tr)?;
         return ok(tr.b.ret());
     }
     match loop_ranges(code, &starts) {
         Some(loops) if !tr.spec.force_dispatcher && (loops.is_empty() || !tr.spec.dispatcher_for_loops) =>
-            emit_structured::<TABLE_PROBE>(tr, code, &starts, &loops),
+            emit_structured::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, &starts, &loops),
         _ if tr.pops_region.is_some() => Err(pops::WAIT_SEQUENCE.into()),
-        _ => emit_dispatch_loop::<TABLE_PROBE>(tr, code, &starts),
+        _ => emit_dispatch_loop::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, &starts),
     }
 }
 
@@ -4536,7 +4551,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
 pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
-    translate_inner::<false>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false)
+    translate_inner::<false, false>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None)
 }
 
 /// Replay-only compute module. Uses the same stage translator, descriptor
@@ -4547,7 +4562,7 @@ pub fn translate_table_probe(
     if !spec.bindless || spec.stage != Stage::Compute {
         return Err("table probe requires a bindless compute module".into());
     }
-    translate_inner::<false>(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model, None, true)
+    translate_inner::<false, false>(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model, None, true, None)
 }
 
 pub const TABLE_PROBE_MAX_JOBS: usize = 8;
@@ -4631,28 +4646,42 @@ pub fn translate_private_table_probe(code: &[Inst], plan: &Plan, spec: &Spec, su
     }
     let image_pc = mimg.ok_or_else(refuse)?;
     let frame = if subgroup_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(subgroup_lanes) };
-    translate_inner::<true>(code, plan, spec, frame, subgroup_lanes, true, false, Some((table_pc, image_pc)), false)
+    translate_inner::<true, false>(code, plan, spec, frame, subgroup_lanes, true, false, Some((table_pc, image_pc)), false, None)
 }
 
-fn translate_inner<const TABLE_PROBE: bool>(
+/// Translates the same guest program to a private pipeline that binds its own
+/// result buffer. The probe configuration never enters `Spec` or store keys.
+pub fn translate_private_probe(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, probe: PrivateProbe) -> R<Output> {
+    if spec.bindless || spec.batched || spec.addresses || spec.dump.is_some()
+        || spec.pops_interlock || spec.outlier.is_some() || spec.probe.is_some()
+        || !(1..=PRIVATE_PROBE_MAX_SLOTS).contains(&probe.slots)
+        || probe.register_word >= 384 || !code.iter().any(|ins| ins.pc == probe.pc && !ins.is_endpgm())
+    {
+        return Err("private_probe_configuration_unproved".into());
+    }
+    translate_inner::<false, true>(code, plan, spec, frame, subgroup_lanes, true, false, None, false, Some(probe))
+}
+
+fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
     strict_pops: bool, pops_memory_model: bool, table_probe: Option<(u32, u32)>, probe_table: bool,
+    private_probe: Option<PrivateProbe>,
 ) -> R<Output> {
-    if code.is_empty() {
+    if preflight::empty_program(code) {
         return Err("empty program".into());
     }
-    if (spec.gpu_loads != 0 || spec.gpu_res != 0) && !spec.addresses {
+    if preflight::missing_device_addresses(spec) {
         return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
     }
-    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
+    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| preflight::bad_resolved_resource(plan, spec, r)) {
         return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
     }
     let pops_region = if strict_pops { pops::prepare(code, spec)? } else { None };
-    if pops_region.is_some_and(|r| !r.preserves_memory(code, plan, spec)) {
+    if preflight::pops_memory_order_bad(pops_region, code, plan, spec) {
         return Err(pops::WAIT_SEQUENCE.into());
     }
     let needs_pops_memory = pops_region.is_some_and(pops::Region::uses_memory);
-    if needs_pops_memory && !pops_memory_model {
+    if preflight::pops_memory_unoffered(needs_pops_memory, pops_memory_model) {
         return Err(pops::MEMORY_UNOFFERED.into());
     }
     let lowered = pops_region.map(|r| r.body(code));
@@ -4677,11 +4706,11 @@ fn translate_inner<const TABLE_PROBE: bool>(
     // (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): which V# that is is known only when the command runs.
     let ring_writes = !TABLE_PROBE && (spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x)))) || buffer_ring(plan, spec));
     // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
-    if ring_writes && spec.batched {
+    if preflight::ring_batched(ring_writes, spec) {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
     }
     // The fixed layout (`Spec::bindless`): the SGPR data is read by its device address from the push constants.
-    if spec.bindless && spec.batched {
+    if preflight::fixed_batched(spec) {
         return Err("layout_fixed_unsupported:batched".into());
     }
     if spec.addresses || ring_writes || spec.bindless {
@@ -4772,7 +4801,7 @@ fn translate_inner<const TABLE_PROBE: bool>(
     let sg_waves = sg_waves_asked && sg_waves_why.is_none();
     // A wrapped interpolant channel (`PsWords::cyl_wrap`) is interpolated from the per-vertex values, which the device offers with
     // VK_KHR_fragment_shader_barycentric only (`Spec::barycentric`): a spec that asks for one without it is refused by name.
-    if spec.stage == Stage::Fragment && !spec.barycentric && !spec.ps_words.is_default() && spec.ps_words.cyl_wrap.iter().any(|&m| m != 0) {
+    if preflight::wrap_unoffered(spec) {
         return Err(CYL_WRAP_UNOFFERED.to_string());
     }
     let pv_locs = if (spec.barycentric || spec.bary_gs) && spec.stage == Stage::Fragment { per_vertex_locations(code, spec) } else { BTreeSet::new() };
@@ -4920,6 +4949,8 @@ fn translate_inner<const TABLE_PROBE: bool>(
         dump_buf: None,
         table_probe,
         table_probe_output: None,
+        private_probe,
+        private_probe_slot: None,
         lod_stats_var: None,
         helper_var: None,
         wg_id: None,
@@ -4974,20 +5005,20 @@ fn translate_inner<const TABLE_PROBE: bool>(
     if spec.bindless {
         // A binding of the old per-program set has no place in the fixed layout: refused by name, never bound as a guess.
         let own = |why: &str| Err(format!("layout_fixed_unsupported:{why}"));
-        if code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
+        if preflight::uses_gds(code) {
             return own("gds");
         }
-        if spec.write_marks && plan.resources.iter().any(|r| r.written) {
+        if preflight::write_marks(spec, plan) {
             return own("marks");
         }
-        if spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex) || spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex) {
+        if preflight::debug_binding(spec) {
             return own("debug");
         }
         #[cfg(feature = "loop-watchdog")]
         if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
             return own("watchdog");
         }
-        if !spec.addresses && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)) {
+        if preflight::requires_buffer_descriptor(spec, plan) {
             return own("buffer_descriptor");
         }
     }
@@ -5012,7 +5043,7 @@ fn translate_inner<const TABLE_PROBE: bool>(
         tr.decorate_binding(v, bnd);
         tr.watchdog = Some(v);
     }
-    if !spec.bindless && ((spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex)) || (spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex))) {
+    if !spec.bindless && (PRIVATE_PROBE || preflight::debug_binding(spec)) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Debug);
         tr.decorate_binding(v, bnd);
@@ -5297,6 +5328,10 @@ fn translate_inner<const TABLE_PROBE: bool>(
         let z = tr.u(0);
         tr.probe_var = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
     }
+    if PRIVATE_PROBE {
+        let invalid = tr.u(u32::MAX);
+        tr.private_probe_slot = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(invalid)));
+    }
     let mut table_pcs: Vec<u32> = tr.image_tables.values().copied().collect();
     table_pcs.sort();
     table_pcs.dedup();
@@ -5338,7 +5373,7 @@ fn translate_inner<const TABLE_PROBE: bool>(
         let fp = fmtplan::format_plan(code, plan, tr.spec.stage == Stage::Vertex).map_err(str::to_string)?;
         // A texel access whose byte offset has a register part has only the raw side by byte position, which reads by device address: a
         // translation with no address block has no form for it (the view side cannot show it).
-        if fp.texels.iter().any(|t| t.dynamic) && !(tr.spec.bindless && tr.spec.addresses) {
+        if preflight::dynamic_texel_unaddressable(&fp, tr.spec) {
             return Err(fmtplan::refusal::TEXEL_OFFSET_NOT_ELEMENT.to_string());
         }
         // Each vertex attribute is an input of the class the code uses its value as (Vulkan: the variable's numeric type must
@@ -5707,7 +5742,10 @@ fn translate_inner<const TABLE_PROBE: bool>(
     }
 
     // Body.
-    emit_body::<TABLE_PROBE>(&mut tr, code)?;
+    if PRIVATE_PROBE {
+        reserve_private_probe_slot(&mut tr, private_probe.expect("private probe translation"))?;
+    }
+    emit_body::<TABLE_PROBE, PRIVATE_PROBE>(&mut tr, code)?;
     ok(tr.b.end_function())?;
     tr.place_sgpr_hoist()?;
     // An output the position layout enables that no export wrote is a named refusal (`posexport`).
@@ -6233,7 +6271,7 @@ pub(crate) fn masked_skip(code: &[Inst], k: usize) -> Option<bool> {
     code[k + 1..].iter().take_while(|i| i.pc < target).all(exec_masked).then_some(taken)
 }
 
-fn emit_block_body<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
+fn emit_block_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
     // LDS accesses of other blocks are unknown here.
     tr.lds_state = 3;
     let mut next_pc = PC_EXIT;
@@ -6263,7 +6301,7 @@ fn emit_block_body<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], start: u3
                 let mut body = |tr: &mut T| {
                     tr.reset_vcache();
                     tr.lane_guard = true;
-                    let r = run.iter().try_for_each(|i| translate_inst::<TABLE_PROBE>(tr, i));
+                    let r = run.iter().try_for_each(|i| translate_inst::<TABLE_PROBE, PRIVATE_PROBE>(tr, i));
                     tr.lane_guard = false;
                     tr.reset_vcache();
                     r
@@ -6311,7 +6349,7 @@ fn emit_block_body<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], start: u3
             terminated = true;
             break;
         }
-        translate_inst::<TABLE_PROBE>(tr, ins)?;
+        translate_inst::<TABLE_PROBE, PRIVATE_PROBE>(tr, ins)?;
     }
     if !terminated {
         let x = tr.u(if end == u32::MAX { PC_EXIT } else { next_pc });
@@ -6364,12 +6402,12 @@ fn loop_ranges(code: &[Inst], starts: &BTreeSet<u32>) -> Option<Vec<(u32, u32)>>
 
 /// Structured control flow (see the module documentation): the blocks of
 /// [lo, hi) in address order, loops as structured loops.
-fn emit_structured<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)]) -> R<()> {
+fn emit_structured<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)]) -> R<()> {
     let first = code[0].pc;
     let s0 = tr.u(first);
     ok(tr.b.store(tr.pc_var, s0, None, []))?;
     let starts_vec: Vec<u32> = starts.iter().copied().collect();
-    emit_range::<TABLE_PROBE>(tr, code, &starts_vec, loops, 0, starts_vec.len(), None)?;
+    emit_range::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, &starts_vec, loops, 0, starts_vec.len(), None)?;
     emit_watchdog_record(tr)?;
     pops_end(tr)?;
     ok(tr.b.ret())?;
@@ -6378,16 +6416,16 @@ fn emit_structured<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &
 
 /// Blocks `lo..hi` of `starts`; `inside`: the header of the loop being
 /// emitted (its own range is not a nested loop).
-fn emit_range<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
+fn emit_range<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
     if tr.spec.dom_nest {
-        return emit_nested::<TABLE_PROBE>(tr, code, starts, loops, lo, hi, inside);
+        return emit_nested::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, lo, hi, inside);
     }
     let mut i = lo;
     while i < hi {
         let s = starts[i];
         if let Some(&(h, end)) = loops.iter().find(|&&(h, _)| h == s && Some(h) != inside) {
             let j = starts.iter().position(|&x| x >= end).unwrap_or(starts.len()).min(hi);
-            emit_loop::<TABLE_PROBE>(tr, code, starts, loops, i, j, h)?;
+            emit_loop::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, i, j, h)?;
             i = j;
             continue;
         }
@@ -6399,7 +6437,7 @@ fn emit_range<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32]
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(here, body, merge, []))?;
         e(tr.b.begin_block(Some(body)))?;
-        emit_block_body::<TABLE_PROBE>(tr, code, s, end)?;
+        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, s, end)?;
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;
         i += 1;
@@ -6473,7 +6511,7 @@ const MAX_NEST: u32 = 24;
 /// path from its dominator's region reaches (an if's join) needs no guard
 /// (`emit_tree`). Blocks no forward edge reaches hang off a virtual root and
 /// stay at the range's level.
-fn emit_nested<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
+fn emit_nested<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
     let mut nodes: Vec<Node> = Vec::new();
     let mut i = lo;
     while i < hi {
@@ -6563,7 +6601,7 @@ fn emit_nested<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32
     }
     let g = Graph { nodes, kids, succ, exits, pre, size, order };
     let top = g.kids[root].clone();
-    emit_tree::<TABLE_PROBE>(tr, code, starts, loops, &g, top, None, 0)
+    emit_tree::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, &g, top, None, 0)
 }
 
 /// Nodes `list` (siblings in address order) of `emit_nested`, each with
@@ -6573,7 +6611,7 @@ fn emit_nested<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32
 /// (no exits, no loops, every edge of the parent and of the earlier
 /// siblings' subtrees into those or to it) runs without a guard: the next
 /// address is certainly its own there.
-fn emit_tree<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32) -> R<()> {
+fn emit_tree<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32) -> R<()> {
     // The parent's region so far: its members, their edges leaving it, and
     // whether one may exit.
     let mut members: crate::HashSet<usize> = crate::HashSet::default();
@@ -6600,7 +6638,7 @@ fn emit_tree<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32],
             out.retain(|t| !members.contains(t));
         }
         if let Some(h) = node.header {
-            emit_loop::<TABLE_PROBE>(tr, code, starts, loops, node.lo, node.hi, h)?;
+            emit_loop::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, node.lo, node.hi, h)?;
             for &c in g.kids[k].iter().rev() {
                 queue.push_front(c);
             }
@@ -6610,9 +6648,9 @@ fn emit_tree<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32],
         let end = starts.get(node.lo + 1).copied().unwrap_or(u32::MAX);
         let nested = depth < MAX_NEST;
         if certain {
-            emit_block_body::<TABLE_PROBE>(tr, code, s, end)?;
+            emit_block_body::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, s, end)?;
             if nested && !g.kids[k].is_empty() {
-                emit_tree::<TABLE_PROBE>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+                emit_tree::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
             } else {
                 for &c in g.kids[k].iter().rev() {
                     queue.push_front(c);
@@ -6627,9 +6665,9 @@ fn emit_tree<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32],
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(here, body, merge, []))?;
         e(tr.b.begin_block(Some(body)))?;
-        emit_block_body::<TABLE_PROBE>(tr, code, s, end)?;
+        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, s, end)?;
         if nested && !g.kids[k].is_empty() {
-            emit_tree::<TABLE_PROBE>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+            emit_tree::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
         }
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;
@@ -6644,14 +6682,14 @@ fn emit_tree<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32],
 
 /// The loop with header `h` over blocks `lo..hi`: repeats while the next
 /// address is `h` (counted by the loop watchdog).
-fn emit_loop<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, h: u32) -> R<()> {
+fn emit_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, h: u32) -> R<()> {
     let (head, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
     ok(tr.b.branch(head))?;
     e(tr.b.begin_block(Some(head)))?;
     ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
     ok(tr.b.branch(body))?;
     e(tr.b.begin_block(Some(body)))?;
-    emit_range::<TABLE_PROBE>(tr, code, starts, loops, lo, hi, Some(h))?;
+    emit_range::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, lo, hi, Some(h))?;
     ok(tr.b.branch(cont))?;
     e(tr.b.begin_block(Some(cont)))?;
     let bt = tr.t.bool_;
@@ -6719,7 +6757,7 @@ fn emit_watchdog_record(tr: &mut T) -> R<()> {
 /// sync block after other blocks of the round leaves the inner loop, whose
 /// merge reconverges each subgroup, and the next round starts at that block
 /// for every invocation, so its barriers are the same dynamic instances.
-fn emit_dispatch_loop<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()> {
+fn emit_dispatch_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()> {
     let first = code[0].pc;
     let s0 = tr.u(first);
     ok(tr.b.store(tr.pc_var, s0, None, []))?;
@@ -6778,7 +6816,7 @@ fn emit_dispatch_loop<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts
     for (bi, &(start, id)) in block_ids.iter().enumerate() {
         e(tr.b.begin_block(Some(id)))?;
         let end = starts_vec.get(bi + 1).copied().unwrap_or(u32::MAX);
-        emit_block_body::<TABLE_PROBE>(tr, code, start, end)?;
+        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, start, end)?;
         ok(tr.b.branch(sw_merge))?;
     }
     e(tr.b.begin_block(Some(sw_merge)))?;
@@ -6819,7 +6857,7 @@ fn emit_dispatch_loop<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts
     Ok(())
 }
 
-fn translate_inst<const TABLE_PROBE: bool>(tr: &mut T, ins: &Inst) -> R<()> {
+fn translate_inst<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, ins: &Inst) -> R<()> {
     tr.cur_pc = ins.pc;
     if TABLE_PROBE && let Some((table_pc, image_pc)) = tr.table_probe && ins.pc == image_pc {
         let &(res, _) = tr.plan.inst_res.get(&ins.pc).ok_or("private table probe resource unavailable")?;
@@ -6855,7 +6893,105 @@ fn translate_inst<const TABLE_PROBE: bool>(tr: &mut T, ins: &Inst) -> R<()> {
             }
         }
     }
+    if PRIVATE_PROBE {
+        let probe = tr.private_probe.expect("private probe translation");
+        if ins.pc == probe.pc {
+            write_private_probe_value(tr, probe)?;
+        }
+    }
     Ok(())
+}
+
+// Vulkan Fragment Operations: "Multiple fragment shader invocations may be
+// executed for the same fragment" and their stores and atomics have their
+// normal effect. Reserve by device-scope atomic add in every stage. No
+// invocation reads another invocation's record, so relaxed ordering suffices.
+fn reserve_private_probe_slot(tr: &mut T, probe: PrivateProbe) -> R<()> {
+    let slot = tr.private_probe_slot.unwrap();
+    let buf = tr.dump_buf.unwrap();
+    let u = tr.t.u32;
+    let bt = tr.t.bool_;
+    let covered = if tr.spec.stage == Stage::Fragment {
+        let var = match tr.helper_var {
+            Some(var) => var,
+            None => {
+                let var = tr.input(bt, Some(BuiltIn::HelperInvocation), None);
+                tr.helper_var = Some(var);
+                var
+            }
+        };
+        let helper = e(tr.b.load(bt, None, var, None, []))?;
+        e(tr.b.logical_not(bt, None, helper))?
+    } else {
+        tr.bool_c(true)
+    };
+    tr.guarded(covered, &mut |tr| {
+        let z = tr.u(0);
+        let one = tr.u(1);
+        let count = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, z]))?;
+        let scope = tr.u(spirv::Scope::Device as u32);
+        let index = e(tr.b.atomic_i_add(u, None, count, scope, z, one))?;
+        let capacity = tr.u(probe.slots);
+        let inside = e(tr.b.u_less_than(bt, None, index, capacity))?;
+        tr.guarded(inside, &mut |tr| {
+            let width = tr.u(PRIVATE_PROBE_SLOT_WORDS);
+            let offset = e(tr.b.i_mul(u, None, index, width))?;
+            let first = e(tr.b.i_add(u, None, offset, one))?;
+            ok(tr.b.store(slot, first, None, []))?;
+            let id = match tr.spec.stage {
+                Stage::Compute => {
+                    let group = tr.wg_id.unwrap();
+                    [0, 1, 2].map(|axis| e(tr.b.composite_extract(u, None, group, [axis])))
+                }
+                Stage::Vertex => {
+                    let (vertex, instance) = tr.vertex_ids.unwrap();
+                    [Ok(vertex), Ok(instance), Ok(z)]
+                }
+                Stage::Fragment => {
+                    let coord = tr.frag_coord.unwrap();
+                    let coord = e(tr.b.load(tr.t.v4f, None, coord, None, []))?;
+                    let mut xy = [z; 2];
+                    for (axis, word) in xy.iter_mut().enumerate() {
+                        let component = e(tr.b.composite_extract(tr.t.f32, None, coord, [axis as u32]))?;
+                        *word = e(tr.b.bitcast(u, None, component))?;
+                    }
+                    [Ok(xy[0]), Ok(xy[1]), Ok(z)]
+                }
+            };
+            for (axis, word) in id.into_iter().enumerate() {
+                let field = tr.u(2 + axis as u32);
+                let at = e(tr.b.i_add(u, None, first, field))?;
+                let ptr = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, at]))?;
+                ok(tr.b.store(ptr, word?, None, []))?;
+            }
+            Ok(())
+        })
+    })
+}
+
+fn write_private_probe_value(tr: &mut T, probe: PrivateProbe) -> R<()> {
+    let u = tr.t.u32;
+    let buf = tr.dump_buf.unwrap();
+    let slot = tr.private_probe_slot.unwrap();
+    let first = e(tr.b.load(u, None, slot, None, []))?;
+    let invalid = tr.u(u32::MAX);
+    let assigned = e(tr.b.i_not_equal(tr.t.bool_, None, first, invalid))?;
+    tr.guarded(assigned, &mut |tr| {
+        let z = tr.u(0);
+        let one = tr.u(1);
+        let hits = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, first]))?;
+        let count = e(tr.b.load(u, None, hits, None, []))?;
+        let next = e(tr.b.i_add(u, None, count, one))?;
+        ok(tr.b.store(hits, next, None, []))?;
+        let word = e(tr.b.i_add(u, None, first, one))?;
+        let out = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, word]))?;
+        let value = if probe.register_word < 256 {
+            tr.vreg(probe.register_word)?
+        } else {
+            tr.sreg(probe.register_word - 256)?
+        };
+        ok(tr.b.store(out, value, None, []))
+    })
 }
 
 /// Positions-only vertex dump at a position export (see `Spec::dump`): the
@@ -6969,7 +7105,7 @@ fn translate_one<const TABLE_PROBE: bool>(tr: &mut T, ins: &Inst) -> R<()> {
         // RDNA 2 ISA, section 13.8.1 (FLAT fields): "LDS: 0 = normal, 1 = transfer data between LDS and memory instead of VGPRs and memory". The
         // translation moves the data to and from VGPRs, so the LDS form is a named refusal, never read as the plain access. One bit test per
         // instruction at translation; nothing in the shader.
-        Enc::Global if crate::bits(ins.w0, 13, 1) != 0 => {
+        Enc::Global if preflight::global_lds(ins) => {
             tr.warn(format!("{:#x}: {} with the LDS bit (data goes to LDS, not VGPRs) unsupported", ins.pc, ins.name().unwrap_or("global")));
             Ok(())
         }

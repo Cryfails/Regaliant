@@ -454,7 +454,7 @@ fn vgpr_refusal(vgprs_field: u32, prog: &CsProgram, wave64: bool) -> Option<(&'s
 
 use super::issue::allwhy;
 use allwhy::what_if::{Outcome as ShadowOutcome, Scope as ShadowScope, wifcomp::{self, Check as ShadowCheck, Domain as ShadowDomain, Trace as ShadowTrace}};
-use allwhy::what_if::shader_probe;
+use allwhy::what_if::table_readback as shader_probe;
 
 const fn sh_address(index: u32) -> u32 {
     0xb000 + 4 * index
@@ -699,12 +699,12 @@ fn indirect_extent_valid(range: GuestRange) -> bool {
 pub(super) fn what_if_arguments(
     at: At, d: &DispatchPacket, regs: &Regs, io: &super::issue::seam::Io<'_>, images: &dyn ImageStore,
     unrun: &Unrun, max: Option<[u32; 3]>, shadow: &mut allwhy::what_if::Scope,
-) {
+) -> Option<allwhy::what_if::Indirect> {
     use allwhy::what_if::{Indirect, Outcome, Rule};
-    let Some(range) = d.indirect else { return; };
+    let range = d.indirect?;
     if d.predicated || shader_en_clear_noop(d.initiator) {
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::NotApplicable("dispatch_suppressed"), None);
-        return;
+        return None;
     }
     let extent_valid = indirect_extent_valid(range);
     shadow.native(at, ShadowCheck::IndirectExtent.rule(), 0, Outcome::Exact(extent_valid), Some(range.len), None);
@@ -717,8 +717,12 @@ pub(super) fn what_if_arguments(
     shadow.native_result(at, Rule::ArgumentPlacement, 0, &placed);
     let Some(max_groups) = max else {
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("device_group_limits_unavailable"), None);
-        return;
+        return None;
     };
+    if range.len != 12 || range.base.checked_add(range.len).is_none() {
+        shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("indirect_argument_extent_invalid"), None);
+        return None;
+    }
     let (start, local) = what_if_launch_regs(d, regs);
     let image_sync_owed = images.guest_sync_owed(arena, range);
     let partial = std::array::from_fn(|axis| {
@@ -755,6 +759,7 @@ pub(super) fn what_if_arguments(
         });
         shadow.snapshot(at, range, facts, source, &*io.rec);
     }
+    Some(facts)
 }
 
 fn observe_local(regs: &Regs, initiator: u32, evidence: &mut allwhy::Evidence) -> Option<[u32; 3]> {

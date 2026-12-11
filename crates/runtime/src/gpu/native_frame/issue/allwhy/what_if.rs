@@ -9,12 +9,17 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod witness_audit;
 mod transfer;
-pub(in crate::gpu::native_frame) mod shader_probe;
+pub(in crate::gpu::native_frame) mod table_readback;
+pub(crate) mod shader_probe;
 pub(crate) mod wifcomp;
 pub(crate) mod wifdraw;
 pub(crate) mod wifimg;
 pub(crate) mod wifrange;
+pub(crate) mod wiftrans;
+pub(crate) mod wiftrans_stage;
 
 pub(crate) struct Off;
 pub(crate) struct On;
@@ -60,6 +65,7 @@ impl Policy for On {
         let probes = std::mem::take(&mut state.table_probes);
         probes.finish(state.fenced, &mut state);
         state.canonical(frame);
+        state.finish_shader_probes();
         state.report(frame.frame, text, totals);
     }
     fn text(totals: &Summary, text: &mut String) {
@@ -105,6 +111,7 @@ pub(crate) enum Rule {
     WifComp(wifcomp::Check),
     Image(wifimg::Rule),
     Range(wifrange::RangeRule),
+    WifTrans(wiftrans::Check),
 }
 
 impl Rule {
@@ -153,6 +160,7 @@ impl Rule {
             Self::CpRecord => ("cp.record", "-", "issue.World::cp_op actual recorder return"),
             Self::Image(rule) => (rule.id, rule.reason, rule.source),
             Self::Range(rule) => rule.metadata(),
+            Self::WifTrans(check) => check.metadata(),
         }
     }
 }
@@ -161,6 +169,10 @@ impl Rule {
 pub(crate) enum Outcome {
     Exact(bool),
     Selector { taken: bool, route: &'static str },
+    /// The complete domain of this replay policy selects one side.
+    Policy { pass: bool },
+    /// A selected arm or the input encodings that select it.
+    Disposition { route: &'static str, encodings: Option<u64> },
     Assumed { pass: bool, proof: &'static str },
     Tainted { pass: bool, source: &'static str },
     AssumedSelector { taken: bool, proof: &'static str, route: &'static str },
@@ -181,10 +193,27 @@ pub(crate) enum Outcome {
     DescriptorDomain(DescriptorDomain),
     /// All encoded values in a small field, with one pass bit per value.
     Finite { encodings: u8, pass_bits: u64 },
+    SampleModes { feasible: u64, pass_bits: u64 },
+    UserSgprCounts { feasible: u64, pass_bits: u64 },
+    ProgramEnable { known_mask: u64, known_bits: u64 },
+    InterfaceDomain { success_possible: bool, failure_possible: bool },
+    StageSpecDomain { passes: bool, fails: bool },
+    PacketExtentDomain { counted_passes: u16, single_fits: bool },
+    VertexOutputDomain { reads_layout: bool },
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
     MaskEqual { mask: u32, expected: u32 },
     DrawDomain(wifdraw::Domain),
     DrawTainted { pass: bool, evidence: &'static str },
+    /// Two independently missing dwords compared by the real predicate.
+    WordEquality,
+    /// Each missing AGC register pair independently carries a 16-bit offset.
+    PairOffsets { pairs: u32, last_register: u32 },
+    /// Exact partition of a missing AGC BRANCH operand after masking.
+    MaskedBranch { func: u32, mask: u64, reference: u64, can_take: bool, can_skip: bool },
+    /// The defined BRANCH target on every feasible side of the masked comparison.
+    BranchTargets { func: u32, mask: u64, reference: u64, feasible: u8, pass: u8 },
+    ProbeObserved { groups: [u32; 3], pc: u32, register: u32, missing_users: u32, slot: u32, hits: u32, identity: [u32; 3] },
+    ProbeOverflow { reserved: u32, slots: u32 },
     /// A boolean guard on independently missing u32 counts. Both outcomes are possible.
     ZeroDepends,
     WifComp(wifcomp::Domain),
@@ -322,6 +351,7 @@ struct Check {
     native_copy_predicate: bool,
     value: Option<u64>,
     reason: Option<&'static str>,
+    translation_native: Option<TranslationPredicate>,
     range_guard: Option<&'static str>,
     assumption: Option<&'static str>,
     site: Option<wifrange::Site>,
@@ -340,11 +370,17 @@ impl Check {
         Self {
             rule, part, outcome, value, reason, blockers, guard: Default::default(),
             range_guard: None, assumption: None, site: None, range_native: None,
-            predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false,
+            predicate: None, translation_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: true,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TranslationPredicate {
+    Reader(crate::gpu::native_frame::reader::ReaderPredicateVisit),
+    Stage(crate::gpu::native_frame::stagedecode::StagePredicateVisit),
 }
 
 #[derive(Clone, Copy)]
@@ -374,7 +410,7 @@ pub(crate) struct Scope {
     guards: wifdraw::GuardTable,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
-    tails: BTreeSet<(At, &'static str)>,
+    tails: BTreeSet<(At, Option<u128>, &'static str)>,
     canonical: BTreeMap<At, (Option<Verdict>, Option<String>)>,
     residual: BTreeMap<At, BTreeSet<String>>,
     events: BTreeSet<String>,
@@ -383,7 +419,7 @@ pub(crate) struct Scope {
     transfer_unavailable: Option<&'static str>,
     transfer_budget: transfer::Budget,
     snapshots: Vec<Snapshot>,
-    pub(in crate::gpu::native_frame) shader_probe: shader_probe::Probe,
+    pub(in crate::gpu::native_frame) shader_probe: table_readback::Probe,
     cp_completion: Vec<(At, usize)>,
     pub(in crate::gpu::native_frame::issue) cp_device: Option<wifcomp::CpDeviceReport>,
     proof_shapes: BTreeMap<(u64, u64, u16), Vec<wifcomp::ProofVisit>>,
@@ -393,6 +429,9 @@ pub(crate) struct Scope {
     table_refusals: BTreeMap<(u32, u64), Vec<crate::gpu::native_frame::ring::TableRefusal>>,
     table_probes: wifrange::table_probe::Queue,
     table_slots_observed: BTreeSet<(At, usize)>,
+    pub(crate) shader_checks: wiftrans::ShaderChecks,
+    pub(crate) shader_probes: shader_probe::Queue,
+    private_shader_cost: shader_probe::Cost,
 }
 
 struct Snapshot {
@@ -411,6 +450,18 @@ impl Scope {
             && visit.rule == rule && visit.part == part).map(|visit| visit.outcome)
     }
 
+    #[cfg(test)]
+    pub(crate) fn shader_test_rows(&self, at: At, rule: wiftrans::Check) -> impl Iterator<Item = (u8, Outcome, bool)> + '_ {
+        self.checks.get(&at).into_iter().flatten().filter_map(move |row| {
+            (row.rule == Rule::WifTrans(rule)).then_some((row.part, row.outcome, row.guard != Default::default()))
+        })
+    }
+
+    fn finish_shader_probes(&mut self) {
+        let queue = std::mem::take(&mut self.shader_probes);
+        self.private_shader_cost = queue.finish(self.fenced, self);
+    }
+
     pub(crate) fn packet(&mut self, at: At, opcode: u32, header: u32, words: u64, predicated: bool) {
         let previous = self.packets.insert(at, Packet { opcode, header, words, predicated, end: None });
         debug_assert!(previous.is_none());
@@ -426,8 +477,8 @@ impl Scope {
         }
     }
 
-    pub(crate) fn tail(&mut self, at: At, cause: &'static str) {
-        self.tails.insert((at, cause));
+    pub(crate) fn tail(&mut self, at: At, end: Option<u128>, cause: &'static str) {
+        self.tails.insert((at, end, cause));
     }
 
     /// Defer completion to the same native fence the recorded operation uses.
@@ -438,7 +489,7 @@ impl Scope {
         }
         visits.push(Check {
             range_guard: None, assumption: None, site: None, range_native: None,
-            predicate: None, compute_native: None, image_native: None, native: None, records: None,
+            predicate: None, translation_native: None, compute_native: None, image_native: None, native: None, records: None,
             rule: wifcomp::Check::CpCompletion.rule(), part: 0, outcome, value: None,
             reason: None, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
@@ -502,7 +553,7 @@ impl Scope {
             rule: Rule::Range(wifrange::RangeRule::TableNullSelected), part: 2, outcome,
             value: None, reason: Some("table_slot_domain"), guard: Default::default(), range_guard: None, assumption: None,
             site: Some(wifrange::Site { stage: "compute", resource: Some(resource), row: None, predicate: None }),
-            range_native: None, predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
+            range_native: None, predicate: None, translation_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
         });
     }
 
@@ -541,7 +592,7 @@ impl Scope {
                     rule: Rule::Range(RangeRule::TableNullSelected), part: 2, outcome: domain.outcome(),
                     value: None, reason: Some("table_slot_domain"), guard: Default::default(), range_guard: None, assumption: None,
                     site: Some(wifrange::Site { stage, resource: Some(resource), row: None, predicate: None }),
-                    range_native: None, predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
+                    range_native: None, predicate: None, translation_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
                 });
             }
         }
@@ -571,7 +622,7 @@ impl Scope {
                     let mut visit = |rule, part, outcome, value| checks.push(Check {
                         rule: Rule::Range(rule), part, outcome, value, reason: None,
                         guard: Default::default(), range_guard: None, assumption: None, site: None,
-                        range_native: None, predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
+                        range_native: None, predicate: None, translation_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new(),
                     });
                     for entry in entries {
                         match entry {
@@ -668,13 +719,13 @@ impl Scope {
         value: Option<u64>, predicate: &'static str,
     ) {
         self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason: None,
-            guard: Default::default(), range_guard: None, assumption: None, site: None, range_native: Some(NativePredicate::here(predicate)), predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new() });
+            guard: Default::default(), range_guard: None, assumption: None, site: None, range_native: Some(NativePredicate::here(predicate)), predicate: None, translation_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, #[cfg(test)] native_predicate: false, blockers: Vec::new() });
     }
 
     pub(crate) fn named(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
         self.checks.entry(at).or_default().push(Check {
             range_guard: None, assumption: None, site: None, range_native: None,
-            rule, part, outcome, value, reason, guard: Default::default(), predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
+            rule, part, outcome, value, reason, guard: Default::default(), predicate: None, translation_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
         });
@@ -699,7 +750,7 @@ impl Scope {
     ) {
         self.checks.entry(at).or_default().push(Check {
             range_guard: None, assumption: None, site: None, range_native: None,
-            image_native: None, predicate: None, compute_native: Some(predicate), native: None, records: None, rule, part, outcome, value, reason, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
+            image_native: None, predicate: None, translation_native: None, compute_native: Some(predicate), native: None, records: None, rule, part, outcome, value, reason, guard: Default::default(), native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
         });
@@ -774,7 +825,7 @@ impl Scope {
         };
         checks.push(Check {
             range_guard: None, assumption: None, site: None, range_native: None,
-            rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Default::default(), predicate: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
+            rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guard: Default::default(), predicate: None, translation_native: None, compute_native: None, image_native: None, native: None, records: None, native_copy_predicate: false, blockers: Vec::new(),
             #[cfg(test)]
             native_predicate: false,
         });
@@ -862,6 +913,7 @@ impl Scope {
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();
         let mut used = BTreeSet::new();
+        let mut shader_visits = BTreeSet::new();
         let (mut classified, mut unresolved, image_open) = self.report_image_visits(text);
         if !self.draw_carry.is_empty() {
             self.draw_carry.sort_unstable_by_key(|c| (c.key, c.incarnation));
@@ -895,11 +947,14 @@ impl Scope {
                 let occurrence = occurrences.entry((check.rule, check.part, check.records)).or_insert(0usize);
                 let (id, default_reason, _) = check.rule.metadata_with_draw(&self.draw_rules);
                 let reason = check.reason.unwrap_or(default_reason);
+                if let Rule::WifTrans(_) = check.rule {
+                    shader_visits.insert((id, reason));
+                }
                 let executable = !check.records.is_some_and(wifdraw::RecordSet::not_selected);
                 if executable && reason != "-" && let Some(category) = category(check.outcome, check.guard != Default::default() || check.range_guard.is_some() || check.assumption.is_some()) {
                     *per_reason.entry(reason).or_default().entry(*at).or_default() |= category;
                 }
-                if matches!(check.outcome, Outcome::Residual(_) | Outcome::Unresolved(_)) { unresolved += 1; } else { classified += 1; }
+                if matches!(check.outcome, Outcome::Residual(_) | Outcome::Unresolved(_) | Outcome::ProbeOverflow { .. }) { unresolved += 1; } else { classified += 1; }
                 let size = templates.len();
                 let template = *templates.entry((check.outcome, reason)).or_insert(size);
                 let _ = write!(text, "check={id} part={} occurrence={} template={template}", check.part, *occurrence);
@@ -930,6 +985,12 @@ impl Scope {
                         let _ = write!(text, " predicate={id} partition={proof}");
                     }
                     None => {}
+                }
+                if check.has_native_predicate() {
+                    text.push_str(" native_predicate=true");
+                    if let Some((predicate, branch, pass)) = check.decisive_branch() {
+                        let _ = write!(text, " predicate={predicate} branch={branch} branch_pass={pass}");
+                    }
                 }
                 if let Some(value) = check.value {
                     let _ = write!(text, " operand={value}");
@@ -1004,9 +1065,17 @@ impl Scope {
             }
             text.push_str("]\n");
         }
-        for (at, cause) in self.tails {
-            let _ = writeln!(text, "stream_tail={} address={:#x} outcome=UNRESOLVED cause={cause}", Command(at), at.packet);
+        for (at, end, cause) in self.tails {
+            if let Some(end) = end {
+                let _ = writeln!(text, "stream_tail={} bytes=[{:#x},{end:#x}) outcome=UNRESOLVED cause={cause}", Command(at), at.packet);
+            } else {
+                let _ = writeln!(text, "stream_tail={} bytes=[{:#x},unknown) outcome=UNRESOLVED cause={cause}", Command(at), at.packet);
+            }
+            unresolved += 1;
+            open += 1;
         }
+        self.shader_checks.report(text);
+        wiftrans::coverage(&shader_visits, text);
         for cause in self.events {
             let _ = writeln!(text, "frame_event={cause:?} coverage=unattributed");
         }
@@ -1021,12 +1090,37 @@ impl Scope {
         let allocation = self.transfer.as_ref().map_or(0, |b| b.allocation);
         let _ = writeln!(text, "snapshot_cost copies={} payload_bytes={transfer_bytes} recordings={transfer_batches} allocation_bytes={allocation} additional_submits=0",
             self.transfer_budget.recorded_count());
+        let cost = self.private_shader_cost;
+        let _ = writeln!(text, "shader_probe_cost jobs={} submits={} invocations={} vertex_requests={} pixel_requests={} bytes={} elapsed_us={}",
+            cost.jobs, cost.submits, cost.compute_invocations, cost.vertices, cost.covered_pixels, cost.bytes, cost.elapsed_us);
         totals.frames += 1;
         totals.classified += classified;
         totals.unresolved += unresolved;
         totals.open += open;
         totals.snapshot_bytes += transfer_bytes;
         totals.snapshot_recordings += transfer_batches;
+        totals.scratch_dispatches += cost.jobs;
+    }
+}
+
+impl Check {
+    fn decisive_branch(&self) -> Option<(&'static str, &'static str, bool)> {
+        match self.translation_native? {
+            TranslationPredicate::Reader(visit) => visit.decisive_branch(),
+            TranslationPredicate::Stage(visit) => visit.decisive_branch(),
+        }
+    }
+
+    fn has_native_predicate(&self) -> bool {
+        let Rule::WifTrans(rule) = self.rule else { return false };
+        match self.translation_native {
+            Some(TranslationPredicate::Reader(visit)) => {
+                let (check, outcome, operand, _) = visit.evidence();
+                check == rule && outcome == self.outcome && Some(operand) == self.value
+            }
+            Some(TranslationPredicate::Stage(visit)) => visit.certifies(rule, self.outcome),
+            None => false,
+        }
     }
 }
 
@@ -1083,6 +1177,14 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::WifComp(domain) => domain.template(reason),
         Outcome::Exact(pass) => format!("mode=EXACT outcome={} reason={reason}", label(pass)),
         Outcome::Selector { taken, route } => format!("mode=EXACT selector={route} taken={taken}"),
+        Outcome::Policy { pass } => {
+            let outcome = if pass { "PASSES-FOR-ALL" } else { "FAILS-FOR-ALL" };
+            format!("mode=OVER-VALUES outcome={outcome} domain={reason}")
+        }
+        Outcome::Disposition { route, encodings: None } =>
+            format!("mode=EXACT outcome=DISPOSITION route={route}"),
+        Outcome::Disposition { route, encodings: Some(bits) } =>
+            format!("mode=OVER-VALUES outcome=DISPOSITION route={route} field_encoding_bits={bits:#x} reason={reason}"),
         Outcome::Assumed { pass, proof } => format!("mode=ASSUMED({proof}) outcome={} reason={reason}", label(pass)),
         Outcome::Tainted { pass, source } => format!("mode=TAINTED source={source} outcome={} sample_only=true coverage=observed_sample reason={reason}", label(pass)),
         Outcome::AssumedSelector { taken, proof, route } => format!("mode=ASSUMED({proof}) selector={route} taken={taken}"),
@@ -1120,10 +1222,70 @@ fn template_for(result: Outcome, reason: &str) -> String {
             let result = if pass_bits == 0 { "FAILS-FOR-ALL" } else if pass_bits == all { "PASSES-FOR-ALL" } else { "DEPENDS" };
             format!("mode=OVER-VALUES outcome={result} domain=0..{} pass_bits={pass_bits:#x} fail_bits={:#x} coverage=exhaustive reason={reason}", encodings - 1, all & !pass_bits)
         }
+        Outcome::SampleModes { feasible, pass_bits } => {
+            let result = if pass_bits == 0 { "FAILS-FOR-ALL" } else if pass_bits == feasible { "PASSES-FOR-ALL" } else { "DEPENDS" };
+            format!("mode=OVER-VALUES outcome={result} domain=aa_log2:0..7,ps_iter_samples:0..7 bit=aa_log2*8+ps_iter_samples feasible_bits={feasible:#x} pass_bits={pass_bits:#x} fail_bits={:#x} coverage=exhaustive reason={reason}", feasible & !pass_bits)
+        }
+        Outcome::UserSgprCounts { feasible, pass_bits } => {
+            let result = if pass_bits == 0 { "FAILS-FOR-ALL" } else if pass_bits == feasible { "PASSES-FOR-ALL" } else { "DEPENDS" };
+            format!("mode=OVER-VALUES outcome={result} domain=USER_SGPR:0..63 effective=min(field,32) feasible_bits={feasible:#x} pass_bits={pass_bits:#x} fail_bits={:#x} coverage=exhaustive reason={reason}", feasible & !pass_bits)
+        }
+        Outcome::ProgramEnable { known_mask, known_bits } => {
+            let result = if known_bits != 0 { "PASSES-FOR-ALL" } else { "DEPENDS" };
+            let fail = if known_bits == 0 { "MEM_BASE==0" } else { "empty" };
+            format!("mode=OVER-VALUES outcome={result} domain=MEM_BASE:u40 known_mask={known_mask:#x} known_bits={known_bits:#x} pass=MEM_BASE!=0 fail={fail} coverage=exact_partition reason={reason}")
+        }
+        Outcome::InterfaceDomain { success_possible, failure_possible } => {
+            let result = match (success_possible, failure_possible) {
+                (true, true) => "DEPENDS", (true, false) => "PASSES-FOR-ALL", _ => "FAILS-FOR-ALL",
+            };
+            let pass = if success_possible { "all_pin_and_choice_rows_pass" } else { "empty" };
+            let fail = if failure_possible { "any_pin_or_choice_row_fails" } else { "empty" };
+            format!("mode=OVER-VALUES outcome={result} domain=stage_interface_fields pass={pass} fail={fail} coverage=exact_partition reason={reason}")
+        }
+        Outcome::StageSpecDomain { passes, fails } => {
+            let result = match (passes, fails) {
+                (true, true) => "DEPENDS",
+                (true, false) => "PASSES-FOR-ALL",
+                _ => "FAILS-FOR-ALL",
+            };
+            format!("mode=OVER-VALUES outcome={result} domain=graphics_stage_register_fields pass_possible={passes} fail_possible={fails} reason={reason}")
+        }
+        Outcome::PacketExtentDomain { counted_passes, single_fits } => {
+            let result = if single_fits || counted_passes != 0 { "DEPENDS" } else { "FAILS-FOR-ALL" };
+            format!("mode=OVER-VALUES outcome={result} domain=pm4_type:u2,count:u14 type0_pass_count_below={counted_passes} type1=undefined type2_fits={single_fits} type3_pass_count_below={} type3_count_0x3fff_fits={single_fits} coverage=exact_partition reason={reason}", counted_passes.min(0x3fff))
+        }
+        Outcome::VertexOutputDomain { reads_layout } => {
+            if reads_layout {
+                format!("mode=OVER-VALUES outcome=DEPENDS domain=PA_CL_VS_OUT_CNTL:u32 mask=0xefffff pass=layout_constraints_met fail=any_layout_constraint_violated pass_example=0x0 fail_example=0x1 coverage=exact_partition reason={reason}")
+            } else {
+                format!("mode=OVER-VALUES outcome=PASSES-FOR-ALL domain=PA_CL_VS_OUT_CNTL:u32 pass=all fail=empty selector=no_extra_position_export coverage=exact_partition reason={reason}")
+            }
+        }
         Outcome::MaskEqual { mask, expected } =>
             format!("mode=OVER-VALUES outcome=DEPENDS domain=u32 pass=(word&{mask:#x})=={expected:#x} fail=(word&{mask:#x})!={expected:#x} coverage=exact_partition reason={reason}"),
         Outcome::DrawDomain(domain) => domain.report(reason),
         Outcome::DrawTainted { pass, evidence } => format!("mode=ASSUMED({evidence}) outcome={} sample_only=true reason={reason}", label(pass)),
+        Outcome::WordEquality =>
+            format!("mode=OVER-VALUES outcome=DEPENDS domain=u32xu32 pass=left==right fail=left!=right coverage=exact_partition reason={reason}"),
+        Outcome::PairOffsets { pairs, last_register } =>
+            format!("mode=OVER-VALUES outcome=DEPENDS domain={pairs}xu16 pass=all_offsets<={last_register} fail=any_offset>{last_register} coverage=exact_partition reason={reason}"),
+        Outcome::MaskedBranch { func, mask, reference, can_take, can_skip } => {
+            let result = match (can_take, can_skip) {
+                (true, true) => "DEPENDS",
+                (true, false) => "PASSES-FOR-ALL",
+                _ => "FAILS-FOR-ALL",
+            };
+            format!("mode=OVER-VALUES outcome={result} domain=u64 guard=agc_compare_{func}(word&{mask:#x},{reference:#x}) coverage=exact_partition reason={reason}")
+        }
+        Outcome::BranchTargets { func, mask, reference, feasible, pass } => {
+            let result = if pass == 0 { "FAILS-FOR-ALL" } else if pass == feasible { "PASSES-FOR-ALL" } else { "DEPENDS" };
+            format!("mode=OVER-VALUES outcome={result} domain=u64 select=agc_compare_{func}(word&{mask:#x},{reference:#x}) pass_routes={pass:#x} fail_routes={:#x} false_bit=0 true_bit=1 coverage=exact_partition reason={reason}", feasible & !pass)
+        }
+        Outcome::ProbeObserved { groups, pc, register, missing_users, slot, hits, identity } =>
+            format!("mode=PROBE outcome={} groups={groups:?} pc={pc:#x} register_word={register} slot={slot} invocation={identity:?} hits={hits} zero_filled_user_mask={missing_users:#x} coverage=sampled", if hits == 1 { "PASS" } else { "FAIL" }),
+        Outcome::ProbeOverflow { reserved, slots } =>
+            format!("mode=PROBE outcome=UNRESOLVED coverage={reason} reserved={reserved} slots={slots}"),
         Outcome::ZeroDepends =>
             "mode=OVER-VALUES outcome=DEPENDS guard=any_count_zero pass=any_missing_word_zero fail=all_missing_words_nonzero coverage=encoded_domain".to_owned(),
         Outcome::ImageDomain(domain) => domain.template(reason),
@@ -1175,6 +1337,17 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::ImageFenceDomain(domain) if domain.fails_for_all() => Some(2),
         Outcome::ImageFenceTainted { pass: false, .. } => Some(8),
         Outcome::TaintedPredicate { pass: false, .. } | Outcome::RuntimeCall(_) | Outcome::Residual(_) | Outcome::Unresolved(_) => Some(8),
+        Outcome::SampleModes { feasible, pass_bits } if pass_bits != feasible => Some(if pass_bits == 0 { 2 } else { 4 }),
+        Outcome::UserSgprCounts { feasible, pass_bits } if pass_bits != feasible => Some(if pass_bits == 0 { 2 } else { 4 }),
+        Outcome::ProgramEnable { known_bits: 0, .. } => Some(4),
+        Outcome::InterfaceDomain { success_possible, failure_possible: true } => Some(if success_possible { 4 } else { 2 }),
+        Outcome::StageSpecDomain { passes, fails: true } => Some(if passes { 4 } else { 2 }),
+        Outcome::PacketExtentDomain { counted_passes, single_fits } =>
+            Some(if single_fits || counted_passes != 0 { 4 } else { 2 }),
+        Outcome::MaskEqual { .. } | Outcome::WordEquality | Outcome::PairOffsets { .. } => Some(4),
+        Outcome::MaskedBranch { can_take: true, can_skip: true, .. } => Some(4),
+        Outcome::BranchTargets { feasible, pass, .. } if pass != feasible => Some(if pass == 0 { 2 } else { 4 }),
+        Outcome::ProbeObserved { .. } | Outcome::ProbeOverflow { .. } => Some(8),
         _ => None,
     }
 }
@@ -1226,13 +1399,14 @@ pub(crate) struct Summary {
     open: usize,
     snapshot_bytes: usize,
     snapshot_recordings: usize,
+    scratch_dispatches: usize,
     reasons: BTreeMap<String, CategoryCounts>,
 }
 
 impl Summary {
     fn text(&self, text: &mut String) {
-        let _ = writeln!(text, "# WHATIF v1 scope={} frames={} classified={} unresolved={} open_subtrees={} scratch_dispatches=0 snapshot_bytes={} snapshot_recordings={}",
-            if self.frames == 0 { "empty" } else { "frames_visited" }, self.frames, self.classified, self.unresolved, self.open, self.snapshot_bytes, self.snapshot_recordings);
+        let _ = writeln!(text, "# WHATIF v1 scope={} frames={} classified={} unresolved={} open_subtrees={} scratch_dispatches={} snapshot_bytes={} snapshot_recordings={}",
+            if self.frames == 0 { "empty" } else { "frames_visited" }, self.frames, self.classified, self.unresolved, self.open, self.scratch_dispatches, self.snapshot_bytes, self.snapshot_recordings);
         for (reason, counts) in &self.reasons {
             counts.text(text, reason);
         }

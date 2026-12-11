@@ -1102,7 +1102,7 @@ pub(super) fn smem<const TABLE_PROBE: bool>(tr: &mut T, ins: &Inst) -> R<()> {
     }
     if name.starts_with("s_buffer_load_dword") || dynamic_load {
         let n = smem_dwords(name);
-        let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: s_buffer_load without resource", ins.pc)) };
+        let Some((r, _)) = super::preflight::resource(tr.plan, ins) else { return Err(format!("{:#x}: s_buffer_load without resource", ins.pc)) };
         let var = tr.buffers[&r];
         let mut off = tr.u(ins.smem_offset() as u32);
         let mut dynamic = None;
@@ -2112,8 +2112,8 @@ fn swz_branch(tr: &mut T, r: usize, body: &mut dyn FnMut(&mut T) -> R<()>) -> R<
 
 pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
-    let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
-    if bits(ins.w0, 16, 1) != 0 || bits(ins.w1, 23, 1) != 0 {
+    let Some((r, _)) = super::preflight::resource(tr.plan, ins) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
+    if super::preflight::buffer_lds_tfe(ins) {
         tr.warn(format!("{:#x}: buffer lds/tfe unsupported", ins.pc));
     }
     if name.starts_with("buffer_gl") {
@@ -3847,7 +3847,7 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
 /// GLOBAL instructions with an SGPR base: the base is a bound resource.
 pub fn global(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
-    let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else {
+    let Some((r, _)) = super::preflight::resource(tr.plan, ins) else {
         tr.warn(format!("{:#x}: {name} with a 64-bit VGPR address unsupported", ins.pc));
         return Ok(());
     };
@@ -4821,15 +4821,14 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let u = tr.t.u32;
     let f = tr.t.f32;
-    let Some(&(ri, si)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: image op without resource", ins.pc)) };
+    let Some((ri, si)) = super::preflight::resource(tr.plan, ins) else { return Err(format!("{:#x}: image op without resource", ins.pc)) };
     let (var, img_ty, rdim, class, storage, depth, mips, bind) = {
         let ir = &tr.images[&ri];
         (ir.var, ir.img_ty, ir.dim, ir.class, ir.storage, ir.depth, ir.mips, ir.bind)
     };
     // 16-bit addresses (A16) and data (D16): image_load / image_store only.
     let (a16, d16) = (ins.mimg_a16(), ins.mimg_d16());
-    let packed_ok = matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_store_mip");
-    if (a16 || d16) && !packed_ok {
+    if super::preflight::image_packed_unsupported(name, a16, d16) {
         tr.warn(format!("{:#x}: {name} with a16/d16 unsupported: image_a16_d16_unsupported (translated for image_load, image_load_mip, image_store, image_store_mip only)", ins.pc));
         return Ok(());
     }

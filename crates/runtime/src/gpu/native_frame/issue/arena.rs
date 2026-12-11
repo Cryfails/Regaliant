@@ -1387,6 +1387,13 @@ fn free_runs(runs: &[Run]) {
 }
 
 impl Arena for GpuArena {
+    fn read_for_what_if(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        if out.len() as u64 != r.len {
+            return Err("arena_read_length");
+        }
+        self.host.read_for_what_if(r.base, out)
+    }
+
     fn what_if_byte(&self, addr: u64) -> Option<u8> {
         self.space.place_read(&*self.table, GuestRange { base: addr, len: 1 }).ok()?;
         self.host.what_if_byte(addr)

@@ -279,6 +279,11 @@ pub trait Arena {
     fn what_if_next_span(&self, _start: u64, _end: u64) -> Option<(u64, u64)> {
         None
     }
+    /// Read held CPU input without changing canonical paths or substituting
+    /// zeros for an unsaved byte. Used by the replay-only program survey.
+    fn read_for_what_if(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.read(r, out)
+    }
     /// [`Arena::read`] for the bytes of a texture: the parts of `r` the save names non-resident (memory not mapped inside a
     /// partially-resident-texture aperture, `nonres.<i>.<k>`; a fetch of one gets the device's value for a non-resident region) read as zero bytes, the
     /// value Vulkan gives with `residencyNonResidentStrict` ("as if the resource was populated with 0"; `prt_nonresident_device_value`). The default is
@@ -2429,6 +2434,7 @@ pub trait DrawConsumer {
     fn take_table_census(&mut self) -> Option<super::super::compute::TableExtentCounts> { None }
     fn take_census_rows(&mut self) -> super::allwhy::CensusRows { Default::default() }
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict;
+    fn what_if_stages(&self, _at: At, _c: &CommandCtx<'_>, _cx: &Ctx<'_>, _scope: &mut super::allwhy::what_if::Scope) {}
     fn draw_observed(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.draw(at, c, cx)
     }

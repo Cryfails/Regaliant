@@ -16,7 +16,7 @@ pub(in crate::gpu::native_frame) fn fixtures(mut visit: impl FnMut(&Scope)) {
     sampler_view_witnesses(&mut visit);
     argument_witnesses(&mut visit);
     snapshot_witnesses(&mut visit);
-    crate::gpu::native_frame::issue::allwhy::what_if::shader_probe::tests::table_readback_witnesses(&mut visit);
+    crate::gpu::native_frame::issue::allwhy::what_if::table_readback::tests::table_readback_witnesses(&mut visit);
     compute::overwrite::tests::overwrite_witnesses(visit);
 }
 

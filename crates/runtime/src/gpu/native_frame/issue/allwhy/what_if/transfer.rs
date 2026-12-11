@@ -60,6 +60,11 @@ unsafe impl Send for Buffer {}
 
 impl Buffer {
     pub(super) fn new() -> Result<Self, &'static str> {
+        let bytes = (MAX_SNAPSHOTS * SLOT_BYTES) as u64;
+        Self::private(bytes, vk::BufferUsageFlags::TRANSFER_DST, MAX_ALLOCATION)
+    }
+
+    pub(super) fn private(bytes: u64, usage: vk::BufferUsageFlags, max_allocation: u64) -> Result<Self, &'static str> {
         let c = ctx();
         if !c.memory_budget {
             return Err("snapshot_heap_budget_unavailable");
@@ -68,13 +73,12 @@ impl Buffer {
         let mut offer = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
         unsafe { c.instance.get_physical_device_memory_properties2(c.pdev, &mut offer) };
         let props = offer.memory_properties;
-        let bytes = (MAX_SNAPSHOTS * SLOT_BYTES) as u64;
-        let info = vk::BufferCreateInfo::default().size(bytes).usage(vk::BufferUsageFlags::TRANSFER_DST);
+        let info = vk::BufferCreateInfo::default().size(bytes).usage(usage);
         let buffer = unsafe { c.device.create_buffer(&info, None).map_err(vk_lost("vkCreateBuffer")) }
             .map_err(|_| "snapshot_buffer_create_failed")?;
         let mut result = Self { buffer, memory: vk::DeviceMemory::null(), mapped: std::ptr::null_mut(), allocation: 0 };
         let req = unsafe { c.device.get_buffer_memory_requirements(buffer) };
-        if req.size > MAX_ALLOCATION {
+        if req.size > max_allocation {
             return Err("snapshot_allocation_budget");
         }
         let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
@@ -102,6 +106,10 @@ impl Buffer {
         unsafe { result.mapped.write_bytes(0, bytes as usize) };
         Ok(result)
     }
+
+    pub(super) fn handle(&self) -> vk::Buffer { self.buffer }
+
+    pub(super) fn mapped(&self) -> *mut u8 { self.mapped }
 
     pub(super) fn record(&self, cmd: vk::CommandBuffer, src: BufRef, slot: usize) {
         let device = &ctx().device;

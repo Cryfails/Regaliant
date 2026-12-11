@@ -1278,12 +1278,64 @@ pub(super) fn audit() {
         compute::decisive_table_visit(&capture, R::GuestWriter, 0, "fake_pass", true, None);
         compute::decisive_table_visit(&capture, R::GuestWriter, 0, "fake_fail", false, None);
     });
+    capture.predicate("compute.rs::buffer_range", || {
+        // Even matching pass/fail edges cannot prove a V row's domain.
+        for passed in [true, false] {
+            compute::decisive_table_visit(
+                &capture,
+                R::BufferRange,
+                0,
+                "unproved_split",
+                passed,
+                None,
+            );
+        }
+        capture.record(
+            R::BufferRange,
+            1,
+            Outcome::Relation {
+                domain: "fake",
+                passes_if: "fake",
+            },
+            None,
+            None,
+        );
+    });
+    capture.predicate("compute.rs::read_table", || {
+        // These are plausible table masks, but they never ran a selector.
+        capture.record(
+            R::TableSelection,
+            0,
+            Outcome::Finite {
+                encodings: 2,
+                pass_bits: 2,
+            },
+            None,
+            None,
+        );
+    });
+    let edges = observations(&scope);
+    let no_domains = Partitions::new();
     assert!(!demonstrated(
-        &observations(&scope),
-        &Partitions::new(),
+        &edges,
+        &no_domains,
         "guest.rs::GuestReader::unrun_check",
         "guest.word.writer",
         "P",
+    ));
+    assert!(!demonstrated(
+        &edges,
+        &no_domains,
+        "compute.rs::buffer_range",
+        "descriptor.vsharp.byte_extent",
+        "V"
+    ));
+    assert!(!demonstrated(
+        &edges,
+        &no_domains,
+        "compute.rs::read_table",
+        "table.read.selected_slot",
+        "V"
     ));
 
     let mut scope = Scope::default();

@@ -808,6 +808,7 @@ impl Visit<'_, '_> {
         let plan = planned.as_ref().map(|p| p.plan.as_ref());
         wiftrans_rdna::formatted_accesses(self.scope, self.at, stage.part, &code.insts, plan);
         for instruction in &code.insts {
+            wiftrans_rdna::memory_segment(self.scope, self.at, stage.part, instruction);
             translate::preflight::instruction(instruction, plan, |guard| {
                 wiftrans_rdna::preflight(self.scope, self.at, stage.part, guard, false);
                 self.check(
@@ -1187,11 +1188,13 @@ impl Visit<'_, '_> {
             .scope
             .shader_checks
             .translation(code.hash, &code.words, spec, |spec| {
-                match crate::gpu::offer_modes::translate_stage(&code.insts, plan, spec) {
+                let mut emission = Vec::new();
+                match wiftrans_rdna::translate_emission(&code.insts, plan, spec, |row| emission.push(row)) {
                     Err(error) => Translation {
                         translated: false,
                         offer: None,
                         detail: vec![error.into()],
+                        emission,
                     },
                     Ok(out) => {
                         let offer = crate::gpu::offer::shader_current()
@@ -1216,10 +1219,12 @@ impl Visit<'_, '_> {
                             translated: true,
                             offer,
                             detail: out.warnings.into_iter().map(Into::into).collect(),
+                            emission,
                         }
                     }
                 }
             });
+        wiftrans_rdna::emission(self.scope, self.at, stage.part, &result.emission);
         self.scope
             .shader_checks
             .detail(self.at, stage.part, &result.detail);

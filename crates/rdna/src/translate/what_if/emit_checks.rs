@@ -1,0 +1,1043 @@
+//! WhatIf checks owned by the translator's emission and control-flow code.
+
+use super::{Projection, Site, Verdict, Visit};
+use crate::analysis::Plan;
+use crate::translate::{
+    self, Binding, BindingKind, NumClass, Output, R, SgFrame, Spec, Stage, Types, fmtplan,
+    preflight,
+};
+use crate::{Enc, Inst};
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NativeEmissionMode {
+    AssumeProof {
+        pass: bool,
+        proof: &'static str,
+        advisory: bool,
+    },
+    Encodings {
+        actual_pass: bool,
+        domain: Projection,
+    },
+}
+
+/// Evidence produced with the same operands and predicate as the native rule.
+/// Its private field keeps the report consumer from constructing evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NativeEmission(NativeEmissionMode);
+
+impl NativeEmission {
+    pub fn mode(self) -> NativeEmissionMode {
+        self.0
+    }
+}
+
+/// Statically select emission instrumentation at the translation entry point.
+pub(crate) trait EmissionHook {
+    const ACTIVE: bool;
+    fn visit(&mut self, row: Visit);
+
+    #[cfg(test)]
+    fn before_body(_: &mut translate::T<'_, Self>) -> R<()>
+    where
+        Self: Sized,
+    {
+        Ok(())
+    }
+}
+
+pub(crate) struct NoEmissionVisits;
+
+impl EmissionHook for NoEmissionVisits {
+    const ACTIVE: bool = false;
+    #[inline(always)]
+    fn visit(&mut self, _: Visit) {}
+}
+
+pub(in crate::translate) struct ReportEmission<F>(pub F);
+
+impl<F: FnMut(Visit)> EmissionHook for ReportEmission<F> {
+    const ACTIVE: bool = true;
+    fn visit(&mut self, row: Visit) {
+        (self.0)(row);
+    }
+}
+
+pub(in crate::translate) struct Proof {
+    site: Site,
+    assumption: &'static str,
+    advisory: bool,
+}
+
+impl Proof {
+    #[inline(always)]
+    pub(in crate::translate) fn continue_proof<H: EmissionHook>(
+        &'static self,
+        operand: u32,
+        pass: bool,
+        first_error: &mut Option<&'static str>,
+        hook: &mut H,
+    ) -> Result<(), &'static str> {
+        if !self.accepts(operand, pass, hook) {
+            if !H::ACTIVE {
+                return Err(self.site.refusal);
+            }
+            first_error.get_or_insert(self.site.refusal);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(in crate::translate) fn accepts<H: EmissionHook>(
+        &'static self,
+        operand: u32,
+        pass: bool,
+        hook: &mut H,
+    ) -> bool {
+        if H::ACTIVE {
+            let _ = self.require(operand, pass.then_some(()), &mut |row| hook.visit(row));
+        }
+        pass
+    }
+
+    #[inline(always)]
+    pub(in crate::translate) fn get<T, H: EmissionHook>(
+        &'static self,
+        operand: u32,
+        value: Option<T>,
+        hook: &mut H,
+    ) -> Result<T, &'static str> {
+        self.require(operand, value, &mut |row| hook.visit(row))
+    }
+
+    /// The strict instantiation supplies an empty callback. It takes the same
+    /// value or named error and needs no report state or runtime mode test.
+    #[inline(always)]
+    pub(in crate::translate) fn require<T>(
+        &'static self,
+        operand: u32,
+        value: Option<T>,
+        visit: &mut impl FnMut(Visit),
+    ) -> Result<T, &'static str> {
+        visit(Visit {
+            site: &self.site,
+            operand: Some(u64::from(operand)),
+            verdict: Verdict::NativeEmission(NativeEmission(NativeEmissionMode::AssumeProof {
+                pass: value.is_some(),
+                proof: self.assumption,
+                advisory: self.advisory,
+            })),
+        });
+        value.ok_or(self.site.refusal)
+    }
+}
+
+macro_rules! proof {
+    ($name:ident, $id:literal, $refusal:literal, $source:expr, $assumption:literal) => {
+        proof!($name, $id, $refusal, $source, $assumption, false);
+    };
+    ($name:ident, $id:literal, $refusal:literal, $source:expr, $assumption:literal, $advisory:literal) => {
+        pub(in crate::translate) const $name: &Proof = &Proof {
+            site: Site {
+                id: $id,
+                refusal: $refusal,
+                source: $source,
+                stand_in: "P",
+            },
+            assumption: $assumption,
+            advisory: $advisory,
+        };
+    };
+}
+
+const EXEC: &str = "AMD RDNA2 ISA §§3.3, 3.8, 5.2, 12.8; subgroup_appends dataflow proof";
+const MEMORY: &str = "AMD RDNA2 ISA §§8.1.4, 8.3, 12.8; subgroup_appends dataflow proof";
+const STAGE: &str = "AMD RDNA2 ISA §§4.3, 5.2; subgroup_appends compute-only lowering";
+const LABEL: &str = "SPIR-V 1.3 OpFunction, OpLabel and OpPhi; translator block selection";
+const SGPR: &str =
+    "AMD RDNA2 ISA §§3.2, 4.3; SPIR-V 1.3 OpAccessChain and OpLoad; translator SGPR layout";
+const SAMPLER: &str =
+    "AMD RDNA2 ISA §8.2.7 Table 46 and §13.7.1 MIMG SSAMP; translator resource plan";
+const WAVE: &str = "AMD RDNA2 ISA §§2.3, 3.3, 12.8; SPIR-V subgroup ballot, vote and shuffle";
+const LDS: &str = "AMD RDNA2 ISA §§8.3, 9; Vulkan Compute Shaders and workgroup scope";
+const POPS: &str = "AMD RDNA2 ISA §5.8; SPV_EXT_fragment_shader_interlock";
+const IMAGE: &str =
+    "AMD RDNA2 ISA §8.2.6 Table 45; SPIR-V 1.3 OpTypeImage; translator image specialization";
+const TABLE: &str = "AMD RDNA2 ISA §§7.1, 8.2.6; translator Plan table-load origin";
+const FIXED: &str =
+    "Vulkan Pipeline Layouts and Push Constants; translator fixed descriptor layout";
+const BRANCH: &str = "AMD RDNA2 ISA §§5.2, 5.3, 12.5, 13.1.5 SOPP";
+const HOST: &str = "Native translator diagnostic option and its parser in translate/mod.rs";
+
+proof!(
+    LABEL_BLOCK,
+    "site.14a5be9f4332.1",
+    "no block being emitted",
+    LABEL,
+    "the predecessor block can be looked up"
+);
+proof!(
+    LABEL_ID,
+    "site.ec42f3517a7a.1",
+    "a block without its label",
+    LABEL,
+    "the selected predecessor block exists"
+);
+proof!(
+    LEADER_WRITE,
+    "site.c79d4c9af33d.1",
+    "append leader without its variable",
+    WAVE,
+    "subgroup append lowering selected an election"
+);
+proof!(
+    LEADER_READ,
+    "site.23ac9c33d9ab.1",
+    "append result read without a leader",
+    WAVE,
+    "subgroup append lowering selected a result read"
+);
+proof!(
+    WARN_UNIQUE,
+    "site.804215bf8a56.1",
+    "duplicate_translation_warning",
+    "Translator T::warnings deduplication",
+    "a translator warning is available",
+    true
+);
+proof!(
+    SGPR_LOAD_BLOCK,
+    "site.e16d988cc1e6.1",
+    "no block being emitted",
+    SGPR,
+    "a batched SGPR read is to be hoisted in this function"
+);
+proof!(
+    SGPR_HOIST_TABLE,
+    "site.ea4871286e94.1",
+    "no SGPR read table",
+    SGPR,
+    "a new batched SGPR read was emitted"
+);
+proof!(
+    SGPR_ENTRY_BLOCK,
+    "site.d05762300fc3.1",
+    "the entry block of the program",
+    SGPR,
+    "hoisted reads have an owning function"
+);
+proof!(
+    SGPR_ENTRY_OFFSET,
+    "site.27a2bea7fa91.1",
+    "the instruction that makes the command's offset",
+    SGPR,
+    "the hoist's entry block is available"
+);
+proof!(
+    SGPR_UNIFORM,
+    "site.9bdb100cbd34.1",
+    "no uniform buffer",
+    SGPR,
+    "the batched read selects the uniform-buffer path"
+);
+proof!(
+    SGPR_SPLIT_OFFSET,
+    "site.a7a6144d29d8.1",
+    "SGPR data read before its offset was loaded",
+    SGPR,
+    "the batched read has a uniform buffer"
+);
+proof!(
+    SGPR_INDEX_OFFSET,
+    "site.34ade8ff6895.1",
+    "SGPR data read before its offset was loaded",
+    SGPR,
+    "the resource read uses a command-relative offset"
+);
+proof!(
+    SAMPLER_FIXED,
+    "site.787f99d8ccae.1",
+    "resource_not_sampler",
+    SAMPLER,
+    "the bindless sampler ID resolves to a plan entry"
+);
+proof!(
+    SAMPLER_PUSH,
+    "site.32c7d3640f35.1",
+    "resource_not_sampler",
+    SAMPLER,
+    "the pushed sampler ID resolves to a plan entry"
+);
+proof!(
+    LANE_EXCHANGE,
+    "site.a5b0ba88b157.1",
+    "divergent_lane_exchange",
+    WAVE,
+    "a compute lane exchange is reached"
+);
+proof!(
+    FIRST_LANE,
+    "site.bdceebbb53a9.1",
+    "first_lane_requires_wave",
+    WAVE,
+    "a first-lane read needs values from both halves of its wave"
+);
+proof!(
+    LDS_ORDER,
+    "site.d0bee9a319ca.1",
+    "divergent_lds_order",
+    LDS,
+    "a compute LDS instruction requires lane ordering"
+);
+proof!(
+    WAVE_BALLOT,
+    "site.dd548cc65591.1",
+    "wave ballot outside lockstep mode",
+    WAVE,
+    "the emitter chose the workgroup ballot"
+);
+proof!(
+    WAVE_ANY,
+    "site.ef6e9a50f427.1",
+    "vote outside lockstep mode",
+    WAVE,
+    "the emitter chose the workgroup vote"
+);
+proof!(
+    LOOP_BLOCK,
+    "site.116b900505a6.1",
+    "no selected loop function or block",
+    LABEL,
+    "the counted loop has a predecessor"
+);
+proof!(
+    LOOP_LABEL,
+    "site.41a6ca77950e.1",
+    "the block being emitted has no label",
+    LABEL,
+    "the counted loop's predecessor block exists"
+);
+proof!(
+    POPS_STRUCTURED,
+    "site.27ab8de13022.1",
+    "pops_wait_sequence_unmatched",
+    POPS,
+    "the program has a matched POPS region"
+);
+proof!(
+    RESOLVED_RESOURCE,
+    "site.552e444f6206.1",
+    "translation_gpu_resolved_resource",
+    "AMD RDNA2 ISA §§7.1, 8.1; translator Spec::gpu_res",
+    "the instruction's resolved resource is identified"
+);
+proof!(
+    POPS_ORDER,
+    "site.dd1d8de148e6.1",
+    "pops_wait_sequence_unmatched",
+    POPS,
+    "POPS prepare identified the protocol region"
+);
+proof!(
+    POPS_MEMORY,
+    "site.1433541d80c2.1",
+    "pops_memory_visibility_unoffered",
+    "Vulkan VK_KHR_vulkan_memory_model; SPV_KHR_vulkan_memory_model",
+    "the POPS region's memory effects are available"
+);
+proof!(
+    RING_BATCHED,
+    "site.634f1f72f5be.1",
+    "translation_ring_batched",
+    FIXED,
+    "the selected binding layout's ring writes are known"
+);
+proof!(
+    FIXED_BATCHED,
+    "site.23647b584865.1",
+    "layout_fixed_unsupported:batched",
+    FIXED,
+    "the translator's binding and batch form are known"
+);
+proof!(
+    APPEND_ATTEMPT,
+    "site.77b9b8afb3de.1",
+    "subgroup_append_proof_refused",
+    MEMORY,
+    "the emitter requested subgroup append lowering",
+    true
+);
+proof!(
+    CYL_WRAP,
+    "site.546915d43042.1",
+    "cyl_wrap_unoffered",
+    "Mesa gfx103 SPI_PS_INPUT_CNTL.CYL_WRAP; Vulkan VK_KHR_fragment_shader_barycentric",
+    "the translated fragment's wrap channels and offer are available"
+);
+proof!(
+    APPEND_FALLBACK,
+    "site.91789081d7a7.1",
+    "subgroup_append_lowering_left_out",
+    MEMORY,
+    "the translator selected the append route"
+);
+proof!(
+    SG_WAVE_FALLBACK,
+    "site.4e27f0a68bae.1",
+    "subgroup_wave_lowering_left_out",
+    WAVE,
+    "the translator selected the wave route"
+);
+proof!(
+    ELECTION_FALLBACK,
+    "site.415b4df1ac69.1",
+    "per_lane_atomic_append",
+    MEMORY,
+    "the emitter has finished lane-0 election analysis"
+);
+proof!(
+    FIXED_INPUTS,
+    "site.6f092e4bc291.1",
+    "layout_fixed_unsupported",
+    FIXED,
+    "the fixed descriptor form was requested"
+);
+proof!(
+    IMAGE_CLASS,
+    "site.138671b9a755.1",
+    "image_class_agnostic_refused",
+    IMAGE,
+    "the image has a specialized view and known uses"
+);
+proof!(
+    IMAGE_EMIT_CLASS,
+    "site.163f7da8ba85.1",
+    "image_number_class_unproved",
+    IMAGE,
+    "lowering expanded the source image class into concrete SPIR-V types"
+);
+proof!(
+    TABLE_DIMENSION,
+    "site.6f896665b435.1",
+    "image_table_dynamic_dimension_refused",
+    IMAGE,
+    "the image table has a bindless specialization"
+);
+proof!(
+    TABLE_LOAD_FIXED,
+    "site.1cf622f1172a.1",
+    "image table without its load",
+    TABLE,
+    "the image table has a bindless declaration"
+);
+proof!(
+    TABLE_LOAD_PUSH,
+    "site.1cf622f1172a.2",
+    "image table without its load",
+    TABLE,
+    "the image table has a pushed declaration"
+);
+proof!(
+    TEXEL_OFFSET,
+    "site.97a4e4c01101.1",
+    "texel_offset_not_element",
+    "AMD RDNA2 ISA §8.1; Vulkan Storage Texel Buffer coordinates",
+    "the formatted buffer access plan is available"
+);
+proof!(
+    VERTEX_LIMIT,
+    "site.25ffe33735fe.1",
+    "vertex_input_over_limit",
+    "Vulkan VkPhysicalDeviceLimits::maxVertexInputAttributes; translator vertex format plan",
+    "vertex access locations have been calculated"
+);
+proof!(
+    TEXEL_ACCESS,
+    "site.6655f9bcd4ff.1",
+    "a texel resource without accesses",
+    "AMD RDNA2 ISA §8.1; translator formatted-access plan",
+    "the emitter is declaring a typed texel resource"
+);
+proof!(
+    SGPR_HOIST_FUNCTION,
+    "site.965217e251bc.1",
+    "no function",
+    LABEL,
+    "the batched entry prologue established its SGPR data offset"
+);
+proof!(
+    BATCH_INPUT,
+    "site.e0dcaceaff6b.1",
+    "batch_varying_in_use",
+    "Mesa gfx103 SPI_PS_INPUT_CNTL_0 OFFSET; Vulkan Shader Interfaces Location Assignment",
+    "the batched fragment has a complete input layout"
+);
+proof!(
+    EARLY_DEPTH,
+    "site.e9b566ac590f.1",
+    "tests_declare_with_depth_export",
+    "Vulkan Fragment Operations: Early Fragment Tests and Depth Replacement; AMD RDNA2 ISA §13.9 EXP",
+    "the fragment export and execution mode are available"
+);
+proof!(
+    PARTIAL_SUBGROUP,
+    "site.330c94f16ee1.1",
+    "partial_subgroup_invocation_identity_unproved",
+    "Vulkan Subgroup Operations: SubgroupLocalInvocationId; translator subgroup padding",
+    "the compute group and emitted subgroup operations are available"
+);
+proof!(
+    FIXED_BINDINGS,
+    "site.5b6bf41f51eb.1",
+    "layout_fixed_unsupported:emitted_binding",
+    FIXED,
+    "the fixed layout has finished declaring module bindings"
+);
+proof!(
+    MASK_ENV,
+    "site.399a3252f471.1",
+    "wave_masks_default_selected",
+    HOST,
+    "the wave-mask option was read",
+    true
+);
+proof!(
+    SG_WAVE_ENV,
+    "site.d0f52e53ff19.1",
+    "subgroup_waves_default_selected",
+    HOST,
+    "the subgroup-wave option was read",
+    true
+);
+proof!(
+    LOCKSTEP_ENV,
+    "site.eb88492a4681.1",
+    "lockstep_default_selected",
+    HOST,
+    "the lockstep exclusion option was read",
+    true
+);
+proof!(
+    SCC_DEFINITION,
+    "site.04b3ae93e65a.1",
+    "lane_dependent_scc_definition_outside_block",
+    BRANCH,
+    "the divergent SCC branch and its block prefix are available"
+);
+
+proof!(
+    APPEND_STAGE,
+    "site.bd3c660a80d8.1",
+    "not a compute program",
+    STAGE,
+    "append program and stage are available",
+    true
+);
+proof!(
+    APPEND_PAIR,
+    "site.bd9cee770691.1",
+    "a count of other than the ballot's two halves",
+    EXEC,
+    "the atomic increment has identifiable ballot reads",
+    true
+);
+proof!(
+    APPEND_UNIFORM_RESULT,
+    "site.2d9b8e54a056.1",
+    "its result not read back in a uniform block",
+    MEMORY,
+    "the atomic result has identifiable uses",
+    true
+);
+proof!(
+    APPEND_EXEC_WRITE,
+    "site.0885ea7d16f5.1",
+    "no EXEC write before the atomic",
+    EXEC,
+    "the atomic and its preceding instructions are available",
+    true
+);
+proof!(
+    APPEND_EXEC_COPY,
+    "site.65d79615bbf7.1",
+    "the atomic's EXEC not a uniform copy reaching it alone",
+    EXEC,
+    "the atomic has a preceding EXEC definition",
+    true
+);
+proof!(
+    APPEND_ELECTION_WRITE,
+    "site.5a05b9263c54.1",
+    "no election before the atomic's EXEC",
+    EXEC,
+    "the EXEC copy has an identifiable SGPR source",
+    true
+);
+proof!(
+    APPEND_AND_BLOCK,
+    "site.24db3122365a.1",
+    "the election apart from the atomic's EXEC",
+    EXEC,
+    "an EXEC-and-one election defines the copied SGPR",
+    true
+);
+proof!(
+    APPEND_ELECTION_FORM,
+    "site.b2f4b4330d82.1",
+    "an election of another form",
+    EXEC,
+    "the candidate election defines the copied SGPR",
+    true
+);
+proof!(
+    APPEND_COMPARE_BLOCK,
+    "site.24db3122365a.2",
+    "the election apart from the atomic's EXEC",
+    EXEC,
+    "a lane-index comparison defines the copied SGPR",
+    true
+);
+proof!(
+    APPEND_PRESENT,
+    "site.146d0c456411.1",
+    "no append",
+    MEMORY,
+    "the instruction stream is available",
+    true
+);
+proof!(
+    APPEND_BALLOT_USES,
+    "site.f953fbea386e.1",
+    "a ballot read otherwise, or a count of other values",
+    EXEC,
+    "all candidate append count and rank inputs are available",
+    true
+);
+proof!(
+    APPEND_BALLOT_BLOCK,
+    "site.6da273d0283d.1",
+    "a ballot apart from its atomic's EXEC",
+    EXEC,
+    "the append has an identified ballot and EXEC definition",
+    true
+);
+proof!(
+    APPEND_BALLOT_UNIFORM,
+    "site.06851102ce79.1",
+    "a ballot in a divergent block",
+    EXEC,
+    "the ballot and EXEC definition are in one block",
+    true
+);
+proof!(
+    APPEND_LANE_RESULT,
+    "site.2b151dd32114.1",
+    "a result read by scalar code",
+    MEMORY,
+    "the subgroup append has identified result consumers",
+    true
+);
+
+#[inline]
+pub(in crate::translate) fn fixed_inputs(
+    code: &[Inst],
+    spec: &Spec,
+    plan: &Plan,
+    hook: &mut impl EmissionHook,
+) -> Option<&'static str> {
+    let refusal = if preflight::uses_gds(code) {
+        Some("gds")
+    } else if preflight::write_marks(spec, plan) {
+        Some("marks")
+    } else if preflight::debug_binding(spec) {
+        Some("debug")
+    } else if cfg!(feature = "loop-watchdog")
+        && code
+            .iter()
+            .any(|i| i.branch_target().is_some_and(|t| t <= i.pc))
+    {
+        Some("watchdog")
+    } else if preflight::requires_buffer_descriptor(spec, plan) {
+        Some("buffer_descriptor")
+    } else {
+        None
+    };
+    FIXED_INPUTS.accepts(0, refusal.is_none(), hook);
+    refusal
+}
+
+#[inline]
+pub(in crate::translate) fn fixed_binding<'a>(
+    bindings: &'a [Binding],
+    hook: &mut impl EmissionHook,
+) -> Option<&'a Binding> {
+    let refusal = bindings.iter().find(|b| {
+        matches!(
+            b.kind,
+            BindingKind::SgprUniform
+                | BindingKind::Buffer(_)
+                | BindingKind::Gds
+                | BindingKind::Debug
+                | BindingKind::Watchdog
+                | BindingKind::LodStats
+                | BindingKind::Marks
+        )
+    });
+    FIXED_BINDINGS.accepts(0, refusal.is_none(), hook);
+    refusal
+}
+
+#[inline]
+pub(in crate::translate) fn image_sample_type(
+    class: NumClass,
+    types: &Types,
+    index: usize,
+    hook: &mut impl EmissionHook,
+) -> R<u32> {
+    let ty = match class {
+        NumClass::Float => Some(types.f32),
+        NumClass::Sint => Some(types.i32),
+        NumClass::Uint => Some(types.u32),
+        NumClass::Any => None,
+    };
+    IMAGE_EMIT_CLASS
+        .get(index as u32, ty, hook)
+        .map_err(|_| format!("image resource {index}: no number class"))
+}
+
+#[inline]
+pub(in crate::translate) fn texel_access(
+    plan: &fmtplan::FormatPlan,
+    index: usize,
+    hook: &mut impl EmissionHook,
+) -> R<(NumClass, bool)> {
+    Ok(TEXEL_ACCESS.get(index as u32, plan.texel_of(index), hook)?)
+}
+
+#[inline]
+pub(in crate::translate) fn host_selection(
+    check: &'static Proof,
+    addr: u64,
+    value: Option<&str>,
+    default: bool,
+    separators: &[char],
+    hook: &mut impl EmissionHook,
+) -> bool {
+    match check.get(0, value, hook) {
+        Err(_) => default,
+        Ok(value) => value.split(separators).any(|a| {
+            u64::from_str_radix(a.trim().trim_start_matches("0x"), 16)
+                .is_ok_and(|x| x == addr && x != 0)
+        }),
+    }
+}
+
+struct Field {
+    site: Site,
+}
+
+impl Field {
+    fn report(
+        &'static self,
+        operand: u32,
+        pass: bool,
+        domain: Projection,
+        hook: &mut impl EmissionHook,
+    ) {
+        hook.visit(Visit {
+            site: &self.site,
+            operand: Some(u64::from(operand)),
+            verdict: Verdict::NativeEmission(NativeEmission(NativeEmissionMode::Encodings {
+                actual_pass: pass,
+                domain,
+            })),
+        });
+    }
+}
+
+macro_rules! field {
+    ($name:ident, $id:literal, $refusal:literal, $source:expr) => {
+        const $name: &Field = &Field {
+            site: Site {
+                id: $id,
+                refusal: $refusal,
+                source: $source,
+                stand_in: "V",
+            },
+        };
+    };
+}
+
+field!(
+    POPS_OPERAND,
+    "site.bfb9aeed85fc.1",
+    "translation_pops_exiting_operand",
+    "AMD RDNA2 ISA §§5.8, 6.2 and §13 scalar source encoding 239"
+);
+field!(
+    UNSUPPORTED_OPERAND,
+    "site.fdfa812f0e18.1",
+    "unsupported_operand_encoding",
+    "AMD RDNA2 ISA §§6.2, 13 instruction source encodings"
+);
+field!(
+    SOPP_BRANCH,
+    "site.3ce50eaa67ce.1",
+    "unsupported_sopp_branch",
+    BRANCH
+);
+field!(
+    FLAT_SEGMENT,
+    "site.b96d22d31596.1",
+    "translation_flat_scratch_unsupported",
+    "AMD RDNA2 ISA §13.8.1 Table 102 FLAT SEG"
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::translate) enum OperandForm {
+    Sgpr,
+    UnsignedInline,
+    SignedInline,
+    FloatInline(u32),
+    PopsDenied,
+    PopsLegacy,
+    MaskZero,
+    Scc,
+    Literal,
+    Vgpr,
+    Unsupported,
+}
+
+fn operand_form(op: u16, stage: Stage, strict: bool) -> OperandForm {
+    use OperandForm::*;
+    match op {
+        0..=127 => Sgpr,
+        128..=192 => UnsignedInline,
+        193..=208 => SignedInline,
+        240 => FloatInline(0.5f32.to_bits()),
+        241 => FloatInline((-0.5f32).to_bits()),
+        242 => FloatInline(1.0f32.to_bits()),
+        243 => FloatInline((-1.0f32).to_bits()),
+        244 => FloatInline(2.0f32.to_bits()),
+        245 => FloatInline((-2.0f32).to_bits()),
+        246 => FloatInline(4.0f32.to_bits()),
+        247 => FloatInline((-4.0f32).to_bits()),
+        248 => FloatInline(0x3e22_f983),
+        crate::OP_POPS_EXITING_WAVE_ID if strict => PopsDenied,
+        crate::OP_POPS_EXITING_WAVE_ID if stage == Stage::Fragment => PopsLegacy,
+        crate::OP_VCCZ | crate::OP_EXECZ => MaskZero,
+        crate::OP_SCC => Scc,
+        crate::OP_LITERAL => Literal,
+        256..=511 => Vgpr,
+        _ => Unsupported,
+    }
+}
+
+#[inline]
+pub(in crate::translate) fn operand<H: EmissionHook>(
+    op: u16,
+    stage: Stage,
+    strict: bool,
+    hook: &mut H,
+) -> OperandForm {
+    let form = operand_form(op, stage, strict);
+    if H::ACTIVE {
+        static DOMAINS: [OnceLock<[Projection; 2]>; 6] = [const { OnceLock::new() }; 6];
+        let stage_index = match stage {
+            Stage::Vertex => 0,
+            Stage::Fragment => 1,
+            Stage::Compute => 2,
+        };
+        let rules = [
+            (POPS_OPERAND, OperandForm::PopsDenied),
+            (UNSUPPORTED_OPERAND, OperandForm::Unsupported),
+        ];
+        // Each interval is equivalent for both checks. DPP modifiers are
+        // removed by the instruction's operand decoder before this site.
+        const START: [u16; 10] = [0, 128, 209, 239, 240, 249, 251, 254, 255, 256];
+        let domains = DOMAINS[2 * stage_index + usize::from(strict)].get_or_init(|| rules.map(|(_, rejected)| {
+            let mut domain = Projection {
+                fields: "normalized source: 0=0..127,1=128..208,2=209..238,3=239,4=240..248,5=249..250,6=251..253,7=254,8=255,9=256..511",
+                encodings: START.len() as u8,
+                applicable_bits: 0,
+                pass_bits: 0,
+            };
+            for (index, field) in START.into_iter().enumerate() {
+                domain.observe(index as u8, Some(operand_form(field, stage, strict) != rejected));
+            }
+            domain
+        }));
+        for ((site, rejected), &domain) in rules.into_iter().zip(domains) {
+            site.report(u32::from(op), form != rejected, domain, hook);
+        }
+    }
+    form
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::translate) enum BranchForm {
+    Always,
+    SccZero,
+    SccOne,
+    MaskZero { vcc: bool, negate: bool },
+    Unsupported,
+}
+
+fn branch_form(name: &str) -> BranchForm {
+    use BranchForm::*;
+    match name {
+        "s_branch" => Always,
+        "s_cbranch_scc0" => SccZero,
+        "s_cbranch_scc1" => SccOne,
+        "s_cbranch_vccz" => MaskZero {
+            vcc: true,
+            negate: false,
+        },
+        "s_cbranch_vccnz" => MaskZero {
+            vcc: true,
+            negate: true,
+        },
+        "s_cbranch_execz" => MaskZero {
+            vcc: false,
+            negate: false,
+        },
+        "s_cbranch_execnz" => MaskZero {
+            vcc: false,
+            negate: true,
+        },
+        _ => Unsupported,
+    }
+}
+
+#[inline]
+pub(in crate::translate) fn direct_branch<H: EmissionHook>(
+    ins: &Inst,
+    name: &str,
+    hook: &mut H,
+) -> BranchForm {
+    let form = branch_form(name);
+    if H::ACTIVE && ins.enc == Enc::Sopp {
+        static DOMAINS: OnceLock<[Projection; 2]> = OnceLock::new();
+        // SOPP OP is seven bits. Only opcodes admitted by the translator's
+        // branch discovery can reach this check. The other opcodes, including
+        // reserved values, are outside the branch-condition predicate.
+        let domains = DOMAINS.get_or_init(|| {
+            [
+                (0, "SOPP OP 0..63"),
+                (64, "SOPP OP 64..127 (add 64 to indices)"),
+            ]
+            .map(|(base, fields)| {
+                let mut domain = Projection {
+                    fields,
+                    encodings: 64,
+                    applicable_bits: 0,
+                    pass_bits: 0,
+                };
+                for index in 0..64 {
+                    let mut candidate = *ins;
+                    candidate.op = base + u16::from(index);
+                    if candidate.branch_target().is_some() {
+                        domain.observe(
+                            index,
+                            Some(
+                                branch_form(candidate.name().unwrap_or(""))
+                                    != BranchForm::Unsupported,
+                            ),
+                        );
+                    }
+                }
+                domain
+            })
+        });
+        for &domain in domains {
+            if domain.applicable_bits != 0 {
+                SOPP_BRANCH.report(
+                    u32::from(ins.op),
+                    form != BranchForm::Unsupported,
+                    domain,
+                    hook,
+                );
+            }
+        }
+    }
+    form
+}
+
+fn flat_supported(enc: Enc) -> bool {
+    !matches!(enc, Enc::Flat | Enc::Scratch)
+}
+
+#[inline]
+pub(in crate::translate) fn flat_segment<H: EmissionHook>(ins: &Inst, hook: &mut H) -> bool {
+    let pass = flat_supported(ins.enc);
+    if H::ACTIVE {
+        let mut domain = Projection {
+            fields: "FLAT SEG: 0=flat,1=scratch,2=global,3=reserved (ISA does not name a segment)",
+            encodings: 4,
+            applicable_bits: 0,
+            pass_bits: 0,
+        };
+        for (index, enc) in [Enc::Flat, Enc::Scratch, Enc::Global]
+            .into_iter()
+            .enumerate()
+        {
+            domain.observe(index as u8, Some(flat_supported(enc)));
+        }
+        FLAT_SEGMENT.report(crate::bits(ins.w0, 14, 2), pass, domain, hook);
+    }
+    pass
+}
+
+/// The append proof reads only the known stage, wave and group geometry.
+/// It needs no descriptor or shader binary specialization.
+pub fn append_proofs(
+    code: &[Inst],
+    stage: Stage,
+    wave64: bool,
+    local: [u32; 3],
+    visit: impl FnMut(Visit),
+) {
+    if stage != Stage::Compute || translate::has_append(code) {
+        let _ = translate::subgroup_append_proof(
+            code,
+            stage,
+            wave64,
+            local,
+            &mut ReportEmission(visit),
+        );
+    }
+}
+
+/// Evaluate the FLAT family even when a missing resource cannot produce a
+/// complete translation. No address or resource operands enter SEG's check.
+pub fn memory_segment(ins: &Inst, visit: impl FnMut(Visit)) {
+    if matches!(ins.enc, Enc::Flat | Enc::Scratch | Enc::Global) {
+        flat_segment(ins, &mut ReportEmission(visit));
+    }
+}
+
+/// Inspect the full native lowering when its specialization is available.
+pub fn emission(
+    code: &[Inst],
+    plan: &Plan,
+    spec: &Spec,
+    frame: SgFrame,
+    subgroup_lanes: u32,
+    pops_memory_model: bool,
+    visit: impl FnMut(Visit),
+) -> R<Output> {
+    translate::translate_emission(
+        code,
+        plan,
+        spec,
+        frame,
+        subgroup_lanes,
+        true,
+        pops_memory_model,
+        ReportEmission(visit),
+    )
+}
+
+#[cfg(test)]
+mod tests;

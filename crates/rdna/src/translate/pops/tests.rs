@@ -141,6 +141,16 @@ fn native(words: &[u32], spec: &Spec, memory_model: bool) -> R<Output> {
     translate_for_stage(&code, &plan, spec, SgFrame::Exact32, 32, memory_model)
 }
 
+pub(in crate::translate) fn emission_fixture() -> (Vec<Inst>, super::super::Plan, Spec, u32) {
+    let store = [0xe070_2000, 0x8000_0100];
+    let f = fixture(5, 10, true, false, &store);
+    let mut mode = spec(4, 0, RSRC2_LOAD_COLLISION_WAVEID, true);
+    let code = crate::decode_native_program(&f.words).unwrap();
+    let plan = crate::analysis::analyze(&code, mode.user_sgprs, mode.user_base);
+    mode.resources = plan.resources.iter().map(|_| super::super::ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+    (code, plan, mode, (f.body * 4) as u32)
+}
+
 fn reason(words: &[u32], spec: &Spec) -> Option<&'static str> {
     native(words, spec, true).err().as_deref().and_then(refusal)
 }

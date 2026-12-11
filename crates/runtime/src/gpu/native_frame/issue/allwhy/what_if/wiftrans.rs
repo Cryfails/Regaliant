@@ -284,6 +284,7 @@ pub(crate) struct Translation {
     pub translated: bool,
     pub offer: Option<Result<(), &'static str>>,
     pub detail: Vec<Arc<str>>,
+    pub emission: Vec<rdna::translate::what_if::Visit>,
 }
 
 impl ShaderChecks {
@@ -451,6 +452,7 @@ mod tests {
         let spec = common_spec_of(&DeviceFacts::default(), rdna::translate::Stage::Vertex);
         let result = |translated| Translation {
             translated,
+            emission: Vec::new(),
             offer: None,
             detail: Vec::new(),
         };

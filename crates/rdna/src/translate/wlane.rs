@@ -31,6 +31,7 @@
 //! Cost: none per frame beyond what the instruction already costs. A constant lane (an inline constant 0 to 64) is reduced at
 //! translation time; a lane in an SGPR adds the one AND the translator already emitted, with a mask of 31 or 63 instead of 63.
 
+use super::EmissionHook;
 use super::{e, SgFrame, Stage, R, T};
 use crate::Inst;
 use rspirv::spirv::Word;
@@ -120,7 +121,7 @@ pub(super) fn first_lane_warning(lanes: u32, pc: u32) -> String {
 }
 
 /// The lane read `wave_read` makes when the workgroup exchange does not take it: a shuffle in the subgroup, with the route's warning.
-pub(super) fn unexchanged_read(tr: &mut T, ins: &Inst, v: Word, lane: Word) -> R<Word> {
+pub(super) fn unexchanged_read<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, v: Word, lane: Word) -> R<Word> {
     let u = tr.t.u32;
     let route = lane_read(tr.spec.wave64, tr.sg_waves, tr.spec.stage == Stage::Compute, tr.subgroup_lanes);
     // A frame the size refuses was named by `frame_site` at this form (`wave_read`): not named a second time.

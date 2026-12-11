@@ -212,6 +212,15 @@ pub(in crate::gpu::native_frame) fn dispatch(
             rsrc2: sh(compute::REG_RSRC2),
             num_thread: std::array::from_fn(|axis| sh(compute::REG_NUM_THREAD_X + axis as u32)),
         });
+    if let Some(regs) = &compute_regs {
+        // The local-size words also carry partial-group fields. Only take the
+        // ordinary form that the store's lower_offered accepts here.
+        let local = regs.num_thread;
+        let threads = local.iter().map(|&n| u64::from(n)).try_fold(1u64, u64::checked_mul);
+        if local.iter().all(|&n| n != 0 && n >> 16 == 0) && threads.is_some_and(|n| n <= u64::from(u32::MAX)) {
+            super::wiftrans_rdna::append_proofs(scope, at, COMPUTE, &words, &code, packet.initiator & compute::INITIATOR_W32 == 0, local);
+        }
+    }
     let plan = compute_regs
         .as_ref()
         .map(|regs| analysis::analyze_native(&code, regs.user_sgprs() as u16, 0, &regs.seeds()));
@@ -267,6 +276,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
 }
 
 fn visit_inst(scope: &mut Scope, at: At, inst: &Inst, plan: Option<&Plan>) {
+    super::wiftrans_rdna::memory_segment(scope, at, COMPUTE, inst);
     translate::preflight::instruction(inst, plan, |guard| {
         super::wiftrans_rdna::preflight(scope, at, COMPUTE, guard, false);
         let outcome = guard.pass.map_or(

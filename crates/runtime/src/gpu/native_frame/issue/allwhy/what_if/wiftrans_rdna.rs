@@ -6,7 +6,7 @@ use rdna::translate::{
     SgFrame, Spec, Stage,
     floatmode::FloatMode,
     posexport::Offer,
-    what_if::{self, Bounded, Masked, Projection, Verdict, Visit},
+    what_if::{self, Bounded, Masked, NativeEmission, NativeEmissionMode, Projection, Verdict, Visit},
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -19,6 +19,7 @@ fn record(scope: &mut Scope, at: At, part: u8, check: Visit) {
         Verdict::Masked(domain) => Outcome::RdnaMasked(domain),
         Verdict::Bounded(domain) => Outcome::RdnaBounded(domain),
         Verdict::Residual(reason) => Outcome::Unresolved(reason),
+        Verdict::NativeEmission(check) => Outcome::RdnaEmission(check),
     };
     wiftrans::record(
         scope,
@@ -29,6 +30,48 @@ fn record(scope: &mut Scope, at: At, part: u8, check: Visit) {
         check.operand,
         check.site.refusal,
     );
+}
+
+pub(crate) fn emission(scope: &mut Scope, at: At, part: u8, rows: &[Visit]) {
+    for &row in rows {
+        record(scope, at, part, row);
+    }
+}
+
+pub(crate) fn translate_emission(
+    code: &[rdna::Inst],
+    plan: &rdna::analysis::Plan,
+    spec: &Spec,
+    visit: impl FnMut(Visit),
+) -> rdna::translate::R<rdna::translate::Output> {
+    let flags = match spec.stage {
+        Stage::Vertex => ash::vk::ShaderStageFlags::VERTEX,
+        Stage::Fragment => ash::vk::ShaderStageFlags::FRAGMENT,
+        Stage::Compute => ash::vk::ShaderStageFlags::COMPUTE,
+    };
+    let modes = crate::gpu::offer_modes::current();
+    what_if::emission(code, plan, spec, modes.frame(flags), modes.stage_lanes(flags), modes.pops_memory_model, visit)
+}
+
+pub(super) fn describe_emission(check: NativeEmission, reason: &str) -> String {
+    match check.mode() {
+        NativeEmissionMode::AssumeProof { pass, proof, advisory } => {
+            let result = if pass { "PASS" } else { "FAIL" };
+            format!("mode=ASSUMED({proof:?}) outcome={result} predicate=native advisory={advisory} reason={reason}")
+        }
+        NativeEmissionMode::Encodings { actual_pass, domain } => {
+            let result = describe_projection(domain, reason);
+            format!("{result} predicate=native actual_pass={actual_pass}")
+        }
+    }
+}
+
+pub(super) fn emission_category(check: NativeEmission, conditional: bool) -> Option<u8> {
+    match check.mode() {
+        NativeEmissionMode::AssumeProof { pass: false, advisory: false, .. } => Some(2),
+        NativeEmissionMode::Encodings { domain, .. } => category(domain, conditional),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -43,6 +86,7 @@ struct Program {
     wave_or: Vec<(Spec, SgFrame, Arc<[Visit]>)>,
     pops_instructions: [Option<Arc<[Visit]>>; 2],
     pops: Vec<(Spec, Arc<[Visit]>)>,
+    append: HashMap<(bool, [u32; 3]), Arc<[Visit]>>,
 }
 
 impl Programs {
@@ -63,6 +107,7 @@ impl Programs {
             wave_or: Vec::new(),
             pops_instructions: [None, None],
             pops: Vec::new(),
+            append: HashMap::new(),
         });
         entries.last_mut().unwrap()
     }
@@ -73,6 +118,28 @@ pub(crate) fn program_words(scope: &mut Scope, at: At, part: u8, words: &[u32]) 
     for &row in rows.iter() {
         record(scope, at, part, row);
     }
+}
+
+pub(crate) fn append_proofs(
+    scope: &mut Scope,
+    at: At,
+    part: u8,
+    words: &[u32],
+    insts: &[rdna::Inst],
+    wave64: bool,
+    local: [u32; 3],
+) {
+    let program = scope.rdna_programs.program(words);
+    let rows = Arc::clone(program.append.entry((wave64, local)).or_insert_with(|| {
+        let mut rows = Vec::new();
+        what_if::append_proofs(insts, Stage::Compute, wave64, local, |row| rows.push(row));
+        rows.into()
+    }));
+    emission(scope, at, part, &rows);
+}
+
+pub(crate) fn memory_segment(scope: &mut Scope, at: At, part: u8, inst: &rdna::Inst) {
+    what_if::memory_segment(inst, |row| record(scope, at, part, row));
 }
 
 pub(crate) fn vgprs(scope: &mut Scope, at: At, part: u8, words: &[u32], insts: &[rdna::Inst]) {

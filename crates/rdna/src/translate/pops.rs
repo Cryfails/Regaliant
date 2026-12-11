@@ -7,6 +7,7 @@
 //! selects S_MOV_B32_sideeffects from SRC_POPS_EXITING_WAVE_ID for a separate read.
 //! https://docs.mesa3d.org/drivers/amd/hw/pops.html
 
+use super::EmissionHook;
 use super::{ok, ps_collision_sgprs, Spec, Stage, R, T};
 use crate::{bits, Enc, Ext, Inst, OP_NULL, OP_POPS_EXITING_WAVE_ID, OP_SCC, OP_VCC_LO};
 use std::collections::VecDeque;
@@ -76,15 +77,15 @@ impl Region {
     }
 }
 
-pub(super) fn is_boundary(tr: &T<'_>, pc: u32) -> bool {
+pub(super) fn is_boundary<H: EmissionHook>(tr: &T<'_, H>, pc: u32) -> bool {
     tr.pops_region.is_some_and(|r| pc == r.begin_pc || pc == r.end_pc)
 }
 
-pub(super) fn is_release(tr: &T<'_>, pc: u32) -> bool {
+pub(super) fn is_release<H: EmissionHook>(tr: &T<'_, H>, pc: u32) -> bool {
     tr.pops_region.is_some_and(|r| pc == r.end_pc)
 }
 
-pub(super) fn boundary(tr: &mut T<'_>, pc: u32) -> R<()> {
+pub(super) fn boundary<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32) -> R<()> {
     let Some(region) = tr.pops_region else { return Ok(()) };
     // Vulkan, Fragment Operations: interlock "imposes additional ordering constraints on
     // operations performed within them". Scope and ordering are supplied by the interlock
@@ -196,7 +197,7 @@ pub(super) fn mark_ordered_accesses(module: &mut rspirv::dr::Module) -> R<()> {
     }
 }
 
-fn memory_barrier(tr: &mut T<'_>, semantics: spirv::MemorySemantics) -> R<()> {
+fn memory_barrier<H: EmissionHook>(tr: &mut T<'_, H>, semantics: spirv::MemorySemantics) -> R<()> {
     let scope = tr.u(spirv::Scope::Device as u32);
     let semantics = tr.u(semantics.bits());
     ok(tr.b.memory_barrier(scope, semantics))
@@ -1117,4 +1118,4 @@ fn prove_boundaries<const REPLAY: bool>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

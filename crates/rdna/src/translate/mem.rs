@@ -1,5 +1,6 @@
 //! Memory, image, interpolation, export and stage-interface semantics.
 
+use super::EmissionHook;
 use super::{e, ok, ImageDim, NumClass, ResSpec, Stage, R, T};
 use crate::format::{self, Num};
 use crate::{bits, Enc, Inst};
@@ -39,7 +40,7 @@ const RSRC2_TG_SIZE_EN: u32 = 1 << 10;
 /// stage is one wave). `export_class` proves scalar constants from it.
 pub const NGG_WAVE_INFO: u32 = 0x4040;
 
-pub fn stage_inputs(tr: &mut T) -> R<()> {
+pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
     match tr.spec.stage {
         Stage::Vertex => {
             // NGG (merged ES/GS) wave: s3 = merged wave info (ES threads in
@@ -361,7 +362,7 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
 /// numbering the device chooses, so the guest's wave count is not known: the named refusal `tg_size_subgroup_waves`. More than 32
 /// waves do not fit the 5-bit wave id: `tg_size_waves_over_field`. Cost: none per frame; per invocation one shift, one compare, one
 /// select and two ors at the start of the shader, or a constant when the group is one wave.
-fn tg_size_sgpr(tr: &mut T, idx: Word) -> R<Word> {
+fn tg_size_sgpr<H: EmissionHook>(tr: &mut T<'_, H>, idx: Word) -> R<Word> {
     let u = tr.t.u32;
     let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
     let (wave_size, shift) = if tr.spec.wave64 { (64u32, 6u32) } else { (32, 5) };
@@ -392,18 +393,18 @@ fn tg_size_sgpr(tr: &mut T, idx: Word) -> R<Word> {
 // ---------------------------------------------------------------------------
 // Raw buffer access
 
-fn dword_ptr(tr: &mut T, var: Word, idx: Word) -> R<Word> {
+fn dword_ptr<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, idx: Word) -> R<Word> {
     let z = tr.u(0);
     e(tr.b.access_chain(tr.t.sb_u32, None, var, [z, idx]))
 }
 
 /// `Spec::addresses`: the resource a buffer placeholder stands for.
-fn addressed(tr: &T, var: Word) -> Option<usize> {
+fn addressed<H: EmissionHook>(tr: &T<'_, H>, var: Word) -> Option<usize> {
     tr.buffer_res.get(&var).copied()
 }
 
 /// The u64 of two dwords (low, high).
-fn u64_of(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
+fn u64_of<H: EmissionHook>(tr: &mut T<'_, H>, lo: Word, hi: Word) -> R<Word> {
     let v = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
     e(tr.b.bitcast(tr.t.u64, None, v))
 }
@@ -412,7 +413,7 @@ fn u64_of(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
 /// of address-mode resource `r`, and whether the access lies inside the
 /// range; outside it the pointer is the zero page's (loads read 0; stores
 /// and atomics are skipped by their callers).
-fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, Word)> {
+fn addr_ref<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, Word)> {
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     if let Some(v) = tr.rt_vsharp.filter(|v| v.r == r) {
         return rt_ref(tr, v, off, ty, bytes);
@@ -521,7 +522,7 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
 }
 
 /// The zero page's device address (loaded once in the entry block).
-fn zero_page(tr: &mut T) -> R<Word> {
+fn zero_page<H: EmissionHook>(tr: &mut T<'_, H>) -> R<Word> {
     match tr.zero_addr {
         Some(z) => Ok(z),
         None => {
@@ -542,7 +543,7 @@ fn zero_page(tr: &mut T) -> R<Word> {
 /// block header's dwords 2-3, which then hold the mirror's device address
 /// in place of the page table's (since 2026-11-18: before, loads read
 /// through the page table of host import windows, across PCIe).
-fn pt_translate(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Word)> {
+fn pt_translate<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, linear: Option<usize>) -> R<(Word, Word)> {
     let (u64t, b) = (tr.t.u64, tr.t.bool_);
     let pt = match tr.pt_addr {
         Some(p) => p,
@@ -591,7 +592,7 @@ fn pt_translate(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Word)> {
 
 /// `addr_ref` for a GPU-resolved resource (`Spec::gpu_res`): byte `off` of
 /// the V#'s range at guest address base + off, through the page table.
-fn rt_ref(tr: &mut T, v: super::RtVsharp, off: Word, ty: Word, bytes: u32) -> R<(Word, Word)> {
+fn rt_ref<H: EmissionHook>(tr: &mut T<'_, H>, v: super::RtVsharp, off: Word, ty: Word, bytes: u32) -> R<(Word, Word)> {
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let nb = tr.u(bytes);
     let fits = e(tr.b.u_greater_than_equal(b, None, v.range, nb))?;
@@ -610,7 +611,7 @@ fn rt_ref(tr: &mut T, v: super::RtVsharp, off: Word, ty: Word, bytes: u32) -> R<
 }
 
 /// A GPU-resolved resource's V# from the four SGPRs at `sr` (`Spec::gpu_res`).
-fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<super::RtVsharp> {
+fn rt_vsharp<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, sr: u32) -> R<super::RtVsharp> {
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let w0 = tr.sreg(sr)?;
     let w1 = tr.sreg(sr + 1)?;
@@ -671,7 +672,7 @@ fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<super::RtVsharp> {
 /// there, and the u64 at its feedback offset is guest data (a command
 /// chunk's first words, used as an atomic's address, lost the device on
 /// 2026-11-18); reads outside the span read zeros, uncounted.
-fn report_miss(tr: &mut T, miss: Word, guest: Word) -> R<()> {
+fn report_miss<H: EmissionHook>(tr: &mut T<'_, H>, miss: Word, guest: Word) -> R<()> {
     if tr.spec.pt_linear {
         return Ok(());
     }
@@ -707,7 +708,7 @@ fn report_miss(tr: &mut T, miss: Word, guest: Word) -> R<()> {
 
 /// A GPU-resolved resource's first byte through the page table: a read of
 /// its range would miss when the table does not map the page (counted).
-fn check_rt_base(tr: &mut T, v: super::RtVsharp) -> R<()> {
+fn check_rt_base<H: EmissionHook>(tr: &mut T<'_, H>, v: super::RtVsharp) -> R<()> {
     // (Read from the mirror: no table entry to miss, `Spec::pt_linear`.)
     if tr.spec.pt_linear {
         return Ok(());
@@ -723,7 +724,7 @@ fn check_rt_base(tr: &mut T, v: super::RtVsharp) -> R<()> {
 }
 
 /// Whether resource `r` is GPU-resolved (`Spec::gpu_res`).
-fn gpu_resolved(tr: &T, r: usize) -> bool {
+fn gpu_resolved<H: EmissionHook>(tr: &T<'_, H>, r: usize) -> bool {
     r < 64 && tr.spec.gpu_res & (1u64 << r) != 0
 }
 
@@ -731,7 +732,7 @@ fn gpu_resolved(tr: &T, r: usize) -> bool {
 /// its base SGPRs hold (plus its offsets) through the guest page table;
 /// dwords on pages the table does not map read 0. A load spans at most two
 /// pages.
-fn gpu_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
+fn gpu_smem<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, d: u32, n: u32) -> R<()> {
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let sb = ins.smem_sbase() as u32;
     let lo = tr.sreg(sb)?;
@@ -795,7 +796,7 @@ fn gpu_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
 /// Loads the address-mode resources' addresses and ranges and the zero
 /// page's address (`T::addr_vals`); call in the entry block, after the SGPR
 /// data's base is known.
-pub fn preload_addresses(tr: &mut T) -> R<()> {
+pub fn preload_addresses<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
     let mut rs: Vec<usize> = tr.buffer_res.values().copied().collect();
     rs.sort_unstable();
     for r in rs {
@@ -820,7 +821,7 @@ pub fn preload_addresses(tr: &mut T) -> R<()> {
 
 /// A pointer to dword `idx` of buffer `var`, and for an address-mode
 /// resource whether the dword lies inside its range (writes must check).
-fn dword_ref(tr: &mut T, var: Word, idx: Word) -> R<(Word, Option<Word>)> {
+fn dword_ref<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, idx: Word) -> R<(Word, Option<Word>)> {
     if let Some(r) = addressed(tr, var) {
         let two = tr.u(2);
         let off = e(tr.b.shift_left_logical(tr.t.u32, None, idx, two))?;
@@ -836,7 +837,7 @@ fn aligned(n: u32) -> (Option<spirv::MemoryAccess>, [Operand; 1]) {
     (Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(n)])
 }
 
-fn load_dword(tr: &mut T, var: Word, idx: Word) -> R<Word> {
+fn load_dword<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, idx: Word) -> R<Word> {
     let (p, inr) = dword_ref(tr, var, idx)?;
     if inr.is_some() {
         let (ma, ops) = aligned(4);
@@ -845,7 +846,7 @@ fn load_dword(tr: &mut T, var: Word, idx: Word) -> R<Word> {
     e(tr.b.load(tr.t.u32, None, p, None, []))
 }
 
-fn store_dword(tr: &mut T, var: Word, idx: Word, v: Word) -> R<()> {
+fn store_dword<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, idx: Word, v: Word) -> R<()> {
     let (p, inr) = dword_ref(tr, var, idx)?;
     match inr {
         Some(c) => tr.guarded(c, &mut |tr| {
@@ -865,7 +866,7 @@ enum VecAccess {
     Addr(Word, Word),
 }
 
-fn vec_access(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Option<VecAccess>> {
+fn vec_access<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, n: u32) -> R<Option<VecAccess>> {
     if n != 2 && n != 4 {
         return Ok(None);
     }
@@ -890,9 +891,9 @@ fn vec_access(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Option<VecAccess>>
 /// Loads `n` dwords at byte address `addr`: one 8/16-byte access when the
 /// address is aligned to it (n = 2 or 4), else dword by dword (`bytes`:
 /// unaligned-safe byte loads instead of dword-truncated addresses).
-fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool) -> R<Vec<Word>> {
+fn load_dwords<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, n: u32, bytes: bool) -> R<Vec<Word>> {
     let u = tr.t.u32;
-    let scalar = |tr: &mut T| -> R<Vec<Word>> {
+    let scalar = |tr: &mut T<'_, H>| -> R<Vec<Word>> {
         let mut v = Vec::new();
         if bytes {
             for k in 0..n {
@@ -958,10 +959,10 @@ fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool) -> R<Vec<
 }
 
 /// Stores dwords at byte address `addr` (one 8/16-byte store when aligned).
-fn store_dwords(tr: &mut T, var: Word, addr: Word, vals: &[Word]) -> R<()> {
+fn store_dwords<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, vals: &[Word]) -> R<()> {
     let u = tr.t.u32;
     let n = vals.len() as u32;
-    let scalar = |tr: &mut T| -> R<()> {
+    let scalar = |tr: &mut T<'_, H>| -> R<()> {
         let two = tr.u(2);
         let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
         for (k, v) in vals.iter().enumerate() {
@@ -1007,7 +1008,7 @@ fn store_dwords(tr: &mut T, var: Word, addr: Word, vals: &[Word]) -> R<()> {
 }
 
 /// Loads `nbytes` (1..=4) little-endian bytes at an arbitrary byte address.
-fn load_bytes(tr: &mut T, var: Word, addr: Word, nbytes: u32) -> R<Word> {
+fn load_bytes<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, nbytes: u32) -> R<Word> {
     let u = tr.t.u32;
     let two = tr.u(2);
     let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
@@ -1033,7 +1034,7 @@ fn load_bytes(tr: &mut T, var: Word, addr: Word, nbytes: u32) -> R<Word> {
 
 /// Stores the low `nbytes` (1 or 2) bytes of `v` at a byte address
 /// (atomic read-modify-write of the containing dword).
-fn store_bytes(tr: &mut T, var: Word, addr: Word, v: Word, nbytes: u32) -> R<()> {
+fn store_bytes<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, v: Word, nbytes: u32) -> R<()> {
     let u = tr.t.u32;
     let two = tr.u(2);
     let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
@@ -1052,13 +1053,13 @@ fn store_bytes(tr: &mut T, var: Word, addr: Word, v: Word, nbytes: u32) -> R<()>
 /// (a plain read-modify-write of the dword is not atomic across invocations and would tear the bytes a neighbouring invocation
 /// writes). Another invocation's bits are never changed; the bits of `mask` are in between cleared, which only an invocation writing
 /// those same bits could see.
-fn store_masked(tr: &mut T, var: Word, idx: Word, vs: Word, mask: Word) -> R<()> {
+fn store_masked<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, idx: Word, vs: Word, mask: Word) -> R<()> {
     let u = tr.t.u32;
     let (p, inr) = dword_ref(tr, var, idx)?;
     let scope = tr.u(spirv::Scope::Device as u32);
     let sem = tr.u(0);
     let nm = e(tr.b.not(u, None, mask))?;
-    let mut rmw = |tr: &mut T| -> R<()> {
+    let mut rmw = |tr: &mut T<'_, H>| -> R<()> {
         e(tr.b.atomic_and(u, None, p, scope, sem, nm))?;
         e(tr.b.atomic_or(u, None, p, scope, sem, vs))?;
         Ok(())
@@ -1081,7 +1082,7 @@ fn smem_dwords(name: &str) -> u32 {
     1
 }
 
-pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
+pub fn smem<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let u = tr.t.u32;
     let d = ins.sdst() as u32;
@@ -1219,7 +1220,7 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
 // ---------------------------------------------------------------------------
 // Attribute interpolation
 
-fn attr_input(tr: &mut T, attr: u32) -> R<Option<Word>> {
+fn attr_input<H: EmissionHook>(tr: &mut T<'_, H>, attr: u32) -> R<Option<Word>> {
     let Some((loc, flat)) = super::attr_location(tr.spec, attr) else { return Ok(None) };
     tr.params = tr.params.max(attr + 1);
     if let Some(&v) = tr.in_attrs.get(&loc) {
@@ -1235,7 +1236,7 @@ fn attr_input(tr: &mut T, attr: u32) -> R<Option<Word>> {
 
 /// v_interp_p1/p2/mov: the interpolated (or flat) attribute value is
 /// written by each step; the barycentric arithmetic is done by the host.
-pub fn interp(tr: &mut T, ins: &Inst) -> R<()> {
+pub fn interp<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let attr = ins.intrp_attr();
     let chan = ins.intrp_chan();
     if super::attr_location(tr.spec, attr).is_some_and(|(loc, _)| tr.per_vertex_locs.contains(&loc)) {
@@ -1261,7 +1262,7 @@ pub fn interp(tr: &mut T, ins: &Inst) -> R<()> {
 /// writes the input's semantic (bit `attr` of the presence word, `presence_info_offset`), else the constant DEFAULT_VAL of the
 /// input's own word (one of the four constant vectors of `interp`). Other inputs are `val`. Cost: one uniform dword load, a bit
 /// test and a select for each interpolation of such an input.
-fn by_presence(tr: &mut T, attr: u32, chan: u32, val: Word) -> R<Word> {
+fn by_presence<H: EmissionHook>(tr: &mut T<'_, H>, attr: u32, chan: u32, val: Word) -> R<Word> {
     let Some(d) = tr.spec.ps_inputs.get(attr as usize).and_then(|p| p.by_presence()) else { return Ok(val) };
     let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
     let word = tr.sgpr_data(super::presence_info_offset(&tr.plan, tr.spec.bindless))?;
@@ -1278,7 +1279,7 @@ fn by_presence(tr: &mut T, attr: u32, chan: u32, val: Word) -> R<Word> {
 /// shorter way round the [0, 1] circle from vertex 0's value `p0`: `x - 1` when it lies more than half a turn above `p0`, `x + 1`
 /// when more than half a turn below, else `x`. The interpolated value may leave [0, 1] (a wrapped texture coordinate repeats).
 /// Cost per use: one more vertex load, one subtract, two compares and two selects, only in a stage that has a wrapped channel.
-fn cyl_wrap_vertex(tr: &mut T, x: Word, p0: Word) -> R<Word> {
+fn cyl_wrap_vertex<H: EmissionHook>(tr: &mut T<'_, H>, x: Word, p0: Word) -> R<Word> {
     let (f, bt) = (tr.t.f32, tr.t.bool_);
     let d = e(tr.b.f_sub(f, None, x, p0))?;
     let (half, mhalf, one) = (tr.f(0.5), tr.f(-0.5), tr.f(1.0));
@@ -1295,7 +1296,7 @@ fn cyl_wrap_vertex(tr: &mut T, x: Word, p0: Word) -> R<Word> {
 /// P10/P20 = vertex 1's / 2's (flat-shaded inputs keep raw values) or their
 /// differences from P0 (interpolated inputs); v_interp_p1/p2 give the
 /// interpolated value (the provoking vertex's of a flat-shaded input).
-fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
+fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, chan: u32) -> R<()> {
     let f = tr.t.f32;
     let pi = tr.spec.ps_inputs.get(attr as usize).copied();
     if let Some(d) = pi.and_then(|p| p.constant()) {
@@ -1340,7 +1341,7 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
     // (The per-vertex array's constants in their old order: translations
     // with fragment barycentrics keep their SPIR-V, and their stored
     // pipelines their fingerprints.)
-    let raw = |tr: &mut T, k: u32| -> R<Word> {
+    let raw = |tr: &mut T<'_, H>, k: u32| -> R<Word> {
         let p = match vars {
             Ok(arr) => {
                 let kk = tr.u(k);
@@ -1357,7 +1358,7 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
     // SPI_PS_INPUT_CNTL.CYL_WRAP bit `chan` (`Spec::ps_words`, `cyl_wrap_vertex`): vertices 1 and 2 of a smooth channel are
     // taken the shorter way round [0, 1] from vertex 0.
     let wrap = !flat && tr.spec.ps_words.wrap_of(attr) >> chan & 1 != 0;
-    let vert = |tr: &mut T, k: u32| -> R<Word> {
+    let vert = |tr: &mut T<'_, H>, k: u32| -> R<Word> {
         let x = raw(tr, k)?;
         if !wrap || k == 0 {
             return Ok(x);
@@ -1399,12 +1400,12 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
 // Buffer formats
 
 /// Converts a raw component (`bits` wide) to a 32-bit register value.
-fn convert_component(tr: &mut T, raw: Word, bits_: u32, num: Num) -> R<Word> {
+fn convert_component<H: EmissionHook>(tr: &mut T<'_, H>, raw: Word, bits_: u32, num: Num) -> R<Word> {
     let u = tr.t.u32;
     let f = tr.t.f32;
     let z = tr.u(0);
     let w = tr.u(bits_);
-    let sext = |tr: &mut T| -> R<Word> { if bits_ == 32 { Ok(raw) } else { e(tr.b.bit_field_s_extract(u, None, raw, z, w)) } };
+    let sext = |tr: &mut T<'_, H>| -> R<Word> { if bits_ == 32 { Ok(raw) } else { e(tr.b.bit_field_s_extract(u, None, raw, z, w)) } };
     Ok(match num {
         Num::Unorm | Num::Srgb => {
             let x = e(tr.b.convert_u_to_f(f, None, raw))?;
@@ -1467,7 +1468,7 @@ fn convert_component(tr: &mut T, raw: Word, bits_: u32, num: Num) -> R<Word> {
     })
 }
 
-fn srgb_to_linear(tr: &mut T, c: Word) -> R<Word> {
+fn srgb_to_linear<H: EmissionHook>(tr: &mut T<'_, H>, c: Word) -> R<Word> {
     let f = tr.t.f32;
     let bt = tr.t.bool_;
     let k = tr.f(0.04045);
@@ -1496,7 +1497,7 @@ pub(super) fn warn_invalid_load_format(fmt: u16) -> bool {
     fmt != 0
 }
 
-fn load_formatted(tr: &mut T, var: Word, addr: Word, fmt: u16) -> R<[Word; 4]> {
+fn load_formatted<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, fmt: u16) -> R<[Word; 4]> {
     let Some(fm) = storage_buffer_format(fmt) else {
         if warn_invalid_load_format(fmt) {
             tr.warn(format!("buffer format {fmt} unsupported"));
@@ -1544,7 +1545,7 @@ fn load_formatted(tr: &mut T, var: Word, addr: Word, fmt: u16) -> R<[Word; 4]> {
 }
 
 /// Converts a register value to a raw component (`bits` wide).
-fn pack_component(tr: &mut T, v: Word, bits_: u32, num: Num) -> R<Word> {
+fn pack_component<H: EmissionHook>(tr: &mut T<'_, H>, v: Word, bits_: u32, num: Num) -> R<Word> {
     let u = tr.t.u32;
     let f = tr.t.f32;
     let mask = tr.u(if bits_ >= 32 { u32::MAX } else { (1u32 << bits_) - 1 });
@@ -1598,7 +1599,7 @@ fn pack_component(tr: &mut T, v: Word, bits_: u32, num: Num) -> R<Word> {
 }
 
 /// Packs `n` register values per format and stores the element.
-fn store_formatted(tr: &mut T, var: Word, addr: Word, vals: &[Word], fmt: u16) -> R<()> {
+fn store_formatted<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, vals: &[Word], fmt: u16) -> R<()> {
     let Some(fm) = storage_buffer_format(fmt) else {
         tr.warn(format!("formatted store of format {fmt} unsupported"));
         return Ok(());
@@ -1634,10 +1635,10 @@ fn store_formatted(tr: &mut T, var: Word, addr: Word, vals: &[Word], fmt: u16) -
 /// 12 or 16 bytes), marking those bytes for resource `r`. A format outside
 /// the table stores nothing, as FORMAT_INVALID does. Call inside the
 /// store's active-lanes block.
-fn store_formatted_rt(tr: &mut T, var: Word, addr: Word, vals: &[Word], r: usize) -> R<()> {
+fn store_formatted_rt<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, vals: &[Word], r: usize) -> R<()> {
     let (Some(w3), Some(table)) = (tr.rt_word3, tr.fmt_table) else { return Err("a run-time format store without its V# or table".into()) };
     let (u, f, bt, i32t) = (tr.t.u32, tr.t.f32, tr.t.bool_, tr.t.i32);
-    let c = |tr: &mut T, v: u32| tr.u(v);
+    let c = |tr: &mut T<'_, H>, v: u32| tr.u(v);
     let (k12, k7f) = (c(tr, 12), c(tr, 0x7F));
     let id = e(tr.b.shift_right_logical(u, None, w3, k12))?;
     let id = e(tr.b.bitwise_and(u, None, id, k7f))?;
@@ -1649,7 +1650,7 @@ fn store_formatted_rt(tr: &mut T, var: Word, addr: Word, vals: &[Word], r: usize
     let class = e(tr.b.bitwise_and(u, None, class, k7))?;
     let valid = e(tr.b.shift_right_logical(u, None, ent, k31))?;
     let valid = e(tr.b.i_not_equal(bt, None, valid, z))?;
-    let is = |tr: &mut T, k: u32| -> R<Word> {
+    let is = |tr: &mut T<'_, H>, k: u32| -> R<Word> {
         let kk = tr.u(k);
         e(tr.b.i_equal(bt, None, class, kk))
     };
@@ -1754,10 +1755,10 @@ fn store_formatted_rt(tr: &mut T, var: Word, addr: Word, vals: &[Word], r: usize
 /// zero, 1 one, 4-7 component X-W, else its own), loads the dword holding
 /// it and converts it by the format's class. A format outside the table
 /// reads zero, as FORMAT_INVALID does.
-fn load_formatted_rt(tr: &mut T, var: Word, addr: Word, n: usize) -> R<[Word; 4]> {
+fn load_formatted_rt<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, addr: Word, n: usize) -> R<[Word; 4]> {
     let (Some(w3), Some(table)) = (tr.rt_word3, tr.fmt_table) else { return Err("a run-time format access without its V# or table".into()) };
     let (u, f32t, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
-    let c = |tr: &mut T, v: u32| tr.u(v);
+    let c = |tr: &mut T<'_, H>, v: u32| tr.u(v);
     let (k12, k7f) = (c(tr, 12), c(tr, 0x7F));
     let id = e(tr.b.shift_right_logical(u, None, w3, k12))?;
     let id = e(tr.b.bitwise_and(u, None, id, k7f))?;
@@ -1769,7 +1770,7 @@ fn load_formatted_rt(tr: &mut T, var: Word, addr: Word, n: usize) -> R<[Word; 4]
     let class = e(tr.b.bitwise_and(u, None, class, k7))?;
     let valid = e(tr.b.shift_right_logical(u, None, ent, k31))?;
     let valid = e(tr.b.i_not_equal(bt, None, valid, z))?;
-    let is = |tr: &mut T, k: u32| -> R<Word> {
+    let is = |tr: &mut T<'_, H>, k: u32| -> R<Word> {
         let kk = tr.u(k);
         e(tr.b.i_equal(bt, None, class, kk))
     };
@@ -1777,7 +1778,7 @@ fn load_formatted_rt(tr: &mut T, var: Word, addr: Word, n: usize) -> R<[Word; 4]
     // The class's traits: signed (SNORM, SSCALED, SINT), normalized (UNORM,
     // SNORM), integer (UINT, SINT), float.
     let cl: Vec<Word> = (0..7).map(|k| is(tr, k)).collect::<R<_>>()?;
-    let any = |tr: &mut T, ks: &[usize]| -> R<Word> {
+    let any = |tr: &mut T<'_, H>, ks: &[usize]| -> R<Word> {
         let mut x = cl[ks[0]];
         for &k in &ks[1..] {
             x = e(tr.b.logical_or(bt, None, x, cl[k]))?;
@@ -1876,7 +1877,7 @@ fn load_formatted_rt(tr: &mut T, var: Word, addr: Word, n: usize) -> R<[Word; 4]
     Ok(out)
 }
 
-fn apply_dst_sel(tr: &mut T, v: [Word; 4], dst_sel: u16, float: bool) -> [Word; 4] {
+fn apply_dst_sel<H: EmissionHook>(tr: &mut T<'_, H>, v: [Word; 4], dst_sel: u16, float: bool) -> [Word; 4] {
     let one = if float { tr.u(1.0f32.to_bits()) } else { tr.u(1) };
     let z = tr.u(0);
     let mut out = v;
@@ -1892,13 +1893,13 @@ fn apply_dst_sel(tr: &mut T, v: [Word; 4], dst_sel: u16, float: bool) -> [Word; 
     out
 }
 
-fn atomic_op(tr: &mut T, op: &str, p: Word, scope: spirv::Scope, v: Word, cmp: Option<Word>) -> R<Option<Word>> {
+fn atomic_op<H: EmissionHook>(tr: &mut T<'_, H>, op: &str, p: Word, scope: spirv::Scope, v: Word, cmp: Option<Word>) -> R<Option<Word>> {
     let u = tr.t.u32;
     atomic_op_in(tr, u, op, p, scope, v, cmp)
 }
 
 /// [`atomic_op`] on a pointer to `u` (a 32-bit integer type, signed or not).
-fn atomic_op_in(tr: &mut T, u: Word, op: &str, p: Word, scope: spirv::Scope, v: Word, cmp: Option<Word>) -> R<Option<Word>> {
+fn atomic_op_in<H: EmissionHook>(tr: &mut T<'_, H>, u: Word, op: &str, p: Word, scope: spirv::Scope, v: Word, cmp: Option<Word>) -> R<Option<Word>> {
     let scope = tr.u(scope as u32);
     let sem = tr.u(0);
     Ok(Some(match op {
@@ -1921,7 +1922,7 @@ fn atomic_op_in(tr: &mut T, u: Word, op: &str, p: Word, scope: spirv::Scope, v: 
 }
 
 /// Byte address (relative to the binding) of a MUBUF/MTBUF access.
-fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
+fn buffer_addr<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> R<Word> {
     if tr.swz_side {
         return buffer_addr_swz(tr, ins, r);
     }
@@ -1992,11 +1993,11 @@ fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
 ///
 /// Cost per access: about 25 integer instructions (two selects between the layouts, a 64-bit multiply, the index and offset checks) and the
 /// funnel's 64-bit address of each dword (a multiply-add and a compare); nothing for a lane that is not swizzled (`swz_branch`).
-fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
+fn buffer_addr_swz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> R<Word> {
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let kind = *tr.addr_kinds.get(&r).ok_or("a swizzled access of a resource without its address entry")?;
     let z = tr.u(0);
-    let test = |tr: &mut T, m: u32| -> R<Word> {
+    let test = |tr: &mut T<'_, H>, m: u32| -> R<Word> {
         let k = tr.u(m);
         let x = e(tr.b.bitwise_and(u, None, kind, k))?;
         e(tr.b.i_not_equal(b, None, x, z))
@@ -2109,7 +2110,7 @@ fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
 /// Cost per access, for every lane: the kind word's tests and about 40 integer instructions of the two layouts' addresses (one word,
 /// uniform across the command) and, per dword, a shift by the lane's own amount and a 64-bit multiply-add; the plain lane reads where it
 /// read before.
-fn swz_branch(tr: &mut T, r: usize, body: &mut dyn FnMut(&mut T) -> R<()>) -> R<()> {
+fn swz_branch<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, body: &mut dyn FnMut(&mut T<'_, H>) -> R<()>) -> R<()> {
     if !tr.addr_kinds.contains_key(&r) {
         return body(tr);
     }
@@ -2121,7 +2122,7 @@ fn swz_branch(tr: &mut T, r: usize, body: &mut dyn FnMut(&mut T) -> R<()>) -> R<
     res
 }
 
-pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
+pub fn buffer<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let Some((r, _)) = super::preflight::resource(tr.plan, ins) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
     if super::preflight::buffer_lds_tfe(ins) {
@@ -2148,7 +2149,7 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
 }
 
 /// The rest of `buffer`: the address and the access, for the layout `tr.swz_side` names.
-fn buffer_tail(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word) -> R<()> {
+fn buffer_tail<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, r: usize, var: Word) -> R<()> {
     let addr = buffer_addr(tr, ins, r)?;
     let (vfmt, dst_sel) = match tr.spec.resources.get(r) {
         Some(ResSpec::Buffer { format, dst_sel }) => (*format as u16, *dst_sel),
@@ -2171,13 +2172,13 @@ fn buffer_tail(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word) -> R<()>
 /// components (GLSL.std.450 `UnpackUnorm4x8`, `UnpackSnorm4x8`, `UnpackUnorm2x16`, `UnpackSnorm2x16`, `UnpackHalf2x16`; 32-bit
 /// components are the dwords). A component the format lacks is 0, 0, 0 and 1 (1.0 for a float-valued format), as a buffer format load
 /// gives. The V#'s DST_SEL is not applied (the draw refuses a swizzle that is not the identity for the components taken).
-fn native_unpacked(tr: &mut T, ins: &Inst, r: usize, var: Word, u: super::fmtplan::UnpackFetch) -> R<()> {
+fn native_unpacked<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, var: Word, u: super::fmtplan::UnpackFetch) -> R<()> {
     use super::fmtplan::Unpack;
     let addr = buffer_addr(tr, ins, r)?;
     let dws = load_dwords(tr, var, addr, u.unpack.dwords(), true)?;
     let (f, v2f, v4f) = (tr.t.f32, tr.t.v2f, tr.t.v4f);
     let mut comps: Vec<Word> = Vec::with_capacity(4);
-    let mut push_vec = |tr: &mut T, v: Word, ty: Word, n: u32| -> R<()> {
+    let mut push_vec = |tr: &mut T<'_, H>, v: Word, ty: Word, n: u32| -> R<()> {
         let _ = ty;
         for k in 0..n {
             let c = e(tr.b.composite_extract(f, None, v, [k]))?;
@@ -2223,7 +2224,7 @@ fn native_unpacked(tr: &mut T, ins: &Inst, r: usize, var: Word, u: super::fmtpla
 /// * A vertex attribute load: the components of the input variable the draw's vertex input state feeds (Vulkan: "Fetching Vertex
 ///   Input Attribute": a format with fewer components than the variable gives 0, 0, 0 and 1 for the missing ones, as a buffer
 ///   format load does for the components its format lacks).
-fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
+fn native_formatted<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> R<()> {
     // (A V# can have vertex attribute loads and texel buffer accesses: each access is one or the other, by its own plan row.)
     // An attribute past the device's vertex input Locations has no input variable (`Spec::vertex_input_limit`): only the raw side reads it.
     let past_limit = tr.spec.vertex_input_limit.is_some_and(|limit| tr.fmt_plan.as_ref().is_some_and(|p| p.attrs.iter().any(|a| a.pc == ins.pc && a.past(limit))));
@@ -2292,7 +2293,7 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
 }
 
 /// A vertex attribute load through the input variable the draw's vertex input state feeds (the card's vertex input unit converts).
-fn unit_attribute(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch) -> R<()> {
+fn unit_attribute<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch) -> R<()> {
     let (var, vty) = tr.attr_vars[&ins.pc];
     let acc = *acc;
     // A class the code does not say: the float, sint or uint input by the class word of the resource's bind block (0, 1, 2; another
@@ -2318,7 +2319,7 @@ fn unit_attribute(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFe
 
 /// A formatted access of a texel buffer resource through a view of the bindless table (`texel_access`), in the variable of the
 /// class the resource's bind block names when the code gave none.
-fn native_texel(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
+fn native_texel<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
     // A class the code does not say: the float, sint or uint variable by the class dword the draw wrote in the resource's bind
     // block (0, 1, 2; another value takes the float one). One uniform switch per instruction, the path that runs is the instruction
     // translated for that class, as a resource of that class would have it.
@@ -2344,7 +2345,7 @@ fn native_texel(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
 }
 
 /// The load of one vertex attribute from its input variable `var` of type `vty`.
-fn attribute_load(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch, var: Word, vty: Word) -> R<()> {
+fn attribute_load<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch, var: Word, vty: Word) -> R<()> {
     let past_index = name_unchecked_attribute(tr, ins, r, acc)?;
     let n = acc.comps as usize;
     let val = e(tr.b.load(vty, None, var, None, []))?;
@@ -2377,7 +2378,7 @@ fn attribute_load(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFe
 }
 
 /// The V# swizzle word of formatted resource `r` (`FMT_SWIZZLE_SHIFT`, the bind block's dword 1), when the program has a bind block.
-fn fmt_swizzle_word(tr: &mut T, r: usize) -> R<Option<Word>> {
+fn fmt_swizzle_word<H: EmissionHook>(tr: &mut T<'_, H>, r: usize) -> R<Option<Word>> {
     if !tr.spec.bindless {
         return Ok(None);
     }
@@ -2387,7 +2388,7 @@ fn fmt_swizzle_word(tr: &mut T, r: usize) -> R<Option<Word>> {
 }
 
 /// The swizzle field (`FMT_SWIZZLE_SHIFT`, `FMT_SWIZZLE_MASK`) of a bind block word.
-fn swizzle_of_word(tr: &mut T, w: Word) -> R<Word> {
+fn swizzle_of_word<H: EmissionHook>(tr: &mut T<'_, H>, w: Word) -> R<Word> {
     let (sh, mask) = (tr.u(super::FMT_SWIZZLE_SHIFT), tr.u(super::FMT_SWIZZLE_MASK));
     let x = e(tr.b.shift_right_logical(tr.t.u32, None, w, sh))?;
     e(tr.b.bitwise_and(tr.t.u32, None, x, mask))
@@ -2396,7 +2397,7 @@ fn swizzle_of_word(tr: &mut T, w: Word) -> R<Word> {
 /// The `n` components a formatted load takes, from the unit's four (`bits`: raw 32-bit words), into the registers from `vd`: as they
 /// are, or (`swz`: the V#'s DST_SEL xor the identity, not 0) selected by DST_SEL (RDNA 2 ISA, Table 37: 0 the constant 0, 1 the constant
 /// `one`, 4 to 7 the unit's R, G, B, A; `valid`: false reads 0 in every component). One uniform branch on the word; the plain side is the load as it was.
-fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<Word>, one: Word, valid: Option<Word>, srgb: Option<Word>) -> R<()> {
+fn set_components<H: EmissionHook>(tr: &mut T<'_, H>, vd: u32, bits: &[Word; 4], n: usize, swz: Option<Word>, one: Word, valid: Option<Word>, srgb: Option<Word>) -> R<()> {
     // (`srgb`: 1 where the first three components are an sRGB V#'s UNORM values to decode, else 0; it is in the one test of the plain path.)
     if swz.is_none() && srgb.is_none() {
         for k in 0..n {
@@ -2463,44 +2464,44 @@ fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<W
 
 // --- the raw texel buffer's pack and unpack: small helpers over 32-bit words ---
 
-fn r_add(tr: &mut T, a: Word, b: Word) -> R<Word> {
+fn r_add<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
     e(tr.b.i_add(tr.t.u32, None, a, b))
 }
-fn r_sub(tr: &mut T, a: Word, b: Word) -> R<Word> {
+fn r_sub<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
     e(tr.b.i_sub(tr.t.u32, None, a, b))
 }
-fn r_mul(tr: &mut T, a: Word, b: Word) -> R<Word> {
+fn r_mul<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
     e(tr.b.i_mul(tr.t.u32, None, a, b))
 }
-fn r_shl(tr: &mut T, a: Word, b: Word) -> R<Word> {
+fn r_shl<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
     e(tr.b.shift_left_logical(tr.t.u32, None, a, b))
 }
-fn r_shr(tr: &mut T, a: Word, b: Word) -> R<Word> {
+fn r_shr<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
     e(tr.b.shift_right_logical(tr.t.u32, None, a, b))
 }
-fn r_and(tr: &mut T, a: Word, b: Word) -> R<Word> {
+fn r_and<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
     e(tr.b.bitwise_and(tr.t.u32, None, a, b))
 }
-fn r_or(tr: &mut T, a: Word, b: Word) -> R<Word> {
+fn r_or<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
     e(tr.b.bitwise_or(tr.t.u32, None, a, b))
 }
-fn r_eq(tr: &mut T, a: Word, b: Word) -> R<Word> {
+fn r_eq<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
     e(tr.b.i_equal(tr.t.bool_, None, a, b))
 }
-fn r_lt(tr: &mut T, a: Word, b: Word) -> R<Word> {
+fn r_lt<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
     e(tr.b.u_less_than(tr.t.bool_, None, a, b))
 }
-fn r_gt(tr: &mut T, a: Word, b: Word) -> R<Word> {
+fn r_gt<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
     e(tr.b.u_greater_than(tr.t.bool_, None, a, b))
 }
-fn r_sel(tr: &mut T, c: Word, a: Word, b: Word) -> R<Word> {
+fn r_sel<H: EmissionHook>(tr: &mut T<'_, H>, c: Word, a: Word, b: Word) -> R<Word> {
     e(tr.b.select(tr.t.u32, None, c, a, b))
 }
-fn r_self(tr: &mut T, c: Word, a: Word, b: Word) -> R<Word> {
+fn r_self<H: EmissionHook>(tr: &mut T<'_, H>, c: Word, a: Word, b: Word) -> R<Word> {
     e(tr.b.select(tr.t.f32, None, c, a, b))
 }
 /// `1 << n` less one (the low `n` bits), for `n` of 0 to 31.
-fn r_low_bits(tr: &mut T, n: Word) -> R<Word> {
+fn r_low_bits<H: EmissionHook>(tr: &mut T<'_, H>, n: Word) -> R<Word> {
     let one = tr.u(1);
     let x = r_shl(tr, one, n)?;
     r_sub(tr, x, one)
@@ -2557,7 +2558,7 @@ pub(super) trait Alu {
     fn a_umin(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
 }
 
-impl Alu for T<'_> {
+impl<H: EmissionHook> Alu for T<'_, H> {
     type W = Word;
     fn a_u(&mut self, v: u32) -> Word {
         self.u(v)
@@ -3202,7 +3203,7 @@ pub(super) mod eval {
 /// Where component `k` of a raw texel buffer element lies in the element, as `(bit offset, width in bits)`: a plain layout (`plain_bits`,
 /// the component's size) has them one after the other, a packed one (`fmtplan::RawPacked`) at its own fields (`packed`: the layout is a
 /// packed one, `is_f`: the 10_11_11 one, else the 2_10_10_10 one).
-fn raw_field(tr: &mut T, k: u32, plain_bits: Word, packed: Word, is_f: Word) -> R<(Word, Word)> {
+fn raw_field<H: EmissionHook>(tr: &mut T<'_, H>, k: u32, plain_bits: Word, packed: Word, is_f: Word) -> R<(Word, Word)> {
     use super::fmtplan::RawPacked;
     let kk = tr.u(k);
     let plain_off = r_mul(tr, kk, plain_bits)?;
@@ -3236,7 +3237,7 @@ fn raw_field(tr: &mut T, k: u32, plain_bits: Word, packed: Word, is_f: Word) -> 
 /// Cost: the branch on the word per access; on the raw side five dword loads and about 70 arithmetic instructions per
 /// component for a load (the float, normalized and integer conversions are all evaluated and selected: no branch), about 80 and one dword
 /// store (or two atomics) per element for a store; nothing on the view side.
-fn raw_texel_access(tr: &mut T, ins: &Inst, r: usize, word: Word) -> R<()> {
+fn raw_texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, word: Word) -> R<()> {
     let acc = tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied().ok_or("a texel access without its plan")?;
     raw_access(tr, ins, r, word, &RawAcc { store: acc.store, comps: acc.comps, idxen: acc.idxen, offset: acc.offset, dynamic: acc.dynamic, own_format: acc.own_format })
 }
@@ -3254,14 +3255,14 @@ struct RawAcc {
     own_format: Option<u16>,
 }
 
-fn raw_access(tr: &mut T, ins: &Inst, r: usize, word: Word, acc: &RawAcc) -> R<()> {
+fn raw_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, word: Word, acc: &RawAcc) -> R<()> {
     let res = raw_access_in(tr, ins, r, word, acc);
     // (`raw_texel_position` leaves the swizzled layout of its lanes for the dword accesses of the element.)
     tr.swz = None;
     res
 }
 
-fn raw_access_in(tr: &mut T, ins: &Inst, r: usize, word: Word, acc: &RawAcc) -> R<()> {
+fn raw_access_in<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, word: Word, acc: &RawAcc) -> R<()> {
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let var = tr.buffers[&r];
     let (ea, inr, below) = raw_texel_position(tr, ins, r, acc)?;
@@ -3403,7 +3404,7 @@ struct RawLayout {
     is_f: Word,
 }
 
-fn raw_layout(tr: &mut T, word: Word) -> R<RawLayout> {
+fn raw_layout<H: EmissionHook>(tr: &mut T<'_, H>, word: Word) -> R<RawLayout> {
     let (two, k3) = (tr.u(2), tr.u(3));
     let lsh = tr.u(super::FMT_RAW_SHIFT);
     let lw = r_shr(tr, word, lsh)?;
@@ -3428,7 +3429,7 @@ fn raw_layout(tr: &mut T, word: Word) -> R<RawLayout> {
 }
 
 /// The default of a component the format lacks, W: 1.0 for a float-valued format (not UINT or SINT), else 1.
-fn raw_one_bits(tr: &mut T, kind: Word) -> R<Word> {
+fn raw_one_bits<H: EmissionHook>(tr: &mut T<'_, H>, kind: Word) -> R<Word> {
     let (k4, k5k, one_u, one_f) = (tr.u(4), tr.u(5), tr.u(1), tr.f(1.0));
     let is_uint = r_eq(tr, kind, k4)?;
     let is_sint = r_eq(tr, kind, k5k)?;
@@ -3442,7 +3443,7 @@ fn raw_one_bits(tr: &mut T, kind: Word) -> R<Word> {
 /// default of a component the format lacks; not yet zeroed for an element out of range, which the caller does). Defined once before the
 /// program's own function and called by every raw load site, so a program with many attribute or texel loads does not carry the conversion's
 /// body once for each (`DontInline` asks the driver to keep it so; the body is a function of its arguments alone).
-pub fn raw_load_function(tr: &mut T) -> R<Word> {
+pub fn raw_load_function<H: EmissionHook>(tr: &mut T<'_, H>) -> R<Word> {
     let (u, v4u) = (tr.t.u32, tr.t.v4u);
     let fn_ty = tr.b.type_function(v4u, [u; 7]);
     let f = e(tr.b.begin_function(v4u, None, spirv::FunctionControl::DONT_INLINE, fn_ty))?;
@@ -3460,7 +3461,7 @@ pub fn raw_load_function(tr: &mut T) -> R<Word> {
 
 /// The conversion of `raw_load_function`: the component fields of the element read from the dwords `d` and `fifth` (the dword after the
 /// four), `low` the element's first byte in its dword, `word` the bind word.
-fn raw_decode_body(tr: &mut T, d: [Word; 4], fifth: Word, low: Word, word: Word) -> R<[Word; 4]> {
+fn raw_decode_body<H: EmissionHook>(tr: &mut T<'_, H>, d: [Word; 4], fifth: Word, low: Word, word: Word) -> R<[Word; 4]> {
     let u = tr.t.u32;
     let (k3, k4, one_u) = (tr.u(3), tr.u(4), tr.u(1));
     let RawLayout { comps, packed, plain_bits, kind, is_f } = raw_layout(tr, word)?;
@@ -3517,7 +3518,7 @@ fn raw_decode_body(tr: &mut T, d: [Word; 4], fifth: Word, low: Word, word: Word)
 /// records the index check allows (`u32::MAX` for a stride of 0, which has no index term), 3 the element's bytes. 64-bit arithmetic: an index
 /// times a stride of 18 bits does not fit in 32.
 /// Cost: about 20 integer instructions per access (two 64-bit multiply-adds and compares); the view side of the access has its own.
-fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &RawAcc) -> R<(Word, Word, Word)> {
+fn raw_texel_position<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, acc: &RawAcc) -> R<(Word, Word, Word)> {
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let held = tr.res_info(r, 0)?;
     let stride = tr.res_info(r, 1)?;
@@ -3531,7 +3532,7 @@ fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &RawAcc) -> R<(Word
     let kind = tr.addr_kinds.get(&r).copied();
     let flags = match kind {
         Some(kind) => {
-            let test = |tr: &mut T, m: u32| -> R<Word> {
+            let test = |tr: &mut T<'_, H>, m: u32| -> R<Word> {
                 let k = tr.u(m);
                 let x = e(tr.b.bitwise_and(u, None, kind, k))?;
                 e(tr.b.i_not_equal(b, None, x, zero))
@@ -3641,7 +3642,7 @@ fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &RawAcc) -> R<(Word
 /// NumRecords` is out of range, reads 0 and is no hole; select 2: no index check, `count` is the run). The access is inside when its
 /// index passes the V#'s check and the element is inside what is held; any other V# holds `count`.
 /// Cost: one flag test and the compares, per access, on both routes.
-fn texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::TexelAccess, bind_word: Option<Word>) -> R<(Word, Word, Word, Word)> {
+fn texel_position<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, acc: &super::fmtplan::TexelAccess, bind_word: Option<Word>) -> R<(Word, Word, Word, Word)> {
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let one = tr.u(1);
     let stride = tr.res_info(r, 1)?;
@@ -3688,7 +3689,7 @@ fn texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::TexelA
 /// arena run behind the base is what it binds). A lane the V#'s own index check puts out of range (`index_ok` false: select 1,
 /// `index >= NumRecords`) reads 0 on the console as here, and is no hole.
 /// Cost: one compare per access, and for a lane outside the range one flag test.
-fn name_unchecked_lane(tr: &mut T, bind_word: Word, inr: Word, index_ok: Word, bytes: Word, r: usize) -> R<()> {
+fn name_unchecked_lane<H: EmissionHook>(tr: &mut T<'_, H>, bind_word: Word, inr: Word, index_ok: Word, bytes: Word, r: usize) -> R<()> {
     if tr.ring_push.is_none() {
         return Ok(());
     }
@@ -3713,7 +3714,7 @@ fn name_unchecked_lane(tr: &mut T, bind_word: Word, inr: Word, index_ok: Word, b
 /// puts out of range (select 1, `index >= NumRecords`: the info block's dword 0) reads 0 on the console and is no hole: it returns the
 /// bool the load zeroes the lane by (None: no ring, nothing to name). Cost: per attribute load one flag test, and for a flagged V# the
 /// index compare and the byte arithmetic of the element.
-fn name_unchecked_attribute(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch) -> R<Option<Word>> {
+fn name_unchecked_attribute<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch) -> R<Option<Word>> {
     if tr.ring_push.is_none() || !tr.spec.bindless {
         return Ok(None);
     }
@@ -3764,7 +3765,7 @@ fn name_unchecked_attribute(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtpl
 /// stride is the element size (the draw checks both and refuses by name otherwise), so the texel index is the instruction's
 /// index plus its constant byte offset over the stride, and an index at or past the range's texel count reads zero in every
 /// component and writes nothing, as a buffer access past NUM_RECORDS does (RDNA 2 ISA, Table 35).
-fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
+fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
     let acc = tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied().ok_or("a texel access without its plan")?;
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let (res_ty, comp_ty) = match ir.class {
@@ -3856,7 +3857,7 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
 }
 
 /// GLOBAL instructions with an SGPR base: the base is a bound resource.
-pub fn global(tr: &mut T, ins: &Inst) -> R<()> {
+pub fn global<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let Some((r, _)) = super::preflight::resource(tr.plan, ins) else {
         tr.warn(format!("{:#x}: {name} with a 64-bit VGPR address unsupported", ins.pc));
@@ -3877,7 +3878,7 @@ pub fn global(tr: &mut T, ins: &Inst) -> R<()> {
 /// from dword `d0` of resource `r`'s binding in the written-bit map, when
 /// the resource is marked and the dwords lie inside its bound bytes. Run it
 /// where the store happens (active lanes). (`Spec::mark_twice`: twice.)
-fn mark_dwords(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
+fn mark_dwords<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, d0: Word, n: u32) -> R<()> {
     // A swizzled instruction's dwords are not adjacent in the range: each is marked at its own physical dword (a lane whose access was out of
     // range wrote nothing and marks nothing).
     if let Some(sw) = tr.swz.filter(|x| x.r == r) {
@@ -3899,7 +3900,7 @@ fn mark_dwords(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
         let mult64 = e(tr.b.u_convert(u64t, None, sw.mult))?;
         let two = tr.u(2);
         // Dword `k` of the store, at its own physical dword (the lane's `ok_lane` guards its own mark).
-        let mut one = |tr: &mut T, kk: Word| -> R<()> {
+        let mut one = |tr: &mut T<'_, H>, kk: Word| -> R<()> {
             let d = e(tr.b.i_add(u64t, None, d064, kk))?;
             let step = e(tr.b.i_mul(u64t, None, d, mult64))?;
             let ph = e(tr.b.i_add(u64t, None, sw.p0, step))?;
@@ -3958,7 +3959,7 @@ fn swz_marks_unrolled() -> bool {
     false
 }
 
-fn mark_dwords_once(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
+fn mark_dwords_once<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, d0: Word, n: u32) -> R<()> {
     let Some(marks) = tr.marks else { return Ok(()) };
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let base = tr.addr_info(r, 3)?;
@@ -4142,7 +4143,7 @@ fn mark_dwords_once(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
 /// page is held (bit `w / 32` of the map's held region, MARK_HELD_AT). The
 /// region changes only between batches (the runtime's copies), so a plain
 /// load.
-fn held_cleared(tr: &mut T, marks: Word, w: Word, bits: Word) -> R<Word> {
+fn held_cleared<H: EmissionHook>(tr: &mut T<'_, H>, marks: Word, w: Word, bits: Word) -> R<Word> {
     use crate::kernels::MARK_HELD_AT;
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let (five, k10, k31, one, z) = (tr.u(5), tr.u(10), tr.u(31), tr.u(1), tr.u(0));
@@ -4163,7 +4164,7 @@ fn held_cleared(tr: &mut T, marks: Word, w: Word, bits: Word) -> R<Word> {
 /// and `m1` in the next word for a store spilling past it; `n` dwords) form
 /// a partition by `w`; its lowest lane ORs the partition's bits into the
 /// word (and the next) and touches their pages as the other paths do.
-fn mark_partitioned(tr: &mut T, marks: Word, w: Word, m0: Word, m1: Word, n: u32) -> R<()> {
+fn mark_partitioned<H: EmissionHook>(tr: &mut T<'_, H>, marks: Word, w: Word, m0: Word, m1: Word, n: u32) -> R<()> {
     tr.b.capability(spirv::Capability::GroupNonUniform);
     tr.b.capability(spirv::Capability::GroupNonUniformBallot);
     tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
@@ -4178,7 +4179,7 @@ fn mark_partitioned(tr: &mut T, marks: Word, w: Word, m0: Word, m1: Word, n: u32
 }
 
 /// `mark_partitioned` without the page touch (`Spec::part_twice`).
-fn mark_partitioned_or(tr: &mut T, marks: Word, w: Word, m0: Word, m1: Word, n: u32) -> R<()> {
+fn mark_partitioned_or<H: EmissionHook>(tr: &mut T<'_, H>, marks: Word, w: Word, m0: Word, m1: Word, n: u32) -> R<()> {
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let sg = tr.u(spirv::Scope::Subgroup as u32);
     let part = e(tr.b.group_non_uniform_partition_ext(tr.t.v4u, None, w))?;
@@ -4206,7 +4207,7 @@ fn mark_partitioned_or(tr: &mut T, marks: Word, w: Word, m0: Word, m1: Word, n: 
 
 /// The partitioned reduction over the active lanes by map word `w`, its
 /// lowest lane the leader (`mark_lead`).
-fn mark_part_lanes(tr: &mut T, marks: Word, w: Word, m0: Word, m1: Word, n: u32) -> R<()> {
+fn mark_part_lanes<H: EmissionHook>(tr: &mut T<'_, H>, marks: Word, w: Word, m0: Word, m1: Word, n: u32) -> R<()> {
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let sg = tr.u(spirv::Scope::Subgroup as u32);
     let part = e(tr.b.group_non_uniform_partition_ext(tr.t.v4u, None, w))?;
@@ -4220,7 +4221,7 @@ fn mark_part_lanes(tr: &mut T, marks: Word, w: Word, m0: Word, m1: Word, n: u32)
 
 /// The leader's part of a mark: the OR of the lanes' bits into map word
 /// `w` (and the next for `or1`), and the pages touched.
-fn mark_lead(tr: &mut T, marks: Word, w: Word, or0: Word, or1: Option<Word>) -> R<()> {
+fn mark_lead<H: EmissionHook>(tr: &mut T<'_, H>, marks: Word, w: Word, or0: Word, or1: Option<Word>) -> R<()> {
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let z = tr.u(0);
     if tr.spec.marks_held {
@@ -4269,7 +4270,7 @@ fn mark_lead(tr: &mut T, marks: Word, w: Word, or0: Word, or1: Option<Word>) -> 
 /// first touch in the batch its index appended to the touched-page list
 /// (`kernels::MARK_LIST_AT`; past MARK_LIST_CAP entries only counted: a
 /// range gather takes the rest).
-fn touch_page(tr: &mut T, marks: Word, w: Word) -> R<()> {
+fn touch_page<H: EmissionHook>(tr: &mut T<'_, H>, marks: Word, w: Word) -> R<()> {
     use crate::kernels::MARK_PAGE_BITS_AT;
     if tr.spec.marks_untouched {
         return Ok(());
@@ -4303,7 +4304,7 @@ fn touch_page(tr: &mut T, marks: Word, w: Word) -> R<()> {
 
 /// `touch_page`'s atomic on the page-bits word `pp` setting bit `pb` of page
 /// `page`, and the list append when it found the bit clear.
-fn touch_set(tr: &mut T, marks: Word, pp: Word, page: Word, pb: Word) -> R<()> {
+fn touch_set<H: EmissionHook>(tr: &mut T<'_, H>, marks: Word, pp: Word, page: Word, pb: Word) -> R<()> {
     use crate::kernels::{MARK_LIST_AT, MARK_LIST_CAP};
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let z = tr.u(0);
@@ -4336,7 +4337,7 @@ fn touch_set(tr: &mut T, marks: Word, pp: Word, page: Word, pb: Word) -> R<()> {
 
 /// `mark_dwords` for a store of `nbytes` (1 or 2) at byte `addr`: the one or
 /// two dwords holding them.
-fn mark_bytes(tr: &mut T, r: usize, addr: Word, nbytes: u32) -> R<()> {
+fn mark_bytes<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, addr: Word, nbytes: u32) -> R<()> {
     if tr.marks.is_none() {
         return Ok(());
     }
@@ -4366,7 +4367,7 @@ fn mark_bytes(tr: &mut T, r: usize, addr: Word, nbytes: u32) -> R<()> {
 /// Shared MUBUF/GLOBAL semantics on a raw storage buffer at byte `addr`
 /// (resource `r`).
 #[allow(clippy::too_many_arguments)]
-fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word, addr: Word, fmt: u16, dst_sel: u16) -> R<()> {
+fn mem_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, r: usize, var: Word, addr: Word, fmt: u16, dst_sel: u16) -> R<()> {
     let u = tr.t.u32;
     let vd = match ins.enc {
         Enc::Global | Enc::Flat | Enc::Scratch => {
@@ -4604,7 +4605,7 @@ struct Addr<'i> {
 }
 
 impl Addr<'_> {
-    fn take(&mut self, tr: &mut T) -> R<Word> {
+    fn take<H: EmissionHook>(&mut self, tr: &mut T<'_, H>) -> R<Word> {
         let r = addr_vgpr(self.ins, self.next);
         self.next += 1;
         tr.vreg(r)
@@ -4612,7 +4613,7 @@ impl Addr<'_> {
 
     /// The next integer address component of an A16 instruction: 16-bit
     /// values packed two per address VGPR (low half first), zero-extended.
-    fn take_u16(&mut self, tr: &mut T) -> R<Word> {
+    fn take_u16<H: EmissionHook>(&mut self, tr: &mut T<'_, H>) -> R<Word> {
         let u = tr.t.u32;
         let r = addr_vgpr(self.ins, self.next / 2);
         let hi = self.next % 2 == 1;
@@ -4628,7 +4629,7 @@ impl Addr<'_> {
     }
 
     /// The next integer address component (A16 or 32-bit).
-    fn take_int(&mut self, tr: &mut T, a16: bool) -> R<Word> {
+    fn take_int<H: EmissionHook>(&mut self, tr: &mut T<'_, H>, a16: bool) -> R<Word> {
         if a16 { self.take_u16(tr) } else { self.take(tr) }
     }
 }
@@ -4636,7 +4637,7 @@ impl Addr<'_> {
 /// D16 store data: component `k` (of the enabled ones) is the 16-bit half
 /// `k % 2` of data VGPR `vd + k / 2`, converted for the image class (f16 to
 /// f32, zero- or sign-extended integers).
-fn d16_component(tr: &mut T, vd: u32, k: u32, class: NumClass) -> R<Word> {
+fn d16_component<H: EmissionHook>(tr: &mut T<'_, H>, vd: u32, k: u32, class: NumClass) -> R<Word> {
     let u = tr.t.u32;
     let raw = tr.store_vreg(vd + k / 2)?;
     let hi = k % 2 == 1;
@@ -4663,7 +4664,7 @@ fn d16_component(tr: &mut T, vd: u32, k: u32, class: NumClass) -> R<Word> {
 
 /// Integer coordinates (instruction layout) adapted to the host image type:
 /// 1D images are 2D on the host (y = 0); array layers are dropped or added.
-fn int_coord(tr: &mut T, idim: ImageDim, rdim: ImageDim, cs: Vec<Word>) -> R<Word> {
+fn int_coord<H: EmissionHook>(tr: &mut T<'_, H>, idim: ImageDim, rdim: ImageDim, cs: Vec<Word>) -> R<Word> {
     let mut xy: Vec<Word> = Vec::new();
     let n_space = match idim {
         ImageDim::D1 | ImageDim::D1Array => 1,
@@ -4709,7 +4710,7 @@ fn int_coord(tr: &mut T, idim: ImageDim, rdim: ImageDim, cs: Vec<Word>) -> R<Wor
 /// Sample 0 of a multisampled image at the texel normalized coordinates
 /// (u, v[, layer]) fall in (clamped to the image), for sampling
 /// instructions on multisampled resources.
-fn ms_fetch(tr: &mut T, image: Word, coord: Word, arrayed: bool, res_ty: Word) -> R<Word> {
+fn ms_fetch<H: EmissionHook>(tr: &mut T<'_, H>, image: Word, coord: Word, arrayed: bool, res_ty: Word) -> R<Word> {
     let (f, i) = (tr.t.f32, tr.t.i32);
     let sty = if arrayed { tr.t.v3i } else { tr.t.v2i };
     let size = e(tr.b.image_query_size(sty, None, image))?;
@@ -4735,7 +4736,7 @@ fn ms_fetch(tr: &mut T, image: Word, coord: Word, arrayed: bool, res_ty: Word) -
 }
 
 /// Cube coordinates (s+1.5, t+1.5, face) -> direction vector.
-fn cube_dir(tr: &mut T, s: Word, t: Word, face: Word) -> R<Word> {
+fn cube_dir<H: EmissionHook>(tr: &mut T<'_, H>, s: Word, t: Word, face: Word) -> R<Word> {
     let f = tr.t.f32;
     let bt = tr.t.bool_;
     let k15 = tr.f(1.5);
@@ -4764,7 +4765,7 @@ fn cube_dir(tr: &mut T, s: Word, t: Word, face: Word) -> R<Word> {
     e(tr.b.composite_construct(tr.t.v3f, None, out))
 }
 
-pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
+pub fn image<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     // A `NumClass::Any` resource: the float, sint or uint variable by the class dword the draw wrote into the resource's
     // info block (0, 1, 2; any other value takes the float one). One uniform switch per instruction; the path that runs is
     // the instruction translated for that class, as a resource of that class would have it.
@@ -4828,7 +4829,7 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
 }
 
 /// An image instruction on the variable `tr.images` holds for its resource.
-fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
+fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let u = tr.t.u32;
     let f = tr.t.f32;
@@ -4905,7 +4906,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     // Writes dmask-selected components of a vec4 result to consecutive VGPRs.
     // Gathers return four texels (four VGPRs) of the component dmask selects.
     let out_mask = if name.starts_with("image_gather4") { 0xF } else { dmask };
-    let write_result = |tr: &mut T, res: Word| -> R<()> {
+    let write_result = |tr: &mut T<'_, H>, res: Word| -> R<()> {
         let mut k = 0;
         for c in 0..4 {
             if out_mask & (1 << c) != 0 {
@@ -5160,7 +5161,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
 /// array of the image's kind and the dword `bind + level` holds the index of that level's view (0, the null slot, for a level the
 /// command bound no view of). The index is per lane: a non-uniform descriptor index (Vulkan, "Descriptor Indexing":
 /// `shaderStorageImageArrayNonUniformIndexing`, the capability the translation declares).
-fn mip_view(tr: &mut T, var: Word, img_ty: Word, lod: Word, bind: Option<u32>) -> R<Word> {
+fn mip_view<H: EmissionHook>(tr: &mut T<'_, H>, var: Word, img_ty: Word, lod: Word, bind: Option<u32>) -> R<Word> {
     let u = tr.t.u32;
     let max = tr.u(super::MIP_VIEWS - 1);
     let idx = tr.glsl2(u, GLOp::UMin, lod, max)?;
@@ -5188,7 +5189,7 @@ fn mip_view(tr: &mut T, var: Word, img_ty: Word, lod: Word, bind: Option<u32>) -
 
 /// Whether mip `lod` (from BASE_LEVEL) of an image instruction's T# is at
 /// most its LAST_LEVEL (T# dword 3 bits 12..15 and 16..19).
-fn mip_in_range(tr: &mut T, ins: &Inst, lod: Word) -> R<Word> {
+fn mip_in_range<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, lod: Word) -> R<Word> {
     let u = tr.t.u32;
     let w3 = tr.sreg(ins.mimg_srsrc() as u32 + 3)?;
     let (k12, k16, k4) = (tr.u(12), tr.u(16), tr.u(4));
@@ -5202,7 +5203,7 @@ fn mip_in_range(tr: &mut T, ins: &Inst, lod: Word) -> R<Word> {
 
 /// Index of the image table entry the T# of table load `pc` selects (per
 /// invocation; clamped to the bound entries).
-fn table_index(tr: &mut T, ins: &Inst, pc: u32) -> R<Word> {
+fn table_index<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32) -> R<Word> {
     let u = tr.t.u32;
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
@@ -5221,7 +5222,7 @@ fn table_index(tr: &mut T, ins: &Inst, pc: u32) -> R<Word> {
 /// Binding" (descriptor array indexing): an index at or past an array's size is undefined, and robustness2's
 /// nullDescriptor only covers a null descriptor, not an out of range index, so no lane indexes past slot 0 or a
 /// CPU-written index.
-fn table_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
+fn table_slot<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     let entry = table_entry(tr, ins, pc, r)?;
     tr.b.decorate(entry, Decoration::NonUniform, []);
     Ok(entry)
@@ -5229,7 +5230,7 @@ fn table_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
 
 /// The entry the lane selects, as the table block holds it, or 0 (the null slot) when the index is out of range or the entry is
 /// empty (each appends its HOLE to the ring, as `table_slot` says).
-fn table_entry(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
+fn table_entry<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
@@ -5272,7 +5273,7 @@ fn table_entry(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
 /// this image's view): one dword for an image resource, and for an image table the dword of the entry the lane selects, so each entry
 /// of a table gets the sampler its own T# needs. Cost: one scalar dword load per sample (a table: the index arithmetic of `table_entry` and one
 /// load); nothing for a sampler resource used with one image resource.
-fn pair_sampler(tr: &mut T, ins: &Inst, smp: usize, compare: bool) -> R<Option<Word>> {
+fn pair_sampler<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, smp: usize, compare: bool) -> R<Option<Word>> {
     let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(None) };
     let Some(k) = tr.pairs.iter().position(|&p| p == (ri, smp)) else { return Ok(None) };
     let var = tr.bindless_sampler_array(smp, compare)?;
@@ -5303,7 +5304,7 @@ fn pair_sampler(tr: &mut T, ins: &Inst, smp: usize, compare: bool) -> R<Option<W
 /// `table_entry` computes (clamped to the table's own count), read from the pair's plain or comparing column, in the fixed part of the
 /// block for the first `IMAGE_TABLE_LEN` entries and in the pair's column of the table's overflow area after them
 /// (`super::table_pair_over_column`).
-fn table_pair_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize, k: usize, compare: bool, row: u32) -> R<Word> {
+fn table_pair_slot<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: usize, k: usize, compare: bool, row: u32) -> R<Word> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
@@ -5335,7 +5336,7 @@ fn table_pair_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize, k: usize, compare:
 /// The slot and the class of the entry a lane selects in a table of no one class (`NumClass::Any`): the entry holds the index in
 /// its low [`super::TABLE_CLASS_SHIFT`] bits and the class (0 float, 1 sint, 2 uint) above them. Both are per lane (the lanes of a
 /// subgroup select their own entries): the index is non-uniform, and the class switch (`image`) runs each lane's own variant.
-fn table_slot_class(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<(Word, Word)> {
+fn table_slot_class<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, pc: u32, r: usize) -> R<(Word, Word)> {
     let u = tr.t.u32;
     let entry = table_entry(tr, ins, pc, r)?;
     let shift = tr.u(super::TABLE_CLASS_SHIFT);
@@ -5353,7 +5354,7 @@ fn table_slot_class(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<(Word, Word)
 /// `ring_load_push`), the code, and the site's two values: `addr` the lane's own address and `extra` the key (the entry, the resource, the
 /// layer count; for an out-of-range index `addr` is the key). A site costs a call and its argument words; a lane that names nothing costs
 /// nothing.
-fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
+fn ring_hole<H: EmissionHook>(tr: &mut T<'_, H>, code: u32, addr: Word, extra: Word) -> R<()> {
     let (seq, queue, ring, gate) = tr.ring_vals.ok_or("the refusal ring's push constants were not read")?;
     let f = tr.ring_fn.ok_or("a refusal's call without the module's refusal function")?;
     let code = tr.u(code);
@@ -5364,7 +5365,7 @@ fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
 
 /// `ring_hole` of a resource's extent refusal (`CODE_GLOBAL_OUT_OF_EXTENT` or `CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): `addr` is the lane's byte
 /// offset, the key the plan's resource `r`.
-fn ring_hole_res(tr: &mut T, code: u32, addr: Word, r: usize) -> R<()> {
+fn ring_hole_res<H: EmissionHook>(tr: &mut T<'_, H>, code: u32, addr: Word, r: usize) -> R<()> {
     let rc = tr.u(r as u32);
     ring_hole(tr, code, addr, rc)
 }
@@ -5372,7 +5373,7 @@ fn ring_hole_res(tr: &mut T, code: u32, addr: Word, r: usize) -> R<()> {
 /// Reads the push constants the refusal ring's sites share, once, in the function's entry block (which dominates every site): the command's
 /// sequence number, its queue (0 in a layout with none), the ring's address and the gate block's address (0: none, so every lane names its
 /// refusal).
-pub fn ring_load_push(tr: &mut T) -> R<()> {
+pub fn ring_load_push<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
     let (u, u64t) = (tr.t.u32, tr.t.u64);
     let (var, m_seq, m_addr) = tr.ring_push.ok_or("the refusal ring's push constants were not declared")?;
     let pu = tr.b.type_pointer(None, StorageClass::PushConstant, u);
@@ -5421,7 +5422,7 @@ pub fn ring_load_push(tr: &mut T) -> R<()> {
 ///   be one): a non-helper lane of the same refusal names it.
 /// No loop, no barrier. The subgroup operations are the translator's own already (`GroupNonUniform*`; the capabilities are declared after
 /// the check of the program's own cross-lane code, which these do not touch: a tangle of any lanes is correct).
-pub fn ring_name_function(tr: &mut T) -> R<Word> {
+pub fn ring_name_function<H: EmissionHook>(tr: &mut T<'_, H>) -> R<Word> {
     use super::ring as rg;
     let (u, u64t, bt, void) = (tr.t.u32, tr.t.u64, tr.t.bool_, tr.t.void);
     let fn_ty = tr.b.type_function(void, [u, u, u64t, u64t, u, u, u]);
@@ -5444,7 +5445,7 @@ pub fn ring_name_function(tr: &mut T) -> R<Word> {
     tr.ring_caps = true;
     let stage_at = if tr.spec.stage == Stage::Fragment { u64::from(rg::GATE_BYTES) } else { 0 };
     let fragment = tr.spec.stage == Stage::Fragment;
-    let body = |tr: &mut T| -> R<()> {
+    let body = |tr: &mut T<'_, H>| -> R<()> {
         let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
         let sg = tr.u(spirv::Scope::Subgroup as u32);
         let scope = tr.u(spirv::Scope::Device as u32);
@@ -5462,21 +5463,21 @@ pub fn ring_name_function(tr: &mut T) -> R<Word> {
                 e(tr.b.i_add(u64t, None, gate, k))?
             };
             // The word `k` of the block (`k` an id of a 32-bit value).
-            let word_at = |tr: &mut T, k: Word| -> R<Word> {
+            let word_at = |tr: &mut T<'_, H>, k: Word| -> R<Word> {
                 let k64 = e(tr.b.u_convert(u64t, None, k))?;
                 let two = tr.u(2);
                 let off = e(tr.b.shift_left_logical(u64t, None, k64, two))?;
                 let a = e(tr.b.i_add(u64t, None, blk, off))?;
                 e(tr.b.convert_u_to_ptr(p32, None, a))
             };
-            let word = |tr: &mut T, k: u32| -> R<Word> {
+            let word = |tr: &mut T<'_, H>, k: u32| -> R<Word> {
                 let kk = tr.u(k);
                 word_at(tr, kk)
             };
-            let name = |tr: &mut T| -> R<()> { ok(tr.b.store(want_v, one, None, [])) };
+            let name = |tr: &mut T<'_, H>| -> R<()> { ok(tr.b.store(want_v, one, None, [])) };
             // A gate of one value in word `w`: the key is `v` plus one.
-            let value_gate = |tr: &mut T, w: Word, v: Word| -> R<()> {
-                let try_key = |tr: &mut T, v: Word| -> R<()> {
+            let value_gate = |tr: &mut T<'_, H>, w: Word, v: Word| -> R<()> {
+                let try_key = |tr: &mut T<'_, H>, v: Word| -> R<()> {
                     let one = tr.u(1);
                     let key = e(tr.b.i_add(u, None, v, one))?;
                     let old = e(tr.b.atomic_compare_exchange(u, None, w, scope, sem, sem, key, zero))?;
@@ -5495,7 +5496,7 @@ pub fn ring_name_function(tr: &mut T) -> R<Word> {
                 let other = e(tr.b.logical_not(bt, None, same))?;
                 tr.guarded(other, &mut |tr| try_key(tr, v))
             };
-            let is = |tr: &mut T, c: u32| -> R<Word> {
+            let is = |tr: &mut T<'_, H>, c: u32| -> R<Word> {
                 let k = tr.u(c);
                 e(tr.b.i_equal(bt, None, code, k))
             };
@@ -5605,12 +5606,12 @@ pub fn ring_name_function(tr: &mut T) -> R<Word> {
 
 /// The append of `ring_hole`: the slot, the overflow word (the first sequence number that found the ring full, plus one: the reader
 /// names it) and the entry. `wide`: the entry's `extra` as 64 bits (the entry mask), where `extra` holds 32.
-fn ring_append(tr: &mut T, ring: Word, seq: Word, queue: Word, code: Word, addr: Word, extra: Word, wide: Option<Word>) -> R<()> {
+fn ring_append<H: EmissionHook>(tr: &mut T<'_, H>, ring: Word, seq: Word, queue: Word, code: Word, addr: Word, extra: Word, wide: Option<Word>) -> R<()> {
     use super::ring as rg;
     let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
     let p64 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
-    let word = |tr: &mut T, ptr_ty: Word, at: u64| -> R<Word> {
+    let word = |tr: &mut T<'_, H>, ptr_ty: Word, at: u64| -> R<Word> {
         let k = tr.u64c(at);
         let a = e(tr.b.i_add(u64t, None, ring, k))?;
         e(tr.b.convert_u_to_ptr(ptr_ty, None, a))
@@ -5641,7 +5642,7 @@ fn ring_append(tr: &mut T, ring: Word, seq: Word, queue: Word, code: Word, addr:
         let head = tr.u64c(u64::from(rg::HEADER_BYTES));
         let at = e(tr.b.i_add(u64t, None, at, head))?;
         let entry = e(tr.b.i_add(u64t, None, ring, at))?;
-        let field = |tr: &mut T, ptr_ty: Word, by: u64| -> R<Word> {
+        let field = |tr: &mut T<'_, H>, ptr_ty: Word, by: u64| -> R<Word> {
             let k = tr.u64c(by);
             let a = e(tr.b.i_add(u64t, None, entry, k))?;
             e(tr.b.convert_u_to_ptr(ptr_ty, None, a))
@@ -5691,7 +5692,7 @@ impl Layers {
 /// (a null descriptor: its size query returns 0) takes layer 0, as `max(min(slice, layers - 1), 0)` reads. Cost: one size query and
 /// two integer min/max per such instruction, no branch and no write to the refusal ring; nothing when the slice is proven 0.
 /// Returns the slice the instruction addresses.
-fn slice_clamp(tr: &mut T, ins: &Inst, image: Word, slice: Word, view: Layers) -> R<Word> {
+fn slice_clamp<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, image: Word, slice: Word, view: Layers) -> R<Word> {
     if tr.plan.slice_zero.get(&ins.pc).copied().unwrap_or(false) {
         return Ok(slice);
     }
@@ -5726,7 +5727,7 @@ enum LodHow {
 }
 
 /// The coordinate of a level-of-detail query: without the array layer.
-pub(super) fn lod_coord(tr: &mut T, coord: Word, rdim: ImageDim) -> R<Word> {
+pub(super) fn lod_coord<H: EmissionHook>(tr: &mut T<'_, H>, coord: Word, rdim: ImageDim) -> R<Word> {
     let f = tr.t.f32;
     let n = match rdim {
         ImageDim::D1Array | ImageDim::D2Array => 2,
@@ -5742,7 +5743,7 @@ pub(super) fn lod_coord(tr: &mut T, coord: Word, rdim: ImageDim) -> R<Word> {
 
 /// Level of detail from explicit gradients, relative to the view's first
 /// mip: log2 of the longer footprint axis in texels.
-fn grad_lod(tr: &mut T, image: Word, rdim: ImageDim, dx: &[Word], dy: &[Word]) -> R<Word> {
+fn grad_lod<H: EmissionHook>(tr: &mut T<'_, H>, image: Word, rdim: ImageDim, dx: &[Word], dy: &[Word]) -> R<Word> {
     let f = tr.t.f32;
     let sty = match rdim {
         ImageDim::D1Array | ImageDim::D2Array | ImageDim::D3 | ImageDim::CubeArray => tr.t.v3i,
@@ -5774,7 +5775,7 @@ fn grad_lod(tr: &mut T, image: Word, rdim: ImageDim, dx: &[Word], dy: &[Word]) -
 /// relative to the texture's mip 0, floored, 0..14) and their number. The
 /// lanes of a subgroup sampling one bank add one atomic pair.
 #[allow(clippy::too_many_arguments)]
-fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim: ImageDim, how: LodHow) -> R<()> {
+fn record_lod<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, image: Word, simg: Word, coord: Word, rdim: ImageDim, how: LodHow) -> R<()> {
     let Some(stats) = tr.lod_stats_var else { return Ok(()) };
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
     let u = tr.t.u32;
@@ -5862,7 +5863,7 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
         };
         // The bank's finest mip; under `lod_lean` only when finer than the
         // one it holds.
-        let store_min = |tr: &mut T, p: Word, m: Word| -> R<()> {
+        let store_min = |tr: &mut T<'_, H>, p: Word, m: Word| -> R<()> {
             if slot.is_none() {
                 e(tr.b.atomic_u_min(u, None, p, scope, sem, m))?;
                 return Ok(());
@@ -5905,7 +5906,7 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
 /// from its position, 8-pixel tiles (pixel stage), its workgroup and wave
 /// (compute), its vertex (vertex stage), so that neighbouring subgroups add
 /// to different slots.
-pub(super) fn lod_count_slot(tr: &mut T) -> R<Word> {
+pub(super) fn lod_count_slot<H: EmissionHook>(tr: &mut T<'_, H>) -> R<Word> {
     let u = tr.t.u32;
     let k3 = tr.u(3);
     let k5 = tr.u(5);
@@ -6004,7 +6005,7 @@ pub(super) fn sample_cube_dimension_mismatch(idim: ImageDim) -> bool {
     idim != ImageDim::Cube
 }
 
-fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Option<usize>, idim: ImageDim, rdim: ImageDim, depth: bool, res_ty: Word, write_result: &dyn Fn(&mut T, Word) -> R<()>) -> R<()> {
+fn sample<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Option<usize>, idim: ImageDim, rdim: ImageDim, depth: bool, res_ty: Word, write_result: &dyn Fn(&mut T<'_, H>, Word) -> R<()>) -> R<()> {
     let f = tr.t.f32;
     let SampleOperands {
         gather, get_lod, offset: has_o, compare: has_c, derivative: has_d,
@@ -6327,7 +6328,7 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
 /// word2[20]; PCF as the hardware does) or takes the nearest one. Gathers
 /// return the four comparisons. The result is (r, 0, 0, 1) for samples.
 #[allow(clippy::too_many_arguments)]
-fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, zref: Word, arrayed: bool, gather: bool, goff: Option<Operand>) -> R<Word> {
+fn compare_texels<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, image: Word, simg: Word, coord: Word, zref: Word, arrayed: bool, gather: bool, goff: Option<Operand>) -> R<Word> {
     let f = tr.t.f32;
     let u = tr.t.u32;
     let bt = tr.t.bool_;
@@ -6414,7 +6415,7 @@ fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, 
 ///
 /// With the stage's own clip distances (`Spec::vs_out`, `posexport`) the array is longer (the two planes are its first two elements) and
 /// the planes are stored as elements; without them it is the two-element array stored whole, as it always was.
-fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
+fn clip_distances<H: EmissionHook>(tr: &mut T<'_, H>, z: Word, w: Word) -> R<()> {
     let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
     let two = tr.u(2);
     let arr_ty = tr.b.type_array(f, two);
@@ -6452,7 +6453,7 @@ fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
 /// The stage has one `PointSize` variable (`posexport::point_size_var`) and one writer of it: where PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE is set the
 /// program's own export is the size (the hardware reads it from the position export, `posexport`) and the draw's dword is not read, else this
 /// is (`posexport::program_sets_point_size`).
-fn point_size(tr: &mut T) -> R<()> {
+fn point_size<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
     if super::posexport::program_sets_point_size(tr.spec.vs_out) {
         return Ok(());
     }
@@ -6527,7 +6528,7 @@ pub(super) fn export_target(target: u32) -> ExportTarget {
 /// extension and no `StencilRefReplacingEXT` mode (the runtime sets it only for a draw whose stencil test reads no exported value;
 /// Vulkan: the exported value "will be used as the stencil reference value used in stencil testing", so nothing reads it). The
 /// export is noted in `T::stencil_dropped` for the early-fragment-test decision. The depth and the mask are emitted as before.
-fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
+fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
     let en = ins.exp_en();
     let (u, f) = (tr.t.u32, tr.t.f32);
     let (mut depth, mut stencil, mut mask): (Option<Word>, Option<Word>, Option<Word>) = (None, None, None);
@@ -6625,7 +6626,7 @@ pub fn mrtz_alpha(insts: &[Inst]) -> bool {
     insts.iter().any(|i| i.enc == Enc::Exp && i.exp_target() == 8 && !i.exp_compr() && i.exp_en() & 8 != 0)
 }
 
-pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
+pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     // The DONE flag ("the final pixel shader or vertex-position export of the program ... set to zero for parameters", RDNA 2 ISA
     // guide, Table 56) marks the last export for the hardware's output unit; it carries no data, so it changes nothing in the
     // translation (`exp_done` is read by no rule: both values give the same module). Cost: none.
@@ -6826,7 +6827,7 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                     let base = super::outlier_slot(class_tag) * super::OUTLIER_STRIDE;
                     tr.guarded(cond, &mut |tr| {
                         let z = tr.u(0);
-                        let at = |tr: &mut T, k: u32| -> R<Word> {
+                        let at = |tr: &mut T<'_, H>, k: u32| -> R<Word> {
                             let i = tr.u(base + k);
                             e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))
                         };
@@ -6909,7 +6910,7 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
 /// (allocation base) + instruction offset (+ VGPR address except for
 /// append/consume/ordered count). Lanes are waves of one, so ds_append /
 /// ds_consume add / subtract 1 per active lane and return the pre-op value.
-fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
+fn gds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
     let u = tr.t.u32;
     let Some(gds) = tr.gds else { return Err(format!("{:#x}: GDS binding missing", ins.pc)) };
     let append = matches!(name, "ds_append" | "ds_consume" | "ds_ordered_count");
@@ -6991,7 +6992,7 @@ fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
 /// ds_swizzle_b32 (no LDS access): offset bit 15 selects quad permute mode
 /// (lane i of each quad reads lane offset[2i+1:2i]); otherwise lanes read
 /// lane ((id & and) | or) ^ xor within groups of 32.
-fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
+fn swizzle<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     tr.frame_site(ins.pc, "ds_swizzle_b32");
     let u = tr.t.u32;
     let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
@@ -7036,10 +7037,10 @@ fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
 /// evidence, named; the census row `swizzle_rotate_pseudocode` counts the programs that use a mask). Quad (offset[15]):
 /// lane i of each four reads lane offset[2 (i % 4) + 1 : 2 (i % 4)] of its four; else
 /// `j = (((i & 0x1f) & and_mask) | or_mask) ^ xor_mask` (and [4:0], or [9:5], xor [14:10]). Every offset has a lane map.
-fn swizzle_source(tr: &mut T, off: u32, l: Word) -> R<Word> {
+fn swizzle_source<H: EmissionHook>(tr: &mut T<'_, H>, off: u32, l: Word) -> R<Word> {
     let u = tr.t.u32;
-    let k = |tr: &mut T, v: u32| tr.u(v);
-    let and = |tr: &mut T, a: Word, v: u32| -> R<Word> {
+    let k = |tr: &mut T<'_, H>, v: u32| tr.u(v);
+    let and = |tr: &mut T<'_, H>, a: Word, v: u32| -> R<Word> {
         let c = tr.u(v);
         e(tr.b.bitwise_and(tr.t.u32, None, a, c))
     };
@@ -7104,7 +7105,7 @@ fn swizzle_source(tr: &mut T, off: u32, l: Word) -> R<Word> {
 /// `ds_swizzle_b32` for `Spec::lane_identity` (every offset mode the guide defines, `swizzle_source`): a read of the
 /// source lane's VGPR, 0 where that lane is not in EXEC (guide: "reading from an invalid thread results in 0x0"). One
 /// ballot, one shuffle and the lane's EXEC bit through a second shuffle, per instruction and invocation.
-fn swizzle_exact(tr: &mut T, ins: &Inst) -> R<()> {
+fn swizzle_exact<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     tr.exchange_site(ins, "ds_swizzle_b32");
     let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
     let v = tr.vreg(ins.ds_data0() as u32)?;
@@ -7134,7 +7135,7 @@ fn swizzle_exact(tr: &mut T, ins: &Inst) -> R<()> {
 /// pseudocode says the highest-numbered source lane wins (the prose says "not predictable but will be the value from one of the writers", which
 /// that satisfies): the sources of lane d are those whose index equals d, found by five ballots (one per index bit) and an
 /// AND, the winner by a find-highest-bit, the value by one shuffle.
-fn permute_exact(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
+fn permute_exact<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     tr.exchange_site(ins, name);
@@ -7199,7 +7200,7 @@ fn permute_exact(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     tr.set_vreg(vd, r)
 }
 
-pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
+pub fn ds<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     if ins.ds_gds() {
         return gds(tr, ins, name);
@@ -7275,11 +7276,11 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
         addr = e(tr.b.i_add(u, None, m0, t))?;
     }
     let two = tr.u(2);
-    let elem = |tr: &mut T, byte: Word| -> R<Word> {
+    let elem = |tr: &mut T<'_, H>, byte: Word| -> R<Word> {
         let i = e(tr.b.shift_right_logical(u, None, byte, two))?;
         e(tr.b.access_chain(p_wg, None, lds, [i]))
     };
-    let add = |tr: &mut T, a: Word, k: u32| -> R<Word> {
+    let add = |tr: &mut T<'_, H>, a: Word, k: u32| -> R<Word> {
         let kk = tr.u(k);
         e(tr.b.i_add(u, None, a, kk))
     };

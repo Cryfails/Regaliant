@@ -151,6 +151,7 @@ pub(crate) enum Outcome {
     RdnaProjection(rdna::translate::what_if::Projection),
     RdnaMasked(rdna::translate::what_if::Masked),
     RdnaBounded(rdna::translate::what_if::Bounded),
+    RdnaEmission(rdna::translate::what_if::NativeEmission),
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
     MaskEqual { mask: u32, expected: u32 },
     /// Two independently missing dwords compared by the real predicate.
@@ -647,6 +648,7 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::RdnaProjection(domain) => wiftrans_rdna::describe_projection(domain, reason),
         Outcome::RdnaMasked(domain) => wiftrans_rdna::describe_masked(domain, reason),
         Outcome::RdnaBounded(domain) => wiftrans_rdna::describe_bounded(domain, reason),
+        Outcome::RdnaEmission(proof) => wiftrans_rdna::describe_emission(proof, reason),
         Outcome::MaskEqual { mask, expected } =>
             format!("mode=OVER-VALUES outcome=DEPENDS domain=u32 pass=(word&{mask:#x})=={expected:#x} fail=(word&{mask:#x})!={expected:#x} coverage=exact_partition reason={reason}"),
         Outcome::WordEquality =>
@@ -677,6 +679,7 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::RdnaProjection(domain) => wiftrans_rdna::category(domain, conditional),
         Outcome::RdnaMasked(domain) => wiftrans_rdna::masked_category(domain, conditional),
         Outcome::RdnaBounded(domain) if domain.pass_through < domain.max => Some(4),
+        Outcome::RdnaEmission(proof) => wiftrans_rdna::emission_category(proof, conditional),
         Outcome::MaskEqual { .. } | Outcome::WordEquality => Some(4),
         Outcome::Tainted { pass: false } => Some(8),
         Outcome::ProbeObserved => Some(8),

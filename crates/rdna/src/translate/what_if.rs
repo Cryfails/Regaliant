@@ -17,6 +17,8 @@ pub use position_checks::position_exports;
 pub use resource_checks::resource_layout;
 mod preflight_checks;
 pub use preflight_checks::{formatted_accesses, instruction, program_input};
+pub(super) mod emit_checks;
+pub use emit_checks::{NativeEmission, NativeEmissionMode, append_proofs, emission, memory_segment};
 
 use super::posexport::{self, Layout, Offer, OfferCheck};
 
@@ -84,6 +86,7 @@ pub enum Verdict {
     Masked(Masked),
     Bounded(Bounded),
     Residual(&'static str),
+    NativeEmission(NativeEmission),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

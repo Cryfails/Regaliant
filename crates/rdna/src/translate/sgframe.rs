@@ -40,6 +40,7 @@
 //! reads use `OpVectorExtractDynamic` for the constant extract. A wave64 program at `K = 64` is cheaper than at 32: `v_readlane_b32`
 //! and `v_readfirstlane_b32` need no workgroup barriers, store or load.
 
+use super::EmissionHook;
 use super::{e, Output, Plan, Spec, R, T};
 use crate::Inst;
 use rspirv::spirv::Word;
@@ -106,7 +107,7 @@ pub fn translate_for_stage(
     super::translate_with(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model)
 }
 
-impl T<'_> {
+impl<H: EmissionHook> T<'_, H> {
     /// The guest wave's window in a `Wide` frame: its size `K` (the wave size, 32 or 64). None in the other frames.
     pub(super) fn guest_window(&self) -> Option<u32> {
         match self.frame {
@@ -171,7 +172,7 @@ impl T<'_> {
 
 /// An old-core lane mode in use (they assume 32-lane subgroups, and none is set by the native store): a warning where the frame is
 /// not `Exact32`.
-pub(super) fn note_lane_modes(tr: &mut T<'_>) {
+pub(super) fn note_lane_modes<H: EmissionHook>(tr: &mut T<'_, H>) {
     if tr.frame == SgFrame::Exact32 {
         return;
     }

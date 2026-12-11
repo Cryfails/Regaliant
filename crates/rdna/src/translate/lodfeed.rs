@@ -37,6 +37,7 @@
 //!
 //! What no source defines stays a named refusal, never a zero ([`name::FLAGS`] for the packet's reserved bits, [`name::LEVEL_15`], ...).
 
+use super::EmissionHook;
 use super::mem::{lod_coord, lod_count_slot};
 use super::{e, ImageDim, Stage, R, T};
 use crate::Inst;
@@ -402,7 +403,7 @@ pub(super) struct SampleIn<'a> {
 
 /// The info word of the image resource `r` of `ins` (its own block, or the entry of its table the lane selects) and, for a table, whether the
 /// entry is inside it.
-fn image_info(tr: &mut T, ins: &Inst, r: usize) -> R<(Word, Option<Word>)> {
+fn image_info<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> R<(Word, Option<Word>)> {
     let (u, bt) = (tr.t.u32, tr.t.bool_);
     Ok(match tr.image_tables.get(&r).copied() {
         Some(pc) => {
@@ -430,7 +431,7 @@ fn image_info(tr: &mut T, ins: &Inst, r: usize) -> R<(Word, Option<Word>)> {
 /// Cost per sample when the T# does not count: one info-word load, one test. Counted: [`LodForm::BaseLevel`] one add; [`LodForm::Implicit`] one
 /// `OpImageQueryLod`; the chain forms about 12 ALU operations (a gradient about 12 more and one size query), then a subgroup reduction and at
 /// most one atomic minimum and one atomic add per subgroup and bank.
-pub(super) fn after_sample(tr: &mut T, ins: &Inst, s: &SampleIn, form: LodForm) -> R<()> {
+pub(super) fn after_sample<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, s: &SampleIn, form: LodForm) -> R<()> {
     let Some(&(r, smp)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
     let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
     let (info, in_table) = image_info(tr, ins, r)?;
@@ -473,7 +474,7 @@ pub(super) fn after_sample(tr: &mut T, ins: &Inst, s: &SampleIn, form: LodForm) 
             let nearest = e(tr.b.i_not_equal(bt, None, nearest_bit, zero_u))?;
             let neg_max = e(tr.b.f_negate(f, None, max_bias))?;
             // clamp(x, -M, M): the device's sampler LOD bias limit (`maxSamplerLodBias`) of Vulkan "LOD Operation".
-            let clamp_bias = |tr: &mut T, x: Word| tr.glsl3(f, GLOp::FClamp, x, neg_max, max_bias);
+            let clamp_bias = |tr: &mut T<'_, H>, x: Word| tr.glsl3(f, GLOp::FClamp, x, neg_max, max_bias);
             let lambda = match form {
                 LodForm::ImplicitBias => {
                     // Vulkan "LOD Query" y: lambda' with the sampler's bias; the shader's bias replaces it by clamp(sb + b) (LOD Operation:
@@ -542,7 +543,7 @@ pub(super) fn after_sample(tr: &mut T, ins: &Inst, s: &SampleIn, form: LodForm) 
 /// The feedback after a load, store or atomic of a counted T#: the level its operand selects (`level`, the raw dword of `image_load_mip` or
 /// `image_store_mip`, view relative, clamped to the view's last level), the view's base level where the instruction has none. Cost as a
 /// [`LodForm::BaseLevel`] sample plus one minimum.
-pub(super) fn after_operand(tr: &mut T, ins: &Inst, level: Option<Word>) -> R<()> {
+pub(super) fn after_operand<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, level: Option<Word>) -> R<()> {
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
     let u = tr.t.u32;
     let (info, in_table) = image_info(tr, ins, r)?;
@@ -560,7 +561,7 @@ pub(super) fn after_operand(tr: &mut T, ins: &Inst, level: Option<Word>) -> R<()
 }
 
 /// The log2 of the larger gradient axis length in the view's level-0 texels (`gradient_lambda`): `0.5 * log2(max(sum (dx_j * w_j)^2, sum (dy_j * w_j)^2))`.
-fn gradient_lod(tr: &mut T, image: Word, rdim: ImageDim, dx: &[Word], dy: &[Word]) -> R<Word> {
+fn gradient_lod<H: EmissionHook>(tr: &mut T<'_, H>, image: Word, rdim: ImageDim, dx: &[Word], dy: &[Word]) -> R<Word> {
     let f = tr.t.f32;
     let sty = match rdim {
         ImageDim::D1Array | ImageDim::D2Array | ImageDim::D3 | ImageDim::CubeArray => tr.t.v3i,
@@ -589,7 +590,7 @@ fn gradient_lod(tr: &mut T, image: Word, rdim: ImageDim, dx: &[Word], dy: &[Word
 /// Adds one count of the view-relative level `rel` (a `u32` word) of the counted image whose info word is `info`: the absolute level is
 /// `base + rel` (the info word's base level, at most [`MAX_LEVEL`]), counted for the bank in the info word by the active, non-helper
 /// invocations whose T# enables counting.
-fn count_level(tr: &mut T, info: Word, in_table: Option<Word>, rel: Word) -> R<()> {
+fn count_level<H: EmissionHook>(tr: &mut T<'_, H>, info: Word, in_table: Option<Word>, rel: Word) -> R<()> {
     let (u, bt) = (tr.t.u32, tr.t.bool_);
     let ken = tr.u(super::LOD_INFO_ENABLED);
     let enabled = e(tr.b.u_greater_than_equal(bt, None, info, ken))?;
@@ -645,7 +646,7 @@ fn count_level(tr: &mut T, info: Word, in_table: Option<Word>, rel: Word) -> R<(
             let sem = tr.u(0);
             let k256 = tr.u(FEED_BANKS);
             // The pointer of dword `d` of the feedback buffer.
-            let at = |tr: &mut T, d: Word| -> R<Word> {
+            let at = |tr: &mut T<'_, H>, d: Word| -> R<Word> {
                 let d64 = e(tr.b.u_convert(u64t, None, d))?;
                 let k2 = tr.u64c(2);
                 let by = e(tr.b.shift_left_logical(u64t, None, d64, k2))?;
@@ -659,7 +660,7 @@ fn count_level(tr: &mut T, info: Word, in_table: Option<Word>, rel: Word) -> R<(
             let count_at = e(tr.b.i_add(u, None, count_at, off_slot))?;
             // The bank's finest level, only when finer than the one held (banks only get finer between resets, so a stale read costs an
             // atomic at most).
-            let store_min = |tr: &mut T, d: Word, m: Word| -> R<()> {
+            let store_min = |tr: &mut T<'_, H>, d: Word, m: Word| -> R<()> {
                 let p = at(tr, d)?;
                 let (ma, ops) = (Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)]);
                 let held = e(tr.b.load(u, None, p, ma, ops))?;
@@ -670,7 +671,7 @@ fn count_level(tr: &mut T, info: Word, in_table: Option<Word>, rel: Word) -> R<(
                 })
             };
             // The count: the atomic add, and a wrap past 2^32 sets the bank's overflow bit.
-            let add_count = |tr: &mut T, n: Word| -> R<()> {
+            let add_count = |tr: &mut T<'_, H>, n: Word| -> R<()> {
                 let p = at(tr, count_at)?;
                 let old = e(tr.b.atomic_i_add(u, None, p, scope, sem, n))?;
                 let sum = e(tr.b.i_add(u, None, old, n))?;

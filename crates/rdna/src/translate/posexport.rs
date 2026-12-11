@@ -26,6 +26,7 @@
 //! slot no enabled vector lands in, the channel of an enabled output that the export does not enable, a compressed export, and POS4
 //! (target 16), which PA_CL_VS_OUT_CNTL gives no vector.
 
+use super::EmissionHook;
 use crate::{Enc, Inst};
 
 /// Bits of PA_CL_VS_OUT_CNTL the layout reads: the clip and cull enables (0..15), the four USE_VTX outputs (16..19) and the three
@@ -310,7 +311,7 @@ const SEEN_VIEWPORT: u32 = 1 << 10;
 /// The stage's `ClipDistance` variable and its length: the two Z planes first when the stage has them (`Spec::clip_planes`,
 /// elements 0 and 1), then the stage's own clip distances (`Spec::vs_out`) in slot order. One variable: a Vulkan entry point has one
 /// `ClipDistance` array.
-pub(super) fn clip_var(tr: &mut T) -> (Word, u32) {
+pub(super) fn clip_var<H: EmissionHook>(tr: &mut T<'_, H>) -> (Word, u32) {
     let planes = if tr.spec.clip_planes { 2 } else { 0 };
     let own = tr.spec.vs_out.map_or(0, |w| Layout::of(w).counts().0);
     let len = planes + own;
@@ -338,7 +339,7 @@ pub(super) fn position_channel_enabled(en: u32, channel: u32) -> bool {
 /// it carries (the module's doc). Cost: no work beyond the stores of the outputs the layout names (one scalar store per enabled
 /// distance, point size, layer and viewport index; a bit-field extract for the layer and the viewport index); a stage with no such
 /// export has none of this.
-pub(super) fn export(tr: &mut T, ins: &Inst, w: u32, vals: &[Word]) -> R<()> {
+pub(super) fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, w: u32, vals: &[Word]) -> R<()> {
     let tgt = ins.exp_target();
     let l = Layout::of(w);
     let pos = tgt - POS1 + 1;
@@ -354,7 +355,7 @@ pub(super) fn export(tr: &mut T, ins: &Inst, w: u32, vals: &[Word]) -> R<()> {
         return Ok(());
     };
     let en = ins.exp_en();
-    let channel = |tr: &mut T, c: u32, what: &str| {
+    let channel = |tr: &mut T<'_, H>, c: u32, what: &str| {
         let on = position_channel_enabled(en, c);
         if !on {
             tr.warn(format!("{:#x}: export to pos{pos} does not enable the channel of {what}: export_pos_channel_disabled", ins.pc));
@@ -457,14 +458,14 @@ pub(super) fn export(tr: &mut T, ins: &Inst, w: u32, vals: &[Word]) -> R<()> {
 ///
 /// The capability implicitly declares `MultiViewport` (SPIR-V, Capability table), whose Vulkan feature is `multiViewport` (spirvenv,
 /// capabilities): `Layout::check_offer` asks for it for either output (`DEVICE_MULTI_VIEWPORT`).
-fn viewport_layer_capability(tr: &mut T) {
+fn viewport_layer_capability<H: EmissionHook>(tr: &mut T<'_, H>) {
     tr.b.capability(spirv::Capability::ShaderViewportIndexLayerEXT);
     tr.b.extension("SPV_EXT_shader_viewport_index_layer");
 }
 
 /// The stage's one `PointSize` output, made at its first writer: the program's export of the size (USE_VTX_POINT_SIZE) or, where the layout does
 /// not have it, the draw's size (`mem::point_size`, `Spec::clip_planes`). Vulkan has one `PointSize` per stage, so the two sources share it.
-pub(super) fn point_size_var(tr: &mut T) -> Word {
+pub(super) fn point_size_var<H: EmissionHook>(tr: &mut T<'_, H>) -> Word {
     match tr.out_psize {
         Some(v) => v,
         None => {
@@ -486,7 +487,7 @@ pub fn program_sets_point_size(vs_out: Option<u32>) -> bool {
 
 /// The end of a vertex stage's translation: an output the layout enables that no export wrote is a named refusal (the hardware would
 /// read what the program never exported).
-pub(super) fn finish(tr: &mut T) {
+pub(super) fn finish<H: EmissionHook>(tr: &mut T<'_, H>) {
     let Some(w) = tr.spec.vs_out else { return };
     let l = Layout::of(w);
     let seen = tr.pos_seen;

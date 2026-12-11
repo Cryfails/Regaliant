@@ -11,7 +11,7 @@
 //!   first work for the frame to its flip, the present around the presenter's.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 
 use ::native::upscale::dlss::{FEATURE_DLSS_G, FEATURE_REFLEX, FrameGen, Sl};
 
@@ -25,9 +25,33 @@ static WHY_NOT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 /// is Streamline's frame generation's.
 static LOADED: AtomicBool = AtomicBool::new(false);
 
-/// `native set fg <n>` (the PC setting's choice until it has one of its own): 0 off, 1 DLSS-G
-/// twice the frames.
+/// The frames DLSS-G generates for each of the game's: 0 off, 1 (2x), 2 (3x), 3 (4x). Set by
+/// the Frame Generation setting when it changes (`set_choice`) and by `native set fg <n>`.
 pub static AB_FG: AtomicU8 = AtomicU8::new(0);
+
+/// The most frames DLSS-G generates between two of the game's on this card (its state once
+/// loaded; 0 not known yet).
+static MAX_GEN: AtomicU32 = AtomicU32::new(0);
+
+/// The Frame Generation setting (Graphics & Display: Off, 2x, 3x, 4x as 0 to 3), given by the
+/// settings each time they are applied: taken when it changes, so a test's `native set fg`
+/// holds until the setting itself changes.
+pub fn set_choice(v: u32) {
+    static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+    let v = v.min(3);
+    if LAST.swap(v, Relaxed) == v {
+        return;
+    }
+    AB_FG.store(v as u8, Relaxed);
+    crate::info!("native framegen: Frame Generation {} in the settings", ["off", "2x", "3x", "4x"][v as usize]);
+}
+
+/// Whether the settings offer Frame Generation: native runs on its own, DLSS-G's files are in
+/// the upscalers folder (the player's own), and the card has not been found without DLSS-G
+/// (known once Streamline has started on it: `note_support`).
+pub fn may_offer() -> bool {
+    super::own() && super::upscale::sl_features(&super::upscale::lib_dir()).contains(&FEATURE_DLSS_G) && WHY_NOT.lock().map(|w| w.is_empty()).unwrap_or(false)
+}
 
 /// DLSS-G's and Reflex's support on the device's card (in the device's making, after
 /// Streamline has it): its reason noted where it is not.
@@ -62,6 +86,9 @@ pub fn start(sl: &Sl) {
         }
     }
     let want = AB_FG.load(Relaxed) != 0 && why.is_empty();
+    if want {
+        test_focus(sl);
+    }
     match sl.set_feature_loaded(FEATURE_DLSS_G, want) {
         Ok(()) => LOADED.store(want, Relaxed),
         Err(e) => crate::warn!("native framegen: {e}"),
@@ -247,10 +274,31 @@ pub fn set_loaded(on: bool) -> Result<(), String> {
     }
     sl.set_feature_loaded(FEATURE_DLSS_G, on)?;
     LOADED.store(on, Relaxed);
+    if on {
+        max_gen(fg);
+    }
     note("Reflex's options", fg.reflex(on, 0));
     *OPTIONS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     crate::info!("native framegen: DLSS-G {}; Reflex's low-latency mode {}", if on { "loaded" } else { "unloaded" }, if on { "on" } else { "off" });
     Ok(())
+}
+
+/// The card's most frames generated, from DLSS-G's state (loaded).
+fn max_gen(fg: &FrameGen) -> u32 {
+    match fg.state(VP_G) {
+        Ok(s) => {
+            let m = s.max_generated.max(1);
+            if MAX_GEN.swap(m, Relaxed) != m {
+                crate::info!("native framegen: this card generates {m} frame(s) at most between two of the game's");
+            }
+            m
+        }
+        Err(_) => {
+            // (Asked again at the next state's note.)
+            let _ = MAX_GEN.compare_exchange(0, 1, Relaxed, Relaxed);
+            MAX_GEN.load(Relaxed).max(1)
+        }
+    }
 }
 
 /// Test runs keep the game's window behind the user's windows (`DS_WINDOW_BEHIND=1`), where
@@ -345,9 +393,22 @@ pub fn options_for(f: u64, back: (u32, u32), format: ash::vk::Format, images: u3
     let Some(fg) = FG.get() else { return };
     let inputs = *INPUTS.lock().unwrap_or_else(|e| e.into_inner());
     let ((w, h), mf, df) = inputs.unwrap_or(((0, 0), ash::vk::Format::UNDEFINED, ash::vk::Format::UNDEFINED));
+    // (The frames chosen, at most the card's: 3x and 4x need an RTX 50.)
+    let chosen = (AB_FG.load(Relaxed) as u32).max(1);
+    let max = match MAX_GEN.load(Relaxed) {
+        0 => max_gen(fg),
+        m => m,
+    };
+    let frames = chosen.min(max);
+    if frames < chosen {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.swap(chosen, Relaxed) != chosen {
+            crate::info!("native framegen: Frame Generation {}x chosen: this card generates {max} frame(s) at most between two of the game's ({}x)", chosen + 1, max + 1);
+        }
+    }
     let o = GOptions {
         on: was_tagged(f) && inputs.is_some(),
-        frames: 1,
+        frames,
         retain: true,
         back_buffers: images,
         mvec_depth: (w, h),
@@ -395,6 +456,7 @@ pub fn state_note(f: u64) {
         crate::info!("native framegen: {m}");
     }
     let Some(fg) = FG.get() else { return };
+    max_gen(fg);
     match fg.state(VP_G) {
         Ok(s) => crate::info!("native framegen: DLSS-G's state at frame {f}: status {:#x}, {} frames presented since the last call, at most {} generated, its memory {:.0} MiB, its least size {}, vertical sync {}", s.status, s.presented, s.max_generated, s.vram as f64 / 1048576.0, s.min_size, if s.vsync { "offered" } else { "not offered" }),
         Err(e) => note("DLSS-G's state", Err(e)),

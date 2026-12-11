@@ -894,7 +894,7 @@ pub fn img_of(n: &NImage) -> Img {
     Img { image: n.image, view: vk::ImageView::null(), format: n.desc.format, width: n.desc.width, height: n.desc.height, levels: n.desc.levels }
 }
 
-fn lib_dir() -> std::path::PathBuf {
+pub(crate) fn lib_dir() -> std::path::PathBuf {
     match std::env::var_os("DS_UPSCALER_DIR") {
         Some(d) => d.into(),
         None => crate::paths().upscalers(),

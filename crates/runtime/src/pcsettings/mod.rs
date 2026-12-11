@@ -282,8 +282,10 @@ pub fn graphics_items() -> Vec<Item> {
             kind: ItemKind::Choice(vec![s("Off"), s("Frame Rate"), s("Full")], 0),
         },
     ];
-    // (Frame Generation only where the game has it: `framegen::enabled`, not in 0.1.10.)
-    items.into_iter().filter(|i| i.id != "FrameGeneration" || crate::gpu::upscale::framegen::enabled()).collect()
+    // (Frame Generation only where the game has it: the native renderer's DLSS-G where its
+    // files are there and the card has not been found without it, `native_rt::framegen::
+    // may_offer`; main's renderer's only with its switch, `framegen::enabled`, not in 0.1.10.)
+    items.into_iter().filter(|i| i.id != "FrameGeneration" || crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled()).collect()
 }
 
 /// Geometry Detail's tessellation per option (density, fade-out start, smallest edge): None for
@@ -439,8 +441,11 @@ pub fn apply() {
     let factor = UPSCALE_FACTORS[mode as usize];
     crate::dispmode::UPSCALE_FACTOR.store(factor, std::sync::atomic::Ordering::Relaxed);
     crate::dispmode::UPSCALE_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
-    // Frame Generation (`upscale::framegen`): Off or the multiplier (the card's largest at most).
-    if crate::gpu::upscale::framegen::enabled() {
+    // Frame Generation: Off or the multiplier (the card's largest at most), the native
+    // renderer's own (`native_rt::framegen`) where it runs, else main's renderer's.
+    if crate::native_rt::own() {
+        crate::native_rt::framegen::set_choice(get("FrameGeneration").unwrap_or(0));
+    } else if crate::gpu::upscale::framegen::enabled() {
         crate::gpu::upscale::framegen::set_player_choice(get("FrameGeneration").unwrap_or(0) + 1);
     }
     // The window: applied when it changes (the window opens with it, `window_mode`).
@@ -1570,10 +1575,10 @@ fn text(orig: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod frame_generation_tests {
     /// Frame generation is left out of 0.1.10: no row for it unless `DS_FRAMEGEN` puts it in the
-    /// game (`framegen::enabled`).
+    /// game (`framegen::enabled`) or the native renderer offers its own.
     #[test]
     fn frame_generation_row_only_with_the_switch() {
-        if std::env::var_os("DS_FRAMEGEN").is_none() {
+        if std::env::var_os("DS_FRAMEGEN").is_none() && !crate::native_rt::framegen::may_offer() {
             assert!(super::graphics_items().iter().all(|i| i.id != "FrameGeneration"));
         }
     }

@@ -673,14 +673,14 @@ fn attachment_state(record: &mut dyn FnMut(&Scope)) {
         let block = if changed { COLOR } else { COLOR_META };
         frame.changed = Arc::new(BTreeSet::from([block]));
         let mut scope = Scope::default();
-        rig.0.visit_carried_cover(&frame, &mut scope);
+        rig.0.visit_carried_cover(&frame, None, &mut scope);
         assert_eq!(scope.draw_carry[0].verdict.is_ok(), !changed);
         record(&scope);
     }
     frame.changed = Arc::new(BTreeSet::new());
     let mut carry = |rig: &Rig, frame: &FrameStart, expected| {
         let mut scope = Scope::default();
-        rig.0.visit_carried_cover(frame, &mut scope);
+        rig.0.visit_carried_cover(frame, None, &mut scope);
         assert_eq!(scope.draw_carry[0].verdict, expected);
         record(&scope);
     };

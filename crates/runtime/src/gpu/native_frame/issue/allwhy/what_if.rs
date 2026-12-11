@@ -554,6 +554,8 @@ pub(crate) struct Scope {
     table_slots_observed: BTreeSet<(At, usize)>,
     pub(crate) pending_stage_writers: Vec<crate::gpu::native_frame::stagedecode::writer_seal::Pending>,
     pub(in crate::gpu::native_frame) stage_writers: Option<super::StageWriterView>,
+    /// The draw command's executed-write view at its read position, for its attachment LOAD producers.
+    pub(in crate::gpu::native_frame) attachment_writers: Option<super::StageWriterView>,
     pub(crate) shader_checks: wiftrans::ShaderChecks,
     rdna_programs: wiftrans_rdna::Programs,
     pub(crate) shader_probes: shader_probe::Queue,
@@ -1430,7 +1432,7 @@ impl Scope {
                 let (base, level, layer) = carry.key;
                 let cause = carry.verdict.err().unwrap_or("-");
                 let candidate = if carry.verdict.is_ok() { "retained" } else { "discarded" };
-                let _ = writeln!(text, "frame_visit={} base={base:#x} mip={level} layer={layer} incarnation={} mode=SURVEY candidate={candidate} reason={cause}", rule.id, carry.incarnation);
+                let _ = writeln!(text, "frame_visit={} base={base:#x} mip={level} layer={layer} incarnation={} mode=SURVEY candidate={candidate} reason={cause} writer={}", rule.id, carry.incarnation, carry.writer.unwrap_or("-"));
                 unresolved += 1;
             }
         }

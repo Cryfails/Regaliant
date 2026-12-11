@@ -2065,7 +2065,13 @@ pub trait ImageStore {
             0, Outcome::Unresolved("image_store_has_no_read_view_ledger"), Some(base));
     }
 
-    fn what_if_carried_cover(&self, _frame: &FrameStart, _scope: &mut super::allwhy::what_if::Scope) {}
+    /// WhatIf: the guest bytes and resident subresource of each mip-0 cell an attachment LOAD of `layers` reads.
+    fn attachment_cells(&self, _surface: &Surface, _layers: (u32, u32)) -> Vec<(std::ops::Range<u64>, super::allwhy::writer_log::ReadVersion)> {
+        Vec::new()
+    }
+
+    /// `prev` is the executed-write view of the frame that ended (WhatIf only), held at its last position.
+    fn what_if_carried_cover(&self, _frame: &FrameStart, _prev: Option<&super::allwhy::WriterView>, _scope: &mut super::allwhy::what_if::Scope) {}
 
     /// Replay-only view of the current image incarnation at this base.
     /// Replay reads the held image and its existing device offer under the same store borrow.

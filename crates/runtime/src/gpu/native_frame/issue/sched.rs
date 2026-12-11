@@ -1503,10 +1503,13 @@ impl<D: ReplayDiagnostics, P: PicturePolicy, S: ReaderSealStorage> CommandHook f
                         cx.unrun.what_if_replay_book(), Some(WriterOwner { at, opcode }),
                     );
                     let scope = D::what_if(collected);
+                    scope.attachment_writers = Some(stage_writers.clone());
                     scope.stage_writers = Some(stage_writers);
                     draw.what_if_stages(at, c, cx, scope);
                     scope.stage_writers = None;
-                    draw.draw_what_if(&at, c, cx, &mut evidence, D::what_if(collected))
+                    let verdict = draw.draw_what_if(&at, c, cx, &mut evidence, D::what_if(collected));
+                    D::what_if(collected).attachment_writers = None;
+                    verdict
                 });
                 w.writer_command(None);
                 verdict

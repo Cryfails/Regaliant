@@ -10245,7 +10245,7 @@ fn resolve_source_load<const REPORT: bool>(
     let run_all = REPORT && cx.unrun.run_all();
     let plan = color_pass::Plan::open_with_load_check::<REPORT>(
         cx, named, &[Some(source.0)], &[clear], area, area, evidence, visit.as_deref_mut(),
-        |clear, unknown, holes, slot, base, visit| resolve_load_check::<REPORT>(run_all, clear, unknown, holes, slot, base, visit),
+        |clear, unknown, holes, slot, base, writer, visit| resolve_load_check::<REPORT>(run_all, clear, unknown, holes, slot, base, writer, visit),
     );
     if REPORT && let Some(visit) = visit {
         if plan.as_ref().is_ok_and(|plan| plan.colors[0].is_some_and(|(_, load)| load == ColorLoad::Diagnostic)) {
@@ -10262,10 +10262,20 @@ fn resolve_source_load<const REPORT: bool>(
 #[inline]
 fn resolve_load_check<const REPORT: bool>(
     run_all: bool, clear: bool, unknown: bool, holes: &[Hole], slot: u8, base: u64,
-    mut visit: Option<&mut DrawVisit<'_>>,
+    writer: Option<&color_pass::AttachmentRead>, mut visit: Option<&mut DrawVisit<'_>>,
 ) -> bool {
     use rdna::seal::Provenance;
-    let diagnostic = if REPORT && run_all && let Some(visit) = visit.as_deref_mut() {
+    // The source's cells have one known producer in the executed-write log: the T input of the same decision.
+    let ordered = if REPORT && run_all && let Some(visit) = visit.as_deref_mut()
+        && let Some(mut evaluation) = color_pass::attachment_evaluation(visit, RESOLVE_LOAD_ROW, writer, slot, base, "fixed_color_resolve")
+    {
+        Some(color_pass::adopt_resolve_load(&mut evaluation, clear, unknown, holes))
+    } else {
+        None
+    };
+    let diagnostic = if let Some(diagnostic) = ordered {
+        diagnostic
+    } else if REPORT && run_all && let Some(visit) = visit.as_deref_mut() {
         // DistinctResolveSource admitted this slot. Classify the clear job and
         // incoming coverage facts before the shared load predicate reads them.
         let (scenario, class, provenance) = match (clear, unknown, holes) {
@@ -11051,6 +11061,10 @@ pub(in crate::gpu::native_frame) mod color_pass;
 pub(in crate::gpu::native_frame) mod tests;
 #[cfg(test)]
 pub(crate) mod fixtrreadc;
+#[cfg(test)]
+mod fixm3b1_loads;
+#[cfg(test)]
+pub(crate) use fixm3b1_loads::attachment_load_writers as fixm3b1_attachment_load_writers;
 #[cfg(test)]
 pub(super) use tests::witness_storage_binding;
 

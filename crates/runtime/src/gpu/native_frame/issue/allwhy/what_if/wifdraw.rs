@@ -3,6 +3,7 @@
 
 pub(in crate::gpu::native_frame) mod indirect;
 pub(in crate::gpu::native_frame) mod stage_t;
+pub(in crate::gpu::native_frame) mod attach_t;
 
 use super::{At, Blocker, Check, GuestRange, Outcome, Rule, Scope, Unrun};
 use crate::gpu::native_frame::issue::seam::{BookRef, UnrunBook};
@@ -470,6 +471,8 @@ pub(crate) struct CarryCheck {
     /// Active is 0. Parked entries are numbered by their slot at this base.
     pub(crate) incarnation: usize,
     pub(crate) verdict: Result<(), &'static str>,
+    /// The named refusal when the previous frame's write log gave no single producer of the cell.
+    pub(crate) writer: Option<&'static str>,
 }
 
 #[cfg(test)]

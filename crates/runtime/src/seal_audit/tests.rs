@@ -469,6 +469,12 @@ fn all_five_catalogues_use_one_audit() {
     compute_batches.push(copy_batch);
     expected.extend(copy_inputs);
     expected.extend(wifdraw::take_unit_expected());
+    let (carry_batch, carry_inputs) = crate::gpu::native_frame::images::fixm3b1_carried_cover_writers();
+    draw_batches.push(carry_batch);
+    expected.extend(carry_inputs);
+    let (load_batches, load_inputs) = draw::fixm3b1_attachment_load_writers();
+    draw_batches.extend(load_batches);
+    expected.extend(load_inputs);
 
     let (range, mut range_inputs) = seal_fixtures::collect();
     let range_a = fixrangea_fixtures::collect(&mut range_inputs);

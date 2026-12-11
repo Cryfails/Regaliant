@@ -1596,20 +1596,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// Rolls the ending frame's write ledger forward while its image ownership is still available.
-    pub(super) fn visit_carried_cover(&self, f: &FrameStart, scope: &mut super::super::issue::allwhy::what_if::Scope) {
+    /// `prev` is the frame that ended's executed-write view: each cell's producer is asked of it before the
+    /// native carry decision, which still decides on the frame-start books.
+    pub(super) fn visit_carried_cover(&self, f: &FrameStart, prev: Option<&super::super::issue::allwhy::WriterView>,
+        scope: &mut super::super::issue::allwhy::what_if::Scope,
+    ) {
         use super::super::issue::allwhy::what_if::wifdraw::CarryCheck;
         for &key in self.contents.ledger.cover.keys() {
-            let verdict = carried_cover_cell(self.active.surfaces.get(&key.0), false, key, f,
+            let (verdict, writer) = carried_cover_witnessed(self.active.surfaces.get(&key.0), false, key, f, prev, scope,
                 || self.contents.ledger.color_stores.get(&key).is_some_and(ColorStore::pending));
-            scope.draw_carry.push(CarryCheck { key, incarnation: 0, verdict });
+            scope.draw_carry.push(CarryCheck { key, incarnation: 0, verdict, writer });
         }
         for list in self.contents.parked.values() {
             for (i, p) in list.iter().enumerate() {
                 for (key, _) in &p.rows.cover {
                     let key = *key;
-                    let verdict = carried_cover_cell(Some(&p.e), p.shadowed, key, f,
+                    let (verdict, writer) = carried_cover_witnessed(Some(&p.e), p.shadowed, key, f, prev, scope,
                         || p.rows.color_stores.iter().any(|(k, store)| *k == key && store.pending()));
-                    scope.draw_carry.push(CarryCheck { key, incarnation: i + 1, verdict });
+                    scope.draw_carry.push(CarryCheck { key, incarnation: i + 1, verdict, writer });
                 }
             }
         }
@@ -1660,7 +1664,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 let mut cover = std::mem::take(&mut p.rows.cover);
                 let mut color_stores = std::mem::take(&mut p.rows.color_stores);
-                cover.retain(|(key, _)| carried_cover_cell(Some(&p.e), p.shadowed, *key, f,
+                cover.retain(|(key, _)| carried_cover_cell(&mut rdna::seal::Evaluation::off(), Some(&p.e), p.shadowed, *key, f,
                     || color_stores.iter().any(|(k, store)| k == key && store.pending())).is_ok());
                 color_stores.retain(|(key, store)| !store.pending() && !p.shadowed && attachment::keeps_cover(&p.e, *key, f));
                 let mut rows = Rows { cover, color_stores, ..Rows::default() };
@@ -1685,7 +1689,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // retained colour image survives independently of its write stamps and attempted writes.
         let mut cover = std::mem::take(&mut self.contents.ledger.cover);
         let mut color_stores = std::mem::take(&mut self.contents.ledger.color_stores);
-        cover.retain(|key, _| carried_cover_cell(self.active.surfaces.get(&key.0), false, *key, f,
+        cover.retain(|key, _| carried_cover_cell(&mut rdna::seal::Evaluation::off(), self.active.surfaces.get(&key.0), false, *key, f,
             || color_stores.get(key).is_some_and(ColorStore::pending)).is_ok());
         color_stores.retain(|key, store| !store.pending() && cover.contains_key(key));
         let mut next = Ledger { cover, color_stores, log_on: self.contents.ledger.log_on, cmd: Unrun::NO_CMD, ..Ledger::default() };
@@ -1785,13 +1789,36 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
 
 #[inline(always)]
-fn carried_cover_cell(entry: Option<&Entry>, shadowed: bool, key: (u64, u32, u32), frame: &FrameStart,
+fn carried_cover_cell<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    entry: Option<&Entry>, shadowed: bool, key: (u64, u32, u32), frame: &FrameStart,
     pending: impl FnOnce() -> bool,
 ) -> Result<(), &'static str> {
     if shadowed {
         return Err("carried_cover_parked_incarnation_shadowed");
     }
     let entry = entry.ok_or("carried_cover_active_image_missing")?;
-    attachment::admit_carried_cover(&mut rdna::seal::Evaluation::off(), entry, key, frame)?;
+    attachment::admit_carried_cover(evaluation, entry, key, frame)?;
     if pending() { Err("carried_cover_store_pending") } else { Ok(()) }
+}
+
+/// The cell's producer in the previous frame's executed-write log supplies the T input of the carry decision.
+/// A cell with no guest bytes, or bytes with no single producer, takes the named refusal and is decided unsealed.
+pub(in crate::gpu::native_frame::images) fn carried_cover_witnessed(entry: Option<&Entry>, shadowed: bool,
+    key: (u64, u32, u32), frame: &FrameStart, prev: Option<&super::super::issue::allwhy::WriterView>,
+    scope: &mut super::super::issue::allwhy::what_if::Scope, pending: impl FnOnce() -> bool,
+) -> (Result<(), &'static str>, Option<&'static str>) {
+    use super::super::issue::allwhy::what_if::wifdraw::attach_t;
+    let held = entry.filter(|_| !shadowed);
+    let writer = match prev.zip(held) {
+        Some((view, e)) => match attachment::carried_cover_read(e, key) {
+            Some((bytes, read)) => attach_t::carried_cover_evaluation(scope, view, bytes, read),
+            None => Err("writer_unrecorded"),
+        },
+        None => Ok(None),
+    };
+    match writer {
+        Ok(Some(mut evaluation)) => (carried_cover_cell(&mut evaluation, entry, shadowed, key, frame, pending), None),
+        Ok(None) => (carried_cover_cell(&mut rdna::seal::Evaluation::off(), entry, shadowed, key, frame, pending), None),
+        Err(why) => (carried_cover_cell(&mut rdna::seal::Evaluation::off(), entry, shadowed, key, frame, pending), Some(why)),
+    }
 }

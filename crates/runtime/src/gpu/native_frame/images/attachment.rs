@@ -309,6 +309,18 @@ pub(in crate::gpu::native_frame::images) fn keeps_cover(e: &Entry, (base, level,
     admit_carried_cover(&mut Evaluation::off(), e, (base, level, layer), f).is_ok()
 }
 
+/// The bytes the carry decision checks (the cell's span, or the image's range where it has none) and the
+/// cell's resident subresource, as the attachment's writes publish them (`writer_spans::resident`).
+pub(in crate::gpu::native_frame::images) fn carried_cover_read(e: &Entry, (_, level, layer): (u64, u32, u32))
+    -> Option<(std::ops::Range<u64>, crate::gpu::native_frame::issue::allwhy::writer_log::ReadVersion)>
+{
+    use crate::gpu::native_frame::issue::allwhy::writer_log::{Home, ReadVersion};
+    let (start, end) = e.cell_span(level, layer)
+        .or_else(|| e.range.and_then(|(base, len)| Some((base, base.checked_add(len)?))))?;
+    let version = crate::gpu::native_frame::images::writer_spans::resource(e.image, vk::ImageAspectFlags::COLOR, level, layer, Home::Resident);
+    (start < end).then_some((start..end, ReadVersion::Ordered(version)))
+}
+
 #[inline(always)]
 pub(super) fn admit_carried_cover<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
     e: &Entry, cell: (u64, u32, u32), f: &FrameStart,

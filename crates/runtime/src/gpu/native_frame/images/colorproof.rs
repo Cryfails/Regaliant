@@ -72,7 +72,7 @@ fn meet_with<const MARK: bool>(a: (u64, Option<u64>), b: (u64, Option<u64>), sha
         (None, None) => a.0 == b.0,
     };
     let id = if MARK { shadow.as_ref().expect("color pair visit").0.id() } else { "" };
-    !ImagePredicate::decide::<MARK>(id, !overlap, "disjoint", "overlap", |marker| {
+    !ImagePredicate::legacy_branch::<MARK>(id, !overlap, "disjoint", "overlap", |marker| {
         if let Some((rule, part, visit)) = shadow {
             visit.image_predicate(rule, part, None, rule.reason(), marker);
         }

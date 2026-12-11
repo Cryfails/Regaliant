@@ -18,7 +18,7 @@ pub(in crate::gpu::native_frame) struct ImagePredicate {
 impl ImagePredicate {
     #[track_caller]
     #[inline(always)]
-    pub(super) fn decide<const MARK: bool>(
+    pub(super) fn legacy_branch<const MARK: bool>(
         id: &'static str,
         passed: bool,
         accept: &'static str,

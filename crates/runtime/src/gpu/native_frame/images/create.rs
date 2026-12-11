@@ -23,7 +23,7 @@ pub(super) const TARGET_EXTENT: DrawRule = DrawRule::new(
 #[inline(always)]
 pub(super) fn target_extent_fits<const MARK: bool>(req: &Request, offer: &crate::gpu::offer::Offer, cube: bool,
     shadow: Option<(u8, u64, &mut Visit<'_>)>) -> bool {
-    ImagePredicate::decide::<MARK>(TARGET_EXTENT.id(), req.extent_fits(offer, cube), "within_limits", "exceeds_limits", |marker| {
+    ImagePredicate::legacy_branch::<MARK>(TARGET_EXTENT.id(), req.extent_fits(offer, cube), "within_limits", "exceeds_limits", |marker| {
         if let Some((part, base, visit)) = shadow {
             visit.image_predicate(TARGET_EXTENT, part, Some(base), TARGET_EXTENT.reason(), marker);
         }

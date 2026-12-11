@@ -40,7 +40,7 @@ fn cell_contents<const MARK: bool, D: ImageDiagnostics>(
     let reason = ledger.unproven_attachment(cell, rect, extent, created, incomplete);
     if MARK && let Some(visit) = shadow {
         let arm = reason.unwrap_or(hole::IMAGE_CONTENTS_UNPROVEN);
-        ImagePredicate::decide::<MARK>(CELL_CONTENTS.id(), reason.is_none(), "proved", arm, |marker| {
+        ImagePredicate::legacy_branch::<MARK>(CELL_CONTENTS.id(), reason.is_none(), "proved", arm, |marker| {
             visit.image_predicate(CELL_CONTENTS, part, Some(u64::from(cell.2)), arm, marker);
         });
     }
@@ -90,7 +90,7 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
     let base = images.canon(surface.base);
     macro_rules! load_gate {
         ($id:literal, $pass:expr, $value:expr, $reason:expr, $accept:literal, $refuse:literal) => {
-            ImagePredicate::decide::<MARK>($id, $pass, $accept, $refuse, |marker| {
+            ImagePredicate::legacy_branch::<MARK>($id, $pass, $accept, $refuse, |marker| {
                 if let Some(visit) = &mut shadow {
                     let rule = DrawRule::new($id, hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE);
                     visit.image_predicate(rule, part, $value, $reason, marker);
@@ -238,7 +238,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn unproven_view_with<const MARK: bool>(&self, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32),
         mark: impl FnOnce(ImagePredicate, Option<(&'static str, u32, bool)>)) -> Option<(&'static str, u32, bool)> {
         let status = self.read_view_contents(image, key, lo, hi, layers);
-        if ImagePredicate::decide::<MARK>(VIEW_CONTENTS.id(), status.is_none(), "readable",
+        if ImagePredicate::legacy_branch::<MARK>(VIEW_CONTENTS.id(), status.is_none(), "readable",
             status.map_or(hole::IMAGE_CONTENTS_UNPROVEN, |(why, _, _)| why), |marker| mark(marker, status)) {
             None
         } else {

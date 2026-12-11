@@ -259,7 +259,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     ) -> Result<(), &'static str> {
         let mut finish = |arm, result: Result<(), &'static str>| {
             if MARK {
-                ImagePredicate::decide::<MARK>(IMPORT_PREFLIGHT.id(), result.is_ok(), arm, arm, |marker| {
+                ImagePredicate::legacy_branch::<MARK>(IMPORT_PREFLIGHT.id(), result.is_ok(), arm, arm, |marker| {
                     record(which, base, marker, result);
                 });
             }

@@ -1596,7 +1596,7 @@ fn carried_cover_cell<const MARK: bool>(entry: Option<&Entry>, shadowed: bool, k
     }.and_then(|()| {
         if pending() { Err("carried_cover_store_pending") } else { Ok(()) }
     });
-    if ImagePredicate::decide::<MARK>("draw.attachment.carried_cover", verdict.is_ok(), "retained", "discarded",
+    if ImagePredicate::legacy_branch::<MARK>("draw.attachment.carried_cover", verdict.is_ok(), "retained", "discarded",
         |marker| mark(verdict, marker)) {
         Ok(())
     } else {

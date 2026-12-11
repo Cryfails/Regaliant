@@ -197,7 +197,7 @@ impl<const OBSERVE: bool> TargetChecks<'_, OBSERVE> {
             let known_operands = field != "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments"
                 || (target_word(regs, 0x28c74 + 0x3c * u32::from(part)).is_some() && target_word(regs, color_info_addr(u32::from(part))).is_some());
             if concrete && known_operands && outcome == Outcome::Exact(passed) {
-                ImagePredicate::decide::<OBSERVE>(id, passed, "requirement_met", "requirement_refused", |marker| {
+                ImagePredicate::legacy_branch::<OBSERVE>(id, passed, "requirement_met", "requirement_refused", |marker| {
                     visit.image_predicate(rule, part, operand, name, marker);
                 });
             } else {
@@ -419,7 +419,7 @@ fn color_bound(info: u32) -> bool {
 
 #[inline(always)]
 fn color_bound_with<const MARK: bool>(info: u32, part: u8, visit: Option<&mut Visit<'_>>) -> bool {
-    ImagePredicate::decide::<MARK>(BOUND.id(), (info >> 2) & 31 != 0, "bound", "unbound", |marker| {
+    ImagePredicate::legacy_branch::<MARK>(BOUND.id(), (info >> 2) & 31 != 0, "bound", "unbound", |marker| {
         if let Some(visit) = visit { visit.image_predicate(BOUND, part, Some(u64::from(info)), BOUND.reason(), marker); }
     })
 }
@@ -430,7 +430,7 @@ fn depth_bound(format: u32, stencil: bool) -> bool {
 
 #[inline(always)]
 fn depth_bound_with<const MARK: bool>(format: u32, stencil: bool, visit: Option<&mut Visit<'_>>) -> bool {
-    ImagePredicate::decide::<MARK>(BOUND.id(), format != 0 || stencil, "bound", "unbound", |marker| {
+    ImagePredicate::legacy_branch::<MARK>(BOUND.id(), format != 0 || stencil, "bound", "unbound", |marker| {
         let raw = format | (u32::from(stencil) << 2);
         if let Some(visit) = visit { visit.image_predicate(BOUND, 8, Some(u64::from(raw)), BOUND.reason(), marker); }
     })
@@ -902,7 +902,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     #[inline(always)]
     fn held_target<const MARK: bool>(&self, base: u64, part: u8, shadow: Option<&mut Visit<'_>>) -> Option<&Entry> {
         let entry = self.active.surfaces.get(&base);
-        if ImagePredicate::decide::<MARK>(HELD.id(), entry.is_some(), "reuse_held_image", "no_held_image", |marker| {
+        if ImagePredicate::legacy_branch::<MARK>(HELD.id(), entry.is_some(), "reuse_held_image", "no_held_image", |marker| {
             if let Some(visit) = shadow {
                 visit.image_selector(HELD, part, Some(base), "existing_target_incarnation", marker);
             }
@@ -1058,7 +1058,7 @@ impl ColorClearJob {
 
     #[inline(always)]
     fn overlaps_depth_claim<const MARK: bool>(&self, lo: u64, hi: u64, part: u8, shadow: Option<&mut Visit<'_>>) -> bool {
-        !ImagePredicate::decide::<MARK>(CROSS_OVERLAP.id(), !(self.range.0 < hi && lo < self.range.1),
+        !ImagePredicate::legacy_branch::<MARK>(CROSS_OVERLAP.id(), !(self.range.0 < hi && lo < self.range.1),
             "disjoint", "overlap", |marker| {
                 if let Some(visit) = shadow {
                     visit.image_predicate(CROSS_OVERLAP, part, Some(self.target.base), COLOR_CLEAR_CHANGED, marker);
@@ -1123,7 +1123,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     let defer = begin.is_some_and(|(area, count)| area == full && clear.layers == (target.slice, count))
                         && !self.refill_view_owed(target.base, (0, 0), clear.layers);
                     const DEFER: DrawRule = DrawRule::new("draw.target.color_clear_deferred", "-", TARGET_VK);
-                    if ImagePredicate::decide::<WHAT_IF>(DEFER.id(), defer, "defer_into_rendering", "record_transfer_clear", |marker| {
+                    if ImagePredicate::legacy_branch::<WHAT_IF>(DEFER.id(), defer, "defer_into_rendering", "record_transfer_clear", |marker| {
                         if let Some(visit) = &mut shadow {
                             visit.image_selector(DEFER, slot as u8, Some(target.base), "full_area_clear_without_refill", marker);
                         }
@@ -1244,7 +1244,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         mut check: impl FnMut(usize, ImageStage, &ColorClearJob, Option<bool>) -> Result<(), &'static str>) -> Result<(), &'static str> {
         macro_rules! claim {
             ($id:literal, $truth:expr, $stage:ident, $i:expr, $clear:expr) => {{
-                let pass = ImagePredicate::decide::<MARK>($id, $truth, "claim_valid", "claim_changed", |marker| {
+                let pass = ImagePredicate::legacy_branch::<MARK>($id, $truth, "claim_valid", "claim_changed", |marker| {
                     if let Some(visit) = &mut shadow {
                         let rule = DrawRule::new($id, COLOR_CLEAR_CHANGED, CLEAR_SOURCE);
                         visit.image_predicate(rule, $i as u8, Some($clear.target.base), COLOR_CLEAR_CHANGED, marker);
@@ -1586,7 +1586,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             return (saved, no_fill);
         }
-        let accepted = ImagePredicate::decide::<WHAT_IF>(SAVED.id(), saved, "take_saved_texels", "retain_contents_hole", |marker| {
+        let accepted = ImagePredicate::legacy_branch::<WHAT_IF>(SAVED.id(), saved, "take_saved_texels", "retain_contents_hole", |marker| {
             if let Some(visit) = shadow { visit.image_predicate(SAVED, part, Some(t.base), SAVED.reason(), marker); }
         });
         (accepted, no_fill)

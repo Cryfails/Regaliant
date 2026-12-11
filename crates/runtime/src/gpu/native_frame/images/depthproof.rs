@@ -49,7 +49,7 @@ pub(in crate::gpu::native_frame::images) fn base_ok(base: u64, sw_mode: u32) -> 
 fn base_ok_with<const MARK: bool>(base: u64, sw_mode: u32, shadow: Option<(DrawRule, u8, &mut Visit<'_>)>) -> bool {
     let valid = base != 0 && block_bytes(sw_mode).is_none_or(|block| base % block == 0);
     let id = if MARK { shadow.as_ref().expect("base visit").0.id() } else { "" };
-    ImagePredicate::decide::<MARK>(id, valid, "usable_base", "absent_or_misaligned_base", |marker| {
+    ImagePredicate::legacy_branch::<MARK>(id, valid, "usable_base", "absent_or_misaligned_base", |marker| {
         if let Some((rule, part, visit)) = shadow {
             visit.image_predicate(rule, part, Some(base), rule.reason(), marker);
         }
@@ -105,7 +105,7 @@ fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
 #[inline(always)]
 fn overlap_with<const MARK: bool>(a: (u64, u64), b: (u64, u64), shadow: Option<(DrawRule, &mut Visit<'_>)>) -> bool {
     let id = if MARK { shadow.as_ref().expect("depth pair visit").0.id() } else { "" };
-    !ImagePredicate::decide::<MARK>(id, !(a.0 < b.1 && b.0 < a.1), "disjoint", "overlap", |marker| {
+    !ImagePredicate::legacy_branch::<MARK>(id, !(a.0 < b.1 && b.0 < a.1), "disjoint", "overlap", |marker| {
         if let Some((rule, visit)) = shadow {
             visit.image_predicate(rule, 8, None, DEPTH_RANGES_OVERLAP, marker);
         }

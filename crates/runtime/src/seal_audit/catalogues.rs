@@ -134,16 +134,16 @@ pub(crate) fn reconcile(
     Ok(())
 }
 
-// The plan's joined catalogue is not in the infrastructure piece's starting revision.
+// Pinned to the join126 tip (lead 12-11): the joined, keyed-merged catalogue is the reconciled roster.
 // These pinned bodies preview the cold audit, with no local paths or family-tree writes.
 // The integrated zero-gap gate uses the in-tree catalogues and their reconciled roster.
 #[cfg(test)]
 pub(crate) const PREVIEW: [(&str, &str); 5] = [
-    ("wifcomp", "4034e0330fe4d380000a847c3c7ce08d4c13d0ff"),
-    ("wifdraw", "aa854923eba5f4d3e170bda88bff0aaf548fc433"),
-    ("wifimg", "9b2a709cf97c1a24a7de1fb834becd3cc5d3565d"),
-    ("wifrange", "94b3a822bf4938cef2ed05928712179a72367c3c"),
-    ("wiftrans", "d29579f7e8ce3eda8822ce87f296031dbc18e86a"),
+    ("wifcomp", "95e8717b78c32bdba14d73f9bd1662da755cee46"),
+    ("wifdraw", "95e8717b78c32bdba14d73f9bd1662da755cee46"),
+    ("wifimg", "95e8717b78c32bdba14d73f9bd1662da755cee46"),
+    ("wifrange", "95e8717b78c32bdba14d73f9bd1662da755cee46"),
+    ("wiftrans", "95e8717b78c32bdba14d73f9bd1662da755cee46"),
 ];
 
 #[cfg(test)]

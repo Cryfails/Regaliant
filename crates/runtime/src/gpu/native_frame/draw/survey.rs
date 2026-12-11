@@ -466,6 +466,10 @@ const INDIRECT_COUNT_ALIGN: DrawRule = DrawRule::new("draw.indirect.count_addres
 const INDIRECT_COUNT: DrawRule = DrawRule::new("draw.indirect.max_draw_count", refusal::MULTI_DRAW_INDIRECT_UNAVAILABLE, "VkPhysicalDeviceLimits.maxDrawIndirectCount");
 const INDIRECT_STRIDE: DrawRule = DrawRule::new("draw.indirect.stride", refusal::MULTI_STRIDE, "VUID-vkCmdDrawIndirect-drawCount-00476 and VUID-vkCmdDrawIndexedIndirect-drawCount-00528");
 const INDIRECT_INSTANCE: DrawRule = DrawRule::new("draw.indirect.first_instance_offer", refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE, "VkPhysicalDeviceFeatures.drawIndirectFirstInstance");
+const INDIRECT_RECORDS: DrawRule = DrawRule::new("draw.indirect.versioned_records", "-", "AMD PAL palCmdBuffer.h DrawIndirectArgs and DrawIndexedIndirectArgs; rdna args_body");
+const INDIRECT_RECORD_VERTEX: DrawRule = DrawRule::new("draw.indirect.record_vertex_word", refusal::INDIRECT_BASE_VERTEX, "AMD PAL palCmdBuffer.h; rdna args_body and packet base vertex SGPR location");
+const INDIRECT_RECORD_INSTANCE: DrawRule = DrawRule::new("draw.indirect.record_instance_word", refusal::INDIRECT_START_INSTANCE, "AMD PAL palCmdBuffer.h; rdna args_body and packet start instance SGPR location");
+const INDIRECT_RECORD_INDEX: DrawRule = DrawRule::new("draw.indirect.record_index_end", refusal::INDIRECT_ARGS_PAST_INDEX_BUFFER, "AMD PAL DrawIndexedIndirectArgs and rdna args_body; Vulkan index buffer range");
 const RANGE_SHAPE: DrawRule = DrawRule::new("draw.range.shape", "-", "AGC guest address range; ranges::guest_range");
 const RANGE_PLACED: DrawRule = DrawRule::new("draw.range.placement", "-", "command-entry arena ranges");
 const RANGE_ALIGN: DrawRule = DrawRule::new("draw.range.device_alignment", "-", "VUID-vkCmdBindIndexBuffer-offset-08783 and VUID-vkCmdDrawIndirect-offset-02710");
@@ -486,6 +490,12 @@ pub(super) const STAGE_PREPARE: DrawRule = DrawRule::new("draw.stage.prepared", 
 pub(super) const PROGRAM_STORE: DrawRule = DrawRule::new("draw.program.store", "-", "native graphics store and translated graphics key");
 pub(super) const DEPTH_OVERWRITE: DrawRule = DrawRule::new("draw.depth.overwrite_coverage", "-", "Vulkan rasterization and game vertex positions; current native depth/stencil plane producer proof");
 pub(super) const TARGET_NATIVE_BIND: DrawRule = DrawRule::new("draw.target.native_binding", "-", "actual native image-store attachment result");
+pub(super) const INERT_REGISTERS: DrawRule = DrawRule::new("draw.inert_registers", "-", REGISTERS);
+pub(super) const INERT_STAGE_CODE: DrawRule = DrawRule::new("draw.inert_stage_code", "-", STAGE_SOURCE);
+pub(super) const INERT_DEPTH_SETUP: DrawRule = DrawRule::new("draw.inert_depth_setup", "-", "Vulkan VkAttachmentLoadOp; depth target ledger and actual bind result");
+pub(super) const RESOLVE_SOURCE_LOAD: DrawRule = DrawRule::new("draw.resolve.source_load_plan", "-", "Vulkan VkAttachmentLoadOp and native color load plan");
+pub(super) const RESOLVE_RECORDING: DrawRule = DrawRule::new("draw.resolve.recording", "-", "Vulkan VkRenderingInfo; actual image-use, command buffer and begin-rendering results");
+pub(super) const REFUSED_WRITERS: DrawRule = DrawRule::new("draw.refused_writer_set", "-", "command-ordered native Unrun range and image ledger");
 const STAGE_INPUT: DrawRule = DrawRule::new("draw.stage.input_version", "-", "command-entry save versions and Unrun producer book");
 const STAGE_ITEM: DrawRule = DrawRule::new("draw.stage.items", "-", STAGE_SOURCE);
 const STAGE_BUFFER: DrawRule = DrawRule::new("draw.stage.buffer_descriptor", "-", "AMD RDNA2 ISA Tables 33/37 and native shader buffer access");
@@ -493,11 +503,24 @@ const STAGE_IMAGE: DrawRule = DrawRule::new("draw.stage.image_descriptor", "-", 
 const STAGE_TABLE: DrawRule = DrawRule::new("draw.stage.table_descriptor", "-", STAGE_SOURCE);
 const STAGE_SAMPLER: DrawRule = DrawRule::new("draw.stage.sampler_descriptor", "-", "AMD RDNA2 ISA Table 46; native Vulkan sampler");
 const STAGE_DYNAMIC: DrawRule = DrawRule::new("draw.stage.device_selection", "-", STAGE_SOURCE);
+const RESOURCE_DESCENDANTS: DrawRule = DrawRule::new("draw.stage.resource_descendants", "-", STAGE_SOURCE);
+const STAGE_GUEST_SYNC: DrawRule = DrawRule::new("draw.stage.buffer_image_sync", "-", "Vulkan buffer/image copy availability and native image ledger");
 const STAGE_SLOT: DrawRule = DrawRule::new("draw.stage.instance_location", "-", PACKET);
 const STAGE_BIND: DrawRule = DrawRule::new("draw.program.stage_bindings", refusal::STORE_BINDINGS_DIFFER, STAGE_SOURCE);
 const STAGE_SAMPLER_USE: DrawRule = DrawRule::new("draw.program.sampler_view_use", "-", "AMD RDNA2 ISA Table 46 and sampled image/sampler pair");
 const STAGE_SAMPLER_SPEC: DrawRule = DrawRule::new("draw.program.sampler_compatible", "-", "Vulkan VkSamplerCreateInfo and bound texture usage");
 const PIXEL_INVOKED: DrawRule = DrawRule::new("draw.stage.pixel_invocation", "-", "AMD DB_SHADER_CONTROL and DB_ALPHA_TO_MASK with decoded targets");
+const DRAW_STATE: DrawRule = DrawRule::new("draw.stage.draw_state_descendants", "-", REGISTERS);
+const FRAMEBUFFER_EXTENT: DrawRule = DrawRule::new("draw.state.attachless_extent", targets::refusal::ATTACHLESS_AREA_OVER_DEVICE, "VkPhysicalDeviceLimits.maxFramebufferWidth and maxFramebufferHeight");
+const SAMPLE_SHADING: DrawRule = DrawRule::new("draw.state.sample_shading_offer", "-", "VkPhysicalDeviceFeatures.sampleRateShading; msaa::sample_shading_offered");
+const PIXEL_DRAW: DrawRule = DrawRule::new("draw.state.pixel_execution", "-", "AMD DB_SHADER_CONTROL and VK_AMD_shader_early_and_late_fragment_tests");
+const STATE_DECODE: DrawRule = DrawRule::new("draw.state.decoded", "-", REGISTERS);
+const SCISSOR: DrawRule = DrawRule::new("draw.state.scissors", "-", "AMD scissor registers; Vulkan dynamic scissor");
+const INSTANCE_TABLE: DrawRule = DrawRule::new("draw.stage.instance_table", "-", PACKET);
+const STAGE_EMPTY_BUFFER: DrawRule = DrawRule::new("draw.stage.empty_buffer", refusal::BUFFER_EMPTY, "VkPhysicalDeviceRobustness2FeaturesEXT.nullDescriptor");
+const STAGE_STORAGE_STAGE: DrawRule = DrawRule::new("draw.stage.image_storage_stage", refusal::STORAGE_IMAGE_VERTEX, STAGE_SOURCE);
+const STAGE_TABLE_SHAPE: DrawRule = DrawRule::new("draw.stage.image_table_extent", "-", "Native runtime image-table layout and bindless::table_gate");
+const STAGE_TABLE_SELECTION: DrawRule = DrawRule::new("draw.stage.image_table_selection", "-", STAGE_SOURCE);
 const PIXEL_STORAGE: DrawRule = DrawRule::new("draw.program.pixel_storage_order", "-", "AMD RDNA2 ISA shader storage and Vulkan fragment operation ordering");
 const PIXEL_TESTS: DrawRule = DrawRule::new("draw.program.pixel_tests_declaration", targets::refusal::PS_SHADER_CONTROL_DIFFERS, REGISTERS);
 const PIXEL_POPS: DrawRule = DrawRule::new("draw.program.pixel_interlock_declaration", targets::refusal::PS_SHADER_CONTROL_DIFFERS, REGISTERS);
@@ -654,6 +677,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         };
         if count == Some(0) {
             visit.check(INDIRECT_INSTANCE, 0, Outcome::NotApplicable("zero_draw_count"), None);
+            visit.check(INDIRECT_RECORDS, 0, Outcome::NotApplicable("zero_draw_count"), None);
             return;
         }
         visit.check(INDIRECT_INSTANCE, 0, Outcome::Exact(caps.draw_indirect_first_instance), None);
@@ -667,6 +691,56 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             visit.check(INDEX_EMPTY, 0, Outcome::Exact(c.index_count != 0), Some(u64::from(c.index_count)));
             self.what_if_index_range(c, cx, Some(c.index_base), Some(0), Some(c.index_count), visit);
         }
+        // One symbolic row per check for every selected record. The CPU packet gives the
+        // capacity, not the device count word or a snapshot of the argument array.
+        let count_enabled = if multi { word(3).map(|flags| flags & (1 << 30) != 0) } else { Some(false) };
+        let selected = match count_enabled {
+            Some(false) => count,
+            Some(true) => word(5).zip(word(6)).and_then(|(lo, hi)| {
+                let address = u64::from(lo) | (u64::from(hi) << 32);
+                read_argument_word(cx, cx.io.arena.submission(c.queue, c.submit), address).zip(count).map(|(word, max)| word.min(max))
+            }),
+            None => None,
+        };
+        visit.guarded("argument_resolver_reached", |visit| {
+            let mut complete = false;
+            if let Some(n) = selected {
+                visit.check(INDIRECT_RECORDS, 0, Outcome::Selector { taken: n != 0, route: "selected_indirect_records" }, Some(u64::from(n)));
+            }
+            if let Some((n, base, stride)) = selected.zip(base).zip(stride).map(|((n, base), stride)| (n, base, stride)) {
+                const MAX_CPU_RECORDS: u32 = 32;
+                let sub = cx.io.arena.submission(c.queue, c.submit);
+                let inspected = n.min(MAX_CPU_RECORDS);
+                for i in 0..inspected {
+                    let addr = base.checked_add(u64::from(i) * u64::from(stride));
+                    let read = |offset| addr.and_then(|addr| addr.checked_add(offset)).and_then(|addr| read_argument_word(cx, sub, addr));
+                    let raw: [Option<u32>; 5] = std::array::from_fn(|j| {
+                        if j == 1 || (j == 4 && !indexed) { None } else { read(j as u64 * 4) }
+                    });
+                    visit.check(INDIRECT_RECORDS, 1, if raw[0].is_some() && raw[2].is_some() && raw[3].is_some() && (!indexed || raw[4].is_some()) {
+                        Outcome::Exact(true)
+                    } else { Outcome::Unresolved("resolved_argument_word_version_absent") }, addr);
+                    visit_indirect_record(visit, i as u8, indexed, word(2), c.index_count, raw);
+                }
+                if n > inspected {
+                    visit.check(INDIRECT_RECORDS, 2, Outcome::Unresolved("remaining_records_beyond_cpu_budget"), Some(u64::from(n - inspected)));
+                } else {
+                    complete = true;
+                }
+            }
+            if !complete && selected != Some(0) {
+                let records = |visit: &mut DrawVisit<'_>| {
+                    visit_indirect_record(visit, u8::MAX, indexed, word(2), c.index_count, [None; 5]);
+                };
+                let (missing, guard) = if selected.is_some() {
+                    ("record_values_not_read_or_beyond_cpu_budget", "uninspected_record_ordinal<selected_count")
+                } else {
+                    ("selected_record_count_not_versioned", "record_ordinal<runtime_selected_count")
+                };
+                visit.check(INDIRECT_RECORDS, 3, Outcome::Unresolved(missing), selected.map(u64::from));
+                visit.guarded(guard, records);
+            }
+        });
     }
 
     pub(super) fn observe_prefix(&self, at: &At, c: &CommandCtx<'_>, cx: &Ctx<'_>, evidence: &mut allwhy::Evidence, mut shadow: Option<&mut DrawVisit<'_>>) -> bool {
@@ -878,14 +952,18 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         let regs = c.regs;
         if !strict_inputs {
             if let Some(visit) = &mut shadow {
+                unknown_draw_state(visit, "pixel_exports_and_stage_inputs_tainted");
                 visit.check(STAGE_ITEM, 0, Outcome::Unresolved("strict_stage_inputs_tainted"), None);
                 visit.check(STAGE_ITEM, 1, Outcome::Unresolved("strict_stage_inputs_tainted"), None);
+                visit.check(RESOURCE_DESCENDANTS, 0, Outcome::Unresolved("strict_vertex_bindings_absent"), None);
+                visit.check(RESOURCE_DESCENDANTS, 1, Outcome::Unresolved("strict_pixel_bindings_absent"), None);
             }
             Self::unknown_stages(evidence, "stage_stand_in");
             targets::observe_geometry(regs, None, &crate::gpu::offer_modes::current(), evidence);
             return;
         }
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
+        let regs_proved = super::super::regs::regvalid::draw(regs, c.opcode).is_ok();
         let modes = crate::gpu::offer_modes::current();
         targets::observe_geometry(regs, Some(sel), &modes, evidence);
         let indexed = super::super::regs::regvalid::indexed_geometry(c.opcode);
@@ -904,39 +982,80 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         }
         if c.opcode == op::DRAW_INDEX_2 && pair.vertex.fetch.names_instance_id() != Ok(false) {
             if let Some(table) = c.instance_ids.filter(|&table| table != 0) {
+                let mut first = None;
                 let _ = self.instance_id_table_checks(pair, table, |name| {
+                    first.get_or_insert(name);
                     evidence.failure(name);
                     Ok(())
                 });
+                if regs_proved && let Some(visit) = &mut shadow {
+                    visit.named(INSTANCE_TABLE, 0, Outcome::Exact(first.is_none()), Some(table), first.unwrap_or("-"));
+                    what_if_range(c, cx, 5, GuestRange { base: table, len: u64::from(c.num_instances) * 4 },
+                        4, refusal::MULTI_INSTANCED_IDS_MISALIGNED, refusal::UNRUN_WRITER_READ, visit);
+                }
                 observe_range(cx, cx.io.arena.submission(at.queue, at.submit), GuestRange { base: table, len: u64::from(c.num_instances) * 4 },
                     4, refusal::MULTI_INSTANCED_IDS_MISALIGNED, refusal::UNRUN_WRITER_READ, evidence);
             }
         }
         let mut pixel_invoked = None;
-        match targets::decode_with(regs, sel, &modes) {
+        let mut state_visit = if regs_proved { shadow.as_deref_mut() } else {
+            if let Some(visit) = &mut shadow {
+                unknown_draw_state(visit, "draw_state_register_proof_missing");
+            }
+            None
+        };
+        let decoded = targets::decode_with(regs, sel, &modes);
+        if let Some(visit) = &mut state_visit {
+            visit.result(DRAW_STATE, 0, &decoded, None);
+        }
+        match decoded {
             Ok((t, facts)) => {
-                observe_result(super::super::msaa::sample_shading_offered(t.raster.per_sample, self.dev.caps()), evidence);
+                let shading = super::super::msaa::sample_shading_offered(t.raster.per_sample, self.dev.caps());
+                if let Some(visit) = &mut state_visit { visit.result(SAMPLE_SHADING, 0, &shading, None); }
+                observe_result(shading, evidence);
                 if let Some(p) = &pair.pixel {
                     pixel_invoked = Some(!targets::ps_no_consumer(targets::ctx(regs, 0x2880c), targets::ctx(regs, 0x28b70), &facts, t.color_count() > 0));
-                    observe_result(targets::ps_draw_of(regs, &facts, &t, p.writes_memory, modes.early_and_late), evidence);
+                    let pixel = targets::ps_draw_of(regs, &facts, &t, p.writes_memory, modes.early_and_late);
+                    if let Some(visit) = &mut state_visit { visit.result(PIXEL_DRAW, 0, &pixel, None); }
+                    observe_result(pixel, evidence);
+                } else if let Some(visit) = &mut state_visit {
+                    visit.check(PIXEL_DRAW, 0, Outcome::NotApplicable("no_pixel_program"), None);
                 }
-                observe_draw_state(regs, &t, &facts, sel, evidence);
+                observe_draw_state(regs, &t, &facts, sel, evidence, state_visit.as_deref_mut());
                 let state = match state_of_faces_with::<true>(regs, &t, &facts, sel, indexed, None) {
                     Err(super::super::drawstate::refusal::POLYGON_FACES) => state_of_faces_with::<true>(regs, &t, &facts, sel, indexed, Some(super::super::drawstate::FRONT_FACES_ONLY)),
                     result => result,
                 };
+                if let Some(visit) = &mut state_visit { visit.result(STATE_DECODE, 0, &state, None); }
                 match state {
                     Ok(state) => {
-                    if state.scissors_empty() {
+                        let empty = state.scissors_empty();
+                        if let Some(visit) = &mut state_visit {
+                            visit.check(SCISSOR, 0, Outcome::Selector { taken: empty, route: "empty_scissors" }, None);
+                        }
+                        if empty {
+                            if let Some(visit) = &mut state_visit {
+                                visit.check(FRAMEBUFFER_EXTENT, 0, Outcome::NotApplicable("empty_scissors"), None);
+                            }
                         return;
                     }
-                    if t.attachless.is_some_and(|(w, h)| { let (mw, mh) = self.dev.max_framebuffer(); w > mw || h > mh }) {
+                        let fit = t.attachless.map(|extent| framebuffer_fits(extent, self.dev.max_framebuffer()));
+                        if let Some(visit) = &mut state_visit {
+                            visit.check(FRAMEBUFFER_EXTENT, 0, fit.map_or(Outcome::NotApplicable("attachments_define_extent"), Outcome::Exact), None);
+                        }
+                        if fit == Some(false) {
                         evidence.failure(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE);
                     }
                     }
-                    Err(name) => evidence.reason(Reason::own(name)),
+                    Err(name) => {
+                        if let Some(visit) = &mut state_visit {
+                            visit.check(SCISSOR, 0, Outcome::Unresolved("state_decode_refused"), None);
+                            visit.check(FRAMEBUFFER_EXTENT, 0, Outcome::Unresolved("state_decode_refused"), None);
+                        }
+                        evidence.reason(Reason::own(name));
+                    }
                 }
-                if super::super::regs::regvalid::draw(regs, c.opcode).is_ok() {
+                if regs_proved {
                     for target in t.colors.iter().flatten() {
                         observe_target(cx, regs, Some(u32::from(target.slot)), None, evidence, shadow.as_deref_mut());
                     }
@@ -949,10 +1068,11 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 }
             }
             Err(name) => {
+                if let Some(visit) = &mut state_visit { unknown_draw_state(visit, "decoded_targets_absent"); }
                 evidence.failure(name);
                 evidence.unevaluated("draw_state:target_decode");
                 evidence.unevaluated("draw_attachment_load:target_decode");
-                if super::super::regs::regvalid::draw(regs, c.opcode).is_ok() {
+                if regs_proved {
                     targets::observe_bound_image_specs(regs, sel, evidence);
                 } else {
                     evidence.unevaluated("draw_target_bindings:register_proof");
@@ -970,9 +1090,20 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
         if let Some(p) = &pair.pixel {
             match pixel_invoked {
                 Some(true) => self.observe_stage_items(cx, sub, p, "pixel", evidence, shadow),
-                Some(false) => {}
-                None => evidence.unevaluated("draw_pixel_resources:pixel_invocation"),
+                Some(false) => {
+                    if let Some(visit) = shadow {
+                        visit.check(RESOURCE_DESCENDANTS, 1, Outcome::NotApplicable("pixel_stage_not_invoked"), None);
+                    }
+                }
+                None => {
+                    if let Some(visit) = shadow {
+                        visit.check(RESOURCE_DESCENDANTS, 1, Outcome::Unresolved("pixel_invocation_unproved"), None);
+                    }
+                    evidence.unevaluated("draw_pixel_resources:pixel_invocation");
+                }
             }
+        } else if let Some(visit) = shadow {
+            visit.check(RESOURCE_DESCENDANTS, 1, Outcome::NotApplicable("no_pixel_program"), None);
         }
     }
 
@@ -996,7 +1127,11 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             }
         }
         if !known {
-            if let Some(visit) = &mut shadow { visit.check(STAGE_ITEM, part, Outcome::Unresolved("stage_descriptor_version_unproved"), None); }
+            if let Some(visit) = &mut shadow {
+                for rule in [RESOURCE_DESCENDANTS, STAGE_ITEM, STAGE_BUFFER, STAGE_IMAGE, STAGE_TABLE, STAGE_SAMPLER] {
+                    visit.check(rule, part, Outcome::Unresolved("stage_descriptor_version_unproved"), None);
+                }
+            }
             if let Ok(items) = io.items() {
                 for item in io.cpu_items(items) {
                     evidence.unevaluated(format!("draw_{stage}_binding:{item:?}:stage_words"));
@@ -1011,7 +1146,10 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             evidence.unevaluated(format!("draw_{stage}_resources:device_selected_words"));
         }
         let decoded = io.items();
-        if let Some(visit) = &mut shadow { visit.result(STAGE_ITEM, part, &decoded, None); }
+        if let Some(visit) = &mut shadow {
+            visit.result(STAGE_ITEM, part, &decoded, None);
+            visit.result(RESOURCE_DESCENDANTS, part, &decoded, None);
+        }
         let items = match decoded {
             Ok(items) => io.cpu_items(items),
             Err(name) => {
@@ -1029,16 +1167,37 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                     Ok((r, ..)) if r.len != 0 => {
                         if io.is_read(res) {
                             cx.images.observe_guest_sync_range(cx.io.arena, r, evidence);
+                            if let Some(visit) = &mut shadow {
+                                let owed = cx.images.guest_sync_owed(cx.io.arena, r);
+                                let refusal = owed.then(|| cx.images.guest_sync_refusal(cx.io.arena, r)).flatten();
+                                let outcome = match (owed, refusal) {
+                                    (false, _) => Outcome::NotApplicable("arena_already_holds_buffer_read"),
+                                    (true, Some(_)) => Outcome::Exact(false),
+                                    (true, None) => Outcome::Unresolved("image_to_buffer_sync_not_recorded_at_preflight"),
+                                };
+                                visit.named(STAGE_GUEST_SYNC, part, outcome, Some(r.base), refusal.unwrap_or("-"));
+                            }
                         }
                         let located = cx.io.arena.locate(r);
                         if let Some(visit) = &mut shadow { visit.result(RANGE_PLACED, part + 3, &located, Some(r.base)); }
                         observe_result(located, evidence);
-                        if io.is_read(res) && cx.unrun.covers(r) {
-                            observe_writers(cx, r, refusal::UNRUN_WRITER_READ, evidence);
+                        if io.is_read(res) {
+                            if let Some(visit) = &mut shadow && let Some(book) = cx.unrun.book() {
+                                visit.writer(RANGE_WRITER, part + 3, r, book, refusal::UNRUN_WRITER_READ, cx.io.rec.write_epoch());
+                            }
+                            if cx.unrun.covers(r) {
+                                observe_writers(cx, r, refusal::UNRUN_WRITER_READ, evidence);
+                            }
                         }
                     }
-                    Ok(_) if !matches!(item, Item::Address { .. }) && !self.dev.null_descriptors() => evidence.failure(refusal::BUFFER_EMPTY),
-                    Ok(_) => {}
+                    Ok(_) => {
+                        let address = matches!(item, Item::Address { .. });
+                        let allowed = address || self.dev.null_descriptors();
+                        if let Some(visit) = &mut shadow {
+                            visit.check(STAGE_EMPTY_BUFFER, part, if address { Outcome::NotApplicable("address_item") } else { Outcome::Exact(allowed) }, Some(res as u64));
+                        }
+                        if !allowed { evidence.failure(refusal::BUFFER_EMPTY); }
+                    }
                     Err(name) => {
                         evidence.failure(name);
                         evidence.unevaluated(format!("draw_{stage}_buffer:{res}:descriptor"));
@@ -1047,13 +1206,16 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 }
                 Item::Image { res, .. } | Item::StorageImage { res, .. } => {
                     let write = matches!(item, Item::StorageImage { .. });
+                    if let Some(visit) = &mut shadow {
+                        visit.check(STAGE_STORAGE_STAGE, part, if write { Outcome::Exact(stage != "vertex") } else { Outcome::NotApplicable("sampled_image") }, Some(res as u64));
+                    }
                     if write && stage == "vertex" {
                         evidence.failure(refusal::STORAGE_IMAGE_VERTEX);
                     }
                     let raw = if write { io.storage_texture(res) } else { io.texture(res) };
                     if let Some(visit) = &mut shadow { visit.result(STAGE_IMAGE, part, &raw, Some(res as u64)); }
                     match raw {
-                        Ok(raw) => observe_image(cx, &raw, write, !write || io.is_read(res), io.image_uses_of(res), evidence),
+                        Ok(raw) => observe_image(cx, &raw, write, !write || io.is_read(res), io.image_uses_of(res), evidence, shadow.as_deref_mut()),
                         Err(name) => {
                             evidence.failure(name);
                             evidence.unevaluated(format!("draw_{stage}_image:{res}:descriptor"));
@@ -1065,7 +1227,15 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                     if let Some(visit) = &mut shadow { visit.result(STAGE_TABLE, part, &descriptor, Some(res as u64)); }
                     match descriptor {
                     Ok(entries) => {
-                        observe_result(super::super::bindless::table_gate(entries.len().min(tr::IMAGE_TABLE_LEN as usize) as u64), evidence);
+                        let len = entries.len().min(tr::IMAGE_TABLE_LEN as usize) as u64;
+                        let gate = super::super::bindless::table_gate(len);
+                        if let Some(visit) = &mut shadow {
+                            visit.result(STAGE_TABLE_SHAPE, part, &gate, Some(len));
+                            let selection = if entries.is_empty() { Outcome::NotApplicable("no_image_table_entries") }
+                                else { Outcome::Unresolved("invocation_selected_table_index_and_descriptor_missing") };
+                            visit.check(STAGE_TABLE_SELECTION, part, selection, Some(res as u64));
+                        }
+                        observe_result(gate, evidence);
                         // These entries are selected by the GPU. A bad unused entry is not a command refusal.
                         if !entries.is_empty() {
                             evidence.unevaluated(format!("draw_{stage}_image_table:{res}:selected_entry"));
@@ -1338,6 +1508,47 @@ fn what_if_zero(visit: &mut DrawVisit<'_>, count: Option<u32>) {
     visit.check(ZERO_WORK, 0, outcome, count.map(u64::from));
 }
 
+fn read_argument_word(cx: &Ctx<'_>, sub: Option<u32>, base: u64) -> Option<u32> {
+    if base & 3 != 0 || base.checked_add(4).is_none() { return None; }
+    let range = GuestRange { base, len: 4 };
+    let arena = cx.io.arena;
+    if cx.unrun.covers_memory(range) || arena.gpu_written(range) || cx.images.guest_sync_owed(arena, range) {
+        return None;
+    }
+    if let Some(kind) = arena.save_hole(range) {
+        return super::super::guest::rewrote_version(arena, sub, range, kind);
+    }
+    // This query only takes bytes already resident at this occurrence. It does
+    // not fetch an absent page or change the canonical host's hole ledger.
+    Some(u32::from_le_bytes([
+        arena.what_if_byte(base)?, arena.what_if_byte(base + 1)?,
+        arena.what_if_byte(base + 2)?, arena.what_if_byte(base + 3)?,
+    ]))
+}
+
+fn visit_indirect_record(visit: &mut DrawVisit<'_>, part: u8, indexed: bool, slot: Option<u32>, limit: u32, raw: [Option<u32>; 5]) {
+    let first = raw[2];
+    let vertex = if indexed { raw[3] } else { first };
+    let instance = if indexed { raw[4] } else { raw[3] };
+    visit.check(INDIRECT_RECORD_VERTEX, part, wifdraw::mask(vertex, u32::MAX, 0), vertex.map(u64::from));
+    let instance_zero = |visit: &mut DrawVisit<'_>| visit.check(INDIRECT_RECORD_INSTANCE, part, wifdraw::mask(instance, u32::MAX, 0), instance.map(u64::from));
+    match slot {
+        Some(0) => instance_zero(visit),
+        Some(loc) if indirect_start_loc(loc) => visit.check(INDIRECT_RECORD_INSTANCE, part, Outcome::NotApplicable("packet_names_start_instance_slot"), None),
+        Some(_) => visit.check(INDIRECT_RECORD_INSTANCE, part, Outcome::NotApplicable("invalid_packet_start_instance_slot"), None),
+        None => visit.guarded("start_instance_location=0", instance_zero),
+    }
+    if indexed {
+        let (outcome, value) = match first.zip(raw[0]) {
+            Some((first, count)) => (Outcome::Exact(count == 0 || u64::from(first) + u64::from(count) <= u64::from(limit)), Some(u64::from(first) << 32 | u64::from(count))),
+            None => (Outcome::DrawDomain(Domain::IndirectIndexEnd { limit, first, count: raw[0] }), None),
+        };
+        visit.check(INDIRECT_RECORD_INDEX, part, outcome, value);
+    } else {
+        visit.check(INDIRECT_RECORD_INDEX, part, Outcome::NotApplicable("nonindexed_record"), None);
+    }
+}
+
 fn what_if_range(c: &CommandCtx<'_>, cx: &Ctx<'_>, part: u8, range: GuestRange, align: u64, alignment: &'static str, writer: &'static str, visit: &mut DrawVisit<'_>) -> Option<super::super::issue::seam::BufRef> {
     // Index binding: VUID-vkCmdBindIndexBuffer-offset-08783 requires the sum of the offset and the
     // backing address to be "a multiple of the size of the type indicated by indexType".
@@ -1403,7 +1614,7 @@ fn observe_range(cx: &Ctx<'_>, sub: Option<u32>, range: GuestRange, align: u64, 
     }
 }
 
-fn observe_image(cx: &Ctx<'_>, raw: &[u32; 8], write: bool, read: bool, uses: ImageUses, evidence: &mut allwhy::Evidence) {
+fn observe_image(cx: &Ctx<'_>, raw: &[u32; 8], write: bool, read: bool, uses: ImageUses, evidence: &mut allwhy::Evidence, shadow: Option<&mut DrawVisit<'_>>) {
     cx.images.observe_texture(cx.io.arena, raw, write, uses, evidence);
     if !read { return; }
     let t = Tsharp::decode(raw);
@@ -1414,19 +1625,56 @@ fn observe_image(cx: &Ctx<'_>, raw: &[u32; 8], write: bool, read: bool, uses: Im
             observe_writers(cx, r, hole::READ_BEFORE_WRITE, evidence);
         }
     }
+    if let Some(visit) = shadow { cx.images.what_if_read_view(t.base, lo, hi, layers, visit); }
     cx.images.observe_image_reads(t.base, lo, hi, layers, evidence);
 }
 
-fn observe_draw_state(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, evidence: &mut allwhy::Evidence) {
+fn framebuffer_fits((w, h): (u32, u32), (max_w, max_h): (u32, u32)) -> bool {
+    w <= max_w && h <= max_h
+}
+
+fn state_rule(id: &'static str) -> DrawRule {
+    DrawRule::new(id, "-", REGISTERS)
+}
+
+fn state_result<T>(shadow: &mut Option<&mut DrawVisit<'_>>, id: &'static str, part: u8, result: &Result<T, &'static str>) {
+    if let Some(visit) = shadow { visit.result(state_rule(id), part, result, None); }
+}
+
+const DRAW_STATE_LEAVES: &[&str] = &[
+    "draw.state.topology", "draw.state.polygon", "draw.state.point_size", "draw.state.vertex_outputs",
+    "draw.state.assembly", "draw.state.line_mode", "draw.state.line_width", "draw.state.shader_control",
+    "draw.state.raster_registers", "draw.state.depth_bounds", "draw.state.depth_bias", "draw.state.stencil",
+    "draw.state.sample_mask", "draw.state.alpha_to_coverage", "draw.state.viewport", "draw.state.clip_volume",
+    "draw.state.clamp_range", "draw.state.viewport_clamp", "draw.state.blend_equation", "draw.state.blend_offer",
+    "draw.state.logic_blend", "draw.state.logic_format", "draw.state.logic_mixed_slots", "draw.state.logic_operation",
+];
+
+fn unknown_draw_state(visit: &mut DrawVisit<'_>, missing: &'static str) {
+    for &id in DRAW_STATE_LEAVES {
+        visit.check(state_rule(id), 0, Outcome::Unresolved(missing), None);
+    }
+    for rule in [SAMPLE_SHADING, PIXEL_DRAW, STATE_DECODE, SCISSOR, FRAMEBUFFER_EXTENT] {
+        visit.check(rule, 0, Outcome::Unresolved(missing), None);
+    }
+}
+
+fn observe_draw_state(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, evidence: &mut allwhy::Evidence, mut shadow: Option<&mut DrawVisit<'_>>) {
     use super::super::drawstate as ds;
     use targets::ctx;
     let prim = regs.get(Space::Uc, 0x242) & 0x3f;
-    let topology = match ds::primitive(prim) {
+    let primitive = ds::primitive(prim).and_then(|p| match p {
+        ds::Prim::Topology(_) => Ok(p),
+        ds::Prim::Rect => Err(refusal::RECT_LIST),
+    });
+    if let Some(visit) = &mut shadow {
+        visit.check(state_rule("draw.state.topology"), 0, wifdraw::field(
+            regs.proven_addr(0x30908).then_some(prim), 64, |n| matches!(ds::primitive(n), Ok(ds::Prim::Topology(_)))),
+            Some(u64::from(prim)));
+    }
+    let topology = match primitive {
         Ok(ds::Prim::Topology(t)) => Some(t),
-        Ok(ds::Prim::Rect) => {
-            evidence.failure(refusal::RECT_LIST);
-            None
-        }
+        Ok(ds::Prim::Rect) => unreachable!("rectangle list was refused"),
         Err(name) => {
             evidence.failure(name);
             None
@@ -1435,6 +1683,13 @@ fn observe_draw_state(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelec
     let mode = ctx(regs, 0x28814);
     let polygon = ds::polygon_mode(mode, false);
     let separate_faces = ds::faces_differ(regs, mode, t.depth.map(|d| d.format));
+    if let Some(visit) = &mut shadow {
+        if matches!(polygon, Err(ds::refusal::POLYGON_FACES)) && separate_faces {
+            visit.check(state_rule("draw.state.polygon"), 0, Outcome::Unresolved("face_order_and_stage_writes_required"), None);
+        } else {
+            visit.result(state_rule("draw.state.polygon"), 0, &polygon, Some(u64::from(mode)));
+        }
+    }
     let polygon = match polygon {
         Ok(polygon) => Some(polygon),
         // The recorder can split this into exact faces once it has stage memory and order facts.
@@ -1449,48 +1704,93 @@ fn observe_draw_state(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelec
     };
     let lines = topology.zip(polygon).map(|(ty, polygon)| matches!(ty, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE);
     let points = topology.zip(polygon).map(|(ty, polygon)| ty == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT);
+    macro_rules! record {
+        ($id:literal, $part:expr, $check:expr) => {{
+            let result = $check;
+            state_result(&mut shadow, $id, $part, &result);
+            observe_result(result, evidence);
+        }};
+    }
     if let Some((ty, polygon)) = topology.zip(polygon) {
-        observe_result(ds::points(ty, polygon, ctx(regs, 0x2881c), ctx(regs, 0x28a00), ctx(regs, 0x28a04)), evidence);
-        observe_result(ds::vs_out_outputs(ctx(regs, 0x2881c), polygon == vk::PolygonMode::FILL), evidence);
+        record!("draw.state.point_size", 0, ds::points(ty, polygon, ctx(regs, 0x2881c), ctx(regs, 0x28a00), ctx(regs, 0x28a04)));
+        record!("draw.state.vertex_outputs", 0, ds::vs_out_outputs(ctx(regs, 0x2881c), polygon == vk::PolygonMode::FILL));
     } else {
+        if let Some(visit) = &mut shadow {
+            for id in ["draw.state.point_size", "draw.state.vertex_outputs"] {
+                visit.check(state_rule(id), 0, Outcome::Unresolved("topology_or_polygon_unproved"), None);
+            }
+        }
         evidence.unevaluated("point_size:topology_or_polygon_mode");
         evidence.unevaluated("vertex_edge_flag:polygon_mode");
     }
+    let mut failed = None;
     let _ = ds::assembly_checks(mode, ctx(regs, 0x28200), ctx(regs, 0x2881c), ctx(regs, 0x28b94), ctx(regs, 0x2820c), lines.unwrap_or(false), |name| {
+        failed.get_or_insert(name);
         evidence.failure(name);
         Ok(())
     });
+    if let Some(visit) = &mut shadow {
+        let outcome = match (failed, lines) {
+            (Some(_), _) => Outcome::Exact(false),
+            (None, Some(_)) => Outcome::Exact(true),
+            (None, None) => Outcome::Unresolved("stroke_assembly_depends_on_primitive"),
+        };
+        visit.named(state_rule("draw.state.assembly"), 0, outcome, None, failed.unwrap_or("-"));
+    }
     if let Some(lines) = lines {
-        observe_result(ds::line_mode(ctx(regs, 0x28bdc), lines), evidence);
-        observe_result(ds::line_width(ctx(regs, 0x28a08), lines), evidence);
+        record!("draw.state.line_mode", 0, ds::line_mode(ctx(regs, 0x28bdc), lines));
+        record!("draw.state.line_width", 0, ds::line_width(ctx(regs, 0x28a08), lines));
     } else {
+        if let Some(visit) = &mut shadow {
+            for id in ["draw.state.line_mode", "draw.state.line_width"] {
+                visit.check(state_rule(id), 0, Outcome::Unresolved("topology_or_polygon_unproved"), None);
+            }
+        }
         evidence.unevaluated("line_width_and_mode:topology_or_polygon_mode");
     }
-    observe_result(ds::shader_control(ctx(regs, 0x2880c)), evidence);
+    record!("draw.state.shader_control", 0, ds::shader_control(ctx(regs, 0x2880c)));
     ds::observe_raster(regs, lines, points, t.raster.samples > 1, evidence);
+    if let Some(visit) = &mut shadow {
+        match lines.zip(points) {
+            Some((lines, points)) => visit.result(state_rule("draw.state.raster_registers"), 0,
+                &ds::raster_registers_ms(regs, lines, points, t.raster.samples > 1), None),
+            None => visit.check(state_rule("draw.state.raster_registers"), 0, Outcome::Unresolved("topology_or_polygon_unproved"), None),
+        }
+    }
     let dctl = ctx(regs, 0x28800);
-    observe_result(ds::depth_bounds(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024)), evidence);
-    observe_result(ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format)), evidence);
+    record!("draw.state.depth_bounds", 0, ds::depth_bounds(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024)));
+    record!("draw.state.depth_bias", 0, ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format)));
     let stencil_dctl = (dctl & !8) | (u32::from(targets::tests_can_reject(dctl, t).bounds) << 3);
-    observe_result(ds::stencil(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test), evidence);
-    observe_result(ds::sample_mask(ctx(regs, 0x28c38), ctx(regs, 0x28c3c)), evidence);
-    observe_result(ds::alpha_to_coverage(ctx(regs, 0x28b70)), evidence);
+    record!("draw.state.stencil", 0, ds::stencil(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test));
+    record!("draw.state.sample_mask", 0, ds::sample_mask(ctx(regs, 0x28c38), ctx(regs, 0x28c3c)));
+    record!("draw.state.alpha_to_coverage", 0, ds::alpha_to_coverage(ctx(regs, 0x28b70)));
 
     let clip = ctx(regs, 0x28810);
     let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
     let view = |n| ds::viewport(ctx(regs, 0x28818), ds::viewport_words(regs, n), range_free, ds::clip_negative_one(clip));
     let (low, high) = (ctx(regs, 0x282d0), ctx(regs, 0x282d4));
-    let clamp = match view(0) {
+    let viewport = view(0);
+    state_result(&mut shadow, "draw.state.viewport", 0, &viewport);
+    let clamp = match viewport {
         Ok(v) => {
             let depth = [v[4], v[5]];
-            observe_result(ds::clip_volume(clip, ctx(regs, 0x2800c), low, high, depth), evidence);
+            record!("draw.state.clip_volume", 0, ds::clip_volume(clip, ctx(regs, 0x2800c), low, high, depth));
             let clamp = ds::clamp_range(clip, low, high, depth);
-            if !range_free && clamp.is_some_and(|r| r.into_iter().any(|w| !(0.0..=1.0).contains(&f32::from_bits(w)))) {
+            let fits = range_free || clamp.is_none_or(|r| r.into_iter().all(|w| (0.0..=1.0).contains(&f32::from_bits(w))));
+            if let Some(visit) = &mut shadow {
+                visit.named(state_rule("draw.state.clamp_range"), 0, Outcome::Exact(fits), None, ds::refusal::CLAMP_RANGE);
+            }
+            if !fits {
                 evidence.failure(ds::refusal::CLAMP_RANGE);
             }
             Some(clamp)
         }
         Err(name) => {
+            if let Some(visit) = &mut shadow {
+                for id in ["draw.state.clip_volume", "draw.state.clamp_range"] {
+                    visit.check(state_rule(id), 0, Outcome::Unresolved("viewport_zero_depth_absent"), None);
+                }
+            }
             evidence.failure(name);
             evidence.unevaluated("clip_and_clamp:viewport_zero_depth");
             None
@@ -1498,8 +1798,22 @@ fn observe_draw_state(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelec
     };
     if ds::vs_out_viewports(ctx(regs, 0x2881c)) {
         for n in 1..ds::VIEWPORTS as u32 {
-            if ds::viewport_unprogrammed(ds::viewport_words(regs, n)) { continue; }
-            match (view(n), clamp) {
+            if ds::viewport_unprogrammed(ds::viewport_words(regs, n)) {
+                if let Some(visit) = &mut shadow {
+                    visit.check(state_rule("draw.state.viewport"), n as u8, Outcome::NotApplicable("viewport_unprogrammed"), None);
+                }
+                continue;
+            }
+            let viewport = view(n);
+            state_result(&mut shadow, "draw.state.viewport", n as u8, &viewport);
+            if let Some(visit) = &mut shadow {
+                let outcome = match (&viewport, clamp) {
+                    (Ok(v), Some(c)) => Outcome::Exact(ds::viewport_clamp_matches(clip, ctx(regs, 0x282d0 + 8 * n), ctx(regs, 0x282d4 + 8 * n), [v[4], v[5]], c)),
+                    _ => Outcome::Unresolved("viewport_depth_range_absent"),
+                };
+                visit.named(state_rule("draw.state.viewport_clamp"), n as u8, outcome, None, ds::refusal::VS_OUT_VIEWPORT_CLAMP);
+            }
+            match (viewport, clamp) {
                 (Ok(v), Some(clamp)) => {
                     if !ds::viewport_clamp_matches(clip, ctx(regs, 0x282d0 + 8 * n), ctx(regs, 0x282d4 + 8 * n), [v[4], v[5]], clamp) {
                         evidence.failure(ds::refusal::VS_OUT_VIEWPORT_CLAMP);
@@ -1522,8 +1836,15 @@ fn observe_draw_state(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelec
         let control = ctx(regs, 0x28780 + 4 * i as u32);
         let blend = control & (1 << 30) != 0;
         if blend && !super::super::targetstate::slot_bypasses_blend(ctx(regs, 0x28c70 + 0x3c * i as u32)) {
-            if tables::blend_equation(control).is_err() { evidence.failure(refusal::BLEND_UNSUPPORTED); }
-            match ds::observed_blend_offer(slot.format) {
+            let equation = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED);
+            state_result(&mut shadow, "draw.state.blend_equation", i as u8, &equation);
+            if equation.is_err() { evidence.failure(refusal::BLEND_UNSUPPORTED); }
+            let offered = ds::observed_blend_offer(slot.format);
+            if let Some(visit) = &mut shadow {
+                visit.named(state_rule("draw.state.blend_offer"), i as u8, offered.map_or(Outcome::Unresolved("attachment_format_offer_missing"), Outcome::Exact),
+                    None, ds::refusal::BLEND_FORMAT);
+            }
+            match offered {
                 Some(false) => evidence.failure(ds::refusal::BLEND_FORMAT),
                 Some(true) => {}
                 None => evidence.unevaluated(format!("blend_format:color_slot_{i}:device_offer")),
@@ -1532,12 +1853,20 @@ fn observe_draw_state(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelec
         if matches!(logic, Ok(Some(_))) && sel.mask(i) != 0 {
             if control & (1 << 31) == 0 {
                 rop_slots.0 = true;
+                if let Some(visit) = &mut shadow {
+                    visit.named(state_rule("draw.state.logic_blend"), i as u8, Outcome::Exact(!blend), None, ds::refusal::LOGIC_OP_BLEND);
+                    visit.named(state_rule("draw.state.logic_format"), i as u8, Outcome::Exact(ds::takes_logic_op(slot.format)), None, ds::refusal::LOGIC_OP_FLOAT);
+                }
                 if blend { evidence.failure(ds::refusal::LOGIC_OP_BLEND); }
                 if !ds::takes_logic_op(slot.format) { evidence.failure(ds::refusal::LOGIC_OP_FLOAT); }
             } else {
                 rop_slots.1 = true;
             }
         }
+    }
+    if let Some(visit) = &mut shadow {
+        visit.named(state_rule("draw.state.logic_mixed_slots"), 0, Outcome::Exact(!(rop_slots.0 && rop_slots.1)), None, ds::refusal::LOGIC_OP_SLOTS);
+        visit.result(state_rule("draw.state.logic_operation"), 0, &logic, None);
     }
     if rop_slots.0 && rop_slots.1 { evidence.failure(ds::refusal::LOGIC_OP_SLOTS); }
     observe_result(logic, evidence);

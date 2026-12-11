@@ -1511,11 +1511,18 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
         self.bind_color(io, regs, slot, None).map(|(surface, _)| surface)
     }
+    fn color_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
+        self.bind_color_with::<true>(io, regs, slot, None, Some(visit)).map(|(surface, _)| surface)
+    }
 
     fn color_pass_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>)
         -> Result<(Surface, Option<ColorClearJob>), &'static str>
     {
         self.bind_color(io, regs, slot, begin)
+    }
+    fn color_pass_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>,
+        visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
+        self.bind_color_with::<true>(io, regs, slot, begin, Some(visit))
     }
 
     fn claim_attachment_clears(&mut self, colors: &[ColorClearJob], depth: Option<&DepthClearJob>) -> Result<super::targets::DepthLoad, &'static str> {
@@ -1610,6 +1617,9 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
         self.bind_depth(io, regs, false).map(|(surface, _)| surface)
     }
+    fn depth_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
+        self.bind_depth_with::<true>(io, regs, false, Some(visit)).map(|(surface, _)| surface)
+    }
 
     fn refill_watch_begin(&mut self) {
         NativeImages::refill_watch_begin(self)
@@ -1690,14 +1700,12 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn depth_target_draw(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(issue::barrier::Held, bool)>, defer: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
-        let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
-        self.depth_bindings.depth_pattern = pattern;
-        let surface = self.bind_depth(io, regs, defer);
-        self.depth_bindings.depth_pattern = None;
-        if D::ENABLED {
-            self.note_bind(stand_before, || surface.is_ok(), || issue::allwhy::ImageWork::Target(None));
-        }
-        surface
+        self.bind_depth_draw_with::<false>(io, regs, pattern, defer, None)
+    }
+
+    fn depth_target_draw_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(issue::barrier::Held, bool)>, defer: bool,
+        visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+        self.bind_depth_draw_with::<true>(io, regs, pattern, defer, Some(visit))
     }
 
     fn claim_depth_clear(&mut self, clear: &DepthClearJob) -> Result<super::targets::DepthLoad, &'static str> {
@@ -2271,6 +2279,14 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         let which = if image == base { DsPlane::Depth } else { DsPlane::Stencil };
         let plane_holes = e.holes_for_plane(which, layers);
         self.contents.ledger.observe_image_reads(image, base, e.image.as_raw(), lo, hi, layers, plane_holes, e.incomplete, evidence);
+    }
+
+    fn what_if_read_view(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32), visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) {
+        self.visit_read_view(base, lo, hi, layers, visit);
+    }
+
+    fn what_if_carried_cover(&self, frame: &FrameStart, scope: &mut super::issue::allwhy::what_if::Scope) {
+        self.visit_carried_cover(frame, scope);
     }
 
     fn survey_sampler(&self, ssharp: &[u32; 4], uses: rres_sampler::SampleUses) -> Option<&'static str> {

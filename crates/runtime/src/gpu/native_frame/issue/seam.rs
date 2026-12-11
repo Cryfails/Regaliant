@@ -1658,12 +1658,19 @@ pub trait ImageStore {
     }
     /// Colour target `slot` (0 to 7) from the CB registers.
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
+    fn color_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
+        self.color_target(io, regs, slot)
+    }
     /// The depth (and stencil) target from the DB registers.
     /// A writable colour view and an exact begin clear, if it can remain pending until this pass.
     fn color_pass_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, _begin: Option<(super::super::images::CoverRect, u32)>)
         -> Result<(Surface, Option<super::super::images::ColorClearJob>), &'static str>
     {
         self.color_target(io, regs, slot).map(|surface| (surface, None))
+    }
+    fn color_pass_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(super::super::images::CoverRect, u32)>,
+        _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) -> Result<(Surface, Option<super::super::images::ColorClearJob>), &'static str> {
+        self.color_pass_target(io, regs, slot, begin)
     }
 
     /// Validate every pending fill before consuming any of them.
@@ -1707,10 +1714,17 @@ pub trait ImageStore {
     }
 
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str>;
+    fn depth_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
+        self.depth_target(io, regs)
+    }
     /// Read-only admission before binding any target of a multisampled draw.
     fn depth_preflight(&self, _rec: &dyn Recorder, _regs: &Regs, _range: super::barrier::Subresources, _pattern: super::barrier::Held, _custom: bool, _caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> { Ok(()) }
     fn depth_target_draw(&mut self, io: &mut Io<'_>, regs: &Regs, _pattern: Option<(super::barrier::Held, bool)>, _defer: bool) -> Result<(Surface, Option<super::super::images::DepthClearJob>), &'static str> {
         self.depth_target(io, regs).map(|surface| (surface, None))
+    }
+    fn depth_target_draw_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(super::barrier::Held, bool)>, defer: bool, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>)
+        -> Result<(Surface, Option<super::super::images::DepthClearJob>), &'static str> {
+        self.depth_target_draw(io, regs, pattern, defer)
     }
     fn claim_depth_clear(&mut self, _clear: &super::super::images::DepthClearJob) -> Result<super::super::targets::DepthLoad, &'static str> { Err("msaa_depth_clear_changed_before_recording") }
     fn finish_depth_clear(&mut self, _clear: super::super::images::DepthClearJob) {}
@@ -1947,6 +1961,13 @@ pub trait ImageStore {
     }
 
     fn observe_image_reads(&self, _base: u64, _lo: u32, _hi: u32, _layers: (u32, u32), _evidence: &mut super::allwhy::Evidence) {}
+    fn what_if_read_view(&self, base: u64, _lo: u32, _hi: u32, _layers: (u32, u32), visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {
+        use super::allwhy::what_if::{Outcome, wifdraw::DrawRule};
+        visit.check(DrawRule::new("draw.attachment.non_attachment_views", "-", "Vulkan VkImageSubresourceRange; native image ledger"),
+            0, Outcome::Unresolved("image_store_has_no_read_view_ledger"), Some(base));
+    }
+
+    fn what_if_carried_cover(&self, _frame: &FrameStart, _scope: &mut super::allwhy::what_if::Scope) {}
 
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
         let _ = (tsharp, write, uses);

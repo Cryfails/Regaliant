@@ -321,6 +321,9 @@ impl seam::Arena for Spy {
         }
         self.inner.read(r, out)
     }
+    fn what_if_byte(&self, addr: u64) -> Option<u8> {
+        self.inner.bytes.get(usize::try_from(addr.checked_sub(self.inner.base)?).ok()?).copied()
+    }
     fn read_stand_in(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.reads.borrow_mut().push(r);
         self.inner.read(r, out)
@@ -795,6 +798,23 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
 }
 
 impl<C: allwhy::Census, P: PicturePolicy> Rig<C, P> {
+    fn shadow_draw(&mut self, regs: &Regs, opcode: u32, payload: &[u32]) -> (Verdict, At, allwhy::what_if::Scope) {
+        let at = At { queue: 0, submit: 1, packet: 0x2000, seq: self.seq };
+        let c = CommandCtx {
+            queue: at.queue, submit: at.submit, seq: at.seq, opcode, at: at.packet, payload, regs,
+            index_base: self.index_base, index_count: self.index_count, draw_indirect_base: self.draw_indirect_base,
+            dispatch_indirect_base: 0, bases_unknown: self.bases_unknown,
+            num_instances: 1, num_instances_set: true, predicated: false, instance_ids: None,
+        };
+        self.unrun.cmd = at.cmd();
+        self.unrun.run_all = true;
+        let mut cx = Ctx::replay(Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, &mut self.imgs, &self.store, &mut self.unrun);
+        cx.ring = self.ring;
+        let mut scope = allwhy::what_if::Scope::default();
+        let verdict = self.lane.draw_what_if(&at, &c, &mut cx, &mut allwhy::Evidence::default(), &mut scope);
+        (verdict, at, scope)
+    }
+
     fn draw(&mut self, regs: &Regs, opcode: u32, payload: &[u32], instances: u32, predicated: bool) -> Verdict {
         self.draw_ids(regs, opcode, payload, instances, predicated, None)
     }
@@ -3512,6 +3532,72 @@ fn a_metadata_draw_whose_stages_did_not_prepare_is_inert_when_its_code_stores_no
 }
 
 #[test]
+fn what_if_inert_code_and_refused_writer_visits_follow_real_stage_results() {
+    use allwhy::what_if::{Outcome, wifdraw::test_checks};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    for (code, expected, verdict) in [
+        (Ok(Vec::new()), Outcome::Exact(true), Verdict::Done),
+        (Ok(vec![code_buffer_store()]), Outcome::Exact(false), Verdict::Skip(refusal::STAGE_PREPARE_FAILED)),
+        (Err("game_program_bytes_missing"), Outcome::Unresolved("game_program_bytes_missing"), Verdict::Skip(refusal::STAGE_PREPARE_FAILED)),
+    ] {
+        CODE_ONLY.with(|c| *c.borrow_mut() = Some(code));
+        let mut real = rig();
+        *real.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+        let regs = decompress_regs();
+        assert_eq!(real.auto(&regs), verdict);
+        let mut shadow = rig();
+        *shadow.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
+        let (actual, at, scope) = shadow.shadow_draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2]);
+        assert_eq!(actual, verdict);
+        assert_eq!(test_checks(&scope, at, "draw.inert_stage_code"), [(0, expected, None)]);
+        assert_eq!(test_checks(&scope, at, "draw.refused_writer_set").is_empty(), actual == Verdict::Done);
+        if actual == Verdict::Done {
+            assert!(!test_checks(&scope, at, "draw.inert_depth_setup").is_empty());
+        }
+        assert_eq!(shadow.take(), real.take());
+    }
+    CODE_ONLY.with(|c| *c.borrow_mut() = None);
+}
+
+#[test]
+fn what_if_indirect_rare_late_record_and_fabricated_device_limits() {
+    use allwhy::what_if::{Outcome, wifdraw::test_checks};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let regs = regs_with(0x10d0980000);
+    let mut bytes = vec![0; 0x4000];
+    let record = [4096u32, 1, 0, 0, 0];
+    for i in 0..32 {
+        for (j, value) in record.into_iter().enumerate() {
+            let offset = i * 20 + j * 4;
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    let late = 31 * 20;
+    bytes[late + 8..late + 12].copy_from_slice(&1u32.to_le_bytes());
+    let payload = [0, 0, 0, 1 << 30, 32, 0x102000, 0, 20, 0];
+    bytes[0x2000..0x2004].copy_from_slice(&32u32.to_le_bytes());
+    for (limit, offered) in [(32, true), (31, false)] {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        r.index_base = r.arena.inner.base + 0x1000;
+        r.index_count = 4096;
+        r.draw_indirect_base = r.arena.inner.base;
+        r.arena.inner.bytes.copy_from_slice(&bytes);
+        r.ring = 1;
+        r.indirect.set((limit, offered));
+        r.count_feature.set(offered);
+        let (_, at, scope) = r.shadow_draw(&regs, op::DRAW_INDEX_INDIRECT_MULTI, &payload);
+        assert_eq!(test_checks(&scope, at, "draw.indirect.max_draw_count"), [(0, Outcome::Exact(offered), Some(32))]);
+        assert_eq!(test_checks(&scope, at, "draw.indirect.count_feature"), [(0, Outcome::Exact(offered), None)]);
+        assert_eq!(test_checks(&scope, at, "draw.indirect.first_instance_offer"), [(0, Outcome::Exact(offered), None)]);
+        let checks = test_checks(&scope, at, "draw.indirect.record_index_end");
+        assert_eq!(checks.len(), 32);
+        assert!(checks[..31].iter().all(|&(_, outcome, value)| outcome == Outcome::Exact(true) && value == Some(4096)));
+        assert_eq!(checks[31], (31, Outcome::Exact(false), Some((1 << 32) | 4096)));
+    }
+}
+
+#[test]
 fn a_draw_with_any_effect_is_not_inert() {
     let (vs, ps, _) = textured(0x1000, 0x10_0100);
     let ps = ps.unwrap();
@@ -4011,6 +4097,21 @@ fn cp3resid_cb_resolve_proves_surfaces_with_geometry_and_shaders_unavailable() {
     use super::super::images::Must;
     let pair = targets::decode_resolve(&regs).unwrap();
     let (width, height) = (pair.source.width, pair.source.height);
+    for cb in [0, 1] {
+        use allwhy::what_if::{Outcome, wifdraw::test_checks};
+        let mut real = rig();
+        *real.cb.borrow_mut() = cb;
+        let verdict = real.auto(&regs);
+        let mut diagnostic = rig();
+        *diagnostic.cb.borrow_mut() = cb;
+        let (observed, at, scope) = diagnostic.shadow_draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2]);
+        assert_eq!(observed, verdict);
+        let recording = test_checks(&scope, at, "draw.resolve.recording");
+        assert_eq!(recording[0], (0, Outcome::Exact(true), None));
+        assert_eq!(recording[1], (1, Outcome::Exact(cb != 0), None));
+        assert_eq!(recording.len(), if cb == 0 { 2 } else { 3 });
+        assert_eq!(diagnostic.take(), real.take());
+    }
     for covered in [0, width - 1, width] {
         let mut r = rig();
         r.imgs.start = vec![(0x10_0000, hole::IMAGE_CONTENTS_UNPROVEN)];

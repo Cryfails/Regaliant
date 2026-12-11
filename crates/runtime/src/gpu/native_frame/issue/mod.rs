@@ -286,10 +286,15 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         let save = host.save().clone();
         let records = save.records(frame)?;
         let seeds = save.regs(frame)?;
+        let mut diagnostics = D::start(&self.allwhy, frame);
         if !first {
             let changed = arena.begin_frame(frame, &self.dirty)?;
             rec.begin_frame(arena.written.clone());
-            consumers.images.begin_frame(&FrameStart { frame, changed: Arc::new(changed), prev: self.prev.clone(), memory: arena.carry_memory() });
+            let start = FrameStart { frame, changed: Arc::new(changed), prev: self.prev.clone(), memory: arena.carry_memory() };
+            if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+                consumers.images.what_if_carried_cover(&start, D::what_if(&mut diagnostics));
+            }
+            consumers.images.begin_frame(&start);
             arena.carry_frame(&self.prev, consumers.images.written_bases(), &consumers.images.written_ranges());
             consumers.draw.begin_frame();
             consumers.dispatch.begin_frame();
@@ -317,7 +322,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             rec.reset_picture_descriptors();
             rec.note_picture_setup(&mut pictures);
         }
-        let mut world = World::<D, P>::with_diagnostics(arena, rec, consumers, D::start(&self.allwhy, frame), pictures);
+        let mut world = World::<D, P>::with_diagnostics(arena, rec, consumers, diagnostics, pictures);
         world.unrun.run_all = RUN_ALL;
         if self.compare.is_some() {
             world.unrun.notes = Some(std::collections::BTreeMap::new());

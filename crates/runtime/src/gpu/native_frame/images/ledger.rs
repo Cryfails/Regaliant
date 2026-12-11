@@ -1378,6 +1378,32 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// Rolls the ending frame's write ledger forward while its image ownership is still available.
+    pub(super) fn visit_carried_cover(&self, f: &FrameStart, scope: &mut super::super::issue::allwhy::what_if::Scope) {
+        use super::super::issue::allwhy::what_if::wifdraw::CarryCheck;
+        for &key in self.contents.ledger.cover.keys() {
+            let e = self.active.surfaces.get(&key.0);
+            let verdict = e.ok_or("carried_cover_active_image_missing")
+                .and_then(|e| attachment::cover_carry(e, key, f))
+                .and_then(|()| {
+                    let pending = self.contents.ledger.color_stores.get(&key).is_some_and(ColorStore::pending);
+                    if pending { Err("carried_cover_store_pending") } else { Ok(()) }
+                });
+            scope.draw_carry.push(CarryCheck { key, incarnation: 0, verdict });
+        }
+        for list in self.contents.parked.values() {
+            for (i, p) in list.iter().enumerate() {
+                for (key, _) in &p.rows.cover {
+                    let verdict = if p.shadowed { Err("carried_cover_parked_incarnation_shadowed") } else { attachment::cover_carry(&p.e, *key, f) }
+                        .and_then(|()| {
+                            let pending = p.rows.color_stores.iter().any(|(k, store)| k == key && store.pending());
+                            if pending { Err("carried_cover_store_pending") } else { Ok(()) }
+                        });
+                    scope.draw_carry.push(CarryCheck { key: *key, incarnation: i + 1, verdict });
+                }
+            }
+        }
+    }
+
     pub(super) fn begin_write_frame(&mut self, f: &FrameStart) {
         for (base, e) in self.active.surfaces.iter_mut() {
             // The frame's fills end with it: the stencil aspect no longer holds a fill's byte as a proof.

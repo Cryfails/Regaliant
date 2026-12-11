@@ -6653,6 +6653,10 @@ mod tests {
         assert!(tr.len() > 60, "the trait was read: {}", tr.len());
         let missing: Vec<&str> = tr.iter().filter(|m| !im.contains(m)).map(String::as_str).collect();
         assert_eq!(missing, [
+            "color_target_what_if",
+            "color_pass_target_what_if",
+            "depth_target_what_if",
+            "depth_target_draw_what_if",
             "census_names",
             "note_float_module",
             "note_arena_runs",
@@ -6675,6 +6679,8 @@ mod tests {
             "observed_carried_writers",
             "observed_refused_writers",
             "observe_image_reads",
+            "what_if_read_view",
+            "what_if_carried_cover",
             "take_prt_reads",
             "note_prt_resolver_reads",
             "prt_picture_key",

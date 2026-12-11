@@ -2,7 +2,7 @@
 //! These visits carry scoped evidence and never grant a native proof.
 
 use super::{At, Blocker, Check, GuestRange, Outcome, Rule, Scope, Unrun};
-use crate::gpu::native_frame::issue::seam::BookRef;
+use crate::gpu::native_frame::issue::seam::{BookRef, UnrunBook};
 use std::collections::HashMap;
 
 pub(crate) const REGISTERS: &str = "AMD Mesa gfx103.json; AGC register writers and CLEAR_STATE";
@@ -81,6 +81,8 @@ pub(crate) enum Domain {
     OrderedEndpoints { max: u32 },
     /// The same known max applies to the sum of two independent u32 operands.
     IndexEnd { max: Option<u32>, offset: Option<u32>, count: Option<u32> },
+    /// Resolver draw records exempt zero indices, even when firstIndex is out of bounds.
+    IndirectIndexEnd { limit: u32, first: Option<u32>, count: Option<u32> },
     /// NUM_SAMPLES and NUM_FRAGMENTS are distinct fields in the same word.
     EqualSampleCounts { sample_max: u8, fragment_max: u8 },
     /// CB/DB base is a 40-bit encoded address in 256-byte units.
@@ -98,6 +100,11 @@ impl Domain {
                 let field = |word: Option<u32>| word.map_or_else(|| "u32".to_owned(), |word| word.to_string());
                 (if self.fails_for_all() { "FAILS-FOR-ALL" } else if self.passes_for_all() { "PASSES-FOR-ALL" } else { "DEPENDS" },
                     format!("domain=max:{},offset:{},count:{} pass=u64(offset)+u64(count)<=max fail=u64(offset)+u64(count)>max", field(max), field(offset), field(count)))
+            }
+            Self::IndirectIndexEnd { limit, first, count } => {
+                let field = |word: Option<u32>| word.map_or_else(|| "u32".to_owned(), |word| word.to_string());
+                (if self.passes_for_all() { "PASSES-FOR-ALL" } else if self.fails_for_all() { "FAILS-FOR-ALL" } else { "DEPENDS" },
+                    format!("domain=firstIndex:{},indexCount:{} pass=(indexCount==0)||(u64(firstIndex)+u64(indexCount)<={limit}) fail=(indexCount!=0)&&(u64(firstIndex)+u64(indexCount)>{limit})", field(first), field(count)))
             }
             Self::EqualSampleCounts { sample_max, fragment_max } => ("DEPENDS", format!("domain=log_samples:0..={sample_max},log_fragments:0..={fragment_max} pass=log_samples==log_fragments fail=log_samples!=log_fragments")),
             Self::PlaneBase { lo, hi, low_mask } => {
@@ -120,6 +127,8 @@ impl Domain {
             if u64::from(offset.unwrap_or(0)) + u64::from(count.unwrap_or(0)) > u64::from(max))
             || matches!(self, Self::IndexEnd { max: None, offset: Some(offset), count: Some(count) }
                 if u64::from(offset) + u64::from(count) > u64::from(u32::MAX))
+            || matches!(self, Self::IndirectIndexEnd { limit, first, count: Some(count) }
+                if count != 0 && u64::from(first.unwrap_or(0)) + u64::from(count) > u64::from(limit))
             || matches!(self, Self::PlaneBase { lo: Some(lo), low_mask, .. } if lo & low_mask != 0)
             || matches!(self, Self::PlaneBase { lo: Some(0), hi: Some(0), .. })
             || matches!(self, Self::EnumSubset { pass: 0, .. })
@@ -128,6 +137,8 @@ impl Domain {
     fn passes_for_all(self) -> bool {
         matches!(self, Self::IndexEnd { max, offset, count }
             if u64::from(offset.unwrap_or(u32::MAX)) + u64::from(count.unwrap_or(u32::MAX)) <= u64::from(max.unwrap_or(0)))
+            || matches!(self, Self::IndirectIndexEnd { limit, first, count }
+                if count == Some(0) || u64::from(first.unwrap_or(u32::MAX)) + u64::from(count.unwrap_or(u32::MAX)) <= u64::from(limit))
             || matches!(self, Self::PlaneBase { lo, hi, low_mask }
                 if lo.map_or(low_mask == 0, |lo| lo & low_mask == 0) && (lo.unwrap_or(0) != 0 || hi.unwrap_or(0) != 0))
             || matches!(self, Self::EnumSubset { feasible, pass } if feasible == pass)
@@ -142,6 +153,26 @@ pub(crate) struct Visit<'a> {
     pub(crate) at: At,
     pub(crate) scope: &'a mut Scope,
 }
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CarryCheck {
+    pub(crate) key: (u64, u32, u32),
+    /// Active is 0. Parked entries are numbered by their slot at this base.
+    pub(crate) incarnation: usize,
+    pub(crate) verdict: Result<(), &'static str>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_checks(scope: &Scope, at: At, id: &str) -> Vec<(u8, Outcome, Option<u64>)> {
+    scope.checks.get(&at).into_iter().flatten().filter_map(|check| {
+        let Rule::DrawCoverage(rule) = check.rule else { return None };
+        (scope.draw_rules.get(rule).id == id).then_some((check.part, check.outcome, check.value))
+    }).collect()
+}
+
+pub(super) const CARRY: DrawRule = DrawRule::new(
+    "draw.attachment.carried_cover", "-", "Vulkan VkAttachmentLoadOp; retained image incarnation and ordered next-frame writes",
+);
 
 impl Visit<'_> {
     pub(crate) fn check(&mut self, rule: DrawRule, part: u8, outcome: Outcome, value: Option<u64>) {
@@ -188,6 +219,45 @@ impl Visit<'_> {
         let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
         self.scope.checks.entry(self.at).or_default().push(Check {
             rule, part, outcome: Outcome::Exact(!covered), value: Some(range.base), reason: Some(reason), guard: Default::default(), blockers,
+        });
+    }
+}
+
+/// Record only the writes attributed by the canonical refusal path. No writer
+/// result is available when that path can only raise an unknown extent.
+#[derive(Clone, Copy)]
+pub(crate) struct WriterMark {
+    log: usize,
+    unknown: u64,
+}
+
+impl WriterMark {
+    pub(crate) fn before(book: &UnrunBook<'_>) -> Option<Self> {
+        let BookRef::Plain(book) = book.book()? else { return None };
+        Some(Self { log: book.log.len(), unknown: book.unknown })
+    }
+
+    pub(crate) fn visit(self, visit: &mut Visit<'_>, rule: DrawRule, book: &UnrunBook<'_>, epoch: u64, cause: &'static str) {
+        let Some(BookRef::Plain(book)) = book.book() else { return };
+        let rule = Rule::DrawCoverage(visit.scope.draw_rules.intern(rule));
+        let mut blockers = Vec::new();
+        for &(base, end, writer, image) in &book.log[self.log..] {
+            blockers.push(Blocker {
+                source: if image { "refused_image_writer" } else { "refused_buffer_writer" },
+                writer: (writer != Unrun::NO_CMD).then_some(writer),
+                base,
+                len: end.saturating_sub(base),
+                epoch,
+            });
+        }
+        let outcome = if book.unknown > self.unknown {
+            Outcome::Unresolved("refused_writer_destination_or_extent_missing")
+        } else {
+            Outcome::Exact(true)
+        };
+        visit.scope.checks.entry(visit.at).or_default().push(Check {
+            rule, part: 0, outcome, value: Some(blockers.len() as u64),
+            reason: Some(cause), guard: Default::default(), blockers,
         });
     }
 }
@@ -272,5 +342,46 @@ mod tests {
             visit.check(rule, 0, Outcome::Exact(true), None);
         }));
         assert_eq!(scope.guards.terms(scope.checks[&at][0].guard).collect::<Vec<_>>(), ["geometry", "nonzero_work"]);
+    }
+
+    #[test]
+    fn refused_writer_occurrence_keeps_new_ranges_and_unknown_extent() {
+        let at = At { queue: 2, submit: 4, seq: 12, packet: 0 };
+        let rule = DrawRule::new("draw.refused_writer_set", "-", "command-ordered native Unrun range and image ledger");
+        let mut book = Unrun::default();
+        book.cmd = 11;
+        book.note(GuestRange { base: 0x1000, len: 8 });
+        for epoch in [7, 8] {
+            let mut book = UnrunBook::replay(&mut book);
+            let mark = WriterMark::before(&book).unwrap();
+            let mut scope = Scope::default();
+            let mut visit = Visit { at, scope: &mut scope };
+            book.note_image(GuestRange { base: 0x1004, len: 8 });
+            if epoch == 8 { book.raise("destination_not_known"); }
+            mark.visit(&mut visit, rule, &book, epoch, "fixture_refusal");
+            let [check] = &scope.checks[&at][..] else { panic!("expected one refused writer set") };
+            assert_eq!(check.value, Some(1));
+            assert_eq!(check.blockers, [Blocker {
+                source: "refused_image_writer", writer: Some(11), base: 0x1004, len: 8, epoch,
+            }]);
+            assert_eq!(check.outcome, if epoch == 7 { Outcome::Exact(true) } else {
+                Outcome::Unresolved("refused_writer_destination_or_extent_missing")
+            });
+        }
+    }
+
+    #[test]
+    fn indirect_array_domain_keeps_zero_and_known_wide_operands() {
+        let check = |first, count, limit, expected| {
+            let domain = Domain::IndirectIndexEnd { first, count, limit };
+            assert_eq!(domain.category(false), expected);
+        };
+        check(None, Some(0), 0, None);
+        check(None, Some(1), 0, Some(1));
+        check(Some(0x2bd9_078e), Some(1), 0x2bd9_078e, Some(1));
+        check(Some(0x2bd9_078e), None, 0x2bd9_078e, Some(4));
+        check(Some(u32::MAX), Some(1), u32::MAX, Some(1));
+        check(Some(u32::MAX - 1), Some(1), u32::MAX, None);
+        check(None, None, u32::MAX, Some(4));
     }
 }

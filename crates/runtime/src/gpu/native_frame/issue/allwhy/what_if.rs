@@ -200,6 +200,7 @@ pub(crate) struct Indirect {
 
 #[derive(Default)]
 pub(crate) struct Scope {
+    pub(crate) draw_carry: Vec<wifdraw::CarryCheck>,
     draw_rules: wifdraw::RuleTable,
     guards: wifdraw::GuardTable,
     packets: BTreeMap<At, Packet>,
@@ -439,7 +440,7 @@ impl Scope {
         }
     }
 
-    fn report(self, frame: usize, text: &mut String, totals: &mut Summary) {
+    fn report(mut self, frame: usize, text: &mut String, totals: &mut Summary) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
@@ -447,6 +448,18 @@ impl Scope {
         let mut used = BTreeSet::new();
         let mut classified = 0;
         let mut unresolved = 0;
+        if !self.draw_carry.is_empty() {
+            self.draw_carry.sort_unstable_by_key(|c| (c.key, c.incarnation));
+            let rule = wifdraw::CARRY;
+            let _ = writeln!(text, "rule={} source={:?}", rule.id, rule.source);
+            for carry in &self.draw_carry {
+                let (base, level, layer) = carry.key;
+                let cause = carry.verdict.err().unwrap_or("-");
+                let result = if carry.verdict.is_ok() { "PASS" } else { "FAIL" };
+                let _ = writeln!(text, "frame_check={} base={base:#x} mip={level} layer={layer} incarnation={} mode=EXACT outcome={result} reason={cause}", rule.id, carry.incarnation);
+                classified += 1;
+            }
+        }
         let mut open = self.tails.len() + self.events.len();
         let commands = self.packets.keys().chain(self.checks.keys()).chain(self.canonical.keys()).copied().collect::<BTreeSet<_>>();
         for at in &commands {

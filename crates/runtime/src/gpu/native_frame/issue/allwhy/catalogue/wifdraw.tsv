@@ -733,19 +733,19 @@ images/colorproof.rs::observe_overlaps	target_ranges_overlap:fmask+dcc	both colo
 images/depthproof.rs::observe_overlaps	depth+stencil	both planes enabled and extent and bases proved	V	AMD AddrLib AddrSwizzleMode and Gfx10Lib::HwlComputeSurfaceInfo	8	visit
 images/depthproof.rs::observe_overlaps	depth+HTILE	both planes enabled and extent and bases proved	V	AMD AddrLib AddrSwizzleMode and Gfx10Lib::HwlComputeSurfaceInfo	8	visit
 images/depthproof.rs::observe_overlaps	stencil+HTILE	both planes enabled and extent and bases proved	V	AMD AddrLib AddrSwizzleMode and Gfx10Lib::HwlComputeSurfaceInfo	8	visit
-draw.rs::run	draw.inert_stage_code	broken preparation then code-only inert fallback	P/V	game's shader and AGC state	route/occurrence	residual
-draw.rs::run	draw.inert_depth_setup	metadata-only draw can bind depth and clear it	G	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	route/occurrence	residual
-draw.rs::resolve_cb	draw.resolve.recording	real command buffer and render-pass begin	G	Vulkan dynamic rendering	route/occurrence	residual
-draw.rs::draw_with	draw.refused_writer_set	failed command stage and image write ranges	T/V	command-ordered writer ledger	route/occurrence	residual
-draw/survey.rs::observe_geometry_packet	draw.indirect.versioned_records	captured version of device-owned indirect records	T/V	AMD PAL PFP draw packet definitions and AGC private decoder	route/occurrence	residual
-draw/survey.rs::observe_stages	draw.stage.draw_state_descendants	resolved raster state, area and pixel invocation	P/V	AMD Mesa gfx103.json and AGC register provenance	route/occurrence	residual
-draw/survey.rs::observe_stage_items	draw.stage.resource_descendants	effective per-item resource words, sync, view and device selection	T/V	AMD RDNA2 ISA and ordered native image/buffer bindings	route/occurrence	residual
-images/attachment.rs::unproven_view	draw.attachment.non_attachment_views	per mip/layer and aspect of a read view	P/T/V	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	route/occurrence	residual
-images/attachment.rs::keeps_cover	draw.attachment.carried_cover	next-frame changed ranges and ownership	P/T	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	route/occurrence	residual
-images/target_spec.rs::observe_target_bind	draw.target.bind_descendants	creation, placement, view, refill and previous incarnation	P/G	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	route/occurrence	residual
-images/target_spec.rs::bind_color	draw.target.color_bind_and_refill	CB layout and run-time contents	P/G	AMD AddrLib AddrSwizzleMode and Gfx10Lib::HwlComputeSurfaceInfo	route/occurrence	residual
-images/target_spec.rs::bind_depth	draw.target.depth_bind_and_refill	DB layout and run-time contents	P/G	AMD AddrLib AddrSwizzleMode and Gfx10Lib::HwlComputeSurfaceInfo	route/occurrence	residual
-images/target_spec.rs::target_with_clear	draw.target.initial_contents	real image create/reuse, alias, metadata and contents	T/G	AMD AddrLib AddrSwizzleMode and Gfx10Lib::HwlComputeSurfaceInfo	route/occurrence	residual
+draw.rs::run	draw.inert_stage_code	stage preparation refused; inert registers; actual code store scan	P	game's shader and AGC state	route/occurrence	visit
+draw.rs::run	draw.inert_depth_setup	inert draw: bound planes, held depth state, selected setup and actual bind attempt	E	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	route/occurrence	visit
+draw.rs::resolve_cb	draw.resolve.recording	resolve source load and distinct bound images; image uses, command buffer, rendering begin	E	Vulkan dynamic rendering	route/occurrence	visit
+draw.rs::draw_with	draw.refused_writer_set	canonical refusal delta; buffer and image spans, writer occurrence and epoch	T	command-ordered writer ledger	route/occurrence	visit
+draw/survey.rs::what_if_indirect	draw.indirect.versioned_records	selected count; versioned CPU records; vertex, instance and index-end descendants	T/V	AMD PAL PFP draw packet definitions and AGC private decoder	route/occurrence	visit
+draw/survey.rs::observe_stages	draw.stage.draw_state_descendants	proven draw registers and decoded targets; draw.state.* descendants below	P/V	AMD Mesa gfx103.json and AGC register provenance	route/occurrence	visit
+draw/survey.rs::observe_stage_items	draw.stage.resource_descendants	strict stage plans; input_version, items, buffer_descriptor, range placement and writer, buffer_image_sync, empty_buffer, image_descriptor, image_storage_stage, non_attachment_views, table_descriptor, image_table_extent, image_table_selection, sampler_descriptor, device_selection	P/T/V	AMD RDNA2 ISA and ordered native image/buffer bindings	route/occurrence	visit
+images/attachment.rs::unproven_view	draw.attachment.non_attachment_views	held read-view incarnation, color/depth/stencil aspect, each requested mip and layer	P	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	route/occurrence	visit
+images/attachment.rs::keeps_cover	draw.attachment.carried_cover	prior active or parked cover cell; frame-start changed blocks, writer spans and pending color store	T	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	route/occurrence	visit
+images/target_spec.rs::observe_target_bind	draw.target.bind_descendants	bind_description, held_incarnation, refill_plan, bind_layout, rebind_preflight, bound_plane, resize_preflight, import_layout_resize, import_plane_preflight, creation_extent_offer, create_attempt	P/E	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	route/occurrence	visit
+images/target_spec.rs::bind_color_with	draw.target.color_bind_and_refill	color target description, initial_contents, color_clear_job, color_clear_fill_placement, color_clear_deferred and refill_result	E	AMD AddrLib AddrSwizzleMode and Gfx10Lib::HwlComputeSurfaceInfo	route/occurrence	visit
+images/target_spec.rs::bind_depth_with	draw.target.depth_bind_and_refill	depth target description, stencil_backing, initial_contents and refill_result	E	AMD AddrLib AddrSwizzleMode and Gfx10Lib::HwlComputeSurfaceInfo	route/occurrence	visit
+images/target_spec.rs::target_with_clear	draw.target.initial_contents	target materialization and view success; reshape_alias, saved_compressed_color, create_or_restore, import_planes, view_creation	T/E	AMD AddrLib AddrSwizzleMode and Gfx10Lib::HwlComputeSurfaceInfo	route/occurrence	visit
 targets.rs::pops_checks	draw.pops.overlap_samples	ordered pixel shader enabled	V	AMD gfx103 DB_SHADER_CONTROL.OVERLAP_SAMPLE_COUNT	0	visit
 targets.rs::pops_checks	draw.pops.exec_if_overlapped	DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED	V	AMD gfx103 DB_SHADER_CONTROL and RDNA2 ISA 3.12.2	0	visit
 targets.rs::PopsRequest::resolve	draw.pops.interlock_offer	geometry route needs fragment ordering	E	Vulkan Fragment Operations / Interlocked Operations	0	visit
@@ -758,3 +758,63 @@ images/target_spec.rs::observe_target_bind	draw.depth.bound_plane	held DB image 
 images/target_spec.rs::observe_target_bind	draw.depth.resize_preflight	held depth needs more layers or sample-location recreation	P/G	Vulkan image properties and actual recorder	8	visit
 images/target_spec.rs::observe_target_bind	draw.depth.import_layout_resize	depth target and known layers	P/V	AMD DB fields and AddrLib layout	8	visit
 images/target_spec.rs::observe_target_bind	draw.target.create_attempt	target requires allocation and binding	G	VkImageCreateInfo, real offer and native creation outcome	slot or 8	visit
+draw.rs::run	draw.inert_registers	stage preparation refused	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw.rs::resolve_cb	draw.resolve.source_load_plan	distinct bound source and destination	P/T	Vulkan VkAttachmentLoadOp; native color pass load plan	occurrence	visit
+draw/survey.rs::visit_indirect_record	draw.indirect.record_vertex_word	firstVertex/vertexOffset is zero	T/V	AMD PAL palCmdBuffer.h DrawIndirectArgs and DrawIndexedIndirectArgs; rdna args_body	record ordinal or symbolic remainder	visit
+draw/survey.rs::visit_indirect_record	draw.indirect.record_instance_word	firstInstance is zero when no slot is named	T/V	AMD PAL palCmdBuffer.h DrawIndirectArgs and DrawIndexedIndirectArgs; rdna args_body	record ordinal or symbolic remainder	visit
+draw/survey.rs::visit_indirect_record	draw.indirect.record_index_end	zero indexCount or 64-bit firstIndex+indexCount within index buffer	T/V	AMD PAL palCmdBuffer.h DrawIndirectArgs and DrawIndexedIndirectArgs; rdna args_body	record ordinal or symbolic remainder	visit
+draw/survey.rs::observe_draw_state	draw.state.topology	draw state descendant with proved register and route inputs	E/V	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.polygon	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.point_size	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.vertex_outputs	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.assembly	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.line_mode	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.line_width	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.shader_control	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.raster_registers	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.depth_bounds	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.depth_bias	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.stencil	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.sample_mask	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.alpha_to_coverage	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.viewport	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.clip_volume	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.clamp_range	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.viewport_clamp	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.blend_equation	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.blend_offer	draw state descendant with proved register and route inputs	E	Vulkan VkFormatFeatureFlagBits COLOR_ATTACHMENT_BLEND and reported format offer	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.logic_blend	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.logic_format	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.logic_mixed_slots	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_draw_state	draw.state.logic_operation	draw state descendant with proved register and route inputs	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_stages	draw.state.attachless_extent	decoded draw targets	E	Vulkan VkPhysicalDeviceLimits maxFramebufferWidth and maxFramebufferHeight	occurrence	visit
+draw/survey.rs::observe_stages	draw.state.sample_shading_offer	decoded draw targets	E	Vulkan VkPhysicalDeviceFeatures.sampleRateShading	occurrence	visit
+draw/survey.rs::observe_stages	draw.state.pixel_execution	decoded draw targets	E	AMD DB_SHADER_CONTROL; VK_AMD_shader_early_and_late_fragment_tests	occurrence	visit
+draw/survey.rs::observe_stages	draw.state.decoded	decoded draw targets	E	AMD Mesa gfx103.json and AGC register provenance	occurrence	visit
+draw/survey.rs::observe_stages	draw.state.scissors	decoded draw targets	E	AMD scissor registers; Vulkan dynamic scissor	occurrence	visit
+draw/survey.rs::observe_stages	draw.stage.instance_table	index2 instance table	E	AGC private draw decoder	occurrence	visit
+draw/survey.rs::observe_stage_items	draw.stage.empty_buffer	applicable resource item	E/T	Vulkan VkPhysicalDeviceRobustness2FeaturesEXT.nullDescriptor	vertex or pixel/resource occurrence	visit
+draw/survey.rs::observe_stage_items	draw.stage.image_storage_stage	applicable resource item	E/T	saved game shader and native stage binding contract	vertex or pixel/resource occurrence	visit
+draw/survey.rs::observe_stage_items	draw.stage.image_table_extent	applicable resource item	E/T	native shader image table binding count	vertex or pixel/resource occurrence	visit
+draw/survey.rs::observe_stage_items	draw.stage.image_table_selection	applicable resource item	E/T	saved game shader and native resolver USE	vertex or pixel/resource occurrence	visit
+draw/survey.rs::observe_stage_items	draw.stage.buffer_image_sync	applicable resource item	E/T	Vulkan copy and ordered native image ownership	vertex or pixel/resource occurrence	visit
+images/refill.rs::observe_refill_view_with	draw.target.refill_plan	applicable target bind descendant	P	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	color slot or depth plane	visit
+images/target_spec.rs::observe_target_bind	draw.depth.rebind_preflight	applicable target bind descendant	P	AMD DB fields and AddrLib	color slot or depth plane	visit
+images/planes.rs::observe_preflight_imports	draw.depth.import_plane_preflight	applicable target bind descendant	P/E	AMD DB fields, AddrLib and Vulkan Depth/Stencil Aspect Copy	color slot or depth plane	visit
+images/target_spec.rs::observe_target_bind	draw.target.creation_extent_offer	applicable target bind descendant	E	Vulkan VkPhysicalDeviceLimits with reported image limits	color slot or depth plane	visit
+images/target_spec.rs::bind_color_with	draw.target.color_clear_job	applicable target bind descendant	E	AMD AddrLib DCC codes and metadata producer ledger	color slot or depth plane	visit
+images/target_spec.rs::bind_color_with	draw.target.color_clear_fill_placement	applicable target bind descendant	E	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	color slot or depth plane	visit
+images/target_spec.rs::bind_color_with	draw.target.color_clear_deferred	applicable target bind descendant	E	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	color slot or depth plane	visit
+images/target_spec.rs::bind_depth_with	draw.target.stencil_backing	applicable target bind descendant	P/E	AMD DB_STENCIL_INFO and AddrLib	color slot or depth plane	visit
+images/target_spec.rs::bind_color_with	draw.target.refill_result	applicable target bind descendant	E	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	color slot or depth plane	visit
+images/target_spec.rs::target_with_clear	draw.target.reshape_alias	applicable target bind descendant	E	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	color slot or depth plane	visit
+images/target_spec.rs::target_with_clear	draw.target.saved_compressed_color	applicable target bind descendant	E	AMD AddrLib DCC and saved image format/extent	color slot or depth plane	visit
+images/target_spec.rs::target_with_clear	draw.target.create_or_restore	applicable target bind descendant	E	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	color slot or depth plane	visit
+images/target_spec.rs::target_with_clear	draw.target.import_planes	applicable target bind descendant	E	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	color slot or depth plane	visit
+images/target_spec.rs::target_with_clear	draw.target.view_creation	applicable target bind descendant	E	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	color slot or depth plane	visit
+draw.rs::run	draw.inert_stage_code_missing_program	game program bytes or program address absent; no closed instruction set to analyze	T/G	saved game shader and AMD RDNA2 ISA	missing input	residual
+draw.rs::resolve_cb	draw.resolve.unreached_environment	native image-use and recording outcomes when actual command buffer or bound images are absent	T/G	Vulkan VkRenderingInfo and native recording	missing input	residual
+draw.rs::draw_with	draw.refused_writer_unbounded_destination	unavailable runtime address, descriptor or extent; absent producer output	T/G	AMD RDNA2 ISA and native Unrun ledger	missing input	residual
+draw/survey.rs::what_if_indirect	draw.indirect.unobserved_device_specimen	before-overwrite GPU argument/count bytes absent; symbolic resolver predicates are visited	T/G	AMD PAL palCmdBuffer.h and rdna args_body	missing input	residual
+draw/survey.rs::observe_stage_items	draw.stage.unobserved_device_selection	selected table ordinal, effective descriptor words or closed shader/access bounds absent	T/G	AMD RDNA2 ISA and native resolver USE	missing input	residual
+images/target_spec.rs::observe_target_bind	draw.target.unattempted_device_result	no actual device allocation, memory bind, view, import or refill result for an unreached route	T/G	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	missing input	residual

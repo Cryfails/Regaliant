@@ -110,6 +110,10 @@ impl Vsharp {
 
     pub(crate) fn type_of_word(word: u32) -> u32 { word >> 30 }
 
+    pub(crate) fn buffer_type_valid(word: u32) -> bool { Self::type_of_word(word) == 0 }
+
+    pub(crate) fn buffer_bits_valid(word: u32) -> bool { word & V_UNMAPPED_WORD3 == 0 }
+
     /// The first field of the V# that is not a buffer's or that no source defines: its refusal name (a `buffer_*` name of
     /// `native_frame::fmtbuf::refusal`), None for a V# whose every nonzero bit is a listed field. Two rules, both from the ISA's own
     /// table (RDNA2 ISA 8.1.8, Table 37, PDF p.73): TYPE nonzero (bits 127:126, "Value == 0 for buffer") is not a buffer; and bits
@@ -118,9 +122,9 @@ impl Vsharp {
     /// there has no meaning to read. Cost: two mask tests per V# a stage reads, once at its preparation (`stagedecode` `resolve`, through
     /// `fmtbuf::v_sharp_fields`), and the same two in the resolver kernel for a V# a shader wrote.
     pub fn unmapped_field(&self) -> Option<&'static str> {
-        if self.descriptor_type() != 0 {
+        if !Self::buffer_type_valid(self.raw[3]) {
             Some(V_TYPE_NOT_BUFFER)
-        } else if self.raw[3] & V_UNMAPPED_WORD3 != 0 {
+        } else if !Self::buffer_bits_valid(self.raw[3]) {
             Some(V_WORDS_UNMAPPED)
         } else {
             None

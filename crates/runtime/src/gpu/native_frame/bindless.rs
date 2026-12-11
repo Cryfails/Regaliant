@@ -33,6 +33,7 @@
 //! at the access).
 
 use crate::gpu::native_frame::hostlife::vk_lost;
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch;
 use crate::gpu::vk::ctx;
 use ash::vk;
 use parking_lot::{Mutex, MutexGuard};
@@ -859,13 +860,19 @@ pub fn table_sizes(sampled_budget: u64, storage_budget: u64) -> Vec<u32> {
 /// binding the array with update after bind needs `descriptorBindingSampledImageUpdateAfterBind`, which covers samplers too; a set
 /// holds at most `maxDescriptorSetUpdateAfterBind*` descriptors of a type). The first refusal by name.
 pub fn table_gate_of(f: &TableFacts, images: u64, samplers: u64) -> Result<(), &'static str> {
-    if !f.nonuniform_sampled || !f.update_after_bind_sampled {
+    let [nonuniform, update, images, samplers] = table_requirements(f, images, samplers);
+    if !nonuniform || !update {
         return Err(NONUNIFORM_MISSING);
     }
-    if images > u64::from(f.max_sampled) || samplers > u64::from(f.max_samplers) {
+    if !images || !samplers {
         return Err(TABLE_OVER_LIMIT);
     }
     Ok(())
+}
+
+fn table_requirements(offer: &TableFacts, images: u64, samplers: u64) -> [bool; 4] {
+    [offer.nonuniform_sampled, offer.update_after_bind_sampled,
+        images <= u64::from(offer.max_sampled), samplers <= u64::from(offer.max_samplers)]
 }
 
 /// The device's facts for `table_gate_of`, read once.
@@ -911,10 +918,18 @@ pub(super) fn record_table_gate(
     };
     // Vulkan Descriptor Indexing: sampled-image and sampler descriptors have
     // separate update-after-bind limits. One failing gate can hide the others.
-    watch.exact(R::TableNonuniform, offer.nonuniform_sampled, None);
-    watch.exact(R::TableUpdate, offer.update_after_bind_sampled, None);
-    watch.exact(R::TableImageLimit, images <= u64::from(offer.max_sampled), Some(images));
-    watch.exact(R::TableSamplerLimit, samplers <= u64::from(offer.max_samplers), Some(samplers));
+    use super::issue::allwhy::what_if::Outcome;
+    let watch = watch.predicate("bindless::table_requirements");
+    let [nonuniform, update, image_limit, sampler_limit] = table_requirements(&offer, images, samplers);
+    watch.exact(R::TableNonuniform, nonuniform, None);
+    watch.exact(R::TableUpdate, update, None);
+    for (rule, pass, count, limit) in [
+        (R::TableImageLimit, image_limit, images, offer.max_sampled),
+        (R::TableSamplerLimit, sampler_limit, samplers, offer.max_samplers),
+    ] {
+        watch.exact(rule, pass, Some(count));
+        watch.record(rule, 1, Outcome::UnsignedWindow { lo: 0, hi: limit.into(), max: u64::MAX }, None, None);
+    }
     let result = table_gate_of(&offer, images, samplers);
     watch.result(R::TableGate, &result);
     Some(result)
@@ -955,17 +970,18 @@ pub(super) fn observe_texel_registration(
     use super::issue::allwhy::what_if::{Outcome, wifrange::RangeRule as R};
     let kind = if storage { ArrayKind::Storage } else { ArrayKind::Sampled };
     let valid = |binding| is_texel_array(binding) && array_kind(binding) == Some(kind);
+    let kind_watch = watch.predicate("bindless::is_texel_array_and_array_kind");
     if let Some(binding) = binding {
-        watch.exact(R::RegisterKind, valid(binding), Some(u64::from(binding)));
+        kind_watch.exact(R::RegisterKind, valid(binding), Some(u64::from(binding)));
     } else {
         for start in (0..tr::BINDLESS_BINDINGS).step_by(64) {
             let count = (tr::BINDLESS_BINDINGS - start).min(64);
             let pass_bits = (0..count).filter(|i| valid(start + i)).fold(0, |bits, i| bits | (1 << i));
-            watch.record(R::RegisterKind, (start / 64) as u8, Outcome::Finite {
+            kind_watch.record(R::RegisterKind, (start / 64) as u8, Outcome::Finite {
                 encodings: count as u8, pass_bits,
             }, Some(u64::from(start)), None);
         }
-        watch.record(R::RegisterKind, u8::MAX, Outcome::UnsignedWindow {
+        kind_watch.record(R::RegisterKind, u8::MAX, Outcome::UnsignedWindow {
             lo: 1, hi: 0, max: u64::from(u32::MAX - tr::BINDLESS_BINDINGS),
         }, Some(u64::from(tr::BINDLESS_BINDINGS)), Some(KIND_UNSUPPORTED));
     }
@@ -984,6 +1000,7 @@ pub(super) fn observe_texel_registration(
         texel_registration_range_fits(offset, range)
             && placed.offset.checked_add(placed.len).is_some_and(|end| offset + range <= end)
     });
+    let watch = watch.predicate("bindless::texel_registration_range_fits");
     watch.assumed(R::RegisterAllocation, 0, fits, "texel_format_alignment_and_element_count_are_admissible",
         Some(range), Some(super::fmtbuf::refusal::TEXEL_RANGE_OVER_LIMIT));
     if fits && binding.is_none_or(valid) {
@@ -991,7 +1008,7 @@ pub(super) fn observe_texel_registration(
         // Actual driver allocation, cached reuse and slot allocation belong to
         // the canonical registration. The preview touches none of that state.
         watch.record(R::RegisterAllocation, 1, Outcome::Residual(
-            "texel_view_allocation_requires_vkCreateBufferView_and_slot_result",
+            "hypothetical_texel_registration_has_no_vkCreateBufferView_status_or_bindless_slot_assignment",
         ), None, None);
     }
 }

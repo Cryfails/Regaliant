@@ -21,7 +21,93 @@
 //! image creation, one copy of its levels and one view for each view it had, once. A bind of an image already viewable as the twin pays
 //! only the comparison in `needs_srgb_pair`.
 
-use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::{hostlife::vk_lost, images::*};
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::{RangeRule, Watch};
+
+type PairLimits = (u32, u32, u32);
+type PairShape = (u32, u32, u32, u32);
+
+fn pair_candidate(format: vk::Format, volume: bool, lists: bool) -> Option<vk::Format> {
+    srgb_pair_of(format, lists, !volume)
+}
+
+fn pair_fits((width, height, layers, levels): PairShape, (extent, max_layers, mips): PairLimits) -> bool {
+    width <= extent && height <= extent && layers <= max_layers && levels <= mips
+}
+
+fn pair_limits(c: &crate::gpu::vk::Ctx, format: vk::Format, twin: vk::Format,
+    usage: vk::ImageUsageFlags, cube_ok: bool,
+) -> Result<PairLimits, vk::Result> {
+    // Vulkan VkImageCreateInfo-pNext-06722:
+    // each listed format must be compatible with the image format (or its
+    // block-compatible class when permitted). The query tests the exact
+    // mutable image, usage, and list offered by this physical device.
+    let formats = [format, twin];
+    let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+    let info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(format)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .flags(vk::ImageCreateFlags::MUTABLE_FORMAT
+            | if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+        .push_next(&mut list);
+    let mut out = vk::ImageFormatProperties2::default();
+    unsafe { c.instance.get_physical_device_image_format_properties2(c.pdev, &info, &mut out).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties2")) }?;
+    let p = out.image_format_properties;
+    Ok((p.max_extent.width.min(p.max_extent.height), p.max_array_layers, p.max_mip_levels))
+}
+
+pub(in crate::gpu::native_frame) fn observe_pair_with(
+    format: vk::Format, volume: bool, lists: bool, shape: PairShape,
+    query: impl FnOnce(vk::Format) -> Result<Option<PairLimits>, vk::Result>,
+    watch: impl Watch,
+) {
+    let watch = watch.predicate("srgbpair::pair_candidate_and_pair_fits");
+    let pair = match pair_candidate(format, volume, lists).filter(|&twin| twin != format) {
+        Some(twin) => match query(twin) {
+            Ok(limits) => limits.filter(|&limits| pair_fits(shape, limits)).map(|_| twin),
+            Err(_) => {
+                watch.unknown(RangeRule::ImageSrgbPair, "srgb_pair_format_properties_query_failed");
+                return;
+            }
+        },
+        None => None,
+    };
+    let result = degamma_view_format(format, format, pair);
+    watch.result(RangeRule::ImageSrgbPair, &result);
+}
+
+pub(super) fn observe_pair(spec: &TextureSpec, watch: impl Watch) {
+    use std::sync::{Mutex, OnceLock};
+
+    let Some(c) = crate::gpu::vk::try_ctx() else {
+        watch.unknown(RangeRule::ImageSrgbPair, "physical_device_image_format_list_offer_unavailable");
+        return;
+    };
+    let shape = (spec.t.width, spec.t.height, spec.layers, spec.levels);
+    let unsupported_shape = spec.dim == Dim::D3 || spec.samples != 1 || vkformat::is_depth_stencil(spec.format);
+    let usage = NativeImages::<NoDiag>::usage_of(spec.format, false);
+    let cube = matches!(spec.dim, Dim::Cube | Dim::CubeArray);
+    type Offers = HashMap<(vk::Format, vk::ImageUsageFlags, bool), Option<PairLimits>>;
+    static OFFERS: OnceLock<Mutex<Offers>> = OnceLock::new();
+    watch.under_proof("source_is_new_dense_texture_with_own_format", || {
+        observe_pair_with(spec.format, unsupported_shape, crate::gpu::vk::image_format_list(), shape, |twin| {
+            let key = (spec.format, usage, cube);
+            let mut offers = OFFERS.get_or_init(Default::default).lock().unwrap();
+            if let Some(&limits) = offers.get(&key) {
+                return Ok(limits);
+            }
+            let limits = match pair_limits(c, spec.format, twin, usage, cube) {
+                Ok(limits) => Some(limits),
+                Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => None,
+                Err(other) => return Err(other),
+            };
+            offers.insert(key, limits);
+            Ok(limits)
+        }, watch);
+    });
+}
 
 #[derive(Default)]
 pub(in crate::gpu::native_frame::images) struct ViewFamily {
@@ -37,6 +123,17 @@ pub(in crate::gpu::native_frame::images) struct ViewFamily {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Decide a mutable-format pair from the exact Vulkan offer. Properties
+    /// are queried once per format, usage and cube-compatible flag.
+    pub(in crate::gpu::native_frame::images) fn srgb_pair_for(&mut self, format: vk::Format, usage: vk::ImageUsageFlags,
+        cube_ok: bool, volume: bool, shape: PairShape,
+    ) -> Option<vk::Format> {
+        let twin = pair_candidate(format, volume, crate::gpu::vk::image_format_list())?;
+        let limits = *self.srgb_views.srgb_limits.entry((format.as_raw(), usage.as_raw(), cube_ok))
+            .or_insert_with(|| pair_limits(ctx(), format, twin, usage, cube_ok).ok());
+        limits.filter(|&limits| pair_fits(shape, limits)).map(|_| twin)
+    }
+
     /// The image at `base` made again viewable as its format's sRGB twin, its contents carried over on the GPU (see the module doc). Ok with
     /// nothing changed where the image cannot be (or need not be) made so: the caller's `degamma_view_format` names the refusal. `Err`: the
     /// image is bound as a render target by the current command (`surface_alias`), or a Vulkan call failed (`image_create`).

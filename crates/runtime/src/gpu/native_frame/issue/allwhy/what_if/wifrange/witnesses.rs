@@ -17,6 +17,8 @@ use ash::vk;
 use rdna::analysis::{Prov, Ptr, ResKind};
 use std::{cell::RefCell, collections::BTreeMap};
 
+#[path = "witness_descriptors.rs"] mod witness_descriptors;
+
 const AT: At = At {
     queue: 3,
     submit: 5,
@@ -330,7 +332,7 @@ fn table_checks(watch: impl Watch) {
 struct Witness {
     pass: bool,
     fail: bool,
-    residual: bool,
+    residual: Option<&'static str>,
     exact: bool,
     assumed: bool,
     tainted: bool,
@@ -341,15 +343,16 @@ impl Witness {
     fn mark(&mut self, outcome: Outcome, conditional: bool) {
         self.assumed |= conditional;
         match outcome {
-            Outcome::Exact(_) => self.exact = true,
+            Outcome::Exact(_) | Outcome::Selector { .. } => self.exact = true,
             Outcome::Assumed { .. } => self.assumed = true,
-            Outcome::TaintedWord(_) | Outcome::Tainted { .. } => self.tainted = true,
+            Outcome::TaintedWord(_) | Outcome::Tainted { .. } | Outcome::TaintedPredicate { .. } => self.tainted = true,
             Outcome::Interval { .. }
             | Outcome::MaskedInterval { .. }
             | Outcome::UnsignedWindow { .. }
             | Outcome::U32EdgeWindows { .. }
             | Outcome::PrefixOrMultiple { .. }
             | Outcome::Relation { .. }
+            | Outcome::DescriptorDomain(_)
             | Outcome::Finite { .. }
             | Outcome::MaskEqual { .. }
             | Outcome::ZeroDepends => self.quantified = true,
@@ -360,12 +363,14 @@ impl Witness {
             | Outcome::Exact(true)
             | Outcome::Selector { taken: true, .. }
             | Outcome::TaintedWord(_)
-            | Outcome::Tainted { pass: true } => self.pass = true,
+            | Outcome::Tainted { pass: true }
+            | Outcome::TaintedPredicate { pass: true, .. } => self.pass = true,
             Outcome::Assumed { pass: false, .. }
             | Outcome::Exact(false)
             | Outcome::Selector { taken: false, .. }
-            | Outcome::Tainted { pass: false } => self.fail = true,
-            Outcome::Residual(reason) if !reason.is_empty() => self.residual = true,
+            | Outcome::Tainted { pass: false }
+            | Outcome::TaintedPredicate { pass: false, .. } => self.fail = true,
+            Outcome::Residual(reason) => self.residual = Some(reason),
             // Symbolic coverage and absent/N/A evidence alone are not
             // fixtures for either deterministic outcome.
             _ => {}
@@ -407,9 +412,15 @@ fn missing(catalogue: &str, registered: &BTreeMap<&str, Witness>) -> Vec<String>
         }
         let unavailable = Witness::default();
         let witness = registered.get(id).unwrap_or(&unavailable);
-        // The only allowed bypass is the actual attempted driver/slot
-        // result, explicitly registered as a named residual by preflight.
-        if *mode == "G" && witness.residual {
+        // A residual names an input no replay producer gave the check. A
+        // missing fixture for a decidable branch never counts as a residual.
+        if matches!((*id, witness.residual),
+            ("binding.register.allocation", Some("hypothetical_texel_registration_has_no_vkCreateBufferView_status_or_bindless_slot_assignment"))
+            if witness.assumed && witness.pass && witness.fail)
+            || matches!((*id, witness.residual),
+                ("table.select.null_selected", Some("successful_invocation_table_slot_from_translated_shader_is_not_read_back"))
+                if witness.exact && witness.fail)
+        {
             continue;
         }
         let evaluated = match *mode {
@@ -449,17 +460,19 @@ fn wifrange_witness_audit_rejects_observed_only_and_one_sided_rows() {
     let issues = missing(test, &registered);
     assert_eq!(issues.len(), 2, "{issues:?}");
     assert!(issues.iter().all(|issue| issue.contains("unknown")));
-    assert_eq!(CATALOGUE.lines().count(), 151);
-    eprintln!(
-        "catalogue coverage: {} of 150 rows satisfy the registered mode and both witness requirements",
-        150 - missing(CATALOGUE, &registered).len()
-    );
+    let rows = CATALOGUE.lines().count() - 1;
+    eprintln!("catalogue coverage: {} of {rows} rows with the supplied witnesses",
+        rows - missing(CATALOGUE, &registered).len());
 }
 
 #[test]
-#[ignore = "full catalogue witness gate is pending; run explicitly to print the remaining rule IDs"]
 fn wifrange_every_catalogue_row_has_registered_witnesses() {
-    let missing = missing(CATALOGUE, &coverage());
+    let registered = witness_descriptors::coverage();
+    let mut lines = CATALOGUE.lines();
+    let catalogue = std::iter::once(lines.next().unwrap())
+        .chain(lines.filter(|line| witness_descriptors::owns(line.split('\t').next().unwrap())))
+        .collect::<Vec<_>>().join("\n");
+    let missing = missing(&catalogue, &registered);
     assert!(
         missing.is_empty(),
         "missing {} catalogue obligations:\n{}",

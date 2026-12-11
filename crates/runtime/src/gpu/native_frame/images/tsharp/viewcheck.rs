@@ -145,6 +145,7 @@ fn preflight(
     query: impl Fn(ImageQuery) -> ImageOffer,
     watch: impl Watch,
 ) {
+    let watch = watch.predicate("tsharp::viewcheck::preflight");
     let request = createinfo::Request {
         format: s.format,
         volume: s.dim == Dim::D3,
@@ -267,13 +268,18 @@ pub(super) fn observe(
         }
     };
     let result = texture_spec_mapped(&words, false, false, storage, uses, |_| native);
-    watch.result(R::ImageSpec, &result);
+    watch.predicate("tsharp::texture_spec_mapped").result(R::ImageSpec, &result);
     let Ok(spec) = result else { return };
     if uses.degamma {
-        watch.unknown(
-            R::ImageSpec,
-            "image_view_srgb_pair_requires_source_incarnation",
-        );
+        if !degamma_uses_allowed(uses, storage) {
+            watch.predicate("tsharp::degamma_uses_allowed")
+                .result(R::ImageSrgbPair, &Err::<vk::Format, _>(name::TEXTURE_DEGAMMA_MIXED));
+        } else {
+            srgbpair::observe_pair(&spec, watch);
+        }
+        // The preview evaluates a fresh dense source against the offer. A held
+        // image contributes its declared format list through the native store.
+        watch.unknown(R::ImageSpec, "image_view_srgb_pair_requires_source_incarnation");
         return;
     }
     let (Some(device), Some(offer)) = (crate::gpu::vk::try_ctx(), crate::gpu::offer::current())

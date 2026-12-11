@@ -1,6 +1,6 @@
 //! Command-time observations of guest ranges and resource descriptors.
 
-use super::{At, Blocker, GuestRange, Outcome, Rule, Scope, Unrun};
+use super::{At, Blocker, GuestRange, NativePredicate, Outcome, Rule, Scope, Unrun};
 use crate::gpu::native_frame::issue::seam::BookRef;
 use std::cell::{Cell, RefCell};
 
@@ -11,6 +11,7 @@ pub(in crate::gpu::native_frame) mod witnesses;
 
 const VSHARP: &str = "AMD RDNA2 ISA §7.2.1, §8.1.5 and Table 37";
 const TSHARP: &str = "AMD RDNA2 ISA §8.2.6 Tables 45 and 47; Mesa gfx10-rsrc";
+const SRGB_PAIR: &str = "AMD RDNA2 ISA Tables 45-47; Vulkan Format Compatibility Classes and VkImageCreateInfo-pNext-06722";
 const SSHARP: &str = "AMD RDNA2 ISA §8.2 Table 46";
 const SAMPLER_OFFER: &str = "AMD RDNA2 ISA Table 46; Vulkan VkSamplerCreateInfo and VkPhysicalDeviceLimits";
 const PLAN: &str = "Command-local shader analysis (rdna::analysis::Plan); allwhy6-plan, Implicit skips and coverage closure";
@@ -466,6 +467,7 @@ rules! {
     ImageVolumeMode => ("descriptor.tsharp.volume_mode", "texture_3d_mode_unmodeled", TSHARP),
     ImageVolumeFormat => ("descriptor.tsharp.volume_format", "texture_3d_mips_unmodeled", TSHARP),
     ImageSpec => ("descriptor.tsharp.spec", "-", TSHARP),
+    ImageSrgbPair => ("descriptor.tsharp.srgb_pair", "texture_force_degamma_no_view_format", SRGB_PAIR),
     SamplerPair => ("descriptor.ssharp.pair", "-", SSHARP),
     SamplerAddress => ("descriptor.ssharp.clamp", "rres_sampler_addr_mode", SAMPLER_OFFER),
     SamplerBorder => ("descriptor.ssharp.border", "rres_sampler_border_table", SSHARP),
@@ -482,6 +484,19 @@ pub(crate) trait Watch: Copy {
     fn record(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>, reason: Option<&'static str>);
 
     #[inline(always)]
+    #[track_caller]
+    fn predicate(self, name: &'static str) -> PredicateWatch<Self> {
+        PredicateWatch(self, NativePredicate::here(name))
+    }
+
+    #[inline(always)]
+    fn record_predicate(self, _: NativePredicate, rule: RangeRule, part: u8, result: Outcome,
+        value: Option<u64>, reason: Option<&'static str>,
+    ) {
+        self.record(rule, part, result, value, reason);
+    }
+
+    #[inline(always)]
     fn enabled(self) -> bool { Self::ENABLED }
 
     fn texture_components(self, _: Option<u16>) {}
@@ -496,6 +511,7 @@ pub(crate) trait Watch: Copy {
     fn writer(self, _: bool, _: GuestRange, _: Option<BookRef<'_>>, _: bool) {}
     fn assumed_contents(self, _: bool, _: u64) {}
     fn under_proof<T>(self, _: &'static str, f: impl FnOnce() -> T) -> T { f() }
+    fn under_taint<T>(self, _: &'static str, f: impl FnOnce() -> T) -> T { f() }
 
     #[inline(always)]
     fn exact(self, rule: RangeRule, pass: bool, value: Option<u64>) {
@@ -533,6 +549,23 @@ pub(crate) trait Watch: Copy {
     }
 }
 
+/// A producer opts in at the point that it evaluates the native predicate.
+/// Ordinary Watch records have no predicate marker.
+#[derive(Clone, Copy)]
+pub(crate) struct PredicateWatch<W>(W, NativePredicate);
+
+impl<W: Watch> Watch for PredicateWatch<W> {
+    const ENABLED: bool = W::ENABLED;
+
+    #[inline(always)]
+    fn record(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>, reason: Option<&'static str>) {
+        self.0.record_predicate(self.1, rule, part, result, value, reason);
+    }
+
+    fn texture_components(self, words: Option<u16>) { self.0.texture_components(words); }
+    fn under_proof<T>(self, proof: &'static str, f: impl FnOnce() -> T) -> T { self.0.under_proof(proof, f) }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Site {
     pub stage: &'static str,
@@ -551,6 +584,7 @@ pub(crate) struct Capture<'a> {
     at: At,
     context: Cell<Option<&'static str>>,
     assumption: Cell<Option<&'static str>>,
+    taint: Cell<Option<&'static str>>,
     user: Cell<u32>,
     site: Cell<Site>,
     epoch: u64,
@@ -558,7 +592,7 @@ pub(crate) struct Capture<'a> {
 
 impl<'a> Capture<'a> {
     pub(crate) fn new(at: At, scope: &'a mut Scope, epoch: u64) -> Self {
-        Self { scope: RefCell::new(scope), at, context: Cell::new(None), assumption: Cell::new(None),
+        Self { scope: RefCell::new(scope), at, context: Cell::new(None), assumption: Cell::new(None), taint: Cell::new(None),
             user: Cell::new(u32::MAX), site: Cell::new(Site::default()), epoch }
     }
 
@@ -579,6 +613,9 @@ impl<'a> Capture<'a> {
             for check in &mut checks[before..] {
                 check.site = Some(self.site.get());
                 check.guard = self.context.get();
+                if let (Some(source), Outcome::Exact(pass)) = (self.taint.get(), check.outcome) {
+                    check.outcome = Outcome::TaintedPredicate { pass, source };
+                }
             }
         }
     }
@@ -604,11 +641,21 @@ impl Watch for &Capture<'_> {
         value
     }
 
+    fn under_taint<T>(self, source: &'static str, f: impl FnOnce() -> T) -> T {
+        let outer = self.taint.replace(Some(source));
+        let value = f();
+        self.taint.set(outer);
+        value
+    }
+
     fn record(self, rule: RangeRule, part: u8, result: Outcome, value: Option<u64>, reason: Option<&'static str>) {
-        self.scope.borrow_mut().checks.entry(self.at).or_default().push(super::Check {
-            rule: Rule::Range(rule), part, outcome: result, value, reason,
-            guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.site.get()), blockers: Vec::new(),
-        });
+        self.push_check(rule, part, result, value, reason, None);
+    }
+
+    fn record_predicate(self, predicate: NativePredicate, rule: RangeRule, part: u8, result: Outcome,
+        value: Option<u64>, reason: Option<&'static str>,
+    ) {
+        self.push_check(rule, part, result, value, reason, Some(predicate));
     }
 
     fn writer(self, blocked: bool, range: GuestRange, book: Option<BookRef<'_>>, blanket: bool) {
@@ -649,7 +696,23 @@ impl Watch for &Capture<'_> {
         checks.push(super::Check {
             rule: Rule::Range(RangeRule::GuestContents), part: 0, value: Some(address), reason: None,
             outcome: Outcome::Assumed { pass, proof: "skipped_writers_leave_this_dword_unchanged" },
-            guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.site.get()), blockers,
+            guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.site.get()), native_predicate: None, blockers,
+        });
+    }
+}
+
+impl Capture<'_> {
+    fn push_check(&self, rule: RangeRule, part: u8, outcome: Outcome, value: Option<u64>,
+        reason: Option<&'static str>, native_predicate: Option<NativePredicate>,
+    ) {
+        let outcome = match (self.taint.get(), outcome) {
+            (Some(source), Outcome::Exact(pass)) => Outcome::TaintedPredicate { pass, source },
+            (_, outcome) => outcome,
+        };
+        self.scope.borrow_mut().checks.entry(self.at).or_default().push(super::Check {
+            rule: Rule::Range(rule), part, outcome, value, reason, native_predicate,
+            guard: self.context.get(), assumption: self.assumption.get(), site: Some(self.site.get()),
+            blockers: Vec::new(),
         });
     }
 }

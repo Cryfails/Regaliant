@@ -25,6 +25,7 @@
 //! `maxVertexInputBindingStride`) and the format's feature flags are checked against the same function's output by the callers.
 
 use ash::vk;
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch;
 use rdna::format::{self, Num};
 use rdna::translate::NumClass;
 
@@ -234,11 +235,15 @@ pub fn map(format: u16, dst_sel: u16) -> Result<Mapped, &'static str> {
     map_used(format, dst_sel, 4)
 }
 
+
+fn native_format(format: u16) -> Option<(vk::Format, rdna::format::Format)> {
+    Some((vulkan(format)?, super::images::format_table::guest(format)?))
+}
+
 /// `map` for a program that takes the first `used` components of the V#'s value (1 to 4): the swizzle of the others is not seen.
 /// `Mapped::swizzle` is the word the load applies when the unit's components are not the ones the V# selects.
 pub fn map_used(format: u16, dst_sel: u16, used: u8) -> Result<Mapped, &'static str> {
-    let mut vkf = vulkan(format).ok_or(refusal::FORMAT_UNSUPPORTED)?;
-    let f = super::images::format_table::guest(format).ok_or(refusal::FORMAT_UNSUPPORTED)?;
+    let (mut vkf, f) = native_format(format).ok_or(refusal::FORMAT_UNSUPPORTED)?;
     let comps = f.components() as u8;
     // (A value of 2 or 3 selects nothing the ISA table defines: refused for a component the program takes; the select of a component it
     // does not take is never seen, as `identity_like` has it.)
@@ -585,11 +590,14 @@ pub(super) fn observe_vsharp_fields(word: Option<u32>, watch: impl super::issue:
     use crate::gpu::desc::{V_TYPE_NOT_BUFFER, V_UNMAPPED_WORD3, V_WORDS_UNMAPPED, Vsharp};
     // RDNA2 ISA Table 37: TYPE is bits 127:126 and must be zero for a buffer.
     // The reserved bit mask is shared with Vsharp::unmapped_field.
-    let ty = word.map_or(Outcome::Finite { encodings: 4, pass_bits: 1 }, |word| {
-        Outcome::Exact(Vsharp::type_of_word(word) == 0)
-    });
+    let watch = watch.predicate("Vsharp::unmapped_field");
+    let ty = word.map_or_else(|| {
+        let pass_bits = (0..4).filter(|ty| Vsharp::buffer_type_valid(ty << 30))
+            .fold(0, |bits, ty| bits | (1 << ty));
+        Outcome::Finite { encodings: 4, pass_bits }
+    }, |word| Outcome::Exact(Vsharp::buffer_type_valid(word)));
     watch.record(R::BufferType, 0, ty, word.map(|w| u64::from(w >> 30)), Some(V_TYPE_NOT_BUFFER));
-    let bits = word.map_or(Outcome::MaskEqual { mask: V_UNMAPPED_WORD3, expected: 0 }, |word| Outcome::Exact(word & V_UNMAPPED_WORD3 == 0));
+    let bits = word.map_or(Outcome::MaskEqual { mask: V_UNMAPPED_WORD3, expected: 0 }, |word| Outcome::Exact(Vsharp::buffer_bits_valid(word)));
     watch.record(R::BufferBits, 0, bits, word.map(|w| u64::from(w & V_UNMAPPED_WORD3)), Some(V_WORDS_UNMAPPED));
 }
 
@@ -597,7 +605,8 @@ pub(super) fn observe_vsharp_format(word: Option<u32>, watch: impl super::issue:
     use super::issue::allwhy::what_if::{Outcome, wifrange::RangeRule as R};
     // RDNA2 ISA Tables 37 and 47. Format is seven bits in V#, independent
     // of the shader's component mask and the Vulkan format feature offer.
-    let mapped = |format| vulkan(format).is_some() && super::images::format_table::guest(format).is_some();
+    let watch = watch.predicate("fmtbuf::native_format");
+    let mapped = |format| native_format(format).is_some();
     if let Some(word) = word {
         let format = ((word >> 12) & 0x7f) as u16;
         watch.record(R::BufferFormat, 0, Outcome::Exact(mapped(format)), Some(format.into()), Some(refusal::FORMAT_UNSUPPORTED));
@@ -616,6 +625,7 @@ pub(super) fn observe_vsharp_oob(records: Option<u32>, word: Option<u32>, watch:
     // RDNA2 ISA Table 35: OOB_SELECT 1/2 permit unbounded offsets once
     // NUM_RECORDS is nonzero. This describes the V# itself. A particular
     // shader may still supply an independent finite range.
+    let watch = watch.predicate("Vsharp::isa_byte_extent_bounded");
     let select = word.map(|w| ((w >> 28) & 3) as u8);
     let outcome = match (records, select) {
         (Some(count), Some(sel)) => Outcome::Exact(Vsharp::isa_byte_extent_bounded(count, sel)),
@@ -624,7 +634,7 @@ pub(super) fn observe_vsharp_oob(records: Option<u32>, word: Option<u32>, watch:
         },
         (_, Some(0 | 3)) => Outcome::Exact(true),
         (None, Some(_)) => Outcome::Interval { pass_through: 0 },
-        (None, None) => Outcome::Relation { domain: "NUM_RECORDS in u32, OOB_SELECT in 0..=3", passes_if: "NUM_RECORDS=0 or OOB_SELECT in {0,3}" },
+        (None, None) => Outcome::DescriptorDomain(super::issue::allwhy::what_if::DescriptorDomain::BufferExtent),
     };
     watch.record(R::BufferOob, 0, outcome, select.map(u64::from), None);
 }
@@ -716,18 +726,31 @@ pub(super) fn texel_view_with_watch(
     let class_mismatch = class != NumClass::Any && m.class != class;
     let unsupported = !supports(m.format, want);
     let view_len_elements = len / u64::from(m.bytes).max(1);
-    let over_limit = view_lead(l, storage, m.bytes, offset).is_some_and(|lead| {
+    let lead = view_lead(l, storage, m.bytes, offset);
+    let over_limit = lead.is_some_and(|lead| {
         view_len_elements.checked_add(lead).is_none_or(|n| n > u64::from(l.max_texel_elements))
     });
-    let unaligned = view_lead(l, storage, m.bytes, offset).is_none();
+    let unaligned = lead.is_none();
     if watch.enabled() {
+        let watch = watch.predicate("fmtbuf::texel_view_with_watch");
         watch.record(R::TexelOffer, 0, Outcome::Selector { taken: !unsupported, route: "device_offers_texel_view_format" }, Some(u64::from(unified)), None);
         watch.record(R::TexelAlign, 0, Outcome::Selector { taken: !unaligned, route: "offset_has_aligned_texel_view" }, Some(offset), None);
-        if unaligned {
-            watch.record(R::TexelLimit, 0, Outcome::NotApplicable("no_aligned_texel_view_offset"), None, None);
-        } else {
+        if let Some(lead) = lead {
             watch.record(R::TexelLimit, 0, Outcome::Selector { taken: !over_limit, route: "device_accepts_texel_view_length" }, Some(view_len_elements), None);
+            let offered = u64::from(l.max_texel_elements);
+            watch.record(R::TexelLimit, 1, Outcome::UnsignedWindow {
+                lo: u64::from(lead > offered), hi: offered.saturating_sub(lead),
+                max: u64::MAX / u64::from(m.bytes).max(1),
+            }, Some(lead), Some("texel_length_in_elements_under_fixed_prefix"));
+        } else {
+            watch.record(R::TexelLimit, 0, Outcome::NotApplicable("no_aligned_texel_view_offset"), None, None);
         }
+        // A whole-element prefix k is usable iff it reaches an aligned
+        // offset without crossing zero. Residues repeat every alignment.
+        watch.record(R::TexelAlign, 1, Outcome::DescriptorDomain(
+            super::issue::allwhy::what_if::DescriptorDomain::TexelAlignment {
+                element: m.bytes.max(1), alignment: view_alignment(l, storage, m.bytes),
+            }), Some(offset), None);
     }
     // A view's elements are `m.bytes` apart from the view's start: a stride or a constant offset that is not a whole number of elements puts
     // the element the ISA's address math names (`stride * index + offset`, bytes: RDNA 2 ISA 8.1, Table 37 "Stride", Table 34, the linear

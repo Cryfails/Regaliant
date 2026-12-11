@@ -23,6 +23,7 @@
 #![allow(dead_code)]
 
 use crate::gpu::native_frame::hostlife::vk_lost;
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -610,10 +611,8 @@ pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, 
     let aniso = aniso_rule(s, caps).0;
     // The secondary bias: scaled by the perf_mod of the T#s the sampler is used with, which must be known (`SampleUses::perf_mod`).
     let sec = lod_bias_sec_raw(s);
-    let sec_bias = match (sec, uses.perf_mod) {
-        (0, _) => 0,
-        (_, Some(k)) => lod_bias_sec_scaled(sec, k),
-        (_, None) => return refuse(BITS_UNMAPPED, "lod_bias_sec"),
+    let Some(sec_bias) = secondary_bias(sec, uses.perf_mod) else {
+        return refuse(BITS_UNMAPPED, "lod_bias_sec");
     };
     let lod_bias = primary_bias(s[2]) + sec_bias;
     if bias_exceeds_offer(lod_bias, caps.max_lod_bias) {
@@ -664,6 +663,10 @@ fn mip_mode(value: u32) -> Option<Mip> {
 
 fn ratio_valid(ratio: u32) -> bool { ratio <= 4 }
 
+fn secondary_bias(sec: i32, perf_mod: Option<u8>) -> Option<i32> {
+    if sec == 0 { Some(0) } else { perf_mod.map(|k| lod_bias_sec_scaled(sec, k)) }
+}
+
 fn primary_bias(word: u32) -> i32 { ((field(word, 0, 14) << 18) as i32) >> 18 }
 
 fn bias_exceeds_offer(bias: i32, offer: f32) -> bool { (bias as f32 / 256.0).abs() > offer }
@@ -691,7 +694,7 @@ pub(in crate::gpu) fn observe_native_fields_with_caps(
     words: [Option<u32>; 4], uses: Option<SampleUses>, caps: Option<SamplerCaps>,
     watch: impl crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch,
 ) {
-    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome as O, wifrange::RangeRule as R};
+    use crate::gpu::native_frame::issue::allwhy::what_if::{DescriptorDomain as D, Outcome as O, wifrange::RangeRule as R};
     // RDNA2 ISA Table 46: CLAMP_X/Y/Z are 3 bits, MAX_ANISO_RATIO is 3,
     // MIP_FILTER and BORDER_COLOR_TYPE are 2. Vary only the read field.
     fn encodings(value: Option<u32>, n: u8, accepts: impl Fn(u32) -> bool) -> O {
@@ -707,14 +710,14 @@ pub(in crate::gpu) fn observe_native_fields_with_caps(
                 _ => O::Unresolved("sampler_mirror_clamp_offer_unobserved"),
             },
         };
-        watch.record(R::SamplerAddress, axis as u8, outcome, clamp.map(u64::from), Some(ADDR_MODE));
+        watch.predicate("rres_sampler::address_mode").record(R::SamplerAddress, axis as u8, outcome, clamp.map(u64::from), Some(ADDR_MODE));
     }
     let ratio = words[0].map(|w| field(w, 9, 3));
     let mip = words[2].map(|w| field(w, 26, 2));
     let border = words[3].map(|w| field(w, 30, 2));
-    watch.record(R::SamplerRatio, 0, encodings(ratio, 8, ratio_valid), ratio.map(u64::from), Some(BITS_UNMAPPED));
-    watch.record(R::SamplerMip, 0, encodings(mip, 4, |v| mip_mode(v).is_some()), mip.map(u64::from), Some(BITS_UNMAPPED));
-    watch.record(R::SamplerBorder, 0, encodings(border, 4, |v| border_mode(v).is_some()), border.map(u64::from), Some(BORDER_TABLE));
+    watch.predicate("rres_sampler::ratio_valid").record(R::SamplerRatio, 0, encodings(ratio, 8, ratio_valid), ratio.map(u64::from), Some(BITS_UNMAPPED));
+    watch.predicate("rres_sampler::mip_mode").record(R::SamplerMip, 0, encodings(mip, 4, |v| mip_mode(v).is_some()), mip.map(u64::from), Some(BITS_UNMAPPED));
+    watch.predicate("rres_sampler::border_mode").record(R::SamplerBorder, 0, encodings(border, 4, |v| border_mode(v).is_some()), border.map(u64::from), Some(BORDER_TABLE));
     for (word, entries) in words.into_iter().zip(UNMAPPED) {
         for &(mask, name) in entries {
             let non_seamless = caps.map(|caps| caps.non_seamless);
@@ -728,7 +731,7 @@ pub(in crate::gpu) fn observe_native_fields_with_caps(
             } else {
                 word.map_or(O::MaskEqual { mask, expected: 0 }, |_| O::Exact(false))
             };
-            watch.record(R::SamplerBits, 0, outcome, word.map(|w| u64::from(w & mask)), Some(BITS_UNMAPPED));
+            watch.predicate("rres_sampler::permits_flag").record(R::SamplerBits, 0, outcome, word.map(|w| u64::from(w & mask)), Some(BITS_UNMAPPED));
         }
     }
     // VUID-VkSamplerCreateInfo-mipLodBias-01069: the absolute value of
@@ -739,14 +742,14 @@ pub(in crate::gpu) fn observe_native_fields_with_caps(
         (Some(word), Some(caps)) => {
             let sec = ((field(word, 14, 6) << 26) as i32) >> 26;
             let perf_mod = uses.and_then(|u| u.perf_mod);
-            let extra = if sec == 0 { Some(0) } else { perf_mod.map(|m| lod_bias_sec_scaled(sec, m)) };
+            let extra = secondary_bias(sec, perf_mod);
             if let Some(extra) = extra {
-                watch.exact(R::SamplerBias, !bias_exceeds_offer(primary_bias(word) + extra, caps.max_lod_bias), Some(u64::from(word & 0xfffff)));
+                watch.predicate("rres_sampler::bias_exceeds_offer").exact(R::SamplerBias, !bias_exceeds_offer(primary_bias(word) + extra, caps.max_lod_bias), Some(u64::from(word & 0xfffff)));
             } else {
                 let pass_bits = (0..8).filter(|&perf_mod| {
                     !bias_exceeds_offer(primary_bias(word) + lod_bias_sec_scaled(sec, perf_mod), caps.max_lod_bias)
                 }).fold(0, |mask, perf_mod| mask | (1 << perf_mod));
-                watch.record(R::SamplerBias, 1, O::Finite { encodings: 8, pass_bits }, Some(u64::from(word & 0xfffff)),
+                watch.predicate("rres_sampler::bias_exceeds_offer").record(R::SamplerBias, 1, O::Finite { encodings: 8, pass_bits }, Some(u64::from(word & 0xfffff)),
                     Some("sampler_secondary_bias_over_texture_perf_mod"));
             }
         }
@@ -759,14 +762,11 @@ pub(in crate::gpu) fn observe_native_fields_with_caps(
             let outcome = if !bias_exceeds_offer(min, limit) {
                 O::Finite { encodings: 1, pass_bits: 1 }
             } else {
-                O::Relation {
-                    domain: "primary=-8192..=8191, secondary=-32..=31, texture_perf_mod=0..=7 or bound view's known value",
-                    passes_if: "abs(primary + round_half_away(secondary * 16 * texture_perf_mod / 7)) <= value (maxSamplerLodBias in 1/256 units)",
-                }
+                O::DescriptorDomain(D::SamplerBias { perf_mod, limit_256: (limit * 256.0) as u32 })
             };
-            watch.record(R::SamplerBias, 2, outcome, Some((limit * 256.0) as u64), Some("sampler_mip_lod_bias_device_limit"));
+            watch.predicate("rres_sampler::bias_exceeds_offer").record(R::SamplerBias, 2, outcome, Some((limit * 256.0) as u64), Some("sampler_mip_lod_bias_device_limit"));
             if let Some(perf_mod) = perf_mod {
-                watch.assumed(R::SamplerPair, 1, true, "sampler_secondary_bias_nonzero", Some(u64::from(perf_mod)), None);
+                watch.predicate("rres_sampler::secondary_bias").assumed(R::SamplerPair, 1, true, "sampler_secondary_bias_nonzero", Some(u64::from(perf_mod)), None);
             }
         }
         (_, None) => watch.unknown(R::SamplerBias, "sampler_bias_device_offer_unproved"),
@@ -778,46 +778,47 @@ pub(in crate::gpu) fn observe_native_fields_with_caps(
             lod_order_valid(mode, field(word, 0, 12), field(word, 12, 12))
         })),
         (None, Some(3)) => O::NotApplicable("mip_filter_reserved"),
-        (None, _) => O::Relation {
-            domain: "MIN_LOD and MAX_LOD in 0..=4095, with MIP_FILTER 1 or 2",
-            passes_if: "MAX_LOD >= MIN_LOD",
-        },
+        (None, _) => O::DescriptorDomain(D::SamplerLod { mip }),
     };
-    watch.record(R::SamplerLod, 0, lod, words[1].map(u64::from), Some(BITS_UNMAPPED));
+    watch.predicate("rres_sampler::lod_order_valid").record(R::SamplerLod, 0, lod, words[1].map(u64::from), Some(BITS_UNMAPPED));
     match (ratio, words[0], words[2], caps) {
-        (Some(0), _, _, _) => watch.record(R::SamplerAnisoOffer, 0, O::NotApplicable("sampler_anisotropy_disabled"), None, None),
+        (Some(0), _, _, _) => watch.predicate("rres_sampler::aniso_rule").record(R::SamplerAnisoOffer, 0, O::NotApplicable("sampler_anisotropy_disabled"), None, None),
         (Some(ratio), _, _, _) if !ratio_valid(ratio) =>
-            watch.record(R::SamplerAnisoOffer, 0, O::NotApplicable("sampler_ratio_reserved"), None, None),
+            watch.predicate("rres_sampler::aniso_rule").record(R::SamplerAnisoOffer, 0, O::NotApplicable("sampler_ratio_reserved"), None, None),
         (Some(_), Some(w0), Some(w2), Some(caps)) => {
             // VkSamplerCreateInfo-anisotropyEnable-01070 and
             // VkSamplerCreateInfo-anisotropyEnable-01071.
             let (effective, notes) = aniso_rule([w0, 0, w2, 0], caps);
             let route = notes[1].or(notes[0]).unwrap_or("sampler_anisotropy_offered");
-            watch.record(R::SamplerAnisoOffer, 0, O::Selector { taken: effective != 0, route }, Some(u64::from(effective)), None);
+            watch.predicate("rres_sampler::aniso_rule").record(R::SamplerAnisoOffer, 0, O::Selector { taken: effective != 0, route }, Some(u64::from(effective)), None);
         }
         (ratio, _, filter, Some(caps)) => {
             for r in ratio.map_or(1..5, |ratio| ratio..ratio + 1) {
                 let accepts = |min_filter| aniso_rule([r << 9, 0, min_filter << 22, 0], caps).0 != 0;
                 let outcome = encodings(filter.map(|word| field(word, 22, 2)), 4, accepts);
-                watch.record(R::SamplerAnisoOffer, r as u8, outcome, Some(u64::from(r)), None);
+                watch.predicate("rres_sampler::aniso_rule").record(R::SamplerAnisoOffer, r as u8, outcome, Some(u64::from(r)), None);
             }
         }
         _ => watch.unknown(R::SamplerAnisoOffer, "sampler_anisotropy_device_offer_unproved"),
     }
-    match (words[2].map(|word| field(word, 14, 6)), uses.and_then(|u| u.perf_mod)) {
-        (Some(0), _) => watch.record(R::SamplerPair, 0, O::NotApplicable("sampler_secondary_bias_disabled"), None, None),
-        (Some(_), Some(perf_mod)) => watch.exact(R::SamplerPair, true, Some(u64::from(perf_mod))),
-        (Some(_), None) => {
-            if uses.is_some() { watch.exact(R::SamplerPair, false, None); }
-            watch.assumed(R::SamplerPair, 0, true, "the_paired_texture_proves_perf_mod", None, None);
+    let sec = words[2].map(|word| lod_bias_sec_raw([0, 0, word, 0]));
+    match (sec, uses.and_then(|u| u.perf_mod)) {
+        (Some(0), _) => watch.predicate("rres_sampler::secondary_bias").record(R::SamplerPair, 0, O::NotApplicable("sampler_secondary_bias_disabled"), None, None),
+        (Some(sec), Some(perf_mod)) => watch.predicate("rres_sampler::secondary_bias").exact(R::SamplerPair,
+            secondary_bias(sec, Some(perf_mod)).is_some(), Some(u64::from(perf_mod))),
+        (Some(sec), None) => {
+            if uses.is_some() { watch.predicate("rres_sampler::secondary_bias").exact(R::SamplerPair, secondary_bias(sec, None).is_some(), None); }
+            watch.predicate("rres_sampler::secondary_bias").assumed(R::SamplerPair, 0, true, "the_paired_texture_proves_perf_mod", None, None);
         }
         (None, perf_mod) => {
-            let classes = if perf_mod.is_some() { 0b11 } else { 0b01 };
-            watch.record(R::SamplerPair, 0, O::Finite { encodings: 2, pass_bits: classes }, None,
+            // Pair applicability depends only on whether SECONDARY is 0.
+            let classes = (0..2).filter(|&sec| secondary_bias(sec, perf_mod).is_some())
+                .fold(0, |bits, sec| bits | (1 << sec));
+            watch.predicate("rres_sampler::secondary_bias").record(R::SamplerPair, 0, O::Finite { encodings: 2, pass_bits: classes }, None,
                 Some("secondary_bias_zero_bit0_nonzero_bit1_with_current_perf_mod_proof"));
             if perf_mod.is_none() {
                 watch.under_proof("the_paired_texture_proves_perf_mod", || {
-                    watch.record(R::SamplerPair, 0, O::Finite { encodings: 2, pass_bits: 0b11 }, None,
+                    watch.predicate("rres_sampler::secondary_bias").record(R::SamplerPair, 0, O::Finite { encodings: 2, pass_bits: 0b11 }, None,
                         Some("secondary_bias_zero_bit0_nonzero_bit1"));
                 });
             }

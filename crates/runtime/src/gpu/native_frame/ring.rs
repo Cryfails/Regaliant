@@ -200,6 +200,11 @@ pub(super) enum TableRefusal {
     Null(u32),
 }
 
+#[cfg(test)]
+pub(super) fn observe_table_ring_bytes(bytes: &[u8], visitor: impl FnMut(u32, u32, TableRefusal)) {
+    read_holes_with_table::<DiagnosticTableKey>(bytes, &[], visitor);
+}
+
 fn read_holes_with_table<K: TableKey>(
     b: &[u8], notes: &[TableNote], mut table_refusal: impl FnMut(u32, u32, TableRefusal),
 ) -> Vec<Hole> {

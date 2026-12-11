@@ -135,11 +135,17 @@ pub(super) fn what_if_pitch(format: u16, width: Option<u32>, word4: Option<u32>)
             let lo = if pitch == 1 || pitch % divisor == 0 { 0 } else { u64::from(pitch) };
             O::UnsignedWindow { lo, hi: u64::from(MAX_WIDTH - 1), max: u64::from(MAX_WIDTH - 1) }
         }
-        (None, None) => O::Relation {
-            domain: "pitch and width in 1..=16384, known element size and compressed block form",
-            passes_if: "pitch=1 or pitch<width or ((pitch in blocks or texels)*element_bytes)%256=0, with whole blocks required",
-        },
+        (None, None) => O::DescriptorDomain(super::super::issue::allwhy::what_if::DescriptorDomain::LinearPitch {
+            divisor: Some(divisor), width: None, pitch: None,
+        }),
     }
+}
+
+pub(super) fn what_if_unread_pitch_format(width: Option<u32>, word4: Option<u32>) -> super::super::issue::allwhy::what_if::Outcome {
+    use super::super::issue::allwhy::what_if::{DescriptorDomain, Outcome};
+    Outcome::DescriptorDomain(DescriptorDomain::LinearPitch {
+        divisor: None, width, pitch: word4.map(|word| (word & (DEPTH_MASK | PITCH_MSB)) + 1),
+    })
 }
 
 /// Whether this T# is a linear block-compressed 2D one that names a custom pitch (the census row `texture_linear_bc_pitch_texels`).

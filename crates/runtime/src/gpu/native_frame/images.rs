@@ -64,7 +64,8 @@ use refill::refill_overwrite;
 #[cfg(test)]
 pub use refill_overwrite::covered_layers as covered_layers_of;
 use stagingretire::upload;
-use tsharp::{envelope, srgbpair};
+use tsharp::envelope;
+pub(in crate::gpu::native_frame) use tsharp::srgbpair;
 
 use super::prtpics::policy::Policy as PicturePolicy;
 use super::dccextent;
@@ -1339,7 +1340,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             reasons.extend(tsharp::storage_view_refusal(&s, write));
         }
         if uses.degamma {
-            if uses.no_degamma || write {
+            if !tsharp::degamma_uses_allowed(uses, write) {
                 if !OBSERVE { return vec![name::TEXTURE_DEGAMMA_MIXED]; }
                 reasons.push(name::TEXTURE_DEGAMMA_MIXED);
             }

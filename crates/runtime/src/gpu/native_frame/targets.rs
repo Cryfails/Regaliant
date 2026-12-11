@@ -1134,19 +1134,36 @@ fn depth_of(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, DsFacts)
 }
 
 fn depth_of_with<const REPORT: bool>(regs: &Regs, modes: &Modes, visit: Option<&mut DrawVisit<'_>>) -> Result<(Option<DepthTarget>, DsFacts), &'static str> {
-    let result = depth_attachment(regs, modes);
     if REPORT && let Some(visit) = visit {
-        use wifdraw::Edge;
-        let (edge, reason) = match &result {
-            Ok(_) => (Edge::Pass, None),
-            Err(reason) => (Edge::Fail, Some(*reason)),
+        let result = if let Some(mut evaluation) = visit.evaluation(DEPTH_FORM_ROW, "assume_depth_attachment", "db_register_form",
+            rdna::seal::Provenance::Premise { missing: "the draw reaches depth/stencil attachment assembly",
+                preserved: "proved DB registers and the device's stencil-export mode" },
+            u64::from(modes.stencil_export), "depth_attachment_form") {
+            admit_depth_attachment(&mut evaluation, regs, modes)
+        } else {
+            admit_depth_attachment(&mut rdna::seal::Evaluation::off(), regs, modes)
         };
-        visit.branch(DEPTH_FORM, 8, edge, None, reason, DecisionForm::Exact);
+        visit.named(DEPTH_FORM, 8, DrawOutcome::Exact(result.is_ok()), None, result.as_ref().err().copied().unwrap_or("-"));
+        return result;
     }
-    result
+    admit_depth_attachment(&mut rdna::seal::Evaluation::off(), regs, modes)
 }
 
-fn depth_attachment(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, DsFacts), &'static str> {
+pub(super) const DEPTH_FORM_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey { family: "wifdraw",
+    owner: "targets.rs::depth_of", check: "draw.depth.attachment_form", part: "predicate part",
+    prerequisite: "depth attachment required with register proof" };
+
+#[inline(always)]
+pub(super) fn admit_depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    regs: &Regs, modes: &Modes,
+) -> Result<(Option<DepthTarget>, DsFacts), &'static str> {
+    let attachment = depth_attachment(evaluation, regs, modes);
+    rdna::consume_decision!(P, evaluation, "draw.depth.form.admission", attachment)
+}
+
+fn depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    regs: &Regs, modes: &Modes,
+) -> Result<(Option<DepthTarget>, DsFacts), &'static str> {
     let zinfo = ctx(regs, 0x28040);
     let sinfo = ctx(regs, 0x28044);
     let (zfmt, stencil) = (zinfo & 3, sinfo & 1 != 0);
@@ -1154,11 +1171,13 @@ fn depth_attachment(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, 
         // No depth surface bound: the facts of a draw with no aspect.
         return Ok((None, ds_regs(regs, false, false).facts()));
     }
-    let format = tables::depth_format(zfmt, stencil).map_err(|_| refusal::DEPTH_FORMAT_UNMAPPED)?;
+    let Ok(format) = tables::depth_format(zfmt, stencil) else {
+        return rdna::decide!(P, evaluation, "draw.depth.form.format_unmapped", Err(refusal::DEPTH_FORMAT_UNMAPPED));
+    };
     let has_depth = zfmt != 0;
     let facts = ds_regs(regs, has_depth, stencil).facts();
     if facts.clear_z || facts.clear_s {
-        return Err(refusal::DEPTH_CLEAR_UNSUPPORTED);
+        return rdna::decide!(P, evaluation, "draw.depth.form.legacy_clear", Err(refusal::DEPTH_CLEAR_UNSUPPORTED));
     }
     // A plane the draw only bounds-tests is still bound: the depth bounds test reads the stored depth (Vulkan, Fragment Operations: it
     // is skipped only with no depth attachment), and DEPTH_BOUNDS_ENABLE is independent of Z_ENABLE (PAL `SetupDbDepthControl`).
@@ -1178,14 +1197,19 @@ fn depth_attachment(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, 
         // The draw's own words for `drawstate::stencil` (`draw::record`): the bounds bit from the planes bound.
         let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(tests_can_reject_of(dctl, has_depth, stencil).bounds) << 3);
         let words = stencil_export::Words { shader_control, dctl: stencil_dctl, sctl: stencil_control(regs), refm: facts.refm, refm_bf: facts.refm_bf, z_test: facts.z_test };
-        stencil_export::decide(&words, modes.stencil_export)?;
+        if let Err(why) = stencil_export::decide(&words, modes.stencil_export) {
+            return rdna::decide!(P, evaluation, "draw.depth.form.stencil_export_unavailable", Err(why));
+        }
     }
     let size = ctx(regs, 0x2801C);
     let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
     let base = if has_depth { ((ctx(regs, 0x28048) as u64) << 8) | ((ctx(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
-    let slices = super::images::depth_target_view(ctx(regs, 0x28008), zinfo)
-        .or_else(|why| Err(super::images::depth_target_spec(regs).err().unwrap_or(why)))?;
-    Ok((
+    let slices = match super::images::depth_target_view(ctx(regs, 0x28008), zinfo) {
+        Ok(slices) => slices,
+        Err(why) => return rdna::decide!(P, evaluation, "draw.depth.form.view_unproved",
+            Err(super::images::depth_target_spec(regs).err().unwrap_or(why))),
+    };
+    rdna::decide!(P, evaluation, "draw.depth.form.bound", Ok((
         Some(DepthTarget {
             base,
             stencil_base: if stencil { stencil_base } else { 0 },
@@ -1199,7 +1223,7 @@ fn depth_attachment(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, 
             htile: super::images::depth_htile_enabled(zinfo).then(|| super::images::htile_layout(regs, sinfo)),
         }),
         facts,
-    ))
+    )))
 }
 
 /// The scissor rectangles of a draw as `scissor_of` takes them: the (top-left, bottom-right) words of PA_SC_SCREEN_SCISSOR (0x28030),

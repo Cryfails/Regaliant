@@ -3,9 +3,14 @@ use ash::vk;
 use super::ledger::Ledger;
 use super::predicate::ImagePredicate;
 use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::{DrawRule, Visit}};
+use ash::vk::Handle as _;
+use rdna::seal::{Evaluation, EvaluationPolicy, Provenance, RowKey};
 
 const LOAD_SOURCE: &str = "Vulkan VkAttachmentLoadOp and VkRenderingInfo; current native image incarnation and ledger";
 const VIEW_CONTENTS: DrawRule = DrawRule::new("draw.attachment.non_attachment_views", hole::IMAGE_CONTENTS_UNPROVEN, "Vulkan VkImageSubresourceRange; NativeImages::unproven_view and image ledger");
+const VIEW_ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: "images/attachment.rs::unproven_view",
+    check: "draw.attachment.non_attachment_views", part: "route/occurrence",
+    prerequisite: "held read-view incarnation, color/depth/stencil aspect, each requested mip and layer" };
 const CELL_CONTENTS: DrawRule = DrawRule::new("draw.attachment.cell_contents", hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE);
 
 fn identity_matches(e: &Entry, surface: &Surface) -> bool {
@@ -30,6 +35,116 @@ fn area_inside(rect: CoverRect, extent: (u32, u32)) -> bool {
 
 fn inside_layers(first: u32, count: u32, layers: u32) -> Option<u32> {
     first.checked_add(count).filter(|&end| count != 0 && end <= layers)
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_frame::images) enum AttachmentGate<'a> {
+    Incarnation(Option<&'a Entry>),
+    Identity(&'a Entry, &'a Surface),
+    Extent((u32, u32)),
+    Shape(&'a Entry),
+    Aspect(&'a Entry, &'a Surface),
+    Area(CoverRect, (u32, u32)),
+}
+
+impl AttachmentGate<'_> {
+    pub(in crate::gpu::native_frame::images) fn row(&self) -> RowKey<'static> {
+        let check = match self {
+            Self::Incarnation(_) => "draw.attachment.incarnation_present",
+            Self::Identity(..) => "draw.attachment.surface_identity",
+            Self::Extent(_) => "draw.attachment.extent_nonzero",
+            Self::Shape(_) => "draw.attachment.image_shape",
+            Self::Aspect(..) => "draw.attachment.color_aspect",
+            Self::Area(..) => "draw.attachment.area_inside_extent",
+        };
+        RowKey { family: "wifdraw", owner: "images/attachment.rs::holes", check,
+            part: "slot/area/layer", prerequisite: "real Surface and first layer/count/rectangle" }
+    }
+}
+
+#[inline(always)]
+fn attachment_gate_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, input: AttachmentGate<'_>) -> bool {
+    let passed = match input {
+        AttachmentGate::Incarnation(entry) => entry.is_some(),
+        AttachmentGate::Identity(entry, surface) => identity_matches(entry, surface),
+        AttachmentGate::Extent(extent) => extent_nonzero(extent),
+        AttachmentGate::Shape(entry) => image_shape(entry),
+        AttachmentGate::Aspect(entry, surface) => is_color(entry, surface),
+        AttachmentGate::Area(rect, extent) => area_inside(rect, extent),
+    };
+    if passed {
+        rdna::decide!(P, evaluation, "draw.attachment.load_guard.accept", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.attachment.load_guard.refuse", false)
+    }
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn admit_attachment_gate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, input: AttachmentGate<'_>) -> bool {
+    let accepted = attachment_gate_predicate(evaluation, input);
+    rdna::consume_decision!(P, evaluation, "draw.attachment.load_guard.admission", accepted)
+}
+
+#[inline(always)]
+fn load_attachment_gate<const MARK: bool>(input: AttachmentGate<'_>, surface: &Surface, part: u8,
+    value: Option<u64>, shadow: Option<&mut Visit<'_>>,
+) -> bool {
+    if MARK && let Some(visit) = shadow {
+        let row = input.row();
+        let scenario = super::target_spec::colorproof::PAIR_SLOTS.get(part as usize).copied().unwrap_or("attachment");
+        let accepted = if let Some(mut evaluation) = visit.replay_target_evaluation(row, scenario, "load_operand",
+            surface.image.as_raw(), 0, "bound color surface and attachment load region") {
+            admit_attachment_gate(&mut evaluation, input)
+        } else {
+            admit_attachment_gate(&mut Evaluation::off(), input)
+        };
+        visit.check(DrawRule::new(row.check, hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE), part, Outcome::Exact(accepted), value);
+        return accepted;
+    }
+    admit_attachment_gate(&mut Evaluation::off(), input)
+}
+
+pub(in crate::gpu::native_frame::images) const LAYER_SPAN: RowKey<'static> = RowKey {
+    family: "wifdraw", owner: "images/attachment.rs::holes", check: "draw.attachment.layer_span",
+    part: "slot/area/layer", prerequisite: "real Surface and first layer/count/rectangle",
+};
+
+#[inline(always)]
+fn attachment_layers_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, first: u32, count: u32, layers: u32) -> Option<u32> {
+    match inside_layers(first, count, layers) {
+        Some(end) => rdna::decide!(P, evaluation, "draw.attachment.layer_span.inside", Some(end)),
+        None => rdna::decide!(P, evaluation, "draw.attachment.layer_span.outside", None),
+    }
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn admit_attachment_layers<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
+    first: u32, count: u32, layers: u32,
+) -> Option<u32> {
+    let end = attachment_layers_predicate(evaluation, first, count, layers);
+    rdna::consume_decision!(P, evaluation, "draw.attachment.layer_span.admission", end)
+}
+
+pub(in crate::gpu::native_frame::images) const REFILL_CURRENT: RowKey<'static> = RowKey { family: "wifdraw", owner: "images/attachment.rs::holes",
+    check: "draw.attachment.refill_current", part: "predicate part", prerequisite: "valid colour attachment cell" };
+
+#[inline(always)]
+fn attachment_refill_predicate<P: EvaluationPolicy, D: ImageDiagnostics>(evaluation: &mut Evaluation<'_, P>,
+    images: &NativeImages<D>, base: u64, layer: u32,
+) -> bool {
+    if images.refill_view_owed(base, (0, 0), (layer, 1)) {
+        rdna::decide!(P, evaluation, "draw.attachment.refill.owed", false)
+    } else {
+        rdna::decide!(P, evaluation, "draw.attachment.refill.current", true)
+    }
+}
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn admit_attachment_refill<P: EvaluationPolicy, D: ImageDiagnostics>(evaluation: &mut Evaluation<'_, P>,
+    images: &NativeImages<D>, base: u64, layer: u32,
+) -> bool {
+    let current = attachment_refill_predicate(evaluation, images, base, layer);
+    rdna::consume_decision!(P, evaluation, "draw.attachment.refill.admission", current)
 }
 
 #[inline(always)]
@@ -89,26 +204,32 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
     let unproven = || if MARK { Vec::new() } else { vec![Hole::new(hole::IMAGE_CONTENTS_UNPROVEN, surface.base)] };
     let base = images.canon(surface.base);
     macro_rules! load_gate {
-        ($id:literal, $pass:expr, $value:expr, $reason:expr, $accept:literal, $refuse:literal) => {
-            ImagePredicate::legacy_branch::<MARK>($id, $pass, $accept, $refuse, |marker| {
-                if let Some(visit) = &mut shadow {
-                    let rule = DrawRule::new($id, hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE);
-                    visit.image_predicate(rule, part, $value, $reason, marker);
-                }
-            })
+        ($input:expr, $value:expr) => {
+            load_attachment_gate::<MARK>($input, surface, part, $value, shadow.as_deref_mut())
         };
     }
     let entry = images.active.surfaces.get(&base);
-    let held = load_gate!("draw.attachment.incarnation_present", entry.is_some(), Some(base), hole::IMAGE_CONTENTS_UNPROVEN, "held", "missing");
+    let held = load_gate!(AttachmentGate::Incarnation(entry), Some(base));
     let Some(e) = entry.filter(|_| held) else { return unproven() };
     let extent = (surface.extent.width, surface.extent.height);
-    let end = inside_layers(first, count, e.layers);
-    let inside = load_gate!("draw.attachment.layer_span", end.is_some(), Some(base), hole::IMAGE_CONTENTS_UNPROVEN, "inside", "outside");
-    let Some(end) = end.filter(|_| inside) else { return unproven() };
-    if !load_gate!("draw.attachment.surface_identity", identity_matches(e, surface), Some(base), hole::IMAGE_CONTENTS_UNPROVEN, "matches", "different")
-        || !load_gate!("draw.attachment.extent_nonzero", extent_nonzero(extent), Some(base), hole::IMAGE_CONTENTS_UNPROVEN, "nonzero", "zero")
-        || !load_gate!("draw.attachment.image_shape", image_shape(e), Some(base), hole::IMAGE_CONTENTS_UNPROVEN, "layered", "unsupported_shape")
-        || !load_gate!("draw.attachment.color_aspect", is_color(e, surface), Some(base), hole::IMAGE_CONTENTS_UNPROVEN, "color", "wrong_aspect")
+    let end = if MARK && let Some(visit) = &mut shadow {
+        let end = if let Some(mut evaluation) = visit.replay_target_evaluation(LAYER_SPAN, super::target_spec::target_slot(part),
+            "load_operand", surface.image.as_raw(), 0, "bound color surface and attachment layer span") {
+            admit_attachment_layers(&mut evaluation, first, count, e.layers)
+        } else {
+            admit_attachment_layers(&mut Evaluation::off(), first, count, e.layers)
+        };
+        visit.check(DrawRule::new(LAYER_SPAN.check, hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE), part,
+            Outcome::Exact(end.is_some()), Some(base));
+        end
+    } else {
+        admit_attachment_layers(&mut Evaluation::off(), first, count, e.layers)
+    };
+    let Some(end) = end else { return unproven() };
+    if !load_gate!(AttachmentGate::Identity(e, surface), Some(base))
+        || !load_gate!(AttachmentGate::Extent(extent), Some(base))
+        || !load_gate!(AttachmentGate::Shape(e), Some(base))
+        || !load_gate!(AttachmentGate::Aspect(e, surface), Some(base))
     {
         return unproven();
     }
@@ -119,7 +240,7 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
         }
         return Vec::new();
     }
-    if !load_gate!("draw.attachment.area_inside_extent", area_inside(rect, extent), None, hole::IMAGE_CONTENTS_UNPROVEN, "inside", "outside") {
+    if !load_gate!(AttachmentGate::Area(rect, extent), None) {
         return unproven();
     }
     let make = |n: &str, layer| Hole {
@@ -131,8 +252,20 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
         // A clean upload interval is initial content evidence. Binding the image or finding its
         // pending list empty is insufficient, including at the first touch of a carried image.
         let created = e.filled.0 != 0 || e.holes().at(0, layer);
-        let owed = !load_gate!("draw.attachment.refill_current", !images.refill_view_owed(base, (0, 0), (layer, 1)),
-            Some(u64::from(layer)), name::IMAGE_MEMORY_WRITE_NOT_APPLIED, "current", "refill_owed");
+        let current = if MARK && let Some(visit) = &mut shadow {
+            let pass = if let Some(mut evaluation) = visit.replay_target_evaluation(REFILL_CURRENT, "attachment_load", "refill_cell",
+                surface.image.as_raw(), 0, "the attachment cell and the command-local refill ledger") {
+                admit_attachment_refill(&mut evaluation, images, base, layer)
+            } else {
+                admit_attachment_refill(&mut Evaluation::off(), images, base, layer)
+            };
+            visit.named(DrawRule::new(REFILL_CURRENT.check, hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE),
+                part, Outcome::Exact(pass), Some(u64::from(layer)), name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
+            pass
+        } else {
+            admit_attachment_refill(&mut Evaluation::off(), images, base, layer)
+        };
+        let owed = !current;
         let reason = if owed {
             if MARK && let Some(visit) = &mut shadow {
                 visit.check(CELL_CONTENTS, part, Outcome::Unresolved("attachment_cell_refill_owed"), Some(u64::from(layer)));
@@ -212,13 +345,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         };
         let part = if entry.aspect == vk::ImageAspectFlags::COLOR { 0 } else if image == key { 1 } else { 2 };
+        let aspect = ["color", "depth", "stencil"][part as usize];
         visit.guarded("read_uses_held_image_incarnation", |visit| {
             for mip in lo..=hi {
                 for layer in layers.0..end {
-                    self.unproven_view_with::<true>(image, key, mip, mip, (layer, 1), |marker, status| {
-                        let cell = (u64::from(mip) << 32) | u64::from(layer);
-                        visit.image_predicate(VIEW_CONTENTS, part, Some(cell), status.map_or("-", |(why, _, _)| why), marker);
-                    });
+                    let status = if let Some(mut evaluation) = visit.resource_evaluation(VIEW_ROW, aspect, "requested_cell",
+                        Provenance::Premise { missing: "the read reaches this held view",
+                            preserved: "held image incarnation, requested aspect and subresource, and ordered image contents" },
+                        entry.image.as_raw(), 0, "held_image_view") {
+                        self.admit_view_contents(&mut evaluation, entry, image, key, (mip, mip), (layer, 1))
+                    } else {
+                        self.admit_view_contents(&mut Evaluation::off(), entry, image, key, (mip, mip), (layer, 1))
+                    };
+                    let cell = (u64::from(mip) << 32) | u64::from(layer);
+                    visit.named(VIEW_CONTENTS, part, Outcome::Exact(status.is_none()), Some(cell), status.map_or("-", |(why, _, _)| why));
                 }
             }
         });
@@ -231,23 +371,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Full subresources share the attachment ledger. A read of a view can reach
     /// every texel, sample and channel in the subresources it names.
     pub(in crate::gpu::native_frame::images) fn unproven_view(&self, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
-        self.unproven_view_with::<false>(image, key, lo, hi, layers, |_, _| {})
-    }
-
-    #[inline(always)]
-    fn unproven_view_with<const MARK: bool>(&self, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32),
-        mark: impl FnOnce(ImagePredicate, Option<(&'static str, u32, bool)>)) -> Option<(&'static str, u32, bool)> {
-        let status = self.read_view_contents(image, key, lo, hi, layers);
-        if ImagePredicate::legacy_branch::<MARK>(VIEW_CONTENTS.id(), status.is_none(), "readable",
-            status.map_or(hole::IMAGE_CONTENTS_UNPROVEN, |(why, _, _)| why), |marker| mark(marker, status)) {
-            None
-        } else {
-            status
-        }
-    }
-
-    #[inline]
-    fn read_view_contents(&self, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
         let entry = self.active.surfaces.get(&image)?;
         self.admit_view_contents(&mut rdna::seal::Evaluation::off(), entry, image, key, (lo, hi), layers)
     }

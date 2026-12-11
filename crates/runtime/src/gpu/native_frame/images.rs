@@ -1582,7 +1582,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         let validate = self.validate_color_clears(colors).and_then(|()| {
             if let Some(clear) = depth {
                 let (lo, hi) = clear.meta.void_range();
-                if colors.iter().any(|color| color.overlaps(lo, hi)) { return Err(COLOR_CLEAR_CHANGED); }
+                if colors.iter().any(|color| !self.admit_color_clear_claim(&mut rdna::seal::Evaluation::off(), color,
+                    target_spec::ColorClearCheck::DepthOverlap((lo, hi)))) { return Err(COLOR_CLEAR_CHANGED); }
             }
             Ok(())
         });
@@ -2699,6 +2700,8 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
 mod tests;
 #[cfg(test)]
 pub(super) use tests::witness_targets;
+#[cfg(test)]
+pub(crate) use tests::witness_targets::fixdrawsb;
 
 #[cfg(test)]
 pub(super) fn wifimg_fence_witnesses(witnesses: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifimg::fence::Witnesses) {

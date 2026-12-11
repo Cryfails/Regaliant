@@ -24,6 +24,7 @@
 //! extent, one DCC size and at most six range compares. No GPU work, no allocation.
 
 use super::*;
+use rdna::seal::{Evaluation, EvaluationPolicy, Provenance, RowKey};
 use std::cell::RefCell;
 
 /// The colour plane's base is zero or off its swizzle block (see the module text).
@@ -60,24 +61,45 @@ pub(super) type Span = Option<(u64, Option<u64>)>;
 
 /// Whether two present planes share a byte (see the module text for the planes without a size).
 pub(super) fn meet(a: (u64, Option<u64>), b: (u64, Option<u64>)) -> bool {
-    meet_with::<false>(a, b, None)
+    admit_color_pair(&mut Evaluation::off(), a, b)
 }
 
 #[inline(always)]
-fn meet_with<const MARK: bool>(a: (u64, Option<u64>), b: (u64, Option<u64>), shadow: Option<(DrawRule, u8, &mut Visit<'_>)>) -> bool {
+fn color_pair_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, a: (u64, Option<u64>), b: (u64, Option<u64>)) -> bool {
     let overlap = match (a.1, b.1) {
         (Some(ae), Some(be)) => a.0 < be && b.0 < ae,
         (Some(ae), None) => b.0 >= a.0 && b.0 < ae,
         (None, Some(be)) => a.0 >= b.0 && a.0 < be,
         (None, None) => a.0 == b.0,
     };
-    let id = if MARK { shadow.as_ref().expect("color pair visit").0.id() } else { "" };
-    !ImagePredicate::legacy_branch::<MARK>(id, !overlap, "disjoint", "overlap", |marker| {
-        if let Some((rule, part, visit)) = shadow {
-            visit.image_predicate(rule, part, None, rule.reason(), marker);
-        }
-    })
+    if overlap {
+        rdna::decide!(P, evaluation, "draw.color.planes.overlap", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.color.planes.disjoint", false)
+    }
 }
+
+#[inline(always)]
+pub(in crate::gpu::native_frame::images) fn admit_color_pair<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, a: (u64, Option<u64>), b: (u64, Option<u64>)) -> bool {
+    let overlap = color_pair_predicate(evaluation, a, b);
+    rdna::consume_decision!(P, evaluation, "draw.color.planes.admission", overlap)
+}
+
+pub(in crate::gpu::native_frame::images) fn color_pair_row(check: &'static str) -> RowKey<'static> {
+    RowKey { family: "wifdraw", owner: "images/colorproof.rs::observe_overlaps", check,
+        part: "slot", prerequisite: "both colour/CMASK/FMASK/DCC planes present" }
+}
+
+pub(in crate::gpu::native_frame::images) fn span_form(a: Option<u64>, b: Option<u64>) -> &'static str {
+    match (a, b) {
+        (None, None) => "two_bases",
+        (None, Some(_)) => "base_then_range",
+        (Some(_), None) => "range_then_base",
+        (Some(_), Some(_)) => "two_ranges",
+    }
+}
+
+pub(in crate::gpu::native_frame::images) const PAIR_SLOTS: [&str; 8] = ["cb0", "cb1", "cb2", "cb3", "cb4", "cb5", "cb6", "cb7"];
 
 /// The first pair of the four planes (in `PLANES` order) that overlaps, by name.
 pub(super) fn first_overlap(spans: &[Span; 4]) -> Option<&'static str> {
@@ -136,7 +158,16 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(regs: &Regs, slot: u32, chec
                 let proved = operands[i] && operands[j];
                 if let Some((a, b)) = pair {
                     let overlap = if proved && prior_pass && first_overlap.is_none() {
-                        meet_with::<true>(a, b, Some((rule, slot as u8, &mut visit)))
+                        let overlap = if let Some(mut evaluation) = visit.evaluation(color_pair_row(name),
+                            PAIR_SLOTS[slot as usize], span_form(a.1, b.1), Provenance::Exact {
+                                facts: "command-local color slot bases and proved plane extents",
+                            }, 0, "color_plane_overlap") {
+                            admit_color_pair(&mut evaluation, a, b)
+                        } else {
+                            meet(a, b)
+                        };
+                        visit.check(rule, slot as u8, Outcome::Exact(!overlap), None);
+                        overlap
                     } else {
                         let why = if proved { "earlier_target_predicate_refused" } else { "color_plane_span_operand_absent" };
                         visit.check(rule, slot as u8, Outcome::Unresolved(why), None);

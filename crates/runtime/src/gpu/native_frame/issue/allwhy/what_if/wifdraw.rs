@@ -1254,12 +1254,26 @@ impl Visit<'_> {
         &mut self, row: RowKey<'static>, scenario: &'static str, class: &'static str, provenance: Provenance,
         device_offer: u64, specialization: &'static str,
     ) -> Option<Evaluation<'_, On>> {
+        self.resource_evaluation(row, scenario, class, provenance, 0, device_offer, specialization)
+    }
+
+    pub(crate) fn resource_evaluation(
+        &mut self, row: RowKey<'static>, scenario: &'static str, class: &'static str, provenance: Provenance,
+        generation: u64, device_offer: u64, specialization: &'static str,
+    ) -> Option<Evaluation<'_, On>> {
         let run = self.scope.sealed_run?;
         let at = self.at;
         Some(Evaluation::begin(&mut self.scope.sealed, || Input {
-            row, scenario, class, occurrence: Occurrence { command: at.cmd(), version: at.seq, generation: 0 },
+            row, scenario, class, occurrence: Occurrence { command: at.cmd(), version: at.seq, generation },
             run, provenance, device_offer, specialization,
         }))
+    }
+
+    pub(crate) fn replay_target_evaluation(&mut self, row: RowKey<'static>, scenario: &'static str,
+        class: &'static str, generation: u64, device_offer: u64, facts: &'static str,
+    ) -> Option<Evaluation<'_, On>> {
+        if !matches!(self.scope.sealed_run, Some(rdna::seal::Run::Replay { .. })) { return None; }
+        self.resource_evaluation(row, scenario, class, Provenance::Exact { facts }, generation, device_offer, "draw_target")
     }
 
     /// Record the selected edge at the call site of the shared predicate.

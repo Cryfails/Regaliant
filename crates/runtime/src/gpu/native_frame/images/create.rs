@@ -11,7 +11,6 @@ impl CreateProof {
 }
 use super::*;
 use super::super::issue::allwhy::what_if::wifdraw::{DrawRule, Visit};
-use super::predicate::ImagePredicate;
 
 pub(super) const TARGET_EXTENT: DrawRule = DrawRule::new(
     "draw.target.creation_extent_offer", name::IMAGE_OVER_LIMIT,
@@ -23,11 +22,43 @@ pub(super) const TARGET_EXTENT: DrawRule = DrawRule::new(
 #[inline(always)]
 pub(super) fn target_extent_fits<const MARK: bool>(req: &Request, offer: &crate::gpu::offer::Offer, cube: bool,
     shadow: Option<(u8, u64, &mut Visit<'_>)>) -> bool {
-    ImagePredicate::legacy_branch::<MARK>(TARGET_EXTENT.id(), req.extent_fits(offer, cube), "within_limits", "exceeds_limits", |marker| {
-        if let Some((part, base, visit)) = shadow {
-            visit.image_predicate(TARGET_EXTENT, part, Some(base), TARGET_EXTENT.reason(), marker);
-        }
-    })
+    if MARK && let Some((part, base, visit)) = shadow {
+        let limits = &offer.report.limits;
+        let dimension_limit = if req.volume { limits.max_image_dimension_3d }
+            else if cube { limits.max_image_dimension_cube } else { limits.max_image_dimension_2d };
+        let offer_id = (u64::from(dimension_limit) << 32) | u64::from(limits.max_image_array_layers);
+        let row = rdna::seal::RowKey { family: "wifdraw", owner: "images/target_spec.rs::observe_target_bind",
+            check: "draw.target.creation_extent_offer", part: "color slot or depth plane", prerequisite: "applicable target bind descendant" };
+        let fits = if let Some(mut evaluation) = visit.evaluation(row, super::target_spec::target_slot(part), "image_limits",
+            rdna::seal::Provenance::Exact { facts: "target width, height, array layers and reported device limits" },
+            offer_id, "draw_target_extent") {
+            admit_target_extent(&mut evaluation, req, offer, cube)
+        } else {
+            admit_target_extent(&mut rdna::seal::Evaluation::off(), req, offer, cube)
+        };
+        visit.check(TARGET_EXTENT, part, Outcome::Exact(fits), Some(base));
+        return fits;
+    }
+    admit_target_extent(&mut rdna::seal::Evaluation::off(), req, offer, cube)
+}
+
+#[inline(always)]
+fn target_extent_predicate<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    req: &Request, offer: &crate::gpu::offer::Offer, cube: bool,
+) -> bool {
+    if req.extent_fits(offer, cube) {
+        rdna::decide!(P, evaluation, "draw.target.extent.within_offer", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.target.extent.exceeds_offer", false)
+    }
+}
+
+#[inline(always)]
+fn admit_target_extent<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    req: &Request, offer: &crate::gpu::offer::Offer, cube: bool,
+) -> bool {
+    let fits = target_extent_predicate(evaluation, req, offer, cube);
+    rdna::consume_decision!(P, evaluation, "draw.target.extent.admission", fits)
 }
 
 

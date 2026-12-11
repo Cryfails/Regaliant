@@ -1402,6 +1402,118 @@ pub(super) mod seam_consumer {
         OneRun { base: MEM, bytes, save_holes: holes }
     }
 
+    fn replay_resource(kind: rdna::analysis::ResKind, dwords: Vec<rdna::analysis::Prov>) -> rdna::analysis::Resource {
+        rdna::analysis::Resource {
+            kind, dwords, written: false, read: true, formatted: false, atomic: false,
+            table: None, extent: None, proven_extent: None, proven_index: 0, proven_voffset: 0,
+            proven_soffset: 0, scalar: false,
+        }
+    }
+
+    #[test]
+    fn replay_compute_uses_every_tsharp_type_and_format_and_independent_sgpr_proof() {
+        use rdna::analysis::{Plan, Prov, ResKind};
+        use ReplayResourceSpec::{Known, Missing, Refused};
+        let mut t = rig(vec![]);
+        let mut regs = Regs::unwritten();
+        regs.set(Space::Sh, REG_RSRC2, 18);
+        let mut texel = replay_resource(ResKind::Buffer, (0..4).map(Prov::User).collect());
+        texel.formatted = true;
+        let plan = Plan { resources: vec![
+            texel,
+            replay_resource(ResKind::Image, (1..=8).map(Prov::User).collect()),
+            replay_resource(ResKind::Sampler, vec![]),
+            replay_resource(ResKind::Global, vec![]),
+        ], ..Plan::default() };
+        let cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+        let cases = (0..16).flat_map(|ty| [6, 7].map(|layers| (ty, 56, layers)))
+            .chain((0..512).map(|format| (9, format, 1)));
+        for (ty, format, layers) in cases {
+            let words = [0x1000, format << 20, 0, ty << 28, layers - 1, 0, 0, 0];
+            for (i, word) in words.into_iter().enumerate() {
+                regs.set(Space::Sh, REG_USER_DATA + 1 + i as u32, word);
+            }
+            let specs = t.c.what_if_resource_specs(&at(), &regs, &cx, &plan);
+            assert_eq!(specs, [
+                Known(ResSpec::Buffer { format: tr::FORMAT_NATIVE, dst_sel: 0 }),
+                image_spec(&crate::gpu::desc::Tsharp::decode(&words)).map_or_else(Refused, Known),
+                Known(ResSpec::Sampler), Known(ResSpec::Global),
+            ], "TYPE={ty}, FORMAT={format}, layers={layers}");
+        }
+        regs.unprove_range(Space::Sh, REG_USER_DATA + 2, 1);
+        let specs = t.c.what_if_resource_specs(&at(), &regs, &cx, &plan);
+        assert_eq!(specs[1], Missing("compute_descriptor_user_sgpr_unproved"));
+        assert_eq!(specs[0], Known(ResSpec::Buffer { format: tr::FORMAT_NATIVE, dst_sel: 0 }));
+    }
+
+    #[test]
+    fn replay_compute_keeps_gpu_written_tsharp_words_as_native_chains() {
+        use rdna::analysis::{Plan, Prov, Ptr, ResKind};
+        use super::super::resolve::{Chain, Op, Src};
+        let mut t = rig(vec![]);
+        let mut regs = Regs::unwritten();
+        regs.set(Space::Sh, REG_RSRC2, 4);
+        regs.set(Space::Sh, REG_USER_DATA, TABLE as u32);
+        regs.set(Space::Sh, REG_USER_DATA + 1, (TABLE >> 32) as u32);
+        let words = [0x1000, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
+        put(&mut t.arena.bytes, TABLE, &words);
+        let image = replay_resource(ResKind::Image, (0..8)
+            .map(|i| Prov::Mem(Ptr::User(0), 4 * i)).collect());
+        let plan = Plan { resources: vec![image], ..Plan::default() };
+        let cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes },
+            &mut t.images, &t.store, &mut t.unrun);
+        let known = image_spec(&crate::gpu::desc::Tsharp::decode(&words)).unwrap();
+        assert_eq!(t.c.what_if_resource_specs(&at(), &regs, &cx, &plan), [ReplayResourceSpec::Known(known)]);
+        struct WithWriter<'a>(&'a OneRun);
+        impl Arena for WithWriter<'_> {
+            fn locate(&self, range: GuestRange) -> Result<BufRef, &'static str> {
+                self.0.locate(range)
+            }
+            fn read(&self, range: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+                self.0.read(range, out)
+            }
+            fn save_hole(&self, range: GuestRange) -> Option<&str> {
+                self.0.save_hole(range)
+            }
+            fn gpu_written(&self, range: GuestRange) -> bool {
+                range.base < TABLE + 16 && range.base + range.len > TABLE + 12
+            }
+        }
+        let arena = WithWriter(&t.arena);
+        let cx = Ctx::replay(Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes },
+            &mut t.images, &t.store, &mut t.unrun);
+        let mut sources = words.map(Src::Known);
+        sources[3] = Src::Chain(Chain { base: TABLE, ops: vec![Op::Deref32(12)] });
+        assert_eq!(t.c.what_if_resource_specs(&at(), &regs, &cx, &plan),
+            [ReplayResourceSpec::Device(vec![Ok(sources)])]);
+    }
+
+    #[test]
+    fn replay_compute_table_uses_its_first_captured_entry_and_names_an_unrun_writer() {
+        use rdna::analysis::{Plan, Prov, ResKind};
+        use ReplayResourceSpec::{Known, Missing};
+        let _device = crate::gpu::offer_modes::test_scope::without_device();
+        let mut t = rig(vec![]);
+        let words = [0x1000, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
+        put(&mut t.arena.bytes, TABLE, &words);
+        put(&mut t.arena.bytes, TABLE + 32, &[0x1000, 56 << 20, 0, 10 << 28, 0, 0, 0, 0]);
+        let mut table = replay_resource(ResKind::ImageTable, vsharp(TABLE, 64).into_iter().map(Prov::Const).collect());
+        table.table = Some(0);
+        let mut plan = Plan { resources: vec![table], ..Plan::default() };
+        plan.table_grids.insert(0, 0);
+        let regs = Regs::unwritten();
+        for (written, expected) in [
+            (false, Known(image_spec(&crate::gpu::desc::Tsharp::decode(&words)).unwrap())),
+            (true, Missing(refusal::UNRUN_WRITER_READ)),
+        ] {
+            if written {
+                t.unrun.note(GuestRange { base: TABLE, len: 4 });
+            }
+            let cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+            assert_eq!(t.c.what_if_resource_specs(&at(), &regs, &cx, &plan), [expected]);
+        }
+    }
+
     /// Records what it is told; a read back answers with `back` (and `patch`: (byte offset, word) after it). The
     /// buffer ranges go through the recorder's own hazard rule, so `hazards.barriers` is the barriers it would record.
     #[derive(Default)]

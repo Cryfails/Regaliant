@@ -8,29 +8,33 @@ use super::{
 };
 use crate::gpu::{
     native_frame::{
-        compute::{self, At, DispatchPacket, GuestRange, Lookup, ProgramRegistry},
+        compute::{self, At, DispatchPacket, GuestRange, Lookup, ProgramRegistry, ReplayResourceSpec},
         hostlife::{self, vk_lost},
-        issue::seam::Ctx,
+        issue::seam::{Ctx, DispatchConsumer},
         regs::{Regs, Space},
     },
     native_pass::direct::{
-        store::compute::{ComputeRegs, native_spec},
+        store::compute::{ComputeRegs, MAX_WORKGROUP, native_spec},
         work,
     },
     offer_modes, vk as device,
 };
 use ash::vk;
+use crate::gpu::desc::Tsharp;
 use rdna::{
     Enc, Inst,
     analysis::{self, Plan, ResKind},
-    translate::{self, BindingKind, PrivateProbe, ResSpec, Spec, Stage},
+    translate::{self, BindingKind, ImageDim, NumClass, PrivateProbe, ResSpec, Spec, Stage, what_if::EmissionInputs},
 };
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
+mod readback;
+
 const COMPUTE: u8 = 2;
+pub(in crate::gpu::native_frame) const MAX_DESCRIPTOR_ROWS: u64 = readback::MAX_ROWS;
 const MAX_JOBS: usize = 8;
 const MAX_GROUP_INVOCATIONS: u32 = 64;
 const MAX_LOOP_TRIPS: u32 = 32;
@@ -46,7 +50,21 @@ const IN_FLIGHT_UNKNOWN: &str = "probe_completion_unconfirmed";
 static UNCONFIRMED_BATCH: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
-pub(crate) struct Queue(Vec<(Job, Vec<At>)>);
+pub(crate) struct Queue {
+    jobs: Vec<(Job, Vec<At>)>,
+    readback: readback::Probe,
+    descriptors: Vec<PendingEmission>,
+}
+
+struct PendingEmission {
+    at: At,
+    words: Vec<u32>,
+    code: Vec<Inst>,
+    plan: Plan,
+    regs: ComputeRegs,
+    wave64: bool,
+    resources: Vec<readback::Resource>,
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Cost {
@@ -57,6 +75,9 @@ pub(super) struct Cost {
     pub covered_pixels: u32,
     pub bytes: u64,
     pub elapsed_us: u128,
+    pub descriptor_batches: usize,
+    pub descriptor_rows: usize,
+    pub descriptor_allocation: u64,
 }
 
 struct Job {
@@ -303,6 +324,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
     regs: &Regs,
     cx: &Ctx<'_>,
     registry: &dyn ProgramRegistry,
+    dispatch: &dyn DispatchConsumer,
 ) {
     if compute::shader_en_clear_noop(packet.initiator) {
         record(
@@ -316,17 +338,30 @@ pub(in crate::gpu::native_frame) fn dispatch(
         );
         return;
     }
+    let rsrc2 = regs.proven(Space::Sh, compute::REG_RSRC2).then(|| regs.get(Space::Sh, compute::REG_RSRC2));
+    super::wiftrans_rdna::lds_size(scope, at, COMPUTE, rsrc2);
+    let wave64 = packet.initiator & compute::INITIATOR_W32 == 0;
     let raw = current_words(program, regs, cx, registry);
     let code = raw.and_then(|mut words| {
         let extent = compute::program_extent(&words);
         if let Err(reason) = extent {
-            let _ = rdna::visit_native_program(&words, |inst| visit_inst(scope, at, &inst, None));
+            super::wiftrans_rdna::program_words(scope, at, COMPUTE, &words);
+            let mut prefix = Vec::new();
+            let _ = rdna::visit_native_program(&words, |inst| {
+                visit_inst(scope, at, &inst, None);
+                prefix.push(inst);
+            });
+            super::wiftrans_rdna::compute_emission(scope, at, COMPUTE, &words, &prefix, None, EmissionInputs {
+                stage: Stage::Compute, plan: None, spec: None, wave64: Some(wave64), local: None,
+                pops_memory_model: offer_modes::current().pops_memory_model, prefix_only: true, spec_assumption: None,
+            });
             return Err(reason);
         }
         words.truncate(extent.unwrap());
         if compute::content_hash(&words) != program {
             return Err("probe_program_hash_differs");
         }
+        super::wiftrans_rdna::program_words(scope, at, COMPUTE, &words);
         let code = rdna::decode_native_program(&words).map_err(|_| "probe_program_undecodable")?;
         Ok((words, code))
     });
@@ -368,7 +403,12 @@ pub(in crate::gpu::native_frame) fn dispatch(
             return;
         }
     };
+    super::wiftrans_rdna::vgprs(scope, at, COMPUTE, &words, &code);
+    super::wiftrans_rdna::dpp(scope, at, COMPUTE, &code);
+    super::wiftrans_rdna::pops_instructions(scope, at, COMPUTE, &words, &code, translate::Stage::Compute);
     let sh = |reg| regs.get(Space::Sh, reg);
+    let rsrc1 = regs.proven(Space::Sh, compute::REG_RSRC1).then(|| sh(compute::REG_RSRC1));
+    super::wiftrans_rdna::float_mode(scope, at, COMPUTE, &code, translate::Stage::Compute, rsrc1);
     let counts = [
         compute::REG_RSRC2,
         compute::REG_NUM_THREAD_X,
@@ -399,11 +439,42 @@ pub(in crate::gpu::native_frame) fn dispatch(
         "plan_errors",
     );
     let usable = plan.as_ref().filter(|plan| plan.errors.is_empty());
+    // RSRC1 is required for full emission, independently of the plan's
+    // narrower register read set. A missing RSRC1 cannot invent a float mode.
+    let mut resources = plan.as_ref().map(|plan| dispatch.what_if_resource_specs(&at, regs, cx, plan)).unwrap_or_default();
+    let mut deferred = false;
+    if let (Some(plan), Some(regs)) = (usable, compute_regs.as_ref())
+        && rsrc1.is_some()
+        && regs.user_sgprs() <= compute::MAX_USER_SGPRS
+        && emission_geometry(regs).is_some()
+        && resources.iter().any(|r| matches!(r, ReplayResourceSpec::Device(_)))
+    {
+        match scope.shader_probes.readback.record(cx, &resources) {
+            Ok(resources) => {
+                scope.shader_probes.descriptors.push(PendingEmission {
+                    at, words: words.clone(), code: code.clone(), plan: plan.clone(),
+                    regs: *regs, wave64, resources,
+                });
+                deferred = true;
+            }
+            Err(reason) => {
+                for resource in &mut resources {
+                    if matches!(resource, ReplayResourceSpec::Device(_)) {
+                        *resource = ReplayResourceSpec::Unavailable(reason);
+                    }
+                }
+            }
+        }
+    }
+    if !deferred {
+        observe_emission(scope, at, &words, &code, plan.as_ref(), compute_regs.as_ref(), rsrc1.is_some(), wave64, &resources);
+    }
+    super::wiftrans_rdna::formatted_accesses(scope, at, COMPUTE, &code, usable);
     for inst in &code {
         visit_inst(scope, at, inst, usable);
     }
-    // A dispatch has no graphics specialization. Read-only probe evidence
-    // cannot close store lookup, device-produced descriptor or record checks.
+    // A diagnostic descriptor specialization cannot establish which store
+    // entry the canonical dispatch found, or which commands it recorded.
     record(
         scope,
         at,
@@ -437,6 +508,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
 
 fn visit_inst(scope: &mut Scope, at: At, inst: &Inst, plan: Option<&Plan>) {
     translate::preflight::instruction(inst, plan, |guard| {
+        super::wiftrans_rdna::preflight(scope, at, COMPUTE, guard, false);
         let outcome = guard.pass.map_or(
             Outcome::Unresolved("instruction_resource_plan_unproved"),
             Outcome::Exact,
@@ -451,6 +523,170 @@ fn visit_inst(scope: &mut Scope, at: At, inst: &Inst, plan: Option<&Plan>) {
             guard.name,
         );
     });
+}
+
+fn observe_emission(scope: &mut Scope, at: At, words: &[u32], code: &[Inst], plan: Option<&Plan>, regs: Option<&ComputeRegs>, rsrc1_proved: bool, wave64: bool, observed: &[ReplayResourceSpec]) {
+    let modes = offer_modes::current();
+    let resources = plan.map(|plan| replay_specialization(scope, at, code, plan, observed));
+    let plan_key = regs.map(|regs| (regs.user_sgprs() as u16, regs.seeds()));
+    let geometry = regs.and_then(emission_geometry);
+    let regs = regs.filter(|regs| rsrc1_proved && regs.user_sgprs() <= compute::MAX_USER_SGPRS);
+    let (Some(plan), Some(regs), Some(local), Some(resources)) = (plan, regs, geometry, resources.flatten()) else {
+        super::wiftrans_rdna::compute_emission(scope, at, COMPUTE, words, code, plan_key, EmissionInputs {
+            stage: Stage::Compute, plan, spec: None, wave64: Some(wave64), local: geometry,
+            pops_memory_model: modes.pops_memory_model, prefix_only: false, spec_assumption: None,
+        });
+        super::wiftrans_rdna::sampler_checks(scope, at, COMPUTE, code, Stage::Compute, plan, None);
+        if let Some(plan) = plan {
+            super::wiftrans_rdna::resource_layout(scope, at, COMPUTE, code, plan, None);
+        }
+        return;
+    };
+    let base = native_spec(regs, wave64, Vec::new());
+    let fixed_needs_addresses = plan.resources.iter().any(|r| matches!(r.kind, analysis::ResKind::Buffer | analysis::ResKind::Global));
+    // Store form is not observed by this probe. Evaluate each feasible form
+    // separately, while keeping the native dispatch's resolution untouched.
+    for (bindless, addresses, proof) in [
+        (false, false, "compute store selects the ordinary binding form before lane padding"),
+        (true, false, "compute store selects the fixed form without physical buffer addresses before lane padding"),
+        (true, true, "compute store selects the fixed form with physical buffer addresses before lane padding"),
+    ] {
+        if bindless && !addresses && fixed_needs_addresses { continue; }
+        let mut spec = Spec { bindless, addresses, ..base.clone() };
+        spec.lod_stats = crate::gpu::native_frame::lodfeed::stage_wants(&modes.lod_offer(), bindless, code, Stage::Compute);
+        if resources.iter().any(|domain| domain.len() > 1) {
+            let (passed, failed) = super::wiftrans_rdna::compute_descriptor_classes(
+                scope, words, code, plan, plan_key, spec, &resources, modes.pops_memory_model,
+            );
+            scope.guarded(at, proof, |scope| {
+                record(scope, at, Check::Translation, COMPUTE, Outcome::DescriptorClasses { passed, failed },
+                    None, DESCRIPTOR_PARTITION);
+            });
+            continue;
+        }
+        spec.resources = resources.iter().map(|domain| domain[0]).collect();
+        let observe = |scope: &mut Scope| {
+            super::wiftrans_rdna::compute_emission(scope, at, COMPUTE, words, code, plan_key, EmissionInputs {
+                stage: Stage::Compute, plan: Some(plan), spec: Some(&spec), wave64: Some(wave64), local: Some(local),
+                pops_memory_model: modes.pops_memory_model, prefix_only: false, spec_assumption: Some(proof),
+            });
+            scope.guarded(at, proof, |scope| {
+                super::wiftrans_rdna::sampler_checks(scope, at, COMPUTE, code, Stage::Compute, Some(plan), Some(&spec));
+                super::wiftrans_rdna::resource_layout(scope, at, COMPUTE, code, plan, Some(&spec));
+            });
+        };
+        observe(scope);
+    }
+}
+
+// The native compute store consumes only these ResSpec fields. Every
+// table entry it can specialize from uses image_spec, the same as a plain
+// T#. Source: AMD RDNA2 ISA §8.2.6 Table 45 and §13.7.1 Table 100,
+// compute::{image_spec, table_spec} and translate's declaration match.
+const DESCRIPTOR_PARTITION: &str = "admitted T# TYPE and cube layer classes x Float/Sint/Uint per missing descriptor, with the native empty-table specialization when defined; sampled/storage is fixed by shader writes";
+
+fn emission_geometry(regs: &ComputeRegs) -> Option<[u32; 3]> {
+    let local = regs.num_thread;
+    (local.iter().all(|&n| n != 0 && n >> 16 == 0)
+        && local.iter().map(|&n| u64::from(n)).product::<u64>() <= MAX_WORKGROUP)
+        .then_some(local)
+}
+
+fn image_classes() -> Vec<ResSpec> {
+    // TYPE is four bits. Only cube has two native dimension classes for a
+    // single TYPE. No concrete compute T# supplies Any, D3OrD2 or depth.
+    let dims = (0..16).filter_map(|ty| ImageDim::from_type(ty, 6))
+        .chain(ImageDim::from_type(11, 7));
+    dims.flat_map(|dim| [NumClass::Float, NumClass::Sint, NumClass::Uint]
+        .map(|class| ResSpec::Image { dim, class, depth: false })).collect()
+}
+
+fn replay_specialization(
+    scope: &mut Scope, at: At, code: &[Inst], plan: &Plan, observed: &[ReplayResourceSpec],
+) -> Option<Vec<Vec<ResSpec>>> {
+    use ReplayResourceSpec::{Device, EmptyTable, Known, Missing, Refused, Unavailable};
+    let mut facts = None;
+    let mut complete = true;
+    let mut domains = Vec::with_capacity(plan.resources.len());
+    for (index, resource) in plan.resources.iter().enumerate() {
+        let mut empty_table = || {
+            facts.get_or_insert_with(|| translate::mimg_facts(code, plan)).get(&index)
+                .ok_or("image_dim_unknown")
+                .and_then(crate::gpu::native_frame::stagedecode::table_form)
+        };
+        let observed = observed.get(index).unwrap_or(&Missing("compute_descriptor_spec_unavailable"));
+        let (outcome, reason, domain) = match observed {
+            Known(spec) => (Outcome::Exact(true), "compute_native_shader_specialization", vec![*spec]),
+            Refused(reason) => (Outcome::Exact(false), *reason, Vec::new()),
+            Unavailable(reason) => (Outcome::Unresolved(reason), "compute_descriptor_readback", Vec::new()),
+            Device(_) => (Outcome::Unresolved("descriptor_snapshot_not_evaluated"), "compute_descriptor_readback", Vec::new()),
+            EmptyTable => match empty_table() {
+                Ok(spec) => (Outcome::Assumed { pass: true, proof: "native compute store specializes the observed empty table from MIMG forms" },
+                    "compute_image_table_empty", vec![spec]),
+                Err(reason) => (Outcome::Exact(false), reason, Vec::new()),
+            },
+            Missing(reason) => {
+                let mut classes = if matches!(resource.kind, analysis::ResKind::Image | analysis::ResKind::ImageTable) {
+                    image_classes()
+                } else {
+                    Vec::new()
+                };
+                if resource.kind == analysis::ResKind::ImageTable
+                    && let Ok(spec) = empty_table()
+                    && !classes.contains(&spec)
+                {
+                    classes.push(spec);
+                }
+                (Outcome::Unresolved(reason), "compute_native_shader_specialization", classes)
+            }
+        };
+        record(scope, at, Check::Resources, COMPUTE, outcome, Some(index as u64), reason);
+        complete &= !domain.is_empty();
+        domains.push(domain);
+    }
+    complete.then_some(domains)
+}
+
+impl PendingEmission {
+    fn finish(self, scope: &mut Scope, probe: &readback::Probe, fenced: bool) {
+        let resources: Vec<_> = self.resources.into_iter().enumerate().map(|(index, resource)| {
+            match resource {
+                readback::Resource::Observed(spec) => spec,
+                readback::Resource::Device(rows) => {
+                    let words = rows.into_iter().map(|row| probe.words(fenced, row));
+                    readback_specialization(self.plan.resources[index].kind, words)
+                }
+            }
+        }).collect();
+        scope.guarded(self.at, "command-time descriptor snapshot from the recorded replay buffer", |scope| {
+            observe_emission(scope, self.at, &self.words, &self.code, Some(&self.plan),
+                Some(&self.regs), true, self.wave64, &resources);
+        });
+    }
+}
+
+fn readback_specialization(
+    kind: analysis::ResKind, words: impl IntoIterator<Item = Result<[u32; 8], &'static str>>,
+) -> ReplayResourceSpec {
+    use ReplayResourceSpec::{EmptyTable, Known, Refused, Unavailable};
+    for words in words {
+        let words = match words {
+            Ok(words) => words,
+            Err(compute::refusal::POINTER_HIGH_BITS) if kind == analysis::ResKind::Image => {
+                return Refused(compute::refusal::POINTER_HIGH_BITS);
+            }
+            Err(reason) => return Unavailable(reason),
+        };
+        if kind == analysis::ResKind::Image {
+            return compute::image_spec(&Tsharp::decode(&words)).map_or_else(Refused, Known);
+        }
+        match compute::replay_table_entry(words) {
+            Ok(Some(spec)) => return Known(spec),
+            Ok(None) => {}
+            Err(reason) => return Unavailable(reason),
+        }
+    }
+    EmptyTable
 }
 
 fn current_words(
@@ -646,7 +882,7 @@ pub(in crate::gpu::native_frame) fn graphics(
 
 impl Queue {
     fn enqueue(&mut self, job: Job, at: At) -> bool {
-        if let Some((_, entries)) = self.0.iter_mut().find(|(cached, _)| {
+        if let Some((_, entries)) = self.jobs.iter_mut().find(|(cached, _)| {
             cached.words == job.words
                 && cached.spec == job.spec
                 && cached.user == job.user
@@ -658,21 +894,29 @@ impl Queue {
             entries.push(at);
             return true;
         }
-        if self.0.len() == MAX_JOBS {
+        if self.jobs.len() == MAX_JOBS {
             return false;
         }
-        self.0.push((job, vec![at]));
+        self.jobs.push((job, vec![at]));
         true
     }
 
     pub(super) fn finish(self, fenced: bool, scope: &mut Scope) -> Cost {
-        let mut cost = Cost::default();
-        if self.0.is_empty() {
+        let mut cost = Cost {
+            descriptor_batches: self.readback.batches,
+            descriptor_rows: self.readback.rows,
+            descriptor_allocation: self.readback.allocation(),
+            ..Cost::default()
+        };
+        if self.jobs.is_empty() && self.descriptors.is_empty() {
             return cost;
         }
         let start = Instant::now();
+        for pending in self.descriptors {
+            pending.finish(scope, &self.readback, fenced);
+        }
         let mut jobs = Vec::new();
-        for (job, waiters) in self.0 {
+        for (job, waiters) in self.jobs {
             let part = stage_part(job.spec.stage);
             match if fenced {
                 prepare(job)
@@ -1451,6 +1695,136 @@ impl Drop for Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_emission_checks_the_builder_when_specialization_is_known() {
+        use super::super::{Frame, Summary};
+        let _device = offer_modes::test_scope::without_device();
+        let at = At { queue: 0, submit: 1, packet: 0x1000, seq: 0 };
+        let words = [0xbe80_03aa, 0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let regs = ComputeRegs { rsrc1: 0, rsrc2: 2, num_thread: [32, 1, 1] };
+        let plan = analysis::analyze_native(&code, 1, 0, &regs.seeds());
+        let mut scope = Scope::default();
+        observe_emission(&mut scope, at, &words, &code, Some(&plan), Some(&regs), true, false, &[]);
+        observe_emission(&mut scope, At { seq: 1, ..at }, &words, &code, Some(&plan), Some(&regs), false, false, &[]);
+        scope.canonical(&Frame::new(0));
+        let mut text = String::new();
+        scope.report(0, &mut text, &mut Summary::default());
+        let fixed = super::super::wiftrans_rdna::check_templates(&text, "site.5b6bf41f51eb.1");
+        assert!(fixed.iter().any(|&(part, outcome)| part == COMPUTE && outcome.contains("outcome=PASS") && outcome.contains("compute store selects the fixed form")), "{fixed:?}");
+        assert!(fixed.iter().any(|&(part, outcome)| part == COMPUTE && outcome.contains("stage_or_binding_specialization_unproved")), "{fixed:?}");
+    }
+
+    #[test]
+    fn compute_emission_uses_captured_types_and_evaluates_the_missing_descriptor_partition() {
+        use super::super::{Frame, Summary};
+        let _device = offer_modes::test_scope::without_device();
+        let at = At { queue: 0, submit: 1, packet: 0x1000, seq: 0 };
+        let opcode = |table: rdna::tables::Table, op: &str| {
+            table.iter().find(|(_, name)| name.split('/').next() == Some(op)).unwrap().0 as u32
+        };
+        let words = [
+            0xf000_0108 | opcode(rdna::tables::MIMG, "image_load") << 18,
+            0,
+            0xe000_2000 | opcode(rdna::tables::MUBUF, "buffer_load_format_x") << 18,
+            0x8002_0400,
+            0xbf81_0000,
+        ];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let regs = ComputeRegs { rsrc1: 0, rsrc2: 24, num_thread: [32, 1, 1] };
+        let plan = analysis::analyze_native(&code, regs.user_sgprs() as u16, 0, &regs.seeds());
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.resources.len(), 2);
+        assert_eq!(plan.resources[0].kind, analysis::ResKind::Image);
+        assert!(plan.resources[1].formatted);
+        let image = ResSpec::Image { dim: translate::ImageDim::D2, class: translate::NumClass::Uint, depth: false };
+        let buffer = ResSpec::Buffer { format: translate::FORMAT_NATIVE, dst_sel: 0 };
+        let mut scope = Scope::default();
+        for (seq, image) in [
+            ReplayResourceSpec::Known(image),
+            ReplayResourceSpec::Missing("saved_tsharp_unavailable"),
+            ReplayResourceSpec::Refused("image_type_unknown"),
+        ].into_iter().enumerate() {
+            observe_emission(&mut scope, At { seq: seq as u64, ..at }, &words, &code, Some(&plan), Some(&regs), true, false,
+                &[image, ReplayResourceSpec::Known(buffer)]);
+        }
+        scope.canonical(&Frame::new(0));
+        let mut report = String::new();
+        scope.report(0, &mut report, &mut Summary::default());
+        let checks = super::super::wiftrans_rdna::check_templates;
+        for id in ["site.163f7da8ba85.1", "site.6655f9bcd4ff.1"] {
+            let rows = checks(&report, id);
+            assert!(rows.iter().any(|&(part, row)| part == COMPUTE && row.contains(&format!("branch={id}:pass"))), "{rows:?}");
+        }
+        let rows = checks(&report, "shader.translation.output");
+        let summaries: Vec<_> = rows.iter().filter(|(_, row)| row.contains("domain=compute_descriptor_specializations")).collect();
+        assert!(!summaries.is_empty(), "{report}");
+        for (_, summary) in summaries {
+            assert!(summary.contains("coverage=covering_partition") && summary.contains(DESCRIPTOR_PARTITION), "{summary}");
+            let count = |name| summary.split_whitespace().find_map(|item| item.strip_prefix(name))
+                .and_then(|n| n.parse::<u128>().ok()).unwrap();
+            assert_eq!(count("pass=") + count("fail="), 27);
+        }
+        assert!(report.contains("saved_tsharp_unavailable"), "{report}");
+        assert!(report.contains("image_type_unknown"), "{report}");
+
+        let mut table_plan = plan.clone();
+        table_plan.resources[0].kind = analysis::ResKind::ImageTable;
+        assert_eq!(resource_class_count(&code, &table_plan, ReplayResourceSpec::EmptyTable), 1);
+        assert_eq!(resource_class_count(&code, &table_plan, ReplayResourceSpec::Missing("table_not_captured")), 28);
+        table_plan.resources[0].written = true;
+        assert_eq!(resource_class_count(&code, &table_plan, ReplayResourceSpec::Missing("table_not_captured")), 28);
+
+        fn resource_class_count(code: &[Inst], plan: &Plan, table: ReplayResourceSpec) -> usize {
+            let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
+            let buffer = ResSpec::Buffer { format: translate::FORMAT_NATIVE, dst_sel: 0 };
+            replay_specialization(&mut Scope::default(), at, code, plan, &[table, ReplayResourceSpec::Known(buffer)])
+                .unwrap()[0].len()
+        }
+    }
+
+    #[test]
+    fn descriptor_partition_report_labels_use_the_whole_domain() {
+        for (passed, failed, label) in [
+            (27, 0, "PASSES-FOR-ALL"), (0, 27, "FAILS-FOR-ALL"), (1, 26, "DEPENDS"),
+        ] {
+            let text = super::super::template_for(Outcome::DescriptorClasses { passed, failed }, DESCRIPTOR_PARTITION);
+            assert!(text.contains(&format!("outcome={label} ")), "{text}");
+        }
+    }
+
+    #[test]
+    fn descriptor_partition_covers_every_concrete_compute_tsharp_class() {
+        let classes = image_classes();
+        assert_eq!(classes.len(), 27);
+        for (ty, layers) in (0..16).flat_map(|ty| [6, 7].map(|layers| (ty, layers))) {
+            for format in 0..512 {
+                let words = [0x1000, format << 20, 0, ty << 28, layers - 1, 0, 0, 0];
+                if let Ok(actual) = compute::image_spec(&Tsharp::decode(&words)) {
+                    assert_eq!(classes.iter().filter(|&&class| class == actual).count(), 1,
+                        "TYPE={ty}, FORMAT={format}, layers={layers}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn descriptor_readback_selects_the_first_usable_table_entry_and_never_skips_a_missing_row() {
+        let _device = offer_modes::test_scope::without_device();
+        let absent = [0; 8];
+        let image = [0x1000, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
+        let following = [0x1000, 56 << 20, 0, 10 << 28, 0, 0, 0, 0];
+        let expected = ReplayResourceSpec::Known(compute::image_spec(&Tsharp::decode(&image)).unwrap());
+        let unavailable = "descriptor_snapshot_fence_unobserved";
+        assert_eq!(readback_specialization(analysis::ResKind::Image, [Ok(image)]), expected);
+        assert!(matches!(readback_specialization(analysis::ResKind::Image, [Ok(absent)]), ReplayResourceSpec::Refused(_)));
+        assert_eq!(readback_specialization(analysis::ResKind::ImageTable, [Ok(absent), Ok(image), Ok(following)]), expected);
+        assert_eq!(readback_specialization(analysis::ResKind::ImageTable, [Ok(image), Err(unavailable)]), expected);
+        assert_eq!(readback_specialization(analysis::ResKind::ImageTable, [Ok(absent), Err(unavailable), Ok(image)]),
+            ReplayResourceSpec::Unavailable(unavailable));
+        assert_eq!(readback_specialization(analysis::ResKind::ImageTable, [Ok(absent)]), ReplayResourceSpec::EmptyTable);
+    }
 
     fn indirect() -> Indirect {
         Indirect {

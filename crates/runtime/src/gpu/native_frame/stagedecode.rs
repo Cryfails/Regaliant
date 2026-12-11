@@ -2401,7 +2401,7 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn decode_words(words: Vec<u32>, hash: u64) -> Result<Arc<Code>, &'static str> {
-        let insts = rdna::decode_native_program(&words).map_err(|_| cs_refusal::PGM_UNDECODABLE)?;
+        let insts = rdna::decode_native_program(&words).map_err(|error| error.native_refusal().unwrap_or(cs_refusal::PGM_UNDECODABLE))?;
         let writes_memory = translate::writes_memory(&insts);
         let mrtz_alpha = translate::mrtz_alpha(&insts);
         Ok(Arc::new(Code { hash, words, insts, writes_memory, mrtz_alpha }))
@@ -2423,7 +2423,13 @@ impl<C: Census> NativeStages<C> {
             let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
             for (i, _) in words.iter().enumerate().filter(|(_, w)| rdna::native_end_word(**w)) {
                 // Decoded from the start, the word must be an instruction of its own (not a literal) and the last one.
-                let Ok(insts) = rdna::decode_native_program(&words[..=i]) else { continue };
+                let insts = match rdna::decode_native_program(&words[..=i]) {
+                    Ok(insts) => insts,
+                    Err(error) => match error.native_refusal() {
+                        Some(name) => return Err(name),
+                        None => continue,
+                    },
+                };
                 if !insts.last().is_some_and(|l| l.is_endpgm() && l.pc as usize == 4 * i) {
                     continue;
                 }
@@ -3597,8 +3603,8 @@ pub(super) fn descriptor_witness_regs(program: u64, user: &[u32]) -> Regs {
 }
 
 impl<C: Census> Stages for NativeStages<C> {
-    fn what_if_stages(&self, at: compute::At, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, scope: &mut super::issue::allwhy::what_if::Scope) {
-        wiftrans::stages(self, at, regs, mem, unrun, scope);
+    fn what_if_stages(&self, at: compute::At, regs: &Regs, mem: &StageMem<'_>, instance_table: bool, unrun: Option<super::issue::seam::BookRef<'_>>, scope: &mut super::issue::allwhy::what_if::Scope) {
+        wiftrans::stages(self, at, regs, mem, instance_table, unrun, scope);
     }
 
     fn take_table_census(&mut self) -> Option<compute::TableExtentCounts> { self.table_census.take() }

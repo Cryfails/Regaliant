@@ -13,6 +13,7 @@ mod tests;
 pub(crate) mod witness_audit;
 mod transfer;
 pub(in crate::gpu::native_frame) mod table_readback;
+pub(crate) mod wiftrans_rdna;
 pub(crate) mod shader_probe;
 pub(crate) mod wifcomp;
 pub(crate) mod wifdraw;
@@ -202,6 +203,11 @@ pub(crate) enum Outcome {
     StageSpecDomain { passes: bool, fails: bool },
     PacketExtentDomain { counted_passes: u16, single_fits: bool },
     VertexOutputDomain { reads_layout: bool },
+    RdnaProjection(rdna::translate::what_if::Projection),
+    RdnaMasked(rdna::translate::what_if::Masked),
+    RdnaBounded(rdna::translate::what_if::Bounded),
+    RdnaEmission(rdna::translate::what_if::NativeEmission),
+    DescriptorClasses { passed: u128, failed: u128 },
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
     MaskEqual { mask: u32, expected: u32 },
     DrawDomain(wifdraw::Domain),
@@ -432,6 +438,7 @@ pub(crate) struct Scope {
     table_probes: wifrange::table_probe::Queue,
     table_slots_observed: BTreeSet<(At, usize)>,
     pub(crate) shader_checks: wiftrans::ShaderChecks,
+    rdna_programs: wiftrans_rdna::Programs,
     pub(crate) shader_probes: shader_probe::Queue,
     private_shader_cost: shader_probe::Cost,
 }
@@ -1059,7 +1066,11 @@ impl Scope {
         }
         for rule in used {
             let (id, _, source) = rule.metadata_with_draw(&self.draw_rules);
-            let _ = writeln!(text, "rule={id} source={source:?}");
+            if let Rule::WifTrans(wiftrans::Check::Rdna(site)) = rule {
+                let _ = writeln!(text, "rule={id} stand_in={} source={source:?}", site.stand_in);
+            } else {
+                let _ = writeln!(text, "rule={id} source={source:?}");
+            }
         }
         let mut choices = templates.into_iter().collect::<Vec<_>>();
         choices.sort_unstable_by_key(|(_, id)| *id);
@@ -1101,6 +1112,10 @@ impl Scope {
         let cost = self.private_shader_cost;
         let _ = writeln!(text, "shader_probe_cost jobs={} submits={} invocations={} vertex_requests={} pixel_requests={} bytes={} elapsed_us={}",
             cost.jobs, cost.submits, cost.compute_invocations, cost.vertices, cost.covered_pixels, cost.bytes, cost.elapsed_us);
+        if cost.descriptor_batches != 0 {
+            let _ = writeln!(text, "descriptor_snapshot_cost dispatches={} rows={} allocation_bytes={} additional_submits=0",
+                cost.descriptor_batches, cost.descriptor_rows, cost.descriptor_allocation);
+        }
         totals.frames += 1;
         totals.classified += classified;
         totals.unresolved += unresolved;
@@ -1272,6 +1287,14 @@ fn template_for(result: Outcome, reason: &str) -> String {
                 format!("mode=OVER-VALUES outcome=PASSES-FOR-ALL domain=PA_CL_VS_OUT_CNTL:u32 pass=all fail=empty selector=no_extra_position_export coverage=exact_partition reason={reason}")
             }
         }
+        Outcome::RdnaProjection(domain) => wiftrans_rdna::describe_projection(domain, reason),
+        Outcome::RdnaMasked(domain) => wiftrans_rdna::describe_masked(domain, reason),
+        Outcome::RdnaBounded(domain) => wiftrans_rdna::describe_bounded(domain, reason),
+        Outcome::RdnaEmission(proof) => wiftrans_rdna::describe_emission(proof, reason),
+        Outcome::DescriptorClasses { passed, failed } => {
+            let label = if failed == 0 { "PASSES-FOR-ALL" } else if passed == 0 { "FAILS-FOR-ALL" } else { "DEPENDS" };
+            format!("mode=OVER-VALUES outcome={label} domain=compute_descriptor_specializations pass={passed} fail={failed} coverage=covering_partition proof={reason}")
+        }
         Outcome::MaskEqual { mask, expected } =>
             format!("mode=OVER-VALUES outcome=DEPENDS domain=u32 pass=(word&{mask:#x})=={expected:#x} fail=(word&{mask:#x})!={expected:#x} coverage=exact_partition reason={reason}"),
         Outcome::DrawDomain(domain) => domain.report(reason),
@@ -1359,6 +1382,12 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::BranchTargets { feasible, pass, .. } if pass != feasible => Some(if pass == 0 { 2 } else { 4 }),
         Outcome::StageTainted { pass: false, .. } => Some(8),
         Outcome::ProbeObserved { .. } | Outcome::ProbeOverflow { .. } => Some(8),
+        Outcome::RdnaProjection(domain) => wiftrans_rdna::category(domain, conditional),
+        Outcome::RdnaMasked(domain) => wiftrans_rdna::masked_category(domain, conditional),
+        Outcome::RdnaBounded(domain) if domain.pass_through < domain.max => Some(4),
+        Outcome::RdnaEmission(proof) => wiftrans_rdna::emission_category(proof, conditional),
+        Outcome::DescriptorClasses { passed: 0, .. } => Some(if conditional { 2 } else { 1 }),
+        Outcome::DescriptorClasses { failed, .. } if failed != 0 => Some(4),
         _ => None,
     }
 }

@@ -102,6 +102,7 @@ pub(crate) enum Check {
     ReaderControl,
     StreamTail,
     Site(super::wiftrans_stage::Site),
+    Rdna(&'static rdna::translate::what_if::Site),
 }
 
 impl Check {
@@ -109,6 +110,7 @@ impl Check {
         use Check::*;
         let (id, source) = match self {
             Site(site) => (site.id, site.source),
+            Rdna(site) => return (site.id, site.refusal, site.source),
             Route => (
                 "stage.route",
                 "Mesa gfx103 CB_COLOR_CONTROL.MODE; targets::cb_mode",
@@ -352,7 +354,7 @@ pub(crate) fn finite(known: Option<u32>, encodings: u8, passes: impl Fn(u32) -> 
 
 pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &mut String) {
     let mut registered = BTreeSet::new();
-    let mut source_only = 0;
+    let mut source_only = BTreeSet::new();
     let mut residuals = 0;
     for line in CATALOGUE.lines().skip(1) {
         let fields = line.split('\t').collect::<Vec<_>>();
@@ -370,7 +372,7 @@ pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &m
                 fields[1]
             );
         } else {
-            source_only += 1;
+            source_only.insert(fields[1]);
         }
     }
     let mut matched = BTreeSet::new();
@@ -380,18 +382,19 @@ pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &m
             matched.insert(id);
         } else if let Some(&key) = registered.get(format!("{id}:{reason}").as_str()) {
             matched.insert(key);
-        } else {
+        } else if !source_only.contains(id) {
             unregistered += 1;
             let _ = writeln!(text, "shader_coverage_unknown_rule={id} reason={reason}");
         }
     }
     let _ = writeln!(
         text,
-        "shader_catalogue visitor_ids={} visited_ids={} uninstantiated_ids={} visited_unregistered={} source_sites_without_instance_audit={source_only} named_residuals={residuals}",
+        "shader_catalogue visitor_ids={} visited_ids={} uninstantiated_ids={} visited_unregistered={} source_sites_without_instance_audit={} named_residuals={residuals}",
         registered.len(),
         matched.len(),
         registered.len() - matched.len(),
-        unregistered
+        unregistered,
+        source_only.len(),
     );
 }
 
@@ -425,6 +428,7 @@ pub(crate) struct Translation {
     pub offer: Option<Result<(), &'static str>>,
     pub detail: Vec<Arc<str>>,
     pub visits: [Option<crate::gpu::native_frame::stagedecode::StagePredicateVisit>; 3],
+    pub emission: Vec<rdna::translate::what_if::Visit>,
 }
 
 impl ShaderChecks {
@@ -1444,6 +1448,7 @@ pub(super) mod tests {
         let spec = common_spec_of(&DeviceFacts::default(), rdna::translate::Stage::Vertex);
         let result = |translated| Translation {
             translated,
+            emission: Vec::new(),
             offer: None,
             detail: Vec::new(),
             visits: [None; 3],

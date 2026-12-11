@@ -43,6 +43,7 @@
 //!
 //! The module carries what it asked for in an `OpModuleProcessed` word (`MARKER`) so the device-facing step can read it without the Spec.
 
+use super::EmissionHook;
 use super::{e, Stage, R, T};
 use rspirv::spirv::{self, Capability, ExecutionMode, Word};
 
@@ -244,7 +245,7 @@ pub(crate) struct FmState {
 }
 
 /// `half` and `vec2<half>` types, made at first use (the module then declares Float16).
-fn f16_types(tr: &mut T) -> (Word, Word) {
+fn f16_types<H: EmissionHook>(tr: &mut T<'_, H>) -> (Word, Word) {
     if let Some(t) = tr.fm.f16 {
         return t;
     }
@@ -256,7 +257,7 @@ fn f16_types(tr: &mut T) -> (Word, Word) {
 
 /// f16 half (0 low, 1 high) of a 32-bit value as f32, through `OpFConvert` so that the module's 16-bit modes govern it (Vulkan,
 /// "Precision and Operation of SPIR-V Instructions": `OpFConvert` respects `DenormPreserve` and `DenormFlushToZero`, `RoundingModeRTE`).
-pub(crate) fn half_to_f(tr: &mut T, raw: Word, hi: bool) -> R<Word> {
+pub(crate) fn half_to_f<H: EmissionHook>(tr: &mut T<'_, H>, raw: Word, hi: bool) -> R<Word> {
     let (h, v2h) = f16_types(tr);
     let pair = e(tr.b.bitcast(v2h, None, raw))?;
     let half = e(tr.b.composite_extract(h, None, pair, [hi as u32]))?;
@@ -264,7 +265,7 @@ pub(crate) fn half_to_f(tr: &mut T, raw: Word, hi: bool) -> R<Word> {
 }
 
 /// f32 -> f16 bits in the low 16 bits (high bits zero), through `OpFConvert` to a `vec2<half>` (so the module's rounding mode applies).
-pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
+pub(crate) fn f_to_half<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<Word> {
     let (_, v2h) = f16_types(tr);
     let z = tr.f(0.0);
     let vv = e(tr.b.composite_construct(tr.t.v2f, None, [x, z]))?;
@@ -276,7 +277,7 @@ pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
 /// denormals are disabled (FP_DENORM 0) and IEEE_MODE is 0; then -0 is flushed to +0 (an integer test of the bits, which no driver folds).
 /// CLAMP is the range [0, 1] with DX10_CLAMP's NaN rule, applied whatever the output-denormal mode (RDNA 2 ISA 6.5; LLVM ignores only OMOD under
 /// output denormals); with them enabled the instruction is counted (`clamp_with_out_denorm`).
-pub(crate) fn f32_result(tr: &mut T, fm: FloatMode, omod: u32, clamp: bool, x: Word) -> R<Word> {
+pub(crate) fn f32_result<H: EmissionHook>(tr: &mut T<'_, H>, fm: FloatMode, omod: u32, clamp: bool, x: Word) -> R<Word> {
     let mut x = x;
     let flushed = !fm.out_denorm32();
     let k = match omod {
@@ -307,7 +308,7 @@ pub(crate) fn f32_result(tr: &mut T, fm: FloatMode, omod: u32, clamp: bool, x: W
 /// The CLAMP bit's range [0, 1] with DX10_CLAMP's NaN rule (RDNA 2 ISA 3.5: "when set, clamp NaN to zero; otherwise, pass NaN through"):
 /// `NClamp` gives 0 for a NaN (GLSL.std.450 `NClamp` is `NMin(NMax(x, 0), 1)`, the non-NaN operand wins) under `SignedZeroInfNanPreserve`; with
 /// DX10_CLAMP clear a NaN input is selected back (its bits tested as integers: 3 integer ops and a select).
-pub(crate) fn clamp01(tr: &mut T, x: Word) -> R<Word> {
+pub(crate) fn clamp01<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<Word> {
     let z = tr.f(0.0);
     let o = tr.f(1.0);
     let c = tr.glsl3(tr.t.f32, spirv::GlslStd450Op::NClamp, x, z, o)?;
@@ -322,7 +323,7 @@ pub(crate) fn clamp01(tr: &mut T, x: Word) -> R<Word> {
 
 /// The CLAMP of an f16 result op (v_fma_mixlo_f16, v_fma_mixhi_f16, v_cvt_f16_f32), applied to the f32 value before its conversion (0 and 1
 /// are exact halves and the clamp is monotonic): applied whatever the half result's output-denormal mode, counted where they are enabled.
-pub(crate) fn f16_result_clamp(tr: &mut T, x: Word) -> R<Word> {
+pub(crate) fn f16_result_clamp<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<Word> {
     if tr.spec.float_mode.is_some_and(|fm| fm.out_denorm16()) {
         tr.fm.clamp_out_denorm.insert(tr.cur_pc);
     }
@@ -331,42 +332,54 @@ pub(crate) fn f16_result_clamp(tr: &mut T, x: Word) -> R<Word> {
 
 /// `s_round_mode` and `s_denorm_mode` (RDNA 2 ISA 5.8, Table 15: they take SIMM16[3:0]; the hardware register MODE is id 1): the value that
 /// equals the launch value is a no-op, any other is `mode_changed_in_program`. (`s_setreg` and `s_getreg` of MODE: `mode_setreg`, `mode_getreg`.)
-pub(crate) fn mode_sop(tr: &mut T, pc: u32, name: &str, simm16: u16) {
+pub(crate) fn mode_sop<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32, name: &str, simm16: u16) {
     let Some(fm) = tr.spec.float_mode else { return };
-    let same = match name {
-        "s_round_mode" => u32::from(simm16) & 0xF == fm.round_bits() && simm16 >> 4 == 0,
-        "s_denorm_mode" => u32::from(simm16) & 0xF == fm.denorm_bits() && simm16 >> 4 == 0,
-        _ => return,
-    };
-    if !same {
+    if sop_mode_matches(fm, name, simm16) == Some(false) {
         tr.warn(format!("{pc:#x}: {}: {name} {simm16:#x}", refusal::MODE_CHANGED));
     }
+}
+
+pub(super) fn sop_mode_matches(fm: FloatMode, name: &str, simm16: u16) -> Option<bool> {
+    let current = match name {
+        "s_round_mode" => fm.round_bits(),
+        "s_denorm_mode" => fm.denorm_bits(),
+        _ => return None,
+    };
+    Some(u32::from(simm16) == current)
 }
 
 /// `s_setreg_b32` and `s_setreg_imm32_b32` (RDNA 2 ISA 5.8): of a register other than MODE, or in a program with no float mode, nothing here. Of MODE,
 /// the immediate form (`lit`: the 32-bit literal) that writes the bits already in force is no change; any other value is
 /// `mode_changed_in_program`, and so is the register form (its source SGPR is not a value the translation knows); a field past bit 31 is
 /// `hwreg_field_past_bit_31`.
-pub(crate) fn mode_setreg(tr: &mut T, pc: u32, name: &str, simm16: u16, lit: Option<u32>) {
+pub(crate) fn mode_setreg<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32, name: &str, simm16: u16, lit: Option<u32>) {
     let Some(fm) = tr.spec.float_mode else { return };
-    if HwReg::decode(simm16).id != HWREG_MODE {
+    if !is_mode_register(simm16) {
         return;
     }
-    let verdict = match (name, lit) {
-        ("s_setreg_imm32_b32", Some(v)) => setreg_mode_is_no_change(fm, simm16, v).map(|same| (!same).then_some(refusal::MODE_CHANGED)),
-        _ => HwReg::decode(simm16).mask().map(|_| Some(refusal::MODE_CHANGED)).ok_or(refusal::HWREG_PAST_BIT_31),
-    };
-    match verdict {
+    match setreg_verdict(fm, name, simm16, lit) {
         Ok(None) => {}
         Ok(Some(name_of)) | Err(name_of) => tr.warn(format!("{pc:#x}: {name_of}: {name} {simm16:#x}")),
     }
 }
 
+pub(super) fn setreg_verdict(fm: FloatMode, name: &str, simm16: u16, lit: Option<u32>) -> Result<Option<&'static str>, &'static str> {
+    match (name, lit) {
+        ("s_setreg_imm32_b32", Some(v)) => setreg_mode_is_no_change(fm, simm16, v).map(|same| (!same).then_some(refusal::MODE_CHANGED)),
+        _ => HwReg::decode(simm16).mask().map(|_| Some(refusal::MODE_CHANGED)).ok_or(refusal::HWREG_PAST_BIT_31),
+    }
+}
+
+/// The MODE fields the translator reads from a known RSRC1.
+pub(super) fn is_mode_register(simm16: u16) -> bool {
+    HwReg::decode(simm16).id == HWREG_MODE
+}
+
 /// `s_getreg_b32` of MODE in a program with a float mode: Some(the constant it returns, or the refusal for a field past bit 31). Of any other
 /// register, or in a program with no float mode: None (the caller keeps its `returns 0` refusal).
-pub(crate) fn mode_getreg(tr: &mut T, pc: u32, simm16: u16) -> Option<Result<u32, &'static str>> {
+pub(crate) fn mode_getreg<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32, simm16: u16) -> Option<Result<u32, &'static str>> {
     let fm = tr.spec.float_mode?;
-    if HwReg::decode(simm16).id != HWREG_MODE {
+    if !is_mode_register(simm16) {
         return None;
     }
     let got = getreg_mode(fm, simm16);
@@ -383,29 +396,34 @@ fn always_flushes(name: &str) -> bool {
 }
 
 /// The refusals the program's mode and code give before any instruction is translated.
-pub(crate) fn check_program(tr: &mut T, code: &[crate::Inst]) {
+pub(crate) fn check_program<H: EmissionHook>(tr: &mut T<'_, H>, code: &[crate::Inst]) {
     let Some(fm) = tr.spec.float_mode else { return };
     if let Some(name) = fm.refusal() {
         tr.warn(format!("{name}: FLOAT_MODE {:#x}", fm.mode));
     }
-    if fm.denorm32() == 3 {
-        if let Some(i) = code.iter().find(|i| i.base_name().is_some_and(always_flushes)) {
-            tr.warn(format!("{:#x}: {}: {}", i.pc, refusal::FLUSH_OP_IN_PRESERVE, i.base_name().unwrap_or("")));
-        }
+    if let Some(i) = flush_in_preserve(fm, code) {
+        tr.warn(format!("{:#x}: {}: {}", i.pc, refusal::FLUSH_OP_IN_PRESERVE, i.base_name().unwrap_or("")));
     }
+}
+
+pub(super) fn flush_in_preserve(fm: FloatMode, code: &[crate::Inst]) -> Option<&crate::Inst> {
+    if fm.denorm32() != 3 {
+        return None;
+    }
+    code.iter().find(|i| i.base_name().is_some_and(always_flushes))
 }
 
 /// The module's own float controls (Vulkan, `SPV_KHR_float_controls`): rounding per width, denormal preserve or flush for the 16-bit width
 /// where the module uses it, `SignedZeroInfNanPreserve` for every width the module uses, and the request marker. The f32 denormal mode is
 /// not declared here: a device may offer neither, so it is a device-facing step (`spirv_code`), which reads the marker.
-pub(crate) fn declare(tr: &mut T, func: Word) {
+pub(crate) fn declare<H: EmissionHook>(tr: &mut T<'_, H>, func: Word) {
     let Some(fm) = tr.spec.float_mode else { return };
     if fm.refusal().is_some() {
         return;
     }
     let used16 = tr.fm.f16.is_some();
     tr.b.extension("SPV_KHR_float_controls");
-    let mode = |tr: &mut T, cap: Capability, m: ExecutionMode, width: u32| {
+    let mode = |tr: &mut T<'_, H>, cap: Capability, m: ExecutionMode, width: u32| {
         tr.b.capability(cap);
         tr.b.execution_mode(func, m, [width]);
     };

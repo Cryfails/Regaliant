@@ -2,6 +2,7 @@
 //! its NATIVE-FINDINGS.md), taken into main as that line wrote them. The native line's own
 //! `native.rs` holds these beside its binding model.
 
+use super::EmissionHook;
 use super::{e, R, T};
 use crate::Inst;
 use rspirv::spirv::Word;
@@ -55,7 +56,7 @@ pub(crate) fn slices_exec_constant(ins: &Inst) -> bool {
 /// lane-0 step on every lane, the instance counter adding its wave's sum 64
 /// times (the native line's finding of 2026-11-26 night). True when it
 /// translated the instruction. (`DS_EXEC_CONSTS=0`: off, as before.)
-pub(crate) fn exec_constant_slice(tr: &mut T, ins: &Inst, _name: &str) -> R<bool> {
+pub(crate) fn exec_constant_slice<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, _name: &str) -> R<bool> {
     if tr.own_bit.is_some() {
         return Ok(false);
     }
@@ -66,7 +67,7 @@ pub(crate) fn exec_constant_slice(tr: &mut T, ins: &Inst, _name: &str) -> R<bool
     let (k32, k31, one) = (tr.u(32), tr.u(31), tr.u(1));
     let in_hi = e(tr.b.u_greater_than_equal(bt, None, lane, k32))?;
     let sh = e(tr.b.bitwise_and(u, None, lane, k31))?;
-    let bit_of = |tr: &mut T, word: u32| -> R<Word> {
+    let bit_of = |tr: &mut T<'_, H>, word: u32| -> R<Word> {
         let w = tr.u(word);
         let x = e(tr.b.shift_right_logical(u, None, w, sh))?;
         e(tr.b.bitwise_and(u, None, x, one))

@@ -93,7 +93,12 @@ impl Buffer {
         // dedicated allocation", the dedicated allocation must name it.
         // This allocation holds only this buffer on every device.
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
-        let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut dedicated);
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut dedicated);
+        if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+            // VUID-vkBindBufferMemory-bufferDeviceAddress-03339.
+            alloc = alloc.push_next(&mut flags);
+        }
         result.memory = unsafe { c.device.allocate_memory(&alloc, None).map_err(vk_lost("vkAllocateMemory")) }
             .map_err(|_| "snapshot_allocation_failed")?;
         result.allocation = req.size;

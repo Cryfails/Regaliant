@@ -102,6 +102,13 @@ pub const OP_VGPR0: u16 = 256;
 #[derive(Debug)]
 pub struct DecodeError(pub String);
 
+impl DecodeError {
+    /// A native field refusal whose identity survives an enclosing decode step.
+    pub fn native_refusal(&self) -> Option<&'static str> {
+        self.0.starts_with(FLAT_SEGMENT_RESERVED).then_some(FLAT_SEGMENT_RESERVED)
+    }
+}
+
 pub fn bits(v: u32, lo: u32, n: u32) -> u32 {
     (v >> lo) & ((1u32 << n) - 1)
 }
@@ -511,13 +518,51 @@ fn uses_literal(srcs: &[u16]) -> bool {
 
 /// Decodes the instruction at dword index `i` of `code`.
 pub fn decode(code: &[u32], i: usize) -> Result<Inst, DecodeError> {
-    let w0 = *code.get(i).ok_or_else(|| DecodeError(format!("pc {:#x} past end", i * 4)))?;
-    let next = |k: usize| code.get(i + k).copied().ok_or_else(|| DecodeError(format!("truncated instruction at {:#x}", i * 4)));
+    decode_with(code, i, &mut |_, _, _| {})
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DecodeCheck {
+    FirstWord,
+    NextWord,
+    Encoding,
+}
+
+pub(crate) const FLAT_SEGMENT_RESERVED: &str = "translation_flat_segment_reserved";
+
+pub(crate) fn flat_segment_bits(word: u32) -> u32 {
+    bits(word, 14, 2)
+}
+
+#[inline]
+fn decode_with<V: FnMut(DecodeCheck, usize, bool)>(
+    code: &[u32],
+    i: usize,
+    visit: &mut V,
+) -> Result<Inst, DecodeError> {
+    decode_with_mode::<false, V>(code, i, visit)
+}
+
+#[inline]
+fn decode_with_mode<const NATIVE: bool, V: FnMut(DecodeCheck, usize, bool)>(
+    code: &[u32],
+    i: usize,
+    visit: &mut V,
+) -> Result<Inst, DecodeError> {
+    let first = code.get(i);
+    visit(DecodeCheck::FirstWord, i, first.is_some());
+    let w0 = *first.ok_or_else(|| DecodeError(format!("pc {:#x} past end", i * 4)))?;
+    let next = |k: usize, visit: &mut V| {
+        let word = code.get(i + k).copied();
+        visit(DecodeCheck::NextWord, i + k, word.is_some());
+        word.ok_or_else(|| DecodeError(format!("truncated instruction at {:#x}", i * 4)))
+    };
     let pc = (i * 4) as u32;
     let mut inst = Inst { enc: Enc::Sopp, op: 0, pc, len: 1, w0, w1: 0, lit: None, ext: Ext::None, nsa: [0; 12] };
     let top9 = w0 >> 23;
     let top6 = w0 >> 26;
     if top9 == 0x17D || top9 == 0x17E || top9 == 0x17F {
+        visit(DecodeCheck::Encoding, i, true);
         inst.enc = match top9 {
             0x17D => Enc::Sop1,
             0x17E => Enc::Sopc,
@@ -534,25 +579,28 @@ pub fn decode(code: &[u32], i: usize) -> Result<Inst, DecodeError> {
             _ => vec![],
         };
         if uses_literal(&srcs) {
-            inst.lit = Some(next(1)?);
+            inst.lit = Some(next(1, visit)?);
             inst.len = 2;
         }
     } else if w0 >> 28 == 0xB {
+        visit(DecodeCheck::Encoding, i, true);
         inst.enc = Enc::Sopk;
         inst.op = bits(w0, 23, 5) as u16;
         // s_setreg_imm32_b32 carries a 32-bit immediate.
         if inst.name() == Some("s_setreg_imm32_b32") {
-            inst.lit = Some(next(1)?);
+            inst.lit = Some(next(1, visit)?);
             inst.len = 2;
         }
     } else if w0 >> 30 == 0b10 {
+        visit(DecodeCheck::Encoding, i, true);
         inst.enc = Enc::Sop2;
         inst.op = bits(w0, 23, 7) as u16;
         if uses_literal(&[inst.ssrc0(), inst.ssrc1()]) {
-            inst.lit = Some(next(1)?);
+            inst.lit = Some(next(1, visit)?);
             inst.len = 2;
         }
     } else if w0 >> 31 == 0 {
+        visit(DecodeCheck::Encoding, i, true);
         let top7 = w0 >> 25;
         inst.enc = match top7 {
             0x3F => Enc::Vop1,
@@ -567,22 +615,22 @@ pub fn decode(code: &[u32], i: usize) -> Result<Inst, DecodeError> {
         let s0 = inst.src(0);
         match s0 {
             OP_DPP16 => {
-                inst.ext = Ext::Dpp16(next(1)?);
+                inst.ext = Ext::Dpp16(next(1, visit)?);
                 inst.len = 2;
             }
             OP_DPP8 | OP_DPP8FI => {
-                inst.ext = Ext::Dpp8(next(1)?, s0 == OP_DPP8FI);
+                inst.ext = Ext::Dpp8(next(1, visit)?, s0 == OP_DPP8FI);
                 inst.len = 2;
             }
             OP_SDWA => {
-                inst.ext = Ext::Sdwa(next(1)?);
+                inst.ext = Ext::Sdwa(next(1, visit)?);
                 inst.len = 2;
             }
             _ => {
                 // VOP2 madmk/madak/fmamk/fmaak always carry a literal.
                 let always = matches!(inst.enc, Enc::Vop2) && inst.name().is_some_and(|n| n.ends_with("mk_f32") || n.ends_with("ak_f32") || n.ends_with("mk_f16") || n.ends_with("ak_f16"));
                 if s0 == OP_LITERAL || always {
-                    inst.lit = Some(next(1)?);
+                    inst.lit = Some(next(1, visit)?);
                     inst.len = 2;
                 }
             }
@@ -590,82 +638,99 @@ pub fn decode(code: &[u32], i: usize) -> Result<Inst, DecodeError> {
     } else {
         match top6 {
             0x3D => {
+                visit(DecodeCheck::Encoding, i, true);
                 inst.enc = Enc::Smem;
                 inst.op = bits(w0, 18, 8) as u16;
-                inst.w1 = next(1)?;
+                inst.w1 = next(1, visit)?;
                 inst.len = 2;
             }
             0x35 => {
+                visit(DecodeCheck::Encoding, i, true);
                 inst.enc = Enc::Vop3;
                 inst.op = bits(w0, 16, 10) as u16;
-                inst.w1 = next(1)?;
+                inst.w1 = next(1, visit)?;
                 inst.len = 2;
                 if uses_literal(&[inst.src(0), inst.src(1), inst.src(2)]) {
-                    inst.lit = Some(next(2)?);
+                    inst.lit = Some(next(2, visit)?);
                     inst.len = 3;
                 }
             }
             0x33 if w0 >> 24 == 0xCC => {
+                visit(DecodeCheck::Encoding, i, true);
                 inst.enc = Enc::Vop3p;
                 inst.op = bits(w0, 16, 7) as u16;
-                inst.w1 = next(1)?;
+                inst.w1 = next(1, visit)?;
                 inst.len = 2;
                 if uses_literal(&[inst.src(0), inst.src(1), inst.src(2)]) {
-                    inst.lit = Some(next(2)?);
+                    inst.lit = Some(next(2, visit)?);
                     inst.len = 3;
                 }
             }
             0x32 => {
+                visit(DecodeCheck::Encoding, i, true);
                 inst.enc = Enc::Vintrp;
                 inst.op = bits(w0, 16, 2) as u16;
             }
             0x36 => {
+                visit(DecodeCheck::Encoding, i, true);
                 inst.enc = Enc::Ds;
                 inst.op = bits(w0, 18, 8) as u16;
-                inst.w1 = next(1)?;
+                inst.w1 = next(1, visit)?;
                 inst.len = 2;
             }
             0x38 => {
+                visit(DecodeCheck::Encoding, i, true);
                 inst.enc = Enc::Mubuf;
                 inst.op = bits(w0, 18, 8) as u16;
-                inst.w1 = next(1)?;
+                inst.w1 = next(1, visit)?;
                 inst.len = 2;
             }
             0x3A => {
+                visit(DecodeCheck::Encoding, i, true);
                 inst.enc = Enc::Mtbuf;
-                inst.w1 = next(1)?;
+                inst.w1 = next(1, visit)?;
                 inst.op = (bits(w0, 16, 3) | (bits(inst.w1, 21, 1) << 3)) as u16;
                 inst.len = 2;
             }
             0x3C => {
+                visit(DecodeCheck::Encoding, i, true);
                 inst.enc = Enc::Mimg;
                 inst.op = (bits(w0, 18, 7) | (bits(w0, 0, 1) << 7)) as u16;
-                inst.w1 = next(1)?;
+                inst.w1 = next(1, visit)?;
                 let nsa = bits(w0, 1, 2) as usize;
                 inst.len = 2 + nsa as u8;
                 for k in 0..nsa {
-                    let w = next(2 + k)?;
+                    let w = next(2 + k, visit)?;
                     for b in 0..4 {
                         inst.nsa[4 * k + b] = (w >> (8 * b)) as u8;
                     }
                 }
             }
             0x3E => {
+                visit(DecodeCheck::Encoding, i, true);
                 inst.enc = Enc::Exp;
-                inst.w1 = next(1)?;
+                inst.w1 = next(1, visit)?;
                 inst.len = 2;
             }
             0x37 => {
-                inst.enc = match bits(w0, 14, 2) {
+                visit(DecodeCheck::Encoding, i, true);
+                inst.enc = match flat_segment_bits(w0) {
                     0 => Enc::Flat,
                     1 => Enc::Scratch,
+                    2 => Enc::Global,
+                    // AMD RDNA2 ISA §9.1 and §13.8.1 Table 102. The structural
+                    // visitor retains the two-word boundary for WhatIf.
+                    _ if NATIVE => return Err(DecodeError(format!("{FLAT_SEGMENT_RESERVED} at {pc:#x}"))),
                     _ => Enc::Global,
                 };
                 inst.op = bits(w0, 18, 7) as u16;
-                inst.w1 = next(1)?;
+                inst.w1 = next(1, visit)?;
                 inst.len = 2;
             }
-            _ => return Err(DecodeError(format!("unknown encoding {w0:#010x} at {pc:#x}"))),
+            _ => {
+                visit(DecodeCheck::Encoding, i, false);
+                return Err(DecodeError(format!("unknown encoding {w0:#010x} at {pc:#x}")));
+            }
         }
     }
     Ok(inst)
@@ -693,17 +758,26 @@ pub fn native_end_word(word: u32) -> bool {
 
 fn decode_program_with_end(code: &[u32], native: bool) -> Result<Vec<Inst>, DecodeError> {
     let mut out = Vec::new();
-    walk_program(code, native, |inst| out.push(inst))?;
+    if native {
+        walk_program(code, true, |words, i| decode_with_mode::<true, _>(words, i, &mut |_, _, _| {}), |inst| out.push(inst))?;
+    } else {
+        walk_program(code, false, decode, |inst| out.push(inst))?;
+    }
     Ok(out)
 }
 
 /// Visit the established instruction boundaries of the readable native prefix.
-/// Stop at the same end, or first undecodable word, as the full decoder.
+/// A reserved FLAT segment still has a known boundary and can be reported.
 pub fn visit_native_program(code: &[u32], visit: impl FnMut(Inst)) -> Result<(), DecodeError> {
-    walk_program(code, true, visit)
+    walk_program(code, true, decode, visit)
 }
 
-fn walk_program(code: &[u32], native: bool, mut visit: impl FnMut(Inst)) -> Result<(), DecodeError> {
+fn walk_program(
+    code: &[u32],
+    native: bool,
+    mut decode: impl FnMut(&[u32], usize) -> Result<Inst, DecodeError>,
+    mut visit: impl FnMut(Inst),
+) -> Result<(), DecodeError> {
     let mut i = 0usize;
     let mut max_target = 0usize;
     while i < code.len() {

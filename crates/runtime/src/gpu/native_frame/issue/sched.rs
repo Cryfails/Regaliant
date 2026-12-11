@@ -1398,7 +1398,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
                     evidence.observe_table_slots = true;
                     evidence.want_table_probe = D::what_if(collected).table_probe_wanted();
                 }
-                super::allwhy::what_if::shader_probe::dispatch(D::what_if(collected), *at, d, arguments, program, regs, cx, &*self.sh.registry);
+                super::allwhy::what_if::shader_probe::dispatch(D::what_if(collected), *at, d, arguments, program, regs, cx, &*self.sh.registry, dispatch);
             }
             if D::ENABLED {
                 // A hole from closing the previous draw belongs to that draw.

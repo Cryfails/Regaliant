@@ -9,7 +9,7 @@ use crate::gpu::native_frame::{
     compute::At,
     issue::{
         allwhy::what_if::{
-            Outcome, Scope,
+            Outcome, Scope, wiftrans_rdna,
             wiftrans::{Check, Translation, finite, record, record_stage},
             wiftrans_stage as sites,
         },
@@ -1314,7 +1314,7 @@ pub(super) mod tests {
                 );
                 stages.run_all = run_all;
                 if <D::WhatIf as Policy>::ENABLED {
-                    stages.what_if_stages(at, &regs, &mem, None, D::what_if(&mut frame));
+                    stages.what_if_stages(at, &regs, &mem, false, None, D::what_if(&mut frame));
                 }
                 let native = stages.prepare(&regs, &mem);
                 let payload = native.as_ref().ok().map(|pair| {
@@ -1422,6 +1422,7 @@ pub(super) fn stages<C: Census>(
     at: At,
     regs: &Regs,
     mem: &StageMem<'_>,
+    instance_table: bool,
     unrun: Option<BookRef<'_>>,
     scope: &mut Scope,
 ) {
@@ -1465,6 +1466,7 @@ pub(super) fn stages<C: Census>(
         at,
         regs,
         mem,
+        instance_table,
         unrun,
         scope,
     };
@@ -1754,6 +1756,7 @@ struct Visit<'a, 'm> {
     at: At,
     regs: &'a Regs,
     mem: &'a StageMem<'m>,
+    instance_table: bool,
     unrun: Option<BookRef<'a>>,
     scope: &'a mut Scope,
 }
@@ -1894,7 +1897,7 @@ impl Visit<'_, '_> {
         };
         if program.tainted {
             self.scope.guarded(self.at, "stage_uses_run_all_program_words", |scope| {
-                Visit { at: self.at, regs: self.regs, mem: self.mem, unrun: self.unrun, scope }
+                Visit { at: self.at, regs: self.regs, mem: self.mem, unrun: self.unrun, instance_table: self.instance_table, scope }
                     .decoded_stage(stages, stage, kind, program);
             });
         } else {
@@ -1912,6 +1915,14 @@ impl Visit<'_, '_> {
         let ProgramSample { address: addr, code, instance: slot, tainted } = program;
         let vertex = kind == StageKind::Vertex;
         let src = tainted.then_some("run_all_program_words");
+        wiftrans_rdna::program_words(self.scope, self.at, stage.part, &code.words);
+        wiftrans_rdna::dpp(self.scope, self.at, stage.part, &code.insts);
+        let (stage_kind, rsrc1) = if vertex { (StageKind::Vertex, GS_RSRC1) } else { (StageKind::Fragment, PS_RSRC1) };
+        let rsrc1 = self.regs.proven(Space::Sh, rsrc1).then(|| sh(self.regs, rsrc1));
+        wiftrans_rdna::float_mode(self.scope, self.at, stage.part, &code.insts, stage_kind, rsrc1);
+        wiftrans_rdna::pops_instructions(self.scope, self.at, stage.part, &code.words, &code.insts, stage_kind);
+        let color_format = (!vertex).then(|| context(self.regs, SPI_SHADER_COL_FORMAT)).flatten();
+        wiftrans_rdna::memory_exports(self.scope, self.at, stage.part, &code.insts, stage_kind, color_format);
         record_stage(
             self.scope,
             self.at,
@@ -1943,6 +1954,12 @@ impl Visit<'_, '_> {
                     "-",
                 );
             }
+            if self.instance_table {
+                wiftrans_rdna::vgprs(self.scope, self.at, stage.part, &code.words, &code.insts);
+            }
+            wiftrans_rdna::position_layout(
+                self.scope, self.at, stage.part, &code.insts, out_control, &stages.device.vs_out,
+            );
             match out_control {
                 Some(word) => {
                     let (result, decision) =
@@ -2101,6 +2118,7 @@ impl Visit<'_, '_> {
             None
         };
         let plan = planned.as_ref().map(|p| p.plan.as_ref());
+        wiftrans_rdna::formatted_accesses(self.scope, self.at, stage.part, &code.insts, plan);
         for instruction in &code.insts {
             record_stage(
                 self.scope,
@@ -2111,6 +2129,7 @@ impl Visit<'_, '_> {
                 "-",
             );
             translate::preflight::instruction(instruction, plan, |guard| {
+                wiftrans_rdna::preflight(self.scope, self.at, stage.part, guard, false);
                 self.check(
                     stage,
                     Check::Instruction,
@@ -2162,6 +2181,7 @@ impl Visit<'_, '_> {
         let resource_plan = planned.as_ref().or(assumed_plan.as_ref());
         let sample_count = count.or_else(|| spec.as_ref().map(|variant| variant.spec.user_sgprs));
         let typed_assumption = spec.as_ref().is_some_and(|variant| variant.stand_in.is_some());
+        let partial_spec = spec.as_ref().map(|variant| plain_spec(&variant.spec));
         let full = match (spec, resource_plan, sample_count) {
             (spec, Some(planned), Some(count)) => {
                 self.resources(stages, stage, addr, &code, planned, count, spec)
@@ -2174,12 +2194,16 @@ impl Visit<'_, '_> {
         let plain = full.as_ref().map(|(spec, _)| plain_spec(spec));
         let src = full.as_ref().and_then(|(_, origin)| *origin).or(src);
         let plan = resource_plan.map(|planned| planned.plan.as_ref());
+        if let Some(plan) = plan {
+            wiftrans_rdna::resource_layout(self.scope, self.at, stage.part, &code.insts, plan, plain.as_ref());
+        }
         translate::preflight::program(
             &code.insts,
             plan,
             plain.as_ref(),
             crate::gpu::offer_modes::current().pops_memory_model,
             |guard| {
+                wiftrans_rdna::preflight(self.scope, self.at, stage.part, guard, true);
                 self.check(
                     stage,
                     Check::TranslationInputs,
@@ -2195,7 +2219,19 @@ impl Visit<'_, '_> {
         if let (Some(spec), Some(plan)) = (plain, plan) {
             self.translation(stage, &code, plan, spec, src, typed_assumption);
         } else {
-            self.residual(stage, Check::Translation, "no_typed_stage_spec_witness_for_native_lowering");
+            let modes = crate::gpu::offer_modes::current();
+            let plan_key = plan.and(count).map(|count| (count, stage.base));
+            wiftrans_rdna::graphics_emission(self.scope, self.at, stage.part, &code.words, &code.insts, plan_key, translate::what_if::EmissionInputs {
+                stage: stage_kind,
+                plan,
+                spec: partial_spec.as_ref(),
+                wave64: partial_spec.as_ref().map(|spec| spec.wave64),
+                local: None,
+                pops_memory_model: modes.pops_memory_model,
+                prefix_only: false,
+                spec_assumption: partial_spec.as_ref().map(|_| "captured graphics stage layout before resource specialization"),
+            });
+            self.residual(stage, Check::Translation, "SPIRV_lowering_inputs_unproved");
         }
         if plan.is_none_or(|plan| !plan.resources.is_empty()) {
             self.residual(
@@ -2429,10 +2465,14 @@ impl Visit<'_, '_> {
                     why,
                 );
                 if let Some(Ok(words)) = raw {
+                    wiftrans_rdna::program_words(self.scope, self.at, stage.part, &words);
                     let mut end = 0;
+                    let mut prefix = Vec::new();
                     let result = rdna::visit_native_program(&words, |inst| {
                         end = inst.pc + 4 * u32::from(inst.len);
+                        prefix.push(inst);
                         translate::preflight::instruction(&inst, None, |guard| {
+                            wiftrans_rdna::preflight(self.scope, self.at, stage.part, guard, false);
                             self.check(
                                 stage,
                                 Check::Instruction,
@@ -2444,6 +2484,17 @@ impl Visit<'_, '_> {
                                 guard.name,
                             );
                         });
+                    });
+                    let kind = if stage.part == VERTEX.part { StageKind::Vertex } else { StageKind::Fragment };
+                    wiftrans_rdna::graphics_emission(self.scope, self.at, stage.part, &words, &prefix, None, translate::what_if::EmissionInputs {
+                        stage: kind,
+                        plan: None,
+                        spec: None,
+                        wave64: None,
+                        local: None,
+                        pops_memory_model: crate::gpu::offer_modes::current().pops_memory_model,
+                        prefix_only: true,
+                        spec_assumption: None,
                     });
                     if result.is_err() {
                         self.scope.shader_checks.detail(
@@ -2992,11 +3043,13 @@ impl Visit<'_, '_> {
             .scope
             .shader_checks
             .translation(code.hash, &code.words, spec, |spec| {
-                match lower_stage(&code.insts, plan, spec) {
+                let mut emission = Vec::new();
+                match wiftrans_rdna::translate_emission(&code.insts, plan, spec, |row| emission.push(row)) {
                     Err(error) => Translation {
                         translated: false,
                         offer: None,
                         detail: vec![error.into()],
+                        emission,
                     },
                     Ok(out) => {
                         let offer = crate::gpu::offer::shader_current()
@@ -3009,10 +3062,12 @@ impl Visit<'_, '_> {
                             translated: true,
                             offer,
                             detail: out.warnings.into_iter().map(Into::into).collect(),
+                            emission,
                         }
                     }
                 }
             });
+        wiftrans_rdna::emission(self.scope, self.at, stage.part, &result.emission);
         self.scope
             .shader_checks
             .detail(self.at, stage.part, &result.detail);

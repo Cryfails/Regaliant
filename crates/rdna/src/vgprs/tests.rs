@@ -616,3 +616,160 @@ fn names_vgpr_finds_each_operand_form_and_nothing_else() {
     let unsized_form = vop3("v_interp_p1ll_f16", 1, [0, v(2), 0]);
     assert!(names(&unsized_form, 8).is_err());
 }
+
+fn replay_vgpr(words: &[u32]) -> Vec<Visit> {
+    let code = decode_program(words).unwrap();
+    let mut visits = Vec::new();
+    what_if_bounded(&code, |visit| visits.push(visit));
+    visits
+}
+
+fn vgpr_case(words: &[u32], site: &'static Site, passes: bool) {
+    let code = decode_program(words).unwrap();
+    let strict = vgpr_extent_bounded(&code);
+    if passes {
+        assert!(strict.is_ok(), "{site:?}, {strict:?}, {words:x?}");
+    } else {
+        assert_eq!(strict.unwrap_err().name, site.refusal, "{site:?}, {words:x?}");
+    }
+    let rows = replay_vgpr(words);
+    assert!(rows.iter().any(|row| row.site == site && row.verdict == Verdict::Exact(passes)), "{site:?}, {rows:?}, {words:x?}");
+}
+
+#[test]
+fn replay_vgpr_register_span_and_export_encoding_match_native() {
+    // RDNA2 ISA §12.12: V_MQSAD_U32_U8 uses four contiguous VGPRs for VDST.
+    for reg in 0..256 {
+        let words = vop3("v_mqsad_u32_u8", reg, [v(4), v(8), v(16)]);
+        vgpr_case(&words, VGPR_SPAN, reg <= 252);
+        let rows = replay_vgpr(&words);
+        assert!(rows.iter().filter(|row| row.site == VGPR_SPAN).count() >= 4);
+    }
+
+    // GFX10 EXP compressed data enables use two paired channels, Table 106.
+    for en in 0..16 {
+        vgpr_case(&exp(en, true, [4, 5, 6, 7]), EXPORT_EN, matches!(en, 0 | 3 | 12 | 15));
+        let raw = exp(en, false, [4, 5, 6, 7]);
+        assert!(ext(&raw).is_ok());
+        assert!(!replay_vgpr(&raw).iter().any(|row| row.site == EXPORT_EN));
+    }
+
+    // VOP3 scalar source selectors below 256 are interpreted by this check
+    // independently of immediate and reserved operand meanings.
+    for lane in 0..512 {
+        let w = vop3("v_readlane_b32", 1, [v(8), lane, 0]);
+        if lane == u32::from(crate::OP_LITERAL) {
+            let mut w = w;
+            w.push(0);
+            vgpr_case(&w, SCALAR_SLOT, true);
+        } else {
+            vgpr_case(&w, SCALAR_SLOT, lane < 256);
+        }
+    }
+}
+
+#[test]
+fn replay_vgpr_buffer_scratch_and_extensions_match_native() {
+    for op in ["buffer_load_dword", "buffer_store_dword", "buffer_atomic_add"] {
+        for lds in [false, true] {
+            for tfe in [false, true] {
+                let mut words = mubuf(op, 4, 8, true, false, tfe);
+                words[0] |= u32::from(lds) << 16;
+                let site = if lds { BUFFER_LDS_TFE } else { BUFFER_STORE_TFE };
+                vgpr_case(&words, site, !tfe || (!lds && op == "buffer_load_dword"));
+            }
+        }
+    }
+
+    let op = op_of(Enc::Scratch, "scratch_load_dword");
+    for saddr in 0..128 {
+        let words = [0xdc00_4000 | op << 18, 1 | saddr << 16 | 8 << 24];
+        // 125 is an interior refusal in this seven-bit field.
+        vgpr_case(&words, SCRATCH_SADDR, !matches!(saddr, 125 | 127));
+    }
+
+    for src0 in [v(12), 233, 234, 249, 250, 255] {
+        for (op, wide) in [("v_mov_b32", false), ("v_trunc_f64", true)] {
+            let mut words = vop1(op, 4, src0);
+            // The second word supplies the selected extension/literal when present.
+            if matches!(src0, 233 | 234 | 249 | 250 | 255) {
+                words.push(12);
+            }
+            vgpr_case(&words, EXT_WIDE, !wide || !matches!(src0, 233 | 234 | 249 | 250));
+        }
+    }
+}
+
+#[test]
+fn replay_vgpr_image_fields_match_native() {
+    for (op, site) in [
+        ("image_sample", SAMPLE_DMASK),
+        ("image_load", LOAD_STORE_DMASK),
+        ("image_store", LOAD_STORE_DMASK),
+        ("image_atomic_cmpswap", ATOMIC_DMASK),
+        ("image_get_resinfo", RESINFO_DMASK),
+    ] {
+        for mask in 0..16 {
+            vgpr_case(&img(op, 1, mask, 8, 0).words(), site, mask != 0);
+        }
+    }
+    for dim in 0..8 {
+        vgpr_case(&img("image_sample", dim, 1, 8, 0).words(), IMAGE_MSAA, dim < 6);
+        vgpr_case(&img("image_load", dim, 1, 8, 0).words(), IMAGE_MSAA, true);
+        if dim < 6 {
+            vgpr_case(&img("image_sample_d", dim, 1, 8, 0).words(), IMAGE_DERIVATIVE, dim != 3);
+        }
+    }
+    for dwords in 1..=3 {
+        let mut i = img("image_sample_d", 2, 1, 0, 20);
+        i.nsa = vec![30; dwords * 4];
+        vgpr_case(&i.words(), IMAGE_NSA, dwords >= 2);
+    }
+    for enabled in [false, true] {
+        let mut i = img("image_load", 1, 1, 8, 0);
+        i.lwe = enabled;
+        vgpr_case(&i.words(), IMAGE_LWE, !enabled);
+        i.lwe = false;
+        i.a16 = enabled;
+        vgpr_case(&i.words(), IMAGE_A16, !enabled);
+        let mut i = img("image_store", 1, 1, 8, 0);
+        i.tfe = enabled;
+        vgpr_case(&i.words(), IMAGE_STORE_TFE, !enabled);
+        let mut i = img("image_load_pck", 1, 1, 8, 0);
+        i.d16 = enabled;
+        vgpr_case(&i.words(), IMAGE_D16, !enabled);
+    }
+}
+
+#[test]
+fn replay_vgpr_opcode_fields_reach_native_named_candidates() {
+    for (op, site) in [
+        ("ds_gws_init", DS_GDS),
+        ("ds_add_src2_u32", DS_SRC2),
+        ("ds_condxchg32_rtn_b64", DS_CMPXCHG),
+    ] {
+        vgpr_case(&ds(op, 0, 1, 2, 3), site, false);
+        vgpr_case(&ds("ds_add_u32", 0, 1, 2, 3), site, true);
+    }
+    for (op, site) in [
+        ("image_sample_cd", IMAGE_CD),
+        ("image_sample_d_g16", IMAGE_G16),
+        ("image_bvh_intersect_ray", IMAGE_BVH),
+        ("image_msaa_load", IMAGE_OPCODE),
+    ] {
+        vgpr_case(&img(op, 1, 1, 8, 0).words(), site, false);
+        vgpr_case(&img("image_sample_d", 1, 1, 8, 0).words(), site, true);
+    }
+
+    // Each DSP and MIMG opcode encoding, including gaps in the decoder's
+    // name tables, gives the same first exact failure in native and replay.
+    for op in 0..256 {
+        for words in [[0xd800_0000 | op << 18, 0], [0xf000_0108 | (op & 0x7f) << 18 | (op >> 7), 0]] {
+            let code = decode_program(&words).unwrap();
+            let native = vgpr_extent_bounded(&code).err().map(|r| r.name);
+            let rows = replay_vgpr(&words);
+            let first = rows.iter().find(|row| row.verdict == Verdict::Exact(false)).map(|row| row.site.refusal);
+            assert_eq!(first, native, "{words:x?}, {rows:?}");
+        }
+    }
+}

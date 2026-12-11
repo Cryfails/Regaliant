@@ -1,5 +1,6 @@
 //! Scalar and vector ALU semantics, keyed by gfx10 instruction names.
 
+use super::EmissionHook;
 use super::{e, ok, waveor, wlane, FirstLane, Stage, R, T};
 use crate::{bits, Enc, Ext, Inst, OP_EXEC_HI, OP_EXEC_LO, OP_VCC_LO};
 use rspirv::spirv::{self, GlslStd450Op as GLOp, Word};
@@ -18,7 +19,7 @@ use rspirv::spirv::{self, GlslStd450Op as GLOp, Word};
 /// `getVGPRAllocGranule`), capped at the 256 the array holds. Without an allocation the index wraps at 256 as it always did (old core only).
 ///
 /// Cost: per relative instruction one compare and one select (the wrap's one AND before), in the shader; nothing on the CPU.
-fn relative_index(tr: &mut T, idx: Word) -> R<(Word, Option<Word>)> {
+fn relative_index<H: EmissionHook>(tr: &mut T<'_, H>, idx: Word) -> R<(Word, Option<Word>)> {
     let u = tr.t.u32;
     let Some(allocation) = tr.spec.vgprs else {
         let k255 = tr.u(255);
@@ -32,7 +33,7 @@ fn relative_index(tr: &mut T, idx: Word) -> R<(Word, Option<Word>)> {
 }
 
 /// 64-bit scalar operand: SGPR pair or a constant.
-fn s64(tr: &mut T, ins: &Inst, op: u16) -> R<(Word, Word)> {
+fn s64<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, op: u16) -> R<(Word, Word)> {
     if op < 128 {
         return Ok((tr.sreg(op as u32)?, tr.sreg(op as u32 + 1)?));
     }
@@ -42,33 +43,33 @@ fn s64(tr: &mut T, ins: &Inst, op: u16) -> R<(Word, Word)> {
     Ok((lo, hi))
 }
 
-fn set_s64(tr: &mut T, d: u16, lo: Word, hi: Word) -> R<()> {
+fn set_s64<H: EmissionHook>(tr: &mut T<'_, H>, d: u16, lo: Word, hi: Word) -> R<()> {
     tr.set_sreg(d as u32, lo)?;
     tr.set_sreg(d as u32 + 1, hi)
 }
 
-fn to64(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
+fn to64<H: EmissionHook>(tr: &mut T<'_, H>, lo: Word, hi: Word) -> R<Word> {
     let v = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
     e(tr.b.bitcast(tr.t.u64, None, v))
 }
 
-fn from64(tr: &mut T, v: Word) -> R<(Word, Word)> {
+fn from64<H: EmissionHook>(tr: &mut T<'_, H>, v: Word) -> R<(Word, Word)> {
     let p = e(tr.b.bitcast(tr.t.v2u, None, v))?;
     Ok((e(tr.b.composite_extract(tr.t.u32, None, p, [0]))?, e(tr.b.composite_extract(tr.t.u32, None, p, [1]))?))
 }
 
-fn nonzero(tr: &mut T, v: Word) -> R<Word> {
+fn nonzero<H: EmissionHook>(tr: &mut T<'_, H>, v: Word) -> R<Word> {
     let z = tr.u(0);
     e(tr.b.i_not_equal(tr.t.bool_, None, v, z))
 }
 
-fn nonzero64(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
+fn nonzero64<H: EmissionHook>(tr: &mut T<'_, H>, lo: Word, hi: Word) -> R<Word> {
     let o = e(tr.b.bitwise_or(tr.t.u32, None, lo, hi))?;
     nonzero(tr, o)
 }
 
 /// The f32 `x`'s bits without the sign, and the exponent field all ones, for the bit tests below.
-fn abs_bits(tr: &mut T, x: Word) -> R<(Word, Word)> {
+fn abs_bits<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<(Word, Word)> {
     let bits = tr.to_u(x)?;
     let m = tr.u(0x7fff_ffff);
     let abs = e(tr.b.bitwise_and(tr.t.u32, None, bits, m))?;
@@ -78,19 +79,19 @@ fn abs_bits(tr: &mut T, x: Word) -> R<(Word, Word)> {
 /// Whether the f32 `x` is a NaN (exponent all ones, fraction nonzero), read from its bits: a
 /// driver free to assume no NaNs (a module without `SignedZeroInfNanPreserve`, the RTX 40
 /// series and older here) may fold `OpIsNan` to false, never an integer test.
-pub(crate) fn nan_bits(tr: &mut T, x: Word) -> R<Word> {
+pub(crate) fn nan_bits<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<Word> {
     let (abs, inf) = abs_bits(tr, x)?;
     e(tr.b.u_greater_than(tr.t.bool_, None, abs, inf))
 }
 
 /// Whether the f32 `x` is a NaN or an infinity (exponent all ones), from its bits as `nan_bits`.
-pub(crate) fn nonfinite_bits(tr: &mut T, x: Word) -> R<Word> {
+pub(crate) fn nonfinite_bits<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<Word> {
     let (abs, inf) = abs_bits(tr, x)?;
     e(tr.b.u_greater_than_equal(tr.t.bool_, None, abs, inf))
 }
 
 /// Whole-quad mode: each 4-bit group becomes 0xF if any bit is set.
-fn wqm32(tr: &mut T, v: Word) -> R<Word> {
+fn wqm32<H: EmissionHook>(tr: &mut T<'_, H>, v: Word) -> R<Word> {
     let mut acc = tr.u(0);
     for q in 0..8 {
         let m = tr.u(0xF << (q * 4));
@@ -104,7 +105,7 @@ fn wqm32(tr: &mut T, v: Word) -> R<Word> {
 }
 
 /// Quad mask: bit i set if any bit of 4-bit group i is set (8 groups per dword).
-fn quadmask32(tr: &mut T, v: Word) -> R<Word> {
+fn quadmask32<H: EmissionHook>(tr: &mut T<'_, H>, v: Word) -> R<Word> {
     let mut acc = tr.u(0);
     for q in 0..8 {
         let m = tr.u(0xF << (q * 4));
@@ -119,7 +120,7 @@ fn quadmask32(tr: &mut T, v: Word) -> R<Word> {
 }
 
 /// Integer compare by mnemonic ("eq", "lg"/"ne", "gt", "ge", "lt", "le", "f", "t"/"tru").
-fn int_cmp(tr: &mut T, a: Word, b: Word, cmp: &str, signed: bool) -> R<Option<Word>> {
+fn int_cmp<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word, cmp: &str, signed: bool) -> R<Option<Word>> {
     let bt = tr.t.bool_;
     Ok(Some(match (cmp, signed) {
         ("eq", _) => e(tr.b.i_equal(bt, None, a, b))?,
@@ -139,7 +140,7 @@ fn int_cmp(tr: &mut T, a: Word, b: Word, cmp: &str, signed: bool) -> R<Option<Wo
 }
 
 /// Signed overflow of r = a + b.
-fn add_overflow(tr: &mut T, a: Word, b: Word, r: Word) -> R<Word> {
+fn add_overflow<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word, r: Word) -> R<Word> {
     let u = tr.t.u32;
     let x1 = e(tr.b.bitwise_xor(u, None, a, r))?;
     let x2 = e(tr.b.bitwise_xor(u, None, b, r))?;
@@ -150,7 +151,7 @@ fn add_overflow(tr: &mut T, a: Word, b: Word, r: Word) -> R<Word> {
 }
 
 /// Signed overflow of r = a - b.
-fn sub_overflow(tr: &mut T, a: Word, b: Word, r: Word) -> R<Word> {
+fn sub_overflow<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word, r: Word) -> R<Word> {
     let u = tr.t.u32;
     let x1 = e(tr.b.bitwise_xor(u, None, a, b))?;
     let x2 = e(tr.b.bitwise_xor(u, None, a, r))?;
@@ -160,7 +161,7 @@ fn sub_overflow(tr: &mut T, a: Word, b: Word, r: Word) -> R<Word> {
     nonzero(tr, top)
 }
 
-fn mul_hi(tr: &mut T, a: Word, b: Word, signed: bool) -> R<Word> {
+fn mul_hi<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word, signed: bool) -> R<Word> {
     let u = tr.t.u32;
     if signed {
         let i = tr.t.i32;
@@ -177,7 +178,7 @@ fn mul_hi(tr: &mut T, a: Word, b: Word, signed: bool) -> R<Word> {
 }
 
 /// ((1 << size) - 1) << offset, both masked to 5 bits.
-fn bfm32(tr: &mut T, size: Word, offset: Word) -> R<Word> {
+fn bfm32<H: EmissionHook>(tr: &mut T<'_, H>, size: Word, offset: Word) -> R<Word> {
     let u = tr.t.u32;
     let k31 = tr.u(31);
     let one = tr.u(1);
@@ -189,7 +190,7 @@ fn bfm32(tr: &mut T, size: Word, offset: Word) -> R<Word> {
 }
 
 /// Bit-field extract with a 32-bit width that may be 32 or more (whole value).
-fn bfe(tr: &mut T, v: Word, off: Word, width: Word, signed: bool) -> R<Word> {
+fn bfe<H: EmissionHook>(tr: &mut T<'_, H>, v: Word, off: Word, width: Word, signed: bool) -> R<Word> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     // OpBitField*Extract is undefined when offset + count > 32: clamp count.
@@ -205,7 +206,7 @@ fn bfe(tr: &mut T, v: Word, off: Word, width: Word, signed: bool) -> R<Word> {
 // ---------------------------------------------------------------------------
 // Scalar
 
-pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
+pub fn scalar<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     match ins.enc {
         Enc::Sopp => sopp(tr, ins, name),
@@ -217,7 +218,7 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
     }
 }
 
-fn unsupported(tr: &mut T, ins: &Inst) {
+fn unsupported<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) {
     tr.warn(format!("{:#x}: unsupported {}", ins.pc, ins.name().unwrap_or("<unknown>")));
 }
 
@@ -254,7 +255,7 @@ fn sendmsg_gs_alloc_req(stage: Stage, simm16: u16) -> bool {
     stage == Stage::Vertex && simm16 & !0xF == 0 && simm16 & 0xF == 9
 }
 
-fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
+fn sopp<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
     match name {
         "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_ttracedata_imm" | "s_waitcnt_depctr" | "s_wait_idle" | "s_code_end" | "s_wakeup" => {}
         // RDNA2 ISA 12.5.1 "Send Message": one message in SIMM16[3:0] (with its payload bits). Only the NGG stage's request for
@@ -290,7 +291,7 @@ fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     Ok(())
 }
 
-fn sopk(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
+fn sopk<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
     if tr.strict_pops && super::pops::is_packer(ins) {
         return Err(super::pops::COLLISION_STATE.into());
     }
@@ -355,7 +356,7 @@ fn sopk(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     Ok(())
 }
 
-fn sopc(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
+fn sopc<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let c = if let Some(rest) = name.strip_prefix("s_bitcmp") {
@@ -414,7 +415,7 @@ fn sopc(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
 
 /// Applies a 32-bit bitwise op by name stem ("and", "or", "xor", "andn2",
 /// "orn2", "nand", "nor", "xnor", "andn1", "orn1").
-fn bitop(tr: &mut T, stem: &str, a: Word, b: Word) -> R<Option<Word>> {
+fn bitop<H: EmissionHook>(tr: &mut T<'_, H>, stem: &str, a: Word, b: Word) -> R<Option<Word>> {
     let u = tr.t.u32;
     Ok(Some(match stem {
         "and" => e(tr.b.bitwise_and(u, None, a, b))?,
@@ -452,7 +453,7 @@ fn bitop(tr: &mut T, stem: &str, a: Word, b: Word) -> R<Option<Word>> {
     }))
 }
 
-fn sop1(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
+fn sop1<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let d = ins.sdst();
@@ -747,7 +748,7 @@ fn sop1(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     Ok(())
 }
 
-fn sop2(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
+fn sop2<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let d = ins.sdst();
@@ -1012,7 +1013,7 @@ fn sdwa_src(code: u32, scalar: bool) -> u16 {
     if scalar { code as u16 } else { crate::OP_VGPR0 + code as u16 }
 }
 
-fn prep(tr: &mut T, ins: &Inst) -> R<V> {
+fn prep<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<V> {
     let mut v = V {
         vop3: false,
         vop3p: false,
@@ -1092,9 +1093,38 @@ fn prep(tr: &mut T, ins: &Inst) -> R<V> {
     Ok(v)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DppControl {
+    Quad,
+    ShiftLeft,
+    ShiftRight,
+    RotateRight,
+    Mirror,
+    HalfMirror,
+    Share,
+    Xor,
+    Unsupported,
+}
+
+// AMD RDNA2 ISA §13.3.9 DPP16, DPP_CTRL[16:8]. The admitted set is
+// the existing lowering's subset, including its explicit reserved gaps.
+pub(super) fn dpp_control(ctrl: u32) -> DppControl {
+    match ctrl {
+        0x000..=0x0ff => DppControl::Quad,
+        0x101..=0x10f => DppControl::ShiftLeft,
+        0x111..=0x11f => DppControl::ShiftRight,
+        0x121..=0x12f => DppControl::RotateRight,
+        0x140 => DppControl::Mirror,
+        0x141 => DppControl::HalfMirror,
+        0x150..=0x15f => DppControl::Share,
+        0x160..=0x16f => DppControl::Xor,
+        _ => DppControl::Unsupported,
+    }
+}
+
 /// Lane of the source for DPP16 controls within rows of 16 lanes, and
 /// whether the row offset stays in range.
-fn dpp16(tr: &mut T, ins: &Inst, d: u32) -> R<(Word, Word)> {
+fn dpp16<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, d: u32) -> R<(Word, Word)> {
     tr.exchange_site(ins, "DPP");
     let u = tr.t.u32;
     let bt = tr.t.bool_;
@@ -1109,8 +1139,8 @@ fn dpp16(tr: &mut T, ins: &Inst, d: u32) -> R<(Word, Word)> {
     let nk15 = tr.u(!15);
     let rowbase = e(tr.b.bitwise_and(u, None, lane, nk15))?;
     let t = tr.bool_c(true);
-    let (src_l, in_range) = match ctrl {
-        0x000..=0x0FF => {
+    let (src_l, in_range) = match dpp_control(ctrl) {
+        DppControl::Quad => {
             // quad_perm
             let k3 = tr.u(3);
             let q = e(tr.b.bitwise_and(u, None, l, k3))?;
@@ -1122,25 +1152,25 @@ fn dpp16(tr: &mut T, ins: &Inst, d: u32) -> R<(Word, Word)> {
             let sel = e(tr.b.bitwise_and(u, None, sel, k3))?;
             (e(tr.b.bitwise_or(u, None, qbase, sel))?, t)
         }
-        0x101..=0x10F => {
+        DppControl::ShiftLeft => {
             let n = tr.u(ctrl & 15);
             let s = e(tr.b.i_add(u, None, l, n))?;
             let ok_ = e(tr.b.u_less_than_equal(bt, None, s, k15))?;
             (e(tr.b.bitwise_and(u, None, s, k15))?, ok_)
         }
-        0x111..=0x11F => {
+        DppControl::ShiftRight => {
             let n = tr.u(ctrl & 15);
             let ok_ = e(tr.b.u_greater_than_equal(bt, None, l, n))?;
             let s = e(tr.b.i_sub(u, None, l, n))?;
             (e(tr.b.bitwise_and(u, None, s, k15))?, ok_)
         }
-        0x121..=0x12F => {
+        DppControl::RotateRight => {
             let n = tr.u(ctrl & 15);
             let s = e(tr.b.i_sub(u, None, l, n))?;
             (e(tr.b.bitwise_and(u, None, s, k15))?, t)
         }
-        0x140 => (e(tr.b.i_sub(u, None, k15, l))?, t),
-        0x141 => {
+        DppControl::Mirror => (e(tr.b.i_sub(u, None, k15, l))?, t),
+        DppControl::HalfMirror => {
             let k8 = tr.u(8);
             let k7 = tr.u(7);
             let hi = e(tr.b.bitwise_and(u, None, l, k8))?;
@@ -1148,12 +1178,12 @@ fn dpp16(tr: &mut T, ins: &Inst, d: u32) -> R<(Word, Word)> {
             let m = e(tr.b.i_sub(u, None, k7, lo))?;
             (e(tr.b.bitwise_or(u, None, hi, m))?, t)
         }
-        0x150..=0x15F => (tr.u(ctrl & 15), t),
-        0x160..=0x16F => {
+        DppControl::Share => (tr.u(ctrl & 15), t),
+        DppControl::Xor => {
             let x = tr.u(ctrl & 15);
             (e(tr.b.bitwise_xor(u, None, l, x))?, t)
         }
-        _ => {
+        DppControl::Unsupported => {
             tr.warn(format!("{:#x}: unsupported DPP control {ctrl:#x}", ins.pc));
             (l, t)
         }
@@ -1188,7 +1218,7 @@ fn dpp16(tr: &mut T, ins: &Inst, d: u32) -> R<(Word, Word)> {
     Ok((val, enable))
 }
 
-fn dpp8(tr: &mut T, ins: &Inst, d: u32, fi: bool) -> R<(Word, Word)> {
+fn dpp8<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, d: u32, fi: bool) -> R<(Word, Word)> {
     tr.exchange_site(ins, "DPP8");
     let u = tr.t.u32;
     let lane = tr.subgroup_lane()?;
@@ -1208,7 +1238,7 @@ fn dpp8(tr: &mut T, ins: &Inst, d: u32, fi: bool) -> R<(Word, Word)> {
 }
 
 /// Raw 32-bit value of source `k` (SDWA selection and DPP applied).
-fn usrc(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
+fn usrc<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, v: &V, k: usize) -> R<Word> {
     let raw = match (k, v.dpp) {
         (0, Some((val, _))) => val,
         _ => tr.operand(ins, v.src[k])?,
@@ -1227,7 +1257,7 @@ fn usrc(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
 }
 
 /// Float value of source `k` with abs/neg modifiers.
-fn fsrc(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
+fn fsrc<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, v: &V, k: usize) -> R<Word> {
     let raw = usrc(tr, ins, v, k)?;
     let mut x = tr.to_f(raw)?;
     if v.abs >> k & 1 != 0 {
@@ -1240,7 +1270,7 @@ fn fsrc(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
 }
 
 /// Source `k` with abs/neg applied as sign-bit operations (moves, selects).
-fn bsrc(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
+fn bsrc<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, v: &V, k: usize) -> R<Word> {
     let mut x = usrc(tr, ins, v, k)?;
     let u = tr.t.u32;
     if v.abs >> k & 1 != 0 {
@@ -1264,7 +1294,7 @@ fn ops16() -> bool {
 /// 16-bit source `k` in the low bits (zero-extended): the low half, or the
 /// high half with VOP3 op_sel (SDWA selections are applied by `usrc`);
 /// inline float constants are their f16 encodings.
-fn src16(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
+fn src16<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, v: &V, k: usize) -> R<Word> {
     const HALF_CONSTS: [u32; 9] = [0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118];
     let u = tr.t.u32;
     let op = v.src[k];
@@ -1283,7 +1313,7 @@ fn src16(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
 }
 
 /// 16-bit integer source `k` as a 32-bit value (sign-extended for i16).
-fn isrc16(tr: &mut T, ins: &Inst, v: &V, k: usize, signed: bool) -> R<Word> {
+fn isrc16<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, v: &V, k: usize, signed: bool) -> R<Word> {
     let x = src16(tr, ins, v, k)?;
     if !signed {
         return Ok(x);
@@ -1294,7 +1324,7 @@ fn isrc16(tr: &mut T, ins: &Inst, v: &V, k: usize, signed: bool) -> R<Word> {
 }
 
 /// f16 source `k` as f32 with abs/neg modifiers.
-fn fsrc16(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
+fn fsrc16<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, v: &V, k: usize) -> R<Word> {
     let h = src16(tr, ins, v, k)?;
     let mut x = half_to_f(tr, h, false)?;
     if v.abs >> k & 1 != 0 {
@@ -1308,7 +1338,7 @@ fn fsrc16(tr: &mut T, ins: &Inst, v: &V, k: usize) -> R<Word> {
 
 /// Writes a 16-bit result: the low half of the destination, or the high half
 /// with VOP3 op_sel[3]; gfx10 16-bit instructions keep the other half.
-fn out16(tr: &mut T, v: &V, x: Word) -> R<()> {
+fn out16<H: EmissionHook>(tr: &mut T<'_, H>, v: &V, x: Word) -> R<()> {
     let u = tr.t.u32;
     let m = tr.u(0xFFFF);
     let x = e(tr.b.bitwise_and(u, None, x, m))?;
@@ -1330,7 +1360,7 @@ fn out16(tr: &mut T, v: &V, x: Word) -> R<()> {
 }
 
 /// 64-bit vector source (VGPR pair, SGPR pair or constant).
-fn vsrc64(tr: &mut T, ins: &Inst, op: u16) -> R<(Word, Word)> {
+fn vsrc64<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, op: u16) -> R<(Word, Word)> {
     if op >= 256 {
         let r = (op - 256) as u32;
         return Ok((tr.vreg(r)?, tr.vreg(r + 1)?));
@@ -1339,7 +1369,7 @@ fn vsrc64(tr: &mut T, ins: &Inst, op: u16) -> R<(Word, Word)> {
 }
 
 /// Lane write enable: EXEC bit and DPP validity.
-fn write_enable(tr: &mut T, v: &V) -> R<Word> {
+fn write_enable<H: EmissionHook>(tr: &mut T<'_, H>, v: &V) -> R<Word> {
     let act = tr.active()?;
     match v.dpp {
         Some((_, en)) => e(tr.b.logical_and(tr.t.bool_, None, act, en)),
@@ -1349,7 +1379,7 @@ fn write_enable(tr: &mut T, v: &V) -> R<Word> {
 
 /// Writes a 32-bit result to the VGPR destination (SDWA destination
 /// selection, lane predicate).
-fn uout(tr: &mut T, v: &V, x: Word) -> R<()> {
+fn uout<H: EmissionHook>(tr: &mut T<'_, H>, v: &V, x: Word) -> R<()> {
     let u = tr.t.u32;
     let mut x = x;
     if let Some(s) = v.sdwa {
@@ -1396,7 +1426,7 @@ fn uout(tr: &mut T, v: &V, x: Word) -> R<()> {
 }
 
 /// Writes a float result with output modifiers.
-fn fout(tr: &mut T, v: &V, x: Word) -> R<()> {
+fn fout<H: EmissionHook>(tr: &mut T<'_, H>, v: &V, x: Word) -> R<()> {
     // A program with a float mode: the output modifier and CLAMP rules of its mode (`floatmode::f32_result`).
     if let Some(fm) = tr.spec.float_mode {
         let x = super::floatmode::f32_result(tr, fm, v.omod, v.clamp, x)?;
@@ -1425,7 +1455,7 @@ fn fout(tr: &mut T, v: &V, x: Word) -> R<()> {
 
 /// Writes a per-lane boolean as a lane mask (see `T::lane_mask`) to an SGPR
 /// pair (VCC or an explicit destination; one SGPR in wave32).
-fn write_mask(tr: &mut T, ins: &Inst, sdst: u16, c: Word) -> R<()> {
+fn write_mask<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, sdst: u16, c: Word) -> R<()> {
     let (lo, hi) = tr.lane_mask(ins.pc, c)?;
     tr.set_sreg(sdst as u32, lo)?;
     if tr.spec.wave64 {
@@ -1435,12 +1465,12 @@ fn write_mask(tr: &mut T, ins: &Inst, sdst: u16, c: Word) -> R<()> {
 }
 
 /// Lane bit of a mask operand (VCC or an SGPR pair).
-fn read_mask(tr: &mut T, ins: &Inst, op: u16) -> R<Word> {
+fn read_mask<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, op: u16) -> R<Word> {
     let (lo, hi) = if tr.spec.wave64 { s64(tr, ins, op)? } else { (tr.operand(ins, op)?, tr.u(0)) };
     tr.mask_bit(lo, hi)
 }
 
-fn fcmp(tr: &mut T, a: Word, b: Word, c: &str) -> R<Option<Word>> {
+fn fcmp<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word, c: &str) -> R<Option<Word>> {
     let bt = tr.t.bool_;
     Ok(Some(match c {
         "f" => tr.bool_c(false),
@@ -1474,7 +1504,7 @@ fn fcmp(tr: &mut T, a: Word, b: Word, c: &str) -> R<Option<Word>> {
 }
 
 /// v_cmp_class_f32: tests floating-point class bits.
-fn fclass(tr: &mut T, x: Word, mask: Word) -> R<Word> {
+fn fclass<H: EmissionHook>(tr: &mut T<'_, H>, x: Word, mask: Word) -> R<Word> {
     let bt = tr.t.bool_;
     let u = tr.t.u32;
     let bits_ = tr.to_u(x)?;
@@ -1538,7 +1568,7 @@ fn fclass(tr: &mut T, x: Word, mask: Word) -> R<Word> {
 }
 
 /// Masks of the lanes below this one (lo, hi) for v_mbcnt.
-fn lane_masks(tr: &mut T) -> R<(Word, Word)> {
+fn lane_masks<H: EmissionHook>(tr: &mut T<'_, H>) -> R<(Word, Word)> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let lane = tr.lane()?;
@@ -1557,7 +1587,7 @@ fn lane_masks(tr: &mut T) -> R<(Word, Word)> {
 }
 
 /// DX9-style multiply: 0 * anything = 0.
-fn legacy_mul(tr: &mut T, a: Word, b: Word) -> R<Word> {
+fn legacy_mul<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
     let f = tr.t.f32;
     let bt = tr.t.bool_;
     let z = tr.f(0.0);
@@ -1569,7 +1599,7 @@ fn legacy_mul(tr: &mut T, a: Word, b: Word) -> R<Word> {
 }
 
 /// v_cube{id,sc,tc,ma}_f32.
-fn cube_op(tr: &mut T, which: &str, x: Word, y: Word, z: Word) -> R<Word> {
+fn cube_op<H: EmissionHook>(tr: &mut T<'_, H>, which: &str, x: Word, y: Word, z: Word) -> R<Word> {
     let f = tr.t.f32;
     let bt = tr.t.bool_;
     let ax = tr.glsl1(f, GLOp::FAbs, x)?;
@@ -1622,7 +1652,7 @@ fn cube_op(tr: &mut T, which: &str, x: Word, y: Word, z: Word) -> R<Word> {
 }
 
 /// f16 half (0 low, 1 high) of a 32-bit value as f32.
-pub(crate) fn half_to_f(tr: &mut T, raw: Word, hi: bool) -> R<Word> {
+pub(crate) fn half_to_f<H: EmissionHook>(tr: &mut T<'_, H>, raw: Word, hi: bool) -> R<Word> {
     if tr.spec.float_mode.is_some() {
         return super::floatmode::half_to_f(tr, raw, hi);
     }
@@ -1635,7 +1665,7 @@ pub(crate) fn half_to_f(tr: &mut T, raw: Word, hi: bool) -> R<Word> {
 /// 65504). Each half that rounded away from zero (its unpacked magnitude above the input's, as
 /// integer bit tests a driver cannot fold) steps back one ulp: a magnitude step in sign-magnitude,
 /// so no borrow. A NaN input stays as packed; an infinity packs exactly. (`Spec::pkrtz_rtz`.)
-fn pkrtz_toward_zero(tr: &mut T, a: Word, b: Word, h: Word) -> R<Word> {
+fn pkrtz_toward_zero<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word, h: Word) -> R<Word> {
     let back = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, h)?;
     let mut sub = tr.u(0);
     for (i, x) in [a, b].into_iter().enumerate() {
@@ -1655,7 +1685,7 @@ fn pkrtz_toward_zero(tr: &mut T, a: Word, b: Word, h: Word) -> R<Word> {
 }
 
 /// f32 -> f16 bits in the low 16 bits (high bits zero).
-pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
+pub(crate) fn f_to_half<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<Word> {
     if tr.spec.float_mode.is_some() {
         return super::floatmode::f_to_half(tr, x);
     }
@@ -1667,7 +1697,7 @@ pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
 // ---------------------------------------------------------------------------
 // Vector
 
-pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
+pub fn vector<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let name = ins.base_name().unwrap_or("");
     let v = prep(tr, ins)?;
     let f = tr.t.f32;

@@ -141,6 +141,16 @@ fn native(words: &[u32], spec: &Spec, memory_model: bool) -> R<Output> {
     translate_for_stage(&code, &plan, spec, SgFrame::Exact32, 32, memory_model)
 }
 
+pub(in crate::translate) fn emission_fixture() -> (Vec<Inst>, super::super::Plan, Spec, u32) {
+    let store = [0xe070_2000, 0x8000_0100];
+    let f = fixture(5, 10, true, false, &store);
+    let mut mode = spec(4, 0, RSRC2_LOAD_COLLISION_WAVEID, true);
+    let code = crate::decode_native_program(&f.words).unwrap();
+    let plan = crate::analysis::analyze(&code, mode.user_sgprs, mode.user_base);
+    mode.resources = plan.resources.iter().map(|_| super::super::ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+    (code, plan, mode, (f.body * 4) as u32)
+}
+
 fn reason(words: &[u32], spec: &Spec) -> Option<&'static str> {
     native(words, spec, true).err().as_deref().and_then(refusal)
 }
@@ -489,4 +499,94 @@ fn pops_native_extent_uses_instruction_boundaries_and_forward_targets() {
         assert_eq!(insts.last().unwrap().pc, 16);
     }
     assert!(crate::decode_program(&[COMBINED_END, 0xffff_ffff]).is_err());
+}
+
+#[test]
+fn pops_replay_checks_message_and_stage_without_a_complete_region() {
+    for name in ["s_sendmsg", "s_sendmsghalt"] {
+        for simm16 in 0..=u16::MAX {
+            let words = [sopp(name, simm16), END];
+            let code = crate::decode_native_program(&words).unwrap();
+            let mut rows = Vec::new();
+            instruction_checks(&code, true, |row| rows.push(row));
+            let rejected = simm16 & 15 == 7 && (simm16 != 7 || name == "s_sendmsghalt");
+            assert_eq!(rows, [Visit::exact(BAD_MESSAGE, 0, Some(!rejected), "-")]);
+            let scene = spec(0, 0, 0, false);
+            assert_eq!(prepare(&code, &scene).err().as_deref() == Some(BAD_MESSAGE.refusal), rejected);
+        }
+    }
+    let fixture = fixture(1, 10, true, false, &[]);
+    let code = crate::decode_native_program(&fixture.words).unwrap();
+    let mut scene = spec(0, 0, RSRC2_LOAD_COLLISION_WAVEID, true);
+    for stage in [Stage::Vertex, Stage::Compute, Stage::Fragment] {
+        scene.stage = stage;
+        let fragment = stage == Stage::Fragment;
+        let mut rows = Vec::new();
+        instruction_checks(&code, fragment, |row| rows.push(row));
+        assert!(rows.iter().any(|row| row.site == OUTSIDE_PIXEL && row.verdict == Verdict::Exact(fragment)));
+        assert_eq!(prepare(&code, &scene).err().as_deref() == Some(EXITING_OUTSIDE_PIXEL), !fragment);
+    }
+}
+
+#[test]
+fn pops_replay_protocol_visits_native_positive_and_negative_fixtures() {
+    let scene = spec(0, 0, RSRC2_LOAD_COLLISION_WAVEID, true);
+    let fixture = fixture(1, 10, false, false, &[sop1("s_mov_b32", 29, 132)]);
+    let visits = |words: &[u32], scene: &Spec| {
+        let code = crate::decode_native_program(words).unwrap();
+        let mut rows = Vec::new();
+        observe_prepare(&code, scene, |visit| rows.push(visit));
+        rows
+    };
+    let control = visits(&fixture.words, &scene);
+    assert!(reason(&fixture.words, &scene).is_none());
+    let check = |words: &[u32], scene: &Spec, site: &Site| {
+        assert!(control.iter().any(|row| row.site == site && row.verdict == Verdict::Exact(true)), "{site:?}");
+        assert_eq!(reason(words, scene), Some(site.refusal));
+        let rows = visits(words, scene);
+        assert!(rows.iter().any(|row| row.site == site && row.verdict == Verdict::Exact(false)), "{rows:?}");
+    };
+
+    let mut no_wait = fixture.words.clone();
+    no_wait[fixture.compare] = sopc("s_cmp_lt_i32", 11, 13);
+    check(&no_wait, &scene, WAIT_SHAPE);
+    let mut no_release = fixture.words.clone();
+    no_release[fixture.release] = sopp("s_nop", 0);
+    check(&no_release, &scene, NO_RELEASE);
+    let mut extra_release = fixture.words.clone();
+    extra_release[fixture.release + 1] = sopp("s_sendmsg", 7);
+    check(&extra_release, &scene, RELEASE_SHAPE);
+    let mut indirect = fixture.words.clone();
+    indirect[0] = sopp("s_branch", 0);
+    branch_to(&mut indirect, 0, fixture.body);
+    check(&indirect, &scene, FORWARD_FLOW);
+    let mut live = fixture.words.clone();
+    live[0] = sop1("s_mov_b32", 1, 128);
+    check(&live, &scene, INITIALIZED_WAVE);
+    let mut stray = fixture.words.clone();
+    stray[fixture.body] = sop1("s_mov_b32", 28, 239);
+    check(&stray, &scene, STRAY_POP);
+
+    let mut mode = scene.clone();
+    mode.pops_interlock = false;
+    check(&fixture.words, &mode, NO_INTERLOCK);
+    mode = scene.clone();
+    mode.force_dispatcher = true;
+    check(&fixture.words, &mode, DIRECT_FLOW);
+    // Disable the wave's source proof but keep the packet and wait intact.
+    mode = scene.clone();
+    mode.cs_rsrc2 = 0;
+    check(&fixture.words, &mode, NO_WAVE_SLOT);
+
+    for imm in [0, 1, 0x101, u16::MAX] {
+        let mut combined = fixture.words.clone();
+        combined[fixture.release] = sopp("s_endpgm_ordered_ps_done", imm);
+        combined.truncate(fixture.release + 1);
+        if imm == 0 {
+            assert!(reason(&combined, &scene).is_none());
+            assert!(visits(&combined, &scene).iter().any(|row| row.site == RELEASE_IMMEDIATE && row.verdict == Verdict::Exact(true)));
+        } else {
+            check(&combined, &scene, RELEASE_IMMEDIATE);
+        }
+    }
 }

@@ -86,7 +86,9 @@ pub mod posexport;
 pub mod semantic;
 mod waveor;
 mod wlane;
+pub mod what_if;
 
+use what_if::emit_checks::{self as emit, EmissionHook, NoEmissionVisits};
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
 use rspirv::binary::Assemble;
@@ -2363,7 +2365,8 @@ pub(crate) struct SgprHoist {
     pub by_low: HashMap<u32, (Word, Word)>,
 }
 
-pub(crate) struct T<'a> {
+pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
+    emission: H,
     pub b: Builder,
     /// The float mode's f16 types (`floatmode`).
     pub fm: floatmode::FmState,
@@ -2732,7 +2735,7 @@ pub(crate) fn ok<E: std::fmt::Debug>(r: Result<(), E>) -> R<()> {
     r.map_err(|x| format!("spirv builder: {x:?}"))
 }
 
-impl<'a> T<'a> {
+impl<'a, H: EmissionHook> T<'a, H> {
     pub fn u(&mut self, v: u32) -> Word {
         let ty = self.t.u32;
         *self.consts.entry((ty, v)).or_insert_with(|| self.b.constant_bit32(ty, v))
@@ -2827,9 +2830,10 @@ impl<'a> T<'a> {
     }
     /// The label of the block being emitted (a phi's predecessor after code
     /// that may have opened blocks).
-    pub fn current_label(&self) -> R<Word> {
-        let (f, bi) = self.b.selected_function().zip(self.b.selected_block()).ok_or("no block being emitted")?;
-        self.b.module_ref().functions[f].blocks[bi].label.as_ref().and_then(|l| l.result_id).ok_or_else(|| "a block without its label".into())
+    pub fn current_label(&mut self) -> R<Word> {
+        let (f, bi) = emit::LABEL_BLOCK.get(0, self.b.selected_function().zip(self.b.selected_block()), &mut self.emission)?;
+        let label = self.b.module_ref().functions[f].blocks[bi].label.as_ref().and_then(|l| l.result_id);
+        Ok(emit::LABEL_ID.get(bi as u32, label, &mut self.emission)?)
     }
 
     /// Empties the lane guard's caches (a guard begins or ends).
@@ -2981,7 +2985,7 @@ impl<'a> T<'a> {
         let any = e(self.b.group_non_uniform_any(bt, None, sg, act))?;
         let z = self.u(0);
         let first = e(self.b.select(u, None, any, first, z))?;
-        let Some(var) = self.leader else { return Err("append leader without its variable".into()) };
+        let var = emit::LEADER_WRITE.get(0, self.leader, &mut self.emission)?;
         ok(self.b.store(var, first, None, []))?;
         Ok(lead)
     }
@@ -2989,7 +2993,7 @@ impl<'a> T<'a> {
     /// `v`'s value in the invocation `subgroup_leader` chose last: a lane
     /// read of an append's result ([`Appends`]).
     pub fn leader_read(&mut self, v: Word) -> R<Word> {
-        let Some(var) = self.leader else { return Err("append result read without a leader".into()) };
+        let var = emit::LEADER_READ.get(0, self.leader, &mut self.emission)?;
         let id = e(self.b.load(self.t.u32, None, var, None, []))?;
         let (x, _) = self.lane_fetch(v, id)?;
         Ok(x)
@@ -3003,24 +3007,17 @@ impl<'a> T<'a> {
 
     /// 32-bit value of an operand (SGPR, VGPR, inline constant, literal, special).
     pub fn operand(&mut self, ins: &Inst, op: u16) -> R<Word> {
-        Ok(match op {
-            0..=127 => self.sreg(op as u32)?,
-            128..=192 => self.u((op - 128) as u32),
-            193..=208 => self.u((-((op - 192) as i32)) as u32),
-            240 => self.u(0.5f32.to_bits()),
-            241 => self.u((-0.5f32).to_bits()),
-            242 => self.u(1.0f32.to_bits()),
-            243 => self.u((-1.0f32).to_bits()),
-            244 => self.u(2.0f32.to_bits()),
-            245 => self.u((-2.0f32).to_bits()),
-            246 => self.u(4.0f32.to_bits()),
-            247 => self.u((-4.0f32).to_bits()),
-            248 => self.u(0x3E22_F983), // 1 / (2 * pi)
-            crate::OP_POPS_EXITING_WAVE_ID if self.strict_pops => {
+        use emit::OperandForm::*;
+        Ok(match emit::operand(ins, op, self.spec.stage, self.strict_pops, &mut self.emission) {
+            Sgpr => self.sreg(op as u32)?,
+            UnsignedInline => self.u((op - 128) as u32),
+            SignedInline => self.u((-((op - 192) as i32)) as u32),
+            FloatInline(bits) => self.u(bits),
+            PopsDenied => {
                 return Err(if self.spec.stage == Stage::Fragment { pops::COLLISION_STATE } else { pops::EXITING_OUTSIDE_PIXEL }.into());
             }
-            crate::OP_POPS_EXITING_WAVE_ID if self.spec.stage == Stage::Fragment => self.u(POPS_EXITING_WAVE_ID),
-            crate::OP_VCCZ | crate::OP_EXECZ => {
+            PopsLegacy => self.u(POPS_EXITING_WAVE_ID),
+            MaskZero => {
                 let r = if op == crate::OP_VCCZ { crate::OP_VCC_LO } else { crate::OP_EXEC_LO } as u32;
                 let lo = self.sreg(r)?;
                 let hi = if self.spec.wave64 { self.sreg(r + 1)? } else { self.u(0) };
@@ -3029,13 +3026,16 @@ impl<'a> T<'a> {
                 let c = e(self.b.i_equal(self.t.bool_, None, o, z))?;
                 self.bool_to_u(c)?
             }
-            crate::OP_SCC => {
+            Scc => {
                 let s = self.get_scc()?;
                 self.bool_to_u(s)?
             }
-            crate::OP_LITERAL => self.u(ins.lit.unwrap_or(0)),
-            256..=511 => self.vreg((op - 256) as u32)?,
-            _ => {
+            Literal => self.u(ins.lit.unwrap_or(0)),
+            Vgpr => self.vreg((op - 256) as u32)?,
+            Unsupported => {
+                if self.strict_pops && emit::reserved_operand(ins, op) {
+                    return Err(format!("{}: source {op} at {:#x}", emit::RESERVED_OPERAND_NAME, ins.pc));
+                }
                 self.warn(format!("{:#x}: unsupported operand {}", ins.pc, crate::operand_name(op)));
                 self.u(0)
             }
@@ -3080,7 +3080,7 @@ impl<'a> T<'a> {
         e(self.b.select(self.t.u32, None, c, one, z))
     }
     pub fn warn(&mut self, s: String) {
-        if !self.warnings.contains(&s) {
+        if emit::WARN_UNIQUE.accepts(0, !self.warnings.contains(&s), &mut self.emission) {
             self.warnings.push(s);
         }
     }
@@ -3110,14 +3110,25 @@ impl<'a> T<'a> {
         if let Some(&v) = h.at.get(&idx) {
             return Ok(v);
         }
-        let (f, bi) = (h.func, self.b.selected_block().ok_or("no block being emitted")?);
+        let (f, bi) = (h.func, emit::SGPR_LOAD_BLOCK.get(idx, self.b.selected_block(), &mut self.emission)?);
         let before = self.b.module_ref().functions[f].blocks[bi].instructions.len();
         let v = if self.sgpr_ub.is_some() { self.sgpr_data_split(idx)? } else { self.sgpr_data_read(idx)? };
         let moved = self.b.module_mut().functions[f].blocks[bi].instructions.split_off(before);
-        let h = self.sgpr_hoist.as_mut().ok_or("no SGPR read table")?;
+        self.attach_hoisted_reads(idx, v, moved)?;
+        Ok(v)
+    }
+
+    fn attach_hoisted_reads(&mut self, idx: u32, v: Word, moved: Vec<rspirv::dr::Instruction>) -> R<()> {
+        let h = emit::SGPR_HOIST_TABLE.get(idx, self.sgpr_hoist.as_mut(), &mut self.emission)?;
         h.loads.extend(moved);
         h.at.insert(idx, v);
-        Ok(v)
+        Ok(())
+    }
+
+    fn start_sgpr_hoist(&mut self, base: Word) -> R<()> {
+        let func = emit::SGPR_HOIST_FUNCTION.get(0, self.b.selected_function(), &mut self.emission)?;
+        self.sgpr_hoist = Some(SgprHoist { func, after: base, loads: Vec::new(), at: HashMap::default(), split: None, by_low: HashMap::default() });
+        Ok(())
     }
 
     /// The reads of `sgpr_data` that were moved into the entry block, put there (after the instruction that makes the command's
@@ -3127,8 +3138,9 @@ impl<'a> T<'a> {
         if h.loads.is_empty() {
             return Ok(());
         }
-        let entry = self.b.module_mut().functions.get_mut(h.func).and_then(|f| f.blocks.first_mut()).ok_or("the entry block of the program")?;
-        let at = entry.instructions.iter().position(|i| i.result_id == Some(h.after)).ok_or("the instruction that makes the command's offset")?;
+        let entry = self.b.module_mut().functions.get_mut(h.func).and_then(|f| f.blocks.first_mut());
+        let entry = emit::SGPR_ENTRY_BLOCK.get(h.func as u32, entry, &mut self.emission)?;
+        let at = emit::SGPR_ENTRY_OFFSET.get(h.after, entry.instructions.iter().position(|i| i.result_id == Some(h.after)), &mut self.emission)?;
         entry.instructions.splice(at + 1..at + 1, h.loads);
         Ok(())
     }
@@ -3138,8 +3150,8 @@ impl<'a> T<'a> {
     /// load, in place of the add of the offset, the shift and the mask each read made. Exact for every offset below 2^32 - 6 (the
     /// window holds 2^14 dwords: a read past it is out of range with either form).
     fn sgpr_data_split(&mut self, idx: u32) -> R<Word> {
-        let pt = self.sgpr_ub.ok_or("no uniform buffer")?;
-        let base = self.sgpr_base.ok_or("SGPR data read before its offset was loaded")?;
+        let pt = emit::SGPR_UNIFORM.get(idx, self.sgpr_ub, &mut self.emission)?;
+        let base = emit::SGPR_SPLIT_OFFSET.get(idx, self.sgpr_base, &mut self.emission)?;
         let u32t = self.t.u32;
         let (two, three) = (self.u(2), self.u(3));
         let (bq, br) = match self.sgpr_hoist.as_ref().and_then(|h| h.split) {
@@ -3229,7 +3241,7 @@ impl<'a> T<'a> {
         if self.spec.sgpr_pc.is_none() && !self.spec.batched {
             return Ok(i);
         }
-        let base = self.sgpr_base.ok_or("SGPR data read before its offset was loaded")?;
+        let base = emit::SGPR_INDEX_OFFSET.get(0, self.sgpr_base, &mut self.emission)?;
         e(self.b.i_add(self.t.u32, None, base, i))
     }
 
@@ -3280,7 +3292,7 @@ impl<'a> T<'a> {
 
     /// The bindless array of samplers, with sampler resource `i` (plain or `compare`) recorded as a binding of the program.
     pub fn bindless_sampler_array(&mut self, i: usize, compare: bool) -> R<Word> {
-        if !self.sampler_res.contains(&i) {
+        if !emit::SAMPLER_FIXED.accepts(i as u32, self.sampler_res.contains(&i), &mut self.emission) {
             return Err(format!("resource {i} is not a sampler"));
         }
         let var = match self.sampler_array {
@@ -3306,7 +3318,7 @@ impl<'a> T<'a> {
         if let Some(&v) = known {
             return Ok(v);
         }
-        if !self.sampler_res.contains(&i) {
+        if !emit::SAMPLER_PUSH.accepts(i as u32, self.sampler_res.contains(&i), &mut self.emission) {
             return Err(format!("resource {i} is not a sampler"));
         }
         let pt = self.b.type_pointer(None, StorageClass::UniformConstant, self.sampler_ty);
@@ -3474,7 +3486,7 @@ impl<'a> T<'a> {
     /// their registers. Reported for compute (a warning is a refusal in the native store).
     pub fn exchange_site(&mut self, ins: &Inst, what: &str) {
         self.frame_site(ins.pc, what);
-        if self.spec.stage == Stage::Compute && !self.uniformity.is_uniform(ins.pc) {
+        if self.spec.stage == Stage::Compute && !emit::LANE_EXCHANGE.accepts(ins.pc, self.uniformity.is_uniform(ins.pc), &mut self.emission) {
             self.warn(format!("{:#x}: {what} in divergent code reads lanes that may not be executing it", ins.pc));
         }
     }
@@ -3660,11 +3672,11 @@ impl<'a> T<'a> {
             self.first_lane.push((ins.pc, FirstLane::OneSubgroup));
             return Ok(val);
         }
-        if !(compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some()) {
-            // (A frame the size refuses was named by `frame_site` above.)
-            if !matches!(self.frame, SgFrame::Refused(_)) {
-                self.warn(wlane::first_lane_warning(self.subgroup_lanes, ins.pc));
-            }
+        let exchange = compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some();
+        if !emit::FIRST_LANE.accepts(ins.pc, exchange || matches!(self.frame, SgFrame::Refused(_)), &mut self.emission) {
+            self.warn(wlane::first_lane_warning(self.subgroup_lanes, ins.pc));
+        }
+        if !exchange {
             self.first_lane.push((ins.pc, FirstLane::SubgroupOnly));
             return Ok(val);
         }
@@ -3774,7 +3786,7 @@ impl<'a> T<'a> {
         if self.spec.stage != Stage::Compute {
             return Ok(());
         }
-        if !self.uniformity.is_uniform(pc) {
+        if !emit::LDS_ORDER.accepts(pc, self.uniformity.is_uniform(pc), &mut self.emission) {
             self.warn(format!("{pc:#x}: LDS access in divergent code is not ordered across lanes"));
             return Ok(());
         }
@@ -3794,9 +3806,7 @@ impl<'a> T<'a> {
     /// following its use, when every lane has read it, and reused after the
     /// next barrier.
     pub fn wave_ballot(&mut self, c: Word) -> R<(Word, Word)> {
-        let (Some(vote), Some(ctr), Some(li)) = (self.vote, self.vote_ctr, self.local_index) else {
-            return Err("wave ballot outside lockstep mode".into());
-        };
+        let (vote, ctr, li) = emit::WAVE_BALLOT.get(0, self.vote.zip(self.vote_ctr).zip(self.local_index).map(|((vote, ctr), li)| (vote, ctr, li)), &mut self.emission)?;
         let u = self.t.u32;
         let k = e(self.b.load(u, None, ctr, None, []))?;
         let one = self.u(1);
@@ -3855,9 +3865,7 @@ impl<'a> T<'a> {
     /// Whether any invocation of the workgroup has `c` (lockstep mode; the
     /// slot protocol of `wave_ballot` with one dword).
     pub fn wave_any(&mut self, c: Word) -> R<Word> {
-        let (Some(vote), Some(ctr), Some(li)) = (self.vote, self.vote_ctr, self.local_index) else {
-            return Err("vote outside lockstep mode".into());
-        };
+        let (vote, ctr, li) = emit::WAVE_ANY.get(0, self.vote.zip(self.vote_ctr).zip(self.local_index).map(|((vote, ctr), li)| (vote, ctr, li)), &mut self.emission)?;
         let u = self.t.u32;
         let k = e(self.b.load(u, None, ctr, None, []))?;
         let one = self.u(1);
@@ -3898,7 +3906,7 @@ impl<'a> T<'a> {
     }
 
     /// Emits `f` in a block executed only when `cond` holds.
-    pub fn guarded(&mut self, cond: Word, f: &mut dyn FnMut(&mut T) -> R<()>) -> R<()> {
+    pub fn guarded(&mut self, cond: Word, f: &mut dyn FnMut(&mut Self) -> R<()>) -> R<()> {
         let merge = self.b.id();
         let body = self.b.id();
         ok(self.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
@@ -3915,10 +3923,14 @@ impl<'a> T<'a> {
     /// driver keeps one body), `k` a u32 in the header's phi. The trip count is a constant, so every invocation that reaches the loop
     /// runs the same `n` iterations in step (the subgroup operations of the body see the same active lanes at iteration `k` as the body
     /// `k` of `n` straight copies would).
-    pub fn counted_loop(&mut self, n: u32, f: &mut dyn FnMut(&mut T, Word) -> R<()>) -> R<()> {
+    pub fn counted_loop(&mut self, n: u32, f: &mut dyn FnMut(&mut Self, Word) -> R<()>) -> R<()> {
         let (u, bt) = (self.t.u32, self.t.bool_);
-        let (f_ix, b_ix) = (self.b.selected_function().ok_or("no function")?, self.b.selected_block().ok_or("no block being emitted")?);
-        let entry = self.b.module_ref().functions[f_ix].blocks[b_ix].label.as_ref().and_then(|l| l.result_id).ok_or("the block being emitted has no label")?;
+        let function = self.b.selected_function().ok_or("no function");
+        let block = function.and_then(|f| self.b.selected_block().map(|b| (f, b)).ok_or("no block being emitted"));
+        emit::LOOP_BLOCK.accepts(0, block.is_ok(), &mut self.emission);
+        let (f_ix, b_ix) = block?;
+        let label = self.b.module_ref().functions[f_ix].blocks[b_ix].label.as_ref().and_then(|l| l.result_id);
+        let entry = emit::LOOP_LABEL.get(b_ix as u32, label, &mut self.emission)?;
         let (head, body, cont, merge) = (self.b.id(), self.b.id(), self.b.id(), self.b.id());
         let (k, next) = (self.b.id(), self.b.id());
         ok(self.b.branch(head))?;
@@ -3993,11 +4005,15 @@ fn atomic_result_reads(code: &[Inst]) -> BTreeSet<u32> {
 /// lanes (DPP sums read with v_readlane) is left alone.
 /// Returns compare pc -> index of the source operand holding vL.
 fn lane0_elections(code: &[Inst], spec: &Spec) -> HashMap<u32, usize> {
+    lane0_elections_for(code, spec.stage, spec.wave64, spec.cs_local_size)
+}
+
+fn lane0_elections_for(code: &[Inst], stage: Stage, wave64: bool, local: [u32; 3]) -> HashMap<u32, usize> {
     use crate::{OP_EXEC_LO, OP_VCC_LO, OP_VGPR0};
     let mut out = HashMap::default();
-    let wave = if spec.wave64 { 64 } else { 32 };
-    let [sx, sy, sz] = spec.cs_local_size.map(|x| x.max(1));
-    if spec.stage != Stage::Compute || sx * sy * sz != wave {
+    let wave = if wave64 { 64 } else { 32 };
+    let [sx, sy, sz] = local.map(|x| x.max(1));
+    if stage != Stage::Compute || sx * sy * sz != wave {
         return out;
     }
     // Writes of VGPR v anywhere in the program (pcs).
@@ -4265,50 +4281,62 @@ pub fn has_append(code: &[Inst]) -> bool {
 /// The program's wave-aggregated appends when all of them can be done per
 /// subgroup (see [`Appends`]), or why not.
 pub fn subgroup_appends(code: &[Inst], spec: &Spec) -> Result<Appends, &'static str> {
+    subgroup_appends_with(code, spec, &mut NoEmissionVisits)
+}
+
+fn subgroup_appends_with<H: EmissionHook>(code: &[Inst], spec: &Spec, emission: &mut H) -> Result<Appends, &'static str> {
+    subgroup_append_proof(code, spec.stage, spec.wave64, spec.cs_local_size, emission)
+}
+
+fn subgroup_append_proof<H: EmissionHook>(code: &[Inst], stage: Stage, wave64: bool, local: [u32; 3], emission: &mut H) -> Result<Appends, &'static str> {
     use crate::{OP_EXEC_LO, OP_VCC_LO};
-    if spec.stage != Stage::Compute || code.is_empty() {
-        return Err("not a compute program");
-    }
-    let wave64 = spec.wave64;
+    use emit::{APPEND_AND_BLOCK, APPEND_BALLOT_BLOCK, APPEND_BALLOT_UNIFORM, APPEND_BALLOT_USES, APPEND_COMPARE_BLOCK, APPEND_ELECTION_FORM, APPEND_ELECTION_WRITE, APPEND_EXEC_COPY, APPEND_EXEC_WRITE, APPEND_LANE_RESULT, APPEND_PAIR, APPEND_PRESENT, APPEND_STAGE, APPEND_UNIFORM_RESULT};
+    APPEND_STAGE.get(0, (stage == Stage::Compute && !code.is_empty()).then_some(()), emission)?;
     let u = crate::uniform::analyze(code);
     let starts = block_starts(code);
     // Whether code[i..j] lies in one block.
     let one_block = |i: usize, j: usize| code[i + 1..=j].iter().all(|p| !starts.contains(&p.pc));
     let writes_exec = |p: &Inst| writes_sgpr(p, OP_EXEC_LO);
     let targets: crate::HashSet<u32> = code.iter().filter_map(|p| p.branch_target()).collect();
-    let le = lane0_elections(code, spec);
+    let le = lane0_elections_for(code, stage, wave64, local);
     let mut out = Appends::default();
     let mut reads = crate::HashSet::default();
     // Each append's EXEC write (index), for the ballots' check below.
     let mut execs = Vec::new();
+    let mut first_error = None;
     for ia in 0..code.len() {
         let Some((bcnts, mut masks)) = append_count(code, ia) else { continue };
         masks.sort();
         let pair = if wave64 { masks.len() == 2 && masks[0] % 2 == 0 && masks[1] == masks[0] + 1 } else { masks.len() == 1 };
         let results = append_result_reads(code, ia);
-        if !pair {
-            return Err("a count of other than the ballot's two halves");
-        }
-        if results.is_empty() || results.iter().any(|&j| !u.is_uniform(code[j].pc)) {
-            return Err("its result not read back in a uniform block");
-        }
+        let pc = code[ia].pc;
+        APPEND_PAIR.continue_proof(pc, pair, &mut first_error, emission)?;
+        let uniform_result = !results.is_empty() && results.iter().all(|&j| u.is_uniform(code[j].pc));
+        APPEND_UNIFORM_RESULT.continue_proof(pc, uniform_result, &mut first_error, emission)?;
         // EXEC at the atomic: s_mov X, from an election in its block.
-        let Some(ie) = (0..ia).rev().take(24).find(|&i| writes_exec(&code[i])) else { return Err("no EXEC write before the atomic") };
+        let ie = match APPEND_EXEC_WRITE.get(pc, (0..ia).rev().take(24).find(|&i| writes_exec(&code[i])), emission) {
+            Ok(ie) => ie,
+            Err(why) if H::ACTIVE => { first_error.get_or_insert(why); continue; }
+            Err(why) => return Err(why),
+        };
         let e = &code[ie];
         let x = e.ssrc0();
         let mov = if wave64 { "s_mov_b64" } else { "s_mov_b32" };
         // (Reached from it alone: no branch lands between.)
-        if e.base_name() != Some(mov) || e.sdst() != OP_EXEC_LO || x > OP_VCC_LO || !u.is_uniform(e.pc) || code[ie + 1..=ia].iter().any(|p| targets.contains(&p.pc)) {
-            return Err("the atomic's EXEC not a uniform copy reaching it alone");
-        }
-        let Some(ix) = (0..ie).rev().take(24).find(|&i| writes_sgpr(&code[i], x)) else { return Err("no election before the atomic's EXEC") };
+        let uniform_copy = e.base_name() == Some(mov) && e.sdst() == OP_EXEC_LO && x <= OP_VCC_LO && u.is_uniform(e.pc)
+            && code[ie + 1..=ia].iter().all(|p| !targets.contains(&p.pc));
+        APPEND_EXEC_COPY.continue_proof(pc, uniform_copy, &mut first_error, emission)?;
+        let ix = match APPEND_ELECTION_WRITE.get(pc, (0..ie).rev().take(24).find(|&i| writes_sgpr(&code[i], x)), emission) {
+            Ok(ix) => ix,
+            Err(why) if H::ACTIVE => { first_error.get_or_insert(why); continue; }
+            Err(why) => return Err(why),
+        };
         let xd = &code[ix];
         let and = if wave64 { "s_and_b64" } else { "s_and_b32" };
         let (s0, s1) = (xd.ssrc0(), xd.ssrc1());
         if xd.base_name() == Some(and) && xd.sdst() == x && (s0 == OP_EXEC_LO && s1 == 129 || s1 == OP_EXEC_LO && s0 == 129) {
-            if !one_block(ix, ie) || code[ix + 1..ie].iter().any(writes_exec) {
-                return Err("the election apart from the atomic's EXEC");
-            }
+            let same_block = one_block(ix, ie) && !code[ix + 1..ie].iter().any(writes_exec);
+            APPEND_AND_BLOCK.continue_proof(pc, same_block, &mut first_error, emission)?;
             out.lane0.insert(xd.pc);
         } else {
             // A compare with the lane index, perhaps inverted.
@@ -4326,10 +4354,13 @@ pub fn subgroup_appends(code: &[Inst], spec: &Spec) -> Result<Appends, &'static 
                 }
                 break;
             }
-            let Some(k) = found else { return Err("an election of another form") };
-            if !one_block(k, ie) || code[k + 1..ie].iter().any(writes_exec) {
-                return Err("the election apart from the atomic's EXEC");
-            }
+            let k = match APPEND_ELECTION_FORM.get(pc, found, emission) {
+                Ok(k) => k,
+                Err(why) if H::ACTIVE => { first_error.get_or_insert(why); continue; }
+                Err(why) => return Err(why),
+            };
+            let same_block = one_block(k, ie) && !code[k + 1..ie].iter().any(writes_exec);
+            APPEND_COMPARE_BLOCK.continue_proof(pc, same_block, &mut first_error, emission)?;
             out.lane0_compares.insert(code[k].pc);
         }
         out.leaders.insert(e.pc);
@@ -4344,25 +4375,18 @@ pub fn subgroup_appends(code: &[Inst], spec: &Spec) -> Result<Appends, &'static 
         }
         execs.push(ie);
     }
-    if out.leaders.is_empty() {
-        return Err("no append");
-    }
-    let Some(ballots) = crate::wavemask::ballots_for(code, wave64, &reads) else { return Err("a ballot read otherwise, or a count of other values") };
+    APPEND_PRESENT.get(0, (!out.leaders.is_empty()).then_some(()), emission).map_err(|why| first_error.unwrap_or(why))?;
+    let ballots = APPEND_BALLOT_USES.get(0, crate::wavemask::ballots_for(code, wave64, &reads), emission).map_err(|why| first_error.unwrap_or(why))?;
     // Each ballot in an append's block before its EXEC write, no other EXEC
     // write between.
     for (ib, b) in code.iter().enumerate().filter(|(_, b)| ballots.contains(&b.pc)) {
-        if !execs.iter().any(|&ie| ib < ie && one_block(ib, ie) && !code[ib + 1..ie].iter().any(writes_exec)) {
-            return Err("a ballot apart from its atomic's EXEC");
-        }
-        if !u.is_uniform(b.pc) {
-            return Err("a ballot in a divergent block");
-        }
+        let in_block = execs.iter().any(|&ie| ib < ie && one_block(ib, ie) && !code[ib + 1..ie].iter().any(writes_exec));
+        APPEND_BALLOT_BLOCK.continue_proof(b.pc, in_block, &mut first_error, emission)?;
+        APPEND_BALLOT_UNIFORM.continue_proof(b.pc, u.is_uniform(b.pc), &mut first_error, emission)?;
     }
-    if !crate::wavemask::read_by_lanes_only(code, wave64, &out.results) {
-        return Err("a result read by scalar code");
-    }
+    APPEND_LANE_RESULT.continue_proof(0, crate::wavemask::read_by_lanes_only(code, wave64, &out.results), &mut first_error, emission)?;
     out.ballots = ballots;
-    Ok(out)
+    first_error.map_or(Ok(out), Err)
 }
 
 /// Attributes that v_interp_mov_f32 reads as P10 or P20: the title
@@ -4497,23 +4521,36 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
     s
 }
 
-fn emit_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst]) -> R<()> {
+#[inline]
+fn uses_structured_body(code: &[Inst], spec: &Spec) -> bool {
+    let starts = block_starts(code);
+    starts.len() == 1 || matches!(loop_ranges(code, &starts), Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops))
+}
+
+#[inline]
+fn emission_ring_writes(plan: &Plan, spec: &Spec) -> bool {
+    spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x)))) || buffer_ring(plan, spec)
+}
+
+fn emit_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst]) -> R<()> {
     pops_begin(tr)?;
     let starts = block_starts(code);
     if starts.len() == 1 {
         for ins in code {
             pops::boundary(tr, ins.pc)?;
             if ins.is_endpgm() { break; }
-            translate_inst::<TABLE_PROBE, PRIVATE_PROBE>(tr, ins)?;
+            translate_inst::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, ins)?;
         }
         pops_end(tr)?;
         return ok(tr.b.ret());
     }
-    match loop_ranges(code, &starts) {
-        Some(loops) if !tr.spec.force_dispatcher && (loops.is_empty() || !tr.spec.dispatcher_for_loops) =>
-            emit_structured::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, &starts, &loops),
-        _ if tr.pops_region.is_some() => Err(pops::WAIT_SEQUENCE.into()),
-        _ => emit_dispatch_loop::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, &starts),
+    let loops = loop_ranges(code, &starts).filter(|loops| !tr.spec.force_dispatcher && (loops.is_empty() || !tr.spec.dispatcher_for_loops));
+    if !emit::POPS_STRUCTURED.accepts(code[0].pc, loops.is_some() || tr.pops_region.is_none(), &mut tr.emission) {
+        return Err(pops::WAIT_SEQUENCE.into());
+    }
+    match loops {
+        Some(loops) => emit_structured::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, &starts, &loops),
+        None => emit_dispatch_loop::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, &starts),
     }
 }
 
@@ -4521,7 +4558,7 @@ fn emit_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, cod
 /// function's body, before any program instruction, so every invocation that runs executes it exactly once (the SPIR-V extension's rule:
 /// "dynamically execute each of OpBeginInvocationInterlockEXT and OpEndInvocationInterlockEXT, in that program order, exactly once").
 /// Nothing for any other module. One instruction per module.
-fn pops_begin(tr: &mut T) -> R<()> {
+fn pops_begin<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
     if tr.spec.stage == Stage::Fragment && tr.spec.pops_interlock && tr.pops_region.is_none() {
         ok(tr.b.begin_invocation_interlock_ext())?;
     }
@@ -4530,7 +4567,7 @@ fn pops_begin(tr: &mut T) -> R<()> {
 
 /// Ends it on every path that leaves the entry function: before each return and before the kill of an inactive lane's valid-mask export
 /// (`mem::export`), so the second instruction too runs exactly once whatever the path. One instruction per such path.
-pub(crate) fn pops_end(tr: &mut T) -> R<()> {
+pub(crate) fn pops_end<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
     if tr.spec.stage == Stage::Fragment && tr.spec.pops_interlock && tr.pops_region.is_none() {
         ok(tr.b.end_invocation_interlock_ext())?;
     }
@@ -4551,7 +4588,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
 pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
-    translate_inner::<false, false>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None)
+    translate_inner::<false, false, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, NoEmissionVisits)
 }
 
 /// Replay-only compute module. Uses the same stage translator, descriptor
@@ -4562,7 +4599,7 @@ pub fn translate_table_probe(
     if !spec.bindless || spec.stage != Stage::Compute {
         return Err("table probe requires a bindless compute module".into());
     }
-    translate_inner::<false, false>(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model, None, true, None)
+    translate_inner::<false, false, _>(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model, None, true, None, NoEmissionVisits)
 }
 
 pub const TABLE_PROBE_MAX_JOBS: usize = 8;
@@ -4646,7 +4683,7 @@ pub fn translate_private_table_probe(code: &[Inst], plan: &Plan, spec: &Spec, su
     }
     let image_pc = mimg.ok_or_else(refuse)?;
     let frame = if subgroup_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(subgroup_lanes) };
-    translate_inner::<true, false>(code, plan, spec, frame, subgroup_lanes, true, false, Some((table_pc, image_pc)), false, None)
+    translate_inner::<true, false, _>(code, plan, spec, frame, subgroup_lanes, true, false, Some((table_pc, image_pc)), false, None, NoEmissionVisits)
 }
 
 /// Translates the same guest program to a private pipeline that binds its own
@@ -4659,29 +4696,101 @@ pub fn translate_private_probe(code: &[Inst], plan: &Plan, spec: &Spec, frame: S
     {
         return Err("private_probe_configuration_unproved".into());
     }
-    translate_inner::<false, true>(code, plan, spec, frame, subgroup_lanes, true, false, None, false, Some(probe))
+    translate_inner::<false, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, None, false, Some(probe), NoEmissionVisits)
 }
 
-fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
+struct EmissionModes {
+    sg: Appends,
+    sg_why: Option<&'static str>,
+    lockstep: bool,
+    wave_masks: bool,
+    sg_waves: bool,
+    sg_waves_why: Option<&'static str>,
+}
+
+#[inline(always)]
+fn emission_modes<H: EmissionHook>(code: &[Inst], spec: &Spec, emission: &mut H) -> EmissionModes {
+    // Wave-aggregated appends per subgroup: structured translations only
+    // (each subgroup runs the appends' blocks together).
+    let structured = uses_structured_body(code, spec);
+    let (sg, sg_why) = match spec.sg_appends {
+        false => (Appends::default(), None),
+        true if !structured => (Appends::default(), Some("a dispatcher translation")),
+        true => {
+            let proof = subgroup_appends_with(code, spec, emission);
+            emit::APPEND_ATTEMPT.accepts(0, proof.is_ok(), emission);
+            match proof {
+                Ok(a) => (a, None),
+                Err(why) => (Appends::default(), Some(why)),
+            }
+        }
+    };
+    let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots, emission);
+    // Wave-mask mode for a single wave that reads a lane mask as a value
+    // (a ballot it stores or counts); one that reads none runs on votes, as
+    // several waves do: each vote one workgroup barrier at a lane-dependent
+    // branch, `masked_skip` sparing most, against a ballot at every compare
+    // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
+    // most, the same shots: FINDINGS.md 2026-11-03 early morning).
+    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base, emission) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots);
+    // (In wave-mask mode the appends are exact.)
+    let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
+    let sg = if wave_masks { Appends::default() } else { sg };
+    // Subgroup waves for the programs the runtime lists (`DS_SGWAVE`: others
+    // too, by address), where the translation allows.
+    let sg_waves_asked = spec.sg_waves || sg_waves_wanted(spec.code_base, emission);
+    let sg_waves_why = if !sg_waves_asked {
+        None
+    } else if !wave_masks {
+        Some("not in wave-mask mode")
+    } else {
+        sg_waves_refusal(spec, code, structured)
+    };
+    let sg_waves = sg_waves_asked && sg_waves_why.is_none();
+    EmissionModes { sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why }
+}
+
+fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool, emission: H) -> R<Output> {
+    translate_inner::<false, false, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, emission)
+}
+
+fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
     strict_pops: bool, pops_memory_model: bool, table_probe: Option<(u32, u32)>, probe_table: bool,
     private_probe: Option<PrivateProbe>,
+    mut emission: H,
 ) -> R<Output> {
     if preflight::empty_program(code) {
         return Err("empty program".into());
     }
-    if preflight::missing_device_addresses(spec) {
+    // The diagnostic instantiation builds only to visit native predicates.
+    // Policy refusals that leave the lowering operands intact need not stop
+    // its private builder. It can never return a shader.
+    if preflight::missing_device_addresses(spec) && !H::SHADOW {
         return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
     }
-    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| preflight::bad_resolved_resource(plan, spec, r)) {
+    if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| {
+        !emit::RESOLVED_RESOURCE.accepts(r as u32, !preflight::bad_resolved_resource(plan, spec, r), &mut emission)
+    }) && !H::SHADOW {
         return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
     }
-    let pops_region = if strict_pops { pops::prepare(code, spec)? } else { None };
-    if preflight::pops_memory_order_bad(pops_region, code, plan, spec) {
+    let (pops_region, shadow_pops_missing) = if strict_pops {
+        match pops::prepare(code, spec) {
+            Ok(region) => (region, false),
+            Err(_) if H::SHADOW => {
+                emission.missing_builder_input("pops_protocol_region_unproved");
+                (None, true)
+            }
+            Err(why) => return Err(why),
+        }
+    } else {
+        (None, false)
+    };
+    if !shadow_pops_missing && !emit::POPS_ORDER.accepts(0, !preflight::pops_memory_order_bad(pops_region, code, plan, spec), &mut emission) && !H::SHADOW {
         return Err(pops::WAIT_SEQUENCE.into());
     }
     let needs_pops_memory = pops_region.is_some_and(pops::Region::uses_memory);
-    if preflight::pops_memory_unoffered(needs_pops_memory, pops_memory_model) {
+    if !shadow_pops_missing && !emit::POPS_MEMORY.accepts(0, !preflight::pops_memory_unoffered(needs_pops_memory, pops_memory_model), &mut emission) && !H::SHADOW {
         return Err(pops::MEMORY_UNOFFERED.into());
     }
     let lowered = pops_region.map(|r| r.body(code));
@@ -4704,13 +4813,13 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
     // HOLE to the ring (`ring::CODE_GLOBAL_OUT_OF_EXTENT`) instead of reading 0 unseen (fixed layout with addresses only).
     // A buffer read or written by address names a lane that leaves the bytes of a V# that does not check the byte offset too
     // (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): which V# that is is known only when the command runs.
-    let ring_writes = !TABLE_PROBE && (spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x)))) || buffer_ring(plan, spec));
+    let ring_writes = !TABLE_PROBE && emission_ring_writes(plan, spec);
     // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
-    if preflight::ring_batched(ring_writes, spec) {
+    if !emit::RING_BATCHED.accepts(0, !preflight::ring_batched(ring_writes, spec), &mut emission) && !H::SHADOW {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
     }
     // The fixed layout (`Spec::bindless`): the SGPR data is read by its device address from the push constants.
-    if preflight::fixed_batched(spec) {
+    if !emit::FIXED_BATCHED.accepts(0, !preflight::fixed_batched(spec), &mut emission) && !H::SHADOW {
         return Err("layout_fixed_unsupported:batched".into());
     }
     if spec.addresses || ring_writes || spec.bindless {
@@ -4763,45 +4872,10 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
         sb_u32: b.type_pointer(None, StorageClass::StorageBuffer, u32t),
     };
     let sampler_ty = b.type_sampler();
-    // Wave-aggregated appends per subgroup: structured translations only
-    // (each subgroup runs the appends' blocks together).
-    let structured = {
-        let starts = block_starts(code);
-        starts.len() == 1 || matches!(loop_ranges(code, &starts), Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops))
-    };
-    let (sg, sg_why) = match spec.sg_appends {
-        false => (Appends::default(), None),
-        true if !structured => (Appends::default(), Some("a dispatcher translation")),
-        true => match subgroup_appends(code, spec) {
-            Ok(a) => (a, None),
-            Err(why) => (Appends::default(), Some(why)),
-        },
-    };
-    let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
-    // Wave-mask mode for a single wave that reads a lane mask as a value
-    // (a ballot it stores or counts); one that reads none runs on votes, as
-    // several waves do: each vote one workgroup barrier at a lane-dependent
-    // branch, `masked_skip` sparing most, against a ballot at every compare
-    // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
-    // most, the same shots: FINDINGS.md 2026-11-03 early morning).
-    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots);
-    // (In wave-mask mode the appends are exact.)
-    let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
-    let sg = if wave_masks { Appends::default() } else { sg };
-    // Subgroup waves for the programs the runtime lists (`DS_SGWAVE`: others
-    // too, by address), where the translation allows.
-    let sg_waves_asked = spec.sg_waves || sg_waves_wanted(spec.code_base);
-    let sg_waves_why = if !sg_waves_asked {
-        None
-    } else if !wave_masks {
-        Some("not in wave-mask mode")
-    } else {
-        sg_waves_refusal(spec, code, structured)
-    };
-    let sg_waves = sg_waves_asked && sg_waves_why.is_none();
+    let EmissionModes { sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why } = emission_modes(code, spec, &mut emission);
     // A wrapped interpolant channel (`PsWords::cyl_wrap`) is interpolated from the per-vertex values, which the device offers with
     // VK_KHR_fragment_shader_barycentric only (`Spec::barycentric`): a spec that asks for one without it is refused by name.
-    if preflight::wrap_unoffered(spec) {
+    if !emit::CYL_WRAP.accepts(0, !preflight::wrap_unoffered(spec), &mut emission) && !H::SHADOW {
         return Err(CYL_WRAP_UNOFFERED.to_string());
     }
     let pv_locs = if (spec.barycentric || spec.bary_gs) && spec.stage == Stage::Fragment { per_vertex_locations(code, spec) } else { BTreeSet::new() };
@@ -4814,6 +4888,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
     let partial = group_threads % lanes != 0;
     let lane_identity = spec.lane_identity && spec.stage == Stage::Compute && !sg_waves;
     let mut tr = T {
+        emission,
         b,
         t,
         glsl,
@@ -4969,13 +5044,16 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
         consts64: HashMap::default(),
     };
     sgframe::note_lane_modes(&mut tr);
+    emit::APPEND_FALLBACK.accepts(0, sg_why.is_none(), &mut tr.emission);
     if let Some(why) = sg_why {
         tr.warn(format!("wave-aggregated appends left as they were ({why})"));
     }
+    emit::SG_WAVE_FALLBACK.accepts(0, sg_waves_why.is_none(), &mut tr.emission);
     if let Some(why) = sg_waves_why {
         tr.warn(format!("subgroup waves left out ({why})"));
     }
     let mut elected: Vec<u32> = tr.elections.keys().copied().collect();
+    emit::ELECTION_FALLBACK.accepts(0, elected.is_empty(), &mut tr.emission);
     elected.sort();
     for pc in elected {
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
@@ -5004,22 +5082,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
     }
     if spec.bindless {
         // A binding of the old per-program set has no place in the fixed layout: refused by name, never bound as a guess.
-        let own = |why: &str| Err(format!("layout_fixed_unsupported:{why}"));
-        if preflight::uses_gds(code) {
-            return own("gds");
-        }
-        if preflight::write_marks(spec, plan) {
-            return own("marks");
-        }
-        if preflight::debug_binding(spec) {
-            return own("debug");
-        }
-        #[cfg(feature = "loop-watchdog")]
-        if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
-            return own("watchdog");
-        }
-        if preflight::requires_buffer_descriptor(spec, plan) {
-            return own("buffer_descriptor");
+        let refusal = emit::fixed_inputs(code, spec, plan, &mut tr.emission);
+        if let Some(why) = refusal && !H::SHADOW {
+            return Err(format!("layout_fixed_unsupported:{why}"));
         }
     }
     if !spec.bindless && code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
@@ -5076,7 +5141,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
     };
     // Resource bindings in plan order.
     for (i, r) in plan.resources.iter().enumerate() {
-        match (r.kind, spec.resources.get(i)) {
+        match (r.kind, preflight::image_spec(spec, i)) {
             (ResKind::Buffer | ResKind::Global, _) if spec.addresses => {
                 // A placeholder id in place of a variable (`T::buffer_res`).
                 let v = tr.b.id();
@@ -5095,11 +5160,18 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
             }
             (ResKind::Image, Some(ResSpec::Image { dim: ImageDim::D3OrD2, class, depth })) if !r.written => {
                 let (class, depth) = (*class, *depth);
+                if preflight::runtime_image_without_class(class) {
+                    if H::SHADOW {
+                        tr.emission.missing_builder_input("runtime_image_number_class_unproved");
+                        continue;
+                    }
+                    return Err(format!("image resource {i}: a class-agnostic spec on a run-time dimension"));
+                }
                 let sampled_ty = match class {
                     NumClass::Float => tr.t.f32,
                     NumClass::Sint => tr.t.i32,
                     NumClass::Uint => tr.t.u32,
-                    NumClass::Any => return Err(format!("image resource {i}: a class-agnostic spec on a run-time dimension")),
+                    NumClass::Any => unreachable!("checked runtime image class"),
                 };
                 for (alt, sd, dim) in [(false, spirv::Dim::Dim3D, ImageDim::D3), (true, spirv::Dim::Dim2D, ImageDim::D2)] {
                     let img_ty = tr.b.type_image(sampled_ty, sd, 0, 0, 0, 1, spirv::ImageFormat::Unknown, None);
@@ -5127,7 +5199,11 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
             (ResKind::Image, Some(ResSpec::Image { dim, class, depth })) => {
                 let (dim, class, depth) = (*dim, *class, *depth);
                 let any = class == NumClass::Any;
-                if any && (dim == ImageDim::D3OrD2 || !agnostic.contains(&i)) {
+                if !emit::IMAGE_CLASS.accepts(i as u32, !preflight::image_class_unusable(class, dim, || agnostic.contains(&i)), &mut tr.emission) {
+                    if H::SHADOW {
+                        tr.emission.missing_builder_input("image_number_class_unproved");
+                        continue;
+                    }
                     return Err(format!("image resource {i}: a class-agnostic spec on an image the code samples, or a run-time dimension"));
                 }
                 // 1D images are 2D images of height 1 on the host (so they can
@@ -5149,12 +5225,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
                 let mut made: Vec<ImageRes> = Vec::with_capacity(3);
                 let mut bnd = None;
                 for &class in classes {
-                    let sampled_ty = match class {
-                        NumClass::Float => tr.t.f32,
-                        NumClass::Sint => tr.t.i32,
-                        NumClass::Uint => tr.t.u32,
-                        NumClass::Any => return Err(format!("image resource {i}: no number class")),
-                    };
+                    let sampled_ty = emit::image_sample_type(class, &tr.t, i, &mut tr.emission)?;
                     // An image the code applies atomics to is declared with the 32-bit one-component integer format its sampled
                     // type names (Vulkan, "Image Format" of OpTypeImage in the SPIR-V environment: OpImageTexelPointer needs
                     // R32ui, R32i or R32f). The class is the one the atomics need (`MimgFacts::atomic`) and the T# of the
@@ -5219,17 +5290,27 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
                 tr.sampler_res.insert(i);
             }
             (ResKind::ImageTable, Some(ResSpec::Image { dim, class, .. })) => {
-                if r.written {
+                if preflight::table_written(r) {
+                    if H::SHADOW {
+                        tr.emission.missing_builder_input("storage_image_table_unsupported");
+                        continue;
+                    }
                     return Err(format!("image table {i} is written (storage tables unsupported)"));
                 }
                 let (dim, class) = (*dim, *class);
+                if preflight::table_class_unusable(class, tr.spec.bindless) {
+                    if H::SHADOW {
+                        tr.emission.missing_builder_input("image_table_class_unproved_for_binding_form");
+                        continue;
+                    }
+                    return Err(format!("image table {i}: a class-agnostic spec on a table (not in the bindless form)"));
+                }
                 let sampled_ty = match class {
                     NumClass::Float => tr.t.f32,
                     NumClass::Sint => tr.t.i32,
                     NumClass::Uint => tr.t.u32,
                     // The bindless form's one table: the entry names its class (below).
-                    NumClass::Any if tr.spec.bindless => tr.t.f32,
-                    NumClass::Any => return Err(format!("image table {i}: a class-agnostic spec on a table (not in the bindless form)")),
+                    NumClass::Any => tr.t.f32,
                 };
                 let (sd, arrayed) = match dim {
                     ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
@@ -5244,7 +5325,11 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
                 if tr.spec.bindless {
                     // The entries are indices into the bindless table's array of this view kind (the table block holds
                     // one per entry); the array is the same one a plain image of the kind is an element of.
-                    if dim == ImageDim::D3OrD2 {
+                    if !emit::TABLE_DIMENSION.accepts(i as u32, !preflight::table_dimension_unusable(dim, tr.spec.bindless), &mut tr.emission) {
+                        if H::SHADOW {
+                            tr.emission.missing_builder_input("image_table_dimension_unproved_for_binding_form");
+                            continue;
+                        }
                         return Err(format!("image table {i} is a 3D-or-2D view (not in the bindless form)"));
                     }
                     let ms = u32::from(matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray));
@@ -5268,7 +5353,15 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
                     if made.len() == 3 {
                         tr.image_class_alts.insert(i, [made[1], made[2]]);
                     }
-                    tr.image_tables.insert(i, r.table.ok_or("image table without its load")?);
+                    let load = emit::TABLE_LOAD_FIXED.get(i as u32, preflight::table_load(r).ok(), &mut tr.emission);
+                    if H::SHADOW && load.is_err() {
+                        tr.images.remove(&i);
+                        tr.image_class_alts.remove(&i);
+                        tr.emission.missing_builder_input("image_table_load_origin_unproved");
+                        continue;
+                    }
+                    let load = load?;
+                    tr.image_tables.insert(i, load);
                     continue;
                 }
                 let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, 1, spirv::ImageFormat::Unknown, None);
@@ -5279,7 +5372,16 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
                 let bnd = tr.alloc_binding(BindingKind::ImageArray(i));
                 tr.decorate_binding(v, bnd);
                 tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false, bind: None });
-                tr.image_tables.insert(i, r.table.ok_or("image table without its load")?);
+                let load = emit::TABLE_LOAD_PUSH.get(i as u32, preflight::table_load(r).ok(), &mut tr.emission);
+                if H::SHADOW && load.is_err() {
+                    tr.images.remove(&i);
+                    tr.emission.missing_builder_input("image_table_load_origin_unproved");
+                    continue;
+                }
+                tr.image_tables.insert(i, load?);
+            }
+            (ResKind::Image | ResKind::ImageTable, _) if H::SHADOW => {
+                tr.emission.missing_builder_input("image_specialization_unobserved");
             }
             (ResKind::Image | ResKind::ImageTable, _) => return Err(format!("image resource {i} has no specialization")),
         }
@@ -5369,11 +5471,22 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
         tr.b.module_mut().types_global_values.push(inst);
         tr.fmt_table = Some(id);
     }
-    if tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
-        let fp = fmtplan::format_plan(code, plan, tr.spec.stage == Stage::Vertex).map_err(str::to_string)?;
+    let format_plan = if tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
+        match fmtplan::format_plan(code, plan, tr.spec.stage == Stage::Vertex) {
+            Ok(form) => Some(form),
+            Err(why) if H::SHADOW => {
+                tr.emission.missing_builder_input(why);
+                None
+            }
+            Err(why) => return Err(why.to_string()),
+        }
+    } else {
+        None
+    };
+    if let Some(fp) = format_plan {
         // A texel access whose byte offset has a register part has only the raw side by byte position, which reads by device address: a
         // translation with no address block has no form for it (the view side cannot show it).
-        if preflight::dynamic_texel_unaddressable(&fp, tr.spec) {
+        if !emit::TEXEL_OFFSET.accepts(0, !preflight::dynamic_texel_unaddressable(&fp, tr.spec), &mut tr.emission) && !H::SHADOW {
             return Err(fmtplan::refusal::TEXEL_OFFSET_NOT_ELEMENT.to_string());
         }
         // Each vertex attribute is an input of the class the code uses its value as (Vulkan: the variable's numeric type must
@@ -5381,13 +5494,14 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
         for a in &fp.attrs {
             // An attribute past the device's vertex input Locations (`Spec::vertex_input_limit`) has no input variable: its load reads the
             // element by device address only (`mem::native_formatted`), so the stage needs the address block and the bind block.
-            if tr.spec.vertex_input_limit.is_some_and(|limit| a.past(limit)) {
-                if !(tr.spec.bindless && tr.spec.addresses) {
-                    return Err(fmtplan::refusal::VERTEX_INPUT_OVER_LIMIT.to_string());
-                }
+            let past = tr.spec.vertex_input_limit.is_some_and(|limit| a.past(limit));
+            if !emit::VERTEX_LIMIT.accepts(a.pc, !past || tr.spec.bindless && tr.spec.addresses, &mut tr.emission) && !H::SHADOW {
+                return Err(fmtplan::refusal::VERTEX_INPUT_OVER_LIMIT.to_string());
+            }
+            if past {
                 continue;
             }
-            let ty_of = |class: NumClass, tr: &T| match class {
+            let ty_of = |class: NumClass, tr: &T<'_, H>| match class {
                 NumClass::Float | NumClass::Any => tr.t.v4f,
                 NumClass::Sint => tr.t.v4i,
                 NumClass::Uint => tr.t.v4u,
@@ -5415,7 +5529,12 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
             if form != fmtplan::Form::Texel {
                 continue;
             }
-            let (class, storage) = fp.texel_of(res).ok_or("a texel resource without accesses")?;
+            let access = emit::texel_access(&fp, res, &mut tr.emission);
+            if H::SHADOW && access.is_err() {
+                tr.emission.missing_builder_input("formatted_buffer_texel_access_unproved");
+                continue;
+            }
+            let (class, storage) = access?;
             // A class the code does not say (`NumClass::Any`): one variable of each class, each on its own class's array, and the
             // draw gives the view the array of the V#'s own format's class (the card's unit gives that class's value).
             let classes: &[NumClass] = if class == NumClass::Any { &[NumClass::Float, NumClass::Sint, NumClass::Uint] } else { std::slice::from_ref(&class) };
@@ -5511,7 +5630,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
         tr.batch_wg = Some((local, w));
         // The SGPR data is read-only for the dispatch (see `SgprHoist`): a uniform buffer, or a storage buffer decorated NonWritable.
         if ubo || spec.addresses || spec.sgpr_ubo != 0 {
-            tr.sgpr_hoist = Some(SgprHoist { func: tr.b.selected_function().ok_or("no function")?, after: base, loads: Vec::new(), at: HashMap::default(), split: None, by_low: HashMap::default() });
+            tr.start_sgpr_hoist(base)?;
         }
     } else if spec.batched && spec.stage == Stage::Vertex {
         // A batched draw: the table's offset (push constant byte 0), this
@@ -5544,7 +5663,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
         // A batched draw's pixel stage: its SGPR data offset from the
         // vertex stage (not when one of its own inputs is that location:
         // the runtime then prepares the pair unbatched).
-        if spec.ps_inputs.iter().any(|i| i.constant().is_none() && i.param as u32 == BATCH_VARYING) {
+        if !emit::BATCH_INPUT.accepts(0, emit::batch_input_ok(spec), &mut tr.emission) && !H::SHADOW {
             return Err(format!("a batched pixel stage reads parameter {BATCH_VARYING}, the batched draw's varying"));
         }
         let v = tr.input(tr.t.u32, None, Some(BATCH_VARYING));
@@ -5745,9 +5864,26 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
     if PRIVATE_PROBE {
         reserve_private_probe_slot(&mut tr, private_probe.expect("private probe translation"))?;
     }
-    emit_body::<TABLE_PROBE, PRIVATE_PROBE>(&mut tr, code)?;
+    #[cfg(test)]
+    H::before_body(&mut tr)?;
+    if shadow_pops_missing {
+        // The entry and its declarations are available even though the
+        // ordered region needed to emit the body has no proof.
+        ok(tr.b.ret())?;
+    } else {
+        emit_body::<TABLE_PROBE, PRIVATE_PROBE, H>(&mut tr, code)?;
+    }
     ok(tr.b.end_function())?;
     tr.place_sgpr_hoist()?;
+    if H::SHADOW {
+        emit::shadow_partial_subgroup(tr.identity_unproven, tr.uses_subgroup_ops(), &mut tr.emission);
+        if spec.bindless {
+            emit::shadow_fixed_bindings(&tr.bindings, &mut tr.emission);
+        }
+        // This builder may describe independent branches behind a refusal.
+        // Its partial module must never be assembled or supplied to Vulkan.
+        return Err(emit::SHADOW_FINISHED.into());
+    }
     // An output the position layout enables that no export wrote is a named refusal (`posexport`).
     posexport::finish(&mut tr);
 
@@ -5784,7 +5920,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
             }
             // A declared order of the tests (`Spec::tests_declare`, one execution mode, no cost at run time beyond what the mode itself
             // gives): not with a depth or stencil export, whose early tests are not the ones declared, refused by name.
-            if spec.tests_declare != TestsDeclare::Nothing && (tr.out_depth.is_some() || tr.out_stencil.is_some() || tr.stencil_dropped) {
+            let exports = tr.out_depth.is_some() || tr.out_stencil.is_some() || tr.stencil_dropped;
+            if !emit::EARLY_DEPTH.accepts(0, emit::early_depth_ok(spec, exports), &mut tr.emission) {
                 return Err(TESTS_DECLARE_WITH_DEPTH_EXPORT.into());
             }
             // A depth or stencil export under the game's DEPTH_BEFORE_SHADER keeps the early tests (cgshdpsorderjoin): radeonsi
@@ -5797,7 +5934,6 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
             // stores. Only the game's own bit keeps them: `early_ok` is a title-state hint for programs with no export, and a declared
             // order (`tests_declare`) with an export is refused above.
             // A stencil export the spec left out of the module (`Spec::stencil_dropped`) is still an export of the program.
-            let exports = tr.out_depth.is_some() || tr.out_stencil.is_some() || tr.stencil_dropped;
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
             }
@@ -5839,7 +5975,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
     // its partial subgroup holds. A program of it that uses subgroup operations is not proven that way: it is said to need the padding (the
     // runtime translates it again with `lane_pad`, where the subgroups are whole), and a caller that does not pad gets the warning. A
     // program with no subgroup operation (a lane read by the workgroup exchange included) is as it was.
-    let pad_needed = tr.identity_unproven && tr.uses_subgroup_ops();
+    let pad_needed = emit::partial_subgroup(tr.identity_unproven, tr.identity_unproven && tr.uses_subgroup_ops(), &mut tr.emission);
     if pad_needed {
         tr.warn(format!(
             "lane identity: a group of {} threads is not a whole number of {}-lane subgroups, and Vulkan does not say which invocations its partial subgroup holds: subgroup operations here are not proven",
@@ -5867,12 +6003,13 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
     if spec.bindless {
         // The fixed layout has set 0 and the push constants only: a binding of the old per-program set (a storage buffer or a
         // storage image's per-mip array) is refused by name.
-        if let Some(b) = tr.bindings.iter().find(|b| match b.kind {
+        let forbidden = if TABLE_PROBE { tr.bindings.iter().find(|b| match b.kind {
             BindingKind::Debug => !TABLE_PROBE,
             BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Gds
             | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks => true,
             _ => false,
-        }) {
+        }) } else { emit::fixed_binding(&tr.bindings, &mut tr.emission) };
+        if let Some(b) = forbidden {
             return Err(format!("layout_fixed_unsupported:{:?}", b.kind));
         }
     }
@@ -5882,20 +6019,14 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
 /// disables it, `DS_WAVEMASK=<hex address>[,...]` keeps it for those
 /// shaders only).
-fn wave_masks_wanted(addr: u64) -> bool {
-    match std::env::var("DS_WAVEMASK") {
-        Err(_) => true,
-        Ok(v) => v.split(',').any(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).is_ok_and(|x| x == addr && x != 0)),
-    }
+fn wave_masks_wanted(addr: u64, emission: &mut impl EmissionHook) -> bool {
+    emit::host_selection(emit::MASK_ENV, addr, std::env::var("DS_WAVEMASK").as_deref().ok(), true, &[','], emission)
 }
 
 /// `DS_SGWAVE=<hex,...>`: subgroup waves for these programs too (by code
 /// address; diagnosis, e.g. with `rdnadis --translate`).
-fn sg_waves_wanted(addr: u64) -> bool {
-    match std::env::var("DS_SGWAVE") {
-        Err(_) => false,
-        Ok(v) => v.split([',', ';']).any(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).is_ok_and(|x| x == addr && x != 0)),
-    }
+fn sg_waves_wanted(addr: u64, emission: &mut impl EmissionHook) -> bool {
+    emit::host_selection(emit::SG_WAVE_ENV, addr, std::env::var("DS_SGWAVE").as_deref().ok(), false, &[',', ';'], emission)
 }
 
 /// Why a wave-mask program cannot run as subgroup waves, if it cannot:
@@ -5921,7 +6052,7 @@ fn sg_waves_refusal(spec: &Spec, code: &[Inst], structured: bool) -> Option<&'st
 
 /// Lockstep mode, and whether the workgroup is a single wave (see the
 /// module documentation).
-fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -> (bool, bool) {
+fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>, emission: &mut impl EmissionHook) -> (bool, bool) {
     let threads: u32 = spec.cs_local_size.iter().map(|&x| x.max(1)).product();
     let uses_lds = code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")));
     let one_wave = threads <= if spec.wave64 { 64 } else { 32 };
@@ -5946,7 +6077,7 @@ fn lockstep_mode(spec: &Spec, code: &[Inst], sg_ballots: &crate::HashSet<u32>) -
         && std::env::var("DS_LOCKSTEP").ok().as_deref() != Some("0")
         && !spec.per_lane
         && !spec.lockstep_off
-        && !lockstep_off(spec.code_base);
+        && !lockstep_off(spec.code_base, emission);
     (lockstep, one_wave)
 }
 
@@ -6072,18 +6203,15 @@ fn bits_offen(i: &Inst) -> bool {
 /// shaders without lockstep (and wave-mask) mode, each invocation a wave
 /// of one (translations are then keyed by address, as with DS_WAVEMASK;
 /// `;` separates too, for run drivers that split their variables at commas).
-fn lockstep_off(addr: u64) -> bool {
-    match std::env::var("DS_LOCKSTEP_OFF") {
-        Err(_) => false,
-        Ok(v) => v.split([',', ';']).any(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).is_ok_and(|x| x == addr && x != 0)),
-    }
+fn lockstep_off(addr: u64, emission: &mut impl EmissionHook) -> bool {
+    emit::host_selection(emit::LOCKSTEP_ENV, addr, std::env::var("DS_LOCKSTEP_OFF").as_deref().ok(), false, &[',', ';'], emission)
 }
 
 const PC_EXIT: u32 = 0xFFFF_FFFF;
 
 /// Branch condition of a conditional SOPP branch (None = always taken).
 /// `before` holds the block's instructions before the branch.
-fn branch_cond(tr: &mut T, ins: &Inst, before: &[Inst]) -> R<Option<Word>> {
+fn branch_cond<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, before: &[Inst]) -> R<Option<Word>> {
     let name = ins.name().unwrap_or("");
     let bt = tr.t.bool_;
     if tr.lockstep && !tr.wave_masks && tr.uniformity.divergent_branches.contains(&ins.pc) {
@@ -6100,12 +6228,13 @@ fn branch_cond(tr: &mut T, ins: &Inst, before: &[Inst]) -> R<Option<Word>> {
                 (e(tr.b.i_not_equal(bt, None, o, z))?, false)
             }
             "s_cbranch_scc0" | "s_cbranch_scc1" => {
-                let all = match before.iter().rev().find(|i| crate::uniform::writes_scc(i)) {
-                    Some(w) => {
+                let definition = before.iter().rev().find(|i| crate::uniform::writes_scc(i));
+                let all = match emit::SCC_DEFINITION.get(ins.pc, definition, &mut tr.emission) {
+                    Ok(w) => {
                         let n = w.name().unwrap_or("");
                         n.starts_with("s_cmp_eq_") || n.starts_with("s_cmpk_eq_")
                     }
-                    None => {
+                    Err(_) => {
                         tr.warn(format!("{:#x}: lane-dependent SCC from another block decided as any-lane", ins.pc));
                         false
                     }
@@ -6126,15 +6255,16 @@ fn branch_cond(tr: &mut T, ins: &Inst, before: &[Inst]) -> R<Option<Word>> {
             _ => e(tr.b.logical_not(bt, None, wave))?,
         }));
     }
-    Ok(match name {
-        "s_branch" => None,
-        "s_cbranch_scc0" => {
+    use emit::BranchForm::*;
+    Ok(match emit::direct_branch(ins, name, &mut tr.emission) {
+        Always => None,
+        SccZero => {
             let s = tr.get_scc()?;
             Some(e(tr.b.logical_not(bt, None, s))?)
         }
-        "s_cbranch_scc1" => Some(tr.get_scc()?),
-        "s_cbranch_vccz" | "s_cbranch_vccnz" | "s_cbranch_execz" | "s_cbranch_execnz" => {
-            let src = if name.contains("vcc") { crate::OP_VCC_LO } else { crate::OP_EXEC_LO } as u32;
+        SccOne => Some(tr.get_scc()?),
+        MaskZero { vcc, negate } => {
+            let src = if vcc { crate::OP_VCC_LO } else { crate::OP_EXEC_LO } as u32;
             let lo = tr.sreg(src)?;
             let hi = if tr.spec.wave64 { tr.sreg(src + 1)? } else { tr.u(0) };
             let o = e(tr.b.bitwise_or(tr.t.u32, None, lo, hi))?;
@@ -6150,9 +6280,9 @@ fn branch_cond(tr: &mut T, ins: &Inst, before: &[Inst]) -> R<Option<Word>> {
             // reads found no value (the froxel fog's light-mask unions took
             // garbage at the volume's right edge, whose lanes skip the work).
             let zero = if tr.spec.lane_votes { tr.subgroup_all(zero)? } else { zero };
-            Some(if name.ends_with('z') && !name.ends_with("nz") { zero } else { e(tr.b.logical_not(bt, None, zero))? })
+            Some(if negate { e(tr.b.logical_not(bt, None, zero))? } else { zero })
         }
-        _ => {
+        Unsupported => {
             tr.warn(format!("{:#x}: {name} never taken", ins.pc));
             Some(tr.bool_c(false))
         }
@@ -6162,7 +6292,7 @@ fn branch_cond(tr: &mut T, ins: &Inst, before: &[Inst]) -> R<Option<Word>> {
 /// Starts of the sync blocks of a compute program outside lockstep mode:
 /// uniform blocks with an instruction that may place a workgroup barrier
 /// (s_barrier, an LDS access, a wave64 v_readlane / v_readfirstlane).
-fn sync_starts(tr: &T, code: &[Inst]) -> Vec<u32> {
+fn sync_starts<H: EmissionHook>(tr: &T<'_, H>, code: &[Inst]) -> Vec<u32> {
     if tr.spec.stage != Stage::Compute || tr.lockstep {
         return Vec::new();
     }
@@ -6271,7 +6401,7 @@ pub(crate) fn masked_skip(code: &[Inst], k: usize) -> Option<bool> {
     code[k + 1..].iter().take_while(|i| i.pc < target).all(exec_masked).then_some(taken)
 }
 
-fn emit_block_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
+fn emit_block_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], start: u32, end: u32) -> R<()> {
     // LDS accesses of other blocks are unknown here.
     tr.lds_state = 3;
     let mut next_pc = PC_EXIT;
@@ -6298,10 +6428,10 @@ fn emit_block_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut 
             if j - k >= LANE_GUARD_MIN {
                 let act = tr.active()?;
                 let run = &code[k..j];
-                let mut body = |tr: &mut T| {
+                let mut body = |tr: &mut T<'_, H>| {
                     tr.reset_vcache();
                     tr.lane_guard = true;
-                    let r = run.iter().try_for_each(|i| translate_inst::<TABLE_PROBE, PRIVATE_PROBE>(tr, i));
+                    let r = run.iter().try_for_each(|i| translate_inst::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, i));
                     tr.lane_guard = false;
                     tr.reset_vcache();
                     r
@@ -6349,7 +6479,7 @@ fn emit_block_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut 
             terminated = true;
             break;
         }
-        translate_inst::<TABLE_PROBE, PRIVATE_PROBE>(tr, ins)?;
+        translate_inst::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, ins)?;
     }
     if !terminated {
         let x = tr.u(if end == u32::MAX { PC_EXIT } else { next_pc });
@@ -6402,12 +6532,12 @@ fn loop_ranges(code: &[Inst], starts: &BTreeSet<u32>) -> Option<Vec<(u32, u32)>>
 
 /// Structured control flow (see the module documentation): the blocks of
 /// [lo, hi) in address order, loops as structured loops.
-fn emit_structured<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)]) -> R<()> {
+fn emit_structured<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)]) -> R<()> {
     let first = code[0].pc;
     let s0 = tr.u(first);
     ok(tr.b.store(tr.pc_var, s0, None, []))?;
     let starts_vec: Vec<u32> = starts.iter().copied().collect();
-    emit_range::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, &starts_vec, loops, 0, starts_vec.len(), None)?;
+    emit_range::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, &starts_vec, loops, 0, starts_vec.len(), None)?;
     emit_watchdog_record(tr)?;
     pops_end(tr)?;
     ok(tr.b.ret())?;
@@ -6416,16 +6546,16 @@ fn emit_structured<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut 
 
 /// Blocks `lo..hi` of `starts`; `inside`: the header of the loop being
 /// emitted (its own range is not a nested loop).
-fn emit_range<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
+fn emit_range<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
     if tr.spec.dom_nest {
-        return emit_nested::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, lo, hi, inside);
+        return emit_nested::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, lo, hi, inside);
     }
     let mut i = lo;
     while i < hi {
         let s = starts[i];
         if let Some(&(h, end)) = loops.iter().find(|&&(h, _)| h == s && Some(h) != inside) {
             let j = starts.iter().position(|&x| x >= end).unwrap_or(starts.len()).min(hi);
-            emit_loop::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, i, j, h)?;
+            emit_loop::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, i, j, h)?;
             i = j;
             continue;
         }
@@ -6437,7 +6567,7 @@ fn emit_range<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, co
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(here, body, merge, []))?;
         e(tr.b.begin_block(Some(body)))?;
-        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, s, end)?;
+        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, s, end)?;
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;
         i += 1;
@@ -6511,7 +6641,7 @@ const MAX_NEST: u32 = 24;
 /// path from its dominator's region reaches (an if's join) needs no guard
 /// (`emit_tree`). Blocks no forward edge reaches hang off a virtual root and
 /// stay at the range's level.
-fn emit_nested<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
+fn emit_nested<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
     let mut nodes: Vec<Node> = Vec::new();
     let mut i = lo;
     while i < hi {
@@ -6601,7 +6731,7 @@ fn emit_nested<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, c
     }
     let g = Graph { nodes, kids, succ, exits, pre, size, order };
     let top = g.kids[root].clone();
-    emit_tree::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, &g, top, None, 0)
+    emit_tree::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, &g, top, None, 0)
 }
 
 /// Nodes `list` (siblings in address order) of `emit_nested`, each with
@@ -6611,7 +6741,7 @@ fn emit_nested<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, c
 /// (no exits, no loops, every edge of the parent and of the earlier
 /// siblings' subtrees into those or to it) runs without a guard: the next
 /// address is certainly its own there.
-fn emit_tree<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32) -> R<()> {
+fn emit_tree<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32) -> R<()> {
     // The parent's region so far: its members, their edges leaving it, and
     // whether one may exit.
     let mut members: crate::HashSet<usize> = crate::HashSet::default();
@@ -6638,7 +6768,7 @@ fn emit_tree<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, cod
             out.retain(|t| !members.contains(t));
         }
         if let Some(h) = node.header {
-            emit_loop::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, node.lo, node.hi, h)?;
+            emit_loop::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, node.lo, node.hi, h)?;
             for &c in g.kids[k].iter().rev() {
                 queue.push_front(c);
             }
@@ -6648,9 +6778,9 @@ fn emit_tree<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, cod
         let end = starts.get(node.lo + 1).copied().unwrap_or(u32::MAX);
         let nested = depth < MAX_NEST;
         if certain {
-            emit_block_body::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, s, end)?;
+            emit_block_body::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, s, end)?;
             if nested && !g.kids[k].is_empty() {
-                emit_tree::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+                emit_tree::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
             } else {
                 for &c in g.kids[k].iter().rev() {
                     queue.push_front(c);
@@ -6665,9 +6795,9 @@ fn emit_tree<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, cod
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(here, body, merge, []))?;
         e(tr.b.begin_block(Some(body)))?;
-        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, s, end)?;
+        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, s, end)?;
         if nested && !g.kids[k].is_empty() {
-            emit_tree::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+            emit_tree::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
         }
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;
@@ -6682,14 +6812,14 @@ fn emit_tree<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, cod
 
 /// The loop with header `h` over blocks `lo..hi`: repeats while the next
 /// address is `h` (counted by the loop watchdog).
-fn emit_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, h: u32) -> R<()> {
+fn emit_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, h: u32) -> R<()> {
     let (head, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
     ok(tr.b.branch(head))?;
     e(tr.b.begin_block(Some(head)))?;
     ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
     ok(tr.b.branch(body))?;
     e(tr.b.begin_block(Some(body)))?;
-    emit_range::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, starts, loops, lo, hi, Some(h))?;
+    emit_range::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, lo, hi, Some(h))?;
     ok(tr.b.branch(cont))?;
     e(tr.b.begin_block(Some(cont)))?;
     let bt = tr.t.bool_;
@@ -6718,7 +6848,7 @@ fn emit_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, cod
 
 /// After the program: an invocation left with a block still to run was
 /// stopped by the loop watchdog; it records that and the program address.
-fn emit_watchdog_record(tr: &mut T) -> R<()> {
+fn emit_watchdog_record<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
     let Some(wd) = tr.watchdog else { return Ok(()) };
     let ex = tr.u(PC_EXIT);
     let pc3 = e(tr.b.load(tr.t.u32, None, tr.pc_var, None, []))?;
@@ -6757,7 +6887,7 @@ fn emit_watchdog_record(tr: &mut T) -> R<()> {
 /// sync block after other blocks of the round leaves the inner loop, whose
 /// merge reconverges each subgroup, and the next round starts at that block
 /// for every invocation, so its barriers are the same dynamic instances.
-fn emit_dispatch_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()> {
+fn emit_dispatch_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &BTreeSet<u32>) -> R<()> {
     let first = code[0].pc;
     let s0 = tr.u(first);
     ok(tr.b.store(tr.pc_var, s0, None, []))?;
@@ -6816,7 +6946,7 @@ fn emit_dispatch_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &m
     for (bi, &(start, id)) in block_ids.iter().enumerate() {
         e(tr.b.begin_block(Some(id)))?;
         let end = starts_vec.get(bi + 1).copied().unwrap_or(u32::MAX);
-        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE>(tr, code, start, end)?;
+        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, start, end)?;
         ok(tr.b.branch(sw_merge))?;
     }
     e(tr.b.begin_block(Some(sw_merge)))?;
@@ -6857,14 +6987,36 @@ fn emit_dispatch_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &m
     Ok(())
 }
 
-fn translate_inst<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T, ins: &Inst) -> R<()> {
+fn translate_inst<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
+    if H::SHADOW {
+        if tr.emission.skip_instruction(ins.pc) {
+            return Ok(());
+        }
+        if ins.enc == Enc::Mimg
+            && let Some((res, _)) = preflight::resource(tr.plan, ins)
+            && !tr.images.contains_key(&res)
+        {
+            tr.emission.missing_builder_input("image_instruction_specialization_unobserved");
+            return Ok(());
+        }
+        let result = translate_inst_body::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, ins);
+        if result.is_err() {
+            tr.emission.instruction_refused(ins.pc);
+        }
+        return result;
+    }
+    translate_inst_body::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, ins)
+}
+
+#[inline]
+fn translate_inst_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     tr.cur_pc = ins.pc;
     if TABLE_PROBE && let Some((table_pc, image_pc)) = tr.table_probe && ins.pc == image_pc {
         let &(res, _) = tr.plan.inst_res.get(&ins.pc).ok_or("private table probe resource unavailable")?;
         mem::private_table_entry(tr, ins, table_pc, res)?;
         return Ok(());
     }
-    translate_one::<TABLE_PROBE>(tr, ins)?;
+    translate_one::<TABLE_PROBE, H>(tr, ins)?;
     if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, tr.probe_var) {
         if ins.pc == pc {
             let n = reg & 0xFFF;
@@ -6906,7 +7058,7 @@ fn translate_inst<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool>(tr: &mut T
 // executed for the same fragment" and their stores and atomics have their
 // normal effect. Reserve by device-scope atomic add in every stage. No
 // invocation reads another invocation's record, so relaxed ordering suffices.
-fn reserve_private_probe_slot(tr: &mut T, probe: PrivateProbe) -> R<()> {
+fn reserve_private_probe_slot<H: EmissionHook>(tr: &mut T<'_, H>, probe: PrivateProbe) -> R<()> {
     let slot = tr.private_probe_slot.unwrap();
     let buf = tr.dump_buf.unwrap();
     let u = tr.t.u32;
@@ -6973,7 +7125,7 @@ fn reserve_private_probe_slot(tr: &mut T, probe: PrivateProbe) -> R<()> {
     })
 }
 
-fn write_private_probe_value(tr: &mut T, probe: PrivateProbe) -> R<()> {
+fn write_private_probe_value<H: EmissionHook>(tr: &mut T<'_, H>, probe: PrivateProbe) -> R<()> {
     let u = tr.t.u32;
     let buf = tr.dump_buf.unwrap();
     let slot = tr.private_probe_slot.unwrap();
@@ -7000,7 +7152,7 @@ fn write_private_probe_value(tr: &mut T, probe: PrivateProbe) -> R<()> {
 
 /// Positions-only vertex dump at a position export (see `Spec::dump`): the
 /// four exported registers of each vertex of the selected instances.
-fn emit_pos_dump(tr: &mut T, ins: &Inst, g: [u32; 3]) -> R<()> {
+fn emit_pos_dump<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, g: [u32; 3]) -> R<()> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let (Some(buf), Some((vi, ii))) = (tr.dump_buf, tr.vertex_ids) else { return Ok(()) };
@@ -7033,7 +7185,7 @@ fn emit_pos_dump(tr: &mut T, ins: &Inst, g: [u32; 3]) -> R<()> {
 
 /// Register dump of the invocations of workgroup `g`, or of a range of
 /// vertices (see `Spec::dump`).
-fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
+fn emit_dump<H: EmissionHook>(tr: &mut T<'_, H>, g: [u32; 3]) -> R<()> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let (buf, li, cond) = match (tr.dump_buf, tr.wg_id, tr.local_index, tr.vertex_ids) {
@@ -7069,7 +7221,7 @@ fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
         let stride = tr.u(DUMP_STRIDE);
         let base = e(tr.b.i_mul(u, None, li, stride))?;
         let z = tr.u(0);
-        let put = |tr: &mut T, k: u32, v: Word| -> R<()> {
+        let put = |tr: &mut T<'_, H>, k: u32, v: Word| -> R<()> {
             let kk = tr.u(k);
             let i = e(tr.b.i_add(u, None, base, kk))?;
             let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
@@ -7096,11 +7248,16 @@ fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
     })
 }
 
-fn translate_one<const TABLE_PROBE: bool>(tr: &mut T, ins: &Inst) -> R<()> {
+fn translate_one<const TABLE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     match ins.enc {
         Enc::Sop2 | Enc::Sop1 | Enc::Sopc | Enc::Sopk | Enc::Sopp => alu::scalar(tr, ins),
-        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => alu::vector(tr, ins),
-        Enc::Smem => mem::smem::<TABLE_PROBE>(tr, ins),
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
+            if tr.strict_pops && let crate::Ext::Sdwa(word) = ins.ext {
+                emit::sdwa_fields(ins, word, &mut tr.emission).map_err(|why| format!("{why} at {:#x}", ins.pc))?;
+            }
+            alu::vector(tr, ins)
+        }
+        Enc::Smem => mem::smem::<TABLE_PROBE, H>(tr, ins),
         Enc::Vintrp => mem::interp(tr, ins),
         Enc::Mubuf | Enc::Mtbuf => mem::buffer(tr, ins),
         Enc::Mimg => mem::image(tr, ins),
@@ -7109,14 +7266,21 @@ fn translate_one<const TABLE_PROBE: bool>(tr: &mut T, ins: &Inst) -> R<()> {
         // RDNA 2 ISA, section 13.8.1 (FLAT fields): "LDS: 0 = normal, 1 = transfer data between LDS and memory instead of VGPRs and memory". The
         // translation moves the data to and from VGPRs, so the LDS form is a named refusal, never read as the plain access. One bit test per
         // instruction at translation; nothing in the shader.
-        Enc::Global if preflight::global_lds(ins) => {
-            tr.warn(format!("{:#x}: {} with the LDS bit (data goes to LDS, not VGPRs) unsupported", ins.pc, ins.name().unwrap_or("global")));
-            Ok(())
-        }
-        Enc::Global => mem::global(tr, ins),
-        Enc::Flat | Enc::Scratch => {
-            tr.warn(format!("{:#x}: {} unsupported", ins.pc, ins.name().unwrap_or("flat/scratch")));
-            Ok(())
+        Enc::Global | Enc::Flat | Enc::Scratch => {
+            let supported = if tr.strict_pops {
+                emit::flat_segment(ins, &mut tr.emission).map_err(|why| format!("{why} at {:#x}", ins.pc))?
+            } else {
+                emit::flat_supported(ins.enc)
+            };
+            if !supported {
+                tr.warn(format!("{:#x}: {} unsupported", ins.pc, ins.name().unwrap_or("flat/scratch")));
+                Ok(())
+            } else if preflight::global_lds(ins) {
+                tr.warn(format!("{:#x}: {} with the LDS bit (data goes to LDS, not VGPRs) unsupported", ins.pc, ins.name().unwrap_or("global")));
+                Ok(())
+            } else {
+                mem::global(tr, ins)
+            }
         }
     }
 }
@@ -10852,7 +11016,7 @@ mod tests {
         assert_eq!(calls(false, true, false), Err("layout_fixed_unsupported:buffer_descriptor".to_string()));
     }
 
-    fn table_load_code() -> [u32; 10] {
+    pub(super) fn table_load_code() -> [u32; 10] {
         use crate::tables::{MIMG, MUBUF, SOP2};
         // s_and_b32 s2, s2, 3; s_lshl_b32 s2, s2, 5; s_load_dwordx8 s[8:15], s[0:1], s2; s_waitcnt; image_load v[4:7], v[0:2], s[8:15];
         // buffer_store_dwordx4 v[4:7], v0, s[4:7]; s_endpgm.

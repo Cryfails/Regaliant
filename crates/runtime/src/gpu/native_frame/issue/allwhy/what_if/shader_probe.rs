@@ -23,7 +23,7 @@ use ash::vk;
 use rdna::{
     Enc, Inst,
     analysis::{self, Plan, ResKind},
-    translate::{self, BindingKind, ResSpec, Spec, Stage},
+    translate::{self, BindingKind, PrivateProbe, ResSpec, Spec, Stage},
 };
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -39,8 +39,9 @@ const INPUT_BYTES: u64 = (INPUT_WORDS * 4) as u64;
 const MAX_WORDS: usize = 64;
 const MAX_PROGRAM_BYTES: usize = compute::CODE_READS[compute::CODE_READS.len() - 1] as usize;
 const MAX_ALLOCATION: u64 = 64 << 10;
-const DUMP_BYTES: u64 = (translate::DUMP_STRIDE * 4) as u64;
-const DUMP_HIT_COUNT: usize = 385; // translate::emit_dump increments it at the recorded PC.
+const RESULT_SLOTS: u32 = translate::PRIVATE_PROBE_MAX_SLOTS;
+const RESULT_STRIDE: usize = translate::PRIVATE_PROBE_SLOT_WORDS as usize;
+const RESULT_OVERFLOW: &str = "probe_result_slots_overflow";
 const IN_FLIGHT_UNKNOWN: &str = "probe_completion_unconfirmed";
 static UNCONFIRMED_BATCH: AtomicBool = AtomicBool::new(false);
 
@@ -64,9 +65,32 @@ struct Job {
     plan: Plan,
     spec: Spec,
     user: [u32; translate::SGPR_DATA_USER as usize],
-    result_word: usize,
+    probe: PrivateProbe,
     groups: [u32; 3],
+    draw: Draw,
     missing_users: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Draw {
+    size: [u32; 2],
+    instances: u32,
+}
+
+impl Draw {
+    const SINGLE: Self = Self {
+        size: [1, 1],
+        instances: 1,
+    };
+
+    fn area(self) -> vk::Rect2D {
+        let [width, height] = self.size;
+        vk::Rect2D::default().extent(vk::Extent2D { width, height })
+    }
+}
+
+fn result_bytes(slots: u32) -> u64 {
+    (1 + u64::from(slots) * RESULT_STRIDE as u64) * 4
 }
 
 fn scenarios(args: &Indirect) -> Result<Vec<[u32; 3]>, &'static str> {
@@ -146,7 +170,7 @@ fn bounded_loop(code: &[Inst], branch: usize, header: usize) -> bool {
         .any(|(i, ins)| i != branch && ins.branch_target().is_some_and(|pc| region.contains(&pc)))
 }
 
-fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Option<(u32, usize)> {
+fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Option<PrivateProbe> {
     let (last, body) = code.split_last()?;
     if last.name() != Some("s_endpgm")
         || body.is_empty()
@@ -173,7 +197,7 @@ fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Option<(u32, usize)> {
             (Enc::Sop1, Some("s_mov_b32"))
                 if users.contains(&u16::from(ins.sdst())) && read(ins, ins.ssrc0()) =>
             {
-                Some(256 + usize::from(ins.sdst()))
+                Some(256 + u32::from(ins.sdst()))
             }
             (Enc::Vop1, Some("v_mov_b32")) if ins.vdst() == 0 && read(ins, ins.src(0)) => Some(0),
             (Enc::Sop2, Some("s_add_u32"))
@@ -181,7 +205,7 @@ fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Option<(u32, usize)> {
                     && read(ins, ins.ssrc0())
                     && read(ins, ins.ssrc1()) =>
             {
-                Some(256 + usize::from(ins.sdst()))
+                Some(256 + u32::from(ins.sdst()))
             }
             (Enc::Sopc, Some("s_cmp_lt_u32" | "s_cmp_eq_u32" | "s_cmp_lg_u32"))
                 if read(ins, ins.ssrc0()) && read(ins, ins.ssrc1()) =>
@@ -220,7 +244,11 @@ fn envelope(code: &[Inst], spec: &Spec, plan: &Plan) -> Option<(u32, usize)> {
     }
     // The last ordinary instruction is outside any admitted back edge.
     // A path that bypasses it leaves the result marker absent.
-    Some((body.last()?.pc, result?))
+    Some(PrivateProbe {
+        pc: body.last()?.pc,
+        register_word: result?,
+        slots: RESULT_SLOTS,
+    })
 }
 
 pub(in crate::gpu::native_frame) fn dispatch(
@@ -469,23 +497,19 @@ fn capture(
         })
         .collect();
     let spec = native_spec(&regs_of_code, wave64, resources);
-    let (pc, result_word) =
-        envelope(&code, &spec, &plan).ok_or("probe_shader_access_envelope_unproved")?;
+    let probe = envelope(&code, &spec, &plan).ok_or("probe_shader_access_envelope_unproved")?;
     Ok(candidates
         .into_iter()
-        .map(|groups| {
-            let mut spec = spec.clone();
-            spec.dump = Some((pc, groups.map(|n| n - 1)));
-            Job {
-                code: code.clone(),
-                words: words.clone(),
-                plan: plan.clone(),
-                spec,
-                user,
-                result_word,
-                groups,
-                missing_users: 0,
-            }
+        .map(|groups| Job {
+            code: code.clone(),
+            words: words.clone(),
+            plan: plan.clone(),
+            spec: spec.clone(),
+            user,
+            probe,
+            groups,
+            draw: Draw::SINGLE,
+            missing_users: 0,
         })
         .collect())
 }
@@ -518,7 +542,7 @@ pub(in crate::gpu::native_frame) fn graphics(
     words: &[u32],
     code: &[Inst],
     plan: &Plan,
-    mut spec: Spec,
+    spec: Spec,
     user: [u32; translate::SGPR_DATA_USER as usize],
     missing_users: u32,
 ) {
@@ -536,16 +560,10 @@ pub(in crate::gpu::native_frame) fn graphics(
         residual(scope, at, part, "probe_graphics_interface_unproved");
         return;
     }
-    let Some((pc, result_word)) = envelope(code, &spec, plan) else {
+    let Some(probe) = envelope(code, &spec, plan) else {
         residual(scope, at, part, "probe_shader_access_envelope_unproved");
         return;
     };
-    let selection = if spec.stage == Stage::Fragment {
-        translate::DUMP_FRAGMENT_PIXEL
-    } else {
-        [0, 0, 1]
-    };
-    spec.dump = Some((pc, selection));
     if !scope.shader_probes.enqueue(
         Job {
             code: code.to_vec(),
@@ -553,8 +571,9 @@ pub(in crate::gpu::native_frame) fn graphics(
             plan: plan.clone(),
             spec,
             user,
-            result_word,
+            probe,
             groups: [1; 3],
+            draw: Draw::SINGLE,
             missing_users,
         },
         at,
@@ -570,6 +589,8 @@ impl Queue {
                 && cached.spec == job.spec
                 && cached.user == job.user
                 && cached.groups == job.groups
+                && cached.probe == job.probe
+                && cached.draw == job.draw
                 && cached.missing_users == job.missing_users
         }) {
             entries.push(at);
@@ -610,22 +631,27 @@ impl Queue {
             for (job, waiters) in &jobs {
                 let witness = executed.and_then(|()| job.witness());
                 for &at in waiters {
-                    match witness {
-                        Ok(value) => {
-                            record(
-                                scope,
-                                at,
-                                Check::Probe,
-                                stage_part(job.stage),
-                                Outcome::ProbeObserved {
-                                    groups: job.groups,
-                                    pc: job.pc,
-                                    register: job.result_word as u32,
-                                    missing_users: job.missing_users,
-                                },
-                                Some(u64::from(value)),
-                                "private_shader_execution",
-                            );
+                    match &witness {
+                        Ok(Observations::Complete(rows)) => {
+                            for (slot, row) in rows.iter().enumerate() {
+                                record(
+                                    scope,
+                                    at,
+                                    Check::Probe,
+                                    stage_part(job.stage),
+                                    Outcome::ProbeObserved {
+                                        groups: job.groups,
+                                        pc: job.probe.pc,
+                                        register: job.probe.register_word,
+                                        missing_users: job.missing_users,
+                                        slot: slot as u32,
+                                        hits: row.hits,
+                                        identity: row.identity,
+                                    },
+                                    (row.hits != 0).then_some(u64::from(row.value)),
+                                    "private_shader_execution",
+                                );
+                            }
                             residual(
                                 scope,
                                 at,
@@ -637,6 +663,18 @@ impl Queue {
                                 },
                             );
                         }
+                        Ok(Observations::Overflow { reserved, slots }) => record(
+                            scope,
+                            at,
+                            Check::Probe,
+                            stage_part(job.stage),
+                            Outcome::ProbeOverflow {
+                                reserved: *reserved,
+                                slots: *slots,
+                            },
+                            None,
+                            RESULT_OVERFLOW,
+                        ),
                         Err(reason) => residual(scope, at, stage_part(job.stage), reason),
                     }
                 }
@@ -656,6 +694,7 @@ fn offer_fits(
     limits: &vk::PhysicalDeviceLimits,
     stage: Stage,
     groups: [u32; 3],
+    draw: Draw,
     sgpr_bytes: u64,
     storage: u32,
     result_bytes: u64,
@@ -667,15 +706,24 @@ fn offer_fits(
         !limits.max_compute_work_group_size.contains(&0)
             && groups
                 .into_iter()
+                .try_fold(1u32, u32::checked_mul)
+                .is_some_and(|count| count <= MAX_GROUP_INVOCATIONS)
+            && groups
+                .into_iter()
                 .zip(limits.max_compute_work_group_count)
                 .all(|(n, max)| n != 0 && n <= max)
             && limits.max_compute_work_group_invocations >= 1
     } else {
-        limits.max_framebuffer_width >= 1
-            && limits.max_framebuffer_height >= 1
+        let [width, height] = draw.size;
+        (1..=4).contains(&width)
+            && (1..=4).contains(&height)
+            && (1..=4).contains(&draw.instances)
+            && limits.max_framebuffer_width >= width
+            && limits.max_framebuffer_height >= height
             && limits.max_framebuffer_layers >= 1
             && limits.max_viewports >= 1
-            && !limits.max_viewport_dimensions.contains(&0)
+            && limits.max_viewport_dimensions[0] >= width
+            && limits.max_viewport_dimensions[1] >= height
             && limits
                 .framebuffer_no_attachments_sample_counts
                 .contains(vk::SampleCountFlags::TYPE_1)
@@ -694,14 +742,18 @@ fn offer_fits(
 fn prepare(job: Job) -> Result<Prepared, &'static str> {
     let c = device::try_ctx().ok_or("probe_device_unavailable")?;
     let stage = job.spec.stage;
-    let (queue, storage, result_bytes) = match stage {
+    if stage == Stage::Compute && (job.spec.cs_local_size != [1; 3] || job.spec.lane_pad) {
+        return Err("probe_launch_not_proved_one_invocation");
+    }
+    let result_bytes = result_bytes(job.probe.slots);
+    let (flags, queue, storage) = match stage {
         Stage::Compute => (
+            vk::ShaderStageFlags::COMPUTE,
             vk::QueueFlags::COMPUTE,
             1 + job.plan.resources.len() as u32,
-            DUMP_BYTES,
         ),
-        Stage::Vertex => (vk::QueueFlags::GRAPHICS, 1, 3 * DUMP_BYTES),
-        Stage::Fragment => (vk::QueueFlags::GRAPHICS, 1, DUMP_BYTES),
+        Stage::Vertex => (vk::ShaderStageFlags::VERTEX, vk::QueueFlags::GRAPHICS, 1),
+        Stage::Fragment => (vk::ShaderStageFlags::FRAGMENT, vk::QueueFlags::GRAPHICS, 1),
     };
     let sgpr_bytes = u64::from(translate::sgpr_data_dwords(&job.plan).next_multiple_of(4)) * 4;
     if hostlife::is_lost()
@@ -710,6 +762,7 @@ fn prepare(job: Job) -> Result<Prepared, &'static str> {
             &c.limits,
             stage,
             job.groups,
+            job.draw,
             sgpr_bytes,
             storage,
             result_bytes,
@@ -731,8 +784,16 @@ fn prepare(job: Job) -> Result<Prepared, &'static str> {
     {
         return Err("probe_stage_storage_unoffered");
     }
-    let out = offer_modes::translate_stage(&job.code, &job.plan, &job.spec)
-        .map_err(|_| "probe_translation_refused")?;
+    let modes = offer_modes::current();
+    let out = translate::translate_private_probe(
+        &job.code,
+        &job.plan,
+        &job.spec,
+        modes.frame(flags),
+        modes.stage_lanes(flags),
+        job.probe,
+    )
+    .map_err(|_| "probe_translation_refused")?;
     if !out.warnings.is_empty()
         || crate::gpu::offer::shader_current()
             .is_none_or(|offer| offer.module_missing(&out.spirv).is_some())
@@ -779,11 +840,24 @@ struct Prepared {
     vertex: vk::ShaderModule,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
-    result_word: usize,
+    probe: PrivateProbe,
     stage: Stage,
     groups: [u32; 3],
-    pc: u32,
+    draw: Draw,
     missing_users: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Observation {
+    hits: u32,
+    value: u32,
+    identity: [u32; 3],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Observations {
+    Complete(Vec<Observation>),
+    Overflow { reserved: u32, slots: u32 },
 }
 
 impl Prepared {
@@ -829,10 +903,10 @@ impl Prepared {
             vertex: vk::ShaderModule::null(),
             pool: vk::DescriptorPool::null(),
             set: vk::DescriptorSet::null(),
-            result_word: job.result_word,
+            probe: job.probe,
             stage: job.spec.stage,
             groups: job.groups,
-            pc: job.spec.dump.expect("probe dump").0,
+            draw: job.draw,
             missing_users: job.missing_users,
         };
         let flags = match made.stage {
@@ -993,10 +1067,10 @@ impl Prepared {
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let area = [probe_area()];
+        let area = [self.draw.area()];
         let view = [vk::Viewport::default()
-            .width(1.0)
-            .height(1.0)
+            .width(self.draw.size[0] as f32)
+            .height(self.draw.size[1] as f32)
             .max_depth(1.0)];
         let viewport = vk::PipelineViewportStateCreateInfo::default()
             .viewports(&view)
@@ -1024,15 +1098,33 @@ impl Prepared {
         unsafe { work::create_graphics(self.device, vk::PipelineCache::null(), &[ci], None) }
     }
 
-    fn witness(&self) -> Result<u32, &'static str> {
+    fn witness(&self) -> Result<Observations, &'static str> {
         // Called only after the private fence and the shader-to-host
         // memory dependency over this coherent allocation.
         let ptr = self.debug.mapped().cast::<u32>();
-        let count = unsafe { ptr.add(DUMP_HIT_COUNT).read() };
-        if count != 1 {
-            return Err("probe_execution_marker_missing_or_repeated");
+        let reserved = unsafe { ptr.read() };
+        if reserved > self.probe.slots {
+            return Ok(Observations::Overflow {
+                reserved,
+                slots: self.probe.slots,
+            });
         }
-        Ok(unsafe { ptr.add(self.result_word).read() })
+        if reserved == 0 {
+            return Err("probe_no_invocations_reserved");
+        }
+        let rows = (0..reserved as usize)
+            .map(|slot| {
+                let record = unsafe { ptr.add(1 + slot * RESULT_STRIDE) };
+                let [hits, value, x, y, z] =
+                    unsafe { record.cast::<[u32; RESULT_STRIDE]>().read() };
+                Observation {
+                    hits,
+                    value,
+                    identity: [x, y, z],
+                }
+            })
+            .collect();
+        Ok(Observations::Complete(rows))
     }
 }
 
@@ -1054,7 +1146,11 @@ impl Drop for Prepared {
 }
 
 fn fullscreen_triangle() -> Vec<u32> {
-    use rspirv::{binary::Assemble, dr::{Builder, Operand}, spirv};
+    use rspirv::{
+        binary::Assemble,
+        dr::{Builder, Operand},
+        spirv,
+    };
 
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -1069,15 +1165,25 @@ fn fullscreen_triangle() -> Vec<u32> {
     let t_p_out_v4 = b.type_pointer(None, spirv::StorageClass::Output, t_v4f);
     let v_vi = b.variable(t_p_in_u, None, spirv::StorageClass::Input, None);
     let v_pos = b.variable(t_p_out_v4, None, spirv::StorageClass::Output, None);
-    b.decorate(v_vi, spirv::Decoration::BuiltIn, [Operand::BuiltIn(spirv::BuiltIn::VertexIndex)]);
-    b.decorate(v_pos, spirv::Decoration::BuiltIn, [Operand::BuiltIn(spirv::BuiltIn::Position)]);
+    b.decorate(
+        v_vi,
+        spirv::Decoration::BuiltIn,
+        [Operand::BuiltIn(spirv::BuiltIn::VertexIndex)],
+    );
+    b.decorate(
+        v_pos,
+        spirv::Decoration::BuiltIn,
+        [Operand::BuiltIn(spirv::BuiltIn::Position)],
+    );
     let c1 = b.constant_bit32(t_u32, 1);
     let c2 = b.constant_bit32(t_u32, 2);
     let f2 = b.constant_bit32(t_f32, 2.0f32.to_bits());
     let fm1 = b.constant_bit32(t_f32, (-1.0f32).to_bits());
     let f0 = b.constant_bit32(t_f32, 0.0f32.to_bits());
     let f1 = b.constant_bit32(t_f32, 1.0f32.to_bits());
-    let f = b.begin_function(t_void, None, spirv::FunctionControl::NONE, t_fn).unwrap();
+    let f = b
+        .begin_function(t_void, None, spirv::FunctionControl::NONE, t_fn)
+        .unwrap();
     b.begin_block(None).unwrap();
     let vi = b.load(t_u32, None, v_vi, None, []).unwrap();
     let sh = b.shift_left_logical(t_u32, None, vi, c1).unwrap();
@@ -1095,13 +1201,6 @@ fn fullscreen_triangle() -> Vec<u32> {
     b.end_function().unwrap();
     b.entry_point(spirv::ExecutionModel::Vertex, f, "main", [v_vi, v_pos]);
     b.module().assemble()
-}
-
-fn probe_area() -> vk::Rect2D {
-    vk::Rect2D::default().extent(vk::Extent2D {
-        width: 1,
-        height: 1,
-    })
 }
 
 /// Private fixture words, distinct across offsets. The probe never supplies
@@ -1174,12 +1273,12 @@ impl Batch {
                     d.cmd_begin_rendering(
                         cmd,
                         &vk::RenderingInfo::default()
-                            .render_area(probe_area())
+                            .render_area(job.draw.area())
                             .layer_count(1),
                     );
                     d.cmd_bind_pipeline(cmd, point, job.pipeline);
                     d.cmd_bind_descriptor_sets(cmd, point, job.pipeline_layout, 0, &[job.set], &[]);
-                    d.cmd_draw(cmd, 3, 1, 0, 0);
+                    d.cmd_draw(cmd, 3, job.draw.instances, 0, 0);
                     d.cmd_end_rendering(cmd);
                     stages |= if job.stage == Stage::Vertex {
                         vk::PipelineStageFlags2::VERTEX_SHADER
@@ -1213,10 +1312,11 @@ impl Batch {
                     Stage::Compute => {
                         cost.compute_invocations += job.groups.iter().product::<u32>()
                     }
-                    Stage::Vertex => cost.vertices += 3,
+                    Stage::Vertex => cost.vertices += 3 * job.draw.instances,
                     Stage::Fragment => {
-                        cost.vertices += 3;
-                        cost.covered_pixels += 1;
+                        cost.vertices += 3 * job.draw.instances;
+                        cost.covered_pixels +=
+                            job.draw.size.into_iter().product::<u32>() * job.draw.instances;
                     }
                 }
             }
@@ -1330,7 +1430,7 @@ mod tests {
             max_descriptor_set_uniform_buffers: 1,
             max_descriptor_set_storage_buffers: 1,
             max_uniform_buffer_range: 256,
-            max_storage_buffer_range: DUMP_BYTES as u32,
+            max_storage_buffer_range: result_bytes(RESULT_SLOTS) as u32,
             max_framebuffer_width: 1,
             max_framebuffer_height: 1,
             max_framebuffer_layers: 1,
@@ -1339,13 +1439,15 @@ mod tests {
             framebuffer_no_attachments_sample_counts: vk::SampleCountFlags::TYPE_1,
             ..Default::default()
         };
-        let fits =
-            |limits: &_, groups| offer_fits(limits, Stage::Compute, groups, 256, 1, DUMP_BYTES);
+        let bytes = result_bytes(RESULT_SLOTS);
+        let fits = |limits: &_, groups| {
+            offer_fits(limits, Stage::Compute, groups, Draw::SINGLE, 256, 1, bytes)
+        };
         assert!(fits(&good, [3, 1, 1]));
         assert!(!fits(&good, [4, 1, 1]));
         assert!(!fits(
             &vk::PhysicalDeviceLimits {
-                max_storage_buffer_range: DUMP_BYTES as u32 - 1,
+                max_storage_buffer_range: bytes as u32 - 1,
                 ..good
             },
             [1; 3]
@@ -1368,9 +1470,10 @@ mod tests {
             &good,
             Stage::Fragment,
             [1; 3],
+            Draw::SINGLE,
             256,
             1,
-            DUMP_BYTES
+            bytes
         ));
         assert!(!offer_fits(
             &vk::PhysicalDeviceLimits {
@@ -1379,9 +1482,10 @@ mod tests {
             },
             Stage::Fragment,
             [1; 3],
+            Draw::SINGLE,
             256,
             1,
-            DUMP_BYTES
+            bytes
         ));
     }
 
@@ -1403,27 +1507,24 @@ mod tests {
             .collect();
         let mut spec = native_spec(&regs, false, resources);
         spec.stage = stage;
-        let (pc, result_word) = envelope(&code, &spec, &plan)?;
-        let selection = match stage {
-            Stage::Compute => groups.map(|n| n - 1),
-            Stage::Vertex => [0, 0, 1],
-            Stage::Fragment => translate::DUMP_FRAGMENT_PIXEL,
-        };
-        spec.dump = Some((pc, selection));
+        let probe = envelope(&code, &spec, &plan)?;
         Some(Job {
             code,
             words: words.to_vec(),
             plan,
             spec,
             user: [0; 32],
-            result_word,
+            probe,
             groups,
+            draw: Draw::SINGLE,
             missing_users: 0,
         })
     }
 
     // AMD RDNA2 ISA SOP1: S_MOV_B32 s0, inline constant 42; S_ENDPGM.
     const MOVE: [u32; 2] = [0xbe80_03aa, 0xbf81_0000];
+    // SOPP S_BRANCH jumps over the S_MOV_B32 to S_ENDPGM.
+    const SKIP_MOVE: [u32; 3] = [0xbf82_0001, MOVE[0], MOVE[1]];
 
     // AMD RDNA2 ISA SOP2, SOPC and SOPP: initialize the counter; skip
     // an alternate add; add 1 until 5; copy to s1; end.
@@ -1474,31 +1575,42 @@ mod tests {
     }
 
     #[test]
-    fn private_probe_reads_translated_compute_vertex_and_pixel_results_after_one_fence() {
+    fn private_probe_reports_distinct_compute_vertex_and_pixel_invocations_and_overflow() {
+        use std::io::Write;
+
         let _lock = crate::gpu::native_frame::bindless::one_stream();
         if device::init().is_err() {
             eprintln!("private shader witness not available: device initialization");
             return;
         }
         let cases = [
-            (&MOVE[..], Stage::Compute, 1, [1; 3], 42),
-            (&LOOP[..], Stage::Compute, 2, [5, 1, 1], 5),
-            (&LOAD[..], Stage::Compute, 4, [3, 1, 1], input_word(3)),
-            (&MOVE[..], Stage::Vertex, 1, [1; 3], 42),
-            (&MOVE[..], Stage::Fragment, 1, [1; 3], 42),
+            (&MOVE[..], Stage::Compute, 1, [1; 3], Some(42)),
+            (&LOOP[..], Stage::Compute, 2, [5, 1, 1], Some(5)),
+            (&LOAD[..], Stage::Compute, 4, [3, 1, 1], Some(input_word(3))),
+            (&MOVE[..], Stage::Vertex, 1, [1; 3], Some(42)),
+            (&MOVE[..], Stage::Fragment, 1, [1; 3], Some(42)),
+            (&SKIP_MOVE[..], Stage::Fragment, 1, [1; 3], None),
+            (&MOVE[..], Stage::Fragment, 1, [1; 3], Some(42)),
         ];
         let mut jobs = Vec::new();
         let mut results = Vec::new();
-        for (words, stage, users, groups, value) in cases {
-            let job = fixture(words, stage, users, groups).expect("closed fixture shader");
+        let overflow_case = cases.len() - 1;
+        for (index, (words, stage, users, groups, value)) in cases.into_iter().enumerate() {
+            let mut job = fixture(words, stage, users, groups).expect("closed fixture shader");
+            if stage == Stage::Fragment {
+                job.draw = Draw {
+                    size: [3, 2],
+                    instances: 2,
+                };
+            }
+            if index == overflow_case {
+                job.probe.slots = 3;
+            }
             match prepare(job) {
                 Ok(prepared) => {
-                    assert_eq!(
-                        prepared.witness(),
-                        Err("probe_execution_marker_missing_or_repeated")
-                    );
+                    assert_eq!(prepared.witness(), Err("probe_no_invocations_reserved"));
                     jobs.push((prepared, Vec::new()));
-                    results.push(value);
+                    results.push((value, index == overflow_case));
                 }
                 Err(
                     why @ ("probe_stage_offer_unavailable"
@@ -1519,8 +1631,69 @@ mod tests {
             .run(&jobs, &mut cost)
             .unwrap();
         assert_eq!((cost.submits, cost.jobs), (1, jobs.len()));
-        for ((job, _), expected) in jobs.iter().zip(results) {
-            assert_eq!(job.witness(), Ok(expected), "{:?}", job.stage);
+        let mut checked = [0; 3];
+        let mut overflow_count = None;
+        for ((job, _), (expected, overflow)) in jobs.iter().zip(results) {
+            let observations = job.witness().expect("fenced observations");
+            if overflow {
+                let Observations::Overflow { reserved, slots } = observations else {
+                    panic!("expected overflow, got {observations:?}");
+                };
+                assert_eq!(slots, 3);
+                assert!(reserved >= 12);
+                overflow_count = Some(reserved);
+                let report = super::super::template_for(
+                    Outcome::ProbeOverflow { reserved, slots },
+                    RESULT_OVERFLOW,
+                );
+                assert!(report.contains("coverage=probe_result_slots_overflow"));
+                continue;
+            }
+            let Observations::Complete(rows) = observations else {
+                panic!("expected all reservations, got {observations:?}");
+            };
+            checked[usize::from(stage_part(job.stage))] += rows.len();
+            assert!(
+                rows.iter()
+                    .all(|row| row.hits == u32::from(expected.is_some())
+                        && (row.hits != 0).then_some(row.value) == expected)
+            );
+            match job.stage {
+                Stage::Compute => {
+                    let mut ids: Vec<_> = rows.into_iter().map(|row| row.identity).collect();
+                    ids.sort_unstable();
+                    assert_eq!(
+                        ids,
+                        (0..job.groups[0]).map(|x| [x, 0, 0]).collect::<Vec<_>>()
+                    );
+                }
+                Stage::Vertex => {
+                    let mut ids: Vec<_> = rows.into_iter().map(|row| row.identity).collect();
+                    ids.sort_unstable();
+                    assert_eq!(ids, [[0, 0, 0], [1, 0, 0], [2, 0, 0]]);
+                }
+                Stage::Fragment => {
+                    let mut per_pixel = [[0; 3]; 2];
+                    for row in rows {
+                        let [x, y, _] = row.identity;
+                        let x = f32::from_bits(x) as usize;
+                        let y = f32::from_bits(y) as usize;
+                        per_pixel[y][x] += 1;
+                    }
+                    assert!(
+                        per_pixel.into_iter().flatten().all(|count| count >= 2),
+                        "{per_pixel:?}"
+                    );
+                }
+            }
         }
+        // Emit only the coverage evidence, even under libtest output capture.
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "private probe Vulkan observations: vertex={} fragment={} compute={} overflow_reservations={overflow_count:?}",
+            checked[0],
+            checked[1],
+            checked[2]
+        );
     }
 }

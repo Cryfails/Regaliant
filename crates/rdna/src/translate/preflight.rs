@@ -80,9 +80,8 @@ pub(super) fn write_marks(spec: &Spec, plan: &Plan) -> bool {
 }
 
 pub(super) fn debug_binding(spec: &Spec) -> bool {
-    spec.dump.is_some_and(|(_, selection)| {
-        spec.stage != Stage::Fragment || selection == super::DUMP_FRAGMENT_PIXEL
-    }) || spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex)
+    spec.dump.is_some() && spec.stage != Stage::Fragment
+        || spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex)
 }
 
 pub(super) fn requires_buffer_descriptor(spec: &Spec, plan: &Plan) -> bool {

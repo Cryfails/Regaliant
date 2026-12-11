@@ -31,6 +31,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 mod wiftrans;
+mod predicate;
+pub use predicate::StagePredicateVisit;
+#[cfg(test)]
+pub(crate) use wiftrans::tests::audit_stage_fixtures;
 
 // ---------------------------------------------------------------------------------------------
 // Registers (every offset cited)
@@ -725,7 +729,7 @@ fn iface_refusal_free(regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u3
 
 fn pin_refused(regs: &Regs, pin: &Pin, free: &[(u32, u32)]) -> bool {
     let mask = pin_mask(pin, free);
-    iface_read(regs, pin.sp, pin.addr) & mask != pin.want & mask
+    !predicate::pin(pin, mask, iface_read(regs, pin.sp, pin.addr)).passes()
 }
 
 fn pin_mask(pin: &Pin, free: &[(u32, u32)]) -> u32 {
@@ -737,7 +741,7 @@ fn choice_refused(regs: &Regs, choice: &Choice) -> bool {
 }
 
 fn choice_accepts(choice: &Choice, value: u32) -> bool {
-    choice.values.contains(&value)
+    predicate::choice(choice, value).passes()
 }
 
 fn pixel_mrt_class(info: u32) -> u8 {
@@ -749,11 +753,11 @@ fn pixel_mrt_class(info: u32) -> u8 {
 }
 
 fn stage_atomic(inst: &rdna::Inst) -> bool {
-    inst.name().is_some_and(|name| name.starts_with("buffer_atomic_") || name.starts_with("global_atomic_"))
+    predicate::atomic(inst).passes()
 }
 
 fn vertex_legacy_stages(stages: u32) -> bool {
-    stages & VGT_STAGES_LEGACY != 0 || stages & VGT_STAGES_PRIMGEN_EN == 0
+    !predicate::legacy(stages).passes()
 }
 
 fn pixel_free_fields(per_sample: bool) -> &'static [(u32, u32)] {
@@ -761,37 +765,36 @@ fn pixel_free_fields(per_sample: bool) -> &'static [(u32, u32)] {
 }
 
 fn sample_position_bad(baryc: u32) -> bool {
-    (baryc >> 16) & 3 != 2
+    !predicate::sample_position(baryc).passes()
 }
 
 fn sample_coverage_bad(input_addr: u32) -> bool {
-    input_addr & (1 << 14) != 0
+    !predicate::sample_coverage(input_addr).passes()
 }
 
 fn pixel_input_count(control: u32) -> Option<u32> {
     let count = control & 0x3f;
-    (count <= 32).then_some(count)
+    predicate::input_count(count).passes().then_some(count)
 }
 
 fn pixel_export_bad(col: u32, slot: u32) -> bool {
-    (col >> (4 * slot)) & 0xf > 9
+    !predicate::export_format(col, slot).passes()
 }
 
 fn pixel_input_layout_matches(enable: u32, address: u32) -> bool {
-    enable == address
+    predicate::input_enable(enable, address).passes()
 }
 
 fn pixel_control_valid(word: u32, reserved: u32) -> bool {
-    word & reserved == 0
+    predicate::input_bits(word, reserved).passes()
 }
 
 fn pixel_wrap_supported(barycentric: bool, needs_wrap: bool) -> bool {
-    barycentric || !needs_wrap
+    predicate::input_wrap(barycentric, needs_wrap).passes()
 }
 
 fn pixel_input_offset_bad(control: u32) -> bool {
-    let off = control & 0x3f;
-    off > 0x20 || (off == 0x20 && control & (1 << 10) != 0)
+    !predicate::input_offset(control).passes()
 }
 
 fn pixel_input_wrap(control: u32) -> u8 {
@@ -847,16 +850,15 @@ fn observe_interface(regs: &Regs, pins: &[Pin], choices: &[Choice], mode: Option
 }
 
 fn observe_stage_registers(regs: &Regs, barycentric: bool, evidence: &mut Evidence) {
-    use super::regs::Space;
     let f = folded();
-    let ctx = |addr| regs.proven_addr(addr).then(|| targets::ctx(regs, addr));
+    let ctx = |addr| predicate::context_proof(regs, addr).passes().then(|| targets::ctx(regs, addr));
     observe_stage_rule(LEGACY_STAGE_ENABLED, "vgt_shader_stages_en", ctx(VGT_SHADER_STAGES_EN).map(vertex_legacy_stages), evidence);
     observe_interface(regs, &f.vertex, &f.vertex_choices, Some(false), evidence);
-    if !regs.proven(Space::Sh, PS_PGM_LO) || !regs.proven(Space::Sh, PS_PGM_HI) {
+    if !predicate::program_proof(regs, PS_PGM_LO).passes() {
         evidence.unevaluated("pixel_stage:program_enable");
         return;
     }
-    if pixel_addr(regs) == 0 {
+    if !predicate::pixel_enable(pixel_addr(regs)).passes() {
         return;
     }
 
@@ -1130,15 +1132,15 @@ struct Planned {
 }
 
 fn has_buffer_resources(plan: &Plan) -> bool {
-    plan.resources.iter().any(|r| r.kind == ResKind::Buffer)
+    predicate::buffers(plan).passes()
 }
 
 fn has_image_resources(plan: &Plan) -> bool {
-    plan.resources.iter().any(|r| matches!(r.kind, ResKind::Image | ResKind::ImageTable))
+    predicate::images(plan).passes()
 }
 
 fn image_table(kind: ResKind) -> bool {
-    kind == ResKind::ImageTable
+    predicate::image_table(kind).passes()
 }
 
 /// Why a stage did not prepare: the draw's refusal name and the detail (the old core's text is gone: the detail names
@@ -1174,13 +1176,7 @@ fn failed(detail: &'static str) -> Refuse {
 /// translation is the same whatever the register holds). A layout whose enabled distance has no vector, or one the device cannot give
 /// (a feature or a limit it does not report, `DeviceFacts::vs_out`), is refused by the name of what is missing.
 pub(crate) fn vs_out_spec(insts: &[rdna::Inst], word: u32, device: &DeviceFacts) -> Result<Option<u32>, Refuse> {
-    use rdna::translate::posexport::{spec_word, Layout};
-    let Some(w) = spec_word(insts, word) else { return Ok(None) };
-    let layout = Layout::of(w);
-    layout.check().map_err(failed)?;
-    // The two Z planes (`Spec::clip_planes`) count against the limits: the vertex stage always has them.
-    layout.check_offer(&device.vs_out, 2).map_err(failed)?;
-    Ok(Some(w))
+    predicate::vertex_output(insts, word, device).0
 }
 
 /// The detail of a `desc_not_proven` refusal: the save hole kind that names the word (a static match over the kinds
@@ -1622,7 +1618,7 @@ pub struct Book {
 impl Book {
     pub fn note_code(&mut self, addr: u64, hash: u64) -> Result<(), &'static str> {
         let seen = self.seen.get(&addr).copied();
-        if code_changed(seen, hash, self.frame) {
+        if !predicate::program_stable(seen, hash, self.frame).passes() {
             return Err(refusal::STAGE_CODE_CHANGED);
         }
         self.seen.entry(addr).or_insert((hash, self.frame));
@@ -2242,7 +2238,7 @@ impl<C: Census> NativeStages<C> {
         Ok(match lookup {
             Lookup::Registered { size, .. } => {
                 let mut words = Self::registered_words(arena, addr, size)?;
-                let n = program_extent(&words)?;
+                let n = predicate::program_extent(&words).0?;
                 words.truncate(n);
                 words
             }
@@ -2307,8 +2303,13 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn make_plan(code: &Code, user_sgprs: u16, user_base: u16) -> Result<Arc<Planned>, &'static str> {
+        Self::make_plan_checked(code, user_sgprs, user_base).0
+    }
+
+    fn make_plan_checked(code: &Code, user_sgprs: u16, user_base: u16) -> (Result<Arc<Planned>, &'static str>, StagePredicateVisit) {
         let plan = rdna::analysis::analyze_native(&code.insts, user_sgprs, user_base, &Default::default());
-        if plan.errors.is_empty() {
+        let accepted = predicate::analysis(&plan);
+        let result = if accepted.passes() {
             let formats = if has_buffer_resources(&plan) { crate::gpu::desc::format_resources(&code.insts, &plan) } else { 0 };
             let compared = compared_images(&code.insts, &plan);
             let (images, table_images): (Vec<_>, Vec<_>) = if has_image_resources(&plan) {
@@ -2316,19 +2317,20 @@ impl<C: Census> NativeStages<C> {
             } else {
                 (Vec::new(), Vec::new())
             };
-            let table_layouts = if table_images.is_empty() {
-                Arc::from([])
-            } else {
+            let table_layouts = if predicate::table_layouts(&table_images).passes() {
                 let pairs = translate::sampler_pairs(&plan);
                 plan.resources.iter().enumerate().map(|(res, r)| {
                     image_table(r.kind).then(|| super::bindless::TableLayout::of(&plan, &pairs, res))
                 }).collect()
+            } else {
+                Arc::from([])
             };
-            let fmt = if formats != 0 { translate::fmtplan::format_plan(&code.insts, &plan, user_base == NGG_USER_BASE).map(Arc::new) } else { Ok(Arc::new(translate::fmtplan::FormatPlan::default())) };
+            let fmt = if predicate::formats(formats).passes() { translate::fmtplan::format_plan(&code.insts, &plan, user_base == NGG_USER_BASE).map(Arc::new) } else { Ok(Arc::new(translate::fmtplan::FormatPlan::default())) };
             Ok(Arc::new(Planned { plan: Arc::new(plan), formats, fmt, compared, images, table_images, table_layouts }))
         } else {
             Err("plan_errors")
-        }
+        };
+        (result, accepted)
     }
 
     /// The translator's spec of the vertex (NGG) stage from the registers (the part before its resources).
@@ -2339,7 +2341,7 @@ impl<C: Census> NativeStages<C> {
             return Err(failed(LEGACY_STAGE_ENABLED));
         }
         let f = folded();
-        if let Some(d) = iface_refusal(regs, &f.vertex, &f.vertex_choices) {
+        if let (Some(d), _) = predicate::interface(regs, &f.vertex, &f.vertex_choices, &[], true) {
             return Err(failed(d));
         }
         let rsrc2 = sh(regs, GS_RSRC2);
@@ -2374,10 +2376,10 @@ impl<C: Census> NativeStages<C> {
         // every sample: RADV `radv_emit_rasterization_samples` then writes SPI_BARYC_CNTL.POS_FLOAT_LOCATION 2 (the position at the sample, which is
         // what Vulkan's FragCoord is under sample shading), and the program that reads the sample id has the ANCILLARY VGPR enabled (LLPC: the id is
         // Ancillary[11:8]). Those two fields are this rule's, not the pinned zero of a one-sample draw; every other field of both words is pinned as ever.
-        let mode = super::msaa::pixel_mode(regs, ctx(SPI_PS_INPUT_ADDR));
-        let per_sample = mode == translate::SampleMode::PerSample;
+        let (mode, sampled) = predicate::pixel_mode(regs, ctx(SPI_PS_INPUT_ADDR));
+        let per_sample = sampled.passes();
         let free = pixel_free_fields(per_sample);
-        if let Some(d) = iface_refusal_free(regs, &f.pixel, &f.pixel_choices, free) {
+        if let (Some(d), _) = predicate::interface(regs, &f.pixel, &f.pixel_choices, free, false) {
             return Err(failed(d));
         }
         if per_sample {
@@ -2464,9 +2466,10 @@ impl<C: Census> NativeStages<C> {
 
     /// One stage up to its spec: its program, plan, the descriptors the CPU can read and their specs.
     fn stage_pre(&mut self, kind: StageKind, regs: &Regs, mem: &StageMem<'_>, addr: u64, base_instance: Option<u16>) -> Result<Pre, Refuse> {
-        let (mut spec, user_data) = match kind {
-            StageKind::Vertex => (self.vertex_spec(regs, base_instance)?, GS_USER_DATA),
-            _ => (self.pixel_spec(regs)?, PS_USER_DATA),
+        let (mut spec, user_data) = if predicate::vertex(kind).passes() {
+            (self.vertex_spec(regs, base_instance)?, GS_USER_DATA)
+        } else {
+            (self.pixel_spec(regs)?, PS_USER_DATA)
         };
         let user = stage_user(regs, user_data, spec.user_sgprs);
         let code = self.program(mem, addr)?;
@@ -2493,18 +2496,17 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn declare_stage(&self, regs: &Regs, code: &Code, spec: &mut Spec) {
-        if spec.stage == StageKind::Fragment {
+        if predicate::fragment(spec.stage).passes() {
             spec.tests_declare = targets::tests_declare_of(targets::ctx(regs, DB_SHADER_CONTROL), code.writes_memory, self.device.early_and_late);
         }
     }
 
     fn finish_stage_spec(&self, regs: &Regs, code: &Code, planned: &Planned, spec: &mut Spec) -> Result<(), Refuse> {
-        match spec.stage {
-            StageKind::Vertex => {
-                spec.clip_planes = true;
-                spec.vs_out = vs_out_spec(&code.insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device)?;
-            }
-            _ => one_form_mrt(&mut spec.mrt, &code.insts),
+        if predicate::finish_kind(spec.stage).passes() {
+            spec.clip_planes = true;
+            spec.vs_out = vs_out_spec(&code.insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device)?;
+        } else {
+            one_form_mrt(&mut spec.mrt, &code.insts);
         }
         let ring = store_ring(spec);
         // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the offer of the engine's modes (the store tool's spec
@@ -3095,25 +3097,23 @@ impl<C: Census> Stages for NativeStages<C> {
     }
 
     fn observe_unprepared(&self, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, evidence: &mut Evidence) {
-        use super::regs::Space;
         for (stage, pgm, rsrc, data, base) in [
             ("vertex", ES_PGM_LO, GS_RSRC2, GS_USER_DATA, NGG_USER_BASE),
             ("pixel", PS_PGM_LO, PS_RSRC2, PS_USER_DATA, 0),
         ] {
-            let sh_proof = |reg| regs.proven(Space::Sh, reg);
-            if !sh_proof(pgm) || !sh_proof(pgm + 1) {
+            if !predicate::program_proof(regs, pgm).passes() {
                 evidence.unevaluated(format!("{stage}_stage_program:register_address"));
                 continue;
             }
             let addr = program_addr(sh(regs, pgm), sh(regs, pgm + 1));
-            if stage == "pixel" && addr == 0 {
+            if stage == "pixel" && !predicate::pixel_enable(addr).passes() {
                 continue;
             }
             let Some((object, lookup)) = self.objects.inspect(addr) else {
                 evidence.unevaluated(format!("{stage}_stage_program:shader_registration"));
                 continue;
             };
-            if let StageObject::Hole(name) = object {
+            if let (Some(name), _) = predicate::registration(object) {
                 evidence.failure(name);
                 evidence.detail(name, format!("{stage}:shader_object"));
             }
@@ -3133,15 +3133,15 @@ impl<C: Census> Stages for NativeStages<C> {
                     continue;
                 }
             };
-            if code_changed(self.book.seen.get(&addr).copied(), code.hash, self.book.frame) {
+            if !predicate::program_stable(self.book.seen.get(&addr).copied(), code.hash, self.book.frame).passes() {
                 evidence.failure(refusal::STAGE_CODE_CHANGED);
             }
-            if stage == "vertex" && regs.proven_addr(PA_CL_VS_OUT_CNTL) {
+            if stage == "vertex" && predicate::context_proof(regs, PA_CL_VS_OUT_CNTL).passes() {
                 if let Err(error) = vs_out_spec(&code.insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device) {
                     stage_failure(error, "vertex:output_layout", evidence);
                 }
             }
-            if !sh_proof(rsrc) {
+            if !predicate::user_count_proof(regs, rsrc).passes() {
                 evidence.unevaluated(format!("{stage}_shader_plan:user_sgpr_count"));
                 continue;
             }
@@ -3158,7 +3158,7 @@ impl<C: Census> Stages for NativeStages<C> {
             if let Err(name) = planned.fmt.as_ref() {
                 stage_failure(failed(name), format_args!("{stage}:formatted_buffers"), evidence);
             }
-            if (data..data + u32::from(count)).any(|reg| !sh_proof(reg)) {
+            if !predicate::user_words(regs, data, count).passes() {
                 evidence.unevaluated(format!("{stage}_descriptors_and_scalar_loads:user_sgprs"));
                 continue;
             }

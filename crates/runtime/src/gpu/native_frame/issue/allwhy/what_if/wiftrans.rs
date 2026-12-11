@@ -219,6 +219,66 @@ pub(crate) fn record(
     );
 }
 
+pub(crate) fn record_reader(
+    scope: &mut Scope,
+    at: At,
+    visit: crate::gpu::native_frame::reader::ReaderPredicateVisit,
+) {
+    let (check, outcome, operand, reason) = visit.evidence();
+    record(scope, at, check, 0, outcome, Some(operand), reason);
+    scope
+        .checks
+        .get_mut(&at)
+        .unwrap()
+        .last_mut()
+        .unwrap()
+        .native_predicate = Some(super::NativePredicate::Reader(visit));
+    if let Check::Site(site) = check
+        && let Some(proof) = super::wiftrans_stage::missing_reader_proof(site, outcome)
+    {
+        record(
+            scope,
+            at,
+            check,
+            0,
+            Outcome::Assumed {
+                pass: !proof.1,
+                proof: proof.0,
+            },
+            Some(operand),
+            "-",
+        );
+    }
+}
+
+pub(crate) fn record_stage(
+    scope: &mut Scope,
+    at: At,
+    part: u8,
+    visit: crate::gpu::native_frame::stagedecode::StagePredicateVisit,
+    value: Option<u64>,
+    reason: &'static str,
+) {
+    for &check in visit.rules() {
+        record(
+            scope,
+            at,
+            check,
+            part,
+            Outcome::Exact(visit.passes()),
+            value,
+            reason,
+        );
+        scope
+            .checks
+            .get_mut(&at)
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .native_predicate = Some(super::NativePredicate::Stage(visit));
+    }
+}
+
 /// Quantify exactly the field consumed by the predicate. `known` is a proved
 /// projection from the register, never an unproved register-file default.
 pub(crate) fn finite(known: Option<u32>, encodings: u8, passes: impl Fn(u32) -> bool) -> Outcome {
@@ -237,10 +297,19 @@ pub(crate) fn finite(known: Option<u32>, encodings: u8, passes: impl Fn(u32) -> 
 pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &mut String) {
     let mut registered = BTreeSet::new();
     let mut source_only = 0;
+    let mut residuals = 0;
     for line in CATALOGUE.lines().skip(1) {
         let fields = line.split('\t').collect::<Vec<_>>();
         if fields[5] == "visitor" {
             registered.insert(fields[1]);
+        } else if let Some(reason) = fields[5].strip_prefix("residual:") {
+            registered.insert(fields[1]);
+            residuals += 1;
+            let _ = writeln!(
+                text,
+                "shader_catalogue_residual={} reason={reason}",
+                fields[1]
+            );
         } else {
             source_only += 1;
         }
@@ -259,7 +328,7 @@ pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &m
     }
     let _ = writeln!(
         text,
-        "shader_catalogue visitor_ids={} visited_ids={} uninstantiated_ids={} visited_unregistered={} source_sites_without_instance_audit={source_only}",
+        "shader_catalogue visitor_ids={} visited_ids={} uninstantiated_ids={} visited_unregistered={} source_sites_without_instance_audit={source_only} named_residuals={residuals}",
         registered.len(),
         matched.len(),
         registered.len() - matched.len(),
@@ -270,7 +339,14 @@ pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &m
 #[derive(Default)]
 pub(crate) struct ShaderChecks {
     by_hash: HashMap<u64, Vec<Cached>>,
+    plan_domains: HashMap<(u64, u16), Vec<PlanDomain>>,
     detail: BTreeMap<(At, u8), Vec<Arc<str>>>,
+}
+
+struct PlanDomain {
+    words: Box<[u32]>,
+    plan: u64,
+    format: u64,
 }
 
 struct Cached {
@@ -286,6 +362,26 @@ pub(crate) struct Translation {
 }
 
 impl ShaderChecks {
+    pub(crate) fn plan_domain(
+        &mut self,
+        hash: u64,
+        words: &[u32],
+        base: u16,
+        evaluate: impl FnOnce() -> (u64, u64),
+    ) -> (u64, u64) {
+        let entries = self.plan_domains.entry((hash, base)).or_default();
+        if let Some(entry) = entries.iter().find(|entry| *entry.words == *words) {
+            return (entry.plan, entry.format);
+        }
+        let (plan, format) = evaluate();
+        entries.push(PlanDomain {
+            words: words.into(),
+            plan,
+            format,
+        });
+        (plan, format)
+    }
+
     pub(crate) fn translation(
         &mut self,
         hash: u64,
@@ -332,7 +428,7 @@ impl ShaderChecks {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::wiftrans_stage as sites;
     use super::*;
     use crate::gpu::native_frame::{
@@ -391,6 +487,14 @@ mod tests {
                 reason,
             );
         }
+
+        fn what_if_reader_predicate(
+            &mut self,
+            at: At,
+            visit: crate::gpu::native_frame::reader::ReaderPredicateVisit,
+        ) {
+            record_reader(&mut self.0.lock().unwrap(), at, visit);
+        }
     }
 
     fn read(words: &[u32], dwords: u32, limit: u64) -> String {
@@ -407,6 +511,15 @@ mod tests {
         invalid_span: Option<(u64, u64)>,
         view_base: u64,
         view: Vec<u32>,
+        rewind: RewindFixture,
+        rewind_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Clone, Copy)]
+    enum RewindFixture {
+        Unchanged,
+        CpuWroteValid,
+        UnprovedWait,
     }
 
     impl Host for ReadProof {
@@ -424,9 +537,19 @@ mod tests {
         }
         fn check_read(&self, a: u64, _: u64, _: &'static str) -> bool {
             self.hidden != Some(a)
+                && !(a == self.view_base + 4 && matches!(self.rewind, RewindFixture::UnprovedWait))
         }
         fn rd32(&self, a: u64) -> u32 {
             assert_ne!(Some(a), self.hidden, "unproved CPU read");
+            if a == self.view_base + 4
+                && matches!(self.rewind, RewindFixture::CpuWroteValid)
+                && self
+                    .rewind_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    > 0
+            {
+                return 1 << 31;
+            }
             self.memory.rd32(a)
         }
         fn rd64(&self, a: u64) -> u64 {
@@ -474,6 +597,26 @@ mod tests {
         hidden: Option<u64>,
         invalid_span: Option<(u64, u64)>,
     ) -> String {
+        read_with_fixture(
+            words,
+            dwords,
+            limit,
+            data,
+            hidden,
+            invalid_span,
+            RewindFixture::Unchanged,
+        )
+    }
+
+    fn read_with_fixture(
+        words: &[u32],
+        dwords: u32,
+        limit: u64,
+        data: &[(u64, &[u32])],
+        hidden: Option<u64>,
+        invalid_span: Option<(u64, u64)>,
+        rewind: RewindFixture,
+    ) -> String {
         let base = 0x1000;
         let run_host = || {
             let memory = SparseHost::new();
@@ -493,6 +636,8 @@ mod tests {
                 invalid_span,
                 view_base: base,
                 view,
+                rewind,
+                rewind_reads: Default::default(),
             })
         };
         let mut plain = Reader::new("reader-control", 0, true, run_host(), Default::default());
@@ -514,6 +659,7 @@ mod tests {
         let mut text = String::new();
         let mut totals = super::super::Summary::default();
         let mut scope = std::mem::take(&mut *evidence.lock().unwrap());
+        super::super::witness_audit::collect(&scope);
         scope.canonical(&Frame::new(0));
         scope.report(0, &mut text, &mut totals);
         text
@@ -553,6 +699,162 @@ mod tests {
 
     fn packet(opcode: u32, payload: u32) -> u32 {
         3 << 30 | ((payload - 1) << 16) | opcode << 8
+    }
+
+    pub(crate) fn audit_reader_fixtures() {
+        real_reader_names_suffix_after_filler_and_does_not_invent_a_packet();
+        real_reader_marks_only_the_unreadable_chain_or_truncated_buffer_range();
+        register_load_visits_all_index_encodings_and_the_zero_pair_noop();
+        reader_source_sites_share_packet_and_register_guards();
+        reader_source_sites_preserve_event_forms_and_indirect_buffer_routes();
+        reader_source_sites_bound_address_and_length_without_inventing_commands();
+        reader_payload_route_and_structural_exits_link_to_the_canonical_packet();
+        reader_proof_losses_keep_ranges_and_do_not_read_hidden_words();
+        reader_routes_cover_register_control_context_shadow_and_packet_forms();
+        reader_branches_keep_the_exact_masked_domain_and_rare_interior_witness();
+
+        read(&[], 0, 0x2000);
+        let rewind = [packet(op::REWIND, 1), 1 << 31, packet(op::NOP, 1), 0];
+        read_with_proof(&rewind, 4, 0x2000, &[], Some(0x1008), Some((0x1000, 16)));
+        read_with_proof(&rewind, 4, 0x2000, &[], Some(0x100c), Some((0x1000, 16)));
+        read_with_proof(&rewind, 4, 0x2000, &[], Some(0x1000), None);
+        read_with_proof(
+            &[packet(op::NOP, 4), 0],
+            2,
+            0x2000,
+            &[],
+            None,
+            Some((0x1000, 20)),
+        );
+        for rewind in [RewindFixture::CpuWroteValid, RewindFixture::UnprovedWait] {
+            read_with_fixture(
+                &[packet(op::REWIND, 1), 0],
+                2,
+                0x2000,
+                &[],
+                None,
+                None,
+                rewind,
+            );
+        }
+        read_with_proof(
+            &[packet(op::SET_SH_REG, 2), 1, 777, 2 << 30],
+            4,
+            0x2000,
+            &[],
+            None,
+            Some((0x1000, 16)),
+        );
+        let mut mapped_pairs = vec![2 << 30; 520];
+        mapped_pairs[..4].copy_from_slice(&[packet(op::LOAD_SH_REG_INDEX, 3), 0x1640, 0, 1]);
+        mapped_pairs[400] = 0;
+        mapped_pairs[401] = 123;
+        whole(&mapped_pairs);
+
+        // A legal zero-length call and a deep call nest use the same PM4
+        // descriptor shape. The fixture does not set Reader internals.
+        let ib = |target, count| [packet(op::INDIRECT_BUFFER, 3), target, 0, count];
+        whole(&ib(0x1100, 0));
+        let chain: Vec<_> = (0..32).map(|i| ib(0x1120 + i * 0x20, 4)).collect();
+        let buffers: Vec<_> = chain
+            .iter()
+            .enumerate()
+            .map(|(i, words)| (0x1100 + i as u64 * 0x20, &words[..]))
+            .collect();
+        read_fixture(&ib(0x1100, 4), 4, 0x2000, &buffers);
+        read_with_proof(
+            &ib(0x1100, 1 << 20 | 1),
+            4,
+            0x2000,
+            &[(0x1100, &[2 << 30])],
+            Some(0x1100),
+            None,
+        );
+        read(&ib(0x4000, 1), 4, 0x2000);
+
+        // ALWAYS, register address zero, no write; both layouts are PM4.
+        whole(&[packet(op::WAIT_REG_MEM, 6), 0, 0, 0, 0, 0, 0]);
+        whole(&[packet(op::WAIT_REG_MEM64, 8), 0, 0, 0, 0, 0, 0, 0, 0]);
+        whole(&[
+            packet(op::NOP, 4),
+            DS_MAGIC,
+            pop::WAIT_SAFE_FOR_RENDERING,
+            0,
+            0,
+        ]);
+        // The reader's shared size gate has no short draw/dispatch branch.
+        // Those opcodes check their own lengths after the shared gate.
+        use crate::gpu::native_frame::{pm4_min::payload_fits, reader::draw_or_dispatch};
+        for opcode in 0..=u32::from(u8::MAX) {
+            if draw_or_dispatch(opcode) {
+                assert!(payload_fits(opcode, 1));
+            }
+        }
+        whole(&[packet(op::SET_UCONFIG_REG_INDEX, 2), 3 << 28, 1]);
+        whole(&[packet(op::SET_UCONFIG_REG_INDEX, 2), 3 << 28 | 0xffff, 1]);
+        for payload in [6, 7] {
+            let mut draw = vec![
+                packet(op::NOP, payload + 2),
+                DS_MAGIC,
+                pop::DRAW_INDEX_MULTI_INSTANCED,
+            ];
+            draw.resize((payload + 3) as usize, 0);
+            whole(&draw);
+        }
+        read_fixture(
+            &[
+                packet(op::SET_PREDICATION, 4),
+                1 << 16,
+                0x1800,
+                0,
+                4,
+                packet(op::SET_SH_REG, 2) | 1,
+                1,
+                778,
+            ],
+            8,
+            0x2000,
+            &[(0x1800, &[1])],
+        );
+        versioned_reader_table();
+    }
+
+    fn versioned_reader_table() {
+        use crate::gpu::native_frame::{
+            reader::CpuPages,
+            savefmt::{CPUV_PAGE, CpuVer},
+        };
+        let host = SparseHost::new();
+        host.set_limits(0x4000, 0x4000);
+        host.put(0x1000, &[packet(op::LOAD_SH_REG_INDEX, 3), 0x2000, 0, 1]);
+        host.put(0x2000, &[2, 123]);
+        let mut bytes = vec![0; CPUV_PAGE];
+        bytes[..4].copy_from_slice(&2u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&456u32.to_le_bytes());
+        let pages = CpuPages::new(
+            Arc::new(vec![CpuVer {
+                page: 0x2000,
+                first_sub: 0,
+                last_sub: 0,
+                bytes,
+            }]),
+            &[("cpu_rewrote_between_reads".into(), 0x2000)],
+            HashMap::from([((0, 0), 0)]),
+        )
+        .expect("recorded CPU page version");
+        let evidence = Arc::new(Mutex::new(Scope::default()));
+        let mut reader = Reader::<CollectWithWhatIf>::with_diagnostics(
+            "versioned-register-table",
+            0,
+            true,
+            Arc::new(host),
+            Default::default(),
+        );
+        reader.cpu_pages = Some(Arc::new(pages));
+        reader.hook = Some(Box::new(Capture(evidence.clone())));
+        reader.run(0x1000, 4);
+        assert_eq!(reader.regs.sh[2], 456);
+        super::super::witness_audit::collect(&evidence.lock().unwrap());
     }
 
     #[test]
@@ -600,6 +902,14 @@ mod tests {
             assert_eq!(out.contains("empty_register_load"), index == 0, "{out}");
             assert!(!out.contains("stream_tail="), "{out}");
         }
+        let incomplete = read(&[packet(op::LOAD_SH_REG_INDEX, 3)], 1, 0x2000);
+        assert!(incomplete.contains("reader.load.index"), "{incomplete}");
+        assert!(
+            incomplete.contains("domain=0..3 pass_bits=0x1 fail_bits=0xe"),
+            "{incomplete}"
+        );
+        assert!(incomplete.contains("bytes=[0x1000,0x1004)"), "{incomplete}");
+        assert!(!incomplete.contains("reader_flow="), "{incomplete}");
     }
 
     #[test]
@@ -1001,7 +1311,7 @@ mod tests {
         assert!(outcome(&missing, sites::BRANCH_COMPARE).contains("outcome=DEPENDS"));
         assert!(
             outcome(&missing, sites::BRANCH_CHAIN_TARGET)
-                .contains("branch_selected_target_unproved")
+                .contains("pass_routes=0x2 fail_routes=0x1")
         );
 
         let cond = [packet(op::COND_EXEC, 4), 0x1800, 0, 0, 0];

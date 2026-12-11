@@ -932,6 +932,13 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
         }
     }
 
+    fn what_if_reader_predicate(&mut self, at: At, visit: super::super::reader::ReaderPredicateVisit) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let mut w = self.sh.world();
+            super::allwhy::what_if::wiftrans::record_reader(D::what_if(&mut w.allwhy), at, visit);
+        }
+    }
+
     fn what_if_packet_end(&mut self, at: At, flow: super::super::reader::Flow, private_opcode: Option<u32>) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let mut w = self.sh.world();

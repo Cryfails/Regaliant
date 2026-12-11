@@ -8,6 +8,8 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod witness_audit;
 mod transfer;
 pub(crate) mod wiftrans;
 pub(crate) mod wiftrans_stage;
@@ -148,6 +150,11 @@ pub(crate) enum Outcome {
     MaskedInterval { pass_through: u32, known_mask: u32, known_value: u32 },
     /// All encoded values in a small field, with one pass bit per value.
     Finite { encodings: u8, pass_bits: u64 },
+    SampleModes { feasible: u64, pass_bits: u64 },
+    UserSgprCounts { feasible: u64, pass_bits: u64 },
+    ProgramEnable { known_mask: u64, known_bits: u64 },
+    InterfaceDomain { success_possible: bool, failure_possible: bool },
+    VertexOutputDomain { reads_layout: bool },
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
     MaskEqual { mask: u32, expected: u32 },
     /// Two independently missing dwords compared by the real predicate.
@@ -156,7 +163,10 @@ pub(crate) enum Outcome {
     PairOffsets { pairs: u32, last_register: u32 },
     /// Exact partition of a missing AGC BRANCH operand after masking.
     MaskedBranch { func: u32, mask: u64, reference: u64, can_take: bool, can_skip: bool },
-    ProbeObserved { groups: [u32; 3], pc: u32, register: u32, missing_users: u32 },
+    /// The defined BRANCH target on every feasible side of the masked comparison.
+    BranchTargets { func: u32, mask: u64, reference: u64, feasible: u8, pass: u8 },
+    ProbeObserved { groups: [u32; 3], pc: u32, register: u32, missing_users: u32, slot: u32, hits: u32, identity: [u32; 3] },
+    ProbeOverflow { reserved: u32, slots: u32 },
     /// A boolean guard on independently missing u32 counts. Both outcomes are possible.
     ZeroDepends,
     NotApplicable(&'static str),
@@ -181,6 +191,13 @@ struct Check {
     reason: Option<&'static str>,
     guards: Vec<&'static str>,
     blockers: Vec<Blocker>,
+    native_predicate: Option<NativePredicate>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NativePredicate {
+    Reader(crate::gpu::native_frame::reader::ReaderPredicateVisit),
+    Stage(crate::gpu::native_frame::stagedecode::StagePredicateVisit),
 }
 
 #[derive(Clone, Copy)]
@@ -282,6 +299,7 @@ impl Scope {
                             source: "observed_versioned_buffer", writer: None, base: snap.range.base + 4 * axis as u64,
                             len: 4, epoch: snap.facts.epoch,
                         }],
+                        native_predicate: None,
                     });
                 }
             }
@@ -327,7 +345,7 @@ impl Scope {
     }
 
     pub(crate) fn named(&mut self, at: At, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
-        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason, guards: Vec::new(), blockers: Vec::new() });
+        self.checks.entry(at).or_default().push(Check { rule, part, outcome, value, reason, guards: Vec::new(), blockers: Vec::new(), native_predicate: None });
     }
 
     pub(crate) fn guarded(&mut self, at: At, guard: &'static str, visit: impl FnOnce(&mut Scope)) {
@@ -380,12 +398,13 @@ impl Scope {
         });
         let writer = unrun.map_or(Outcome::Unresolved("packet_refused_before_argument_read"), |book| Outcome::Exact(!book.covers(range)));
         let checks = self.checks.entry(at).or_default();
-        checks.push(Check { rule: Rule::ArgumentWriter, part: 0, outcome: writer, value: None, reason: None, guards: Vec::new(), blockers: writer_blockers.clone() });
+        checks.push(Check { rule: Rule::ArgumentWriter, part: 0, outcome: writer, value: None, reason: None, guards: Vec::new(), blockers: writer_blockers.clone(), native_predicate: None });
         for (axis, start) in facts.start.into_iter().enumerate() {
             checks.push(Check {
                 rule: Rule::DispatchStart, part: axis as u8,
                 outcome: start.map_or(Outcome::Interval { pass_through: 0 }, |n| Outcome::Exact(n == 0)),
                 value: start.map(u64::from), reason: None, guards: Vec::new(), blockers: Vec::new(),
+                native_predicate: None,
             });
         }
         // The argument job checks every dimension even when a different dimension is zero.
@@ -397,7 +416,7 @@ impl Scope {
         } else {
             Outcome::ZeroDepends
         };
-        checks.push(Check { rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guards: Vec::new(), blockers: Vec::new() });
+        checks.push(Check { rule: Rule::DispatchZero, part: 0, outcome: zero, value: None, reason: None, guards: Vec::new(), blockers: Vec::new(), native_predicate: None });
         for axis in 0..3 {
             let value = facts.values[axis];
             let span = GuestRange { base: range.base + axis as u64 * 4, len: 4 };
@@ -424,7 +443,7 @@ impl Scope {
                     _ => outcome,
                 }
             };
-            checks.push(Check { rule: Rule::IndirectGroups, part: axis as u8, outcome, value: value.map(u64::from), reason: None, guards: Vec::new(), blockers: sources });
+            checks.push(Check { rule: Rule::IndirectGroups, part: axis as u8, outcome, value: value.map(u64::from), reason: None, guards: Vec::new(), blockers: sources, native_predicate: None });
         }
     }
 
@@ -492,10 +511,13 @@ impl Scope {
                 if reason != "-" && let Some(category) = category(check.outcome, !check.guards.is_empty()) {
                     *per_reason.entry(reason).or_default().entry(*at).or_default() |= category;
                 }
-                if matches!(check.outcome, Outcome::Unresolved(_)) { unresolved += 1; } else { classified += 1; }
+                if matches!(check.outcome, Outcome::Unresolved(_) | Outcome::ProbeOverflow { .. }) { unresolved += 1; } else { classified += 1; }
                 let size = templates.len();
                 let template = *templates.entry((check.outcome, reason)).or_insert(size);
                 let _ = write!(text, "check={id} part={} occurrence={} template={template}", check.part, *occurrence);
+                if check.has_native_predicate() {
+                    text.push_str(" native_predicate=true");
+                }
                 if let Some(value) = check.value {
                     let _ = write!(text, " operand={value}");
                 }
@@ -581,6 +603,20 @@ impl Scope {
     }
 }
 
+impl Check {
+    fn has_native_predicate(&self) -> bool {
+        let Rule::WifTrans(rule) = self.rule else { return false };
+        match self.native_predicate {
+            Some(NativePredicate::Reader(visit)) => {
+                let (check, outcome, operand, _) = visit.evidence();
+                check == rule && outcome == self.outcome && Some(operand) == self.value
+            }
+            Some(NativePredicate::Stage(visit)) => visit.certifies(rule, self.outcome),
+            None => false,
+        }
+    }
+}
+
 fn indirect_group_outcome(value: Option<u32>, threads: bool, local: Option<u32>, limit: u32) -> Outcome {
     // VUID-VkDispatchIndirectCommand-x-00417 (Y/Z 00418/00419): "must be less
     // than or equal to" maxComputeWorkGroupCount for the corresponding axis.
@@ -640,6 +676,34 @@ fn template_for(result: Outcome, reason: &str) -> String {
             let result = if pass_bits == 0 { "FAILS-FOR-ALL" } else if pass_bits == all { "PASSES-FOR-ALL" } else { "DEPENDS" };
             format!("mode=OVER-VALUES outcome={result} domain=0..{} pass_bits={pass_bits:#x} fail_bits={:#x} coverage=exhaustive reason={reason}", encodings - 1, all & !pass_bits)
         }
+        Outcome::SampleModes { feasible, pass_bits } => {
+            let result = if pass_bits == 0 { "FAILS-FOR-ALL" } else if pass_bits == feasible { "PASSES-FOR-ALL" } else { "DEPENDS" };
+            format!("mode=OVER-VALUES outcome={result} domain=aa_log2:0..7,ps_iter_samples:0..7 bit=aa_log2*8+ps_iter_samples feasible_bits={feasible:#x} pass_bits={pass_bits:#x} fail_bits={:#x} coverage=exhaustive reason={reason}", feasible & !pass_bits)
+        }
+        Outcome::UserSgprCounts { feasible, pass_bits } => {
+            let result = if pass_bits == 0 { "FAILS-FOR-ALL" } else if pass_bits == feasible { "PASSES-FOR-ALL" } else { "DEPENDS" };
+            format!("mode=OVER-VALUES outcome={result} domain=USER_SGPR:0..63 effective=min(field,32) feasible_bits={feasible:#x} pass_bits={pass_bits:#x} fail_bits={:#x} coverage=exhaustive reason={reason}", feasible & !pass_bits)
+        }
+        Outcome::ProgramEnable { known_mask, known_bits } => {
+            let result = if known_bits != 0 { "PASSES-FOR-ALL" } else { "DEPENDS" };
+            let fail = if known_bits == 0 { "MEM_BASE==0" } else { "empty" };
+            format!("mode=OVER-VALUES outcome={result} domain=MEM_BASE:u40 known_mask={known_mask:#x} known_bits={known_bits:#x} pass=MEM_BASE!=0 fail={fail} coverage=exact_partition reason={reason}")
+        }
+        Outcome::InterfaceDomain { success_possible, failure_possible } => {
+            let result = match (success_possible, failure_possible) {
+                (true, true) => "DEPENDS", (true, false) => "PASSES-FOR-ALL", _ => "FAILS-FOR-ALL",
+            };
+            let pass = if success_possible { "all_pin_and_choice_rows_pass" } else { "empty" };
+            let fail = if failure_possible { "any_pin_or_choice_row_fails" } else { "empty" };
+            format!("mode=OVER-VALUES outcome={result} domain=stage_interface_fields pass={pass} fail={fail} coverage=exact_partition reason={reason}")
+        }
+        Outcome::VertexOutputDomain { reads_layout } => {
+            if reads_layout {
+                format!("mode=OVER-VALUES outcome=DEPENDS domain=PA_CL_VS_OUT_CNTL:u32 mask=0xefffff pass=layout_constraints_met fail=any_layout_constraint_violated pass_example=0x0 fail_example=0x1 coverage=exact_partition reason={reason}")
+            } else {
+                format!("mode=OVER-VALUES outcome=PASSES-FOR-ALL domain=PA_CL_VS_OUT_CNTL:u32 pass=all fail=empty selector=no_extra_position_export coverage=exact_partition reason={reason}")
+            }
+        }
         Outcome::MaskEqual { mask, expected } =>
             format!("mode=OVER-VALUES outcome=DEPENDS domain=u32 pass=(word&{mask:#x})=={expected:#x} fail=(word&{mask:#x})!={expected:#x} coverage=exact_partition reason={reason}"),
         Outcome::WordEquality =>
@@ -654,8 +718,14 @@ fn template_for(result: Outcome, reason: &str) -> String {
             };
             format!("mode=OVER-VALUES outcome={result} domain=u64 guard=agc_compare_{func}(word&{mask:#x},{reference:#x}) coverage=exact_partition reason={reason}")
         }
-        Outcome::ProbeObserved { groups, pc, register, missing_users } =>
-            format!("mode=OVER-VALUES outcome=OBSERVED groups={groups:?} pc={pc:#x} register_word={register} zero_filled_user_mask={missing_users:#x} coverage=sampled"),
+        Outcome::BranchTargets { func, mask, reference, feasible, pass } => {
+            let result = if pass == 0 { "FAILS-FOR-ALL" } else if pass == feasible { "PASSES-FOR-ALL" } else { "DEPENDS" };
+            format!("mode=OVER-VALUES outcome={result} domain=u64 select=agc_compare_{func}(word&{mask:#x},{reference:#x}) pass_routes={pass:#x} fail_routes={:#x} false_bit=0 true_bit=1 coverage=exact_partition reason={reason}", feasible & !pass)
+        }
+        Outcome::ProbeObserved { groups, pc, register, missing_users, slot, hits, identity } =>
+            format!("mode=PROBE outcome={} groups={groups:?} pc={pc:#x} register_word={register} slot={slot} invocation={identity:?} hits={hits} zero_filled_user_mask={missing_users:#x} coverage=sampled", if hits == 1 { "PASS" } else { "FAIL" }),
+        Outcome::ProbeOverflow { reserved, slots } =>
+            format!("mode=PROBE outcome=UNRESOLVED coverage={reason} reserved={reserved} slots={slots}"),
         Outcome::ZeroDepends =>
             "mode=OVER-VALUES outcome=DEPENDS guard=any_count_zero pass=any_missing_word_zero fail=all_missing_words_nonzero coverage=encoded_domain".to_owned(),
         Outcome::NotApplicable(selector) => format!("mode=EXACT outcome=N/A selector={selector}"),
@@ -677,10 +747,16 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
             Some(if known_value > pass_through && conditional { 2 } else if known_value > pass_through { 1 } else { 4 }),
         Outcome::Finite { encodings, pass_bits } if pass_bits == 0 || pass_bits != bit_set(encodings) =>
             Some(if pass_bits == 0 { if conditional { 2 } else { 1 } } else { 4 }),
+        Outcome::SampleModes { feasible, pass_bits } if pass_bits != feasible => Some(if pass_bits == 0 { 2 } else { 4 }),
+        Outcome::UserSgprCounts { feasible, pass_bits } if pass_bits != feasible => Some(if pass_bits == 0 { 2 } else { 4 }),
+        Outcome::ProgramEnable { known_bits: 0, .. } => Some(4),
+        Outcome::InterfaceDomain { success_possible, failure_possible: true } => Some(if success_possible { 4 } else { 2 }),
+        Outcome::VertexOutputDomain { reads_layout: true } => Some(4),
         Outcome::MaskEqual { .. } | Outcome::WordEquality | Outcome::PairOffsets { .. } => Some(4),
         Outcome::MaskedBranch { can_take: true, can_skip: true, .. } => Some(4),
+        Outcome::BranchTargets { feasible, pass, .. } if pass != feasible => Some(if pass == 0 { 2 } else { 4 }),
         Outcome::Tainted { pass: false } => Some(8),
-        Outcome::ProbeObserved { .. } => Some(8),
+        Outcome::ProbeObserved { .. } | Outcome::ProbeOverflow { .. } => Some(8),
         Outcome::Unresolved(_) => Some(8),
         _ => None,
     }

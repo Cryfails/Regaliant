@@ -243,7 +243,11 @@ pub fn standard(samples: u32) -> Option<[u8; 16]> {
 /// PA_SC_AA_CONFIG (0x28BE0) MSAA_NUM_SAMPLES, bits 2:0, the log2 of the rasterizer's sample count: 0 to 4 (one to sixteen samples), else
 /// `msaa_unsupported`. The one read a single-sample draw makes here.
 pub fn log2_samples(regs: &Regs) -> Result<u32, &'static str> {
-    match ctx(regs, 0x28BE0) & 7 {
+    log2_samples_field(ctx(regs, 0x28BE0) & 7)
+}
+
+pub(super) fn log2_samples_field(field: u32) -> Result<u32, &'static str> {
+    match field {
         l @ 0..=4 => Ok(l),
         _ => Err(refusal::SAMPLES_UNSUPPORTED),
     }
@@ -446,13 +450,17 @@ fn decide_into(regs: &Regs, log2: u32, depth: bool, z_log2: u32, mut refuse: imp
 /// has the SAMPLE_COVERAGE VGPR (bit 14, ISA section on PS input VGPRs), and `Single` when it has not (the stage's translation does not depend on
 /// the sample count then, so it is the same stage as the one-sample draw's). Pure; two register reads and a bit test, nothing for a one-sample draw.
 pub fn pixel_mode(regs: &Regs, ps_input_addr: u32) -> rdna::translate::SampleMode {
+    pixel_mode_fields(ctx(regs, 0x28BE0) & 7, || (ctx(regs, 0x28804) >> 4) & 7, ps_input_addr)
+}
+
+#[inline]
+pub(super) fn pixel_mode_fields(aa_log2: u32, iter: impl FnOnce() -> u32, ps_input_addr: u32) -> rdna::translate::SampleMode {
     use rdna::translate::SampleMode;
-    match log2_samples(regs) {
-        Ok(0) | Err(_) => SampleMode::Single,
-        Ok(_) if (ctx(regs, 0x28804) >> 4) & 7 != 0 => SampleMode::PerSample,
-        Ok(_) if ps_input_addr & (1 << 14) != 0 => SampleMode::Multi,
-        Ok(_) => SampleMode::Single,
+    if matches!(log2_samples_field(aa_log2), Ok(1..)) {
+        if iter() != 0 { return SampleMode::PerSample; }
+        if ps_input_addr & (1 << 14) != 0 { return SampleMode::Multi; }
     }
+    SampleMode::Single
 }
 
 /// Whether the device runs a pixel stage for every sample of a pixel, from its own report (`Capabilities::sample_rate_shading`, the core feature

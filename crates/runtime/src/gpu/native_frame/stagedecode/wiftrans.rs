@@ -6,7 +6,7 @@ use crate::gpu::native_frame::{
     issue::{
         allwhy::what_if::{
             Outcome, Scope,
-            wiftrans::{Check, Translation, finite, record},
+            wiftrans::{Check, Translation, finite, record, record_stage},
             wiftrans_stage as sites,
         },
         seam::BookRef,
@@ -85,22 +85,31 @@ fn interface(
     } else {
         (sites::PS_IFACE, sites::PS_IFACE_EXIT)
     };
-    let refusal = proved
-        .then(|| iface_refusal_free(regs, pins, choices, free))
-        .flatten();
-    let outcome = if proved {
-        Outcome::Exact(refusal.is_none())
+    if proved {
+        let (refusal, decision) = predicate::interface(regs, pins, choices, free, part == 0);
+        record_stage(scope, at, part, decision, None, refusal.unwrap_or("-"));
     } else {
-        Outcome::Unresolved("stage_interface_aggregate_proof_missing")
-    };
-    for site in [site, exit] {
-        visit_source(scope, at, site, part, outcome, None, refusal.unwrap_or("-"));
+        let outcome = interface_domain(regs, pins, choices, free);
+        for site in [site, exit] {
+            visit_source(scope, at, site, part, outcome, None, "-");
+        }
     }
     for pin in pins {
         let known = regs
             .proven_addr(pin.addr)
             .then(|| iface_read(regs, pin.sp, pin.addr));
         let mask = pin_mask(pin, free);
+        if let Some(word) = known {
+            record_stage(
+                scope,
+                at,
+                part,
+                predicate::pin(pin, mask, word),
+                Some(pin.addr.into()),
+                pin.refusal,
+            );
+            continue;
+        }
         record(
             scope,
             at,
@@ -115,6 +124,17 @@ fn interface(
         let known = regs
             .proven_addr(choice.addr)
             .then(|| (iface_read(regs, choice.sp, choice.addr) >> choice.lo) & choice.mask);
+        if let Some(value) = known {
+            record_stage(
+                scope,
+                at,
+                part,
+                predicate::choice(choice, value),
+                Some(choice.addr.into()),
+                choice.refusal,
+            );
+            continue;
+        }
         let outcome = match u8::try_from(choice.mask + 1) {
             Ok(size @ 1..=64) => finite(known, size, |value| choice_accepts(choice, value)),
             _ => known.map_or(Outcome::Unresolved("interface_choice_domain"), |value| {
@@ -133,68 +153,90 @@ fn interface(
     }
 }
 
+fn interface_domain(regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u32, u32)]) -> Outcome {
+    use std::collections::BTreeMap;
+    // FIELDS supplies the masks. Prove the projections are independent
+    // before multiplying the per-field domains, including shared words.
+    let mut inputs = BTreeMap::new();
+    let mut disjoint = true;
+    let mut fixed_failure = false;
+    let mut variable = false;
+    let mut note = |address, mask, known: Option<bool>| {
+        if let Some(pass) = known {
+            fixed_failure |= !pass;
+        } else if mask != 0 {
+            let read = inputs.entry(address).or_insert(0);
+            disjoint &= *read & mask == 0;
+            *read |= mask;
+            variable = true;
+        }
+    };
+    for pin in pins {
+        let mask = pin_mask(pin, free);
+        let known = regs
+            .proven_addr(pin.addr)
+            .then(|| predicate::pin(pin, mask, iface_read(regs, pin.sp, pin.addr)).passes());
+        note(pin.addr, mask, known);
+    }
+    for choice in choices {
+        let known = regs
+            .proven_addr(choice.addr)
+            .then(|| !choice_refused(regs, choice));
+        note(choice.addr, choice.mask << choice.lo, known);
+    }
+    if fixed_failure || disjoint {
+        Outcome::InterfaceDomain {
+            success_possible: !fixed_failure,
+            failure_possible: fixed_failure || variable,
+        }
+    } else {
+        Outcome::Unresolved("interface_constraints_overlap_unpartitioned")
+    }
+}
+
 fn samples(regs: &Regs, at: At, scope: &mut Scope) -> Option<bool> {
     let aa = surveyed_context(regs, 0x28be0, at, scope).map(|word| word & 7);
     let iter = surveyed_context(regs, 0x28804, at, scope).map(|word| word >> 4 & 7);
-    // msaa::pixel_mode: invalid and one-sample AA modes take the same branch.
-    let multisampled = aa.map(|aa| (1..=4).contains(&aa));
-    let per_sample = match (multisampled, iter) {
-        (Some(false), _) | (_, Some(0)) => Some(false),
-        (Some(true), Some(_)) => Some(true),
-        _ => None,
+    if let Some((aa, iter)) = aa.zip(iter) {
+        let decision = predicate::sample_mode_fields(aa, iter);
+        record_stage(scope, at, 1, decision, Some(u64::from(aa * 8 + iter)), "-");
+        return Some(decision.passes());
+    }
+    // Mesa gfx103 PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES and DB_EQAA.PS_ITER_SAMPLES
+    // are independent three-bit fields. The same production decode evaluates
+    // each feasible pair, including encodings the native mode cannot use.
+    let mut feasible = 0;
+    let mut pass_bits = 0;
+    for raster in 0..8 {
+        for shader in 0..8 {
+            if aa.is_none_or(|aa| aa == raster) && iter.is_none_or(|iter| iter == shader) {
+                let bit = 1u64 << (raster * 8 + shader);
+                feasible |= bit;
+                if predicate::sample_mode_fields(raster, shader).passes() {
+                    pass_bits |= bit;
+                }
+            }
+        }
+    }
+    let outcome = Outcome::SampleModes {
+        feasible,
+        pass_bits,
     };
-    for (site, route) in [
-        (sites::SURVEY_SAMPLE, "per_sample_mode"),
-        (sites::SURVEY_SAMPLE_APPLIES, "per_sample_checks_possible"),
-        (sites::PS_SAMPLE, "pixel_per_sample_path"),
+    record(scope, at, Check::SampleMode, 1, outcome, None, "-");
+    for site in [
+        sites::SURVEY_SAMPLE,
+        sites::SURVEY_SAMPLE_APPLIES,
+        sites::PS_SAMPLE,
     ] {
-        let outcome = per_sample.map_or(
-            Outcome::Unresolved("sample_mode_domain_in_sibling_rows"),
-            |taken| Outcome::Selector { taken, route },
-        );
         visit_source(scope, at, site, 1, outcome, None, "-");
     }
-    let outcome = match (per_sample, multisampled, iter) {
-        (Some(taken), _, _) => Outcome::Selector {
-            taken,
-            route: "per_sample",
-        },
-        (None, Some(true), None) => finite(None, 8, |n| n != 0),
-        (None, None, Some(_)) => finite(None, 8, |n| (1..=4).contains(&n)),
-        _ => {
-            record(
-                scope,
-                at,
-                Check::SampleMode,
-                0,
-                finite(None, 8, |n| (1..=4).contains(&n)),
-                None,
-                "-",
-            );
-            scope.guarded(at, "MSAA_NUM_SAMPLES in 1..=4", |scope| {
-                record(
-                    scope,
-                    at,
-                    Check::SampleMode,
-                    1,
-                    finite(None, 8, |n| n != 0),
-                    None,
-                    "-",
-                );
-            });
-            return None;
-        }
-    };
-    record(
-        scope,
-        at,
-        Check::SampleMode,
-        u8::from(aa.is_some()),
-        outcome,
-        None,
-        "-",
-    );
-    per_sample
+    if pass_bits == 0 {
+        Some(false)
+    } else if pass_bits == feasible {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 fn pixel_interface(regs: &Regs, at: At, scope: &mut Scope, per_sample: bool) {
@@ -216,40 +258,75 @@ fn pixel_interface(regs: &Regs, at: At, scope: &mut Scope, per_sample: bool) {
     } else {
         Outcome::NotApplicable("not_per_sample")
     };
-    record_site(
-        scope,
-        at,
-        Check::SamplePosition,
-        sites::PIXEL_POS,
-        0,
-        position,
-        pos.map(u64::from),
-        "ps_per_sample_pos_float_location",
-    );
-    record_site(
-        scope,
-        at,
-        Check::SampleCoverage,
-        sites::PIXEL_COVERAGE,
-        0,
-        cover,
-        coverage.map(u64::from),
-        "ps_per_sample_coverage",
-    );
+    if let Some(word) = pos.filter(|_| per_sample) {
+        record_stage(
+            scope,
+            at,
+            0,
+            predicate::sample_position(word),
+            Some(word.into()),
+            "ps_per_sample_pos_float_location",
+        );
+    } else {
+        record_site(
+            scope,
+            at,
+            Check::SamplePosition,
+            sites::PIXEL_POS,
+            0,
+            position,
+            pos.map(u64::from),
+            "ps_per_sample_pos_float_location",
+        );
+    }
+    if let Some(word) = coverage.filter(|_| per_sample) {
+        record_stage(
+            scope,
+            at,
+            0,
+            predicate::sample_coverage(word),
+            Some(word.into()),
+            "ps_per_sample_coverage",
+        );
+    } else {
+        record_site(
+            scope,
+            at,
+            Check::SampleCoverage,
+            sites::PIXEL_COVERAGE,
+            0,
+            cover,
+            coverage.map(u64::from),
+            "ps_per_sample_coverage",
+        );
+    }
 }
 
 fn surveyed_context(regs: &Regs, addr: u32, at: At, scope: &mut Scope) -> Option<u32> {
-    let word = context(regs, addr);
-    visit_source(
+    let decision = predicate::context_proof(regs, addr);
+    record_stage(
         scope,
         at,
-        sites::SURVEY_REG_PROOF,
         1,
-        Outcome::Exact(word.is_some()),
-        Some(u64::from(addr)),
+        decision,
+        Some(addr.into()),
         "stage_context_register_unproved",
     );
-    word
+    if !decision.passes() {
+        record(
+            scope,
+            at,
+            Check::Site(sites::SURVEY_REG_PROOF),
+            1,
+            Outcome::Assumed {
+                pass: true,
+                proof: "stage_context_register_proven",
+            },
+            Some(addr.into()),
+            "-",
+        );
+    }
+    decision.passes().then(|| targets::ctx(regs, addr))
 }
 
 fn pixel_registers(regs: &Regs, barycentric: bool, at: At, scope: &mut Scope) {
@@ -266,31 +343,47 @@ fn pixel_registers(regs: &Regs, barycentric: bool, at: At, scope: &mut Scope) {
     }
     let enabled = context(regs, SPI_PS_INPUT_ENA);
     let layout = context(regs, SPI_PS_INPUT_ADDR);
-    let enable = match (enabled, layout) {
-        (Some(a), Some(b)) => Outcome::Exact(pixel_input_layout_matches(a, b)),
-        (Some(expected), None) | (None, Some(expected)) => Outcome::MaskEqual {
-            mask: u32::MAX,
-            expected,
-        },
-        (None, None) => Outcome::WordEquality,
-    };
-    let operands = enabled
-        .zip(layout)
-        .map(|(a, b)| u64::from(a) << 32 | u64::from(b));
-    record_site(
-        scope,
-        at,
-        Check::InputEnable,
-        sites::PIXEL_ENABLE,
-        0,
-        enable,
-        operands,
-        "ps_input_ena",
-    );
+    if let Some((a, b)) = enabled.zip(layout) {
+        record_stage(
+            scope,
+            at,
+            0,
+            predicate::input_enable(a, b),
+            Some(u64::from(a) << 32 | u64::from(b)),
+            "ps_input_ena",
+        );
+    } else {
+        let enable = enabled
+            .or(layout)
+            .map_or(Outcome::WordEquality, |expected| Outcome::MaskEqual {
+                mask: u32::MAX,
+                expected,
+            });
+        record_site(
+            scope,
+            at,
+            Check::InputEnable,
+            sites::PIXEL_ENABLE,
+            0,
+            enable,
+            None,
+            "ps_input_ena",
+        );
+    }
     let col = context(regs, SPI_SHADER_COL_FORMAT);
     for slot in 0..8 {
-        let nibble = col.map(|word| word >> (4 * slot) & 15);
-        let outcome = finite(nibble, 16, |field| !pixel_export_bad(field, 0));
+        if let Some(word) = col {
+            record_stage(
+                scope,
+                at,
+                slot,
+                predicate::export_format(word, u32::from(slot)),
+                Some(u64::from(word >> (4 * slot) & 15)),
+                "spi_col_format",
+            );
+            continue;
+        }
+        let outcome = finite(None, 16, |field| !pixel_export_bad(field, 0));
         record_site(
             scope,
             at,
@@ -298,20 +391,33 @@ fn pixel_registers(regs: &Regs, barycentric: bool, at: At, scope: &mut Scope) {
             sites::PIXEL_EXPORT,
             slot,
             outcome,
-            nibble.map(u64::from),
+            None,
             "spi_col_format",
         );
     }
     let count = surveyed_context(regs, SPI_PS_IN_CONTROL, at, scope).map(|word| word & 63);
-    let outcome = finite(count, 64, |field| pixel_input_count(field).is_some());
-    for site in [sites::SURVEY_INPUT_COUNT, sites::SURVEY_COUNT_EXIT] {
-        visit_source(
+    if let Some(count) = count {
+        record_stage(
             scope,
             at,
-            site,
-            1,
+            0,
+            predicate::input_count(count),
+            Some(count.into()),
+            "ps_in_control_count",
+        );
+    } else {
+        let outcome = finite(None, 64, |field| pixel_input_count(field).is_some());
+        for site in [sites::SURVEY_INPUT_COUNT, sites::SURVEY_COUNT_EXIT] {
+            visit_source(scope, at, site, 1, outcome, None, "ps_in_control_count");
+        }
+        record_site(
+            scope,
+            at,
+            Check::InputCount,
+            sites::PIXEL_COUNT,
+            0,
             outcome,
-            count.map(u64::from),
+            None,
             "ps_in_control_count",
         );
     }
@@ -326,16 +432,6 @@ fn pixel_registers(regs: &Regs, barycentric: bool, at: At, scope: &mut Scope) {
         },
         None,
         "-",
-    );
-    record_site(
-        scope,
-        at,
-        Check::InputCount,
-        sites::PIXEL_COUNT,
-        0,
-        outcome,
-        count.map(u64::from),
-        "ps_in_control_count",
     );
     match count {
         Some(n) => {
@@ -385,31 +481,45 @@ fn interpolant(regs: &Regs, barycentric: bool, at: At, slot: u8, scope: &mut Sco
             translate::CYL_WRAP_UNOFFERED,
         );
     }
-    record_site(
-        scope,
-        at,
-        Check::InputBits,
-        sites::PIXEL_CONTROL,
-        slot,
-        word.map_or_else(
-            || masked(None, mask, 0),
-            |word| Outcome::Exact(pixel_control_valid(word, mask)),
-        ),
-        word.map(u64::from),
-        "ps_input_control_bits",
-    );
     if let Some(word) = word {
+        record_stage(
+            scope,
+            at,
+            slot,
+            predicate::input_bits(word, mask),
+            Some(word.into()),
+            "ps_input_control_bits",
+        );
+        record_stage(
+            scope,
+            at,
+            slot,
+            predicate::input_offset(word),
+            Some(word.into()),
+            "ps_input_offset",
+        );
+        if pixel_control_valid(word, mask) && !pixel_input_offset_bad(word) {
+            record_stage(
+                scope,
+                at,
+                slot,
+                predicate::input_wrap(barycentric, pixel_input_wrap(word) != 0),
+                Some(word.into()),
+                translate::CYL_WRAP_UNOFFERED,
+            );
+            return;
+        }
+    } else {
         record_site(
             scope,
             at,
-            Check::InputOffset,
-            sites::PIXEL_OFFSET,
+            Check::InputBits,
+            sites::PIXEL_CONTROL,
             slot,
-            Outcome::Exact(!pixel_input_offset_bad(word)),
-            Some(u64::from(word)),
-            "ps_input_offset",
+            masked(None, mask, 0),
+            None,
+            "ps_input_control_bits",
         );
-    } else {
         for (flat, guard) in [(0, "FLAT_SHADE==0"), (1, "FLAT_SHADE==1")] {
             scope.guarded(at, guard, |scope| {
                 let outcome = finite(None, 64, |offset| {
@@ -485,7 +595,7 @@ fn interpolant(regs: &Regs, barycentric: bool, at: At, slot: u8, scope: &mut Sco
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::gpu::native_frame::{
         compute::Verdict,
@@ -726,7 +836,7 @@ mod tests {
         }
     }
 
-    struct Objects(usize);
+    struct Objects(usize, bool);
 
     impl ProgramRegistry for Objects {
         fn epoch(&self) -> u64 {
@@ -742,7 +852,11 @@ mod tests {
 
     impl StageObjects for Objects {
         fn object(&self, _: u64) -> StageObject {
-            StageObject::Absent
+            if self.1 {
+                StageObject::Hole(refusal::SHADER_HEADER_UNREAD)
+            } else {
+                StageObject::Absent
+            }
         }
         fn inspect(&self, addr: u64) -> Option<(StageObject, Lookup)> {
             Some((self.object(addr), self.lookup(addr)))
@@ -750,6 +864,177 @@ mod tests {
         fn record(&self, _: u64, _: u32) -> Result<Vec<u8>, &'static str> {
             Err("fixture_no_header")
         }
+    }
+
+    pub(crate) fn audit_stage_fixtures() {
+        use crate::gpu::native_frame::issue::allwhy::what_if::witness_audit::collect;
+
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let ctx = |addr| (addr - 0x28000) / 4;
+        let run = |regs: &Regs, words: &[u32], hole: bool, changed: bool| {
+            let arena = OneRun {
+                base: ADDR,
+                bytes: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                save_holes: Vec::new(),
+            };
+            let mem = StageMem {
+                arena: &arena,
+                images: &NoImages,
+                sub: None,
+                shaders: None,
+            };
+            let objects = Arc::new(Objects(words.len() * 4, hole));
+            let mut stages: NativeStages =
+                NativeStages::with_objects(false, DeviceFacts::default(), objects.clone(), objects);
+            if changed {
+                stages
+                    .book
+                    .note_code(ADDR, content_hash(words) ^ 1)
+                    .unwrap();
+                stages.book.frame += 1;
+            }
+            let mut scope = Scope::default();
+            stages.what_if_stages(AT, regs, &mem, None, &mut scope);
+            let _ = stages.prepare(regs, &mem);
+            collect(&scope);
+        };
+
+        const END: &[u32] = &[0xbf81_0000];
+        // RDNA2 EXP target 13 (POS1), with the four vector channels enabled.
+        const POS1: &[u32] = &[0xf800_08df, 0x0302_0100, 0xbf81_0000];
+        // RDNA2 MUBUF, source V# s[0:3], no address VGPR, offset 12.
+        const LOAD: &[u32] = &[0xe030_000c, 0x8000_0000, 0xbf81_0000];
+        let mut baseline = iface_baseline().proven_for_test();
+        baseline.set(Space::Sh, ES_PGM_LO, (ADDR >> 8) as u32);
+        run(&baseline, END, false, false);
+        run(&baseline, END, true, false);
+        run(&baseline, END, false, true);
+        run(&baseline, &[0xdc00_a000, 0, 0xd400_0000], false, false);
+        let mut output = baseline.clone();
+        for control in [0, 1] {
+            output.set(Space::Ctx, ctx(PA_CL_VS_OUT_CNTL), control);
+            run(&output, POS1, false, false);
+        }
+        output.unprove_addr(PA_CL_VS_OUT_CNTL);
+        run(&output, POS1, false, false);
+        baseline.set(Space::Sh, PS_PGM_LO, (ADDR >> 8) as u32);
+        baseline.set(Space::Sh, PS_RSRC2, 4 << 1);
+        run(&baseline, END, false, false);
+        run(&baseline, LOAD, false, false);
+        let mut users = baseline.clone();
+        users.unprove_addr(0xB000 + (PS_USER_DATA + 3) * 4);
+        run(&users, LOAD, false, false);
+        let opcode = |table: &[(u16, &str)], name| {
+            u32::from(
+                table
+                    .iter()
+                    .find(|(_, n)| n.split('/').next() == Some(name))
+                    .unwrap()
+                    .0,
+            )
+        };
+        let mimg_load =
+            (0x3c << 26) | (opcode(rdna::tables::MIMG, "image_load") << 18) | (0xf << 8) | (1 << 3);
+        let mut image = baseline.clone();
+        image.set(Space::Sh, PS_RSRC2, 8 << 1);
+        run(&image, &[mimg_load, 4 << 8, END[0]], false, false);
+        let formatted =
+            (0xe000_0000 | (opcode(rdna::tables::MUBUF, "buffer_load_format_x") << 18)) | 12;
+        run(&baseline, &[formatted, 0x8000_0000, END[0]], false, false);
+        let atomic = 0xe000_0000 | (opcode(rdna::tables::MUBUF, "buffer_atomic_add") << 18);
+        run(&baseline, &[atomic, 0x8000_0000, END[0]], false, false);
+        let mut absent = baseline.clone();
+        absent.unprove_addr(0xB000 + PS_PGM_LO * 4);
+        absent.unprove_addr(0xB000 + GS_RSRC2 * 4);
+        absent.unprove_addr(VGT_SHADER_STAGES_EN);
+        absent.unprove_addr(SPI_PS_INPUT_ENA);
+        absent.unprove_addr(SPI_PS_INPUT_CNTL_0);
+        absent.unprove_addr(SPI_SHADER_COL_FORMAT);
+        absent.set(Space::Ctx, ctx(SPI_PS_IN_CONTROL), 1);
+        run(&absent, LOAD, false, false);
+        let mut legacy = baseline.clone();
+        legacy.set(Space::Ctx, ctx(VGT_SHADER_STAGES_EN), 0);
+        run(&legacy, END, false, false);
+
+        let decoder = NativeStages::with_device(false, DeviceFacts::default());
+        let pixel = |regs: &Regs| {
+            let mut scope = Scope::default();
+            pixel_registers(regs, false, AT, &mut scope);
+            let _ = decoder.pixel_spec_impl::<false>(regs, &crate::gpu::offer_modes::Modes::NONE);
+            collect(&scope);
+        };
+        let f = folded();
+        for pin in &f.pixel {
+            let mut regs = baseline.clone();
+            let bit = pin.mask & pin.mask.wrapping_neg();
+            let word = iface_read(&regs, pin.sp, pin.addr) ^ bit;
+            match pin.sp {
+                Sp::Ctx => regs.set(Space::Ctx, ctx(pin.addr), word),
+                Sp::Sh => regs.set(Space::Sh, (pin.addr - 0xB000) / 4, word),
+            };
+            pixel(&regs);
+            regs.unprove_addr(pin.addr);
+            pixel(&regs);
+        }
+        for choice in f.vertex_choices.iter().chain(&f.pixel_choices) {
+            for encoded in 0..=choice.mask {
+                let mut regs = baseline.clone();
+                let word = (iface_read(&regs, choice.sp, choice.addr)
+                    & !(choice.mask << choice.lo))
+                    | encoded << choice.lo;
+                match choice.sp {
+                    Sp::Ctx => regs.set(Space::Ctx, ctx(choice.addr), word),
+                    Sp::Sh => regs.set(Space::Sh, (choice.addr - 0xB000) / 4, word),
+                };
+                run(&regs, END, false, false);
+            }
+            let mut regs = baseline.clone();
+            regs.unprove_addr(choice.addr);
+            run(&regs, END, false, false);
+        }
+        for aa in 0..8 {
+            for iter in 0..8 {
+                let mut regs = baseline.clone();
+                regs.set(Space::Ctx, ctx(0x28be0), aa);
+                regs.set(Space::Ctx, ctx(0x28804), iter << 4);
+                pixel(&regs);
+                if aa == 1 && iter == 1 {
+                    for pos in 0..4 {
+                        for covered in 0..2 {
+                            regs.set(Space::Ctx, ctx(SPI_BARYC_CNTL), pos << 16);
+                            regs.set(Space::Ctx, ctx(SPI_PS_INPUT_ADDR), covered << 14);
+                            pixel(&regs);
+                        }
+                    }
+                    regs.unprove_addr(SPI_BARYC_CNTL);
+                    regs.unprove_addr(SPI_PS_INPUT_ADDR);
+                    pixel(&regs);
+                }
+            }
+        }
+        let mut regs = baseline.clone();
+        regs.unprove_addr(0x28be0);
+        pixel(&regs);
+        regs.set(Space::Ctx, ctx(SPI_PS_IN_CONTROL), 33);
+        pixel(&regs);
+        regs.unprove_addr(SPI_PS_IN_CONTROL);
+        pixel(&regs);
+        for control in [0, folded().cntl_mask, 0x20 | 1 << 10, 1 << 13] {
+            let mut regs = baseline.clone();
+            regs.set(Space::Ctx, ctx(SPI_PS_IN_CONTROL), 32);
+            regs.set(Space::Ctx, ctx(SPI_PS_INPUT_CNTL_0) + 31, control);
+            regs.set(Space::Ctx, ctx(SPI_SHADER_COL_FORMAT), 10 << 28);
+            regs.set(
+                Space::Ctx,
+                ctx(SPI_PS_INPUT_ENA),
+                targets::ctx(&regs, SPI_PS_INPUT_ADDR) ^ 0x8000,
+            );
+            pixel(&regs);
+        }
+        let mut regs = baseline;
+        regs.set(Space::Ctx, ctx(SPI_PS_IN_CONTROL), 1);
+        regs.unprove_addr(SPI_PS_INPUT_CNTL_0);
+        pixel(&regs);
     }
 
     struct StageParity;
@@ -793,7 +1078,7 @@ mod tests {
                 };
                 let mut regs = iface_baseline();
                 regs.set(Space::Sh, ES_PGM_LO, (ADDR >> 8) as u32);
-                let reg = Arc::new(Objects(words.len() * 4));
+                let reg = Arc::new(Objects(words.len() * 4, false));
                 let mut stages = NativeStages::<D::Census>::with_objects(
                     false,
                     DeviceFacts::default(),
@@ -899,7 +1184,8 @@ const PIXEL: Stage = Stage {
 
 impl Stage {
     fn address(self, regs: &Regs) -> Option<u64> {
-        (regs.proven(Space::Sh, self.program) && regs.proven(Space::Sh, self.program + 1))
+        predicate::program_proof(regs, self.program)
+            .passes()
             .then(|| program_addr(sh(regs, self.program), sh(regs, self.program + 1)))
     }
 }
@@ -913,23 +1199,31 @@ pub(super) fn stages<C: Census>(
     scope: &mut Scope,
 ) {
     let vertex = context(regs, VGT_SHADER_STAGES_EN);
-    let legacy = vertex.map_or(
-        Outcome::MaskEqual {
+    if let Some(word) = vertex {
+        record_stage(
+            scope,
+            at,
+            0,
+            predicate::legacy(word),
+            Some(word.into()),
+            LEGACY_STAGE_ENABLED,
+        );
+    } else {
+        let legacy = Outcome::MaskEqual {
             mask: VGT_STAGES_LEGACY | VGT_STAGES_PRIMGEN_EN,
             expected: VGT_STAGES_PRIMGEN_EN,
-        },
-        |stages| Outcome::Exact(!vertex_legacy_stages(stages)),
-    );
-    record_site(
-        scope,
-        at,
-        Check::LegacyStage,
-        sites::VERTEX_LEGACY,
-        0,
-        legacy,
-        vertex.map(u64::from),
-        LEGACY_STAGE_ENABLED,
-    );
+        };
+        record_site(
+            scope,
+            at,
+            Check::LegacyStage,
+            sites::VERTEX_LEGACY,
+            0,
+            legacy,
+            None,
+            LEGACY_STAGE_ENABLED,
+        );
+    }
     let f = folded();
     interface(
         regs,
@@ -949,87 +1243,60 @@ pub(super) fn stages<C: Census>(
     };
     visit.stage(stages, VERTEX);
     let pixel = PIXEL.address(regs);
-    if pixel == Some(0) {
-        visit.program_address(PIXEL, pixel);
-    }
-    visit.source(
-        PIXEL,
-        sites::SURVEY_PS_ADDR,
-        Outcome::Exact(pixel.is_some()),
-        pixel,
-        "program_registers_unproved",
-    );
-    visit.route(
-        PIXEL,
-        sites::SURVEY_PS_ADDR_EXIT,
-        pixel.is_none(),
-        pixel,
-        "skip_unproved_pixel_interface",
-    );
     if let Some(addr) = pixel {
-        for site in [sites::SURVEY_PS_DISABLE, sites::SURVEY_PS_DISABLE_EXIT] {
-            visit.route(
-                PIXEL,
-                site,
-                addr == 0,
-                Some(addr),
-                "skip_disabled_pixel_interface",
-            );
+        record_stage(
+            visit.scope,
+            at,
+            1,
+            predicate::pixel_enable(addr),
+            Some(addr),
+            "-",
+        );
+        if addr == 0 {
+            visit.program_address(PIXEL, pixel);
+        } else {
+            pixel_registers(regs, stages.device.barycentric, at, visit.scope);
+            visit.stage(stages, PIXEL);
         }
-    }
-    let enabled = pixel.map_or(
-        Outcome::Unresolved("pixel_program_address_unproved"),
-        |addr| Outcome::Selector {
-            taken: addr == 0,
-            route: "pixel_program_disabled",
-        },
-    );
-    for site in [sites::PROGRAM_PIXEL_DISABLED, sites::PROGRAM_PIXEL_EXIT] {
-        visit.source(PIXEL, site, enabled, pixel, "-");
-    }
-    match pixel {
-        Some(0) => record(
+    } else {
+        // The two MEM_BASE halves are independent. PGM_HI bits above bit 7
+        // do not enter the production address. Never dereference a variant.
+        let lo = regs
+            .proven(Space::Sh, PS_PGM_LO)
+            .then(|| sh(regs, PS_PGM_LO));
+        let hi = regs
+            .proven(Space::Sh, PS_PGM_HI)
+            .then(|| sh(regs, PS_PGM_HI) & 0xff);
+        let known_mask =
+            u64::from(lo.map_or(0, |_| u32::MAX)) | u64::from(hi.map_or(0u8, |_| 0xff)) << 32;
+        let known_bits = program_addr(lo.unwrap_or(0), hi.unwrap_or(0)) >> 8;
+        let volume = Outcome::ProgramEnable {
+            known_mask,
+            known_bits,
+        };
+        record(
             visit.scope,
             at,
             Check::StageEnable,
             1,
-            Outcome::NotApplicable("zero_pixel_program"),
-            Some(0),
-            "-",
-        ),
-        Some(addr) => {
-            record(
-                visit.scope,
-                at,
-                Check::StageEnable,
-                1,
-                Outcome::Selector {
-                    taken: true,
-                    route: "pixel_program",
-                },
-                Some(addr),
-                "-",
-            );
-            pixel_registers(regs, stages.device.barycentric, at, visit.scope);
-            visit.stage(stages, PIXEL);
+            volume,
+            None,
+            "pixel_program_address_unproved",
+        );
+        for site in [
+            sites::PROGRAM_PIXEL_DISABLED,
+            sites::PROGRAM_PIXEL_EXIT,
+            sites::SURVEY_PS_DISABLE,
+            sites::SURVEY_PS_DISABLE_EXIT,
+        ] {
+            visit.source(PIXEL, site, volume, None, "pixel_program_address_unproved");
         }
-        None => {
-            record(
-                visit.scope,
-                at,
-                Check::StageEnable,
-                1,
-                Outcome::Unresolved("pixel_program_enable"),
-                None,
-                "-",
-            );
-            visit
-                .scope
-                .guarded(at, "pixel_program_address!=0", |scope| {
-                    pixel_registers(regs, stages.device.barycentric, at, scope)
-                });
-            visit.stage(stages, PIXEL);
-        }
+        visit
+            .scope
+            .guarded(at, "pixel_program_address!=0", |scope| {
+                pixel_registers(regs, stages.device.barycentric, at, scope)
+            });
+        visit.stage(stages, PIXEL);
     }
 }
 
@@ -1078,79 +1345,64 @@ impl Visit<'_, '_> {
     }
 
     fn program_address(&mut self, stage: Stage, addr: Option<u64>) {
-        self.source(
-            stage,
-            sites::PROGRAM_ADDRESS_PROOF,
-            Outcome::Exact(addr.is_some()),
+        let decision = predicate::program_proof(self.regs, stage.program);
+        record_stage(
+            self.scope,
+            self.at,
+            stage.part,
+            decision,
             addr,
             "program_registers_unproved",
         );
-        self.route(
-            stage,
-            sites::PROGRAM_ADDRESS_EXIT,
-            addr.is_none(),
-            addr,
-            "stage_skipped_after_address_proof",
-        );
+        if addr.is_none() {
+            self.source(
+                stage,
+                sites::PROGRAM_ADDRESS_PROOF,
+                Outcome::Assumed {
+                    pass: true,
+                    proof: "program_address_halves_proven",
+                },
+                None,
+                "-",
+            );
+            self.scope
+                .guarded(self.at, "repair_program_address_proof", |scope| {
+                    let domain = finite(None, 4, |fields| fields == 3);
+                    record(
+                        scope,
+                        self.at,
+                        Check::ProgramAddress,
+                        stage.part,
+                        domain,
+                        None,
+                        "program_registers_unproved",
+                    );
+                });
+        }
     }
 
     fn plan_routes(&mut self, stage: Stage, planned: &Planned) {
         let plan = &planned.plan;
-        let images = has_image_resources(plan);
-        let empty_table = planned.table_images.is_empty();
-        self.route(
-            stage,
-            sites::MAKE_PLAN_BUFFER,
-            has_buffer_resources(plan),
-            None,
-            "buffer_resources",
-        );
-        self.route(
-            stage,
-            sites::MAKE_PLAN_IMAGE,
-            images,
-            None,
-            "image_resources",
-        );
-        self.route(
-            stage,
-            sites::MAKE_PLAN_NO_IMAGE,
-            !images,
-            None,
-            "empty_image_sets",
-        );
-        self.route(
-            stage,
-            sites::MAKE_PLAN_NO_TABLE,
-            empty_table,
-            None,
-            "empty_table_images",
-        );
-        self.route(
-            stage,
-            sites::MAKE_PLAN_LAYOUTS,
-            !empty_table,
-            None,
-            "derive_table_layouts",
-        );
-        if !empty_table {
-            for (i, r) in plan.resources.iter().enumerate() {
-                self.route(
-                    stage,
-                    sites::MAKE_PLAN_TABLE,
-                    image_table(r.kind),
+        for decision in [
+            predicate::buffers(plan),
+            predicate::images(plan),
+            predicate::table_layouts(&planned.table_images),
+            predicate::formats(planned.formats),
+        ] {
+            record_stage(self.scope, self.at, stage.part, decision, None, "-");
+        }
+        if !planned.table_images.is_empty() {
+            for (i, resource) in plan.resources.iter().enumerate() {
+                record_stage(
+                    self.scope,
+                    self.at,
+                    stage.part,
+                    predicate::image_table(resource.kind),
                     Some(i as u64),
-                    "image_table_layout",
+                    "-",
                 );
             }
         }
-        self.route(
-            stage,
-            sites::MAKE_PLAN_FORMATS,
-            planned.formats != 0,
-            Some(planned.formats),
-            "formatted_buffers",
-        );
         self.source(
             stage,
             sites::PROGRAM_FORMAT,
@@ -1166,7 +1418,19 @@ impl Visit<'_, '_> {
 
     fn stage<C: Census>(&mut self, stages: &NativeStages<C>, stage: Stage) {
         let vertex = stage.part == VERTEX.part;
-        self.route(stage, sites::PRE_KIND, vertex, None, "vertex_stage_spec");
+        let kind = if vertex {
+            StageKind::Vertex
+        } else {
+            StageKind::Fragment
+        };
+        record_stage(
+            self.scope,
+            self.at,
+            stage.part,
+            predicate::vertex(kind),
+            None,
+            "-",
+        );
         let (addr, code, slot) = self.program(stages, stage);
         let program = if code.is_some() {
             Outcome::Exact(true)
@@ -1183,126 +1447,126 @@ impl Visit<'_, '_> {
             );
             return;
         };
-        self.route(
-            stage,
-            sites::PRE_FRAGMENT,
-            !vertex,
+        record_stage(
+            self.scope,
+            self.at,
+            stage.part,
+            predicate::fragment(kind),
             None,
-            "declare_pixel_test_order",
+            "-",
         );
         let out_control = context(self.regs, PA_CL_VS_OUT_CNTL);
-        self.route(
-            stage,
-            sites::PROGRAM_VS_OUT_PROOF,
-            vertex && out_control.is_some(),
-            out_control.map(u64::from),
-            "vertex_output_control_proved",
-        );
         if vertex {
+            let decision = predicate::context_proof(self.regs, PA_CL_VS_OUT_CNTL);
+            record_stage(
+                self.scope,
+                self.at,
+                stage.part,
+                decision,
+                out_control.map(u64::from),
+                "vertex_output_control_unproved",
+            );
+            if !decision.passes() {
+                self.source(
+                    stage,
+                    sites::PROGRAM_VS_OUT_PROOF,
+                    Outcome::Assumed {
+                        pass: true,
+                        proof: "vertex_output_control_proven",
+                    },
+                    None,
+                    "-",
+                );
+            }
             match out_control {
                 Some(word) => {
-                    let result = vs_out_spec(&code.insts, word, &stages.device);
-                    for site in [sites::PROGRAM_VS_OUT, sites::PRE_VS_OUTPUT] {
-                        self.source(
-                            stage,
-                            site,
-                            Outcome::Exact(result.is_ok()),
-                            Some(u64::from(word)),
-                            result.as_ref().err().map_or("-", |r| r.detail),
-                        );
-                    }
-                    self.check(
-                        stage,
-                        Check::VertexOutput,
-                        Outcome::Exact(result.is_ok()),
-                        Some(u64::from(word)),
+                    let (result, decision) =
+                        predicate::vertex_output(&code.insts, word, &stages.device);
+                    record_stage(
+                        self.scope,
+                        self.at,
+                        stage.part,
+                        decision,
+                        Some(word.into()),
                         result.err().map_or("-", |error| error.detail),
                     );
                 }
                 None => {
-                    self.source(
-                        stage,
-                        sites::PROGRAM_VS_OUT,
-                        Outcome::Unresolved("PA_CL_VS_OUT_CNTL_unproved"),
-                        None,
-                        "-",
-                    );
-                    self.residual(stage, Check::VertexOutput, "PA_CL_VS_OUT_CNTL_unproved");
+                    // Layout::check and check_offer partition all masked
+                    // words by vector consistency and the exact device offer.
+                    // Without an extra position export the word is unused.
+                    // Otherwise zero has no requirements and bit 0 without
+                    // CCDIST0 is always refused, independent of the offer.
+                    let (lo, _) = predicate::vertex_output(&code.insts, 0, &stages.device);
+                    let (_, hi) = predicate::vertex_output(&code.insts, 1, &stages.device);
+                    let reads_layout = matches!(lo, Ok(Some(_)));
+                    debug_assert_eq!(reads_layout, !hi.passes());
+                    let outcome = Outcome::VertexOutputDomain { reads_layout };
+                    for site in [sites::PROGRAM_VS_OUT, sites::PRE_VS_OUTPUT] {
+                        self.source(stage, site, outcome, None, "-");
+                    }
+                    self.check(stage, Check::VertexOutput, outcome, None, "-");
+                    if reads_layout {
+                        self.scope.shader_checks.detail(self.at, stage.part, &[
+                            format!("vertex_output_layout_constraints=distance_vector_for_each_active_slot,device_clip_cull_and_combined_limits(counts_with_two_base_clip_planes),layer_viewport_feature_and_limit_requirements offer={:?}", stages.device.vs_out).into(),
+                        ]);
+                    }
                 }
             }
         }
 
-        let count = self
-            .regs
-            .proven(Space::Sh, stage.rsrc2)
+        let decision = predicate::user_count_proof(self.regs, stage.rsrc2);
+        let count = decision
+            .passes()
             .then(|| user_count(sh(self.regs, stage.rsrc2)));
-        self.source(
-            stage,
-            sites::PROGRAM_USER_COUNT_PROOF,
-            Outcome::Exact(count.is_some()),
+        record_stage(
+            self.scope,
+            self.at,
+            stage.part,
+            decision,
             count.map(u64::from),
             "USER_SGPR_unproved",
         );
-        self.route(
-            stage,
-            sites::PROGRAM_USER_COUNT_EXIT,
-            count.is_none(),
-            count.map(u64::from),
-            "stage_skipped_after_sgpr_count_proof",
-        );
-        let planned = count.map(|count| {
+        if !decision.passes() {
+            self.source(
+                stage,
+                sites::PROGRAM_USER_COUNT_PROOF,
+                Outcome::Assumed {
+                    pass: true,
+                    proof: "stage_user_sgpr_count_proven",
+                },
+                None,
+                "-",
+            );
+        }
+        let planned = if let Some(count) = count {
             let key = (code.hash, count, stage.base);
             // A hash match does not establish identity for shadow reuse.
-            stages
+            let cached = stages
                 .decoded
                 .get(&code.hash)
                 .filter(|cached| cached.words == code.words)
-                .and_then(|_| stages.plans.get(&key).cloned())
-                .unwrap_or_else(|| NativeStages::<C>::make_plan(&code, count, stage.base))
-        });
-        let plan_outcome = planned
-            .as_ref()
-            .map_or(Outcome::Unresolved("USER_SGPR_unproved"), |p| {
-                Outcome::Exact(p.is_ok())
-            });
-        let plan_reason = planned
-            .as_ref()
-            .and_then(|p| p.as_ref().err())
-            .copied()
-            .unwrap_or("-");
-        for site in [
-            sites::PROGRAM_PLAN,
-            sites::MAKE_PLAN_ERRORS,
-            sites::PRE_PLAN,
-        ] {
-            self.source(stage, site, plan_outcome, count.map(u64::from), plan_reason);
-        }
-        if let Some(plan) = &planned {
-            self.route(
-                stage,
-                sites::PROGRAM_PLAN_EXIT,
-                plan.is_err(),
-                None,
-                "stage_skipped_after_plan_failure",
+                .and_then(|_| stages.plans.get(&key).cloned());
+            let (result, evidence) = match cached {
+                Some(Ok(plan)) => {
+                    let evidence = predicate::analysis(&plan.plan);
+                    (Ok(plan), evidence)
+                }
+                // Re-evaluate a negative cached result to recover the predicate
+                // evidence under this exact code and count.
+                _ => NativeStages::<C>::make_plan_checked(&code, count, stage.base),
+            };
+            let reason = result.as_ref().err().copied().unwrap_or("-");
+            record_stage(
+                self.scope,
+                self.at,
+                stage.part,
+                evidence,
+                Some(u64::from(count)),
+                reason,
             );
-            self.route(
-                stage,
-                sites::MAKE_PLAN_ERROR_EXIT,
-                plan.is_err(),
-                None,
-                "return_analysis_error",
-            );
-        }
-        let planned = match planned {
-            Some(Ok(planned)) => {
-                self.plan_routes(stage, &planned);
-                self.check(
-                    stage,
-                    Check::Plan,
-                    Outcome::Exact(true),
-                    count.map(u64::from),
-                    "plan_errors",
-                );
+            if let Ok(planned) = &result {
+                self.plan_routes(stage, planned);
                 self.check(
                     stage,
                     Check::FormatPlan,
@@ -1310,31 +1574,76 @@ impl Visit<'_, '_> {
                     None,
                     planned.fmt.as_ref().err().copied().unwrap_or("-"),
                 );
-                Some(planned)
             }
-            Some(Err(why)) => {
+            result.ok()
+        } else {
+            let (plan_bits, format_bits) =
+                self.scope
+                    .shader_checks
+                    .plan_domain(code.hash, &code.words, stage.base, || {
+                        let mut can_plan = 0;
+                        let mut can_format = 0;
+                        for effective in 0..=32 {
+                            // USER_SGPR's 32 through 63 share the production clamp.
+                            let encodings = if effective == 32 {
+                                u64::MAX << 32
+                            } else {
+                                1 << effective
+                            };
+                            if let Ok(plan) =
+                                NativeStages::<C>::make_plan(&code, effective, stage.base)
+                            {
+                                can_plan |= encodings;
+                                if plan.fmt.is_ok() {
+                                    can_format |= encodings;
+                                }
+                            }
+                        }
+                        (can_plan, can_format)
+                    });
+            let outcome = Outcome::UserSgprCounts {
+                feasible: u64::MAX,
+                pass_bits: plan_bits,
+            };
+            self.check(stage, Check::Plan, outcome, None, "plan_errors");
+            for site in [
+                sites::PROGRAM_PLAN,
+                sites::MAKE_PLAN_ERRORS,
+                sites::PRE_PLAN,
+            ] {
+                self.source(stage, site, outcome, None, "plan_errors");
+            }
+            if plan_bits != 0 {
                 self.check(
                     stage,
-                    Check::Plan,
-                    Outcome::Exact(false),
-                    count.map(u64::from),
-                    why,
+                    Check::FormatPlan,
+                    Outcome::UserSgprCounts {
+                        feasible: plan_bits,
+                        pass_bits: format_bits,
+                    },
+                    None,
+                    "-",
                 );
-                None
+            } else {
+                self.check(
+                    stage,
+                    Check::FormatPlan,
+                    Outcome::NotApplicable("no_feasible_shader_plan"),
+                    None,
+                    "-",
+                );
             }
-            None => {
-                self.residual(stage, Check::Plan, "USER_SGPR_unproved");
-                None
-            }
+            None
         };
         let plan = planned.as_ref().map(|p| p.plan.as_ref());
         for instruction in &code.insts {
-            self.route(
-                stage,
-                sites::TRANSLATED_ATOMIC,
-                stage_atomic(instruction),
+            record_stage(
+                self.scope,
+                self.at,
+                stage.part,
+                predicate::atomic(instruction),
                 Some(u64::from(instruction.pc)),
-                "native_buffer_or_global_atomic",
+                "-",
             );
             translate::preflight::instruction(instruction, plan, |guard| {
                 self.check(
@@ -1429,13 +1738,6 @@ impl Visit<'_, '_> {
             self.residual(stage, Check::ProgramAddress, "program_registers_unproved");
             return (None, None, None);
         };
-        self.check(
-            stage,
-            Check::ProgramAddress,
-            Outcome::Exact(true),
-            Some(addr),
-            "-",
-        );
         let registration = stages.objects.inspect(addr);
         self.source(
             stage,
@@ -1466,22 +1768,12 @@ impl Visit<'_, '_> {
             } => Some(u16::from(slot)),
             _ => None,
         };
-        let hole = if let StageObject::Hole(name) = object {
-            Some(name)
-        } else {
-            None
-        };
-        self.source(
-            stage,
-            sites::PROGRAM_OBJECT_HOLE,
-            Outcome::Exact(hole.is_none()),
-            Some(addr),
-            hole.unwrap_or("-"),
-        );
-        self.check(
-            stage,
-            Check::Registration,
-            Outcome::Exact(hole.is_none()),
+        let (hole, registration) = predicate::registration(object);
+        record_stage(
+            self.scope,
+            self.at,
+            stage.part,
+            registration,
             Some(addr),
             hole.unwrap_or("-"),
         );
@@ -1491,18 +1783,33 @@ impl Visit<'_, '_> {
         } else {
             None
         };
-        let words = match raw.as_ref() {
-            Some(Ok(words)) => program_extent(words).map(|len| words[..len].to_vec()),
-            Some(Err(error)) => Err(*error),
-            None => NativeStages::<C>::program_words(&observed, addr, lookup),
+        let (words, extent_evidence) = match raw.as_ref() {
+            Some(Ok(words)) => {
+                let (extent, decision) = predicate::program_extent(words);
+                (extent.map(|len| words[..len].to_vec()), Some(decision))
+            }
+            Some(Err(error)) => (Err(*error), None),
+            None => (
+                NativeStages::<C>::program_words(&observed, addr, lookup),
+                None,
+            ),
         };
-        if observed.ranges.borrow().iter().any(|&(base, len)| {
-            let range = GuestRange { base, len };
-            self.unrun.as_ref().is_some_and(|book| book.covers(range))
-                || self.mem.arena.save_hole(range).is_some()
-                || self.mem.arena.gpu_image_dirty(range)
-                || self.mem.images.guest_sync_owed(self.mem.arena, range)
-        }) {
+        let byte_ranges = observed.ranges.borrow();
+        let missing_ranges: Vec<_> = byte_ranges
+            .iter()
+            .copied()
+            .filter(|&(base, len)| {
+                let range = GuestRange { base, len };
+                self.unrun.as_ref().is_some_and(|book| book.covers(range))
+                    || self.mem.arena.save_hole(range).is_some()
+                    || self.mem.arena.gpu_image_dirty(range)
+                    || self.mem.images.guest_sync_owed(self.mem.arena, range)
+            })
+            .collect();
+        if !missing_ranges.is_empty() {
+            self.scope.shader_checks.detail(self.at, stage.part, &missing_ranges.iter().map(|&(base, len)| {
+                format!("program_bytes_unavailable bytes=[{base:#x},{:#x}) reason=program_bytes_missing_writer_or_save_proof", u128::from(base) + u128::from(len)).into()
+            }).collect::<Vec<_>>());
             self.source(
                 stage,
                 sites::PROGRAM_DECODE,
@@ -1533,20 +1840,33 @@ impl Visit<'_, '_> {
                 NativeStages::<C>::decode_words(words, hash)
             }
         });
-        self.source(
-            stage,
-            sites::PROGRAM_DECODE,
-            Outcome::Exact(code.is_ok()),
-            Some(addr),
-            code.as_ref().err().copied().unwrap_or("-"),
-        );
-        self.route(
-            stage,
-            sites::PROGRAM_DECODE_EXIT,
-            code.is_err(),
-            Some(addr),
-            "stage_skipped_after_program_decode",
-        );
+        let reason = code.as_ref().err().copied().unwrap_or("-");
+        if let Some(decision) = extent_evidence.filter(|evidence| evidence.passes() == code.is_ok())
+        {
+            record_stage(
+                self.scope,
+                self.at,
+                stage.part,
+                decision,
+                Some(addr),
+                reason,
+            );
+        } else {
+            self.source(
+                stage,
+                sites::PROGRAM_DECODE,
+                Outcome::Exact(code.is_ok()),
+                Some(addr),
+                reason,
+            );
+            self.route(
+                stage,
+                sites::PROGRAM_DECODE_EXIT,
+                code.is_err(),
+                Some(addr),
+                "stage_skipped_after_program_decode",
+            );
+        }
         match code {
             Ok(code) => {
                 self.check(
@@ -1556,25 +1876,33 @@ impl Visit<'_, '_> {
                     Some(addr),
                     "-",
                 );
-                let changed = code_changed(
-                    stages.book.seen.get(&addr).copied(),
-                    code.hash,
-                    stages.book.frame,
-                );
-                self.source(
-                    stage,
-                    sites::PROGRAM_CHANGED,
-                    Outcome::Exact(!changed),
+                let seen = stages.book.seen.get(&addr).copied();
+                let frame = stages.book.frame;
+                let stable = predicate::program_stable(seen, code.hash, frame);
+                record_stage(
+                    self.scope,
+                    self.at,
+                    stage.part,
+                    stable,
                     Some(addr),
                     refusal::STAGE_CODE_CHANGED,
                 );
-                self.check(
-                    stage,
-                    Check::CodeChanged,
-                    Outcome::Exact(!changed),
-                    Some(addr),
-                    refusal::STAGE_CODE_CHANGED,
-                );
+                if let Some((previous, _)) = seen.filter(|_| !stable.passes()) {
+                    // The boundary proof says that the known previous hash
+                    // and the current bytes belong to the same frame publicized by Book.
+                    let shadow =
+                        predicate::program_stable(Some((previous, frame)), code.hash, frame);
+                    self.check(
+                        stage,
+                        Check::CodeChanged,
+                        Outcome::Assumed {
+                            pass: shadow.passes(),
+                            proof: "code_change_within_first_frame",
+                        },
+                        Some(addr),
+                        refusal::STAGE_CODE_CHANGED,
+                    );
+                }
                 (Some(addr), Some(code), slot)
             }
             Err(why) => {
@@ -1614,6 +1942,22 @@ impl Visit<'_, '_> {
                             .into()],
                         );
                     }
+                } else if let Lookup::Registered { size, .. } = lookup {
+                    self.scope.shader_checks.detail(
+                        self.at,
+                        stage.part,
+                        &[format!(
+                            "program_bytes_unavailable bytes=[{addr:#x},{:#x}) reason={why}",
+                            u128::from(addr) + size as u128
+                        )
+                        .into()],
+                    );
+                } else {
+                    self.scope.shader_checks.detail(
+                        self.at,
+                        stage.part,
+                        &[format!("program_suffix bytes=[{addr:#x},unknown) reason={why}").into()],
+                    );
                 }
                 (Some(addr), None, slot)
             }
@@ -1758,13 +2102,14 @@ impl Visit<'_, '_> {
         count: u16,
         spec: Option<Spec>,
     ) -> Option<Spec> {
-        let mut all_proved = true;
+        let proven_words = predicate::user_words(self.regs, stage.user, count);
+        let all_proved = proven_words.passes();
         let mut stand_in = [0; translate::SGPR_DATA_USER as usize];
         let mut missing_users = 0u32;
         for slot in 0..count {
             let reg = stage.user + u32::from(slot);
-            let proved = self.regs.proven(Space::Sh, reg);
-            all_proved &= proved;
+            let decision = predicate::user_word(self.regs, reg);
+            let proved = decision.passes();
             if let Some(word) = stand_in.get_mut(usize::from(slot)) {
                 if proved {
                     *word = sh(self.regs, reg);
@@ -1772,29 +2117,46 @@ impl Visit<'_, '_> {
                     missing_users |= 1 << slot;
                 }
             }
-            self.check(
-                stage,
-                Check::UserSgpr,
-                Outcome::Exact(proved),
-                Some(u64::from(reg)),
+            record_stage(
+                self.scope,
+                self.at,
+                stage.part,
+                decision,
+                Some(reg.into()),
                 "user_sgpr_register_proof",
             );
+            if !proved {
+                self.check(
+                    stage,
+                    Check::UserSgpr,
+                    Outcome::Assumed {
+                        pass: true,
+                        proof: "declared_user_register_proven",
+                    },
+                    Some(reg.into()),
+                    "-",
+                );
+            }
         }
-        self.source(
-            stage,
-            sites::PROGRAM_USER_WORDS_PROOF,
-            Outcome::Exact(all_proved),
-            Some(u64::from(count)),
+        record_stage(
+            self.scope,
+            self.at,
+            stage.part,
+            proven_words,
+            Some(count.into()),
             "user_sgpr_words_unproved",
         );
-        self.route(
-            stage,
-            sites::PROGRAM_USER_WORDS_EXIT,
-            !all_proved,
-            Some(u64::from(count)),
-            "stage_skipped_after_user_sgpr_proof",
-        );
         if !all_proved {
+            self.source(
+                stage,
+                sites::PROGRAM_USER_WORDS_PROOF,
+                Outcome::Assumed {
+                    pass: true,
+                    proof: "declared_user_registers_proven",
+                },
+                Some(count.into()),
+                "-",
+            );
             self.residual(stage, Check::Resources, "user_sgpr_words_unproved");
             self.residual(stage, Check::StagePayload, "scalar_load_inputs_unproved");
             if let Some(mut probe_spec) = spec {
@@ -1908,15 +2270,18 @@ impl Visit<'_, '_> {
             None,
             specialized.as_ref().err().map_or("-", |error| error.detail),
         );
-        self.route(
-            stage,
-            sites::PRE_FINISH_KIND,
-            spec.stage == StageKind::Vertex,
-            None,
-            "vertex_output_layout",
-        );
-        let result = specialized
-            .and_then(|()| stages.finish_stage_spec(self.regs, code, planned, &mut spec));
+
+        let result = specialized.and_then(|()| {
+            record_stage(
+                self.scope,
+                self.at,
+                stage.part,
+                predicate::finish_kind(spec.stage),
+                None,
+                "-",
+            );
+            stages.finish_stage_spec(self.regs, code, planned, &mut spec)
+        });
         self.source(
             stage,
             sites::PRE_ONE_FORM_IMAGES,

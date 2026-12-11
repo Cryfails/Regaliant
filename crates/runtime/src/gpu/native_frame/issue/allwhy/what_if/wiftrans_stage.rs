@@ -1,5 +1,41 @@
 //! Source-site identities owned by the stage decode and reader continuation.
 
+use super::wiftrans::Check;
+
+pub(crate) fn reader_rule(site: Site) -> Option<Check> {
+    Some(match site {
+        LOAD_SIZE => Check::ReaderLoadLayout,
+        LOAD_FLAGS => Check::ReaderLoadIndex,
+        LOAD_PAIRS => Check::ReaderLoadCount,
+        _ => return None,
+    })
+}
+
+pub(super) fn missing_reader_proof(
+    site: Site,
+    outcome: super::Outcome,
+) -> Option<(&'static str, bool)> {
+    use super::Outcome;
+    let exit = match outcome {
+        Outcome::Exact(false) => false,
+        Outcome::Selector { taken: true, .. } => true,
+        _ => return None,
+    };
+    let proof = match (site, exit) {
+        (WALK_HEADER_PROOF, false) | (WALK_HEADER_PROOF_BREAK, true) => {
+            "stream_header_cpu_read_proved"
+        }
+        (WALK_PAYLOAD_PROOF, false) => "packet_payload_cpu_read_proved",
+        (COND_VISIBLE, false) | (COND_PROOF_STOP, true) => "cond_exec_word_cpu_read_proved",
+        (LOAD_VISIBLE, false) | (LOAD_PROOF_RETURN, true) => "register_pair_table_cpu_read_proved",
+        (BRANCH_VISIBLE, false) | (PRIVATE_BRANCH_PROOF_STOP, true) => {
+            "branch_word_cpu_read_proved"
+        }
+        _ => return None,
+    };
+    Some((proof, exit))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Site {
     pub(crate) id: &'static str,
@@ -147,6 +183,10 @@ pub(crate) fn branch_domain(
     compare: impl Fn(u32, u64, u64) -> bool,
 ) -> super::Outcome {
     let reference = reference & mask;
+    // The admitted PAL compare forms are ALWAYS, equality/inequality,
+    // and order comparisons. The masked reference itself is attainable.
+    // Every attainable value below it has the same ordering as zero, and
+    // every attainable value above it the same ordering as the mask.
     let mut can_take = false;
     let mut can_skip = false;
     for word in [0, reference, mask] {
@@ -160,6 +200,32 @@ pub(crate) fn branch_domain(
         reference,
         can_take,
         can_skip,
+    }
+}
+
+pub(crate) fn branch_targets(
+    predicate: super::Outcome,
+    false_target: bool,
+    true_target: bool,
+) -> super::Outcome {
+    let super::Outcome::MaskedBranch {
+        func,
+        mask,
+        reference,
+        can_take,
+        can_skip,
+    } = predicate
+    else {
+        unreachable!()
+    };
+    let feasible = u8::from(can_skip) | u8::from(can_take) << 1;
+    let pass = feasible & (u8::from(false_target) | u8::from(true_target) << 1);
+    super::Outcome::BranchTargets {
+        func,
+        mask,
+        reference,
+        feasible,
+        pass,
     }
 }
 
@@ -1031,6 +1097,11 @@ pub(crate) fn exit_for(site: Site, decision: bool) -> Option<(Site, bool, &'stat
             WALK_CHAIN_PREFETCH_BREAK,
             !decision,
             "leave_chain_prefetch_unavailable",
+        ),
+        PRIVATE_MARKER => (
+            PACKET_PRIVATE_RETURN,
+            decision,
+            "delegate_to_private_packet",
         ),
         PACKET_SIZE => (PACKET_SHORT_RETURN, !decision, "skip_short_packet"),
         CONTEXT_RESERVED => (PACKET_CTX_WRITE, decision, "write_context_run"),

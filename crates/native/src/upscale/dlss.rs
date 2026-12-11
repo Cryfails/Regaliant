@@ -545,6 +545,211 @@ pub fn take_messages() -> Vec<String> {
     std::mem::take(&mut *MESSAGES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Below Streamline's presents: what reaches the screen with frame generation.
+///
+/// Streamline's present (its proxy, which the presenter calls) presents DLSS-G's frame and the
+/// game's own through the driver's vkQueuePresentKHR, and makes the swapchain they reach through
+/// the driver's vkCreateSwapchainKHR: the interposer takes both from vulkan-1.dll by name
+/// (GetProcAddress, then vkGetInstanceProcAddr and vkGetDeviceProcAddr). The interposer's import
+/// of GetProcAddress is pointed at `gpa` right after it is loaded (before `slInit`, no thread of
+/// its own runs yet), which hands it native's wrappers of vulkan-1.dll's two lookups, which hand
+/// it native's wrappers of the present (each present below Streamline's given to the hook the
+/// runtime sets: the burst of what reaches the screen, the presents' times) and of the
+/// swapchain's making (`ADD_USAGE` added to its images' usage, its format and size kept).
+/// Every other name passes through untouched.
+pub mod below {
+    use super::super::lib::Lib;
+    use ash::vk;
+    use std::ffi::{CStr, c_char};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::{FARPROC, HMODULE};
+
+    static REAL_GPA: AtomicUsize = AtomicUsize::new(0);
+    static GIPA: AtomicUsize = AtomicUsize::new(0);
+    static GDPA: AtomicUsize = AtomicUsize::new(0);
+    static PRESENT: AtomicUsize = AtomicUsize::new(0);
+    static CREATE: AtomicUsize = AtomicUsize::new(0);
+
+    /// Usage added to the images of every swapchain made below Streamline (TRANSFER_SRC where
+    /// the presenter's surface offers it, for the burst; set by the runtime).
+    pub static ADD_USAGE: AtomicU32 = AtomicU32::new(0);
+
+    /// Each present below Streamline's: the driver's present, the queue and the present's
+    /// description; the hook presents (with `real`) and returns its result.
+    pub type PresentHook = unsafe fn(real: vk::PFN_vkQueuePresentKHR, queue: vk::Queue, info: *const vk::PresentInfoKHR) -> vk::Result;
+    static HOOK: OnceLock<PresentHook> = OnceLock::new();
+
+    /// The runtime's hook of the presents below Streamline's (once).
+    pub fn set_hook(h: PresentHook) {
+        let _ = HOOK.set(h);
+    }
+
+    /// A swapchain made below Streamline: its handle, format, size, images' usage.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Made {
+        pub swapchain: vk::SwapchainKHR,
+        pub format: vk::Format,
+        pub extent: vk::Extent2D,
+        pub usage: vk::ImageUsageFlags,
+    }
+    static MADE: Mutex<Vec<Made>> = Mutex::new(Vec::new());
+
+    /// The swapchain `sc` as it was made below Streamline (None: not made there).
+    pub fn made(sc: vk::SwapchainKHR) -> Option<Made> {
+        MADE.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|m| m.swapchain == sc).copied()
+    }
+
+    static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn note(m: String) {
+        if let Ok(mut v) = NOTES.lock()
+            && v.len() < 64
+        {
+            v.push(m);
+        }
+    }
+
+    /// What happened below Streamline since the last call (for the run's log).
+    pub fn take_notes() -> Vec<String> {
+        std::mem::take(&mut *NOTES.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Whether the driver's present was wrapped (a lookup of it routed here).
+    pub fn wrapped() -> bool {
+        PRESENT.load(Relaxed) != 0
+    }
+
+    /// The interposer's import of GetProcAddress pointed at `gpa` (said in the notes).
+    pub(super) fn install(lib: &Lib) {
+        REAL_GPA.store(windows_sys::Win32::System::LibraryLoader::GetProcAddress as *const () as usize, Relaxed);
+        // SAFETY: `gpa` has GetProcAddress's signature; no thread of the interposer runs yet.
+        match unsafe { lib.patch_import("KERNEL32.dll", "GetProcAddress", gpa as *const () as usize) } {
+            Ok(_) => note("the interposer's GetProcAddress routed through native's".into()),
+            Err(e) => note(format!("the interposer's GetProcAddress not routed: {e}")),
+        }
+    }
+
+    fn vulkan_module() -> HMODULE {
+        // SAFETY: a NUL-terminated wide name; no reference is taken.
+        unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(windows_sys::core::w!("vulkan-1.dll")) }
+    }
+
+    /// The function handed for `n` in place of `f` (the real one, kept): a wrapper, or `f`.
+    /// `device`: from the device's lookup (its function preferred over the instance's).
+    fn route(n: &[u8], f: usize, device: bool) -> usize {
+        let keep = |at: &AtomicUsize| {
+            if device || at.load(Relaxed) == 0 {
+                at.store(f, Relaxed);
+            }
+        };
+        match n {
+            b"vkGetInstanceProcAddr" => {
+                GIPA.store(f, Relaxed);
+                gipa as *const () as usize
+            }
+            b"vkGetDeviceProcAddr" => {
+                GDPA.store(f, Relaxed);
+                gdpa as *const () as usize
+            }
+            b"vkQueuePresentKHR" => {
+                keep(&PRESENT);
+                present as *const () as usize
+            }
+            b"vkCreateSwapchainKHR" => {
+                keep(&CREATE);
+                create_swapchain as *const () as usize
+            }
+            _ => f,
+        }
+    }
+
+    type Gpa = unsafe extern "system" fn(HMODULE, *const u8) -> FARPROC;
+
+    unsafe extern "system" fn gpa(m: HMODULE, name: *const u8) -> FARPROC {
+        // SAFETY: KERNEL32's GetProcAddress, kept before the import was pointed here.
+        let real: Gpa = unsafe { std::mem::transmute::<usize, Gpa>(REAL_GPA.load(Relaxed)) };
+        let f = unsafe { real(m, name) };
+        match f {
+            // (A name, not an ordinal, of vulkan-1.dll's.)
+            Some(fp) if (name as usize) >> 16 != 0 && !m.is_null() && m == vulkan_module() => {
+                // SAFETY: the caller's NUL-terminated name; the address routed has the name's
+                // function's type.
+                let n = unsafe { CStr::from_ptr(name as *const c_char) }.to_bytes();
+                Some(unsafe { std::mem::transmute::<usize, unsafe extern "system" fn() -> isize>(route(n, fp as usize, false)) })
+            }
+            _ => f,
+        }
+    }
+
+    unsafe extern "system" fn gipa(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction {
+        // SAFETY: vulkan-1.dll's vkGetInstanceProcAddr, kept when it was routed here.
+        let real: vk::PFN_vkGetInstanceProcAddr = unsafe { std::mem::transmute::<usize, vk::PFN_vkGetInstanceProcAddr>(GIPA.load(Relaxed)) };
+        let f = unsafe { real(instance, name) };
+        match f {
+            Some(fp) if !name.is_null() => {
+                // SAFETY: as in `gpa`.
+                let n = unsafe { CStr::from_ptr(name) }.to_bytes();
+                Some(unsafe { std::mem::transmute::<usize, unsafe extern "system" fn()>(route(n, fp as usize, false)) })
+            }
+            _ => f,
+        }
+    }
+
+    unsafe extern "system" fn gdpa(device: vk::Device, name: *const c_char) -> vk::PFN_vkVoidFunction {
+        // SAFETY: vulkan-1.dll's vkGetDeviceProcAddr, kept when it was routed here.
+        let real: vk::PFN_vkGetDeviceProcAddr = unsafe { std::mem::transmute::<usize, vk::PFN_vkGetDeviceProcAddr>(GDPA.load(Relaxed)) };
+        let f = unsafe { real(device, name) };
+        match f {
+            Some(fp) if !name.is_null() => {
+                // SAFETY: as in `gpa`.
+                let n = unsafe { CStr::from_ptr(name) }.to_bytes();
+                Some(unsafe { std::mem::transmute::<usize, unsafe extern "system" fn()>(route(n, fp as usize, true)) })
+            }
+            _ => f,
+        }
+    }
+
+    unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfoKHR) -> vk::Result {
+        // SAFETY: the driver's present, kept when it was routed here.
+        let real: vk::PFN_vkQueuePresentKHR = unsafe { std::mem::transmute::<usize, vk::PFN_vkQueuePresentKHR>(PRESENT.load(Relaxed)) };
+        match HOOK.get() {
+            // SAFETY: the hook's contract: it presents with `real`.
+            Some(h) => unsafe { h(real, queue, info) },
+            None => unsafe { real(queue, info) },
+        }
+    }
+
+    unsafe extern "system" fn create_swapchain(device: vk::Device, ci: *const vk::SwapchainCreateInfoKHR<'_>, alloc: *const vk::AllocationCallbacks<'_>, out: *mut vk::SwapchainKHR) -> vk::Result {
+        // SAFETY: the driver's vkCreateSwapchainKHR, kept when it was routed here; the caller's
+        // description, copied with the usage added.
+        let real: vk::PFN_vkCreateSwapchainKHR = unsafe { std::mem::transmute::<usize, vk::PFN_vkCreateSwapchainKHR>(CREATE.load(Relaxed)) };
+        let add = vk::ImageUsageFlags::from_raw(ADD_USAGE.load(Relaxed));
+        let mut c = unsafe { *ci };
+        let asked = c.image_usage;
+        c.image_usage |= add;
+        let mut r = unsafe { real(device, &c, alloc, out) };
+        if r != vk::Result::SUCCESS && c.image_usage != asked {
+            note(format!("a swapchain below Streamline not made with {add:?} added ({r}): made as asked"));
+            c.image_usage = asked;
+            r = unsafe { real(device, &c, alloc, out) };
+        }
+        if r == vk::Result::SUCCESS {
+            // SAFETY: written by the driver's call.
+            let sc = unsafe { *out };
+            let mut v = MADE.lock().unwrap_or_else(|e| e.into_inner());
+            if v.len() >= 32 {
+                v.remove(0);
+            }
+            v.push(Made { swapchain: sc, format: c.image_format, extent: c.image_extent, usage: c.image_usage });
+            note(format!("a swapchain made below Streamline: {}x{} {:?}, {} images at least, {:?}, its images {:?}", c.image_extent.width, c.image_extent.height, c.image_format, c.min_image_count, c.present_mode, c.image_usage));
+        } else {
+            note(format!("a swapchain below Streamline not made: {r}"));
+        }
+        r
+    }
+}
+
 /// What DLSS needs of the instance and the device (`slGetFeatureRequirements`), to be made with
 /// them (`gpu::Extras`).
 #[derive(Clone, Debug, Default)]
@@ -645,6 +850,7 @@ impl Sl {
             }
         }
         let lib = Lib::load(&path, &["NVIDIA"])?;
+        below::install(&lib);
         let init: FnInit = lib.sym("slInit")?;
         let s = Sl {
             get_instance_proc_addr: lib.sym("vkGetInstanceProcAddr")?,
@@ -747,7 +953,7 @@ impl Sl {
         FOCUS_ANSWER.store(hwnd, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: sl.common.dll stays loaded while Streamline runs (for the process); the
         // answer has GetForegroundWindow's signature.
-        unsafe { super::lib::patch_module_import(h, &dir.join("sl.common.dll"), "USER32.dll", "GetForegroundWindow", sl_foreground_window as usize) }.map(|_| ())
+        unsafe { super::lib::patch_module_import(h, &dir.join("sl.common.dll"), "USER32.dll", "GetForegroundWindow", sl_foreground_window as *const () as usize) }.map(|_| ())
     }
 
     /// `feature` loaded or unloaded (DLSS-G: unloaded while it is off, so the swapchain made

@@ -215,6 +215,10 @@ pub fn set_loaded(on: bool) -> Result<(), String> {
     if on {
         test_focus(sl);
     }
+    below_notes();
+    if let Some(m) = super::present::below_summary() {
+        crate::info!("native framegen: before DLSS-G was {}: {m}", if on { "loaded" } else { "unloaded" });
+    }
     sl.set_feature_loaded(FEATURE_DLSS_G, on)?;
     LOADED.store(on, Relaxed);
     note("Reflex's options", fg.reflex(on, 0));
@@ -327,11 +331,23 @@ pub fn options_for(f: u64, back: (u32, u32), format: ash::vk::Format, images: u3
     }
 }
 
-/// DLSS-G's state each 600 presents while it is loaded (the presenting thread).
+/// What happened below Streamline's present, for the log.
+fn below_notes() {
+    for m in ::native::upscale::dlss::below::take_notes() {
+        crate::info!("native framegen: below Streamline: {m}");
+    }
+}
+
+/// DLSS-G's state each 600 presents while it is loaded (the presenting thread), with the
+/// presents below Streamline's since the last time.
 pub fn state_note(f: u64) {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !loaded() || N.fetch_add(1, Relaxed) % 600 != 120 {
         return;
+    }
+    below_notes();
+    if let Some(m) = super::present::below_summary() {
+        crate::info!("native framegen: {m}");
     }
     let Some(fg) = FG.get() else { return };
     match fg.state(VP_G) {

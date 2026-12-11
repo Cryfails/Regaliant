@@ -521,6 +521,9 @@ struct CapShot {
     width: u32,
     height: u32,
     format: vk::Format,
+    /// Below Streamline's present: its place in the presenter's present (0 first) and its time
+    /// in microseconds from the run's start (the csv's `sub` and `us`).
+    below: Option<(u32, u64)>,
 }
 
 /// Captured frames read and not yet written (`wait_shots` waits for them too).
@@ -541,6 +544,11 @@ pub fn request_burst(name: String, count: u32, width: u32) {
 /// `sw`x`sh` the picture's own (a burst wider than the window's picture is taken from the
 /// picture itself, up to its full size: the upscalers' pixels): None while no burst is asked for.
 unsafe fn own_burst_frame(o: &mut Own, f: usize, rw: u32, rh: u32, sw: u32, sh: u32, picture: u64) -> Option<()> {
+    // (With frame generation the burst is taken below Streamline's present, every frame that
+    // reaches the screen: `below_capture`.)
+    if below_takes_burst() {
+        return None;
+    }
     let (name, index, width) = {
         let mut g = OWN_BURST.lock();
         let b = g.as_mut()?;
@@ -575,6 +583,7 @@ unsafe fn own_burst_frame(o: &mut Own, f: usize, rw: u32, rh: u32, sw: u32, sh: 
         width: cap.width,
         height: cap.height,
         format: cap.format,
+        below: None,
     });
     Some(())
 }
@@ -721,10 +730,21 @@ fn cap_writer() -> &'static Mutex<std::sync::mpsc::Sender<(CapShot, Vec<u8>)>> {
                     use std::io::Write;
                     let new = !s.csv.exists();
                     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&s.csv) {
-                        if new {
-                            let _ = writeln!(f, "index,frame,picture,ms,file");
+                        let file = s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        match s.below {
+                            None => {
+                                if new {
+                                    let _ = writeln!(f, "index,frame,picture,ms,file");
+                                }
+                                let _ = writeln!(f, "{},{},{},{},{file}", s.index, s.frame, s.picture, s.ms);
+                            }
+                            Some((sub, us)) => {
+                                if new {
+                                    let _ = writeln!(f, "index,frame,picture,ms,file,sub,us");
+                                }
+                                let _ = writeln!(f, "{},{},{},{},{file},{sub},{us}", s.index, s.frame, s.picture, s.ms);
+                            }
                         }
-                        let _ = writeln!(f, "{},{},{},{},{}", s.index, s.frame, s.picture, s.ms, s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
                     }
                 }
                 CAP_PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -732,6 +752,355 @@ fn cap_writer() -> &'static Mutex<std::sync::mpsc::Sender<(CapShot, Vec<u8>)>> {
         });
         Mutex::new(tx)
     })
+}
+
+// ---- Below Streamline's present: what reaches the screen with frame generation ----
+//
+// Each present below Streamline's (`::native::upscale::dlss::below`: the driver's present, DLSS-G's
+// frame and the game's own) passes through `below_present`: its time kept (the presents' pacing,
+// `below_summary`) and, while a burst is asked for with DLSS-G loaded, the frame it presents
+// blitted small into a capture of its own (the presenter's queue: a command buffer that waits for
+// the present's semaphores, copies, and signals the semaphore the present then waits for), read
+// once its fence is signalled and handed to the burst's writer like the presenter's own captures.
+
+/// The presenter's present under way: its frame's number and the presents made below it so far.
+static BELOW_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BELOW_SUB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The presents below Streamline's: each one's time (us from the run's start), its place in
+/// the presenter's present and that present's frame (the newest 4096).
+static BELOW_TIMES: Mutex<std::collections::VecDeque<(u64, u32, u64)>> = Mutex::new(std::collections::VecDeque::new());
+static BELOW_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The capture below: the presenter's device, queue and memory types, the driver's swapchain
+/// functions (the loader's, not Streamline's), the captures' slots once a burst asks for one.
+struct Below {
+    device: ash::Device,
+    sc: ash::khr::swapchain::Device,
+    queue: vk::Queue,
+    /// Streamline's graphics queue where it is of the presenter's family (DLSS-G presents on it).
+    sl_queue: vk::Queue,
+    mem: vk::PhysicalDeviceMemoryProperties,
+    pool: vk::CommandPool,
+    slots: Vec<BelowSlot>,
+    size: (u32, u32, vk::Format),
+    images: (vk::SwapchainKHR, Vec<vk::Image>),
+    said: u32,
+}
+
+unsafe impl Send for Below {}
+
+/// One capture: its command buffer, fence and semaphore, its small image and host buffer, the
+/// frame it holds until read.
+struct BelowSlot {
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    sem: vk::Semaphore,
+    image: vk::Image,
+    image_mem: vk::DeviceMemory,
+    buf: vk::Buffer,
+    buf_mem: vk::DeviceMemory,
+    ptr: *mut u8,
+    shot: Option<CapShot>,
+}
+
+/// The captures below at most in flight.
+const BELOW_SLOTS: usize = 8;
+
+static BELOW: Mutex<Option<Below>> = Mutex::new(None);
+
+/// The capture below made ready on the presenter's device and queue (`family` its family), the
+/// hook set: at the presenter's making.
+fn below_base(o: &Own, family: u32) {
+    let mut g = BELOW.lock();
+    if g.is_some() {
+        return;
+    }
+    // SAFETY: a pool on the presenter's device for its queue's family.
+    let pool = match unsafe { o.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) } {
+        Ok(p) => p,
+        Err(e) => {
+            crate::warn!("native present: no capture below Streamline's present (a command pool: {e})");
+            return;
+        }
+    };
+    let sc = ash::khr::swapchain::Device::new(&o.instance, &o.device);
+    // SAFETY: a queue the device was made with (Streamline's, `upscale::make_device_dlss`).
+    let sl_queue = super::upscale::SL_GRAPHICS_QUEUE.get().filter(|q| q.0 == family).map_or(vk::Queue::null(), |q| unsafe { o.device.get_device_queue(q.0, q.1) });
+    *g = Some(Below { device: o.device.clone(), sc, queue: o.queue, sl_queue, mem: o.mem, pool, slots: Vec::new(), size: (0, 0, vk::Format::UNDEFINED), images: (vk::SwapchainKHR::null(), Vec::new()), said: 0 });
+    ::native::upscale::dlss::below::set_hook(below_present);
+}
+
+/// Whether a burst is taken below Streamline's present now (DLSS-G loaded, the driver's present
+/// wrapped, the capture made ready).
+fn below_takes_burst() -> bool {
+    super::framegen::loaded() && ::native::upscale::dlss::below::wrapped() && BELOW.lock().is_some()
+}
+
+fn below_us() -> u64 {
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// A present below Streamline's (the hook): timed, captured for a burst, presented.
+unsafe fn below_present(real: vk::PFN_vkQueuePresentKHR, queue: vk::Queue, info: *const vk::PresentInfoKHR) -> vk::Result {
+    use std::sync::atomic::Ordering::Relaxed;
+    let us = below_us();
+    let sub = BELOW_SUB.fetch_add(1, Relaxed);
+    let frame = BELOW_FRAME.load(Relaxed);
+    let n = BELOW_COUNT.fetch_add(1, Relaxed);
+    {
+        let mut t = BELOW_TIMES.lock();
+        if t.len() >= 4096 {
+            t.pop_front();
+        }
+        t.push_back((us, sub, frame));
+    }
+    // SAFETY: the caller's present description, valid through the call.
+    let pi = unsafe { &*info };
+    let sem = if super::framegen::loaded() { unsafe { below_capture(queue, pi, frame, sub, us, n) } } else { None };
+    match sem {
+        Some(s) => {
+            let ws = [s];
+            let mut p2 = *pi;
+            p2.wait_semaphore_count = 1;
+            p2.p_wait_semaphores = ws.as_ptr();
+            // SAFETY: the driver's present with the capture's semaphore in place of the waits the
+            // capture's submission took over.
+            unsafe { real(queue, &p2) }
+        }
+        // SAFETY: the driver's present as asked.
+        None => unsafe { real(queue, info) },
+    }
+}
+
+impl Below {
+    fn say(&mut self, m: String) {
+        if self.said < 8 {
+            self.said += 1;
+            crate::warn!("native present: below Streamline's present: {m}");
+        }
+    }
+
+    /// The captures whose fences are signalled read and handed to the writer.
+    fn collect(&mut self) {
+        for s in &mut self.slots {
+            if s.shot.is_none() {
+                continue;
+            }
+            // SAFETY: the slot's fence on this device.
+            if unsafe { self.device.get_fence_status(s.fence) } != Ok(true) {
+                continue;
+            }
+            let shot = s.shot.take().expect("checked");
+            let n = shot.width as usize * shot.height as usize * 4;
+            // SAFETY: the slot's buffer is mapped whole (`make`) and its fence signalled.
+            let px = unsafe { std::slice::from_raw_parts(s.ptr as *const u8, n) }.to_vec();
+            CAP_PENDING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            cap_writer().lock().send((shot, px)).ok();
+        }
+    }
+
+    /// The slots made (again) at `w`x`h` `format`: the old ones' captures waited for and read.
+    unsafe fn make(&mut self, w: u32, h: u32, format: vk::Format) -> Result<(), String> {
+        if self.size == (w, h, format) && !self.slots.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let fences: Vec<vk::Fence> = self.slots.iter().map(|s| s.fence).collect();
+            if !fences.is_empty() {
+                self.device.wait_for_fences(&fences, true, u64::MAX).ok();
+            }
+            self.collect();
+            self.free_slots();
+            let d = self.device.clone();
+            let cmds = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(BELOW_SLOTS as u32)).map_err(|e| format!("command buffers: {e}"))?;
+            for cmd in cmds {
+                let mut slot = BelowSlot { cmd, fence: vk::Fence::null(), sem: vk::Semaphore::null(), image: vk::Image::null(), image_mem: vk::DeviceMemory::null(), buf: vk::Buffer::null(), buf_mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), shot: None };
+                let r = (|| -> Result<(), String> {
+                    slot.fence = d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(|e| e.to_string())?;
+                    slot.sem = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?;
+                    let ici = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(vk::Extent3D { width: w, height: h, depth: 1 }).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
+                    slot.image = d.create_image(&ici, None).map_err(|e| e.to_string())?;
+                    let req = d.get_image_memory_requirements(slot.image);
+                    let mt = (0..self.mem.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)).ok_or("no device-local memory type")?;
+                    slot.image_mem = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None).map_err(|e| e.to_string())?;
+                    d.bind_image_memory(slot.image, slot.image_mem, 0).map_err(|e| e.to_string())?;
+                    slot.buf = d.create_buffer(&vk::BufferCreateInfo::default().size(w as u64 * h as u64 * 4).usage(vk::BufferUsageFlags::TRANSFER_DST), None).map_err(|e| e.to_string())?;
+                    let req = d.get_buffer_memory_requirements(slot.buf);
+                    let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+                    let fits = |i: u32, f: vk::MemoryPropertyFlags| req.memory_type_bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(f);
+                    let mt = (0..self.mem.memory_type_count).find(|&i| fits(i, host | vk::MemoryPropertyFlags::HOST_CACHED)).or_else(|| (0..self.mem.memory_type_count).find(|&i| fits(i, host))).ok_or("no host memory type")?;
+                    slot.buf_mem = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None).map_err(|e| e.to_string())?;
+                    d.bind_buffer_memory(slot.buf, slot.buf_mem, 0).map_err(|e| e.to_string())?;
+                    slot.ptr = d.map_memory(slot.buf_mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(|e| e.to_string())? as *mut u8;
+                    Ok(())
+                })();
+                self.slots.push(slot);
+                if let Err(e) = r {
+                    self.free_slots();
+                    return Err(e);
+                }
+            }
+            self.size = (w, h, format);
+            crate::info!("native present: the capture below Streamline's present made at {w}x{h} {format:?} ({BELOW_SLOTS} in flight at most)");
+        }
+        Ok(())
+    }
+
+    unsafe fn free_slots(&mut self) {
+        let d = &self.device;
+        unsafe {
+            for s in self.slots.drain(..) {
+                if !s.ptr.is_null() {
+                    d.unmap_memory(s.buf_mem);
+                }
+                d.destroy_buffer(s.buf, None);
+                d.free_memory(s.buf_mem, None);
+                d.destroy_image(s.image, None);
+                d.free_memory(s.image_mem, None);
+                d.destroy_semaphore(s.sem, None);
+                d.destroy_fence(s.fence, None);
+                d.free_command_buffers(self.pool, &[s.cmd]);
+            }
+        }
+        self.size = (0, 0, vk::Format::UNDEFINED);
+    }
+}
+
+/// The frame `pi` presents captured for a burst (the presenter's queue only, one swapchain):
+/// the semaphore the present is to wait for instead of its own, or None (not captured: the
+/// present as asked).
+unsafe fn below_capture(queue: vk::Queue, pi: &vk::PresentInfoKHR, frame: u64, sub: u32, us: u64, n: u64) -> Option<vk::Semaphore> {
+    let mut g = BELOW.lock();
+    let b = g.as_mut()?;
+    b.collect();
+    if OWN_BURST.lock().is_none() {
+        return None;
+    }
+    // (The presenter's queue or Streamline's: DLSS-G presents on its own, from a thread of its
+    // own, inside its present there; both of the family of the captures' command pool.)
+    if (queue != b.queue && (b.sl_queue == vk::Queue::null() || queue != b.sl_queue)) || pi.swapchain_count != 1 {
+        use ash::vk::Handle;
+        b.say(format!("a present on a queue of another family ({:#x}) or of {} swapchains: not captured", queue.as_raw(), pi.swapchain_count));
+        return None;
+    }
+    // SAFETY: one swapchain and image index in the caller's description.
+    let (sc, idx) = unsafe { (*pi.p_swapchains, *pi.p_image_indices) };
+    let Some(made) = ::native::upscale::dlss::below::made(sc) else {
+        b.say("a present of a swapchain not made below Streamline: not captured".into());
+        return None;
+    };
+    if !made.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+        b.say(format!("its swapchain's images cannot be read ({:?}): not captured", made.usage));
+        return None;
+    }
+    if b.images.0 != sc {
+        // SAFETY: the driver's swapchain, made below Streamline on this device.
+        match unsafe { b.sc.get_swapchain_images(sc) } {
+            Ok(v) => b.images = (sc, v),
+            Err(e) => {
+                b.say(format!("its swapchain's images: {e}"));
+                return None;
+            }
+        }
+    }
+    let image = *b.images.1.get(idx as usize)?;
+    let (name, index, width) = {
+        let mut gb = OWN_BURST.lock();
+        let bu = gb.as_mut()?;
+        let r = (bu.name.clone(), bu.index, bu.width);
+        bu.index += 1;
+        bu.left = bu.left.saturating_sub(1);
+        if bu.left == 0 {
+            crate::info!("native present: burst {} done below Streamline's present ({} frames asked for)", bu.name, bu.index);
+            *gb = None;
+        }
+        r
+    };
+    let dir = crate::run_dir()?;
+    let (ew, eh) = (made.extent.width.max(1), made.extent.height.max(1));
+    let w = width.min(ew);
+    let h = ((eh as u64 * w as u64 + ew as u64 / 2) / ew as u64).max(1) as u32;
+    if let Err(e) = unsafe { b.make(w, h, made.format) } {
+        b.say(format!("no capture ({e})"));
+        return None;
+    }
+    let Some(si) = b.slots.iter().position(|s| s.shot.is_none() && unsafe { b.device.get_fence_status(s.fence) } == Ok(true)) else {
+        b.say(format!("burst frame {index} not captured: {BELOW_SLOTS} captures in flight"));
+        return None;
+    };
+    let d = b.device.clone();
+    let s = &mut b.slots[si];
+    let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+    let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+    let bar = |img: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout, src: vk::AccessFlags, dst: vk::AccessFlags| vk::ImageMemoryBarrier::default().image(img).old_layout(old).new_layout(new).src_access_mask(src).dst_access_mask(dst).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).subresource_range(range);
+    // SAFETY: the slot's command buffer, free (its fence signalled), recorded and submitted on
+    // the presenter's queue inside the present Streamline makes on it.
+    let r = unsafe {
+        (|| -> Result<(), vk::Result> {
+            d.reset_fences(&[s.fence])?;
+            d.begin_command_buffer(s.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            d.cmd_pipeline_barrier(s.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[bar(image, vk::ImageLayout::PRESENT_SRC_KHR, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_READ), bar(s.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE)]);
+            let blit = vk::ImageBlit { src_subresource: layers, src_offsets: [vk::Offset3D::default(), vk::Offset3D { x: ew as i32, y: eh as i32, z: 1 }], dst_subresource: layers, dst_offsets: [vk::Offset3D::default(), vk::Offset3D { x: w as i32, y: h as i32, z: 1 }] };
+            d.cmd_blit_image(s.cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, s.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR);
+            d.cmd_pipeline_barrier(s.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &[bar(image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::empty()), bar(s.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ)]);
+            let copy = vk::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: layers, image_offset: vk::Offset3D::default(), image_extent: vk::Extent3D { width: w, height: h, depth: 1 } };
+            d.cmd_copy_image_to_buffer(s.cmd, s.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, s.buf, &[copy]);
+            let bb = vk::BufferMemoryBarrier::default().buffer(s.buf).offset(0).size(vk::WHOLE_SIZE).src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+            d.cmd_pipeline_barrier(s.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[], &[bb], &[]);
+            d.end_command_buffer(s.cmd)?;
+            let waits = std::slice::from_raw_parts(pi.p_wait_semaphores, pi.wait_semaphore_count as usize);
+            let stages = vec![vk::PipelineStageFlags::TRANSFER; waits.len()];
+            let cmds = [s.cmd];
+            let sig = [s.sem];
+            let si = vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&sig);
+            d.queue_submit(queue, &[si], s.fence)
+        })()
+    };
+    if let Err(e) = r {
+        b.say(format!("burst frame {index} not captured: {e}"));
+        return None;
+    }
+    s.shot = Some(CapShot { path: dir.join(format!("{name}_{index:04}.png")), csv: dir.join(format!("{name}.csv")), index, frame: frame as usize, picture: n, ms: us / 1000, width: w, height: h, format: made.format, below: Some((sub, us)) });
+    Some(s.sem)
+}
+
+/// The presents below Streamline's since the last call, summed up for the log: how many for
+/// each of the presenter's presents, and the time between them (all, after each first, after
+/// each second): None while there were none.
+pub fn below_summary() -> Option<String> {
+    let t: Vec<(u64, u32, u64)> = {
+        let mut q = BELOW_TIMES.lock();
+        q.drain(..).collect()
+    };
+    if t.len() < 3 {
+        return None;
+    }
+    let frames = {
+        let mut f: Vec<u64> = t.iter().map(|x| x.2).collect();
+        f.dedup();
+        f.len().max(1)
+    };
+    let pct = |v: &mut Vec<f64>, p: f64| -> f64 {
+        if v.is_empty() {
+            return 0.0;
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v[((v.len() - 1) as f64 * p).round() as usize]
+    };
+    let mut all = Vec::new();
+    let mut after = [Vec::new(), Vec::new()];
+    for w in t.windows(2) {
+        let dt = (w[1].0.saturating_sub(w[0].0)) as f64 / 1000.0;
+        all.push(dt);
+        if w[0].1 < 2 {
+            after[w[0].1 as usize].push(dt);
+        }
+    }
+    let span = (t[t.len() - 1].0 - t[0].0) as f64 / 1e6;
+    let line = |v: &mut Vec<f64>| format!("p50 {:.2}, p90 {:.2}, p99 {:.2}, max {:.2}", pct(v, 0.5), pct(v, 0.9), pct(v, 0.99), pct(v, 1.0));
+    let (mut a0, mut a1) = (std::mem::take(&mut after[0]), std::mem::take(&mut after[1]));
+    Some(format!("{} presents below Streamline's in {:.2} s ({:.1} a second) for {} of the presenter's ({:.2} each); ms between them: {}; after a first: {}; after a second: {}", t.len(), span, t.len() as f64 / span.max(1e-6), frames, t.len() as f64 / frames as f64, line(&mut all), line(&mut a0), line(&mut a1)))
 }
 
 static OWN: Mutex<Option<Own>> = Mutex::new(None);
@@ -849,6 +1218,7 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
             own_free(o);
             return Err(e);
         }
+        below_base(&o, gpu.family);
         *OWN_CONSUMED.lock() = Some(OwnConsumed(device, o.consumed));
         crate::info!("native present: its own presenter on the executor's device, {} slots of {width}x{height} {format:?} pictures (main's device not made){}", o.slots.len(), if shared { "; on the executor's queue, under its lock (the graphics family has one queue, or DS_NATIVE_PRESENT_SHARED=1), each picture once its copy is done" } else { "" });
         *g = Some(o);
@@ -997,6 +1367,9 @@ unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
             .present_mode(mode)
             .clipped(true)
             .old_swapchain(old);
+        // (The swapchain DLSS-G makes below Streamline readable too, for the burst of what
+        // reaches the screen.)
+        ::native::upscale::dlss::below::ADD_USAGE.store(if caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC) { vk::ImageUsageFlags::TRANSFER_SRC.as_raw() } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         let sc = o.swapchain_d.create_swapchain(&sci, None).map_err(|e| format!("create swapchain: {e}"))?;
         if old != vk::SwapchainKHR::null() {
             // (Its frames done first: only this presenter uses its queue.)
@@ -1304,6 +1677,8 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         super::upscale::before_present();
         super::framegen::options_for(p.flip, (o.extent.width, o.extent.height), o.format, o.images.len() as u32);
         super::framegen::before_present(p.flip);
+        BELOW_FRAME.store(p.flip, std::sync::atomic::Ordering::Relaxed);
+        BELOW_SUB.store(0, std::sync::atomic::Ordering::Relaxed);
         let r = {
             let _q = o.shared.then(::native::gpu::queue_lock);
             o.swapchain_d.queue_present(o.queue, &pi)

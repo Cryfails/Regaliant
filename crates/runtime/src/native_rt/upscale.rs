@@ -346,6 +346,10 @@ fn chosen_mode() -> Mode {
 
 /// Streamline, started before the executor's device where the upscalers' folder has DLSS's files
 /// (`make_device`), kept for the run.
+/// Streamline's graphics queue (its family and index): DLSS-G presents on it, from a thread of
+/// its own (`present::below_capture` takes its frames there).
+pub(crate) static SL_GRAPHICS_QUEUE: OnceLock<(u32, u32)> = OnceLock::new();
+
 pub(crate) static SL: OnceLock<Sl> = OnceLock::new();
 /// The device took DLSS's additions and Streamline has it (`Gpu::extras_on`).
 static SL_DEVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -528,6 +532,7 @@ fn make_device_dlss(dir: &std::path::Path, asks: &[::native::gpu::Ask]) -> Resul
         let _t = super::dlss_check::trial("Streamline's start of NGX and DLSS's support query");
         let _g = no_foreign_layers();
         crate::mem::with_cuda_window("Streamline's start of NGX", || sl.set_vulkan_info(i, d, p, g, c, of))?;
+        let _ = SL_GRAPHICS_QUEUE.set(g);
         if sl.features.contains(&::native::upscale::dlss::FEATURE_DLSS_G) {
             super::framegen::note_support(sl, p);
         }

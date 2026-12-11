@@ -198,8 +198,14 @@ fn hostlife_barrier_sources_report_to_hostlife() {
     let (_, rest) = b.split_once("fn submit_wait_with_draw_seal").unwrap();
     let (body, _) = rest.split_once("fn fail_next_draw_recording").unwrap();
     assert_eq!(body.matches("submitted, super::super::hostlife::device_lost)").count(), 2);
-    assert!(body.contains("wait_stop(e, super::super::hostlife::device_lost)"));
+    assert!(body.contains("let waited = if IMAGE_SEAL"));
+    assert!(body.contains("take_picture_fence("));
     assert!(!body.contains("ERROR_DEVICE_LOST"), "no path names the loss without reporting it");
+    let (_, rest) = b.split_once("fn decide_picture_fence").unwrap();
+    let (wait, take) = rest.split_once("fn take_picture_fence").unwrap();
+    let (take, _) = take.split_once("impl VkRecorder").unwrap();
+    assert!(take.contains("decide_picture_fence(evaluation, waited)"));
+    assert!(wait.contains("wait_stop(error, super::super::hostlife::device_lost)"));
     let draw = src("src/gpu/native_frame/draw.rs");
     let (_, rest) = draw.split_once("fn queue_submit_result").unwrap();
     let (predicate, _) = rest.split_once("fn adopt_queue_submit_result").unwrap();

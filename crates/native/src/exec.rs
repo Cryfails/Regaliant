@@ -48,7 +48,7 @@ pub fn submitted_at(value: u64) -> Option<u64> {
     let t = SUB_NS[i].load(Ordering::Acquire);
     (SUB_VALUE[i].load(Ordering::Acquire) == value && t != 0).then_some(t)
 }
-pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
+pub use share::{share_usage, FgxCopy, SlotHandle, SHARE_SLOTS};
 pub use defer::Hook;
 pub use gfx::{build_gfx, gpl_in_play, shared_sets_on, BuiltGfx, RECT_PAD, DrawArgs, DynState, GfxDesc, GfxLibs, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
 pub use images::{block_of, tex_less, views_ahead, views_ahead_on, ImageArena, ImageDesc, NImage, Paged, SLAB_BYTES, TOP_ALONE_VIEWS};

@@ -29,6 +29,10 @@ static LOADED: AtomicBool = AtomicBool::new(false);
 /// the Frame Generation setting when it changes (`set_choice`) and by `native set fg <n>`.
 pub static AB_FG: AtomicU8 = AtomicU8::new(0);
 
+/// `native set fgkind n`: which frame generation the setting runs, 0 DLSS-G where it is offered
+/// and FSR's elsewhere, 1 FSR's on any card (a test of it on this RTX 4090).
+pub static AB_FG_KIND: AtomicU8 = AtomicU8::new(0);
+
 /// The most frames DLSS-G generates between two of the game's on this card (its state once
 /// loaded; 0 not known yet).
 static MAX_GEN: AtomicU32 = AtomicU32::new(0);
@@ -46,11 +50,13 @@ pub fn set_choice(v: u32) {
     crate::info!("native framegen: Frame Generation {} in the settings", ["off", "2x", "3x", "4x"][v as usize]);
 }
 
-/// Whether the settings offer Frame Generation: native runs on its own, DLSS-G's files are in
-/// the upscalers folder (the player's own), and the card has not been found without DLSS-G
-/// (known once Streamline has started on it: `note_support`).
+/// Whether the settings offer Frame Generation: native runs on its own, and DLSS-G's files are
+/// in the upscalers folder (the player's own) on a card not found without DLSS-G (known once
+/// Streamline has started on it: `note_support`), or FSR's library is there (its queues on the
+/// device, once it is made: `fsrfg::may_offer`).
 pub fn may_offer() -> bool {
-    super::own() && super::upscale::sl_features(&super::upscale::lib_dir()).contains(&FEATURE_DLSS_G) && WHY_NOT.lock().map(|w| w.is_empty()).unwrap_or(false)
+    let dlss_g = super::own() && super::upscale::sl_features(&super::upscale::lib_dir()).contains(&FEATURE_DLSS_G) && WHY_NOT.lock().map(|w| w.is_empty()).unwrap_or(false);
+    dlss_g || super::fsrfg::may_offer()
 }
 
 /// DLSS-G's and Reflex's support on the device's card (in the device's making, after
@@ -120,9 +126,9 @@ pub fn show_inputs() -> u8 {
 }
 
 /// Whether frame generation's HUD-less picture and UI alpha are made (`Front::fg_hudless`, the
-/// presenter's `own_fg_inputs`): while DLSS-G is loaded or `fgshow` shows them.
+/// presenter's `own_fg_inputs`): while DLSS-G is loaded, FSR's runs or `fgshow` shows them.
 pub fn inputs_wanted() -> bool {
-    loaded() || show_inputs() != 0
+    loaded() || super::fsrfg::on() || show_inputs() != 0
 }
 
 /// Why a frame went without its HUD-less picture or UI alpha: the first eight and then at
@@ -235,7 +241,7 @@ pub fn switch_due() -> Option<bool> {
     if (r == 1 && !chosen) || (r == 2 && chosen) {
         REFUSED.store(0, Relaxed);
     }
-    let want = chosen && offered();
+    let want = chosen && offered() && AB_FG_KIND.load(Relaxed) != 1;
     if want == loaded() {
         return None;
     }
@@ -437,8 +443,8 @@ pub fn options_for(f: u64, back: (u32, u32), format: ash::vk::Format, images: u3
     }
 }
 
-/// What happened below Streamline's present, for the log.
-fn below_notes() {
+/// What happened below Streamline's present or AMD's swapchain, for the log.
+pub(super) fn below_notes() {
     for m in ::native::upscale::dlss::below::take_notes() {
         crate::info!("native framegen: below Streamline: {m}");
     }

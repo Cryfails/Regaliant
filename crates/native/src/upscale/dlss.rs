@@ -561,11 +561,19 @@ pub mod below {
     use super::super::lib::Lib;
     use ash::vk;
     use std::ffi::{CStr, c_char};
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{FARPROC, HMODULE};
 
     static REAL_GPA: AtomicUsize = AtomicUsize::new(0);
+    // (A routed library's own imports, `route_lib`: the driver's functions they held.)
+    static LIB_PRESENT: AtomicUsize = AtomicUsize::new(0);
+    static LIB_CREATE: AtomicUsize = AtomicUsize::new(0);
+    static LIB_WAIT_IDLE: AtomicUsize = AtomicUsize::new(0);
+
+    /// The queue whose waits from a routed library take native's queue lock (`route_lib`): the
+    /// executor's queue where the presenter shares it (null: none).
+    pub static LOCKED_QUEUE: AtomicU64 = AtomicU64::new(0);
     static GIPA: AtomicUsize = AtomicUsize::new(0);
     static GDPA: AtomicUsize = AtomicUsize::new(0);
     static PRESENT: AtomicUsize = AtomicUsize::new(0);
@@ -664,6 +672,87 @@ pub mod below {
         }
     }
 
+    /// `lib`'s own imports of the driver's present, swapchain making and queue wait routed
+    /// through native's (AMD's frame generation library, which calls vulkan-1.dll itself rather
+    /// than through Streamline): its presents through the hook (`set_hook`), its swapchains made
+    /// with `ADD_USAGE` and kept (`made`), its waits for `LOCKED_QUEUE` under native's queue lock.
+    /// What happened to each, for the log.
+    pub fn route_lib(lib: &Lib) -> Vec<String> {
+        let mut said = Vec::new();
+        let routes: [(&str, usize, &AtomicUsize); 3] = [("vkQueuePresentKHR", lib_present as *const () as usize, &LIB_PRESENT), ("vkCreateSwapchainKHR", lib_create as *const () as usize, &LIB_CREATE), ("vkQueueWaitIdle", lib_wait_idle as *const () as usize, &LIB_WAIT_IDLE)];
+        for (name, with, at) in routes {
+            if at.load(Relaxed) != 0 {
+                continue;
+            }
+            // SAFETY: wrappers with the imports' signatures; none of the library's threads runs
+            // and nothing of it is called yet.
+            match unsafe { lib.patch_import("vulkan-1.dll", name, with) } {
+                Ok(old) => {
+                    at.store(old, Relaxed);
+                    said.push(format!("{name} routed through native's"));
+                }
+                Err(e) => said.push(format!("{name} not routed: {e}")),
+            }
+        }
+        said
+    }
+
+    unsafe extern "system" fn lib_present(queue: vk::Queue, info: *const vk::PresentInfoKHR) -> vk::Result {
+        // SAFETY: the library's import of the driver's present, kept by `route_lib`.
+        let real: vk::PFN_vkQueuePresentKHR = unsafe { std::mem::transmute::<usize, vk::PFN_vkQueuePresentKHR>(LIB_PRESENT.load(Relaxed)) };
+        match HOOK.get() {
+            // SAFETY: the hook's contract: it presents with `real`.
+            Some(h) => unsafe { h(real, queue, info) },
+            None => unsafe { real(queue, info) },
+        }
+    }
+
+    unsafe extern "system" fn lib_create(device: vk::Device, ci: *const vk::SwapchainCreateInfoKHR<'_>, alloc: *const vk::AllocationCallbacks<'_>, out: *mut vk::SwapchainKHR) -> vk::Result {
+        // SAFETY: the library's import of the driver's function, kept by `route_lib`.
+        let real: vk::PFN_vkCreateSwapchainKHR = unsafe { std::mem::transmute::<usize, vk::PFN_vkCreateSwapchainKHR>(LIB_CREATE.load(Relaxed)) };
+        unsafe { create_with(real, device, ci, alloc, out) }
+    }
+
+    /// The library's wait for a queue to empty: for `LOCKED_QUEUE`, an empty submission with a
+    /// fence under native's queue lock, then the fence waited for without it (native's
+    /// submissions go on meanwhile; a wait under the lock would hold them).
+    unsafe extern "system" fn lib_wait_idle(queue: vk::Queue) -> vk::Result {
+        use ash::vk::Handle;
+        // SAFETY: the library's import of the driver's function, kept by `route_lib`.
+        let real: vk::PFN_vkQueueWaitIdle = unsafe { std::mem::transmute::<usize, vk::PFN_vkQueueWaitIdle>(LIB_WAIT_IDLE.load(Relaxed)) };
+        let locked = LOCKED_QUEUE.load(Relaxed);
+        if locked == 0 || queue.as_raw() != locked {
+            return unsafe { real(queue) };
+        }
+        match QUEUE_FNS.get() {
+            // SAFETY: the device's functions, the queue its own; the fence made, waited for and
+            // destroyed here.
+            Some(d) => unsafe {
+                let fence = match d.create_fence(&vk::FenceCreateInfo::default(), None) {
+                    Ok(f) => f,
+                    Err(e) => return e,
+                };
+                let r = {
+                    let _g = crate::gpu::queue_lock();
+                    d.queue_submit(queue, &[], fence)
+                };
+                let r = r.and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX));
+                d.destroy_fence(fence, None);
+                match r {
+                    Ok(()) => vk::Result::SUCCESS,
+                    Err(e) => e,
+                }
+            },
+            None => {
+                let _g = crate::gpu::queue_lock();
+                unsafe { real(queue) }
+            }
+        }
+    }
+
+    /// The device's functions for `lib_wait_idle` (set with `LOCKED_QUEUE`).
+    pub static QUEUE_FNS: OnceLock<ash::Device> = OnceLock::new();
+
     type Gpa = unsafe extern "system" fn(HMODULE, *const u8) -> FARPROC;
 
     unsafe extern "system" fn gpa(m: HMODULE, name: *const u8) -> FARPROC {
@@ -721,16 +810,22 @@ pub mod below {
     }
 
     unsafe extern "system" fn create_swapchain(device: vk::Device, ci: *const vk::SwapchainCreateInfoKHR<'_>, alloc: *const vk::AllocationCallbacks<'_>, out: *mut vk::SwapchainKHR) -> vk::Result {
-        // SAFETY: the driver's vkCreateSwapchainKHR, kept when it was routed here; the caller's
-        // description, copied with the usage added.
+        // SAFETY: the driver's vkCreateSwapchainKHR, kept when it was routed here.
         let real: vk::PFN_vkCreateSwapchainKHR = unsafe { std::mem::transmute::<usize, vk::PFN_vkCreateSwapchainKHR>(CREATE.load(Relaxed)) };
+        unsafe { create_with(real, device, ci, alloc, out) }
+    }
+
+    /// A swapchain made with the driver's `real`, `ADD_USAGE` added (as asked where the driver
+    /// refuses it), kept for `made`.
+    unsafe fn create_with(real: vk::PFN_vkCreateSwapchainKHR, device: vk::Device, ci: *const vk::SwapchainCreateInfoKHR<'_>, alloc: *const vk::AllocationCallbacks<'_>, out: *mut vk::SwapchainKHR) -> vk::Result {
+        // SAFETY: the caller's description, copied with the usage added.
         let add = vk::ImageUsageFlags::from_raw(ADD_USAGE.load(Relaxed));
         let mut c = unsafe { *ci };
         let asked = c.image_usage;
         c.image_usage |= add;
         let mut r = unsafe { real(device, &c, alloc, out) };
         if r != vk::Result::SUCCESS && c.image_usage != asked {
-            note(format!("a swapchain below Streamline not made with {add:?} added ({r}): made as asked"));
+            note(format!("a swapchain below an SDK not made with {add:?} added ({r}): made as asked"));
             c.image_usage = asked;
             r = unsafe { real(device, &c, alloc, out) };
         }
@@ -742,9 +837,9 @@ pub mod below {
                 v.remove(0);
             }
             v.push(Made { swapchain: sc, format: c.image_format, extent: c.image_extent, usage: c.image_usage });
-            note(format!("a swapchain made below Streamline: {}x{} {:?}, {} images at least, {:?}, its images {:?}", c.image_extent.width, c.image_extent.height, c.image_format, c.min_image_count, c.present_mode, c.image_usage));
+            note(format!("a swapchain made below an SDK: {}x{} {:?}, {} images at least, {:?}, its images {:?}", c.image_extent.width, c.image_extent.height, c.image_format, c.min_image_count, c.present_mode, c.image_usage));
         } else {
-            note(format!("a swapchain below Streamline not made: {r}"));
+            note(format!("a swapchain below an SDK not made: {r}"));
         }
         r
     }

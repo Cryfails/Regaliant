@@ -40,6 +40,31 @@ pub struct Share {
     local: bool,
     /// Frame generation's inputs beside each slot's picture (`share_open_fg`).
     fg: Option<FgSlots>,
+    /// AMD frame generation's depth and motion vectors beside each slot's picture
+    /// (`share_open_fgx`).
+    fgx: Option<FgxSlots>,
+}
+
+/// AMD frame generation's inputs beside each local slot's picture (NATIVE-UPSCALERS.md, FSR
+/// frame generation): the frame's depth (its depth aspect's 32-bit floats, `R32_SFLOAT`) and
+/// motion vectors (`motion_format`), the share's size at most, copied from the buffers the
+/// frame's TAA left them in with the picture (`share_copy`), for the presenter's prepare.
+struct FgxSlots {
+    depth: Vec<vk::Image>,
+    motion: Vec<vk::Image>,
+    memories: Vec<vk::DeviceMemory>,
+    motion_format: vk::Format,
+    /// Per slot: written by an earlier copy (in GENERAL since).
+    written: Vec<bool>,
+}
+
+/// A picture's AMD frame generation inputs for `share_copy`: the buffers holding its depth and
+/// motion vectors (tightly packed rows of `size`), written by the frame's work before the copy.
+#[derive(Clone, Copy, Debug)]
+pub struct FgxCopy {
+    pub depth: vk::Buffer,
+    pub motion: vk::Buffer,
+    pub size: (u32, u32),
 }
 
 /// Frame generation's inputs beside each local slot's picture (NATIVE-UPSCALERS.md, DLSS-G): the
@@ -62,7 +87,7 @@ impl Exec {
         if self.share.is_some() {
             return Err("the share is open already".into());
         }
-        let mut sh = Share { width, height, format, images: Vec::new(), memories: Vec::new(), released: Vec::new(), local: false, fg: None };
+        let mut sh = Share { width, height, format, images: Vec::new(), memories: Vec::new(), released: Vec::new(), local: false, fg: None, fgx: None };
         let mut handles = Vec::new();
         let r = (|| -> Result<(), String> {
             for _ in 0..SHARE_SLOTS {
@@ -112,7 +137,7 @@ impl Exec {
         if self.share.is_some() {
             return Err("the share is open already".into());
         }
-        let mut sh = Share { width, height, format, images: Vec::new(), memories: Vec::new(), released: Vec::new(), local: true, fg: None };
+        let mut sh = Share { width, height, format, images: Vec::new(), memories: Vec::new(), released: Vec::new(), local: true, fg: None, fgx: None };
         let r = (|| -> Result<(), String> {
             for _ in 0..SHARE_SLOTS {
                 let (image, memory) = self.slot_image(width, height, format)?;
@@ -205,6 +230,71 @@ impl Exec {
         Ok(out)
     }
 
+    /// AMD frame generation's slots beside the local slots' pictures (made once per share, its
+    /// size): the depth's (`R32_SFLOAT`) and the motion vectors' (`motion_format`), for the
+    /// presenter to read as it reads the pictures'.
+    pub fn share_open_fgx(&mut self, motion_format: vk::Format) -> Result<(Vec<vk::Image>, Vec<vk::Image>), String> {
+        let (w, h) = {
+            let sh = self.share.as_ref().ok_or("no share")?;
+            if !sh.local {
+                return Err("the slots are another device's".into());
+            }
+            if let Some(x) = &sh.fgx {
+                if x.motion_format != motion_format {
+                    return Err(format!("motion vectors in {motion_format:?} for slots of {:?}", x.motion_format));
+                }
+                return Ok((x.depth.clone(), x.motion.clone()));
+            }
+            (sh.width, sh.height)
+        };
+        let mut x = FgxSlots { depth: Vec::new(), motion: Vec::new(), memories: Vec::new(), motion_format, written: Vec::new() };
+        let r = (|| -> Result<(), String> {
+            for _ in 0..SHARE_SLOTS {
+                let (i, m) = self.slot_image(w, h, vk::Format::R32_SFLOAT)?;
+                x.depth.push(i);
+                x.memories.push(m);
+                let (i, m) = self.slot_image(w, h, motion_format)?;
+                x.motion.push(i);
+                x.memories.push(m);
+                x.written.push(false);
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            Self::fgx_free(&self.gpu.device, &x);
+            return Err(e);
+        }
+        let out = (x.depth.clone(), x.motion.clone());
+        if let Some(sh) = self.share.as_mut() {
+            sh.fgx = Some(x);
+        }
+        Ok(out)
+    }
+
+    fn fgx_free(device: &ash::Device, x: &FgxSlots) {
+        unsafe {
+            for &i in x.depth.iter().chain(&x.motion) {
+                device.destroy_image(i, None);
+            }
+            for &m in &x.memories {
+                device.free_memory(m, None);
+            }
+        }
+    }
+
+    /// AMD frame generation's slots closed (it was turned off; the presenter reads them no
+    /// more): freed once the GPU is past the work recorded so far.
+    pub fn share_close_fgx(&mut self) {
+        let Some(x) = self.share.as_mut().and_then(|s| s.fgx.take()) else { return };
+        let device = self.gpu.device.clone();
+        self.retire_fn(Box::new(move || Self::fgx_free(&device, &x)));
+    }
+
+    /// AMD frame generation's slots' motion vectors' format, if they are open.
+    pub fn share_fgx_format(&self) -> Option<vk::Format> {
+        self.share.as_ref().and_then(|s| s.fgx.as_ref()).map(|x| x.motion_format)
+    }
+
     /// Frame generation's slots' UI format, if they are open.
     pub fn share_fg_ui_format(&self) -> Option<vk::Format> {
         self.share.as_ref().and_then(|s| s.fg.as_ref()).map(|f| f.ui_format)
@@ -239,7 +329,10 @@ impl Exec {
     /// value that tells the copy done (`done`). `fg`: frame generation's inputs of the same
     /// picture (the HUD-less picture, the UI alpha: images of the share's size in GENERAL),
     /// copied into the slot's own beside it (`share_open_fg`).
-    pub fn share_copy(&mut self, src: &NImage, slot: usize, fg: Option<(vk::Image, vk::Image)>) -> Result<u64, String> {
+    ///
+    /// `fgx`: AMD frame generation's depth and motion vectors of the same picture, from its
+    /// buffers into the slot's own beside it (`share_open_fgx`).
+    pub fn share_copy(&mut self, src: &NImage, slot: usize, fg: Option<(vk::Image, vk::Image)>, fgx: Option<FgxCopy>) -> Result<u64, String> {
         let (dst, released, w, h, local) = {
             let sh = self.share.as_ref().ok_or("no share")?;
             if (src.desc.width, src.desc.height, src.desc.format) != (sh.width, sh.height, sh.format) {
@@ -299,6 +392,20 @@ impl Exec {
                     d.cmd_copy_image(cb, hl, vk::ImageLayout::GENERAL, slots.hudless[slot], vk::ImageLayout::GENERAL, &[copy]);
                     d.cmd_copy_image(cb, ui, vk::ImageLayout::GENERAL, slots.ui[slot], vk::ImageLayout::GENERAL, &[copy]);
                 }
+                // (AMD frame generation's depth and motion vectors from their buffers, the frame's
+                // render size at the slots' corner.)
+                if let (Some(c), Some(x)) = (fgx, self.share.as_ref().and_then(|s| s.fgx.as_ref())) {
+                    let old = if x.written[slot] { vk::ImageLayout::GENERAL } else { vk::ImageLayout::UNDEFINED };
+                    let to: Vec<vk::ImageMemoryBarrier> = [x.depth[slot], x.motion[slot]]
+                        .iter()
+                        .map(|&i| vk::ImageMemoryBarrier::default().image(i).subresource_range(range).old_layout(old).new_layout(vk::ImageLayout::GENERAL).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE))
+                        .collect();
+                    d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &to);
+                    let (rw, rh) = (c.size.0.min(w), c.size.1.min(h));
+                    let region = vk::BufferImageCopy::default().buffer_row_length(c.size.0).image_subresource(layers).image_extent(vk::Extent3D { width: rw, height: rh, depth: 1 });
+                    d.cmd_copy_buffer_to_image(cb, c.depth, x.depth[slot], vk::ImageLayout::GENERAL, &[region]);
+                    d.cmd_copy_buffer_to_image(cb, c.motion, x.motion[slot], vk::ImageLayout::GENERAL, &[region]);
+                }
             } else {
                 d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[acquire]);
                 d.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, &[copy]);
@@ -311,6 +418,9 @@ impl Exec {
             sh.released[slot] = true;
             if let (Some(_), Some(f)) = (fg, sh.fg.as_mut()) {
                 f.written[slot] = true;
+            }
+            if let (Some(_), Some(x)) = (fgx, sh.fgx.as_mut()) {
+                x.written[slot] = true;
             }
         }
         self.stats.shared_copies += 1;
@@ -351,6 +461,9 @@ impl Exec {
     fn share_free(device: &ash::Device, sh: &Share) {
         if let Some(fg) = &sh.fg {
             Self::fg_free(device, fg);
+        }
+        if let Some(x) = &sh.fgx {
+            Self::fgx_free(device, x);
         }
         unsafe {
             for &i in &sh.images {

@@ -14,7 +14,7 @@ use ash::vk::Handle;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 
-type Ctx = *mut c_void;
+pub(super) type Ctx = *mut c_void;
 
 /// A context handed from the executor's thread to the recording worker's or to a retirement
 /// (the API's contexts are plain handles; every call on them goes through `Fsr`'s lock).
@@ -23,19 +23,19 @@ pub struct Context(Ctx);
 
 // SAFETY: a handle, used only under the owner's lock.
 unsafe impl Send for Context {}
-type PfnCreate = unsafe extern "C" fn(*mut Ctx, *mut Header, *const c_void) -> u32;
-type PfnDestroy = unsafe extern "C" fn(*mut Ctx, *const c_void) -> u32;
-type PfnQuery = unsafe extern "C" fn(*mut Ctx, *mut Header) -> u32;
-type PfnDispatch = unsafe extern "C" fn(*mut Ctx, *const Header) -> u32;
+pub(super) type PfnCreate = unsafe extern "C" fn(*mut Ctx, *mut Header, *const c_void) -> u32;
+pub(super) type PfnDestroy = unsafe extern "C" fn(*mut Ctx, *const c_void) -> u32;
+pub(super) type PfnQuery = unsafe extern "C" fn(*mut Ctx, *mut Header) -> u32;
+pub(super) type PfnDispatch = unsafe extern "C" fn(*mut Ctx, *const Header) -> u32;
 
 #[repr(C)]
-struct Header {
-    ty: u64,
-    next: *mut Header,
+pub(super) struct Header {
+    pub(super) ty: u64,
+    pub(super) next: *mut Header,
 }
 
 impl Header {
-    fn new(ty: u64) -> Header {
+    pub(super) fn new(ty: u64) -> Header {
         Header { ty, next: std::ptr::null_mut() }
     }
 }
@@ -44,8 +44,8 @@ const EFFECT_UPSCALE: u64 = 0x0001_0000;
 const CREATE_UPSCALE: u64 = EFFECT_UPSCALE;
 const DISPATCH_UPSCALE: u64 = EFFECT_UPSCALE | 1;
 const QUERY_RENDER_SIZE: u64 = EFFECT_UPSCALE | 3;
-const QUERY_PROVIDER_VERSION: u64 = 6;
-const CREATE_BACKEND_VK: u64 = 0x0100_0000 | 3;
+pub(super) const QUERY_PROVIDER_VERSION: u64 = 6;
+pub(super) const CREATE_BACKEND_VK: u64 = 0x0100_0000 | 3;
 
 const UPSCALE_HDR: u32 = 1 << 0;
 const UPSCALE_DEPTH_INVERTED: u32 = 1 << 3;
@@ -59,14 +59,14 @@ const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Dims {
-    width: u32,
-    height: u32,
+pub(super) struct Dims {
+    pub(super) width: u32,
+    pub(super) height: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct ResDesc {
+pub(super) struct ResDesc {
     ty: u32,
     format: u32,
     width: u32,
@@ -79,10 +79,10 @@ struct ResDesc {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Res {
-    resource: *mut c_void,
-    desc: ResDesc,
-    state: u32,
+pub(super) struct Res {
+    pub(super) resource: *mut c_void,
+    pub(super) desc: ResDesc,
+    pub(super) state: u32,
 }
 
 impl Default for Res {
@@ -101,16 +101,16 @@ struct CreateUpscale {
 }
 
 #[repr(C)]
-struct DeviceContext {
-    device: vk::Device,
-    pdev: vk::PhysicalDevice,
-    gdpa: vk::PFN_vkGetDeviceProcAddr,
+pub(super) struct DeviceContext {
+    pub(super) device: vk::Device,
+    pub(super) pdev: vk::PhysicalDevice,
+    pub(super) gdpa: vk::PFN_vkGetDeviceProcAddr,
 }
 
 #[repr(C)]
-struct CreateBackendVk {
-    header: Header,
-    ctx: DeviceContext,
+pub(super) struct CreateBackendVk {
+    pub(super) header: Header,
+    pub(super) ctx: DeviceContext,
 }
 
 #[repr(C)]
@@ -151,14 +151,14 @@ struct QueryRenderSize {
 }
 
 #[repr(C)]
-struct QueryProvider {
-    header: Header,
-    id: u64,
-    name: *const c_char,
+pub(super) struct QueryProvider {
+    pub(super) header: Header,
+    pub(super) id: u64,
+    pub(super) name: *const c_char,
 }
 
 /// The FSR API's surface format of a Vulkan format (its header's own mapping; 0: unknown).
-fn surface_format(f: vk::Format) -> u32 {
+pub(super) fn surface_format(f: vk::Format) -> u32 {
     use vk::Format as F;
     match f {
         F::R32G32B32A32_UINT => 2,
@@ -204,7 +204,7 @@ fn has_stencil(f: vk::Format) -> bool {
 
 /// An image as the FSR API describes it (its header's description of a Vulkan image: depth
 /// formats with the depth usage, which makes the backend's views depth-aspect ones).
-fn res(i: &Img, uav: bool) -> Result<Res, String> {
+pub(super) fn res(i: &Img, uav: bool) -> Result<Res, String> {
     let format = surface_format(i.format);
     if format == 0 {
         return Err(format!("FSR has no format for {:?}", i.format));
@@ -247,7 +247,7 @@ pub fn take_messages() -> Vec<String> {
 }
 
 /// The signer AMD's libraries carry.
-const AMD: &str = "Advanced Micro Devices";
+pub(super) const AMD: &str = "Advanced Micro Devices";
 
 pub struct Fsr {
     _lib: Lib,

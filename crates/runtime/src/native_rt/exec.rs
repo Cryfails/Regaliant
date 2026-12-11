@@ -1799,7 +1799,8 @@ pub fn set_switch(name: &str, value: u8) -> Result<(), String> {
         "fg" => &super::framegen::AB_FG,
         "fgdiag" => &super::framegen::AB_FG_DIAG,
         "fgshow" => &super::framegen::AB_FG_SHOW,
-        _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, fsrmask, maskdump, updump, mvclean, poke, pokeat, pokesize, fg, fgdiag, fgshow, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
+        "fgkind" => &super::framegen::AB_FG_KIND,
+        _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, fsrmask, maskdump, updump, mvclean, poke, pokeat, pokesize, fg, fgdiag, fgshow, fgkind, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
     };
     v.store(value, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -19850,7 +19851,7 @@ impl Lister {
         }
         if self.share_form == 2 {
             if let Some((width, height, bgra)) = self.img.picture_at(&mut self.ex, a) {
-                super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Host(bgra), fg: false });
+                super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Host(bgra), fg: false, fgx: false });
             }
             return;
         }
@@ -19894,13 +19895,14 @@ impl Lister {
         }
         // (Frame generation's inputs of this picture: copied beside it.)
         let fg = if super::own() { self.fg_inputs_for(a) } else { None };
+        let fgx = if super::own() { self.fgx_inputs_for(flip) } else { None };
         let Some(img) = self.img.display_image(a) else { return };
-        match self.ex.share_copy(img, slot, fg) {
+        match self.ex.share_copy(img, slot, fg, fgx) {
             Ok(v) => {
                 self.share_n += 1;
                 self.share_slots[slot] = self.share_n;
                 if let Some((width, height, _)) = self.ex.share_desc() {
-                    super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Slot { slot, n: self.share_n, ready: v }, fg: fg.is_some() });
+                    super::present::publish(super::present::Picture { addr: a, tag, flip, width, height, px: super::present::Pixels::Slot { slot, n: self.share_n, ready: v }, fg: fg.is_some(), fgx: fgx.is_some() });
                 }
                 // (Diagnosis: the first six, every 30th and the four after each sync or check read
                 // back too: their buffer's content.)
@@ -21597,6 +21599,37 @@ impl Lister {
             },
         }
         Some((hl, ui))
+    }
+
+    /// FSR frame generation's depth and motion vectors of the picture of frame `f` (staged at its
+    /// TAA, `fsrfg::stage_for`), for their copy beside it. The slots beside the pictures' are
+    /// opened, and given to the presenter, at the first.
+    fn fgx_inputs_for(&mut self, f: u64) -> Option<::native::exec::FgxCopy> {
+        // (Turned off: the slots closed, once the presenter has let them go.)
+        if !super::fsrfg::on() {
+            if self.ex.share_fgx_format().is_some() {
+                super::present::detach_fgx();
+                self.ex.share_close_fgx();
+                crate::info!("native present: FSR frame generation's slots closed");
+            }
+            return None;
+        }
+        let (c, motion_format) = super::fsrfg::copy_for(f)?;
+        match self.ex.share_fgx_format() {
+            Some(m) if m == motion_format => {}
+            Some(m) => {
+                super::framegen::inputs_note(format!("motion vectors in {motion_format:?} for FSR frame generation's slots of {m:?}: not copied"));
+                return None;
+            }
+            None => match self.ex.share_open_fgx(motion_format) {
+                Ok((d, m)) => super::present::attach_fgx(d, m, motion_format),
+                Err(e) => {
+                    super::framegen::inputs_note(format!("FSR frame generation's slots: {e}"));
+                    return None;
+                }
+            },
+        }
+        Some(c)
     }
 
     /// Stage B (`upscale::DONE`): the output pass reads native's composite at the upscaler's

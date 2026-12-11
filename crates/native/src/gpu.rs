@@ -131,6 +131,11 @@ pub struct Gpu {
     /// swapchain, or `DS_NATIVE_PRESENT_SHARED=1`: the presenter then shares `queue`, its calls
     /// under `QUEUE_LOCK`).
     pub pqueue: Option<vk::Queue>,
+    /// AMD's frame generation swapchain's own queues (`WANT_FG_QUEUES`), each (family, index,
+    /// queue): its present queue, its image acquire queue, its async compute queue (None: not
+    /// asked for, or the device lacks them: `fg_queues_said`).
+    pub fg_queues: Option<[(u32, u32, vk::Queue); 3]>,
+    pub fg_queues_said: String,
     /// VK_EXT_memory_budget is enabled (`device_budget`, `host_budget`).
     pub memory_budget: bool,
     /// Pageable device memory with priorities (VK_EXT_pageable_device_local_memory with
@@ -393,6 +398,45 @@ pub static QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Native's queues by name, for other libraries' use of them in the log (`queue_name`): the
 /// executor's, the presenter's, the compute queue and the second compute queue.
 static QUEUE_NAMES: std::sync::Mutex<Vec<(u64, &'static str)>> = std::sync::Mutex::new(Vec::new());
+
+/// The device is made with AMD's frame generation swapchain's three queues (`Gpu::fg_queues`):
+/// set by the runtime where that library is in the upscalers folder, before the device is made.
+pub static WANT_FG_QUEUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The three queues AMD's frame generation swapchain takes beside the game's, as its sample
+/// picks them (FSR SDK 2.4, interface facts): (family, index) of its present queue (a graphics
+/// and compute family that can present, else a transfer one), its image acquire queue (the
+/// family with the fewest abilities) and its async compute queue (compute without graphics
+/// where there is one), each a queue not yet taken in `counts`, which takes them; or why not.
+fn fg_queues_from(families: &[vk::QueueFamilyProperties], counts: &mut Vec<(u32, u32)>, presents: &dyn Fn(u32) -> bool) -> Result<[(u32, u32); 3], String> {
+    let used = |c: &[(u32, u32)], f: u32| c.iter().find(|q| q.0 == f).map_or(0, |q| q.1);
+    let has = |f: u32, bits: vk::QueueFlags| families[f as usize].queue_flags.contains(bits);
+    let pick = |c: &[(u32, u32)], ok: &dyn Fn(u32) -> bool| (0..families.len() as u32).find(|&f| ok(f) && families[f as usize].queue_count > used(c, f));
+    let take = |c: &mut Vec<(u32, u32)>, f: u32| -> (u32, u32) {
+        match c.iter_mut().find(|q| q.0 == f) {
+            Some(q) => {
+                q.1 += 1;
+                (f, q.1 - 1)
+            }
+            None => {
+                c.push((f, 1));
+                (f, 0)
+            }
+        }
+    };
+    let mut c = counts.clone();
+    let g = vk::QueueFlags::GRAPHICS;
+    let k = vk::QueueFlags::COMPUTE;
+    let t = vk::QueueFlags::TRANSFER;
+    let present = pick(&c, &|f| has(f, g | k) && presents(f)).or_else(|| pick(&c, &|f| has(f, t) && presents(f))).ok_or("no family with a free queue that can present")?;
+    let present = take(&mut c, present);
+    let acquire = pick(&c, &|f| !has(f, k) && !has(f, g) && !has(f, t)).or_else(|| pick(&c, &|f| !has(f, k) && !has(f, g))).or_else(|| pick(&c, &|f| !has(f, g))).ok_or("no family without graphics with a free queue")?;
+    let acquire = take(&mut c, acquire);
+    let compute = pick(&c, &|f| has(f, k) && !has(f, g)).or_else(|| pick(&c, &|f| has(f, k))).ok_or("no compute family with a free queue")?;
+    let compute = take(&mut c, compute);
+    *counts = c;
+    Ok([present, acquire, compute])
+}
 
 /// What `q` is to native (None: none of its queues).
 pub fn queue_name(q: vk::Queue) -> Option<&'static str> {
@@ -2254,9 +2298,13 @@ impl Gpu {
         let mut of_said = String::new();
         let mut sl_f12: Option<Vec<vk::Bool32>> = None;
         let mut sl_f13: Option<Vec<vk::Bool32>> = None;
+        let mut want_pid = false;
+        // (Streamline names both buffer device address extensions, which a device must not take
+        // together: the core one alone where the device has it, native's own need anyway.)
+        let bda_ext = |n: &std::ffi::CStr| n == ash::ext::buffer_device_address::NAME && has_ext(ash::khr::buffer_device_address::NAME);
         let use_extras = match extras {
             Some(x) if extras_why.is_none() => {
-                let lacks: Vec<String> = x.device_exts.iter().filter(|n| !has_ext(n)).map(|n| n.to_string_lossy().into_owned()).collect();
+                let lacks: Vec<String> = x.device_exts.iter().filter(|n| !has_ext(n) && !bda_ext(n)).map(|n| n.to_string_lossy().into_owned()).collect();
                 let have12_b = bools12(&mut have12).to_vec();
                 let have13_b = bools13(&mut have13).to_vec();
                 let mut on12 = bools12(&mut f12).to_vec();
@@ -2326,9 +2374,21 @@ impl Gpu {
                     sl_f13 = Some(on13);
                     for n in &x.device_exts {
                         // SAFETY: as the instance's names.
-                        if !ext_names.iter().any(|&p| unsafe { std::ffi::CStr::from_ptr(p) } == n.as_c_str()) {
+                        if !bda_ext(n) && !ext_names.iter().any(|&p| unsafe { std::ffi::CStr::from_ptr(p) } == n.as_c_str()) {
                             ext_names.push(n.as_ptr());
                         }
+                    }
+                    // (VK_NV_low_latency2 needs VK_KHR_present_id, which Streamline leaves out:
+                    // added where the device has it, its feature on where it has that.)
+                    // SAFETY: as the instance's names.
+                    let named = |names: &[*const std::ffi::c_char], n: &std::ffi::CStr| names.iter().any(|&p| unsafe { std::ffi::CStr::from_ptr(p) } == n);
+                    if named(&ext_names, ash::nv::low_latency2::NAME) && !named(&ext_names, ash::khr::present_id::NAME) && has_ext(ash::khr::present_id::NAME) {
+                        ext_names.push(ash::khr::present_id::NAME.as_ptr());
+                        let mut f = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+                        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+                        // SAFETY: the picked device of this instance.
+                        unsafe { instance.get_physical_device_features2(pick, &mut f2) };
+                        want_pid = f.present_id == vk::TRUE;
                     }
                     if sl_of.is_some() && !ext_names.iter().any(|&p| unsafe { std::ffi::CStr::from_ptr(p) } == ash::nv::optical_flow::NAME) {
                         ext_names.push(ash::nv::optical_flow::NAME.as_ptr());
@@ -2398,12 +2458,28 @@ impl Gpu {
             ask_names.push(needs);
         }
         let mut mutable_f = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
+        // (AMD's frame generation swapchain's queues, after native's and an SDK's.)
+        let (fg_at, fg_queues_said) = if !want_swapchain || !WANT_FG_QUEUES.load(std::sync::atomic::Ordering::Relaxed) {
+            (None, "not asked for".to_string())
+        } else {
+            let w32 = want_surface.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance));
+            // SAFETY: a family index of the picked device.
+            let presents = |f: u32| w32.as_ref().is_some_and(|w| unsafe { w.get_physical_device_win32_presentation_support(pick, f) });
+            match fg_queues_from(&families, &mut counts, &presents) {
+                Ok(a) => (Some(a), format!("its present queue {:?}, its image acquire queue {:?}, its async compute queue {:?} (family, index)", a[0], a[1], a[2])),
+                Err(e) => (None, e),
+            }
+        };
         let prios: Vec<Vec<f32>> = counts.iter().map(|&(_, n)| vec![1.0f32; n as usize]).collect();
         let qinfo: Vec<vk::DeviceQueueCreateInfo> = counts.iter().zip(&prios).filter(|(c, _)| c.1 > 0).map(|(c, p)| vk::DeviceQueueCreateInfo::default().queue_family_index(c.0).queue_priorities(p)).collect();
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_features(&features).enabled_extension_names(&ext_names).push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
         let mut of_f = vk::PhysicalDeviceOpticalFlowFeaturesNV::default().optical_flow(true);
         if use_extras && sl_of.is_some() {
             dinfo = dinfo.push_next(&mut of_f);
+        }
+        let mut pid_f = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+        if use_extras && want_pid {
+            dinfo = dinfo.push_next(&mut pid_f);
         }
         if want_mutable {
             dinfo = dinfo.push_next(&mut mutable_f);
@@ -2480,6 +2556,8 @@ impl Gpu {
         let ext_host = want_host.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
         let queue = unsafe { device.get_device_queue(family, 0) };
         let pqueue = pq.then(|| unsafe { device.get_device_queue(family, 1) });
+        // SAFETY: queues the device was made with (`fg_queues_from`).
+        let fg_queues = fg_at.map(|a| a.map(|(f, i)| (f, i, unsafe { device.get_device_queue(f, i) })));
         // (The window's surface and the swapchain's functions: an upscaler SDK's proxies of them
         // where it took the device (its hooks of the presents), else the loader's.)
         let (surface_i, win32_i, swapchain_d) = match extras.filter(|_| extras_on) {
@@ -2502,6 +2580,9 @@ impl Gpu {
             use ash::vk::Handle;
             v.clear();
             v.extend([(Some(queue), "the executor's queue"), (pqueue, "the presenter's queue"), (cqueue, "the compute queue"), (jqueue, "the second compute queue")].into_iter().filter_map(|(q, n)| q.map(|q| (q.as_raw(), n))));
+            if let Some(f) = &fg_queues {
+                v.extend([(f[0].2.as_raw(), "AMD frame generation's present queue"), (f[1].2.as_raw(), "AMD frame generation's image acquire queue"), (f[2].2.as_raw(), "AMD frame generation's async compute queue")]);
+            }
         }
         let share_families: Vec<u32> = cfam.map_or(Vec::new(), |c| vec![family, c]);
         let mem = unsafe { instance.get_physical_device_memory_properties(pick) };
@@ -2536,7 +2617,7 @@ impl Gpu {
         } else {
             (None, gpl_said)
         };
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
     }
 
     /// vkDeviceWaitIdle, through an upscaler SDK's proxy where it has the device (`Extras`: its

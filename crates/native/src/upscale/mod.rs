@@ -6,6 +6,7 @@
 
 pub mod dlss;
 pub mod fsr;
+pub mod fsrfg;
 pub mod kernels;
 pub mod lib;
 pub mod xess;

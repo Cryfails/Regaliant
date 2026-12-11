@@ -1282,19 +1282,29 @@ unsafe fn describe_fatal(process: HANDLE, tid: u32, rec: &EXCEPTION_RECORD, modu
             let mut c: Aligned = std::mem::zeroed();
             c.0.ContextFlags = CONTEXT_CONTROL_AMD64;
             if GetThreadContext(th, &mut c.0) != 0 {
-                let mut words = [0u64; 256];
-                let mut got = 0usize;
-                if ReadProcessMemory(process, c.0.Rsp as _, words.as_mut_ptr() as _, std::mem::size_of_val(&words), &mut got) != 0 || got > 0 {
+                // (8 KiB of the stack, 2 KiB at a time so that its end stops the reading, not the
+                // read: 2 KiB and 12 addresses filled up inside a driver's frames, 2026-12-11.)
+                let mut at = c.0.Rsp;
+                'chunks: for _ in 0..4 {
+                    let mut words = [0u64; 256];
+                    let mut got = 0usize;
+                    if ReadProcessMemory(process, at as _, words.as_mut_ptr() as _, std::mem::size_of_val(&words), &mut got) == 0 && got == 0 {
+                        break;
+                    }
                     for &w in words.iter().take(got / 8) {
                         if let Some(m) = module_at(modules, w)
                             && !calls.contains(&m)
                         {
                             calls.push(m);
-                            if calls.len() == 12 {
-                                break;
+                            if calls.len() == 32 {
+                                break 'chunks;
                             }
                         }
                     }
+                    if got < std::mem::size_of_val(&words) {
+                        break;
+                    }
+                    at += got as u64;
                 }
             }
             CloseHandle(th);

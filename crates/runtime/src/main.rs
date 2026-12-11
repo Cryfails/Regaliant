@@ -1818,7 +1818,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
             _ => Err(format!("unknown command '{cmd}'")),
         };
         match result {
-            Ok(()) => info!("control: '{line}' at flip {flip}"),
+            // (With the presents below frame generation's counted so far, where there are any:
+            // the displayed rate of a script's measured phase, `fgnotes.py`.)
+            Ok(()) => match crate::native_rt::present::below_count() {
+                0 => info!("control: '{line}' at flip {flip}"),
+                n => info!("control: '{line}' at flip {flip}; {n} presents below frame generation's"),
+            },
             Err(e) => warn!("control: '{line}': {e}"),
         }
     }

@@ -85,15 +85,35 @@ pub fn choice() -> Choice {
 
 /// Whether native offers upscaler `k` on this PC (the PC menu's choices while native renders,
 /// `gpu::upscale::choices`): FSR unless it failed, DLSS and XeSS where the device took their
-/// additions (`make_device`) and they have not failed.
+/// additions (`make_device`) and they have not failed. Before the device is made (the menu's
+/// list is made at the game's start, seconds before it) DLSS and XeSS are offered where their
+/// files are in the upscalers' folder: a choice the device then cannot run keeps the title's TAA,
+/// said in the log (`said_unavailable`).
 pub fn offers(k: crate::gpu::upscale::Kind) -> bool {
     use crate::gpu::upscale::Kind;
+    let known = UPSCALERS_KNOWN.load(Relaxed);
+    let env_off = |v: &str| std::env::var(v).ok().as_deref() == Some("0");
     match k {
         Kind::Fsr => !FAILED[Choice::Fsr as usize].load(Relaxed),
-        Kind::Dlss => SL_DEVICE.load(Relaxed) && !FAILED[Choice::Dlss as usize].load(Relaxed),
-        Kind::Xess => XESS_DEVICE.load(Relaxed) && !FAILED[Choice::Xess as usize].load(Relaxed),
+        Kind::Dlss => !FAILED[Choice::Dlss as usize].load(Relaxed) && if known { SL_DEVICE.load(Relaxed) } else { !env_off("DS_NATIVE_DLSS") && DLSS_FILES.iter().all(|n| lib_dir().join(n).is_file()) },
+        Kind::Xess => !FAILED[Choice::Xess as usize].load(Relaxed) && if known { XESS_DEVICE.load(Relaxed) } else { !env_off("DS_NATIVE_XESS") && lib_dir().join("libxess.dll").is_file() },
         Kind::Off => false,
     }
+}
+
+/// The device was made: the upscalers it runs are known from now (`offers`).
+static UPSCALERS_KNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The upscaler chosen, where the device just made cannot run it (offered before it was made by
+/// its files alone), said in the log: the title's TAA runs while it is chosen.
+fn said_unavailable() {
+    let c = choice();
+    let why = match c {
+        Choice::Dlss if !SL_DEVICE.load(Relaxed) => "DLSS did not start on this PC (its reason above)",
+        Choice::Xess if !XESS_DEVICE.load(Relaxed) => "XeSS did not start on this PC (its reason above)",
+        _ => return,
+    };
+    crate::warn!("native upscaler: {} chosen, {why}: the title's TAA while it is chosen", c.name());
 }
 
 /// The Upscaling modes in the PC tab's order (`dispmode::UPSCALE_MODE`).
@@ -217,10 +237,10 @@ pub fn active() -> bool {
 }
 
 /// Whether the executor stops after the title's TAA (`after_taa`): an upscaler runs in its
-/// place, or frame generation takes the frame's inputs there (the title's TAA keeps its own
-/// picture then).
+/// place, or frame generation (DLSS-G or FSR's) takes the frame's inputs there (the title's TAA
+/// keeps its own picture then).
 pub fn taa_hooked() -> bool {
-    active() || super::framegen::loaded()
+    active() || super::framegen::loaded() || super::fsrfg::on()
 }
 
 // ---- XeSS (NATIVE-UPSCALERS.md "XeSS") ----
@@ -436,10 +456,18 @@ pub fn make_device() -> Result<::native::gpu::Gpu, String> {
         None => Err("XeSS's library is not loaded".to_string()),
     };
     let asks: Vec<::native::gpu::Ask> = xess.as_ref().map(|(_, exts)| ::native::gpu::Ask { name: "XeSS", instance_exts: exts.clone(), device: &needs }).into_iter().collect();
+    // (AMD's frame generation's own queues where its library is in the folder.)
+    let fsrfg = super::fsrfg::library_here(&dir);
+    ::native::gpu::WANT_FG_QUEUES.store(fsrfg, Relaxed);
     let g = make_device_dlss(&dir, &asks)?;
     for s in &g.asks_said {
         crate::info!("native upscaler: the device's additions for {s}");
     }
+    if fsrfg {
+        crate::info!("native framegen: AMD's frame generation's queues: {}", g.fg_queues_said);
+    }
+    super::fsrfg::set_queues(g.fg_queues);
+    super::fsrfg::device_known();
     xess_messages();
     if let Some((lib, _)) = &xess
         && g.asks_on.contains(&"XeSS")
@@ -451,6 +479,8 @@ pub fn make_device() -> Result<::native::gpu::Gpu, String> {
             crate::warn!("native upscaler: XeSS not offered: it gave no render size on this device");
         }
     }
+    UPSCALERS_KNOWN.store(true, Relaxed);
+    said_unavailable();
     Ok(g)
 }
 
@@ -1011,14 +1041,20 @@ fn fg_alone(ex: &mut Exec, up: &mut Up, flip: u64, t: &TaaInputs) {
     };
     let f = super::framegen::index_at_taa(flip);
     let dev = device.clone();
+    // (DLSS-G's tags, or FSR frame generation's copies of the depth and the vectors' copy.)
+    let dlss_g = super::framegen::loaded();
+    let stage = super::fsrfg::stage_for(ex, u64::from(f), &view, depth, motion);
     let r = ex.hook_tagged(TAG_FG, Box::new(move |cb| {
         let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)];
         unsafe {
             Merge::record_mask(&dev, cb, pipeline, layout, set, pc);
             dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]);
         }
-        if let Err(e) = super::framegen::tag_frame(cb, f, &view, depth, motion) {
+        if dlss_g && let Err(e) = super::framegen::tag_frame(cb, f, &view, depth, motion) {
             super::framegen::tag_failed(f, &e);
+        }
+        if let Some(s) = &stage {
+            s.record(&dev, cb);
         }
         sl_messages();
     }));
@@ -1351,6 +1387,8 @@ impl Up {
 /// `Front::upscale_composite`).
 pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &TaaInputs) {
     let taa_view = t.output_view;
+    // (FSR frame generation's staging freed once it is off.)
+    super::fsrfg::stage_release(ex);
     let ch = choice();
     let mut g = UP.lock().unwrap_or_else(|e| e.into_inner());
     let up = g.get_or_insert_with(Up::new);
@@ -1387,7 +1425,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         // (Frame generation's inputs all the same, the scene's: the title's TAA makes the
         // picture.)
         let (vw, vh, _) = up.view;
-        if super::framegen::loaded() && ((o.width, o.height) == (vw, vh) || (o.width, o.height) == crate::dispmode::render_size()) {
+        if (super::framegen::loaded() || super::fsrfg::on()) && ((o.width, o.height) == (vw, vh) || (o.width, o.height) == crate::dispmode::render_size()) {
             fg_alone(ex, up, flip, t);
         }
         return;
@@ -1654,7 +1692,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     let poke_copy = poke.as_ref().map(|p| (p.0 .0.buffer, p.1, p.2, p.3));
     // (Frame generation's inputs: the frame's depth and the motion vectors' finite copy, with
     // sampled views retired with the frame, tagged after the evaluation in its hook.)
-    let fg = if super::framegen::loaded() {
+    let fg = if super::framegen::loaded() || super::fsrfg::on() {
         match fg_views(&ex.gpu.device, t.depth.1, motion_img.unwrap_or(t.motion.1)) {
             Ok((d, m)) => {
                 ex.retire_views(vec![d.view, m.view]);
@@ -1668,6 +1706,10 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     } else {
         None
     };
+    // (DLSS-G's tags in the hook, or FSR frame generation's copies of the frame's depth and
+    // vectors.)
+    let dlss_g = super::framegen::loaded();
+    let fgx = fg.as_ref().and_then(|(f, view, d, m)| super::fsrfg::stage_for(ex, u64::from(*f), view, *d, *m));
     up.evals += 1;
     // (Frees this evaluation's sets and views where it ends before its hook.)
     let give_up = |ex: &mut Exec, views: Vec<vk::ImageView>| {
@@ -1945,11 +1987,16 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
                 _ => Err("no upscaler".into()),
             }
         };
-        if let Some((f, view, d, m)) = &fg {
+        if let Some((f, view, d, m)) = &fg
+            && dlss_g
+        {
             // (After the motion kernel's copy: Streamline copies the inputs here.)
             if let Err(e) = super::framegen::tag_frame(cb, *f, view, *d, *m) {
                 super::framegen::tag_failed(*f, &e);
             }
+        }
+        if let Some(s) = &fgx {
+            s.record(&device, cb);
         }
         for m in ::native::upscale::fsr::take_messages() {
             crate::info!("native upscaler: FSR says {m}");

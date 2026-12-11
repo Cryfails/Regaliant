@@ -237,7 +237,7 @@ pub fn graphics_items() -> Vec<Item> {
         Item {
             id: s("FrameGeneration"),
             label: s("Frame Generation"),
-            tooltip: s("Shows generated frames between the game's on RTX 40 and 50 cards. 3x and 4x need an RTX 50."),
+            tooltip: s("Shows generated frames between the game's. 3x and 4x need an RTX 50 and give 2x on other cards."),
             kind: ItemKind::Choice(vec![s("Off"), s("2x"), s("3x"), s("4x")], 0),
         },
         Item {
@@ -283,8 +283,9 @@ pub fn graphics_items() -> Vec<Item> {
         },
     ];
     // (Frame Generation only where the game has it: the native renderer's DLSS-G where its
-    // files are there and the card has not been found without it, `native_rt::framegen::
-    // may_offer`; main's renderer's only with its switch, `framegen::enabled`, not in 0.1.10.)
+    // files are there and the card has not been found without it, or FSR's where its library is
+    // there and the device has its queues, `native_rt::framegen::may_offer`; main's renderer's
+    // only with its switch, `framegen::enabled`, not in 0.1.10.)
     items.into_iter().filter(|i| i.id != "FrameGeneration" || crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled()).collect()
 }
 

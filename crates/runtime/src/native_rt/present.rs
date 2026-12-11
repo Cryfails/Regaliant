@@ -77,6 +77,9 @@ pub struct Picture {
     /// Frame generation's inputs of this picture are in the slots beside its slot
     /// (`attach_fg`): its HUD-less picture and UI alpha.
     pub fg: bool,
+    /// FSR frame generation's inputs of this picture are in the slots beside its slot
+    /// (`attach_fgx`): its depth and motion vectors.
+    pub fgx: bool,
 }
 
 struct Slot {
@@ -492,9 +495,36 @@ struct Own {
     /// swapchain's images can be read (blitted from).
     cap: Option<OwnCap>,
     readable: bool,
+    /// The presenter's queue family (the executor's graphics family).
+    family: u32,
+    /// FSR frame generation (`fsrfg`): AMD's library once loaded, and while it is on its
+    /// swapchain in place of this presenter's own (`swapchain` and `images` then its own
+    /// replacements') with its frame generation context.
+    ffx_lib: Option<::native::upscale::fsrfg::FsrFg>,
+    ffx: Option<OwnFfx>,
+    /// FSR frame generation's slots beside the pictures' slots (`attach_fgx`): each picture's
+    /// depth and motion vectors, and the vectors' format.
+    fgx_slots: Option<(Vec<vk::Image>, Vec<vk::Image>, vk::Format)>,
 }
 
 unsafe impl Send for Own {}
+
+/// FSR frame generation while it is on (`own_ffx_switch`): AMD's swapchain and the frame
+/// generation context, whether generation is on as configured (a change waits for AMD's
+/// presents: turned on after 3 pictures in a row with inputs, off after 30 without), the newest
+/// view with inputs (a picture without in a short gap is prepared with it, as a reset), counts.
+struct OwnFfx {
+    sc: ::native::upscale::fsrfg::Swapchain,
+    generation: Option<::native::upscale::fsrfg::Generation>,
+    enabled: bool,
+    run_with: u32,
+    run_without: u32,
+    last: Option<super::fsrfg::View>,
+    with: u64,
+    resets: u64,
+    without: u64,
+    why_not: &'static str,
+}
 
 /// A burst asked for (`request_burst`): `left` more frames shown, numbered from `index`, at
 /// `width` pixels wide.
@@ -789,22 +819,31 @@ struct Below {
     queue: vk::Queue,
     /// Streamline's graphics queue where it is of the presenter's family (DLSS-G presents on it).
     sl_queue: vk::Queue,
+    /// AMD's swapchain's present queue where it is of the presenter's family (its threads present
+    /// on it), while FSR frame generation is on.
+    ffx_queue: vk::Queue,
     mem: vk::PhysicalDeviceMemoryProperties,
     pool: vk::CommandPool,
     slots: Vec<BelowSlot>,
     size: (u32, u32, vk::Format),
     images: (vk::SwapchainKHR, Vec<vk::Image>),
+    /// The semaphore each present of an image of `images` waits for when captured, one an image:
+    /// a present's wait is done only once its image is acquired again, so a semaphore is signalled
+    /// again only for its own image's next present.
+    sems: Vec<vk::Semaphore>,
+    /// The semaphores of earlier swapchains', kept until two swapchains later (their presents'
+    /// waits long done by then).
+    retired: Vec<Vec<vk::Semaphore>>,
     said: u32,
 }
 
 unsafe impl Send for Below {}
 
-/// One capture: its command buffer, fence and semaphore, its small image and host buffer, the
-/// frame it holds until read.
+/// One capture: its command buffer and fence, its small image and host buffer, the frame it holds
+/// until read.
 struct BelowSlot {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
-    sem: vk::Semaphore,
     image: vk::Image,
     image_mem: vk::DeviceMemory,
     buf: vk::Buffer,
@@ -829,26 +868,47 @@ fn below_base(o: &Own, family: u32) {
     let pool = match unsafe { o.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) } {
         Ok(p) => p,
         Err(e) => {
-            crate::warn!("native present: no capture below Streamline's present (a command pool: {e})");
+            crate::warn!("native present: no capture below frame generation's present (a command pool: {e})");
             return;
         }
     };
     let sc = ash::khr::swapchain::Device::new(&o.instance, &o.device);
     // SAFETY: a queue the device was made with (Streamline's, `upscale::make_device_dlss`).
     let sl_queue = super::upscale::SL_GRAPHICS_QUEUE.get().filter(|q| q.0 == family).map_or(vk::Queue::null(), |q| unsafe { o.device.get_device_queue(q.0, q.1) });
-    *g = Some(Below { device: o.device.clone(), sc, queue: o.queue, sl_queue, mem: o.mem, pool, slots: Vec::new(), size: (0, 0, vk::Format::UNDEFINED), images: (vk::SwapchainKHR::null(), Vec::new()), said: 0 });
+    *g = Some(Below { device: o.device.clone(), sc, queue: o.queue, sl_queue, ffx_queue: vk::Queue::null(), mem: o.mem, pool, slots: Vec::new(), size: (0, 0, vk::Format::UNDEFINED), images: (vk::SwapchainKHR::null(), Vec::new()), sems: Vec::new(), retired: Vec::new(), said: 0 });
     ::native::upscale::dlss::below::set_hook(below_present);
 }
 
-/// Whether a burst is taken below Streamline's present now (DLSS-G loaded, the driver's present
-/// wrapped, the capture made ready).
+/// Whether a burst is taken below frame generation's present now (DLSS-G loaded and the driver's
+/// present wrapped below Streamline, or FSR frame generation on: its library's present routed),
+/// the capture made ready.
 fn below_takes_burst() -> bool {
-    super::framegen::loaded() && ::native::upscale::dlss::below::wrapped() && BELOW.lock().is_some()
+    ((super::framegen::loaded() && ::native::upscale::dlss::below::wrapped()) || super::fsrfg::on()) && BELOW.lock().is_some()
+}
+
+/// AMD's swapchain's present queue for the capture below (None: FSR frame generation off): taken
+/// where it is of the captures' family, said where it is not.
+fn below_ffx_queue(q: Option<(vk::Queue, u32)>, family: u32) {
+    let mut g = BELOW.lock();
+    let Some(b) = g.as_mut() else { return };
+    b.ffx_queue = match q {
+        Some((q, f)) if f == family => q,
+        Some((_, f)) => {
+            b.say(format!("AMD's swapchain presents from family {f}, the captures' is {family}: its frames not captured"));
+            vk::Queue::null()
+        }
+        None => vk::Queue::null(),
+    };
 }
 
 fn below_us() -> u64 {
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
     T0.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// The presents below frame generation's (Streamline's or AMD's) so far.
+pub fn below_count() -> u64 {
+    BELOW_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A present below Streamline's (the hook): timed, captured for a burst, presented.
@@ -867,7 +927,7 @@ unsafe fn below_present(real: vk::PFN_vkQueuePresentKHR, queue: vk::Queue, info:
     }
     // SAFETY: the caller's present description, valid through the call.
     let pi = unsafe { &*info };
-    let sem = if super::framegen::loaded() { unsafe { below_capture(queue, pi, frame, sub, us, n) } } else { None };
+    let sem = if super::framegen::loaded() || super::fsrfg::on() { unsafe { below_capture(queue, pi, frame, sub, us, n) } } else { None };
     match sem {
         Some(s) => {
             let ws = [s];
@@ -887,7 +947,7 @@ impl Below {
     fn say(&mut self, m: String) {
         if self.said < 8 {
             self.said += 1;
-            crate::warn!("native present: below Streamline's present: {m}");
+            crate::warn!("native present: below frame generation's present: {m}");
         }
     }
 
@@ -925,10 +985,9 @@ impl Below {
             let d = self.device.clone();
             let cmds = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(BELOW_SLOTS as u32)).map_err(|e| format!("command buffers: {e}"))?;
             for cmd in cmds {
-                let mut slot = BelowSlot { cmd, fence: vk::Fence::null(), sem: vk::Semaphore::null(), image: vk::Image::null(), image_mem: vk::DeviceMemory::null(), buf: vk::Buffer::null(), buf_mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), shot: None };
+                let mut slot = BelowSlot { cmd, fence: vk::Fence::null(), image: vk::Image::null(), image_mem: vk::DeviceMemory::null(), buf: vk::Buffer::null(), buf_mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), shot: None };
                 let r = (|| -> Result<(), String> {
                     slot.fence = d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(|e| e.to_string())?;
-                    slot.sem = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?;
                     let ici = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(vk::Extent3D { width: w, height: h, depth: 1 }).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
                     slot.image = d.create_image(&ici, None).map_err(|e| e.to_string())?;
                     let req = d.get_image_memory_requirements(slot.image);
@@ -952,7 +1011,40 @@ impl Below {
                 }
             }
             self.size = (w, h, format);
-            crate::info!("native present: the capture below Streamline's present made at {w}x{h} {format:?} ({BELOW_SLOTS} in flight at most)");
+            crate::info!("native present: the capture below frame generation's present made at {w}x{h} {format:?} ({BELOW_SLOTS} in flight at most)");
+        }
+        Ok(())
+    }
+
+    /// The images of swapchain `sc` taken, with a semaphore for each: the last swapchain's
+    /// semaphores retired, those of the one before it destroyed.
+    unsafe fn take_images(&mut self, sc: vk::SwapchainKHR) -> Result<(), String> {
+        let d = self.device.clone();
+        unsafe {
+            // SAFETY: the driver's swapchain, made below frame generation on this device.
+            let images = self.sc.get_swapchain_images(sc).map_err(|e| e.to_string())?;
+            let mut sems = Vec::with_capacity(images.len());
+            for _ in 0..images.len() {
+                match d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) {
+                    Ok(s) => sems.push(s),
+                    Err(e) => {
+                        for s in sems {
+                            d.destroy_semaphore(s, None);
+                        }
+                        return Err(format!("a semaphore: {e}"));
+                    }
+                }
+            }
+            if !self.sems.is_empty() {
+                self.retired.push(std::mem::take(&mut self.sems));
+            }
+            while self.retired.len() > 1 {
+                for s in self.retired.remove(0) {
+                    d.destroy_semaphore(s, None);
+                }
+            }
+            self.images = (sc, images);
+            self.sems = sems;
         }
         Ok(())
     }
@@ -968,7 +1060,6 @@ impl Below {
                 d.free_memory(s.buf_mem, None);
                 d.destroy_image(s.image, None);
                 d.free_memory(s.image_mem, None);
-                d.destroy_semaphore(s.sem, None);
                 d.destroy_fence(s.fence, None);
                 d.free_command_buffers(self.pool, &[s.cmd]);
             }
@@ -987,9 +1078,11 @@ unsafe fn below_capture(queue: vk::Queue, pi: &vk::PresentInfoKHR, frame: u64, s
     if OWN_BURST.lock().is_none() {
         return None;
     }
-    // (The presenter's queue or Streamline's: DLSS-G presents on its own, from a thread of its
-    // own, inside its present there; both of the family of the captures' command pool.)
-    if (queue != b.queue && (b.sl_queue == vk::Queue::null() || queue != b.sl_queue)) || pi.swapchain_count != 1 {
+    // (The presenter's queue, Streamline's or AMD's swapchain's: DLSS-G presents on its own, from
+    // a thread of its own, inside its present there, and AMD's from its threads; all of the
+    // family of the captures' command pool.)
+    let known = |q: vk::Queue| q != vk::Queue::null() && q == queue;
+    if !(known(b.queue) || known(b.sl_queue) || known(b.ffx_queue)) || pi.swapchain_count != 1 {
         use ash::vk::Handle;
         b.say(format!("a present on a queue of another family ({:#x}) or of {} swapchains: not captured", queue.as_raw(), pi.swapchain_count));
         return None;
@@ -997,24 +1090,21 @@ unsafe fn below_capture(queue: vk::Queue, pi: &vk::PresentInfoKHR, frame: u64, s
     // SAFETY: one swapchain and image index in the caller's description.
     let (sc, idx) = unsafe { (*pi.p_swapchains, *pi.p_image_indices) };
     let Some(made) = ::native::upscale::dlss::below::made(sc) else {
-        b.say("a present of a swapchain not made below Streamline: not captured".into());
+        b.say("a present of a swapchain not made below frame generation: not captured".into());
         return None;
     };
     if !made.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
         b.say(format!("its swapchain's images cannot be read ({:?}): not captured", made.usage));
         return None;
     }
-    if b.images.0 != sc {
-        // SAFETY: the driver's swapchain, made below Streamline on this device.
-        match unsafe { b.sc.get_swapchain_images(sc) } {
-            Ok(v) => b.images = (sc, v),
-            Err(e) => {
-                b.say(format!("its swapchain's images: {e}"));
-                return None;
-            }
-        }
+    if b.images.0 != sc
+        && let Err(e) = unsafe { b.take_images(sc) }
+    {
+        b.say(format!("its swapchain's images: {e}"));
+        return None;
     }
     let image = *b.images.1.get(idx as usize)?;
+    let sem = *b.sems.get(idx as usize)?;
     let (name, index, width) = {
         let mut gb = OWN_BURST.lock();
         let bu = gb.as_mut()?;
@@ -1022,7 +1112,7 @@ unsafe fn below_capture(queue: vk::Queue, pi: &vk::PresentInfoKHR, frame: u64, s
         bu.index += 1;
         bu.left = bu.left.saturating_sub(1);
         if bu.left == 0 {
-            crate::info!("native present: burst {} done below Streamline's present ({} frames asked for)", bu.name, bu.index);
+            crate::info!("native present: burst {} done below frame generation's present ({} frames asked for)", bu.name, bu.index);
             *gb = None;
         }
         r
@@ -1062,7 +1152,7 @@ unsafe fn below_capture(queue: vk::Queue, pi: &vk::PresentInfoKHR, frame: u64, s
             let waits = std::slice::from_raw_parts(pi.p_wait_semaphores, pi.wait_semaphore_count as usize);
             let stages = vec![vk::PipelineStageFlags::TRANSFER; waits.len()];
             let cmds = [s.cmd];
-            let sig = [s.sem];
+            let sig = [sem];
             let si = vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&sig);
             d.queue_submit(queue, &[si], s.fence)
         })()
@@ -1072,7 +1162,7 @@ unsafe fn below_capture(queue: vk::Queue, pi: &vk::PresentInfoKHR, frame: u64, s
         return None;
     }
     s.shot = Some(CapShot { path: dir.join(format!("{name}_{index:04}.png")), csv: dir.join(format!("{name}.csv")), index, frame: frame as usize, picture: n, ms: us / 1000, width: w, height: h, format: made.format, below: Some((sub, us)) });
-    Some(s.sem)
+    Some(sem)
 }
 
 /// The presents below Streamline's since the last call, summed up for the log: how many for
@@ -1110,7 +1200,7 @@ pub fn below_summary() -> Option<String> {
     let span = (t[t.len() - 1].0 - t[0].0) as f64 / 1e6;
     let line = |v: &mut Vec<f64>| format!("p50 {:.2}, p90 {:.2}, p99 {:.2}, max {:.2}", pct(v, 0.5), pct(v, 0.9), pct(v, 0.99), pct(v, 1.0));
     let (mut a0, mut a1) = (std::mem::take(&mut after[0]), std::mem::take(&mut after[1]));
-    Some(format!("{} presents below Streamline's in {:.2} s ({:.1} a second) for {} of the presenter's ({:.2} each); ms between them: {}; after a first: {}; after a second: {}", t.len(), span, t.len() as f64 / span.max(1e-6), frames, t.len() as f64 / frames as f64, line(&mut all), line(&mut a0), line(&mut a1)))
+    Some(format!("{} presents below frame generation's in {:.2} s ({:.1} a second) for {} of the presenter's ({:.2} each); ms between them: {}; after a first: {}; after a second: {}", t.len(), span, t.len() as f64 / span.max(1e-6), frames, t.len() as f64 / frames as f64, line(&mut all), line(&mut a0), line(&mut a1)))
 }
 
 static OWN: Mutex<Option<Own>> = Mutex::new(None);
@@ -1208,6 +1298,10 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
             cap: None,
             readable: false,
             mem,
+            family: gpu.family,
+            ffx_lib: None,
+            ffx: None,
+            fgx_slots: None,
         };
         let r = (|| -> Result<(), String> {
             if !o.surface_i.get_physical_device_surface_support(o.pdev, gpu.family, o.surface).unwrap_or(false) {
@@ -1256,6 +1350,7 @@ pub fn own_retire() {
         o.from_n = u64::MAX;
         o.slots.clear();
         o.fg_slots = None;
+        o.fgx_slots = None;
         unsafe {
             if !o.fences.is_empty() {
                 o.device.wait_for_fences(&o.fences, true, u64::MAX).ok();
@@ -1299,11 +1394,16 @@ fn own_queue_idle(o: &Own) {
 fn own_free(mut o: Own) {
     let cap = o.cap.take();
     unsafe {
-        let d = &o.device;
         if !o.fences.is_empty() {
-            d.wait_for_fences(&o.fences, true, 5_000_000_000).ok();
+            o.device.wait_for_fences(&o.fences, true, 5_000_000_000).ok();
         }
         own_queue_idle(&o);
+        // (AMD's swapchain ended before the surface goes: its own, `swapchain` then null.)
+        if let Some(x) = o.ffx.take() {
+            own_ffx_end(&mut o, x);
+            super::fsrfg::set_on(false);
+        }
+        let d = &o.device;
         for h in o.halves.iter().flatten() {
             d.destroy_image(h.image, None);
             d.free_memory(h.memory, None);
@@ -1336,6 +1436,59 @@ fn own_free(mut o: Own) {
 /// The own presenter's swapchain, made or made again (the window resized, out of date). SDR at 8
 /// bits a channel: display-encoded values shown as they are, as main's presenter shows them.
 unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
+    unsafe {
+        let (sci, fmt, readable) = own_swapchain_info(o, super::framegen::loaded())?;
+        let old = o.swapchain;
+        let sci = sci.old_swapchain(old);
+        let sc = o.swapchain_d.create_swapchain(&sci, None).map_err(|e| format!("create swapchain: {e}"))?;
+        if sc == vk::SwapchainKHR::null() {
+            // (Said successful with no swapchain: seen through Streamline's function while AMD's
+            // swapchain still held the window, 2026-12-11. The old one is retired all the same.)
+            super::framegen::below_notes();
+            if old != vk::SwapchainKHR::null() {
+                o.device.wait_for_fences(&o.fences, true, u64::MAX).ok();
+                own_queue_idle(o);
+                o.swapchain_d.destroy_swapchain(old, None);
+                o.swapchain = vk::SwapchainKHR::null();
+                for s in o.done.drain(..) {
+                    o.device.destroy_semaphore(s, None);
+                }
+            }
+            return Err("create swapchain: success said, no swapchain given".into());
+        }
+        if old != vk::SwapchainKHR::null() {
+            // (Its frames done first: only this presenter uses its queue.)
+            o.device.wait_for_fences(&o.fences, true, u64::MAX).ok();
+            own_queue_idle(o);
+            o.swapchain_d.destroy_swapchain(old, None);
+            for s in o.done.drain(..) {
+                o.device.destroy_semaphore(s, None);
+            }
+        }
+        o.swapchain = sc;
+        o.readable = readable;
+        o.images = o.swapchain_d.get_swapchain_images(sc).map_err(|e| format!("swapchain images: {e}"))?;
+        if o.images.is_empty() {
+            return Err("swapchain images: none given".into());
+        }
+        o.format = fmt.format;
+        o.extent = sci.image_extent;
+        for _ in 0..o.images.len() {
+            o.done.push(o.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?);
+        }
+        crate::info!("native present: its own swapchain {}x{} {:?} {:?} ({} images, {:?})", o.extent.width, o.extent.height, fmt.format, fmt.color_space, o.images.len(), sci.present_mode);
+    }
+    Ok(())
+}
+
+/// What `own_swapchain_info` says of a minimized window (no size: nothing made until it is back).
+const MINIMIZED: &str = "window minimized";
+
+/// The presenter's swapchain description for the window as it is now, and its surface format and
+/// whether its images can be read. SDR at 8 bits a channel; `fg`: frame generation's, without
+/// vertical sync (DLSS-G's requirement on Vulkan, and AMD's own advice for a window: its swapchain
+/// paces the frames itself, NATIVE-UPSCALERS.md).
+unsafe fn own_swapchain_info(o: &Own, fg: bool) -> Result<(vk::SwapchainCreateInfoKHR<'static>, vk::SurfaceFormatKHR, bool), String> {
     use crate::gpu::vk::window;
     use std::sync::atomic::Ordering::Relaxed;
     unsafe {
@@ -1356,19 +1509,18 @@ unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
             extent = vk::Extent2D { width: window::CLIENT_W.load(Relaxed), height: window::CLIENT_H.load(Relaxed) };
         }
         if extent.width == 0 || extent.height == 0 {
-            return Err("window minimized".into());
+            return Err(MINIMIZED.into());
         }
         let count = (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
         let modes = o.surface_i.get_physical_device_surface_present_modes(o.pdev, o.surface).unwrap_or_default();
-        let mode = if super::framegen::loaded() {
-            // (DLSS-G on Vulkan presents without vertical sync, its requirement
-            // `eVSyncOffRequired`: the compositor or the display's variable refresh keeps each
+        let mode = if fg {
+            // (Without vertical sync: the compositor or the display's variable refresh keeps each
             // picture whole.)
             [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX].into_iter().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO)
         } else {
             own_present_mode().filter(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO)
         };
-        let old = o.swapchain;
+        let readable = caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
         let sci = vk::SwapchainCreateInfoKHR::default()
             .surface(o.surface)
             .min_image_count(count)
@@ -1376,37 +1528,17 @@ unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
             .image_color_space(fmt.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(if caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC) { vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::TRANSFER_DST })
+            .image_usage(if readable { vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::TRANSFER_DST })
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
             .present_mode(mode)
-            .clipped(true)
-            .old_swapchain(old);
-        // (The swapchain DLSS-G makes below Streamline readable too, for the burst of what
-        // reaches the screen.)
-        ::native::upscale::dlss::below::ADD_USAGE.store(if caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC) { vk::ImageUsageFlags::TRANSFER_SRC.as_raw() } else { 0 }, std::sync::atomic::Ordering::Relaxed);
-        let sc = o.swapchain_d.create_swapchain(&sci, None).map_err(|e| format!("create swapchain: {e}"))?;
-        if old != vk::SwapchainKHR::null() {
-            // (Its frames done first: only this presenter uses its queue.)
-            o.device.wait_for_fences(&o.fences, true, u64::MAX).ok();
-            own_queue_idle(o);
-            o.swapchain_d.destroy_swapchain(old, None);
-            for s in o.done.drain(..) {
-                o.device.destroy_semaphore(s, None);
-            }
-        }
-        o.swapchain = sc;
-        o.readable = caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
-        o.images = o.swapchain_d.get_swapchain_images(sc).map_err(|e| format!("swapchain images: {e}"))?;
-        o.format = fmt.format;
-        o.extent = extent;
-        for _ in 0..o.images.len() {
-            o.done.push(o.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?);
-        }
-        crate::info!("native present: its own swapchain {}x{} {:?} {:?} ({} images, {mode:?})", extent.width, extent.height, fmt.format, fmt.color_space, o.images.len());
+            .clipped(true);
+        // (The swapchain frame generation makes below its SDK readable too, for the burst of
+        // what reaches the screen.)
+        ::native::upscale::dlss::below::ADD_USAGE.store(if readable { vk::ImageUsageFlags::TRANSFER_SRC.as_raw() } else { 0 }, Relaxed);
+        Ok((sci, fmt, readable))
     }
-    Ok(())
 }
 
 /// Frame generation turned on or off (NVIDIA's guide for it, section 18): the presenter's frames
@@ -1427,6 +1559,405 @@ unsafe fn own_fg_switch(o: &mut Own, on: bool) -> Result<(), String> {
         let r = super::framegen::set_loaded(on);
         own_swapchain(o)?;
         r
+    }
+}
+
+/// FSR frame generation turned on or off (AMD's order, NATIVE-UPSCALERS.md), the presenter's
+/// frames done first. On: AMD's library loaded (once), the presenter's own swapchain destroyed and
+/// AMD's made in its place on the window with the device's queues for it, then the frame
+/// generation context at the window's size (what fails gives the presenter its own swapchain
+/// back). Off: generation and AMD's swapchain ended, the presenter's own made again.
+unsafe fn own_ffx_switch(o: &mut Own, on: bool) -> Result<(), String> {
+    use ash::vk::Handle;
+    use std::sync::atomic::Ordering::Relaxed;
+    unsafe {
+        o.device.wait_for_fences(&o.fences, true, u64::MAX).ok();
+        own_queue_idle(o);
+        if !on {
+            if let Some(x) = o.ffx.take() {
+                own_ffx_end(o, x);
+            }
+            super::fsrfg::set_on(false);
+            if o.swapchain == vk::SwapchainKHR::null() {
+                own_swapchain(o)?;
+            }
+            crate::info!("native framegen: FSR frame generation off: the presenter's own swapchain back");
+            super::framegen::below_notes();
+            return Ok(());
+        }
+        if o.ffx.is_some() {
+            return Ok(());
+        }
+        let (sci, fmt, readable) = own_swapchain_info(o, true)?;
+        let Some(q) = super::fsrfg::queues() else {
+            return Err("the device was made without its queues".into());
+        };
+        if o.ffx_lib.is_none() {
+            let lib = ::native::upscale::fsrfg::FsrFg::load(&super::upscale::lib_dir(), &o.instance, o.device.handle(), o.pdev)?;
+            crate::info!("native framegen: AMD's frame generation library loaded ({}); its imports: {}", lib.signer, lib.routed.join(", "));
+            o.ffx_lib = Some(lib);
+        }
+        let queues = ::native::upscale::fsrfg::Queues { game: (o.queue, o.family), game_shared: o.shared, present: q[0], acquire: q[1], compute: q[2] };
+        if o.shared {
+            // (AMD's waits for the presenter's queue, the executor's, take its lock:
+            // `below::route_lib`.)
+            let _ = ::native::upscale::dlss::below::QUEUE_FNS.set(o.device.clone());
+            ::native::upscale::dlss::below::LOCKED_QUEUE.store(o.queue.as_raw(), Relaxed);
+        }
+        // (AMD's swapchain takes the window: the presenter's own destroyed first.)
+        if o.swapchain != vk::SwapchainKHR::null() {
+            o.swapchain_d.destroy_swapchain(o.swapchain, None);
+            o.swapchain = vk::SwapchainKHR::null();
+            o.images.clear();
+            for s in o.done.drain(..) {
+                o.device.destroy_semaphore(s, None);
+            }
+        }
+        let lib = o.ffx_lib.take().expect("loaded above");
+        let made = own_ffx_make(o, &lib, &sci, &queues);
+        o.ffx_lib = Some(lib);
+        ffx_messages();
+        let (sc, images, generation, done) = match made {
+            Ok(x) => x,
+            Err(e) => {
+                ::native::upscale::dlss::below::LOCKED_QUEUE.store(0, Relaxed);
+                own_swapchain(o)?;
+                return Err(e);
+            }
+        };
+        crate::info!(
+            "native framegen: FSR frame generation on: AMD's swapchain {}x{} {:?} ({} images, {:?}, its memory {:.0} MiB), {} for renders up to {}x{} (its memory {:.0} MiB); queues: the presenter's (family {}{}), AMD's present {:?}, image acquire {:?}, async compute {:?}",
+            sci.image_extent.width,
+            sci.image_extent.height,
+            fmt.format,
+            images.len(),
+            sci.present_mode,
+            sc.memory as f64 / 1048576.0,
+            generation.provider,
+            generation.max_render.0,
+            generation.max_render.1,
+            generation.memory as f64 / 1048576.0,
+            o.family,
+            if o.shared { ", the executor's, under its lock" } else { "" },
+            q[0],
+            q[1],
+            q[2]
+        );
+        o.swapchain = sc.handle;
+        o.images = images;
+        o.done = done;
+        o.format = fmt.format;
+        o.extent = sci.image_extent;
+        o.readable = readable;
+        below_ffx_queue(Some(q[0]), o.family);
+        o.ffx = Some(OwnFfx { sc, generation: Some(generation), enabled: false, run_with: 0, run_without: 0, last: None, with: 0, resets: 0, without: 0, why_not: "none yet" });
+        super::fsrfg::set_on(true);
+        let chosen = super::framegen::AB_FG.load(Relaxed);
+        if chosen > 1 {
+            crate::info!("native framegen: Frame Generation {}x chosen: FSR's generates one frame between two of the game's (2x)", chosen + 1);
+        }
+    }
+    Ok(())
+}
+
+/// AMD's swapchain for `sci` on `queues`, its images, the frame generation context at its size
+/// (for renders up to the pictures' slots' size) and a semaphore for each image; what was made
+/// ended again where a later step fails.
+unsafe fn own_ffx_make(o: &Own, lib: &::native::upscale::fsrfg::FsrFg, sci: &vk::SwapchainCreateInfoKHR<'_>, queues: &::native::upscale::fsrfg::Queues) -> Result<(::native::upscale::fsrfg::Swapchain, Vec<vk::Image>, ::native::upscale::fsrfg::Generation, Vec<vk::Semaphore>), String> {
+    let sc = lib.make_swapchain(sci, queues, &o.device)?;
+    let undo = |sc: ::native::upscale::fsrfg::Swapchain, e: String| -> String {
+        for m in lib.end_swapchain(sc) {
+            crate::warn!("native framegen: AMD's swapchain not ended cleanly: {m}");
+        }
+        e
+    };
+    // SAFETY: the swapchain just made, on this device.
+    let images = match unsafe { own_ffx_images(&o.device, &sc) } {
+        Ok(v) => v,
+        Err(e) => return Err(undo(sc, e)),
+    };
+    let generation = match lib.make_generation((sci.image_extent.width, sci.image_extent.height), (o.slot.0.max(1), o.slot.1.max(1)), sci.image_format) {
+        Ok(g) => g,
+        Err(e) => return Err(undo(sc, e)),
+    };
+    let mut done = Vec::new();
+    for _ in 0..images.len() {
+        // SAFETY: a semaphore of this device.
+        match unsafe { o.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) } {
+            Ok(s) => done.push(s),
+            Err(e) => {
+                for s in done {
+                    // SAFETY: made above, used by nothing.
+                    unsafe { o.device.destroy_semaphore(s, None) };
+                }
+                for m in lib.end_generation(generation, &sc) {
+                    crate::warn!("native framegen: FSR frame generation's context not ended cleanly: {m}");
+                }
+                return Err(undo(sc, format!("a semaphore: {e}")));
+            }
+        }
+    }
+    Ok((sc, images, generation, done))
+}
+
+/// The images AMD's swapchain gives the presenter (its replacements, which it presents from).
+unsafe fn own_ffx_images(d: &ash::Device, sc: &::native::upscale::fsrfg::Swapchain) -> Result<Vec<vk::Image>, String> {
+    let mut n = 0u32;
+    // SAFETY: AMD's replacement function with its own swapchain; the count first, then the
+    // images into room for that many.
+    let r = unsafe { (sc.get_images)(d.handle(), sc.handle, &mut n, std::ptr::null_mut()) };
+    if r != vk::Result::SUCCESS || n == 0 {
+        return Err(format!("AMD's swapchain gave no images ({r}, {n})"));
+    }
+    let mut v = vec![vk::Image::null(); n as usize];
+    let r = unsafe { (sc.get_images)(d.handle(), sc.handle, &mut n, v.as_mut_ptr()) };
+    if r != vk::Result::SUCCESS {
+        return Err(format!("AMD's swapchain's images: {r}"));
+    }
+    v.truncate(n as usize);
+    Ok(v)
+}
+
+/// FSR frame generation's swapchain and context ended (AMD's order: `end_generation`, then
+/// `end_swapchain`), the presenter's view of them gone (`swapchain` null, no images): its own
+/// swapchain is the caller's to make again.
+unsafe fn own_ffx_end(o: &mut Own, mut x: OwnFfx) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut notes = Vec::new();
+    if let Some(lib) = o.ffx_lib.as_ref() {
+        // (Each step said: a fault in AMD's teardown is then placed.)
+        crate::info!("native framegen: FSR frame generation ending: its context first");
+        if let Some(g) = x.generation.take() {
+            notes.extend(lib.end_generation(g, &x.sc));
+        }
+        crate::info!("native framegen: FSR frame generation ending: its context ended, its swapchain next");
+        notes.extend(lib.end_swapchain(x.sc));
+        crate::info!("native framegen: FSR frame generation ending: its swapchain ended");
+    }
+    ffx_messages();
+    for m in notes {
+        crate::warn!("native framegen: FSR frame generation not ended cleanly: {m}");
+    }
+    below_ffx_queue(None, o.family);
+    ::native::upscale::dlss::below::LOCKED_QUEUE.store(0, Relaxed);
+    o.swapchain = vk::SwapchainKHR::null();
+    o.images.clear();
+    for s in o.done.drain(..) {
+        // SAFETY: AMD's presents that waited for them are done (`end_swapchain` waits for them).
+        unsafe { o.device.destroy_semaphore(s, None) };
+    }
+    crate::info!("native framegen: FSR frame generation off: {} pictures generated from, {} as resets, {} without", x.with, x.resets, x.without);
+}
+
+/// AMD's swapchain and context made again for the window as it is now (resized, out of date);
+/// a minimized window keeps them until it is back.
+unsafe fn own_ffx_remake(o: &mut Own) -> Result<(), String> {
+    unsafe {
+        own_swapchain_info(o, true).map(|_| ())?;
+        own_ffx_switch(o, false)?;
+        own_ffx_switch(o, true)
+    }
+}
+
+/// An image of AMD's swapchain (its own acquire, `sem` and `fence` signalled from its image
+/// acquire queue): NOT_READY while the presenter is a whole swapchain of pictures ahead of AMD's
+/// presents, tried again for 50 ms at most.
+unsafe fn own_ffx_acquire(d: &ash::Device, x: &OwnFfx, sem: vk::Semaphore, fence: vk::Fence) -> Result<(u32, bool), vk::Result> {
+    let t = std::time::Instant::now();
+    loop {
+        let mut i = 0u32;
+        // SAFETY: AMD's replacement acquire with its own swapchain and this presenter's
+        // semaphore or fence.
+        match unsafe { (x.sc.acquire)(d.handle(), x.sc.handle, u64::MAX, sem, fence, &mut i) } {
+            vk::Result::SUCCESS => return Ok((i, false)),
+            vk::Result::SUBOPTIMAL_KHR => return Ok((i, true)),
+            vk::Result::NOT_READY if t.elapsed() < std::time::Duration::from_millis(50) => std::thread::sleep(std::time::Duration::from_micros(500)),
+            e => return Err(e),
+        }
+    }
+}
+
+/// FSR frame generation's work for picture `p` (in slot `slot`) before its present: its
+/// configure, and its prepare recorded in `cmd` (the picture's depth and vectors beside its slot,
+/// its view as its TAA left it, the HUD-less picture `hudless` at the window's size, `rect` the
+/// window's part the picture fills). Generation turned on after 3 pictures in a row with inputs
+/// and off after 30 without (each change waits for AMD's presents); a picture without inputs
+/// between is prepared as a reset with the newest view. A render size beyond the context's
+/// makes the context again.
+unsafe fn own_ffx_frame(o: &mut Own, cmd: vk::CommandBuffer, p: &Picture, slot: usize, hudless: Option<::native::upscale::Img>, rect: (u32, u32, u32, u32)) {
+    use ::native::upscale::Img;
+    use ::native::upscale::fsrfg::Frame;
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let say = || SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24;
+    let (sw, sh) = (o.slot.0, o.slot.1);
+    let images = o.fgx_slots.as_ref().and_then(|(d, m, f)| Some((*d.get(slot)?, *m.get(slot)?, *f)));
+    let view: Result<(super::fsrfg::View, f32), &'static str> = match (p.fgx, images) {
+        (false, _) => Err("no depth and vectors staged"),
+        (true, None) => Err("no slots for them"),
+        (true, Some(_)) => super::fsrfg::view_for(p.flip).ok_or("no view kept"),
+    };
+    let (extent, format) = ((o.extent.width, o.extent.height), o.format);
+    let (Some(x), Some(lib)) = (o.ffx.as_mut(), o.ffx_lib.as_ref()) else { return };
+    match &view {
+        Ok(_) => {
+            x.run_with = x.run_with.saturating_add(1);
+            x.run_without = 0;
+        }
+        Err(w) => {
+            x.run_without = x.run_without.saturating_add(1);
+            x.run_with = 0;
+            x.why_not = w;
+        }
+    }
+    let want = if x.enabled { x.run_without < 30 } else { x.run_with >= 3 };
+    // (The picture's own view, or the newest one as a reset in a short gap.)
+    let chosen = match (&view, want) {
+        (_, false) => None,
+        (Ok((v, dt)), true) => {
+            x.last = Some(*v);
+            Some((*v, *dt, false))
+        }
+        (Err(_), true) => x.last.map(|v| (v, 1000.0 / 60.0, true)),
+    };
+    let frame = match (chosen, images) {
+        (Some((v, dt, reset)), Some((di, mi, mf))) => {
+            let img = |image, format| Img { image, view: vk::ImageView::null(), format, width: sw, height: sh, levels: 1 };
+            Some(Frame {
+                depth: img(di, vk::Format::R32_SFLOAT),
+                motion: img(mi, mf),
+                render: (v.render.0.min(sw), v.render.1.min(sh)),
+                jitter: v.jitter,
+                mv_scale: v.mv_scale,
+                dt_ms: dt,
+                reset: v.reset || reset,
+                near: v.near,
+                far: v.far,
+                fov_y: v.fov_y,
+                pos: v.pos,
+                up: v.up,
+                right: v.right,
+                fwd: v.fwd,
+            })
+        }
+        _ => None,
+    };
+    if let Some(f) = &frame
+        && x.generation.as_ref().is_some_and(|g| f.render.0 > g.max_render.0 || f.render.1 > g.max_render.1)
+    {
+        // (The pictures' slots grew since the context was made: made again for them.)
+        if let Some(g) = x.generation.take() {
+            for m in lib.end_generation(g, &x.sc) {
+                crate::warn!("native framegen: FSR frame generation's context not ended cleanly: {m}");
+            }
+        }
+        x.enabled = false;
+        match lib.make_generation(extent, (sw.max(1), sh.max(1)), format) {
+            Ok(g) => {
+                crate::info!("native framegen: FSR frame generation's context made again for renders up to {sw}x{sh}");
+                x.generation = Some(g);
+            }
+            Err(e) => crate::warn!("native framegen: FSR frame generation's context not made again: {e}"),
+        }
+        ffx_messages();
+    }
+    let Some(g) = x.generation.as_ref() else { return };
+    let on = frame.is_some();
+    if on != x.enabled {
+        x.enabled = on;
+        if say() {
+            crate::info!("native framegen: FSR frame generation {} at frame {} ({})", if on { "generating" } else { "not generating" }, p.flip, if on { "its inputs there" } else { x.why_not });
+        }
+    }
+    match &frame {
+        Some(f) if f.reset => x.resets += 1,
+        Some(_) => x.with += 1,
+        None => x.without += 1,
+    }
+    let r = lib.frame(g, &x.sc, cmd, p.flip, frame.as_ref(), hudless.as_ref(), rect);
+    ffx_messages();
+    if let Err(e) = r
+        && say()
+    {
+        crate::warn!("native framegen: {e}");
+    }
+}
+
+/// FSR frame generation's state each 600 presents while it is on: the presents below AMD's
+/// swapchain since the last time, its own count, the pictures generated from.
+fn own_ffx_note(o: &Own, f: u64) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(x) = o.ffx.as_ref() else { return };
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 600 != 120 {
+        return;
+    }
+    if let Some(m) = below_summary() {
+        crate::info!("native framegen: {m}");
+    }
+    super::framegen::below_notes();
+    crate::info!(
+        "native framegen: FSR frame generation at frame {f}: {} presents by AMD's swapchain so far, {} pictures generated from, {} as resets, {} without (the last: {}), generating {}",
+        x.sc.presents().map_or_else(|| "?".to_string(), |n| n.to_string()),
+        x.with,
+        x.resets,
+        x.without,
+        x.why_not,
+        if x.enabled { "now" } else { "not now" }
+    );
+}
+
+/// The presenter's times for each picture, in microseconds: its wait for its frame's fence, its
+/// acquire (the driver's, Streamline's or AMD's), its recording and submission, its present (with
+/// what frame generation does inside it); summed up in the log every 600 pictures.
+static OWN_TIMES: Mutex<Vec<[u32; 4]>> = Mutex::new(Vec::new());
+
+fn own_times(t: [u32; 4]) {
+    let cols: Vec<Vec<u32>> = {
+        let mut v = OWN_TIMES.lock();
+        v.push(t);
+        if v.len() < 600 {
+            return;
+        }
+        let c = (0..4).map(|i| v.iter().map(|x| x[i]).collect()).collect();
+        v.clear();
+        c
+    };
+    let names = ["its frame's fence", "its acquire", "its recording and submission", "its present"];
+    let said: Vec<String> = names
+        .iter()
+        .zip(cols)
+        .map(|(name, mut c)| {
+            c.sort_unstable();
+            let n = c.len();
+            format!("{name} p50 {:.2} p99 {:.2}", c[n / 2] as f64 / 1000.0, c[n * 99 / 100] as f64 / 1000.0)
+        })
+        .collect();
+    crate::info!("native present: the presenter's last 600 pictures, ms: {}", said.join(", "));
+}
+
+/// The FSR API's messages for the log.
+fn ffx_messages() {
+    for m in ::native::upscale::fsrfg::take_messages() {
+        crate::info!("native framegen: FSR says {m}");
+    }
+}
+
+/// FSR frame generation's slots let go (it was turned off: the executor closes them).
+pub fn detach_fgx() {
+    if let Some(o) = OWN.lock().as_mut() {
+        o.fgx_slots = None;
+    }
+}
+
+/// FSR frame generation's slots beside the pictures' slots (the executor's images,
+/// `share_open_fgx`): each picture's depth (32-bit floats) and motion vectors (`format`), read
+/// by slot as the pictures are.
+pub fn attach_fgx(depth: Vec<vk::Image>, motion: Vec<vk::Image>, format: vk::Format) {
+    if let Some(o) = OWN.lock().as_mut() {
+        crate::info!("native present: FSR frame generation's slots attached ({} depths, {} motion vectors in {format:?})", depth.len(), motion.len());
+        o.fgx_slots = Some((depth, motion, format));
+        if let Some(x) = o.ffx.as_mut() {
+            x.last = None;
+        }
     }
 }
 
@@ -1739,20 +2270,48 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
     }
     unsafe {
         if window::RESIZED.swap(false, SeqCst) {
-            if let Err(e) = own_swapchain(o) {
+            // (With FSR frame generation on, AMD's swapchain and context made again.)
+            let ffx = o.ffx.is_some();
+            let r = if ffx { own_ffx_remake(o) } else { own_swapchain(o) };
+            if let Err(e) = r {
                 crate::debug!("native present: swapchain made again: {e}");
+                if ffx && o.ffx.is_none() && e != MINIMIZED {
+                    super::fsrfg::refused(true, &e);
+                }
                 return Some(p);
             }
         }
         // (Frame generation turned on or off, NVIDIA's order for it: the presenter's frames done,
         // its swapchain destroyed, DLSS-G loaded or unloaded, the swapchain made again, frame
-        // generation's own while it is loaded.)
+        // generation's own while it is loaded. FSR's turned off before and on after, so the two
+        // never hold the window at once: AMD's order, `own_ffx_switch`.)
+        let ffx_due = super::fsrfg::switch_due();
+        if ffx_due == Some(false)
+            && let Err(e) = own_ffx_switch(o, false)
+            && e != MINIMIZED
+        {
+            super::fsrfg::refused(false, &e);
+        }
         if let Some(want) = super::framegen::switch_due() {
             if let Err(e) = own_fg_switch(o, want) {
                 super::framegen::refused(want, &e);
                 if o.swapchain == vk::SwapchainKHR::null() {
                     return Some(p);
                 }
+            }
+        }
+        if ffx_due == Some(true)
+            && let Err(e) = own_ffx_switch(o, true)
+            && e != MINIMIZED
+        {
+            super::fsrfg::refused(true, &e);
+        }
+        // (No swapchain after a switch that could not make one, the window minimized meanwhile:
+        // made here once it can be.)
+        if o.swapchain == vk::SwapchainKHR::null() {
+            if let Err(e) = own_swapchain(o) {
+                crate::debug!("native present: swapchain made again: {e}");
+                return Some(p);
             }
         }
         let f = o.frame % OWN_FRAMES;
@@ -1762,13 +2321,18 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         let tw = std::time::Instant::now();
         d.wait_for_fences(&[o.fences[f]], true, u64::MAX).ok();
         crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Present, tw, || "its frame's fence (the presenter's copy before)".to_string());
+        let t_fence = tw.elapsed();
         // (The burst's frame captured in this frame in flight before: read now.)
         own_cap_read(o, f);
         let tw = std::time::Instant::now();
         // (On the executor's queue the image is taken with a fence, waited for here: the queue's
         // submission below waits for nothing of the window system's.)
         let (acq_sem, acq_fence) = if o.shared { (vk::Semaphore::null(), o.acq_fence) } else { (o.acquire[f], vk::Fence::null()) };
-        let idx = match o.swapchain_d.acquire_next_image(o.swapchain, u64::MAX, acq_sem, acq_fence) {
+        let acquired = match o.ffx.as_ref() {
+            Some(x) => own_ffx_acquire(&d, x, acq_sem, acq_fence),
+            None => o.swapchain_d.acquire_next_image(o.swapchain, u64::MAX, acq_sem, acq_fence),
+        };
+        let idx = match acquired {
             Ok((i, _)) if o.shared => {
                 d.wait_for_fences(&[o.acq_fence], true, u64::MAX).ok();
                 d.reset_fences(&[o.acq_fence]).ok();
@@ -1789,6 +2353,8 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
             }
         };
         crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Present, tw, || "a swapchain image".to_string());
+        let t_acquire = tw.elapsed();
+        let t_rec = std::time::Instant::now();
         d.reset_fences(&[o.fences[f]]).ok();
         let cmd = o.cmds[f];
         d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
@@ -1822,6 +2388,16 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
             },
             _ => None,
         };
+        // (FSR frame generation: this picture's configure and prepare, the prepare recorded here
+        // before the present that generates; generation off where pictures have no inputs:
+        // menus, loading screens, videos.)
+        if o.ffx.is_some() {
+            own_ffx_frame(o, cmd, &p, slot, fg_in.map(|x| x.0), (rx, ry, rw, rh));
+        }
+        // (The picture handed to the present in the layout its swapchain takes: AMD's replacement
+        // images in SHADER_READ_ONLY_OPTIMAL, as its swapchain samples them and moves them
+        // between its queues in that layout, never out of PRESENT_SRC_KHR; NATIVE-UPSCALERS.md.)
+        let shown = if o.ffx.is_some() { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL } else { vk::ImageLayout::PRESENT_SRC_KHR };
         // (A burst's frame: the window's picture as it is presented, blitted small and copied
         // to this frame's host buffer, `request_burst`.)
         if o.readable && own_burst_frame(o, f, rw, rh, sw, sh, n).is_some() {
@@ -1841,9 +2417,9 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
             d.cmd_copy_image_to_buffer(cmd, cap.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, cap.bufs[f].0, &[region]);
             let hb = vk::BufferMemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).buffer(cap.bufs[f].0).offset(0).size(vk::WHOLE_SIZE);
             d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[], &[hb], &[]);
-            own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR);
+            own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, shown);
         } else {
-            own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR);
+            own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, shown);
         }
         d.end_command_buffer(cmd).ok();
         if o.logged != (sw, sh, ew, eh) {
@@ -1879,12 +2455,26 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         super::framegen::before_present(p.flip);
         BELOW_FRAME.store(p.flip, std::sync::atomic::Ordering::Relaxed);
         BELOW_SUB.store(0, std::sync::atomic::Ordering::Relaxed);
-        let r = {
-            let _q = o.shared.then(::native::gpu::queue_lock);
-            o.swapchain_d.queue_present(o.queue, &pi)
+        let t_recorded = t_rec.elapsed();
+        let t_present = std::time::Instant::now();
+        let r = match o.ffx.as_ref() {
+            // (AMD's present: its submissions on the presenter's queue take the queue's lock
+            // themselves where it is the executor's, `fsrfg::game_submit`: not held here.)
+            Some(x) => match (x.sc.present)(o.queue, &pi) {
+                vk::Result::SUCCESS => Ok(false),
+                vk::Result::SUBOPTIMAL_KHR => Ok(true),
+                e => Err(e),
+            },
+            None => {
+                let _q = o.shared.then(::native::gpu::queue_lock);
+                o.swapchain_d.queue_present(o.queue, &pi)
+            }
         };
         super::framegen::after_present(p.flip);
+        let us = |d: std::time::Duration| d.as_micros().min(u32::MAX as u128) as u32;
+        own_times([us(t_fence), us(t_acquire), us(t_recorded), us(t_present.elapsed())]);
         super::framegen::state_note(p.flip);
+        own_ffx_note(o, p.flip);
         match r {
             Ok(false) => super::upscale::note_present(),
             Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {

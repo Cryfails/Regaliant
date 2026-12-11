@@ -1,4 +1,4 @@
-//! An optional command-time copy of three argument words. The destination is
+//! An optional command-time copy of indirect argument words. The destination is
 //! private to the report. It cannot supply an arena binding or resolver result.
 
 use crate::gpu::{native_frame::issue::seam::BufRef, vk::ctx};
@@ -7,7 +7,8 @@ use ash::vk;
 
 pub(super) const MAX_SNAPSHOTS: usize = 256;
 const PER_RECORDING: usize = 32;
-const SLOT_BYTES: usize = 16;
+const WORDS: usize = 5;
+const SLOT_BYTES: usize = (WORDS + 1) * 4;
 const MAX_ALLOCATION: u64 = 16 << 20;
 const REQUIRED_HEADROOM: u64 = 64 << 20;
 const READY: u32 = 0x5748_4946;
@@ -117,6 +118,7 @@ impl Buffer {
     pub(super) fn mapped(&self) -> *mut u8 { self.mapped }
 
     pub(super) fn record(&self, cmd: vk::CommandBuffer, src: BufRef, slot: usize) {
+        debug_assert!(matches!(src.len, 4 | 12 | 16 | 20));
         let device = &ctx().device;
         let dst = slot as u64 * SLOT_BYTES as u64;
         let source = buffer_range(src.buffer, src.offset, src.len);
@@ -143,14 +145,18 @@ impl Buffer {
         // "dstOffset must be a multiple of 4", including the marker offset.
         unsafe {
             device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().buffer_memory_barriers(&gather));
-            device.cmd_copy_buffer(cmd, src.buffer, self.buffer, &[vk::BufferCopy { src_offset: src.offset, dst_offset: dst, size: 12 }]);
+            device.cmd_copy_buffer(cmd, src.buffer, self.buffer, &[vk::BufferCopy { src_offset: src.offset, dst_offset: dst, size: src.len }]);
             device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&copied));
-            device.cmd_fill_buffer(cmd, self.buffer, dst + 12, 4, READY);
+            device.cmd_fill_buffer(cmd, self.buffer, dst + WORDS as u64 * 4, 4, READY);
             device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().buffer_memory_barriers(&done));
         }
     }
 
     pub(super) fn words_after_fence(&self, slot: usize) -> Option<[u32; 3]> {
+        self.draw_words_after_fence(slot).map(|words| [words[0], words[1], words[2]])
+    }
+
+    pub(super) fn draw_words_after_fence(&self, slot: usize) -> Option<[u32; WORDS]> {
         // Host coherent mapping. The caller has waited on the final fence.
         let slot = unsafe { std::slice::from_raw_parts(self.mapped.add(slot * SLOT_BYTES), SLOT_BYTES) };
         completed(slot)
@@ -162,9 +168,9 @@ fn buffer_range(buffer: vk::Buffer, offset: u64, size: u64) -> vk::BufferMemoryB
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
 }
 
-fn completed(bytes: &[u8]) -> Option<[u32; 3]> {
+fn completed(bytes: &[u8]) -> Option<[u32; WORDS]> {
     let word = |i: usize| u32::from_le_bytes(bytes[i * 4..(i + 1) * 4].try_into().unwrap());
-    (word(3) == READY).then(|| [word(0), word(1), word(2)])
+    (word(WORDS) == READY).then(|| std::array::from_fn(word))
 }
 
 impl Drop for Buffer {
@@ -202,8 +208,8 @@ mod tests {
 
     #[test]
     fn private_transfer_words_are_invisible_until_the_completion_marker() {
-        let bytes = |marker| [3u32, 0, 9, marker].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let bytes = |marker| [3u32, 0, 9, 6, 4, marker].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
         assert_eq!(completed(&bytes(0)), None);
-        assert_eq!(completed(&bytes(READY)), Some([3, 0, 9]));
+        assert_eq!(completed(&bytes(READY)), Some([3, 0, 9, 6, 4]));
     }
 }

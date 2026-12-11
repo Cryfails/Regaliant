@@ -23,6 +23,11 @@ pub(crate) struct WriterPrefix {
     cutoff: u64,
 }
 
+impl WriterPrefix {
+    pub(crate) fn frame(self) -> u64 { self.frame }
+    pub(crate) fn read_position(self) -> u64 { self.cutoff }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WriteVersion {
     pub frame: u64,
@@ -251,6 +256,7 @@ pub(crate) struct Producer {
     pub origin: Option<Origin>,
     pub reach_unproved: Option<&'static str>,
     pub uncertainty: Option<Unrecorded>,
+    pub fence_epoch: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -442,6 +448,10 @@ impl Execution {
             origin: write.origin,
             reach_unproved: write.reach_unproved,
             uncertainty,
+            fence_epoch: match write.recording {
+                Recording::Recorded(epoch) => Some(epoch),
+                _ => None,
+            },
         }
     }
 }
@@ -795,6 +805,11 @@ pub(crate) struct RecordedWrites<'a> {
 }
 
 impl WriterFences {
+    pub(crate) fn read_view(&self, unrun: &Unrun) -> Option<super::WriterView> {
+        let index = self.index.as_ref()?;
+        super::WriterView::capture(index, &unrun.log, self.command.map(|(owner, _)| owner))
+    }
+
     pub(crate) fn recorded(&self, unrun: Option<&Unrun>) -> Option<RecordedWrites<'_>> {
         let mut index = self.index.as_ref()?.write();
         let (owner, predication) = self.command.map_or((None, Predication::Unknown), |(at, p)| (Some(at), p));

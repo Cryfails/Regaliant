@@ -927,8 +927,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                             if draw_range_shape::<false>(range).result.is_ok()
                                 && draw_range_placement::<false>(cx.io.arena, range).result.is_ok()
                             {
-                                let version = place_save_hole_check::<true>(cx.io.arena, sub, range);
-                                production(Some(visit), INDIRECT_RECORD_VERSION, 0, address, version);
+                                let version = saved_indirect_record_version(visit, cx.io.arena, sub, range, first,
+                                    "addressable_argument_record", rdna::seal::Provenance::Premise {
+                                        missing: "the native resolver reaches this addressable ordinal",
+                                        preserved: "the placed record byte range and its submission's save map",
+                                    });
+                                visit.named(INDIRECT_RECORD_VERSION, 0, Outcome::Exact(version.is_none()), address,
+                                    version.map_or("-", save_kind_name));
                             } else {
                                 visit.check(INDIRECT_RECORD_VERSION, 0, Outcome::Unresolved("indirect_record_range_unplaced"), address);
                             }
@@ -1870,8 +1875,26 @@ pub(super) fn what_if_table_selection(
     // so multiplication fits and the upper class always exists. Within
     // each nonempty class the production unsigned comparison is constant.
     let boundary = entries * 32;
-    let below = (boundary != 0).then(|| evaluate(boundary - 1));
-    let at_or_above = evaluate(boundary);
+    let mut partition = |offset, class| {
+        if let Some(mut evaluation) = visit.resource_evaluation(
+            survey_seal::IMAGE_TABLE_INDEX, "unknown_table_offset", class,
+            rdna::seal::Provenance::Varied {
+                domain: "32-byte unsigned byte offsets below and at or above the bound table length",
+                representative: class,
+                preserved: "shader stage and resource, bound table and exact extent",
+            }, (u64::from(part) << 32) | res as u64, 0, STAGE_TABLE_SELECTION.id(),
+        ) {
+            if tr::admit_image_table_index(&mut evaluation, offset, entries) {
+                DrawBranch::Accepted(DrawGate::ImageTableIndex)
+            } else {
+                DrawBranch::Refused(DrawGate::ImageTableIndex, refusal)
+            }
+        } else {
+            evaluate(offset)
+        }
+    };
+    let below = (boundary != 0).then(|| partition(boundary - 1, "inside"));
+    let at_or_above = partition(boundary, "outside");
     visit.table_index_partition(STAGE_TABLE_SELECTION, part, res as u64, entries, refusal, below, at_or_above);
 }
 
@@ -1971,6 +1994,11 @@ pub(in crate::gpu::native_frame) fn seal_packet_partition_fixtures() -> rdna::se
         capture_mask(&mut visit, INDIRECT_FLAGS, part as u8, None, mask, None);
     }
     assert_eq!(geometry_mode_partition(&mut visit), 3);
+    for part in [0, 1] {
+        for entries in [0, 1, tr::IMAGE_TABLE_LEN, tr::IMAGE_TABLE_MAX] {
+            what_if_table_selection(&mut visit, part, 0, entries as usize, None);
+        }
+    }
     assert_eq!(index_type_partition(&mut visit), 3);
     missing_count_delivery(&mut visit);
     missing_set_base_delivery(&mut visit);
@@ -1997,6 +2025,19 @@ pub(in crate::gpu::native_frame) fn seal_packet_partition_fixtures() -> rdna::se
         assert_eq!(admit_packet_index_extent(&mut evaluation, max, offset, count), ok);
     }
     scope.take_sealed()
+}
+
+pub(super) fn saved_indirect_record_version<'a>(
+    visit: &mut DrawVisit<'_>, arena: &'a dyn super::super::issue::seam::Arena, sub: Option<u32>,
+    range: GuestRange, ordinal: u32, scenario: &'static str, provenance: rdna::seal::Provenance,
+) -> Option<&'a str> {
+    if let Some(mut evaluation) = visit.resource_evaluation(survey_seal::INDIRECT_SAVED_VERSION,
+        scenario, "placed_record", provenance, u64::from(ordinal), 0, INDIRECT_RECORD_VERSION.id())
+    {
+        admit_saved_range(&mut evaluation, arena, sub, range)
+    } else {
+        place_save_hole_check::<false>(arena, sub, range).value
+    }
 }
 
 #[derive(Clone, Copy, Default)]

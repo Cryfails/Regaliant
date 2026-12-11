@@ -84,6 +84,12 @@ pub enum Provenance {
         preserved: &'static str,
     },
     Tainted(WriterInput),
+    /// Complete earlier fence-backed operands supplied by the frame's ordered writer log.
+    OrderedWriters {
+        frame: u64,
+        read_position: u64,
+        operands: Vec<WriterInput>,
+    },
     Varied {
         domain: &'static str,
         representative: &'static str,
@@ -107,7 +113,7 @@ impl Provenance {
             Self::Exact { .. } | Self::CommandOperand { .. } | Self::TextureDescriptor { .. }
             | Self::TableLookup { partition: None, .. } => InputKind::Exact,
             Self::Premise { .. } => InputKind::Premise,
-            Self::Tainted(_) | Self::TextureBinding { writer: Some(_), .. } => InputKind::Tainted,
+            Self::Tainted(_) | Self::OrderedWriters { .. } | Self::TextureBinding { writer: Some(_), .. } => InputKind::Tainted,
             Self::TextureBinding { writer: None, .. } => InputKind::Exact,
             Self::Varied { .. } | Self::TableLookup { partition: Some(_), .. } => InputKind::Varied,
             Self::Device { .. } => InputKind::Device,

@@ -257,3 +257,24 @@ pub(super) const SAMPLER_SPEC: RowKey<'static> = row(
     "predicate part",
     "known sampler words and use",
 );
+
+pub(super) const STATE_DECODED: RowKey<'static> = row(
+    "draw/survey.rs::observe_stages => draw.rs::state_of_faces_with",
+    "draw.state.decoded",
+    "occurrence",
+    "decoded draw targets",
+);
+
+pub(super) const IMAGE_TABLE_INDEX: RowKey<'static> = row(
+    "draw/survey.rs::observe_stage_items => rdna/translate/mod.rs::ImageTableIndex::below",
+    "draw.stage.image_table_selection",
+    "vertex or pixel/resource occurrence",
+    "applicable texture-table resource; u32 byte offset >> 5 against the bound row length",
+);
+
+pub(super) const INDIRECT_SAVED_VERSION: RowKey<'static> = row(
+    "draw/survey.rs::what_if_indirect => draw.rs::place_save_hole_check",
+    "draw.indirect.record_saved_version",
+    "u32 ordinal",
+    "proved saved version for an addressable indirect record",
+);

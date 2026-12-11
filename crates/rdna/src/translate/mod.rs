@@ -1321,10 +1321,29 @@ pub enum ImageTableIndexBranch {
     AtOrAboveCount,
 }
 
-pub fn image_table_index_branch(byte_offset: u32, entries: u32) -> ImageTableIndexBranch {
+#[inline]
+fn image_table_index_predicate<P: crate::seal::EvaluationPolicy>(
+    evaluation: &mut crate::seal::Evaluation<'_, P>, byte_offset: u32, entries: u32,
+) -> bool {
     let index = ImageTableIndex::from_offset(byte_offset, |word, shift| Ok::<_, std::convert::Infallible>(word >> shift))
         .expect("a 32-byte descriptor shift is defined");
     if index.below(entries, |index, entries| index < entries) {
+        crate::decide!(P, evaluation, "draw.stage.image_table_selection.inside", true)
+    } else {
+        crate::decide!(P, evaluation, "draw.stage.image_table_selection.outside", false)
+    }
+}
+
+#[inline]
+pub fn admit_image_table_index<P: crate::seal::EvaluationPolicy>(
+    evaluation: &mut crate::seal::Evaluation<'_, P>, byte_offset: u32, entries: u32,
+) -> bool {
+    let inside = image_table_index_predicate(evaluation, byte_offset, entries);
+    crate::consume_decision!(P, evaluation, "draw.stage.image_table_selection.consume", inside)
+}
+
+pub fn image_table_index_branch(byte_offset: u32, entries: u32) -> ImageTableIndexBranch {
+    if admit_image_table_index(&mut crate::seal::Evaluation::off(), byte_offset, entries) {
         ImageTableIndexBranch::BelowCount
     } else {
         ImageTableIndexBranch::AtOrAboveCount

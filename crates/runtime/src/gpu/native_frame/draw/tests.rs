@@ -7999,6 +7999,60 @@ pub(in crate::gpu::native_frame) fn seal_draw_recording_guards_fixture() -> rdna
     scope.take_sealed()
 }
 
+pub(in crate::gpu::native_frame) fn seal_indirect_saved_version_fixture() -> rdna::seal::WitnessBatch {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let regs = index_regs(1);
+    let range = GuestRange { base: ARGS_AT + 0x40, len: record_bytes(true) };
+    for missing in [false, true] {
+        let mut r = indexed_rig();
+        if missing {
+            r.arena.inner.save_holes.push((range, "cp_write_not_undone".into()));
+        }
+        let verdict = r.draw_ids_with(&regs, op::DRAW_INDEX_INDIRECT, &[0x40, 0, 0, 0], 1, false, None, Some(&mut scope));
+        assert_eq!(verdict, if missing { Verdict::Skip("cp_write_not_undone") } else { Verdict::Done });
+        let at = At { queue: 0, submit: 1, seq: r.seq, packet: 0x2000 };
+        let mut visit = DrawVisit { at, scope: &mut scope };
+        let result = survey::saved_indirect_record_version(&mut visit, &r.arena, None, range, 0,
+            "saved_version_partition", rdna::seal::Provenance::Varied {
+                domain: "placed records with an available version or a saved page hole",
+                representative: if missing { "save_hole" } else { "available" },
+                preserved: "the same addressable argument record and native draw packet",
+            });
+        assert_eq!(result, missing.then_some("cp_write_not_undone"));
+        r.close();
+    }
+    let batch = scope.take_sealed();
+    for scenario in ["addressable_argument_record", "saved_version_partition"] {
+        let outcomes = batch.events().filter(|(_, _, input)| input.row == survey_seal::INDIRECT_SAVED_VERSION && input.scenario == scenario)
+            .map(|(event, _, _)| event.outcome()).collect::<Vec<_>>();
+        assert_eq!(outcomes, [rdna::seal::Outcome::Pass, rdna::seal::Outcome::Fail], "{scenario}");
+    }
+    batch
+}
+
+pub(in crate::gpu::native_frame) fn seal_decoded_draw_state_fixture() -> Vec<rdna::seal::WitnessBatch> {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    for mask in [u32::MAX, 1] {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        let mut regs = regs_with(0x10d0980000);
+        // PA_SC_AA_MASK_X0Y0_X1Y0. A uniform mask is representable;
+        // different masks per pixel are refused by the native state decode.
+        set(&mut regs, 0x28C38, mask);
+        let verdict = r.draw_ids_with(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 1, false, None, Some(&mut scope));
+        assert_eq!(verdict, if mask == u32::MAX { Verdict::Done } else { Verdict::Skip(ds::refusal::SAMPLE_MASK_PIXELS) });
+        r.close();
+    }
+    let batches = scope.take_target_sealed();
+    let outcomes = batches.iter().flat_map(|batch| batch.events())
+        .filter(|(_, _, input)| input.row == survey_seal::STATE_DECODED)
+        .map(|(event, _, _)| event.outcome()).collect::<Vec<_>>();
+    assert_eq!(outcomes, [rdna::seal::Outcome::Pass, rdna::seal::Outcome::Fail]);
+    batches
+}
+
 pub(in crate::gpu::native_frame) fn seal_fixed_draw_state_fixture() -> rdna::seal::WitnessBatch {
     use super::super::drawstate as ds;
     let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };

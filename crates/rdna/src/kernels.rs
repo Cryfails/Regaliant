@@ -4145,16 +4145,36 @@ impl SelectedDrawArguments {
     pub fn branch(self) -> DrawArgumentOrdinalBranch { self.branch }
 }
 
+#[inline]
+fn draw_argument_ordinal_predicate<P: crate::seal::EvaluationPolicy>(
+    evaluation: &mut crate::seal::Evaluation<'_, P>, ordinal: u32, count: u32,
+) -> bool {
+    let selected = draw_argument_ordinal_selected(ordinal, count, |ordinal, count| {
+        Ok::<_, std::convert::Infallible>(ordinal < count)
+    }).unwrap();
+    if selected {
+        crate::decide!(P, evaluation, "draw.indirect.ordinal.selected", true)
+    } else {
+        crate::decide!(P, evaluation, "draw.indirect.ordinal.unselected", false)
+    }
+}
+
+#[inline]
+pub fn admit_draw_argument_ordinal<P: crate::seal::EvaluationPolicy>(
+    evaluation: &mut crate::seal::Evaluation<'_, P>, ordinal: u32, count: u32,
+) -> bool {
+    let selected = draw_argument_ordinal_predicate(evaluation, ordinal, count);
+    crate::consume_decision!(P, evaluation, "draw.indirect.ordinal.consume", selected)
+}
+
 pub fn selected_draw_arguments(count: u32, word: Option<u32>) -> SelectedDrawArguments {
     use std::convert::Infallible;
     let count = word.map_or(count, |word| select_draw_argument_count(word, count, |a, b| Ok::<_, Infallible>(a.min(b))).unwrap());
-    let branch = draw_argument_ordinal_selected(0, count, |ordinal, count| {
-        Ok::<_, Infallible>(if ordinal < count {
-            DrawArgumentOrdinalBranch::Enter
-        } else {
-            DrawArgumentOrdinalBranch::Exit
-        })
-    }).unwrap();
+    let branch = if admit_draw_argument_ordinal(&mut crate::seal::Evaluation::off(), 0, count) {
+        DrawArgumentOrdinalBranch::Enter
+    } else {
+        DrawArgumentOrdinalBranch::Exit
+    };
     SelectedDrawArguments { count, branch }
 }
 

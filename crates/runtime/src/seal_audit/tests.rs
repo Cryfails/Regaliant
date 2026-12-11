@@ -464,6 +464,7 @@ fn all_five_catalogues_use_one_audit() {
     let (copy_batch, copy_inputs) = fixcompa2_witnesses::fixtures();
     compute_batches.push(copy_batch);
     expected.extend(copy_inputs);
+    expected.extend(wifdraw::take_unit_expected());
 
     let (range, mut range_inputs) = seal_fixtures::collect();
     let range_a = fixrangea_fixtures::collect(&mut range_inputs);

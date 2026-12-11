@@ -1,6 +1,8 @@
 //! Draw-family rules from allwhy6-plan.md, Implicit skips and coverage closure.
 //! These visits carry scoped evidence and never grant a native proof.
 
+pub(in crate::gpu::native_frame) mod indirect;
+
 use super::{At, Blocker, Check, GuestRange, Outcome, Rule, Scope, Unrun};
 use crate::gpu::native_frame::issue::seam::{BookRef, UnrunBook};
 use rdna::kernels::{DrawArgField, DrawArgWitness};
@@ -499,6 +501,22 @@ pub(crate) use crate::gpu::native_frame::draw::tests::witness_draw::fixdrawsc::{
 };
 
 #[cfg(test)]
+thread_local! {
+    static UNIT_EXPECTED: std::cell::RefCell<Vec<Input>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Fixtures that need independent T instances leave them here for the audit.
+#[cfg(test)]
+pub(crate) fn push_unit_expected(inputs: Vec<Input>) {
+    UNIT_EXPECTED.with(|held| held.borrow_mut().extend(inputs));
+}
+
+#[cfg(test)]
+pub(crate) fn take_unit_expected() -> Vec<Input> {
+    UNIT_EXPECTED.with(|held| std::mem::take(&mut *held.borrow_mut()))
+}
+
+#[cfg(test)]
 pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     crate::gpu::native_pass::direct::device::enable_tool();
     let mut batches = crate::gpu::native_frame::draw::tests::witness_survey::resolve_seal_fixtures();
@@ -506,6 +524,8 @@ pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     batches.push(crate::gpu::native_frame::draw::tests::seal_exact_draw_guards_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_draw_recording_guards_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_fixed_draw_state_fixture());
+    batches.extend(crate::gpu::native_frame::draw::tests::seal_decoded_draw_state_fixture());
+    batches.push(crate::gpu::native_frame::draw::tests::seal_indirect_saved_version_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_draw_geometry_state_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_raster_assembly_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_depth_and_draw_state_inputs_fixture());
@@ -517,6 +537,7 @@ pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     batches.push(crate::gpu::native_frame::draw::survey::seal_packet_partition_fixtures());
     batches.push(crate::gpu::native_frame::targets::seal_resolve_forms_fixture());
     batches.push(crate::gpu::native_frame::draw::survey::seal_argument_fixtures());
+    batches.extend(indirect::draw_indirect_versioned_fixtures());
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_plane_base_fixtures());
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_completed_depth_fixture());
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_attachment_cell_fixture());
@@ -544,7 +565,7 @@ fn writer_seal_fixtures() -> Vec<rdna::seal::WitnessBatch> {
         let mut visit = Visit { at, scope: &mut scope };
         assert_eq!(writer_range::<true, TEXTURE>(&book, reader, read, Some(&mut visit)), blocked);
         let batch = scope.take_sealed();
-        let mut events = batch.events();
+        let mut events = batch.events().filter(|(_, _, input)| input.row == reader.row());
         let (actual, _, input) = events.next().expect("native read consumed the decision");
         assert_eq!(input.class, reader.class());
         assert_eq!(input.scenario, "ordered_writer_book");
@@ -595,6 +616,17 @@ fn writer_seal_fixtures() -> Vec<rdna::seal::WitnessBatch> {
     }
     for reader in [WriterRead::TextureMemory, WriterRead::TableEntryMemory] {
         readings::<true>(reader, &mut batches);
+    }
+    for (class, outcome) in [
+        ("buffer_overlap", rdna::seal::Outcome::Fail),
+        ("image_overlap", rdna::seal::Outcome::Fail),
+        ("buffer_disjoint", rdna::seal::Outcome::Pass),
+        ("image_disjoint", rdna::seal::Outcome::Pass),
+    ] {
+        assert!(batches.iter().flat_map(|batch| batch.events()).any(|(event, _, input)| {
+            input.row.check == "draw.range.writer" && input.class == class
+                && event.outcome() == outcome
+        }), "{class}");
     }
     batches
 }
@@ -1238,7 +1270,34 @@ impl Visit<'_> {
             }
             _ => return None,
         };
-        self.evaluation(reader.row(), scenario, reader.class(), provenance, 0, "ordered_guest_writer")
+        let range_row = if let DecisionForm::Tainted(MISSING_WRITER_PARTITION) = form
+            && !matches!(reader, WriterRead::TextureMemory | WriterRead::TableEntryMemory)
+        {
+            let class = representative?;
+            Some(Input {
+                row: RowKey {
+                    family: "wifdraw",
+                    owner: "draw/survey.rs::observe_writers/what_if_range => issue/seam.rs::Unrun::writer_coverage",
+                    check: "draw.range.writer",
+                    part: "predicate part",
+                    prerequisite: "reader range and ordered writer evidence",
+                },
+                scenario: "assumed_writer_destination",
+                class,
+                occurrence: Occurrence { command: self.at.cmd(), version: self.at.seq, generation: 0 },
+                run: self.scope.sealed_run?,
+                provenance: Provenance::Premise {
+                    missing: "guest destination of the refused writer",
+                    preserved: "native read interval, known overlaps and earlier command order",
+                },
+                device_offer: 0,
+                specialization: "ordered_guest_writer",
+            })
+        } else {
+            None
+        };
+        let evaluation = self.evaluation(reader.row(), scenario, reader.class(), provenance, 0, "ordered_guest_writer")?;
+        Some(if let Some(input) = range_row { evaluation.with_related_inputs(vec![input]) } else { evaluation })
     }
 
     pub(crate) fn evaluation(

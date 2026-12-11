@@ -5,6 +5,7 @@ use std::cell::Cell;
 
 mod spec_domain;
 mod writer_domain;
+use crate::gpu::native_pass::direct::{capture, store_id};
 use crate::gpu::native_frame::{
     compute::At,
     issue::{
@@ -1485,6 +1486,7 @@ pub(super) fn stages<C: Census>(
             visit.program_address(PIXEL, pixel);
         } else {
             pixel_registers(regs, stages.device.barycentric, at, visit.scope);
+        if let Some(addr) = ps_addr { visit.semantics(stages, addr); }
             visit.stage(stages, PIXEL);
         }
     } else {
@@ -1761,7 +1763,38 @@ struct Visit<'a, 'm> {
     scope: &'a mut Scope,
 }
 
+impl capture::MemRead for Visit<'_, '_> {
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> Option<()> {
+        let range = GuestRange { base: addr, len: out.len() as u64 };
+        if self.unrun.as_ref().is_some_and(|book| book.covers(range))
+            || self.mem.arena.save_hole(range).is_some()
+            || self.mem.arena.gpu_image_dirty(range)
+            || self.mem.images.guest_sync_owed(self.mem.arena, range)
+        {
+            return None;
+        }
+        self.mem.arena.read(range, out).ok()
+    }
+}
+
 impl Visit<'_, '_> {
+    fn semantics<C: Census>(&mut self, stages: &NativeStages<C>, ps: u64) {
+        let vs = VERTEX.address(self.regs).filter(|&addr| addr != 0);
+        let mut words = |addr, kind, program_lo| {
+            let (StageObject::Found { header, kind: actual, .. }, _) = stages.objects.inspect(addr)? else {
+                return None;
+            };
+            if actual != kind {
+                return None;
+            }
+            let header = capture::saved_header_with(header, program_lo, self)?;
+            store_id::recorded_semantics(&header)
+        };
+        let inputs = words(ps, 1, PS_PROGRAM_LO);
+        let outputs = vs.and_then(|addr| words(addr, 2, NGG_PROGRAM_LO));
+        wiftrans_rdna::semantics(self.scope, self.at, PIXEL.part, outputs.as_deref(), inputs.as_deref());
+    }
+
     fn check(
         &mut self,
         stage: Stage,
@@ -2022,6 +2055,10 @@ impl Visit<'_, '_> {
             );
         }
         let planned = if let Some(count) = count {
+            let plan = wiftrans_rdna::analysis(
+                self.scope, self.at, stage.part, &code.words, &code.insts, count, stage.base,
+                Default::default(),
+            );
             let key = (code.hash, count, stage.base);
             // A hash match does not establish identity for shadow reuse.
             let cached = stages
@@ -2036,7 +2073,7 @@ impl Visit<'_, '_> {
                 }
                 // Re-evaluate a negative cached result to recover the predicate
                 // evidence under this exact code and count.
-                _ => NativeStages::<C>::make_plan_checked(&code, count, stage.base),
+                _ => NativeStages::<C>::finish_plan_checked(&code, stage.base, plan),
             };
             let reason = result.as_ref().err().copied().unwrap_or("-");
             record_stage(
@@ -2218,6 +2255,12 @@ impl Visit<'_, '_> {
             },
         );
         if let (Some(spec), Some(plan)) = (plain, plan) {
+            let control = context(self.regs, targets::PA_SC_SHADER_CONTROL);
+            wiftrans_rdna::pops_protocol(self.scope, self.at, stage.part, &code.words, &code.insts, &spec, control);
+            if !vertex {
+                let frame = crate::gpu::offer_modes::current().frame(ash::vk::ShaderStageFlags::FRAGMENT);
+                wiftrans_rdna::wave_or(self.scope, self.at, stage.part, &code.words, &code.insts, &spec, frame);
+            }
             self.translation(stage, &code, plan, spec, src, typed_assumption);
         } else {
             let modes = crate::gpu::offer_modes::current();
@@ -3045,8 +3088,41 @@ impl Visit<'_, '_> {
             .scope
             .shader_checks
             .translation(code.hash, &code.words, spec, |spec| {
+                let modes = crate::gpu::offer_modes::current();
+                let flags = if spec.stage == StageKind::Vertex {
+                    ash::vk::ShaderStageFlags::VERTEX
+                } else {
+                    ash::vk::ShaderStageFlags::FRAGMENT
+                };
+                let lower = |spec: &Spec, visits: &mut Vec<_>| {
+                    translate::what_if::pops_checks::translate(
+                        &code.insts, plan, spec, modes.frame(flags), modes.stage_lanes(flags),
+                        modes.pops_memory_model, |row| visits.push(row),
+                    )
+                };
                 let mut emission = Vec::new();
-                match wiftrans_rdna::translate_emission(&code.insts, plan, spec, |row| emission.push(row)) {
+                let translated = lower(&plain_spec(spec), &mut emission);
+                // The plain draw translation strips LOD feedback. Observe
+                // its stored form separately, using the same fixed-layout
+                // selector and the already resolved table and sampler spec.
+                // The cache runs this once per established code/spec pair.
+                if spec.lod_stats && store_form_bindless(spec)
+                    && plan.resources.iter().any(|r| r.kind == ResKind::ImageTable)
+                {
+                    let lod_spec = Spec { bindless: true, lod_lean: false, ..spec.clone() };
+                    let mut stored_visits = Vec::new();
+                    let stored = lower(&lod_spec, &mut stored_visits);
+                    let offset = translate::what_if::pops_checks::LOD_OFFSET;
+                    emission.extend(stored_visits.into_iter().filter(|row| row.site == offset));
+                    if stored.is_err() && visits.iter().all(|row| row.site != offset) {
+                        visits.push(translate::what_if::Visit {
+                            site: offset,
+                            operand: None,
+                            verdict: translate::what_if::Verdict::Residual("stored_lod_lowering_predecessor_refused"),
+                        });
+                    }
+                }
+                match translated {
                     Err(error) => Translation {
                         translated: false,
                         offer: None,
@@ -3073,6 +3149,9 @@ impl Visit<'_, '_> {
         self.scope
             .shader_checks
             .detail(self.at, stage.part, &result.detail);
+        for &row in &result.emission {
+            wiftrans_rdna::record(self.scope, self.at, stage.part, row);
+        }
         let stage_post = if !result.translated {
             observed(false)
         } else {

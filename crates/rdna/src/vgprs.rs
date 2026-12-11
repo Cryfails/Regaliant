@@ -92,6 +92,7 @@ fn relative_name(name: &str) -> bool {
 trait Observe {
     const CONTINUE_SPANS: bool = false;
     fn check(&mut self, _site: &'static Site, _pass: bool) {}
+    fn opcode(&mut self, _site: &'static Site, _check: NativePredicate) {}
 }
 
 struct Silent;
@@ -99,15 +100,19 @@ impl Observe for Silent {}
 
 struct Replay<V>(V);
 
-impl<V: FnMut(&'static Site, bool)> Observe for Replay<V> {
+impl<V: FnMut(&'static Site, Verdict)> Observe for Replay<V> {
     const CONTINUE_SPANS: bool = true;
 
     fn check(&mut self, site: &'static Site, pass: bool) {
-        (self.0)(site, pass);
+        (self.0)(site, Verdict::Exact(pass));
+    }
+
+    fn opcode(&mut self, site: &'static Site, check: NativePredicate) {
+        (self.0)(site, Verdict::Native(check));
     }
 }
 
-use crate::translate::what_if::{Site, Verdict, Visit};
+use crate::translate::what_if::{NativePredicate, Site, Verdict, Visit, wave_checks};
 
 const fn check(id: &'static str, refusal: &'static str, source: &'static str) -> Site {
     Site { id, refusal, source, stand_in: "V" }
@@ -115,10 +120,11 @@ const fn check(id: &'static str, refusal: &'static str, source: &'static str) ->
 
 const VGPR_SPAN: &Site = &check("site.2dd2021d1ad2.1", "vgpr_operand_past_v255", "AMD RDNA2 ISA §3.6.1 Out of Range Behavior and §§13.5–13.8 VGPR operands");
 const UNKNOWN_OPCODE: &Site = &check("site.0f7ce1a1b1b7.1", "vgpr_unknown_opcode", "AMD RDNA2 ISA §§13.3–13.9, per-format OPCODE fields");
-const RELATIVE_SIG: &Site = &check("site.3d99c27cb0e9.1", DYNAMIC, "AMD RDNA2 ISA §12.8 VGPR Indexing");
-const INTERP_SIG: &Site = &check("site.d380fe77ee5b.1", "vgpr_vop3_interp_unsized", "AMD RDNA2 ISA §12.11.1, parameter interpolation on 16-bit data");
-const CMP_SIG: &Site = &check("site.ab02181e8cd7.1", "vgpr_width_unlisted", "AMD RDNA2 ISA §12.9, VOPC operand widths");
-const WIDE_SIG: &Site = &check("site.ab02181e8cd7.2", "vgpr_width_unlisted", "AMD RDNA2 ISA §§12.8, 12.12, wide VALU operand widths");
+const RELATIVE_SIG: &Site = &wave_checks::vgpr_site("site.3d99c27cb0e9.1", DYNAMIC, "AMD RDNA2 ISA §12.8 VGPR Indexing");
+const RELATIVE_EXTENT: &Site = &wave_checks::vgpr_site("site.3d26b2ab649d.1", DYNAMIC, "AMD RDNA2 ISA §12.8 VGPR Indexing");
+const INTERP_SIG: &Site = &wave_checks::vgpr_site("site.d380fe77ee5b.1", "vgpr_vop3_interp_unsized", "AMD RDNA2 ISA §12.11.1, parameter interpolation on 16-bit data");
+const CMP_SIG: &Site = &wave_checks::vgpr_site("site.ab02181e8cd7.1", "vgpr_width_unlisted", "AMD RDNA2 ISA §12.9, VOPC operand widths");
+const WIDE_SIG: &Site = &wave_checks::vgpr_site("site.ab02181e8cd7.2", "vgpr_width_unlisted", "AMD RDNA2 ISA §§12.8, 12.12, wide VALU operand widths");
 const EXT_WIDE: &Site = &check("site.a4430e65efc1.1", "vgpr_ext_on_wide_operand", "AMD RDNA2 ISA §§13.3.7–13.3.10 SDWA and DPP; §§12.8–12.10 operand widths");
 const SCALAR_SLOT: &Site = &check("site.b1b7a7cb47fb.1", "vgpr_scalar_slot_names_vgpr", "AMD RDNA2 ISA Table 20 operand codes, §§12.8 and 12.12 scalar lane/mask operands");
 const INTERP_OPCODE: &Site = &check("site.79b8bda6975c.1", "vgpr_unknown_opcode", "AMD RDNA2 ISA §12.11, VINTRP OPCODE");
@@ -156,6 +162,12 @@ const IMAGE_OPCODE: &Site = &check("site.a9abe47d929b.1", "vgpr_mimg_op_unlisted
 #[inline]
 fn require(visit: &mut impl Observe, site: &'static Site, pass: bool) -> Result<(), &'static str> {
     visit.check(site, pass);
+    pass.then_some(()).ok_or(site.refusal)
+}
+
+#[inline]
+fn require_opcode(visit: &mut impl Observe, site: &'static Site, pass: bool) -> Result<(), &'static str> {
+    visit.opcode(site, NativePredicate::evaluated(pass));
     pass.then_some(()).ok_or(site.refusal)
 }
 
@@ -384,20 +396,20 @@ fn vop3p_three_src(name: &str) -> bool {
 
 fn valu_sig(i: &Inst, name: &str, visit: &mut impl Observe) -> Result<Sig, &'static str> {
     // M0-relative indexing: RDNA2 ISA 12.8, VGPR Indexing table.
-    require(visit, RELATIVE_SIG, !relative_name(name))?;
+    require_opcode(visit, RELATIVE_SIG, !relative_name(name))?;
     // No operands (RDNA2 ISA 12.8: V_NOP "do nothing", V_PIPEFLUSH, V_CLREXCP).
     if matches!(name, "v_nop" | "v_pipeflush" | "v_clrexcp") {
         return Ok(sig(Dst::None, Un, Un, Un));
     }
     // 16-bit interpolation in VOP3 overloads SRC0 (attr bit-fields) and SRC1 (the I/J VGPR): the ISA does not give the 9-bit
     // form of SRC1's VGPR number (10.4 "Parameter Interpolation on 16-bit data"), so it is not sized.
-    require(visit, INTERP_SIG, !matches!(name, "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16"))?;
+    require_opcode(visit, INTERP_SIG, !matches!(name, "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16"))?;
     let kind = (i.enc == Enc::Vop3).then(|| crate::vop3_kind(i.op));
     let is_cmp = i.enc == Enc::Vopc || kind == Some(Vop3Kind::FromVopc);
     if is_cmp {
         // Compares write a mask (VCC, an SGPR pair or EXEC), never a VGPR. The operand type is the name's last token (12.9).
         let wide = name.ends_with("_f64") || name.ends_with("_i64") || name.ends_with("_u64");
-        require(visit, CMP_SIG, wide || !name.contains("64"))?;
+        require_opcode(visit, CMP_SIG, wide || !name.contains("64"))?;
         let w = if wide { 2 } else { 1 };
         // V_CMP_CLASS_F64: S0 is the double, S1 is the 32-bit class mask.
         return Ok(if name.contains("_class_") { sig(Dst::None, Vc(w), Vc(1), Un) } else { sig(Dst::None, Vc(w), Vc(w), Un) });
@@ -405,7 +417,7 @@ fn valu_sig(i: &Inst, name: &str, visit: &mut impl Observe) -> Result<Sig, &'sta
     if let Some(s) = wide_sig(name) {
         return Ok(s);
     }
-    require(visit, WIDE_SIG, !name.contains("64") && !name.contains("qsad"))?;
+    require_opcode(visit, WIDE_SIG, !name.contains("64") && !name.contains("qsad"))?;
     let one = Vc(1);
     // Scalar-slot forms. V_READLANE_B32 (D is an SGPR, S1 the lane select), V_READFIRSTLANE_B32, V_WRITELANE_B32 (S0 the scalar
     // value, S1 the lane select), V_PERMLANE16/X16 (S1, S2 the lane selects): RDNA2 ISA 12.12 and 12.8.
@@ -446,9 +458,7 @@ pub(crate) fn valu_source_widths(i: &Inst) -> Option<[u16; 3]> {
 fn valu(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
     let s = if relative_name(name) {
         // The explicit fields of the relative forms are one VGPR each (the base registers), RDNA2 ISA 12.8.
-        if !acc.allow_relative {
-            return Err(DYNAMIC);
-        }
+        require_opcode(&mut acc.visit, RELATIVE_EXTENT, acc.allow_relative)?;
         acc.relative = true;
         sig(Dv(1), Vc(1), Un, Un)
     } else {
@@ -506,7 +516,7 @@ fn valu(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'stati
 /// VINTRP (RDNA2 ISA 10.4, Table 53): VDST (also a source of v_interp_p2_f32); VSRC is the I or J VGPR, except for
 /// v_interp_mov_f32 where it selects P0/P10/P20.
 fn vintrp(i: &Inst, acc: &mut Acc<impl Observe>) -> Result<(), &'static str> {
-    require(&mut acc.visit, INTERP_OPCODE, i.op <= 2)?;
+    require_opcode(&mut acc.visit, INTERP_OPCODE, i.op <= 2)?;
     match i.op {
         0 | 1 => {
             acc.name(u32::from(i.vdst()), 1)?;
@@ -585,7 +595,7 @@ fn ds(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static 
         _ => {}
     }
     let width = toks.iter().find_map(|t| ds_width(t));
-    require(&mut acc.visit, DS_WIDTH, width.is_some())?;
+    require_opcode(&mut acc.visit, DS_WIDTH, width.is_some())?;
     let w = width.unwrap();
     let rtn = toks.contains(&"rtn");
     acc.name(addr, 1)?;
@@ -623,9 +633,9 @@ fn ds(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'static 
             }
             Ok(())
         }
-        _ => return require(&mut acc.visit, DS_FORM, false),
+        _ => return require_opcode(&mut acc.visit, DS_FORM, false),
     };
-    acc.visit.check(DS_FORM, true);
+    acc.visit.opcode(DS_FORM, NativePredicate::evaluated(true));
     admitted
 }
 
@@ -651,10 +661,10 @@ fn mem_width(name: &str, visit: &mut impl Observe) -> Result<(Kind, u32), &'stat
     } else if toks.contains(&"store") {
         Kind::Store
     } else {
-        visit.check(MEMORY_KIND, false);
+        visit.opcode(MEMORY_KIND, NativePredicate::evaluated(false));
         return Err(MEMORY_KIND.refusal);
     };
-    visit.check(MEMORY_KIND, true);
+    visit.opcode(MEMORY_KIND, NativePredicate::evaluated(true));
     let d16 = toks.contains(&"d16");
     let w = if kind == Kind::Atomic {
         let cmp = toks.contains(&"cmpswap") || toks.contains(&"fcmpswap");
@@ -667,11 +677,11 @@ fn mem_width(name: &str, visit: &mut impl Observe) -> Result<(Kind, u32), &'stat
             Some(&"xyz") => 3,
             Some(&"xyzw") => 4,
             _ => {
-                visit.check(MEMORY_FORMAT, false);
+                visit.opcode(MEMORY_FORMAT, NativePredicate::evaluated(false));
                 return Err(MEMORY_FORMAT.refusal);
             }
         };
-        visit.check(MEMORY_FORMAT, true);
+        visit.opcode(MEMORY_FORMAT, NativePredicate::evaluated(true));
         if d16 {
             comps.div_ceil(2)
         } else {
@@ -686,17 +696,17 @@ fn mem_width(name: &str, visit: &mut impl Observe) -> Result<(Kind, u32), &'stat
             "dwordx3" => 3,
             "dwordx4" => 4,
             _ => {
-                visit.check(MEMORY_DWORDS, false);
+                visit.opcode(MEMORY_DWORDS, NativePredicate::evaluated(false));
                 return Err(MEMORY_DWORDS.refusal);
             }
         };
-        visit.check(MEMORY_DWORDS, true);
+        visit.opcode(MEMORY_DWORDS, NativePredicate::evaluated(true));
         width
     } else {
-        visit.check(MEMORY_WIDTH, false);
+        visit.opcode(MEMORY_WIDTH, NativePredicate::evaluated(false));
         return Err(MEMORY_WIDTH.refusal);
     };
-    visit.check(MEMORY_WIDTH, true);
+    visit.opcode(MEMORY_WIDTH, NativePredicate::evaluated(true));
     Ok((kind, w))
 }
 
@@ -807,9 +817,9 @@ fn mimg(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'stati
                 "o" | "b" | "c" | "l" | "cl" => extra += 1,
                 "lz" => {}
                 "d" => deriv = true,
-                _ => return require(&mut acc.visit, IMAGE_MODIFIER, false),
+                _ => return require_opcode(&mut acc.visit, IMAGE_MODIFIER, false),
             }
-            acc.visit.check(IMAGE_MODIFIER, true);
+            acc.visit.opcode(IMAGE_MODIFIER, NativePredicate::evaluated(true));
         }
         let coords = mimg_coords(dim, true, &mut acc.visit)?;
         if deriv {
@@ -872,10 +882,10 @@ fn mimg(i: &Inst, name: &str, acc: &mut Acc<impl Observe>) -> Result<(), &'stati
 pub fn what_if_bounded(code: &[Inst], mut visit: impl FnMut(Visit)) {
     for i in code {
         let mut acc = Acc {
-            visit: Replay(|site, pass| visit(Visit {
+            visit: Replay(|site, verdict| visit(Visit {
                 site,
                 operand: Some(u64::from(i.pc)),
-                verdict: Verdict::Exact(pass),
+                verdict,
             })),
             extent: 0,
             allow_relative: true,
@@ -884,6 +894,43 @@ pub fn what_if_bounded(code: &[Inst], mut visit: impl FnMut(Visit)) {
         };
         let _ = inst_extent(i, &mut acc);
     }
+}
+
+/// Opcode projection runs the same native sizing functions as the extent and
+/// source signature callers. Their relative-index policies are independent.
+pub(crate) fn observe_opcode(i: &Inst, mut visit: impl FnMut(&'static Site, &'static str, NativePredicate)) {
+    for allow_relative in [true, false] {
+        let path = if allow_relative { "bounded_extent" } else { "fixed_extent" };
+        let mut acc = Acc {
+            visit: Replay(|site, verdict| {
+                if let Verdict::Native(check) = verdict {
+                    if allow_relative || site == RELATIVE_EXTENT {
+                        visit(site, path, check);
+                    }
+                }
+            }),
+            extent: 0,
+            allow_relative,
+            relative: false,
+            named: [0; 4],
+        };
+        let _ = inst_extent(i, &mut acc);
+    }
+    if matches!(i.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p) {
+        if let Some(name) = i.base_name() {
+            let _ = valu_sig(i, name, &mut Replay(|site, verdict| {
+                if let Verdict::Native(check) = verdict {
+                    if site == RELATIVE_SIG {
+                        visit(site, "source_signature", check);
+                    }
+                }
+            }));
+        }
+    }
+}
+
+pub fn what_if_opcodes(code: &[Inst], visit: impl FnMut(Visit)) {
+    wave_checks::vgpr_opcodes(code, visit);
 }
 
 #[cfg(test)]

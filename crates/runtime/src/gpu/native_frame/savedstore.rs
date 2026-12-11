@@ -12,7 +12,7 @@
 //! `recipe_unsupported_mode:<clause>`, ...), else `store_miss`. Compute programs come from the store's `compute` folder (lane F2: records and driver binaries,
 //! loaded with no compile); a program not in it is `store_miss`, one the build refused is not in it.
 
-use super::compute::{BindKind, ComputeId, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, LaxProgram};
+use super::compute::{BindKind, ComputeId, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, LaxProgram, WhatIfComputeResources};
 use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
 use crate::gpu::native_pass::direct::store::compute::ComputeIndex;
 use crate::gpu::native_pass::direct::store::startup::{self, BindingClass, GraphicsEntry, NativeStore, StoredBinding};
@@ -523,6 +523,12 @@ impl ShaderStore for Arc<SavedStore> {
         (**self).observe_compute(id, lookup)
     }
 
+    fn what_if_compute_spec(
+        &self, id: &ComputeId, header: &DispatchHeader, resources: Option<&WhatIfComputeResources>,
+    ) -> Result<&str, &'static str> {
+        (**self).what_if_compute_spec(id, header, resources)
+    }
+
     fn second_form(&self, req: &super::forms::FormRequest<'_>) -> super::forms::Form {
         (**self).second_form(req)
     }
@@ -552,6 +558,16 @@ impl ShaderStore for SavedStore {
             ComputeLookup::Header(header) => self.compute.compute_by_header(id, header),
             ComputeLookup::Specs(specs, addresses) => self.compute.compute_for(id, specs, addresses),
         }.map_err(|name| self.named_miss(id, name))
+    }
+
+    fn what_if_compute_spec(
+        &self, id: &ComputeId, header: &DispatchHeader, resources: Option<&WhatIfComputeResources>,
+    ) -> Result<&str, &'static str> {
+        let facts = match resources {
+            None => self.compute.facts_by_header(id, header),
+            Some(resources) => self.compute.facts_for_dispatch(id, header, resources),
+        }.map_err(|name| self.named_miss(id, name))?;
+        Ok(&facts.spec)
     }
 
     fn second_form(&self, req: &super::forms::FormRequest<'_>) -> super::forms::Form {

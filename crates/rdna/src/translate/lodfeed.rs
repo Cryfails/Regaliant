@@ -38,6 +38,7 @@
 //! What no source defines stays a named refusal, never a zero ([`name::FLAGS`] for the packet's reserved bits, [`name::LEVEL_15`], ...).
 
 use super::EmissionHook;
+use super::what_if::{Visit, pops_checks::{LOD_OFFSET, LOD_TABLE_WRITES, Observer}};
 use super::mem::{lod_coord, lod_count_slot};
 use super::{e, ImageDim, Stage, R, T};
 use crate::Inst;
@@ -401,13 +402,62 @@ pub(super) struct SampleIn<'a> {
     pub grad: Option<(&'a [Word], &'a [Word])>,
 }
 
+/// Image tables are sampled descriptors. A write or atomic to a T# from
+/// either SMEM origin fails here before any offset variable is allocated.
+#[inline]
+pub(super) fn table_admitted<const REPLAY: bool>(
+    resource: &crate::analysis::Resource, index: usize, lod_stats: bool,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+) -> bool {
+    if super::preflight::table_written(resource) {
+        if REPLAY && lod_stats {
+            observer.decided(LOD_TABLE_WRITES, index as u64, false);
+        }
+        false
+    } else {
+        if REPLAY && lod_stats {
+            observer.decided(LOD_TABLE_WRITES, index as u64, true);
+        }
+        true
+    }
+}
+
+/// `translate_with_checks` allocates a SPIR-V variable for every distinct value
+/// in `image_tables` before emitting any instruction. Neither map changes after
+/// allocation. `image_info` requests an offset only for a PC from `image_tables`.
+/// Thus every reaching MIMG operand has an allocated variable, for either SMEM
+/// origin, regardless of the PC value or whether several operands share it.
+/// Plain images have no offset lookup. A written table is refused separately by
+/// `table_admitted`. The runtime index into the table has its own bounds check.
+#[inline]
+fn table_offset<const REPLAY: bool>(
+    offsets: &crate::HashMap<u32, Word>, ins: &Inst, pc: u32,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+) -> R<Word> {
+    let operand = || (u64::from(ins.pc) << 32) | u64::from(pc);
+    match offsets.get(&pc) {
+        Some(&offset) => {
+            if REPLAY {
+                observer.lod_offset_allocated(operand());
+            }
+            Ok(offset)
+        }
+        None => {
+            if REPLAY {
+                observer.decided(LOD_OFFSET, operand(), false);
+            }
+            Err(format!("{:#x}: image table load {pc:#x} not translated", ins.pc))
+        }
+    }
+}
+
 /// The info word of the image resource `r` of `ins` (its own block, or the entry of its table the lane selects) and, for a table, whether the
 /// entry is inside it.
-fn image_info<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> R<(Word, Option<Word>)> {
+fn image_info<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<(Word, Option<Word>)> {
     let (u, bt) = (tr.t.u32, tr.t.bool_);
     Ok(match tr.image_tables.get(&r).copied() {
         Some(pc) => {
-            let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+            let ov = table_offset(&tr.table_offsets, ins, pc, observer)?;
             let off = e(tr.b.load(u, None, ov, None, []))?;
             let k5 = tr.u(5);
             let raw = e(tr.b.shift_right_logical(u, None, off, k5))?;
@@ -431,10 +481,10 @@ fn image_info<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> R<(Wo
 /// Cost per sample when the T# does not count: one info-word load, one test. Counted: [`LodForm::BaseLevel`] one add; [`LodForm::Implicit`] one
 /// `OpImageQueryLod`; the chain forms about 12 ALU operations (a gradient about 12 more and one size query), then a subgroup reduction and at
 /// most one atomic minimum and one atomic add per subgroup and bank.
-pub(super) fn after_sample<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, s: &SampleIn, form: LodForm) -> R<()> {
+pub(super) fn after_sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, s: &SampleIn, form: LodForm, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let Some(&(r, smp)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
     let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
-    let (info, in_table) = image_info(tr, ins, r)?;
+    let (info, in_table) = image_info(tr, ins, r, observer)?;
     let zero_f = tr.f(0.0);
     // The finest level read, relative to the view, as a float already floored.
     let level = match form {
@@ -543,10 +593,13 @@ pub(super) fn after_sample<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, s: &S
 /// The feedback after a load, store or atomic of a counted T#: the level its operand selects (`level`, the raw dword of `image_load_mip` or
 /// `image_store_mip`, view relative, clamped to the view's last level), the view's base level where the instruction has none. Cost as a
 /// [`LodForm::BaseLevel`] sample plus one minimum.
-pub(super) fn after_operand<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, level: Option<Word>) -> R<()> {
+pub(super) fn after_operand<const REPLAY: bool, H: EmissionHook>(
+    tr: &mut T<'_, H>, ins: &Inst, level: Option<Word>,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+) -> R<()> {
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
     let u = tr.t.u32;
-    let (info, in_table) = image_info(tr, ins, r)?;
+    let (info, in_table) = image_info(tr, ins, r, observer)?;
     let rel = match level {
         Some(l) => {
             let k8 = tr.u(INFO_LEVELS_SHIFT);
@@ -1057,6 +1110,198 @@ mod tests {
 
     fn atomics(m: &Module) -> usize {
         count(m, Op::AtomicUMin) + count(m, Op::AtomicIAdd) + count(m, Op::AtomicOr)
+    }
+
+
+    #[test]
+    fn lod_table_offset_is_preallocated_for_each_native_table_pc() {
+        use super::super::what_if::{Verdict, pops_checks};
+
+        // A global S_LOAD and a V# S_BUFFER_LOAD both establish a table PC.
+        // Sample the first PC twice, and independently sample a second PC.
+        // These cover shared and distinct allocations; no instruction removes one.
+        for scalar_buffer in [false, true] {
+            for stage in [Stage::Vertex, Stage::Fragment, Stage::Compute] {
+                for form in [
+                    "image_sample", "image_sample_b", "image_sample_l", "image_sample_lz",
+                    "image_sample_d", "image_gather4", "image_load", "image_load_mip",
+                ] {
+                    let mut sample = program(form);
+                    if form == "image_gather4" {
+                        // One selected component is the MIMG gather's DMASK.
+                        sample[0] = (sample[0] & !(0xf << 8)) | (1 << 8);
+                    }
+                    let sample_of = |base: u32| [sample[0], 4u32 << 8 | base << 16 | 6u32 << 21];
+                    // s_and_b32 s28, s28, 3; s_lshl_b32 s28, s28, 5. SOFFSET=s28
+                    // is a dynamic 32-byte-aligned offset for both loads.
+                    let alu = |name: &str, imm: u32| {
+                        let op = crate::tables::SOP2.iter().find(|(_, n)| *n == name).unwrap().0;
+                        0x8000_0000 | u32::from(op) << 23 | 28 << 16 | (128 + imm) << 8 | 28
+                    };
+                    let mut words = vec![alu("s_and_b32", 3), alu("s_lshl_b32", 5)];
+                    let op = if scalar_buffer { 11 } else { 3 };
+                    words.extend([0xf400_0000 | op << 18 | 8 << 6, 28 << 25]);
+                    words.extend([0xf400_0000 | op << 18 | 16 << 6, 28 << 25]);
+                    words.extend(sample_of(2));
+                    words.extend(sample_of(2));
+                    words.extend(sample_of(4));
+                    words.extend(sample_of(0));
+                    words.push(0xbf81_0000);
+                    let code = crate::decode_native_program(&words).unwrap();
+                    let plan = crate::analysis::analyze_native(&code, 32, 0, &Default::default());
+                    assert!(plan.errors.is_empty(), "{stage:?} {form} {:?}", plan.errors);
+                    assert_eq!(plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable).count(), 2);
+                    let mut spec = cs_spec([64, 1, 1]);
+                    spec.stage = stage;
+                    spec.user_sgprs = 32;
+                    spec.bindless = true;
+                    spec.addresses = true;
+                    spec.lod_stats = true;
+                    spec.resources = plan.resources.iter().map(|res| match res.kind {
+                        ResKind::Buffer => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                        ResKind::Global => ResSpec::Global,
+                        ResKind::ImageTable | ResKind::Image => ResSpec::Image {
+                            dim: ImageDim::D2, class: NumClass::Float, depth: false,
+                        },
+                        ResKind::Sampler => ResSpec::Sampler,
+                    }).collect();
+                    let mut rows = Vec::new();
+                    let out = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+                        if row.site == LOD_OFFSET { rows.push(row); }
+                    }).unwrap();
+                    let native = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap();
+                    assert_eq!(out.spirv, native.spirv);
+                    assert_eq!(out.warnings, native.warnings);
+                    let expected = [(24u64 << 32) | 8, (32u64 << 32) | 8, (40u64 << 32) | 16];
+                    assert_eq!(rows.iter().filter_map(|row| row.operand).collect::<Vec<_>>(), expected, "{stage:?} {form}");
+                    for row in rows {
+                        let Verdict::Native(check) = row.verdict else { panic!("{row:?}") };
+                        assert!(check.passed() && check.uniform_domain());
+                        assert!(check.program_structure().is_some());
+                        assert_eq!(check.branch_id(), Some(LOD_OFFSET.id));
+                    }
+                    spec.lod_stats = false;
+                    let plain = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+                        assert_ne!(row.site, LOD_OFFSET);
+                    }).unwrap();
+                    assert_eq!(plain.spirv, translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap().spirv);
+                }
+            }
+        }
+
+        let code = crate::decode_native_program(&program("image_load")).unwrap();
+        let plan = crate::analysis::analyze_native(&code, 32, 0, &Default::default());
+        assert!(plan.errors.is_empty() && plan.resources.iter().all(|r| r.kind != ResKind::ImageTable));
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 32;
+        spec.bindless = true;
+        spec.addresses = true;
+        spec.lod_stats = true;
+        spec.resources = vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }];
+        let observed = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+            assert!(![LOD_OFFSET, LOD_TABLE_WRITES].contains(&row.site));
+        }).unwrap();
+        assert_eq!(observed.spirv, translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap().spirv);
+    }
+
+    #[test]
+    fn image_table_admission_distinguishes_table_writes_and_other_writes() {
+        use super::super::what_if::{Verdict, pops_checks::{self, DecisionAudit}};
+        use crate::tables::MUBUF;
+
+        let buffer_op = |name| {
+            let op = MUBUF.iter().find(|(_, n)| *n == name).unwrap().0;
+            [0xe000_2000 | u32::from(op) << 18, 0x8005_0400] // v4, v0, s[20:23], 0, idxen
+        };
+        // The LOD offset is keyed by the descriptor-producing SMEM load,
+        // independent of writes to a separate V# or plain T#. Written tables
+        // reach the preceding admission check but cannot reach image_info.
+        for scalar_buffer in [false, true] {
+            for name in ["buffer_store_dword", "buffer_atomic_add", "image_store",
+                "image_store_mip", "image_atomic_add"]
+            {
+                let buffer = name.starts_with("buffer");
+                let class = if name.starts_with("image_atomic") { NumClass::Uint } else { NumClass::Float };
+                let mut table_audit = DecisionAudit::default();
+                for aliases_table in [false, true] {
+                    if buffer && aliases_table {
+                        continue; // MUBUF has no T# operand.
+                    }
+                    // 0 <= s28 <= 96 and 32-byte aligned: SMEM SOFFSET
+                    // is an entry selector for s[8:15], from s0 or s[0:3].
+                    let alu = |name, imm: u32| {
+                        let op = crate::tables::SOP2.iter().find(|(_, n)| *n == name).unwrap().0;
+                        0x8000_0000 | u32::from(op) << 23 | 28 << 16 | (128 + imm) << 8 | 28
+                    };
+                    let smem = if scalar_buffer { 11 } else { 3 };
+                    let mut words = vec![alu("s_and_b32", 3), alu("s_lshl_b32", 5),
+                        0xf400_0200 | smem << 18, 28 << 25];
+                    let read = program("image_load");
+                    let get = [read[0], read[1] | 2 << 16];
+                    words.extend(get);
+                    if buffer {
+                        words.extend(buffer_op(name));
+                    } else {
+                        let op = program(name);
+                        let mask = if class == NumClass::Uint { 1 } else { 15 };
+                        let base = if aliases_table { 2 } else { 4 };
+                        words.extend([(op[0] & !(15 << 8)) | mask << 8, op[1] | base << 16]);
+                    }
+                    words.push(0xbf81_0000);
+                    let code = crate::decode_native_program(&words).unwrap();
+                    let plan = crate::analysis::analyze_native(&code, 32, 0, &Default::default());
+                    assert!(plan.errors.is_empty(), "{name}: {:?}", plan.errors);
+                    let mut spec = cs_spec([64, 1, 1]);
+                    spec.user_sgprs = 32;
+                    spec.bindless = true;
+                    spec.addresses = true;
+                    spec.lod_stats = true;
+                    spec.resources = plan.resources.iter().map(|r| match r.kind {
+                        ResKind::Image | ResKind::ImageTable => ResSpec::Image {
+                            dim: ImageDim::D2, class: if r.kind == ResKind::Image { class } else { NumClass::Float }, depth: false,
+                        },
+                        ResKind::Buffer => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                        ResKind::Global => ResSpec::Global,
+                        ResKind::Sampler => ResSpec::Sampler,
+                    }).collect();
+                    let mut offset_visits = 0;
+                    let out = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+                        if row.site == LOD_OFFSET {
+                            assert!(!aliases_table, "{name}: refused before offset allocation");
+                            assert_eq!(row.operand, Some((16u64 << 32) | 8));
+                            let Verdict::Native(check) = row.verdict else { panic!("{row:?}") };
+                            assert!(check.passed() && check.uniform_domain());
+                            assert_eq!(check.branch_id(), Some(LOD_OFFSET.id));
+                            offset_visits += 1;
+                        }
+                        table_audit.visit(row);
+                    });
+                    assert_eq!(offset_visits, usize::from(!aliases_table), "{name}");
+                    let native = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false);
+                    if aliases_table {
+                        let error = out.err().expect("written table refused");
+                        assert!(error.contains("storage tables unsupported"), "{name}: {error}");
+                        assert_eq!(native.err(), Some(error));
+                    } else {
+                        let out = out.unwrap_or_else(|error| panic!("{name}: {error}"));
+                        assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
+                        assert_eq!(out.spirv, native.unwrap().spirv);
+                        let module = ops_of(&out);
+                        if !buffer && class == NumClass::Float {
+                            assert_eq!(count(&module, Op::ImageWrite), 1);
+                        }
+                    }
+                    spec.lod_stats = false;
+                    let plain = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+                        assert!(![LOD_OFFSET, LOD_TABLE_WRITES].contains(&row.site));
+                    });
+                    assert_eq!(plain.is_err(), aliases_table);
+                }
+                if !buffer {
+                    table_audit.require_both(&[LOD_TABLE_WRITES]);
+                }
+            }
+        }
     }
 
     #[test]

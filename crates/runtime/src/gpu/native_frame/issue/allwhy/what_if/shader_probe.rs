@@ -4,17 +4,20 @@
 use super::{
     Indirect, Outcome, Scope,
     transfer::Buffer,
-    wiftrans::{Check, record},
+    wiftrans::{Check, Translation, record},
 };
 use crate::gpu::{
     native_frame::{
-        compute::{self, At, DispatchPacket, GuestRange, Lookup, ProgramRegistry, ReplayResourceSpec},
+        compute::{
+            self, At, ComputeId, ComputeSpec, DispatchHeader, DispatchPacket, GuestRange, Lookup, ProgramRegistry, ReplayResourceSpec,
+            WhatIfComputeInputError as StoredSpecError, WhatIfComputeResources,
+        },
         hostlife::{self, vk_lost},
-        issue::seam::{Ctx, DispatchConsumer},
+        issue::seam::{Ctx, DispatchConsumer, ShaderStore},
         regs::{Regs, Space},
     },
     native_pass::direct::{
-        store::compute::{ComputeRegs, MAX_WORKGROUP, native_spec},
+        store::compute::{ComputeRegs, lookup::STORE_RESOURCE_INPUTS_UNPROVED, native_spec},
         work,
     },
     vk as device,
@@ -454,7 +457,9 @@ pub(in crate::gpu::native_frame) fn dispatch(
         });
     let plan = compute_regs
         .as_ref()
-        .map(|regs| analysis::analyze_native(&code, regs.user_sgprs() as u16, 0, &regs.seeds()));
+        .map(|regs| super::wiftrans_rdna::analysis(
+            scope, at, COMPUTE, &words, &code, regs.user_sgprs() as u16, 0, regs.seeds(),
+        ));
     record(
         scope,
         at,
@@ -467,10 +472,14 @@ pub(in crate::gpu::native_frame) fn dispatch(
         None,
         "plan_errors",
     );
-    let usable = plan.as_ref().filter(|plan| plan.errors.is_empty());
+    let usable = plan.as_deref().filter(|plan| plan.errors.is_empty());
     super::wiftrans_rdna::compute_memory_checks(scope, at, COMPUTE, &words, &code, usable, memory_inputs);
     // RSRC1 is required for full emission, independently of the plan's
     // narrower register read set. A missing RSRC1 cannot invent a float mode.
+    super::wiftrans_rdna::sampler_checks(scope, at, COMPUTE, &code, translate::Stage::Compute, usable, None);
+    if let Some(plan) = usable {
+        super::wiftrans_rdna::resource_layout(scope, at, COMPUTE, &code, plan, None);
+    }
     let mut resources = plan.as_ref().map(|plan| dispatch.what_if_resource_specs(&at, regs, cx, plan)).unwrap_or_default();
     let mut deferred = false;
     if let (Some(plan), Some(regs)) = (usable, compute_regs.as_ref())
@@ -497,29 +506,31 @@ pub(in crate::gpu::native_frame) fn dispatch(
         }
     }
     if !deferred {
-        observe_emission(scope, at, &words, &code, plan.as_ref(), compute_regs.as_ref(), rsrc1.is_some(), wave64, &resources);
+        observe_emission(scope, at, &words, &code, plan.as_deref(), compute_regs.as_ref(), rsrc1.is_some(), wave64, &resources);
     }
     super::wiftrans_rdna::formatted_accesses(scope, at, COMPUTE, &code, usable);
     for inst in &code {
         visit_inst(scope, at, inst, usable);
     }
-    // A diagnostic descriptor specialization cannot establish which store
-    // entry the canonical dispatch found, or which commands it recorded.
-    record(
-        scope,
-        at,
-        Check::Translation,
-        COMPUTE,
-        Outcome::Unresolved("compute_store_specialization_unobserved"),
-        None,
-        "-",
-    );
+    if translate::lodfeed::has_handled_form(&code, translate::Stage::Compute) {
+        let id = ComputeId {
+            cs: std::num::NonZeroU64::new(program).expect("current_words requires a program hash"),
+            spec: ComputeSpec { wave64: packet.initiator & compute::INITIATOR_W32 == 0 },
+        };
+        let specialized = stored_compute_spec(cx.shaders, &id, regs, || {
+            dispatch.what_if_compute_specs(&at, program, regs, cx)
+        });
+        observe_stored_lod(scope, at, program, &words, specialized);
+    } else {
+        record(scope, at, Check::Translation, COMPUTE,
+            Outcome::Unresolved("compute_store_specialization_unobserved"), None, "-");
+    }
     let Some(args) = args.filter(|args| args.values.contains(&None)) else {
         return;
     };
     let job = match (compute_regs, plan) {
         (Some(compute_regs), Some(plan)) => {
-            capture(&args, packet, regs, compute_regs, words, code, plan)
+            capture(&args, packet, regs, compute_regs, words, code, std::sync::Arc::unwrap_or_clone(plan))
         }
         _ => Err("probe_compute_plan_unproved"),
     };
@@ -533,6 +544,96 @@ pub(in crate::gpu::native_frame) fn dispatch(
             }
         }
         Err(reason) => residual(scope, at, COMPUTE, reason),
+    }
+}
+
+/// A header selects the candidate programs. Resource facts can distinguish
+/// variants within that header, including when the id has several headers.
+/// A device-written descriptor may be absent if the remaining facts still
+/// select one specialization.
+fn stored_compute_spec(
+    store: &dyn ShaderStore, id: &ComputeId, regs: &Regs,
+    descriptors: impl FnOnce() -> Result<WhatIfComputeResources, StoredSpecError>,
+) -> Result<Spec, StoredSpecError> {
+    use compute::refusal::*;
+    use StoredSpecError::{Absent, Refused};
+    if [compute::REG_RSRC2, compute::REG_NUM_THREAD_X, compute::REG_NUM_THREAD_X + 1, compute::REG_NUM_THREAD_X + 2]
+        .into_iter().any(|reg| !regs.proven(Space::Sh, reg))
+    {
+        return Err(Absent("compute_store_header_registers_unproved"));
+    }
+    let header = DispatchHeader::read(regs).map_err(Refused)?;
+    match store.what_if_compute_spec(id, &header, None) {
+        Ok(_) | Err(STORE_SPEC_AMBIGUOUS) => {}
+        Err(STORE_MISS) => return Err(Absent("compute_store_specialization_record_absent")),
+        Err(reason) => return Err(Refused(reason)),
+    }
+    let resources = descriptors()?;
+    let text = store.what_if_compute_spec(id, &header, Some(&resources))
+        .map_err(|reason| match reason {
+            STORE_RESOURCE_INPUTS_UNPROVED => Absent(reason),
+            _ => Refused(reason),
+        })?;
+    Spec::from_words(text)
+        .filter(|spec| spec.stage == translate::Stage::Compute && spec.wave64 == id.spec.wave64)
+        .ok_or(Refused("compute_store_specialization_record_invalid"))
+}
+
+fn observe_stored_lod(
+    scope: &mut Scope, at: At, program: u64, words: &[u32],
+    specialized: Result<Spec, StoredSpecError>,
+) {
+    use translate::what_if::{Verdict, Visit, pops_checks::{LOD_OFFSET, LOD_TABLE_WRITES}};
+    let mut offset = |verdict| super::wiftrans_rdna::record(scope, at, COMPUTE, Visit {
+        site: LOD_OFFSET, operand: None, verdict,
+    });
+    let spec = match specialized {
+        Ok(spec) => spec,
+        Err(StoredSpecError::Absent(input)) => {
+            offset(Verdict::Residual(input));
+            record(scope, at, Check::Translation, COMPUTE, Outcome::Unresolved(input), None, "-");
+            return;
+        }
+        Err(StoredSpecError::Refused(reason)) => {
+            offset(Verdict::NotApplicable(reason));
+            record(scope, at, Check::Translation, COMPUTE, Outcome::Exact(false), None, reason);
+            return;
+        }
+    };
+    if !spec.lod_stats {
+        offset(Verdict::NotApplicable("stored_compute_lod_disabled"));
+        record(scope, at, Check::Translation, COMPUTE,
+            Outcome::NotApplicable("stored_compute_lod_disabled"), None, "-");
+        return;
+    }
+    // One native lowering per distinct captured program and stored spec. No
+    // shader object creation, submission or access to GPU-produced payloads.
+    let result = scope.shader_checks.translation(program, words, spec, |spec| {
+        let mut visits = Vec::new();
+        let lowered = crate::gpu::shaders::observe_native_code_unkept(words, program, spec.clone(), |row| {
+            if [LOD_OFFSET, LOD_TABLE_WRITES].contains(&row.site) {
+                visits.push(row);
+            }
+        });
+        if visits.iter().all(|row| row.site != LOD_OFFSET) {
+            visits.push(Visit {
+                site: LOD_OFFSET, operand: None,
+                verdict: Verdict::NotApplicable(if lowered.is_ok() {
+                    "no_table_operand_reaches_lod_feedback"
+                } else {
+                    "stored_compute_lod_predecessor_refused"
+                }),
+            });
+        }
+        Translation {
+            translated: lowered.is_ok(), offer: None, visits,
+            detail: lowered.err().into_iter().map(Into::into).collect(),
+        }
+    });
+    scope.shader_checks.detail(at, COMPUTE, &result.detail);
+    record(scope, at, Check::Translation, COMPUTE, Outcome::Exact(result.translated), None, "-");
+    for &row in &result.visits {
+        super::wiftrans_rdna::record(scope, at, COMPUTE, row);
     }
 }
 
@@ -1835,6 +1936,194 @@ mod tests {
                     assert_eq!(classes.iter().filter(|&&class| class == actual).count(), 1,
                         "TYPE={ty}, FORMAT={format}, layers={layers}");
                 }
+    }
+
+    #[test]
+    fn stored_compute_lod_uses_both_header_and_resources() {
+        use compute::refusal::*;
+        use crate::gpu::native_frame::issue::seam::{GraphicsKey, GraphicsProgram};
+        use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeIndex, lower_offered};
+        use translate::{ImageDim, NumClass, ResSpec, lodfeed::LodOffer};
+        use translate::what_if::{Verdict, pops_checks::LOD_OFFSET};
+
+        struct Store(ComputeIndex);
+        impl compute::ComputeStore for Store {
+            fn compute(&self, _: &ComputeId) -> Result<compute::CsProgram, &'static str> {
+                panic!("the replay check does not need a shader object");
+            }
+        }
+        impl ShaderStore for Store {
+            fn graphics(&self, _: &GraphicsKey) -> Result<std::sync::Arc<GraphicsProgram>, &'static str> {
+                panic!("compute has no graphics key");
+            }
+            fn what_if_compute_spec(
+                &self, id: &ComputeId, header: &DispatchHeader, resources: Option<&WhatIfComputeResources>,
+            ) -> Result<&str, &'static str> {
+                let facts = match resources {
+                    None => self.0.facts_by_header(id, header),
+                    Some(resources) => self.0.facts_for_dispatch(id, header, resources),
+                }?;
+                Ok(&facts.spec)
+            }
+        }
+
+        let _modes = offer_modes::test_scope::without_device();
+        let op = |table: rdna::tables::Table, name| {
+            let entry = table.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap();
+            u32::from(entry.0)
+        };
+        let words = [
+            0xf40c_0200, 2 << 25, 0xbf8c_c07f, // s_load_dwordx8 s[8:15], s[0:1], s2
+            0xf000_0f08 | op(rdna::tables::MIMG, "image_load") << 18, 4 << 8 | 2 << 16,
+            0xe000_2000 | op(rdna::tables::MUBUF, "buffer_store_dwordx4") << 18, 4 << 8 | 1 << 16 | 0x80 << 24,
+            0xbf81_0000,
+        ];
+        let hash = compute::content_hash(&words);
+        let headers = [
+            DispatchHeader { rsrc2: 8 << 1, local: [64, 1, 1] },
+            DispatchHeader { rsrc2: 8 << 1, local: [32, 2, 1] },
+            DispatchHeader { rsrc2: 9 << 1, local: [64, 1, 1] },
+        ];
+        let resources = |class| [
+            ResSpec::Global,
+            ResSpec::Image { dim: ImageDim::D2, class, depth: false },
+            ResSpec::Buffer { format: 0, dst_sel: 0 },
+        ];
+        let regs_for = |header: DispatchHeader| {
+            let mut regs = Regs::unwritten();
+            assert!(regs.set(Space::Sh, compute::REG_RSRC2, header.rsrc2));
+            for (i, count) in header.local.into_iter().enumerate() {
+                assert!(regs.set(Space::Sh, compute::REG_NUM_THREAD_X + i as u32, count));
+            }
+            regs
+        };
+        let specs_for = |class, needs_addresses| WhatIfComputeResources {
+            specs: resources(class).map(Some).into(),
+            needs_addresses,
+            ..Default::default()
+        };
+        let regs = regs_for(headers[0]);
+        let at = At { queue: 0, submit: 0, packet: 0, seq: 0 };
+        let offset = Check::Rdna(LOD_OFFSET);
+        const ABSENT: &str = "compute_store_specialization_record_absent";
+        for wave64 in [false, true] {
+            let id = ComputeId { cs: std::num::NonZeroU64::new(hash).unwrap(), spec: ComputeSpec { wave64 } };
+            let mut store = Store(ComputeIndex::new());
+            assert!(matches!(
+                stored_compute_spec(&store, &id, &regs, || unreachable!()),
+                Err(StoredSpecError::Absent(ABSENT))
+            ));
+            let mut missing = Scope::default();
+            observe_stored_lod(&mut missing, at, hash, &words, stored_compute_spec(&store, &id, &regs, || unreachable!()));
+            assert!(matches!(missing.shader_test_rows(at, offset).next(), Some((COMPUTE, Outcome::Unresolved(ABSENT), _))));
+            for enabled in [true, false] {
+                let offer = LodOffer {
+                    subgroup_ops: enabled, subgroup_stages: [enabled; 3],
+                    stores: [enabled; 3], addresses: enabled,
+                };
+                store.0 = ComputeIndex::new();
+                let classes = [NumClass::Float, NumClass::Uint];
+                let mut expected = Vec::new();
+                for header in headers {
+                    let capture = ComputeCapture::from_dispatch_registers(&words, 0, header.rsrc2, header.local).unwrap();
+                    for class in classes {
+                        let lowered = lower_offered(&capture, wave64, Some(&resources(class)), true, false, true, &offer).unwrap();
+                        store.0.insert(&lowered.program, &lowered.resources).unwrap();
+                        expected.push((header, class, lowered.spirv));
+                    }
+                }
+                // The old lookup stopped at the second error, before it read
+                // any resource facts for an id with more than one header.
+                assert_eq!(store.0.facts(&id).err(), Some(STORE_HEADER_AMBIGUOUS));
+                assert_eq!(store.0.facts_by_header(&id, &headers[0]).err(), Some(STORE_SPEC_AMBIGUOUS));
+                for missing in [compute::REG_RSRC2, compute::REG_NUM_THREAD_X, compute::REG_NUM_THREAD_X + 1, compute::REG_NUM_THREAD_X + 2] {
+                    let mut unproved = regs_for(headers[0]);
+                    unproved.unprove_range(Space::Sh, missing, 1);
+                    assert_eq!(stored_compute_spec(&store, &id, &unproved, || unreachable!()).err(),
+                        Some(StoredSpecError::Absent("compute_store_header_registers_unproved")));
+                }
+                let wrong_header = regs_for(DispatchHeader { local: [1, 1, 64], ..headers[0] });
+                assert_eq!(stored_compute_spec(&store, &id, &wrong_header, || unreachable!()).err(),
+                    Some(StoredSpecError::Refused(STORE_HEADER_UNMATCHED)));
+                let partial = regs_for(DispatchHeader { local: [1 << 16 | 64, 1, 1], ..headers[0] });
+                assert_eq!(stored_compute_spec(&store, &id, &partial, || unreachable!()).err(),
+                    Some(StoredSpecError::Refused(PARTIAL_GROUP)));
+                assert_eq!(stored_compute_spec(&store, &id, &regs, || Ok(specs_for(NumClass::Sint, false))).err(),
+                    Some(StoredSpecError::Refused(STORE_SPEC_UNMATCHED)));
+                let unknown = || {
+                    let mut facts = specs_for(NumClass::Float, false);
+                    facts.specs[1] = None;
+                    Ok(facts)
+                };
+                assert_eq!(stored_compute_spec(&store, &id, &regs, unknown).err(),
+                    Some(StoredSpecError::Absent(STORE_RESOURCE_INPUTS_UNPROVED)));
+                let mut missing_resource = Scope::default();
+                observe_stored_lod(&mut missing_resource, at, hash, &words, stored_compute_spec(&store, &id, &regs, unknown));
+                assert!(matches!(missing_resource.shader_test_rows(at, offset).next(),
+                    Some((COMPUTE, Outcome::Unresolved(STORE_RESOURCE_INPUTS_UNPROVED), _))));
+
+                for (header, class, spirv) in expected {
+                    let regs = regs_for(header);
+                    let spec = stored_compute_spec(&store, &id, &regs, || Ok(specs_for(class, false))).unwrap();
+                    assert_eq!(spec.cs_rsrc2, header.rsrc2);
+                    assert_eq!(spec.cs_local_size, header.local);
+                    assert_eq!(spec.resources, resources(class));
+                    assert_eq!(stored_compute_spec(&store, &id, &regs, || Ok(specs_for(class, true))).unwrap(), spec);
+                    assert_eq!(spec.lod_stats, enabled);
+                    assert!(spec.bindless && spec.addresses);
+                    let normal = crate::gpu::shaders::translate_native_code_unkept(&words, hash, spec.clone()).unwrap();
+                    assert_eq!(crate::gpu::spirv_code::module_code_for_objects(&normal.out.spirv).as_ref(), spirv.as_slice());
+                    let mut visits = Vec::new();
+                    let replay = crate::gpu::shaders::observe_native_code_unkept(&words, hash, spec.clone(), |row| {
+                        if row.site == LOD_OFFSET {
+                            visits.push(row);
+                        }
+                    }).unwrap();
+                    assert_eq!(normal.out.spirv, replay.out.spirv);
+                    assert_eq!(visits.len(), usize::from(enabled));
+                    if let Some(row) = visits.first() {
+                        assert_eq!(row.operand, Some(12u64 << 32));
+                        let Verdict::Native(native) = row.verdict else { panic!("{row:?}") };
+                        assert_eq!(native.branch_id(), Some(LOD_OFFSET.id));
+                        assert!(native.passed() && native.uniform_domain());
+                    }
+                    let mut scope = Scope::default();
+                    observe_stored_lod(&mut scope, at, hash, &words, Ok(spec));
+                    let rows: Vec<_> = scope.shader_test_rows(at, offset).collect();
+                    assert_eq!(rows.len(), 1);
+                    if enabled {
+                        assert!(matches!(rows[0], (COMPUTE, Outcome::RdnaNative(check), _)
+                            if check.branch_id() == Some(LOD_OFFSET.id) && check.passed() && check.uniform_domain()));
+                        assert!(matches!(scope.shader_test_rows(at, Check::Translation).next(),
+                            Some((COMPUTE, Outcome::Exact(true), _))));
+                    } else {
+                        assert!(matches!(rows[0], (COMPUTE, Outcome::NotApplicable("stored_compute_lod_disabled"), _)));
+                    }
+                }
+
+                let header = headers[0];
+                let capture = ComputeCapture::from_dispatch_registers(&words, 0, header.rsrc2, header.local).unwrap();
+                let generic = lower_offered(&capture, wave64, Some(&resources(NumClass::Any)), true, false, true, &offer).unwrap();
+                store.0.insert(&generic.program, &generic.resources).unwrap();
+                let select = |class| stored_compute_spec(&store, &id, &regs, || Ok(specs_for(class, false))).unwrap();
+                assert_eq!(select(NumClass::Float).resources, resources(NumClass::Float));
+                let selected_generic = select(NumClass::Sint);
+                assert_eq!(selected_generic.resources, resources(NumClass::Any));
+                let hidden_vsharp = || {
+                    let mut facts = specs_for(NumClass::Float, true);
+                    facts.specs[2] = None;
+                    Ok(facts)
+                };
+                assert_eq!(stored_compute_spec(&store, &id, &regs, hidden_vsharp).unwrap(), select(NumClass::Float));
+
+                let mut single = Store(ComputeIndex::new());
+                single.0.insert(&generic.program, &generic.resources).unwrap();
+                assert_eq!(stored_compute_spec(&single, &id, &regs, unknown).unwrap(), selected_generic);
+                let mut collision = generic.program;
+                collision.from_registers = !collision.from_registers;
+                single.0.insert(&collision, &generic.resources).unwrap();
+                assert_eq!(stored_compute_spec(&single, &id, &regs, || Ok(specs_for(NumClass::Any, false))).err(),
+                    Some(StoredSpecError::Refused(STORE_SPEC_AMBIGUOUS)));
             }
         }
     }

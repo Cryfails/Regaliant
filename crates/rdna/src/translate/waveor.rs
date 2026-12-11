@@ -556,7 +556,7 @@ fn chain_why(code: &[Inst], facts: &Facts, lo: usize, site: usize, v: u16) -> Re
     chain_checked::<false>(code, facts, lo, site, v, |_, _, _| {})
 }
 
-use super::what_if::{Site, Verdict, Visit};
+use super::what_if::{Masked, NativePredicate, Projection, Site, Verdict, Visit, wave_checks};
 
 const DATA: &str = "AMD RDNA2 ISA §§6.2, 12.10, 12.12: VALU operands, EXEC and the V_OR/V_CNDMASK/V_PERMLANE operations";
 const DPP: &str = "AMD RDNA2 ISA §13.3.9 DPP16: SRC0, DPP_CTRL, ROW_MASK and BANK_MASK";
@@ -590,11 +590,27 @@ const CND_CONTAINED: &Site = &check("site.5fd18ca8ab23.1", "wave_or_exec_contain
 
 fn chain_checked<const REPLAY: bool>(
     code: &[Inst], facts: &Facts, lo: usize, site: usize, v: u16,
-    mut visit: impl FnMut(&'static Site, u32, bool),
+    mut visit: impl FnMut(&'static Site, u32, Verdict),
 ) -> Result<OrRead, &'static str> {
     macro_rules! observed {
         ($check:expr, $pc:expr, $passed:expr) => {
-            if REPLAY { visit($check, $pc, $passed); }
+            if REPLAY {
+                let site = $check;
+                let pass = $passed;
+                let verdict = if let Some(proof) = wave_checks::wave_proof(site) {
+                    Verdict::Native(NativePredicate::structure(pass, "wave_reduce_candidate_and_reached_definitions", proof))
+                } else if [JOIN_SOURCES, JOIN_IN_PLACE, DPP_EXTENSION, CND_MODIFIERS, CND_MASK_OPERAND].contains(&site) {
+                    Verdict::Native(NativePredicate::evaluated(pass))
+                } else {
+                    Verdict::Exact(pass)
+                };
+                visit(site, $pc, verdict);
+            }
+        };
+    }
+    macro_rules! projected {
+        ($check:ident, $pc:expr, $domain:expr) => {
+            if REPLAY { visit($check, $pc, $domain); }
         };
     }
     macro_rules! proof {
@@ -618,13 +634,26 @@ fn chain_checked<const REPLAY: bool>(
     let a = &code[ja];
     proof!(JOIN_OP, a.pc, a.base_name() == Some("v_or_b32") && a.enc == Enc::Vop2 && a.ext == Ext::None && a.vdst() == v);
     let s0 = is_vgpr(a.src(0));
+    if REPLAY {
+        let mut domain = Projection {
+            fields: "VOP2.SRC0 classes index=0:0..255 excluding DPP/SDWA,1:256..511; VSRC1 is always a VGPR",
+            encodings: 2, applicable_bits: 0, pass_bits: 0,
+        };
+        for (class, src0) in [0, OP_VGPR0].into_iter().enumerate() {
+            domain.observe(class as u8, Some(is_vgpr(src0).is_some()));
+        }
+        projected!(JOIN_SOURCES, a.pc, Verdict::Projected(domain));
+    }
     observed!(JOIN_SOURCES, a.pc, s0.is_some() && is_vgpr(a.src(1)).is_some());
     let (s0, s1) = (s0.ok_or("join src0")?, is_vgpr(a.src(1)).ok_or("join src1")?);
-    let w = if s0 == v && s1 != v {
-        s1
-    } else if s1 == v && s0 != v {
-        s0
-    } else {
+    if REPLAY {
+        let mut domain = Projection { fields: "VOP2 join operand classes index=(SRC0==VDST)+2*(VSRC1==VDST)", encodings: 4, applicable_bits: 0, pass_bits: 0 };
+        for index in 0..4 {
+            domain.observe(index, Some(join_source(0, u16::from(index & 1 == 0), u16::from(index & 2 == 0)).is_some()));
+        }
+        projected!(JOIN_IN_PLACE, a.pc, Verdict::Projected(domain));
+    }
+    let Some(w) = join_source(v, s0, s1) else {
         observed!(JOIN_IN_PLACE, a.pc, false);
         return Err(JOIN_IN_PLACE.refusal);
     };
@@ -645,6 +674,11 @@ fn chain_checked<const REPLAY: bool>(
     for _ in 0..4 {
         let j = present!(DPP_WRITER, code[cursor].pc, last_write(code, lo, cursor, v));
         let d = &code[j];
+        projected!(DPP_EXTENSION, d.pc, Verdict::Masked(Masked {
+            fields: "SRC0 encoding for a DPP16 extension in VOP1/VOP2/VOPC; fixed other formats",
+            variable: if matches!(d.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vopc) { 0x1ff } else { 0 },
+            mask: 0x1ff, expected: u32::from(crate::OP_DPP16),
+        }));
         observed!(DPP_EXTENSION, d.pc, matches!(d.ext, Ext::Dpp16(_)));
         let Ext::Dpp16(dw) = d.ext else { return Err(DPP_EXTENSION.refusal) };
         proof!(DPP_SHAPE, d.pc, d.base_name() == Some("v_or_b32") && d.enc == Enc::Vop2
@@ -673,10 +707,23 @@ fn chain_checked<const REPLAY: bool>(
     proof!(CND_BASE, c.pc, c.base_name() == Some("v_cndmask_b32") && c.vdst() == v
         && c.src(0) == 128 && is_vgpr(c.src(1)).is_some());
     if c.enc == Enc::Vop3 {
+        projected!(CND_MODIFIERS, c.pc, Verdict::Masked(Masked {
+            fields: "VOP3 modifiers packed as ABS|(NEG<<3)|(OMOD<<6)|(CLAMP<<8)", variable: 0x1ff, mask: 0x1ff, expected: 0,
+        }));
         proof!(CND_MODIFIERS, c.pc, c.vop3_abs() == 0 && c.vop3_neg() == 0 && c.vop3_omod() == 0 && !c.vop3_clamp());
     }
     if c.enc == Enc::Vop2 {
         proof!(CND_EXTENSION, c.pc, c.ext == Ext::None);
+    }
+    if c.enc == Enc::Vop3 {
+        projected!(CND_MASK_OPERAND, c.pc, Verdict::Masked(Masked {
+            fields: "VOP3.SRC2 (even scalar pair selector)", variable: 0x1ff, mask: 0x181, expected: 0,
+        }));
+    } else if c.enc == Enc::Vop2 {
+        projected!(CND_MASK_OPERAND, c.pc, Verdict::Projected(Projection {
+            fields: "VOP2 V_CNDMASK_B32 implicit VCC mask, one encoding", encodings: 1,
+            applicable_bits: 1, pass_bits: u64::from(mask_operand(c).is_some()),
+        }));
     }
     let m = present!(CND_MASK_OPERAND, c.pc, mask_operand(c));
     used.push(jd);
@@ -695,6 +742,17 @@ fn chain_checked<const REPLAY: bool>(
     Ok(OrRead::Low)
 }
 
+#[inline]
+fn join_source(v: u16, a: u16, b: u16) -> Option<u16> {
+    if a == v && b != v {
+        Some(b)
+    } else if b == v && a != v {
+        Some(a)
+    } else {
+        None
+    }
+}
+
 /// Proof-only look at the existing wave-OR recognized pattern. A refusal
 /// means the specialization cannot prove its required chain. It is distinct
 /// from a shader rejection, and no unknown writer is introduced.
@@ -711,9 +769,9 @@ pub(super) fn observe_or_reads(code: &[Inst], mut visit: impl FnMut(Visit)) {
     for (k, ins) in code.iter().enumerate() {
         let Some((false, v, 31 | 63)) = ins.const_lane_op() else { continue };
         let lo = (0..=k).rev().find(|&j| starts.contains(&code[j].pc)).unwrap_or(0);
-        let result = chain_checked::<true>(code, &facts, lo, k, v, |site, pc, pass| {
+        let result = chain_checked::<true>(code, &facts, lo, k, v, |site, pc, verdict| {
             let operand = u64::from(ins.pc) << 32 | u64::from(pc);
-            visit(Visit { site, operand: Some(operand), verdict: Verdict::Exact(pass) });
+            visit(Visit { site, operand: Some(operand), verdict });
         });
         visit(Visit::exact(CHAIN, ins.pc, Some(result.is_ok()), "-"));
     }
@@ -868,6 +926,60 @@ mod tests {
                 assert_eq!(accepted(&rows), or_reads(&fixture).len());
             }
         }
+    }
+
+    #[test]
+    fn reduction_witnesses_follow_native_writers_and_exec() {
+        // RDNA2 ISA §§6.9, 6.10, 12.12: the four DPP row shifts, a
+        // cross-row permute, VOP2 OR, then lane 31. The saved launch EXEC
+        // in s[106:107] supplies the VOP3 CNDMASK input mask.
+        let baseline = [
+            0xbeea_287e, 0xd501_0011, 0x01aa_1880,
+            0x3822_22fa, 0xff01_1111, 0x3822_22fa, 0xff01_1211,
+            0x3822_22fa, 0xff01_1411, 0x3822_22fa, 0xff01_1811,
+            0xd778_1010, 0x0305_8311, 0x3822_2111, 0xd760_0004, 0x0001_3f11,
+            0xbf81_0000,
+        ];
+        let mut audit = wave_checks::witnesses::Audit::default();
+        let mut evaluate = |words: &[u32], pass| {
+            let code = crate::decode_native_program(words).unwrap();
+            let before = or_reads(&code);
+            assert_eq!(!before.is_empty(), pass, "{words:x?}");
+            observe_or_reads(&code, |row| audit.visit(row));
+            assert_eq!(or_reads(&code), before);
+        };
+        evaluate(&baseline, true);
+        for (word, value) in [
+            (15, 0x0001_3f12), // Lane read names v18, which has no writer.
+            (13, baseline[13] & !0x1ff), // OR src0 selects s0.
+            (13, baseline[13] | 1 << 9), // Both OR sources name the destination.
+            (13, baseline[13] & !(0xff << 9) | 18 << 9), // Other OR operand has no writer.
+            (1, baseline[1] | 1 << 8), // CNDMASK modifier.
+            (2, baseline[2] | 1 << 18), // Odd mask pair.
+            (0, 0xbf80_0000), // No all-lanes EXEC.
+            (0, 0xbefe_04c1), // EXEC is all lanes, with no save of the old mask.
+            (2, baseline[2] & !(0x1ff << 18) | 20 << 18), // Unproved mask containment.
+        ] {
+            let mut words = baseline;
+            words[word] = value;
+            evaluate(&words, false);
+        }
+        let mut rewrite = baseline.to_vec();
+        rewrite.insert(13, 0x7e22_0311); // Rewrite the original OR value after permute.
+        evaluate(&rewrite, false);
+        let mut plain = baseline.to_vec();
+        plain.splice(3..5, [0x3822_2311]); // Earlier OR is not a DPP instruction.
+        evaluate(&plain, false);
+        let mut no_initial = baseline.to_vec();
+        no_initial.drain(1..3);
+        evaluate(&no_initial, false);
+        no_initial.drain(1..9);
+        evaluate(&no_initial, false);
+        audit.require_both(&[
+            JOIN_WRITER, JOIN_SOURCES, JOIN_IN_PLACE, PERM_WRITER, PERM_VALUE_LIVE,
+            DPP_WRITER, DPP_EXTENSION, CND_WRITER, CND_MODIFIERS, CND_MASK_OPERAND,
+            CND_EXEC, CND_SAVED, CND_CONTAINED,
+        ]);
     }
 
     #[test]

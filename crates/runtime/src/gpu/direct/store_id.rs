@@ -289,7 +289,7 @@ pub(super) fn recorded_ps_input_controls(header: &[u8]) -> Option<Vec<PsInput>> 
 /// The stage's semantic words saved after its register pairs (record P004, Header::read
 /// in capture.rs): PS input words for a pixel header, VS output words for a vertex header.
 /// `None` when the header does not carry them (a P003 header with a nonempty array).
-pub(super) fn recorded_semantics(header: &[u8]) -> Option<Vec<u32>> {
+pub(crate) fn recorded_semantics(header: &[u8]) -> Option<Vec<u32>> {
     let half = |at: usize| Some(u16::from_le_bytes(header.get(at..at + 2)?.try_into().ok()?));
     let count = match *header.get(0x1a)? {
         1 => u32::from_le_bytes(header.get(0x10..0x14)?.try_into().ok()?) as usize,

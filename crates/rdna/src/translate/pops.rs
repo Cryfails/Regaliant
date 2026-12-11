@@ -36,11 +36,52 @@ pub fn refusal(error: &str) -> Option<&'static str> {
 }
 
 pub fn check_delivery(required: u32, pa_sc_shader_control: u32) -> Result<(), &'static str> {
-    if required & !pa_sc_shader_control == 0 {
+    check_delivery_with::<false>(required, pa_sc_shader_control, &mut |_| {})
+}
+
+#[inline]
+fn check_delivery_with<const REPLAY: bool>(
+    required: u32, control: u32, visit: &mut impl FnMut(Visit),
+) -> Result<(), &'static str> {
+    if required & !control == 0 {
+        if REPLAY {
+            visit(Visit { site: DELIVERY, operand: Some(u64::from(control)), verdict: Verdict::Native(NativePredicate::decided(DELIVERY, true)) });
+        }
         Ok(())
     } else {
+        if REPLAY {
+            visit(Visit { site: DELIVERY, operand: Some(u64::from(control)), verdict: Verdict::Native(NativePredicate::decided(DELIVERY, false)) });
+        }
         Err(INPUT_UNAVAILABLE)
     }
+}
+
+pub(crate) fn observe_delivery(required: u32, control: Option<u32>, mut visit: impl FnMut(Visit)) {
+    if required == 0 {
+        return;
+    }
+    if let Some(word) = control {
+        let _ = check_delivery_with::<true>(required, word, &mut visit);
+    }
+    if required != WAVE_DELIVERY {
+        // Native POPS preparation can only require WAVE_DELIVERY. For an
+        // independent multi-bit caller, check_delivery's exact mask rule covers
+        // all words: the required bits must all be set, other bits are free.
+        visit(Visit { site: DELIVERY, operand: None, verdict: Verdict::Masked(Masked {
+            fields: "PA_SC_SHADER_CONTROL with the requested producer bits held",
+            variable: u32::MAX, mask: required, expected: required,
+        }) });
+        return;
+    }
+    // prepare/delivery_mask only return zero or WAVE_DELIVERY. Holding all
+    // other bits at zero represents both equivalence classes of this test.
+    let mut domain = Projection { fields: "PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID", encodings: 2, applicable_bits: 0, pass_bits: 0 };
+    for bit in 0..2 {
+        let _ = check_delivery_with::<true>(required, u32::from(bit) << 2, &mut |row| {
+            domain.observe(bit, row.verdict.exact_result());
+        });
+    }
+    visit(Visit { site: DELIVERY, operand: None, verdict: Verdict::Projected(domain) });
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -115,7 +156,10 @@ pub(super) fn boundary<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32) -> R<()> {
 /// vs. Non-Private and SPIR-V OpMemoryBarrier require the NonPrivate operands for
 /// shader-based ordering. UniformMemory includes physical storage buffer addresses
 /// (SPV_KHR_physical_storage_buffer). Keep physical loads' existing Aligned operands.
-pub(super) fn mark_ordered_accesses(module: &mut rspirv::dr::Module) -> R<()> {
+pub(super) fn mark_ordered_accesses<const REPLAY: bool>(
+    module: &mut rspirv::dr::Module,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+) -> R<()> {
     use rspirv::dr::Operand;
     use spirv::{ImageOperands, MemoryAccess, Op, StorageClass};
 
@@ -145,12 +189,20 @@ pub(super) fn mark_ordered_accesses(module: &mut rspirv::dr::Module) -> R<()> {
         .filter_map(|i| i.result_type.filter(|t| shared_types.contains(t)).and(i.result_id))
         .collect();
 
-    let mut phase = 0;
+    let mut phase = 0u8;
     for ins in module.all_inst_iter_mut() {
         match ins.class.opcode {
-            Op::BeginInvocationInterlockEXT if phase == 0 => phase = 1,
-            Op::EndInvocationInterlockEXT if phase == 1 => phase = 2,
-            Op::BeginInvocationInterlockEXT | Op::EndInvocationInterlockEXT => return Err(WAIT_SEQUENCE.into()),
+            op @ (Op::BeginInvocationInterlockEXT | Op::EndInvocationInterlockEXT) => {
+                let expected = u8::from(op == Op::EndInvocationInterlockEXT);
+                let ordered = phase == expected;
+                if REPLAY {
+                    observer.check(INTERLOCK_ORDER, (u64::from(phase) << 16) | op as u64, ordered);
+                }
+                if !ordered {
+                    return Err(WAIT_SEQUENCE.into());
+                }
+                phase += 1;
+            }
             _ if phase != 1 => {}
             Op::Load | Op::Store if matches!(ins.operands.first(), Some(Operand::IdRef(p)) if shared_pointers.contains(p)) =>
             {
@@ -182,7 +234,11 @@ pub(super) fn mark_ordered_accesses(module: &mut rspirv::dr::Module) -> R<()> {
             _ => {}
         }
     }
-    if phase != 2 {
+    let complete = phase == 2;
+    if REPLAY {
+        observer.check(INTERLOCK_COMPLETE, u64::from(phase), complete);
+    }
+    if !complete {
         return Err(WAIT_SEQUENCE.into());
     }
     return Ok(());
@@ -267,20 +323,23 @@ pub fn delivery_mask(code: &[Inst], spec: &Spec) -> Result<u32, String> {
     })
 }
 
-use super::what_if::{Site, Verdict, Visit};
+use super::what_if::pops_checks::{INTERLOCK_COMPLETE, INTERLOCK_ORDER, Observer, pops_predicate};
+use super::what_if::{Masked, NativePredicate, Projection, Site, Verdict, Visit};
 
 const BOOL: &str = "AMD RDNA2 ISA §5.8, ORDERED_PS_DONE and POPS receive state";
-const MASK: &str = "AMD RDNA2 ISA §§3.5 and 5.8, POPS exiting-wave operand and collision data";
-const WAIT: &str = "AMD RDNA2 ISA §5.8 ordered pixel shading; Vulkan VK_EXT_fragment_shader_interlock";
-const CONTROL: &str = "AMD RDNA2 ISA SOPP relative branch encoding and POPS protocol; Vulkan invocation interlock";
+const MASK: &str = "AMD RDNA2 ISA §§3.12.2, 5.2 and 5.8, collision SGPRs, exiting-wave operand and POPS_PACKER";
+const WAIT: &str = "AMD RDNA2 ISA §§3.12.2, 5.8 and 12.5, collision delivery, POPS_PACKER and ordered completion; Vulkan VK_EXT_fragment_shader_interlock";
+const CONTROL: &str = "AMD RDNA2 ISA §§12.5 and 13.1.5, SOPP branch targets and ordered end; Vulkan Fragment Operations, Fragment Shader Interlock";
 
 const fn site(id: &'static str, refusal: &'static str, source: &'static str, stand_in: &'static str) -> Site {
     Site { id, refusal, source, stand_in }
 }
 
+const DELIVERY: &Site = &site("site.f41b53c0c61c.1", INPUT_UNAVAILABLE, "Mesa gfx103 PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID; AMD RDNA2 ISA §3.12.2", "V");
+
 const BAD_MESSAGE: &Site = &site("site.46a0c18a00c5.1", "message_ordered_ps_done", BOOL, "V");
 const OUTSIDE_PIXEL: &Site = &site("site.ebc27aae534d.1", EXITING_OUTSIDE_PIXEL, MASK, "V");
-const INPUT_RANGE: &Site = &site("site.c46f020341c4.1", INPUT_UNAVAILABLE, MASK, "V");
+const INPUT_RANGE: &Site = &site("site.c46f020341c4.1", INPUT_UNAVAILABLE, "AMD RDNA2 ISA §3.12.2; Mesa gfx103 SPI_SHADER_PGM_RSRC2_PS USER_SGPR, USER_SGPR_MSB and collision enables", "V");
 const NON_FRAGMENT: &Site = &site("site.f8a4d4d749ce.1", COLLISION_STATE, MASK, "V");
 const NO_PROTOCOL: &Site = &site("site.f8a4d4d749ce.2", COLLISION_STATE, WAIT, "P");
 const NO_START: &Site = &site("site.2e72e34d19f5.1", WAIT_SEQUENCE, WAIT, "P");
@@ -301,9 +360,9 @@ const DIRECT_FLOW: &Site = &site("site.785eb2f9315a.1", WAIT_SEQUENCE, CONTROL, 
 const SUCCESSORS: &Site = &site("site.45d5046d41f6.1", WAIT_SEQUENCE, CONTROL, "P");
 const FORWARD_FLOW: &Site = &site("site.785eb2f9315a.2", WAIT_SEQUENCE, CONTROL, "P");
 const START_PHASE: &Site = &site("site.785eb2f9315a.3", WAIT_SEQUENCE, CONTROL, "P");
-const VM_OR_TRAP: &Site = &site("site.785eb2f9315a.4", WAIT_SEQUENCE, CONTROL, "V");
+const VM_OR_TRAP: &Site = &site("site.785eb2f9315a.4", WAIT_SEQUENCE, "AMD RDNA2 ISA Table 106 EXP.VM and §12.5 S_TRAP; Mesa gfx103 SPI_SHADER_PGM_RSRC2_PS.TRAP_PRESENT", "V");
 const RELEASE_PHASE: &Site = &site("site.785eb2f9315a.5", WAIT_SEQUENCE, WAIT, "P");
-const NO_CROSS_LANE: &Site = &site("site.785eb2f9315a.6", WAIT_SEQUENCE, WAIT, "P");
+const NO_CROSS_LANE: &Site = &site("site.785eb2f9315a.6", WAIT_SEQUENCE, "AMD RDNA2 ISA §§12.8, 12.12, 12.13 and 13.3.9–13.3.10; Vulkan Fragment Operations, Fragment Shader Interlock", "P");
 const END_PHASE: &Site = &site("site.785eb2f9315a.7", WAIT_SEQUENCE, CONTROL, "P");
 const NEXT_EDGE: &Site = &site("site.785eb2f9315a.8", WAIT_SEQUENCE, CONTROL, "P");
 const JOIN_PHASE: &Site = &site("site.785eb2f9315a.9", WAIT_SEQUENCE, CONTROL, "P");
@@ -315,20 +374,66 @@ impl<const REPLAY: bool, F: FnMut(Visit)> Proofs<REPLAY, F> {
     #[inline]
     fn observe(&mut self, site: &'static Site, pc: Option<u32>, pass: bool) {
         if REPLAY {
-            (self.0)(Visit { site, operand: pc.map(u64::from), verdict: Verdict::Exact(pass) });
+            let verdict = if let Some(check) = pops_predicate(site, pass) {
+                Verdict::Native(check)
+            } else if site == VM_OR_TRAP {
+                Verdict::Native(NativePredicate::evaluated(pass))
+            } else {
+                Verdict::Exact(pass)
+            };
+            (self.0)(Visit { site, operand: pc.map(u64::from), verdict });
+        }
+    }
+
+    #[inline]
+    fn project(&mut self, site: &'static Site, pc: Option<u32>, domain: Projection) {
+        if REPLAY {
+            (self.0)(Visit { site, operand: pc.map(u64::from), verdict: Verdict::Projected(domain) });
+        }
+    }
+
+    #[inline]
+    fn decided(&mut self, site: &'static Site, pc: Option<u32>, pass: bool) {
+        if REPLAY {
+            let check = NativePredicate::decided(site, pass);
+            (self.0)(Visit { site, operand: pc.map(u64::from), verdict: Verdict::Native(check) });
         }
     }
 
     #[inline]
     fn require(&mut self, site: &'static Site, pc: Option<u32>, pass: bool) -> R<()> {
-        self.observe(site, pc, pass);
-        if pass { Ok(()) } else { Err(site.refusal.into()) }
+        if pass {
+            self.observe_decision(site, pc, true);
+            Ok(())
+        } else {
+            self.observe_decision(site, pc, false);
+            Err(site.refusal.into())
+        }
     }
 
     #[inline]
     fn present<T>(&mut self, site: &'static Site, pc: Option<u32>, value: Option<T>) -> R<T> {
-        self.observe(site, pc, value.is_some());
-        value.ok_or_else(|| site.refusal.into())
+        match value {
+            Some(value) => {
+                self.observe_decision(site, pc, true);
+                Ok(value)
+            }
+            None => {
+                self.observe_decision(site, pc, false);
+                Err(site.refusal.into())
+            }
+        }
+    }
+
+    #[inline]
+    fn observe_decision(&mut self, site: &'static Site, pc: Option<u32>, pass: bool) {
+        if REPLAY {
+            if [NON_FRAGMENT, NO_PROTOCOL, NO_START, SUCCESSORS, END_PHASE, NEXT_EDGE, JOIN_PHASE].contains(&site) {
+                self.decided(site, pc, pass);
+            } else {
+                self.observe(site, pc, pass);
+            }
+        }
     }
 }
 
@@ -355,14 +460,14 @@ pub(super) fn instruction_checks(code: &[Inst], fragment: bool, mut visit: impl 
     }
 }
 
-pub(super) fn observe_prepare(code: &[Inst], spec: &Spec, mut visit: impl FnMut(Visit)) {
+pub(super) fn observe_prepare(code: &[Inst], spec: &Spec, mut visit: impl FnMut(Visit)) -> Option<u32> {
     let mut proofs = Proofs::<true, _>(|row: Visit| {
         // The command observer already records these independent predicates.
         if row.site != BAD_MESSAGE && row.site != OUTSIDE_PIXEL {
             visit(row);
         }
     });
-    let _ = prepare_with(code, spec, &mut proofs);
+    prepare_with(code, spec, &mut proofs).ok().map(|region| if region.is_some() { WAVE_DELIVERY } else { 0 })
 }
 
 fn prepare_with<const REPLAY: bool>(
@@ -383,14 +488,36 @@ fn prepare_with<const REPLAY: bool>(
     if !uses_special && wave.is_none() && quad.is_none() {
         return Ok(None);
     }
-    let input = |r: Option<u32>| r.filter(|&r| r < u32::from(OP_VCC_LO)).map_or(0, |r| 1u128 << r);
-    let raw = input(wave) | input(quad);
-    proofs.require(INPUT_RANGE, None, (wave.is_none() || input(wave) != 0) && (quad.is_none() || input(quad) != 0))?;
+    let native_range = REPLAY && spec.user_base == 0 && spec.user_sgprs <= 32;
+    if native_range {
+        let mut domain = Projection { fields: "SPI_SHADER_PGM_RSRC2_PS USER_SGPR[5:0], count clamped to 32; collision enables and user_base held", encodings: 64, applicable_bits: 0, pass_bits: 0 };
+        for raw_count in 0..64 {
+            // Mesa gfx103 gives five low count bits and one high bit. The native
+            // stage clamps every encoding to 32. With the enable bits held,
+            // ps_collision_sgprs places the same optional slots after that count.
+            let shift = |slot: Option<u32>| slot.map(|r| r - u32::from(spec.user_sgprs) + u32::from(raw_count.min(32)));
+            let _ = require_collision_inputs(shift(wave), shift(quad), false, &mut Proofs::<true, _>(|row: Visit| {
+                domain.observe(raw_count, row.verdict.exact_result());
+            }));
+        }
+        proofs.project(INPUT_RANGE, None, domain);
+    }
+    require_collision_inputs(wave, quad, native_range, proofs)?;
+    let raw = collision_input(wave) | collision_input(quad);
     if !uses_special {
         check_reads(code, raw, None, proofs)?;
         return Ok(None);
     }
     // A standalone read/register/message is not an attempt at the guarded inter-wave protocol.
+    if REPLAY {
+        let mut domain = Projection { fields: "native stage index=0:vertex,1:fragment,2:compute, with POPS special use", encodings: 3, applicable_bits: 0, pass_bits: 0 };
+        for (index, stage) in [Stage::Vertex, Stage::Fragment, Stage::Compute].into_iter().enumerate() {
+            let _ = Proofs::<true, _>(|row: Visit| {
+                domain.observe(index as u8, row.verdict.exact_result());
+            }).require(NON_FRAGMENT, None, stage == Stage::Fragment);
+        }
+        proofs.project(NON_FRAGMENT, None, domain);
+    }
     proofs.require(NON_FRAGMENT, None, spec.stage == Stage::Fragment)?;
     let wave_slot = u32::from(spec.user_base) + u32::from(spec.user_sgprs) + 1;
     let is_guard = |i: &Inst| overlap_guard(i, wave_slot).is_some();
@@ -427,6 +554,37 @@ fn prepare_with<const REPLAY: bool>(
     region.memory = prove_boundaries(code, region, spec, proofs)?;
     check_reads(code, raw, Some((region, scratch)), proofs)?;
     Ok(Some(region))
+}
+
+#[inline]
+fn collision_input(reg: Option<u32>) -> u128 {
+    reg.filter(|&r| r < u32::from(OP_VCC_LO)).map_or(0, |r| 1u128 << r)
+}
+
+#[inline]
+fn require_collision_inputs<const REPLAY: bool>(
+    wave: Option<u32>, quad: Option<u32>, native_range: bool,
+    proofs: &mut Proofs<REPLAY, impl FnMut(Visit)>,
+) -> R<()> {
+    if wave.is_some_and(|r| r >= u32::from(OP_VCC_LO)) || quad.is_some_and(|r| r >= u32::from(OP_VCC_LO)) {
+        proofs.decided(INPUT_RANGE, None, false);
+        Err(INPUT_UNAVAILABLE.into())
+    } else {
+        if REPLAY && native_range {
+            // All 64 raw count values clamp to at most 32 in the native
+            // PS spec. After user data and the packed input word, the
+            // highest optional collision slot is s34.
+            let check = NativePredicate::all_structure(
+                true,
+                "native_pixel_user_base_zero_and_user_count_clamped_to_32",
+                "USER_SGPR_and_USER_SGPR_MSB_cover_0..63; collision_slots_after_user_data_and_one_system_word_are_at_most_s34; nonfragment_has_no_collision_slots",
+            ).at_branch(INPUT_RANGE);
+            (proofs.0)(Visit { site: INPUT_RANGE, operand: None, verdict: Verdict::Native(check) });
+        } else {
+            proofs.decided(INPUT_RANGE, None, true);
+        }
+        Ok(())
+    }
 }
 
 fn span(first: u16, width: u16) -> u128 {
@@ -1085,9 +1243,19 @@ fn prove_boundaries<const REPLAY: bool>(
         }
         // The translator's valid-mask export can terminate an invocation. Do not
         // permit one to bypass either boundary.
-        proofs.require(VM_OR_TRAP, Some(i.pc), phase >= 2
-            || (!(i.enc == Enc::Exp && i.exp_vm())
-                && !(i.name() == Some("s_trap") && spec.cs_rsrc2 & super::RSRC2_TRAP_PRESENT != 0)))?;
+        if REPLAY {
+            let export = i.enc == Enc::Exp;
+            if export || i.name() == Some("s_trap") {
+                let mut domain = Projection { fields: if export { "EXP.VM" } else { "SPI_SHADER_PGM_RSRC2_PS.TRAP_PRESENT for S_TRAP" }, encodings: 2, applicable_bits: 0, pass_bits: 0 };
+                for bit in 0..2 {
+                    domain.observe(bit, Some(allows_early_termination(phase, || bit != 0)));
+                }
+                proofs.project(VM_OR_TRAP, Some(i.pc), domain);
+            }
+        }
+        proofs.require(VM_OR_TRAP, Some(i.pc), allows_early_termination(phase, || {
+            i.enc == Enc::Exp && i.exp_vm() || i.name() == Some("s_trap") && spec.cs_rsrc2 & super::RSRC2_TRAP_PRESENT != 0
+        }))?;
         if at == region.release {
             proofs.require(RELEASE_PHASE, Some(i.pc), phase == 1 && (i.op == 30 || outstanding == 0))?;
             phase = 2;
@@ -1115,6 +1283,11 @@ fn prove_boundaries<const REPLAY: bool>(
     }
     proofs.require(COMPLETED, None, completed)?;
     Ok(storage)
+}
+
+#[inline]
+fn allows_early_termination(phase: u8, terminates: impl FnOnce() -> bool) -> bool {
+    phase >= 2 || !terminates()
 }
 
 #[cfg(test)]

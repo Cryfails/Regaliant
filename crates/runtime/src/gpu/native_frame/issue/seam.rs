@@ -2362,6 +2362,15 @@ pub trait ShaderStore: ComputeStore {
     fn observe_compute(&self, _id: &ComputeId, _lookup: super::super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
         Err("unknown:compute_store_lookup")
     }
+    /// The serialized specialization for this header and, when supplied, the
+    /// dispatch's resource facts. WhatIf needs no driver object to read it.
+    fn what_if_compute_spec(
+        &self, _id: &ComputeId, _header: &super::super::compute::DispatchHeader,
+        _resources: Option<&super::super::compute::WhatIfComputeResources>,
+    ) -> Result<&str, &'static str> {
+        Err(super::super::compute::refusal::STORE_MISS)
+    }
+
     /// The second form of a pixel program a draw needs (`forms`): the same program with its colour outputs typed by the draw's
     /// targets, or as the dual-source form. It is translated and created on first use, in the background, and kept for the
     /// session only. A store with no service refuses by the name the draw had before forms existed.
@@ -2468,6 +2477,12 @@ pub trait DispatchConsumer {
     fn what_if_group_limits(&self) -> Option<[u32; 3]> { None }
     fn what_if_resource_specs(&self, _at: &At, _regs: &Regs, _cx: &Ctx<'_>, plan: &rdna::analysis::Plan) -> Vec<super::super::compute::ReplayResourceSpec> {
         vec![super::super::compute::ReplayResourceSpec::Missing("compute_descriptor_reader_unavailable"); plan.resources.len()]
+    }
+
+    fn what_if_compute_specs(
+        &self, _at: &At, _program: u64, _regs: &Regs, _cx: &Ctx<'_>,
+    ) -> Result<super::super::compute::WhatIfComputeResources, super::super::compute::WhatIfComputeInputError> {
+        Err(super::super::compute::WhatIfComputeInputError::Absent("compute_store_resource_inputs_unavailable"))
     }
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict;
     fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {

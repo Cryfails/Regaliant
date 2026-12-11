@@ -8,6 +8,9 @@
 //! merged at joins (values that differ between paths become unknown), so a
 //! register clobbered on one branch does not affect the others.
 
+use crate::translate::what_if::{Visit, pops_checks::{
+    DESCRIPTOR_DWORDS, FETCH_FLOW, IMAGE_ORIGIN, Observer, SCALAR_ADDRESS,
+}};
 use crate::lanes::{self, Lanes};
 pub use crate::lanes::Seeds;
 use crate::{Enc, Inst};
@@ -587,13 +590,23 @@ pub fn analyze_seeded(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_l
 /// Analysis for the native frame and its store. Tracks pointer loads through a V# and supplies the proven
 /// lane-read intervals to the image-table offset analysis. The old core keeps its existing plan.
 pub fn analyze_native(code: &[Inst], user_sgprs: u16, user_base: u16, seeds: &Seeds) -> Plan {
+    observe_native(code, user_sgprs, user_base, seeds, &mut Observer::<false, _>(|_| {}))
+}
+
+pub(crate) fn observe_native<const REPLAY: bool>(
+    code: &[Inst], user_sgprs: u16, user_base: u16, seeds: &Seeds,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+) -> Plan {
     let mut lane_reads = HashMap::default();
-    let (mut plan, _) = run(code, user_sgprs, user_base, &HashSet::new(), seeds, None, Some(&mut lane_reads));
+    let (mut plan, _) = run_with(code, user_sgprs, user_base, &HashSet::new(), seeds, None, Some(&mut lane_reads), observer);
     plan.native_table_offsets = true;
     plan.load_data = data_only_loads(&plan);
     table_extents(&mut plan);
     table_proven_extents_with_lane_reads(&mut plan, code, &lane_reads);
     plan.number_chains();
+    if REPLAY && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Image | ResKind::ImageTable)) {
+        let _ = fetched_flow(code, observer);
+    }
     plan
 }
 
@@ -626,13 +639,7 @@ pub struct FetchedBits {
 ///
 /// Cost: one more analysis run of the program, made when a draw asks (never per frame).
 pub fn fetched_bits(code: &[Inst], user_sgprs: u16, user_base: u16, inst_res: &HashMap<u32, (usize, Option<usize>)>, res: usize) -> Result<FetchedBits, &'static str> {
-    let pcs: HashSet<u32> = code.iter().map(|i| i.pc).collect();
-    for ins in code {
-        let name = ins.base_name().unwrap_or("");
-        if matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_rfe_b64" | "s_call_b64") || ins.branch_target().is_some_and(|t| !pcs.contains(&t)) {
-            return Err(FETCH_FLOW_UNFOLLOWED);
-        }
-    }
+    fetched_flow(code, &mut Observer::<false, _>(|_| {}))?;
     let mut req = lanes::TaintReq::default();
     let mut out = FetchedBits::default();
     for ins in code.iter().filter(|i| i.enc == Enc::Mimg && inst_res.get(&i.pc).is_some_and(|r| r.0 == res)) {
@@ -658,6 +665,24 @@ pub fn fetched_bits(code: &[Inst], user_sgprs: u16, user_base: u16, inst_res: &H
     let (_, got) = run(code, user_sgprs, user_base, &HashSet::new(), &Seeds::default(), Some(Rc::new(req)), None);
     out.bits = got.bits;
     Ok(out)
+}
+
+pub(crate) fn fetched_flow<const REPLAY: bool>(
+    code: &[Inst], observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+) -> Result<(), &'static str> {
+    let pcs: HashSet<u32> = code.iter().map(|i| i.pc).collect();
+    for ins in code {
+        let name = ins.base_name().unwrap_or("");
+        let supported = !matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_rfe_b64" | "s_call_b64")
+            && ins.branch_target().is_none_or(|target| pcs.contains(&target));
+        if REPLAY {
+            observer.check(FETCH_FLOW, u64::from(ins.pc), supported);
+        }
+        if !supported {
+            return Err(FETCH_FLOW_UNFOLLOWED);
+        }
+    }
+    Ok(())
 }
 
 /// Image tables read by T#-sized s_loads at run-time offsets (a pointer,
@@ -773,7 +798,15 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
-fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, seeds: &Seeds, taint: Option<Rc<lanes::TaintReq>>, mut lane_reads: Option<&mut HashMap<u32, (u32, u32, u8)>>) -> (Plan, lanes::TaintOut) {
+fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, seeds: &Seeds, taint: Option<Rc<lanes::TaintReq>>, lane_reads: Option<&mut HashMap<u32, (u32, u32, u8)>>) -> (Plan, lanes::TaintOut) {
+    run_with(code, user_sgprs, user_base, force, seeds, taint, lane_reads, &mut Observer::<false, _>(|_| {}))
+}
+
+fn run_with<const REPLAY: bool>(
+    code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, seeds: &Seeds,
+    taint: Option<Rc<lanes::TaintReq>>, mut lane_reads: Option<&mut HashMap<u32, (u32, u32, u8)>>,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+) -> (Plan, lanes::TaintOut) {
     let native = lane_reads.is_some();
     let taint_run = taint.is_some();
     let mut init = State { s: vec![Prov::Unknown; 128], rng: vec![None; 128], scc: None, gates: Vec::new(), lanes: Vec::new(), lm: Lanes::new(lanes::relevant_vgprs(code), lanes::is_wave32(code), seeds, taint) };
@@ -880,7 +913,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, see
         st.scc = None;
         st.gates.clear();
         for ins in &code[starts[b]..end(b)] {
-            step(&mut st, ins, &mut scratch, force, false, native, None);
+            step(&mut st, ins, &mut scratch, force, false, native, None, &mut Observer::<false, _>(|_| {}));
         }
         scratch = Plan::default();
         // s_cbranch_execz taken, s_cbranch_execnz not taken: EXEC is zero.
@@ -996,7 +1029,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, see
                     }
                 }
             }
-            step(&mut st, ins, &mut plan, force, true, native, native.then_some(&mut native_accesses));
+            step(&mut st, ins, &mut plan, force, true, native, native.then_some(&mut native_accesses), observer);
         }
     }
     plan.blocks = plan
@@ -1008,7 +1041,11 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, see
         })
         .collect();
     for (i, r) in plan.resources.iter().enumerate() {
-        if r.dwords.iter().any(|p| matches!(p, Prov::Unknown | Prov::Table(..))) {
+        let known = r.dwords.iter().all(|p| !matches!(p, Prov::Unknown | Prov::Table(..)));
+        if REPLAY {
+            observer.check(DESCRIPTOR_DWORDS, i as u64, known);
+        }
+        if !known {
             plan.errors.push(format!("resource {i} ({:?}) has unresolvable descriptor dwords {:?}", r.kind, r.dwords));
         }
     }
@@ -1136,9 +1173,10 @@ fn refine_edge(st: &mut State, cmp: &Inst, holds: bool) {
 }
 
 /// Transfer function of one instruction (records resources/loads in `plan`).
-fn step(
+fn step<const REPLAY: bool>(
     st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last: bool, native: bool,
     native_accesses: Option<&mut Vec<(u32, usize, Option<u32>)>>,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
 ) {
     // The SCC: a scalar compare sets it, any other scalar ALU instruction but the moves and selects writes it. A vector
     // instruction can write VCC, EXEC or any SGPR pair, so no pair stays gated across one.
@@ -1431,7 +1469,11 @@ fn step(
                 }
             };
             if name.starts_with("s_load") {
-                match (st.ptr(ins.smem_sbase()), off) {
+                let base = st.ptr(ins.smem_sbase());
+                if REPLAY {
+                    observer.check(SCALAR_ADDRESS, u64::from(ins.pc), base.is_some());
+                }
+                match (base, off) {
                     (Some((p, bias)), Some(o)) if !force.contains(&ins.pc) => {
                         let o = o.wrapping_add(bias);
                         let idx = plan.loads.iter().position(|l| l.ptr == p && l.offset == o && l.dwords == n).unwrap_or_else(|| {
@@ -1475,6 +1517,9 @@ fn step(
                             } else {
                                 Some(bias.wrapping_add(imm as u32))
                             };
+                            if REPLAY {
+                                observer.check(IMAGE_ORIGIN, u64::from(ins.pc), at.is_some());
+                            }
                             let Some(at) = at else {
                                 plan.errors.push(format!("{:#x}: image table origin overflows", ins.pc));
                                 for k in 0..n {

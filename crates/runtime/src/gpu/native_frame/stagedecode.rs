@@ -2485,7 +2485,11 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn make_plan_checked(code: &Code, user_sgprs: u16, user_base: u16) -> (Result<Arc<Planned>, &'static str>, StagePredicateVisit) {
-        let plan = rdna::analysis::analyze_native(&code.insts, user_sgprs, user_base, &Default::default());
+        let plan = Arc::new(rdna::analysis::analyze_native(&code.insts, user_sgprs, user_base, &Default::default()));
+        Self::finish_plan_checked(code, user_base, plan)
+    }
+
+    fn finish_plan_checked(code: &Code, user_base: u16, plan: Arc<Plan>) -> (Result<Arc<Planned>, &'static str>, StagePredicateVisit) {
         let accepted = predicate::analysis(&plan);
         let result = if accepted.passes() {
             let formats = if has_buffer_resources(&plan) { crate::gpu::desc::format_resources(&code.insts, &plan) } else { 0 };
@@ -2511,7 +2515,7 @@ impl<C: Census> NativeStages<C> {
             } else {
                 Ok(Arc::new(translate::fmtplan::FormatPlan::default()))
             };
-            Ok(Arc::new(Planned { plan: Arc::new(plan), formats, fmt, compared, images, table_images, table_layouts }))
+            Ok(Arc::new(Planned { plan, formats, fmt, compared, images, table_images, table_layouts }))
         } else {
             Err("plan_errors")
         };

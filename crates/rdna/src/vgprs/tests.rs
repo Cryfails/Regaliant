@@ -768,8 +768,29 @@ fn replay_vgpr_opcode_fields_reach_native_named_candidates() {
             let code = decode_program(&words).unwrap();
             let native = vgpr_extent_bounded(&code).err().map(|r| r.name);
             let rows = replay_vgpr(&words);
-            let first = rows.iter().find(|row| row.verdict == Verdict::Exact(false)).map(|row| row.site.refusal);
+            let first = rows.iter().find(|row| row.verdict.exact_result() == Some(false)).map(|row| row.site.refusal);
             assert_eq!(first, native, "{words:x?}, {rows:?}");
         }
     }
+}
+
+#[test]
+fn replay_vgpr_width_witnesses_use_native_sizing() {
+    let mut audit = wave_checks::witnesses::Audit::default();
+    let regular = vop1("v_mov_b32", 4, v(8));
+    let relative = vop1("v_movrels_b32", 4, v(8));
+    let interp = vop3("v_interp_p1ll_f16", 4, [0, v(8), 0]);
+    let regular = decode_program(&regular).unwrap();
+    let relative = decode_program(&relative).unwrap();
+    let interp = decode_program(&interp).unwrap();
+    assert!(valu_source_widths(&regular[0]).is_some());
+    assert!(valu_source_widths(&relative[0]).is_none());
+    assert_eq!(vgpr_extent(&relative).unwrap_err().name, DYNAMIC);
+    assert!(vgpr_extent_bounded(&relative).unwrap().relative);
+    assert_eq!(vgpr_extent_bounded(&regular).unwrap().fixed, 9);
+    assert_eq!(vgpr_extent_bounded(&interp).unwrap_err().name, INTERP_SIG.refusal);
+    for i in [&regular[0], &relative[0], &interp[0]] {
+        observe_opcode(i, |site, _, check| audit.predicate(site, check));
+    }
+    audit.require_both(&[RELATIVE_SIG, RELATIVE_EXTENT, INTERP_SIG]);
 }

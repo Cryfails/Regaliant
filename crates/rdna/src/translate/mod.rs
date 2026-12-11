@@ -87,6 +87,7 @@ pub mod semantic;
 mod waveor;
 mod wlane;
 pub mod what_if;
+use what_if::{Visit, pops_checks::Observer};
 
 use what_if::emit_checks::{self as emit, EmissionHook, NoEmissionVisits};
 use crate::analysis::{Plan, ResKind};
@@ -4532,14 +4533,14 @@ fn emission_ring_writes(plan: &Plan, spec: &Spec) -> bool {
     spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x)))) || buffer_ring(plan, spec)
 }
 
-fn emit_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst]) -> R<()> {
+fn emit_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     pops_begin(tr)?;
     let starts = block_starts(code);
     if starts.len() == 1 {
         for ins in code {
             pops::boundary(tr, ins.pc)?;
             if ins.is_endpgm() { break; }
-            translate_inst::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, ins)?;
+            translate_inst::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, ins, observer)?;
         }
         pops_end(tr)?;
         return ok(tr.b.ret());
@@ -4549,8 +4550,8 @@ fn emit_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook
         return Err(pops::WAIT_SEQUENCE.into());
     }
     match loops {
-        Some(loops) => emit_structured::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, &starts, &loops),
-        None => emit_dispatch_loop::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, &starts),
+        Some(loops) => emit_structured::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, &starts, &loops, observer),
+        None => emit_dispatch_loop::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, &starts, observer),
     }
 }
 
@@ -4588,7 +4589,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
 pub(crate) fn translate_with<const REPLAY: bool>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
-    translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, NoEmissionVisits)
+    translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 /// Replay-only compute module. Uses the same stage translator, descriptor
@@ -4599,7 +4600,7 @@ pub fn translate_table_probe(
     if !spec.bindless || spec.stage != Stage::Compute {
         return Err("table probe requires a bindless compute module".into());
     }
-    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model, None, true, None, NoEmissionVisits)
+    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, true, pops_memory_model, None, true, None, NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 pub const TABLE_PROBE_MAX_JOBS: usize = 8;
@@ -4683,7 +4684,7 @@ pub fn translate_private_table_probe(code: &[Inst], plan: &Plan, spec: &Spec, su
     }
     let image_pc = mimg.ok_or_else(refuse)?;
     let frame = if subgroup_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(subgroup_lanes) };
-    translate_inner::<true, false, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, Some((table_pc, image_pc)), false, None, NoEmissionVisits)
+    translate_inner::<true, false, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, Some((table_pc, image_pc)), false, None, NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 /// Translates the same guest program to a private pipeline that binds its own
@@ -4696,7 +4697,7 @@ pub fn translate_private_probe(code: &[Inst], plan: &Plan, spec: &Spec, frame: S
     {
         return Err("private_probe_configuration_unproved".into());
     }
-    translate_inner::<false, true, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, None, false, Some(probe), NoEmissionVisits)
+    translate_inner::<false, true, true, _>(code, plan, spec, frame, subgroup_lanes, true, false, None, false, Some(probe), NoEmissionVisits, &mut Observer(|_| {}))
 }
 
 struct EmissionModes {
@@ -4751,7 +4752,15 @@ fn emission_modes<const REPLAY: bool, H: EmissionHook>(code: &[Inst], spec: &Spe
 }
 
 fn translate_emission<H: EmissionHook>(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool, emission: H) -> R<Output> {
-    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, emission)
+    translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None, false, None, emission, &mut Observer(|_| {}))
+}
+
+pub(crate) fn translate_with_checks<const REPLAY: bool>(
+    code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
+    strict_pops: bool, pops_memory_model: bool, observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+) -> R<Output> {
+    translate_inner::<false, false, REPLAY, _>(code, plan, spec, frame, subgroup_lanes, strict_pops,
+        pops_memory_model, None, false, None, NoEmissionVisits, observer)
 }
 
 fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(
@@ -4759,6 +4768,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     strict_pops: bool, pops_memory_model: bool, table_probe: Option<(u32, u32)>, probe_table: bool,
     private_probe: Option<PrivateProbe>,
     mut emission: H,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
 ) -> R<Output> {
     if preflight::empty_program(code) {
         return Err("empty program".into());
@@ -5286,7 +5296,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
                 tr.sampler_res.insert(i);
             }
             (ResKind::ImageTable, Some(ResSpec::Image { dim, class, .. })) => {
-                if preflight::table_written(r) {
+                if !lodfeed::table_admitted(r, i, tr.spec.lod_stats, observer) {
                     if H::SHADOW {
                         tr.emission.missing_builder_input("storage_image_table_unsupported");
                         continue;
@@ -5867,7 +5877,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         // ordered region needed to emit the body has no proof.
         ok(tr.b.ret())?;
     } else {
-        emit_body::<TABLE_PROBE, PRIVATE_PROBE, H>(&mut tr, code)?;
+        emit_body::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(&mut tr, code, observer)?;
     }
     ok(tr.b.end_function())?;
     tr.place_sgpr_hoist()?;
@@ -5881,7 +5891,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         return Err(emit::SHADOW_FINISHED.into());
     }
     // An output the position layout enables that no export wrote is a named refusal (`posexport`).
-    posexport::finish(&mut tr);
+    posexport::finish(&mut tr, observer);
 
     let model = match spec.stage {
         Stage::Vertex => ExecutionModel::Vertex,
@@ -5988,7 +5998,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
     }
     if needs_pops_memory {
-        pops::mark_ordered_accesses(tr.b.module_mut())?;
+        pops::mark_ordered_accesses(tr.b.module_mut(), observer)?;
     }
     let spirv = tr.b.module().assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
@@ -6419,7 +6429,7 @@ pub(crate) fn masked_skip(code: &[Inst], k: usize) -> Option<bool> {
     code[k + 1..].iter().take_while(|i| i.pc < target).all(exec_masked).then_some(taken)
 }
 
-fn emit_block_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], start: u32, end: u32) -> R<()> {
+fn emit_block_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], start: u32, end: u32, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     // LDS accesses of other blocks are unknown here.
     tr.lds_state = 3;
     let mut next_pc = PC_EXIT;
@@ -6449,7 +6459,7 @@ fn emit_block_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: Emissi
                 let mut body = |tr: &mut T<'_, H>| {
                     tr.reset_vcache();
                     tr.lane_guard = true;
-                    let r = run.iter().try_for_each(|i| translate_inst::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, i));
+                    let r = run.iter().try_for_each(|i| translate_inst::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, i, observer));
                     tr.lane_guard = false;
                     tr.reset_vcache();
                     r
@@ -6497,7 +6507,7 @@ fn emit_block_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: Emissi
             terminated = true;
             break;
         }
-        translate_inst::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, ins)?;
+        translate_inst::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, ins, observer)?;
     }
     if !terminated {
         let x = tr.u(if end == u32::MAX { PC_EXIT } else { next_pc });
@@ -6550,12 +6560,12 @@ fn loop_ranges(code: &[Inst], starts: &BTreeSet<u32>) -> Option<Vec<(u32, u32)>>
 
 /// Structured control flow (see the module documentation): the blocks of
 /// [lo, hi) in address order, loops as structured loops.
-fn emit_structured<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)]) -> R<()> {
+fn emit_structured<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)], observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let first = code[0].pc;
     let s0 = tr.u(first);
     ok(tr.b.store(tr.pc_var, s0, None, []))?;
     let starts_vec: Vec<u32> = starts.iter().copied().collect();
-    emit_range::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, &starts_vec, loops, 0, starts_vec.len(), None)?;
+    emit_range::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, &starts_vec, loops, 0, starts_vec.len(), None, observer)?;
     emit_watchdog_record(tr)?;
     pops_end(tr)?;
     ok(tr.b.ret())?;
@@ -6564,16 +6574,16 @@ fn emit_structured<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: Emissi
 
 /// Blocks `lo..hi` of `starts`; `inside`: the header of the loop being
 /// emitted (its own range is not a nested loop).
-fn emit_range<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
+fn emit_range<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     if tr.spec.dom_nest {
-        return emit_nested::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, lo, hi, inside);
+        return emit_nested::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, starts, loops, lo, hi, inside, observer);
     }
     let mut i = lo;
     while i < hi {
         let s = starts[i];
         if let Some(&(h, end)) = loops.iter().find(|&&(h, _)| h == s && Some(h) != inside) {
             let j = starts.iter().position(|&x| x >= end).unwrap_or(starts.len()).min(hi);
-            emit_loop::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, i, j, h)?;
+            emit_loop::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, starts, loops, i, j, h, observer)?;
             i = j;
             continue;
         }
@@ -6585,7 +6595,7 @@ fn emit_range<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHoo
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(here, body, merge, []))?;
         e(tr.b.begin_block(Some(body)))?;
-        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, s, end)?;
+        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, s, end, observer)?;
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;
         i += 1;
@@ -6659,7 +6669,7 @@ const MAX_NEST: u32 = 24;
 /// path from its dominator's region reaches (an if's join) needs no guard
 /// (`emit_tree`). Blocks no forward edge reaches hang off a virtual root and
 /// stay at the range's level.
-fn emit_nested<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
+fn emit_nested<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let mut nodes: Vec<Node> = Vec::new();
     let mut i = lo;
     while i < hi {
@@ -6749,7 +6759,7 @@ fn emit_nested<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHo
     }
     let g = Graph { nodes, kids, succ, exits, pre, size, order };
     let top = g.kids[root].clone();
-    emit_tree::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, &g, top, None, 0)
+    emit_tree::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, starts, loops, &g, top, None, 0, observer)
 }
 
 /// Nodes `list` (siblings in address order) of `emit_nested`, each with
@@ -6759,7 +6769,7 @@ fn emit_nested<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHo
 /// (no exits, no loops, every edge of the parent and of the earlier
 /// siblings' subtrees into those or to it) runs without a guard: the next
 /// address is certainly its own there.
-fn emit_tree<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32) -> R<()> {
+fn emit_tree<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     // The parent's region so far: its members, their edges leaving it, and
     // whether one may exit.
     let mut members: crate::HashSet<usize> = crate::HashSet::default();
@@ -6786,7 +6796,7 @@ fn emit_tree<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook
             out.retain(|t| !members.contains(t));
         }
         if let Some(h) = node.header {
-            emit_loop::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, node.lo, node.hi, h)?;
+            emit_loop::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, starts, loops, node.lo, node.hi, h, observer)?;
             for &c in g.kids[k].iter().rev() {
                 queue.push_front(c);
             }
@@ -6796,9 +6806,9 @@ fn emit_tree<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook
         let end = starts.get(node.lo + 1).copied().unwrap_or(u32::MAX);
         let nested = depth < MAX_NEST;
         if certain {
-            emit_block_body::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, s, end)?;
+            emit_block_body::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, s, end, observer)?;
             if nested && !g.kids[k].is_empty() {
-                emit_tree::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+                emit_tree::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1, observer)?;
             } else {
                 for &c in g.kids[k].iter().rev() {
                     queue.push_front(c);
@@ -6813,9 +6823,9 @@ fn emit_tree<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(here, body, merge, []))?;
         e(tr.b.begin_block(Some(body)))?;
-        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, s, end)?;
+        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, s, end, observer)?;
         if nested && !g.kids[k].is_empty() {
-            emit_tree::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+            emit_tree::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1, observer)?;
         }
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;
@@ -6830,14 +6840,14 @@ fn emit_tree<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook
 
 /// The loop with header `h` over blocks `lo..hi`: repeats while the next
 /// address is `h` (counted by the loop watchdog).
-fn emit_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, h: u32) -> R<()> {
+fn emit_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, h: u32, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let (head, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
     ok(tr.b.branch(head))?;
     e(tr.b.begin_block(Some(head)))?;
     ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
     ok(tr.b.branch(body))?;
     e(tr.b.begin_block(Some(body)))?;
-    emit_range::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, starts, loops, lo, hi, Some(h))?;
+    emit_range::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, starts, loops, lo, hi, Some(h), observer)?;
     ok(tr.b.branch(cont))?;
     e(tr.b.begin_block(Some(cont)))?;
     let bt = tr.t.bool_;
@@ -6905,7 +6915,7 @@ fn emit_watchdog_record<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
 /// sync block after other blocks of the round leaves the inner loop, whose
 /// merge reconverges each subgroup, and the next round starts at that block
 /// for every invocation, so its barriers are the same dynamic instances.
-fn emit_dispatch_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &BTreeSet<u32>) -> R<()> {
+fn emit_dispatch_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, code: &[Inst], starts: &BTreeSet<u32>, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let first = code[0].pc;
     let s0 = tr.u(first);
     ok(tr.b.store(tr.pc_var, s0, None, []))?;
@@ -6964,7 +6974,7 @@ fn emit_dispatch_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: Emi
     for (bi, &(start, id)) in block_ids.iter().enumerate() {
         e(tr.b.begin_block(Some(id)))?;
         let end = starts_vec.get(bi + 1).copied().unwrap_or(u32::MAX);
-        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, code, start, end)?;
+        emit_block_body::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, code, start, end, observer)?;
         ok(tr.b.branch(sw_merge))?;
     }
     e(tr.b.begin_block(Some(sw_merge)))?;
@@ -7005,7 +7015,7 @@ fn emit_dispatch_loop<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: Emi
     Ok(())
 }
 
-fn translate_inst<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
+fn translate_inst<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     if H::SHADOW {
         if tr.emission.skip_instruction(ins.pc) {
             return Ok(());
@@ -7017,24 +7027,24 @@ fn translate_inst<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: Emissio
             tr.emission.missing_builder_input("image_instruction_specialization_unobserved");
             return Ok(());
         }
-        let result = translate_inst_body::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, ins);
+        let result = translate_inst_body::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, ins, observer);
         if result.is_err() {
             tr.emission.instruction_refused(ins.pc);
         }
         return result;
     }
-    translate_inst_body::<TABLE_PROBE, PRIVATE_PROBE, H>(tr, ins)
+    translate_inst_body::<TABLE_PROBE, PRIVATE_PROBE, REPLAY, H>(tr, ins, observer)
 }
 
 #[inline]
-fn translate_inst_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
+fn translate_inst_body<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     tr.cur_pc = ins.pc;
     if TABLE_PROBE && let Some((table_pc, image_pc)) = tr.table_probe && ins.pc == image_pc {
         let &(res, _) = tr.plan.inst_res.get(&ins.pc).ok_or("private table probe resource unavailable")?;
         mem::private_table_entry(tr, ins, table_pc, res)?;
         return Ok(());
     }
-    translate_one::<TABLE_PROBE, H>(tr, ins)?;
+    translate_one::<TABLE_PROBE, REPLAY, H>(tr, ins, observer)?;
     if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, tr.probe_var) {
         if ins.pc == pc {
             let n = reg & 0xFFF;
@@ -7266,7 +7276,7 @@ fn emit_dump<H: EmissionHook>(tr: &mut T<'_, H>, g: [u32; 3]) -> R<()> {
     })
 }
 
-fn translate_one<const TABLE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
+fn translate_one<const TABLE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     match ins.enc {
         Enc::Sop2 | Enc::Sop1 | Enc::Sopc | Enc::Sopk | Enc::Sopp => alu::scalar(tr, ins),
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => {
@@ -7278,7 +7288,7 @@ fn translate_one<const TABLE_PROBE: bool, H: EmissionHook>(tr: &mut T<'_, H>, in
         Enc::Smem => mem::smem::<TABLE_PROBE, H>(tr, ins),
         Enc::Vintrp => mem::interp(tr, ins),
         Enc::Mubuf | Enc::Mtbuf => mem::buffer(tr, ins),
-        Enc::Mimg => mem::image(tr, ins),
+        Enc::Mimg => mem::image(tr, ins, observer),
         Enc::Exp => mem::export(tr, ins),
         Enc::Ds => mem::ds(tr, ins),
         // RDNA 2 ISA, section 13.8.1 (FLAT fields): "LDS: 0 = normal, 1 = transfer data between LDS and memory instead of VGPRs and memory". The

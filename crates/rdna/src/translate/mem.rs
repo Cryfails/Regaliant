@@ -2,6 +2,7 @@
 
 use super::EmissionHook;
 use super::what_if::mem_checks as checks;
+use super::what_if::{Visit, pops_checks::Observer};
 use super::{e, ok, ImageDim, NumClass, ResSpec, Stage, R, T};
 use crate::format::{self, Num};
 use crate::{bits, Enc, Inst};
@@ -4790,7 +4791,7 @@ fn cube_dir<H: EmissionHook>(tr: &mut T<'_, H>, s: Word, t: Word, face: Word) ->
     e(tr.b.composite_construct(tr.t.v3f, None, out))
 }
 
-pub fn image<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
+pub fn image<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let name = ins.name().unwrap_or("");
     if tr.strict_pops {
         super::emit::image_dmask(ins, name, &mut tr.emission).map_err(|why| format!("{why} at {:#x}", ins.pc))?;
@@ -4817,7 +4818,7 @@ pub fn image<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             for (block, variant) in [(b_float, main), (b_sint, sint), (b_uint, uint)] {
                 e(tr.b.begin_block(Some(block)))?;
                 tr.images.insert(ri, variant);
-                let r = image_with(tr, ins, name);
+                let r = image_with(tr, ins, name, observer);
                 tr.images.insert(ri, main);
                 r?;
                 ok(tr.b.branch(merge))?;
@@ -4842,11 +4843,11 @@ pub fn image<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
             ok(tr.b.branch_conditional(is3d, then_b, else_b, []))?;
             e(tr.b.begin_block(Some(then_b)))?;
-            image_with(tr, ins, name)?;
+            image_with(tr, ins, name, observer)?;
             ok(tr.b.branch(merge))?;
             e(tr.b.begin_block(Some(else_b)))?;
             tr.images.insert(ri, alt);
-                let r = image_with(tr, ins, name);
+                let r = image_with(tr, ins, name, observer);
             tr.images.insert(ri, main);
             r?;
             ok(tr.b.branch(merge))?;
@@ -4854,11 +4855,11 @@ pub fn image<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             return Ok(());
         }
     }
-    image_with(tr, ins, name)
+    image_with(tr, ins, name, observer)
 }
 
 /// An image instruction on the variable `tr.images` holds for its resource.
-fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
+fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let u = tr.t.u32;
     let f = tr.t.f32;
     let Some((ri, si)) = checks::image_resource(super::preflight::resource(tr.plan, ins)).value else { return Err(format!("{:#x}: image op without resource", ins.pc)) };
@@ -4985,7 +4986,7 @@ fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<(
                 e(tr.b.image_fetch(res_ty, None, image, coord, Some(ImageOperands::LOD), [Operand::IdRef(lod)]))?
             };
             if tr.spec.bindless && tr.spec.lod_stats {
-                super::lodfeed::after_operand(tr, ins, level_raw)?;
+                super::lodfeed::after_operand(tr, ins, level_raw, observer)?;
             }
             if d16 {
                 // Enabled components packed as 16-bit halves, two per VGPR.
@@ -5088,7 +5089,7 @@ fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<(
             }
             tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))?;
             if tr.spec.bindless && tr.spec.lod_stats {
-                super::lodfeed::after_operand(tr, ins, level_raw)?;
+                super::lodfeed::after_operand(tr, ins, level_raw, observer)?;
             }
             Ok(())
         }
@@ -5136,7 +5137,7 @@ fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<(
             })?;
             // An atomic has no level operand: the view's level (its base level).
             if tr.spec.bindless && tr.spec.lod_stats {
-                super::lodfeed::after_operand(tr, ins, None)?;
+                super::lodfeed::after_operand(tr, ins, None, observer)?;
             }
             Ok(())
         }
@@ -5174,7 +5175,7 @@ fn image_with<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<(
             }
             Ok(())
         }
-        Sample => sample(tr, ins, name, image, img_ty, si, idim, rdim, depth, res_ty, &write_result),
+        Sample => sample(tr, ins, name, image, img_ty, si, idim, rdim, depth, res_ty, &write_result, observer),
         _ => {
             tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
             Ok(())
@@ -6149,7 +6150,7 @@ pub(super) fn sample_cube_dimension_mismatch(idim: ImageDim) -> bool {
     idim != ImageDim::Cube
 }
 
-fn sample<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Option<usize>, idim: ImageDim, rdim: ImageDim, depth: bool, res_ty: Word, write_result: &dyn Fn(&mut T<'_, H>, Word) -> R<()>) -> R<()> {
+fn sample<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Option<usize>, idim: ImageDim, rdim: ImageDim, depth: bool, res_ty: Word, write_result: &dyn Fn(&mut T<'_, H>, Word) -> R<()>, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<()> {
     let f = tr.t.f32;
     let SampleOperands {
         gather, get_lod, offset: has_o, compare: has_c, derivative: has_d,
@@ -6450,7 +6451,7 @@ fn sample<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str, image: Wor
                 clamp: if has_cl && !has_l { lod_or_clamp } else { None },
                 grad,
             };
-            super::lodfeed::after_sample(tr, ins, &s, form)?;
+            super::lodfeed::after_sample(tr, ins, &s, form, observer)?;
         }
     } else if tr.lod_stats_var.is_some() && !gather && !has_c {
         let how = match (&derivs, cube) {

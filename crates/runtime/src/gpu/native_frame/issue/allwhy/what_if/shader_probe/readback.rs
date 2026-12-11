@@ -13,6 +13,7 @@ use crate::gpu::{
     native_pass::rres_sampler as sampler,
 };
 use ash::vk;
+use std::{collections::HashMap, sync::Arc};
 use rdna::{Enc, Inst, analysis::Plan, translate::{self, BindingKind, ImageDim, NumClass, ResSpec, Spec}};
 
 const MAX_RESOURCES: usize = 4;
@@ -84,7 +85,7 @@ struct ImageSpec {
     bytes: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct Sampler {
     spec: sampler::SamplerSpec,
     border: Option<(u16, bool)>,
@@ -426,6 +427,10 @@ impl GraphicsInputs {
         Ok(u32::from(ins.vdst()))
     }
 
+    pub(super) fn uses_samplers(&self) -> bool {
+        self.entries.iter().any(|entry| matches!(entry, Input::Sampler(_)))
+    }
+
     pub(super) fn needs_capture(&self) -> bool {
         self.entries.iter().any(|entry| matches!(entry,
             Input::Buffer { source: Source::DeviceBuffer(_), .. } | Input::Image { source: Source::DeviceImage(_), .. }))
@@ -466,7 +471,7 @@ impl GraphicsInputs {
         }
     }
 
-    pub(super) fn prepare(self, c: &'static device::Ctx, uniform_data: &mut [u32], plan: &Plan) -> Result<Vec<Bound>, &'static str> {
+    pub(super) fn prepare(self, c: &'static device::Ctx, uniform_data: &mut [u32], plan: &Plan, samplers: &mut SamplerCache) -> Result<Vec<Bound>, &'static str> {
         if let Some(why) = self.capture_error { return Err(why); }
         let base = translate::res_info_offset(plan) as usize;
         self.entries.into_iter().enumerate().map(|(i, entry)| {
@@ -487,7 +492,7 @@ impl GraphicsInputs {
                     Ok(Bound::Buffer(owned))
                 }
                 Input::Image { spec, source, .. } => Ok(Bound::Image(ImageBinding::create(c, spec, source)?)),
-                Input::Sampler(sampler) => Ok(Bound::Sampler(SamplerBinding::create(c, sampler)?)),
+                Input::Sampler(sampler) => Ok(Bound::Sampler(samplers.get(sampler, c.limits.max_sampler_allocation_count, |s| SamplerBinding::create(c, s).map(Arc::new))?)),
             }
         }).collect()
     }
@@ -618,7 +623,7 @@ impl Source {
 pub(super) enum Bound {
     Buffer(BufferBinding),
     Image(ImageBinding),
-    Sampler(SamplerBinding),
+    Sampler(Arc<SamplerBinding>),
 }
 
 pub(super) enum Descriptor {
@@ -768,6 +773,46 @@ impl Drop for ImageBinding {
     }
 }
 
+/// One cache for the private batch. Each submitted job retains its sampler
+/// even if its batch cannot prove completion and must keep its resources.
+pub(super) struct SamplerCache<T = Arc<SamplerBinding>> {
+    canonical: Option<usize>,
+    states: HashMap<Sampler, T>,
+}
+
+impl<T: Clone> SamplerCache<T> {
+    pub(super) fn new(canonical: Option<usize>) -> Self {
+        Self { canonical, states: HashMap::new() }
+    }
+
+    fn get(&mut self, mut state: Sampler, limit: u32, create: impl FnOnce(Sampler) -> Result<T, &'static str>) -> Result<T, &'static str> {
+        // Vulkan ignores compareOp with compareEnable false. Component
+        // mapping is attached only to opaque black with a nonidentity map.
+        if !state.spec.compare {
+            state.spec.compare_func = 0;
+        }
+        if let Some((dst, srgb)) = state.border {
+            let mapped = state.spec.border == sampler::Border::OpaqueBlack && dst & 0xfff != 0xfac;
+            state.border = if mapped { Some((dst, srgb)) } else if dst & images::BORDER_INT != 0 {
+                Some((0xfac | images::BORDER_INT, false))
+            } else { None };
+        }
+        if let Some(existing) = self.states.get(&state) {
+            return Ok(existing.clone());
+        }
+        let canonical = self.canonical.ok_or("probe_sampler_device_occupancy_unproved")?;
+        // Vulkan VUID-vkCreateSampler-maxSamplerAllocationCount-04110:
+        // "There must be less than ... maxSamplerAllocationCount VkSampler
+        // objects currently created on the device" before vkCreateSampler.
+        if canonical.saturating_add(self.states.len()) as u64 >= u64::from(limit) {
+            return Err("probe_sampler_allocation_limit");
+        }
+        let value = create(state)?;
+        self.states.insert(state, value.clone());
+        Ok(value)
+    }
+}
+
 pub(super) struct SamplerBinding {
     device: &'static ash::Device,
     handle: vk::Sampler,
@@ -807,6 +852,33 @@ impl Drop for SamplerBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_sampler_cache_reuses_compatible_objects_at_the_device_limit() {
+        let state = Sampler {
+            spec: sampler::SamplerSpec {
+                addr: [sampler::Addr::Repeat; 3], mag_linear: false, min_linear: false,
+                mip: sampler::Mip::Point, aniso: 0, lod_bias: 0, min_lod: 0, max_lod: 256,
+                border: sampler::Border::TransparentBlack, compare: false, compare_func: 0,
+                non_seamless_cube: false,
+            },
+            border: None,
+        };
+        let same = Sampler {
+            spec: sampler::SamplerSpec { compare_func: 7, ..state.spec },
+            border: Some((0xfac, false)),
+        };
+        let other = Sampler { spec: sampler::SamplerSpec { mag_linear: true, ..state.spec }, ..state };
+        let mut cache = SamplerCache::new(Some(2));
+        let must_not_create = |_| panic!("an unavailable or reused sampler cannot allocate");
+        assert_eq!(cache.get(state, 2, must_not_create), Err("probe_sampler_allocation_limit"));
+        assert_eq!(cache.get(state, 3, |_| Err("failed Vulkan allocation")), Err("failed Vulkan allocation"));
+        assert_eq!(cache.get(state, 3, |_| Ok(4)), Ok(4));
+        assert_eq!(cache.get(same, 3, must_not_create), Ok(4));
+        assert_eq!(cache.get(other, 3, must_not_create), Err("probe_sampler_allocation_limit"));
+        assert_eq!(cache.get(other, 4, |_| Ok(5)), Ok(5));
+        assert_eq!(SamplerCache::new(None).get(state, 4, must_not_create), Err("probe_sampler_device_occupancy_unproved"));
+    }
 
     #[test]
     fn private_image_forms_check_address_kind_for_every_dim() {

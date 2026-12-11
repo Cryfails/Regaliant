@@ -36,6 +36,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+pub(in crate::gpu::native_frame) mod held_compute;
+
 // ---------------------------------------------------------------------------------------------
 // The baton
 // ---------------------------------------------------------------------------------------------
@@ -1247,6 +1249,16 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
         }
     }
 
+    fn with_what_if_reader_batch(&mut self, evaluate: &mut dyn FnMut(&mut rdna::seal::WitnessBatch, rdna::seal::Run)) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let mut world = self.sh.world();
+            let scope = D::what_if(&mut world.allwhy);
+            if let Some(run) = scope.shader_checks.seal_run() {
+                evaluate(<rdna::seal::On as WhatIfPolicy>::seal_batch(scope), run);
+            }
+        }
+    }
+
     fn what_if_packet_end(&mut self, at: At, flow: super::super::reader::Flow, private_opcode: Option<u32>) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let mut w = self.sh.world();
@@ -1492,6 +1504,28 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
         }
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some(addr) = addr
+            && matches!(why, super::super::compute::refusal::PGM_UNREGISTERED | refusal::SHADER_HEADER_UNREAD)
+        {
+            w.with_ctx_and_diagnostics(|cx, _, _, frame| {
+                use super::allwhy::what_if::wiftrans::{Check, record};
+                let scope = D::what_if(frame);
+                let index = scope.shader_checks.held_compute.get_or_insert_with(|| held_compute::HeldComputeHeaders::scan(&self.sh.host));
+                let lookup = match index {
+                    Ok(index) => index.resolve(addr, |base, out| held_compute::read_versioned(cx, *at, base, out)),
+                    Err(reason) => Err(*reason),
+                };
+                let (outcome, reason) = match lookup {
+                    Ok(header) => {
+                        scope.shader_checks.detail(*at, 2, &[format!("held_compute_header={:#x} code_base={:#x} entry_extent={}",
+                            header.header, header.base, header.size).into()]);
+                        (ShadowOutcome::Exact(true), "held_compute_header_and_program_pair")
+                    }
+                    Err(reason) => (ShadowOutcome::Unresolved(reason), reason),
+                };
+                record(scope, *at, Check::Registration, 2, outcome, Some(addr), reason);
+            });
+        }
         w.with_ctx(|cx, _, dispatch| match addr {
             Some(addr) => dispatch.skipped_before(at, addr, regs, why, cx),
             None => cx.unrun.raise(why),
@@ -2517,6 +2551,25 @@ mod tests {
                 assert!(host.holes().is_empty(), "a search makes no hole");
             }
         }
+    }
+
+    #[test]
+    fn replay_header_scans_held_blocks_for_out_of_line_compute_registration() {
+        use crate::hle::libs::agc::shader::CODE;
+        let entry = OB + 0x100;
+        let header = OB + 0x1_0000 + 0x140;
+        let mut mem = vec![0u8; 0x2_0000];
+        put_header(&mut mem, OB, header, 0, entry, 0x161, header + 0x60, 0, 0);
+        let code_field = (header + CODE - OB) as usize;
+        mem[code_field..code_field + 8].copy_from_slice(&OB.to_le_bytes());
+        let (host, registry) = cut_rig("held-compute-index", &mem, vec![(OB, 0x200)]);
+        let original = registry.lookup(entry);
+        assert_eq!(original, Lookup::Absent);
+        let index = held_compute::HeldComputeHeaders::scan(&host).unwrap();
+        let resolved = index.resolve(entry, |addr, out| host.what_if_metadata(addr, out)).unwrap();
+        assert_eq!((resolved.header, resolved.base, resolved.size), (header, OB, 0x61));
+        assert_eq!(registry.lookup(entry), original);
+        assert!(host.holes().is_empty());
     }
 
     pub(crate) fn replay_shader_header_fixtures() -> [StageObject; 2] {

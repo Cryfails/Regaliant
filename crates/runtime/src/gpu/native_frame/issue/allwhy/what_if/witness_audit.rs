@@ -84,10 +84,7 @@ pub(crate) fn collect(scope: &Scope) {
 fn decisive_pair(id: &str, witness: Option<&Witnesses>) -> Option<bool> {
     use super::wiftrans_stage as site;
     let (predicate, pass, fail) = match id {
-        "stream_tail" => ("packet_extent", "extent_fits", "extent_undefined"),
         id if id == site::WALK_IN_RANGE.id => ("packet_extent", "extent_fits", "extent_truncated"),
-        id if id == site::PS_EXPORT_EXIT.id || id == site::PIXEL_EXPORT.id || id == "stage.pixel.export_format" =>
-            ("pixel_export_format", "format_accepted", "format_refused"),
         id if id == site::SURVEY_WRAP_INPUT.id => ("survey_pixel_wrap", "wrap_supported", "wrap_unoffered"),
         "stage.program.registration" => ("stage_registration", "registration_accepted", "registration_refused"),
         "stage.resources" => ("stage_resource_result", "resources_resolved", "resources_refused"),
@@ -96,22 +93,7 @@ fn decisive_pair(id: &str, witness: Option<&Witnesses>) -> Option<bool> {
     };
     Some(witness.is_some_and(|w| {
         w.decisive.contains(&(predicate, pass, true)) && w.decisive.contains(&(predicate, fail, false))
-            && (id != "stream_tail" || w.decisive.contains(&(predicate, "extent_truncated", false)))
     }))
-}
-
-#[test]
-fn extent_audit_rejects_partitions_other_predicates_and_wrong_branch_outcomes() {
-    let mut witness = Witnesses { pass: true, fail: true, varies: true, ..Default::default() };
-    witness.decisive.extend([
-        ("packet_extent", "extent_fits", true),
-        ("packet_extent", "extent_truncated", false),
-        ("packet_header", "extent_undefined", false),
-        ("packet_extent", "extent_undefined", true),
-    ]);
-    assert_eq!(decisive_pair("stream_tail", Some(&witness)), Some(false));
-    witness.decisive.insert(("packet_extent", "extent_undefined", false));
-    assert_eq!(decisive_pair("stream_tail", Some(&witness)), Some(true));
 }
 
 fn owned(owner: &str) -> bool {
@@ -168,6 +150,10 @@ fn reader_and_stage_catalogue_requires_native_witness_pairs_or_named_residuals()
             if !crate::gpu::native_frame::stagedecode::translation_checks::owns_catalogue_rule(id, mode, decision) {
                 missing.push(format!("{id}: unknown translation decision {decision} in mode {mode}"));
             }
+            continue;
+        }
+        // This row is judged by the shared seal matcher in the reader fixture.
+        if status == "sealed" {
             continue;
         }
         let witness = witnesses.get(id);

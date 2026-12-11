@@ -2369,6 +2369,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.active.surfaces.get(&base).and_then(|e| e.last)
     }
 
+    fn what_if_sampler_count(&self) -> Option<usize> {
+        Some(self.sampler_cache.sampler_states.len())
+    }
+
     fn what_if_color_source(&self, spec: &TextureSpec) -> Option<Result<vk::Image, &'static str>> {
         let base = spec.t.base;
         let entry = self.active.surfaces.get(&base)?;

@@ -287,6 +287,9 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         let records = save.records(frame)?;
         let seeds = save.regs(frame)?;
         let mut diagnostics = D::start(&self.allwhy, frame);
+        if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+            D::what_if(&mut diagnostics).shader_checks.start_sealed_replay();
+        }
         if !first {
             let changed = arena.begin_frame(frame, &self.dirty)?;
             rec.begin_frame(arena.written.clone());
@@ -382,7 +385,7 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
             println!("frame {frame}: gimg compare: {summary}; wrote {}", path.display());
         }
         // The consumers, the recorder and the arena go on to the next frame.
-        let (mut consumers, mut rec, arena, collected, pictures) = Shared::into_world(sh)?.into_parts();
+        let (mut consumers, mut rec, arena, mut collected, pictures) = Shared::into_world(sh)?.into_parts();
         P::finish(pictures, frame)?;
         let mut rows = allwhy::CensusRows::default();
         if <D::Census as Census>::ENABLED {
@@ -401,6 +404,15 @@ impl<D: ReplayDiagnostics, const RUN_ALL: bool, P: PicturePolicy> Session<D, RUN
         }
         let cover_census = count_line(rows.cover);
         let pixel_census = count_line(rows.pixel_words);
+        if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+            let queue = &mut D::what_if(&mut collected).shader_probes;
+            if queue.uses_samplers() {
+                // Offline replay has one image store and one process-wide
+                // bindless table. The table owns exactly its null sampler.
+                let canonical = consumers.images.what_if_sampler_count();
+                queue.set_sampler_count(canonical.map(|count| count + usize::from(super::bindless::existing().is_some())));
+            }
+        }
         let allreasons_txt = D::finish(collected, &mut self.allwhy);
         rec.discard_gpu_time();
         // What the device work wrote, and what the walk wrote into the host's memory.

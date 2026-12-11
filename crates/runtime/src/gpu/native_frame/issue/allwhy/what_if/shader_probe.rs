@@ -66,6 +66,7 @@ pub(crate) struct Queue {
     readback: descriptor_snapshot::Probe,
     descriptors: Vec<PendingEmission>,
     graphics_input_checks: usize,
+    sampler_count: Option<usize>,
 }
 
 struct PendingEmission {
@@ -1228,6 +1229,14 @@ impl Queue {
         }
     }
 
+    pub(in crate::gpu::native_frame) fn uses_samplers(&self) -> bool {
+        self.jobs.iter().any(|(job, _)| job.graphics.as_ref().is_some_and(GraphicsInputs::uses_samplers))
+    }
+
+    pub(in crate::gpu::native_frame) fn set_sampler_count(&mut self, count: Option<usize>) {
+        self.sampler_count = count;
+    }
+
     fn enqueue(&mut self, job: Job, at: At) -> bool {
         if let Some((_, entries)) = self.jobs.iter_mut().find(|(cached, _)| {
             cached.graphics.is_none()
@@ -1265,10 +1274,11 @@ impl Queue {
             pending.finish(scope, &self.readback, fenced);
         }
         let mut jobs = Vec::new();
+        let mut samplers = readback::SamplerCache::new(self.sampler_count);
         for (mut job, waiters) in self.jobs {
             let part = stage_part(job.spec.stage);
             match if fenced {
-                prepare(job)
+                prepare(job, &mut samplers)
             } else {
                 if let Some(inputs) = job.graphics.take() {
                     inputs.abandon_unfenced_copies();
@@ -1441,7 +1451,7 @@ fn descriptors_fit(limits: &vk::PhysicalDeviceLimits, bindings: &[(u32, Descript
         && bindings.iter().all(|(_, d)| !matches!(d, Descriptor::Buffer(ty, b) if *ty == Ty::STORAGE_BUFFER && b.range > u64::from(limits.max_storage_buffer_range)))
 }
 
-fn prepare(mut job: Job) -> Result<Prepared, &'static str> {
+fn prepare(mut job: Job, samplers: &mut readback::SamplerCache) -> Result<Prepared, &'static str> {
     let c = device::try_ctx().ok_or("probe_device_unavailable")?;
     let stage = job.spec.stage;
     if stage == Stage::Compute {
@@ -1520,7 +1530,7 @@ fn prepare(mut job: Job) -> Result<Prepared, &'static str> {
     }
     let mut uniform = vec![0; sgpr_bytes as usize / 4];
     uniform[..job.user.len()].copy_from_slice(&job.user);
-    let assets = job.graphics.take().map(|inputs| inputs.prepare(c, &mut uniform, &job.plan)).transpose()?.unwrap_or_default();
+    let assets = job.graphics.take().map(|inputs| inputs.prepare(c, &mut uniform, &job.plan, samplers)).transpose()?.unwrap_or_default();
     Prepared::create(
         c,
         &out.spirv,
@@ -3120,9 +3130,9 @@ mod tests {
                 }
                 Err(why) => panic!("private graphics case {index}: {why:?}"),
             };
-            let count = scope.shader_probes.0.len();
+            let count = scope.shader_probes.jobs.len();
             graphics(&mut scope, at, words, &code, &plan, spec, [0; 32], 0, Some(input));
-            assert_eq!(scope.shader_probes.0.len(), count + 1, "{:?}", scope.shader_test_rows(at, Check::Probe).collect::<Vec<_>>());
+            assert_eq!(scope.shader_probes.jobs.len(), count + 1, "{:?}", scope.shader_test_rows(at, Check::Probe).collect::<Vec<_>>());
             assert_eq!(scope.shader_probes.needs_capture(at), index == 0 || index == 7);
             scope.shader_probes.capture_graphics(at, &mut rec);
             expected.push((index, value, written));
@@ -3131,9 +3141,10 @@ mod tests {
         clear_image(&mut rec, 0.875);
         rec.submit_wait().unwrap();
         let mut jobs = Vec::new();
+        let mut samplers = readback::SamplerCache::new(Some(usize::from(crate::gpu::native_frame::bindless::existing().is_some())));
         let mut observed = Vec::new();
-        for ((job, waiters), expect) in scope.shader_probes.0.into_iter().zip(expected) {
-            match prepare(job) {
+        for ((job, waiters), expect) in scope.shader_probes.jobs.into_iter().zip(expected) {
+            match prepare(job, &mut samplers) {
                 Ok(job) => { jobs.push((job, waiters)); observed.push(expect); }
                 Err(why @ ("probe_stage_storage_unoffered" | "probe_stage_offer_unavailable" | "probe_translation_or_offer_refused" | "probe_sampled_image_format_usage_unoffered" | "probe_sampled_image_offer_limits")) => {
                     eprintln!("private graphics case {} unavailable: {why}", expect.0);
@@ -3187,6 +3198,7 @@ mod tests {
             (&MOVE[..], Stage::Fragment, 1, [1; 3], Some(42)),
         ];
         let mut jobs = Vec::new();
+        let mut samplers = readback::SamplerCache::new(Some(usize::from(crate::gpu::native_frame::bindless::existing().is_some())));
         let mut results = Vec::new();
         let overflow_case = cases.len() - 1;
         for (index, (words, stage, users, groups, value)) in cases.into_iter().enumerate() {
@@ -3211,7 +3223,7 @@ mod tests {
             if index == overflow_case {
                 job.probe.slots = 3;
             }
-            match prepare(job) {
+            match prepare(job, &mut samplers) {
                 Ok(prepared) => {
                     assert_eq!(prepared.witness(), Err("probe_no_invocations_reserved"));
                     jobs.push((prepared, Vec::new()));

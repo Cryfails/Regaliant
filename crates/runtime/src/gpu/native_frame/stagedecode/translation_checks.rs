@@ -111,11 +111,6 @@ const ROWS: &[(&str, Decision, Input)] = &[
         Lowered,
         Premise(LOWERING_PREMISE),
     ),
-    (
-        "shader.translation.device_offer",
-        DeviceOffer,
-        Exact(DEVICE_REPORT),
-    ),
     ("stage.payload", Payload, Tainted(SCALAR_WORDS)),
     (
         "site.dfe0db6c2345.1",

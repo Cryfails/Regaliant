@@ -4,6 +4,8 @@ use super::*;
 use std::cell::Cell;
 
 mod spec_domain;
+#[cfg(test)]
+pub(crate) use spec_domain::mrt_seal_fixtures;
 mod writer_domain;
 use crate::gpu::native_pass::direct::{capture, store_id};
 use crate::gpu::native_frame::{
@@ -11,7 +13,7 @@ use crate::gpu::native_frame::{
     issue::{
         allwhy::what_if::{
             Outcome, Scope, wiftrans_rdna,
-            wiftrans::{Check, Translation, TranslationRoute, finite, record, record_stage},
+            wiftrans::{Check, Translation, TranslationRoute, finite, graphics_translation, record, record_stage},
             wiftrans_stage as sites,
         },
         seam::BookRef,
@@ -834,7 +836,7 @@ pub(super) mod tests {
                 save_holes: vec![(GuestRange { base: ADDR + offset, len }, "cpu_write_during_frame".to_string())],
             };
             let mem = StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None };
-            let guest = Guest { arena: &arena, stale: &Default::default(), unrun: None, blanket: false, log: None, sub: None, lax: None };
+            let guest = Guest { arena: &arena, stale: &Default::default(), unrun: None, blanket: false, log: None, sub: None, lax: None, watch: () };
             assert_eq!(writer_domain::descriptor_resources(&stages, &guest, &mem, &planned, &[ADDR as u32, 0], ADDR),
                 Some(Outcome::InterfaceDomain { success_possible: true, failure_possible }));
         }
@@ -1059,29 +1061,6 @@ pub(super) mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn mrt_witness_marks_only_the_first_refusal_or_the_final_pass() {
-        let check = |word: u32, expected_slot: Option<u8>| {
-            let mut decisions = Vec::new();
-            let refused = predicate::export_formats_refused::<true>(word, |slot, visit, value| {
-                assert!(visit.rules().any(|check| check == Check::Site(sites::PS_EXPORT_EXIT)));
-                assert_eq!(value, Some(u64::from(word)));
-                decisions.push((slot, visit.decisive_branch().unwrap()));
-            });
-            assert_eq!(refused, expected_slot.is_some());
-            let expected_branch = if refused { "format_refused" } else { "format_accepted" };
-            assert_eq!(decisions, [(expected_slot.unwrap_or(0), ("pixel_export_format", expected_branch, !refused))]);
-            assert_eq!(predicate::export_formats_refused::<false>(word, |_, _, _| panic!("strict observation")), refused);
-        };
-        for slot in 0..8 {
-            for format in 0..16 {
-                check(format << (slot * 4), (format > 9).then_some(slot));
-            }
-        }
-        check(0x9999_9999, None);
-        check(0xf00a_0000, Some(4));
     }
 
     #[test]
@@ -2793,7 +2772,7 @@ impl Visit<'_, '_> {
             )
         };
         let regs = self.regs;
-        let proved = required.iter().all(|&r| regs.proven_addr(r))
+        let proved_except_color = required.iter().all(|&r| r == SPI_SHADER_COL_FORMAT || regs.proven_addr(r))
             && pins.iter().all(|p| regs.proven_addr(p.addr))
             && choices.iter().all(|c| regs.proven_addr(c.addr))
             && regs.proven(Space::Sh, stage.rsrc2)
@@ -2803,7 +2782,10 @@ impl Visit<'_, '_> {
                 (0..count).all(|slot| regs.proven_addr(SPI_PS_INPUT_CNTL_0 + 4 * slot))
             }) && (0..8).all(|slot| regs.proven_addr(CB_COLOR0_INFO + CB_COLOR_STRIDE * slot))
         };
-        let exact = proved && (vertex || pixel_slots_proved());
+        let exact = proved_except_color && (vertex || regs.proven_addr(SPI_SHADER_COL_FORMAT) && pixel_slots_proved());
+        if !vertex && !regs.proven_addr(SPI_SHADER_COL_FORMAT) && proved_except_color && pixel_slots_proved() {
+            spec_domain::observe_mrt_domain(stages, regs, self.scope, self.at);
+        }
         let stand_in = if exact {
             None
         } else {
@@ -3243,8 +3225,9 @@ impl Visit<'_, '_> {
     /// from the replay's real resolver and proved user data. This sample
     /// neither classifies other specs nor changes the ordinary translation.
     fn missing_stage_bytes(&mut self, stage: Stage, check: Check, range: GuestRange, why: &'static str) {
-        let absent = matches!(why, super::super::file_host::HOLE_UNSAVED_READ | super::super::issue::seam::hole::ARENA_GAP);
-        let outcome = if absent { "residual" } else { "source_read_failed" };
+        let pending_gpu = self.mem.arena.gpu_written(range) || self.mem.arena.gpu_image_dirty(range)
+            || self.mem.images.guest_sync_owed(self.mem.arena, range);
+        let outcome = if pending_gpu { "held_gpu_bytes_unobserved" } else { "held_source_read_failed" };
         self.scope.shader_checks.detail(self.at, stage.part, &[format!(
             "{} {outcome} bytes=[{:#x},{:#x}) submission={:?} checked=saved_program,saved_command_writes_and_submission_pages,saved_descriptor_memory reason={why}",
             check.metadata().0, range.base, u128::from(range.base) + u128::from(range.len), self.mem.sub,
@@ -3264,7 +3247,7 @@ impl Visit<'_, '_> {
                     self.missing_stage_bytes(stage, Check::Registration, range, why);
                 }
             }
-            Some(StageObject::Absent) => self.residual(stage, Check::Registration, "shader_header_absent_in_held_bytes"),
+            Some(StageObject::Absent) => self.residual(stage, Check::Registration, "shader_header_not_found_in_held_scan"),
             Some(object) => self.check(
                 stage, Check::Registration, Outcome::StageTainted { pass: predicate::registration(object).0.is_none(), source: "held_shader_header" },
                 Some(addr), "held_shader_registration_bytes",
@@ -3277,10 +3260,10 @@ impl Visit<'_, '_> {
     fn translation(&mut self, stage: Stage, code: &Code, plan: &Plan, mut spec: Spec, origin: Option<&'static str>, assumed: bool) {
         spec.code_base = 0;
         let observed = |pass| reported_spec_result(pass, origin, assumed);
-        let result = self
-            .scope
-            .shader_checks
-            .translation(TranslationRoute::Graphics, code.hash, &code.words, spec, |spec| {
+        let run = self.scope.shader_checks.seal_run().filter(|_| origin.is_none() && !assumed);
+        let route = if run.is_some() { TranslationRoute::GraphicsExactOffer } else { TranslationRoute::Graphics };
+        let at = self.at;
+        let result = graphics_translation(self.scope, route, code.hash, &code.words, spec, |spec, batch| {
                 let modes = crate::gpu::offer_modes::current();
                 let lower = |spec: &Spec, visits: &mut Vec<_>| {
                     modes.translate_replay_observed(&code.insts, plan, spec, |row| visits.push(row))
@@ -3325,8 +3308,12 @@ impl Visit<'_, '_> {
                         let offer = crate::gpu::offer::shader_current()
                             .zip(crate::gpu::offer::current())
                             .map(|(shader, physical)| {
-                                stage_translation_offer(&out.spirv, spec.stage, plan, Some(shader), Some(physical))
-                                    .map_err(|refusal| refusal.detail)
+                                let result = if let Some(run) = run {
+                                    offer_seal::observed(&out.spirv, spec.stage, plan, shader, physical, batch, run, at)
+                                } else {
+                                    offer_seal::off(&out.spirv, spec.stage, plan, Some(shader), || Some(physical))
+                                };
+                                result.map_err(|refusal| refusal.detail)
                             });
                         let offer_visit = offer.map(|result| predicate::offer(result).1);
                         let post_visit = offer.map(|result| predicate::result(result, sites::POST_TRANSLATION).1);

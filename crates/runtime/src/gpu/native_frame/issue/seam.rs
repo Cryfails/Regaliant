@@ -1784,6 +1784,9 @@ pub trait ImageStore {
     }
     /// Diagnostic replay only. An exact, filled colour source for the T# view,
     /// or the reason the current image cannot stand for those subresources.
+    /// Sampler objects owned by the canonical native replay image store.
+    fn what_if_sampler_count(&self) -> Option<usize> { None }
+
     fn what_if_color_source(&self, _spec: &super::super::images::TextureSpec) -> Option<Result<vk::Image, &'static str>> {
         None
     }

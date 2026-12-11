@@ -60,6 +60,11 @@ macro_rules! translation_input {
 pub(crate) mod translation_checks;
 mod wiftrans;
 mod predicate;
+mod offer_seal;
+#[cfg(test)]
+pub(crate) use offer_seal::device_offer_seal_fixtures;
+#[cfg(test)]
+pub(crate) use wiftrans::mrt_seal_fixtures;
 pub use predicate::StagePredicateVisit;
 #[cfg(test)]
 pub(crate) use wiftrans::tests::audit_stage_fixtures;
@@ -2568,6 +2573,16 @@ impl<C: Census> NativeStages<C> {
 
     fn pixel_spec_observed<const COUNT: bool, const OBSERVE: bool>(
         &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
+        visit: impl FnMut(u8, StagePredicateVisit, Option<u64>),
+    ) -> Result<Spec, Refuse> {
+        let mut state = ();
+        let mut evaluation = rdna::seal::Evaluation::<rdna::seal::Off>::begin(&mut state, || unreachable!());
+        self.pixel_spec_with_exports::<COUNT, OBSERVE, _>(regs, modes, &mut evaluation, visit)
+    }
+
+    fn pixel_spec_with_exports<const COUNT: bool, const OBSERVE: bool, P: rdna::seal::EvaluationPolicy>(
+        &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
+        evaluation: &mut rdna::seal::Evaluation<'_, P>,
         mut visit: impl FnMut(u8, StagePredicateVisit, Option<u64>),
     ) -> Result<Spec, Refuse> {
         let ctx = |a: u32| targets::ctx(regs, a);
@@ -2603,7 +2618,7 @@ impl<C: Census> NativeStages<C> {
             return Err(failed("ps_in_control_count"));
         };
         let col = ctx(SPI_SHADER_COL_FORMAT);
-        if predicate::export_formats_refused::<OBSERVE>(col, &mut visit) {
+        if predicate::adopt_export_formats::<OBSERVE, P>(evaluation, col, &mut visit).is_some() {
             return Err(failed("spi_col_format"));
         }
         let mut spec = self.common_spec(StageKind::Fragment);
@@ -3740,18 +3755,7 @@ fn stage_translation_offer(
     shader: Option<&crate::gpu::offer::Offer>,
     physical: Option<&crate::gpu::offer::Offer>,
 ) -> Result<(), Refuse> {
-    let result = (|| {
-        if let Some(refused) = shader.and_then(|offer| offer_refusal(offer, spirv)) {
-            return Err(refused);
-        }
-        if let Some(name) = physical.and_then(|offer| offer.stage_stores_refusal(
-            stage == StageKind::Vertex, stage == StageKind::Fragment,
-            plan.resources.iter().any(|resource| resource.written),
-        )) {
-            return Err(failed(name));
-        }
-        Ok(())
-    })();
+    let result = offer_seal::off(spirv, stage, plan, shader, || physical);
     // An engine without a recorded device report has no offer witness.
     #[cfg(test)]
     if shader.is_some() && physical.is_some() {
@@ -3774,19 +3778,7 @@ fn translation_offer<'a>(
     stage: StageKind,
     plan: &Plan,
 ) -> (Result<(), Refuse>, StagePredicateVisit) {
-    let checked = (|| {
-        if let Some(refused) = module_offer.and_then(|offer| offer_refusal(offer, spirv)) {
-            return Err(refused);
-        }
-        if let Some(name) = stage_offer().and_then(|offer| offer.stage_stores_refusal(
-            stage == StageKind::Vertex,
-            stage == StageKind::Fragment,
-            plan.resources.iter().any(|resource| resource.written),
-        )) {
-            return Err(failed(name));
-        }
-        Ok(())
-    })();
+    let checked = offer_seal::off(spirv, stage, plan, module_offer, stage_offer);
     predicate::offer(checked)
 }
 

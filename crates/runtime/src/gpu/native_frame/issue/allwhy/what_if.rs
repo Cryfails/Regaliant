@@ -1103,6 +1103,7 @@ impl Scope {
             open += 1;
         }
         self.shader_checks.report(text);
+        wiftrans::report_sealed(&self.sealed, text);
         wiftrans::coverage(&shader_visits, text);
         for cause in self.events {
             let _ = writeln!(text, "frame_event={cause:?} coverage=unattributed");

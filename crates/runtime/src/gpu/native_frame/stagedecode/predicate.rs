@@ -441,9 +441,18 @@ pub(super) fn export_format(col: u32, slot: u32) -> StagePredicateVisit {
 pub(super) fn export_formats_refused<const OBSERVE: bool>(
     col: u32, mut observe: impl FnMut(u8, StagePredicateVisit, Option<u64>),
 ) -> bool {
+    let mut state = ();
+    let mut evaluation = rdna::seal::Evaluation::<rdna::seal::Off>::begin(&mut state, || unreachable!());
+    adopt_export_formats::<OBSERVE, _>(&mut evaluation, col, &mut observe).is_some()
+}
+
+#[inline]
+fn check_export_formats<const OBSERVE: bool, P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, col: u32,
+    mut observe: impl FnMut(u8, StagePredicateVisit, Option<u64>),
+) -> Option<u8> {
     let report = |slot, pass| {
-        let visit = visit!(pass; Check::ExportFormat, Check::Site(site::PIXEL_EXPORT), Check::Site(site::PS_EXPORT_EXIT))
-            .with_branch("pixel_export_format", "format_accepted", "format_refused");
+        let visit = visit!(pass; Check::ExportFormat, Check::Site(site::PIXEL_EXPORT), Check::Site(site::PS_EXPORT_EXIT));
         (slot, visit, Some(u64::from(col)))
     };
     for slot in 0..8 {
@@ -452,14 +461,33 @@ pub(super) fn export_formats_refused<const OBSERVE: bool>(
                 let (part, visit, value) = report(slot as u8, false);
                 observe(part, visit, value);
             }
-            return true;
+            return match slot {
+                0 => rdna::decide!(P, evaluation, "translation.stage.mrt.refused_0", Some(0)),
+                1 => rdna::decide!(P, evaluation, "translation.stage.mrt.refused_1", Some(1)),
+                2 => rdna::decide!(P, evaluation, "translation.stage.mrt.refused_2", Some(2)),
+                3 => rdna::decide!(P, evaluation, "translation.stage.mrt.refused_3", Some(3)),
+                4 => rdna::decide!(P, evaluation, "translation.stage.mrt.refused_4", Some(4)),
+                5 => rdna::decide!(P, evaluation, "translation.stage.mrt.refused_5", Some(5)),
+                6 => rdna::decide!(P, evaluation, "translation.stage.mrt.refused_6", Some(6)),
+                7 => rdna::decide!(P, evaluation, "translation.stage.mrt.refused_7", Some(7)),
+                _ => unreachable!(),
+            };
         }
     }
     if OBSERVE {
         let (part, visit, value) = report(0, true);
         observe(part, visit, value);
     }
-    false
+    rdna::decide!(P, evaluation, "translation.stage.mrt.accepted", None)
+}
+
+#[inline]
+pub(super) fn adopt_export_formats<const OBSERVE: bool, P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, col: u32,
+    observe: impl FnMut(u8, StagePredicateVisit, Option<u64>),
+) -> Option<u8> {
+    let result = check_export_formats::<OBSERVE, P>(evaluation, col, observe);
+    rdna::consume_decision!(P, evaluation, "translation.stage.mrt.consume", result)
 }
 
 #[inline]

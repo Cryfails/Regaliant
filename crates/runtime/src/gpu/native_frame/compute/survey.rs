@@ -1081,10 +1081,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     let len = match super::super::ranges::require_bytes_with(size, res.kind, watch) {
                         Ok(len) => len,
                         Err(name) => {
-                            if watch.enabled() && addressed != Some(true) {
-                                watch.under_proof("storage_descriptor_with_finite_length_and_placeable_range", || {
-                                    super::super::ranges::observe_unplaced_storage(None, self.gpu.storage_align().max(4), self.gpu.max_range(), watch);
-                                });
+                            if watch.enabled() && addressed == Some(false) {
+                                super::super::ranges::observe_missing_compute_storage(
+                                    cx.io.arena, base, self.gpu.storage_align().max(4), self.gpu.max_range(), watch,
+                                );
                             }
                             out.push(Reason::own(name));
                             continue;

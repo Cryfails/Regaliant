@@ -2366,7 +2366,7 @@ pub struct GraphicsKey {
     pub rt: Option<Result<u64, &'static str>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GfxStage {
     Vertex,
     Pixel,
@@ -2471,22 +2471,22 @@ pub trait ShaderStore: ComputeStore {
     }
 
     fn what_if_stopped_compute(
-        &self, _id: &ComputeId, _name: &'static str, _selector: &mut dyn FnMut() -> Option<u64>,
-    ) -> Option<Result<Arc<super::allwhy::what_if::translation_seal::Adopted>, &'static str>> {
-        None
+        &self, _id: &ComputeId, _name: &'static str, _lookup_name: &'static str, _selector: Option<u64>,
+    ) -> Result<Arc<super::allwhy::what_if::translation_seal::Adopted>, &'static str> {
+        Err("compute_stop_origin_unavailable")
     }
 
     fn what_if_stopped_graphics(
-        &self, _key: &GraphicsKey, _name: &'static str,
-    ) -> Option<[Result<Arc<super::allwhy::what_if::translation_seal::Adopted>, &'static str>; 2]> {
-        None
+        &self, _key: &GraphicsKey, _stage: GfxStage, _name: &'static str,
+    ) -> Result<Arc<super::allwhy::what_if::translation_seal::Adopted>, &'static str> {
+        Err("graphics_stop_origin_unavailable")
     }
 
     fn what_if_form_origin(&self, _program: &GraphicsProgram) -> Option<Arc<super::allwhy::what_if::translation_seal::Adopted>> {
         None
     }
 
-    fn what_if_form_refusal(&self, _key: &super::super::forms::FormKey) -> Option<Arc<super::allwhy::what_if::translation_seal::Adopted>> {
+    fn what_if_form_refusal(&self, _key: &super::super::forms::FormKey, _name: &'static str) -> Option<Arc<super::allwhy::what_if::translation_seal::Adopted>> {
         None
     }
 

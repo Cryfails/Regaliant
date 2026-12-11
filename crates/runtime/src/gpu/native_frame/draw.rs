@@ -3780,6 +3780,13 @@ struct WatchdogBook {
 #[cfg(feature = "loop-watchdog")]
 const WATCHDOG_RANGE: u64 = tr::WATCHDOG_DWORDS as u64 * 4;
 
+#[derive(Default)]
+pub(crate) struct DrawReceiptProgress {
+    form: Option<Arc<GraphicsProgram>>,
+    form_stopped: bool,
+    bound: bool,
+}
+
 /// Why a draw is skipped, and where on screen (best effort: known once the targets decode).
 struct Skip {
     name: &'static str,
@@ -6954,7 +6961,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     return Ok(Drawn::default());
                 }
                 if OBSERVE && let (Some(visit), Some(stop)) = (shadow.as_deref_mut(), translation_stop) {
-                    stop.publish(e, visit.scope);
+                    stop.publish(*at, e, visit.scope);
                 }
                 Err(Skip::of(e))
             }
@@ -7258,6 +7265,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // The shared store is asked by the key of the form the draw needs; a pair the key could not be made for is refused by its name.
         let shared = match if instance_slot.is_some() { pair.key_indirect } else { pair.key } {
             Some(Err(name)) => {
+                if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
+                    allwhy::what_if::translation_seal::stopped_graphics_key(
+                        visit.scope, *at, pair.vertex.code_hash,
+                        pair.pixel.as_ref().map(|p| p.code_hash).or(pair.pixel_off), instance_slot, name,
+                    );
+                }
                 let area = targets::decode(regs, sel).ok().and_then(|(t, f)| area_of(regs, &t, &f, sel, indexed));
                 return Err(Skip { area, ..Skip::of(name) });
             }
@@ -7300,7 +7313,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         } else {
             admit_draw_targets(&mut rdna::seal::Evaluation::off(), decoded)
         };
-        let (tgt, facts) = decoded?;
+        let (tgt, facts) = decoded.map_err(|name| {
+            if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
+                allwhy::what_if::translation_seal::stopped_selected_graphics(
+                    visit.scope, *at, cx.shaders, &key, &program, pair.bound_pixel(&program), name,
+                    cx.unrun.tainted_now() || !self.stood.is_empty(),
+                );
+            }
+            name
+        })?;
         // A draw with EXEC_ON_NOOP clear and no consumer of its pixel program is built with no fragment stage (`targets::ps_no_consumer`, the
         // hardware turns the stage off with its memory writes; Vulkan defines a pipeline with no fragment shader): the pair and the program
         // lose their pixel parts for this draw. The census counts it. A draw with a consumer pays one word test and no copy.
@@ -7314,9 +7335,28 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         } else {
             (pair, &program)
         };
-        match self.draw_checked::<OBSERVE, WHAT_IF>(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops, evidence, shadow, watch) {
+        let recorded = self.draw_checked::<OBSERVE, WHAT_IF>(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops, evidence, shadow.as_deref_mut(), watch);
+        if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
+            let receipt = std::mem::take(&mut visit.scope.translation_draw);
+            if let Err(name) = recorded && !receipt.bound {
+                let selected = receipt.form.as_deref().unwrap_or(program);
+                let pixel = if receipt.form_stopped { None } else { pair.bound_pixel(selected) };
+                allwhy::what_if::translation_seal::stopped_selected_graphics(
+                    visit.scope, *at, cx.shaders, &key, selected, pixel, name,
+                    cx.unrun.tainted_now() || !self.stood.is_empty(),
+                );
+            }
+        }
+        match recorded {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
             Ok(Recorded::Nothing) => {
+                // The empty-scissor exit accepts the base selection before looking for a second form.
+                if OBSERVE && let Some(visit) = shadow {
+                    allwhy::what_if::translation_seal::adopted_graphics(
+                        visit.scope, *at, cx.shaders, &key, program, pair.bound_pixel(program),
+                        cx.unrun.tainted_now() || !self.stood.is_empty(),
+                    );
+                }
                 // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
                 let mut unknown = None;
                 note_stage_writes(&pair.vertex, cx, &mut unknown);
@@ -7393,10 +7433,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let key = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes, dual };
         match cx.shaders.second_form(&FormRequest { key, src, base: program }) {
             forms::Form::Ready(f) => Ok(Some(f)),
-            forms::Form::Pending => Err(forms::refusal::PENDING),
-            forms::Form::Refused(name) => {
-                if OBSERVE && self.stood.is_empty() && !cx.unrun.tainted_now() && let Some(visit) = shadow {
-                    allwhy::what_if::translation_seal::refused_form(visit.scope, *at, cx.shaders, &key, name);
+            stopped @ (forms::Form::Pending | forms::Form::Refused(_)) => {
+                let name = match stopped {
+                    forms::Form::Pending => forms::refusal::PENDING,
+                    forms::Form::Refused(name) => name,
+                    forms::Form::Ready(_) => unreachable!(),
+                };
+                if OBSERVE && let Some(visit) = shadow {
+                    visit.scope.translation_draw.form_stopped = true;
+                    allwhy::what_if::translation_seal::refused_form(visit.scope, *at, cx.shaders, &key, name,
+                        cx.unrun.tainted_now() || !self.stood.is_empty());
                 }
                 Err(name)
             }
@@ -7486,6 +7532,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let formed: Arc<GraphicsProgram>;
         let program: &GraphicsProgram = match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, &state, sel, at, shadow.as_deref_mut())? {
             Some(f) => {
+                if OBSERVE && let Some(visit) = &mut shadow {
+                    visit.scope.translation_draw.form = Some(Arc::clone(&f));
+                }
                 formed = f;
                 &formed
             }
@@ -8778,12 +8827,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         };
         self.dev.bind_shaders(cb, program.vertex, pixel);
         if OBSERVE && let Some(visit) = &mut shadow {
-            for (stage, shader) in [(GfxStage::Vertex, Some(program.vertex)), (GfxStage::Pixel, pixel)] {
-                if let Some(shader) = shader {
-                    allwhy::what_if::translation_seal::bound_graphics(visit.scope, *at,
-                        cx.shaders, key, program, stage, shader, cx.unrun.tainted_now() || !self.stood.is_empty());
-                }
-            }
+            visit.scope.translation_draw.bound = true;
+            allwhy::what_if::translation_seal::adopted_graphics(
+                visit.scope, *at, cx.shaders, key, program, pixel,
+                cx.unrun.tainted_now() || !self.stood.is_empty(),
+            );
         }
         // The vertex input: the vertex stage's attribute loads (`vtxin`), set when it or its buffers differ from what the command
         // buffer holds (a command buffer's first draw has the empty input `set_state` gave it).

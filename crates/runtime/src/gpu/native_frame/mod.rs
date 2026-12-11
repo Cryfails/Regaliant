@@ -81,6 +81,7 @@ pub mod forms;
 pub mod stagedecode;
 mod probe_seal;
 pub mod savedstore;
+mod receipt_selection;
 pub mod setpool;
 pub mod sgprring;
 pub mod savefmt;

@@ -1975,6 +1975,137 @@ pub(super) mod seam_consumer {
     }
 
     #[test]
+    fn fixtrem8_zero_work_consumes_the_exact_compute_lookup_once() {
+        use allwhy::what_if::translation_seal::{Adopted, test_lowering_receipt};
+        use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+        use crate::gpu::native_frame::stagedecode::common_spec_of;
+
+        #[derive(Clone, Copy)]
+        enum Selection { Id, Header, Resources }
+
+        struct ReceiptStore {
+            selection: Selection,
+            program: CsProgram,
+            hash: u64,
+            receipt: Option<Arc<Adopted>>,
+        }
+
+        impl ComputeStore for ReceiptStore {
+            fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
+                assert_eq!(id.cs.get(), self.hash);
+                match self.selection {
+                    Selection::Id => Ok(self.program.clone()),
+                    Selection::Header => Err(refusal::STORE_HEADER_AMBIGUOUS),
+                    Selection::Resources => Err(refusal::STORE_SPEC_AMBIGUOUS),
+                }
+            }
+
+            fn compute_by_header(&self, _: &ComputeId, header: &DispatchHeader) -> Result<CsProgram, &'static str> {
+                assert_eq!(*header, DispatchHeader { rsrc2: RSRC2, local: LOCAL });
+                Ok(self.program.clone())
+            }
+
+            fn compute_for(&self, _: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
+                assert!(specs.is_empty() && !addresses);
+                Ok(self.program.clone())
+            }
+        }
+
+        impl ShaderStore for ReceiptStore {
+            fn graphics(&self, _: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
+                Err(hole::STORE_MISS)
+            }
+
+            fn what_if_bound_compute(&self, id: &ComputeId, form: ComputeLookup<'_>, shader: vk::ShaderEXT) -> Result<Arc<Adopted>, &'static str> {
+                assert_eq!(id.cs.get(), self.hash);
+                assert_eq!(shader, self.program.object.shader);
+                match (self.selection, form) {
+                    (Selection::Id, ComputeLookup::Id) => {}
+                    (Selection::Header, ComputeLookup::Header(header)) => {
+                        assert_eq!(*header, DispatchHeader { rsrc2: RSRC2, local: LOCAL });
+                    }
+                    (Selection::Resources, ComputeLookup::Specs(specs, addresses)) => {
+                        assert!(specs.is_empty() && !addresses);
+                    }
+                    _ => panic!("receipt lookup lost the selected form"),
+                }
+                self.receipt.clone().ok_or("fixture_compute_receipt_absent")
+            }
+        }
+
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let code = MEM + 0x800;
+        let shader = vk::ShaderEXT::from_raw(21);
+        let spec = tr::Spec { cs_local_size: LOCAL, cs_rsrc2: RSRC2, user_sgprs: 2, wave64: true,
+            ..common_spec_of(&Default::default(), tr::Stage::Compute) };
+        let (hash, receipt) = test_lowering_receipt(&[ENDPGM], spec, shader);
+        let mut program = program(vec![]);
+        program.object.shader = shader;
+        let at = at();
+        for selection in [Selection::Id, Selection::Header, Selection::Resources] {
+            for (start, dim, initiator, enabled, dispatches, present) in [
+                ([2, 0, 0], [1, 1, 1], 0, true, 0, true), // DIM below START
+                ([0, 2, 0], [1, 2, 1], 0, true, 0, true), // DIM equals START
+                ([0, 0, 2], [64, 1, 1], INITIATOR_USE_THREAD_DIMENSIONS, true, 0, true),
+                ([2, 0, 0], [0, 1, 1], INITIATOR_FORCE_START_AT_000, true, 0, false),
+                ([0; 3], [1; 3], 0, true, 1, true), // Ordinary recording consumes once.
+                ([0; 3], [1; 3], 0, false, 0, false), // COMPUTE_SHADER_EN clear selects nothing.
+            ] {
+                let make = || {
+                    let mut t = rig(vec![]);
+                    put(&mut t.arena.bytes, code, &[ENDPGM]);
+                    let mut slots = Slots::default();
+                    slots.0.insert(hash, ComputeSlots { sgpr: 0, res: vec![], watchdog: None, bindings: 1 });
+                    t.c = SeamCompute::with_census(Arc::new(slots), Box::new(FakeGpu(t.gpu.clone())));
+                    t
+                };
+                let mut regs = regs_for(code, TABLE);
+                for (axis, group) in start.into_iter().enumerate() {
+                    regs.set(Space::Sh, REG_START_X + axis as u32, group);
+                }
+                let mut packet = direct_packet(dim, initiator);
+                if !enabled {
+                    packet.initiator &= !INITIATOR_COMPUTE_SHADER_EN;
+                }
+                let store = ReceiptStore {
+                    selection, program: program.clone(), hash,
+                    receipt: present.then(|| Arc::clone(&receipt)),
+                };
+                let mut totals = <CollectWithWhatIf as ReplayDiagnostics>::Totals::default();
+                let mut frame = CollectWithWhatIf::start(&totals, 0);
+                let mut strict = make();
+                let mut t = make();
+                t.unrun.run_all = true;
+                for (rig, what_if) in [(&mut strict, false), (&mut t, true)] {
+                    let mut cx = Ctx::replay(
+                        Io { arena: &rig.arena, rec: &mut rig.rec, holes: &mut rig.holes },
+                        &mut rig.images, &store, &mut rig.unrun,
+                    );
+                    let verdict = if what_if {
+                        rig.c.dispatch_what_if(&at, &packet, hash, &regs, &mut cx, &mut allwhy::Evidence::default(),
+                            CollectWithWhatIf::what_if(&mut frame))
+                    } else {
+                        rig.c.dispatch(&at, &packet, hash, &regs, &mut cx)
+                    };
+                    assert_eq!(verdict, Verdict::Done, "{:?}", rig.holes.0);
+                    assert!(rig.holes.0.is_empty());
+                    assert_eq!(rig.gpu.lock().runs.len(), dispatches);
+                }
+                assert_eq!(*t.gpu.lock(), *strict.gpu.lock());
+                assert_eq!(t.rec.log, strict.rec.log);
+                let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+                assert_eq!(report.matches("branch=shader.receipt.lookup.present").count(), usize::from(present), "{report}");
+                assert_eq!(report.matches("branch=shader.receipt.lookup.absent").count(), usize::from(enabled && !present), "{report}");
+                if present {
+                    assert!(report.contains(&format!("stage=Compute program={hash:016x}")), "{report}");
+                } else if enabled {
+                    assert!(report.contains("stage=Compute refusal=lowering_receipts_absent cause=fixture_compute_receipt_absent"), "{report}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wifrange_compute_storage_credit_requires_the_dispatch_binding() {
         use allwhy::what_if::wifrange::Capture;
         use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
@@ -4459,8 +4590,13 @@ pub(super) mod seam_consumer {
             let stop = format!("stage=Compute refusal={expected}");
             assert!(report.lines().any(|line| line.starts_with("shader_seal_stop") && line.contains(&stop)),
                 "{report}");
-            assert!(!report.contains("sealed_check="));
+            let sealed: Vec<_> = report.lines().filter(|line| line.starts_with("sealed_check=")).collect();
+            assert_eq!(sealed.len(), 1, "{report}");
+            assert!(sealed[0].contains("sealed_check=shader.receipt.lookup")
+                && sealed[0].contains("branch=shader.receipt.lookup.absent")
+                && sealed[0].contains("outcome=Fail"), "{report}");
             assert!(!strict_report.contains("shader_seal_stop"));
+            assert!(!strict_report.contains("sealed_check=shader.receipt.lookup"));
         }
     }
 

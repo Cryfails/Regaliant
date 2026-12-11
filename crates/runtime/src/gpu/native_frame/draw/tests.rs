@@ -3727,6 +3727,88 @@ fn the_scissor_outside_the_target_draws_no_pixel() {
     assert!(r.take().is_empty() && r.holes.0.is_empty());
 }
 
+#[test]
+fn fixtrem8_empty_scissor_consumes_the_selected_base_shader_receipts() {
+    use allwhy::what_if::translation_seal::{Adopted, test_lowering_receipt};
+    use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+    use rdna::translate::Stage;
+
+    struct ReceiptStore<'a> {
+        base: &'a Store,
+        vertex: Arc<Adopted>,
+    }
+
+    impl ComputeStore for ReceiptStore<'_> {
+        fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
+            self.base.compute(id)
+        }
+    }
+
+    impl ShaderStore for ReceiptStore<'_> {
+        fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
+            self.base.graphics(key)
+        }
+
+        fn what_if_bound_graphics(&self, key: &GraphicsKey, stage: GfxStage, shader: vk::ShaderEXT) -> Result<Arc<Adopted>, &'static str> {
+            let program = self.base.0.as_ref().unwrap();
+            assert_eq!((key.vertex, key.pixel), (self.vertex.identity().0, Some(0xbb)));
+            match stage {
+                GfxStage::Vertex => {
+                    assert_eq!(shader, program.vertex);
+                    Ok(Arc::clone(&self.vertex))
+                }
+                GfxStage::Pixel => {
+                    assert_eq!(Some(shader), program.pixel);
+                    Err("fixture_fragment_receipt_absent")
+                }
+            }
+        }
+    }
+
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x28204, (10 << 16) | 5000);
+    set(&mut regs, 0x28208, (20 << 16) | 6000);
+    let mut strict = rig();
+    script_textured(&mut strict, 0x1000, 0x10_0100);
+    assert_eq!(strict.auto(&regs), Verdict::Done);
+    assert!(strict.take().is_empty() && strict.holes.0.is_empty());
+
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let spec = super::super::stagedecode::common_spec_of(&Default::default(), Stage::Vertex);
+    let (vertex_hash, vertex) = test_lowering_receipt(
+        &[0xf800_08cf, 0x0302_0100, 0xbf81_0000], spec, r.store.0.as_ref().unwrap().vertex,
+    );
+    r.script.borrow_mut().as_mut().unwrap().as_mut().unwrap().0.code_hash = vertex_hash;
+    let store = ReceiptStore { base: &r.store, vertex };
+    let mut totals = <CollectWithWhatIf as ReplayDiagnostics>::Totals::default();
+    let mut frame = CollectWithWhatIf::start(&totals, 0);
+    let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
+    let mut c = CommandCtx {
+        queue: at.queue, submit: at.submit, seq: at.seq, opcode: op::DRAW_INDEX_AUTO,
+        at: at.packet, payload: &[3, 2], regs: &regs, index_base: 0, index_count: 0,
+        draw_indirect_base: 0, dispatch_indirect_base: 0, bases_unknown: 0,
+        num_instances: 1, num_instances_set: true, predicated: false, instance_ids: None,
+    };
+    r.unrun.run_all = true;
+    r.unrun.cmd = at.cmd();
+    let mut cx = Ctx::replay(Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, &mut r.imgs, &store, &mut r.unrun);
+    let scope = CollectWithWhatIf::what_if(&mut frame);
+    assert_eq!(r.lane.draw_what_if(&at, &c, &mut cx, &mut allwhy::Evidence::default(), scope), Verdict::Done);
+    // A zero-count draw exits during issue planning, before the store selection.
+    let next = At { seq: at.seq + 1, ..at };
+    c.seq = next.seq;
+    c.payload = &[0, 2];
+    assert_eq!(r.lane.draw_what_if(&next, &c, &mut cx, &mut allwhy::Evidence::default(), scope), Verdict::Done);
+    let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
+    assert_eq!(report.matches("branch=shader.receipt.lookup.present").count(), 1, "{report}");
+    assert_eq!(report.matches("branch=shader.receipt.lookup.absent").count(), 1, "{report}");
+    assert!(report.contains(&format!("stage=Vertex program={vertex_hash:016x}")), "{report}");
+    assert!(report.contains("stage=Fragment refusal=lowering_receipts_absent cause=fixture_fragment_receipt_absent"), "{report}");
+    assert!(r.take().is_empty() && r.holes.0.is_empty());
+}
+
 /// The registers of the title's HTILE decompress draws: DB_RENDER_CONTROL 0x60, no depth test, no colour, no export.
 fn decompress_regs() -> Regs {
     let mut r = regs_with(0x10d0980000);

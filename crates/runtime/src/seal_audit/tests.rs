@@ -554,6 +554,7 @@ fn all_five_catalogues_use_one_audit() {
     emission_checks::validate_domains(&entries);
     let (pops_batch, pops_domains) = pops_checks::fixtures();
     let (emission_batch, emission_domains) = emission_checks::fixtures();
+    let receipt_batch = crate::gpu::native_frame::issue::allwhy::what_if::translation_seal::receipt_lookup_fixtures();
     let (translator_input_batch, translator_input_domains) =
         crate::gpu::native_frame::issue::allwhy::what_if::translator_inputs::fixtures();
 
@@ -588,7 +589,7 @@ fn all_five_catalogues_use_one_audit() {
         .chain(&image_picture_entries).chain(&image_ledger)
         .chain([&range, &range_a, &range_b, table, &memory.batch, &wave_batch, &pops_batch, &emission_batch])
         .chain(&translation_runtime).chain(&sizing_batches).chain(&translation_batches)
-        .chain([&translator_input_batch]);
+        .chain([&translator_input_batch, &receipt_batch]);
     let packet_rows: BTreeSet<_> = rows.iter().filter(|row| reader::fixtrreada::owns(row.key)).map(|row| row.key).collect();
     let batch = "draw.recording.batch_result";
     let command_checks = ["draw.resolve.unreached_environment", "draw.inert_stage_code_missing_program"];

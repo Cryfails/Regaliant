@@ -470,6 +470,10 @@ impl NativeStore {
     }
 
     pub(in crate::gpu) fn load(c: &runtime_vk::Ctx) -> Option<Self> {
+        Self::load_flat(c, None)
+    }
+
+    pub(in crate::gpu) fn load_flat(c: &runtime_vk::Ctx, receipts: Option<&mut super::receipts::FlatStops>) -> Option<Self> {
         let paths = PATHS.get()?;
         let start = Instant::now();
         let mut store = Self::default();
@@ -477,7 +481,7 @@ impl NativeStore {
         match c.direct.as_ref() {
             Some(d) => {
                 let result = Identity::query(c).map_err(str::to_owned).and_then(|identity| {
-                    store.load_records(c, d, paths, &identity, &mut incompatible, &mut missing)
+                    store.load_records(c, d, paths, &identity, &mut incompatible, &mut missing, receipts)
                 });
                 match result {
                     Ok(()) => store.p7 = P7StoreLoad::validated(super::BINARY_MAGIC, &store.lowered),
@@ -540,7 +544,7 @@ impl NativeStore {
 
     fn load_records(
         &mut self, c: &runtime_vk::Ctx, d: &Device, paths: &Paths, identity: &Identity,
-        incompatible: &mut u64, missing: &mut u64,
+        incompatible: &mut u64, missing: &mut u64, mut receipts: Option<&mut super::receipts::FlatStops>,
     ) -> Result<(), String> {
         let misses = Manifest::read_misses(&paths.input)?;
         let initial = match super::child(&paths.input, "manifest.txt")?.exists() {
@@ -555,6 +559,7 @@ impl NativeStore {
             }
         }
         let mut indexes = BTreeMap::new();
+        let mut missing_indexes = BTreeSet::new();
         let mut attempted = BTreeMap::new();
         for (captured, mut rows) in by_capture {
             let has_pixel = rows.iter().any(|(_, row)| row.ps.is_some());
@@ -587,7 +592,13 @@ impl NativeStore {
                     } else {
                         Poison::Annotation
                     };
-                    if let Some(form) = form { self.refused.insert((codes.0, codes.1, form), poison.label()); }
+                    if let Some(form) = form {
+                        let key = (codes.0, codes.1, form);
+                        self.refused.insert(key, poison.label());
+                        if let Some(origins) = receipts.as_deref_mut() {
+                            origins.record(key, poison.label(), None);
+                        }
+                    }
                     for (_, row) in rows { self.index_row(row, Err(poison)); }
                     continue;
                 }
@@ -596,12 +607,16 @@ impl NativeStore {
             let index = indexes.entry(id).or_insert_with(|| {
                 folder.modules(id, &[captured], program.ps.is_some())
                     .map_err(|error| {
-                        if matches!(error, ReloadError::Missing) && p7_unbuilt_export_refused(&program) {
-                            *missing += 1;
-                            Poison::MrtExportClassUnknown
-                        } else {
-                            load_refusal(error, captured, incompatible, missing)
+                        if matches!(error, ReloadError::Missing) {
+                            if receipts.is_some() {
+                                missing_indexes.insert(id);
+                            }
+                            if p7_unbuilt_export_refused(&program) {
+                                *missing += 1;
+                                return Poison::MrtExportClassUnknown;
+                            }
                         }
+                        load_refusal(error, captured, incompatible, missing)
                     })
             });
             let candidate = match index {
@@ -619,8 +634,13 @@ impl NativeStore {
                 (write_bits == (loaded.vs_write_bits.as_ref(), loaded.ps_write_bits.as_ref()))
                     .then_some(ready).ok_or(Poison::RecipeDiffers)
             });
-            if let Err(poison) = candidate {
-                if let Some(form) = form { self.refused.insert((codes.0, codes.1, form), refusal_name(poison, &program)); }
+            if let (Err(poison), Some(form)) = (candidate, form) {
+                let key = (codes.0, codes.1, form);
+                let name = refusal_name(poison, &program);
+                self.refused.insert(key, name);
+                if let Some(origins) = receipts.as_deref_mut() {
+                    origins.record(key, name, missing_indexes.contains(&id).then_some(id));
+                }
             }
             for (family, row) in rows {
                 if let Ok(id) = candidate {
@@ -814,14 +834,14 @@ impl NativeStore {
         }
     }
 
-    pub(in crate::gpu) fn what_if_stopped_key(
-        &self, shared: u64, key: &crate::gpu::native_frame::issue::seam::GraphicsKey, name: &'static str,
-    ) -> Result<u64, &'static str> {
-        match self.ready_by_key(shared, key.vertex, key.pixel, key.instance_slot) {
-            Err(actual) if actual == name && self.key_refused.get(&shared) == Some(&name) => Ok(shared),
-            Err(actual) => Err(actual),
-            Ok(_) => Err("selected_graphics_object_does_not_stop"),
-        }
+    pub(in crate::gpu) fn what_if_graphics_ready(
+        &self, shared: u64, key: &crate::gpu::native_frame::issue::seam::GraphicsKey,
+    ) -> Result<(), &'static str> {
+        self.ready_by_key(shared, key.vertex, key.pixel, key.instance_slot).map(|_| ())
+    }
+
+    pub(in crate::gpu) fn what_if_graphics_refusal(&self, key: u64) -> Option<&'static str> {
+        self.key_refused.get(&key).copied()
     }
 
     fn entry_of(&self, ready: &Ready) -> GraphicsEntry {

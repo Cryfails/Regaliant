@@ -292,7 +292,7 @@ pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Re
 #[derive(Default)]
 pub(crate) struct FormOrigins {
     ready: Mutex<HashMap<usize, Arc<Adopted>>>,
-    refused: Mutex<HashMap<FormKey, Arc<Adopted>>>,
+    refused: Mutex<HashMap<FormKey, (&'static str, Arc<Adopted>)>>,
 }
 
 impl FormOrigins {
@@ -300,8 +300,10 @@ impl FormOrigins {
         self.ready.lock().get(&(std::ptr::from_ref(program) as usize)).cloned()
     }
 
-    pub(crate) fn refused(&self, key: &FormKey) -> Option<Arc<Adopted>> {
-        self.refused.lock().get(key).cloned()
+    pub(crate) fn refused(&self, key: &FormKey, name: &'static str) -> Option<Arc<Adopted>> {
+        let refused = self.refused.lock();
+        let (stop, receipt) = refused.get(key)?;
+        (*stop == name).then(|| Arc::clone(receipt))
     }
 
     pub(crate) fn build(
@@ -318,8 +320,8 @@ impl FormOrigins {
                 Ok(program) => {
                     self.ready.lock().insert(std::ptr::from_ref(program.as_ref()) as usize, Arc::new(origin));
                 }
-                Err(_) => {
-                    self.refused.lock().insert(*key, Arc::new(origin));
+                Err(name) => {
+                    self.refused.lock().insert(*key, (*name, Arc::new(origin)));
                 }
             }
         }

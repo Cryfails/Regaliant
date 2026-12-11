@@ -2437,6 +2437,46 @@ mod tests {
     }
 
     #[test]
+    fn translation_seal_compute_object_lookup_keeps_the_exact_header_and_resources() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        use ash::vk::Handle;
+        let r0 = buffer(20, 4);
+        let r1 = buffer(21, 4);
+        let a = lower(&loop_capture(), true, Some(&[r0, r0])).ok().unwrap();
+        let b = lower(&loop_capture(), true, Some(&[r1, r0])).ok().unwrap();
+        let c = lower(&capture(rsrc2(2, 0), [32, 2, 1]), true, None).ok().unwrap();
+        let d = lower(&capture(rsrc2(2, 0), [64, 1, 1]), true, None).ok().unwrap();
+        let header = DispatchHeader { rsrc2: c.program.regs().unwrap().rsrc2, local: [32, 2, 1] };
+        let specs = [Some(r1), Some(r0)];
+        for (other, expected, form) in [
+            (&a, &b, ComputeLookup::Specs(&specs, false)),
+            (&d, &c, ComputeLookup::Header(&header)),
+        ] {
+            let shader = ash::vk::ShaderEXT::from_raw(7);
+            let wrong = ash::vk::ShaderEXT::from_raw(8);
+            let mut index = ComputeIndex::new();
+            let code = std::num::NonZeroU64::new(expected.program.cs.code_hash).unwrap();
+            let id = ComputeId { cs: code, spec: contract::ComputeSpec { wave64: true } };
+            assert_eq!(other.program.cs.code_hash, code.get());
+            for (program, object) in [(other, wrong), (expected, shader)] {
+                index.insert(&program.program, &program.resources).unwrap();
+                index.set_object(program.program.id(), ComputeObject {
+                    shader: object, set_layout: ash::vk::DescriptorSetLayout::null(),
+                    pipeline_layout: ash::vk::PipelineLayout::null(), push: true,
+                    sgpr_pc: false, bindless: false, addresses: false, lod_stats: false,
+                    local_size: program.program.regs().unwrap().num_thread,
+                });
+            }
+            assert!(index.bound_facts(&id, ComputeLookup::Id, shader).is_none());
+            assert!(index.bound_facts(&id, form, wrong).is_none());
+            let selected = index.bound_facts(&id, form, shader).unwrap();
+            assert_eq!(selected.program_id, expected.program.id());
+            assert_eq!(selected.spec, expected.program.cs.spec);
+            assert_eq!(selected.spirv_hash, expected.program.cs.spirv_hash);
+        }
+    }
+
+    #[test]
     fn the_index_answers_the_dispatch_consumers_lookup_with_the_programs_object_and_bindings() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use crate::gpu::native_frame::compute::ComputeStore as Seam;

@@ -51,6 +51,7 @@ pub enum Provenance {
     /// A selector supplied by an active invocation against this command's table.
     /// A partition is attached when the probe reserved both legal input classes.
     TableLookup {
+        launch: u64,
         resource: usize,
         image_pc: u32,
         load_pc: u32,
@@ -68,6 +69,7 @@ pub enum Provenance {
     /// The command-time view of a device-resolved T#. Its producer
     /// version exists only when the caller recorded that exact writer.
     TextureBinding {
+        launch: u64,
         resource: usize,
         element: Option<usize>,
         address: Option<u64>,

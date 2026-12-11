@@ -5,13 +5,13 @@ use super::{Arguments, At, Input, Lookup, Occurrence, Provenance, Run, Scope, St
 use crate::gpu::native_frame::{
     bindless::{self, TableLayout},
     compute::{CsGpu, VkGpu},
-    draw::{DrawDevice, VkDraw},
+    draw::{DrawCall, DrawDevice, VkDraw, table_readback_fixture_calls},
     issue::{barrier::VkRecorder, seam::{BufRef, Recorder, Use}},
 };
 use crate::gpu::native_pass::direct::{
     part::{EmitState as State, EmitViewport as Viewport},
     shaders::Interface,
-    store::{compute::{ComputeRegs, native_spec}, computevk::{create_replay_graphics_table_shader, table_probe_words}},
+    store::{compute::{ComputeRegs, native_spec}, computevk::{create_replay_graphics_table_shader, table_probe_words_for_draw}},
     work::{DeviceWork, Site},
 };
 use ash::vk;
@@ -31,7 +31,7 @@ struct StageFixture {
 }
 
 impl StageFixture {
-    fn new(stage: Stage, set: vk::DescriptorSetLayout) -> Self {
+    fn new(stage: Stage, set: vk::DescriptorSetLayout, draw_index: tr::TableProbeDrawIndex) -> Self {
         let op = rdna::tables::MIMG.iter().find(|(_, name)| name.split('/').next() == Some("image_load")).unwrap().0;
         // RDNA2 ISA SMEM and MIMG: load a T# by its byte offset and
         // issue an image_load through that table entry.
@@ -66,7 +66,7 @@ impl StageFixture {
         spec.clip_planes = stage == Stage::Vertex;
 
         let canonical = crate::gpu::offer_modes::translate_stage(&code, &plan, &spec).unwrap().spirv;
-        let (diagnostic, seal, sites) = table_probe_words(&code, &spec).unwrap();
+        let (diagnostic, seal, sites) = table_probe_words_for_draw(&code, &spec, draw_index).unwrap();
         // The ordinary live and strict entry still emits exactly the same
         // words with the same offer after the WhatIf variant was built.
         let off = crate::gpu::offer_modes::translate_stage(&code, &plan, &spec).unwrap().spirv;
@@ -78,7 +78,7 @@ impl StageFixture {
         let (module, object) = if ctx().direct.is_some() {
             let layout = [set];
             let interface = Interface { set_layouts: &layout, push_ranges: &bindless::PUSH_RANGE, layout_generation: 0 };
-            let shader = create_replay_graphics_table_shader(&interface, true, &code, &spec).unwrap();
+            let shader = create_replay_graphics_table_shader(&interface, true, &code, &spec, draw_index).unwrap();
             assert_eq!(shader.sites.as_ref(), sites);
             (vk::ShaderModule::null(), shader.shader)
         } else {
@@ -105,7 +105,7 @@ impl StageFixture {
                 row: replay_row(owner, check), scenario, class,
                 occurrence: Occurrence { command: at.cmd(), version: epoch, generation: 0 },
                 run: Run::Fixture,
-                provenance: Provenance::TableLookup { resource: self.resource, image_pc: site.image_pc, load_pc: site.load_pc,
+                provenance: Provenance::TableLookup { launch: 0, resource: self.resource, image_pc: site.image_pc, load_pc: site.load_pc,
                     index, entries, slot, partition },
                 device_offer: 1, specialization,
             });
@@ -146,7 +146,7 @@ fn setup(stages: &[StageFixture; 2], set: vk::DescriptorSetLayout, area: vk::Rec
         c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&[set]).push_constant_ranges(&bindless::PUSH_RANGE), None)
     }.unwrap();
-    let args = c.device_buffer(32, vk::BufferUsageFlags::INDIRECT_BUFFER
+    let args = c.device_buffer(128, vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER
         | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST).unwrap();
     let objects = [stages[0].object, stages[1].object];
     if c.direct.is_some() {
@@ -183,18 +183,44 @@ fn setup(stages: &[StageFixture; 2], set: vk::DescriptorSetLayout, area: vk::Rec
 pub(super) fn record(
     scope: &mut Scope, inputs: &mut Vec<Input>, gpu: &mut VkGpu, rec: &mut VkRecorder,
     set_layout: vk::DescriptorSetLayout, bound_slot: u32,
+) -> Vec<Fixture> {
+    let mut fixtures = vec![record_with_index(scope, inputs, gpu, rec, set_layout, bound_slot, tr::TableProbeDrawIndex::Single)];
+    if multi_record_offer() {
+        fixtures.push(record_with_index(scope, inputs, gpu, rec, set_layout, bound_slot, tr::TableProbeDrawIndex::Varying(0)));
+    }
+    fixtures
+}
+
+pub(super) fn multi_record_offer() -> bool {
+    let offer = crate::gpu::offer::shader_current().unwrap();
+    offer.report.features.shader_draw_parameters && offer.report.features.multi_draw_indirect
+        && ctx().limits.max_draw_indirect_count >= 3
+}
+
+fn record_with_index(
+    scope: &mut Scope, inputs: &mut Vec<Input>, gpu: &mut VkGpu, rec: &mut VkRecorder,
+    set_layout: vk::DescriptorSetLayout, bound_slot: u32, draw_index: tr::TableProbeDrawIndex,
 ) -> Fixture {
     let device = &ctx().device;
-    let stages = [StageFixture::new(Stage::Vertex, set_layout), StageFixture::new(Stage::Fragment, set_layout)];
+    let stages = [StageFixture::new(Stage::Vertex, set_layout, draw_index), StageFixture::new(Stage::Fragment, set_layout, draw_index)];
     let area = vk::Rect2D::default().extent(vk::Extent2D { width: 1, height: 1 });
     let fixture = setup(&stages, set_layout, area);
     let mut draw_device = ctx().direct.as_ref().map(|_| VkDraw::new().unwrap());
     let set = bindless::table().unwrap().set;
-    // A positive maximum with a separate zero count word proves that the
-    // readback uses the argument consumed by vkCmdDrawIndirectCount.
-    let range = BufRef { buffer: fixture.args.0, offset: 0, len: 32 };
-    rec.cp_write(range, &[0, 0, 0, 0, 1, 1, 0, 0]).unwrap();
+    let range = BufRef { buffer: fixture.args.0, offset: 0, len: 128 };
+    let mut args = [0; 32];
+    // Offset 0 is a zero count; offset 4 selects two draws from the
+    // three records at offset 16. The final record has no instances.
+    args[1] = 2;
+    args[4..16].copy_from_slice(&[1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0]);
+    if draw_index == tr::TableProbeDrawIndex::Single {
+        // Two VkDrawIndexedIndirectCommand records, used one per call on
+        // the fixture's made-up device. The index at offset 112 is zero.
+        args[12..22].copy_from_slice(&[1, 1, 0, 0, 0, 1, 1, 0, 0, 0]);
+    }
+    rec.cp_write(range, &args).unwrap();
     rec.buffer_use(range, Use::Indirect);
+    rec.buffer_use(BufRef { offset: 112, len: 4, ..range }, Use::Read);
     let fixed = tr::IMAGE_TABLE_LEN;
     let limit = tr::IMAGE_TABLE_MAX;
     let cases = [
@@ -202,16 +228,34 @@ pub(super) fn record(
         (fixed, fixed - 1, true), (fixed + 1, fixed, false),
         (limit, limit - 1, true), (limit, limit, false), (0, u32::MAX >> 5, false),
     ];
-    for draw in 0..cases.len() + 4 {
-        let at = At { queue: 0, submit: 1, seq: 100 + draw as u64, packet: 0 };
+    let calls = if draw_index == tr::TableProbeDrawIndex::Single {
+        let mut calls: Vec<_> = (0..12).map(|draw| {
+            let call = if draw == 10 {
+                DrawCall::Indirect { indexed: false, buffer: fixture.args.0, offset: 16,
+                    count: u32::from(ctx().draw_indirect_count), stride: 16, count_offset: ctx().draw_indirect_count.then_some(0) }
+            } else {
+                DrawCall::Direct { indexed: false, vertices: 1, instances: 1, first: 0 }
+            };
+            (draw, 100 + draw as u64, 0, call, false)
+        }).collect();
+        for (indexed, seq) in [(false, 112), (true, 113)] {
+            for (launch, call) in table_readback_fixture_calls(indexed, fixture.args.0).into_iter().enumerate() {
+                calls.push((0, seq, launch as u64, call, launch == 1));
+            }
+        }
+        calls
+    } else {
+        let counted = ctx().draw_indirect_count;
+        [(114, counted.then_some(4)), (115, None)].into_iter().map(|(seq, count_offset)| {
+            (0, seq, 0, DrawCall::Indirect { indexed: false, buffer: fixture.args.0, offset: 16,
+                count: 3, stride: 16, count_offset }, false)
+        }).collect()
+    };
+    for (draw, seq, launch, call, silent) in calls {
+        let at = At { queue: 0, submit: 1, seq, packet: 0 };
         let epoch = rec.write_epoch();
         let cb = rec.cmd();
-        let arguments = if draw == 10 {
-            Arguments::DrawIndirect { buffer: fixture.args.0, offset: 0, max_draws: u32::from(ctx().draw_indirect_count),
-                stride: 16, counted: ctx().draw_indirect_count }
-        } else {
-            Arguments::Draw { vertices: 1, instances: 1 }
-        };
+        let arguments = call.arguments();
         let tickets = std::array::from_fn::<_, 2, _>(|i| {
             let stage = &stages[i];
             // Different selections in the two active stages prove they
@@ -224,18 +268,23 @@ pub(super) fn record(
             if let Some(slot) = selected {
                 block[stage.table.entries(extent).at(index as usize)] = slot;
             }
-            if draw < cases.len() {
+            if seq < 100 + cases.len() as u64 {
                 stage.expected(inputs, at, epoch, entries, index, selected);
             }
             let (buffer, offset) = gpu.upload_resolved(cb, &block).unwrap();
             let address = gpu.address_of(buffer).unwrap() + offset;
             scope.shader_probe.begin_graphics(
-                at, cb, stage.stage, address, epoch,
+                at, launch, cb, stage.stage, address, epoch,
                 &[Lookup { table: stage.resource, entries: entries as usize }], arguments, &stage.sites, stage.seal,
             ).unwrap()
         });
-        if draw == 8 || draw == 9 {
+        if seq == 108 || seq == 109 {
             scope.shader_probe.test_limit_sites(cb, &tickets[0], (draw - 8) as u32);
+        }
+        if silent {
+            for ticket in &tickets {
+                scope.shader_probe.test_limit_sites(cb, ticket, 0);
+            }
         }
         let mut push = [0u8; bindless::PUSH_BYTES as usize];
         // Null and rejected lookups still write the ordinary refusal ring.
@@ -247,6 +296,8 @@ pub(super) fn record(
             let state = State {
                 viewport: Viewport::from(vk::Viewport { x: 0.0, y: 0.0, width: 1.0, height: 1.0, min_depth: 0.0, max_depth: 1.0 }),
                 scissor: area, topology: vk::PrimitiveTopology::POINT_LIST, depth_clip: true,
+                cull: if seq == 112 && launch == 0 { vk::CullModeFlags::BACK }
+                    else if seq == 112 { vk::CullModeFlags::FRONT } else { vk::CullModeFlags::NONE },
                 line_width: 1.0f32.to_bits(), samples: vk::SampleCountFlags::TYPE_1, sample_mask: [1, 0],
                 ..Default::default()
             };
@@ -264,21 +315,26 @@ pub(super) fn record(
         }
         unsafe {
             device.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1));
-            if draw == 10 {
-                if ctx().draw_indirect_count {
-                    device.cmd_draw_indirect_count(cb, fixture.args.0, 16, fixture.args.0, 0, 1, 16);
-                } else {
-                    device.cmd_draw_indirect(cb, fixture.args.0, 16, 0, 16);
-                }
-            } else if let Some(draw) = &mut draw_device {
-                draw.draw(cb, 1, 1);
+            if seq == 113 {
+                device.cmd_bind_index_buffer(cb, fixture.args.0, 112, vk::IndexType::UINT16);
+            }
+            if let Some(draw) = &mut draw_device {
+                call.record(draw, cb);
             } else {
-                device.cmd_draw(cb, 1, 1, 0, 0);
+                match call {
+                    DrawCall::Direct { vertices, instances, first, .. } => device.cmd_draw(cb, vertices, instances, 0, first),
+                    DrawCall::Indirect { buffer, offset, count, stride, indexed: true, .. } =>
+                        device.cmd_draw_indexed_indirect(cb, buffer, offset, count, stride),
+                    DrawCall::Indirect { buffer, offset, count, stride, count_offset: Some(at), .. } =>
+                        device.cmd_draw_indirect_count(cb, buffer, offset, buffer, at, count, stride),
+                    DrawCall::Indirect { buffer, offset, count, stride, .. } =>
+                        device.cmd_draw_indirect(cb, buffer, offset, count, stride),
+                }
             }
             device.cmd_end_rendering(cb);
         }
         for (i, ticket) in tickets.into_iter().enumerate() {
-            if draw != 11 || i == 0 {
+            if seq != 111 || i == 0 {
                 scope.shader_probe.queue(ticket);
             }
         }

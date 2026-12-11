@@ -2426,6 +2426,7 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     pub ring_push: Option<(Word, u32, u32)>,
     /// Private replay observation address. Ordinary translations never declare or load it.
     table_probe_address: Option<(Word, mem::TableProbeBits, &'a mut Vec<TableLookupSite>)>,
+    table_probe_draw_index: Option<Word>,
     /// The member of the push constant block holding the command's gate block address (`ring::PUSH_GATE`); none in the layouts that have
     /// no gate (every lane then appends, as the ring's contract had it before the claim).
     pub ring_gate: Option<u32>,
@@ -4605,13 +4606,38 @@ pub(crate) fn translate_with<const REPLAY: bool>(code: &[Inst], plan: &Plan, spe
 pub fn translate_table_probe(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, pops_memory_model: bool,
 ) -> R<(Output, crate::seal::TableProbeSeal, Vec<TableLookupSite>)> {
+    translate_table_probe_draw(code, plan, spec, frame, subgroup_lanes, pops_memory_model, TableProbeDrawIndex::Single, 0)
+}
+
+/// How a WhatIf graphics shader identifies records inside one Vulkan call.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TableProbeDrawIndex {
+    Single,
+    Vertex,
+    Varying(u32),
+}
+
+pub const TABLE_PROBE_VARYING_CONFLICT: &str = "table_probe_draw_index_varying_conflict";
+pub const TABLE_PROBE_VARYING_LIMIT: &str = "table_probe_draw_index_varying_limit";
+pub const TABLE_PROBE_DRAW_INDEX_GEOMETRY: &str = "table_probe_draw_index_geometry_unavailable";
+mod table_probe_iface;
+
+pub fn translate_table_probe_draw(
+    code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, pops_memory_model: bool,
+    draw_index: TableProbeDrawIndex, varying_components: u32,
+) -> R<(Output, crate::seal::TableProbeSeal, Vec<TableLookupSite>)> {
     if !spec.bindless || spec.batched {
         return Err("table probe requires an unbatched bindless module".into());
+    }
+    match (draw_index, spec.stage) {
+        (TableProbeDrawIndex::Single, _) | (TableProbeDrawIndex::Vertex, Stage::Vertex) => {}
+        (TableProbeDrawIndex::Varying(_), Stage::Vertex | Stage::Fragment) => {}
+        _ => return Err("table probe draw index is unavailable for this stage".into()),
     }
     let (bits, seal) = mem::table_probe_seal();
     let mut sites = Vec::new();
     let output = translate_inner::<false, false, false, _>(code, plan, spec, frame, subgroup_lanes,
-        true, pops_memory_model, None, Some((bits, &mut sites)), None, NoEmissionVisits, &mut Observer(|_| {}))?;
+        true, pops_memory_model, None, Some((bits, &mut sites, draw_index, varying_components)), None, NoEmissionVisits, &mut Observer(|_| {}))?;
     Ok((output, seal, sites))
 }
 
@@ -4792,7 +4818,7 @@ pub(crate) fn translate_with_checks<const REPLAY: bool, H: EmissionHook>(
 
 fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REPLAY: bool, H: EmissionHook>(
     code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
-    strict_pops: bool, pops_memory_model: bool, table_probe: Option<(u32, u32)>, table_probe_bits: Option<(mem::TableProbeBits, &mut Vec<TableLookupSite>)>,
+    strict_pops: bool, pops_memory_model: bool, table_probe: Option<(u32, u32)>, table_probe_bits: Option<(mem::TableProbeBits, &mut Vec<TableLookupSite>, TableProbeDrawIndex, u32)>,
     private_probe: Option<PrivateProbe>,
     mut emission: H,
     observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
@@ -4812,6 +4838,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
     }
     let probe_table = table_probe_bits.is_some();
+    let mut draw_varying = None;
     let (pops_region, shadow_pops_missing) = if strict_pops {
         match pops::prepare(code, spec) {
             Ok(region) => (region, false),
@@ -5027,6 +5054,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         image_tables: HashMap::default(),
         ring_push: None,
         table_probe_address: None,
+        table_probe_draw_index: None,
         ring_queue: None,
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
@@ -5742,7 +5770,36 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         let p = e(tr.b.access_chain(p64, None, var, [four]))?;
         let address = e(tr.b.load(tr.t.u64, None, p, None, []))?;
         tr.sgpr_addr = Some(address);
-        if let Some((bits, sites)) = table_probe_bits {
+        if let Some((bits, sites, draw_index, varying_components)) = table_probe_bits {
+            if matches!(draw_index, TableProbeDrawIndex::Varying(_)) && tr.bary_io.is_some() {
+                return Err(TABLE_PROBE_DRAW_INDEX_GEOMETRY.into());
+            }
+            // Vulkan DrawIndex: a "zero-based index of the draw" in the
+            // vertex stage. Pass it through a flat integer varying when
+            // the paired fragment shader also needs the record identity.
+            tr.table_probe_draw_index = match (draw_index, spec.stage) {
+                (TableProbeDrawIndex::Single, _) => None,
+                (index, Stage::Vertex) => {
+                    tr.b.capability(Capability::DrawParameters);
+                    let input = tr.input(tr.t.u32, Some(BuiltIn::DrawIndex), None);
+                    let draw = e(tr.b.load(tr.t.u32, None, input, None, []))?;
+                    if let TableProbeDrawIndex::Varying(location) = index {
+                        let out = tr.output(tr.t.u32, None, Some(location));
+                        draw_varying = Some((out, StorageClass::Output, location, varying_components));
+                        ok(tr.b.store(out, draw, None, []))?;
+                    }
+                    Some(draw)
+                }
+                (TableProbeDrawIndex::Varying(location), Stage::Fragment) => {
+                    let inputs = tr.in_locs;
+                    let input = tr.input(tr.t.u32, None, Some(location));
+                    tr.in_locs = inputs;
+                    draw_varying = Some((input, StorageClass::Input, location, varying_components));
+                    tr.b.decorate(input, Decoration::Flat, []);
+                    Some(e(tr.b.load(tr.t.u32, None, input, None, []))?)
+                }
+                _ => unreachable!("table probe draw-index stage validated before lowering"),
+            };
             let marker = if compute_probe {
                 let field = tr.u(5);
                 let p = e(tr.b.access_chain(p64, None, var, [field]))?;
@@ -6042,8 +6099,12 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     if needs_pops_memory {
         pops::mark_ordered_accesses(tr.b.module_mut(), observer)?;
     }
-    let spirv = tr.b.module().assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
+    let module = tr.b.module();
+    if let Some((variable, storage, location, limit)) = draw_varying {
+        table_probe_iface::check(&module, &tr.interface, variable, storage, location, limit)?;
+    }
+    let spirv = module.assemble();
     // Batched translations bind the whole ring as their SGPR data (their
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
@@ -11129,6 +11190,31 @@ mod tests {
         if let Ok(plain) = translate(&code, &plan, &make(false)) {
             assert_eq!(r3_count(&plain.spirv, 57), 0);
         }
+    }
+
+    #[test]
+    fn graphics_image_table_draw_index_respects_emitted_interface_and_limits() {
+        let code = crate::decode_program(&table_load_code()).unwrap();
+        let plan = crate::analysis::analyze_opts(&code, 8, 0, false);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = 8;
+        spec.bindless = true;
+        spec.addresses = true;
+        spec.bary_gs = true; // The device offers it, but this code has no geometry stage.
+        spec.resources = vec![ResSpec::Global, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+            ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+        spec.out_semantics = vec![(semantic::ZERO_PARAM, 2), (semantic::ZERO_PARAM, 5)];
+        let canonical = translate(&code, &plan, &spec).unwrap().spirv;
+        let varying = |location, limit| translate_table_probe_draw(&code, &plan, &spec, SgFrame::Exact32, 0,
+            false, TableProbeDrawIndex::Varying(location), limit).map(|(out, _, _)| out.spirv);
+        for location in [2, 5] {
+            assert_eq!(varying(location, 128), Err(TABLE_PROBE_VARYING_CONFLICT.into()));
+        }
+        assert_eq!(varying(0, 8), Err(TABLE_PROBE_VARYING_LIMIT.into()));
+        assert_eq!(varying(32, 128), Err(TABLE_PROBE_VARYING_LIMIT.into()));
+        assert_ne!(varying(0, 128).unwrap(), canonical);
+        assert_eq!(translate(&code, &plan, &spec).unwrap().spirv, canonical);
     }
 
     #[test]

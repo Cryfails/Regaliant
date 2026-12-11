@@ -6221,22 +6221,26 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         if !outputs.is_empty() && let Ok((recorded, publication)) = self.gpu.resolve_table_probe(cb, chunk, stamp, at.seq as u32,
                             at.queue, ring, runs, uses, Some(picture_ring), &outputs)
                         {
-                            if let (Some(ticket), Some(publication)) = (probe_ticket.as_mut(), publication) {
-                                ticket.publish_texture_views(&outputs, publication);
+                            if let Some(ticket) = &mut probe_ticket {
+                                ticket.resolver_recorded(recorded, publication.map(|publication| (outputs.as_slice(), publication)));
                             }
                             return Ok(recorded);
                         }
                     }
-                    self.gpu.resolve_pictures(cb, chunk, stamp, at.seq as u32, at.queue, ring, runs, picture_ring)
+                    let recorded = self.gpu.resolve_pictures(cb, chunk, stamp, at.seq as u32, at.queue, ring, runs, picture_ring)?;
+                    if WHAT_IF && let Some(ticket) = &mut probe_ticket {
+                        ticket.resolver_recorded(recorded, None);
+                    }
+                    Ok(recorded)
                 }).map_err(Why::new)?;
                 cb = cx.io.rec.cmd();
             } else {
                 let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
                 let probed = if WHAT_IF && !probe_outputs.is_empty() {
                     match self.gpu.resolve_table_probe(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses, None, &probe_outputs) {
-                        Ok((_, publication)) => {
-                            if let (Some(ticket), Some(publication)) = (probe_ticket.as_mut(), publication) {
-                                ticket.publish_texture_views(&probe_outputs, publication);
+                        Ok((recorded, publication)) => {
+                            if let Some(ticket) = &mut probe_ticket {
+                                ticket.resolver_recorded(recorded, publication.map(|publication| (probe_outputs.as_slice(), publication)));
                             }
                             true
                         }
@@ -6246,7 +6250,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     false
                 };
                 if !probed {
-                    self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
+                    let recorded = self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
+                    if WHAT_IF && let Some(ticket) = &mut probe_ticket {
+                        ticket.resolver_recorded(recorded, None);
+                    }
                 }
             }
             // Memory no range names was read by address: a later write waits for it.

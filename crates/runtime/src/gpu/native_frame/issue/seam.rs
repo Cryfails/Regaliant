@@ -2368,6 +2368,7 @@ pub trait ShaderStore: ComputeStore {
     fn what_if_graphics_table_shader(
         &self, _key: &GraphicsKey, _program: &GraphicsProgram, _stage: rdna::translate::Stage,
         _code: &super::super::stagedecode::Code, _form: Option<&super::super::forms::FormSource>,
+        _draw_index: rdna::translate::TableProbeDrawIndex,
     ) -> Result<super::super::compute::ReplayTableShader, &'static str> {
         Err("table_probe_graphics_spec_unavailable")
     }

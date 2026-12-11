@@ -522,8 +522,9 @@ impl ShaderStore for Arc<SavedStore> {
     fn what_if_graphics_table_shader(
         &self, key: &GraphicsKey, program: &GraphicsProgram, stage: rdna::translate::Stage,
         code: &super::stagedecode::Code, form: Option<&super::forms::FormSource>,
+        draw_index: rdna::translate::TableProbeDrawIndex,
     ) -> Result<super::compute::ReplayTableShader, &'static str> {
-        (**self).what_if_graphics_table_shader(key, program, stage, code, form)
+        (**self).what_if_graphics_table_shader(key, program, stage, code, form, draw_index)
     }
 
     fn observe_compute(&self, id: &ComputeId, lookup: super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
@@ -561,6 +562,7 @@ impl ShaderStore for SavedStore {
     fn what_if_graphics_table_shader(
         &self, key: &GraphicsKey, program: &GraphicsProgram, stage: rdna::translate::Stage,
         code: &super::stagedecode::Code, form: Option<&super::forms::FormSource>,
+        draw_index: rdna::translate::TableProbeDrawIndex,
     ) -> Result<super::compute::ReplayTableShader, &'static str> {
         use crate::gpu::native_pass::direct::store::computevk::replay_graphics_table_shader;
         use rdna::translate::Stage;
@@ -576,11 +578,11 @@ impl ShaderStore for SavedStore {
             let source = form.filter(|source| source.code.hash == code.hash).ok_or(MISSING)?;
             let key = self.forms.replay_form_key(shader).ok_or(MISSING)?;
             let spec = super::stagedecode::second_form_spec(&source.tr.spec, &code.insts, &key)?;
-            return replay_graphics_table_shader(&objects, &code.insts, &spec);
+            return replay_graphics_table_shader(&objects, &code.insts, &spec, draw_index);
         }
         let keys = self.shared.then(|| [key.key, key.rt.and_then(Result::ok)]);
         let spec = self.store.replay_graphics_table_spec(shader, stage, code.hash, keys).ok_or(MISSING)?;
-        replay_graphics_table_shader(&objects, &code.insts, spec)
+        replay_graphics_table_shader(&objects, &code.insts, spec, draw_index)
     }
 
     fn observe_compute(&self, id: &ComputeId, lookup: super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {

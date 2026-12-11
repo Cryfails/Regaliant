@@ -930,6 +930,8 @@ impl Resolver {
         self.record_variant::<true, false>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring, &[], None)
     }
 
+    /// A probed batch always records its own dispatch when nonempty.
+    /// Its output addresses belong to individual jobs in this batch.
     pub(super) fn record_table_probe(
         &mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32,
         ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, probe: &[(usize, u64)],

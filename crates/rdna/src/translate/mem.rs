@@ -5401,7 +5401,15 @@ fn table_probe_selection<H: EmissionHook>(tr: &mut T<'_, H>, probe: Word, bits: 
         let base = e(tr.b.u_convert(q, None, relative))?;
         let base = e(tr.b.i_add(q, None, probe, base))?;
         let entry = e(tr.b.select(u, None, in_range, raw, len))?;
-        let entry = e(tr.b.u_convert(q, None, entry))?;
+        let mut entry = e(tr.b.u_convert(q, None, entry))?;
+        if let Some(draw) = tr.table_probe_draw_index {
+            let len = e(tr.b.u_convert(q, None, len))?;
+            let one = tr.u64c(1);
+            let cells = e(tr.b.i_add(q, None, len, one))?;
+            let draw = e(tr.b.u_convert(q, None, draw))?;
+            let start = e(tr.b.i_mul(q, None, draw, cells))?;
+            entry = e(tr.b.i_add(q, None, start, entry))?;
+        }
         let stride = tr.u64c(TABLE_PROBE_LOOKUP_BYTES);
         let offset = e(tr.b.i_mul(q, None, entry, stride))?;
         let output = e(tr.b.i_add(q, None, base, offset))?;

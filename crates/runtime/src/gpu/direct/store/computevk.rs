@@ -113,12 +113,14 @@ pub(crate) fn replay_table_shader(
 
 pub(crate) fn replay_graphics_table_shader(
     objects: &super::vulkan::PreparedObjects, code: &[rdna::Inst], spec: &rdna::translate::Spec,
+    draw_index: rdna::translate::TableProbeDrawIndex,
 ) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
-    create_replay_graphics_table_shader(&objects.interface(), objects.shaders.fragment != vk::ShaderEXT::null(), code, spec)
+    create_replay_graphics_table_shader(&objects.interface(), objects.shaders.fragment != vk::ShaderEXT::null(), code, spec, draw_index)
 }
 
 pub(crate) fn create_replay_graphics_table_shader(
     interface: &Interface<'_>, fragment_bound: bool, code: &[rdna::Inst], spec: &rdna::translate::Spec,
+    draw_index: rdna::translate::TableProbeDrawIndex,
 ) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
     use rdna::translate::Stage;
     let c = runtime_vk::ctx();
@@ -129,7 +131,7 @@ pub(crate) fn create_replay_graphics_table_shader(
     } else {
         vk::ShaderStageFlags::empty()
     };
-    let (words, seal, sites) = table_probe_words(code, spec)?;
+    let (words, seal, sites) = table_probe_words_for_draw(code, spec, draw_index)?;
     let shader = unsafe { direct.create_stage(interface, stage, next, vk::ShaderCodeTypeEXT::SPIRV,
         words_as_bytes(&words), c.wants_subgroup32(stage).then_some(32)) }
         .map_err(|_| "table_probe_shader_unavailable")?;
@@ -159,20 +161,61 @@ pub(crate) fn graphics_table_probe_offer(
     Ok(())
 }
 
+pub(crate) fn table_probe_draw_index_offer(
+    offer: Option<&crate::gpu::offer::Offer>, draw_index: rdna::translate::TableProbeDrawIndex,
+) -> Result<(), &'static str> {
+    use rdna::translate::TableProbeDrawIndex;
+    if draw_index == TableProbeDrawIndex::Single {
+        return Ok(());
+    }
+    if !offer.is_some_and(|offer| offer.report.features.shader_draw_parameters) {
+        return Err("table_probe_draw_index_unavailable");
+    }
+    Ok(())
+}
+
 pub(crate) fn table_probe_words(
     code: &[rdna::Inst], spec: &rdna::translate::Spec,
 ) -> Result<(Vec<u32>, rdna::seal::TableProbeSeal, Vec<rdna::translate::TableLookupSite>), &'static str> {
+    table_probe_words_for_draw(code, spec, rdna::translate::TableProbeDrawIndex::Single)
+}
+
+pub(crate) fn table_probe_words_for_draw(
+    code: &[rdna::Inst], spec: &rdna::translate::Spec, draw_index: rdna::translate::TableProbeDrawIndex,
+) -> Result<(Vec<u32>, rdna::seal::TableProbeSeal, Vec<rdna::translate::TableLookupSite>), &'static str> {
+    use rdna::translate::{TableProbeDrawIndex, TABLE_PROBE_DRAW_INDEX_GEOMETRY, TABLE_PROBE_VARYING_CONFLICT, TABLE_PROBE_VARYING_LIMIT};
+
     let modes = crate::gpu::offer_modes::current();
     let stage = table_probe_stage(spec.stage);
-    if stage != vk::ShaderStageFlags::COMPUTE {
-        graphics_table_probe_offer(spec.stage, crate::gpu::offer::shader_current())?;
+    let offer = crate::gpu::offer::shader_current();
+    if draw_index != TableProbeDrawIndex::Single {
+        table_probe_draw_index_offer(offer, draw_index)?;
     }
     let plan = rdna::analysis::analyze_native(code, spec.user_sgprs, spec.user_base, &Default::default());
     if !plan.errors.is_empty() {
         return Err("table_probe_analysis_failed");
     }
-    let (out, seal, sites) = rdna::translate::translate_table_probe(code, &plan, spec, modes.frame(stage),
-        modes.stage_lanes(stage), modes.pops_memory_model).map_err(|_| "table_probe_translation_failed")?;
+    let components = if matches!(draw_index, TableProbeDrawIndex::Varying(_)) {
+        let limits = &runtime_vk::ctx().limits;
+        match spec.stage {
+            rdna::translate::Stage::Vertex => limits.max_vertex_output_components,
+            rdna::translate::Stage::Fragment => limits.max_fragment_input_components,
+            rdna::translate::Stage::Compute => 0,
+        }
+    } else {
+        0
+    };
+    let (out, seal, sites) = rdna::translate::translate_table_probe_draw(code, &plan, spec, modes.frame(stage),
+        modes.stage_lanes(stage), modes.pops_memory_model, draw_index, components)
+        .map_err(|name| match name.as_str() {
+            TABLE_PROBE_VARYING_CONFLICT => TABLE_PROBE_VARYING_CONFLICT,
+            TABLE_PROBE_VARYING_LIMIT => TABLE_PROBE_VARYING_LIMIT,
+            TABLE_PROBE_DRAW_INDEX_GEOMETRY => TABLE_PROBE_DRAW_INDEX_GEOMETRY,
+            _ => "table_probe_translation_failed",
+        })?;
+    if stage != vk::ShaderStageFlags::COMPUTE && !sites.is_empty() {
+        graphics_table_probe_offer(spec.stage, offer)?;
+    }
     if !out.warnings.is_empty() {
         return Err("table_probe_translation_warning");
     }

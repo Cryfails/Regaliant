@@ -7,7 +7,7 @@ use crate::gpu::vk::ctx;
 use ash::vk::{self, Handle};
 use crate::gpu::native_frame::resolve::TexturePublication;
 use std::sync::Arc;
-use rdna::translate::{Stage, TableLookupSite, TABLE_PROBE_ENTRY_BYTES as ENTRY_BYTES, TABLE_PROBE_HEADER_BYTES as HEADER_BYTES,
+use rdna::translate::{Stage, TableLookupSite, TableProbeDrawIndex, TABLE_PROBE_ENTRY_BYTES as ENTRY_BYTES, TABLE_PROBE_HEADER_BYTES as HEADER_BYTES,
     TABLE_PROBE_LOOKUP_BYTES as LOOKUP_BYTES, TABLE_PROBE_MAX_JOBS as MAX_JOBS,
     TABLE_PROBE_INSIDE_BIT, TABLE_PROBE_NULL_BIT, TABLE_PROBE_OUTSIDE_BIT, TABLE_PROBE_SUCCESS};
 use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, Run, TablePartition, TableProbeSeal};
@@ -16,6 +16,7 @@ use std::fmt::Write;
 
 mod arguments;
 pub(in crate::gpu::native_frame) use arguments::Arguments;
+use arguments::Work;
 
 pub(in crate::gpu::native_frame) const OVERFLOW: &str = "table_probe_frame_budget";
 const SLAB_BYTES: u64 = 4 * 1024 * 1024;
@@ -62,8 +63,12 @@ struct LookupRegion {
 }
 
 impl LookupRegion {
-    fn mark(&self, words: &[u32], entry: usize) -> [u32; 2] {
-        let start = self.offset as usize / 4 + entry * 2;
+    fn launch_offset(&self, draw: u32) -> u64 {
+        u64::from(self.offset) + u64::from(draw) * (self.lookup.entries as u64 + 1) * LOOKUP_BYTES
+    }
+
+    fn mark(&self, words: &[u32], draw: u32, entry: usize) -> [u32; 2] {
+        let start = self.launch_offset(draw) as usize / 4 + entry * 2;
         [words[start], words[start + 1]]
     }
 
@@ -89,7 +94,8 @@ pub(in crate::gpu::native_frame) struct Ticket {
     requests: Vec<Request>,
     device: Vec<DeviceRequest>,
     device_offset: u64,
-    texture_publications: HashMap<u64, Arc<TexturePublication>>,
+    texture_publications: HashMap<u64, (u64, Arc<TexturePublication>)>,
+    resolver_launches: u64,
     #[cfg(test)]
     writer: Option<rdna::seal::WriterInput>,
     selection: Result<TableProbeSeal, &'static str>,
@@ -105,9 +111,18 @@ impl Ticket {
         self.address - GRAPHICS_ADDRESS_BYTES
     }
 
-    pub(crate) fn publish_texture_views(&mut self, outputs: &[(usize, u64)], publication: TexturePublication) {
-        let publication = Arc::new(publication);
-        self.texture_publications.extend(outputs.iter().map(|&(_, address)| (address, Arc::clone(&publication))));
+    pub fn resolver_recorded(&mut self, recorded: bool, writes: Option<(&[(usize, u64)], TexturePublication)>) {
+        if !recorded { return; }
+        if let Some((outputs, publication)) = writes {
+            // The resolver records one dispatch for this batch. Each job
+            // already has its own output address and the publication of
+            // the dispatch that actually wrote that address.
+            let publication = Arc::new(publication);
+            self.texture_publications.extend(outputs.iter().map(|&(_, address)| {
+                (address, (self.resolver_launches, Arc::clone(&publication)))
+            }));
+        }
+        self.resolver_launches += 1;
     }
 
     pub fn resolver_outputs(&self) -> Vec<(usize, u64)> {
@@ -123,6 +138,7 @@ impl Ticket {
 
 struct Readback {
     at: At,
+    first_launch: u64,
     stage: Stage,
     slab: usize,
     offset: u64,
@@ -137,6 +153,7 @@ struct Readback {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LookupReport {
     at: At,
+    launch: u64,
     stage: Stage,
     site: TableLookupSite,
     slab: usize,
@@ -146,8 +163,8 @@ struct LookupReport {
 
 impl std::fmt::Display for LookupReport {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(out, "{} queue={} submit={} seq={} packet={:#x} stage={:?} image_pc={:#x} load_pc={:#x} table={} slab={} offset={}",
-            self.reason, self.at.queue, self.at.submit, self.at.seq, self.at.packet, self.stage,
+        write!(out, "{} queue={} submit={} seq={} packet={:#x} launch={} stage={:?} image_pc={:#x} load_pc={:#x} table={} slab={} offset={}",
+            self.reason, self.at.queue, self.at.submit, self.at.seq, self.at.packet, self.launch, self.stage,
             self.site.image_pc, self.site.load_pc, self.site.resource, self.slab, self.offset)
     }
 }
@@ -160,7 +177,7 @@ pub(in crate::gpu::native_frame) struct Probe {
     jobs: usize,
     readbacks: Vec<Readback>,
     copies_recorded: bool,
-    shaders: HashMap<vk::ShaderEXT, Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str>>,
+    shaders: HashMap<(vk::ShaderEXT, TableProbeDrawIndex), Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str>>,
     observations: Vec<Observation>,
     expected_sites: usize,
     matched_sites: usize,
@@ -172,9 +189,9 @@ pub(in crate::gpu::native_frame) struct Probe {
 }
 
 impl Readback {
-    fn report(&self, region: &LookupRegion, reason: &'static str) -> LookupReport {
-        LookupReport { at: self.at, stage: self.stage, site: region.site, slab: self.slab,
-            offset: self.offset + u64::from(region.offset), reason }
+    fn report(&self, region: &LookupRegion, draw: u32, reason: &'static str) -> LookupReport {
+        LookupReport { at: self.at, launch: self.first_launch + u64::from(draw), stage: self.stage, site: region.site, slab: self.slab,
+            offset: self.offset + region.launch_offset(draw), reason }
     }
 
     fn table_mark(&self, words: &[u32], table: usize, entry: Option<usize>) -> [u32; 2] {
@@ -182,7 +199,7 @@ impl Readback {
         for region in self.lookups.iter().filter(|region| region.lookup.table == table) {
             if entry.is_some_and(|index| index >= region.lookup.entries) { continue; }
             let index = entry.unwrap_or(region.lookup.entries);
-            let [mask, payload] = region.mark(words, index);
+            let [mask, payload] = region.mark(words, 0, index);
             if region.valid_marker(index, mask, payload) {
                 combined[0] |= mask;
                 combined[1] = combined[1].max(payload);
@@ -198,7 +215,14 @@ impl Probe {
     pub fn shader(
         &mut self, canonical: vk::ShaderEXT, create: impl FnOnce() -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str>,
     ) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
-        self.shaders.entry(canonical).or_insert_with(create).clone()
+        self.graphics_shader(canonical, TableProbeDrawIndex::Single, create)
+    }
+
+    pub fn graphics_shader(
+        &mut self, canonical: vk::ShaderEXT, draw_index: TableProbeDrawIndex,
+        create: impl FnOnce() -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str>,
+    ) -> Result<crate::gpu::native_frame::compute::ReplayTableShader, &'static str> {
+        self.shaders.entry((canonical, draw_index)).or_insert_with(create).clone()
     }
 
     pub fn begin(
@@ -206,19 +230,19 @@ impl Probe {
         lookups: &[Lookup], device_requests: Vec<DeviceRequest>, arguments: Arguments,
         selection: Result<(&[TableLookupSite], TableProbeSeal), &'static str>,
     ) -> Result<Ticket, &'static str> {
-        self.begin_stage(at, cb, None, requests, block, epoch, lookups, device_requests, arguments, selection)
+        self.begin_stage(at, 0, cb, None, requests, block, epoch, lookups, device_requests, arguments, selection)
     }
 
     pub fn begin_graphics(
-        &mut self, at: At, cb: vk::CommandBuffer, stage: Stage, sgpr: u64, epoch: u64,
+        &mut self, at: At, first_launch: u64, cb: vk::CommandBuffer, stage: Stage, sgpr: u64, epoch: u64,
         lookups: &[Lookup], arguments: Arguments, sites: &[TableLookupSite], seal: TableProbeSeal,
     ) -> Result<Ticket, &'static str> {
         if sgpr == 0 || stage == Stage::Compute { return Err("table_probe_graphics_block_unavailable"); }
-        self.begin_stage(at, cb, Some((stage, sgpr)), Vec::new(), &[], epoch, lookups, Vec::new(), arguments, Ok((sites, seal)))
+        self.begin_stage(at, first_launch, cb, Some((stage, sgpr)), Vec::new(), &[], epoch, lookups, Vec::new(), arguments, Ok((sites, seal)))
     }
 
     fn begin_stage(
-        &mut self, at: At, cb: vk::CommandBuffer, graphics: Option<(Stage, u64)>, requests: Vec<Request>, block: &[u32], epoch: u64,
+        &mut self, at: At, first_launch: u64, cb: vk::CommandBuffer, graphics: Option<(Stage, u64)>, requests: Vec<Request>, block: &[u32], epoch: u64,
         lookups: &[Lookup], mut device_requests: Vec<DeviceRequest>, arguments: Arguments,
         selection: Result<(&[TableLookupSite], TableProbeSeal), &'static str>,
     ) -> Result<Ticket, &'static str> {
@@ -227,7 +251,7 @@ impl Probe {
         let alignment = if graphics.is_some() { 8 } else { 4 };
         if cb == vk::CommandBuffer::null() { return Err("table_probe_command_buffer_missing"); }
         let sites = selection.map_or(&[][..], |(sites, _)| sites);
-        if (requests.is_empty() && sites.is_empty() && device_requests.is_empty()) || requests.len() > self.remaining() {
+        if (requests.is_empty() && sites.is_empty() && device_requests.is_empty() && graphics.is_none()) || requests.len() > self.remaining() {
             return Err(OVERFLOW);
         }
         if let Some(name) = self.allocation_refusal { return Err(name); }
@@ -243,7 +267,7 @@ impl Probe {
             }
             let offset = u32::try_from(bytes).map_err(|_| OVERFLOW)?;
             directory.push(LookupRegion { site, lookup, offset, partitions: [TablePartition::IndexExtent, TablePartition::SelectedSlot] });
-            bytes += LOOKUP_BYTES * (lookup.entries as u64 + 1);
+            bytes += LOOKUP_BYTES * (lookup.entries as u64 + 1) * u64::from(arguments.capacity().max(1));
         }
         for sample in &requests {
             if let Some(job) = sample.resolver_job
@@ -309,11 +333,11 @@ impl Probe {
             device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&[initialized]));
         }
         let readback = self.readbacks.len();
-        self.readbacks.push(Readback { at, stage, slab, offset, bytes, lookups: directory, arguments, expected: None });
+        self.readbacks.push(Readback { at, first_launch, stage, slab, offset, bytes, lookups: directory, arguments, expected: None });
         self.copies_recorded = false;
         Ok(Ticket {
             at, stage, readback, requests, epoch,
-            device: device_requests, device_offset, texture_publications: HashMap::new(),
+            device: device_requests, device_offset, texture_publications: HashMap::new(), resolver_launches: 0,
             #[cfg(test)]
             writer: None,
             selection: selection.map(|(_, seal)| seal), address,
@@ -324,7 +348,7 @@ impl Probe {
         self.copies_recorded = false;
         let region = &mut self.readbacks[ticket.readback];
         debug_assert!(region.expected.is_none());
-        self.expected_sites += region.lookups.len();
+        region.first_launch += ticket.resolver_launches;
         region.expected = Some(ticket);
     }
 
@@ -395,9 +419,14 @@ impl Probe {
     pub(super) fn after_fence(&mut self, scope: &mut Scope) {
         let copied = std::mem::take(&mut self.copies_recorded);
         for mut readback in self.readbacks.drain(..) {
+            let capacity = readback.arguments.capacity();
             if !copied {
                 if readback.expected.is_some() {
-                    self.lookup_gaps.extend(readback.lookups.iter().map(|region| readback.report(region, "lookup_marker_missing")));
+                    self.expected_sites += capacity as usize * readback.lookups.len();
+                    for draw in 0..capacity {
+                        self.lookup_gaps.extend(readback.lookups.iter()
+                            .map(|region| readback.report(region, draw, "lookup_marker_missing")));
+                    }
                 }
                 continue;
             }
@@ -406,47 +435,59 @@ impl Probe {
             // disjoint and was copied after the draw or dispatch.
             let base = unsafe { buffers.host.2.add(readback.offset as usize) };
             let words = unsafe { std::slice::from_raw_parts(base.cast::<u32>(), readback.bytes as usize / 4) };
-            let zero_work = if readback.expected.is_some() && !readback.lookups.is_empty() {
-                let args = unsafe { std::slice::from_raw_parts(words.as_ptr().add(words.len()), readback.arguments.bytes() as usize / 4) };
-                readback.arguments.zero_work(args)
+            let args = if readback.expected.is_some() && !readback.lookups.is_empty() {
+                unsafe { std::slice::from_raw_parts(words.as_ptr().add(words.len()), readback.arguments.bytes() as usize / 4) }
             } else {
-                None
+                &[]
             };
             #[cfg(test)]
             let fixture = self.fixture;
             #[cfg(not(test))]
             let fixture = false;
             let ticket = readback.expected.take();
-            for region in &readback.lookups {
-                let mut matched = false;
-                let mut fault = None;
-                for entry in 0..=region.lookup.entries {
-                    let [mask, payload] = region.mark(words, entry);
-                    if mask == 0 && payload == 0 { continue; }
-                    if ticket.is_none() || zero_work.is_some() {
-                        fault = Some("lookup_marker_unexpected");
-                    } else if !region.valid_marker(entry, mask, payload) {
-                        fault = Some("lookup_marker_invalid");
-                    } else if let Some(seal) = ticket.as_ref().and_then(|ticket| ticket.selection.ok()) {
-                        let ticket = ticket.as_ref().expect("a bound lookup stage");
-                        FencedSelection { seal, mask }.record(
-                            scope, ticket.at, ticket.epoch, ticket.stage, region, entry, payload, fixture,
-                        );
-                        matched = true;
+            // Indirect-count slots beyond the count consumed by Vulkan are
+            // only checked for stray markers. They have no launch obligation.
+            for draw in 0..if readback.lookups.is_empty() { 0 } else { capacity.max(1) } {
+                let work = if ticket.is_some() { readback.arguments.work(draw, args) } else { Work::NotEmitted };
+                for region in &readback.lookups {
+                    self.expected_sites += usize::from(work != Work::NotEmitted);
+                    let mut matched = false;
+                    let mut fault = None;
+                    for entry in 0..=region.lookup.entries {
+                        let [mask, payload] = region.mark(words, draw, entry);
+                        if mask == 0 && payload == 0 { continue; }
+                        if work != Work::Active {
+                            fault = Some("lookup_marker_unexpected");
+                        } else if !region.valid_marker(entry, mask, payload) {
+                            fault = Some("lookup_marker_invalid");
+                        } else if let Some(ticket) = &ticket && let Ok(seal) = ticket.selection {
+                            FencedSelection { seal, mask }.record(
+                                scope, ticket.at, readback.first_launch + u64::from(draw),
+                                ticket.epoch, ticket.stage, region, entry, payload, fixture,
+                            );
+                            matched = true;
+                        }
                     }
-                }
-                if let Some(reason) = fault {
-                    self.lookup_faults.push(readback.report(region, reason));
-                } else if ticket.is_some() {
-                    if matched {
-                        self.matched_sites += 1;
-                    } else if let Some(proof) = zero_work {
-                        self.zero_work.push(readback.report(region, proof));
+                    if let Some(reason) = fault {
+                        self.lookup_faults.push(readback.report(region, draw, reason));
                     } else {
-                        self.lookup_gaps.push(readback.report(region, "lookup_marker_missing"));
+                        match work {
+                            Work::Active if matched => self.matched_sites += 1,
+                            Work::Active => self.lookup_gaps.push(readback.report(region, draw, "lookup_marker_missing")),
+                            Work::Zero(proof) => self.zero_work.push(readback.report(region, draw, proof)),
+                            Work::NotEmitted => {}
+                        }
                     }
                 }
             }
+            let zero_work = if !readback.lookups.is_empty() && ticket.is_some() && readback.stage == Stage::Compute {
+                match readback.arguments.work(0, args) {
+                    Work::Zero(proof) => Some(proof),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let Some(ticket) = ticket else { continue };
             #[cfg(test)]
             let writer = ticket.writer;
@@ -465,18 +506,18 @@ impl Probe {
                 }
                 let found = Observation { at: ticket.at, request, record, selection: ticket.selection };
                 found.evaluate(scope, zero_work);
-                if let Some(publication) = ticket.texture_publications.get(&(ticket.address + offset))
+                if let Some((launch, publication)) = ticket.texture_publications.get(&(ticket.address + offset))
                     && found.selection.is_ok() && record[0] as usize == request.table && record[1] as usize == request.entry
                     && record[2] & TABLE_PROBE_INSIDE_BIT != 0
                 {
-                    record_texture(scope, ticket.at, ticket.epoch, publication, &record, record[16],
+                    record_texture(scope, ticket.at, *launch, ticket.epoch, publication, &record, record[16],
                         request.table, Some(request.entry), fixture, writer.clone());
                 }
                 self.observations.push(found);
             }
             for (i, request) in ticket.device.into_iter().enumerate() {
                 let offset = ticket.device_offset + i as u64 * ENTRY_BYTES;
-                let Some(publication) = ticket.texture_publications.get(&(ticket.address + offset)) else { continue };
+                let Some((launch, publication)) = ticket.texture_publications.get(&(ticket.address + offset)) else { continue };
                 let address = unsafe { base.add(offset as usize).cast::<u32>() };
                 let mut record = [0; ENTRY_WORDS];
                 unsafe { std::ptr::copy_nonoverlapping(address, record.as_mut_ptr(), record.len()) };
@@ -496,7 +537,7 @@ impl Probe {
                 } else {
                     record[4]
                 };
-                record_texture(scope, ticket.at, ticket.epoch, publication, &record, slot,
+                record_texture(scope, ticket.at, *launch, ticket.epoch, publication, &record, slot,
                     request.resource, request.table_entry, fixture, writer.clone());
             }
         }
@@ -586,7 +627,7 @@ impl FencedSelection {
         (&self.seal, self.mask)
     }
     fn record(
-        &self, scope: &mut Scope, at: At, epoch: u64, stage: Stage, region: &LookupRegion, entry: usize, payload: u32, fixture: bool,
+        &self, scope: &mut Scope, at: At, launch: u64, epoch: u64, stage: Stage, region: &LookupRegion, entry: usize, payload: u32, fixture: bool,
     ) {
         let lookup = region.lookup;
         let [extent, selection] = region.partitions;
@@ -614,7 +655,7 @@ impl FencedSelection {
             if !reached { continue; }
             let mut adopt = |mask, class| {
                 let provenance = Provenance::TableLookup {
-                    resource: lookup.table, image_pc: region.site.image_pc, load_pc: region.site.load_pc,
+                    launch, resource: lookup.table, image_pc: region.site.image_pc, load_pc: region.site.load_pc,
                     index, entries: lookup.entries as u32,
                     slot: inside.then_some(payload), partition,
                 };
@@ -641,7 +682,7 @@ impl FencedSelection {
 }
 
 fn record_texture(
-    scope: &mut Scope, at: At, epoch: u64, publication: &TexturePublication, r: &[u32; ENTRY_WORDS],
+    scope: &mut Scope, at: At, launch: u64, epoch: u64, publication: &TexturePublication, r: &[u32; ENTRY_WORDS],
     selected_slot: u32, resource: usize, element: Option<usize>, fixture: bool, writer: Option<rdna::seal::WriterInput>,
 ) {
     use rdna::kernels::{TEXTURE_PROBE_ACCEPTED, TEXTURE_PROBE_MISMATCHED, TEXTURE_PROBE_WRONG_LAYOUT};
@@ -666,7 +707,7 @@ fn record_texture(
         occurrence: Occurrence { command: at.cmd(), version: epoch, generation: publication.version },
         run,
         provenance: Provenance::TextureBinding {
-            resource, element, address: (address != 0).then_some(address), binding: r[18], slot: r[19],
+            launch, resource, element, address: (address != 0).then_some(address), binding: r[18], slot: r[19],
             view: view.view.as_raw(), image: view.image.as_raw(), publication: publication.version,
             declared_layout: view.declared.as_raw(), actual_layout: view.actual.as_raw(),
             words: r[8..16].try_into().expect("T# occupies eight dwords"), writer,
@@ -843,13 +884,27 @@ pub(crate) mod tests {
         // Two graphics sites share each table. One surviving site cannot
         // satisfy its sibling. The fragment on the last draw wrote without
         // a command-time expectation. Both forms share the compute fence.
-        let gaps: Vec<_> = probe.lookup_gaps.iter().map(|row| (row.at.seq, row.stage, row.reason)).collect();
-        assert_eq!(gaps, [
-            (20, Stage::Compute, "lookup_marker_missing"),
-            (108, Stage::Vertex, "lookup_marker_missing"),
-            (108, Stage::Vertex, "lookup_marker_missing"),
-            (109, Stage::Vertex, "lookup_marker_missing"),
-        ]);
+        let gaps: Vec<_> = probe.lookup_gaps.iter().map(|row| (row.at.seq, row.launch, row.stage, row.reason)).collect();
+        let mut expected = vec![
+            (20, 0, Stage::Compute, "lookup_marker_missing"),
+            (108, 0, Stage::Vertex, "lookup_marker_missing"),
+            (108, 0, Stage::Vertex, "lookup_marker_missing"),
+            (109, 0, Stage::Vertex, "lookup_marker_missing"),
+        ];
+        for seq in [112, 113] {
+            for stage in [Stage::Vertex, Stage::Fragment] {
+                expected.extend([(seq, 1, stage, "lookup_marker_missing"); 2]);
+            }
+        }
+        assert_eq!(gaps, expected);
+        for seq in [112, 113] {
+            let active = scope.sealed.events().filter(|(_, _, input)| input.occurrence.command == seq);
+            let launches: Vec<_> = active.filter_map(|(_, _, input)| match input.provenance {
+                Provenance::TableLookup { launch, .. } => Some(launch),
+                _ => None,
+            }).collect();
+            assert_eq!(launches, [0; 8], "one face or batch cannot satisfy its silent sibling");
+        }
         let faults: Vec<_> = probe.lookup_faults.iter().map(|row| (row.at.seq, row.stage, row.reason)).collect();
         assert_eq!(faults, [
             (111, Stage::Fragment, "lookup_marker_unexpected"),
@@ -857,14 +912,32 @@ pub(crate) mod tests {
         ]);
         assert_ne!(probe.lookup_gaps[1].site, probe.lookup_gaps[2].site);
         assert_ne!(probe.lookup_gaps[1].offset, probe.lookup_gaps[2].offset);
-        let zero: Vec<_> = probe.zero_work.iter().map(|row| (row.at.seq, row.stage, row.reason)).collect();
-        assert_eq!(zero, [
-            (21, Stage::Compute, "group_count"),
-            (110, Stage::Vertex, "draw_count"), (110, Stage::Vertex, "draw_count"),
-            (110, Stage::Fragment, "draw_count"), (110, Stage::Fragment, "draw_count"),
-        ]);
-        assert_eq!(probe.expected_sites, 56);
-        assert_eq!(probe.matched_sites, 47);
+        let zero: Vec<_> = probe.zero_work.iter().map(|row| (row.at.seq, row.launch, row.stage, row.reason)).collect();
+        let mut expected_zero = vec![(21, 0, Stage::Compute, "group_count")];
+        let (mut expected_sites, mut matched_sites) = (68, 55);
+        if graphics_fixture::multi_record_offer() {
+            for seq in [114, 115] {
+                for stage in ["graphics-vertex", "graphics-pixel"] {
+                    for launch in [0, 1] {
+                        let picks = scope.sealed.events().filter(|(_, _, input)| {
+                            input.occurrence.command == seq && input.scenario == stage
+                                && matches!(input.provenance, Provenance::TableLookup { launch: actual, .. } if actual == launch)
+                        }).count();
+                        assert_eq!(picks, 4, "{stage} lost draw {launch} of {seq}");
+                    }
+                }
+                if seq == 115 || !ctx().draw_indirect_count {
+                    expected_zero.extend([(seq, 2, Stage::Vertex, "instance_count"); 2]);
+                    expected_zero.extend([(seq, 2, Stage::Fragment, "instance_count"); 2]);
+                    expected_sites += 4;
+                }
+                expected_sites += 8;
+                matched_sites += 8;
+            }
+        }
+        assert_eq!(zero, expected_zero);
+        assert_eq!(probe.expected_sites, expected_sites);
+        assert_eq!(probe.matched_sites, matched_sites);
         let audit = super::super::wifrange::audit_replay(1, &[], [&scope.sealed], probe.seal_gaps()).unwrap();
         assert!(audit.missing().iter().any(|line| line.contains("table.select.index_rejected")
             && line.contains("lookup_marker_missing") && line.contains("seq=109")));
@@ -887,6 +960,21 @@ pub(crate) mod tests {
                 _ => unreachable!(),
             };
             assert!(receipts.events().any(|(receipt, _, actual)| actual == input && receipt.branch() == branch), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn graphics_table_lookup_draw_index_requires_the_device_feature() {
+        use crate::gpu::native_pass::direct::store::computevk::table_probe_draw_index_offer;
+        use crate::gpu::offer::{Features, Offer, Report};
+        for supported in [false, true] {
+            let features = Features { shader_draw_parameters: supported, ..Default::default() };
+            let offer = Offer::from_report(Report { features, ..Default::default() });
+            assert_eq!(table_probe_draw_index_offer(Some(&offer), TableProbeDrawIndex::Single), Ok(()));
+            for index in [TableProbeDrawIndex::Vertex, TableProbeDrawIndex::Varying(0)] {
+                assert_eq!(table_probe_draw_index_offer(Some(&offer), index),
+                    if supported { Ok(()) } else { Err("table_probe_draw_index_unavailable") });
+            }
         }
     }
 
@@ -1088,7 +1176,7 @@ pub(crate) mod tests {
                     row: super::super::wifrange::replay_row(owner, check), scenario: "native", class,
                     occurrence: Occurrence { command: at.cmd(), version: ticket.epoch, generation: 0 },
                     run: Run::Fixture,
-                    provenance: Provenance::TableLookup { resource, image_pc: sites[0].image_pc, load_pc: sites[0].load_pc,
+                    provenance: Provenance::TableLookup { launch: 1, resource, image_pc: sites[0].image_pc, load_pc: sites[0].load_pc,
                         index, entries, slot: selected_slot, partition },
                     device_offer: 1, specialization: "compute",
                 });
@@ -1121,7 +1209,7 @@ pub(crate) mod tests {
                     occurrence: Occurrence { command: at.cmd(), version: ticket.epoch, generation: publication.version },
                     run: Run::Fixture,
                     provenance: Provenance::TextureBinding {
-                        resource, element: Some(entry as usize), address: Some(guest_base + source), binding,
+                        launch: 0, resource, element: Some(entry as usize), address: Some(guest_base + source), binding,
                         slot: if case == 6 { publication.views.iter().find_map(|(&(array, slot), held)|
                             (array == binding && held.view == view && held.declared == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL).then_some(slot)).unwrap() } else { slot },
                         view: view.as_raw(), image: image.as_raw(), publication: publication.version,
@@ -1134,7 +1222,7 @@ pub(crate) mod tests {
                     specialization: "compute",
                 });
             }
-            ticket.publish_texture_views(&outputs, publication);
+            ticket.resolver_recorded(true, Some((&outputs, publication)));
             gpu.bind_table(cb, &object, rec.recording());
             let sgpr = gpu.address_of(job.block.0).unwrap() + job.block.1;
             gpu.push_fixed(cb, &object, seq as u32, 0, ring, 0, sgpr);

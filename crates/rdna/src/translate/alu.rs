@@ -254,6 +254,28 @@ fn sendmsg_gs_alloc_req(stage: Stage, simm16: u16) -> bool {
     stage == Stage::Vertex && simm16 & !0xF == 0 && simm16 & 0xF == 9
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MessageRoute {
+    Allocate,
+    Ordered,
+    Unsupported,
+}
+
+#[inline]
+pub(super) fn message_route(stage: Stage, halt: bool, simm16: u16) -> MessageRoute {
+    if !halt && sendmsg_gs_alloc_req(stage, simm16) {
+        MessageRoute::Allocate
+    } else if !halt && stage == Stage::Fragment && simm16 == 7 {
+        MessageRoute::Ordered
+    } else {
+        MessageRoute::Unsupported
+    }
+}
+
+pub(super) fn message_check(stage: Stage, halt: bool, simm16: u16) -> super::what_if::NativePredicate {
+    super::what_if::NativePredicate::evaluated(message_route(stage, halt, simm16) != MessageRoute::Unsupported)
+}
+
 fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     match name {
         "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_ttracedata_imm" | "s_waitcnt_depctr" | "s_wait_idle" | "s_code_end" | "s_wakeup" => {}
@@ -263,14 +285,18 @@ fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         // (The mode registers: a value equal to the program's launch mode is a no-op, another is refused by name, `floatmode::mode_sop`; a
         // program without a float mode keeps them no-ops.)
         "s_round_mode" | "s_denorm_mode" => super::floatmode::mode_sop(tr, ins.pc, name, ins.simm16()),
-        "s_sendmsg" if sendmsg_gs_alloc_req(tr.spec.stage, ins.simm16()) => {}
-        // The native emitter has already emitted End at this PC. Keep the reference route.
-        "s_sendmsg" if tr.spec.stage == Stage::Fragment && ins.simm16() == 7 => {
-            if tr.strict_pops && !super::pops::is_release(tr, ins.pc) {
-                return Err(super::pops::COLLISION_STATE.into());
+        "s_sendmsg" | "s_sendmsghalt" => {
+            match message_route(tr.spec.stage, name == "s_sendmsghalt", ins.simm16()) {
+                MessageRoute::Allocate => {}
+                // The native emitter has already emitted End at this PC. Keep the reference route.
+                MessageRoute::Ordered => {
+                    if tr.strict_pops && !super::pops::is_release(tr, ins.pc) {
+                        return Err(super::pops::COLLISION_STATE.into());
+                    }
+                }
+                MessageRoute::Unsupported => tr.warn(format!("{:#x}: unsupported {name} {}", ins.pc, sendmsg_name(ins.simm16()))),
             }
         }
-        "s_sendmsg" | "s_sendmsghalt" => tr.warn(format!("{:#x}: unsupported {name} {}", ins.pc, sendmsg_name(ins.simm16()))),
         "s_barrier" => {
             if tr.spec.stage == Stage::Compute {
                 let wg = tr.u(spirv::Scope::Workgroup as u32);

@@ -17,6 +17,8 @@ pub use position_checks::position_exports;
 pub use resource_checks::resource_layout;
 mod preflight_checks;
 pub use preflight_checks::{formatted_accesses, instruction, program_input};
+pub(crate) mod wave_checks;
+pub use wave_checks::{NativePredicate, OpcodeDomain, OpcodeSet, semantic_inputs};
 
 use super::posexport::{self, Layout, Offer, OfferCheck};
 
@@ -38,7 +40,7 @@ pub struct Projection {
 }
 
 impl Projection {
-    fn observe(&mut self, index: u8, pass: Option<bool>) {
+    pub(super) fn observe(&mut self, index: u8, pass: Option<bool>) {
         if let Some(pass) = pass {
             self.applicable_bits |= 1u64 << index;
             if pass {
@@ -78,12 +80,24 @@ pub struct Bounded {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Exact(bool),
+    Native(NativePredicate),
+    Opcodes(&'static OpcodeDomain),
     Assumed { pass: bool, proof: &'static str },
     NotApplicable(&'static str),
     Projected(Projection),
     Masked(Masked),
     Bounded(Bounded),
     Residual(&'static str),
+}
+
+impl Verdict {
+    pub fn exact_result(self) -> Option<bool> {
+        match self {
+            Self::Exact(pass) => Some(pass),
+            Self::Native(check) => Some(check.passed()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,12 +355,17 @@ pub fn position_layout(
 
 /// Standalone POPS terms which read only an established instruction and its
 /// command's stage. The remaining protocol proof requires the real Spec.
-pub fn pops_instructions(code: &[crate::Inst], stage: super::Stage, visit: impl FnMut(Visit)) {
-    super::pops::instruction_checks(code, stage == super::Stage::Fragment, visit);
+pub fn pops_instructions(code: &[crate::Inst], stage: super::Stage, mut visit: impl FnMut(Visit)) {
+    super::pops::instruction_checks(code, stage == super::Stage::Fragment, &mut visit);
+    wave_checks::send_messages(code, stage, visit);
 }
 
-pub fn pops_protocol(code: &[crate::Inst], spec: &super::Spec, visit: impl FnMut(Visit)) {
-    super::pops::observe_prepare(code, spec, visit);
+pub fn pops_protocol(code: &[crate::Inst], spec: &super::Spec, visit: impl FnMut(Visit)) -> Option<u32> {
+    super::pops::observe_prepare(code, spec, visit)
+}
+
+pub fn pops_delivery(required: u32, control: Option<u32>, visit: impl FnMut(Visit)) {
+    super::pops::observe_delivery(required, control, visit);
 }
 
 /// The wave reduction recognizer only runs for an exact 32-lane subgroup

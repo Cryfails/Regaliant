@@ -151,6 +151,11 @@ pub(crate) enum Outcome {
     RdnaProjection(rdna::translate::what_if::Projection),
     RdnaMasked(rdna::translate::what_if::Masked),
     RdnaBounded(rdna::translate::what_if::Bounded),
+    RdnaNative(rdna::translate::what_if::NativePredicate),
+    RdnaOpcodes(&'static rdna::translate::what_if::OpcodeDomain),
+    RdnaWaveProof(rdna::translate::what_if::NativePredicate),
+    RdnaWaveProjection(rdna::translate::what_if::Projection),
+    RdnaWaveMasked(rdna::translate::what_if::Masked),
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
     MaskEqual { mask: u32, expected: u32 },
     /// Two independently missing dwords compared by the real predicate.
@@ -647,6 +652,11 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::RdnaProjection(domain) => wiftrans_rdna::describe_projection(domain, reason),
         Outcome::RdnaMasked(domain) => wiftrans_rdna::describe_masked(domain, reason),
         Outcome::RdnaBounded(domain) => wiftrans_rdna::describe_bounded(domain, reason),
+        Outcome::RdnaNative(check) => wiftrans_rdna::describe_native(check, reason),
+        Outcome::RdnaOpcodes(domain) => wiftrans_rdna::describe_opcodes(domain, reason),
+        Outcome::RdnaWaveProof(check) => wiftrans_rdna::describe_native(check, reason) + " selector=wave_or_proof",
+        Outcome::RdnaWaveProjection(domain) => wiftrans_rdna::describe_projection(domain, reason) + " selector=wave_or_proof",
+        Outcome::RdnaWaveMasked(domain) => wiftrans_rdna::describe_masked(domain, reason) + " selector=wave_or_proof",
         Outcome::MaskEqual { mask, expected } =>
             format!("mode=OVER-VALUES outcome=DEPENDS domain=u32 pass=(word&{mask:#x})=={expected:#x} fail=(word&{mask:#x})!={expected:#x} coverage=exact_partition reason={reason}"),
         Outcome::WordEquality =>
@@ -677,6 +687,8 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::RdnaProjection(domain) => wiftrans_rdna::category(domain, conditional),
         Outcome::RdnaMasked(domain) => wiftrans_rdna::masked_category(domain, conditional),
         Outcome::RdnaBounded(domain) if domain.pass_through < domain.max => Some(4),
+        Outcome::RdnaNative(check) if !check.passed() => Some(if conditional || check.assumption().is_some() { 2 } else { 1 }),
+        Outcome::RdnaOpcodes(domain) if domain.fail.iter().any(|&word| word != 0) => Some(4),
         Outcome::MaskEqual { .. } | Outcome::WordEquality => Some(4),
         Outcome::Tainted { pass: false } => Some(8),
         Outcome::ProbeObserved => Some(8),

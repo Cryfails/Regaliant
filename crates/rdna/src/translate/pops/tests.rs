@@ -580,3 +580,67 @@ fn pops_replay_protocol_visits_native_positive_and_negative_fixtures() {
         }
     }
 }
+
+#[test]
+fn pops_shared_predicates_have_native_witnesses() {
+    let scene = spec(0, 0, RSRC2_LOAD_COLLISION_WAVEID, true);
+    let valid = fixture(1, 10, false, false, &[sop1("s_mov_b32", 29, 132)]);
+    let mut audit = wave_checks::witnesses::Audit::default();
+    let mut evaluate = |words: &[u32], scene: &Spec, expected: Option<&str>| {
+        let code = crate::decode_native_program(words).unwrap();
+        assert_eq!(prepare(&code, scene).err().as_deref(), expected, "{words:x?}");
+        let _ = observe_prepare(&code, scene, |row| audit.visit(row));
+    };
+    let before = native(&valid.words, &scene, true).unwrap().spirv;
+    evaluate(&valid.words, &scene, None);
+    assert_eq!(native(&valid.words, &scene, true).unwrap().spirv, before);
+    let mut valid_join = valid.words.clone();
+    // Both edges reach END with the interlock closed. EXECZ leaves the
+    // removed poll's SCC scratch out of the branch condition.
+    valid_join[valid.release + 1] = sopp("s_cbranch_execz", 0);
+    evaluate(&valid_join, &scene, None);
+
+    evaluate(&valid.words, &Spec { user_base: 105, ..scene.clone() }, Some(INPUT_UNAVAILABLE));
+    let packer = [sopk("s_setreg_b32", 10, 25 | (2 << 11)), END];
+    evaluate(&packer, &Spec { stage: Stage::Vertex, ..scene.clone() }, Some(COLLISION_STATE));
+    evaluate(&packer, &scene, Some(COLLISION_STATE));
+    let mut no_guard = valid.words.clone();
+    no_guard[valid.start] = sopp("s_nop", 0);
+    evaluate(&no_guard, &scene, Some(WAIT_SEQUENCE));
+
+    let indirect = sop1("s_setpc_b64", 0, 20);
+    evaluate(&[sop1("s_mov_b32", 29, 1), END], &scene, Some(COLLISION_STATE));
+    evaluate(&[indirect, END], &scene, Some(COLLISION_STATE));
+    let mut bad_successor = valid.words.clone();
+    bad_successor[0] = indirect;
+    evaluate(&bad_successor, &scene, Some(WAIT_SEQUENCE));
+
+    let mut trap = valid.words.clone();
+    trap[valid.body] = sopp("s_trap", 0);
+    evaluate(&trap, &scene, None);
+    evaluate(&trap, &Spec { cs_rsrc2: scene.cs_rsrc2 | super::super::RSRC2_TRAP_PRESENT, ..scene.clone() }, Some(WAIT_SEQUENCE));
+    let pending = fixture(1, 10, false, false, &[0xe070_2000, 0x8000_0100]);
+    evaluate(&pending.words, &scene, Some(WAIT_SEQUENCE));
+    let cross_lane = fixture(1, 10, false, false, &[0xd760_0004, 0x0001_3f11]);
+    evaluate(&cross_lane.words, &scene, Some(WAIT_SEQUENCE));
+
+    let mut premature_end = vec![sopp("s_cbranch_scc1", 1), END];
+    premature_end.extend_from_slice(&valid.words);
+    evaluate(&premature_end, &scene, Some(WAIT_SEQUENCE));
+    evaluate(&valid.words[..valid.words.len() - 1], &scene, Some(WAIT_SEQUENCE));
+    let mut conflicting_join = valid.words.clone();
+    conflicting_join[0] = sopp("s_cbranch_scc1", 0);
+    branch_to(&mut conflicting_join, 0, valid.release);
+    evaluate(&conflicting_join, &scene, Some(WAIT_SEQUENCE));
+
+    for enables in 0..4 {
+        let control = enables << 2;
+        assert_eq!(check_delivery(WAVE_DELIVERY, control).is_ok(), enables & 1 != 0);
+        observe_delivery(WAVE_DELIVERY, Some(control), |row| audit.visit(row));
+    }
+    audit.require_both(&[
+        DELIVERY, INPUT_RANGE, NON_FRAGMENT, NO_PROTOCOL, NO_START, LIVE_READ,
+        READ_SUCCESSOR, SUCCESSORS, VM_OR_TRAP, RELEASE_PHASE, NO_CROSS_LANE,
+        END_PHASE, NEXT_EDGE, JOIN_PHASE,
+    ]);
+}

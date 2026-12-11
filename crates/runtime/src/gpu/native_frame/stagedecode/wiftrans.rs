@@ -1,6 +1,7 @@
 //! Replay-only stage checks. Read at command entry, before any canonical writes.
 
 use super::*;
+use crate::gpu::native_pass::direct::{capture, store_id};
 use crate::gpu::native_frame::{
     compute::At,
     issue::{
@@ -667,6 +668,7 @@ pub(super) fn stages<C: Census>(
                 "-",
             );
             pixel_registers(regs, stages.device.barycentric, at, visit.scope);
+            visit.semantics(stages, addr);
             visit.stage(stages, PIXEL);
         }
         None => {
@@ -698,7 +700,38 @@ struct Visit<'a, 'm> {
     scope: &'a mut Scope,
 }
 
+impl capture::MemRead for Visit<'_, '_> {
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> Option<()> {
+        let range = GuestRange { base: addr, len: out.len() as u64 };
+        if self.unrun.as_ref().is_some_and(|book| book.covers(range))
+            || self.mem.arena.save_hole(range).is_some()
+            || self.mem.arena.gpu_image_dirty(range)
+            || self.mem.images.guest_sync_owed(self.mem.arena, range)
+        {
+            return None;
+        }
+        self.mem.arena.read(range, out).ok()
+    }
+}
+
 impl Visit<'_, '_> {
+    fn semantics<C: Census>(&mut self, stages: &NativeStages<C>, ps: u64) {
+        let vs = VERTEX.address(self.regs).filter(|&addr| addr != 0);
+        let mut words = |addr, kind, program_lo| {
+            let (StageObject::Found { header, kind: actual, .. }, _) = stages.objects.inspect(addr)? else {
+                return None;
+            };
+            if actual != kind {
+                return None;
+            }
+            let header = capture::saved_header_with(header, program_lo, self)?;
+            store_id::recorded_semantics(&header)
+        };
+        let inputs = words(ps, 1, PS_PROGRAM_LO);
+        let outputs = vs.and_then(|addr| words(addr, 2, NGG_PROGRAM_LO));
+        wiftrans_rdna::semantics(self.scope, self.at, PIXEL.part, outputs.as_deref(), inputs.as_deref());
+    }
+
     fn check(
         &mut self,
         stage: Stage,
@@ -858,7 +891,8 @@ impl Visit<'_, '_> {
             },
         );
         if let (Some(spec), Some(plan)) = (plain, plan) {
-            wiftrans_rdna::pops_protocol(self.scope, self.at, stage.part, &code.words, &code.insts, &spec);
+            let control = context(self.regs, targets::PA_SC_SHADER_CONTROL);
+            wiftrans_rdna::pops_protocol(self.scope, self.at, stage.part, &code.words, &code.insts, &spec, control);
             if !vertex {
                 let frame = crate::gpu::offer_modes::current().frame(ash::vk::ShaderStageFlags::FRAGMENT);
                 wiftrans_rdna::wave_or(self.scope, self.at, stage.part, &code.words, &code.insts, &spec, frame);

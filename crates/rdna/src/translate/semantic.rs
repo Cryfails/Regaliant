@@ -33,6 +33,7 @@
 //! for each interpolation.
 
 use super::PsInput;
+use super::what_if::NativePredicate;
 
 /// The Locations a semantic can name: the semantics `0..SEMANTIC_LOCATIONS` are their own Locations.
 pub const SEMANTIC_LOCATIONS: u32 = 28;
@@ -50,7 +51,11 @@ pub const INPUT_CONTROL: &str = "pixel_input_control";
 
 /// The Location of a semantic, `None` above the limit.
 pub fn semantic_location(s: u8) -> Option<u32> {
-    (u32::from(s) < SEMANTIC_LOCATIONS).then_some(u32::from(s))
+    location_check(s).passed().then_some(u32::from(s))
+}
+
+pub(super) fn location_check(s: u8) -> NativePredicate {
+    NativePredicate::evaluated(u32::from(s) < SEMANTIC_LOCATIONS)
 }
 
 /// A vertex stage's parameters by semantic: `(parameter, semantic)` of the first output word of each semantic that has a
@@ -83,7 +88,7 @@ pub fn ps_inputs(inputs: &[u32]) -> Result<Vec<PsInput>, &'static str> {
     inputs
         .iter()
         .map(|&w| {
-            if (w >> 20) & 3 != 0 {
+            if !input_control(w).passed() {
                 return Err(INPUT_CONTROL);
             }
             let location = semantic_location((w & 0xFF) as u8).ok_or(OVER_LOCATIONS)?;
@@ -94,12 +99,28 @@ pub fn ps_inputs(inputs: &[u32]) -> Result<Vec<PsInput>, &'static str> {
 
 /// Every pixel input has a vertex output word of its semantic, or its semantic is one the vertex stage writes as zero.
 pub fn check(outputs: &[u32], inputs: &[u32]) -> Result<(), &'static str> {
+    let have = output_semantics(outputs);
+    if inputs.iter().all(|&word| input_has_output(&have, word).passed()) { Ok(()) } else { Err(ABSENT) }
+}
+
+pub(super) fn input_control(word: u32) -> NativePredicate {
+    NativePredicate::evaluated((word >> 20) & 3 == 0)
+}
+
+pub(super) fn output_semantics(outputs: &[u32]) -> [bool; 256] {
     let mut have = [false; 256];
     for &w in outputs {
         have[(w & 0xFF) as usize] = true;
     }
-    let padded = |s: usize| s < 32 && PAD_SEMANTICS >> s & 1 != 0;
-    if inputs.iter().all(|&w| have[(w & 0xFF) as usize] || padded((w & 0xFF) as usize)) { Ok(()) } else { Err(ABSENT) }
+    have
+}
+
+pub(super) fn input_has_output(have: &[bool; 256], word: u32) -> NativePredicate {
+    let s = (word & 0xFF) as usize;
+    NativePredicate::with_proof(
+        have[s] || (s < 32 && PAD_SEMANTICS >> s & 1 != 0),
+        "vertex_output_semantic_list_and_pixel_input_word",
+    )
 }
 
 /// The presence word of a draw (`presence_info_offset`): bit `i` is set when a vertex output word has the semantic of pixel

@@ -6,13 +6,15 @@ use rdna::translate::{
     SgFrame, Spec, Stage,
     floatmode::FloatMode,
     posexport::Offer,
-    what_if::{self, Bounded, Masked, Projection, Verdict, Visit},
+    what_if::{self, Bounded, Masked, NativePredicate, OpcodeDomain, OpcodeSet, Projection, Verdict, Visit},
 };
 use std::{collections::HashMap, sync::Arc};
 
 fn record(scope: &mut Scope, at: At, part: u8, check: Visit) {
     let outcome = match check.verdict {
         Verdict::Exact(pass) => Outcome::Exact(pass),
+        Verdict::Native(check) => Outcome::RdnaNative(check),
+        Verdict::Opcodes(domain) => Outcome::RdnaOpcodes(domain),
         Verdict::Assumed { pass, proof } => Outcome::Assumed { pass, proof },
         Verdict::NotApplicable(selector) => Outcome::NotApplicable(selector),
         Verdict::Projected(domain) => Outcome::RdnaProjection(domain),
@@ -41,8 +43,8 @@ struct Program {
     decoder: Arc<[Visit]>,
     vgprs: Option<Arc<[Visit]>>,
     wave_or: Vec<(Spec, SgFrame, Arc<[Visit]>)>,
-    pops_instructions: [Option<Arc<[Visit]>>; 2],
-    pops: Vec<(Spec, Arc<[Visit]>)>,
+    pops_instructions: [Option<Arc<[Visit]>>; 3],
+    pops: Vec<(Spec, Arc<[Visit]>, Option<u32>)>,
 }
 
 impl Programs {
@@ -61,7 +63,7 @@ impl Programs {
             decoder: rows.into(),
             vgprs: None,
             wave_or: Vec::new(),
-            pops_instructions: [None, None],
+            pops_instructions: [None, None, None],
             pops: Vec::new(),
         });
         entries.last_mut().unwrap()
@@ -80,6 +82,7 @@ pub(crate) fn vgprs(scope: &mut Scope, at: At, part: u8, words: &[u32], insts: &
     let rows = Arc::clone(program.vgprs.get_or_insert_with(|| {
         let mut rows = Vec::new();
         rdna::vgprs::what_if_bounded(insts, |row| rows.push(row));
+        rdna::vgprs::what_if_opcodes(insts, |row| rows.push(row));
         rows.into()
     }));
     for &row in rows.iter() {
@@ -96,7 +99,11 @@ pub(crate) fn pops_instructions(
     stage: Stage,
 ) {
     let program = scope.rdna_programs.program(words);
-    let family = usize::from(stage == Stage::Fragment);
+    let family = match stage {
+        Stage::Vertex => 0,
+        Stage::Fragment => 1,
+        Stage::Compute => 2,
+    };
     let rows = Arc::clone(program.pops_instructions[family].get_or_insert_with(|| {
         let mut rows = Vec::new();
         what_if::pops_instructions(insts, stage, |row| rows.push(row));
@@ -114,19 +121,23 @@ pub(crate) fn pops_protocol(
     words: &[u32],
     insts: &[rdna::Inst],
     spec: &Spec,
+    control: Option<u32>,
 ) {
     let program = scope.rdna_programs.program(words);
-    let rows = if let Some((_, rows)) = program.pops.iter().find(|(key, _)| key == spec) {
-        Arc::clone(rows)
+    let (rows, required) = if let Some((_, rows, required)) = program.pops.iter().find(|(key, _, _)| key == spec) {
+        (Arc::clone(rows), *required)
     } else {
         let mut rows = Vec::new();
-        what_if::pops_protocol(insts, spec, |row| rows.push(row));
+        let required = what_if::pops_protocol(insts, spec, |row| rows.push(row));
         let rows: Arc<[Visit]> = rows.into();
-        program.pops.push((spec.clone(), Arc::clone(&rows)));
-        rows
+        program.pops.push((spec.clone(), Arc::clone(&rows), required));
+        (rows, required)
     };
     for &row in rows.iter() {
         record(scope, at, part, row);
+    }
+    if let Some(required) = required {
+        what_if::pops_delivery(required, control, |row| record(scope, at, part, row));
     }
 }
 
@@ -161,15 +172,16 @@ pub(crate) fn wave_or(
     for &row in rows.iter() {
         // An insufficient optional optimization proof does not refuse the
         // stage when the translator can lower the original instruction.
-        let outcome = if let Verdict::Exact(pass) = row.verdict {
-            Outcome::Selector {
+        let outcome = match row.verdict {
+            Verdict::Exact(pass) => Outcome::Selector {
                 taken: pass,
                 route: "wave_or_proof",
-            }
-        } else if let Verdict::Residual(reason) = row.verdict {
-            Outcome::Unresolved(reason)
-        } else {
-            unreachable!("wave-OR emits exact proof results or a named residual");
+            },
+            Verdict::Native(check) => Outcome::RdnaWaveProof(check),
+            Verdict::Projected(domain) => Outcome::RdnaWaveProjection(domain),
+            Verdict::Masked(domain) => Outcome::RdnaWaveMasked(domain),
+            Verdict::Residual(reason) => Outcome::Unresolved(reason),
+            _ => unreachable!("wave-OR visit has no other outcomes"),
         };
         wiftrans::record(
             scope,
@@ -209,6 +221,10 @@ pub(crate) fn float_mode(
 
 pub(crate) fn dpp(scope: &mut Scope, at: At, part: u8, code: &[rdna::Inst]) {
     what_if::dpp(code, |row| record(scope, at, part, row));
+}
+
+pub(crate) fn semantics(scope: &mut Scope, at: At, part: u8, outputs: Option<&[u32]>, inputs: Option<&[u32]>) {
+    what_if::semantic_inputs(outputs, inputs, |row| record(scope, at, part, row));
 }
 
 pub(crate) fn lds_size(scope: &mut Scope, at: At, part: u8, rsrc2: Option<u32>) {
@@ -302,6 +318,59 @@ pub(super) fn describe_bounded(domain: Bounded, reason: &str) -> String {
             domain.max
         )
     }
+}
+
+pub(super) fn describe_native(check: NativePredicate, reason: &str) -> String {
+    use std::fmt::Write;
+    let label = if check.passed() { "PASS" } else { "FAIL" };
+    let mut text = match check.assumption() {
+        Some(proof) => format!("mode=ASSUMED({proof}) outcome={label} native_predicate=true reason={reason}"),
+        None => format!("mode=EXACT outcome={label} native_predicate=true reason={reason}"),
+    };
+    if let Some(structure) = check.program_structure() {
+        let _ = write!(text, " structure={structure}");
+    }
+    text
+}
+
+pub(super) fn describe_opcodes(domain: &OpcodeDomain, reason: &str) -> String {
+    let ranges = |set: &OpcodeSet| {
+        use std::fmt::Write;
+        let has = |n: u16| set[usize::from(n / 64)] & (1 << (n % 64)) != 0;
+        let mut text = String::new();
+        let mut n = 0;
+        while n < domain.encodings {
+            if !has(n) {
+                n += 1;
+                continue;
+            }
+            let first = n;
+            n += 1;
+            while n < domain.encodings && has(n) {
+                n += 1;
+            }
+            if !text.is_empty() {
+                text.push(',');
+            }
+            let _ = write!(text, "{first:#x}");
+            if n - 1 != first {
+                let _ = write!(text, "..={:#x}", n - 1);
+            }
+        }
+        if text.is_empty() { "-".into() } else { text }
+    };
+    let pass = ranges(&domain.pass);
+    let fail = ranges(&domain.fail);
+    let label = match (pass.as_str(), fail.as_str()) {
+        ("-", "-") => "N/A",
+        ("-", _) => "FAILS-FOR-ALL",
+        (_, "-") => "PASSES-FOR-ALL",
+        _ => "DEPENDS",
+    };
+    format!(
+        "mode=OVER-VALUES outcome={label} domain={}:0..={:#x} path={} held={:?} coverage=applicable_opcodes pass={pass} fail={fail} reason={reason}",
+        domain.format, domain.encodings - 1, domain.path, domain.held,
+    )
 }
 
 pub(super) fn describe_masked(domain: Masked, reason: &str) -> String {

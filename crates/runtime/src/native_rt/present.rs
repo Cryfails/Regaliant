@@ -1604,10 +1604,10 @@ unsafe fn own_ffx_switch(o: &mut Own, on: bool) -> Result<(), String> {
             o.ffx_lib = Some(lib);
         }
         let queues = ::native::upscale::fsrfg::Queues { game: (o.queue, o.family), game_shared: o.shared, present: q[0], acquire: q[1], compute: q[2] };
+        // (AMD's waits for the executor's queue take its lock, `below::route_lib`: its device
+        // waits always, its queue waits where the presenter shares that queue.)
+        let _ = ::native::upscale::dlss::below::QUEUE_FNS.set(o.device.clone());
         if o.shared {
-            // (AMD's waits for the presenter's queue, the executor's, take its lock:
-            // `below::route_lib`.)
-            let _ = ::native::upscale::dlss::below::QUEUE_FNS.set(o.device.clone());
             ::native::upscale::dlss::below::LOCKED_QUEUE.store(o.queue.as_raw(), Relaxed);
         }
         // (AMD's swapchain takes the window: the presenter's own destroyed first.)

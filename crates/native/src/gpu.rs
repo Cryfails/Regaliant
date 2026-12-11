@@ -398,6 +398,9 @@ pub static QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Native's queues by name, for other libraries' use of them in the log (`queue_name`): the
 /// executor's, the presenter's, the compute queue and the second compute queue.
 static QUEUE_NAMES: std::sync::Mutex<Vec<(u64, &'static str)>> = std::sync::Mutex::new(Vec::new());
+const Q_EXEC: &str = "the executor's queue";
+const Q_COMPUTE: &str = "the compute queue";
+const Q_JOIN: &str = "the second compute queue";
 
 /// The device is made with AMD's frame generation swapchain's three queues (`Gpu::fg_queues`):
 /// set by the runtime where that library is in the upscalers folder, before the device is made.
@@ -442,6 +445,19 @@ fn fg_queues_from(families: &[vk::QueueFamilyProperties], counts: &mut Vec<(u32,
 pub fn queue_name(q: vk::Queue) -> Option<&'static str> {
     use ash::vk::Handle;
     QUEUE_NAMES.lock().ok().and_then(|v| v.iter().find(|x| x.0 == q.as_raw()).map(|x| x.1))
+}
+
+/// The queues a device-wide wait of a routed library waits for one at a time
+/// (`dlss::below::lib_device_wait_idle`), each with whether `QUEUE_LOCK` guards it: the
+/// executor's (locked), the presenter's own and AMD's frame generation's. The executor's compute
+/// lanes' queues are left out (only the executor's threads submit there, without the lock, and
+/// no library's work goes there).
+pub fn device_wait_queues() -> Vec<(vk::Queue, bool)> {
+    use ash::vk::Handle;
+    QUEUE_NAMES
+        .lock()
+        .map(|v| v.iter().filter(|x| x.1 != Q_COMPUTE && x.1 != Q_JOIN).map(|x| (vk::Queue::from_raw(x.0), x.1 == Q_EXEC)).collect())
+        .unwrap_or_default()
 }
 
 /// Takes `QUEUE_LOCK` (a poisoned lock taken all the same: it guards no data).
@@ -2579,7 +2595,7 @@ impl Gpu {
         if let Ok(mut v) = QUEUE_NAMES.lock() {
             use ash::vk::Handle;
             v.clear();
-            v.extend([(Some(queue), "the executor's queue"), (pqueue, "the presenter's queue"), (cqueue, "the compute queue"), (jqueue, "the second compute queue")].into_iter().filter_map(|(q, n)| q.map(|q| (q.as_raw(), n))));
+            v.extend([(Some(queue), Q_EXEC), (pqueue, "the presenter's queue"), (cqueue, Q_COMPUTE), (jqueue, Q_JOIN)].into_iter().filter_map(|(q, n)| q.map(|q| (q.as_raw(), n))));
             if let Some(f) = &fg_queues {
                 v.extend([(f[0].2.as_raw(), "AMD frame generation's present queue"), (f[1].2.as_raw(), "AMD frame generation's image acquire queue"), (f[2].2.as_raw(), "AMD frame generation's async compute queue")]);
             }

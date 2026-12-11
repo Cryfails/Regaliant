@@ -570,6 +570,7 @@ pub mod below {
     static LIB_PRESENT: AtomicUsize = AtomicUsize::new(0);
     static LIB_CREATE: AtomicUsize = AtomicUsize::new(0);
     static LIB_WAIT_IDLE: AtomicUsize = AtomicUsize::new(0);
+    static LIB_DEVICE_WAIT: AtomicUsize = AtomicUsize::new(0);
 
     /// The queue whose waits from a routed library take native's queue lock (`route_lib`): the
     /// executor's queue where the presenter shares it (null: none).
@@ -672,14 +673,20 @@ pub mod below {
         }
     }
 
-    /// `lib`'s own imports of the driver's present, swapchain making and queue wait routed
-    /// through native's (AMD's frame generation library, which calls vulkan-1.dll itself rather
-    /// than through Streamline): its presents through the hook (`set_hook`), its swapchains made
-    /// with `ADD_USAGE` and kept (`made`), its waits for `LOCKED_QUEUE` under native's queue lock.
+    /// `lib`'s own imports of the driver's present, swapchain making and queue and device waits
+    /// routed through native's (AMD's frame generation library, which calls vulkan-1.dll itself
+    /// rather than through Streamline): its presents through the hook (`set_hook`), its
+    /// swapchains made with `ADD_USAGE` and kept (`made`), its waits for `LOCKED_QUEUE` and the
+    /// executor's queue under native's queue lock (`lib_device_wait_idle`).
     /// What happened to each, for the log.
     pub fn route_lib(lib: &Lib) -> Vec<String> {
         let mut said = Vec::new();
-        let routes: [(&str, usize, &AtomicUsize); 3] = [("vkQueuePresentKHR", lib_present as *const () as usize, &LIB_PRESENT), ("vkCreateSwapchainKHR", lib_create as *const () as usize, &LIB_CREATE), ("vkQueueWaitIdle", lib_wait_idle as *const () as usize, &LIB_WAIT_IDLE)];
+        let routes: [(&str, usize, &AtomicUsize); 4] = [
+            ("vkQueuePresentKHR", lib_present as *const () as usize, &LIB_PRESENT),
+            ("vkCreateSwapchainKHR", lib_create as *const () as usize, &LIB_CREATE),
+            ("vkQueueWaitIdle", lib_wait_idle as *const () as usize, &LIB_WAIT_IDLE),
+            ("vkDeviceWaitIdle", lib_device_wait_idle as *const () as usize, &LIB_DEVICE_WAIT),
+        ];
         for (name, with, at) in routes {
             if at.load(Relaxed) != 0 {
                 continue;
@@ -725,24 +732,8 @@ pub mod below {
             return unsafe { real(queue) };
         }
         match QUEUE_FNS.get() {
-            // SAFETY: the device's functions, the queue its own; the fence made, waited for and
-            // destroyed here.
-            Some(d) => unsafe {
-                let fence = match d.create_fence(&vk::FenceCreateInfo::default(), None) {
-                    Ok(f) => f,
-                    Err(e) => return e,
-                };
-                let r = {
-                    let _g = crate::gpu::queue_lock();
-                    d.queue_submit(queue, &[], fence)
-                };
-                let r = r.and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX));
-                d.destroy_fence(fence, None);
-                match r {
-                    Ok(()) => vk::Result::SUCCESS,
-                    Err(e) => e,
-                }
-            },
+            // SAFETY: the device's functions, the queue native's locked one.
+            Some(d) => unsafe { locked_wait(d, queue) },
             None => {
                 let _g = crate::gpu::queue_lock();
                 unsafe { real(queue) }
@@ -750,7 +741,63 @@ pub mod below {
         }
     }
 
-    /// The device's functions for `lib_wait_idle` (set with `LOCKED_QUEUE`).
+    /// The wait for native's locked queue `queue` to empty: an empty submission with a fence
+    /// under native's queue lock, then the fence waited for without it.
+    ///
+    /// # Safety
+    /// `queue` is `d`'s, and native's queue lock guards it.
+    unsafe fn locked_wait(d: &ash::Device, queue: vk::Queue) -> vk::Result {
+        // SAFETY: the caller's contract; the fence made, waited for and destroyed here.
+        unsafe {
+            let fence = match d.create_fence(&vk::FenceCreateInfo::default(), None) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            let r = {
+                let _g = crate::gpu::queue_lock();
+                d.queue_submit(queue, &[], fence)
+            };
+            let r = r.and_then(|()| d.wait_for_fences(&[fence], true, u64::MAX));
+            d.destroy_fence(fence, None);
+            match r {
+                Ok(()) => vk::Result::SUCCESS,
+                Err(e) => e,
+            }
+        }
+    }
+
+    /// The library's wait for the whole device: native's queues that can hold its work waited
+    /// for one at a time (`gpu::device_wait_queues`) rather than the driver's device wait, which
+    /// uses every queue of the device while the executor's thread submits to its own (the
+    /// validation layer named it each time frame generation was turned on or off, runs
+    /// 20261211-065940 and -073820). The executor's queue as `locked_wait`; the presenter's queue
+    /// and AMD's own with the driver's queue wait, as the library's own calls do (their threads
+    /// are the caller's and the library's).
+    unsafe extern "system" fn lib_device_wait_idle(device: vk::Device) -> vk::Result {
+        // SAFETY: the library's import of the driver's function, kept by `route_lib`.
+        let real: vk::PFN_vkDeviceWaitIdle = unsafe { std::mem::transmute::<usize, vk::PFN_vkDeviceWaitIdle>(LIB_DEVICE_WAIT.load(Relaxed)) };
+        let queues = crate::gpu::device_wait_queues();
+        let Some(d) = QUEUE_FNS.get().filter(|d| d.handle() == device && !queues.is_empty()) else {
+            return unsafe { real(device) };
+        };
+        let mut r = vk::Result::SUCCESS;
+        for (q, locked) in queues {
+            // SAFETY: the device's own queues (`device_wait_queues`); a locked one under native's
+            // queue lock.
+            let w = if locked {
+                unsafe { locked_wait(d, q) }
+            } else {
+                unsafe { d.queue_wait_idle(q) }.map_or_else(|e| e, |()| vk::Result::SUCCESS)
+            };
+            if r == vk::Result::SUCCESS {
+                r = w;
+            }
+        }
+        r
+    }
+
+    /// The device's functions for `lib_wait_idle` and `lib_device_wait_idle` (set when AMD's
+    /// swapchain is first made).
     pub static QUEUE_FNS: OnceLock<ash::Device> = OnceLock::new();
 
     type Gpa = unsafe extern "system" fn(HMODULE, *const u8) -> FARPROC;

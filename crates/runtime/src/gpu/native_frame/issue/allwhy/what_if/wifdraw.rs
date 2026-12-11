@@ -476,7 +476,7 @@ impl AbsentOperand {
         Input {
             row: self.row, scenario: Self::SCENARIO, class: self.class,
             occurrence: Occurrence { command: at.cmd(), version: at.seq, generation: 0 },
-            run, provenance: Provenance::Absent { operand: self.operand, stop: self.stop },
+            run, provenance: Provenance::Absent { operand: self.operand, stop: self.stop, bytes: None },
             device_offer: 0, specialization,
         }
     }
@@ -523,6 +523,7 @@ pub(super) fn report_sealed_draw(batch: &rdna::seal::WitnessBatch, text: &mut St
 pub(crate) use crate::gpu::native_frame::draw::tests::witness_draw::fixdrawsc::{
     batches as fixdrawsc_batches, domains as fixdrawsc_domains, retirements as fixdrawsc_retirements,
     absent_resolve_stops as fixm3b2_absent_resolve_stops, ABSENT_RESOLVE_AT as FIXM3B2_ABSENT_RESOLVE_AT,
+    absent_program_stops as fixm3b2b_absent_program_stops,
 };
 #[cfg(test)]
 pub(crate) use crate::gpu::native_frame::draw::tests::witness_fixdrawsa::domains as fixdrawsa_domains;

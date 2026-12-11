@@ -474,8 +474,14 @@ fn all_five_catalogues_use_one_audit() {
     let resolve_absent = wifdraw::FIXM3B2_ABSENT_RESOLVE_AT;
     let resolve_absent = crate::gpu::native_frame::draw::RESOLVE_UNREACHED_AFTER_VIEWS
         .input(resolve_absent, Run::Fixture, "fixed_color_resolve");
-    let absent = vec![resolve_absent_proof(&resolve_absent)];
+    let mut absent = vec![resolve_absent_proof(&resolve_absent)];
     expected.push(resolve_absent);
+    // fixm3b2b: the native code-only stops over a missing vertex and pixel program.
+    let (program_present, program_stops, program_expected) = wifdraw::fixm3b2b_absent_program_stops();
+    draw_batches.push(program_present);
+    draw_batches.extend(program_stops);
+    absent.extend(program_expected.iter().map(program_absent_proof));
+    expected.extend(program_expected);
 
     let (range, mut range_inputs) = seal_fixtures::collect();
     let range_a = fixrangea_fixtures::collect(&mut range_inputs);
@@ -880,6 +886,105 @@ fn fixm3b2_resolve_absent_after_view_stop() {
     assert!(audit.missing().iter().all(|gap| !(gap.contains(" | draw.resolve.target_view | ")
         && gap.contains("branch=draw.resolve.target_view.bound "))), "{}", audit.report());
     assert!(view_gaps(&audit) >= 1, "the refused arms of the view row itself stay open");
+}
+
+/// What a missing stage program was searched in. The fixture's arena holds no byte of the range and no executed write,
+/// staged copy or GPU resource of the frame names it.
+const PROGRAM_ABSENT_SEARCHED: &[(SearchSource, SearchResult<'static>)] = &[
+    (SearchSource::CommandCapture,
+        SearchResult::Absent("the capture's arena holds no byte at the program's range: the program read was refused")),
+    (SearchSource::HostMappings,
+        SearchResult::Absent("no host mapping covers the program's guest range")),
+    (SearchSource::RunAllWriterVersions,
+        SearchResult::Absent("the executed-write log of the frame holds no write overlapping the program's range")),
+    (SearchSource::StagingAliasPlaneLifetimes,
+        SearchResult::Absent("no staged copy, alias or plane holds the program's range")),
+    (SearchSource::GpuResources,
+        SearchResult::Absent("no image or buffer of the frame was made over the program's range")),
+];
+
+/// The proof for one missing program at its occurrence: it names exactly the range the native stop carried.
+fn program_absent_proof(input: &Input) -> AbsentInputProof<'static> {
+    let rdna::seal::Provenance::Absent { operand, bytes, .. } = &input.provenance else {
+        panic!("a missing program carries an absent operand");
+    };
+    AbsentInputProof {
+        row: input.row,
+        run: input.run,
+        operand: *operand,
+        bytes: bytes.clone(),
+        consumer: input.occurrence,
+        writer: None,
+        expected_writer: "the game's own program bytes at the stage's SPI_SHADER_PGM address",
+        searched: PROGRAM_ABSENT_SEARCHED,
+        reference: "fixm3b2b_missing_program_absent",
+    }
+}
+
+#[test]
+fn fixm3b2b_missing_program_absent() {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw;
+    let (present, stops, expected) = wifdraw::fixm3b2b_absent_program_stops();
+    let runtime = catalogues::runtime_path();
+    let draw = catalogues::Catalogue::in_tree(runtime, "wifdraw").unwrap();
+    let rows = draw.catalogue_rows().unwrap();
+    let entries = draw.entries().unwrap();
+    let row = crate::gpu::native_frame::draw::INERT_CODE_MISSING_PROGRAM_ROW;
+    assert_eq!(entries.iter().filter(|entry| entry.row == row).count(), 2);
+    // Each stop carries its own program's range: stage, guest address and length.
+    for (stop, want) in stops.iter().zip(&expected) {
+        let carried: Vec<_> = stop.events().filter(|(_, _, input)| input.row == row).map(|(event, _, input)| {
+            assert_eq!(event.branch(), "draw.inert_stage_code.program_absent");
+            assert_eq!(event.outcome(), rdna::seal::Outcome::Fail);
+            input.clone()
+        }).collect();
+        assert_eq!(carried, [want.clone()]);
+    }
+    let missing_gaps = |audit: &Audit| audit.missing().iter()
+        .filter(|gap| gap.contains(" | draw.inert_stage_code_missing_program | ") && gap.contains("part=missing input")).count();
+    let proofs: Vec<_> = expected.iter().map(program_absent_proof).collect();
+    let all = [&present, &stops[0], &stops[1]];
+
+    // Absent: both stops committed and each proof names its range.
+    let audit = audit_absent(&rows, &entries, &all, &expected, &proofs);
+    assert_eq!(audit.families["wifdraw"].residual, 1, "{}", audit.report());
+    assert_eq!(missing_gaps(&audit), 0, "{}", audit.report());
+
+    // No proof, or a proof naming a different range (another address, another length, no bytes), stays a gap.
+    let audit = audit_absent(&rows, &entries, &all, &expected, &[]);
+    assert_eq!(audit.families["wifdraw"].residual, 0);
+    assert_reason(&audit, "draw.inert_stage_code_missing_program", "draw.inert_stage_code.program_absent", Missing::UnprovedAbsence);
+    let vertex = expected[0].provenance.clone();
+    let rdna::seal::Provenance::Absent { bytes: Some(range), .. } = vertex else { panic!("vertex range") };
+    for bytes in [Some(range.start + 0x100..range.end + 0x100), Some(range.start..range.end + 4), None] {
+        let wrong = [AbsentInputProof { bytes, ..program_absent_proof(&expected[0]) }, program_absent_proof(&expected[1])];
+        let audit = audit_absent(&rows, &entries, &all, &expected, &wrong);
+        assert_eq!(audit.families["wifdraw"].residual, 0, "{}", audit.report());
+        assert!(missing_gaps(&audit) >= 1);
+    }
+    // A proof that skips a source, or finds the range GPU-resident, stays a gap.
+    let present_gpu = [PROGRAM_ABSENT_SEARCHED[0], PROGRAM_ABSENT_SEARCHED[1], PROGRAM_ABSENT_SEARCHED[2],
+        PROGRAM_ABSENT_SEARCHED[3], (SearchSource::GpuResources, SearchResult::Present("image over the program range"))];
+    for searched in [&PROGRAM_ABSENT_SEARCHED[..4], &present_gpu[..]] {
+        let wrong = [AbsentInputProof { searched, ..program_absent_proof(&expected[0]) }, program_absent_proof(&expected[1])];
+        let audit = audit_absent(&rows, &entries, &all, &expected, &wrong);
+        assert_eq!(audit.families["wifdraw"].residual, 0);
+    }
+    // One stage's stop alone leaves the other class open.
+    let audit = audit_absent(&rows, &entries, &[&present, &stops[0]], &expected, &proofs);
+    assert_eq!(audit.families["wifdraw"].residual, 0);
+    assert!(missing_gaps(&audit) >= 1);
+
+    // Present: the program is read and stores nothing. The route takes its pass arm, the inert-code row's own
+    // witness, and the missing-input row has no event.
+    assert!(present.events().all(|(_, _, input)| input.row != row));
+    assert!(present.events().any(|(event, _, input)| input.row.check == "draw.inert_stage_code"
+        && event.branch() == "draw.inert_stage_code.no_stores"));
+    let audit = audit_absent(&rows, &entries, &[&present], &expected, &proofs);
+    assert_eq!(audit.families["wifdraw"].residual, 0);
+    assert!(missing_gaps(&audit) >= 1);
+    assert!(audit.missing().iter().all(|gap| !(gap.contains(" | draw.inert_stage_code | ")
+        && gap.contains("branch=draw.inert_stage_code.no_stores "))), "{}", audit.report());
 }
 
 #[test]

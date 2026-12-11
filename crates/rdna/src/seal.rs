@@ -138,6 +138,8 @@ pub enum Provenance {
     Absent {
         operand: &'static str,
         stop: &'static str,
+        /// The operand's guest bytes when it has any (an absent program's range); an unreached native result has none.
+        bytes: Option<Range<u64>>,
     },
 }
 

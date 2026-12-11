@@ -630,6 +630,67 @@ pub(crate) fn absent_resolve_stops() -> (rdna::seal::WitnessBatch, Vec<rdna::sea
 
 pub(crate) const ABSENT_RESOLVE_AT: At = AT;
 
+/// A registered vertex program and an unregistered pixel program at guest addresses the fixture arena does not hold
+/// (it holds 0x10_0000..0x50_0000): their bytes exist nowhere for the command.
+pub(crate) const MISSING_VERTEX: u64 = 0x80_0000;
+pub(crate) const MISSING_VERTEX_SIZE: usize = 12;
+pub(crate) const MISSING_PIXEL: u64 = 0x90_0000;
+
+/// fixm3b2b: the native code-only route of a draw whose stages did not prepare (SPI_SHADER_PGM_RSRC1_GS.PRIV) and
+/// whose registers write nothing. Present: the vertex program is read and stores nothing (the route's pass arm).
+/// Absent: the vertex program is registered at an address the arena does not hold, then the vertex program is
+/// read and the pixel program's address is unregistered and unheld. Each stop carries its program's range.
+/// Returns the present batch, the two stop batches and the two inputs the stops must carry.
+pub(crate) fn absent_program_stops() -> (rdna::seal::WitnessBatch, Vec<rdna::seal::WitnessBatch>, Vec<rdna::seal::Input>) {
+    use crate::gpu::native_frame::draw::{MissingProgram, ProgramStage, missing_program_input};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    crate::gpu::native_pass::direct::device::enable_tool();
+    crate::gpu::vk::init().expect("native draw seal fixtures require Vulkan");
+    crate::hle::kernel::time::init_fixture_once(1_000_000_000);
+    let mut rig = NativeRig::new();
+    let mut regs = native_regs(decompress_regs());
+    assert!(regs.write_by_addr(0xb228, regs.sh[0x8a] | (1 << 20)));
+    let held = rig.arena.base..rig.arena.base + rig.arena.bytes.len() as u64;
+    assert!(!held.contains(&MISSING_VERTEX) && !held.contains(&MISSING_PIXEL));
+    let refused = |verdict: Verdict| assert!(matches!(verdict, Verdict::Skip(_) | Verdict::SkipDetail(..)), "{verdict:?}");
+    rig.native_program(POSITION);
+    let (verdict, mut scope) = native_draw(&mut rig, &regs, AUTO, false);
+    assert_eq!(verdict, Verdict::Done);
+    let present = scope.take_sealed();
+    let mut stops = Vec::new();
+    // SPI_SHADER_PGM_LO_ES (0xb320) names the missing vertex program, registered with its size.
+    let mut vertex = regs.clone();
+    assert!(vertex.write_by_addr(0xb320, (MISSING_VERTEX >> 8) as u32));
+    rig.lane.stages = Box::new(NativeStages::with_registry(false, DeviceFacts::default(),
+        Arc::new(SavedProgram { address: MISSING_VERTEX, size: MISSING_VERTEX_SIZE })));
+    rig.unrun = Unrun::default();
+    let (verdict, mut scope) = native_draw(&mut rig, &vertex, AUTO, false);
+    refused(verdict);
+    stops.push(scope.take_sealed());
+    // SPI_SHADER_PGM_LO_PS (0xb020) names an unregistered, unheld pixel program; the vertex program is present.
+    let mut pixel = regs.clone();
+    assert!(pixel.write_by_addr(0xb020, (MISSING_PIXEL >> 8) as u32));
+    rig.native_program(POSITION);
+    rig.unrun = Unrun::default();
+    let (verdict, mut scope) = native_draw(&mut rig, &pixel, AUTO, false);
+    refused(verdict);
+    stops.push(scope.take_sealed());
+    rig.finish();
+    let expected = [
+        MissingProgram { stage: ProgramStage::Vertex, base: MISSING_VERTEX, len: MISSING_VERTEX_SIZE as u64 },
+        MissingProgram { stage: ProgramStage::Pixel, base: MISSING_PIXEL, len: 4 },
+    ].map(|program| {
+        let (class, provenance) = missing_program_input(program);
+        rdna::seal::Input {
+            row: crate::gpu::native_frame::draw::INERT_CODE_MISSING_PROGRAM_ROW,
+            scenario: allwhy::what_if::wifdraw::AbsentOperand::SCENARIO, class,
+            occurrence: rdna::seal::Occurrence { command: AT.cmd(), version: AT.seq, generation: 0 },
+            run: rdna::seal::Run::Fixture, provenance, device_offer: 0, specialization: "inert_stage_code",
+        }
+    });
+    (present, stops, expected.into())
+}
+
 #[test]
 fn fixdrawsc5_resolve_fixture_requires_legal_binds() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();

@@ -232,8 +232,8 @@ thread_local! {
 }
 
 impl Stages for FakeStages {
-    fn code_only(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<Vec<CodeStore>, &'static str> {
-        CODE_ONLY.with(|c| c.borrow().clone()).unwrap_or(Err("draw_stages_unprepared"))
+    fn code_only(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<Vec<CodeStore>, CodeRefusal> {
+        CODE_ONLY.with(|c| c.borrow().clone()).unwrap_or(Err("draw_stages_unprepared")).map_err(CodeRefusal::from)
     }
     fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {

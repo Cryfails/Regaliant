@@ -237,7 +237,8 @@ fn provenance_valid(input: &Input) -> bool {
         Provenance::Device { offer, observation } => {
             *offer == input.device_offer && !observation.is_empty()
         }
-        Provenance::Absent { operand, stop } => nonempty(operand) && nonempty(stop),
+        Provenance::Absent { operand, stop, bytes } => nonempty(operand) && nonempty(stop)
+            && bytes.as_ref().is_none_or(|bytes| !bytes.is_empty()),
     }
 }
 
@@ -273,7 +274,7 @@ fn admit(
         return Err(Missing::WrongInputIdentity);
     }
     admit_binding(event.witness, want)?;
-    if let Provenance::Absent { operand, stop } = input.provenance {
+    if let Provenance::Absent { operand, stop, .. } = input.provenance {
         // Only the failing arm of the named stop leaves the operand
         // unproduced. A passing stop means the input is present.
         if event.witness.predicate() != stop || event.witness.outcome() != Outcome::Fail {
@@ -440,14 +441,18 @@ fn valid_absence(
     // A missing premise, a varying class or a device observation is never
     // absent. A GPU-resident resource is present: every source must be searched
     // and found empty. An unreached native result has no guest bytes and no
-    // earlier writer to name.
+    // earlier writer to name; an absent guest operand names exactly the bytes
+    // the native stop carried.
+    let Provenance::Absent { bytes, .. } = &input.provenance else {
+        return false;
+    };
     if want.kind != InputKind::Tainted
         || proof.run != mode.run()
         || proof.run != input.run
         || proof.row != input.row
         || proof.consumer != input.occurrence
         || proof.operand != operand
-        || proof.bytes.is_some()
+        || proof.bytes.as_ref() != bytes.as_ref()
         || proof.writer.is_some()
         || !nonempty(proof.expected_writer)
         || proof.reference != want.proof

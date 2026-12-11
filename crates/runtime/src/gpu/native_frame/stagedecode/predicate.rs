@@ -13,29 +13,130 @@ use rdna::translate::SampleMode;
 
 #[derive(Clone, Copy, Debug)]
 pub struct StagePredicateVisit {
-    pass: bool,
+    outcome: Outcome,
     rules: &'static [Check],
+    site: Option<site::Site>,
 }
 
 impl StagePredicateVisit {
     #[inline]
     pub(crate) fn passes(self) -> bool {
-        self.pass
+        matches!(self.outcome, Outcome::Exact(true))
     }
 
-    pub(crate) fn rules(self) -> &'static [Check] {
-        self.rules
+    pub(crate) fn outcome(self) -> Outcome {
+        self.outcome
+    }
+
+    pub(super) fn new(outcome: Outcome, rules: &'static [Check]) -> Self {
+        Self { outcome, rules, site: None }
+    }
+
+    #[inline]
+    fn with_site(mut self, site: site::Site) -> Self {
+        self.site = Some(site);
+        self
+    }
+
+    pub(crate) fn rules(self) -> impl Iterator<Item = Check> {
+        self.rules.iter().copied().chain(self.site.map(Check::Site))
     }
 
     pub(crate) fn certifies(self, check: Check, outcome: Outcome) -> bool {
-        outcome == Outcome::Exact(self.pass) && self.rules.contains(&check)
+        outcome == self.outcome && self.rules().any(|rule| rule == check)
     }
 }
 
 macro_rules! visit {
     ($pass:expr; $($check:expr),+ $(,)?) => {
-        StagePredicateVisit { pass: $pass, rules: &[$($check),+] }
+        StagePredicateVisit::new(Outcome::Exact($pass), &[$($check),+])
     };
+}
+
+/// Keep the deciding Result match common to the production caller and
+/// replay. Neither a refusal at a prerequisite nor a projected input
+/// encoding is a witness to this branch.
+#[inline]
+pub(super) fn result<T, E>(
+    result: Result<T, E>,
+    rule: site::Site,
+) -> (Result<T, E>, StagePredicateVisit) {
+    let pass = match result {
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    (result, StagePredicateVisit::new(Outcome::Exact(pass), &[])
+        .with_site(rule))
+}
+
+#[inline]
+pub(super) fn optional<T>(value: Option<T>, rule: site::Site) -> (Option<T>, StagePredicateVisit) {
+    let pass = match value {
+        Some(_) => true,
+        None => false,
+    };
+    (value, StagePredicateVisit::new(Outcome::Exact(pass), &[])
+        .with_site(rule))
+}
+
+#[inline]
+pub(super) fn object_lookup<T>(value: Option<T>) -> (Option<T>, StagePredicateVisit, StagePredicateVisit) {
+    let (value, lookup) = optional(value, site::PROGRAM_OBJECT);
+    let skip = visit!(!lookup.passes(); Check::Site(site::PROGRAM_OBJECT_EXIT));
+    (value, lookup, skip)
+}
+
+#[inline]
+pub(super) fn output<T, E>(result: Result<T, E>) -> (Result<T, E>, StagePredicateVisit) {
+    let visit = visit!(result.is_ok(); Check::Translation);
+    (result, visit)
+}
+
+#[inline]
+pub(super) fn offer<T, E>(result: Result<T, E>) -> (Result<T, E>, StagePredicateVisit) {
+    let visit = visit!(result.is_ok(); Check::Offer);
+    (result, visit)
+}
+
+#[inline]
+pub(super) fn initial_spec<T, E>(result: Result<T, E>, vertex: bool) -> (Result<T, E>, StagePredicateVisit) {
+    let visit = if vertex {
+        visit!(result.is_ok(); Check::StageSpec, Check::Site(site::PRE_VERTEX_SPEC))
+    } else {
+        visit!(result.is_ok(); Check::StageSpec, Check::Site(site::PRE_PIXEL_SPEC))
+    };
+    (result, visit)
+}
+
+#[inline]
+pub(super) fn program_bytes<T, E>(result: Result<T, E>) -> (Result<T, E>, StagePredicateVisit) {
+    let visit = visit!(result.is_ok(); Check::ProgramBytes, Check::Site(site::PRE_PROGRAM));
+    (result, visit)
+}
+
+#[inline]
+pub(super) fn format(plan: &super::Planned) -> (Result<&super::translate::fmtplan::FormatPlan, &'static str>, StagePredicateVisit) {
+    let result = plan.fmt.as_deref().map_err(|name| *name);
+    (result, visit!(result.is_ok(); Check::FormatPlan, Check::Site(site::PROGRAM_FORMAT)))
+}
+
+#[inline]
+pub(super) fn empty_table(stood: &[super::StandIn]) -> StagePredicateVisit {
+    visit!(stood.iter().any(|s| s.hole == super::cs_refusal::IMAGE_TABLE_EXTENT);
+        Check::Site(site::PRE_TABLE_EXTENT))
+}
+
+#[inline]
+pub(super) fn pops(word: u32, offered: bool) -> (Result<super::targets::PopsForm, &'static str>, StagePredicateVisit) {
+    result(super::targets::pops_form(word, offered), site::PS_POPS)
+}
+
+#[inline]
+pub(super) fn pops_precedence(insts: &[rdna::Inst], spec: &super::Spec, fallback: Refuse) -> (Refuse, StagePredicateVisit) {
+    let alternative = super::translate::pops::delivery_mask(insts, spec)
+        .err().as_deref().and_then(super::pops_translation_refusal);
+    let visit = visit!(alternative.is_some(); Check::Site(site::PRE_POPS));
+    (alternative.unwrap_or(fallback), visit)
 }
 
 #[inline]
@@ -53,6 +154,38 @@ pub(super) fn program_proof(regs: &Regs, lo: u32) -> StagePredicateVisit {
     } else {
         visit!(pass; Check::ProgramAddress, Check::Site(site::PROGRAM_ADDRESS_PROOF), Check::Site(site::PROGRAM_ADDRESS_EXIT))
     }
+}
+
+#[inline]
+pub(super) fn survey_sample_applies(per_sample: Option<bool>) -> StagePredicateVisit {
+    visit!(per_sample != Some(false); Check::Site(site::SURVEY_SAMPLE_APPLIES))
+}
+
+#[inline]
+pub(super) fn survey_barycentric(barycentric: bool) -> StagePredicateVisit {
+    visit!(!barycentric; Check::Site(site::SURVEY_BARYCENTRIC))
+}
+
+#[inline]
+pub(super) fn survey_wrap(word: u32, reserved: u32) -> Option<StagePredicateVisit> {
+    (input_bits(word, reserved).passes() && input_offset(word).passes())
+        .then(|| visit!(super::pixel_input_wrap(word) == 0; Check::Site(site::SURVEY_WRAP_INPUT)))
+}
+
+#[inline]
+pub(super) fn mrt_class(word: u32) -> (u8, StagePredicateVisit) {
+    // gfx103 CB_COLOR_INFO.NUMBER_TYPE is a three-bit field. UINT and SINT
+    // require their own shader output type; the other forms share the float
+    // output class selected by pixel_spec.
+    let (class, route) = match (word >> 8) & 7 {
+        4 => (2, "uint"),
+        5 => (1, "sint"),
+        _ => (0, "float"),
+    };
+    (class, StagePredicateVisit::new(
+        Outcome::Disposition { route, encodings: None },
+        &[Check::Site(site::PS_MRT_CLASS)],
+    ))
 }
 
 #[inline]

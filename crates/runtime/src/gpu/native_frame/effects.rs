@@ -102,6 +102,11 @@ pub trait Host: Send + Sync {
     fn check_read(&self, _a: u64, _len: u64, _hole: &'static str) -> bool {
         true
     }
+    /// An actual CPU specimen for an unwalked packet, without adding a
+    /// canonical read or hole. Only the replay host supplies saved bytes.
+    fn what_if_command_word(&self, _addr: u64) -> Result<(u32, bool), &'static str> {
+        Err("command_word_source_unavailable")
+    }
     fn rd32(&self, a: u64) -> u32;
     fn rd64(&self, a: u64) -> u64;
     fn wr32(&self, a: u64, v: u32);

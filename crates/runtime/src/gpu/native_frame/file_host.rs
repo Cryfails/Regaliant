@@ -1012,6 +1012,40 @@ impl FileHost {
         self.fast::<1>(addr).map(|[byte]| byte)
     }
 
+    /// Read the replay's current CPU bytes without populating its cache or
+    /// adding canonical holes. A block in the saved index can supply bytes
+    /// even when the normal walk has never read that block.
+    pub(super) fn read_for_what_if(&self, a: u64, out: &mut [u8]) -> Result<(), &'static str> {
+        let mut filled = 0;
+        while filled < out.len() {
+            let addr = a.checked_add(filled as u64).ok_or("address_overflow")?;
+            let base = addr & BLOCK_MASK;
+            let offset = (addr - base) as usize;
+            let count = (BLOCK_BYTES as usize - offset).min(out.len() - filled);
+            let resident = self.mem.find(base);
+            if resident.is_some_and(|block| block.known_range(offset, count)) {
+                let block = resident.unwrap();
+                for (i, byte) in out[filled..filled + count].iter_mut().enumerate() {
+                    *byte = unsafe { std::ptr::read_volatile(block.ptr(offset + i)) };
+                }
+            } else {
+                let hash = self.st.lock().list.get(&base).copied();
+                let saved = hash.map(|hash| self.save.inflate_block(hash)).transpose()
+                    .map_err(|(kind, _)| kind)?;
+                for (i, byte) in out[filled..filled + count].iter_mut().enumerate() {
+                    let off = offset + i;
+                    *byte = if let Some(block) = resident.filter(|block| block.known_range(off, 1)) {
+                        unsafe { std::ptr::read_volatile(block.ptr(off)) }
+                    } else {
+                        *saved.as_ref().and_then(|block| block.get(off)).ok_or(HOLE_UNSAVED_READ)?
+                    };
+                }
+            }
+            filled += count;
+        }
+        Ok(())
+    }
+
     fn write_bytes(&self, a: u64, data: &[u8]) {
         self.scatter(a, data, None);
         self.wrote.lock().add(a, a.saturating_add(data.len() as u64));

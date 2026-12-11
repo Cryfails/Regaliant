@@ -1,0 +1,229 @@
+use super::*;
+use crate::gpu::native_frame::{
+    SparseHost,
+    issue::allwhy::{
+        CollectWithWhatIf, StrictCensus,
+        what_if::{
+            Scope, wiftrans,
+            witness_audit::{collect, collect_reader_without_hook},
+        },
+    },
+};
+use std::cell::Cell;
+
+thread_local! {
+    static FAIL_RESERVATION: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn take_reservation_failure() -> bool {
+    FAIL_RESERVATION.replace(false)
+}
+
+struct Capture;
+impl CommandHook for Capture {
+    fn command(&mut self, _: &CommandCtx<'_>) {}
+
+    fn what_if_reader_predicate(&mut self, at: At, visit: ReaderPredicateVisit) {
+        collect_reader_without_hook(at, visit);
+    }
+
+    fn what_if_reader(
+        &mut self,
+        at: At,
+        check: TranslationCheck,
+        outcome: WhatIfOutcome,
+        operand: Option<u64>,
+        why: &'static str,
+    ) {
+        let mut scope = Scope::default();
+        wiftrans::record(&mut scope, at, check, 0, outcome, operand, why);
+        collect(&scope);
+    }
+}
+
+const COMMAND: u64 = 0x1000;
+const DATA: u64 = 0x1800;
+
+fn packet(opcode: u32, payload: &[u32]) -> Vec<u32> {
+    let header = 3 << 30 | (payload.len() as u32 - 1) << 16 | opcode << 8;
+    std::iter::once(header)
+        .chain(payload.iter().copied())
+        .collect()
+}
+
+fn private(operation: u32, args: &[u32]) -> Vec<u32> {
+    let payload: Vec<_> = [DS_MAGIC, operation]
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect();
+    packet(op::NOP, &payload)
+}
+
+fn reader(words: &[u32], configured: bool, extra: &[u32]) -> Reader<CollectWithWhatIf> {
+    let host = Arc::new(SparseHost::new());
+    host.put(COMMAND, words);
+    host.put(DATA, extra);
+    host.set_limits(0x2000, 0x2000);
+    let mut reader = Reader::with_diagnostics("reader-audit", 0, true, host, Default::default());
+    if configured {
+        reader.hook = Some(Box::new(Capture));
+    }
+    reader
+}
+
+fn walk(words: &[u32], configured: bool, extra: &[u32]) -> Reader<CollectWithWhatIf> {
+    let mut reader = reader(words, configured, extra);
+    reader.run(COMMAND, words.len() as u32);
+    reader
+}
+
+pub(crate) fn audit_reader_fixtures() {
+    opcode_matches_and_flow();
+    policy_and_trace();
+    argument_view_partition();
+    reservation_failure_and_replay_live_boundaries();
+}
+
+fn opcode_matches_and_flow() {
+    // Every PAL type-3 opcode fits in eight bits. Run through the parser
+    // with one legal payload size for each arm; zero reserved bits are
+    // enough to enter every arm except the separate UCONFIG reserved arm.
+    for opcode in 0..=255 {
+        let minimum = pm4_min::PAYLOAD_MIN[opcode as usize];
+        if draw_or_dispatch(opcode) {
+            assert_eq!(minimum, 0);
+        }
+        let mut args = [0; 8];
+        if opcode == op::REWIND {
+            args[0] = 1 << 31;
+        }
+        walk(
+            &packet(opcode, &args[..usize::from(minimum.max(1))]),
+            true,
+            &[],
+        );
+    }
+    walk(&packet(op::SET_UCONFIG_REG_INDEX, &[1 << 16]), true, &[]);
+
+    // The listed AGC operation values each select an arm; all other u32
+    // values enter the same unmodelled arm. Use one member of that class.
+    for operation in [
+        pop::FLIP,
+        pop::WAIT_SAFE_FOR_RENDERING,
+        pop::WORKLOADS_ACTIVE,
+        pop::WORKLOAD_COMPLETE,
+        pop::LOD_STATS,
+        pop::CONTEXT_STATE,
+        pop::ACB_RESET,
+        pop::PUSH_MARKER,
+        pop::SET_MARKER,
+        pop::POP_MARKER,
+        pop::BRANCH,
+        pop::DRAW_INDEX_MULTI_INSTANCED,
+        u32::MAX,
+    ] {
+        let args = [0; 13];
+        let count = pm4_min::private_args_min(operation).unwrap_or(4) as usize;
+        walk(&private(operation, &args[..count]), true, &[]);
+    }
+    walk(
+        &packet(op::INDIRECT_BUFFER, &[DATA as u32, 0, 1 << 20 | 1]),
+        true,
+        &[2 << 30],
+    );
+    walk(&packet(op::COND_EXEC, &[DATA as u32, 0, 0, 1]), true, &[0]);
+    walk(&packet(op::REWIND, &[0]), true, &[]);
+}
+
+fn policy_and_trace() {
+    walk(&[0, 0], true, &[]); // Type 0 carries one following dword.
+    let overrun = packet(op::NOP, &[0, 0]);
+    walk(&overrun[..1], true, &[]);
+
+    let short = packet(op::COPY_DATA, &[0]);
+    for configured in [false, true] {
+        walk(&short, configured, &[]);
+        walk(
+            &private(pop::DRAW_INDEX_MULTI_INSTANCED, &[0; 7]),
+            configured,
+            &[],
+        );
+    }
+    walk(
+        &private(pop::DRAW_INDEX_MULTI_INSTANCED, &[0; 6]),
+        true,
+        &[],
+    );
+
+    let mut predicated = packet(op::SET_PREDICATION, &[1 << 16, DATA as u32, 0, 4]);
+    let mut set = packet(op::SET_SH_REG, &[1, 778]);
+    set[0] |= 1;
+    predicated.extend(set);
+    walk(&predicated, true, &[1]);
+
+    let chain = packet(op::INDIRECT_BUFFER, &[DATA as u32, 0, 1 << 20 | 2]);
+    let child = packet(op::NOP, &[0]);
+    for active in [false, true] {
+        let trace = Arc::new(TraceWriter::with_writer(Box::new(std::io::sink())).unwrap());
+        trace.set_active(active);
+        let mut shadow = reader(&chain, true, &child);
+        shadow.trace = Some(trace.clone());
+        shadow.run(COMMAND, chain.len() as u32);
+
+        let mut strict = Reader::<StrictCensus>::with_diagnostics(
+            "strict-control",
+            0,
+            true,
+            shadow.host.clone(),
+            Default::default(),
+        );
+        strict.trace = Some(trace);
+        strict.run(COMMAND, chain.len() as u32);
+        assert_eq!(strict.state(), shadow.state());
+        assert_eq!(strict.stops, shadow.stops);
+        assert_eq!(strict.counts.packets, shadow.counts.packets);
+    }
+}
+
+fn argument_view_partition() {
+    // Host::view returns a full view of exactly the requested dwords.
+    // At the boundary, exercise the same native read helper both inside
+    // that view and at the first index that must invoke its fallback.
+    let words = [11_u32, 23];
+    let view = super::super::effects::Words::new(words.as_ptr().cast(), words.len());
+    let at = At {
+        queue: 0,
+        submit: 0,
+        packet: COMMAND,
+        seq: 0,
+    };
+    for (index, expected) in [(0, 11), (1, 23), (2, 37), (u64::MAX, 37)] {
+        let value = Reader::<CollectWithWhatIf>::view_word(
+            index,
+            &view,
+            || 37,
+            |visit| {
+                collect_reader_without_hook(at, visit.unwrap());
+            },
+        );
+        assert_eq!(value, expected);
+    }
+}
+
+fn reservation_failure_and_replay_live_boundaries() {
+    // The replay constructor used by sched::queue_thread supplies neither
+    // a submission spine nor a LOD recorder. Test genuine packets that
+    // would use those facilities if present.
+    let load = packet(op::LOAD_SH_REG_INDEX, &[DATA as u32, 0, 1]);
+    let mut reader = reader(&load, true, &[1, 55]);
+    assert!(reader.spine.is_none() && reader.lod.is_none() && reader.live.is_none());
+    FAIL_RESERVATION.set(true);
+    reader.run(COMMAND, load.len() as u32);
+    assert!(!reader.regs.proven(Space::Sh, 1));
+    reader.run(COMMAND, load.len() as u32);
+    assert_eq!(reader.reg(Space::Sh, 1), 55);
+    assert!(reader.regs.proven(Space::Sh, 1));
+    for args in [&[DATA as u32, 0, 4, 0][..], &[DATA as u32, 0, 4, 0, 0][..]] {
+        walk(&private(pop::LOD_STATS, args), true, &[]);
+    }
+}

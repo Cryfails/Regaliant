@@ -270,6 +270,11 @@ pub trait Arena {
     fn what_if_byte(&self, _addr: u64) -> Option<u8> {
         None
     }
+    /// Read held CPU input without changing canonical paths or substituting
+    /// zeros for an unsaved byte. Used by the replay-only program survey.
+    fn read_for_what_if(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.read(r, out)
+    }
     /// [`Arena::read`] for the bytes of a texture: the parts of `r` the save names non-resident (memory not mapped inside a
     /// partially-resident-texture aperture, `nonres.<i>.<k>`; a fetch of one gets the device's value for a non-resident region) read as zero bytes, the
     /// value Vulkan gives with `residencyNonResidentStrict` ("as if the resource was populated with 0"; `prt_nonresident_device_value`). The default is

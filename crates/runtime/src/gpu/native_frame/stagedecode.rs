@@ -744,14 +744,6 @@ fn choice_accepts(choice: &Choice, value: u32) -> bool {
     predicate::choice(choice, value).passes()
 }
 
-fn pixel_mrt_class(info: u32) -> u8 {
-    match (info >> 8) & 7 {
-        4 => 2,
-        5 => 1,
-        _ => 0,
-    }
-}
-
 fn stage_atomic(inst: &rdna::Inst) -> bool {
     predicate::atomic(inst).passes()
 }
@@ -849,6 +841,14 @@ fn observe_interface(regs: &Regs, pins: &[Pin], choices: &[Choice], mode: Option
     }
 }
 
+fn survey_sample_mode(regs: &Regs) -> Option<bool> {
+    match regs.proven_addr(0x28be0).then(|| super::msaa::log2_samples(regs)) {
+        Some(Ok(0) | Err(_)) => Some(false),
+        Some(Ok(_)) => regs.proven_addr(0x28804).then(|| (targets::ctx(regs, 0x28804) >> 4) & 7 != 0),
+        None => None,
+    }
+}
+
 fn observe_stage_registers(regs: &Regs, barycentric: bool, evidence: &mut Evidence) {
     let f = folded();
     let ctx = |addr| predicate::context_proof(regs, addr).passes().then(|| targets::ctx(regs, addr));
@@ -863,13 +863,9 @@ fn observe_stage_registers(regs: &Regs, barycentric: bool, evidence: &mut Eviden
     }
 
     let addr = ctx(SPI_PS_INPUT_ADDR);
-    let per_sample = match ctx(0x28be0).map(|_| super::msaa::log2_samples(regs)) {
-        Some(Ok(0) | Err(_)) => Some(false),
-        Some(Ok(_)) => ctx(0x28804).map(|v| (v >> 4) & 7 != 0),
-        None => None,
-    };
+    let per_sample = survey_sample_mode(regs);
     observe_interface(regs, &f.pixel, &f.pixel_choices, per_sample, evidence);
-    if per_sample != Some(false) {
+    if predicate::survey_sample_applies(per_sample).passes() {
         let position = per_sample.zip(ctx(SPI_BARYC_CNTL)).map(|(_, word)| sample_position_bad(word));
         let cover = per_sample.zip(addr).map(|(_, word)| sample_coverage_bad(word));
         observe_stage_rule("ps_per_sample_pos_float_location", "spi_baryc_cntl", position, evidence);
@@ -889,9 +885,9 @@ fn observe_stage_registers(regs: &Regs, barycentric: bool, evidence: &mut Eviden
         let word = ctx(SPI_PS_INPUT_CNTL_0 + 4 * slot);
         observe_stage_rule("ps_input_control_bits", slot, word.map(|v| v & f.cntl_mask != 0), evidence);
         observe_stage_rule("ps_input_offset", slot, word.map(pixel_input_offset_bad), evidence);
-        if !barycentric {
+        if predicate::survey_barycentric(barycentric).passes() {
             observe_stage_rule(translate::CYL_WRAP_UNOFFERED, slot,
-                word.filter(|&v| v & f.cntl_mask == 0 && !pixel_input_offset_bad(v)).map(|v| pixel_input_wrap(v) != 0), evidence);
+                word.and_then(|word| predicate::survey_wrap(word, f.cntl_mask)).map(|visit| !visit.passes()), evidence);
         }
     }
 }
@@ -943,9 +939,7 @@ fn closed_prefix(insts: &[rdna::Inst]) -> bool {
 ///   class its use gives (`one_form_images` or `table_form`). A dimension that is not one is a named refusal.
 fn native_specs(planned: &Planned, facts: &Facts, spec: &mut Spec) -> Result<(), &'static str> {
     if planned.formats != 0 {
-        if let Err(name) = &planned.fmt {
-            return Err(name);
-        }
+        let fmt = predicate::format(planned).0?;
         for g in &facts.gpu {
             if g.kind == Kind::Buffer && planned.formats & (1 << g.res.min(63)) != 0 {
                 return Err(cs_refusal::DESC_GPU_FORMATTED_BUFFER_WRITTEN);
@@ -958,9 +952,7 @@ fn native_specs(planned: &Planned, facts: &Facts, spec: &mut Spec) -> Result<(),
                 }
             }
         }
-        if let Ok(fmt) = &planned.fmt {
-            limit_vertex_inputs(spec, fmt);
-        }
+        limit_vertex_inputs(spec, fmt);
     }
     for g in &facts.gpu {
         match g.kind {
@@ -2259,6 +2251,11 @@ impl<C: Census> NativeStages<C> {
         Ok(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect())
     }
 
+    fn observed_program_cache(&self, hash: u64, words: &[u32]) -> (Option<&Arc<Code>>, StagePredicateVisit) {
+        let cached = self.decoded.get(&hash).filter(|code| code.words == words);
+        predicate::optional(cached, super::issue::allwhy::what_if::wiftrans_stage::PROGRAM_DECODE_REUSE)
+    }
+
     fn decode_words(words: Vec<u32>, hash: u64) -> Result<Arc<Code>, &'static str> {
         let insts = rdna::decode_native_program(&words).map_err(|_| cs_refusal::PGM_UNDECODABLE)?;
         let writes_memory = translate::writes_memory(&insts);
@@ -2368,6 +2365,13 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn pixel_spec_impl<const COUNT: bool>(&self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes) -> Result<Spec, Refuse> {
+        self.pixel_spec_observed::<COUNT, false>(regs, modes, |_, _, _| {})
+    }
+
+    fn pixel_spec_observed<const COUNT: bool, const OBSERVE: bool>(
+        &self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes,
+        mut visit: impl FnMut(u8, StagePredicateVisit, Option<u64>),
+    ) -> Result<Spec, Refuse> {
         let ctx = |a: u32| targets::ctx(regs, a);
         let rsrc2 = sh(regs, PS_RSRC2);
         let in_control = ctx(SPI_PS_IN_CONTROL);
@@ -2440,12 +2444,20 @@ impl<C: Census> NativeStages<C> {
         if !pixel_wrap_supported(self.device.barycentric, !spec.ps_words.cyl_wrap.is_empty()) {
             return Err(failed(translate::CYL_WRAP_UNOFFERED));
         }
-        if COUNT && C::ENABLED {
+        let count_words = COUNT && C::ENABLED;
+        if OBSERVE {
+            use super::issue::allwhy::what_if::{Outcome, wiftrans::Check, wiftrans_stage as site};
+            visit(0, StagePredicateVisit::new(Outcome::Policy { pass: count_words }, &[Check::Site(site::PS_CENSUS)]), None);
+        }
+        if count_words {
             C::record(&self.census, |out| note_ps_words(&mut out.pixel_words, baryc, &spec.ps_words));
         }
         for (m, slot) in spec.mrt.iter_mut().enumerate() {
             let info = ctx(CB_COLOR0_INFO + CB_COLOR_STRIDE * m as u32);
-            let class = pixel_mrt_class(info);
+            let (class, disposition) = predicate::mrt_class(info);
+            if OBSERVE {
+                visit(m as u8, disposition, Some(u64::from((info >> 8) & 7)));
+            }
             *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class };
         }
         spec.early_tests = ctx(DB_SHADER_CONTROL) & (1 << 12) != 0;
@@ -2454,7 +2466,7 @@ impl<C: Census> NativeStages<C> {
         // program on a device, and the store build (`store::tool::canonical_program`) makes the same decision from the program's own header.
         // A draw that consumes the exported reference runs or is refused by name in `targets::decode` (`stencil_export_unsupported`, `stencil_export_replace_opval`).
         spec.stencil_dropped = modes.drops_stencil_export(ctx(DB_SHADER_CONTROL));
-        spec.pops_interlock = targets::pops_form(ctx(DB_SHADER_CONTROL), self.device.pixel_interlock)
+        spec.pops_interlock = predicate::pops(ctx(DB_SHADER_CONTROL), self.device.pixel_interlock).0
             .map_err(|name| Refuse { name, detail: name, addr: None })? == targets::PopsForm::Interlock;
         Ok(spec)
     }
@@ -2466,31 +2478,33 @@ impl<C: Census> NativeStages<C> {
 
     /// One stage up to its spec: its program, plan, the descriptors the CPU can read and their specs.
     fn stage_pre(&mut self, kind: StageKind, regs: &Regs, mem: &StageMem<'_>, addr: u64, base_instance: Option<u16>) -> Result<Pre, Refuse> {
+        use super::issue::allwhy::what_if::wiftrans_stage as site;
+
         let (mut spec, user_data) = if predicate::vertex(kind).passes() {
-            (self.vertex_spec(regs, base_instance)?, GS_USER_DATA)
+            (predicate::initial_spec(self.vertex_spec(regs, base_instance), true).0?, GS_USER_DATA)
         } else {
-            (self.pixel_spec(regs)?, PS_USER_DATA)
+            (predicate::initial_spec(self.pixel_spec(regs), false).0?, PS_USER_DATA)
         };
         let user = stage_user(regs, user_data, spec.user_sgprs);
-        let code = self.program(mem, addr)?;
+        let code = predicate::program_bytes(self.program(mem, addr)).0?;
         // The order of the depth and stencil tests against a program that writes memory (DB_SHADER_CONTROL's Z_ORDER and EXEC_ON_HIER_FAIL,
         // `targets::ps_order`): the declaration is part of the program's form, so of its store key (`Spec::tests_declare`). A word and a bool
         // test per pixel stage; what depends on the draw is the draw's own (`targets::ps_draw_of`).
         self.declare_stage(regs, &code, &mut spec);
-        let preserve_pops = |error| {
-            translate::pops::delivery_mask(&code.insts, &spec).err().as_deref()
-                .and_then(pops_translation_refusal).unwrap_or(error)
-        };
+        let preserve_pops = |error| predicate::pops_precedence(&code.insts, &spec, error).0;
         let planned = self.plan(&code, spec.user_sgprs, spec.user_base).map_err(preserve_pops)?;
-        let facts = self.facts(mem, &code, &planned, user, addr, (spec.user_sgprs, spec.user_base)).map_err(preserve_pops)?;
+        let facts = predicate::result(
+            self.facts(mem, &code, &planned, user, addr, (spec.user_sgprs, spec.user_base)),
+            site::PRE_FACTS,
+        ).0.map_err(preserve_pops)?;
         self.stand_now.extend(facts.stood.iter().copied());
         spec.resources = facts.spec_resources.clone();
         // The count check and the null descriptor are part of the bindless form.
-        if facts.stood.iter().any(|s| s.hole == cs_refusal::IMAGE_TABLE_EXTENT) {
+        if predicate::empty_table(&facts.stood).passes() {
             spec.bindless = true;
         }
         Self::depth_views(mem, &planned, &facts.resources, &mut spec);
-        native_specs(&planned, &facts, &mut spec).map_err(failed)?;
+        predicate::result(native_specs(&planned, &facts, &mut spec), site::PRE_NATIVE_SPECS).0.map_err(failed)?;
         self.finish_stage_spec(regs, &code, &planned, &mut spec)?;
         Ok(Pre { code, planned, spec, facts })
     }
@@ -2502,6 +2516,12 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn finish_stage_spec(&self, regs: &Regs, code: &Code, planned: &Planned, spec: &mut Spec) -> Result<(), Refuse> {
+        self.finish_stage_spec_observed::<false>(regs, code, planned, spec, |_, _| {})
+    }
+
+    fn finish_stage_spec_observed<const OBSERVE: bool>(&self, regs: &Regs, code: &Code, planned: &Planned, spec: &mut Spec, visit: impl FnOnce(StagePredicateVisit, &'static str)) -> Result<(), Refuse> {
+        use super::issue::allwhy::what_if::wiftrans_stage as site;
+
         if predicate::finish_kind(spec.stage).passes() {
             spec.clip_planes = true;
             spec.vs_out = vs_out_spec(&code.insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device)?;
@@ -2512,15 +2532,20 @@ impl<C: Census> NativeStages<C> {
         // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the offer of the engine's modes (the store tool's spec
         // says the same: one function, `lod_stats_under`).
         spec.lod_stats = lod_stats_under(crate::gpu::offer_modes::current(), ring, &code.insts, spec.stage);
-        one_form_images(&mut spec.resources, &planned.images, planned.compared).map_err(failed)
+        let (result, marker) = predicate::result(one_form_images(&mut spec.resources, &planned.images, planned.compared), site::PRE_ONE_FORM_IMAGES);
+        if OBSERVE {
+            visit(marker, result.as_ref().err().copied().unwrap_or("-"));
+        }
+        result.map_err(failed)
     }
 
     /// The stage's translation and SGPR data block. One form for every draw of the program: its spec does not depend on what a
     /// draw binds, so no pair of stages is searched for (no variants).
     fn stage_post(&mut self, pre: Pre) -> Result<NativeStage, Refuse> {
         let Pre { code, planned, spec, facts } = pre;
-        let tr = self.translation(&code, &planned.plan, spec)?;
-        let SgprBlock { words: sgpr_data, loads } = facts.sgpr.clone()?;
+        use super::issue::allwhy::what_if::wiftrans_stage as site;
+        let tr = predicate::result(self.translation(&code, &planned.plan, spec), site::POST_TRANSLATION).0?;
+        let SgprBlock { words: sgpr_data, loads } = predicate::result(facts.sgpr.clone(), site::POST_PAYLOAD).0?;
         Ok(NativeStage { table_layouts: planned.table_layouts.clone(), code, tr, resources: facts.resources.clone(), reads: facts.reads.clone(), sgpr_data, loads, gpu: facts.gpu.clone() })
     }
 
@@ -2840,7 +2865,7 @@ impl<C: Census> NativeStages<C> {
         // slot per entry class. LOD feedback belongs to the stored module. Keep the spec as given for the key.
         let plain = plain_spec(&spec);
         // The guest's cross-lane code on the subgroup size this device gives the stage (`offer_modes::Modes::translate`: its frame and size).
-        let out = crate::gpu::offer_modes::translate_stage(&code.insts, plan, &plain).map_err(|e| {
+        let out = predicate::output(crate::gpu::offer_modes::translate_stage(&code.insts, plan, &plain)).0.map_err(|e| {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
             use translate::fmtplan::refusal as fr;
@@ -2861,12 +2886,11 @@ impl<C: Census> NativeStages<C> {
         })?;
         // The module's declarations against what the device offers (`Offer::module_missing`): a stage that needs a capability, a
         // subgroup operation or a subgroup stage the device does not offer is refused by that name. Once per translation.
-        if let Some(refused) = crate::gpu::offer::shader_current().and_then(|o| offer_refusal(o, &out.spirv)) {
-            return Err(refused);
-        }
-        if let Some(name) = crate::gpu::offer::current().and_then(|o| o.stage_stores_refusal(spec.stage == StageKind::Vertex, spec.stage == StageKind::Fragment, plan.resources.iter().any(|r| r.written))) {
-            return Err(failed(name));
-        }
+        translation_offer(
+            crate::gpu::offer::shader_current(),
+            crate::gpu::offer::current,
+            &out.spirv, spec.stage, plan,
+        ).0?;
         let plan_key = code.hash ^ u64::from(spec.user_sgprs) << 48 ^ u64::from(spec.user_base) << 56;
         let made = Arc::new(translated(&code.insts, out, plan, plan_key, spec_hash, spec));
         self.translations.entry((code.hash, spec_hash)).or_default().push(made.clone());
@@ -3109,7 +3133,7 @@ impl<C: Census> Stages for NativeStages<C> {
             if stage == "pixel" && !predicate::pixel_enable(addr).passes() {
                 continue;
             }
-            let Some((object, lookup)) = self.objects.inspect(addr) else {
+            let Some((object, lookup)) = predicate::object_lookup(self.objects.inspect(addr)).0 else {
                 evidence.unevaluated(format!("{stage}_stage_program:shader_registration"));
                 continue;
             };
@@ -3119,7 +3143,7 @@ impl<C: Census> Stages for NativeStages<C> {
             }
             let code = match Self::program_words(mem.arena, addr, lookup).and_then(|words| {
                 let hash = content_hash(&words);
-                match self.decoded.get(&hash) {
+                match self.observed_program_cache(hash, &words).0 {
                     Some(code) => Ok(code.clone()),
                     None => Self::decode_words(words, hash),
                 }
@@ -3155,7 +3179,7 @@ impl<C: Census> Stages for NativeStages<C> {
                     continue;
                 }
             };
-            if let Err(name) = planned.fmt.as_ref() {
+            if let Err(name) = predicate::format(&planned).0 {
                 stage_failure(failed(name), format_args!("{stage}:formatted_buffers"), evidence);
             }
             if !predicate::user_words(regs, data, count).passes() {
@@ -3267,6 +3291,30 @@ fn offer_refusal(offer: &crate::gpu::offer::Offer, spirv: &[u32]) -> Option<Refu
 
 /// `name(what)` of a `Missing` as a static string: one string for each distinct pair (the capabilities and subgroup operations of
 /// `offer.rs`'s tables, a few dozen at most), made on the first refusal of it and kept.
+#[inline]
+fn translation_offer<'a>(
+    module_offer: Option<&crate::gpu::offer::Offer>,
+    stage_offer: impl FnOnce() -> Option<&'a crate::gpu::offer::Offer>,
+    spirv: &[u32],
+    stage: StageKind,
+    plan: &Plan,
+) -> (Result<(), Refuse>, StagePredicateVisit) {
+    let checked = (|| {
+        if let Some(refused) = module_offer.and_then(|offer| offer_refusal(offer, spirv)) {
+            return Err(refused);
+        }
+        if let Some(name) = stage_offer().and_then(|offer| offer.stage_stores_refusal(
+            stage == StageKind::Vertex,
+            stage == StageKind::Fragment,
+            plan.resources.iter().any(|resource| resource.written),
+        )) {
+            return Err(failed(name));
+        }
+        Ok(())
+    })();
+    predicate::offer(checked)
+}
+
 fn missing_detail(m: &crate::gpu::offer::Missing) -> &'static str {
     m.detail()
 }
@@ -4007,6 +4055,146 @@ mod tests {
         let b = decode(&mut warm, &mem, &regs).unwrap();
         assert!(mem.reads.get() > reads, "the descriptors are read again");
         assert_eq!(facts_of(&a), facts_of(&b));
+    }
+
+    pub(super) fn audit_stage_resource_and_device_branches() {
+        use crate::gpu::{
+            native_frame::issue::allwhy::what_if::{
+                Scope, wiftrans::record_stage, wiftrans_stage as site, witness_audit::collect,
+            },
+            offer::{Offer, Report},
+        };
+        use rspirv::spirv::{Capability, Op};
+
+        let at = compute::At { queue: 0, submit: 0, packet: 0, seq: 0 };
+        let mut scope = Scope::default();
+        let mut witness = |marker, why| record_stage(&mut scope, at, 1, marker, None, why);
+
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        let mut stages = lane(&registry);
+        let stage_mem = StageMem { arena: &mem, images: &NoImages, sub: None, shaders: None };
+        let regs = draw_regs(TABLE);
+        let code = stages.program(&stage_mem, PROGRAM).unwrap();
+        let mut vs = stages.vertex_spec(&regs, None).unwrap();
+        let plan = stages.plan(&code, vs.user_sgprs, vs.user_base).unwrap();
+        let user = stage_user(&regs, GS_USER_DATA, vs.user_sgprs);
+        let saved = (vs.user_sgprs, vs.user_base);
+        let (facts, marker) = predicate::result(stages.facts(&stage_mem, &code, &plan, user, PROGRAM, saved), site::PRE_FACTS);
+        witness(marker, "-");
+        let facts = facts.unwrap();
+        witness(predicate::empty_table(&facts.stood), "-");
+        let (payload, marker) = predicate::result(facts.sgpr.clone(), site::POST_PAYLOAD);
+        assert!(payload.unwrap().loads.is_empty());
+        witness(marker, "-");
+        vs.resources = facts.spec_resources.clone();
+        let (result, marker) = predicate::result(native_specs(&plan, &facts, &mut vs), site::PRE_NATIVE_SPECS);
+        result.unwrap();
+        witness(marker, "-");
+
+        // The same native resource path with the pointer table outside its
+        // recorded extent. No CPU read supplies that missing resource.
+        mem.gap.set(Some((TABLE, 0x10)));
+        mem.vers.changed(TABLE, TABLE + 0x10);
+        let (result, marker) = predicate::result(stages.facts(&stage_mem, &code, &plan, user, PROGRAM, saved), site::PRE_FACTS);
+        assert!(result.is_err());
+        witness(marker, result.err().unwrap().detail);
+        mem.gap.set(Some((TABLE + 0x10, 4)));
+        mem.vers.changed(TABLE, TABLE + 0x14);
+        let scalar_gap = stages.facts(&stage_mem, &code, &plan, user, PROGRAM, saved).unwrap();
+        let (payload, marker) = predicate::result(scalar_gap.sgpr.clone(), site::POST_PAYLOAD);
+        assert!(payload.is_err());
+        witness(marker, payload.err().unwrap().detail);
+        mem.gap.set(None);
+        mem.vers.changed(TABLE, TABLE + 0x14);
+
+        let fragment = PROGRAM + 0x100;
+        // An unbounded SMEM index into an image descriptor table. The
+        // ordinary run-all table fallback is the only way stage_pre passes.
+        let load = 0xf000_0f08;
+        mem.put(fragment, &[0xf40c_0200, 0x0400_0000, 0xbf8c_c07f, load, 4 << 8 | 2 << 16, END_PGM]);
+        let mut table_regs = regs.clone();
+        table_regs.sh[PS_PGM_LO as usize] = (fragment >> 8) as u32;
+        table_regs.sh[PS_RSRC2 as usize] |= 3 << 1;
+        table_regs.sh[PS_USER_DATA as usize] = OTHER_TABLE as u32;
+        table_regs.sh[PS_USER_DATA as usize + 1] = (OTHER_TABLE >> 32) as u32;
+        stages.set_run_all(true);
+        let prepared = stages.stage_pre(StageKind::Fragment, &table_regs, &stage_mem, fragment, None).unwrap();
+        assert_eq!(prepared.facts.stood, [compute::empty_image_table(OTHER_TABLE, cs_refusal::IMAGE_TABLE_EXTENT)]);
+        witness(predicate::empty_table(&prepared.facts.stood), cs_refusal::IMAGE_TABLE_EXTENT);
+
+        // RDNA2 MUBUF formatted loads with LDS (word 0 bit 16) and
+        // TFE (word 1 bit 23). Only a plan that reaches the format gate
+        // can witness its refusal.
+        let mut format_refused = false;
+        for (lds, tfe) in [(1 << 16, 0), (0, 1 << 23), (1 << 16, 1 << 23)] {
+            let formatted = [0xe000_000c | lds, 0x8000_0000 | tfe, END_PGM];
+            let code_bad = NativeStages::<super::super::images::NoDiag>::decode_words(formatted.to_vec(), content_hash(&formatted)).unwrap();
+            let Ok(bad) = NativeStages::<super::super::images::NoDiag>::make_plan(&code_bad, 4, 0) else { continue };
+            let (result, marker) = predicate::format(&bad);
+            if result.err() == Some(translate::fmtplan::refusal::LDS_TFE) {
+                format_refused = true;
+                witness(marker, translate::fmtplan::refusal::LDS_TFE);
+                let (result, marker) = predicate::result(native_specs(&bad, &facts, &mut vs), site::PRE_NATIVE_SPECS);
+                assert_eq!(result, Err(translate::fmtplan::refusal::LDS_TFE));
+                witness(marker, translate::fmtplan::refusal::LDS_TFE);
+            }
+        }
+        assert!(format_refused);
+
+        let mut ps = stages.pixel_spec(&regs).unwrap();
+        ps.float_mode = None;
+        let end = [END_PGM];
+        let pops_end = [0xbf9e_0000]; // RDNA2 S_ENDPGM_ORDERED_PS_DONE.
+        let mut lowered = None;
+        for (words, fallback) in [(&end[..], true), (&pops_end[..], false)] {
+            let code = NativeStages::<super::super::images::NoDiag>::decode_words(words.to_vec(), content_hash(words)).unwrap();
+            let (error, marker) = predicate::pops_precedence(&code.insts, &ps, failed("plan_errors"));
+            assert_eq!(error.detail == "plan_errors", fallback);
+            witness(marker, error.detail);
+
+            let plan = rdna::analysis::analyze_native(&code.insts, 0, 0, &Default::default());
+            let (output, visit) = predicate::output(crate::gpu::offer_modes::translate_stage(&code.insts, &plan, &ps));
+            witness(visit, "-");
+            if fallback {
+                lowered = Some(output.unwrap());
+            } else {
+                assert!(output.is_err());
+                let (_, visit) = predicate::result(output, site::POST_TRANSLATION);
+                witness(visit, "translate_failed");
+            }
+        }
+
+        // SPIR-V OpCapability Float64 and VkPhysicalDeviceFeatures::
+        // shaderFloat64. Use the real generated shader with that capability
+        // declaration inserted before its first declaration.
+        let mut spirv = lowered.unwrap().spirv;
+        spirv.splice(5..5, [(2 << 16) | Op::Capability as u32, Capability::Float64 as u32]);
+        for offered in [false, true] {
+            let mut report = Report::default();
+            report.features.shader_float64 = offered;
+            let offer = Offer::from_report(report);
+            let plan = rdna::analysis::analyze_native(&[], 0, 0, &Default::default());
+            let (result, visit) = translation_offer(Some(&offer), || Some(&offer), &spirv, StageKind::Fragment, &plan);
+            assert_eq!(result.is_ok(), offered, "reported shaderFloat64");
+            witness(visit, "-");
+            let (_, visit) = predicate::result(result, site::POST_TRANSLATION);
+            witness(visit, "-");
+        }
+
+        // MIMG DIM=1 names D2. The same shader and image specification
+        // consume one matching D2 image or one incompatible 3D image.
+        let load = [0xf000_0f08, 0x0000_0400, END_PGM];
+        let code = NativeStages::<super::super::images::NoDiag>::decode_words(load.to_vec(), content_hash(&load)).unwrap();
+        let plan = NativeStages::<super::super::images::NoDiag>::make_plan(&code, 8, 0).unwrap();
+        assert_eq!(plan.images.len(), 1);
+        let resource = plan.images[0].0;
+        for dim in [ImageDim::D2, ImageDim::D3] {
+            let mut spec = ps.clone();
+            spec.resources.resize(resource + 1, ResSpec::Image { dim, class: NumClass::Float, depth: false });
+            let result = stages.finish_stage_spec_observed::<true>(&regs, &code, &plan, &mut spec, &mut witness);
+            assert_eq!(result.is_ok(), dim == ImageDim::D2);
+        }
+        collect(&scope);
     }
 
     /// The offsets in the SGPR block of the reader's two scalar loads: the V# (four dwords) and `s_load_dword s8, s[8:9], 0x10`.

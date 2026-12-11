@@ -647,6 +647,14 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
         true
     }
 
+    fn what_if_command_word(&self, addr: u64) -> Result<(u32, bool), &'static str> {
+        let mut bytes = [0; 4];
+        self.sh.host.read_for_what_if(addr, &mut bytes)?;
+        let tainted = self.sh.written.overlaps(addr, addr.saturating_add(4))
+            || self.sh.host.frame_start_stale(addr, 4);
+        Ok((u32::from_le_bytes(bytes), tainted))
+    }
+
     fn rd32(&self, a: u64) -> u32 {
         self.last_read.store(a, Ordering::Relaxed);
         self.sh.host.rd32(a)

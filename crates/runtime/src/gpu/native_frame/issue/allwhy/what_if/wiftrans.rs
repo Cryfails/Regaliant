@@ -49,6 +49,7 @@ pub(crate) enum Check {
     ReaderLoadIndex,
     ReaderLoadCount,
     ReaderControl,
+    StreamTail,
     Site(super::wiftrans_stage::Site),
 }
 
@@ -195,6 +196,10 @@ impl Check {
                 "reader.control",
                 "AMD PAL PM4 COND_EXEC and INDIRECT_BUFFER; AGC BRANCH",
             ),
+            StreamTail => (
+                "stream_tail",
+                "AMD PAL PM4_PFP_TYPE_3_HEADER and CmdUtil::BuildNop; recorded command extent",
+            ),
         };
         (id, "-", source)
     }
@@ -259,13 +264,13 @@ pub(crate) fn record_stage(
     value: Option<u64>,
     reason: &'static str,
 ) {
-    for &check in visit.rules() {
+    for check in visit.rules() {
         record(
             scope,
             at,
             check,
             part,
-            Outcome::Exact(visit.passes()),
+            visit.outcome(),
             value,
             reason,
         );
@@ -300,8 +305,11 @@ pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &m
     let mut residuals = 0;
     for line in CATALOGUE.lines().skip(1) {
         let fields = line.split('\t').collect::<Vec<_>>();
-        if fields[5] == "visitor" {
+        if fields[5] == "visitor" || fields[5] == "disposition" || fields[5].starts_with("static:") {
             registered.insert(fields[1]);
+        } else if let Some(reason) = fields[5].strip_prefix("live-only:") {
+            registered.insert(fields[1]);
+            let _ = writeln!(text, "shader_catalogue_scope={} outcome=LIVE-ONLY reason={reason}", fields[1]);
         } else if let Some(reason) = fields[5].strip_prefix("residual:") {
             registered.insert(fields[1]);
             residuals += 1;
@@ -359,6 +367,7 @@ pub(crate) struct Translation {
     pub translated: bool,
     pub offer: Option<Result<(), &'static str>>,
     pub detail: Vec<Arc<str>>,
+    pub visits: [Option<crate::gpu::native_frame::stagedecode::StagePredicateVisit>; 3],
 }
 
 impl ShaderChecks {
@@ -511,6 +520,7 @@ pub(super) mod tests {
         invalid_span: Option<(u64, u64)>,
         view_base: u64,
         view: Vec<u32>,
+        saved_words: Vec<u32>,
         rewind: RewindFixture,
         rewind_reads: std::sync::atomic::AtomicUsize,
     }
@@ -538,6 +548,10 @@ pub(super) mod tests {
         fn check_read(&self, a: u64, _: u64, _: &'static str) -> bool {
             self.hidden != Some(a)
                 && !(a == self.view_base + 4 && matches!(self.rewind, RewindFixture::UnprovedWait))
+        }
+        fn what_if_command_word(&self, a: u64) -> Result<(u32, bool), &'static str> {
+            let first = usize::try_from(a.checked_sub(self.view_base).ok_or("command_word_source_unavailable")? / 4).unwrap();
+            self.saved_words.get(first).map(|&word| (word, self.hidden == Some(a))).ok_or("command_word_source_unavailable")
         }
         fn rd32(&self, a: u64) -> u32 {
             assert_ne!(Some(a), self.hidden, "unproved CPU read");
@@ -636,6 +650,7 @@ pub(super) mod tests {
                 invalid_span,
                 view_base: base,
                 view,
+                saved_words: words.to_vec(),
                 rewind,
                 rewind_reads: Default::default(),
             })
@@ -703,6 +718,10 @@ pub(super) mod tests {
 
     pub(crate) fn audit_reader_fixtures() {
         real_reader_names_suffix_after_filler_and_does_not_invent_a_packet();
+        // An identified malformed header consumes the suffix and refuses;
+        // a REWIND stop leaves a complete held packet in the suffix.
+        whole(&[1 << 30]);
+        whole(&[packet(op::REWIND, 1), 0, packet(op::NOP, 1), 0]);
         real_reader_marks_only_the_unreadable_chain_or_truncated_buffer_range();
         register_load_visits_all_index_encodings_and_the_zero_pair_noop();
         reader_source_sites_share_packet_and_register_guards();
@@ -1060,9 +1079,13 @@ pub(super) mod tests {
         words[0..3].copy_from_slice(&[packet(op::SET_SH_REG, 2), 1, 777]);
         let report = whole(&words);
         assert!(outcome(&report, sites::WALK_VIEW_ROUTE).contains("taken=true"));
-        assert!(outcome(&report, sites::WALK_VIEW_INDEX).contains("taken=true"));
+        assert!(outcome(&report, sites::WALK_VIEW_INDEX).contains("outcome=DEPENDS"));
+        assert!(report.lines().any(|line| {
+            line.starts_with(&format!("check={} ", sites::WALK_VIEW_INDEX.id))
+                && line.contains("native_predicate=true")
+        }));
         assert!(outcome(&report, sites::WALK_FETCH_ROUTE).contains("taken=false"));
-        assert!(outcome(&report, sites::WALK_FLOW).contains("selector=next_packet"));
+        assert!(outcome(&report, sites::WALK_FLOW).contains("outcome=DISPOSITION route=next_packet"));
         assert!(report.contains("packet=0x1000 opcode="));
 
         // A copied buffer reads the same packet arguments from its saved prefix.
@@ -1071,7 +1094,7 @@ pub(super) mod tests {
         assert!(outcome(&report, sites::WALK_FETCH_INDEX).contains("taken=false"));
         assert!(outcome(&report, sites::WALK_FETCH_ROUTE).contains("taken=true"));
         assert!(outcome(&report, sites::PACKET_SH_WRITE).contains("taken=true"));
-        assert!(outcome(&report, sites::PACKET_RESTORE_CONTEXT).contains("taken=true"));
+        assert!(outcome(&report, sites::PACKET_RESTORE_CONTEXT).contains("outcome=PASSES-FOR-ALL"));
         let short = whole(&[packet(op::SET_BASE, 1), 0]);
         assert!(outcome(&short, sites::PACKET_SHORT_RETURN).contains("taken=true"));
         assert!(outcome(&short, sites::PACKET_SHORT_OTHER).contains("taken=true"));
@@ -1338,6 +1361,7 @@ pub(super) mod tests {
             translated,
             offer: None,
             detail: Vec::new(),
+            visits: [None; 3],
         };
         assert!(
             cache

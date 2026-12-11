@@ -580,6 +580,24 @@ impl<D: ReplayDiagnostics> Reader<D> {
     fn what_if_suffix(&mut self, start: u64, len: u64, cause: &'static str) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED && len != 0 {
             self.what_if_tail(start, Some(u128::from(start) + u128::from(len)), cause);
+            if len >= 4 {
+                let versions = self.cpu_pages.as_ref();
+                let held = match versions.and_then(|pages| pages.word(self.queue, self.counts.submits, start)) {
+                    Some(word) => Ok((word, false)),
+                    None => self.host.what_if_command_word(start).map(|(word, tainted)| {
+                        (word, tainted || versions.is_some_and(|pages| pages.touches(start, 4)))
+                    }),
+                };
+                match held {
+                    Ok((word, false)) => self.reader_rule_predicate(start, TranslationCheck::StreamTail,
+                        suffix_header_fits(word, len), u64::from(word), "held_suffix_header"),
+                    Ok((word, true)) => self.what_if_reader(start, TranslationCheck::StreamTail,
+                        WhatIfOutcome::Tainted { pass: suffix_header_fits(word, len) },
+                        Some(u64::from(word)), "suffix_cpu_specimen"),
+                    Err(reason) => self.what_if_reader(start, TranslationCheck::StreamTail,
+                        WhatIfOutcome::Unresolved(reason), Some(len), "suffix_header_unavailable"),
+                }
+            }
         }
     }
 
@@ -631,34 +649,76 @@ impl<D: ReplayDiagnostics> Reader<D> {
         taken
     }
 
-    #[inline(always)]
+    // The callers eliminate this branch for the disabled policy. Leave
+    // visit construction out of the recursive command walk, so nested IBs
+    // do not retain all of its temporary records at every level in debug.
+    #[inline(never)]
     fn reader_predicate(&mut self, at: u64, site: sites::Site, outcome: WhatIfOutcome, decision: bool, operand: u64, reason: &'static str) {
-        let at = self.reader_at(at);
-        if let Some(hook) = &mut self.hook {
-            let mut visit = ReaderPredicateVisit { check: TranslationCheck::Site(site), outcome, operand, reason };
-            hook.what_if_reader_predicate(at, visit);
-            if let Some((exit, taken, route)) = sites::exit_for(site, decision) {
-                visit.check = TranslationCheck::Site(exit);
-                visit.outcome = WhatIfOutcome::Selector { taken, route };
-                visit.reason = "-";
-                hook.what_if_reader_predicate(at, visit);
-            }
-            if let Some(check) = sites::reader_rule(site) {
-                visit.check = check;
-                visit.outcome = outcome;
-                visit.reason = reason;
-                hook.what_if_reader_predicate(at, visit);
-            }
+        let mut visit = ReaderPredicateVisit { check: TranslationCheck::Site(site), outcome, operand, reason };
+        self.emit_reader_visit(at, visit);
+        if let Some((exit, taken, route)) = sites::exit_for(site, decision) {
+            visit.check = TranslationCheck::Site(exit);
+            visit.outcome = WhatIfOutcome::Selector { taken, route };
+            visit.reason = "-";
+            self.emit_reader_visit(at, visit);
         }
+        if let Some(check) = sites::reader_rule(site) {
+            visit.check = check;
+            visit.outcome = outcome;
+            visit.reason = reason;
+            self.emit_reader_visit(at, visit);
+        }
+    }
+
+    #[inline(always)]
+    fn emit_reader_visit(&mut self, at: u64, visit: ReaderPredicateVisit) {
+        self.emit_reader_visit_at(self.reader_at(at), visit);
+    }
+
+    #[inline(never)]
+    fn emit_reader_visit_at(&mut self, at: At, visit: ReaderPredicateVisit) {
+        if let Some(hook) = &mut self.hook {
+            hook.what_if_reader_predicate(at, visit);
+        } else {
+            #[cfg(test)]
+            super::issue::allwhy::what_if::witness_audit::collect_reader_without_hook(at, visit);
+        }
+    }
+
+    #[inline(always)]
+    fn reader_disposition(&mut self, at: At, site: sites::Site, route: &'static str, operand: u64) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            self.emit_reader_disposition(at, site, route, operand);
+        }
+    }
+
+    #[inline(never)]
+    fn emit_reader_disposition(&mut self, at: At, site: sites::Site, route: &'static str, operand: u64) {
+        self.emit_reader_visit_at(at, ReaderPredicateVisit {
+            check: TranslationCheck::Site(site),
+            outcome: WhatIfOutcome::Disposition { route, encodings: None },
+            operand,
+            reason: "-",
+        });
+    }
+
+    #[inline(always)]
+    fn reader_static(&mut self, at: u64, site: sites::Site, pass: bool, value: u64, domain: &'static str) -> bool {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            self.emit_reader_visit(at, ReaderPredicateVisit {
+                check: TranslationCheck::Site(site),
+                outcome: WhatIfOutcome::Policy { pass },
+                operand: value,
+                reason: domain,
+            });
+        }
+        pass
     }
 
     #[inline(always)]
     fn reader_rule_predicate(&mut self, at: u64, check: TranslationCheck, pass: bool, operand: u64, reason: &'static str) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
-            let at = self.reader_at(at);
-            if let Some(hook) = &mut self.hook {
-                hook.what_if_reader_predicate(at, ReaderPredicateVisit { check, outcome: WhatIfOutcome::Exact(pass), operand, reason });
-            }
+            self.emit_reader_visit(at, ReaderPredicateVisit { check, outcome: WhatIfOutcome::Exact(pass), operand, reason });
         }
     }
 
@@ -676,6 +736,13 @@ impl<D: ReplayDiagnostics> Reader<D> {
             None
         };
         (inside, visit)
+    }
+
+    #[inline(always)]
+    fn view_word(index: u64, view: &super::effects::Words, fallback: impl FnOnce() -> u32, remember: impl FnOnce(Option<ReaderPredicateVisit>)) -> u32 {
+        let (inside, visit) = Self::payload_contains(index, view.len(), sites::WALK_VIEW_INDEX);
+        remember(visit);
+        if inside { view.get(index as usize) } else { fallback() }
     }
 
     fn shadow_branch(&mut self, at: u64, ctl: u32, mask: u64, reference: u64, args: &dyn Fn(u64) -> u32) {
@@ -760,7 +827,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
         self.depth += 1;
         let host = self.host.clone();
         let tracing = self.trace.as_ref().is_some_and(|t| t.active());
-        self.reader_selector(addr, sites::WALK_TRACING, tracing, u64::from(size), "record_command_trace");
+        let tracing = self.reader_selector(addr, sites::WALK_TRACING, tracing, u64::from(size), "record_command_trace");
         let mut cur = addr;
         let mut end = addr + 4 * size as u64;
         let ready = !Fetched::copies(&*host, addr, size, tracing) || self.before_cpu_read(addr, 4 * size as u64);
@@ -771,8 +838,8 @@ impl<D: ReplayDiagnostics> Reader<D> {
         }
         let mut f = Fetched::new(&*host, addr, size, tracing);
         // The trace's copy of the buffer (a REWIND moves the walk to live memory; the copy stays).
-        self.reader_selector(addr, sites::WALK_TRACE_COPY, tracing, u64::from(size), "copy_command_trace");
-        let mut rec = tracing.then(|| f.clone());
+        let mut rec = self.reader_selector(addr, sites::WALK_TRACE_COPY, tracing, u64::from(size), "copy_command_trace")
+            .then(|| f.clone());
         let mut rec_kind = kind;
         let mut extent = end;
         // Buffers left behind by a chain, written to the trace when this walk ends (children first).
@@ -832,8 +899,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 0 => {
                     let n = ((h >> 16) & 0x3FFF) as u64 + 1;
                     self.skips.note(name::TYPE0_PACKET);
-                    self.reader_selector(cur, sites::WALK_TYPE0_POLICY, D::ENABLED, u64::from(h), "record_type0_finding");
-                    if D::ENABLED {
+                    if self.reader_static(cur, sites::WALK_TYPE0_POLICY, D::ENABLED, u64::from(h), "what_if_enables_replay_diagnostics") {
                         self.replay_unindexed_finding(name::TYPE0_PACKET, NO_DETAIL);
                     }
                     if <D::WhatIf as WhatIfPolicy>::ENABLED && 4 * (n + 1) > end - cur {
@@ -860,17 +926,17 @@ impl<D: ReplayDiagnostics> Reader<D> {
             // A packet whose payload passes the end of its range (a submission's buffer, an indirect buffer, a chained buffer) is not run:
             // named `packet_past_range_end:<op>` (no allowance for padding or trailing packets), the buffer's walk ends. A packet that also
             // leaves guest memory stays the stop `packet_overruns_its_buffer`. The one compare is the one that was already made.
-            if !self.reader_check(cur, sites::WALK_IN_RANGE, next <= end, 4 * (n + 1), name::PACKET_PAST_RANGE_END) {
+            if !self.reader_check(cur, sites::WALK_IN_RANGE, packet_extent_fits(n + 1, end - cur), 4 * (n + 1), name::PACKET_PAST_RANGE_END) {
                 self.shadow_short_payload(cur, opcode, n, &f);
                 let valid = host.valid(cur, 4 * (n + 1));
                 if self.reader_check(cur, sites::WALK_OVERRUN_VALID, valid, cur, name::STOP_PACKET_OVERRUN) {
                     self.skips.note_detail(name::PACKET_PAST_RANGE_END, opcode);
-                    self.reader_selector(cur, sites::WALK_OVERRUN_POLICY, D::ENABLED, u64::from(opcode), "record_packet_overrun");
-                    self.reader_selector(cur, sites::WALK_TAIL_POLICY, <D::WhatIf as WhatIfPolicy>::ENABLED, end - cur, "record_unreadable_suffix");
-                    if D::ENABLED {
+                    if self.reader_static(cur, sites::WALK_OVERRUN_POLICY, D::ENABLED, u64::from(opcode), "what_if_enables_replay_diagnostics") {
                         self.replay_unindexed_finding(name::PACKET_PAST_RANGE_END, opcode);
                     }
-                    self.what_if_suffix(cur, end - cur, name::PACKET_PAST_RANGE_END);
+                    if self.reader_static(cur, sites::WALK_TAIL_POLICY, <D::WhatIf as WhatIfPolicy>::ENABLED, end - cur, "what_if_replay_only") {
+                        self.what_if_suffix(cur, end - cur, name::PACKET_PAST_RANGE_END);
+                    }
                 } else {
                     self.stop_range(name::STOP_PACKET_OVERRUN, cur, cur, end - cur);
                 }
@@ -908,11 +974,15 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 }
             };
             let flow = if let Some(v) = view {
-                let p = |i: u64| {
-                    let (inside, visit) = Self::payload_contains(i, v.len(), sites::WALK_VIEW_INDEX);
-                    remember(visit);
-                    if inside { v.get(i as usize) } else { f.rd(&*host, at + 4 * (1 + i)) }
-                };
+                if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                    // Host::view covers all n payload dwords. Every index
+                    // below n uses the view; the remaining indices fall
+                    // back to the existing fetch path for that argument.
+                    self.what_if_reader(at, TranslationCheck::Site(sites::WALK_VIEW_INDEX),
+                        WhatIfOutcome::Interval { pass_through: n as u32 - 1 },
+                        Some(n), "host_view_exact_payload_length");
+                }
+                let p = |i| Self::view_word(i, &v, || f.rd(&*host, at + 4 * (1 + i)), &remember);
                 self.packet(opcode, h, at, n, &p)
             } else {
                 // The packet as the CP fetches it on reaching it, before it executes: handlers that
@@ -942,19 +1012,19 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 f = Fetched::live(next);
             }
             if <D::WhatIf as WhatIfPolicy>::ENABLED {
-                let (route, operand) = match flow {
-                    Flow::Next => ("next_packet", next),
-                    Flow::Skip(d) => ("skip_dwords", u64::from(d)),
-                    Flow::Chain(a, _) => ("chain_buffer", a),
-                    Flow::Stop => ("stop_buffer", next),
-                };
-                self.reader_source(command, sites::WALK_FLOW, WhatIfOutcome::Selector { taken: true, route }, Some(operand), "-");
                 self.reader_selector(at, sites::WALK_STOP_BREAK, matches!(flow, Flow::Stop), next, "leave_stopped_packet");
             }
             match flow {
-                Flow::Next => cur = next,
-                Flow::Skip(d) => cur = next + 4 * d as u64,
+                Flow::Next => {
+                    self.reader_disposition(command, sites::WALK_FLOW, "next_packet", next);
+                    cur = next;
+                }
+                Flow::Skip(d) => {
+                    self.reader_disposition(command, sites::WALK_FLOW, "skip_dwords", u64::from(d));
+                    cur = next + 4 * d as u64;
+                }
                 Flow::Chain(a, s) => {
+                    self.reader_disposition(command, sites::WALK_FLOW, "chain_buffer", a);
                     let mapped = host.mapped(a, 4 * s as u64);
                     if !self.reader_check(at, sites::WALK_CHAIN_MAPPED, mapped, a, name::STOP_INDIRECT_UNREADABLE) {
                         self.stop_range(name::STOP_INDIRECT_UNREADABLE, a, a, 4 * u64::from(s));
@@ -973,11 +1043,12 @@ impl<D: ReplayDiagnostics> Reader<D> {
                         break;
                     }
                     f = Fetched::new(&*host, a, s, tracing);
-                    self.reader_selector(at, sites::WALK_CHAIN_TRACE_IN, tracing, a, "record_chain_trace");
-                    rec = tracing.then(|| f.clone());
+                    rec = self.reader_selector(at, sites::WALK_CHAIN_TRACE_IN, tracing, a, "record_chain_trace")
+                        .then(|| f.clone());
                     rec_kind = 1;
                 }
                 Flow::Stop => {
+                    self.reader_disposition(command, sites::WALK_FLOW, "stop_buffer", next);
                     self.what_if_suffix(next, end - next, "stream_stopped_at_packet");
                     break;
                 }
@@ -1016,17 +1087,20 @@ impl<D: ReplayDiagnostics> Reader<D> {
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         self.regs.unproven_writes = h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode);
         self.reader_selector(at, sites::PACKET_UNPROVE, self.regs.unproven_writes, u64::from(h), "write_unproved_registers");
-        self.reader_selector(at, sites::PACKET_WHAT_IF, self.hook.is_some(), u64::from(opcode), "start_whatif_packet");
-        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some(hook) = &mut self.hook {
-            let command = At { queue: self.queue, submit: self.counts.submits, packet: at, seq: self.counts.packets };
-            let predicated = h & 1 != 0 && self.pred.is_some();
-            hook.what_if_packet(command, opcode, h, n, predicated);
-            hook.what_if_reader(command, TranslationCheck::Site(sites::PACKET_LEDGER),
-                WhatIfOutcome::Selector { taken: predicated, route: "packet_predicated" }, Some(u64::from(h)), "-");
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            // The replay queue installs its ledger hook during setup. Its
+            // presence is a separate decision from the static WhatIf policy.
+            let command = self.reader_at(at);
+            let enabled = self.hook.is_some();
+            if enabled {
+                self.reader_static(at, sites::PACKET_WHAT_IF, enabled, u64::from(opcode), "replay_queue_installs_ledger_hook");
+                let predicated = h & 1 != 0 && self.pred.is_some();
+                self.hook.as_mut().unwrap().what_if_packet(command, opcode, h, n, predicated);
+                self.reader_selector(at, sites::PACKET_LEDGER, predicated, u64::from(h), "packet_predicated");
+            }
+            self.reader_static(at, sites::PACKET_NO_CONTEXT, !D::ENABLED, u64::from(opcode), "what_if_enables_replay_diagnostics");
         }
-        self.reader_selector(at, sites::PACKET_SAVE_CONTEXT, D::ENABLED, u64::from(opcode), "save_reader_packet_context");
-        self.reader_selector(at, sites::PACKET_NO_CONTEXT, !D::ENABLED, u64::from(opcode), "diagnostic_context_absent");
-        let previous = if D::ENABLED {
+        let previous = if self.reader_static(at, sites::PACKET_SAVE_CONTEXT, D::ENABLED, u64::from(opcode), "what_if_enables_replay_diagnostics") {
             let command = At { queue: self.queue, submit: self.counts.submits, packet: at, seq: self.counts.packets };
             let current = (command, opcode, !draw_or_dispatch(opcode));
             self.host.replay_cp_packet(Some(current));
@@ -1037,14 +1111,26 @@ impl<D: ReplayDiagnostics> Reader<D> {
         let flow = self.packet_body(opcode, h, at, n, p);
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let (command, selected_opcode, _) = D::packet(&mut self.diagnostic_packet).expect("WhatIf packet entry");
-            for (site, taken, route) in [
-                (sites::PACKET_FINISH_POLICY, true, "finish_whatif_packet"),
-                (sites::PACKET_FINISH_HOOK, self.hook.is_some(), "packet_end_hook"),
-                (sites::PACKET_RESTORE_CONTEXT, D::ENABLED, "restore_reader_packet_context"),
+            let operand = u64::from(selected_opcode);
+            for (site, pass, reason) in [
+                (sites::PACKET_FINISH_POLICY, <D::WhatIf as WhatIfPolicy>::ENABLED, "what_if_replay_only"),
+                (sites::PACKET_RESTORE_CONTEXT, D::ENABLED, "what_if_enables_replay_diagnostics"),
             ] {
-                self.reader_source(command, site, WhatIfOutcome::Selector { taken, route }, Some(u64::from(selected_opcode)), "-");
+                self.emit_reader_visit_at(command, ReaderPredicateVisit {
+                    check: TranslationCheck::Site(site),
+                    outcome: WhatIfOutcome::Policy { pass },
+                    operand,
+                    reason,
+                });
             }
-            if let Some(hook) = &mut self.hook {
+            let taken = self.hook.is_some();
+            self.emit_reader_visit_at(command, ReaderPredicateVisit {
+                check: TranslationCheck::Site(sites::PACKET_FINISH_HOOK),
+                outcome: WhatIfOutcome::Selector { taken, route: "packet_end_hook" },
+                operand,
+                reason: "-",
+            });
+            if let Some(hook) = self.hook.as_mut() {
                 hook.what_if_packet_end(command, flow, (selected_opcode != opcode).then_some(selected_opcode));
             }
         }
@@ -1061,15 +1147,12 @@ impl<D: ReplayDiagnostics> Reader<D> {
         // `packet_payload_short:<op>` and not run: its handler would read its arguments from the next packet. One table load and one compare.
         if !self.reader_check(at, sites::PACKET_SIZE, pm4_min::payload_fits(opcode, n), n, name::PACKET_PAYLOAD_SHORT) {
             self.skips.note_detail(name::PACKET_PAYLOAD_SHORT, opcode);
-            self.reader_selector(at, sites::PACKET_SHORT_POLICY, D::ENABLED, u64::from(opcode), "report_short_packet");
-            if D::ENABLED {
+            if self.reader_static(at, sites::PACKET_SHORT_POLICY, D::ENABLED, u64::from(opcode), "what_if_enables_replay_diagnostics") {
                 let draw = draw_or_dispatch(opcode);
-                self.reader_selector(at, sites::PACKET_SHORT_DRAW, draw, u64::from(opcode), "short_draw_or_dispatch");
-                self.reader_selector(at, sites::PACKET_SHORT_OTHER, !draw && self.hook.is_some(), u64::from(opcode), "short_cp_finding");
-                if draw {
+                if self.reader_static(at, sites::PACKET_SHORT_DRAW, draw, u64::from(opcode), "shared_minimum_never_excludes_draw_or_dispatch") {
                     self.replay_reader_skip(at, opcode, Some((name::PACKET_PAYLOAD_SHORT, opcode)));
-                } else if let Some(hook) = &mut self.hook {
-                    hook.replay_reader_finding(*D::packet(&mut self.diagnostic_packet), name::PACKET_PAYLOAD_SHORT, opcode);
+                } else if self.reader_selector(at, sites::PACKET_SHORT_OTHER, self.hook.is_some(), u64::from(opcode), "short_cp_finding") {
+                    self.hook.as_mut().unwrap().replay_reader_finding(*D::packet(&mut self.diagnostic_packet), name::PACKET_PAYLOAD_SHORT, opcode);
                 }
             }
             return Flow::Next;
@@ -1081,13 +1164,13 @@ impl<D: ReplayDiagnostics> Reader<D> {
         if !self.reader_check(at, sites::PACKET_PRED_UNMODELLED, !unmodelled, u64::from(h), name::PREDICATED_PACKET_UNMODELLED) {
             self.note_skip_detail(name::PREDICATED_PACKET_UNMODELLED, opcode);
         }
-        self.reader_selector(at, sites::PACKET_OPCODE, true, u64::from(opcode), "decoded_pm4_opcode");
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             self.reader_selector(at, sites::PACKET_WAIT32, opcode == op::WAIT_REG_MEM, n, "wait_reg_mem");
             self.reader_selector(at, sites::PACKET_WAIT64, opcode == op::WAIT_REG_MEM64, n, "wait_reg_mem64");
         }
         match opcode {
             op::NOP => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "nop", u64::from(opcode));
                 let magic = n >= 2 && p(0) == DS_MAGIC;
                 if self.reader_selector(at, sites::PRIVATE_MARKER, magic, n, "agc_private_packet") {
                     let operation = p(1);
@@ -1105,6 +1188,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
             // out, named with the field. SET_CONTEXT_REG_INDEX (0x6A) is in PAL's opcode list only, no packet struct defines its words: every
             // such packet is named and writes nothing (as `reg_index_unmodelled` already does for the SH and UCONFIG forms).
             op::SET_CONTEXT_REG => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_context_reg", u64::from(opcode));
                 let offset = p(0);
                 if !self.reader_check(at, sites::CONTEXT_RESERVED, offset >> 16 == 0, u64::from(offset), name::REG_INDEX_UNMODELLED) {
                     self.note_skip_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_RESERVED_DETAIL | p(0) >> 16);
@@ -1112,11 +1196,15 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     self.set_range(Space::Ctx, p(0), n, p);
                 }
             }
-            op::SET_CONTEXT_REG_INDEX => self.note_skip_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_INDEX_FORM_DETAIL | p(0) >> 16),
+            op::SET_CONTEXT_REG_INDEX => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_context_reg_index", u64::from(opcode));
+                self.note_skip_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_INDEX_FORM_DETAIL | p(0) >> 16)
+            }
             // PAL `PM4_ME_SET_SH_REG` / `PM4_MEC_SET_SH_REG` ordinal2: reg_offset 15:0, vmid_shift 27:23 (compute engine), index 31:28 (1 insert_vmid,
             // 3 apply_kmd_cu_and_mask: the value is changed by the driver's CU mask or a VMID): any of those bits set is a write this walk does not
             // carry out, named with the field above bit 22.
             op::SET_SH_REG | op::SET_SH_REG_INDEX => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_sh_registers", u64::from(opcode));
                 let offset = p(0);
                 if !self.reader_check(at, sites::SH_RESERVED, offset >> 23 == 0, u64::from(offset), name::REG_INDEX_UNMODELLED) {
                     self.note_skip_detail(name::REG_INDEX_UNMODELLED, p(0) >> 23);
@@ -1133,6 +1221,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
             }
             // PAL `PM4_ME_SET_UCONFIG_REG` / `PM4_PFP_SET_UCONFIG_REG` ordinal2: reg_offset 15:0, reserved1 31:16: as for SET_CONTEXT_REG.
             op::SET_UCONFIG_REG => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_uconfig_reg", u64::from(opcode));
                 let offset = p(0);
                 if !self.reader_check(at, sites::UCONFIG_RESERVED, offset >> 16 == 0, u64::from(offset), name::REG_INDEX_UNMODELLED) {
                     self.note_skip_detail(name::REG_INDEX_UNMODELLED, p(0) >> 16);
@@ -1148,8 +1237,12 @@ impl<D: ReplayDiagnostics> Reader<D> {
             op::SET_UCONFIG_REG_INDEX if {
                 let offset = p(0);
                 !self.reader_check(at, sites::UCONFIG_INDEX_RESERVED, (offset >> 16) & 0xFFF == 0, u64::from(offset), name::REG_INDEX_UNMODELLED)
-            } => self.note_skip_detail(name::REG_INDEX_UNMODELLED, (p(0) >> 16) & 0xFFF),
+            } => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_uconfig_reg_index_reserved", u64::from(opcode));
+                self.note_skip_detail(name::REG_INDEX_UNMODELLED, (p(0) >> 16) & 0xFFF);
+            }
             op::SET_UCONFIG_REG_INDEX => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_uconfig_reg_index", u64::from(opcode));
                 let index = p(0) >> 28;
                 self.reader_check(at, sites::UCONFIG_INDEX, matches!(index, 0 | 2 | 3), u64::from(index), name::REG_INDEX_UNMODELLED);
                 match index {
@@ -1175,10 +1268,14 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 }
             }
             // (The config registers are in none of the three files.)
-            op::SET_CONFIG_REG => self.note_skip(name::SET_CONFIG_REG),
+            op::SET_CONFIG_REG => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_config_reg", u64::from(opcode));
+                self.note_skip(name::SET_CONFIG_REG)
+            }
             // PAL `PM4_PFP_SET_SH_REG_OFFSET` has reg_offset (ordinal2 15:0) and an offset into a buffer, and no register count: which SH
             // registers it writes is not defined by the packet, so none of them is proven afterwards.
             op::SET_SH_REG_OFFSET => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_sh_reg_offset", u64::from(opcode));
                 self.note_skip(name::SET_SH_REG_OFFSET);
                 self.regs.unprove(Space::Sh);
             }
@@ -1186,16 +1283,31 @@ impl<D: ReplayDiagnostics> Reader<D> {
             // of {offset, value} pairs. PAL's layout of the same opcodes has four payload dwords (`PM4_PFP_LOAD_*_INDEX` ordinal2 index 1:0 and address, ordinal3
             // address high, ordinal4 reg_offset and data_format, ordinal5 num_dwords): a packet of another payload length is named and not loaded, and so is an
             // address word whose PAL `index` bits are not 0 (direct_addr). Cost: two compares per LOAD packet.
-            op::LOAD_CONTEXT_REG_INDEX => self.load_packet(Space::Ctx, n, p),
-            op::LOAD_SH_REG_INDEX => self.load_packet(Space::Sh, n, p),
-            op::LOAD_UCONFIG_REG => self.load_packet(Space::Uc, n, p),
+            op::LOAD_CONTEXT_REG_INDEX => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "load_context_reg_index", u64::from(opcode));
+                self.load_packet(Space::Ctx, n, p)
+            }
+            op::LOAD_SH_REG_INDEX => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "load_sh_reg_index", u64::from(opcode));
+                self.load_packet(Space::Sh, n, p)
+            }
+            op::LOAD_UCONFIG_REG => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "load_uconfig_reg", u64::from(opcode));
+                self.load_packet(Space::Uc, n, p)
+            }
             // PAL `PFP_CLEAR_STATE_cmd_enum`: 0 clear_state, 1 push_state, 2 pop_state, 3 push_clear_state (the same four operations as the
             // private CONTEXT_STATE packet); the field is bits 3:0 of the one payload dword. Another value is named, nothing is done.
-            op::CLEAR_STATE => self.context_state(p(0) & 0xF, name::CLEAR_STATE_CMD_UNKNOWN),
-            op::PFP_SYNC_ME => {}
+            op::CLEAR_STATE => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "clear_state", u64::from(opcode));
+                self.context_state(p(0) & 0xF, name::CLEAR_STATE_CMD_UNKNOWN)
+            }
+            op::PFP_SYNC_ME => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "pfp_sync_me", u64::from(opcode));
+            }
             // PAL `PM4_ME_CONTEXT_CONTROL`: dword 1 the load enables, dword 2 the shadow enables (what the CP loads and saves across a context switch
             // with a shadow area). All zero is a packet that does nothing; any bit set asks for a load or shadow of register state that is not modelled.
             op::CONTEXT_CONTROL => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "context_control", u64::from(opcode));
                 let uses_shadow = p(0) != 0 || (n > 1 && p(1) != 0);
                 if !self.reader_check(at, sites::CONTEXT_SHADOW, !uses_shadow, u64::from(uses_shadow), name::CONTEXT_CONTROL_BITS_UNMODELLED) {
                     self.note_skip(name::CONTEXT_CONTROL_BITS_UNMODELLED);
@@ -1215,8 +1327,12 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 }
             }
             // Partial flushes, cache actions and acquires order GPU work; none runs here.
-            op::ACQUIRE_MEM => self.counts.events += 1,
+            op::ACQUIRE_MEM => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "acquire_mem", u64::from(opcode));
+                self.counts.events += 1
+            }
             op::EVENT_WRITE => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "event_write", u64::from(opcode));
                 self.counts.events += 1;
                 // Bits 5:0 of the first payload dword are the event type, bits 11:8 the event index (PAL `PM4_ME_EVENT_WRITE`,
                 // ordinal2 `event_type : 6`, `reserved1 : 2`, `event_index : 4`).
@@ -1266,15 +1382,24 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 }
             }
             op::INDEX_TYPE => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "index_type", u64::from(opcode));
                 self.regs.set(Space::Uc, REG_VGT_INDEX_TYPE, p(0));
             }
-            op::INDEX_BASE => self.index_base = addr64(p(0), p(1)),
-            op::INDEX_BUFFER_SIZE => self.index_count = p(0),
+            op::INDEX_BASE => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "index_base", u64::from(opcode));
+                self.index_base = addr64(p(0), p(1))
+            }
+            op::INDEX_BUFFER_SIZE => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "index_buffer_size", u64::from(opcode));
+                self.index_count = p(0)
+            }
             op::NUM_INSTANCES => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "num_instances", u64::from(opcode));
                 self.num_instances = p(0).max(1);
                 self.num_instances_set = true;
             }
             op::SET_BASE => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_base", u64::from(opcode));
                 // PAL `PM4_PFP_SET_BASE` (gfx9_plus_merged_f32_pfp_pm4_packets.h): base_index in bits 3:0 of the first word (0
                 // display_list_patch_table_base, 1 patch_table_base, 4 load_reg_index_base, 5 indirect_data_base, 6
                 // execute_indirect_v2), the address in bits 31:3 of the second word and the third (the low 3 bits are reserved),
@@ -1308,26 +1433,34 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     self.bases_unknown = 3;
                 }
             }
-            op::SET_PREDICATION => self.set_predication(n, p),
+            op::SET_PREDICATION => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "set_predication", u64::from(opcode));
+                self.set_predication(n, p)
+            }
             op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT
             | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "draw", u64::from(opcode));
                 self.draw(opcode, h);
                 self.notify(opcode, h, at, n, p);
             }
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "dispatch", u64::from(opcode));
                 self.probe_cmd("dispatch", opcode, self.counts.dispatches + 1);
                 self.dispatch(opcode, h, n, p);
                 self.notify(opcode, h, at, n, p);
             }
             op::WRITE_DATA => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "write_data", u64::from(opcode));
                 self.probe_cmd("cp write_data", opcode, self.counts.write_data + 1);
                 self.write_data(n, p)
             }
             op::COPY_DATA => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "copy_data", u64::from(opcode));
                 self.probe_cmd("cp copy_data", opcode, self.counts.copy_data + 1);
                 self.copy_data(p)
             }
             op::DMA_DATA => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "dma_data", u64::from(opcode));
                 self.probe_cmd("cp dma_data", opcode, self.counts.dma_data + 1);
                 let c1 = p(0);
                 let c6 = p(5);
@@ -1337,16 +1470,20 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 }
             }
             op::RELEASE_MEM => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "release_mem", u64::from(opcode));
                 self.probe_cmd("cp release_mem", opcode, self.counts.release_mem + 1);
                 self.release_mem(p)
             }
             op::WAIT_REG_MEM => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "wait_reg_mem", u64::from(opcode));
                 return self.wait_reg_mem(p(0), addr64(p(1), p(2)), false, p(3) as u64, p(4) as u64);
             }
             op::WAIT_REG_MEM64 => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "wait_reg_mem64", u64::from(opcode));
                 return self.wait_reg_mem(p(0), addr64(p(1), p(2)), true, addr64(p(3), p(4)), addr64(p(5), p(6)));
             }
             op::COND_EXEC => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "cond_exec", u64::from(opcode));
                 // The word at the address is zero: skip the next `skip` dwords.
                 let a = addr64(p(0), p(1));
                 let skip = p(3) & 0x3FFF;
@@ -1369,6 +1506,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 }
             }
             op::INDIRECT_BUFFER => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "indirect_buffer", u64::from(opcode));
                 let a = addr64(p(0) & !3, p(1));
                 let c = p(2);
                 let size = c & 0xF_FFFF;
@@ -1391,6 +1529,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
                 self.nested(a, size, at);
             }
             op::REWIND => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "rewind", u64::from(opcode));
                 // The parser stalls until the CPU marks the packet valid.
                 let valid = p(0) & (1 << 31) != 0;
                 if !self.reader_selector(at, sites::REWIND_VALID, valid, u64::from(valid), "rewind_already_valid") {
@@ -1412,7 +1551,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     }
                 }
             }
-            _ => self.note_skip_detail(name::UNKNOWN_OP_PREFIX, opcode),
+            _ => {
+                self.reader_disposition(self.reader_at(at), sites::PACKET_OPCODE, "unmodelled", u64::from(opcode));
+                self.note_skip_detail(name::UNKNOWN_OP_PREFIX, opcode)
+            }
         }
         Flow::Next
     }
@@ -1585,11 +1727,15 @@ impl<D: ReplayDiagnostics> Reader<D> {
     }
 
     fn replay_reader_skip(&mut self, packet: u64, opcode: u32, reason: Option<(&'static str, u32)>) {
-        self.reader_selector(packet, sites::READER_SKIP_HOOK, self.hook.is_some(), u64::from(opcode), "emit_reader_only_skip");
-        self.reader_rule_predicate(packet, TranslationCheck::ReaderSkip, reason.is_none(), u64::from(opcode), reason.map_or("reader_only_draw", |(name, _)| name));
-        if let Some(hook) = self.hook.as_mut() {
-            let at = At { queue: self.queue, submit: self.counts.submits, packet, seq: self.counts.packets };
-            hook.replay_reader_draw(at, opcode, reason);
+        if self.reader_selector(packet, sites::READER_SKIP_HOOK, self.hook.is_some(), u64::from(opcode), "emit_reader_only_skip") {
+            let native_accepts = reason.is_none();
+            let reason_name = reason.map_or("reader_only_draw", |(name, _)| name);
+            self.reader_rule_predicate(packet, TranslationCheck::ReaderSkip, native_accepts, u64::from(opcode), reason_name);
+            self.what_if_reader(packet, TranslationCheck::ReaderSkip,
+                WhatIfOutcome::Assumed { pass: native_accepts, proof: "reader_only_disposition_reached" },
+                Some(u64::from(opcode)), reason_name);
+            let at = self.reader_at(packet);
+            self.hook.as_mut().unwrap().replay_reader_draw(at, opcode, reason);
         }
     }
 
@@ -1720,7 +1866,11 @@ impl<D: ReplayDiagnostics> Reader<D> {
         self.reader_selector(at, sites::LOAD_VERSION, versioned, a, "saved_cpu_page_version");
         let mut pairs = std::mem::take(&mut self.load_pairs_scratch);
         pairs.clear();
-        let reserved = pairs.try_reserve(n as usize).is_ok();
+        #[cfg(test)]
+        let injected = <D::WhatIf as WhatIfPolicy>::ENABLED && wiftrans4b1::take_reservation_failure();
+        #[cfg(not(test))]
+        let injected = false;
+        let reserved = !injected && pairs.try_reserve(n as usize).is_ok();
         if !self.reader_check(at, sites::LOAD_RESERVE, reserved, u64::from(n), "pair_scratch_reservation_failed") {
             self.load_pairs_scratch = pairs;
             self.note_skip(name::LOAD_PAIRS_UNREADABLE);
@@ -1832,19 +1982,25 @@ impl<D: ReplayDiagnostics> Reader<D> {
             self.note_skip_detail(name::PACKET_PAYLOAD_SHORT, pm4_min::PRIVATE_DETAIL | operation);
             return Flow::Next;
         }
-        self.reader_selector(at, sites::PRIVATE_OPCODE, true, u64::from(operation), "decoded_agc_opcode");
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             self.reader_selector(at, sites::PRIVATE_RENDER_WAIT, operation == pop::WAIT_SAFE_FOR_RENDERING, n, "wait_safe_for_rendering");
         }
         match operation {
-            pop::FLIP => self.flip(n, a),
+            pop::FLIP => {
+                self.reader_disposition(self.reader_at(at), sites::PRIVATE_OPCODE, "flip", u64::from(operation));
+                self.flip(n, a)
+            }
             pop::WAIT_SAFE_FOR_RENDERING => {
+                self.reader_disposition(self.reader_at(at), sites::PRIVATE_OPCODE, "wait_safe_for_rendering", u64::from(operation));
                 return self.wait_safe_for_rendering(a(0) as i32, a(1) as i32);
             }
-            pop::WORKLOADS_ACTIVE | pop::WORKLOAD_COMPLETE => {}
+            pop::WORKLOADS_ACTIVE | pop::WORKLOAD_COMPLETE => {
+                self.reader_disposition(self.reader_at(at), sites::PRIVATE_OPCODE, "workload_marker", u64::from(operation));
+            }
             // Hardware LOD statistics (the title reads one entry per counter bank later): a live engine records the kernel that writes them from its
             // feedback buffer (`lodfeed`); every other reader has no such buffer and names the packet, as it always did.
             pop::LOD_STATS => {
+                self.reader_disposition(self.reader_at(at), sites::PRIVATE_OPCODE, "lod_stats", u64::from(operation));
                 // `sceAgcDcbGetLodStats` writes exactly four arguments: buffer lo, hi, size, flags. Refuse either a short or a long packet
                 // here so both lengths taint the interval and neither reads any payload words.
                 if !self.reader_check(at, sites::LOD_SIZE, n == 4, n, super::lodfeed::packet_name::LENGTH) {
@@ -1868,21 +2024,32 @@ impl<D: ReplayDiagnostics> Reader<D> {
                         }
                         None => {
                             self.what_if_reader(at, TranslationCheck::Site(sites::PRIVATE_LOD_OBSERVED),
-                                WhatIfOutcome::Unresolved("lod_feedback_sink_absent"), Some(buffer), "-");
+                                WhatIfOutcome::NotApplicable("live_lod_recorder_outside_replay"), Some(buffer), "-");
                             self.note_skip(name::LOD_STATS_NOT_WRITTEN);
                         }
                     }
                 }
             }
-            pop::CONTEXT_STATE => self.context_state(a(0), name::CONTEXT_OP_UNKNOWN),
-            pop::ACB_RESET => self.regs.clear_sh(),
+            pop::CONTEXT_STATE => {
+                self.reader_disposition(self.reader_at(at), sites::PRIVATE_OPCODE, "context_state", u64::from(operation));
+                self.context_state(a(0), name::CONTEXT_OP_UNKNOWN)
+            }
+            pop::ACB_RESET => {
+                self.reader_disposition(self.reader_at(at), sites::PRIVATE_OPCODE, "acb_reset", u64::from(operation));
+                self.regs.clear_sh()
+            }
             pop::PUSH_MARKER | pop::SET_MARKER => {
+                self.reader_disposition(self.reader_at(at), sites::PRIVATE_OPCODE, "write_marker", u64::from(operation));
                 if self.reader_selector(at, sites::PUSH_MARKER, operation == pop::PUSH_MARKER, u64::from(operation), "push_marker") {
                     self.markers += 1;
                 }
             }
-            pop::POP_MARKER => self.markers = self.markers.saturating_sub(1),
+            pop::POP_MARKER => {
+                self.reader_disposition(self.reader_at(at), sites::PRIVATE_OPCODE, "pop_marker", u64::from(operation));
+                self.markers = self.markers.saturating_sub(1)
+            }
             pop::BRANCH => {
+                self.reader_disposition(self.reader_at(at), sites::PRIVATE_OPCODE, "branch", u64::from(operation));
                 let ctl = a(0);
                 // The function 7 and mode 2 and 3 refuse under their own names (`branch_fields_defined`); then any other bit of the control word
                 // or of a target word that no source defines (`pm4_min::branch_field_unmodelled`) is not run. Three compares.
@@ -1944,8 +2111,14 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     self.nested(target, size, at);
                 }
             }
-            pop::DRAW_INDEX_MULTI_INSTANCED => self.draw_multi_instanced(h, at, n, a),
-            other => self.note_skip_detail(name::UNKNOWN_PRIVATE_PREFIX, other),
+            pop::DRAW_INDEX_MULTI_INSTANCED => {
+                self.reader_disposition(self.reader_at(at), sites::PRIVATE_OPCODE, "draw_index_multi_instanced", u64::from(operation));
+                self.draw_multi_instanced(h, at, n, a)
+            }
+            other => {
+                self.reader_disposition(self.reader_at(at), sites::PRIVATE_OPCODE, "unmodelled", u64::from(operation));
+                self.note_skip_detail(name::UNKNOWN_PRIVATE_PREFIX, other)
+            }
         }
         Flow::Next
     }
@@ -1956,8 +2129,30 @@ fn branch_target_present(target: u64, size: u32) -> bool {
     target != 0 && size != 0
 }
 
+/// PAL's four header types exhaust the top two bits. The count in types
+/// 0 and 3 is one less than the payload dwords, except the short NOP.
+/// Type 1 has no known extent. This only evaluates the first packet's
+/// structural guard; subsequent command order after a stop is unknown.
+fn suffix_header_fits(header: u32, bytes: u64) -> bool {
+    let dwords = match header >> 30 {
+        1 => return false,
+        2 => 1,
+        3 if header_only_nop(header) => 1,
+        _ => u64::from((header >> 16) & 0x3fff) + 2,
+    };
+    packet_extent_fits(dwords, bytes)
+}
+
+#[inline(always)]
+fn packet_extent_fits(dwords: u64, bytes: u64) -> bool {
+    4 * dwords <= bytes
+}
+
 /// AMD PAL CmdUtil::BuildNop uses count 0x3fff for the one-dword form.
 #[inline]
 fn header_only_nop(header: u32) -> bool {
     (header >> 16) & 0x3fff == 0x3fff
 }
+
+#[cfg(test)]
+pub(crate) mod wiftrans4b1;

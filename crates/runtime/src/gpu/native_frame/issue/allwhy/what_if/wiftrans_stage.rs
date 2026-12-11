@@ -16,6 +16,9 @@ pub(super) fn missing_reader_proof(
     outcome: super::Outcome,
 ) -> Option<(&'static str, bool)> {
     use super::Outcome;
+    if site == PACKET_SHORT_OTHER && matches!(outcome, Outcome::Selector { taken: false, .. }) {
+        return Some(("replay_queue_installs_reader_hook", false));
+    }
     let exit = match outcome {
         Outcome::Exact(false) => false,
         Outcome::Selector { taken: true, .. } => true,
@@ -1158,4 +1161,73 @@ pub(crate) fn exit_for(site: Site, decision: bool) -> Option<(Site, bool, &'stat
         ),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+pub(super) fn reader_dispositions(site: &str) -> &'static [&'static str] {
+    match site {
+        id if id == WALK_FLOW.id => &["next_packet", "skip_dwords", "chain_buffer", "stop_buffer"],
+        id if id == PACKET_OPCODE.id => &[
+            "nop",
+            "set_context_reg",
+            "set_context_reg_index",
+            "set_sh_registers",
+            "set_uconfig_reg",
+            "set_uconfig_reg_index_reserved",
+            "set_uconfig_reg_index",
+            "set_config_reg",
+            "set_sh_reg_offset",
+            "load_context_reg_index",
+            "load_sh_reg_index",
+            "load_uconfig_reg",
+            "clear_state",
+            "pfp_sync_me",
+            "context_control",
+            "acquire_mem",
+            "event_write",
+            "index_type",
+            "index_base",
+            "index_buffer_size",
+            "num_instances",
+            "set_base",
+            "set_predication",
+            "draw",
+            "dispatch",
+            "write_data",
+            "copy_data",
+            "dma_data",
+            "release_mem",
+            "wait_reg_mem",
+            "wait_reg_mem64",
+            "cond_exec",
+            "indirect_buffer",
+            "rewind",
+            "unmodelled",
+        ],
+        id if id == PS_MRT_CLASS.id => &["float", "uint", "sint"],
+        id if id == PRIVATE_OPCODE.id => &[
+            "flip",
+            "wait_safe_for_rendering",
+            "workload_marker",
+            "lod_stats",
+            "context_state",
+            "acb_reset",
+            "write_marker",
+            "pop_marker",
+            "branch",
+            "draw_index_multi_instanced",
+            "unmodelled",
+        ],
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+pub(super) fn reader_live_boundary(scope: &str) -> &'static [Site] {
+    match scope {
+        "live_spine_outside_replay" => &[WALK_SPINE],
+        "live_heap_probe_outside_replay" => &[LOAD_HEAP_PROBE],
+        "live_lod_recorder_outside_replay" => &[LOD_ROUTE, PRIVATE_LOD_REFUSED_SINK],
+        _ => &[],
+    }
 }

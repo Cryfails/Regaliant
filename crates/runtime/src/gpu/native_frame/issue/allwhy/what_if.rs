@@ -143,6 +143,10 @@ impl Rule {
 pub(crate) enum Outcome {
     Exact(bool),
     Selector { taken: bool, route: &'static str },
+    /// The complete domain of this replay policy selects one side.
+    Policy { pass: bool },
+    /// A selected arm or the input encodings that select it.
+    Disposition { route: &'static str, encodings: Option<u64> },
     Assumed { pass: bool, proof: &'static str },
     Tainted { pass: bool },
     /// For an unsigned field, the exact pass interval is 0 through this value.
@@ -154,6 +158,7 @@ pub(crate) enum Outcome {
     UserSgprCounts { feasible: u64, pass_bits: u64 },
     ProgramEnable { known_mask: u64, known_bits: u64 },
     InterfaceDomain { success_possible: bool, failure_possible: bool },
+    StageSpecDomain { passes: bool, fails: bool },
     VertexOutputDomain { reads_layout: bool },
     /// Compare only the bits the real rule reads. Other bits are unconstrained.
     MaskEqual { mask: u32, expected: u32 },
@@ -660,6 +665,14 @@ fn template_for(result: Outcome, reason: &str) -> String {
     match result {
         Outcome::Exact(pass) => format!("mode=EXACT outcome={} reason={reason}", label(pass)),
         Outcome::Selector { taken, route } => format!("mode=EXACT selector={route} taken={taken}"),
+        Outcome::Policy { pass } => {
+            let outcome = if pass { "PASSES-FOR-ALL" } else { "FAILS-FOR-ALL" };
+            format!("mode=OVER-VALUES outcome={outcome} domain={reason}")
+        }
+        Outcome::Disposition { route, encodings: None } =>
+            format!("mode=EXACT outcome=DISPOSITION route={route}"),
+        Outcome::Disposition { route, encodings: Some(bits) } =>
+            format!("mode=OVER-VALUES outcome=DISPOSITION route={route} field_encoding_bits={bits:#x} reason={reason}"),
         Outcome::Assumed { pass, proof } => format!("mode=ASSUMED({proof}) outcome={} reason={reason}", label(pass)),
         Outcome::Tainted { pass } => format!("mode=ASSUMED(argument_equals_versioned_buffer_word) outcome={} sample_only=true reason={reason}", label(pass)),
         Outcome::Interval { pass_through: u32::MAX } =>
@@ -696,6 +709,14 @@ fn template_for(result: Outcome, reason: &str) -> String {
             let pass = if success_possible { "all_pin_and_choice_rows_pass" } else { "empty" };
             let fail = if failure_possible { "any_pin_or_choice_row_fails" } else { "empty" };
             format!("mode=OVER-VALUES outcome={result} domain=stage_interface_fields pass={pass} fail={fail} coverage=exact_partition reason={reason}")
+        }
+        Outcome::StageSpecDomain { passes, fails } => {
+            let result = match (passes, fails) {
+                (true, true) => "DEPENDS",
+                (true, false) => "PASSES-FOR-ALL",
+                _ => "FAILS-FOR-ALL",
+            };
+            format!("mode=OVER-VALUES outcome={result} domain=graphics_stage_register_fields pass_possible={passes} fail_possible={fails} reason={reason}")
         }
         Outcome::VertexOutputDomain { reads_layout } => {
             if reads_layout {
@@ -751,6 +772,7 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::UserSgprCounts { feasible, pass_bits } if pass_bits != feasible => Some(if pass_bits == 0 { 2 } else { 4 }),
         Outcome::ProgramEnable { known_bits: 0, .. } => Some(4),
         Outcome::InterfaceDomain { success_possible, failure_possible: true } => Some(if success_possible { 4 } else { 2 }),
+        Outcome::StageSpecDomain { passes, fails: true } => Some(if passes { 4 } else { 2 }),
         Outcome::VertexOutputDomain { reads_layout: true } => Some(4),
         Outcome::MaskEqual { .. } | Outcome::WordEquality | Outcome::PairOffsets { .. } => Some(4),
         Outcome::MaskedBranch { can_take: true, can_skip: true, .. } => Some(4),

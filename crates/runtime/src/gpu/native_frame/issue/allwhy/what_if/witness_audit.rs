@@ -1,7 +1,7 @@
 //! Catalogue acceptance checks for the packet reader and graphics stage decode.
 
 use super::{Outcome, Rule, Scope};
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}};
 
 const CATALOGUE: &str = include_str!("../catalogue/wiftrans.tsv");
 
@@ -12,10 +12,20 @@ struct Witnesses {
     proof: bool,
     tainted: bool,
     varies: bool,
+    static_guards: BTreeSet<bool>,
+    dispositions: BTreeSet<&'static str>,
 }
 
 thread_local! {
     static AUDIT: RefCell<Option<BTreeMap<&'static str, Witnesses>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn collect_reader_without_hook(at: crate::gpu::native_frame::compute::At, visit: crate::gpu::native_frame::reader::ReaderPredicateVisit) {
+    if AUDIT.with_borrow(|audit| audit.is_some()) {
+        let mut scope = Scope::default();
+        super::wiftrans::record_reader(&mut scope, at, visit);
+        collect(&scope);
+    }
 }
 
 pub(crate) fn collect(scope: &Scope) {
@@ -39,6 +49,8 @@ pub(crate) fn collect(scope: &Scope) {
                 | Outcome::UserSgprCounts { .. }
                 | Outcome::ProgramEnable { .. }
                 | Outcome::InterfaceDomain { .. }
+                | Outcome::StageSpecDomain { .. }
+                | Outcome::Disposition { encodings: Some(_), .. }
                 | Outcome::Interval { .. }
                 | Outcome::VertexOutputDomain { .. } => witnesses.varies = true,
                 _ => {}
@@ -47,8 +59,13 @@ pub(crate) fn collect(scope: &Scope) {
                 continue;
             }
             match row.outcome {
-                Outcome::Exact(true) | Outcome::Selector { taken: true, .. } => {
-                    witnesses.pass = true
+                Outcome::Exact(true) => witnesses.pass = true,
+                Outcome::Selector { taken: true, .. } => witnesses.pass = true,
+                Outcome::Policy { pass } => {
+                    witnesses.static_guards.insert(pass);
+                }
+                Outcome::Disposition { route, encodings: None } => {
+                    witnesses.dispositions.insert(route);
                 }
                 Outcome::Exact(false) | Outcome::Selector { taken: false, .. } => {
                     witnesses.fail = true
@@ -72,6 +89,7 @@ fn owned(owner: &str) -> bool {
 fn reader_and_stage_catalogue_requires_native_witness_pairs_or_named_residuals() {
     AUDIT.with_borrow_mut(|audit| *audit = Some(BTreeMap::new()));
     super::wiftrans::tests::audit_reader_fixtures();
+    crate::gpu::native_frame::reader::wiftrans4b1::audit_reader_fixtures();
     crate::gpu::native_frame::stagedecode::audit_stage_fixtures();
     let witnesses = AUDIT.with_borrow_mut(|audit| audit.take().unwrap());
     let mut missing = Vec::new();
@@ -107,6 +125,32 @@ fn reader_and_stage_catalogue_requires_native_witness_pairs_or_named_residuals()
             continue;
         }
         let witness = witnesses.get(id);
+        if let Some(scope) = status.strip_prefix("live-only:") {
+            let sites = super::wiftrans_stage::reader_live_boundary(scope);
+            if sites.is_empty() || sites.iter().any(|site| {
+                !witnesses.get(site.id).is_some_and(|w| w.fail && !w.pass)
+            }) || witness.is_some_and(|w| w.pass) {
+                missing.push(format!("{id} {owner}: live path reached from replay or missing boundary witness"));
+            }
+            continue;
+        }
+        if let Some(expected) = status.strip_prefix("static:") {
+            if !matches!(expected, "pass" | "fail")
+                || !witness.is_some_and(|w| w.static_guards == BTreeSet::from([expected == "pass"]))
+            {
+                missing.push(format!("{id} {owner}: missing or contradicted static {expected} witness"));
+            }
+            continue;
+        }
+        if status == "disposition" {
+            let expected = super::wiftrans_stage::reader_dispositions(id);
+            let expected = expected.iter().copied().collect::<BTreeSet<_>>();
+            if expected.is_empty() || !witness.is_some_and(|w| w.dispositions == expected) {
+                let routes = witness.map(|w| &w.dispositions);
+                missing.push(format!("{id} {owner}: expected native branches {expected:?}, reached {routes:?}"));
+            }
+            continue;
+        }
         let evaluated = match mode {
             "E" => witness.is_some(),
             "P" => witness.is_some_and(|w| w.proof),

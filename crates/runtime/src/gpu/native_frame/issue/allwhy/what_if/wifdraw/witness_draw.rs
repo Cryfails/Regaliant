@@ -877,7 +877,7 @@ fn colour_pass_and_bindings(record: &mut dyn FnMut(&Scope)) {
                 assert_eq!(plan.colors[slot as usize].unwrap().1,
                     if diagnostic { ColorLoad::Diagnostic } else { ColorLoad::Load });
             });
-            expect(&scope, AT, "draw.color_pass.preferred_area", 0, expect_area == AREA);
+            expect_report(&scope, AT, "draw.color_pass.preferred_area", 0, expect_area == AREA);
             expect_report(&scope, AT, "draw.color_pass.load_contents", 8 + slot as u8, expect_area == AREA);
             expect(&scope, AT, "draw.color_pass.unknown_writer", 0, !unknown);
             expect(&scope, AT, "draw.color_pass.diagnostic_load", slot as u8, diagnostic);

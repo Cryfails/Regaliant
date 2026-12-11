@@ -513,12 +513,7 @@ fn mapped_color_format(format: u32, number: u32, swap: u32) -> Result<vk::Format
 #[inline]
 fn mapped_color_format_with<const MARK: bool>(format: u32, number: u32, swap: u32,
     visit: Option<&mut Visit<'_>>, part: u8, raw: Option<u64>) -> Result<vk::Format, &'static str> {
-    // CB_COLORn_INFO.FORMAT, NUMBER_TYPE and COMP_SWAP in AMD's gfx103 register database.
-    let result = if number == 6 && matches!(format, 1 | 3) {
-        Err(name::TARGET_FORMAT)
-    } else {
-        format_table::color_target(format, number, swap).map_err(|_| name::TARGET_FORMAT)
-    };
+    let result = admit_color_target_format(&mut rdna::seal::Evaluation::off(), format, number, swap);
     target_gate::<MARK, _>(visit, CB_FORMAT, part, result, raw)
 }
 
@@ -529,11 +524,71 @@ fn mapped_depth_format(format: u32, stencil: bool) -> Result<vk::Format, &'stati
 #[inline]
 fn mapped_depth_format_with<const MARK: bool>(format: u32, stencil: bool,
     visit: Option<&mut Visit<'_>>, raw: Option<u64>) -> Result<vk::Format, &'static str> {
-    let result = match format_table::depth_target(format, stencil) {
-        Ok(f @ (vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT)) => Ok(f),
-        _ => Err(if stencil { name::TARGET_ZS_FORMAT } else { name::TARGET_FORMAT }),
-    };
+    let result = admit_depth_target_format(&mut rdna::seal::Evaluation::off(), format, stencil);
     target_gate::<MARK, _>(visit, DB_FORMAT, 8, result, raw)
+}
+
+// CB_COLORn_INFO.FORMAT, NUMBER_TYPE and COMP_SWAP are the joint
+// operands in gfx103.json. The platform table is the sole Vulkan map.
+#[inline]
+fn color_target_format_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, number: u32, swap: u32,
+) -> Result<vk::Format, &'static str> {
+    if number == 6 && matches!(format, 1 | 3) {
+        return rdna::decide!(P, evaluation, "draw.color.bind_format.unsupported_number", Err(name::TARGET_FORMAT));
+    }
+    match format_table::color_target(format, number, swap) {
+        Ok(mapped) => rdna::decide!(P, evaluation, "draw.color.bind_format.mapped", Ok(mapped)),
+        Err(_) => rdna::decide!(P, evaluation, "draw.color.bind_format.unmapped", Err(name::TARGET_FORMAT)),
+    }
+}
+
+#[inline]
+fn admit_color_target_format<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, number: u32, swap: u32,
+) -> Result<vk::Format, &'static str> {
+    let result = color_target_format_predicate(evaluation, format, number, swap);
+    rdna::consume_decision!(P, evaluation, "draw.color.bind_format.consume", result)
+}
+
+#[inline]
+fn depth_target_format_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, stencil: bool,
+) -> Result<vk::Format, &'static str> {
+    match format_table::depth_target(format, stencil) {
+        Ok(f @ (vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT)) => {
+            rdna::decide!(P, evaluation, "draw.depth.bind_format.mapped", Ok(f))
+        }
+        _ if stencil => rdna::decide!(P, evaluation, "draw.depth.bind_format.unmapped_combined", Err(name::TARGET_ZS_FORMAT)),
+        _ => rdna::decide!(P, evaluation, "draw.depth.bind_format.unmapped_depth", Err(name::TARGET_FORMAT)),
+    }
+}
+
+#[inline]
+fn admit_depth_target_format<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, stencil: bool,
+) -> Result<vk::Format, &'static str> {
+    let result = depth_target_format_predicate(evaluation, format, stencil);
+    rdna::consume_decision!(P, evaluation, "draw.depth.bind_format.consume", result)
+}
+
+#[inline]
+fn target_bound_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, stencil: bool,
+) -> bool {
+    if format != 0 || stencil {
+        rdna::decide!(P, evaluation, "draw.target.bound.present", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.target.bound.absent", false)
+    }
+}
+
+#[inline]
+fn admit_target_bound<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, stencil: bool,
+) -> bool {
+    let bound = target_bound_predicate(evaluation, format, stencil);
+    rdna::consume_decision!(P, evaluation, "draw.target.bound.consume", bound)
 }
 
 fn color_sample_fields(attrib: u32) -> (u32, u32) {
@@ -546,7 +601,8 @@ fn color_bound(info: u32) -> bool {
 
 #[inline(always)]
 fn color_bound_with<const MARK: bool>(info: u32, part: u8, visit: Option<&mut Visit<'_>>) -> bool {
-    ImagePredicate::legacy_branch::<MARK>(BOUND.id(), (info >> 2) & 31 != 0, "bound", "unbound", |marker| {
+    let bound = admit_target_bound(&mut rdna::seal::Evaluation::off(), (info >> 2) & 31, false);
+    ImagePredicate::legacy_branch::<MARK>(BOUND.id(), bound, "bound", "unbound", |marker| {
         if let Some(visit) = visit { visit.image_predicate(BOUND, part, Some(u64::from(info)), BOUND.reason(), marker); }
     })
 }
@@ -557,7 +613,8 @@ fn depth_bound(format: u32, stencil: bool) -> bool {
 
 #[inline(always)]
 fn depth_bound_with<const MARK: bool>(format: u32, stencil: bool, visit: Option<&mut Visit<'_>>) -> bool {
-    ImagePredicate::legacy_branch::<MARK>(BOUND.id(), format != 0 || stencil, "bound", "unbound", |marker| {
+    let bound = admit_target_bound(&mut rdna::seal::Evaluation::off(), format, stencil);
+    ImagePredicate::legacy_branch::<MARK>(BOUND.id(), bound, "bound", "unbound", |marker| {
         let raw = format | (u32::from(stencil) << 2);
         if let Some(visit) = visit { visit.image_predicate(BOUND, 8, Some(u64::from(raw)), BOUND.reason(), marker); }
     })
@@ -812,7 +869,16 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
         let info = word(color_info_addr(slot));
         let bound = info.map(|info| color_bound_with::<true>(info, slot as u8, Some(visit)));
         if info.is_none() {
-            visit.check(BOUND, slot as u8, wifdraw::field(None, 32, |format| color_bound(format << 2)), None);
+            let mut outcomes = 0;
+            for (format, class) in [(0, "unbound"), (1, "bound")] {
+                let taken = if let Some(mut evaluation) = visit.target_format_evaluation(BOUND, slot as u8, class) {
+                    admit_target_bound(&mut evaluation, format, false)
+                } else {
+                    color_bound(format << 2)
+                };
+                if taken { outcomes = 0xffff_fffe; }
+            }
+            visit.check(BOUND, slot as u8, Outcome::Finite { encodings: 32, pass_bits: outcomes }, None);
         }
         let inspect = |visit: &mut Visit<'_>| {
             if let Some(info) = info {
@@ -827,9 +893,27 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
             } else {
                 // One row per FORMAT encoding under FORMAT!=0. The 32 bits in each row classify
                 // NUMBER_TYPE | COMP_SWAP << 3, including every unmapped combination.
+                // Every operand is unknown together because all three fields
+                // belong to CB_COLORn_INFO. Walk the complete domain for the
+                // report. Seal just one representative at each available arm.
+                let mut representatives = [None; 3];
                 for format in 1..32 {
-                    let outcome = wifdraw::field(None, 32, |number_and_swap| mapped_color_format(format, number_and_swap & 7, number_and_swap >> 3).is_ok());
-                    visit.check(CB_FORMAT, (slot * 32 + format) as u8, outcome, None);
+                    let mut pass_bits = 0;
+                    for word in 0..32 {
+                        let (number, swap) = (word & 7, word >> 3);
+                        let mapped = mapped_color_format(format, number, swap).is_ok();
+                        let class = if mapped { 0 } else if number == 6 && matches!(format, 1 | 3) { 1 } else { 2 };
+                        representatives[class].get_or_insert((format, number, swap));
+                        pass_bits |= u64::from(mapped) << word;
+                    }
+                    visit.check(CB_FORMAT, (slot * 32 + format) as u8, Outcome::Finite {
+                        encodings: 32, pass_bits,
+                    }, None);
+                }
+                for (format, number, swap) in representatives.into_iter().flatten() {
+                    if let Some(mut evaluation) = visit.target_format_evaluation(CB_FORMAT, slot as u8, "active_format") {
+                        let _ = admit_color_target_format(&mut evaluation, format, number, swap);
+                    }
                 }
                 let mut checks = TargetChecks::what_if(regs, Some(slot), visit);
                 let r = |addr| ctx_reg(regs, addr);
@@ -864,6 +948,15 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
         if let (Some(zfmt), Some(stencil)) = (zfmt, stencil) {
             depth_bound_with::<true>(zfmt, stencil, Some(visit));
         } else {
+            for bits in 0..8 {
+                let (format, has_stencil) = (bits & 3, bits & 4 != 0);
+                if zfmt.is_some_and(|known| known != format) || stencil.is_some_and(|known| known != has_stencil) {
+                    continue;
+                }
+                if let Some(mut evaluation) = visit.target_format_evaluation(BOUND, 8, "depth_selector") {
+                    admit_target_bound(&mut evaluation, format, has_stencil);
+                }
+            }
             visit.check(BOUND, 8, bound_outcome, raw.map(u64::from));
         }
         let inspect = |visit: &mut Visit<'_>| {
@@ -879,6 +972,13 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
                         let evaluate = |visit: &mut Visit<'_>| {
                             let source = if s { name::TARGET_ZS_FORMAT } else { name::TARGET_FORMAT };
                             if !s && zfmt == Some(0) { return; }
+                            for z in u32::from(!s)..4 {
+                                if zfmt.is_some_and(|known| known != z) { continue; }
+                                let class = if s { "depth_stencil" } else { "depth_only" };
+                                if let Some(mut evaluation) = visit.target_format_evaluation(DB_FORMAT, 8, class) {
+                                    let _ = admit_depth_target_format(&mut evaluation, z, s);
+                                }
+                            }
                             let value = zfmt.map_or_else(|| wifdraw::field_subset(if s { 0xf } else { 0xe }, |z| mapped_depth_format(z, s).is_ok()),
                                 |z| Outcome::Exact(mapped_depth_format(z, s).is_ok()));
                             visit.named(DB_FORMAT, u8::from(s), value, zfmt.map(u64::from), source);

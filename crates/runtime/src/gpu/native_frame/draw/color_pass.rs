@@ -174,9 +174,40 @@ impl Plan {
     }
 }
 
+#[inline]
+fn preferred_area_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, needed: CoverRect, preferred: CoverRect, holes: &[Vec<Hole>],
+) -> bool {
+    if needed == preferred {
+        return rdna::decide!(P, evaluation, "draw.color_pass.preferred_area.same_area", true);
+    }
+    if holes.iter().all(|holes| color_load_proved::<false>(holes, 0, None, None)) {
+        rdna::decide!(P, evaluation, "draw.color_pass.preferred_area.full_area", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.color_pass.preferred_area.required_area", false)
+    }
+}
+
+#[inline]
+fn choose_preferred_area<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, needed: CoverRect, preferred: CoverRect, holes: &[Vec<Hole>],
+) -> bool {
+    let chosen = preferred_area_predicate(evaluation, needed, preferred, holes);
+    rdna::consume_decision!(P, evaluation, "draw.color_pass.preferred_area.consume", chosen)
+}
+
 fn prefer_area<const REPORT: bool>(needed: CoverRect, preferred: CoverRect, holes: &[Vec<Hole>], visit: Option<&mut DrawVisit<'_>>) -> bool {
-    let preserve = needed == preferred || holes.iter().all(|holes| color_load_proved::<false>(holes, 0, None, None));
-    decide::<REPORT>(visit, AREA, 0, preserve, None, None, DecisionForm::Selector("preferred_color_area"))
+    if REPORT && let Some(visit) = visit {
+        let class = if needed == preferred { "same_area" } else { "larger_area" };
+        let preserve = if let Some(mut evaluation) = visit.exact_guard_evaluation(AREA.id(), 0, Some(class)) {
+            choose_preferred_area(&mut evaluation, needed, preferred, holes)
+        } else {
+            choose_preferred_area(&mut rdna::seal::Evaluation::off(), needed, preferred, holes)
+        };
+        visit.check(AREA, 0, Outcome::Selector { taken: preserve, route: "preferred_color_area" }, None);
+        return preserve;
+    }
+    choose_preferred_area(&mut rdna::seal::Evaluation::off(), needed, preferred, holes)
 }
 
 fn diagnostic_load<const REPORT: bool>(clear: bool, unknown: bool, holes: &[Hole], slot: u8, base: u64, visit: Option<&mut DrawVisit<'_>>) -> bool {
@@ -307,6 +338,11 @@ pub(in crate::gpu::native_frame) fn seal_color_load_fixtures() -> rdna::seal::Wi
     let mut scope = Scope::seal_fixture();
     let mut visit = DrawVisit { at, scope: &mut scope };
     let read = [Hole::new(super::hole::READ_BEFORE_WRITE, 0x4000)];
+    let needed = (0, 0, 4, 4);
+    let preferred = (0, 0, 8, 8);
+    assert!(prefer_area::<true>(needed, needed, &[read.to_vec()], Some(&mut visit)));
+    assert!(prefer_area::<true>(needed, preferred, &[Vec::new(), Vec::new()], Some(&mut visit)));
+    assert!(!prefer_area::<true>(needed, preferred, &[Vec::new(), read.to_vec()], Some(&mut visit)));
     for part in 0..16 {
         what_if_missing_color_writer(&read, part, read[0].addr, &mut visit);
     }

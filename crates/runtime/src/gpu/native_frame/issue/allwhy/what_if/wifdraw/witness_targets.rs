@@ -458,6 +458,25 @@ pub(in crate::gpu::native_frame) fn seal_attachment_cell_fixture() -> rdna::seal
     batch
 }
 
+pub(in crate::gpu::native_frame) fn seal_target_format_fixture() -> rdna::seal::WitnessBatch {
+    let mut scope = Scope::seal_fixture();
+    let mut visit = Visit { at: AT, scope: &mut scope };
+    for slot in 0..8 {
+        what_if_target_spec(&Regs::unwritten(), Some(slot), &mut visit);
+    }
+    what_if_target_spec(&Regs::unwritten(), None, &mut visit);
+
+    // A known nonzero D32 word cannot be changed by a missing stencil format.
+    let mut known_depth = Regs::unwritten();
+    write(&mut known_depth, 0x28040, 3);
+    let mut known_scope = Scope::seal_fixture();
+    what_if_target_spec(&known_depth, None, &mut Visit { at: AT, scope: &mut known_scope });
+    let known = known_scope.take_sealed();
+    assert!(known.events().filter(|(_, _, input)| input.row.check == "draw.target.bound")
+        .all(|(event, _, _)| event.outcome() == rdna::seal::Outcome::Pass));
+    scope.take_sealed()
+}
+
 pub(in crate::gpu::native_frame) fn seal_texture_view_fixture() -> rdna::seal::WitnessBatch {
     let mut rig = Rig::new();
     let color = color_target_spec(&color_regs(), 0).unwrap();

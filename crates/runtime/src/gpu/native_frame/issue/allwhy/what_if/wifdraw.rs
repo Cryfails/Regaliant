@@ -502,6 +502,7 @@ pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_plane_base_fixtures());
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_completed_depth_fixture());
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_attachment_cell_fixture());
+    batches.push(crate::gpu::native_frame::images::witness_targets::seal_target_format_fixture());
     batches.push(crate::gpu::native_frame::images::witness_targets::seal_texture_view_fixture());
     batches.push(crate::gpu::native_frame::targets::seal_reserved_bit_fixtures());
     batches.push(crate::gpu::native_frame::targets::seal_pops_fixtures());
@@ -774,6 +775,32 @@ impl Visit<'_> {
         }, 0, "native_target_selection")
     }
 
+    pub(crate) fn target_format_evaluation(&mut self, rule: DrawRule, part: u8, class: &'static str) -> Option<Evaluation<'_, On>> {
+        const PARTS: [&str; 9] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7", "depth"];
+        let scenario = *PARTS.get(part as usize)?;
+        let (row, domain) = match rule.id() {
+            "draw.target.bound" => (
+                RowKey { family: "wifdraw", owner: "images/target_spec.rs::what_if_target_spec", check: "draw.target.bound", part: "predicate part",
+                    prerequisite: "CB/DB register selector" },
+                "color format [4:0] or depth format [1:0] jointly with stencil format bit 0",
+            ),
+            "draw.color.bind_format" => (
+                RowKey { family: "wifdraw", owner: "images/target_spec.rs::mapped_color_format", check: "draw.color.bind_format", part: "predicate part",
+                    prerequisite: "active CB format, number type and swap" },
+                "nonzero color format [4:0], number type [2:0] and swap [1:0] share CB_COLORn_INFO",
+            ),
+            "draw.depth.bind_format" => (
+                RowKey { family: "wifdraw", owner: "images/target_spec.rs::mapped_depth_format", check: "draw.depth.bind_format", part: "predicate part",
+                    prerequisite: "active DB format and stencil form" },
+                "active depth format [1:0] jointly with stencil format bit 0",
+            ),
+            _ => return None,
+        };
+        self.evaluation(row, scenario, class, Provenance::Varied {
+            domain, representative: class, preserved: "actual slot or depth route and any known format operands",
+        }, 0, "target_register_format")
+    }
+
     pub(crate) fn exact_guard_evaluation(&mut self, rule: &str, offer: u64, input_class: Option<&'static str>) -> Option<Evaluation<'_, On>> {
         let (row, class, facts) = match rule {
             "draw.packet.required_words" => (
@@ -835,6 +862,11 @@ impl Visit<'_> {
                 RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::blend_disabled_check", check: "draw.state.logic_blend", part: "occurrence",
                     prerequisite: "draw state descendant with proved register and route inputs" },
                 input_class?, "actual blend enable in a selected logic-operation slot",
+            ),
+            "draw.color_pass.preferred_area" => (
+                RowKey { family: "wifdraw", owner: "draw/color_pass.rs::Plan::open", check: "draw.color_pass.preferred_area",
+                    part: "predicate part", prerequisite: "preferred and needed areas plus slot loads" },
+                input_class?, "actual candidate render areas and ordered coverage holes of all attachment loads",
             ),
             _ => return None,
         };

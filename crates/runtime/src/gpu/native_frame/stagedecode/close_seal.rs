@@ -69,7 +69,19 @@ pub(super) fn adopt_pops<P: EvaluationPolicy>(
     rdna::consume_decision!(P, evaluation, "translation.stage.pops_precedence.consume", refusal)
 }
 
-type ResolvedResources = (Vec<super::ResSpec>, Vec<super::Resolved>, Vec<super::GpuRes>);
+#[inline]
+pub(super) fn preserve_pops<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, insts: &[rdna::Inst], spec: &Spec, original: Refuse,
+) -> Refuse {
+    #[cfg(test)]
+    use super::translation_checks;
+    translation_input!(PopsPrecedence,
+        translation_decision!(PopsPrecedence, adopt_pops(evaluation, insts, spec), Option::is_none),
+        |_| Some(translation_checks::Input::Premise(translation_checks::POPS_PREMISE))
+    ).unwrap_or(original)
+}
+
+pub(super) type ResolvedResources = (Vec<super::ResSpec>, Vec<super::Resolved>, Vec<super::GpuRes>);
 
 #[inline(always)]
 fn check_resources<C: Census, P: EvaluationPolicy, S: super::TableCounter>(
@@ -86,8 +98,24 @@ fn check_resources<C: Census, P: EvaluationPolicy, S: super::TableCounter>(
 pub(super) fn adopt_resources<C: Census, P: EvaluationPolicy, S: super::TableCounter>(
     evaluation: &mut Evaluation<'_, P>, stages: &super::NativeStages<C>, guest: &super::Guest<'_>,
     plan: &super::Planned, user: &[u32], addr: u64, table_extents: &mut S, stood: &mut Vec<super::StandIn>,
-) -> Result<ResolvedResources, Refuse> {
+    select: impl FnOnce(&Result<ResolvedResources, Refuse>, &mut Vec<super::StandIn>)
+        -> (Option<Result<ResolvedResources, Refuse>>, bool),
+) -> (Result<ResolvedResources, Refuse>, bool) {
     let result = check_resources(evaluation, stages, guest, plan, user, addr, table_extents, stood);
+    let (replacement, exact) = select(&result, stood);
+    if let Some(replacement) = replacement {
+        return (replacement, true);
+    }
+    if P::SEALED_EVALUATION && !exact {
+        return (result, false);
+    }
+    (consume_resources(evaluation, result), false)
+}
+
+#[inline(always)]
+fn consume_resources<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, result: Result<ResolvedResources, Refuse>,
+) -> Result<ResolvedResources, Refuse> {
     rdna::consume_decision!(P, evaluation, "translation.stage.resolve_resources.consume", result)
 }
 
@@ -278,11 +306,16 @@ pub(crate) fn stage_close_fixtures() -> WitnessBatch {
     let mut batch = WitnessBatch::default();
     let at = At { queue: 0, submit: 1, seq: 1, packet: 0 };
     let check = |batch: &mut WitnessBatch, words: &[u32], expected| {
-        let inst = &decode_program(words).unwrap()[0];
-        let selected = trial(batch, Run::Fixture, at, ATOMIC, atomic_class(inst), ATOMIC_INPUT,
-            |eval| adopt_atomic(eval, inst));
-        assert_eq!(selected, expected, "{inst:?}");
-        assert_eq!(stage_atomic(inst), selected);
+        let insts = decode_program(words).unwrap();
+        let inst = &insts[0];
+        let mut plan = Plan::default();
+        plan.inst_res.insert(inst.pc, (0, None));
+        let selected = atomic_resources(&insts, &plan, |inst| {
+            trial(batch, Run::Fixture, at, ATOMIC, atomic_class(inst), ATOMIC_INPUT,
+                |eval| adopt_atomic(eval, inst))
+        });
+        assert_eq!(selected, atomic_resources(&insts, &plan, stage_atomic));
+        assert_eq!(selected, if expected { &[0][..] } else { &[] }, "{inst:?}");
     };
     // AMD RDNA2 ISA MUBUF and GLOBAL opcode tables. Exercise every named
     // encoding, including both the 32-bit and 64-bit atomic groups.
@@ -360,10 +393,11 @@ pub(crate) fn stage_close_fixtures() -> WitnessBatch {
     // form requires the POPS declaration before the original plan error.
     for (word, named) in [(END_PGM, false), (0xbf9e_0000, true)] {
         let insts = decode_program(&[word]).unwrap();
+        let original = || failed("plan_errors");
         let result = trial(&mut batch, Run::Fixture, at, POPS, "declared_shader", POPS_INPUT,
-            |eval| adopt_pops(eval, &insts, &spec));
-        assert_eq!(result.is_some(), named);
-        assert_eq!(result.map(|e| e.detail), pops_precedence(&insts, &spec).map(|e| e.detail));
+            |eval| preserve_pops(eval, &insts, &spec, original()));
+        assert_eq!(result.detail != original().detail, named);
+        assert_eq!(result.detail, preserve_pops(&mut Evaluation::off(), &insts, &spec, original()).detail);
     }
     stage_resource_and_translation_fixtures(&mut batch, at);
     batch
@@ -386,9 +420,20 @@ fn stage_resource_and_translation_fixtures(batch: &mut WitnessBatch, at: At) {
     for typ in 0..4 {
         let user = [0x8000, 4 << 16, 8, (typ << 30) | (2 << 28)];
         let result = trial(batch, Run::Fixture, at, RESOURCES, "bound_descriptors", RESOURCE_INPUT,
-            |eval| adopt_resources(eval, &stages, &guest, &plan, &user, 0, &mut (), &mut Vec::new()));
+            |eval| adopt_resources(eval, &stages, &guest, &plan, &user, 0, &mut (), &mut Vec::new(), |_, _| (None, true)).0);
         assert_eq!(result.is_ok(), typ == 0, "{:?}", result.err());
     }
+    let before = batch.events().count();
+    let refused_user = [0x8000, 4 << 16, 8, (3 << 30) | (2 << 28)];
+    let accepted_user = [0x8000, 4 << 16, 8, 2 << 28];
+    let (selected, replaced) = trial(batch, Run::Fixture, at, RESOURCES, "bound_descriptors", RESOURCE_INPUT,
+        |eval| adopt_resources(eval, &stages, &guest, &plan, &refused_user, 0, &mut (), &mut Vec::new(),
+            |exact, stood| {
+                assert!(exact.is_err());
+                (Some(stages.resolve(&guest, &plan, &accepted_user, 0, &mut (), stood, None, None)), false)
+            }));
+    assert!(replaced && selected.is_ok());
+    assert_eq!(batch.events().count(), before, "superseded descriptor result earned a receipt");
 
     let modes = crate::gpu::offer_modes::current();
     let offer = Offer { report: Report::everything() };

@@ -117,7 +117,7 @@ pub(crate) fn stage_plan_fixtures() -> WitnessBatch {
             let exact = trial_field(&mut batch, Run::Fixture, at, field, false);
             assert_eq!(exact, trial_field(&mut batch, Run::Fixture, at, field, true));
             exact
-        });
+        }, native_format_plan);
         assert_eq!(off.is_ok(), expected);
         assert_eq!(sealed.is_ok(), expected);
         if let (Ok(off), Ok(sealed)) = (off, sealed) {
@@ -232,7 +232,7 @@ pub(crate) fn stage_lowering_fixtures() -> WitnessBatch {
 
 pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
     use outcome_seal::*;
-    use rdna::seal::Provenance;
+    use rdna::seal::{Evaluation, Provenance};
 
     let mut batch = WitnessBatch::default();
     let at = At { queue: 0, submit: 1, seq: 0, packet: 0 };
@@ -242,9 +242,11 @@ pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
         representative: "source-defined register encoding",
         preserved: "program, unaffected registers and open device offer",
     };
-    for (pins, choices, rows) in [
-        (&folded().vertex, &folded().vertex_choices, &INTERFACE_E[..2]),
-        (&folded().pixel, &folded().pixel_choices, &INTERFACE_E[2..]),
+    let modes = &crate::gpu::offer_modes::Modes::NONE;
+    let stages: NativeStages = NativeStages::with_device(false, DeviceFacts::default());
+    for (vertex, pins, rows) in [
+        (true, &folded().vertex, &INTERFACE_E[..2]),
+        (false, &folded().pixel, &INTERFACE_E[2..]),
     ] {
         let base = iface_baseline().proven_for_test();
         let mut changed = base.clone();
@@ -254,9 +256,22 @@ pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
         for (&key, (regs, success)) in rows.iter().flat_map(|key| {
             [(key, (&base, true)), (key, (&changed, false))]
         }) {
-            let got = scenario(&mut batch, Run::Fixture, at, key, exact.clone(),
-                |evaluation| adopt_interface(evaluation, regs, pins, choices, &[]));
-            assert_eq!(got.is_none(), success);
+            let interface = |regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u32, u32)]| {
+                scenario(&mut batch, Run::Fixture, at, key, exact.clone(),
+                    |evaluation| adopt_interface(evaluation, regs, pins, choices, free))
+            };
+            let got = if vertex {
+                stages.adopt_vertex_registers(regs, None, &mut Evaluation::off(), interface)
+            } else {
+                stages.adopt_pixel_registers::<false, false, _, _>(
+                    regs, modes, &mut Evaluation::off(), &mut Evaluation::off(),
+                    interface, |_, info| native_mrt_class(info), pixel_pops, |_, _, _| {}, || false,
+                )
+            };
+            let native = if vertex { stages.vertex_spec(regs, None) } else { stages.pixel_spec_with(regs, modes) };
+            assert_eq!(got, native);
+            assert_eq!(batch.events().last().unwrap().0.outcome(),
+                if success { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail });
         }
     }
     let found = StageObject::Found { header: 0x100, kind: 1, instance: Instance::NoSlot, slot_check: Ok(None) };
@@ -267,11 +282,24 @@ pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
             assert_eq!(got, predicate::registration_hole(object));
         }
     }
+    struct Registry(Option<(StageObject, Lookup)>);
+    impl StageObjects for Registry {
+        fn object(&self, addr: u64) -> StageObject {
+            self.inspect(addr).map_or(StageObject::Absent, |(object, _)| object)
+        }
+        fn inspect(&self, addr: u64) -> Option<(StageObject, Lookup)> {
+            if addr == 0x100 { self.0 } else { None }
+        }
+        fn record(&self, _: u64, _: u32) -> Result<Vec<u8>, &'static str> {
+            Err("unused_header_record")
+        }
+    }
     for &key in OBJECT_E {
         for object in [None, Some((StageObject::Absent, Lookup::Absent)),
             Some((found, Lookup::Registered { number: 1, size: 4 }))] {
+            let registry = Registry(object);
             assert_eq!(scenario(&mut batch, Run::Fixture, at, key, exact.clone(),
-                |evaluation| adopt_object(evaluation, object)), object);
+                |evaluation| adopt_object(evaluation, &registry, 0x100, None)), registry.inspect(0x100));
         }
     }
     for &key in PROGRAM_E {
@@ -304,20 +332,45 @@ pub(crate) fn stage_outcome_fixtures() -> WitnessBatch {
             }
         }
     }
-    for &key in POPS_FORM_V {
+    let base = iface_baseline().proven_for_test();
+    let (space, register) = Regs::resolve(DB_SHADER_CONTROL).unwrap();
+    for interlock in [false, true] {
+        let stages: NativeStages = NativeStages::with_device(false, DeviceFacts {
+            pixel_interlock: interlock, ..DeviceFacts::default()
+        });
         for field in 0..32 {
-            let word = ((field & 3) << 16) | ((field >> 2) << 20);
-            for interlock in [false, true] {
-                assert_eq!(scenario(&mut batch, Run::Fixture, at, key, varied.clone(),
-                    |evaluation| adopt_pops_form(evaluation, word, interlock)), targets::pops_form(word, interlock));
-            }
+            let mut regs = base.clone();
+            let word = (regs.by_addr(DB_SHADER_CONTROL) & !((3 << 16) | (7 << 20)))
+                | ((field & 3) << 16) | ((field >> 2) << 20);
+            regs.set(space, register, word);
+            let before = batch.events().count();
+            let result = stages.adopt_pixel_registers::<false, false, _, _>(
+                &regs, modes, &mut Evaluation::off(), &mut Evaluation::off(),
+                native_pixel_interface, |_, info| native_mrt_class(info),
+                |word, interlock| scenario(&mut batch, Run::Fixture, at, POPS_FORM_V[0], varied.clone(),
+                    |evaluation| adopt_pops_form(evaluation, word, interlock)),
+                |_, _, _| {}, || false,
+            );
+            assert_eq!(result, stages.pixel_spec_with(&regs, modes));
+            assert_eq!(batch.events().count(), before + 1);
         }
     }
-    for &key in MRT_CLASS_E {
-        for field in 0..8 {
-            let class = scenario(&mut batch, Run::Fixture, at, key, exact.clone(),
-                |evaluation| adopt_mrt_class(evaluation, field << 8));
-            assert_eq!(class, match field { 4 => 2, 5 => 1, _ => 0 });
+    for field in 0..8 {
+        let mut regs = base.clone();
+        for slot in 0..8 {
+            let addr = CB_COLOR0_INFO + CB_COLOR_STRIDE * slot;
+            let (space, register) = Regs::resolve(addr).unwrap();
+            let word = (regs.by_addr(addr) & !(7 << 8)) | (((field + slot) & 7) << 8);
+            regs.set(space, register, word);
+        }
+        let result = stages.adopt_pixel_registers::<false, false, _, _>(
+            &regs, modes, &mut Evaluation::off(), &mut Evaluation::off(),
+            native_pixel_interface, |slot, info| mrt_class_trial(&mut batch, Run::Fixture, at, slot, info),
+            pixel_pops, |_, _, _| {}, || false,
+        );
+        assert_eq!(result, stages.pixel_spec_with(&regs, modes));
+        for (slot, target) in result.unwrap().mrt.iter().enumerate() {
+            assert_eq!(target.class, match (field as usize + slot) & 7 { 4 => 2, 5 => 1, _ => 0 });
         }
     }
     batch
@@ -364,10 +417,29 @@ pub(crate) fn stage_resource_fixtures() -> WitnessBatch {
         let result = NativeStages::<super::super::images::NoDiag>::sgpr_block(&guest, &plan, &[0x1000, 0], 0, None);
         for &key in PAYLOAD_E {
             let got = scenario(&mut batch, Run::Fixture, at, key, exact.clone(),
-                |evaluation| adopt_payload(evaluation, result.clone()));
+                |evaluation| adopt_payload(evaluation, result.clone(), |_| (None, true)).0);
             assert_eq!(got.is_ok(), present);
         }
     }
+    // The exact read failed before the replay adopted the replacement.
+    // Its pending refusal must disappear, even though the replacement passes.
+    let absent = PayloadArena(false);
+    let present = PayloadArena(true);
+    let guest = Guest {
+        arena: &absent, stale: &Default::default(), unrun: None, blanket: false,
+        log: None, sub: None, lax: None, watch: (),
+    };
+    let replacement = Guest { arena: &present, ..guest };
+    let count = batch.events().count();
+    let read = |guest| NativeStages::<super::super::images::NoDiag>::sgpr_block(guest, &plan, &[0x1000, 0], 0, None);
+    let (result, replaced) = scenario(&mut batch, Run::Fixture, at, PAYLOAD_E[0], exact.clone(),
+        |evaluation| adopt_payload(evaluation, read(&guest), |exact| {
+            assert!(exact.is_err());
+            (Some(read(&replacement)), false)
+        }));
+    assert!(replaced && result.is_ok());
+    assert_eq!(batch.events().count(), count);
+
     let facts = Facts {
         spec_resources: Vec::new(), resources: Vec::new(), gpu: Vec::new(),
         sgpr: Ok(SgprBlock { words: Vec::new(), loads: Vec::new() }),
@@ -378,12 +450,26 @@ pub(crate) fn stage_resource_fixtures() -> WitnessBatch {
             let words = [0xe000_000c | lds, 0x8000_0000 | tfe, END_PGM];
             let code = NativeStages::<super::super::images::NoDiag>::decode_words(words.to_vec(), content_hash(&words)).unwrap();
             let Ok(planned) = NativeStages::<super::super::images::NoDiag>::make_plan(&code, 4, 0) else { continue; };
-            for (keys, provenance) in [(FORMAT_E, exact.clone()), (FORMAT_V, varied.clone())] {
-                for &key in keys {
-                    let format = scenario(&mut batch, Run::Fixture, at, key, provenance.clone(),
-                        |evaluation| adopt_format(evaluation, &planned));
-                    assert_eq!(format.is_ok(), planned.fmt.is_ok());
-                }
+            let native = |insts: &[rdna::Inst], plan: &Plan, vertex| native_format_plan(insts, plan, vertex);
+            for &key in FORMAT_V {
+                let (observed, _) = NativeStages::<super::super::images::NoDiag>::finish_plan_with(
+                    &code, 0, planned.plan.clone(), native_field, |insts, plan, vertex| {
+                        scenario(&mut batch, Run::Fixture, at, key, varied.clone(),
+                            |evaluation| adopt_format_plan(evaluation, insts, plan, vertex)).map(Arc::new)
+                    },
+                );
+                assert_eq!(observed.unwrap().fmt.is_ok(), planned.fmt.is_ok());
+                assert_eq!(native(&code.insts, &planned.plan, false).err(), planned.fmt.as_ref().err().copied());
+            }
+            for &key in FORMAT_E {
+                let native = |spec: &mut Spec| native_specs(&planned, &facts, spec);
+                let mut spec = common_spec_of(&DeviceFacts::default(), StageKind::Fragment);
+                let expected = native(&mut spec.clone());
+                let observed = native_specs_with_format(&planned, &facts, &mut spec, |planned| {
+                    scenario(&mut batch, Run::Fixture, at, key, exact.clone(),
+                        |evaluation| adopt_format(evaluation, planned))
+                });
+                assert_eq!(observed, expected);
             }
             // A valid formatted plan needs real buffer specifications
             // later in native_specs. Only exercise its early format refusal here.
@@ -434,6 +520,8 @@ pub(crate) fn stage_survey_fixtures() -> WitnessBatch {
         for iter in 0..8 {
             for proved in 0..4 {
                 let mut regs = Regs::unwritten();
+                regs.set(Space::Sh, PS_PGM_LO, 1);
+                regs.set(Space::Sh, PS_PGM_HI, 0);
                 if proved & 1 != 0 { regs.set(Space::Ctx, ctx(0x28be0), aa); }
                 if proved & 2 != 0 { regs.set(Space::Ctx, ctx(0x28804), iter << 4); }
                 let expected = if proved & 1 == 0 {
@@ -443,24 +531,49 @@ pub(crate) fn stage_survey_fixtures() -> WitnessBatch {
                 } else {
                     (proved & 2 != 0).then_some(iter != 0)
                 };
-                let mode = scenario(&mut batch, Run::Fixture, at, SURVEY_MODE_V[0], varied.clone(),
-                    |evaluation| adopt_survey_mode(evaluation, &regs));
-                assert_eq!(mode, expected);
+                let mut evidence = Evidence::default();
+                let before = batch.events().count();
+                observe_stage_registers_with(&regs, false, &mut evidence, |regs| {
+                    let mode = scenario(&mut batch, Run::Fixture, at, SURVEY_MODE_V[0], varied.clone(),
+                        |evaluation| adopt_survey_mode(evaluation, regs));
+                    assert_eq!(mode, expected);
+                    mode
+                }, predicate::survey_wrap::<false>);
+                assert_eq!(batch.events().count(), before + 1);
             }
         }
     }
     let reserved = folded().cntl_mask;
     let reserved_bit = reserved & reserved.wrapping_neg();
+    let mut regs = Regs::unwritten();
+    regs.set(Space::Sh, PS_PGM_LO, 1);
+    regs.set(Space::Sh, PS_PGM_HI, 0);
+    regs.set(Space::Ctx, ctx(SPI_PS_IN_CONTROL), 1);
     for bits in [0, reserved_bit] {
         for offset in 0..64 {
             for flat in 0..2 {
-                let word = bits | offset | (flat << 10);
-                let checked = scenario(&mut batch, Run::Fixture, at, SURVEY_WRAP_E[0], exact.clone(),
-                    |evaluation| adopt_survey_wrap(evaluation, word, reserved));
-                assert_eq!(checked, (bits == 0 && (offset < 32 || offset == 32 && flat == 0)).then_some(word));
+                for wrap in 0..16 {
+                    let word = bits | offset | (flat << 10) | (wrap << 13);
+                    regs.set(Space::Ctx, ctx(SPI_PS_INPUT_CNTL_0), word);
+                    let before = batch.events().count();
+                    let mut evidence = Evidence::default();
+                    observe_stage_registers_with(&regs, false, &mut evidence, survey_sample_mode,
+                        |word, reserved| {
+                            let checked = scenario(&mut batch, Run::Fixture, at, SURVEY_WRAP_E[0], exact.clone(),
+                                |evaluation| adopt_survey_wrap(evaluation, word, reserved));
+                            assert_eq!(checked, (bits == 0 && (offset < 32 || offset == 32 && flat == 0)).then_some(word));
+                            checked.map(predicate::wrap_visit::<false>)
+                        },
+                    );
+                    assert_eq!(batch.events().count(), before + 1);
+                }
             }
         }
     }
+    let before = batch.events().count();
+    observe_stage_registers_with(&regs, true, &mut Evidence::default(), survey_sample_mode,
+        |_, _| panic!("offered barycentrics skip the survey wrap guard"));
+    assert_eq!(batch.events().count(), before);
     let words = [END_PGM];
     let hash = content_hash(&words);
     let code = NativeStages::<super::super::images::NoDiag>::decode_words(words.to_vec(), hash).unwrap();

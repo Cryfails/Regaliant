@@ -477,6 +477,14 @@ pub(crate) struct Translation {
     pub emission: Vec<rdna::translate::what_if::Visit>,
 }
 
+pub(crate) fn graphics_header(
+    scope: &mut Scope, addr: u64, sub: Option<u32>, version: Option<(u64, usize, u64)>,
+    inspect: impl FnOnce(&mut rdna::seal::WitnessBatch) -> Option<(StageObject, Lookup)>,
+) -> Option<(StageObject, Lookup)> {
+    let batch = &mut scope.sealed;
+    scope.shader_checks.header(addr, sub, version, || inspect(batch))
+}
+
 pub(crate) fn graphics_translation(
     scope: &mut Scope, route: TranslationRoute, hash: u64, words: &[u32], spec: Spec,
     build: impl FnOnce(&Spec, &mut rdna::seal::WitnessBatch) -> Translation,

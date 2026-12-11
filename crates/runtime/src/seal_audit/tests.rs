@@ -400,6 +400,24 @@ fn all_five_catalogues_use_one_audit() {
         .lock()
         .write_all(audit.report().as_bytes())
         .unwrap();
+    // This sweep is checked against the same audit that matches the other
+    // families. The three executed-writer obligations remain with their lane.
+    const STAGE_RECEIPT_SWEEP: &[&str] = &[
+        "site.4c6266e028f1.1", "site.c95f8de7e236.1", "site.37346a6d50c8.1",
+        "site.75aa0ca0eaba.1", "site.5e6155cb608f.1", "stage.plan.format",
+        "site.8fb6a63f63b4.1", "site.5a348f3303c8.1", "site.ba3a5a28ad92.1",
+        "site.db38f6822cc3.1", "site.107b9798a078.3", "stage.program.changed",
+        "site.7f9e0e3a691a.1", "site.c94506ca2482.1", "site.011f09ed1c94.1",
+        "site.8a05363d59c6.1",
+    ];
+    let sweep_gaps: Vec<_> = audit.missing().iter().filter(|diagnostic| {
+        let mut fields = diagnostic.split(" | ");
+        fields.next() == Some("wiftrans")
+            && fields.nth(1).is_some_and(|check| STAGE_RECEIPT_SWEEP.contains(&check))
+    }).collect();
+    writeln!(std::io::stdout().lock(), "wiftrans stage receipt sweep | {} rows | {} gaps",
+        STAGE_RECEIPT_SWEEP.len(), sweep_gaps.len()).unwrap();
+    assert!(sweep_gaps.is_empty(), "stage receipt sweep: {sweep_gaps:#?}");
     if REQUIRE_ZERO_GAPS {
         assert_eq!(audit.gap_rows(), 0, "uncovered catalogue rows");
     }

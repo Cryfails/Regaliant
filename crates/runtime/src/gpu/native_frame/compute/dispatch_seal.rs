@@ -1772,6 +1772,7 @@ fn decide_adopt_compute_plan<
     rsrc2: u32,
     seeds: rdna::analysis::Seeds,
     fill_trace: &mut super::super::fixcompc::Trace<'_, F>,
+    prove_copy: impl FnOnce(&[rdna::Inst], u16) -> Result<super::super::copyproof::CopyShape, &'static str>,
 ) -> Result<Arc<Analysed>, Why> {
     let key = (program, address, rsrc2, seeds);
     if let Some(cached) = compute.facts.get(&key) {
@@ -1779,7 +1780,7 @@ fn decide_adopt_compute_plan<
         // evaluation identity.
         return cached.clone().map_err(|reason| Why::at(reason, address));
     }
-    let analysed = SeamCompute::<C, Pic, W>::analyse_evaluated(arena, program, address, rsrc2, seeds, fill_trace);
+    let analysed = SeamCompute::<C, Pic, W>::analyse_with_copy_proof(arena, program, address, rsrc2, seeds, fill_trace, prove_copy);
     compute.facts.insert(key, analysed.clone());
     match analysed.map_err(|reason| Why::at(reason, address)) {
         result @ Ok(_) => rdna::decide!(
@@ -1811,8 +1812,31 @@ pub(super) fn adopt_compute_plan_with<
     seeds: rdna::analysis::Seeds,
     fill_trace: &mut super::super::fixcompc::Trace<'_, F>,
 ) -> Result<Arc<Analysed>, Why> {
+    adopt_compute_plan_with_copy(
+        evaluation, compute, arena, program, address, rsrc2, seeds, fill_trace, super::super::copyproof::prove,
+    )
+}
+
+#[inline(always)]
+pub(super) fn adopt_compute_plan_with_copy<
+    P: EvaluationPolicy,
+    C: allwhy::Census,
+    Pic: PicturePolicy,
+    W: allwhy::what_if::Policy,
+    F: super::super::fixcompc::TracePolicy,
+>(
+    evaluation: &mut Evaluation<'_, P>,
+    compute: &mut SeamCompute<C, Pic, W>,
+    arena: &dyn Arena,
+    program: u64,
+    address: u64,
+    rsrc2: u32,
+    seeds: rdna::analysis::Seeds,
+    fill_trace: &mut super::super::fixcompc::Trace<'_, F>,
+    prove_copy: impl FnOnce(&[rdna::Inst], u16) -> Result<super::super::copyproof::CopyShape, &'static str>,
+) -> Result<Arc<Analysed>, Why> {
     let decision =
-        decide_adopt_compute_plan(evaluation, compute, arena, program, address, rsrc2, seeds, fill_trace);
+        decide_adopt_compute_plan(evaluation, compute, arena, program, address, rsrc2, seeds, fill_trace, prove_copy);
     rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.store.plan.use", decision)
 }
 
@@ -1847,21 +1871,10 @@ pub(super) const STORE_SPECS: RowKey<'static> = RowKey {
 };
 
 #[inline(always)]
-fn decide_adopt_dispatch_specs<
-    P: EvaluationPolicy,
-    C: allwhy::Census,
-    Pic: PicturePolicy,
-    W: allwhy::what_if::Policy,
->(
-    evaluation: &mut Evaluation<'_, P>,
-    compute: &mut SeamCompute<C, Pic, W>,
-    arena: &dyn Arena,
-    unrun: Option<super::super::issue::seam::BookRef<'_>>,
-    at: &At,
-    regs: &Regs,
-    program: u64,
+fn decide_adopt_dispatch_specs<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, specs: impl FnOnce() -> Result<(Vec<Option<ResSpec>>, bool), Why>,
 ) -> Result<(Vec<Option<ResSpec>>, bool), Why> {
-    match compute.dispatch_specs(arena, unrun, at, regs, program) {
+    match specs() {
         result @ Ok(_) => rdna::decide!(
             P,
             evaluation,
@@ -1878,22 +1891,10 @@ fn decide_adopt_dispatch_specs<
 }
 
 #[inline(always)]
-pub(super) fn adopt_dispatch_specs<
-    P: EvaluationPolicy,
-    C: allwhy::Census,
-    Pic: PicturePolicy,
-    W: allwhy::what_if::Policy,
->(
-    evaluation: &mut Evaluation<'_, P>,
-    compute: &mut SeamCompute<C, Pic, W>,
-    arena: &dyn Arena,
-    unrun: Option<super::super::issue::seam::BookRef<'_>>,
-    at: &At,
-    regs: &Regs,
-    program: u64,
+pub(super) fn adopt_dispatch_specs_from<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, specs: impl FnOnce() -> Result<(Vec<Option<ResSpec>>, bool), Why>,
 ) -> Result<(Vec<Option<ResSpec>>, bool), Why> {
-    let decision =
-        decide_adopt_dispatch_specs(evaluation, compute, arena, unrun, at, regs, program);
+    let decision = decide_adopt_dispatch_specs(evaluation, specs);
     rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.store.specs.use", decision)
 }
 

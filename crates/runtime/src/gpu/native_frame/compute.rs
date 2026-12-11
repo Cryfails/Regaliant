@@ -4675,8 +4675,22 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
 
     /// The analysis plan of the program at `addr`, proven to be the program the walk named by its hash, with its image
     /// uses and whether its result can depend on the order its waves run in.
+    #[inline(always)]
     fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds) -> Result<Arc<Analysed>, Why> {
         dispatch_seal::adopt_compute_plan(&mut Evaluation::off(), self, arena, program, addr, rsrc2, seeds)
+    }
+
+    fn plan_with_copy_proof(
+        &mut self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds,
+        prove_copy: impl FnOnce(&[rdna::Inst], u16) -> Result<super::copyproof::CopyShape, &'static str>,
+    ) -> Result<Arc<Analysed>, Why> {
+        let key = (program, addr, rsrc2, seeds);
+        if let Some(f) = self.facts.get(&key) {
+            return f.clone().map_err(|n| Why::at(n, addr));
+        }
+        let made = Self::analyse_with_copy_proof(arena, program, addr, rsrc2, seeds, &mut super::fixcompc::Trace::off(&mut ()), prove_copy);
+        self.facts.insert(key, made.clone());
+        made.map_err(|n| Why::at(n, addr))
     }
 
     #[inline(always)]
@@ -4734,6 +4748,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
 
+    #[inline(always)]
     fn analyse(arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds) -> Facts {
         Self::analyse_evaluated(arena, program, addr, rsrc2, seeds, &mut super::fixcompc::Trace::off(&mut ()))
     }
@@ -4741,6 +4756,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     fn analyse_evaluated<F: super::fixcompc::TracePolicy>(
         arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds,
         fill_trace: &mut super::fixcompc::Trace<'_, F>,
+    ) -> Facts {
+        Self::analyse_with_copy_proof(arena, program, addr, rsrc2, seeds, fill_trace, super::copyproof::prove)
+    }
+
+    fn analyse_with_copy_proof<F: super::fixcompc::TracePolicy>(
+        arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds,
+        fill_trace: &mut super::fixcompc::Trace<'_, F>,
+        prove_copy: impl FnOnce(&[rdna::Inst], u16) -> Result<super::copyproof::CopyShape, &'static str>,
     ) -> Facts {
         let user_sgprs = (rsrc2 >> 1) & 0x1F;
         let insts = Self::decode_program(arena, program, addr)?;
@@ -4754,7 +4777,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let fill = super::fillproof::prove_evaluated(
             &insts, user_sgprs as u16, &mut wifcomp::ProofTrace::<false>(None), fill_trace,
         );
-        let copy = super::copyproof::prove(&insts, user_sgprs as u16);
+        let copy = prove_copy(&insts, user_sgprs as u16);
         let unbounded_store = rdna::analysis::unbounded_store(&insts);
         let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
             if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
@@ -4917,13 +4940,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     /// The resource specs the dispatch's own descriptors give, by the plan's resource index (`DispatchSpecs`): the rule
     /// the loop in `run` checks each Buffer and Image against the stored program's. Reads descriptor words only; records
     /// nothing. The user data is the dispatch's own, its user-SGPR count from the dispatch's own RSRC2.
+    #[inline(always)]
     fn dispatch_specs(&mut self, arena: &dyn Arena, unrun: Option<super::issue::seam::BookRef<'_>>, at: &At, regs: &Regs, program: u64) -> Result<(Vec<Option<ResSpec>>, bool), Why> {
+        self.dispatch_specs_with_copy_proof(arena, unrun, at, regs, program, super::copyproof::prove)
+    }
+
+    fn dispatch_specs_with_copy_proof(
+        &mut self, arena: &dyn Arena, unrun: Option<super::issue::seam::BookRef<'_>>, at: &At, regs: &Regs, program: u64,
+        prove_copy: impl FnOnce(&[rdna::Inst], u16) -> Result<super::copyproof::CopyShape, &'static str>,
+    ) -> Result<(Vec<Option<ResSpec>>, bool), Why> {
         let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1F;
         if user_sgprs > MAX_USER_SGPRS {
             return Err(Why::new(refusal::USER_SGPR_OVER_16));
         }
         let code_base = program_address(regs);
-        let analysed = self.plan(arena, program, code_base, regs.get(Space::Sh, REG_RSRC2), tid_seeds(regs))?;
+        let analysed = self.plan_with_copy_proof(arena, program, code_base, regs.get(Space::Sh, REG_RSRC2), tid_seeds(regs), prove_copy)?;
         self.dispatch_specs_of::<false>(arena, unrun, at, regs, &analysed, unrun.is_some_and(|u| u.run_all()))
     }
 
@@ -5062,6 +5093,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // One program of an id serves every dispatch of it (no variants): `compute` answers it; only the resource facts the program
         // could not name alone (an image's dimension and class) choose among several, by the dispatch's own specs.
         let mut by_header: Option<DispatchHeader> = None;
+        // Either native lookup may populate the shared analysis cache. Seal
+        // the copy analysis where it is built, without walking cached code again.
+        let mut copy_scope = ShadowScope::default();
+        if WHAT_IF {
+            copy_scope.native_seal_capture = trace.scope().and_then(|scope| scope.native_seal_capture);
+        }
+        let mut prove_copy = |insts: &[rdna::Inst], user_sgprs| {
+            if WHAT_IF && copy_scope.native_seal_capture.is_some() {
+                let mut recording = ShadowTrace::<false, true>::new(Some(&mut copy_scope), *at);
+                recording.overwrite_epoch(epoch0);
+                super::copyproof::prove_recorded(insts, user_sgprs, &mut recording)
+            } else {
+                super::copyproof::prove(insts, user_sgprs)
+            }
+        };
         let (prog, specs) = {
             match compute_decision!(trace, epoch0, STORE_ID, lookup_store_id(cx.shaders, &id)) {
                 Ok(p) => (p, None),
@@ -5098,8 +5144,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 Err(refusal::STORE_SPEC_AMBIGUOUS) => {
                     // A descriptor a shader of the frame wrote has no spec here (`None`): it is checked on the device against the stored one.
                     let (specs, addresses) = match compute_decision!(trace, epoch0, STORE_SPECS,
-                        adopt_dispatch_specs(self, cx.io.arena, cx.unrun.book(), at, regs, program)) {
-                        Ok(specs) => specs,
+                        adopt_dispatch_specs_from(|| {
+                            self.dispatch_specs_with_copy_proof(cx.io.arena, cx.unrun.book(), at, regs, program, &mut prove_copy)
+                        }))
+                    {                        Ok(specs) => specs,
                         Err(why) => {
                             if C::ENABLED {
                                 self.table_census.note(Err(why.verdict));
@@ -5284,8 +5332,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 "compute/survey.rs::binding_ranges_for_dispatch", "binding.plan",
                 "selected dispatch program, RSRC2 and launch registers",
                 |context| {
-                    let mut native = || dispatch_seal::adopt_compute_plan_with(
-                        &mut plan, self, cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs), &mut fill,
+                    let mut native = || dispatch_seal::adopt_compute_plan_with_copy(
+                        &mut plan, self, cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs), &mut fill, &mut prove_copy,
                     );
                     if let Some((batch, input)) = context {
                         let mut evaluation = Evaluation::<rdna::seal::On>::begin(batch, || input);
@@ -5297,7 +5345,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             )
         } else {
             analyse_without_comp(self)
-        }?;
+        };
+        if WHAT_IF && let Some(scope) = trace.scope() {
+            scope.sealed.append(std::mem::take(&mut copy_scope.sealed));
+        }
+        let analysed = analysed?;
         let plan = &analysed.plan;
         // The graphics pipe ignores ORDER_MODE and the ISA promises no launch order, so a program whose result depends on the order of its
         // waves gets a valid result in any order (`WaveOrder::AnyValid`, counted); the forms whose order the ISA defines keep the refusal.

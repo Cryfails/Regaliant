@@ -361,6 +361,34 @@ fn alu(op: Op, a: u32, b: u32) -> u32 {
     }
 }
 
+// Bind each native step to its replay input before running the predicate.
+macro_rules! copy_seal {
+    ($trace:expr, $row:expr, $predicate:literal, $operand:expr, $decide:ident($($arg:expr),* $(,)?)) => {{
+        if let Some(mut evaluation) = $trace.copy_evaluation($row, $predicate, $operand) {
+            let result = $decide($($arg,)* &mut evaluation);
+            adopt_copy_step(&mut evaluation, result)
+        } else {
+            $decide($($arg,)* &mut Evaluation::off())
+        }
+    }};
+}
+
+// Preserve the original first refusal while sharing the native refusal
+// arm of a recursive operand decision.
+macro_rules! require_operand {
+    ($arm:lifetime, $result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(reason) => break $arm reason,
+        }
+    };
+}
+
+#[inline(always)]
+fn adopt_copy_step<P: EvaluationPolicy, T>(evaluation: &mut Evaluation<'_, P>, result: T) -> T {
+    rdna::consume_decision!(P, evaluation, "wifcomp.copy.step.use", result)
+}
+
 /// The proof for a decoded program run with `user_sgprs` words of user data.
 pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str> {
     prove_with(insts, user_sgprs, &mut ProofTrace::<false>(None))
@@ -368,6 +396,22 @@ pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str>
 
 pub(super) fn prove_with<const WHAT_IF: bool>(
     insts: &[Inst], user_sgprs: u16, proof: &mut ProofTrace<'_, WHAT_IF>,
+) -> Result<CopyShape, &'static str> {
+    prove_program(insts, user_sgprs, proof, &mut Trace::<false>::new(None, At {
+        queue: 0, submit: 0, seq: 0, packet: 0,
+    }))
+}
+
+/// Analyse the exact decoded program for forwarding, with a replay batch.
+pub(super) fn prove_recorded(
+    insts: &[Inst], user_sgprs: u16, seal: &mut Trace<'_, false, true>,
+) -> Result<CopyShape, &'static str> {
+    prove_program(insts, user_sgprs, &mut ProofTrace::<false>(None), seal)
+}
+
+fn prove_program<const WHAT_IF: bool, const COPY_SEAL: bool>(
+    insts: &[Inst], user_sgprs: u16, proof: &mut ProofTrace<'_, WHAT_IF>,
+    seal: &mut Trace<'_, false, COPY_SEAL>,
 ) -> Result<CopyShape, &'static str> {
     let mut b = Build::new();
     let mut sgpr = vec![UNK; 128];
@@ -387,15 +431,16 @@ pub(super) fn prove_with<const WHAT_IF: bool>(
     let mut loaded = false;
     let mut ended = false;
     for i in insts {
-        if !proof.check_origin::<true>(Check::CopyProgEnd, i.pc, 0, !ended, pw::BRANCH) {
+        let accepted = copy_seal!(seal, COPY_PROGRAM_END, "wifcomp.copy.program.before_end", u64::from(i.pc), decide_program_before_end(ended));
+        if !proof.check_origin::<true>(Check::CopyProgEnd, i.pc, 0, accepted, pw::BRANCH) {
             return Err(pw::BRANCH);
         }
-        let name = proof.capture_origin::<true, _>(Check::CopyProgDecode, i.pc, 0, i.base_name().ok_or(pw::UNLISTED))?;
+        let opcode = copy_seal!(seal, COPY_PROGRAM_OPCODE, "wifcomp.copy.program.opcode", u64::from(i.pc), decide_program_opcode(i));
+        let name = proof.capture_origin::<true, _>(Check::CopyProgDecode, i.pc, 0, opcode)?;
         let form = |why: &'static str| named(why, name);
         if branch_to == Some(i.pc) {
             after = true;
         }
-        let plain = i.ext == Ext::None && (!matches!(i.enc, Enc::Vop3) || (i.vop3_abs() == 0 && i.vop3_neg() == 0 && !i.vop3_clamp() && i.vop3_omod() == 0 && i.vop3_opsel() == 0));
         // The raw operand of a scalar or vector source: sgpr, inline constant, literal, vgpr.
         let raw = |code: u16, b: &mut Build, sgpr: &[Id], vgpr: &[Id]| -> Id {
             match code {
@@ -409,8 +454,8 @@ pub(super) fn prove_with<const WHAT_IF: bool>(
         };
         // After the guard's branch target only the exec restore and the end may run.
         if after && !matches!((i.enc, name), (Enc::Sopp, "s_endpgm" | "s_nop" | "s_waitcnt") | (Enc::Sopk, "s_waitcnt_vscnt" | "s_waitcnt_vmcnt")) {
-            let restore = matches!((i.enc, name), (Enc::Sop2, "s_or_b32" | "s_or_b64")) && matches!(i.sdst(), 126 | 127) && Some(i.ssrc1()) == saved_exec;
-            if !proof.check_origin::<true>(Check::CopyProgBranch, i.pc, 0, restore, pw::AFTER_GUARD) {
+            let accepted = copy_seal!(seal, COPY_PROGRAM_BRANCH, "wifcomp.copy.program.exec_restore", u64::from(i.pc), decide_program_exec_restore(i, name, saved_exec));
+            if !proof.check_origin::<true>(Check::CopyProgBranch, i.pc, 0, accepted, pw::AFTER_GUARD) {
                 return Err(form(pw::AFTER_GUARD));
             }
             continue;
@@ -419,135 +464,54 @@ pub(super) fn prove_with<const WHAT_IF: bool>(
             (Enc::Sopp, "s_endpgm") => ended = true,
             (Enc::Sopp, "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause") | (Enc::Sopk, "s_waitcnt_vscnt" | "s_waitcnt_vmcnt") => {}
             // The lanes the guard turned off skip to the end of the program (RDNA2 ISA: S_CBRANCH_EXECZ branches when EXEC is zero).
-            (Enc::Sopp, "s_cbranch_execz") => {
-                let to = proof.capture_origin::<true, _>(Check::CopyProgBranch, i.pc, 1, i.branch_target().ok_or_else(|| form(pw::BRANCH)))?;
-                if !proof.check_origin::<true>(Check::CopyProgBranch, i.pc, 2, !guards.is_empty() && branch_to.is_none() && to > i.pc, pw::BRANCH) {
+            (Enc::Sopp, _) => {
+                let target = copy_seal!(seal, COPY_PROGRAM_BRANCH, "wifcomp.copy.program.branch_target", u64::from(i.pc), decide_program_branch_target(i, name, || form(pw::BRANCH)));
+                let part = if name == "s_cbranch_execz" { 1 } else { 3 };
+                let to = proof.capture_origin::<true, _>(Check::CopyProgBranch, i.pc, part, target)?;
+                let accepted = copy_seal!(seal, COPY_PROGRAM_BRANCH, "wifcomp.copy.program.branch_guard", u64::from(i.pc), decide_program_branch_guard(!guards.is_empty(), branch_to, to, i.pc));
+                if !proof.check_origin::<true>(Check::CopyProgBranch, i.pc, 2, accepted, pw::BRANCH) {
                     return Err(form(pw::BRANCH));
                 }
                 branch_to = Some(to);
             }
-            (Enc::Sopp, _) => return proof.capture_origin::<true, _>(Check::CopyProgBranch, i.pc, 3, Err(form(pw::BRANCH))),
             (Enc::Sop1 | Enc::Sop2 | Enc::Sopk, _) => {
                 let s0 = raw(i.ssrc0(), &mut b, &sgpr, &vgpr);
                 let s1 = raw(i.ssrc1(), &mut b, &sgpr, &vgpr);
                 let d = i.sdst() as usize;
                 // A scalar op that writes EXEC changes the lanes that run in a way this proof does not follow (the guard's own
                 // `s_and_saveexec` is the one rule for it; the restore after the branch is allowed above).
-                if !proof.check_origin::<true>(Check::CopyProgScalar, i.pc, 0, !matches!(d, 126 | 127) || matches!(name, "s_and_saveexec_b32" | "s_and_saveexec_b64"), pw::GUARD) {
+                let accepted = copy_seal!(seal, COPY_PROGRAM_SCALAR, "wifcomp.copy.program.scalar_exec", u64::from(i.pc), decide_program_scalar_exec(d, name));
+                if !proof.check_origin::<true>(Check::CopyProgScalar, i.pc, 0, accepted, pw::GUARD) {
                     return Err(form(pw::GUARD));
                 }
-                let set = |sgpr: &mut Vec<Id>, v: Id| {
+                let operation = copy_seal!(seal, COPY_PROGRAM_SCALAR, "wifcomp.copy.program.scalar_instruction",
+                    u64::from(i.pc), decide_program_scalar_instruction(i, name, &mut b, &mut sgpr, d, s0, s1));
+                if let Some(vcc) = proof.capture_origin::<true, _>(Check::CopyProgScalar, i.pc, 1, operation)? {
+                    // EXEC := EXEC & VCC: the lanes the compare left on.
+                    let accepted = copy_seal!(seal, COPY_PROGRAM_GUARD, "wifcomp.copy.program.saveexec",
+                        u64::from(i.pc), decide_program_saveexec(i, &b, vcc));
+                    if !proof.check_origin::<true>(Check::CopyProgGuard, i.pc, 0, accepted, pw::GUARD) {
+                        return Err(form(pw::GUARD));
+                    }
+                    guards.push(vcc);
+                    saved_exec = Some(i.sdst());
                     if d < 126 {
-                        sgpr[d] = v;
+                        sgpr[d] = UNK;
                     }
-                };
-                match (i.enc, name) {
-                    (Enc::Sop1, "s_mov_b32") => set(&mut sgpr, s0),
-                    (Enc::Sop1, "s_mov_b64") if d < 105 && i.ssrc0() < 105 => {
-                        let (lo, hi) = (sgpr[i.ssrc0() as usize], sgpr[i.ssrc0() as usize + 1]);
-                        sgpr[d] = lo;
-                        sgpr[d + 1] = hi;
-                    }
-                    (Enc::Sopk, "s_movk_i32") => {
-                        let v = b.konst(u64::from((i.simm16() as i16 as i32) as u32));
-                        set(&mut sgpr, v)
-                    }
-                    (Enc::Sop1, "s_and_saveexec_b32" | "s_and_saveexec_b64") => {
-                        // EXEC := EXEC & VCC: the lanes the compare left on.
-                        let vcc = sgpr[106];
-                        if !proof.check_origin::<true>(Check::CopyProgGuard, i.pc, 0, i.ssrc0() == rdna::OP_VCC_LO && matches!(b.nodes[vcc as usize], Nd::Cmp(..)) && prefix_cmp(&b, vcc), pw::GUARD) {
-                            return Err(form(pw::GUARD));
-                        }
-                        guards.push(vcc);
-                        saved_exec = Some(i.sdst());
-                        set(&mut sgpr, UNK);
-                    }
-                    (Enc::Sop2, "s_add_u32" | "s_add_i32") => {
-                        let v = b.bin(Op::Add, s0, s1);
-                        set(&mut sgpr, v)
-                    }
-                    (Enc::Sop2, "s_sub_u32" | "s_sub_i32") => {
-                        // `0 - d` is the first stage of the unsigned division; read by anything else it is `0 - d`.
-                        let (a, c) = (b.arith(s0), b.arith(s1));
-                        let v = if b.c(a) == Some(0) && c != UNK && !b.dep[c as usize] && b.c(c).is_none() { b.mk(Nd::St(Stage::Neg, c, UNK, 0)) } else { b.bin(Op::Sub, s0, s1) };
-                        set(&mut sgpr, v)
-                    }
-                    (Enc::Sop2, "s_mul_i32") => {
-                        let v = match (b.nodes[s0 as usize], b.nodes[s1 as usize]) {
-                            (Nd::St(Stage::Neg, d, _, _), Nd::St(Stage::Zs, e, _, _)) | (Nd::St(Stage::Zs, e, _, _), Nd::St(Stage::Neg, d, _, _)) if d == e => b.mk(Nd::St(Stage::M1, d, UNK, 0)),
-                            _ => b.bin(Op::Mul, s0, s1),
-                        };
-                        set(&mut sgpr, v)
-                    }
-                    (Enc::Sop2, "s_mul_hi_u32") => {
-                        let v = match (b.nodes[s0 as usize], b.nodes[s1 as usize]) {
-                            (Nd::St(Stage::M1, d, _, _), Nd::St(Stage::Zs, e, _, _)) if d == e => b.mk(Nd::St(Stage::M2, d, UNK, 0)),
-                            _ => b.bin(Op::MulHi, s0, s1),
-                        };
-                        set(&mut sgpr, v)
-                    }
-                    (Enc::Sop2, "s_lshl_b32") => {
-                        let v = b.bin(Op::Shl, s0, s1);
-                        set(&mut sgpr, v)
-                    }
-                    (Enc::Sop2, "s_lshr_b32") => {
-                        let v = b.bin(Op::Shr, s0, s1);
-                        set(&mut sgpr, v)
-                    }
-                    (Enc::Sop2, "s_and_b32") => {
-                        let v = b.bin(Op::And, s0, s1);
-                        set(&mut sgpr, v)
-                    }
-                    (Enc::Sop2, "s_or_b32") => {
-                        let v = b.bin(Op::Or, s0, s1);
-                        set(&mut sgpr, v)
-                    }
-                    (Enc::Sop2, "s_xor_b32") => {
-                        let v = b.bin(Op::Xor, s0, s1);
-                        set(&mut sgpr, v)
-                    }
-                    (Enc::Sop2, "s_min_u32") => {
-                        let v = b.bin(Op::Min, s0, s1);
-                        set(&mut sgpr, v)
-                    }
-                    (Enc::Sop2, "s_max_u32") => {
-                        let v = b.bin(Op::Max, s0, s1);
-                        set(&mut sgpr, v)
-                    }
-                    (Enc::Sop2, "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32") => {
-                        let k = b.konst(u64::from(name.as_bytes()[7] - b'0'));
-                        let sh = b.bin(Op::Shl, s0, k);
-                        let v = b.bin(Op::Add, sh, s1);
-                        set(&mut sgpr, v)
-                    }
-                    // Any other scalar op whose result is written makes it unknown; an op with an effect this proof does not model
-                    // (a condition code a branch could read, a carry) has no rule.
-                    (Enc::Sop1 | Enc::Sop2 | Enc::Sopk, n) if is_plain_salu(n) => {
-                        if d < 126 {
-                            sgpr[d] = UNK;
-                        }
-                    }
-                    _ => return proof.capture_origin::<true, _>(Check::CopyProgScalar, i.pc, 1, Err(form(pw::UNLISTED))),
                 }
-                proof.check_origin::<true>(Check::CopyProgScalar, i.pc, 1, true, pw::UNLISTED);
             }
             (Enc::Smem, n) if n.starts_with("s_load_dword") || n.starts_with("s_buffer_load_dword") => {
                 let buffer = n.starts_with("s_buffer");
-                let words = match n.rsplit("dword").next().unwrap_or("") {
-                    "" => 1u16,
-                    "x2" => 2,
-                    "x4" => 4,
-                    "x8" => 8,
-                    "x16" => 16,
-                    _ => return proof.capture_origin::<true, _>(Check::CopyProgScalarLoad, i.pc, 0, Err(form(pw::CBUF))),
-                };
-                proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 0, true, pw::CBUF);
+                let width = copy_seal!(seal, COPY_PROGRAM_SCALAR_LOAD, "wifcomp.copy.program.smem_width", u64::from(i.pc), decide_program_smem_width(n, || form(pw::CBUF)));
+                let words = proof.capture_origin::<true, _>(Check::CopyProgScalarLoad, i.pc, 0, width)?;
                 let at = i.smem_sbase();
-                if !proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 1, i.smem_offset() >= 0 && matches!(i.smem_soffset(), 128 | rdna::OP_NULL), pw::CBUF) {
+                let accepted = copy_seal!(seal, COPY_PROGRAM_SCALAR_LOAD, "wifcomp.copy.program.smem_offset", u64::from(i.pc), decide_program_smem_offset(i));
+                if !proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 1, accepted, pw::CBUF) {
                     return Err(form(pw::CBUF));
                 }
                 let (base, req) = if buffer {
-                    if !proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 2, (0..4).all(|k| sgpr[at as usize + k] == b.mk(Nd::User(at + k as u16))) && at + 4 <= 106, pw::CBUF) {
+                    let accepted = copy_seal!(seal, COPY_PROGRAM_SCALAR_LOAD, "wifcomp.copy.program.smem_descriptor", u64::from(i.pc), decide_program_smem_descriptor(&mut b, &sgpr, at));
+                    if !proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 2, accepted, pw::CBUF) {
                         return Err(form(pw::CBUF));
                     }
                     let base = b.mk(Nd::VBase(at));
@@ -555,13 +519,15 @@ pub(super) fn prove_with<const WHAT_IF: bool>(
                     (base, r)
                 } else {
                     let (lo, hi) = (b.mk(Nd::User(at)), b.mk(Nd::User(at + 1)));
-                    if !proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 3, at + 2 <= 106 && sgpr[at as usize] == lo && sgpr[at as usize + 1] == hi, pw::CBUF) {
+                    let accepted = copy_seal!(seal, COPY_PROGRAM_SCALAR_LOAD, "wifcomp.copy.program.smem_base", u64::from(i.pc), decide_program_smem_base(&sgpr, at, lo, hi));
+                    if !proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 3, accepted, pw::CBUF) {
                         return Err(form(pw::CBUF));
                     }
                     (b.mk(Nd::User64(at)), b.req(Req::None))
                 };
                 let d = i.sdst() as usize;
-                if !proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 4, d + words as usize <= 124, pw::CBUF) {
+                let accepted = copy_seal!(seal, COPY_PROGRAM_SCALAR_LOAD, "wifcomp.copy.program.smem_destination", u64::from(i.pc), decide_program_smem_destination(d, words));
+                if !proof.check_origin::<true>(Check::CopyProgScalarLoad, i.pc, 4, accepted, pw::CBUF) {
                     return Err(form(pw::CBUF));
                 }
                 for k in 0..words {
@@ -572,22 +538,18 @@ pub(super) fn prove_with<const WHAT_IF: bool>(
                 loaded = true;
             }
             (Enc::Vopc, _) | (Enc::Vop3, "v_cmp_lt_u32" | "v_cmp_le_u32" | "v_cmp_gt_u32" | "v_cmp_ge_u32") if name.starts_with("v_cmp") => {
-                if !proof.check_origin::<true>(Check::CopyProgMod, i.pc, 0, plain, pw::MODIFIERS) {
+                let accepted = copy_seal!(seal, COPY_PROGRAM_MODIFIERS, "wifcomp.copy.program.compare_modifiers", u64::from(i.pc), decide_program_compare_modifiers(i));
+                if !proof.check_origin::<true>(Check::CopyProgMod, i.pc, 0, accepted, pw::MODIFIERS) {
                     return Err(form(pw::MODIFIERS));
                 }
-                if !proof.check_origin::<true>(Check::CopyProgGuard, i.pc, 1, i.enc != Enc::Vop3 || i.vop3_sdst() == rdna::OP_VCC_LO, pw::GUARD) {
+                let accepted = copy_seal!(seal, COPY_PROGRAM_GUARD, "wifcomp.copy.program.compare_destination", u64::from(i.pc), decide_program_compare_destination(i));
+                if !proof.check_origin::<true>(Check::CopyProgGuard, i.pc, 1, accepted, pw::GUARD) {
                     return Err(form(pw::GUARD));
                 }
                 let (a, c) = (raw(i.src(0), &mut b, &sgpr, &vgpr), raw(i.src(1), &mut b, &sgpr, &vgpr));
                 let exec = name.starts_with("v_cmpx");
-                let op = match name.trim_start_matches("v_cmpx_").trim_start_matches("v_cmp_") {
-                    "lt_u32" => CmpOp::Lt,
-                    "le_u32" => CmpOp::Le,
-                    "gt_u32" => CmpOp::Gt,
-                    "ge_u32" => CmpOp::Ge,
-                    _ => return proof.capture_origin::<true, _>(Check::CopyProgGuard, i.pc, 2, Err(form(pw::GUARD))),
-                };
-                proof.check_origin::<true>(Check::CopyProgGuard, i.pc, 2, true, pw::GUARD);
+                let compare = copy_seal!(seal, COPY_PROGRAM_GUARD, "wifcomp.copy.program.compare_opcode", u64::from(i.pc), decide_program_compare_opcode(name, || form(pw::GUARD)));
+                let op = proof.capture_origin::<true, _>(Check::CopyProgGuard, i.pc, 2, compare)?;
                 // `d <= r` of the remainder expansion is a stage of it, not a lane mask.
                 let stage = match (op, b.nodes[a as usize], b.nodes[c as usize]) {
                     (CmpOp::Le, d, Nd::St(Stage::R, e, x, k)) if k < 2 && !exec && b.arith(a) == e && d != Nd::Unknown => Some(b.mk(Nd::St(Stage::Cond, e, x, k))),
@@ -601,7 +563,8 @@ pub(super) fn prove_with<const WHAT_IF: bool>(
                     let (a, c) = (b.arith(a), b.arith(c));
                     let m = if a == UNK || c == UNK { UNK } else { b.mk(Nd::Cmp(op, a, c)) };
                     if exec {
-                        if !proof.check_origin::<true>(Check::CopyProgGuard, i.pc, 3, m != UNK && prefix_cmp(&b, m), pw::GUARD) {
+                        let accepted = copy_seal!(seal, COPY_PROGRAM_GUARD, "wifcomp.copy.program.cmpx_prefix", u64::from(i.pc), decide_program_cmpx_prefix(&b, m));
+                        if !proof.check_origin::<true>(Check::CopyProgGuard, i.pc, 3, accepted, pw::GUARD) {
                             return Err(form(pw::GUARD));
                         }
                         guards.push(m);
@@ -612,122 +575,17 @@ pub(super) fn prove_with<const WHAT_IF: bool>(
                 }
             }
             (Enc::Vop1 | Enc::Vop2 | Enc::Vop3, _) => {
-                if !proof.check_origin::<true>(Check::CopyProgMod, i.pc, 1, plain, pw::MODIFIERS) {
+                let accepted = copy_seal!(seal, COPY_PROGRAM_MODIFIERS, "wifcomp.copy.program.vector_modifiers", u64::from(i.pc), decide_program_vector_modifiers(i));
+                if !proof.check_origin::<true>(Check::CopyProgMod, i.pc, 1, accepted, pw::MODIFIERS) {
                     return Err(form(pw::MODIFIERS));
                 }
-                let s = [raw(i.src(0), &mut b, &sgpr, &vgpr), raw(i.src(1), &mut b, &sgpr, &vgpr), if i.enc == Enc::Vop3 { raw(i.src(2), &mut b, &sgpr, &vgpr) } else { UNK }];
-                let n = |b: &Build, k: usize| b.nodes[s[k] as usize];
-                let v = match name {
-                    "v_mov_b32" => s[0],
-                    "v_readfirstlane_b32" => match n(&b, 0) {
-                        Nd::St(Stage::Z, d, _, _) => b.mk(Nd::St(Stage::Zs, d, UNK, 0)),
-                        _ => {
-                            let a = b.arith(s[0]);
-                            if a != UNK && !b.dep[a as usize] { a } else { UNK }
-                        }
-                    },
-                    "v_cvt_f32_u32" => {
-                        let d = b.arith(s[0]);
-                        if d != UNK && !b.dep[d as usize] && b.c(d).is_none() { b.mk(Nd::St(Stage::Cvt, d, UNK, 0)) } else { UNK }
-                    }
-                    "v_rcp_iflag_f32" => match n(&b, 0) {
-                        Nd::St(Stage::Cvt, d, _, _) => b.mk(Nd::St(Stage::Rcp, d, UNK, 0)),
-                        _ => UNK,
-                    },
-                    "v_mul_f32" => match (n(&b, 0), n(&b, 1)) {
-                        (Nd::Const(c), Nd::St(Stage::Rcp, d, _, _)) | (Nd::St(Stage::Rcp, d, _, _), Nd::Const(c)) if c == u64::from(RCP_SCALE) => b.mk(Nd::St(Stage::Scaled, d, UNK, 0)),
-                        _ => UNK,
-                    },
-                    "v_cvt_u32_f32" => match n(&b, 0) {
-                        Nd::St(Stage::Scaled, d, _, _) => b.mk(Nd::St(Stage::Z, d, UNK, 0)),
-                        _ => UNK,
-                    },
-                    "v_add_u32" => match (n(&b, 0), n(&b, 1)) {
-                        (Nd::St(Stage::M2, d, _, _), Nd::St(Stage::Z, e, _, _)) | (Nd::St(Stage::Z, e, _, _), Nd::St(Stage::M2, d, _, _)) if d == e => b.mk(Nd::St(Stage::Rp, d, UNK, 0)),
-                        (Nd::Const(1), Nd::St(Stage::Q, d, x, k)) | (Nd::St(Stage::Q, d, x, k), Nd::Const(1)) if k < 2 => b.mk(Nd::St(Stage::Qp1, d, x, k)),
-                        _ => b.bin(Op::Add, s[0], s[1]),
-                    },
-                    "v_mul_hi_u32" => match n(&b, 0) {
-                        Nd::St(Stage::Rp, d, _, _) => {
-                            let x = b.arith(s[1]);
-                            if x == UNK { UNK } else { b.mk(Nd::St(Stage::Q, d, x, 0)) }
-                        }
-                        _ => b.bin(Op::MulHi, s[0], s[1]),
-                    },
-                    "v_mul_lo_u32" => match (n(&b, 0), n(&b, 1)) {
-                        (_, Nd::St(Stage::Q, d, x, 0)) if b.arith(s[0]) == d => b.mk(Nd::St(Stage::Qd, d, x, 0)),
-                        _ => b.bin(Op::Mul, s[0], s[1]),
-                    },
-                    "v_sub_u32" => match n(&b, 1) {
-                        Nd::St(Stage::Qd, d, x, 0) if b.arith(s[0]) == x => b.mk(Nd::St(Stage::R, d, x, 0)),
-                        _ => b.bin(Op::Sub, s[0], s[1]),
-                    },
-                    "v_subrev_u32" => match n(&b, 1) {
-                        // D = S1 - S0: `r - d`.
-                        Nd::St(Stage::R, d, x, k) if b.arith(s[0]) == d && k < 2 => b.mk(Nd::St(Stage::Sub, d, x, k)),
-                        _ => b.bin(Op::Sub, s[1], s[0]),
-                    },
-                    "v_cndmask_b32" => {
-                        // D = VCC ? S1 : S0 (VOP3: the mask is the third source, VCC).
-                        let mask_vcc = i.enc != Enc::Vop3 || s_is_vcc(i.src(2));
-                        match (mask_vcc, n(&b, 0), n(&b, 1), b.nodes[sgpr[106] as usize]) {
-                            (true, Nd::St(Stage::R, d, x, k), Nd::St(Stage::Sub, e, y, j), Nd::St(Stage::Cond, f, z, m)) if k < 2 && d == e && d == f && x == y && x == z && k == j && k == m => b.mk(Nd::St(Stage::R, d, x, k + 1)),
-                            (true, Nd::St(Stage::Q, d, x, k), Nd::St(Stage::Qp1, e, y, j), Nd::St(Stage::Cond, f, z, m)) if k < 2 && d == e && d == f && x == y && x == z && k == j && k == m => b.mk(Nd::St(Stage::Q, d, x, k + 1)),
-                            _ => UNK,
-                        }
-                    }
-                    "v_lshlrev_b32" => b.bin(Op::Shl, s[1], s[0]),
-                    "v_lshrrev_b32" => b.bin(Op::Shr, s[1], s[0]),
-                    "v_and_b32" => b.bin(Op::And, s[0], s[1]),
-                    "v_or_b32" => b.bin(Op::Or, s[0], s[1]),
-                    "v_xor_b32" => b.bin(Op::Xor, s[0], s[1]),
-                    "v_min_u32" => b.bin(Op::Min, s[0], s[1]),
-                    "v_max_u32" => b.bin(Op::Max, s[0], s[1]),
-                    "v_mul_u32_u24" => {
-                        let m = b.konst(0xFF_FFFF);
-                        let (x, y) = (b.bin(Op::And, s[0], m), b.bin(Op::And, s[1], m));
-                        b.bin(Op::Mul, x, y)
-                    }
-                    "v_mad_u32_u24" => {
-                        let m = b.konst(0xFF_FFFF);
-                        let (x, y) = (b.bin(Op::And, s[0], m), b.bin(Op::And, s[1], m));
-                        let p = b.bin(Op::Mul, x, y);
-                        b.bin(Op::Add, p, s[2])
-                    }
-                    "v_lshl_add_u32" => {
-                        let t = b.bin(Op::Shl, s[0], s[1]);
-                        b.bin(Op::Add, t, s[2])
-                    }
-                    "v_lshl_or_b32" => {
-                        let t = b.bin(Op::Shl, s[0], s[1]);
-                        b.bin(Op::Or, t, s[2])
-                    }
-                    "v_add_lshl_u32" => {
-                        let t = b.bin(Op::Add, s[0], s[1]);
-                        b.bin(Op::Shl, t, s[2])
-                    }
-                    "v_add3_u32" => {
-                        let t = b.bin(Op::Add, s[0], s[1]);
-                        b.bin(Op::Add, t, s[2])
-                    }
-                    "v_and_or_b32" => {
-                        let t = b.bin(Op::And, s[0], s[1]);
-                        b.bin(Op::Or, t, s[2])
-                    }
-                    // (S0 >> S1[4:0]) & ((1 << S2[4:0]) - 1) for constant field offset and width (RDNA2 ISA: V_BFE_U32).
-                    "v_bfe_u32" => match (b.c(s[1]), b.c(s[2])) {
-                        (Some(o), Some(w)) if w & 31 != 0 => {
-                            let (o, m) = (b.konst(o & 31), b.konst((1u64 << (w & 31)) - 1));
-                            let t = b.bin(Op::Shr, s[0], o);
-                            b.bin(Op::And, t, m)
-                        }
-                        _ => UNK,
-                    },
-                    _ => return proof.capture_origin::<true, _>(Check::CopyProgVector, i.pc, 0, Err(form(pw::UNLISTED))),
-                };
-                proof.check_origin::<true>(Check::CopyProgVector, i.pc, 0, true, pw::UNLISTED);
+                let sources = [raw(i.src(0), &mut b, &sgpr, &vgpr), raw(i.src(1), &mut b, &sgpr, &vgpr),
+                    if i.enc == Enc::Vop3 { raw(i.src(2), &mut b, &sgpr, &vgpr) } else { UNK }];
+                let operation = copy_seal!(seal, COPY_PROGRAM_VECTOR, "wifcomp.copy.program.vector_instruction",
+                    u64::from(i.pc), decide_program_vector_instruction(i, name, &mut b, sources, sgpr[106]));
+                let v = proof.capture_origin::<true, _>(Check::CopyProgVector, i.pc, 0, operation)?;
                 if WHAT_IF {
-                    proof.selector(Check::CopyProgVector, i.pc, v != UNK, "copy_vector_value_known");
+                    proof.copy_selector(Check::CopyProgVector, i.pc, v != UNK, "copy_vector_value_known");
                 }
                 let d = i.vdst() as usize;
                 if name == "v_readfirstlane_b32" {
@@ -741,26 +599,18 @@ pub(super) fn prove_with<const WHAT_IF: bool>(
             (Enc::Mubuf, n) if n.starts_with("buffer_load_") || n.starts_with("buffer_store_") => {
                 let store = n.starts_with("buffer_store");
                 let kind = &n[if store { "buffer_store_".len() } else { "buffer_load_".len() }..];
-                let (dwords, typed) = match kind {
-                    "dword" => (1u8, false),
-                    "dwordx2" => (2, false),
-                    "dwordx3" => (3, false),
-                    "dwordx4" => (4, false),
-                    "format_x" => (1, true),
-                    "format_xy" => (2, true),
-                    "format_xyz" => (3, true),
-                    "format_xyzw" => (4, true),
-                    _ => return proof.capture_origin::<true, _>(Check::CopyProgMemory, i.pc, 0, Err(form(if store { pw::STORE_FORM } else { pw::LOAD_FORM }))),
-                };
-                proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 0, true, pw::LOAD_FORM);
+                let width = copy_seal!(seal, COPY_PROGRAM_MEMORY, "wifcomp.copy.program.mubuf_width", u64::from(i.pc), decide_program_mubuf_width(kind, || form(if store { pw::STORE_FORM } else { pw::LOAD_FORM })));
+                let (dwords, typed) = proof.capture_origin::<true, _>(Check::CopyProgMemory, i.pc, 0, width)?;
                 let why = if store { pw::STORE_FORM } else { pw::LOAD_FORM };
                 let address_reason = if store { pw::STORE_ADDR } else { pw::LOAD_ADDR };
                 // No LDS destination, no texture-fail dword, no scalar offset (the range rule then reduces NumRecords by it).
-                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 1, !bits1(i.w0, 16) && !bits1(i.w1, 23) && matches!(i.buf_soffset(), 128 | rdna::OP_NULL), why) {
+                let accepted = copy_seal!(seal, COPY_PROGRAM_MEMORY, "wifcomp.copy.program.mubuf_flags", u64::from(i.pc), decide_program_mubuf_flags(i));
+                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 1, accepted, why) {
                     return Err(form(why));
                 }
                 let vs = i.buf_srsrc();
-                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 2, vs + 4 <= 106 && (0..4).all(|k| sgpr[vs as usize + k as usize] == b.mk(Nd::User(vs + k))), pw::DESC) {
+                let accepted = copy_seal!(seal, COPY_PROGRAM_MEMORY, "wifcomp.copy.program.mubuf_descriptor", u64::from(i.pc), decide_program_mubuf_descriptor(&mut b, &sgpr, vs));
+                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 2, accepted, pw::DESC) {
                     return Err(form(pw::DESC));
                 }
                 let (idx_en, off_en) = (i.buf_idxen(), i.buf_offen());
@@ -773,7 +623,8 @@ pub(super) fn prove_with<const WHAT_IF: bool>(
                     (false, false) => (UNK, UNK),
                 };
                 let (idx, voff) = (if idx_en { b.arith(idx) } else { UNK }, if off_en { b.arith(voff) } else { UNK });
-                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 3, (!idx_en || idx != UNK) && (!off_en || voff != UNK), address_reason) {
+                let accepted = copy_seal!(seal, COPY_PROGRAM_MEMORY, "wifcomp.copy.program.mubuf_address", u64::from(i.pc), decide_program_mubuf_address(idx_en, off_en, idx, voff));
+                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 3, accepted, address_reason) {
                     return Err(form(if store { pw::STORE_ADDR } else { pw::LOAD_ADDR }));
                 }
                 let inst_off = b.konst(u64::from(i.buf_offset()));
@@ -788,52 +639,552 @@ pub(super) fn prove_with<const WHAT_IF: bool>(
                 let base = b.mk(Nd::VBase(vs));
                 let addr = b.mk(Nd::Add64(base, off));
                 let req = Req::Buf { vs, off, inner, dwords, idx: idx_en, typed };
-                memory_op(&mut b, &mut vgpr, i, store, dwords, addr, req, &mut stores, &mut loaded, proof)?;
+                memory_op(&mut b, &mut vgpr, i, store, dwords, addr, req, &mut stores, &mut loaded, proof, seal)?;
             }
             (Enc::Global, n) if n.starts_with("global_load_dword") || n.starts_with("global_store_dword") => {
                 let store = n.starts_with("global_store");
-                let dwords = match n.rsplit("dword").next().unwrap_or("") {
-                    "" => 1u8,
-                    "x2" => 2,
-                    "x3" => 3,
-                    "x4" => 4,
-                    _ => return proof.capture_origin::<true, _>(Check::CopyProgMemory, i.pc, 4, Err(form(if store { pw::STORE_FORM } else { pw::LOAD_FORM }))),
-                };
-                proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 4, true, pw::LOAD_FORM);
+                let width = copy_seal!(seal, COPY_PROGRAM_MEMORY, "wifcomp.copy.program.global_width", u64::from(i.pc), decide_program_global_width(n, || form(if store { pw::STORE_FORM } else { pw::LOAD_FORM })));
+                let dwords = proof.capture_origin::<true, _>(Check::CopyProgMemory, i.pc, 4, width)?;
                 let why = if store { pw::STORE_FORM } else { pw::LOAD_FORM };
                 let address_reason = if store { pw::STORE_ADDR } else { pw::LOAD_ADDR };
                 // A scalar base (a user pointer) and a 32-bit offset VGPR; an address held in a VGPR pair is not followed.
                 let sa = i.flat_saddr();
-                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 5, sa != 125 && sa + 2 <= 106 && (0..2).all(|k| sgpr[sa as usize + k as usize] == b.mk(Nd::User(sa + k))), why) {
+                let accepted = copy_seal!(seal, COPY_PROGRAM_MEMORY, "wifcomp.copy.program.global_base", u64::from(i.pc), decide_program_global_base(&mut b, &sgpr, sa));
+                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 5, accepted, why) {
                     return Err(form(why));
                 }
                 let voff = {
                     let v = vgpr[i.flat_addr() as usize];
                     b.arith(v)
                 };
-                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 6, voff != UNK, address_reason) {
+                let accepted = copy_seal!(seal, COPY_PROGRAM_MEMORY, "wifcomp.copy.program.global_address", u64::from(i.pc), decide_program_global_address(voff));
+                if !proof.check_origin::<true>(Check::CopyProgMemory, i.pc, 6, accepted, address_reason) {
                     return Err(form(if store { pw::STORE_ADDR } else { pw::LOAD_ADDR }));
                 }
                 let base = b.mk(Nd::User64(sa));
-                let imm = i.flat_offset();
-                let imm = if imm < 0 { None } else { Some(imm as u64) };
-                let imm = proof.capture_origin::<true, _>(Check::CopyProgMemory, i.pc, 7, imm.ok_or_else(|| form(why)))?;
+                let immediate = copy_seal!(seal, COPY_PROGRAM_MEMORY, "wifcomp.copy.program.global_immediate", u64::from(i.pc), decide_program_global_immediate(i, || form(why)));
+                let imm = proof.capture_origin::<true, _>(Check::CopyProgMemory, i.pc, 7, immediate)?;
                 let o = b.konst(imm);
                 let a = b.mk(Nd::Add64(base, voff));
                 let addr = b.mk(Nd::Add64(a, o));
-                memory_op(&mut b, &mut vgpr, i, store, dwords, addr, Req::None, &mut stores, &mut loaded, proof)?;
+                memory_op(&mut b, &mut vgpr, i, store, dwords, addr, Req::None, &mut stores, &mut loaded, proof, seal)?;
             }
             _ => return proof.capture_origin::<true, _>(Check::CopyProgDecode, i.pc, 1, Err(form(pw::UNLISTED))),
         }
         proof.check_origin::<true>(Check::CopyProgDecode, i.pc, 1, true, pw::UNLISTED);
     }
-    if !proof.check_origin::<true>(Check::CopyProgEnd, u32::MAX, 1, ended, pw::BRANCH) {
+    let accepted = copy_seal!(seal, COPY_PROGRAM_END, "wifcomp.copy.program.ended", u64::from(u32::MAX), decide_program_ended(ended));
+    if !proof.check_origin::<true>(Check::CopyProgEnd, u32::MAX, 1, accepted, pw::BRANCH) {
         return Err(pw::BRANCH);
     }
-    if !proof.check_origin::<true>(Check::CopyProgStores, u32::MAX, 0, !stores.is_empty(), pw::NO_STORE) {
+    let accepted = copy_seal!(seal, COPY_PROGRAM_STORES, "wifcomp.copy.program.stores", u64::from(u32::MAX), decide_program_stores(&stores));
+    if !proof.check_origin::<true>(Check::CopyProgStores, u32::MAX, 0, accepted, pw::NO_STORE) {
         return Err(pw::NO_STORE);
     }
     Ok(CopyShape { nodes: b.nodes.into(), dep: b.dep.into(), reqs: b.reqs.into(), guards, stores })
+}
+
+const COPY_PROGRAM_END: RowKey<'static> = copy_site("copyproof.rs::prove", "dispatch.proof.copy.program.end", "identified decoded copy program");
+const COPY_PROGRAM_BRANCH: RowKey<'static> = copy_site("copyproof.rs::prove", "dispatch.proof.copy.program.branch", "branch target or execution after the guard");
+const COPY_PROGRAM_SCALAR: RowKey<'static> = copy_site("copyproof.rs::prove", "dispatch.proof.copy.program.scalar", "scalar operation in the copy analysis");
+const COPY_PROGRAM_GUARD: RowKey<'static> = copy_site("copyproof.rs::prove", "dispatch.proof.copy.program.guard", "VCC or EXEC update parsed");
+const COPY_PROGRAM_SCALAR_LOAD: RowKey<'static> = copy_site("copyproof.rs::prove", "dispatch.proof.copy.program.scalar_load", "each scalar memory load");
+const COPY_PROGRAM_MODIFIERS: RowKey<'static> = copy_site("copyproof.rs::prove", "dispatch.proof.copy.program.modifiers", "vector operation supports the plain form");
+const COPY_PROGRAM_MEMORY: RowKey<'static> = copy_site("copyproof.rs::prove", "dispatch.proof.copy.program.memory", "MUBUF or GLOBAL operand form");
+const COPY_PROGRAM_STORES: RowKey<'static> = copy_site("copyproof.rs::prove", "dispatch.proof.copy.program.stores", "copy program reached S_ENDPGM");
+const COPY_PROGRAM_MEMORY_FLOW: RowKey<'static> = copy_site("copyproof.rs::memory_op", "dispatch.proof.copy.program.memory_flow", "each proved load or store");
+const COPY_PROGRAM_OPCODE: RowKey<'static> = copy_site("copyproof.rs::prove", "dispatch.proof.copy.program.opcode", "each decoded instruction");
+const COPY_PROGRAM_VECTOR: RowKey<'static> = copy_site("copyproof.rs::prove", "dispatch.proof.copy.program.vector", "vector operation in the copy analysis");
+
+#[inline(always)]
+fn plain_vop(i: &Inst) -> bool {
+    i.ext == Ext::None
+        && (i.enc != Enc::Vop3
+            || (i.vop3_abs() == 0 && i.vop3_neg() == 0 && !i.vop3_clamp()
+                && i.vop3_omod() == 0 && i.vop3_opsel() == 0))
+}
+
+#[inline(always)]
+fn decide_program_before_end<P: EvaluationPolicy>(ended: bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if !ended {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.before_end.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.before_end.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_exec_restore<P: EvaluationPolicy>(i: &Inst, name: &str, saved_exec: Option<u16>, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if matches!((i.enc, name), (Enc::Sop2, "s_or_b32" | "s_or_b64"))
+        && matches!(i.sdst(), 126 | 127) && Some(i.ssrc1()) == saved_exec {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.exec_restore.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.exec_restore.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_branch_guard<P: EvaluationPolicy>(has_guard: bool, branch_to: Option<u32>, target: u32, pc: u32, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if has_guard && branch_to.is_none() && target > pc {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.branch_guard.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.branch_guard.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_scalar_exec<P: EvaluationPolicy>(dest: usize, name: &str, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if !matches!(dest, 126 | 127) || matches!(name, "s_and_saveexec_b32" | "s_and_saveexec_b64") {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.scalar_exec.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.scalar_exec.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_saveexec<P: EvaluationPolicy>(i: &Inst, b: &Build, vcc: Id, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if i.ssrc0() == rdna::OP_VCC_LO && matches!(b.nodes[vcc as usize], Nd::Cmp(..)) && prefix_cmp(b, vcc) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.saveexec.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.saveexec.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_smem_offset<P: EvaluationPolicy>(i: &Inst, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if i.smem_offset() >= 0 && matches!(i.smem_soffset(), 128 | rdna::OP_NULL) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.smem_offset.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.smem_offset.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_smem_descriptor<P: EvaluationPolicy>(b: &mut Build, sgpr: &[Id], at: u16, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if (0..4).all(|k| sgpr[at as usize + k] == b.mk(Nd::User(at + k as u16))) && at + 4 <= 106 {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.smem_descriptor.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.smem_descriptor.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_smem_base<P: EvaluationPolicy>(sgpr: &[Id], at: u16, lo: Id, hi: Id, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if at + 2 <= 106 && sgpr[at as usize] == lo && sgpr[at as usize + 1] == hi {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.smem_base.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.smem_base.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_smem_destination<P: EvaluationPolicy>(dest: usize, words: u16, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if dest + words as usize <= 124 {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.smem_destination.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.smem_destination.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_compare_modifiers<P: EvaluationPolicy>(i: &Inst, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if plain_vop(i) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.compare_modifiers.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.compare_modifiers.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_compare_destination<P: EvaluationPolicy>(i: &Inst, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if i.enc != Enc::Vop3 || i.vop3_sdst() == rdna::OP_VCC_LO {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.compare_destination.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.compare_destination.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_cmpx_prefix<P: EvaluationPolicy>(b: &Build, mask: Id, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if mask != UNK && prefix_cmp(b, mask) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.cmpx_prefix.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.cmpx_prefix.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_vector_modifiers<P: EvaluationPolicy>(i: &Inst, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if plain_vop(i) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.vector_modifiers.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.vector_modifiers.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_mubuf_flags<P: EvaluationPolicy>(i: &Inst, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if !bits1(i.w0, 16) && !bits1(i.w1, 23) && matches!(i.buf_soffset(), 128 | rdna::OP_NULL) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.mubuf_flags.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.mubuf_flags.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_mubuf_descriptor<P: EvaluationPolicy>(b: &mut Build, sgpr: &[Id], vs: u16, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if vs + 4 <= 106 && (0..4).all(|k| sgpr[vs as usize + k as usize] == b.mk(Nd::User(vs + k))) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.mubuf_descriptor.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.mubuf_descriptor.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_mubuf_address<P: EvaluationPolicy>(idx_en: bool, off_en: bool, idx: Id, voff: Id, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if (!idx_en || idx != UNK) && (!off_en || voff != UNK) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.mubuf_address.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.mubuf_address.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_global_base<P: EvaluationPolicy>(b: &mut Build, sgpr: &[Id], sa: u16, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if sa != 125 && sa + 2 <= 106 && (0..2).all(|k| sgpr[sa as usize + k as usize] == b.mk(Nd::User(sa + k))) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.global_base.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.global_base.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_global_address<P: EvaluationPolicy>(voff: Id, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if voff != UNK {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.global_address.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.global_address.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_ended<P: EvaluationPolicy>(ended: bool, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if ended {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.ended.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.ended.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_stores<P: EvaluationPolicy>(stores: &[StoreRec], evaluation: &mut Evaluation<'_, P>) -> bool {
+    if !stores.is_empty() {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.stores.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.stores.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_store_data<P: EvaluationPolicy>(nodes: &[Nd], value: Id, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if matches!(nodes[value as usize], Nd::Ld(..)) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.store_data.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.store_data.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_load_order<P: EvaluationPolicy>(stores: &[StoreRec], evaluation: &mut Evaluation<'_, P>) -> bool {
+    if stores.is_empty() {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.load_order.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.load_order.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_load_destination<P: EvaluationPolicy>(dest: usize, dwords: u8, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if dest + dwords as usize <= 256 {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.program.load_destination.pass", true);
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.load_destination.fail", false)
+}
+
+#[inline(always)]
+fn decide_program_opcode<P: EvaluationPolicy>(i: &Inst, evaluation: &mut Evaluation<'_, P>) -> Result<&'static str, &'static str> {
+    match i.base_name().ok_or(pw::UNLISTED) {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.program.opcode.pass", Ok(value)),
+        Err(reason) => rdna::decide!(P, evaluation, "wifcomp.copy.program.opcode.fail", Err(reason)),
+    }
+}
+
+#[inline(always)]
+fn decide_program_branch_target<P: EvaluationPolicy>(i: &Inst, name: &str, refusal: impl FnOnce() -> &'static str, evaluation: &mut Evaluation<'_, P>) -> Result<u32, &'static str> {
+    match if name == "s_cbranch_execz" { i.branch_target().ok_or_else(refusal) } else { Err(refusal()) } {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.program.branch_target.pass", Ok(value)),
+        Err(reason) => rdna::decide!(P, evaluation, "wifcomp.copy.program.branch_target.fail", Err(reason)),
+    }
+}
+
+#[inline(always)]
+fn decide_program_scalar_instruction<P: EvaluationPolicy>(
+    i: &Inst, name: &str, b: &mut Build, sgpr: &mut [Id], d: usize, s0: Id, s1: Id,
+    evaluation: &mut Evaluation<'_, P>,
+) -> Result<Option<Id>, &'static str> {
+    let set = |sgpr: &mut [Id], v: Id| {
+        if d < 126 {
+            sgpr[d] = v;
+        }
+    };
+    match (i.enc, name) {
+        (Enc::Sop1, "s_mov_b32") => set(sgpr, s0),
+        (Enc::Sop1, "s_mov_b64") if d < 105 && i.ssrc0() < 105 => {
+            let (lo, hi) = (sgpr[i.ssrc0() as usize], sgpr[i.ssrc0() as usize + 1]);
+            sgpr[d] = lo;
+            sgpr[d + 1] = hi;
+        }
+        (Enc::Sopk, "s_movk_i32") => {
+            let v = b.konst(u64::from((i.simm16() as i16 as i32) as u32));
+            set(sgpr, v)
+        }
+        (Enc::Sop1, "s_and_saveexec_b32" | "s_and_saveexec_b64") => {
+            return rdna::decide!(P, evaluation, "wifcomp.copy.program.scalar_instruction.saveexec",
+                Ok(Some(sgpr[106])));
+        }
+        (Enc::Sop2, "s_add_u32" | "s_add_i32") => {
+            let v = b.bin(Op::Add, s0, s1);
+            set(sgpr, v)
+        }
+        (Enc::Sop2, "s_sub_u32" | "s_sub_i32") => {
+            // `0 - d` is the first stage of the unsigned division; read by anything else it is `0 - d`.
+            let (a, c) = (b.arith(s0), b.arith(s1));
+            let v = if b.c(a) == Some(0) && c != UNK && !b.dep[c as usize] && b.c(c).is_none() { b.mk(Nd::St(Stage::Neg, c, UNK, 0)) } else { b.bin(Op::Sub, s0, s1) };
+            set(sgpr, v)
+        }
+        (Enc::Sop2, "s_mul_i32") => {
+            let v = match (b.nodes[s0 as usize], b.nodes[s1 as usize]) {
+                (Nd::St(Stage::Neg, d, _, _), Nd::St(Stage::Zs, e, _, _)) | (Nd::St(Stage::Zs, e, _, _), Nd::St(Stage::Neg, d, _, _)) if d == e => b.mk(Nd::St(Stage::M1, d, UNK, 0)),
+                _ => b.bin(Op::Mul, s0, s1),
+            };
+            set(sgpr, v)
+        }
+        (Enc::Sop2, "s_mul_hi_u32") => {
+            let v = match (b.nodes[s0 as usize], b.nodes[s1 as usize]) {
+                (Nd::St(Stage::M1, d, _, _), Nd::St(Stage::Zs, e, _, _)) if d == e => b.mk(Nd::St(Stage::M2, d, UNK, 0)),
+                _ => b.bin(Op::MulHi, s0, s1),
+            };
+            set(sgpr, v)
+        }
+        (Enc::Sop2, "s_lshl_b32") => {
+            let v = b.bin(Op::Shl, s0, s1);
+            set(sgpr, v)
+        }
+        (Enc::Sop2, "s_lshr_b32") => {
+            let v = b.bin(Op::Shr, s0, s1);
+            set(sgpr, v)
+        }
+        (Enc::Sop2, "s_and_b32") => {
+            let v = b.bin(Op::And, s0, s1);
+            set(sgpr, v)
+        }
+        (Enc::Sop2, "s_or_b32") => {
+            let v = b.bin(Op::Or, s0, s1);
+            set(sgpr, v)
+        }
+        (Enc::Sop2, "s_xor_b32") => {
+            let v = b.bin(Op::Xor, s0, s1);
+            set(sgpr, v)
+        }
+        (Enc::Sop2, "s_min_u32") => {
+            let v = b.bin(Op::Min, s0, s1);
+            set(sgpr, v)
+        }
+        (Enc::Sop2, "s_max_u32") => {
+            let v = b.bin(Op::Max, s0, s1);
+            set(sgpr, v)
+        }
+        (Enc::Sop2, "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32") => {
+            let k = b.konst(u64::from(name.as_bytes()[7] - b'0'));
+            let sh = b.bin(Op::Shl, s0, k);
+            let v = b.bin(Op::Add, sh, s1);
+            set(sgpr, v)
+        }
+        // Any other scalar op whose result is written makes it unknown; an op with an effect this proof does not model
+        // (a condition code a branch could read, a carry) has no rule.
+        (Enc::Sop1 | Enc::Sop2 | Enc::Sopk, n) if is_plain_salu(n) => {
+            if d < 126 {
+                sgpr[d] = UNK;
+            }
+        }
+        _ => return rdna::decide!(P, evaluation, "wifcomp.copy.program.scalar_instruction.fail",
+            Err(named(pw::UNLISTED, name))),
+    }
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.scalar_instruction.pass", Ok(None))
+}
+
+#[inline(always)]
+fn decide_program_vector_instruction<P: EvaluationPolicy>(
+    i: &Inst, name: &str, b: &mut Build, s: [Id; 3], vcc: Id, evaluation: &mut Evaluation<'_, P>,
+) -> Result<Id, &'static str> {
+    let n = |b: &Build, k: usize| b.nodes[s[k] as usize];
+    let value = match name {
+        "v_mov_b32" => s[0],
+        "v_readfirstlane_b32" => match n(b, 0) {
+            Nd::St(Stage::Z, d, _, _) => b.mk(Nd::St(Stage::Zs, d, UNK, 0)),
+            _ => {
+                let a = b.arith(s[0]);
+                if a != UNK && !b.dep[a as usize] { a } else { UNK }
+            }
+        },
+        "v_cvt_f32_u32" => {
+            let d = b.arith(s[0]);
+            if d != UNK && !b.dep[d as usize] && b.c(d).is_none() { b.mk(Nd::St(Stage::Cvt, d, UNK, 0)) } else { UNK }
+        }
+        "v_rcp_iflag_f32" => match n(b, 0) {
+            Nd::St(Stage::Cvt, d, _, _) => b.mk(Nd::St(Stage::Rcp, d, UNK, 0)),
+            _ => UNK,
+        },
+        "v_mul_f32" => match (n(b, 0), n(b, 1)) {
+            (Nd::Const(c), Nd::St(Stage::Rcp, d, _, _)) | (Nd::St(Stage::Rcp, d, _, _), Nd::Const(c)) if c == u64::from(RCP_SCALE) => b.mk(Nd::St(Stage::Scaled, d, UNK, 0)),
+            _ => UNK,
+        },
+        "v_cvt_u32_f32" => match n(b, 0) {
+            Nd::St(Stage::Scaled, d, _, _) => b.mk(Nd::St(Stage::Z, d, UNK, 0)),
+            _ => UNK,
+        },
+        "v_add_u32" => match (n(b, 0), n(b, 1)) {
+            (Nd::St(Stage::M2, d, _, _), Nd::St(Stage::Z, e, _, _)) | (Nd::St(Stage::Z, e, _, _), Nd::St(Stage::M2, d, _, _)) if d == e => b.mk(Nd::St(Stage::Rp, d, UNK, 0)),
+            (Nd::Const(1), Nd::St(Stage::Q, d, x, k)) | (Nd::St(Stage::Q, d, x, k), Nd::Const(1)) if k < 2 => b.mk(Nd::St(Stage::Qp1, d, x, k)),
+            _ => b.bin(Op::Add, s[0], s[1]),
+        },
+        "v_mul_hi_u32" => match n(b, 0) {
+            Nd::St(Stage::Rp, d, _, _) => {
+                let x = b.arith(s[1]);
+                if x == UNK { UNK } else { b.mk(Nd::St(Stage::Q, d, x, 0)) }
+            }
+            _ => b.bin(Op::MulHi, s[0], s[1]),
+        },
+        "v_mul_lo_u32" => match (n(b, 0), n(b, 1)) {
+            (_, Nd::St(Stage::Q, d, x, 0)) if b.arith(s[0]) == d => b.mk(Nd::St(Stage::Qd, d, x, 0)),
+            _ => b.bin(Op::Mul, s[0], s[1]),
+        },
+        "v_sub_u32" => match n(b, 1) {
+            Nd::St(Stage::Qd, d, x, 0) if b.arith(s[0]) == x => b.mk(Nd::St(Stage::R, d, x, 0)),
+            _ => b.bin(Op::Sub, s[0], s[1]),
+        },
+        "v_subrev_u32" => match n(b, 1) {
+            // D = S1 - S0: `r - d`.
+            Nd::St(Stage::R, d, x, k) if b.arith(s[0]) == d && k < 2 => b.mk(Nd::St(Stage::Sub, d, x, k)),
+            _ => b.bin(Op::Sub, s[1], s[0]),
+        },
+        "v_cndmask_b32" => {
+            // D = VCC ? S1 : S0 (VOP3: the mask is the third source, VCC).
+            let mask_vcc = i.enc != Enc::Vop3 || s_is_vcc(i.src(2));
+            match (mask_vcc, n(b, 0), n(b, 1), b.nodes[vcc as usize]) {
+                (true, Nd::St(Stage::R, d, x, k), Nd::St(Stage::Sub, e, y, j), Nd::St(Stage::Cond, f, z, m)) if k < 2 && d == e && d == f && x == y && x == z && k == j && k == m => b.mk(Nd::St(Stage::R, d, x, k + 1)),
+                (true, Nd::St(Stage::Q, d, x, k), Nd::St(Stage::Qp1, e, y, j), Nd::St(Stage::Cond, f, z, m)) if k < 2 && d == e && d == f && x == y && x == z && k == j && k == m => b.mk(Nd::St(Stage::Q, d, x, k + 1)),
+                _ => UNK,
+            }
+        }
+        "v_lshlrev_b32" => b.bin(Op::Shl, s[1], s[0]),
+        "v_lshrrev_b32" => b.bin(Op::Shr, s[1], s[0]),
+        "v_and_b32" => b.bin(Op::And, s[0], s[1]),
+        "v_or_b32" => b.bin(Op::Or, s[0], s[1]),
+        "v_xor_b32" => b.bin(Op::Xor, s[0], s[1]),
+        "v_min_u32" => b.bin(Op::Min, s[0], s[1]),
+        "v_max_u32" => b.bin(Op::Max, s[0], s[1]),
+        "v_mul_u32_u24" => {
+            let m = b.konst(0xFF_FFFF);
+            let (x, y) = (b.bin(Op::And, s[0], m), b.bin(Op::And, s[1], m));
+            b.bin(Op::Mul, x, y)
+        }
+        "v_mad_u32_u24" => {
+            let m = b.konst(0xFF_FFFF);
+            let (x, y) = (b.bin(Op::And, s[0], m), b.bin(Op::And, s[1], m));
+            let p = b.bin(Op::Mul, x, y);
+            b.bin(Op::Add, p, s[2])
+        }
+        "v_lshl_add_u32" => {
+            let t = b.bin(Op::Shl, s[0], s[1]);
+            b.bin(Op::Add, t, s[2])
+        }
+        "v_lshl_or_b32" => {
+            let t = b.bin(Op::Shl, s[0], s[1]);
+            b.bin(Op::Or, t, s[2])
+        }
+        "v_add_lshl_u32" => {
+            let t = b.bin(Op::Add, s[0], s[1]);
+            b.bin(Op::Shl, t, s[2])
+        }
+        "v_add3_u32" => {
+            let t = b.bin(Op::Add, s[0], s[1]);
+            b.bin(Op::Add, t, s[2])
+        }
+        "v_and_or_b32" => {
+            let t = b.bin(Op::And, s[0], s[1]);
+            b.bin(Op::Or, t, s[2])
+        }
+        // (S0 >> S1[4:0]) & ((1 << S2[4:0]) - 1) for constant field offset and width (RDNA2 ISA: V_BFE_U32).
+        "v_bfe_u32" => match (b.c(s[1]), b.c(s[2])) {
+            (Some(o), Some(w)) if w & 31 != 0 => {
+                let (o, m) = (b.konst(o & 31), b.konst((1u64 << (w & 31)) - 1));
+                let t = b.bin(Op::Shr, s[0], o);
+                b.bin(Op::And, t, m)
+            }
+            _ => UNK,
+        },
+        _ => return rdna::decide!(P, evaluation, "wifcomp.copy.program.vector_instruction.fail",
+            Err(named(pw::UNLISTED, name))),
+    };
+    rdna::decide!(P, evaluation, "wifcomp.copy.program.vector_instruction.pass", Ok(value))
+}
+
+#[inline(always)]
+fn decide_program_compare_opcode<P: EvaluationPolicy>(name: &str, refusal: impl FnOnce() -> &'static str, evaluation: &mut Evaluation<'_, P>) -> Result<CmpOp, &'static str> {
+    match match name.trim_start_matches("v_cmpx_").trim_start_matches("v_cmp_") {
+        "lt_u32" => Ok(CmpOp::Lt),
+        "le_u32" => Ok(CmpOp::Le),
+        "gt_u32" => Ok(CmpOp::Gt),
+        "ge_u32" => Ok(CmpOp::Ge),
+        _ => Err(refusal()),
+    } {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.program.compare_opcode.pass", Ok(value)),
+        Err(reason) => rdna::decide!(P, evaluation, "wifcomp.copy.program.compare_opcode.fail", Err(reason)),
+    }
+}
+
+#[inline(always)]
+fn decide_program_smem_width<P: EvaluationPolicy>(name: &str, refusal: impl FnOnce() -> &'static str, evaluation: &mut Evaluation<'_, P>) -> Result<u16, &'static str> {
+    match match name.rsplit("dword").next().unwrap_or("") {
+        "" => Ok(1),
+        "x2" => Ok(2),
+        "x4" => Ok(4),
+        "x8" => Ok(8),
+        "x16" => Ok(16),
+        _ => Err(refusal()),
+    } {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.program.smem_width.pass", Ok(value)),
+        Err(reason) => Err(reason),
+    }
+}
+
+#[inline(always)]
+fn decide_program_mubuf_width<P: EvaluationPolicy>(kind: &str, refusal: impl FnOnce() -> &'static str, evaluation: &mut Evaluation<'_, P>) -> Result<(u8, bool), &'static str> {
+    match match kind {
+        "dword" => Ok((1, false)),
+        "dwordx2" => Ok((2, false)),
+        "dwordx3" => Ok((3, false)),
+        "dwordx4" => Ok((4, false)),
+        "format_x" => Ok((1, true)),
+        "format_xy" => Ok((2, true)),
+        "format_xyz" => Ok((3, true)),
+        "format_xyzw" => Ok((4, true)),
+        _ => Err(refusal()),
+    } {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.program.mubuf_width.pass", Ok(value)),
+        Err(reason) => rdna::decide!(P, evaluation, "wifcomp.copy.program.mubuf_width.fail", Err(reason)),
+    }
+}
+
+#[inline(always)]
+fn decide_program_global_width<P: EvaluationPolicy>(name: &str, refusal: impl FnOnce() -> &'static str, evaluation: &mut Evaluation<'_, P>) -> Result<u8, &'static str> {
+    match match name.rsplit("dword").next().unwrap_or("") {
+        "" => Ok(1),
+        "x2" => Ok(2),
+        "x3" => Ok(3),
+        "x4" => Ok(4),
+        _ => Err(refusal()),
+    } {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.program.global_width.pass", Ok(value)),
+        Err(reason) => rdna::decide!(P, evaluation, "wifcomp.copy.program.global_width.fail", Err(reason)),
+    }
+}
+
+#[inline(always)]
+fn decide_program_global_immediate<P: EvaluationPolicy>(i: &Inst, refusal: impl FnOnce() -> &'static str, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    match u64::try_from(i.flat_offset()).map_err(|_| refusal()) {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.program.global_immediate.pass", Ok(value)),
+        Err(reason) => rdna::decide!(P, evaluation, "wifcomp.copy.program.global_immediate.fail", Err(reason)),
+    }
 }
 
 fn bits1(w: u32, at: u32) -> bool {
@@ -862,7 +1213,7 @@ fn is_plain_salu(n: &str) -> bool {
 
 /// The register effects of one load or store of `dwords` dwords at `addr`.
 #[allow(clippy::too_many_arguments)]
-fn memory_op<const WHAT_IF: bool>(b: &mut Build, vgpr: &mut [Id], i: &Inst, store: bool, dwords: u8, addr: Id, req: Req, stores: &mut Vec<StoreRec>, loaded: &mut bool, proof: &mut ProofTrace<'_, WHAT_IF>) -> Result<(), &'static str> {
+fn memory_op<const WHAT_IF: bool, const COPY_SEAL: bool>(b: &mut Build, vgpr: &mut [Id], i: &Inst, store: bool, dwords: u8, addr: Id, req: Req, stores: &mut Vec<StoreRec>, loaded: &mut bool, proof: &mut ProofTrace<'_, WHAT_IF>, seal: &mut Trace<'_, false, COPY_SEAL>) -> Result<(), &'static str> {
     let r = b.req(req);
     let name = i.base_name().unwrap_or("");
     if store {
@@ -870,7 +1221,8 @@ fn memory_op<const WHAT_IF: bool>(b: &mut Build, vgpr: &mut [Id], i: &Inst, stor
         let mut data = Vec::new();
         for k in 0..dwords as usize {
             let v = vgpr.get(data0 + k).copied().unwrap_or(UNK);
-            if !proof.check_origin::<true>(Check::CopyProgFlow, i.pc, k as u8, matches!(b.nodes[v as usize], Nd::Ld(..)), pw::STORE_DATA) {
+            let accepted = copy_seal!(seal, COPY_PROGRAM_MEMORY_FLOW, "wifcomp.copy.program.store_data", u64::from(i.pc), decide_program_store_data(&b.nodes, v));
+            if !proof.check_origin::<true>(Check::CopyProgFlow, i.pc, k as u8, accepted, pw::STORE_DATA) {
                 return Err(named(pw::STORE_DATA, name));
             }
             data.push(v);
@@ -878,11 +1230,13 @@ fn memory_op<const WHAT_IF: bool>(b: &mut Build, vgpr: &mut [Id], i: &Inst, stor
         let _ = r;
         stores.push(StoreRec { addr, req, data });
     } else {
-        if !proof.check_origin::<true>(Check::CopyProgFlow, i.pc, 4, stores.is_empty(), pw::MEMORY_AFTER_STORE) {
+        let accepted = copy_seal!(seal, COPY_PROGRAM_MEMORY_FLOW, "wifcomp.copy.program.load_order", u64::from(i.pc), decide_program_load_order(stores));
+        if !proof.check_origin::<true>(Check::CopyProgFlow, i.pc, 4, accepted, pw::MEMORY_AFTER_STORE) {
             return Err(named(pw::MEMORY_AFTER_STORE, name));
         }
         let d0 = i.vdst() as usize;
-        if !proof.check_origin::<true>(Check::CopyProgFlow, i.pc, 5, d0 + dwords as usize <= 256, pw::LOAD_FORM) {
+        let accepted = copy_seal!(seal, COPY_PROGRAM_MEMORY_FLOW, "wifcomp.copy.program.load_destination", u64::from(i.pc), decide_program_load_destination(d0, dwords));
+        if !proof.check_origin::<true>(Check::CopyProgFlow, i.pc, 5, accepted, pw::LOAD_FORM) {
             return Err(named(pw::LOAD_FORM, name));
         }
         for k in 0..dwords as u64 {
@@ -1331,58 +1685,108 @@ impl<'a> Env<'a> {
     }
 
     /// The expression of `id` with every value the dispatch fixes a constant.
+    #[inline]
     fn lower<const WHAT_IF: bool, const COPY_SEAL: bool>(&mut self, id: Id, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<u32, &'static str> {
-        if let Some(&l) = self.lowered.get(&id) {
-            return Ok(l);
-        }
-        let l = if !self.dep(id) {
-            let v = self.uni(id, trace)?;
-            self.add_low(Fnd::Const(v))
-        } else {
-            match self.shape.nodes[id as usize] {
-                Nd::Tid(a) => {
-                    let axis = thread_axis_traced(a, self.tid_comps, trace);
-                    trace.capture(Check::CopyAddressLane, u64::from(id), 0, axis)?;
-                    self.add_low(Fnd::Leaf(a))
-                }
-                Nd::Sys(n) => {
-                    let axis = system_axis_traced(self.sys, n, trace);
-                    let axis = trace.capture(Check::CopyAddressLane, u64::from(id), 0, axis)?;
-                    self.add_low(Fnd::Leaf(3 + axis as u8))
-                },
-                Nd::Bin(op, a, c) => {
-                    let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace))?;
-                    self.add_low(Fnd::Bin(op, a, c))
-                }
-                node @ (Nd::Mod(x, d) | Nd::Div(x, d)) => {
-                    let x = self.lower(x, trace);
-                    if !WHAT_IF && x.is_err() {
-                        return x;
-                    }
-                    let divisor = self.lower(d, trace).and_then(|d| {
-                        let fixed = match trace.native_evaluation(COPY_LOWERED_DIVISOR, "lowered unsigned divisor") {
-                            Some(mut evaluation) => lowered_divisor_with(self.low[d as usize], d, &mut evaluation),
-                            None => lowered_divisor_with(self.low[d as usize], d, &mut Evaluation::off()),
-                        };
-                        trace.capture(Check::CopyAddressDivisor, u64::from(id), 1, fixed)
-                    });
-                    let (x, d) = (x?, divisor?);
-                    let expression = if matches!(node, Nd::Mod(..)) { Fnd::Mod(x, d) } else { Fnd::Div(x, d) };
-                    self.add_low(expression)
-                }
-                Nd::Add64(a, c) => {
-                    let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace))?;
-                    self.add_low(Fnd::Add64(a, c))
-                }
-                Nd::Mul64(a, c) => {
-                    let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace))?;
-                    self.add_low(Fnd::Mul64(a, c))
-                }
-                _ => return Err(why::EXPANSION),
+        self.lower_operand(id, None, trace)
+    }
+
+    #[inline(always)]
+    fn lower_operand<const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &mut self, id: Id, operand: Option<CopyOperand>, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Result<u32, &'static str> {
+        if COPY_SEAL && let Some(operand) = operand {
+            let (row, predicate, index) = operand.address_site();
+            if let Some(input) = trace.prepare_copy_input(row, predicate, index) {
+                let mut sealed = None;
+                let recording = CopyRecording { operand, input, evaluation: &mut sealed };
+                let result = self.lower_node::<On, WHAT_IF, COPY_SEAL>(id, recording, trace);
+                return adopt_copy_operand(sealed, result);
             }
+        }
+        self.lower_node::<Off, WHAT_IF, COPY_SEAL>(id, (), trace)
+    }
+
+    #[inline(always)]
+    fn lower_node<'slot, 'trace: 'slot, P: CopyOperandPolicy, const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &mut self, id: Id, recording: P::Recording<'slot, 'trace>,
+        trace: &'trace mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Result<u32, &'static str> {
+        let refusal = 'lower: {
+            let index = if let Some(&index) = self.lowered.get(&id) {
+                index
+            } else {
+                let node = if !self.dep(id) {
+                    Fnd::Const(require_operand!('lower, self.uni(id, trace)))
+                } else {
+                    match self.shape.nodes[id as usize] {
+                        Nd::Tid(a) => {
+                            let axis = thread_axis_traced(a, self.tid_comps, trace);
+                            require_operand!('lower, trace.capture(Check::CopyAddressLane, u64::from(id), 0, axis));
+                            Fnd::Leaf(a)
+                        }
+                        Nd::Sys(n) => {
+                            let axis = system_axis_traced(self.sys, n, trace);
+                            let axis = require_operand!('lower, trace.capture(Check::CopyAddressLane, u64::from(id), 0, axis));
+                            Fnd::Leaf(3 + axis as u8)
+                        }
+                        Nd::Bin(op, a, c) => {
+                            let (a, c) = require_operand!('lower, operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace)));
+                            Fnd::Bin(op, a, c)
+                        }
+                        node @ (Nd::Mod(x, d) | Nd::Div(x, d)) => {
+                            let x = self.lower(x, trace);
+                            if !WHAT_IF {
+                                require_operand!('lower, x);
+                            }
+                            let divisor = self.lower(d, trace).and_then(|d| {
+                                let fixed = match trace.native_evaluation(COPY_LOWERED_DIVISOR, "lowered unsigned divisor") {
+                                    Some(mut evaluation) => lowered_divisor_with(self.low[d as usize], d, &mut evaluation),
+                                    None => lowered_divisor_with(self.low[d as usize], d, &mut Evaluation::off()),
+                                };
+                                trace.capture(Check::CopyAddressDivisor, u64::from(id), 1, fixed)
+                            });
+                            let x = require_operand!('lower, x);
+                            let d = require_operand!('lower, divisor);
+                            if matches!(node, Nd::Mod(..)) { Fnd::Mod(x, d) } else { Fnd::Div(x, d) }
+                        }
+                        Nd::Add64(a, c) => {
+                            let (a, c) = require_operand!('lower, operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace)));
+                            Fnd::Add64(a, c)
+                        }
+                        Nd::Mul64(a, c) => {
+                            let (a, c) = require_operand!('lower, operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace)));
+                            Fnd::Mul64(a, c)
+                        }
+                        _ => break 'lower why::EXPANSION,
+                    }
+                };
+                let index = self.add_low(node);
+                self.lowered.insert(id, index);
+                index
+            };
+
+            // A cache hit is local to this dispatch's fixed inputs and word
+            // provider. Here the native lookup supplies the admitted node.
+            if const { P::SEALED_EVALUATION } && let Some((operand, evaluation)) = P::begin_operand(recording, trace) {
+                return match operand {
+                    CopyOperand::Store(_) => rdna::decide!(P, evaluation, "wifcomp.copy.store_address.pass", Ok(index)),
+                    CopyOperand::Source(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_address.pass", Ok(index)),
+                    CopyOperand::BufferOffset(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_buffer_offset.lower.pass", Ok(index)),
+                };
+            }
+            return Ok(index);
         };
-        self.lowered.insert(id, l);
-        Ok(l)
+
+        // These are the same exits that stop native lowering. No completed
+        // lowering result is passed back into a second decision.
+        if const { P::SEALED_EVALUATION } && let Some((operand, evaluation)) = P::begin_operand(recording, trace) {
+            return match operand {
+                CopyOperand::Store(_) => rdna::decide!(P, evaluation, "wifcomp.copy.store_address.fail", Err(refusal)),
+                CopyOperand::Source(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_address.fail", Err(refusal)),
+                CopyOperand::BufferOffset(_) => Err(refusal),
+            };
+        }
+        Err(refusal)
     }
 }
 
@@ -1397,18 +1801,106 @@ struct Spans<'a> {
 
 const U32: u128 = u32::MAX as u128;
 
+type Interval = (u128, u128);
+
+#[derive(Clone, Copy)]
+enum IntervalCandidate {
+    Ready(Interval),
+    Bound { range: Interval, limit: u128, part: u8 },
+    Subtract { lhs: Interval, rhs: Interval },
+}
+
 impl Spans<'_> {
+    #[inline]
     fn iv<const WHAT_IF: bool, const COPY_SEAL: bool>(&mut self, id: u32, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>) -> Result<(u128, u128), &'static str> {
-        if let Some(&r) = self.memo.get(&id) {
-            return Ok(r);
+        self.operand_interval(id, None, trace)
+    }
+
+    #[inline(always)]
+    fn operand_interval<const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &mut self, id: u32, operand: Option<CopyOperand>, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Result<Interval, &'static str> {
+        if COPY_SEAL && let Some(operand) = operand {
+            let (row, predicate, index) = operand.span_site();
+            if let Some(input) = trace.prepare_copy_input(row, predicate, index) {
+                let mut sealed = None;
+                let recording = CopyRecording { operand, input, evaluation: &mut sealed };
+                let result = self.check_span::<On, WHAT_IF, COPY_SEAL>(id, recording, trace);
+                return adopt_copy_operand(sealed, result);
+            }
         }
-        let mut r = match self.nodes[id as usize] {
+        self.check_span::<Off, WHAT_IF, COPY_SEAL>(id, (), trace)
+    }
+
+    #[inline(always)]
+    fn check_span<'slot, 'trace: 'slot, P: CopyOperandPolicy, const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &mut self, id: u32, recording: P::Recording<'slot, 'trace>,
+        trace: &'trace mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Result<Interval, &'static str> {
+        let refusal = 'bounds: {
+            let range = if let Some(&range) = self.memo.get(&id) {
+                range
+            } else {
+                // Check each operation's bounds once. The same checked
+                // interval controls both clipping and the copy proof result.
+                let range = match require_operand!('bounds, self.interval_candidate(id, trace)) {
+                    IntervalCandidate::Ready(range) => range,
+                    IntervalCandidate::Bound { range, limit, part } =>
+                        require_operand!('bounds, self.record_interval_bound(id, range, limit, part, trace)),
+                    IntervalCandidate::Subtract { lhs, rhs } =>
+                        require_operand!('bounds, self.record_interval_subtract(id, lhs, rhs, trace)),
+                };
+                self.clip_interval(id, range)
+            };
+
+            if const { P::SEALED_EVALUATION } && let Some((operand, evaluation)) = P::begin_operand(recording, trace) {
+                return match operand {
+                    CopyOperand::Store(_) => rdna::decide!(P, evaluation, "wifcomp.copy.store_span.pass", Ok(range)),
+                    CopyOperand::Source(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_span.pass", Ok(range)),
+                    CopyOperand::BufferOffset(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_buffer_offset.span.pass", Ok(range)),
+                };
+            }
+            return Ok(range);
+        };
+
+        if const { P::SEALED_EVALUATION } && let Some((operand, evaluation)) = P::begin_operand(recording, trace) {
+            return match operand {
+                CopyOperand::Store(_) => rdna::decide!(P, evaluation, "wifcomp.copy.store_span.fail", Err(refusal)),
+                CopyOperand::Source(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_span.fail", Err(refusal)),
+                CopyOperand::BufferOffset(_) => Err(refusal),
+            };
+        }
+        Err(refusal)
+    }
+
+    #[inline(always)]
+    fn record_interval_bound<const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &self, id: u32, range: Interval, limit: u128, part: u8,
+        trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Result<Interval, &'static str> {
+        let result = interval_bound_traced(range, limit, trace);
+        trace.capture(Check::CopyIntervalWrap, u64::from(id), part, result)
+    }
+
+    #[inline(always)]
+    fn record_interval_subtract<const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &self, id: u32, lhs: Interval, rhs: Interval, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Result<Interval, &'static str> {
+        let result = interval_subtract_traced(lhs, rhs, trace);
+        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, result)
+    }
+
+    #[inline(always)]
+    fn interval_candidate<const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &mut self, id: u32, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Result<IntervalCandidate, &'static str> {
+        let range = match self.nodes[id as usize] {
             Fnd::Const(c) => (u128::from(c), u128::from(c)),
             Fnd::Leaf(l) => (0, u128::from(self.ext[l as usize]) - 1),
             Fnd::Bin(op, a, b) => {
                 let left = self.iv(a, trace);
-                if !WHAT_IF && left.is_err() {
-                    return left;
+                if !WHAT_IF {
+                    left?;
                 }
                 let right = self.iv(b, trace).and_then(|(lo, hi)| {
                     if matches!(op, Op::Shl | Op::Shr) {
@@ -1420,23 +1912,11 @@ impl Spans<'_> {
                 });
                 let ((la, ha), (lb, hb)) = (left?, right?);
                 match op {
-                    Op::Add => {
-                        let result = interval_bound_traced((la + lb, ha + hb), U32, trace);
-                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, result)?
-                    },
-                    Op::Sub => {
-                        let result = interval_subtract_traced((la, ha), (lb, hb), trace);
-                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, result)?
-                    }
-                    Op::Mul => {
-                        let result = interval_bound_traced((la * lb, ha * hb), U32, trace);
-                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, result)?
-                    },
+                    Op::Add => return Ok(IntervalCandidate::Bound { range: (la + lb, ha + hb), limit: U32, part: 0 }),
+                    Op::Sub => return Ok(IntervalCandidate::Subtract { lhs: (la, ha), rhs: (lb, hb) }),
+                    Op::Mul => return Ok(IntervalCandidate::Bound { range: (la * lb, ha * hb), limit: U32, part: 0 }),
                     Op::MulHi => ((la * lb) >> 32, (ha * hb) >> 32),
-                    Op::Shl => {
-                        let result = interval_bound_traced((la << (lb & 31), ha << (lb & 31)), U32, trace);
-                        trace.capture(Check::CopyIntervalWrap, u64::from(id), 0, result)?
-                    }
+                    Op::Shl => return Ok(IntervalCandidate::Bound { range: (la << (lb & 31), ha << (lb & 31)), limit: U32, part: 0 }),
                     Op::Shr => {
                         (la >> (lb & 31), ha >> (lb & 31))
                     }
@@ -1456,23 +1936,26 @@ impl Spans<'_> {
             }
             Fnd::Add64(a, b) => {
                 let ((la, ha), (lb, hb)) = operands::<WHAT_IF, _>(a, b, |child| self.iv(child, trace))?;
-                let result = interval_bound_traced((la + lb, ha + hb), u128::from(u64::MAX), trace);
-                trace.capture(Check::CopyIntervalWrap, u64::from(id), 1, result)?
+                return Ok(IntervalCandidate::Bound { range: (la + lb, ha + hb), limit: u128::from(u64::MAX), part: 1 });
             }
             Fnd::Mul64(a, b) => {
                 let ((la, ha), (lb, hb)) = operands::<WHAT_IF, _>(a, b, |child| self.iv(child, trace))?;
-                let result = interval_bound_traced((la * lb, ha * hb), u128::from(u64::MAX), trace);
-                trace.capture(Check::CopyIntervalWrap, u64::from(id), 1, result)?
+                return Ok(IntervalCandidate::Bound { range: (la * lb, ha * hb), limit: u128::from(u64::MAX), part: 1 });
             }
         };
+        Ok(IntervalCandidate::Ready(range))
+    }
+
+    #[inline(always)]
+    fn clip_interval(&mut self, id: u32, mut range: Interval) -> Interval {
         for &(n, hi) in &self.clip {
             if n == id {
-                r.1 = r.1.min(hi);
-                r.0 = r.0.min(r.1);
+                range.1 = range.1.min(hi);
+                range.0 = range.0.min(range.1);
             }
         }
-        self.memo.insert(id, r);
-        Ok(r)
+        self.memo.insert(id, range);
+        range
     }
 }
 
@@ -1546,6 +2029,156 @@ fn affine_form<const WHAT_IF: bool>(
     None
 }
 
+const COPY_STORE_ADDRESS: RowKey<'static> = copy_row("dispatch.proof.copy.store_address", "known operand of proved copy shape");
+const COPY_STORE_SPAN: RowKey<'static> = copy_row("dispatch.proof.copy.store_span", "known operand of proved copy shape");
+const COPY_STORE_NONEMPTY: RowKey<'static> = copy_row("dispatch.proof.copy.store_nonempty", "a program copy shape supplied");
+const COPY_GUARD_FORM: RowKey<'static> = copy_row("dispatch.proof.copy.guard_form", "each proved guard");
+const COPY_GUARD_LANE: RowKey<'static> = copy_row("dispatch.proof.copy.guard_lane", "comparison decoded");
+const COPY_GUARD_RANK: RowKey<'static> = copy_row("dispatch.proof.copy.guard_rank", "guard lane expression lowered");
+const COPY_GUARD_BOUND: RowKey<'static> = copy_row("dispatch.proof.copy.guard_bound", "guard comparison is a lane prefix");
+const COPY_SOURCE_SLOT: RowKey<'static> = copy_row("dispatch.proof.copy.source_slot", "each dword of the copied element");
+const COPY_SOURCE_LOAD: RowKey<'static> = copy_row("dispatch.proof.copy.source_load", "a store owns the dword");
+const COPY_SOURCE_ADDRESS: RowKey<'static> = copy_row("dispatch.proof.copy.source_address", "the dword is supplied by a load");
+const COPY_SOURCE_SPAN: RowKey<'static> = copy_row("dispatch.proof.copy.source_span", "known operand of proved copy shape");
+const COPY_SOURCE_BUFFER_OFFSET: RowKey<'static> = copy_row("dispatch.proof.copy.source_buffer_offset", "plain vector buffer descriptor");
+
+#[derive(Clone, Copy)]
+enum CopyOperand {
+    Store(u64),
+    Source(u64),
+    BufferOffset(u64),
+}
+
+impl CopyOperand {
+    fn address_site(self) -> (RowKey<'static>, &'static str, u64) {
+        match self {
+            Self::Store(index) => (COPY_STORE_ADDRESS, "wifcomp.copy.store_address", index),
+            Self::Source(index) => (COPY_SOURCE_ADDRESS, "wifcomp.copy.source_address", index),
+            Self::BufferOffset(index) => (COPY_SOURCE_BUFFER_OFFSET, "wifcomp.copy.source_buffer_offset", index),
+        }
+    }
+
+    fn span_site(self) -> (RowKey<'static>, &'static str, u64) {
+        match self {
+            Self::Store(index) => (COPY_STORE_SPAN, "wifcomp.copy.store_span", index),
+            Self::Source(index) => (COPY_SOURCE_SPAN, "wifcomp.copy.source_span", index),
+            Self::BufferOffset(index) => (COPY_SOURCE_BUFFER_OFFSET, "wifcomp.copy.source_buffer_offset", index),
+        }
+    }
+}
+
+struct CopyRecording<'slot, 'trace> {
+    operand: CopyOperand,
+    input: CopyEvaluationInput,
+    evaluation: &'slot mut Option<Evaluation<'trace, On>>,
+}
+
+trait CopyOperandPolicy: EvaluationPolicy {
+    type Recording<'slot, 'trace: 'slot>;
+
+    fn begin_operand<'slot, 'trace: 'slot, const WHAT_IF: bool, const COPY_SEAL: bool>(
+        recording: Self::Recording<'slot, 'trace>,
+        trace: &'trace mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Option<(CopyOperand, &'slot mut Evaluation<'trace, Self>)>;
+}
+
+impl CopyOperandPolicy for Off {
+    type Recording<'slot, 'trace: 'slot> = ();
+
+    #[inline(always)]
+    fn begin_operand<'slot, 'trace: 'slot, const WHAT_IF: bool, const COPY_SEAL: bool>(
+        _: (),
+        _: &'trace mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Option<(CopyOperand, &'slot mut Evaluation<'trace, Self>)> {
+        None
+    }
+}
+
+impl CopyOperandPolicy for On {
+    type Recording<'slot, 'trace: 'slot> = CopyRecording<'slot, 'trace>;
+
+    // Recursive operands can have evaluations of their own. Borrow the
+    // batch for this operand at its deciding arm, until the caller adopts it.
+    #[inline(always)]
+    fn begin_operand<'slot, 'trace: 'slot, const WHAT_IF: bool, const COPY_SEAL: bool>(
+        recording: CopyRecording<'slot, 'trace>,
+        trace: &'trace mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Option<(CopyOperand, &'slot mut Evaluation<'trace, Self>)> {
+        let evaluation = trace.begin_copy_evaluation(recording.input);
+        Some((recording.operand, recording.evaluation.insert(evaluation)))
+    }
+}
+
+#[inline(always)]
+fn adopt_copy_operand<T>(evaluation: Option<Evaluation<'_, On>>, result: T) -> T {
+    match evaluation {
+        Some(mut evaluation) => rdna::consume_decision!(On, &mut evaluation, "wifcomp.copy.operand.use", result),
+        None => result,
+    }
+}
+
+#[inline(always)]
+fn decide_store_nonempty<'s, P: EvaluationPolicy, T>(stores: &'s [T], evaluation: &mut Evaluation<'_, P>) -> Result<&'s T, &'static str> {
+    match stores.first().ok_or(why::STORE_LAYOUT) {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.store_nonempty.pass", Ok(value)),
+        Err(reason) => Err(reason),
+    }
+}
+
+#[inline(always)]
+fn decide_guard_form<P: EvaluationPolicy>(node: Nd, evaluation: &mut Evaluation<'_, P>) -> Result<(CmpOp, Id, Id), &'static str> {
+    match match node {
+        Nd::Cmp(op, x, y) => Ok((op, x, y)),
+        _ => Err(why::GUARD_RANK),
+    } {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.guard_form.pass", Ok(value)),
+        Err(reason) => Err(reason),
+    }
+}
+
+#[inline(always)]
+fn decide_guard_lane<P: EvaluationPolicy>(result: Result<u32, &'static str>, evaluation: &mut Evaluation<'_, P>) -> Result<u32, &'static str> {
+    match result {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.guard_lane.pass", Ok(value)),
+        Err(reason) => rdna::decide!(P, evaluation, "wifcomp.copy.guard_lane.fail", Err(reason)),
+    }
+}
+
+#[inline(always)]
+fn decide_guard_rank<P: EvaluationPolicy>(rank: bool, evaluation: &mut Evaluation<'_, P>) -> Result<(), &'static str> {
+    match if rank { Ok(()) } else { Err(why::GUARD_RANK) } {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.guard_rank.pass", Ok(value)),
+        Err(reason) => rdna::decide!(P, evaluation, "wifcomp.copy.guard_rank.fail", Err(reason)),
+    }
+}
+
+#[inline(always)]
+fn decide_guard_bound<P: EvaluationPolicy>(result: Result<u64, &'static str>, evaluation: &mut Evaluation<'_, P>) -> Result<u64, &'static str> {
+    match result {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.guard_bound.pass", Ok(value)),
+        Err(reason) => rdna::decide!(P, evaluation, "wifcomp.copy.guard_bound.fail", Err(reason)),
+    }
+}
+
+#[inline(always)]
+fn decide_source_slot<P: EvaluationPolicy>(slot: Option<(usize, usize)>, evaluation: &mut Evaluation<'_, P>) -> Result<(usize, usize), &'static str> {
+    match slot.ok_or(why::STORES_GAP) {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.source_slot.pass", Ok(value)),
+        Err(reason) => Err(reason),
+    }
+}
+
+#[inline(always)]
+fn decide_source_load<P: EvaluationPolicy>(node: Nd, evaluation: &mut Evaluation<'_, P>) -> Result<(Id, u16), &'static str> {
+    match match node {
+        Nd::Ld(addr, req) => Ok((addr, req)),
+        _ => Err(why::EXPANSION),
+    } {
+        Ok(value) => rdna::decide!(P, evaluation, "wifcomp.copy.source_load.pass", Ok(value)),
+        Err(reason) => Err(reason),
+    }
+}
+
 /// The destination and source of one dispatch of a proved program. `user`: the dispatch's user data; `rsrc2`: its
 /// COMPUTE_PGM_RSRC2; `groups` and `local`: the launch; `whole_groups`: the thread count the launch asked for is a whole number
 /// of groups and no start offset was set. `word`: a dword of memory the walk holds (a constant buffer's), or why it does not.
@@ -1556,7 +2189,7 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
 use super::compute::At;
 use super::issue::allwhy::what_if::{
     Outcome,
-    wifcomp::{Check, Domain, ProofTrace, Trace},
+    wifcomp::{Check, CopyEvaluationInput, Domain, ProofTrace, Trace},
 };
 
 mod partition;
@@ -1625,14 +2258,14 @@ fn dispatch_copy_inputs<const WHAT_IF: bool, const COPY_SEAL: bool>(
     let mut store_error = None;
     for (index, s) in shape.stores.iter().enumerate() {
         let mut probe = || -> Result<Shaped, &'static str> {
-            let lowered = env.lower(s.addr, trace);
+            let lowered = env.lower_operand(s.addr, Some(CopyOperand::Store(index as u64)), trace);
             if WHAT_IF && lowered == Err(why::USER_ABSENT) {
                 env.observe_missing_store_stride(s, index, ext, trace);
             }
-            let a = copy_decision(trace, Check::CopyStoreAddress, index as u64, 0, "store_address_lowered", lowered)?;
+            let a = trace.capture(Check::CopyStoreAddress, index as u64, 0, lowered)?;
             let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
-            let span = sp.iv(a, trace);
-            copy_decision(trace, Check::CopyStoreSpan, index as u64, 0, "store_address_span", span)?;
+            let span = sp.operand_interval(a, Some(CopyOperand::Store(index as u64)), trace);
+            trace.capture(Check::CopyStoreSpan, index as u64, 0, span)?;
             let address = match trace.native_evaluation(COPY_AFFINE_STORE, "affine store address") {
                 Some(mut evaluation) => affine_store_with::<WHAT_IF, _>(&env.low, a, &mut evaluation),
                 None => affine_store_with::<WHAT_IF, _>(&env.low, a, &mut Evaluation::off()),
@@ -1650,7 +2283,8 @@ fn dispatch_copy_inputs<const WHAT_IF: bool, const COPY_SEAL: bool>(
         return Err(error);
     }
     // The layout: the steps of the leaves that count more than one value form a dense mixed-radix address, the smallest step first.
-    let first = trace.copy_capture(Check::CopyStoreNonempty, 0, 0, shaped.first().ok_or(why::STORE_LAYOUT))?;
+    let first = copy_seal!(trace, COPY_STORE_NONEMPTY, "wifcomp.copy.store_nonempty", 0, decide_store_nonempty(&shaped));
+    let first = trace.copy_capture(Check::CopyStoreNonempty, 0, 0, first)?;
     let agreement = shaped.iter().try_for_each(|s| store_agree_traced(&s.terms, &first.terms, trace));
     copy_partition(trace, Check::CopyStoreAgree, 0, 0, CopyPartition::Agreement(shaped.len() > 1), agreement)?;
     let mut digits: Vec<Digit> = Vec::new();
@@ -1731,10 +2365,7 @@ fn dispatch_copy_inputs<const WHAT_IF: bool, const COPY_SEAL: bool>(
     let mut elements = lanes;
     for (index, &g) in shape.guards.iter().enumerate() {
         let index = index as u64;
-        let compare = match shape.nodes[g as usize] {
-            Nd::Cmp(op, x, y) => Ok((op, x, y)),
-            _ => Err(why::GUARD_RANK),
-        };
+        let compare = copy_seal!(trace, COPY_GUARD_FORM, "wifcomp.copy.guard_form", index, decide_guard_form(shape.nodes[g as usize]));
         let (op, x, y) = trace.copy_capture(Check::CopyGuardForm, index, 0, compare)?;
         let (lane, bound, inclusive) = match op {
             CmpOp::Lt => (x, y, false),
@@ -1743,10 +2374,13 @@ fn dispatch_copy_inputs<const WHAT_IF: bool, const COPY_SEAL: bool>(
             CmpOp::Ge => (y, x, true),
         };
         let lane = env.lower(lane, trace);
+        let lane = copy_seal!(trace, COPY_GUARD_LANE, "wifcomp.copy.guard_lane", index, decide_guard_lane(lane));
         let lane = trace.copy_capture(Check::CopyGuardLane, index, 0, lane)?;
-        let rank = if is_rank(&env.low, lane, trace) { Ok(()) } else { Err(why::GUARD_RANK) };
+        let rank = is_rank(&env.low, lane, trace);
+        let rank = copy_seal!(trace, COPY_GUARD_RANK, "wifcomp.copy.guard_rank", index, decide_guard_rank(rank));
         copy_decision(trace, Check::CopyGuardRank, index, 0, "guard_uses_store_lane_rank", rank)?;
         let bound = env.uni(bound, trace);
+        let bound = copy_seal!(trace, COPY_GUARD_BOUND, "wifcomp.copy.guard_bound", index, decide_guard_bound(bound));
         let bound = trace.copy_capture(Check::CopyGuardBound, index, 0, bound)?;
         let end = guard_bound_end_traced(bound, inclusive, trace);
         let bound = trace.copy_capture(Check::CopyGuardBoundEnd, index, 0, end)?;
@@ -1824,13 +2458,10 @@ fn dispatch_copy_inputs<const WHAT_IF: bool, const COPY_SEAL: bool>(
         let index = index as u64;
         let (si, k) = source_slot(*slot, index, trace)?;
         let ld = shaped[si].data[k];
-        let load = match shape.nodes[ld as usize] {
-            Nd::Ld(addr, req) => Ok((addr, req)),
-            _ => Err(why::EXPANSION),
-        };
+        let load = copy_seal!(trace, COPY_SOURCE_LOAD, "wifcomp.copy.source_load", index, decide_source_load(shape.nodes[ld as usize]));
         let (addr, r) = trace.copy_capture(Check::CopySourceLoad, index, 0, load)?;
-        let a = env.lower(addr, trace);
-        let a = trace.copy_capture(Check::CopySourceAddress, index, 0, a)?;
+        let a = env.lower_operand(addr, Some(CopyOperand::Source(index)), trace);
+        let a = trace.capture(Check::CopySourceAddress, index, 0, a)?;
         // Every expression the dispatch lowered that is the lane's rank is cut to the lanes that run.
         clips.clear();
         for id in 0..env.low.len() as u32 {
@@ -1842,8 +2473,8 @@ fn dispatch_copy_inputs<const WHAT_IF: bool, const COPY_SEAL: bool>(
             }
         }
         let mut sp = Spans { nodes: &env.low, ext, clip: clips.clone(), memo: HashMap::new() };
-        let range = sp.iv(a, trace);
-        let (alo, ahi) = trace.copy_capture(Check::CopySourceSpan, index, 0, range)?;
+        let range = sp.operand_interval(a, Some(CopyOperand::Source(index)), trace);
+        let (alo, ahi) = trace.capture(Check::CopySourceSpan, index, 0, range)?;
         match shape.reqs[r as usize] {
             Req::None => {}
             Req::SBuf { vs, off, dwords } => {
@@ -1864,15 +2495,15 @@ fn dispatch_copy_inputs<const WHAT_IF: bool, const COPY_SEAL: bool>(
                 let v = trace.copy_capture(Check::CopySourceDesc, index, 0, result)?;
                 let flags = buffer_flags_with(&v, typed, dwords, Check::CopySourceDescFlags, index, trace);
                 trace.copy_capture(Check::CopySourceDescFlags, index, 0, flags)?;
-                let off = env.lower(off, trace);
-                let off = trace.copy_capture(Check::CopySourceBufferOffset, index, 0, off)?;
-                let inner = env.lower(inner, trace);
-                let inner = trace.copy_capture(Check::CopySourceBufferOffset, index, 1, inner)?;
+                let off = env.lower_operand(off, Some(CopyOperand::BufferOffset(index << 2)), trace);
+                let off = trace.capture(Check::CopySourceBufferOffset, index, 0, off)?;
+                let inner = env.lower_operand(inner, Some(CopyOperand::BufferOffset((index << 2) | 1)), trace);
+                let inner = trace.capture(Check::CopySourceBufferOffset, index, 1, inner)?;
                 let mut sp = Spans { nodes: &env.low, ext, clip: clips.clone(), memo: HashMap::new() };
-                let span = sp.iv(off, trace);
-                let (_, off_hi) = trace.copy_capture(Check::CopySourceBufferOffset, index, 2, span)?;
-                let span = sp.iv(inner, trace);
-                let (_, inner_hi) = trace.copy_capture(Check::CopySourceBufferOffset, index, 3, span)?;
+                let span = sp.operand_interval(off, Some(CopyOperand::BufferOffset((index << 2) | 2)), trace);
+                let (_, off_hi) = trace.capture(Check::CopySourceBufferOffset, index, 2, span)?;
+                let span = sp.operand_interval(inner, Some(CopyOperand::BufferOffset((index << 2) | 3)), trace);
+                let (_, inner_hi) = trace.capture(Check::CopySourceBufferOffset, index, 3, span)?;
                 // A read in range returns the memory's words, anything else returns zero (RDNA2 ISA 8.1.5, Table 35): every lane's
                 // access must end inside the descriptor, and inside its record when the range rule checks the offset against the stride.
                 let inside = source_vector_extent_traced(off_hi, dwords, v.extent(), trace);
@@ -1938,7 +2569,7 @@ fn copy_decision<const WHAT_IF: bool, const COPY_SEAL: bool, T>(
     result
 }
 
-use rdna::seal::{Evaluation, EvaluationPolicy, RowKey};
+use rdna::seal::{Evaluation, EvaluationPolicy, Off, On, RowKey};
 
 const fn copy_site(owner: &'static str, check: &'static str, prerequisite: &'static str) -> RowKey<'static> {
     RowKey { family: "wifcomp", owner, check, part: "0", prerequisite }
@@ -1964,10 +2595,15 @@ fn interval_bound_with<P: EvaluationPolicy>(range: (u128, u128), limit: u128, ev
 
 #[inline(always)]
 fn decide_interval_bound<P: EvaluationPolicy>(range: (u128, u128), limit: u128, evaluation: &mut Evaluation<'_, P>) -> Result<(u128, u128), &'static str> {
-    if let Some(value) = (range.1 <= limit).then_some(range) {
-        return rdna::decide!(P, evaluation, "wifcomp.copy.interval_bound.pass", Ok(value));
+    if interval_fits(range, limit) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.interval_bound.pass", Ok(range));
     }
     rdna::decide!(P, evaluation, "wifcomp.copy.interval_bound.fail", Err(why::WRAP))
+}
+
+#[inline(always)]
+fn interval_fits(range: Interval, limit: u128) -> bool {
+    range.1 <= limit
 }
 
 const COPY_INTERVAL_SUBTRACT: RowKey<'static> = copy_site(
@@ -1990,10 +2626,15 @@ fn interval_subtract_with<P: EvaluationPolicy>(lhs: (u128, u128), rhs: (u128, u1
 
 #[inline(always)]
 fn decide_interval_subtract<P: EvaluationPolicy>(lhs: (u128, u128), rhs: (u128, u128), evaluation: &mut Evaluation<'_, P>) -> Result<(u128, u128), &'static str> {
-    if let Some(value) = (lhs.0 >= rhs.1).then(|| (lhs.0 - rhs.1, lhs.1 - rhs.0)) {
-        return rdna::decide!(P, evaluation, "wifcomp.copy.interval_subtract.pass", Ok(value));
+    if interval_can_subtract(lhs, rhs) {
+        return rdna::decide!(P, evaluation, "wifcomp.copy.interval_subtract.pass", Ok((lhs.0 - rhs.1, lhs.1 - rhs.0)));
     }
     rdna::decide!(P, evaluation, "wifcomp.copy.interval_subtract.fail", Err(why::WRAP))
+}
+
+#[inline(always)]
+fn interval_can_subtract(lhs: Interval, rhs: Interval) -> bool {
+    lhs.0 >= rhs.1
 }
 
 const COPY_INTERVAL_SHIFT_COUNT: RowKey<'static> = copy_site(
@@ -2880,7 +3521,8 @@ fn decide_store_tile_completion<P: EvaluationPolicy>(complete: bool, evaluation:
 fn source_slot<const WHAT_IF: bool, const COPY_SEAL: bool>(
     slot: Option<(usize, usize)>, index: u64, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
 ) -> Result<(usize, usize), &'static str> {
-    trace.copy_capture(Check::CopySourceSlot, index, 0, slot.ok_or(why::STORES_GAP))
+    let slot = copy_seal!(trace, COPY_SOURCE_SLOT, "wifcomp.copy.source_slot", index, decide_source_slot(slot));
+    trace.copy_capture(Check::CopySourceSlot, index, 0, slot)
 }
 
 #[inline(always)]
@@ -3003,7 +3645,7 @@ mod tests {
     }
 
     // A small assembler for the forms the tests need (encodings: RDNA2 ISA chapter 12).
-    fn op(table: t::Table, name: &str) -> u32 {
+    pub(super) fn op(table: t::Table, name: &str) -> u32 {
         table.iter().find(|(_, n)| n.split('/').next() == Some(name)).map(|(o, _)| u32::from(*o)).unwrap_or_else(|| panic!("no op {name}"))
     }
     pub(super) fn sop2(name: &str, d: u32, a: u32, b: u32) -> u32 {
@@ -3015,7 +3657,7 @@ mod tests {
     pub(super) fn sopp(name: &str, simm: u32) -> u32 {
         0xBF80_0000 | op(t::SOPP, name) << 16 | (simm & 0xFFFF)
     }
-    fn vop2(name: &str, d: u32, s0: u32, v1: u32) -> u32 {
+    pub(super) fn vop2(name: &str, d: u32, s0: u32, v1: u32) -> u32 {
         op(t::VOP2, name) << 25 | d << 17 | v1 << 9 | s0
     }
     pub(super) fn vop1(name: &str, d: u32, s0: u32) -> u32 {
@@ -3034,7 +3676,7 @@ mod tests {
     pub(super) fn mubuf(name: &str, data: u32, vaddr: u32, rsrc: u32, idxen: bool, offen: bool, off: u32) -> [u32; 2] {
         [0xE000_0000 | op(t::MUBUF, name) << 18 | u32::from(idxen) << 13 | u32::from(offen) << 12 | off, vaddr | data << 8 | (rsrc / 4) << 16 | 128 << 24]
     }
-    fn global(name: &str, data_or_dst: u32, vaddr: u32, saddr: u32, off: u32) -> [u32; 2] {
+    pub(super) fn global(name: &str, data_or_dst: u32, vaddr: u32, saddr: u32, off: u32) -> [u32; 2] {
         let store = name.contains("store");
         [0xDC00_0000 | op(t::GLOBAL, name) << 18 | 2 << 14 | off, vaddr | if store { data_or_dst << 8 } else { 0 } | saddr << 16 | if store { 0 } else { data_or_dst << 24 }]
     }
@@ -3067,16 +3709,16 @@ mod tests {
     }
 
     /// V# of a 32-bit unsigned integer, one component, stride 4, `n` records, component x selected.
-    fn vs(base: u64, n: u32) -> [u32; 4] {
+    pub(super) fn vs(base: u64, n: u32) -> [u32; 4] {
         [base as u32, ((base >> 32) as u32 & 0xFFF) | (4 << 16), n, 0x004 | (20 << 12)]
     }
 
     /// V# of a raw buffer: `stride` bytes a record, `n` bytes (OOB_SELECT 3).
-    fn raw_vs(base: u64, stride: u32, n: u32) -> [u32; 4] {
+    pub(super) fn raw_vs(base: u64, stride: u32, n: u32) -> [u32; 4] {
         [base as u32, ((base >> 32) as u32 & 0xFFF) | (stride << 16), n, 3 << 28]
     }
 
-    fn user(parts: &[&[u32]]) -> Vec<u32> {
+    pub(super) fn user(parts: &[&[u32]]) -> Vec<u32> {
         parts.iter().flat_map(|p| p.iter().copied()).collect()
     }
 
@@ -3617,3 +4259,8 @@ mod tests {
 #[cfg(test)]
 #[path = "issue/allwhy/what_if/fixcompa_witnesses.rs"]
 pub(crate) mod fixcompa_witnesses;
+
+
+#[cfg(test)]
+#[path = "copyproof/fixcompa2_witnesses.rs"]
+pub(crate) mod fixcompa2_witnesses;

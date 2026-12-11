@@ -95,15 +95,15 @@ fillproof.rs::dispatch_fill	dispatch.proof.fill.float	known operands of fill sha
 fillproof.rs::dispatch_fill	dispatch.proof.fill.empty	known operands of fill shape	V	AMD RDNA2 ISA 8.1.5 V# NUM_RECORDS	paired	fill_operand_witnesses
 copyproof.rs::dispatch_copy	dispatch.proof.copy.whole_groups	known operand of proved copy shape	E	AMD RDNA2 ISA 3.12.2 initial wave state	paired	copy_operand_witnesses
 copyproof.rs::dispatch_copy	dispatch.proof.copy.lanes	known operand of proved copy shape	V	Vulkan VkDispatchIndirectCommand and native launch shape	paired	native_copy_predicates
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_address	known operand of proved copy shape	P	AMD RDNA2 ISA 8.1.5 address expressions	paired	native_copy_predicates
-copyproof.rs::dispatch_copy	dispatch.proof.copy.store_span	known operand of proved copy shape	P	AMD RDNA2 ISA 8.1.5 address expressions	paired	native_copy_predicates
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_address	known operand of proved copy shape	P	AMD RDNA2 ISA 8.1.5 address expressions	native-paired	fixcompa2_witnesses
+copyproof.rs::dispatch_copy	dispatch.proof.copy.store_span	known operand of proved copy shape	P	AMD RDNA2 ISA 8.1.5 address expressions	native-paired	fixcompa2_witnesses
 copyproof.rs::dispatch_copy	dispatch.proof.copy.store_affine	known operand of proved copy shape	P	Native dense mixed-radix copy proof	paired	native_copy_predicates
 copyproof.rs::dispatch_copy	dispatch.proof.copy.store_agree	known operand of proved copy shape	V	Native dense mixed-radix copy proof	paired	native_copy_predicates
 copyproof.rs::dispatch_copy	dispatch.proof.copy.store_step	known operand of proved copy shape	V	Native dense mixed-radix copy proof	paired	native_copy_predicates
 copyproof.rs::dispatch_copy	dispatch.proof.copy.store_tile	known operand of proved copy shape	V	Native dense mixed-radix copy proof	paired	native_copy_predicates
 copyproof.rs::dispatch_copy	dispatch.proof.copy.elements	known operand of proved copy shape	V	AMD RDNA2 ISA 8.1.5 descriptor bounds	paired	native_copy_predicates
 copyproof.rs::dispatch_copy	dispatch.proof.copy.limit	known operand of proved copy shape	V	Native copyproof::FORWARD_BYTES_MAX	paired	native_copy_predicates
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_span	known operand of proved copy shape	P	AMD RDNA2 ISA 8.1.5 address expressions	paired	native_copy_predicates
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_span	known operand of proved copy shape	P	AMD RDNA2 ISA 8.1.5 address expressions	native-paired	fixcompa2_witnesses
 copyproof.rs::dispatch_copy	dispatch.proof.copy.overlap	known operand of proved copy shape	V	AMD RDNA2 ISA 8.1.5; native forwarding cannot alias	paired	native_copy_predicates
 dma_ranges.rs::DmaRanges::insert	cp.dma.range.insert	booked DMA_DATA or COPY_DATA range	E	Native bounded half-open byte interval ledger	paired	native_copy_predicates
 compute/overwrite.rs::stores_only	dispatch.overwrite.eligible	analysed image resource	E	AMD RDNA2 ISA MIMG and translated store/read/atomic flags	native	dispatch_native_predicates
@@ -137,11 +137,11 @@ copyproof.rs::dispatch_copy	dispatch.proof.copy.store_descriptor_extent	store st
 copyproof.rs::dispatch_copy	dispatch.proof.copy.store_record_stride	strided store with record-offset check	E	AMD RDNA2 ISA Table 35	paired	native_copy_predicates
 copyproof.rs::dispatch_copy	dispatch.proof.copy.source_slot	each dword of the copied element	E	Native exact dword tiling	paired	native_copy_predicates
 copyproof.rs::dispatch_copy	dispatch.proof.copy.source_load	a store owns the dword	E	Native CopyShape and AMD RDNA2 ISA load/store dataflow	paired	native_copy_predicates
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_address	the dword is supplied by a load	P	AMD RDNA2 ISA section 8.1.5	paired	native_copy_predicates
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_address	the dword is supplied by a load	P	AMD RDNA2 ISA section 8.1.5	native-paired	fixcompa2_witnesses
 copyproof.rs::dispatch_copy	dispatch.proof.copy.source_descriptor	scalar or vector buffer load	P	AMD RDNA2 ISA Table 33	paired	native_copy_predicates
 copyproof.rs::dispatch_copy	dispatch.proof.copy.source_descriptor_flags	source descriptor supplied	E	AMD RDNA2 ISA sections 8.1.5 and 8.1.8	paired	native_copy_predicates
 copyproof.rs::dispatch_copy	dispatch.proof.copy.source_buffer_size	plain scalar buffer descriptor	E	AMD RDNA2 ISA Table 35 and native Vsharp::isa_bytes	paired	native_copy_predicates
-copyproof.rs::dispatch_copy	dispatch.proof.copy.source_buffer_offset	plain vector buffer descriptor	P	AMD RDNA2 ISA section 8.1.5 byte and record offsets	paired	native_copy_predicates
+copyproof.rs::dispatch_copy	dispatch.proof.copy.source_buffer_offset	plain vector buffer descriptor	P	AMD RDNA2 ISA section 8.1.5 byte and record offsets	native-total	fixcompa2_witnesses
 copyproof.rs::dispatch_copy	dispatch.proof.copy.source_descriptor_extent	buffer read extent known	E	AMD RDNA2 ISA Table 35 out-of-bounds loads	paired	native_copy_predicates
 copyproof.rs::dispatch_copy	dispatch.proof.copy.source_record_stride	strided load with record-offset check	E	AMD RDNA2 ISA Table 35	paired	native_copy_predicates
 copyproof.rs::dispatch_copy	dispatch.proof.copy.source_endpoint	source address span proved	E	Native representable source address interval	paired	native_copy_predicates

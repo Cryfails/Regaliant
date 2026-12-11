@@ -35,7 +35,7 @@ fn audit_descriptor_variants() -> BTreeSet<&'static str> {
     // clipped prefix. Other copy and DMA rows keep their original audit.
     [CopyStoreDesc, CopyStoreDescFlags, CopyStoreBase, CopyStoreExtent, CopyStoreStride,
         CopyElements, CopySourceDesc, CopySourceDescFlags, CopySourceBufferSize,
-        CopySourceBufferOffset, CopySourceExtent, CopySourceStride]
+        CopySourceExtent, CopySourceStride]
         .into_iter().map(|check| {
             let id = check.rule().metadata().0;
             assert!(pairs.contains(&(check, true)) && pairs.contains(&(check, false)), "{id}: missing descriptor variant pair");
@@ -62,6 +62,20 @@ impl Scope {
 fn has_indexed_store_branch(
     scope: &Scope, check: Check, part: u8, route: &'static str, taken: bool,
 ) -> bool {
+    let sealed_branch = match (check, part, route, taken) {
+        (Check::CopyStoreAddress, 0, "store_address_lowered", true) => Some("wifcomp.copy.store_address.pass"),
+        (Check::CopyStoreAddress, 0, "store_address_lowered", false) => Some("wifcomp.copy.store_address.fail"),
+        (Check::CopyStoreSpan, 0, "store_address_span", true) => Some("wifcomp.copy.store_span.pass"),
+        (Check::CopyStoreSpan, 0, "store_address_span", false) => Some("wifcomp.copy.store_span.fail"),
+        _ => None,
+    };
+    if let Some(branch) = sealed_branch {
+        let outcome = if taken { rdna::seal::Outcome::Pass } else { rdna::seal::Outcome::Fail };
+        return scope.sealed.events().any(|(event, _, input)| {
+            input.row.check == check.rule().metadata().0
+                && event.branch() == branch && event.outcome() == outcome
+        });
+    }
     scope.native_copy_visits(check).any(|sample|
         sample.part == part && sample.outcome == (Outcome::Selector { route, taken }))
 }

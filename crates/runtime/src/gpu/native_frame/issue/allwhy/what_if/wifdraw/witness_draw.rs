@@ -171,15 +171,22 @@ fn packet_and_draw(record: &mut dyn FnMut(&Scope)) {
     }
 
     let depth = regs_with_depth(COLOR_BASE, zctl(7), false);
-    for (vertices, unavailable) in [
-        (3, None),
-        (4, None),
-        (3, Some(COLOR_BASE)),
-        (3, Some(DEPTH_BASE)),
+    // Four auto vertices still contain a complete triangle in the native proof.
+    // Indexed geometry draws, but the overwrite proof cannot certify its coverage.
+    for (indexed, unavailable) in [
+        (false, None),
+        (true, None),
+        (false, Some(COLOR_BASE)),
+        (false, Some(DEPTH_BASE)),
     ] {
         let mut r = indexed_rig();
         r.imgs.unavailable_targets.extend(unavailable);
-        let (verdict, at, scope) = r.shadow_draw(&depth, op::DRAW_INDEX_AUTO, &[vertices, 2]);
+        let (opcode, packet): (_, &[u32]) = if indexed {
+            (op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0])
+        } else {
+            (op::DRAW_INDEX_AUTO, AUTO)
+        };
+        let (verdict, at, scope) = r.shadow_draw(&depth, opcode, packet);
         assert_eq!(
             verdict,
             if unavailable.is_none() {
@@ -205,13 +212,7 @@ fn packet_and_draw(record: &mut dyn FnMut(&Scope)) {
             );
         }
         if unavailable.is_none() {
-            expect(
-                &scope,
-                at,
-                "draw.depth.overwrite_coverage",
-                8,
-                vertices == 3,
-            );
+            expect(&scope, at, "draw.depth.overwrite_coverage", 8, !indexed);
         }
         record(&scope);
     }

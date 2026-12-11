@@ -379,7 +379,7 @@ impl Visit<'_> {
         self.marked(rule, 0, Some(value), rule.reason, native, stand_in);
     }
 
-    pub(crate) fn draw_decision(&mut self, rule: DrawRule, part: u8, value: Option<u64>, reason: Option<&'static str>, form: DecisionForm,
+    pub(in crate::gpu::native_frame) fn draw_decision(&mut self, rule: DrawRule, part: u8, value: Option<u64>, reason: Option<&'static str>, form: DecisionForm,
         check: crate::gpu::native_frame::draw::NativeDrawCheck,
     ) {
         let native = NativePredicate::draw(check);
@@ -388,7 +388,7 @@ impl Visit<'_> {
         self.record_decision(rule, part, value, reason, form, native);
     }
 
-    pub(crate) fn draw_packet_decision(&mut self, rule: Rule, part: u8, value: Option<u64>, form: DecisionForm,
+    pub(in crate::gpu::native_frame) fn draw_packet_decision(&mut self, rule: Rule, part: u8, value: Option<u64>, form: DecisionForm,
         check: crate::gpu::native_frame::draw::NativeDrawCheck,
     ) {
         let native = NativePredicate::draw(check);
@@ -396,7 +396,7 @@ impl Visit<'_> {
         self.record_decision(rule, part, value, None, form, native);
     }
 
-    pub(crate) fn target_decision(&mut self, rule: DrawRule, part: u8, value: Option<u64>, reason: Option<&'static str>, form: DecisionForm,
+    pub(in crate::gpu::native_frame) fn target_decision(&mut self, rule: DrawRule, part: u8, value: Option<u64>, reason: Option<&'static str>, form: DecisionForm,
         check: crate::gpu::native_frame::targets::NativeTargetCheck,
     ) {
         let native = NativePredicate::target(check);

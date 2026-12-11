@@ -89,7 +89,7 @@ pub(super) fn refuse_form(src_sel: u32, sas: bool, bytes: u64, saic: bool, daic:
         Some(DMA_DATA_SRC_SEL_UNDEFINED)
     } else if let Some(name) = form.source_space_refusal() {
         Some(name)
-    } else if form.src_sel == SRC_SEL_GDS {
+    } else if !form.supports_source() {
         Some(crate::gpu::native_frame::name::DMA_DATA_SRC_REGISTER_OR_GDS)
     } else if form.needs_whole_dwords() && !form.whole_dwords() {
         Some(DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE)
@@ -122,6 +122,10 @@ impl SourceForm {
         }
     }
 
+    fn supports_source(self) -> bool {
+        self.src_sel != SRC_SEL_GDS
+    }
+
     fn register(self) -> bool {
         self.src_sel == SRC_SEL_SRC_ADDR_USING_SAS && self.sas
     }
@@ -148,7 +152,7 @@ pub(in crate::gpu::native_frame) fn what_if_dma_form(
     control: u32,
     command: u32,
 ) {
-    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifcomp::Check};
+    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifcomp::{Check, Domain, NativePredicate}};
     let form = SourceForm {
         src_sel: (control >> 29) & 3,
         sas: command & (1 << 26) != 0,
@@ -167,19 +171,35 @@ pub(in crate::gpu::native_frame) fn what_if_dma_form(
     } else {
         None
     };
-    let space = form.source_space_refusal();
+    let (space, space_predicate) = NativePredicate::evaluate(|| form.source_space_refusal());
     let space_outcome = match (form.src_sel, inapplicable) {
         (SRC_SEL_GDS, _) => Outcome::Exact(space.is_none()), // Reader's early SAS check.
         (_, Some(guard)) => Outcome::NotApplicable(guard),
         (SRC_SEL_DATA, None) => Outcome::Exact(space.is_none()),
         _ => Outcome::NotApplicable("source_space_has_no_refusal"),
     };
-    scope.named(at, Check::DmaSpace.rule(), 0, space_outcome, Some(u64::from(form.sas)), space);
-    for (rule, applies, pass, value, reason) in [
-        (Check::DmaEncoding, true, form.known_selector(), u64::from(form.src_sel), DMA_DATA_SRC_SEL_UNDEFINED),
-        (Check::DmaGds, true, form.src_sel != SRC_SEL_GDS, u64::from(form.src_sel), crate::gpu::native_frame::name::DMA_DATA_SRC_REGISTER_OR_GDS),
-        (Check::DmaDwords, form.needs_whole_dwords(), form.whole_dwords(), form.bytes, DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE),
-        (Check::DmaRegIncrement, form.register(), !form.register_increment(), form.bytes, DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED),
+    scope.native(at, Check::DmaSpace.rule(), 0, space_outcome, Some(u64::from(form.sas)), space, space_predicate);
+    if matches!(space_outcome, Outcome::Exact(_)) {
+        let (pass, predicate) = NativePredicate::evaluate(|| {
+            u64::from(SourceForm { sas: false, ..form }.source_space_refusal().is_none())
+                | (u64::from(SourceForm { sas: true, ..form }.source_space_refusal().is_none()) << 1)
+        });
+        scope.native(at, Check::DmaSpace.rule(), 1, Outcome::Finite { encodings: 2, pass_bits: pass },
+            None, Some("PAL_DMA_DATA_SAS"), predicate);
+    }
+    let (encoding, pe) = NativePredicate::evaluate(|| form.known_selector());
+    let (gds, pg) = NativePredicate::evaluate(|| form.supports_source());
+    let (dwords, pd) = NativePredicate::evaluate(|| form.whole_dwords());
+    let (increment, pi) = NativePredicate::evaluate(|| !form.register_increment());
+    for (rule, applies, pass, value, reason, predicate, domain) in [
+        (Check::DmaEncoding, true, encoding, u64::from(form.src_sel), DMA_DATA_SRC_SEL_UNDEFINED, pe,
+            Outcome::Finite { encodings: 4, pass_bits: 0b1111 }),
+        (Check::DmaGds, true, gds, u64::from(form.src_sel), crate::gpu::native_frame::name::DMA_DATA_SRC_REGISTER_OR_GDS, pg,
+            Outcome::Finite { encodings: 4, pass_bits: 0b1101 }),
+        (Check::DmaDwords, form.needs_whole_dwords(), dwords, form.bytes, DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE, pd,
+            Outcome::MaskEqual { mask: 3, expected: 0 }),
+        (Check::DmaRegIncrement, form.register(), increment, form.bytes, DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED, pi,
+            Outcome::WifComp(Domain::DmaRegisterCount)),
     ] {
         let outcome = if let Some(guard) = inapplicable {
             Outcome::NotApplicable(guard)
@@ -188,7 +208,10 @@ pub(in crate::gpu::native_frame) fn what_if_dma_form(
         } else {
             Outcome::Exact(pass)
         };
-        scope.named(at, rule.rule(), 0, outcome, Some(value), Some(reason));
+        scope.native(at, rule.rule(), 0, outcome, Some(value), Some(reason), predicate);
+        if matches!(outcome, Outcome::Exact(_)) {
+            scope.native(at, rule.rule(), 1, domain, None, Some(reason), predicate);
+        }
     }
 }
 

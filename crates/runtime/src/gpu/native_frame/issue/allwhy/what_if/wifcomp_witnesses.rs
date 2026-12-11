@@ -314,6 +314,10 @@ fn catalogue_requires_witnesses_or_named_residuals() {
                 }
                 live += 1;
             }
+            "native-paired" | "native-total" => {
+                // Native-receipt assertions run in the owning witness audit.
+                witnessed += 1;
+            }
             "paired" => {
                 if row.detail == COPY_FIXTURE {
                     assert!(copy_lane_owner(row.owner), "{} belongs to another piece", row.id);

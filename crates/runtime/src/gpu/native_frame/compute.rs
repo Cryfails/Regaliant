@@ -4034,12 +4034,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
 
     /// The analysis plan of the program at `addr`, proven to be the program the walk named by its hash, with its image
     /// uses and whether its result can depend on the order its waves run in.
+    #[inline(always)]
     fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds) -> Result<Arc<Analysed>, Why> {
+        self.plan_with_copy_proof(arena, program, addr, rsrc2, seeds, super::copyproof::prove)
+    }
+
+    fn plan_with_copy_proof(
+        &mut self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds,
+        prove_copy: impl FnOnce(&[rdna::Inst], u16) -> Result<super::copyproof::CopyShape, &'static str>,
+    ) -> Result<Arc<Analysed>, Why> {
         let key = (program, addr, rsrc2, seeds);
         if let Some(f) = self.facts.get(&key) {
             return f.clone().map_err(|n| Why::at(n, addr));
         }
-        let made = Self::analyse(arena, program, addr, rsrc2, seeds);
+        let made = Self::analyse_with_copy_proof(arena, program, addr, rsrc2, seeds, prove_copy);
         self.facts.insert(key, made.clone());
         made.map_err(|n| Why::at(n, addr))
     }
@@ -4080,7 +4088,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
 
+    #[inline(always)]
     fn analyse(arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds) -> Facts {
+        Self::analyse_with_copy_proof(arena, program, addr, rsrc2, seeds, super::copyproof::prove)
+    }
+
+    fn analyse_with_copy_proof(
+        arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds,
+        prove_copy: impl FnOnce(&[rdna::Inst], u16) -> Result<super::copyproof::CopyShape, &'static str>,
+    ) -> Facts {
         let user_sgprs = (rsrc2 >> 1) & 0x1F;
         let insts = Self::decode_program(arena, program, addr)?;
         let plan = rdna::analysis::analyze_native(&insts, user_sgprs as u16, 0, &seeds);
@@ -4091,7 +4107,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let image_uses = super::images::image_uses(&insts, &plan);
         let fetches = super::images::fetches(&insts, &plan);
         let fill = super::fillproof::prove(&insts, user_sgprs as u16);
-        let copy = super::copyproof::prove(&insts, user_sgprs as u16);
+        let copy = prove_copy(&insts, user_sgprs as u16);
         let unbounded_store = rdna::analysis::unbounded_store(&insts);
         let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
             if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
@@ -4214,13 +4230,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     /// The resource specs the dispatch's own descriptors give, by the plan's resource index (`DispatchSpecs`): the rule
     /// the loop in `run` checks each Buffer and Image against the stored program's. Reads descriptor words only; records
     /// nothing. The user data is the dispatch's own, its user-SGPR count from the dispatch's own RSRC2.
+    #[inline(always)]
     fn dispatch_specs(&mut self, arena: &dyn Arena, unrun: Option<super::issue::seam::BookRef<'_>>, at: &At, regs: &Regs, program: u64) -> Result<(Vec<Option<ResSpec>>, bool), Why> {
+        self.dispatch_specs_with_copy_proof(arena, unrun, at, regs, program, super::copyproof::prove)
+    }
+
+    fn dispatch_specs_with_copy_proof(
+        &mut self, arena: &dyn Arena, unrun: Option<super::issue::seam::BookRef<'_>>, at: &At, regs: &Regs, program: u64,
+        prove_copy: impl FnOnce(&[rdna::Inst], u16) -> Result<super::copyproof::CopyShape, &'static str>,
+    ) -> Result<(Vec<Option<ResSpec>>, bool), Why> {
         let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1F;
         if user_sgprs > MAX_USER_SGPRS {
             return Err(Why::new(refusal::USER_SGPR_OVER_16));
         }
         let code_base = program_address(regs);
-        let analysed = self.plan(arena, program, code_base, regs.get(Space::Sh, REG_RSRC2), tid_seeds(regs))?;
+        let analysed = self.plan_with_copy_proof(arena, program, code_base, regs.get(Space::Sh, REG_RSRC2), tid_seeds(regs), prove_copy)?;
         self.dispatch_specs_of::<false>(arena, unrun, at, regs, &analysed, unrun.is_some_and(|u| u.run_all()))
     }
 
@@ -4334,6 +4358,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // One program of an id serves every dispatch of it (no variants): `compute` answers it; only the resource facts the program
         // could not name alone (an image's dimension and class) choose among several, by the dispatch's own specs.
         let mut by_header: Option<DispatchHeader> = None;
+        // Either native lookup may populate the shared analysis cache. Seal
+        // the copy analysis where it is built, without walking cached code again.
+        let mut prove_copy = |insts: &[rdna::Inst], user_sgprs| {
+            match trace.native_decision_trace() {
+                Some(mut recording) => super::copyproof::prove_recorded(insts, user_sgprs, &mut recording),
+                None => super::copyproof::prove(insts, user_sgprs),
+            }
+        };
         let (prog, specs) = {
             match cx.shaders.compute(&id) {
                 Ok(p) => (p, None),
@@ -4358,7 +4390,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
                 Err(refusal::STORE_SPEC_AMBIGUOUS) => {
                     // A descriptor a shader of the frame wrote has no spec here (`None`): it is checked on the device against the stored one.
-                    let (specs, addresses) = match self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program) {
+                    let specs = if WHAT_IF {
+                        self.dispatch_specs_with_copy_proof(cx.io.arena, cx.unrun.book(), at, regs, program, &mut prove_copy)
+                    } else {
+                        self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)
+                    };
+                    let (specs, addresses) = match specs {
                         Ok(specs) => specs,
                         Err(why) => {
                             if C::ENABLED {
@@ -4498,7 +4535,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let code_base = program_address(regs);
         #[cfg(feature = "live5-timing")]
         super::live5time::mark(super::live5time::Part::DSetup);
-        let analysed = self.plan(cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs))?;
+        let analysed = if WHAT_IF {
+            self.plan_with_copy_proof(cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs), prove_copy)?
+        } else {
+            self.plan(cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs))?
+        };
         let plan = &analysed.plan;
         // The graphics pipe ignores ORDER_MODE and the ISA promises no launch order, so a program whose result depends on the order of its
         // waves gets a valid result in any order (`WaveOrder::AnyValid`, counted); the forms whose order the ISA defines keep the refusal.
@@ -5871,7 +5912,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     e.verdict
                 })
             };
-            let proof = super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word);
+            let proof = if WHAT_IF && clean && let Some(mut recording) = trace.native_decision_trace() {
+                super::copyproof::dispatch_copy_with(shape, &user, prog.rsrc2, groups, local, whole_groups, &word, &mut recording)
+            } else {
+                super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word)
+            };
             match proof {
                 Ok(c) => {
                     cx.io.arena.set_forward(&c);

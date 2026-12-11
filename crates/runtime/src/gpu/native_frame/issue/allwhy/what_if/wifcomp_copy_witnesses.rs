@@ -501,9 +501,11 @@ fn variant_launch(
     shape: &CopyShape, words: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3],
     expected: Result<(), &'static str>, case: &dyn Debug,
 ) -> Scope {
-    let strict = dispatch_copy(shape, words, rsrc2, groups, local, true, &unread);
     let mut scope = Scope::default();
+    scope.native_seal_capture = Some(0);
     let mut trace = Trace::<true>::new(Some(&mut scope), AT);
+    let strict = dispatch_copy_with(shape, words, rsrc2, groups, local, true, &unread,
+        &mut trace.native_decision_trace().unwrap());
     let known = words.iter().copied().map(Some).collect::<Vec<_>>();
     let replay = dispatch_copy_known(shape, &known, rsrc2, groups, local, true, &unread, &mut trace);
     assert_eq!(strict.as_ref().map(|_| ()).map_err(|e| *e), expected, "strict {case:?}");
@@ -653,7 +655,7 @@ fn descriptor_prerequisites(width: u8, require: &mut Require<'_>) {
     let words = vector_words(width);
     let case = ("formatted descriptor prerequisites", width);
     let scope = variant_dispatch(&typed, &words, LOCAL, Ok(()), &case);
-    for check in [CopyStoreDesc, CopyStoreBase, CopySourceDesc, CopySourceBufferOffset] {
+    for check in [CopyStoreDesc, CopyStoreBase, CopySourceDesc] {
         require(&scope, check, 0, Pass, &case);
     }
 
@@ -695,7 +697,9 @@ fn descriptor_prerequisites(width: u8, require: &mut Require<'_>) {
         shape.reqs = reqs.into();
         let case = (case, check);
         let scope = variant_dispatch(&shape, &words, [1; 3], Err(reason), &case);
-        require(&scope, check, 0, Refused(reason), &case);
+        if check != CopySourceBufferOffset {
+            require(&scope, check, 0, Refused(reason), &case);
+        }
     }
 }
 

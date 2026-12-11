@@ -373,6 +373,17 @@ macro_rules! copy_seal {
     }};
 }
 
+// Preserve the original first refusal while sharing the native refusal
+// arm of a recursive operand decision.
+macro_rules! require_operand {
+    ($arm:lifetime, $result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(reason) => break $arm reason,
+        }
+    };
+}
+
 #[inline(always)]
 fn adopt_copy_step<P: EvaluationPolicy, T>(evaluation: &mut Evaluation<'_, P>, result: T) -> T {
     rdna::consume_decision!(P, evaluation, "wifcomp.copy.step.use", result)
@@ -1684,84 +1695,98 @@ impl<'a> Env<'a> {
         &mut self, id: Id, operand: Option<CopyOperand>, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
     ) -> Result<u32, &'static str> {
         if COPY_SEAL && let Some(operand) = operand {
-            let candidate = match self.lowered.get(&id) {
-                Some(&index) => Ok(LoweredAddress::Cached(index)),
-                None => self.lower_node(id, trace).map(LoweredAddress::Node),
-            };
-            return match operand {
-                CopyOperand::Store(index) => copy_seal!(trace, COPY_STORE_ADDRESS, "wifcomp.copy.store_address", index, finish_address(self, id, candidate, operand)),
-                CopyOperand::Source(index) => copy_seal!(trace, COPY_SOURCE_ADDRESS, "wifcomp.copy.source_address", index, finish_address(self, id, candidate, operand)),
-                CopyOperand::BufferOffset(index) => copy_seal!(trace, COPY_SOURCE_BUFFER_OFFSET, "wifcomp.copy.source_buffer_offset", index, finish_address(self, id, candidate, operand)),
-            };
+            let (row, predicate, index) = operand.address_site();
+            if let Some(input) = trace.prepare_copy_input(row, predicate, index) {
+                let mut sealed = None;
+                let recording = CopyRecording { operand, input, evaluation: &mut sealed };
+                let result = self.lower_node::<On, WHAT_IF, COPY_SEAL>(id, recording, trace);
+                return adopt_copy_operand(sealed, result);
+            }
         }
-        if let Some(&index) = self.lowered.get(&id) {
-            return Ok(index);
-        }
-        let node = self.lower_node(id, trace)?;
-        Ok(self.intern_address(id, LoweredAddress::Node(node)))
+        self.lower_node::<Off, WHAT_IF, COPY_SEAL>(id, (), trace)
     }
 
     #[inline(always)]
-    fn intern_address(&mut self, id: Id, accepted: LoweredAddress) -> u32 {
-        match accepted {
-            LoweredAddress::Cached(index) => index,
-            LoweredAddress::Node(node) => {
+    fn lower_node<'slot, 'trace: 'slot, P: CopyOperandPolicy, const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &mut self, id: Id, recording: P::Recording<'slot, 'trace>,
+        trace: &'trace mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Result<u32, &'static str> {
+        let refusal = 'lower: {
+            let index = if let Some(&index) = self.lowered.get(&id) {
+                index
+            } else {
+                let node = if !self.dep(id) {
+                    Fnd::Const(require_operand!('lower, self.uni(id, trace)))
+                } else {
+                    match self.shape.nodes[id as usize] {
+                        Nd::Tid(a) => {
+                            let axis = thread_axis_traced(a, self.tid_comps, trace);
+                            require_operand!('lower, trace.capture(Check::CopyAddressLane, u64::from(id), 0, axis));
+                            Fnd::Leaf(a)
+                        }
+                        Nd::Sys(n) => {
+                            let axis = system_axis_traced(self.sys, n, trace);
+                            let axis = require_operand!('lower, trace.capture(Check::CopyAddressLane, u64::from(id), 0, axis));
+                            Fnd::Leaf(3 + axis as u8)
+                        }
+                        Nd::Bin(op, a, c) => {
+                            let (a, c) = require_operand!('lower, operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace)));
+                            Fnd::Bin(op, a, c)
+                        }
+                        node @ (Nd::Mod(x, d) | Nd::Div(x, d)) => {
+                            let x = self.lower(x, trace);
+                            if !WHAT_IF {
+                                require_operand!('lower, x);
+                            }
+                            let divisor = self.lower(d, trace).and_then(|d| {
+                                let fixed = match trace.native_evaluation(COPY_LOWERED_DIVISOR, "lowered unsigned divisor") {
+                                    Some(mut evaluation) => lowered_divisor_with(self.low[d as usize], d, &mut evaluation),
+                                    None => lowered_divisor_with(self.low[d as usize], d, &mut Evaluation::off()),
+                                };
+                                trace.capture(Check::CopyAddressDivisor, u64::from(id), 1, fixed)
+                            });
+                            let x = require_operand!('lower, x);
+                            let d = require_operand!('lower, divisor);
+                            if matches!(node, Nd::Mod(..)) { Fnd::Mod(x, d) } else { Fnd::Div(x, d) }
+                        }
+                        Nd::Add64(a, c) => {
+                            let (a, c) = require_operand!('lower, operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace)));
+                            Fnd::Add64(a, c)
+                        }
+                        Nd::Mul64(a, c) => {
+                            let (a, c) = require_operand!('lower, operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace)));
+                            Fnd::Mul64(a, c)
+                        }
+                        _ => break 'lower why::EXPANSION,
+                    }
+                };
                 let index = self.add_low(node);
                 self.lowered.insert(id, index);
                 index
-            }
-        }
-    }
+            };
 
-    #[inline(always)]
-    fn lower_node<const WHAT_IF: bool, const COPY_SEAL: bool>(
-        &mut self, id: Id, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
-    ) -> Result<Fnd, &'static str> {
-        let node = if !self.dep(id) {
-            Fnd::Const(self.uni(id, trace)?)
-        } else {
-            match self.shape.nodes[id as usize] {
-                Nd::Tid(a) => {
-                    let axis = thread_axis_traced(a, self.tid_comps, trace);
-                    trace.capture(Check::CopyAddressLane, u64::from(id), 0, axis)?;
-                    Fnd::Leaf(a)
-                }
-                Nd::Sys(n) => {
-                    let axis = system_axis_traced(self.sys, n, trace);
-                    let axis = trace.capture(Check::CopyAddressLane, u64::from(id), 0, axis)?;
-                    Fnd::Leaf(3 + axis as u8)
-                },
-                Nd::Bin(op, a, c) => {
-                    let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace))?;
-                    Fnd::Bin(op, a, c)
-                }
-                node @ (Nd::Mod(x, d) | Nd::Div(x, d)) => {
-                    let x = self.lower(x, trace);
-                    if !WHAT_IF {
-                        x?;
-                    }
-                    let divisor = self.lower(d, trace).and_then(|d| {
-                        let fixed = match trace.native_evaluation(COPY_LOWERED_DIVISOR, "lowered unsigned divisor") {
-                            Some(mut evaluation) => lowered_divisor_with(self.low[d as usize], d, &mut evaluation),
-                            None => lowered_divisor_with(self.low[d as usize], d, &mut Evaluation::off()),
-                        };
-                        trace.capture(Check::CopyAddressDivisor, u64::from(id), 1, fixed)
-                    });
-                    let (x, d) = (x?, divisor?);
-                    if matches!(node, Nd::Mod(..)) { Fnd::Mod(x, d) } else { Fnd::Div(x, d) }
-                }
-                Nd::Add64(a, c) => {
-                    let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace))?;
-                    Fnd::Add64(a, c)
-                }
-                Nd::Mul64(a, c) => {
-                    let (a, c) = operands::<WHAT_IF, _>(a, c, |child| self.lower(child, trace))?;
-                    Fnd::Mul64(a, c)
-                }
-                _ => return Err(why::EXPANSION),
+            // A cache hit is local to this dispatch's fixed inputs and word
+            // provider. Here the native lookup supplies the admitted node.
+            if const { P::SEALED_EVALUATION } && let Some((operand, evaluation)) = P::begin_operand(recording, trace) {
+                return match operand {
+                    CopyOperand::Store(_) => rdna::decide!(P, evaluation, "wifcomp.copy.store_address.pass", Ok(index)),
+                    CopyOperand::Source(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_address.pass", Ok(index)),
+                    CopyOperand::BufferOffset(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_buffer_offset.lower.pass", Ok(index)),
+                };
             }
+            return Ok(index);
         };
-        Ok(node)
+
+        // These are the same exits that stop native lowering. No completed
+        // lowering result is passed back into a second decision.
+        if const { P::SEALED_EVALUATION } && let Some((operand, evaluation)) = P::begin_operand(recording, trace) {
+            return match operand {
+                CopyOperand::Store(_) => rdna::decide!(P, evaluation, "wifcomp.copy.store_address.fail", Err(refusal)),
+                CopyOperand::Source(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_address.fail", Err(refusal)),
+                CopyOperand::BufferOffset(_) => Err(refusal),
+            };
+        }
+        Err(refusal)
     }
 }
 
@@ -1778,14 +1803,8 @@ const U32: u128 = u32::MAX as u128;
 
 type Interval = (u128, u128);
 
-enum LaneInterval {
-    Cached(Interval),
-    Unclipped(Interval),
-}
-
 #[derive(Clone, Copy)]
 enum IntervalCandidate {
-    Cached(Interval),
     Ready(Interval),
     Bound { range: Interval, limit: u128, part: u8 },
     Subtract { lhs: Interval, rhs: Interval },
@@ -1801,47 +1820,57 @@ impl Spans<'_> {
     fn operand_interval<const WHAT_IF: bool, const COPY_SEAL: bool>(
         &mut self, id: u32, operand: Option<CopyOperand>, trace: &mut Trace<'_, WHAT_IF, COPY_SEAL>,
     ) -> Result<Interval, &'static str> {
-        let candidate = match self.memo.get(&id) {
-            Some(&range) => Ok(IntervalCandidate::Cached(range)),
-            None => self.interval_candidate(id, trace),
-        };
         if COPY_SEAL && let Some(operand) = operand {
-            // Retain the subpredicate's own observation when this root also
-            // has an interval-wrap obligation. The root still decides from
-            // its proposed operands, even when the arithmetic rejects them.
-            let (wrap_part, guard) = match candidate {
-                Ok(IntervalCandidate::Bound { range, limit, part }) => (
-                    Some(part),
-                    trace.native_evaluation(COPY_INTERVAL_BOUND, "interval_bound")
-                        .map(|mut evaluation| interval_bound_with(range, limit, &mut evaluation)),
-                ),
-                Ok(IntervalCandidate::Subtract { lhs, rhs }) => (
-                    Some(0),
-                    trace.native_evaluation(COPY_INTERVAL_SUBTRACT, "interval_subtract")
-                        .map(|mut evaluation| interval_subtract_with(lhs, rhs, &mut evaluation)),
-                ),
-                _ => (None, None),
-            };
-            let span = match operand {
-                CopyOperand::Store(index) => copy_seal!(trace, COPY_STORE_SPAN, "wifcomp.copy.store_span", index, finish_span(self, id, candidate, operand)),
-                CopyOperand::Source(index) => copy_seal!(trace, COPY_SOURCE_SPAN, "wifcomp.copy.source_span", index, finish_span(self, id, candidate, operand)),
-                CopyOperand::BufferOffset(index) => copy_seal!(trace, COPY_SOURCE_BUFFER_OFFSET, "wifcomp.copy.source_buffer_offset", index, finish_span(self, id, candidate, operand)),
-            };
-            if let Some(part) = wrap_part {
-                let span = guard.map_or(span, |guard| guard.and(span));
-                return trace.capture(Check::CopyIntervalWrap, u64::from(id), part, span);
+            let (row, predicate, index) = operand.span_site();
+            if let Some(input) = trace.prepare_copy_input(row, predicate, index) {
+                let mut sealed = None;
+                let recording = CopyRecording { operand, input, evaluation: &mut sealed };
+                let result = self.check_span::<On, WHAT_IF, COPY_SEAL>(id, recording, trace);
+                return adopt_copy_operand(sealed, result);
             }
-            return span;
         }
-        let range = match candidate? {
-            IntervalCandidate::Cached(range) => return Ok(range),
-            IntervalCandidate::Ready(range) => range,
-            IntervalCandidate::Bound { range, limit, part } =>
-                self.record_interval_bound(id, range, limit, part, trace)?,
-            IntervalCandidate::Subtract { lhs, rhs } =>
-                self.record_interval_subtract(id, lhs, rhs, trace)?,
+        self.check_span::<Off, WHAT_IF, COPY_SEAL>(id, (), trace)
+    }
+
+    #[inline(always)]
+    fn check_span<'slot, 'trace: 'slot, P: CopyOperandPolicy, const WHAT_IF: bool, const COPY_SEAL: bool>(
+        &mut self, id: u32, recording: P::Recording<'slot, 'trace>,
+        trace: &'trace mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Result<Interval, &'static str> {
+        let refusal = 'bounds: {
+            let range = if let Some(&range) = self.memo.get(&id) {
+                range
+            } else {
+                // Check each operation's bounds once. The same checked
+                // interval controls both clipping and the copy proof result.
+                let range = match require_operand!('bounds, self.interval_candidate(id, trace)) {
+                    IntervalCandidate::Ready(range) => range,
+                    IntervalCandidate::Bound { range, limit, part } =>
+                        require_operand!('bounds, self.record_interval_bound(id, range, limit, part, trace)),
+                    IntervalCandidate::Subtract { lhs, rhs } =>
+                        require_operand!('bounds, self.record_interval_subtract(id, lhs, rhs, trace)),
+                };
+                self.clip_interval(id, range)
+            };
+
+            if const { P::SEALED_EVALUATION } && let Some((operand, evaluation)) = P::begin_operand(recording, trace) {
+                return match operand {
+                    CopyOperand::Store(_) => rdna::decide!(P, evaluation, "wifcomp.copy.store_span.pass", Ok(range)),
+                    CopyOperand::Source(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_span.pass", Ok(range)),
+                    CopyOperand::BufferOffset(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_buffer_offset.span.pass", Ok(range)),
+                };
+            }
+            return Ok(range);
         };
-        Ok(self.clip_interval(id, LaneInterval::Unclipped(range)))
+
+        if const { P::SEALED_EVALUATION } && let Some((operand, evaluation)) = P::begin_operand(recording, trace) {
+            return match operand {
+                CopyOperand::Store(_) => rdna::decide!(P, evaluation, "wifcomp.copy.store_span.fail", Err(refusal)),
+                CopyOperand::Source(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_span.fail", Err(refusal)),
+                CopyOperand::BufferOffset(_) => Err(refusal),
+            };
+        }
+        Err(refusal)
     }
 
     #[inline(always)]
@@ -1918,11 +1947,7 @@ impl Spans<'_> {
     }
 
     #[inline(always)]
-    fn clip_interval(&mut self, id: u32, candidate: LaneInterval) -> Interval {
-        let mut range = match candidate {
-            LaneInterval::Cached(range) => return range,
-            LaneInterval::Unclipped(range) => range,
-        };
+    fn clip_interval(&mut self, id: u32, mut range: Interval) -> Interval {
         for &(n, hi) in &self.clip {
             if n == id {
                 range.1 = range.1.min(hi);
@@ -2024,61 +2049,71 @@ enum CopyOperand {
     BufferOffset(u64),
 }
 
-enum LoweredAddress {
-    Cached(u32),
-    Node(Fnd),
+impl CopyOperand {
+    fn address_site(self) -> (RowKey<'static>, &'static str, u64) {
+        match self {
+            Self::Store(index) => (COPY_STORE_ADDRESS, "wifcomp.copy.store_address", index),
+            Self::Source(index) => (COPY_SOURCE_ADDRESS, "wifcomp.copy.source_address", index),
+            Self::BufferOffset(index) => (COPY_SOURCE_BUFFER_OFFSET, "wifcomp.copy.source_buffer_offset", index),
+        }
+    }
+
+    fn span_site(self) -> (RowKey<'static>, &'static str, u64) {
+        match self {
+            Self::Store(index) => (COPY_STORE_SPAN, "wifcomp.copy.store_span", index),
+            Self::Source(index) => (COPY_SOURCE_SPAN, "wifcomp.copy.source_span", index),
+            Self::BufferOffset(index) => (COPY_SOURCE_BUFFER_OFFSET, "wifcomp.copy.source_buffer_offset", index),
+        }
+    }
 }
 
-#[inline(always)]
-fn finish_address<P: EvaluationPolicy>(
-    env: &mut Env<'_>, id: Id, candidate: Result<LoweredAddress, &'static str>,
-    operand: CopyOperand, evaluation: &mut Evaluation<'_, P>,
-) -> Result<u32, &'static str> {
-    // Only a node with all required inputs can be interned and admitted to
-    // the copy proof. Cached nodes come from this same environment.
-    let node = match candidate {
-        Ok(node) => node,
-        Err(reason) => return match operand {
-            CopyOperand::Store(_) => rdna::decide!(P, evaluation, "wifcomp.copy.store_address.fail", Err(reason)),
-            CopyOperand::Source(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_address.fail", Err(reason)),
-            CopyOperand::BufferOffset(_) => Err(reason),
-        },
-    };
-    let index = env.intern_address(id, node);
-    match operand {
-        CopyOperand::Store(_) => rdna::decide!(P, evaluation, "wifcomp.copy.store_address.pass", Ok(index)),
-        CopyOperand::Source(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_address.pass", Ok(index)),
-        CopyOperand::BufferOffset(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_buffer_offset.lower.pass", Ok(index)),
+struct CopyRecording<'slot, 'trace> {
+    operand: CopyOperand,
+    input: CopyEvaluationInput,
+    evaluation: &'slot mut Option<Evaluation<'trace, On>>,
+}
+
+trait CopyOperandPolicy: EvaluationPolicy {
+    type Recording<'slot, 'trace: 'slot>;
+
+    fn begin_operand<'slot, 'trace: 'slot, const WHAT_IF: bool, const COPY_SEAL: bool>(
+        recording: Self::Recording<'slot, 'trace>,
+        trace: &'trace mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Option<(CopyOperand, &'slot mut Evaluation<'trace, Self>)>;
+}
+
+impl CopyOperandPolicy for Off {
+    type Recording<'slot, 'trace: 'slot> = ();
+
+    #[inline(always)]
+    fn begin_operand<'slot, 'trace: 'slot, const WHAT_IF: bool, const COPY_SEAL: bool>(
+        _: (),
+        _: &'trace mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Option<(CopyOperand, &'slot mut Evaluation<'trace, Self>)> {
+        None
+    }
+}
+
+impl CopyOperandPolicy for On {
+    type Recording<'slot, 'trace: 'slot> = CopyRecording<'slot, 'trace>;
+
+    // Recursive operands can have evaluations of their own. Borrow the
+    // batch for this operand at its deciding arm, until the caller adopts it.
+    #[inline(always)]
+    fn begin_operand<'slot, 'trace: 'slot, const WHAT_IF: bool, const COPY_SEAL: bool>(
+        recording: CopyRecording<'slot, 'trace>,
+        trace: &'trace mut Trace<'_, WHAT_IF, COPY_SEAL>,
+    ) -> Option<(CopyOperand, &'slot mut Evaluation<'trace, Self>)> {
+        let evaluation = trace.begin_copy_evaluation(recording.input);
+        Some((recording.operand, recording.evaluation.insert(evaluation)))
     }
 }
 
 #[inline(always)]
-fn finish_span<P: EvaluationPolicy>(
-    spans: &mut Spans<'_>, id: u32, candidate: Result<IntervalCandidate, &'static str>,
-    operand: CopyOperand, evaluation: &mut Evaluation<'_, P>,
-) -> Result<Interval, &'static str> {
-    let refusal = 'admit: {
-        let interval = match candidate {
-            Ok(IntervalCandidate::Cached(range)) => LaneInterval::Cached(range),
-            Ok(IntervalCandidate::Ready(range)) => LaneInterval::Unclipped(range),
-            Ok(IntervalCandidate::Bound { range, limit, .. }) if interval_fits(range, limit) =>
-                LaneInterval::Unclipped(range),
-            Ok(IntervalCandidate::Subtract { lhs, rhs }) if interval_can_subtract(lhs, rhs) =>
-                LaneInterval::Unclipped((lhs.0 - rhs.1, lhs.1 - rhs.0)),
-            Ok(_) => break 'admit why::WRAP,
-            Err(reason) => break 'admit reason,
-        };
-        let range = spans.clip_interval(id, interval);
-        return match operand {
-            CopyOperand::Store(_) => rdna::decide!(P, evaluation, "wifcomp.copy.store_span.pass", Ok(range)),
-            CopyOperand::Source(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_span.pass", Ok(range)),
-            CopyOperand::BufferOffset(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_buffer_offset.span.pass", Ok(range)),
-        };
-    };
-    match operand {
-        CopyOperand::Store(_) => rdna::decide!(P, evaluation, "wifcomp.copy.store_span.fail", Err(refusal)),
-        CopyOperand::Source(_) => rdna::decide!(P, evaluation, "wifcomp.copy.source_span.fail", Err(refusal)),
-        CopyOperand::BufferOffset(_) => Err(refusal),
+fn adopt_copy_operand<T>(evaluation: Option<Evaluation<'_, On>>, result: T) -> T {
+    match evaluation {
+        Some(mut evaluation) => rdna::consume_decision!(On, &mut evaluation, "wifcomp.copy.operand.use", result),
+        None => result,
     }
 }
 
@@ -2154,7 +2189,7 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
 use super::compute::At;
 use super::issue::allwhy::what_if::{
     Outcome,
-    wifcomp::{Check, Domain, ProofTrace, Trace},
+    wifcomp::{Check, CopyEvaluationInput, Domain, ProofTrace, Trace},
 };
 
 mod partition;
@@ -2227,10 +2262,10 @@ fn dispatch_copy_inputs<const WHAT_IF: bool, const COPY_SEAL: bool>(
             if WHAT_IF && lowered == Err(why::USER_ABSENT) {
                 env.observe_missing_store_stride(s, index, ext, trace);
             }
-            let a = copy_decision(trace, Check::CopyStoreAddress, index as u64, 0, "store_address_lowered", lowered)?;
+            let a = trace.capture(Check::CopyStoreAddress, index as u64, 0, lowered)?;
             let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
             let span = sp.operand_interval(a, Some(CopyOperand::Store(index as u64)), trace);
-            copy_decision(trace, Check::CopyStoreSpan, index as u64, 0, "store_address_span", span)?;
+            trace.capture(Check::CopyStoreSpan, index as u64, 0, span)?;
             let address = match trace.native_evaluation(COPY_AFFINE_STORE, "affine store address") {
                 Some(mut evaluation) => affine_store_with::<WHAT_IF, _>(&env.low, a, &mut evaluation),
                 None => affine_store_with::<WHAT_IF, _>(&env.low, a, &mut Evaluation::off()),
@@ -2426,7 +2461,7 @@ fn dispatch_copy_inputs<const WHAT_IF: bool, const COPY_SEAL: bool>(
         let load = copy_seal!(trace, COPY_SOURCE_LOAD, "wifcomp.copy.source_load", index, decide_source_load(shape.nodes[ld as usize]));
         let (addr, r) = trace.copy_capture(Check::CopySourceLoad, index, 0, load)?;
         let a = env.lower_operand(addr, Some(CopyOperand::Source(index)), trace);
-        let a = trace.copy_capture(Check::CopySourceAddress, index, 0, a)?;
+        let a = trace.capture(Check::CopySourceAddress, index, 0, a)?;
         // Every expression the dispatch lowered that is the lane's rank is cut to the lanes that run.
         clips.clear();
         for id in 0..env.low.len() as u32 {
@@ -2439,7 +2474,7 @@ fn dispatch_copy_inputs<const WHAT_IF: bool, const COPY_SEAL: bool>(
         }
         let mut sp = Spans { nodes: &env.low, ext, clip: clips.clone(), memo: HashMap::new() };
         let range = sp.operand_interval(a, Some(CopyOperand::Source(index)), trace);
-        let (alo, ahi) = trace.copy_capture(Check::CopySourceSpan, index, 0, range)?;
+        let (alo, ahi) = trace.capture(Check::CopySourceSpan, index, 0, range)?;
         match shape.reqs[r as usize] {
             Req::None => {}
             Req::SBuf { vs, off, dwords } => {
@@ -2461,14 +2496,14 @@ fn dispatch_copy_inputs<const WHAT_IF: bool, const COPY_SEAL: bool>(
                 let flags = buffer_flags_with(&v, typed, dwords, Check::CopySourceDescFlags, index, trace);
                 trace.copy_capture(Check::CopySourceDescFlags, index, 0, flags)?;
                 let off = env.lower_operand(off, Some(CopyOperand::BufferOffset(index << 2)), trace);
-                let off = trace.copy_capture(Check::CopySourceBufferOffset, index, 0, off)?;
+                let off = trace.capture(Check::CopySourceBufferOffset, index, 0, off)?;
                 let inner = env.lower_operand(inner, Some(CopyOperand::BufferOffset((index << 2) | 1)), trace);
-                let inner = trace.copy_capture(Check::CopySourceBufferOffset, index, 1, inner)?;
+                let inner = trace.capture(Check::CopySourceBufferOffset, index, 1, inner)?;
                 let mut sp = Spans { nodes: &env.low, ext, clip: clips.clone(), memo: HashMap::new() };
                 let span = sp.operand_interval(off, Some(CopyOperand::BufferOffset((index << 2) | 2)), trace);
-                let (_, off_hi) = trace.copy_capture(Check::CopySourceBufferOffset, index, 2, span)?;
+                let (_, off_hi) = trace.capture(Check::CopySourceBufferOffset, index, 2, span)?;
                 let span = sp.operand_interval(inner, Some(CopyOperand::BufferOffset((index << 2) | 3)), trace);
-                let (_, inner_hi) = trace.copy_capture(Check::CopySourceBufferOffset, index, 3, span)?;
+                let (_, inner_hi) = trace.capture(Check::CopySourceBufferOffset, index, 3, span)?;
                 // A read in range returns the memory's words, anything else returns zero (RDNA2 ISA 8.1.5, Table 35): every lane's
                 // access must end inside the descriptor, and inside its record when the range rule checks the offset against the stride.
                 let inside = source_vector_extent_traced(off_hi, dwords, v.extent(), trace);
@@ -2534,7 +2569,7 @@ fn copy_decision<const WHAT_IF: bool, const COPY_SEAL: bool, T>(
     result
 }
 
-use rdna::seal::{Evaluation, EvaluationPolicy, RowKey};
+use rdna::seal::{Evaluation, EvaluationPolicy, Off, On, RowKey};
 
 const fn copy_site(owner: &'static str, check: &'static str, prerequisite: &'static str) -> RowKey<'static> {
     RowKey { family: "wifcomp", owner, check, part: "0", prerequisite }

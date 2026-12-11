@@ -475,6 +475,10 @@ struct CopyFixture<'a> {
     input: &'a mut dyn FnMut(rdna::seal::RowKey<'static>, &'static str, u64) -> Option<rdna::seal::Input>,
 }
 
+/// Input bound before a copy predicate starts. The seal batch can be borrowed
+/// later because recursive address and interval operations use it too.
+pub(in crate::gpu::native_frame) struct CopyEvaluationInput(rdna::seal::Input);
+
 /// A replay-only observer. Callers select the path before running a command.
 pub(crate) struct Trace<'a, const ENABLED: bool, const COPY_SEAL: bool = false> {
     scope: Option<&'a mut Scope>,
@@ -587,35 +591,62 @@ impl<'a, const ENABLED: bool, const COPY_SEAL: bool> Trace<'a, ENABLED, COPY_SEA
         scope: &'s mut Scope, at: At, row: rdna::seal::RowKey<'static>, specialization: &'static str,
     ) -> Option<rdna::seal::Evaluation<'s, rdna::seal::On>> {
         let capture = scope.native_seal_capture?;
-        let provenance = rdna::seal::Provenance::Exact { facts: row.prerequisite };
-        Some(rdna::seal::Evaluation::begin(&mut scope.sealed, || rdna::seal::Input {
+        Some(rdna::seal::Evaluation::begin(&mut scope.sealed, || {
+            Self::copy_replay_input(capture, at, row, specialization)
+        }))
+    }
+
+    fn copy_replay_input(
+        capture: u64, at: At, row: rdna::seal::RowKey<'static>, specialization: &'static str,
+    ) -> rdna::seal::Input {
+        rdna::seal::Input {
             row,
             // The speculative copy survey cannot contribute exact evidence.
             scenario: "native-replay",
             class: "command_operands",
             occurrence: rdna::seal::Occurrence { command: at.cmd(), version: at.submit, generation: 0 },
             run: rdna::seal::Run::Replay { capture },
-            provenance,
+            provenance: rdna::seal::Provenance::Exact { facts: row.prerequisite },
             device_offer: 0,
             specialization,
-        }))
+        }
     }
 
     /// Each copy predicate gets its own evaluation, even when several
     /// instructions in a program use the same admitted form.
     #[inline(always)]
     pub(in crate::gpu::native_frame) fn copy_evaluation(
-        &mut self, row: rdna::seal::RowKey<'static>, predicate: &'static str, _operand: u64,
+        &mut self, row: rdna::seal::RowKey<'static>, predicate: &'static str, operand: u64,
     ) -> Option<rdna::seal::Evaluation<'_, rdna::seal::On>> {
+        let input = self.prepare_copy_input(row, predicate, operand)?;
+        Some(self.begin_copy_evaluation(input))
+    }
+
+    #[inline(always)]
+    pub(in crate::gpu::native_frame) fn prepare_copy_input(
+        &mut self, row: rdna::seal::RowKey<'static>, predicate: &'static str, _operand: u64,
+    ) -> Option<CopyEvaluationInput> {
         if !COPY_SEAL || self.taint_source.is_some() || self.assumption.is_some() {
             return None;
         }
         #[cfg(test)]
         if let Some(fixture) = &mut self.copy_fixture {
-            let input = (fixture.input)(row, predicate, _operand)?;
-            return Some(rdna::seal::Evaluation::begin(fixture.batch, || input));
+            return (fixture.input)(row, predicate, _operand).map(CopyEvaluationInput);
         }
-        Self::open_copy_evaluation(self.scope.as_deref_mut()?, self.at, row, predicate)
+        let capture = self.scope.as_ref()?.native_seal_capture?;
+        Some(CopyEvaluationInput(Self::copy_replay_input(capture, self.at, row, predicate)))
+    }
+
+    #[inline(always)]
+    pub(in crate::gpu::native_frame) fn begin_copy_evaluation(
+        &mut self, input: CopyEvaluationInput,
+    ) -> rdna::seal::Evaluation<'_, rdna::seal::On> {
+        #[cfg(test)]
+        if let Some(fixture) = &mut self.copy_fixture {
+            return rdna::seal::Evaluation::begin(fixture.batch, || input.0);
+        }
+        let scope = self.scope.as_deref_mut().expect("prepared copy input has a replay scope");
+        rdna::seal::Evaluation::begin(&mut scope.sealed, || input.0)
     }
 
     /// Mark exactly the private checks that read a tainted specimen.

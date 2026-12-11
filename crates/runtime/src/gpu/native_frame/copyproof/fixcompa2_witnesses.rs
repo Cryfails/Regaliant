@@ -366,6 +366,7 @@ fn copyproof_audit_requires_the_deciding_expression() {
     let entries: Vec<_> = entries.into_iter().filter(|entry| entry.row == COPY_STORE_SPAN).collect();
     let mut native = WitnessBatch::default();
     let mut late = WitnessBatch::default();
+    let mut duplicate = WitnessBatch::default();
     let mut shadows = Shadows::default();
     let mut expected = Vec::new();
     for (lanes, class, result) in [
@@ -386,9 +387,21 @@ fn copyproof_audit_requires_the_deciding_expression() {
         let mut trace = Trace::<false, true>::with_copy_fixture(&mut native, &mut provide);
         assert_eq!(spans().operand_interval(2, Some(CopyOperand::Store(0)), &mut trace), result);
 
-        let mut trace = Trace::<false>::new(None, At { queue: 0, submit: 0, seq: 0, packet: 0 });
-        let prior = spans().iv(2, &mut trace);
+        // The same native entry with recording disabled must not ask for
+        // evaluator input, even when a subscriber was supplied.
+        let mut disabled = WitnessBatch::default();
+        let mut off_input = |_, _, _| panic!("Off requested copy operand evidence");
+        let mut off = Trace::<false, false>::with_copy_fixture(&mut disabled, &mut off_input);
+        let prior = spans().operand_interval(2, Some(CopyOperand::Store(0)), &mut off);
         assert_eq!(prior, result);
+        assert_eq!(disabled.events().count(), 0);
+
+        // Checking the numerical bound again under the span's input
+        // identity still reaches only the interval-wrap predicate.
+        let mut evaluation = Evaluation::<On>::begin(&mut duplicate, || input.clone());
+        let hi = u128::from(lanes - 1) << 31;
+        assert_eq!(interval_bound_with((0, hi), U32, &mut evaluation), result);
+
         let mut evaluation = Evaluation::<On>::begin(&mut late, || input.clone());
         assert_eq!(adopt_copy_step(&mut evaluation, prior), result);
         shadows.survey(SurveyVisit { row: COPY_STORE_SPAN, operand: "completed interval" });
@@ -400,7 +413,63 @@ fn copyproof_audit_requires_the_deciding_expression() {
     assert_eq!(verify(rows.iter().copied(), &entries, [&native], mode, &proofs).unwrap().gap_rows(), 0);
     assert_eq!(late.events().count(), 0);
     assert_eq!(shadows.estimates().len(), 2);
-    assert_eq!(verify(rows, &entries, [&late], mode, &proofs).unwrap().gap_rows(), 1);
+    assert_eq!(verify(rows.iter().copied(), &entries, [&late], mode, &proofs).unwrap().gap_rows(), 1);
+    assert_eq!(duplicate.events().count(), 2);
+    let audit = verify(rows, &entries, [&duplicate], mode, &proofs).unwrap();
+    assert_eq!(audit.gap_rows(), 1);
+    assert!(audit.missing().iter().any(|gap| gap.contains("WrongPredicate")), "{}", audit.report());
+}
+
+#[test]
+fn copyproof_span_checks_arithmetic_before_clipping_and_memoizing() {
+    use crate::gpu::native_frame::issue::allwhy::what_if::{On as ReplayOn, Policy, Scope};
+    const {
+        assert!(std::mem::size_of::<Evaluation<'_, Off>>() == 0);
+        assert!(std::mem::size_of::<<Off as EvaluationPolicy>::Batch>() == 0);
+        assert!(!Off::SEALED_EVALUATION);
+        assert!(std::mem::size_of::<<Off as CopyOperandPolicy>::Recording<'static, 'static>>() == 0);
+    }
+
+    for (op, value, lanes, expected, guard) in [
+        (Fnd::Bin(Op::Add, 0, 1), u64::from(u32::MAX) - 1, 1, Ok((7, 7)), "interval_bound"),
+        (Fnd::Bin(Op::Add, 0, 1), u64::from(u32::MAX) - 1, 2, Ok((7, 7)), "interval_bound"),
+        (Fnd::Bin(Op::Add, 0, 1), u64::from(u32::MAX) - 1, 3, Err(why::WRAP), "interval_bound"),
+        (Fnd::Add64(0, 1), u64::MAX - 1, 1, Ok((7, 7)), "interval_bound"),
+        (Fnd::Add64(0, 1), u64::MAX - 1, 2, Ok((7, 7)), "interval_bound"),
+        (Fnd::Add64(0, 1), u64::MAX - 1, 3, Err(why::WRAP), "interval_bound"),
+        (Fnd::Bin(Op::Sub, 0, 1), 1, 2, Ok((1, 2)), "interval_subtract"),
+        (Fnd::Bin(Op::Sub, 0, 1), 1, 3, Ok((0, 2)), "interval_subtract"),
+        (Fnd::Bin(Op::Sub, 0, 1), 1, 4, Err(why::WRAP), "interval_subtract"),
+    ] {
+        let nodes = if matches!(op, Fnd::Bin(Op::Sub, ..)) {
+            [Fnd::Const(2), Fnd::Leaf(0), op]
+        } else {
+            [Fnd::Const(value), Fnd::Leaf(0), op]
+        };
+        let mut spans = Spans {
+            nodes: &nodes, ext: [lanes, 1, 1, 1, 1, 1],
+            clip: vec![(2, 7)], memo: HashMap::new(),
+        };
+        let mut scope = Scope::default();
+        scope.native_seal_capture = Some(1);
+        let mut trace = Trace::<true>::new(Some(&mut scope), At { queue: 0, submit: 0, seq: 0, packet: 0 });
+        let mut trace = trace.native_decision_trace().unwrap();
+        assert_eq!(spans.operand_interval(2, Some(CopyOperand::Store(0)), &mut trace), expected);
+        assert_eq!(spans.memo.get(&2).copied(), expected.ok());
+        if expected.is_ok() {
+            assert_eq!(spans.operand_interval(2, Some(CopyOperand::Store(0)), &mut trace), expected);
+        }
+
+        let kind = if expected.is_ok() { "pass" } else { "fail" };
+        let names = ReplayOn::seal_batch(&mut scope).events().map(|(event, _, _)| event.branch()).collect::<Vec<_>>();
+        let guard = format!("wifcomp.copy.{guard}.{kind}");
+        let store = format!("wifcomp.copy.store_span.{kind}");
+        let mut branches = vec![guard.as_str(), store.as_str()];
+        if expected.is_ok() {
+            branches.push(store.as_str());
+        }
+        assert_eq!(names, branches);
+    }
 }
 
 

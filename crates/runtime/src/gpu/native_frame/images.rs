@@ -1636,7 +1636,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.bind_depth(io, regs, false).map(|(surface, _)| surface)
     }
     fn depth_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
-        self.bind_depth_with::<true>(io, regs, false, Some(visit)).map(|(surface, _)| surface)
+        self.bind_depth_with::<true, true>(io, regs, false, Some(visit)).map(|(surface, _)| surface)
     }
 
     fn refill_watch_begin(&mut self) {

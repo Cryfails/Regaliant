@@ -29,9 +29,10 @@ pub(in crate::gpu::native_frame) fn collect(record: &mut dyn FnMut(&Scope)) -> V
     crate::hle::kernel::time::init_fixture_once(1_000_000_000);
 
     type Fixture = fn(&mut dyn FnMut(&Scope));
-    let fixtures: [(&str, Fixture); 8] = [
+    let fixtures: [(&str, Fixture); 9] = [
         ("packet and draw", packet_and_draw),
         ("native stages and writers", native_stages_and_writers),
+        ("ordered writer reads", writer_reads),
         ("targets and device offer", targets_and_device_offer),
         ("reserved registers", reserved_registers),
         ("resolve forms", resolve_forms),
@@ -107,6 +108,10 @@ impl NativeRig {
     }
 
     fn draw(&mut self, regs: &Regs, args: &[u32], predicated: bool, run_all: bool) -> (Verdict, Scope) {
+        self.draw_mode(regs, args, predicated, run_all, true)
+    }
+
+    fn draw_mode(&mut self, regs: &Regs, args: &[u32], predicated: bool, run_all: bool, observe: bool) -> (Verdict, Scope) {
         let c = CommandCtx {
             queue: AT.queue, submit: AT.submit, seq: AT.seq, at: AT.packet, opcode: op::DRAW_INDEX_AUTO,
             payload: args, regs, index_base: 0, index_count: 0, draw_indirect_base: 0,
@@ -121,7 +126,11 @@ impl NativeRig {
             &mut self.imgs, &self.shaders, &mut self.unrun,
         );
         let mut scope = Scope::default();
-        let verdict = self.lane.draw_what_if(&AT, &c, &mut cx, &mut allwhy::Evidence::default(), &mut scope);
+        let verdict = if observe {
+            self.lane.draw_what_if(&AT, &c, &mut cx, &mut allwhy::Evidence::default(), &mut scope)
+        } else {
+            self.lane.draw(&AT, &c, &mut cx)
+        };
         (verdict, scope)
     }
 
@@ -198,7 +207,7 @@ fn packet_and_draw(record: &mut dyn FnMut(&Scope)) {
     }
     for mode in 0..8 {
         let scope = target_scope(|visit| {
-            assert_eq!(targets::resolve_route::<true>(mode, Some(visit)), mode == 3);
+            assert_eq!(resolve_route::<true>(mode, Some(visit)), mode == 3);
         });
         expect(&scope, AT, "draw.color_route", 0, mode == 3);
         record(&scope);
@@ -309,7 +318,28 @@ fn native_stages_and_writers(record: &mut dyn FnMut(&Scope)) {
         }
         if !writes {
             expect(&scope, AT, "draw.inert_depth_setup", 0, bound);
-            if bound { expect(&scope, AT, "draw.inert_depth_setup", 1, !missing_backing); }
+            if bound {
+                expect(&scope, AT, "draw.inert_depth_setup", 1, !missing_backing);
+            } else {
+                assert_eq!(test_native_outcomes(&scope, AT, "draw.inert_depth_setup"), [(0, false)]);
+            }
+
+            let mut strict = NativeRig::new();
+            strict.native_program(code);
+            assert!(!strict.imgs.depth_planned(&input));
+            let (strict_verdict, strict_scope) = strict.draw_mode(&input, AUTO, false, false, false);
+            assert_eq!(strict_verdict, verdict);
+            assert!(test_checks(&strict_scope, AT, "draw.inert_depth_setup").is_empty());
+            assert_eq!(strict.imgs.depth_planned(&input), bound && !missing_backing);
+            assert_eq!(strict.imgs.depth_planned(&input), rig.imgs.depth_planned(&input));
+            strict.finish();
+            if bound && !missing_backing {
+                let (repeat, scope) = rig.draw(&input, AUTO, false, true);
+                assert_eq!(repeat, Verdict::Done);
+                assert_eq!(test_native_outcomes(&scope, AT, "draw.inert_depth_setup"), [(0, false)]);
+                assert!(rig.imgs.depth_planned(&input));
+                record(&scope);
+            }
         }
         record(&scope);
     }
@@ -343,6 +373,88 @@ fn native_stages_and_writers(record: &mut dyn FnMut(&Scope)) {
     let (_, scope) = rig.draw(&refused, AUTO, false, true);
     expect(&scope, AT, "draw.inert_registers", 0, false);
     record(&scope);
+    rig.finish();
+}
+
+/// Exercise the real ordered books through the direct, indirect and image
+/// read routines, with bounded buffer/image writers and an unknown writer.
+fn writer_reads(record: &mut dyn FnMut(&Scope)) {
+    use crate::gpu::native_frame::issue::seam::LevelReach;
+    let mut rig = NativeRig::new();
+    rig.arena.base = crate::mem::GUEST_BASE;
+    let mut regs = small_color(0);
+    let color_base = rig.arena.base + COLOR_BASE;
+    set(&mut regs, 0x28c60, (color_base >> 8) as u32);
+    let surface = rig.bind_color(&regs, 0);
+    let raw = good_t(surface.base);
+    let footprint = crate::gpu::native_frame::images::texture_bytes(&raw).unwrap();
+    let args_base = rig.arena.base + ARGS_AT;
+    let range = |i: usize| GuestRange { base: args_base + 32 * i as u64, len: [16, 4, 20, 16, 4, 4, 16][i] };
+    let place = |i| {
+        let range = range(i);
+        Place { range, buf: rig.arena.locate(range).unwrap() }
+    };
+    let direct = Issue::Indexed { ty: vk::IndexType::UINT16, index: place(0), count: 8, ids: Some(place(1)) };
+    let indirect = Issue::Indirect {
+        indexed: true, args: place(2), count: 1, stride: 20, index: Some((vk::IndexType::UINT16, place(3))),
+        start_loc: 0, count_word: Some(place(4)),
+    };
+    let mut vertex = io(0, Vec::new(), vec![vsharp(range(6).base, 16), Resolved::Image(Tsharp::decode(&raw))]);
+    vertex.reads.push((range(5).base, range(5).len));
+    let mut pixel = io(0, Vec::new(), vec![Resolved::Image(Tsharp::decode(&raw))]);
+    pixel.written[0] = true;
+    let pair = StagePair {
+        vertex, pixel: Some(pixel), instance: Instance::NoSlot, header: None, slot_check: None, key: None, key_indirect: None,
+        deferred: None, key_rt: None, key_rt_indirect: None, presence: u32::MAX, pixel_off: None,
+    };
+    let vertex_items = [Item::Address { res: 0 }, Item::Image { binding: 1, res: 1 }];
+    let pixel_items = [Item::StorageImage { binding: 0, res: 0 }];
+    let items = [&vertex_items[..], &pixel_items[..]];
+    let reads = GuestRange { base: args_base, len: 7 * 32 };
+
+    for (image, memory, missing) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+        rig.unrun = Unrun { run_all: true, cmd: 7, ..Unrun::default() };
+        rig.clear(surface, AREA, 1);
+        if image {
+            rig.unrun.note_image(reads);
+            rig.unrun.note_image(footprint);
+            rig.imgs.refused_write_levels(surface.base, 0, 0, (0, 1));
+            rig.unrun.taint.image_note(surface.base, taint::ALL, 7);
+        }
+        if memory {
+            rig.unrun.note(reads);
+            rig.unrun.note(footprint);
+        }
+        if missing {
+            rig.unrun.raise("fixture_writer_destination_absent");
+        }
+        let NativeRig { lane, rec, imgs, arena, holes, shaders, unrun } = &mut rig;
+        let mut cx = Ctx::replay(Io { arena, rec, holes }, imgs, shaders, unrun);
+        let scope = target_scope(|visit| {
+            let (findings, err) = unrun_findings::<true>(&cx, &pair, items, &direct, None, true, Some(visit));
+            assert_eq!(err, None);
+            assert_eq!(findings.iter().any(|f| f.kind == refusal::UNRUN_WRITER_READ), image || memory || missing);
+            assert_eq!(findings.iter().any(|f| f.kind == hole::READ_BEFORE_WRITE), image || memory || missing);
+            assert!(lane.check_indirect::<true>(&mut cx, &pair, &indirect, Some(visit)).is_ok());
+            let refused = table_entry_unproven_with::<true>(&cx.unrun, cx.images, &raw, LevelReach::WHOLE, Some(visit));
+            assert_eq!(refused, if image || memory || missing { Some(hole::READ_BEFORE_WRITE) } else { None });
+        });
+        for part in 0..=6 {
+            expect(&scope, AT, "draw.writer.buffer_read", part, !(image || memory || missing));
+        }
+        expect(&scope, AT, "draw.writer.unknown_read", 0, !missing);
+        for part in 0..=1 {
+            expect(&scope, AT, "draw.writer.texture_memory", part, !(memory || missing));
+            expect(&scope, AT, "draw.writer.texture_view", part, !image);
+            expect(&scope, AT, "draw.writer.texture_taint", part, !image);
+        }
+        if memory || missing {
+            assert!(!test_native_outcomes(&scope, AT, "draw.writer.texture_view").iter().any(|(part, _)| *part == 2));
+        } else {
+            expect(&scope, AT, "draw.writer.texture_view", 2, !image);
+        }
+        record(&scope);
+    }
     rig.finish();
 }
 
@@ -546,15 +658,20 @@ fn resolve_forms(record: &mut dyn FnMut(&Scope)) {
     }
 
     // A resolve view spans one layer if its two 13-bit endpoints are equal.
-    // The complete partition is equal, increasing and decreasing endpoints;
-    // include equal endpoints at both ends of the full field.
+    // The equality partition includes increasing and decreasing endpoints.
+    // CB_COLORn_VIEW.SLICE_MAX above 2047 hits the earlier slot_fields refusal
+    // even when the endpoints are equal.
     for slot in [0, 1] {
-        for (first, last) in [(0, 0), (97, 97), (0x1fff, 0x1fff), (96, 97), (97, 96)] {
+        for (first, last) in [(0, 0), (97, 97), (0x7ff, 0x7ff), (0x1fff, 0x1fff), (96, 97), (97, 96)] {
             let mut input = regs.clone();
             set(&mut input, 0x28c6c + 0x3c * slot, (last << 13) | first);
             let scope = targets(&input);
             expect(&scope, AT, "draw.resolve.pair_form", 5 + slot as u8, first == last);
-            assert_eq!(targets::decode_resolve(&input).is_ok(), first == last);
+            if last > 0x7ff {
+                assert_eq!(targets::decode_resolve(&input).err(), Some(targets::refusal::TARGET_VIEW_SLICE_MAX_WIDE));
+            } else {
+                assert_eq!(targets::decode_resolve(&input).is_ok(), first == last);
+            }
             record(&scope);
         }
     }
@@ -609,12 +726,11 @@ fn resolve_recording(record: &mut dyn FnMut(&Scope)) {
         set(&mut no_backing, 0x28c60 + 0x3c * slot, 0);
         let scope = target_scope(|visit| {
             let mut cx = rig.context();
-            if slot == 0 {
-                assert!(bind_draw_color::<true>(&mut cx, &no_backing, 0, Some((area, 1)), None,
-                    survey::RESOLVE_VIEW, Some(visit)).is_err());
-            } else {
-                assert!(bind_resolve_destination::<true>(&mut cx, &no_backing, Some(visit)).is_err());
-            }
+            let source = bind_draw_color::<true>(&mut cx, &no_backing, 0, Some((area, 1)), Some(visit));
+            let dest = bind_resolve_destination::<true>(&mut cx, &no_backing, Some(visit));
+            assert_eq!(source.is_err(), slot == 0);
+            assert_eq!(dest.is_err(), slot == 1);
+            assert!(admit_resolve_views::<true>(source, dest, Some(visit)).is_err());
         });
         expect(&scope, AT, "draw.resolve.target_view", slot as u8, false);
         record(&scope);
@@ -698,12 +814,21 @@ fn colour_pass_and_bindings(record: &mut dyn FnMut(&Scope)) {
         let mut bound = None;
         for (input, pass) in [(&regs, true), (&missing_base, false)] {
             let scope = target_scope(|visit| {
-                let result = bind_draw_color::<true>(&mut rig.context(), input, slot, None, Some(COLOR_BASE),
-                    survey::TARGET_NATIVE_BIND, Some(visit));
+                let attempt = bind_draw_color::<true>(&mut rig.context(), input, slot, None, Some(visit));
+                let mut strict = Vec::new();
+                let strict_result = admit_color_attachment::<false>(attempt, slot as u8, Some(COLOR_BASE),
+                    &mut strict, &mut None, Some(visit));
+                let mut attached = Vec::new();
+                let mut clear = None;
+                let result = admit_color_attachment::<true>(attempt, slot as u8, Some(COLOR_BASE), &mut attached, &mut clear, Some(visit));
+                assert_eq!(result, strict_result);
+                assert_eq!(strict, attached);
                 assert_eq!(result.is_ok(), pass);
-                if let Ok((surface, _)) = result { bound = Some(surface); }
+                assert_eq!(attached.len(), usize::from(pass));
+                if pass { bound = attached[0]; }
             });
             expect(&scope, AT, "draw.target.native_binding", slot as u8, pass);
+            assert_eq!(test_native_outcomes(&scope, AT, "draw.target.native_binding"), [(slot as u8, pass)]);
             record(&scope);
         }
         let surface = bound.unwrap();
@@ -754,7 +879,9 @@ fn colour_pass_and_bindings(record: &mut dyn FnMut(&Scope)) {
     set(&mut no_backing, 0x28050, 0);
     for (regs, pass) in [(&good, true), (&no_backing, false)] {
         let scope = target_scope(|visit| {
-            assert_eq!(bind_draw_depth::<true>(&mut rig.context(), regs, None, false, SMALL_DEPTH, Some(visit)).is_ok(), pass);
+            let attempt = bind_draw_depth::<true>(&mut rig.context(), regs, None, false, Some(visit));
+            let result = admit_depth_attachment::<true>(attempt, SMALL_DEPTH, Some(visit));
+            assert_eq!(result.is_ok_and(|(surface, _)| surface.is_some()), pass);
         });
         expect(&scope, AT, "draw.target.native_binding", 8, pass);
         record(&scope);

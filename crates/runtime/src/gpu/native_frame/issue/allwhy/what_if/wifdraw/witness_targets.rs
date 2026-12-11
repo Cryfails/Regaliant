@@ -1047,7 +1047,7 @@ fn target_binds(record: &mut dyn FnMut(&Scope)) {
             holes: &mut holes,
         };
         observe(|visit| {
-            let _ = images.bind_depth_with::<true>(&mut io, regs, false, Some(visit));
+            let _ = images.bind_depth_with::<true, false>(&mut io, regs, false, Some(visit));
         })
     };
     let regs = depth_regs(true, false);

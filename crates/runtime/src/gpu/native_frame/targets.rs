@@ -790,17 +790,7 @@ pub(super) fn cb_mode(regs: &Regs) -> u32 {
 }
 
 pub(super) fn is_cb_resolve_mode(mode: u32) -> bool {
-    resolve_route::<false>(mode, None)
-}
-
-pub(super) fn resolve_route<const REPORT: bool>(mode: u32, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    let resolve = mode == CB_MODE_RESOLVE;
-    if REPORT && let Some(visit) = visit {
-        use super::issue::allwhy::what_if::{Rule, wifdraw::Edge};
-        visit.branch_for(Rule::DrawRoute, 0, if resolve { Edge::Pass } else { Edge::Fail },
-            Some(u64::from(mode)), None, DecisionForm::Selector("resolve"));
-    }
-    resolve
+    super::draw::resolve_route::<false>(mode, None)
 }
 
 fn color_extent(attrib2: u32) -> (u32, u32) {

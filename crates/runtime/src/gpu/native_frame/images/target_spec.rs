@@ -1355,14 +1355,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn bind_depth(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
-        self.bind_depth_with::<false>(io, regs, defer, None)
+        self.bind_depth_with::<false, false>(io, regs, defer, None)
     }
 
     pub(super) fn bind_depth_draw_with<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(super::super::issue::barrier::Held, bool)>, defer: bool,
         shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
         self.depth_bindings.depth_pattern = pattern;
-        let surface = self.bind_depth_with::<WHAT_IF>(io, regs, defer, shadow);
+        let surface = self.bind_depth_with::<WHAT_IF, false>(io, regs, defer, shadow);
         self.depth_bindings.depth_pattern = None;
         if D::ENABLED {
             self.note_bind(stand_before, || surface.is_ok(), || super::super::issue::allwhy::ImageWork::Target(None));
@@ -1370,8 +1370,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         surface
     }
 
-    pub(super) fn bind_depth_with<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+    pub(super) fn bind_depth_with<const WHAT_IF: bool, const INERT: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let result = self.finish_depth_bind::<WHAT_IF>(io, regs, defer, shadow.as_deref_mut());
+        if WHAT_IF && INERT && let Some(visit) = &mut shadow {
+            match &result {
+                Ok((surface, _)) => visit.branch(wifdraw::INERT_DEPTH_SETUP, 1, wifdraw::Edge::Pass,
+                    Some(surface.base), None, wifdraw::DecisionForm::Exact),
+                Err(why) => visit.branch(wifdraw::INERT_DEPTH_SETUP, 1, wifdraw::Edge::Fail,
+                    None, Some(*why), wifdraw::DecisionForm::Exact),
+            }
+        }
         target_gate::<WHAT_IF, _>(shadow, DEPTH_BIND, 8, result, None)
     }
 

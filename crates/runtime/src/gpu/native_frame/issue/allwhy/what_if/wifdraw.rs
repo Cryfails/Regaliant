@@ -8,6 +8,9 @@ use crate::gpu::native_frame::draw::{DrawBranch, DrawGate, ProductionCheck, surv
 use std::collections::HashMap;
 
 pub(crate) const REGISTERS: &str = "AMD Mesa gfx103.json; AGC register writers and CLEAR_STATE";
+pub(crate) const INERT_DEPTH_SETUP: DrawRule = DrawRule::new(
+    "draw.inert_depth_setup", "-", "Vulkan VkImageViewCreateInfo; native image-store admission",
+);
 pub(crate) const PACKET: &str = "AMD PAL gfx9_plus_merged_f32_pfp_pm4_packets.h; AGC private draw decoder";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -102,7 +105,53 @@ pub(crate) enum Domain {
     DepthWriterCover,
     /// An unknown nonempty write may be anywhere the guest memory map permits.
     WriterOverlap { read: Option<(u64, u64)> },
+    WriterRead { feasible: u8, pass: u8 },
 }
+
+/// The consumer of an ordered writer range. Each role has its own audit row
+/// part even when it shares the same production overlap predicate.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WriterRead {
+    DirectIndex,
+    InstanceIds,
+    StageInput,
+    ShaderBuffer,
+    IndirectArgs,
+    IndirectCount,
+    IndirectIndex,
+    TextureMemory,
+    TableEntryMemory,
+}
+
+impl WriterRead {
+    pub(crate) const fn rule(self) -> (DrawRule, u8) {
+        let (id, part) = match self {
+            Self::DirectIndex => ("draw.writer.buffer_read", 0),
+            Self::InstanceIds => ("draw.writer.buffer_read", 1),
+            Self::StageInput => ("draw.writer.buffer_read", 2),
+            Self::ShaderBuffer => ("draw.writer.buffer_read", 3),
+            Self::IndirectArgs => ("draw.writer.buffer_read", 4),
+            Self::IndirectCount => ("draw.writer.buffer_read", 5),
+            Self::IndirectIndex => ("draw.writer.buffer_read", 6),
+            Self::TextureMemory => ("draw.writer.texture_memory", 0),
+            Self::TableEntryMemory => ("draw.writer.texture_memory", 1),
+        };
+        (DrawRule::new(id, "-", "Unrun::covers / covers_memory; FileHost::valid and guest bounds"), part)
+    }
+}
+
+pub(crate) const TEXTURE_WRITER_VIEW: DrawRule = DrawRule::new(
+    "draw.writer.texture_view", "-", "ImageStore::unproven_contents_why / unproven_contents; ordered image ledger",
+);
+pub(crate) const TEXTURE_WRITER_TAINT: DrawRule = DrawRule::new(
+    "draw.writer.texture_taint", "-", "UnrunBook::image_taint_roots; ordered image taint book",
+);
+pub(crate) const UNKNOWN_WRITER_READ: DrawRule = DrawRule::new(
+    "draw.writer.unknown_read", "-", "Unrun::unknown; ordered writer book",
+);
+
+const WRITER_CLASSES: [&str; 4] = ["buffer_overlap", "buffer_disjoint", "image_overlap", "image_disjoint"];
+const MISSING_WRITER_PARTITION: &str = "missing_writer_destination_partition";
 
 impl Domain {
     pub(super) fn report(self, reason: &str) -> String {
@@ -142,11 +191,15 @@ impl Domain {
             Self::DepthWriterCover => ("DEPENDS", "domain=producer_cover:bool pass=overwrites_same_plane_layers_and_rectangle fail=uncovered_read".to_owned()),
             Self::WriterOverlap { read } => {
                 let (lo, hi) = (crate::mem::GUEST_BASE, crate::mem::GUEST_END);
-                let outcome = if self.passes_for_all() { "PASSES-FOR-ALL" } else if self.fails_for_all() { "FAILS-FOR-ALL" } else { "DEPENDS" };
                 match read {
-                    Some((start, end)) => (outcome, format!("domain={lo:#x}<=first<last<={hi:#x} read={start:#x}..{end:#x} pass=(last<={start:#x})||(first>={end:#x}) fail=(last>{start:#x})&&(first<{end:#x})")),
-                    None => (outcome, format!("domain={lo:#x}<=first<last<={hi:#x} pass=destination_disjoint_from_dependent_read fail=destination_overlaps_dependent_read")),
+                    Some((start, end)) => ("DEPENDS", format!("domain={lo:#x}<=first<last<={hi:#x} read={start:#x}..{end:#x} pass=disjoint fail=overlap")),
+                    None => ("DEPENDS", format!("domain={lo:#x}<=first<last<={hi:#x} pass=destination_disjoint_from_dependent_read fail=destination_overlaps_dependent_read")),
                 }
+            }
+            Self::WriterRead { feasible, pass } => {
+                let (lo, hi) = (crate::mem::GUEST_BASE, crate::mem::GUEST_END);
+                let outcome = if self.passes_for_all() { "PASSES-FOR-ALL" } else if self.fails_for_all() { "FAILS-FOR-ALL" } else { "DEPENDS" };
+                (outcome, format!("domain={lo:#x}<=first<last<={hi:#x} writer_classes=buffer_overlap,buffer_disjoint,image_overlap,image_disjoint feasible_bits={feasible:#x} pass_bits={pass:#x}"))
             }
             Self::EnumSubset { feasible, pass } => {
                 let fail = feasible & !pass;
@@ -170,7 +223,7 @@ impl Domain {
             || matches!(self, Self::PlaneBase { lo: Some(lo), low_mask, .. } if lo & low_mask != 0)
             || matches!(self, Self::PlaneBase { lo: Some(0), hi: Some(0), .. })
             || matches!(self, Self::TableIndex { entries: 0 } | Self::IndirectSelection { max: Some(0) } | Self::EnumSubset { pass: 0, .. })
-            || matches!(self, Self::WriterOverlap { read: Some((start, end)) } if start <= crate::mem::GUEST_BASE && end >= crate::mem::GUEST_END)
+            || matches!(self, Self::WriterRead { pass: 0, .. })
     }
 
     fn passes_for_all(self) -> bool {
@@ -181,8 +234,7 @@ impl Domain {
             || matches!(self, Self::PlaneBase { lo, hi, low_mask }
                 if lo.map_or(low_mask == 0, |lo| lo & low_mask == 0) && (lo.unwrap_or(0) != 0 || hi.unwrap_or(0) != 0))
             || matches!(self, Self::EnumSubset { feasible, pass } if feasible == pass)
-            || matches!(self, Self::WriterOverlap { read: Some((start, end)) }
-                if start >= end || end <= crate::mem::GUEST_BASE || start >= crate::mem::GUEST_END)
+            || matches!(self, Self::WriterRead { feasible, pass } if feasible == pass)
     }
 
     pub(super) fn category(self, conditional: bool) -> Option<u8> {
@@ -476,6 +528,12 @@ impl Visit<'_> {
         self.record_decision(rule, part, value, reason, form, NativePredicate::deciding(id, branch));
     }
 
+    #[track_caller]
+    pub(crate) fn writer_coverage(&mut self, rule: DrawRule, edge: Edge, cause: Option<&'static str>) {
+        self.branch(rule, 0, edge, None, cause, DecisionForm::Exact);
+        self.branch(UNKNOWN_DESTINATION, 0, edge, None, cause, DecisionForm::Exact);
+    }
+
     pub(crate) fn check(&mut self, rule: DrawRule, part: u8, outcome: Outcome, value: Option<u64>) {
         let id = self.scope.draw_rules.intern(rule);
         self.scope.check(self.at, Rule::DrawCoverage(id), part, outcome, value);
@@ -737,13 +795,67 @@ impl Visit<'_> {
             value: Some(range.base), reason: Some(reason), guard: Default::default(), blockers,
         });
     }
+
+    pub(crate) fn missing_writer<const TEXTURE_MEMORY: bool>(&mut self, reader: WriterRead, read: GuestRange, book: &Unrun) {
+        use crate::gpu::native_frame::draw::{WriterRangeBook, writer_range_decision};
+        use crate::mem::{GUEST_BASE, GUEST_END};
+
+        // FileHost::valid bounds any nonempty destination to [GUEST_BASE, GUEST_END).
+        // Relative to the actual read interval, every destination overlaps or
+        // is disjoint. A single byte in the intersection or its complement
+        // represents each feasible class: both predicates look only for an
+        // overlap, and only buffer-like reads include image spans. Those are
+        // the two writer kinds in Unrun::note / note_image. Multiple missing
+        // writers combine by OR; a pass requires every destination to miss.
+        let start = read.base.max(GUEST_BASE);
+        let end = read.base.saturating_add(read.len).min(GUEST_END);
+        let overlap = (start < end).then_some(start);
+        let disjoint = if overlap.is_none() || start > GUEST_BASE {
+            Some(GUEST_BASE)
+        } else {
+            (end < GUEST_END).then_some(end)
+        };
+
+        // A known run-all span (or a known device-ranged writer for texture
+        // memory) dominates every hypothetical destination. Use the production
+        // known-writer check before considering only the missing input.
+        let known = if TEXTURE_MEMORY { book.covers_memory_known(read) } else { book.covers_known(read) };
+        let mut feasible = 0;
+        let mut pass = 0;
+        for (class, (label, base)) in WRITER_CLASSES.into_iter().zip([overlap, disjoint, overlap, disjoint]).enumerate() {
+            let Some(base) = base else { continue };
+            let bit = 1 << class;
+            feasible |= bit;
+
+            let mut representative = Unrun::default();
+            let probe = if known {
+                WriterRangeBook::Known(book)
+            } else {
+                if class < 2 { representative.ranges.add(base, base + 1); }
+                else { representative.images.add(base, base + 1); }
+                WriterRangeBook::Ordered(BookRef::Plain(&representative))
+            };
+            // No speculative writes are inserted in the real replay book.
+            // The edge is diagnostic; only the real input carries exact evidence.
+            if !writer_range_decision::<true, TEXTURE_MEMORY>(
+                probe, reader, read,
+                Some((self, DecisionForm::Tainted(MISSING_WRITER_PARTITION), Some(label))),
+            ) {
+                pass |= bit;
+            }
+        }
+        let (rule, part) = reader.rule();
+        self.named(rule, part, Outcome::DrawDomain(Domain::WriterRead { feasible, pass }), Some(read.base),
+            if known { "known_run_all_writer_blocks_every_destination" } else { "guest_destination_overlap_by_writer_kind" });
+    }
 }
 
 const UNKNOWN_DESTINATION: DrawRule = DrawRule::new(
     "draw.refused_writer_unbounded_destination", "-", "guest memory map; command-ordered native Unrun range and image ledger",
 );
 
-/// Keep declared ranges and bound any unknown remainder by the guest memory map.
+/// Report the ranges appended by a refusal. Only the engine branch that
+/// records a bounded or unbounded destination may supply a witness.
 #[derive(Clone, Copy)]
 pub(crate) struct WriterMark {
     log: usize,
@@ -768,30 +880,29 @@ impl WriterMark {
                 epoch,
             });
         }
-        // The writer ledger increments this counter for every destination
-        // it cannot bound. A refusal only supplies a complete writer set if
-        // this command appended no such destination.
-        let bounded = decision_for_writer_delta(rule, self.unknown, book.unknown);
         let count = blockers.len() as u64;
         let rule = Rule::DrawCoverage(visit.scope.draw_rules.intern(rule));
-        visit.scope.checks.entry(visit.at).or_default().push(Check {
+        let checks = visit.scope.checks.entry(visit.at).or_default();
+        let unbounded = book.unknown > self.unknown;
+        if let Some(coverage) = checks.iter_mut().rev().find(|check| check.rule == rule && check.native.is_some()) {
+            coverage.value = Some(count);
+            coverage.blockers = blockers;
+        } else {
+            checks.push(Check {
             range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: None, image_native: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
-            rule, part: 0, records: None, native: Some(bounded), outcome: Outcome::Exact(bounded.passed()), value: Some(count),
-            reason: Some(cause), guard: Default::default(), blockers,
-        });
-        let destination = decision_for_writer_delta(UNKNOWN_DESTINATION, self.unknown, book.unknown);
-        if count != 0 || !destination.passed() {
-            visit.marked(UNKNOWN_DESTINATION, 0, None, cause, destination, None);
+                rule, part: 0, records: None, native: None, outcome: Outcome::Exact(!unbounded), value: Some(count),
+                reason: Some(cause), guard: Default::default(), blockers,
+            });
         }
-        if !destination.passed() {
+        if unbounded {
             let rule = Rule::DrawCoverage(visit.scope.draw_rules.intern(UNKNOWN_DESTINATION));
             visit.scope.checks.entry(visit.at).or_default().push(Check {
             range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: None, image_native: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
-                rule, part: 0, records: None, native: None, outcome: Outcome::DrawDomain(Domain::WriterOverlap { read: None }),
+                rule, part: 0, records: None, native: None, outcome: Outcome::Unresolved("unknown_destination_reads_evaluated_at_consumers"),
                 value: None, reason: Some(cause), guard: Default::default(), blockers: vec![Blocker {
                     source: "refused_writer_destination_envelope",
                     writer: (book.cmd != Unrun::NO_CMD).then_some(book.cmd),
@@ -800,12 +911,6 @@ impl WriterMark {
             });
         }
     }
-}
-
-fn decision_for_writer_delta(rule: DrawRule, before: u64, after: u64) -> NativePredicate {
-    let edge = if after > before { Edge::Fail } else { Edge::Pass };
-    let branch = Branch { site: std::panic::Location::caller(), edge };
-    NativePredicate::deciding(rule.id(), branch)
 }
 
 pub(crate) fn mask(word: Option<u32>, checked_bits: u32, expected: u32) -> Outcome {
@@ -855,6 +960,7 @@ mod tests {
         predicates: BTreeMap<&'static str, &'static str>,
         invalid: BTreeMap<(&'static str, &'static str), String>,
         scopes: usize,
+        writer_partitions: std::collections::BTreeSet<(&'static str, u8, &'static std::panic::Location<'static>)>,
         decisions: BTreeMap<(&'static str, u8, &'static std::panic::Location<'static>), u8>,
         image: BTreeMap<
             (&'static str, Option<u8>, &'static std::panic::Location<'static>),
@@ -915,10 +1021,11 @@ mod tests {
             | "planes.rs" | "refill.rs" | "target_spec.rs")
     }
 
-    fn decision_file(owner: &str) -> Option<&str> {
+    fn decision_file<'a>(owner: &'a str, id: &str) -> Option<&'a str> {
         let (file, _) = owner.split_once("::")?;
         match file {
             "draw.rs" | "draw/color_pass.rs" | "regvalid.rs" | "targets.rs" | "targets/reserved_bits.rs" => Some(file),
+            "images/target_spec.rs" if id == INERT_DEPTH_SETUP.id => Some(file),
             _ => None,
         }
     }
@@ -930,7 +1037,9 @@ mod tests {
         match (id, part) {
             ("draw.index.restart", _) => vec![2, 4],
             ("draw.resolve.pair_form", _) => (0..=7).collect(),
-            ("draw.inert_depth_setup" | "draw.resolve.target_view", _) => vec![0, 1],
+            ("draw.inert_depth_setup" | "draw.resolve.target_view" | "draw.writer.texture_memory" | "draw.writer.texture_taint", _) => vec![0, 1],
+            ("draw.writer.buffer_read", _) => (0..=6).collect(),
+            ("draw.writer.texture_view", _) => vec![0, 1, 2],
             ("draw.resolve.recording", _) => vec![0, 1, 2],
             ("draw.target.native_binding", _) => (0..=8).collect(),
             ("draw.color.slot_selected" | "draw.color_pass.attachment_use" | "draw.color_pass.hole_dedup"
@@ -969,8 +1078,46 @@ mod tests {
             }
         }
 
+        fn observe_writer_partitions(&mut self, scope: &Scope) {
+                for checks in scope.checks.values() {
+                    for (end, report) in checks.iter().enumerate() {
+                        let Outcome::DrawDomain(Domain::WriterRead { feasible, pass }) = report.outcome else { continue };
+                        let count = feasible.count_ones() as usize;
+                        let Some(start) = end.checked_sub(count) else { continue };
+                        let Some(actual) = start.checked_sub(1).and_then(|i| checks.get(i)) else { continue };
+                        let report_key = (report.rule, report.part, report.value);
+                        let Some(branch) = actual.native.and_then(NativePredicate::decision_branch) else { continue };
+                        if feasible == 0 || feasible & !0b1111 != 0 || pass & !feasible != 0
+                            || (actual.rule, actual.part, actual.value) != report_key
+                            || branch.edge != Edge::Fail || actual.outcome != Outcome::Exact(false)
+                            || actual.guard != Default::default() || report.guard != Default::default()
+                        {
+                            continue;
+                        }
+                        let (id, _, _) = report.rule.metadata_with_draw(&scope.draw_rules);
+                        let complete = WRITER_CLASSES.into_iter().enumerate()
+                            .filter(|(class, _)| feasible & (1 << class) != 0)
+                            .zip(&checks[start..end])
+                            .all(|((class, label), leaf)| {
+                                let passed = pass & (1 << class) != 0;
+                                (leaf.rule, leaf.part, leaf.value) == report_key
+                                    && leaf.guard == Default::default()
+                                    && leaf.reason == Some(label)
+                                    && leaf.outcome == Outcome::DrawTainted { pass: passed, evidence: MISSING_WRITER_PARTITION }
+                                    && leaf.native.is_some_and(|native| native.id() == id && native.decision_branch().is_some_and(|edge| {
+                                        edge.site == branch.site && (edge.edge == Edge::Pass) == passed
+                                    }))
+                            });
+                        if complete {
+                            self.writer_partitions.insert((id, report.part, branch.site));
+                        }
+                    }
+                }
+        }
+
         fn observe(&mut self, scope: &Scope, native_inputs: bool) {
             self.scopes += 1;
+            if native_inputs { self.observe_writer_partitions(scope); }
             for carry in &scope.draw_carry {
                 self.insert_image(CARRY.id, 0, carry.verdict.is_ok(), carry.image_branch);
             }
@@ -1056,17 +1203,14 @@ mod tests {
                         continue;
                     }
                 }
-                if let Some(file) = decision_file(owner) {
+                if let Some(file) = decision_file(owner, id) {
                     let missing: Vec<u8> = shared_parts(id, part).into_iter().filter(|part| {
                         !self.decisions.iter().any(|(&(found, observed, site), &edges)| {
                             let source = site.file().replace('\\', "/");
-                            let from_owner = source.ends_with(&format!("/native_frame/{file}"));
-                            let shared_site = match *id {
-                                "draw.color_route" | "draw.targets.decoded" => source.ends_with("/native_frame/targets.rs"),
-                                "draw.refused_writer_set" | "draw.refused_writer_unbounded_destination" => source.ends_with("/what_if/wifdraw.rs"),
-                                _ => false,
-                            };
-                            found == *id && *part == observed && edges == 3 && (from_owner || shared_site)
+                            found == *id && *part == observed && edges == 3
+                                && source.ends_with(&format!("/native_frame/{file}"))
+                                && (!matches!(*id, "draw.writer.buffer_read" | "draw.writer.texture_memory")
+                                    || self.writer_partitions.contains(&(found, observed, site)))
                         })
                     }).collect();
                     if !missing.is_empty() {
@@ -1116,6 +1260,9 @@ mod tests {
 
     fn lane(gap: &str) -> &'static str {
         let owner = gap.split_once(": ").and_then(|(_, row)| row.split_whitespace().next()).unwrap_or("");
+        if gap.contains(INERT_DEPTH_SETUP.id) {
+            return "wifdraw4c";
+        }
         if images::witness_targets::owns(owner) {
             return "wifdraw4b";
         }
@@ -1301,6 +1448,111 @@ mod tests {
     }
 
     #[test]
+    fn draw_witness_audit_rejects_bind_and_writer_reports() {
+        const TARGET_NATIVE_BIND: DrawRule = DrawRule::new("draw.target.native_binding", "-", "fixture");
+        const REFUSED_WRITERS: DrawRule = DrawRule::new("draw.refused_writer_set", "-", "fixture");
+        let mut scope = Scope::default();
+        let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
+        let mut visit = Visit { at, scope: &mut scope };
+        for bind_result in [Ok(()), Err("fixture_bind_refusal")] {
+            visit.result(TARGET_NATIVE_BIND, 0, &bind_result, None);
+            visit.result(INERT_DEPTH_SETUP, 1, &bind_result, None);
+            // The draw caller could even tag both discarded results at the
+            // same site. Only the image-store admission site can count.
+            let edge = if bind_result.is_ok() { Edge::Pass } else { Edge::Fail };
+            visit.branch(INERT_DEPTH_SETUP, 1, edge, None, bind_result.err(), DecisionForm::Exact);
+        }
+        let mut ledger = Unrun::default();
+        let mut book = UnrunBook::replay(&mut ledger);
+        for unknown in [false, true] {
+            let mark = WriterMark::before(&book).unwrap();
+            if unknown { book.raise("fixture_unknown_writer"); }
+            mark.visit(&mut visit, REFUSED_WRITERS, &book, 0, "fixture_refusal");
+            // Even a pair of counters tagged at one report site is inadmissible.
+            let edge = if unknown { Edge::Fail } else { Edge::Pass };
+            visit.writer_coverage(REFUSED_WRITERS, edge, None);
+        }
+        let mut witnesses = Witnesses::default();
+        witnesses.observe(&scope, true);
+        let rows = "header\n\
+            draw.rs::prepare_group\tdraw.target.native_binding\tdraw\tE\tVulkan\t0\tvisit\n\
+            images/target_spec.rs::bind_depth_with\tdraw.inert_depth_setup\tdraw\tE\tVulkan\t1\tvisit\n\
+            draw.rs::draw_with\tdraw.refused_writer_set\tdraw\tP\tledger\t0\tvisit\n\
+            draw.rs::draw_with\tdraw.refused_writer_unbounded_destination\tdraw\tP\tledger\t0\tvisit";
+        let missing = witnesses.missing(rows, |_| true);
+        assert_eq!(missing.len(), 4);
+        assert!(missing.iter().any(|gap| gap.contains("draw.inert_depth_setup [1]")));
+    }
+
+    #[test]
+    fn draw_missing_writer_partition_uses_each_range_predicate() {
+        use crate::gpu::native_frame::draw::{WriterRangeBook, writer_range_decision};
+        use crate::mem::{GUEST_BASE, GUEST_END};
+        let read = GuestRange { base: GUEST_BASE + 8, len: 8 };
+        let whole = GuestRange { base: GUEST_BASE, len: GUEST_END - GUEST_BASE };
+        let empty = GuestRange { len: 0, ..read };
+        let outside = GuestRange { base: GUEST_END, len: 1 };
+        let mut book = Unrun { run_all: true, ..Unrun::default() };
+        book.raise("unknown_destination");
+
+        fn check<const TEXTURE: bool>(book: &Unrun, read: GuestRange, feasible: u8, pass: u8) {
+            let reader = if TEXTURE { WriterRead::TextureMemory } else { WriterRead::ShaderBuffer };
+            let mut scope = Scope::default();
+            let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
+            let mut visit = Visit { at, scope: &mut scope };
+            assert!(writer_range_decision::<true, TEXTURE>(WriterRangeBook::Ordered(BookRef::Plain(book)), reader, read,
+                Some((&mut visit, DecisionForm::Exact, None))));
+            visit.missing_writer::<TEXTURE>(reader, read, book);
+            let checks = &scope.checks[&at];
+            let report = checks.last().unwrap();
+            assert_eq!(report.outcome, Outcome::DrawDomain(Domain::WriterRead { feasible, pass }));
+            assert!(report.native.is_none());
+            let decision = checks[0].native.unwrap().decision_branch().unwrap().site;
+            let leaves = &checks[1..checks.len() - 1];
+            let outcomes: Vec<_> = WRITER_CLASSES.into_iter().enumerate()
+                .filter(|(i, _)| feasible & (1 << i) != 0).map(|(i, label)| (label, pass & (1 << i) != 0)).collect();
+            assert_eq!(leaves.len(), outcomes.len());
+            for (leaf, (label, pass)) in leaves.iter().zip(outcomes) {
+                let branch = leaf.native.unwrap().decision_branch().unwrap();
+                assert_eq!(branch.site, decision);
+                assert_eq!(branch.edge, if pass { Edge::Pass } else { Edge::Fail });
+                assert_eq!(leaf.outcome, Outcome::DrawTainted { pass, evidence: MISSING_WRITER_PARTITION });
+                assert_eq!(leaf.reason, Some(label));
+            }
+            let mut witnesses = Witnesses::default();
+            witnesses.observe(&scope, true);
+            assert_eq!(witnesses.writer_partitions.len(), 1);
+            assert_eq!(witnesses.decisions.values().copied().collect::<Vec<_>>(), [2], "a hypothetical pass cannot count as a real pass");
+            scope.checks.get_mut(&at).unwrap().remove(1);
+            let mut incomplete = Witnesses::default();
+            incomplete.observe(&scope, true);
+            assert!(incomplete.writer_partitions.is_empty());
+        }
+
+        check::<false>(&book, read, 0b1111, 0b1010);
+        check::<true>(&book, read, 0b1111, 0b1110);
+        check::<false>(&book, whole, 0b0101, 0);
+        check::<true>(&book, whole, 0b0101, 0b0100);
+        for read in [empty, outside] {
+            check::<false>(&book, read, 0b1010, 0b1010);
+            check::<true>(&book, read, 0b1010, 0b1010);
+        }
+
+        let mut image = book.clone();
+        image.note_image(read);
+        check::<false>(&image, read, 0b1111, 0);
+        check::<true>(&image, read, 0b1111, 0b1110);
+
+        let mut memory = book.clone();
+        memory.note(read);
+        check::<false>(&memory, read, 0b1111, 0);
+        check::<true>(&memory, read, 0b1111, 0);
+        book.device_ranged("real_device_writer");
+        check::<false>(&book, read, 0b1111, 0b1010);
+        check::<true>(&book, read, 0b1111, 0);
+    }
+
+    #[test]
     fn target_type_partition_matches_real_views_including_the_interior_encoding() {
         let mut regs = Regs::unwritten();
         // A bound colour format while RESOURCE_TYPE itself has no write.
@@ -1391,16 +1643,17 @@ mod tests {
             mark.visit(&mut visit, rule, &book, epoch, "fixture_refusal");
             let checks = &scope.checks[&at];
             let check = &checks[0];
-            assert_eq!(checks.len(), if epoch == 7 { 2 } else { 3 });
+            assert_eq!(checks.len(), if epoch == 7 { 1 } else { 2 });
             assert_eq!(check.value, Some(1));
             assert_eq!(check.blockers, [Blocker {
                 source: "refused_image_writer", writer: Some(11), base: 0x1004, len: 8, epoch,
             }]);
             assert_eq!(check.outcome, Outcome::Exact(epoch == 7));
-            assert_eq!(checks[1].outcome, Outcome::Exact(epoch == 7));
+            assert!(check.native.is_none());
             if epoch == 8 {
-                let bound = &checks[2];
-                assert_eq!(bound.outcome, Outcome::DrawDomain(Domain::WriterOverlap { read: None }));
+                let bound = &checks[1];
+                assert_eq!(bound.outcome, Outcome::Unresolved("unknown_destination_reads_evaluated_at_consumers"));
+                assert!(bound.native.is_none());
                 assert_eq!((bound.blockers[0].base, bound.blockers[0].len, bound.blockers[0].writer),
                     (crate::mem::GUEST_BASE, crate::mem::GUEST_END - crate::mem::GUEST_BASE, Some(11)));
             }

@@ -860,8 +860,7 @@ impl Unrun {
 
     #[inline]
     pub(in crate::gpu::native_frame) fn writer_coverage<const OBSERVE: bool>(&self, r: GuestRange) -> super::super::draw::ProductionCheck<bool> {
-        let end = r.base.saturating_add(r.len);
-        let covered = self.unknown > 0 || self.ranges.overlaps(r.base, end) || self.images.overlaps(r.base, end);
+        let covered = self.unknown > 0 || self.covers_known(r);
         super::super::draw::ProductionCheck::new::<OBSERVE>("issue/seam.rs::Unrun::writer_coverage", covered, |covered| {
             if *covered { Err("unrun_writer") } else { Ok(()) }
         })
@@ -876,7 +875,13 @@ impl Unrun {
     /// The same for a texture read: an image a skipped command would have written is the image store's to name
     /// (`read_before_write`, by the surface's base), so only the buffer-like writes and the unknown count here.
     pub fn covers_memory(&self, r: GuestRange) -> bool {
-        self.unknown > 0 || self.ranged > 0 || self.ranges.overlaps(r.base, r.base.saturating_add(r.len))
+        self.unknown > 0 || self.covers_memory_known(r)
+    }
+
+    /// Texture-memory coverage from the run-all book before considering a skipped writer with no destination.
+    #[inline]
+    pub(crate) fn covers_memory_known(&self, r: GuestRange) -> bool {
+        self.ranged > 0 || self.ranges.overlaps(r.base, r.base.saturating_add(r.len))
     }
 }
 

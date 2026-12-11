@@ -489,7 +489,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             match (&v_items, &p_items) {
                 (Ok(v), Ok(p)) => {
                     let dummy = Issue::Auto(0);
-                    let (findings, _) = unrun_findings(cx, pair, [v, p], issue.as_ref().unwrap_or(&dummy), cx.io.arena.submission(at.queue, at.submit), true);
+                    let (findings, _) = unrun_findings::<false>(cx, pair, [v, p], issue.as_ref().unwrap_or(&dummy), cx.io.arena.submission(at.queue, at.submit), true, None);
                     for f in findings {
                         out.push(Reason::with(f.kind, f.cascade, f.roots));
                     }
@@ -584,7 +584,7 @@ pub(super) const DEPTH_OVERWRITE: DrawRule = DrawRule::new("draw.depth.overwrite
 pub(super) const TARGET_NATIVE_BIND: DrawRule = DrawRule::new("draw.target.native_binding", "-", "actual native image-store attachment result");
 pub(super) const INERT_REGISTERS: DrawRule = DrawRule::new("draw.inert_registers", "-", REGISTERS);
 pub(super) const INERT_STAGE_CODE: DrawRule = DrawRule::new("draw.inert_stage_code", "-", STAGE_SOURCE);
-pub(super) const INERT_DEPTH_SETUP: DrawRule = DrawRule::new("draw.inert_depth_setup", "-", "Vulkan VkAttachmentLoadOp; depth target ledger and actual bind result");
+pub(super) use wifdraw::INERT_DEPTH_SETUP;
 pub(super) const RESOLVE_SOURCE_LOAD: DrawRule = DrawRule::new("draw.resolve.source_load_plan", "-", "Vulkan VkAttachmentLoadOp and native color load plan");
 pub(super) const RESOLVE_RECORDING: DrawRule = DrawRule::new("draw.resolve.recording", "-", "Vulkan VkRenderingInfo; actual image-use, command buffer and begin-rendering results");
 pub(super) const REFUSED_WRITERS: DrawRule = DrawRule::new("draw.refused_writer_set", "-", "command-ordered native Unrun range and image ledger");
@@ -1304,7 +1304,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             if let Some(visit) = &mut shadow {
                 if let Some(book) = cx.unrun.book() { visit.writer(RANGE_WRITER, part + 3, r, book, refusal::UNRUN_WRITER_READ, cx.io.rec.write_epoch()); }
             }
-            if cx.unrun.covers(r) {
+            if writer_range::<true, false>(&cx.unrun, WriterRead::StageInput, r, shadow.as_deref_mut()) {
                 observe_writers(cx, r, refusal::UNRUN_WRITER_READ, evidence);
                 known = false;
             }
@@ -1416,7 +1416,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                             if let Some(visit) = &mut shadow && let Some(book) = cx.unrun.book() {
                                 visit.writer(RANGE_WRITER, part + 3, r, book, refusal::UNRUN_WRITER_READ, cx.io.rec.write_epoch());
                             }
-                            if cx.unrun.covers(r) {
+                            if writer_range::<true, false>(&cx.unrun, WriterRead::ShaderBuffer, r, shadow.as_deref_mut()) {
                                 observe_writers(cx, r, refusal::UNRUN_WRITER_READ, evidence);
                             }
                         }
@@ -1475,7 +1475,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                                 visit.guarded("table_slot_selected", |visit| {
                                     let uses = io.image_uses_of(res);
                                     let _ = production(Some(visit), STAGE_DYNAMIC, part, Some(which),
-                                        table_entry_admission::<true>(&cx.unrun, &*cx.images, entry.as_ref(), uses.reach));
+                                        table_entry_admission::<true>(&cx.unrun, &*cx.images, entry.as_ref(), uses.reach, None));
                                     if let Some(entry) = entry {
                                         observe_image(cx, &entry.raw, false, true, uses, &mut private, Some(visit));
                                     }
@@ -1979,6 +1979,17 @@ fn what_if_range(c: &CommandCtx<'_>, cx: &Ctx<'_>, part: u8, range: GuestRange, 
     } else {
         visit.check(RANGE_WRITER, part, Outcome::NotApplicable("no_replay_writer_book"), None);
     }
+    if placed.as_ref().is_ok_and(|buf| buf.offset % align == 0) {
+        let reader = match part {
+            0 if matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI) => WriterRead::IndirectIndex,
+            0 => WriterRead::DirectIndex,
+            1 => WriterRead::IndirectCount,
+            2 => WriterRead::IndirectArgs,
+            5 => WriterRead::InstanceIds,
+            _ => unreachable!("draw packet range part"),
+        };
+        writer_range::<true, false>(&cx.unrun, reader, range, Some(visit));
+    }
     placed.ok()
 }
 
@@ -2023,18 +2034,30 @@ fn observe_range(cx: &Ctx<'_>, sub: Option<u32>, range: GuestRange, align: u64, 
     }
 }
 
-fn observe_image(cx: &Ctx<'_>, raw: &[u32; 8], write: bool, read: bool, uses: ImageUses, evidence: &mut allwhy::Evidence, shadow: Option<&mut DrawVisit<'_>>) {
+fn observe_image(cx: &Ctx<'_>, raw: &[u32; 8], write: bool, read: bool, uses: ImageUses, evidence: &mut allwhy::Evidence, mut shadow: Option<&mut DrawVisit<'_>>) {
     cx.images.observe_texture(cx.io.arena, raw, write, uses, evidence);
     if !read { return; }
     let t = Tsharp::decode(raw);
     let (lo, hi) = if write { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, t.last_level, t.min_lod) };
     let layers = super::super::images::texture_layers(raw);
-    if let Ok(r) = super::super::images::texture_bytes(raw) {
-        if cx.unrun.covers_memory(r) {
-            observe_writers(cx, r, hole::READ_BEFORE_WRITE, evidence);
-        }
+    let bytes = super::super::images::texture_bytes(raw);
+    // The storage read uses view contents and taint. Its legacy survey also
+    // reports possible byte writers, which do not decide the storage read.
+    let hit = if write {
+        bytes.is_ok_and(|range| cx.unrun.covers_memory(range))
+    } else {
+        texture_memory_writer::<true>(&cx.unrun, WriterRead::TextureMemory, bytes, shadow.as_deref_mut())
+    };
+    if hit && let Ok(range) = bytes {
+        observe_writers(cx, range, hole::READ_BEFORE_WRITE, evidence);
     }
-    if let Some(visit) = shadow { cx.images.what_if_read_view(t.base, lo, hi, layers, visit); }
+    if let Some(visit) = shadow {
+        texture_writer_contents::<true>(cx.images, t.base, (lo, hi), layers, u8::from(write), Some(visit));
+        if cx.unrun.run_all() {
+            texture_writer_taint::<true>(&cx.unrun, t.base, u8::from(write), Some(visit));
+        }
+        cx.images.what_if_read_view(t.base, lo, hi, layers, visit);
+    }
     cx.images.observe_image_reads(t.base, lo, hi, layers, evidence);
 }
 

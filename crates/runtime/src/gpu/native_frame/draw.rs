@@ -50,7 +50,7 @@ use super::coverproof::{self, StageCover};
 use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
 use super::forms::{self, FormKey, FormRequest};
 use super::issue::taint;
-use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageStore, ImageUse, ImageUses, Recorder, RefillUse, Surface, Use, hole};
+use super::issue::seam::{Area, BookRef, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageStore, ImageUse, ImageUses, Recorder, RefillUse, Surface, Unrun, UnrunBook, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::resolve::{self, GpuRes, Job};
@@ -2570,26 +2570,40 @@ pub(in crate::gpu) fn inert_regs(regs: &Regs) -> bool {
 #[inline]
 fn table_entry_admission<const OBSERVE: bool>(
     unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore,
-    entry: Option<&Tsharp>, reach: super::issue::seam::LevelReach,
+    entry: Option<&Tsharp>, reach: super::issue::seam::LevelReach, shadow: Option<&mut DrawVisit<'_>>,
 ) -> ProductionCheck<Result<(), &'static str>> {
     let result = match entry {
-        Some(entry) => table_entry_unproven(unrun, images, &entry.raw, reach).map_or(Ok(()), Err),
+        Some(entry) => table_entry_unproven_with::<OBSERVE>(unrun, images, &entry.raw, reach, shadow).map_or(Ok(()), Err),
         None => Err("unusable_in_prepare"),
     };
     ProductionCheck::new::<OBSERVE>("draw.rs::table_entry_admission", result, |result| *result)
 }
 
 pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore, t: &[u32; 8], reach: super::issue::seam::LevelReach) -> Option<&'static str> {
+    table_entry_unproven_with::<false>(unrun, images, t, reach, None)
+}
+
+#[inline]
+fn table_entry_unproven_with<const OBSERVE: bool>(
+    unrun: &UnrunBook<'_>, images: &dyn ImageStore, t: &[u32; 8], reach: super::issue::seam::LevelReach,
+    mut shadow: Option<&mut DrawVisit<'_>>,
+) -> Option<&'static str> {
     if !unrun.is_replay() {
         return None;
     }
-    if super::images::texture_bytes(t).is_ok_and(|r| unrun.covers_memory(r)) {
+    if texture_memory_writer::<OBSERVE>(unrun, WriterRead::TableEntryMemory, super::images::texture_bytes(t), shadow.as_deref_mut()) {
         return Some(hole::READ_BEFORE_WRITE);
     }
-    // Level by level over the view, as `check_unrun_reads` asks for an `Image` item.
+    // The ordered image ledger supplies the view's contents independently of
+    // any missing byte destination in the buffer writer book.
     let d = Tsharp::decode(t);
     let (lo, hi) = reach.levels(d.base_level, d.last_level, d.min_lod);
-    images.unproven_contents(d.base, lo, hi, super::images::texture_layers(t)).map(|(name, _level)| name)
+    let unproven = images.unproven_contents(d.base, lo, hi, super::images::texture_layers(t));
+    if OBSERVE && let Some(visit) = shadow {
+        visit.branch(TEXTURE_WRITER_VIEW, 2, writer_edge(unproven.is_some()), Some(d.base),
+            unproven.map(|(name, _)| name), DecisionForm::Exact);
+    }
+    unproven.map(|(name, _level)| name)
 }
 
 /// The layout a sampled view of a draw is bound in, and the key purpose of its slot: the layout the draw's declared use leaves
@@ -3592,13 +3606,23 @@ fn draw_predication<const REPORT: bool>(predicated: bool, visit: Option<&mut Dra
     !predicated
 }
 
+#[inline]
+pub(super) fn resolve_route<const REPORT: bool>(mode: u32, visit: Option<&mut DrawVisit<'_>>) -> bool {
+    let resolve = mode == targets::CB_MODE_RESOLVE;
+    if REPORT && let Some(visit) = visit {
+        visit.branch_for(allwhy::what_if::Rule::DrawRoute, 0, if resolve { Edge::Pass } else { Edge::Fail },
+            Some(u64::from(mode)), None, DecisionForm::Selector("resolve"));
+    }
+    resolve
+}
+
 fn what_if_route(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scope) {
     use allwhy::what_if::{Outcome, Rule, wifdraw::Visit};
     use super::regs::regvalid;
     let mode = c.regs.proven_addr(targets::CB_COLOR_CONTROL).then(|| targets::cb_mode(c.regs));
     match mode {
         Some(mode) => {
-            targets::resolve_route::<true>(mode, Some(&mut Visit { at, scope: shadow }));
+            resolve_route::<true>(mode, Some(&mut Visit { at, scope: shadow }));
         }
         None => {
             use allwhy::what_if::wifdraw;
@@ -4097,6 +4121,94 @@ pub(super) fn image_roots(cx: &Ctx<'_>, base: u64, range: Option<GuestRange>) ->
     v
 }
 
+#[inline(always)]
+fn writer_edge(blocked: bool) -> Edge {
+    if blocked { Edge::Fail } else { Edge::Pass }
+}
+
+pub(super) enum WriterRangeBook<'a> {
+    Ordered(BookRef<'a>),
+    Known(&'a Unrun),
+}
+
+/// Shared by the real reader and the shadow probes of a missing destination.
+#[inline(always)]
+pub(super) fn writer_range_decision<const OBSERVE: bool, const TEXTURE_MEMORY: bool>(
+    book: WriterRangeBook<'_>, reader: WriterRead, range: GuestRange,
+    witness: Option<(&mut DrawVisit<'_>, DecisionForm, Option<&'static str>)>,
+) -> bool {
+    let blocked = match book {
+        WriterRangeBook::Ordered(book) => if TEXTURE_MEMORY { book.covers_memory(range) } else { book.covers(range) },
+        WriterRangeBook::Known(book) => if TEXTURE_MEMORY { book.covers_memory_known(range) } else { book.covers_known(range) },
+    };
+    if OBSERVE && let Some((visit, form, reason)) = witness {
+        let (rule, part) = reader.rule();
+        visit.branch(rule, part, writer_edge(blocked), Some(range.base), reason, form);
+    }
+    blocked
+}
+
+#[inline(always)]
+fn writer_range<const OBSERVE: bool, const TEXTURE_MEMORY: bool>(
+    unrun: &UnrunBook<'_>, reader: WriterRead, range: GuestRange, shadow: Option<&mut DrawVisit<'_>>,
+) -> bool {
+    let Some(book) = unrun.book() else { return false };
+    if OBSERVE && let Some(visit) = shadow && let BookRef::Plain(ordered) = book && ordered.run_all {
+        let blocked = writer_range_decision::<true, TEXTURE_MEMORY>(
+            WriterRangeBook::Ordered(book), reader, range, Some((visit, DecisionForm::Exact, None)),
+        );
+        if ordered.unknown != 0 {
+            visit.missing_writer::<TEXTURE_MEMORY>(reader, range, ordered);
+        }
+        return blocked;
+    }
+    writer_range_decision::<false, TEXTURE_MEMORY>(WriterRangeBook::Ordered(book), reader, range, None)
+}
+
+#[inline(always)]
+fn texture_memory_writer<const OBSERVE: bool>(
+    unrun: &UnrunBook<'_>, reader: WriterRead, bytes: Result<GuestRange, &'static str>, shadow: Option<&mut DrawVisit<'_>>,
+) -> bool {
+    match bytes {
+        Ok(range) => writer_range::<OBSERVE, true>(unrun, reader, range, shadow),
+        Err(why) => {
+            if OBSERVE && let Some(visit) = shadow {
+                let (rule, part) = reader.rule();
+                visit.check(rule, part, allwhy::what_if::Outcome::Unresolved(why), None);
+            }
+            false
+        }
+    }
+}
+
+/// Sourced from the current run-all image store, including refused writes
+/// whose image identity is known but whose byte extent could not be bounded.
+#[inline(always)]
+fn texture_writer_contents<const OBSERVE: bool>(
+    images: &dyn ImageStore, base: u64, levels: (u32, u32), layers: (u32, u32), part: u8, shadow: Option<&mut DrawVisit<'_>>,
+) -> Option<(&'static str, u32, bool)> {
+    let unproven = images.unproven_contents_why(base, levels.0, levels.1, layers);
+    if OBSERVE && let Some(visit) = shadow {
+        visit.branch(TEXTURE_WRITER_VIEW, part, writer_edge(unproven.is_some()), Some(base),
+            unproven.map(|(name, _, _)| name), DecisionForm::Exact);
+    }
+    unproven
+}
+
+/// The taint book is keyed by the actual guest image base. A byte overlap is
+/// not an image taint entry. Use the roots the replay already holds.
+#[inline(always)]
+fn texture_writer_taint<const OBSERVE: bool>(
+    book: &UnrunBook<'_>, base: u64, part: u8, shadow: Option<&mut DrawVisit<'_>>,
+) -> Option<Vec<u64>> {
+    let roots = book.image_taint_roots(base);
+    if OBSERVE && let Some(visit) = shadow {
+        visit.branch(TEXTURE_WRITER_TAINT, part, writer_edge(roots.is_some()), Some(base),
+            roots.as_ref().map(|_| hole::READ_BEFORE_WRITE), DecisionForm::Exact);
+    }
+    roots
+}
+
 /// What a draw reads that a skipped command may have written. An unknown writer may have written anything the draw
 /// reads (its descriptors, constants and every buffer and texture it binds): the draw refuses. Otherwise the memory
 /// each stage's preparation read (its pointer chains, descriptors and scalar-loaded constants), each buffer
@@ -4108,7 +4220,9 @@ pub(super) fn image_roots(cx: &Ctx<'_>, base: u64, range: Option<GuestRange>) ->
 /// Returns every finding up to the first error of resolving what is read (`all`), or only the first finding (not `all`:
 /// then the first finding is what the refusal is named by, as it always was), and the error that stopped the walk over
 /// the draw's items, if one did (it is the refusal when no finding came before it).
-fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>, all: bool) -> (Vec<Finding>, Option<&'static str>) {
+fn unrun_findings<const OBSERVE: bool>(
+    cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>, all: bool, mut shadow: Option<&mut DrawVisit<'_>>,
+) -> (Vec<Finding>, Option<&'static str>) {
     let mut out: Vec<Finding> = Vec::new();
     // A live engine runs every command: nothing was skipped, so no read follows a skipped writer, and the image store
     // keeps no unproven contents to name. Only a replay (the unrun book) checks.
@@ -4125,14 +4239,14 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
             }
         }};
     }
-    if unrun.unknown() > 0 {
+    if !decide::<OBSERVE>(shadow.as_deref_mut(), UNKNOWN_WRITER_READ, 0, unrun.unknown() == 0, None, None, DecisionForm::Exact) {
         found!(refusal::UNRUN_WRITER_READ, 0, unrun.unknown_roots(), true);
     }
     if let Issue::Indexed { index, ids, .. } = issue {
-        if unrun.covers(index.range) {
+        if writer_range::<OBSERVE, false>(unrun, WriterRead::DirectIndex, index.range, shadow.as_deref_mut()) {
             found!(refusal::UNRUN_WRITER_READ, index.range.base, unrun.roots_or_unknown(index.range), true);
         }
-        if let Some(p) = ids.as_ref().filter(|p| unrun.covers(p.range)) {
+        if let Some(p) = ids.as_ref().filter(|p| writer_range::<OBSERVE, false>(unrun, WriterRead::InstanceIds, p.range, shadow.as_deref_mut())) {
             found!(refusal::UNRUN_WRITER_READ, p.range.base, unrun.roots_or_unknown(p.range), true);
         }
     }
@@ -4142,7 +4256,7 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
         let mut hit: Option<(u64, Vec<u64>)> = None;
         for &(base, len) in &io.reads {
             let r = GuestRange { base, len };
-            if unrun.covers(r) {
+            if writer_range::<OBSERVE, false>(unrun, WriterRead::StageInput, r, shadow.as_deref_mut()) {
                 let roots = unrun.roots_or_unknown(r);
                 match &mut hit {
                     Some((_, v)) => v.extend(roots),
@@ -4173,7 +4287,7 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
                         Ok((r, ..)) => r,
                         Err(e) => return (out, Some(e)),
                     };
-                    if unrun.covers(r) {
+                    if writer_range::<OBSERVE, false>(unrun, WriterRead::ShaderBuffer, r, shadow.as_deref_mut()) {
                         found!(refusal::UNRUN_WRITER_READ, r.base, unrun.roots_or_unknown(r), true);
                     }
                 }
@@ -4190,8 +4304,9 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
                     };
                     for t in textures {
                         let d = Tsharp::decode(&t);
-                        let bytes = super::images::texture_bytes(&t).ok();
-                        if bytes.is_some_and(|r| unrun.covers_memory(r)) {
+                        let footprint = super::images::texture_bytes(&t);
+                        let bytes = footprint.ok();
+                        if texture_memory_writer::<OBSERVE>(unrun, WriterRead::TextureMemory, footprint, shadow.as_deref_mut()) {
                             found!(hole::READ_BEFORE_WRITE, d.base, image_roots(cx, d.base, bytes), true);
                         }
                         // The image's own contents, level by level over the view: nothing that ran wrote them and the save does
@@ -4211,12 +4326,12 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
                             }
                             super::images::describe_read(&d, io.image_uses_of(res), (lo, hi), &smps)
                         });
-                        if let Some((name, _level, refused)) = cx.images.unproven_contents_why(d.base, lo, hi, super::images::texture_layers(&t)) {
+                        if let Some((name, _level, refused)) = texture_writer_contents::<OBSERVE>(cx.images, d.base, (lo, hi), super::images::texture_layers(&t), 0, shadow.as_deref_mut()) {
                             found!(name, d.base, if refused { image_roots(cx, d.base, bytes) } else { Vec::new() }, refused);
                         }
                         // `--run-all`: something tainted or refused wrote the surface, whatever the ledger says of it now.
                         if run_all {
-                            if let Some(roots) = unrun.image_taint_roots(d.base) {
+                            if let Some(roots) = texture_writer_taint::<OBSERVE>(unrun, d.base, 0, shadow.as_deref_mut()) {
                                 found!(hole::READ_BEFORE_WRITE, d.base, roots, true);
                             }
                         }
@@ -4229,11 +4344,11 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
                         Err(e) => return (out, Some(e)),
                     };
                     let d = Tsharp::decode(&t);
-                    if let Some((name, _level, refused)) = cx.images.unproven_contents_why(d.base, d.base_level, d.base_level, super::images::texture_layers(&t)) {
+                    if let Some((name, _level, refused)) = texture_writer_contents::<OBSERVE>(cx.images, d.base, (d.base_level, d.base_level), super::images::texture_layers(&t), 1, shadow.as_deref_mut()) {
                         found!(name, d.base, if refused { image_roots(cx, d.base, None) } else { Vec::new() }, refused);
                     }
                     if run_all {
-                        if let Some(roots) = unrun.image_taint_roots(d.base) {
+                        if let Some(roots) = texture_writer_taint::<OBSERVE>(unrun, d.base, 1, shadow.as_deref_mut()) {
                             found!(hole::READ_BEFORE_WRITE, d.base, roots, true);
                         }
                     }
@@ -4247,12 +4362,14 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
 
 /// Reads that follow a skipped writer (after the other checks, so those keep their names): the draw refuses; under
 /// `--run-all` it is tainted by each of them instead.
-fn check_unrun_reads(cx: &mut Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>) -> Result<(), &'static str> {
+fn check_unrun_reads<const OBSERVE: bool>(
+    cx: &mut Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>, shadow: Option<&mut DrawVisit<'_>>,
+) -> Result<(), &'static str> {
     if !cx.unrun.is_replay() {
         return Ok(());
     }
     let run_all = cx.unrun.run_all();
-    let (found, err) = unrun_findings(cx, pair, items, issue, sub, run_all);
+    let (found, err) = unrun_findings::<OBSERVE>(cx, pair, items, issue, sub, run_all, shadow);
     if !run_all {
         return match (found.first(), err) {
             (Some(f), _) => Err(f.kind),
@@ -4478,7 +4595,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// have written goes on the book exactly as a skipped replay draw's does (its stages' stores, its targets), and the hole
     /// `name` is named at the draw. The verdict for the rows.
     pub fn not_run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, name: &'static str) -> Verdict {
-        self.note_skipped_writes(at, c, cx, None, name, taint::ALL);
+        self.note_skipped_writes::<false>(at, c, cx, None, name, taint::ALL, None);
         let mut h = Hole::new(name, c.at);
         h.at = Some(*at);
         cx.io.holes.hole(h);
@@ -4583,7 +4700,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// it, and their memory goes on the book; the buffer and image ranges its stages store to go on the book. Only
     /// what cannot be known (stages that did not prepare, an unbounded or pointer store, a target whose extent is not
     /// modelled) raises `unknown`, with its cause.
-    fn note_skipped_writes(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: Option<&StagePair>, refusal_name: &'static str, rect: taint::Rect) {
+    fn note_skipped_writes<const REPORT: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: Option<&StagePair>, refusal_name: &'static str, rect: taint::Rect, visit: Option<&mut DrawVisit<'_>>) {
         let fresh;
         // A stage whose code stores nothing names nothing here, and the stages are not prepared for a draw that does not run when
         // neither stage of it stores (the code's own fact, kept by its hash): what a native engine would not decode for work it
@@ -4630,9 +4747,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             note_target_writes(c.regs, cx, &mut unknown, rect, None);
         }
         // One command, one unknown: the first thing about it that cannot be bounded.
-        if let Some(why) = unknown {
-            cx.unrun.raise(why);
-        }
+        note_writer_coverage::<REPORT>(&mut cx.unrun, unknown, visit);
     }
 
     /// A skipped draw whose stages did not prepare: what its stages' code writes, from the code alone (a replay only;
@@ -4969,7 +5084,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
     }
 
-    fn check_indirect(&mut self, cx: &mut Ctx<'_>, pair: &StagePair, issue: &Issue) -> Result<Vec<&'static str>, Skip> {
+    fn check_indirect<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, pair: &StagePair, issue: &Issue, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Vec<&'static str>, Skip> {
         let Issue::Indirect { args, index, start_loc, count_word, .. } = issue else { return Ok(Vec::new()) };
         self.slotted(cx, pair, *start_loc, args.range.base).map_err(Skip::of)?;
         if !cx.unrun.is_replay() {
@@ -4979,8 +5094,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let detail = cx.unrun.unknown().min(u64::from(u32::MAX)) as u32;
         // The arguments, count word and indices a command that did not run may have written: refused, or (`--run-all`) read by
         // the device as the arena holds them, and the draw is tainted.
-        for (p, name) in [(Some(args), refusal::INDIRECT_ARGS_UNRUN_WRITER), (count_word.as_ref(), refusal::INDIRECT_ARGS_UNRUN_WRITER), (index.as_ref().map(|(_, p)| p), refusal::INDEX_UNRUN_WRITER)] {
-            let Some(p) = p.filter(|p| cx.unrun.covers(p.range)) else { continue };
+        for (p, name, reader) in [
+            (Some(args), refusal::INDIRECT_ARGS_UNRUN_WRITER, WriterRead::IndirectArgs),
+            (count_word.as_ref(), refusal::INDIRECT_ARGS_UNRUN_WRITER, WriterRead::IndirectCount),
+            (index.as_ref().map(|(_, p)| p), refusal::INDEX_UNRUN_WRITER, WriterRead::IndirectIndex),
+        ] {
+            let Some(p) = p.filter(|p| writer_range::<OBSERVE, false>(&cx.unrun, reader, p.range, shadow.as_deref_mut())) else { continue };
             if !run_all {
                 return Err(Skip { detail: Some(detail), ..Skip::of(name) });
             }
@@ -5184,7 +5303,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if OBSERVE && let Some(visit) = &mut shadow && (src.is_err() || dst.is_err()) {
             survey::what_if_unreached_resolve_operations(visit, 0, "resolve_views_bound");
         }
-        let ((src, clear), dst) = (src?, dst?);
+        let ((src, clear), dst) = admit_resolve_views::<OBSERVE>(src, dst, shadow.as_deref_mut())?;
         if !distinct_resolve_images::<OBSERVE>(src.image, dst.image, shadow.as_deref_mut()) {
             if OBSERVE && let Some(visit) = &mut shadow {
                 visit.check(survey::RESOLVE_RECORDING, 0, allwhy::what_if::Outcome::NotApplicable("resolve_images_alias"), None);
@@ -5244,28 +5363,32 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             cx.images.unrun_target_write(regs, Some(0));
             cx.images.refused_write_layers(src.base, source_layers);
             cx.unrun.taint_image(src.base, area);
-            Self::note_unproven_resolve(cx, regs);
+            Self::note_unproven_resolve::<false>(cx, regs, None);
         } else {
             cx.images.record_color_resolve(dst, pair.dest.slices.0, at);
         }
         Ok(Drawn::default())
     }
 
-    fn note_unproven_resolve(cx: &mut Ctx<'_>, regs: &Regs) {
+    fn note_unproven_resolve<const REPORT: bool>(cx: &mut Ctx<'_>, regs: &Regs, visit: Option<&mut DrawVisit<'_>>) {
         cx.images.unrun_target_write(regs, Some(1));
         let dest = match super::images::color_target_spec(regs, 1) {
             Ok(dest) => dest,
             Err(why) => {
-                cx.unrun.raise(why);
+                note_writer_coverage::<REPORT>(&mut cx.unrun, Some(why), visit);
                 return;
             }
         };
         cx.images.refused_write_layers(dest.base, (dest.slice, dest.slice_count));
         cx.unrun.taint_image(dest.base, (0, 0, dest.width, dest.height));
-        match super::images::target_bytes(&dest, false) {
-            Ok(range) => cx.unrun.note_image(range),
-            Err(why) => cx.unrun.raise(why),
-        }
+        let unknown = match super::images::target_bytes(&dest, false) {
+            Ok(range) => {
+                cx.unrun.note_image(range);
+                None
+            }
+            Err(why) => Some(why),
+        };
+        note_writer_coverage::<REPORT>(&mut cx.unrun, unknown, visit);
     }
 
     /// A private multi-instanced draw whose packet names an ids table (`CommandCtx::instance_ids`): a vertex program that names no
@@ -5320,14 +5443,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         {
             self.end_group();
             // A refusal here is the later draw's to name: nothing was asked of the surface yet.
-            let result = if OBSERVE && let Some(visit) = &mut shadow {
-                cx.images.depth_target_what_if(&mut cx.io, regs, visit)
-            } else {
-                cx.images.depth_target(&mut cx.io, regs)
-            };
             if OBSERVE && let Some(visit) = &mut shadow {
-                let (edge, reason) = match result { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(name)) };
-                visit.branch(survey::INERT_DEPTH_SETUP, 1, edge, None, reason, DecisionForm::Exact);
+                let _ = cx.images.depth_target_what_if(&mut cx.io, regs, visit);
+            } else {
+                let _ = cx.images.depth_target(&mut cx.io, regs);
             }
         } else if OBSERVE && let Some(visit) = &mut shadow {
             use allwhy::what_if::Outcome;
@@ -5342,7 +5461,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let regs = c.regs;
         let indexed = issue.indexed();
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
-        let mut notes = match self.check_indirect(cx, pair, &issue) {
+        let mut notes = match self.check_indirect::<OBSERVE>(cx, pair, &issue, shadow.as_deref_mut()) {
             Ok(n) => n,
             Err(mut s) => {
                 // Best effort: where on screen the draw would have been.
@@ -5909,7 +6028,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
         }
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
-        check_unrun_reads(cx, pair, [&v_items, &p_items], issue, cx.io.arena.submission(at.queue, at.submit))?;
+        check_unrun_reads::<OBSERVE>(cx, pair, [&v_items, &p_items], issue, cx.io.arena.submission(at.queue, at.submit), shadow.as_deref_mut())?;
         let proved = if replay && run_all && !cx.unrun.tainted_now() { prove(cx, &self.census, shadow.as_deref_mut()) } else { proved };
         if OBSERVE && let Some(visit) = &mut shadow {
             use allwhy::what_if::Outcome;
@@ -6216,7 +6335,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         let array = uses.array_form;
                         for (k, entry) in entries.iter().enumerate() {
                             let Some(t) = entry else {
-                                let admission = table_entry_admission::<false>(&cx.unrun, &*cx.images, None, uses.reach).value;
+                                let admission = table_entry_admission::<false>(&cx.unrun, &*cx.images, None, uses.reach, None).value;
                                 failed.push((k as u32, admission.expect_err("unusable row").to_string(), 0));
                                 continue;
                             };
@@ -6226,7 +6345,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                             } else {
                                 lod_overflow |= (t.raw[5] >> 25) & 1 != 0;
                             }
-                            if let Err(name) = table_entry_admission::<false>(&cx.unrun, &*cx.images, Some(t), uses.reach).value {
+                            if let Err(name) = table_entry_admission::<OBSERVE>(&cx.unrun, &*cx.images, Some(t), uses.reach, shadow.as_deref_mut()).value {
                                 failed.push((k as u32, name.to_string(), t.base));
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, array)) {
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
@@ -6867,8 +6986,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let begin = defer_color.then_some((area, tgt.layered.unwrap_or(1)));
         for (slot, decoded) in tgt.colors[..tgt.color_count()].iter().enumerate() {
             if decoded.is_some() {
-                let bound = bind_draw_color::<OBSERVE>(cx, regs, slot as u32, begin, decoded.map(|d| d.base),
-                    survey::TARGET_NATIVE_BIND, shadow.as_deref_mut());
+                let bound = bind_draw_color::<OBSERVE>(cx, regs, slot as u32, begin, shadow.as_deref_mut());
                 if OBSERVE && let Some(visit) = &mut shadow {
                     use allwhy::what_if::Outcome;
                     if bound.is_err() {
@@ -6880,9 +6998,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         }
                     }
                 }
-                let (surface, clear) = bound?;
-                color_clears[slot] = clear;
-                colors.push(Some(surface));
+                admit_color_attachment::<OBSERVE>(bound, slot as u8, decoded.map(|d| d.base),
+                    &mut colors, &mut color_clears[slot], shadow.as_deref_mut())?;
             } else {
                 colors.push(None);
             }
@@ -6894,8 +7011,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let defer = depth_draw.is_some_and(|draw| draw.range.layers == 1) && no_jobs && area == (0, 0, d.width, d.height)
                 && !needs.iter().any(|n| matches!(n, UseKey::Texture(_) | UseKey::StorageTexture(_)));
             let pattern = depth_draw.map(|d| (d.pattern, d.custom));
-            let (surface, clear) = bind_draw_depth::<OBSERVE>(cx, regs, pattern, defer, d.base, shadow.as_deref_mut())?;
-            (Some(surface), clear)
+            let bound = bind_draw_depth::<OBSERVE>(cx, regs, pattern, defer, shadow.as_deref_mut());
+            admit_depth_attachment::<OBSERVE>(bound, d.base, shadow.as_deref_mut())?
         } else {
             (None, None)
         };
@@ -7402,7 +7519,23 @@ fn place_buffer(
 
 use super::issue::allwhy;
 use super::issue::allwhy::what_if::wifrange::{Watch as RangeWatch};
-use allwhy::what_if::wifdraw::{DecisionForm, DrawRule, Edge, Visit as DrawVisit, decide};
+use allwhy::what_if::wifdraw::{DecisionForm, DrawRule, Edge, TEXTURE_WRITER_TAINT, TEXTURE_WRITER_VIEW, UNKNOWN_WRITER_READ, WriterRead, Visit as DrawVisit, decide};
+
+#[inline]
+fn note_writer_coverage<const REPORT: bool>(
+    book: &mut super::issue::seam::UnrunBook<'_>, unknown: Option<&'static str>, visit: Option<&mut DrawVisit<'_>>,
+) {
+    let record = |edge, cause| {
+        if REPORT && let Some(visit) = visit { visit.writer_coverage(survey::REFUSED_WRITERS, edge, cause); }
+    };
+    match unknown {
+        Some(why) => {
+            record(Edge::Fail, Some(why));
+            book.raise(why);
+        }
+        None => record(Edge::Pass, None),
+    }
+}
 
 fn distinct_resolve_images<const REPORT: bool>(source: vk::Image, dest: vk::Image, visit: Option<&mut DrawVisit<'_>>) -> bool {
     decide::<REPORT>(visit, survey::RESOLVE_ALIAS, 0, source != dest, None, None, DecisionForm::Exact)
@@ -7425,39 +7558,108 @@ fn unresolved_resolve_identity() -> allwhy::what_if::Outcome {
     }
 }
 
+type ColorBinding = (Surface, Option<super::images::ColorClearJob>);
+type DepthBinding = (Surface, Option<super::images::DepthClearJob>);
+
 fn bind_draw_color<const REPORT: bool>(cx: &mut Ctx<'_>, regs: &Regs, slot: u32,
-    begin: Option<(super::images::CoverRect, u32)>, base: Option<u64>, rule: DrawRule,
-    mut visit: Option<&mut DrawVisit<'_>>,
-) -> Result<(Surface, Option<super::images::ColorClearJob>), &'static str> {
-    if REPORT && let Some(visit) = &mut visit {
-        let result = cx.images.color_pass_target_what_if(&mut cx.io, regs, slot, begin, visit);
-        let (edge, reason) = match &result { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(*name)) };
-        visit.branch(rule, slot as u8, edge, base, reason, DecisionForm::Exact);
-        return result;
+    begin: Option<(super::images::CoverRect, u32)>, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<ColorBinding, &'static str> {
+    if REPORT && let Some(visit) = visit {
+        return cx.images.color_pass_target_what_if(&mut cx.io, regs, slot, begin, visit);
     }
     cx.images.color_pass_target(&mut cx.io, regs, slot, begin)
 }
 
 fn bind_resolve_destination<const REPORT: bool>(cx: &mut Ctx<'_>, regs: &Regs, visit: Option<&mut DrawVisit<'_>>) -> Result<Surface, &'static str> {
     if REPORT && let Some(visit) = visit {
-        let result = cx.images.color_target_what_if(&mut cx.io, regs, 1, visit);
-        let (edge, reason) = match &result { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(*name)) };
-        visit.branch(survey::RESOLVE_VIEW, 1, edge, None, reason, DecisionForm::Exact);
-        return result;
+        return cx.images.color_target_what_if(&mut cx.io, regs, 1, visit);
     }
     cx.images.color_target(&mut cx.io, regs, 1)
 }
 
 fn bind_draw_depth<const REPORT: bool>(cx: &mut Ctx<'_>, regs: &Regs, pattern: Option<(super::issue::barrier::Held, bool)>,
-    defer: bool, base: u64, visit: Option<&mut DrawVisit<'_>>,
-) -> Result<(Surface, Option<super::images::DepthClearJob>), &'static str> {
+    defer: bool, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<DepthBinding, &'static str> {
     if REPORT && let Some(visit) = visit {
-        let result = cx.images.depth_target_draw_what_if(&mut cx.io, regs, pattern, defer, visit);
-        let (edge, reason) = match &result { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(*name)) };
-        visit.branch(survey::TARGET_NATIVE_BIND, 8, edge, Some(base), reason, DecisionForm::Exact);
-        return result;
+        return cx.images.depth_target_draw_what_if(&mut cx.io, regs, pattern, defer, visit);
     }
     cx.images.depth_target_draw(&mut cx.io, regs, pattern, defer)
+}
+
+#[inline]
+fn admit_color_attachment<const REPORT: bool>(
+    bound: Result<ColorBinding, &'static str>, slot: u8, base: Option<u64>,
+    colors: &mut Vec<Option<Surface>>, clear: &mut Option<super::images::ColorClearJob>, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<(), &'static str> {
+    let record = |edge, reason| {
+        if REPORT && let Some(visit) = visit {
+            visit.branch(survey::TARGET_NATIVE_BIND, slot, edge, base, reason, DecisionForm::Exact);
+        }
+    };
+    match bound {
+        Ok((surface, job)) => {
+            record(Edge::Pass, None);
+            *clear = job;
+            colors.push(Some(surface));
+            Ok(())
+        }
+        Err(why) => {
+            record(Edge::Fail, Some(why));
+            Err(why)
+        }
+    }
+}
+
+#[inline]
+fn admit_depth_attachment<const REPORT: bool>(
+    bound: Result<DepthBinding, &'static str>, base: u64, visit: Option<&mut DrawVisit<'_>>,
+) -> Result<(Option<Surface>, Option<super::images::DepthClearJob>), &'static str> {
+    let record = |edge, reason| {
+        if REPORT && let Some(visit) = visit {
+            visit.branch(survey::TARGET_NATIVE_BIND, 8, edge, Some(base), reason, DecisionForm::Exact);
+        }
+    };
+    match bound {
+        Ok((surface, clear)) => {
+            record(Edge::Pass, None);
+            Ok((Some(surface), clear))
+        }
+        Err(why) => {
+            record(Edge::Fail, Some(why));
+            Err(why)
+        }
+    }
+}
+
+#[inline]
+fn admit_resolve_views<const REPORT: bool>(
+    source: Result<ColorBinding, &'static str>, destination: Result<Surface, &'static str>, mut visit: Option<&mut DrawVisit<'_>>,
+) -> Result<(ColorBinding, Surface), &'static str> {
+    let mut record = |part, edge, reason| {
+        if REPORT && let Some(visit) = &mut visit {
+            visit.branch(survey::RESOLVE_VIEW, part, edge, None, reason, DecisionForm::Exact);
+        }
+    };
+    let source = match source {
+        Ok(source) => {
+            record(0, Edge::Pass, None);
+            source
+        }
+        Err(why) => {
+            record(0, Edge::Fail, Some(why));
+            return Err(why);
+        }
+    };
+    match destination {
+        Ok(destination) => {
+            record(1, Edge::Pass, None);
+            Ok((source, destination))
+        }
+        Err(why) => {
+            record(1, Edge::Fail, Some(why));
+            Err(why)
+        }
+    }
 }
 
 fn resolve_source_load<const REPORT: bool>(
@@ -7592,7 +7794,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     evidence.as_deref_mut().expect("run-all evidence").unevaluated("draw_recording:stage_and_packet_proof");
                 }
                 if super::regs::regvalid::is_proof_refusal(s.name) {
-                    cx.unrun.raise(s.name);
+                    note_writer_coverage::<OBSERVE>(&mut cx.unrun, Some(s.name), shadow.as_deref_mut());
                     report_writers(cx, shadow);
                     let mut hole = Hole::new(s.name, c.at);
                     hole.at = Some(*at);
@@ -7602,7 +7804,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 // Fixed CB resolve does not prepare stages, including after an early failure.
                 if targets::cb_mode(c.regs) == targets::CB_MODE_RESOLVE {
                     let reasons = (cx.unrun.records_uses() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, None, None, s.name));
-                    Self::note_unproven_resolve(cx, c.regs);
+                    Self::note_unproven_resolve::<OBSERVE>(cx, c.regs, shadow.as_deref_mut());
                     report_writers(cx, shadow);
                     let mut hole = Hole::new(s.name, c.at);
                     hole.at = Some(*at);
@@ -7654,7 +7856,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 // Report only, before this command's own unknown writes are booked: every other reason it fails for.
                 let reasons = (cx.unrun.records_uses() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, pair, prepare_err, s.name));
                 // (No stages: they were just tried, so the notes need not try again.)
-                self.note_skipped_writes(at, c, cx, pair, if pair.is_none() { refusal::STAGE_PREPARE_FAILED } else { s.name }, area_to_taint(s.area));
+                self.note_skipped_writes::<OBSERVE>(at, c, cx, pair,
+                    if pair.is_none() { refusal::STAGE_PREPARE_FAILED } else { s.name },
+                    area_to_taint(s.area), shadow.as_deref_mut());
                 report_writers(cx, shadow);
                 for t in std::mem::take(&mut self.stored) {
                     let d = Tsharp::decode(&t);

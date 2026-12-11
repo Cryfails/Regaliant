@@ -798,6 +798,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         msaaimg::record(io.rec.cmd(), &loads, true)?;
         super::super::gpudetile::record_tile(io.rec.cmd(), &jobs)?;
+        if D::WHAT_IF && !jobs.is_empty() && io.rec.failed().is_none()
+            && let Some(mut log) = io.rec.writer_log().and_then(|w| w.recorded(None))
+        {
+            let source = log.prefix();
+            for cp in &copies {
+                let Ok(layout) = &self.active.surfaces[&cp.base].layout else { continue };
+                let samples = cp.msaa.map_or(1, |(samples, ..)| samples);
+                for &(range, _, ref regions) in &cp.layers {
+                    for (region, words) in regions {
+                        for clip in words.iter().step_by(samples as usize) {
+                            if !log.active() { break; }
+                            // These are tile_native's exact destination clips,
+                            // including partial-byte lanes at the edges.
+                            super::writer_spans::scatter(&mut log, cp.image, cp.plane, layout, region.mip, region.layer,
+                                range, u64::from(clip[9])..u64::from(clip[10]), source);
+                        }
+                    }
+                }
+            }
+        }
         let mut n_layers = 0u64;
         let mut bytes = 0u64;
         for cp in &copies {
@@ -982,6 +1002,100 @@ mod tests {
     /// Without any device (the surfaces are made of null handles), a store drops without freeing.
     fn done(mut s: CensusImages) {
         s.active.surfaces.clear();
+    }
+
+    #[test]
+    fn writer_log_resolve_mask_and_scatter_keep_both_homes_and_newer_buffer_bytes() {
+        use super::super::writer_spans::{self, ImageWrite};
+        use crate::gpu::native_frame::issue::allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+        use crate::gpu::native_frame::issue::allwhy::writer_log::{
+            Attribution, Home, Predication, ReadVersion, Resource, Strength, Unrecorded, WriterFence, WriterFences, WriterOwner,
+        };
+        use ash::vk::Handle;
+
+        let layout = layout_of(0, 56, 4, 2, 1, 2);
+        let len = layout.slice_size;
+        let mut e = entry(BASE, layout.clone(), 1, 2);
+        e.image = vk::Image::from_raw(31);
+        let aspect = vk::ImageAspectFlags::COLOR;
+        let address = BASE + len;
+        let layer = GuestRange { base: address, len };
+        let mut frame = CollectWithWhatIf::start(&Default::default(), 10);
+        let frame = CollectWithWhatIf::collecting(&mut frame);
+        let mut rec = WriterFences::default();
+        let unrun = Unrun::default();
+        rec.attach(frame);
+        let owner = |seq| WriterOwner { at: At { queue: 0, submit: 1, packet: 4 * seq, seq }, opcode: 0x2d };
+        rec.command(Some(owner(1)), Predication::Unconditional, &unrun);
+        rec.recorded(None).unwrap().buffer(layer, Strength::Definite, None);
+
+        rec.command(Some(owner(2)), Predication::Unconditional, &unrun);
+        let resolve = ImageWrite::new(aspect, 0, (1, 1), Strength::Definite);
+        writer_spans::resident(&mut rec.recorded(None).unwrap(), &e, resolve, None);
+
+        rec.command(Some(owner(3)), Predication::Unconditional, &unrun);
+        let draw = ImageWrite { area: Some((1, 0, 3, 1)), channels: Some((vk::Format::R8G8B8A8_UNORM, 2)),
+            strength: Strength::May, ..resolve };
+        writer_spans::resident(&mut rec.recorded(None).unwrap(), &e, draw, None);
+        let resident = writer_spans::resource(e.image, aspect, 0, 1, Home::Resident);
+        let unbound_layer = writer_spans::resource(e.image, aspect, 0, 0, Home::Resident);
+        frame.writer_read_view(&unrun, None).visit_attribution(BASE..BASE + 4, ReadVersion::Ordered(unbound_layer), |part| {
+            assert_eq!(part.result, Attribution::Unrecorded(Unrecorded::NoWriter));
+        }).unwrap();
+
+        rec.command(Some(owner(4)), Predication::Unconditional, &unrun);
+        let keep = (address + 6, address + 9);
+        rec.recorded(None).unwrap().buffer(GuestRange { base: keep.0, len: keep.1 - keep.0 }, Strength::Definite, None);
+        let before = frame.writer_read_view(&unrun, None);
+        rec.command(Some(owner(5)), Predication::Unconditional, &unrun);
+        let prefix = {
+            let mut log = rec.recorded(None).unwrap();
+            let prefix = log.prefix();
+            let pieces = owned_parts(layer, &[keep]);
+            assert_eq!(pieces, [(0, 6), (9, len)]);
+            for (lo, hi) in pieces {
+                writer_spans::scatter(&mut log, e.image, aspect, &layout, 0, 1, layer, lo..hi, prefix);
+            }
+            prefix
+        };
+        rec.finish(true);
+        let after = frame.writer_read_view(&unrun, None);
+        let mut physical = Vec::new();
+        after.visit_attribution(address + 4..address + 18, ReadVersion::Ordered(Resource::Buffer), |part| {
+            let writer = part.base.unwrap();
+            if writer.owner == Some(owner(5)) {
+                let source = writer.origin.expect("writeback source");
+                assert_eq!(source.prefix, prefix);
+                assert_eq!(source.read, ReadVersion::Ordered(resident));
+                assert!(source.source.base <= part.bytes.start);
+                assert!(source.source.base + source.source.len >= part.bytes.end);
+            } else {
+                assert!(writer.origin.is_none());
+            }
+            physical.push((part.bytes.start - address..part.bytes.end - address, writer.owner.unwrap().at.seq));
+        }).unwrap();
+        assert_eq!(physical, [(4..6, 5), (6..9, 4), (9..16, 5), (16..18, 1)]);
+
+        let mut value_sources = Vec::new();
+        before.visit_attribution(address + 4..address + 11, ReadVersion::Ordered(resident), |part| {
+            match part.result {
+                Attribution::Known(w, _) => assert_eq!(w, owner(2)),
+                Attribution::Candidates { base: Some(base), later } => {
+                    assert_eq!(base.owner, Some(owner(2)));
+                    assert_eq!(later.len(), 1);
+                    if part.bytes.start == keep.0 {
+                        assert_eq!(part.bytes.end, keep.1);
+                        assert_eq!(later[0].owner, Some(owner(4)));
+                        assert_eq!(later[0].uncertainty, Some(Unrecorded::OtherHome));
+                    } else {
+                        assert_eq!(later[0].owner, Some(owner(3)));
+                        value_sources.push(part.bytes.start - address..part.bytes.end - address);
+                    }
+                }
+                _ => panic!("{part:?}"),
+            }
+        }).unwrap();
+        assert_eq!(value_sources, [5..6, 9..10]);
     }
 
     // These fixtures own guest bookkeeping only. They must dispose of their

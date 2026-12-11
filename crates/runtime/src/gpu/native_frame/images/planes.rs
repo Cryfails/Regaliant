@@ -868,6 +868,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 io.rec.image_use(e.image, e.aspect, Use::TransferDst);
                 let cmd = io.rec.cmd();
                 unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+                if D::WHAT_IF && cmd != vk::CommandBuffer::null() {
+                    writer_spans::transfer_clear(io.rec, e, range, Some((f.lo, f.hi)));
+                }
                 // The colour plane is the image's only aspect: the clear covers the whole image, or the bound slices of it.
                 e.pending = pending_after_meta_clear(&e.pending, &[name::TARGET_DCC], slices.is_none());
                 let bits = unsafe { value.uint32 };
@@ -904,6 +907,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 if !Self::record_depth_clear(io, e, range, value) {
                     return;
+                }
+                if D::WHAT_IF {
+                    writer_spans::transfer_clear(io.rec, e, range, Some((f.lo, f.hi)));
                 }
                 let (lo, hi) = m.void_range();
                 self.refills.meta.take(lo, hi);
@@ -971,18 +977,28 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         let (value, aspect) = stencil_plane_clear(byte);
-        if !Self::record_depth_clear(io, e, full_range(aspect, e.levels, e.layers), value) {
+        let range = full_range(aspect, e.levels, e.layers);
+        if !Self::record_depth_clear(io, e, range, value) {
             return;
+        }
+        if D::WHAT_IF {
+            let source = e.stencil.and_then(|(base, len)| Some((base, base.checked_add(len)?)));
+            writer_spans::transfer_clear(io.rec, e, range, source);
         }
         e.note_stencil_fill(byte);
         self.fill_line(format!("fill byte {byte:#04x}: depth image {base:#x} stencil plane made by a stencil-aspect clear"));
     }
 
-    pub(in crate::gpu::native_frame::images) fn clear_texture_dcc(&mut self, io: &mut Io<'_>, base: u64, value: vk::ClearColorValue) {
+    pub(in crate::gpu::native_frame::images) fn clear_texture_dcc(&mut self, io: &mut Io<'_>, base: u64, value: vk::ClearColorValue, spec: &TextureSpec) {
         let e = self.active.surfaces.get_mut(&base).expect("texture DCC clear needs a matching image");
         io.rec.image_use(e.image, e.aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
-        unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(e.aspect, e.levels, e.layers)]) };
+        let range = full_range(e.aspect, e.levels, e.layers);
+        unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+        if D::WHAT_IF && cmd != vk::CommandBuffer::null() {
+            let source = texture_dcc_meta(spec).ok().and_then(|(base, len)| Some((base, base.checked_add(len)?)));
+            writer_spans::transfer_clear(io.rec, e, range, source);
+        }
         e.pending = pending_after_meta_clear(&e.pending, &[name::TEXTURE_DCC, name::TARGET_DCC], true);
         self.after_meta_clear(base, Some((0, 0)));
     }

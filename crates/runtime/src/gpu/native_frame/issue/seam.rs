@@ -508,6 +508,9 @@ impl ImageUse {
 /// `DrawConsumer::close` except Send+Sync caches. `read_back` belongs to the walk, ends a segment, and consumers do
 /// not call it: a descriptor word a shader of the frame wrote is followed on the device (`resolve.rs`), or a hole is named.
 pub trait Recorder {
+    /// The executed-write index exists only on the WhatIf replay recorder.
+    fn writer_log(&self) -> Option<&super::allwhy::writer_log::WriterFences> { None }
+
     /// The open command buffer; B and G record their commands into it. May change after a read back.
     fn cmd(&mut self) -> vk::CommandBuffer;
     /// A number that is another one each time the command buffer is begun again (after a submit): what a command buffer's
@@ -1650,6 +1653,11 @@ impl Span {
 }
 
 pub trait ImageStore {
+    fn publish_image_write(&self, _: &mut super::allwhy::writer_log::RecordedWrites<'_>, _: Surface, _: super::super::images::ImageWrite) {}
+
+    fn publish_pass_clears(&self, _: &mut super::allwhy::writer_log::RecordedWrites<'_>, _: &[super::super::images::ColorClearJob],
+        _: Option<&super::super::images::DepthClearJob>, _: super::super::images::CoverRect,
+    ) {}
     /// A texture or storage image from its 8 T# dwords (`write`: a shader stores to it).
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str>;
     /// A texture for a program that proved which image operations use it (`images/envelope.rs`: a T# with the resource

@@ -255,9 +255,17 @@ struct Rec {
     unavailable_image: Option<vk::Image>,
     refused_image_use: bool,
     invalidate_load: Option<Rc<Cell<bool>>>,
+    writers: allwhy::writer_log::WriterFences,
+    writer_calls: Cell<u32>,
 }
 
 impl Recorder for Rec {
+    fn writer_log(&self) -> Option<&allwhy::writer_log::WriterFences> {
+        use allwhy::writer_log::WriterFence;
+        self.writer_calls.set(self.writer_calls.get() + 1);
+        self.writers.writer_log()
+    }
+
     fn failed(&self) -> Option<&'static str> {
         self.refused_image_use.then_some("fixture_image_use_unavailable")
     }
@@ -720,8 +728,10 @@ fn bindless_program(bindings: Vec<(GfxStage, CsBinding)>, slots: Vec<(GfxStage, 
 // A frame of the lane
 // ---------------------------------------------------------------------------------------------
 
-struct Rig<C: allwhy::Census = super::super::images::NoDiag, P: PicturePolicy = PicturesOff> {
-    lane: DrawLane<C, P>,
+struct Rig<C: allwhy::Census = super::super::images::NoDiag, P: PicturePolicy = PicturesOff,
+    W: allwhy::what_if::Policy = allwhy::what_if::Off,
+> {
+    lane: DrawLane<C, P, W>,
     passes: Rc<RefCell<Vec<PassViews>>>,
     log: Log,
     uploads: Rc<RefCell<Vec<Vec<u32>>>>,
@@ -781,6 +791,10 @@ fn rig() -> Rig {
 }
 
 fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
+    rig_with_writer::<C, P, allwhy::what_if::Off>()
+}
+
+fn rig_with_writer<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy>() -> Rig<C, P, W> {
     let log: Log = Default::default();
     let uploads: Rc<RefCell<Vec<Vec<u32>>>> = Default::default();
     let image_table_jobs: Rc<RefCell<Vec<Job>>> = Default::default();
@@ -829,7 +843,7 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
         script,
         cb: cb.clone(),
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
-        rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default(), unavailable_image: None, refused_image_use: false, invalidate_load: None },
+        rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default(), unavailable_image: None, refused_image_use: false, invalidate_load: None, writers: Default::default(), writer_calls: Cell::new(0) },
         holes: HoleList::default(),
         imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false },
         store: Store(Ok(program(vec![], true))),
@@ -860,7 +874,7 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
     }
 }
 
-impl<C: allwhy::Census, P: PicturePolicy> Rig<C, P> {
+impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> Rig<C, P, W> {
     fn shadow_draw(&mut self, regs: &Regs, opcode: u32, payload: &[u32]) -> (Verdict, At, allwhy::what_if::Scope) {
         self.shadow_draw_with(regs, opcode, payload, false, true)
     }
@@ -1083,7 +1097,7 @@ fn textured(texture_word: u32, buffer_at: u64) -> (StageIo, Option<StageIo>, Vec
     (vs, Some(ps), named)
 }
 
-fn script_textured<C: allwhy::Census, P: PicturePolicy>(r: &mut Rig<C, P>, texture_word: u32, buffer_at: u64) {
+fn script_textured<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy>(r: &mut Rig<C, P, W>, texture_word: u32, buffer_at: u64) {
     let (vs, ps, named) = textured(texture_word, buffer_at);
     *r.script.borrow_mut() = Some(Ok((vs, ps)));
     r.store = Store(Ok(program(named, true)));
@@ -7600,14 +7614,17 @@ impl allwhy::ParityFixture for DrawParity {
         Vec<PassViews>, Vec<Vec<u32>>);
 
     fn run<D: allwhy::ReplayDiagnostics, P: PicturePolicy>(&self, run_all: bool) -> Self::Outcome {
+        use allwhy::what_if::Policy;
+        use allwhy::writer_log::{Predication, WriterFence, WriterOwner};
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let regs = if self.depth { regs_with_depth(0x10d0980000, zctl(7), false) } else { regs_with(0x10d0980000) };
-        let mut r = rig_with::<D::Census, P>();
+        let mut r = rig_with_writer::<D::Census, P, D::WhatIf>();
         script_textured(&mut r, 0x1000, 0x10_0100);
         r.lane.set_run_all(run_all);
         r.unrun.run_all = run_all;
         let mut totals = D::Totals::default();
         let mut frame = D::start(&totals, 0);
+        if D::WhatIf::ENABLED { r.rec.writers.attach(D::collecting(&mut frame)); }
         let mut verdicts = Vec::new();
         // The clean control precedes the predicated command. A later draw of
         // the same attachment can legitimately need the skipped writer.
@@ -7618,6 +7635,10 @@ impl allwhy::ParityFixture for DrawParity {
                 bases_unknown: 0, num_instances: 1, num_instances_set: !predicated, predicated, instance_ids: None };
             let start = r.holes.0.len();
             r.unrun.cmd = at.cmd();
+            if D::WhatIf::ENABLED {
+                r.rec.writers.command(Some(WriterOwner { at, opcode: c.opcode }),
+                    if predicated { Predication::Unproved } else { Predication::Unconditional }, &r.unrun);
+            }
             let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
             let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
             let verdict = if D::ENABLED {
@@ -7640,6 +7661,7 @@ impl allwhy::ParityFixture for DrawParity {
             verdicts.push(verdict);
         }
         assert_eq!(verdicts, [Verdict::Done, Verdict::Skip(refusal::DRAW_PREDICATED)]);
+        assert_eq!(r.rec.writer_calls.get() != 0, D::WhatIf::ENABLED);
         let report = D::finish(frame, &mut totals);
         assert_eq!(report.is_some(), D::ENABLED);
         if let Some(report) = report {
@@ -7669,6 +7691,71 @@ impl allwhy::ParityFixture for DrawParity {
 fn allwhy_draw_and_depth_preserve_recorded_work_across_replay_policies() {
     allwhy::check_parity(DrawParity { depth: false });
     allwhy::check_parity(DrawParity { depth: true });
+}
+
+#[test]
+fn writer_log_joined_draws_keep_both_writers_and_indirect_stays_conditional() {
+    use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+    use allwhy::writer_log::{Attribution, Predication, ReadVersion, Resource, Unrecorded, WriterFence, WriterOwner};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut r = rig_with_writer::<super::super::images::NoDiag, PicturesOff, allwhy::what_if::On>();
+    let mut frame = CollectWithWhatIf::start(&Default::default(), 0);
+    let frame = CollectWithWhatIf::collecting(&mut frame);
+    r.rec.writers.attach(frame);
+    r.barrier.set(false);
+    let regs = regs_with(0x10d0980000);
+    let base = 0x10_0100;
+    let (mut vs, ps, named) = textured(0x1000, base);
+    vs.written[0] = true;
+    *r.script.borrow_mut() = Some(Ok((vs.clone(), ps.clone())));
+    r.store = Store(Ok(program(named, true)));
+    for seq in [3, 4] {
+        r.seq = seq;
+        let at = At { queue: 0, submit: 1, packet: 0x2000, seq };
+        r.rec.writers.command(Some(WriterOwner { at, opcode: op::DRAW_INDEX_AUTO }), Predication::Unconditional, &r.unrun);
+        assert_eq!(r.auto(&regs), Verdict::Done);
+    }
+    assert_eq!(r.passes.borrow().len(), 1);
+    assert_eq!(count(&r.log.borrow(), "draw cb"), 2);
+    r.seq = 5;
+    r.ring = 0xABCD;
+    r.draw_indirect_base = 0x10_2000;
+    let opcode = op::DRAW_INDIRECT;
+    let at = At { queue: 0, submit: 1, packet: 0x2000, seq: r.seq };
+    r.rec.writers.command(Some(WriterOwner { at, opcode }), Predication::Unconditional, &r.unrun);
+    assert_eq!(r.draw(&regs, opcode, &[0x40, 0, 0, 2], 1, false), Verdict::Done);
+    assert_eq!(count(&r.log.borrow(), "draw_indirect"), 1);
+    r.seq = 6;
+    let null_base = base + 0x200;
+    vs.resources[0] = vsharp(null_base, 0);
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.rec.writers.command(Some(WriterOwner { at: At { seq: r.seq, ..at }, opcode: op::DRAW_INDEX_AUTO }), Predication::Unconditional, &r.unrun);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.rec.writers.finish(true);
+    let view = frame.writer_read_view(&r.unrun, None);
+    view.visit_attribution(base..base + 64, ReadVersion::Ordered(Resource::Buffer), |part| {
+        let Attribution::Candidates { base: None, later } = part.result else { panic!("{part:?}") };
+        assert_eq!(later.iter().map(|p| p.owner.unwrap().at.seq).collect::<Vec<_>>(), [3, 4, 5]);
+    }).unwrap();
+    view.visit_attribution(null_base..null_base + 4, ReadVersion::Ordered(Resource::Buffer), |part| {
+        assert_eq!(part.result, Attribution::Unrecorded(Unrecorded::NoWriter));
+    }).unwrap();
+}
+
+#[test]
+fn writer_log_two_face_draw_has_one_publication_batch() {
+    use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+    use allwhy::writer_log::{Predication, WriterFence, WriterOwner};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut r = rig_with_writer::<super::super::images::NoDiag, PicturesOff, allwhy::what_if::On>();
+    let mut frame = CollectWithWhatIf::start(&Default::default(), 0);
+    r.rec.writers.attach(CollectWithWhatIf::collecting(&mut frame));
+    let at = At { queue: 0, submit: 1, packet: 0x2000, seq: r.seq };
+    r.rec.writers.command(Some(WriterOwner { at, opcode: op::DRAW_INDEX_AUTO }), Predication::Unconditional, &r.unrun);
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&two_face_regs(6)), Verdict::Done);
+    assert_eq!(count(&r.log.borrow(), "draw cb"), 2);
+    assert_eq!(r.rec.writer_calls.get(), 1);
 }
 
 #[test]

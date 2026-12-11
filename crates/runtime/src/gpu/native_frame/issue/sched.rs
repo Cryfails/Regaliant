@@ -338,6 +338,14 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         }
     }
 
+    fn writer_command(&mut self, at: Option<(At, u32)>) {
+        let (owner, predication) = at.map_or((None, Predication::Unknown), |(at, opcode)| {
+            let scope = D::what_if(&mut self.allwhy);
+            (Some(scope.writer_owner(at).unwrap_or(WriterOwner { at, opcode })), scope.writer_predication(at))
+        });
+        self.rec.writer_fence.command(owner, predication, &self.unrun);
+    }
+
     fn with_ctx_and_diagnostics<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer, &mut D::Frame) -> R) -> R {
         let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, allwhy, .. } = self;
         let (unknown, ranged, noted) = (unrun.unknown, unrun.ranged, unrun.log.len());
@@ -1353,7 +1361,8 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
             let mut evidence = std::mem::take(D::collecting(&mut w.allwhy).start(at, opcode));
             w.images.observe_image_command(at);
             let verdict = if <D::WhatIf as WhatIfPolicy>::ENABLED {
-                w.with_ctx_and_diagnostics(|cx, draw, _, collected| {
+                w.writer_command(Some((at, opcode)));
+                let verdict = w.with_ctx_and_diagnostics(|cx, draw, _, collected| {
                     let capture = super::allwhy::what_if::wifrange::Capture::new(at, D::what_if(collected), cx.io.rec.write_epoch());
                     draw.what_if_binding_ranges(&at, c, cx, &capture);
                     let stage_writers = D::collecting(collected).writer_read_view(
@@ -1364,7 +1373,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
                     draw.what_if_stages(at, c, cx, scope);
                     scope.stage_writers = None;
                     draw.draw_what_if(&at, c, cx, &mut evidence, D::what_if(collected))
-                })
+                });
+                w.writer_command(None);
+                verdict
             } else {
                 w.with_ctx(|cx, draw, _| draw.draw_observed(&at, c, cx, &mut evidence))
             };
@@ -1472,6 +1483,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
             std::mem::take(D::collecting(&mut w.allwhy).start(*at, opcode))
         });
         let mut start = 0;
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            w.writer_command(Some((*at, opcode)));
+        }
         let v = w.with_ctx_and_diagnostics(|cx, draw, dispatch, collected| {
             draw.close(cx);
             if <D::WhatIf as WhatIfPolicy>::ENABLED {
@@ -1512,6 +1526,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
             dispatch.dispatch(at, d, program, regs, cx)
         });
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            w.writer_command(None);
             w.observe_writer_notes(Some(WriterOwner { at: *at, opcode }));
         }
         let tainted = w.unrun.taint.is_tainted(at.cmd());

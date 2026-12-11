@@ -5841,6 +5841,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // destination is, from here on, the words of its source (`Arena::forward_source`), so a descriptor read from it is a
         // descriptor the CPU holds. Only words the walk proves are used: a constant buffer or a source it does not hold keeps
         // the destination GPU-written.
+        let mut writer_copy = None;
         if let Ok(shape) = &analysed.copy {
             let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
             // The first word the walk would not hold, with why: a refusal names it.
@@ -5854,11 +5855,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             let proof = super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word);
             match proof {
                 Ok(c) => {
+                    if WHAT_IF { writer_copy = Some((c.dst, c.src)); }
                     cx.io.arena.set_forward(&c);
                     cx.images.note_fill(format!("copy {:#x}+{:#x} from {:#x}+{:#x}: forwarded", c.dst.base, c.dst.len, c.src.base, c.src.len));
                 }
                 Err(why) => cx.images.note_fill(format!("copy proof refused for cs {code_base:#x} #{}: {why}{}", at.seq, unread.borrow().as_ref().map_or(String::new(), |(a, v)| format!(" (word {a:#x}: {v})")))),
             }
+        }
+        if WHAT_IF && let Some(mut log) = cx.io.rec.writer_log().and_then(|w| w.recorded(Some(cx.unrun.what_if_replay_book()))) {
+            let unranged = device_ranged || analysed.unbounded_store.is_some();
+            let exact = if clean && whole_groups {
+                filled.as_ref().and_then(|result| result.as_ref().ok()).map(|f| (f.range, None))
+                    .or_else(|| writer_copy.map(|(dst, src)| (dst, Some(src))))
+            } else {
+                None
+            };
+            publish_dispatch_writes(&mut log, &bound, launch, unranged, exact,
+                |log, surface, write| cx.images.publish_image_write(log, surface, write));
         }
         // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are
         // that value (a clear), when the word is one repeated byte.
@@ -5883,6 +5896,137 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             (Err(_), _) => {}
         }
         Ok(())
+    }
+}
+
+fn publish_dispatch_writes(
+    log: &mut allwhy::writer_log::RecordedWrites<'_>, bound: &[Bound], launch: Launch, unranged: bool,
+    exact: Option<(GuestRange, Option<GuestRange>)>,
+    mut image: impl FnMut(&mut allwhy::writer_log::RecordedWrites<'_>, Surface, super::images::ImageWrite),
+) {
+    use allwhy::writer_log::{Origin, ReadVersion, Resource, Strength};
+    use super::images::ImageWrite;
+    if matches!(launch, Launch::Direct(count) | Launch::Base { count, .. } if count.contains(&0)) {
+        return;
+    }
+    let exact = exact.filter(|_| matches!(launch, Launch::Direct(_)) && !unranged && log.unconditionally_launched());
+    let exact = exact.map(|(dst, src)| (dst, src.map(|source| Origin {
+        prefix: log.prefix(), read: ReadVersion::Ordered(Resource::Buffer), source,
+    })));
+    if unranged {
+        log.unknown();
+    }
+    let mut buffers = Vec::new();
+    let mut tight = false;
+    let mut stores = Vec::new();
+    for binding in bound {
+        match binding {
+            Bound::Buffer { placed, written: true, .. } if placed.buf.is_some_and(|b| b.buffer != vk::Buffer::null()) => {
+                if exact.is_some_and(|(dst, _)| placed.range.base <= dst.base
+                    && dst.base.checked_add(dst.len).zip(placed.range.base.checked_add(placed.range.len)).is_some_and(|(end, limit)| end <= limit))
+                {
+                    tight = true;
+                } else {
+                    buffers.push(placed.range);
+                }
+            }
+            Bound::Image { surface, words, written: true, .. } if surface.view != vk::ImageView::null() => {
+                let mip = Tsharp::decode(words).base_level;
+                stores.push((*surface, mip, super::images::texture_layers(words)));
+            }
+            Bound::Mips { words, levels, surfaces, .. } => {
+                let t = Tsharp::decode(words);
+                for &level in levels {
+                    if let Some(mip) = t.base_level.checked_add(level).filter(|&mip| mip <= t.last_level)
+                        && let Some(surface) = surfaces.get(level as usize).filter(|s| s.view != vk::ImageView::null())
+                    {
+                        stores.push((*surface, mip, super::images::texture_layers(words)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    log.may_buffers(buffers);
+    if tight && let Some((dst, origin)) = exact {
+        log.buffer(dst, Strength::Definite, origin);
+    }
+    for (i, &(surface, mip, layers)) in stores.iter().enumerate() {
+        if !stores[..i].contains(&(surface, mip, layers)) {
+            image(log, surface, ImageWrite::new(surface.aspect, mip, layers, Strength::May));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn writer_log_dispatch_bound_mips_null_views_and_launch_proofs() {
+    use allwhy::{CollectWithWhatIf, ReplayDiagnostics};
+    use allwhy::writer_log::{Attribution, Predication, ReadVersion, Resource, Strength, Unrecorded, WriterFence, WriterFences, WriterOwner};
+    use ash::vk::Handle;
+
+    let range = |base, len| GuestRange { base, len };
+    let same_image = |raw_view| Surface {
+        base: 0x3000, view: vk::ImageView::from_raw(raw_view), image: vk::Image::from_raw(1),
+        format: vk::Format::R8_UINT, extent: vk::Extent3D { width: 16, height: 16, depth: 1 },
+        aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR,
+    };
+    let buffer = |base, written, raw| Bound::Buffer {
+        res: 0, binding: 0, written, stride: 1, limit: 0, count: 16, back: 0, texel: None,
+        placed: Placed { buf: Some(BufRef { buffer: vk::Buffer::from_raw(raw), offset: 0, len: 16 }),
+            range: range(base, 16), offset: 0, vk_range: 16, bias: 0 },
+    };
+    // T# base mip 1, last mip 3. The device is actually given one view at
+    // each level. A null middle view and a store past the last mip add none.
+    let words = [0, 0, 0, (9 << 28) | (3 << 16) | (1 << 12), 0, 0, 0, 0];
+    let bound = [
+        buffer(0x1000, true, 1), buffer(0x1000, true, 1), buffer(0x2000, false, 1), buffer(0x2100, true, 0),
+        Bound::Image { res: 1, binding: 1, surface: same_image(7), written: false, words },
+        Bound::Mips { res: 2, binding: 2, surfaces: vec![same_image(10), same_image(0), same_image(12)], levels: vec![0, 1, 2, 3], words },
+    ];
+    let at = |seq| WriterOwner { at: At { queue: 1, submit: 2, packet: 4 * seq, seq }, opcode: 0x15 };
+    let unrun = super::issue::seam::Unrun::default();
+    let mut frame = CollectWithWhatIf::start(&Default::default(), 0);
+    let frame = CollectWithWhatIf::collecting(&mut frame);
+    let mut fence = WriterFences::default();
+    fence.attach(frame);
+    for (seq, launch, unranged, provenance, proof) in [
+        (1, Launch::Direct([1, 1, 1]), false, Predication::Unconditional, Some((range(0x1004, 4), None))),
+        (2, Launch::Base { start: [1, 0, 0], count: [1, 1, 1] }, false, Predication::Unconditional, Some((range(0x1004, 4), None))),
+        (3, Launch::Indirect { buffer: vk::Buffer::from_raw(5), offset: 0 }, false, Predication::Unconditional, None),
+        (4, Launch::Direct([1, 1, 1]), true, Predication::Unconditional, Some((range(0x1004, 4), None))),
+        (5, Launch::Direct([1, 0, 1]), false, Predication::Unconditional, None),
+        (6, Launch::Direct([1, 1, 1]), false, Predication::Unproved, Some((range(0x1004, 4), None))),
+        (7, Launch::Direct([1, 1, 1]), false, Predication::Unconditional, Some((range(0x1008, 4), Some(range(0x4000, 4))))),
+    ] {
+        fence.command(Some(at(seq)), provenance, &unrun);
+        let mut views = Vec::new();
+        publish_dispatch_writes(&mut fence.recorded(None).unwrap(), &bound, launch, unranged, proof, |_, s, w| {
+            assert_eq!(w.strength, Strength::May);
+            views.push((s.view.as_raw(), w.range.base_mip_level, w.range.layer_count));
+        });
+        if seq == 5 { assert!(views.is_empty()); } else { assert_eq!(views, [(10, 1, 1), (12, 3, 1)]); }
+    }
+    fence.finish(true);
+    let view = frame.writer_read_view(&unrun, None);
+    view.visit_attribution(0x1004..0x1008, ReadVersion::Ordered(Resource::Buffer), |part| {
+        let Attribution::Candidates { base: Some(base), later } = part.result else { panic!("{part:?}") };
+        assert_eq!(base.owner, Some(at(1)));
+        assert_eq!(later.iter().map(|p| p.owner.unwrap().at.seq).collect::<Vec<_>>(), [2, 3, 4, 4, 6]);
+    }).unwrap();
+    view.visit_attribution(0x1008..0x100c, ReadVersion::Ordered(Resource::Buffer), |part| {
+        let Attribution::Known(owner, _) = part.result else { panic!("{part:?}") };
+        assert_eq!(owner, at(7));
+        assert_eq!(part.base.unwrap().origin.unwrap().source, range(0x4000, 4));
+    }).unwrap();
+    for base in [0x2000, 0x2100, 0x4000] {
+        view.visit_attribution(base..base + 4, ReadVersion::Ordered(Resource::Buffer), |part| {
+            let Attribution::Candidates { base: None, later } = part.result else { panic!("{part:?}") };
+            assert_eq!(later.len(), 1, "only the device-ranged dispatch can write {base:#x}");
+            assert_eq!(later[0].owner, Some(at(4)));
+            assert_eq!(later[0].resource, Resource::Unknown);
+            assert_ne!(part.result, Attribution::Unrecorded(Unrecorded::NoWriter));
+        }).unwrap();
     }
 }
 

@@ -1497,7 +1497,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     && family_of(e).repack == family_of_spec(&s).repack
             }) {
                 if let Some(value) = self.texture_dcc_clear(&s) {
-                    self.clear_texture_dcc(io, t.base, value);
+                    self.clear_texture_dcc(io, t.base, value, &s);
                 }
             }
         }
@@ -1582,6 +1582,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let made = self.create_reshaped(io, plan, unproven);
             self.active.store_only_maker = false;
             made?;
+            if D::WHAT_IF && dcc_clear.is_some() {
+                let e = &self.active.surfaces[&t.base];
+                let source = texture_dcc_meta(&s).ok().and_then(|(base, len)| Some((base, base.checked_add(len)?)));
+                writer_spans::transfer_clear(io.rec, e, full_range(e.aspect, e.levels, e.layers), source);
+            }
             if self.stand.on && write && s.dcc && self.frame_census.target_lines.len() < 96 {
                 // The frame's text names the decode of the program's own uses of every DCC image a storage view makes (what the store-only rule rests on).
                 self.frame_census.target_lines.push(format!("storage view made {:#x} {:?} {}x{} lv{}: uses sample {} gather {} fetch {} other {} store {}, store-only {}", t.base, s.format, t.width, t.height, s.levels, uses.sample, uses.gather, uses.fetch, uses.other, uses.store, !reads));

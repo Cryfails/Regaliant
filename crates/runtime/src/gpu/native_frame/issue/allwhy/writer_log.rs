@@ -2,6 +2,7 @@
 #![allow(dead_code)] // The draw/image producers and sealed consumers land in subsequent pieces.
 
 use super::{At, GuestRange, SpanSource, WriteSpan, WriterIndex, Writes};
+use super::super::seam::Unrun;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::ops::Range;
@@ -61,6 +62,8 @@ pub(crate) enum Resource {
     Buffer,
     Image(ImageVersion),
     LegacyImage,
+    /// A device-selected output with no proved backing or resident view.
+    Unknown,
 }
 
 impl Resource {
@@ -75,7 +78,7 @@ impl Resource {
                     })
             )
         };
-        (arena(self) && arena(read)) || self == read
+        self == Self::Unknown || (arena(self) && arena(read)) || self == read
     }
 }
 
@@ -89,6 +92,10 @@ pub(crate) enum Extent<'a> {
         runs: &'a [Range<u64>],
     },
     Unresolved(Range<u64>),
+    Conservative {
+        envelope: Range<u64>,
+        reason: &'static str,
+    },
 }
 
 impl Extent<'_> {
@@ -160,6 +167,7 @@ struct Executed {
     predication: Predication,
     origin: Option<Origin>,
     mask: Option<Range<usize>>,
+    reach_unproved: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -241,6 +249,7 @@ pub(crate) struct Producer {
     pub resource: Resource,
     pub predication: Predication,
     pub origin: Option<Origin>,
+    pub reach_unproved: Option<&'static str>,
     pub uncertainty: Option<Unrecorded>,
 }
 
@@ -431,6 +440,7 @@ impl Execution {
             resource: write.resource,
             predication: write.predication,
             origin: write.origin,
+            reach_unproved: write.reach_unproved,
             uncertainty,
         }
     }
@@ -517,9 +527,10 @@ impl WriterIndex {
         queued_cp: bool,
     ) -> Option<Reservation> {
         let execution = self.execution.as_mut()?;
-        let (range, runs, strength) = match extent {
-            Extent::Exact(range) => (range, None, write.strength),
-            Extent::Unresolved(range) => (range, None, Strength::May),
+        let (range, runs, strength, reach_unproved) = match extent {
+            Extent::Exact(range) => (range, None, write.strength, None),
+            Extent::Unresolved(range) => (range, None, Strength::May, Some("writer_store_reach_unproved")),
+            Extent::Conservative { envelope, reason } => (envelope, None, Strength::May, Some(reason)),
             Extent::Masked { envelope, runs } => {
                 if runs.is_empty() {
                     return None;
@@ -533,7 +544,7 @@ impl WriterIndex {
                     execution.omit(position);
                     return None;
                 }
-                (envelope, Some(runs), write.strength)
+                (envelope, Some(runs), write.strength, None)
             }
         };
         if range.is_empty() {
@@ -592,6 +603,7 @@ impl WriterIndex {
             predication: write.predication,
             origin: write.origin,
             mask,
+            reach_unproved,
         });
         self.update(WriteSpan {
             start: range.start,
@@ -728,6 +740,8 @@ pub(crate) trait WriterFence: Default + Send + 'static {
     fn attach(&mut self, index: &super::Frame);
     fn detach(&mut self);
     fn finish(&mut self, success: bool);
+    fn command(&mut self, _: Option<WriterOwner>, _: Predication, _: &Unrun) {}
+    fn writer_log(&self) -> Option<&WriterFences> { None }
 }
 
 impl WriterFence for () {
@@ -740,19 +754,105 @@ impl WriterFence for () {
 }
 
 #[derive(Default)]
-pub(crate) struct WriterFences(Option<Writes>);
+pub(crate) struct WriterFences {
+    index: Option<Writes>,
+    command: Option<(WriterOwner, Predication)>,
+}
 
 impl WriterFence for WriterFences {
     fn attach(&mut self, frame: &super::Frame) {
-        self.0 = Some(frame.writes.clone());
+        self.index = Some(frame.writes.clone());
     }
     fn detach(&mut self) {
-        self.0 = None;
+        self.index = None;
+        self.command = None;
     }
     fn finish(&mut self, success: bool) {
-        if let Some(index) = &self.0 {
+        if let Some(index) = &self.index {
             index.write().writer_fence(success);
         }
+    }
+
+    fn command(&mut self, owner: Option<WriterOwner>, predication: Predication, unrun: &Unrun) {
+        self.command = owner.map(|owner| (owner, predication));
+        if let (Some(index), Some(owner)) = (&self.index, owner) {
+            index.write().import_unrun(&unrun.log, Some(owner));
+        }
+    }
+
+    fn writer_log(&self) -> Option<&WriterFences> {
+        self.index.as_ref().map(|_| self)
+    }
+}
+
+/// One post-record publication batch under the replay scheduler's world borrow.
+/// It uses the same reservations, clock, budget and recorder generation as CP writes.
+pub(crate) struct RecordedWrites<'a> {
+    index: parking_lot::RwLockWriteGuard<'a, WriterIndex>,
+    owner: Option<WriterOwner>,
+    predication: Predication,
+    unknown: bool,
+}
+
+impl WriterFences {
+    pub(crate) fn recorded(&self, unrun: Option<&Unrun>) -> Option<RecordedWrites<'_>> {
+        let mut index = self.index.as_ref()?.write();
+        let (owner, predication) = self.command.map_or((None, Predication::Unknown), |(at, p)| (Some(at), p));
+        if let Some(unrun) = unrun {
+            index.import_unrun(&unrun.log, owner);
+        }
+        index.execution.as_ref().filter(|execution| execution.first_omitted.is_none())?;
+        Some(RecordedWrites { index, owner, predication, unknown: false })
+    }
+}
+
+impl RecordedWrites<'_> {
+    pub(crate) fn active(&self) -> bool {
+        self.index.execution.as_ref().is_some_and(|execution| execution.first_omitted.is_none())
+    }
+
+    pub(crate) fn unconditionally_launched(&self) -> bool {
+        self.predication == Predication::Unconditional
+    }
+
+    pub(crate) fn prefix(&mut self) -> WriterPrefix {
+        self.index.take_prefix().expect("active WhatIf recorder")
+    }
+
+    pub(crate) fn push(&mut self, extent: Extent<'_>, strength: Strength, resource: Resource, origin: Option<Origin>) {
+        let write = ExecutedWrite { owner: self.owner, strength, resource, predication: self.predication, origin };
+        if let Some(reservation) = self.index.reserve_write(extent, write, false) {
+            self.index.finish_write(reservation, true);
+        }
+    }
+
+    pub(crate) fn buffer(&mut self, range: GuestRange, strength: Strength, origin: Option<Origin>) {
+        if let Some(extent) = Extent::exact(range) {
+            self.push(extent, strength, Resource::Buffer, origin);
+        }
+    }
+
+    pub(crate) fn unknown(&mut self) {
+        if !self.unknown {
+            self.unknown = true;
+            self.push(Extent::Unresolved(0..super::super::super::ranges::GUEST_END), Strength::May, Resource::Unknown, None);
+        }
+    }
+
+    pub(crate) fn may_buffers(&mut self, mut ranges: Vec<GuestRange>) {
+        ranges.retain(|r| r.len != 0);
+        ranges.sort_unstable_by_key(|r| r.base);
+        let mut ranges = ranges.into_iter();
+        let Some(mut merged) = ranges.next() else { return };
+        for range in ranges {
+            if range.base <= merged.base.saturating_add(merged.len) {
+                merged.len = merged.len.max(range.base.saturating_sub(merged.base).saturating_add(range.len));
+            } else {
+                self.buffer(merged, Strength::May, None);
+                merged = range;
+            }
+        }
+        self.buffer(merged, Strength::May, None);
     }
 }
 

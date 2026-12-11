@@ -1147,6 +1147,10 @@ pub(super) fn cp_copy_overlaps(src: BufRef, dst: BufRef) -> bool {
 }
 
 impl<P: PicturePolicy, F: WriterFence> Recorder for VkRecorder<P, F> {
+    fn writer_log(&self) -> Option<&super::allwhy::writer_log::WriterFences> {
+        self.writer_fence.writer_log()
+    }
+
     fn what_if_transfer_cmd(&self) -> Option<vk::CommandBuffer> {
         // Only queried outside rendering, after the caller has closed the
         // preceding draw. Never open or submit a canonical recording here.

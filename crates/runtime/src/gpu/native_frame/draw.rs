@@ -72,6 +72,8 @@ use ash::vk;
 use rdna::translate::fmtplan::Form;
 use rdna::translate::{self as tr, BindingKind};
 
+mod writer_spans;
+
 /// Refusal names of the draw lane (stable: holes-<i>.txt is matched by them). The target names are in
 /// `targets::refusal`, the store's and the image store's are theirs.
 pub mod refusal {
@@ -5192,6 +5194,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         begin_resolve_pass::<OBSERVE>(cx.images, &loads, area, clears, &mut |_| self.dev.begin_rendering(cb, &views),
             shadow.as_deref_mut())?;
         self.dev.end_rendering(cb);
+        if W::ENABLED && let Some(mut log) = cx.io.rec.writer_log().and_then(|w| w.recorded(Some(cx.unrun.what_if_replay_book()))) {
+            use allwhy::writer_log::Strength;
+            use super::images::ImageWrite;
+            cx.images.publish_pass_clears(&mut log, clears, None, area);
+            if load == ColorLoad::Diagnostic {
+                writer_spans::diagnostic_clear(&mut log, &*cx.images, src, source_layers, area);
+            }
+            // Vulkan Render Pass Multisample Resolve Operations: "Fixed-function
+            // resolve operations only update values within the defined render area".
+            let strength = if load == ColorLoad::Diagnostic { Strength::May } else { Strength::Definite };
+            let mut write = ImageWrite::new(dst.aspect, 0, (pair.dest.slices.0, 1), strength);
+            write.area = Some(area);
+            cx.images.publish_image_write(&mut log, dst, write);
+        }
         if !clears.is_empty() {
             cx.images.finish_color_clears(clears, None);
         }
@@ -6639,6 +6655,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let ranged = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.written && !g.table));
         // The draw is recorded: only now do its targets count as written (a draw refused above wrote nothing).
         let group = self.group.as_ref().expect("a group is open");
+        if W::ENABLED && writer_spans::possible_work(issue, c.num_instances)
+            && let Some(mut log) = cx.io.rec.writer_log().and_then(|w| w.recorded(Some(cx.unrun.what_if_replay_book())))
+        {
+            let pixel = pair.pixel.as_ref().filter(|_| !rasterizer_discard);
+            writer_spans::shader(&mut log, &*cx.images, group, [(Some(&pair.vertex), &v_items), (pixel, &p_items)]);
+            if !rasterizer_discard {
+                writer_spans::attachments(&mut log, &*cx.images, group, regs, tgt, sel, facts,
+                    rect_to_taint(scissor), overwrites.as_ref(), proved, cx.unrun.tainted_now());
+            }
+        }
         if let Some(end) = group.color_end.as_ref().filter(|_| !rasterizer_discard && !cx.unrun.tainted_now()) {
             let writes: [Option<color_pass::Read>; 8] = std::array::from_fn(|i| {
                 let surface = group.colors.get(i).copied().flatten().filter(|s| color_enabled(sel.mask(i), s))?;
@@ -7164,6 +7190,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             views.depth_load = depth_load;
             self.dev.begin_tracked_rendering(g.cb, &views, end.as_ref());
         })?;
+        if W::ENABLED && (!clears.is_empty() || g.depth_clear.is_some()
+            || views.colors.iter().flatten().any(|(_, load)| *load == ColorLoad::Diagnostic))
+            && let Some(mut log) = cx.io.rec.writer_log().and_then(|w| w.recorded(Some(cx.unrun.what_if_replay_book())))
+        {
+            cx.images.publish_pass_clears(&mut log, &clears, g.depth_clear.as_ref(), area);
+            for (read, color) in reads.iter().zip(&views.colors) {
+                if let (Some(read), Some((_, ColorLoad::Diagnostic))) = (read, color) {
+                    writer_spans::diagnostic_clear(&mut log, &*cx.images, read.surface, read.layers, area);
+                }
+            }
+        }
         let clear = g.depth_clear.take();
         g.color_clears.fill(None);
         g.color_end = end;

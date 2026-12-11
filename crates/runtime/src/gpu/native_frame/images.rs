@@ -51,6 +51,8 @@ mod target_spec;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) use target_spec::what_if_target_extent_witnesses;
 mod tsharp;
+mod writer_spans;
+pub(crate) use writer_spans::ImageWrite;
 #[cfg(test)]
 #[path = "images/tests/parity_pictures.rs"]
 mod parity_pictures;
@@ -1427,6 +1429,38 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 }
 
 impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
+    fn publish_image_write(&self, log: &mut issue::allwhy::writer_log::RecordedWrites<'_>, surface: Surface, write: ImageWrite) {
+        if D::WHAT_IF {
+            if let Some(e) = self.active.surfaces.get(&surface.base).filter(|e| e.image == surface.image) {
+                writer_spans::resident(log, e, write, None);
+            } else {
+                log.unknown();
+            }
+        }
+    }
+
+    fn publish_pass_clears(&self, log: &mut issue::allwhy::writer_log::RecordedWrites<'_>, clears: &[ColorClearJob],
+        depth: Option<&DepthClearJob>, area: CoverRect,
+    ) {
+        if D::WHAT_IF {
+            for clear in clears {
+                self.publish_color_clear(log, clear, Some(area));
+            }
+            if let Some(clear) = depth {
+                use issue::allwhy::writer_log::Strength;
+                if let Some(e) = self.active.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image) {
+                    let mut aspects = vk::ImageAspectFlags::DEPTH;
+                    if clear.value.stencil.is_some() {
+                        aspects |= vk::ImageAspectFlags::STENCIL;
+                    }
+                    let mut write = ImageWrite::new(aspects, 0, clear.slices, Strength::Definite);
+                    write.area = Some(area);
+                    let origin = writer_spans::buffer_origin(log, clear.fill.lo, clear.fill.hi);
+                    writer_spans::resident(log, e, write, origin);
+                }
+            }
+        }
+    }
     fn held_bytes(&self) -> u64 {
         self.transfers.staging_bytes
     }
@@ -1825,6 +1859,13 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
                         continue;
                     }
                     unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(e.aspect, e.levels, e.layers)]) };
+                    if D::WHAT_IF && let Some(mut log) = io.rec.writer_log().and_then(|w| w.recorded(None)) {
+                        let origin = writer_spans::buffer_origin(&mut log, lo, hi);
+                        writer_spans::resident(&mut log, e, ImageWrite {
+                            range: full_range(e.aspect, e.levels, e.layers), area: None, channels: None,
+                            strength: issue::allwhy::writer_log::Strength::Definite,
+                        }, origin);
+                    }
                     e.filled = (0, e.levels.saturating_sub(1));
                     e.pending.clear();
                     e.deferred.clear();

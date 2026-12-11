@@ -10,7 +10,7 @@ use rdna::translate::{
     SgFrame, Spec, Stage,
     floatmode::FloatMode,
     posexport::Offer,
-    what_if::{self, Bounded, ComputeMemoryInputs, Masked, Projection, Verdict, Visit},
+    what_if::{self, Bounded, ComputeMemoryInputs, LastGroupSubgroup, Masked, Projection, SubgroupBranch, Verdict, Visit},
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -47,7 +47,7 @@ struct Program {
     wave_or: Vec<(Spec, SgFrame, Arc<[Visit]>)>,
     pops_instructions: [Option<Arc<[Visit]>>; 2],
     pops: Vec<(Spec, Arc<[Visit]>)>,
-    subgroup_waves: Vec<(ComputeMemoryInputs, Option<SubgroupOffer>, Arc<str>)>,
+    subgroup_waves: Vec<(ComputeMemoryInputs, Option<SubgroupOffer>, Arc<[Arc<str>]>)>,
 }
 
 impl Programs {
@@ -249,7 +249,10 @@ pub(crate) fn memory_and_sampler_checks(
 
 fn memory_row(scope: &mut Scope, at: At, part: u8, marked: what_if::MemoryVisit) {
     let row = marked.visit();
-    debug_assert_eq!(marked.native_check_id(), row.site.id);
+    debug_assert_eq!(
+        marked.native_check_id(),
+        (!matches!(row.verdict, Verdict::Residual(_))).then_some(row.site.id),
+    );
     if marked.selector {
         let outcome = match row.verdict {
             Verdict::Exact(passed) | Verdict::Assumed { pass: passed, .. } => Outcome::Selector {
@@ -283,7 +286,7 @@ pub(super) fn compute_memory_checks(
 
     let offer = offer::shader_current().map(|offer| SubgroupOffer::read(&offer.report, offer_modes::current()));
     let diagnostic = scope.rdna_programs.subgroup_diagnostic(words, code, inputs, offer);
-    scope.shader_checks.detail(at, part, &[diagnostic]);
+    scope.shader_checks.detail(at, part, &diagnostic);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,7 +311,7 @@ impl SubgroupOffer {
 }
 
 fn subgroup_wave_proof(
-    code: &[rdna::Inst], inputs: ComputeMemoryInputs, offer: Option<SubgroupOffer>,
+    code: &[rdna::Inst], inputs: ComputeMemoryInputs, offer: Option<SubgroupOffer>, last: LastGroupSubgroup,
 ) -> Result<(), &'static str> {
     what_if::subgroup_wave_structure(code, inputs)?;
     let offer = offer.ok_or("compute_subgroup_device_report_unavailable")?;
@@ -332,13 +335,55 @@ fn subgroup_wave_proof(
     if !offer.operations.contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC) {
         return Err("compute_subgroup_wave_mask_operations_unoffered");
     }
-    Ok(())
+    // The shader proof admits a [64, 1, 1] regular group. Y and Z of any
+    // sourced edge group are therefore also 1. Its X count must fill that
+    // same subgroup before the wave mask is proved for the whole dispatch.
+    last.refusal().map_or(Ok(()), Err)
+}
+
+fn last_group_detail(inputs: ComputeMemoryInputs, last: LastGroupSubgroup) -> Option<Arc<str>> {
+    const PREDICATE: &str = "compute.subgroup.last_group";
+    const SOURCE: &str = "AMD gc_10_3_0_sh_mask.h, RADV radv_emit_dispatch_packets, Vulkan Full Subgroups";
+    const COUNTS: &str = "COMPUTE_NUM_THREAD_X/Y/Z.NUM_THREAD_PARTIAL";
+    let describe = |branch: SubgroupBranch| {
+        let SubgroupBranch { id, pass, counts, threads, wave_width, waves } = branch;
+        let outcome = if pass { "PASS" } else { "FAIL" };
+        format!("outcome={outcome} branch={id} counts={counts:?} threads={threads} wave_width={wave_width} waves={waves}")
+    };
+    let detail = match last {
+        LastGroupSubgroup::Disabled => return None,
+        LastGroupSubgroup::Refused(reason) => format!(
+            "predicate={PREDICATE} mode=REFUSED reason={reason} num_thread_words={:?} source={SOURCE}",
+            inputs.num_thread,
+        ),
+        LastGroupSubgroup::Exact(branch) => format!(
+            "predicate={PREDICATE} mode=EXACT {} field={COUNTS} source={SOURCE}", describe(branch),
+        ),
+        LastGroupSubgroup::Projected { min, max, first, other } => {
+            let label = if other.is_some_and(|other| other.pass != first.pass) {
+                "DEPENDS"
+            } else if first.pass {
+                "PASSES-FOR-ALL"
+            } else {
+                "FAILS-FOR-ALL"
+            };
+            let mut witnesses = describe(first);
+            if let Some(other) = other {
+                witnesses.push_str("] [");
+                witnesses.push_str(&describe(other));
+            }
+            format!(
+                "predicate={PREDICATE} mode=OVER-VALUES outcome={label} domain={COUNTS} min={min:?} max={max:?} coverage=exact_partition witnesses=[{witnesses}] source={SOURCE}"
+            )
+        }
+    };
+    Some(detail.into())
 }
 
 impl Programs {
     fn subgroup_diagnostic(
         &mut self, words: &[u32], code: &[rdna::Inst], inputs: ComputeMemoryInputs, offer: Option<SubgroupOffer>,
-    ) -> Arc<str> {
+    ) -> Arc<[Arc<str>]> {
         let cache = &mut self.program(words).subgroup_waves;
         if let Some((_, _, result)) = cache.iter().find(|(old_inputs, old_offer, _)| {
             *old_inputs == inputs && *old_offer == offer
@@ -347,12 +392,14 @@ impl Programs {
         }
         // This proves the mask diagnostic only. The native specialization
         // remains portable, including its TG_SIZE_EN subgroup refusal.
-        let result = subgroup_wave_proof(code, inputs, offer)
+        let last = inputs.last_group_subgroup();
+        let result = subgroup_wave_proof(code, inputs, offer, last)
             .err()
             .unwrap_or("compute_subgroup_wave_mask_proved");
-        let result: Arc<str> = result.into();
-        cache.push((inputs, offer, Arc::clone(&result)));
-        result
+        let details = std::iter::once(Arc::from(result)).chain(last_group_detail(inputs, last));
+        let details: Arc<[Arc<str>]> = details.collect::<Vec<_>>().into();
+        cache.push((inputs, offer, Arc::clone(&details)));
+        details
     }
 }
 
@@ -512,7 +559,10 @@ mod tests {
     }
 
     fn wave_inputs() -> ComputeMemoryInputs {
-        ComputeMemoryInputs { rsrc2: Some(1 << 10), local: Some([64, 1, 1]), wave64: true }
+        ComputeMemoryInputs {
+            rsrc2: Some(1 << 10), num_thread: [Some(64), Some(1), Some(1)],
+            partial_tg_en: false, wave64: true,
+        }
     }
 
     #[test]
@@ -520,19 +570,22 @@ mod tests {
         let code = rdna::decode_native_program(&mask_shader()).unwrap();
         let inputs = wave_inputs();
         let report = wave64_report();
-        let proof = |r: &offer::Report| subgroup_wave_proof(&code, inputs, Some(subgroup_offer(r)));
+        let evaluate = |inputs: ComputeMemoryInputs, offer| {
+            subgroup_wave_proof(&code, inputs, offer, inputs.last_group_subgroup())
+        };
+        let proof = |r: &offer::Report| evaluate(inputs, Some(subgroup_offer(r)));
         assert_eq!(proof(&report), Ok(()));
         let offer = Some(subgroup_offer(&report));
         for (inputs, reason) in [
             (ComputeMemoryInputs { wave64: false, ..inputs }, "compute_subgroup_wave32_unsupported"),
-            (ComputeMemoryInputs { local: Some([32, 2, 1]), ..inputs }, "compute_subgroup_single_full_wave_unproved"),
-            (ComputeMemoryInputs { local: None, ..inputs }, "compute_subgroup_local_size_unproved"),
+            (ComputeMemoryInputs { num_thread: [Some(32), Some(2), Some(1)], ..inputs }, "compute_subgroup_single_full_wave_unproved"),
+            (ComputeMemoryInputs { num_thread: [None; 3], ..inputs }, "compute_subgroup_local_size_unproved"),
             (ComputeMemoryInputs { rsrc2: None, ..inputs }, "compute_subgroup_rsrc2_unproved"),
             (ComputeMemoryInputs { rsrc2: Some(1 << 15), ..inputs }, "compute_subgroup_lds_allocated"),
         ] {
-            assert_eq!(subgroup_wave_proof(&code, inputs, offer), Err(reason));
+            assert_eq!(evaluate(inputs, offer), Err(reason));
         }
-        assert_eq!(subgroup_wave_proof(&code, inputs, None), Err("compute_subgroup_device_report_unavailable"));
+        assert_eq!(evaluate(inputs, None), Err("compute_subgroup_device_report_unavailable"));
 
         let mut changed = report.clone();
         changed.limits.subgroup_supported_stages = vk::ShaderStageFlags::FRAGMENT;
@@ -549,6 +602,39 @@ mod tests {
         changed = report;
         changed.features.compute_full_subgroups = false;
         assert_eq!(proof(&changed), Err("compute_subgroup_full_launch_unoffered"));
+    }
+
+    #[test]
+    fn subgroup_wave_mask_cache_checks_the_last_group_before_proving_the_dispatch() {
+        let words = mask_shader();
+        let code = rdna::decode_native_program(&words).unwrap();
+        let offer = Some(subgroup_offer(&wave64_report()));
+        let mut cache = Programs::default();
+        let mut run = |inputs| cache.subgroup_diagnostic(&words, &code, inputs, offer);
+        let launch = |tail: u32, partial_tg_en| ComputeMemoryInputs {
+            num_thread: [Some(64 | tail << 16), Some(1 | 1 << 16), Some(1 | 1 << 16)],
+            partial_tg_en,
+            ..wave_inputs()
+        };
+        let regular = run(launch(63, false));
+        let full_edge = run(launch(64, true));
+        let short_edge = run(launch(63, true));
+        assert_eq!(regular.len(), 1);
+        assert_eq!(regular[0].as_ref(), "compute_subgroup_wave_mask_proved");
+        assert_eq!(full_edge[0].as_ref(), "compute_subgroup_wave_mask_proved");
+        assert_eq!(short_edge[0].as_ref(), "compute_subgroup_partial_group_not_full");
+        assert!(full_edge[1].contains("outcome=PASS branch=compute.subgroup.last_group.full counts=[64, 1, 1]"));
+        assert!(short_edge[1].contains("outcome=FAIL branch=compute.subgroup.last_group.incomplete counts=[63, 1, 1]"));
+        assert!(Arc::ptr_eq(&short_edge, &run(launch(63, true))));
+
+        let invalid = run(launch(0, true));
+        assert_eq!(invalid[0].as_ref(), "compute_num_thread_partial_outside_full");
+        assert!(invalid[1].contains("mode=REFUSED"));
+        let mut unknown = launch(64, true);
+        unknown.num_thread[0] = None;
+        let unknown = run(unknown);
+        assert_eq!(unknown[0].as_ref(), "compute_subgroup_local_size_unproved");
+        assert!(unknown[1].contains("mode=OVER-VALUES outcome=DEPENDS"));
     }
 
     #[test]
@@ -572,8 +658,8 @@ mod tests {
         let (mask, first) = evaluate(&words, 0x10000);
         let (plain, plain_translation) = evaluate(&empty, 0x10000);
         let (relocated, second) = evaluate(&words, 0x20000);
-        assert_eq!(mask.as_ref(), "compute_subgroup_wave_mask_proved");
-        assert_eq!(plain.as_ref(), "compute_subgroup_mask_value_unused");
+        assert_eq!(mask[0].as_ref(), "compute_subgroup_wave_mask_proved");
+        assert_eq!(plain[0].as_ref(), "compute_subgroup_mask_value_unused");
         assert!(Arc::ptr_eq(&mask, &relocated));
         assert!(first.wave_masks && !plain_translation.wave_masks);
         assert_eq!(first.spirv, second.spirv);

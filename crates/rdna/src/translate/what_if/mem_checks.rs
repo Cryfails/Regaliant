@@ -99,12 +99,13 @@ sites! {
     DS_FORM, "site.3e0aceb8e04a.1", "ds_lds_form_unsupported", "V", DS;
 }
 
-/// A visit can only be minted from a native predicate's typed result.
-/// Keep the proof opaque across the replay bridge.
+/// A decided visit comes from a native predicate's typed result. A residual
+/// records why the predicate could not run. Keep the proof opaque across the
+/// replay bridge.
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryVisit {
     visit: Visit,
-    mark: Decision,
+    mark: Option<Decision>,
     pub selector: bool,
 }
 
@@ -113,8 +114,8 @@ impl MemoryVisit {
         self.visit
     }
 
-    pub fn native_check_id(self) -> &'static str {
-        self.mark.site.id
+    pub fn native_check_id(self) -> Option<&'static str> {
+        self.mark.map(|mark| mark.site.id)
     }
 }
 
@@ -494,7 +495,7 @@ impl Decision {
                 operand: pc.map(u64::from),
                 verdict,
             },
-            mark: self,
+            mark: Some(self),
             selector: self.site == INTERP_LAYOUT || self.site == INTERP_LOAD,
         }
     }
@@ -769,8 +770,117 @@ fn form_results(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComputeMemoryInputs {
     pub rsrc2: Option<u32>,
-    pub local: Option<[u32; 3]>,
+    /// Proven COMPUTE_NUM_THREAD_X/Y/Z words, in axis order.
+    pub num_thread: [Option<u32>; 3],
+    pub partial_tg_en: bool,
     pub wave64: bool,
+}
+
+impl ComputeMemoryInputs {
+    fn wave_width(self) -> u32 {
+        if self.wave64 { 64 } else { 32 }
+    }
+
+    fn group_bounds(self, partial: bool) -> Result<([u32; 3], [u32; 3]), &'static str> {
+        let mut min = [1; 3];
+        let mut max = [u32::from(u16::MAX); 3];
+        for (axis, word) in self.num_thread.into_iter().enumerate() {
+            let Some(word) = word else { continue };
+            // AMD gc_10_3_0_sh_mask.h, COMPUTE_NUM_THREAD_X/Y/Z.
+            let full = word & 0xffff;
+            if full == 0 {
+                return Err("compute_num_thread_full_zero");
+            }
+            // RADV radv_emit_dispatch_packets: NUM_THREAD_PARTIAL is the
+            // remainder on the last group along each axis. An aligned axis
+            // uses the full count. Zero and counts above full have no proof.
+            let count = if partial { word >> 16 } else { full };
+            if !(1..=full).contains(&count) {
+                return Err("compute_num_thread_partial_outside_full");
+            }
+            min[axis] = count;
+            max[axis] = count;
+        }
+        Ok((min, max))
+    }
+
+    pub fn last_group_subgroup(self) -> LastGroupSubgroup {
+        if !self.partial_tg_en {
+            return LastGroupSubgroup::Disabled;
+        }
+        let (min, max) = match self.group_bounds(true) {
+            Ok(bounds) => bounds,
+            Err(reason) => return LastGroupSubgroup::Refused(reason),
+        };
+        let width = self.wave_width();
+        if min == max {
+            return LastGroupSubgroup::Exact(last_group_subgroup_branch(min, width));
+        }
+        // An unknown register word varies both halves, with 1 <= partial <=
+        // full <= 65535. Every positive partial count can pair with a full
+        // count in that interval. For the subgroup predicate, Y and Z do not
+        // affect the outcome. X is either fixed, or its interval contains
+        // both 1 and the subgroup width, representatives of the two classes.
+        let first = last_group_subgroup_branch(min, width);
+        let other = (min[0] != max[0]).then(|| {
+            last_group_subgroup_branch([width, min[1], min[2]], width)
+        });
+        LastGroupSubgroup::Projected { min, max, first, other }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubgroupBranch {
+    pub id: &'static str,
+    pub pass: bool,
+    pub counts: [u32; 3],
+    pub threads: u64,
+    pub wave_width: u32,
+    pub waves: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastGroupSubgroup {
+    Disabled,
+    Refused(&'static str),
+    Exact(SubgroupBranch),
+    Projected {
+        min: [u32; 3],
+        max: [u32; 3],
+        first: SubgroupBranch,
+        other: Option<SubgroupBranch>,
+    },
+}
+
+impl LastGroupSubgroup {
+    pub fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Disabled | Self::Exact(SubgroupBranch { pass: true, .. }) => None,
+            Self::Exact(_) => Some("compute_subgroup_partial_group_not_full"),
+            Self::Refused(reason) => Some(reason),
+            Self::Projected { .. } => Some("compute_subgroup_partial_count_unproved"),
+        }
+    }
+}
+
+fn last_group_subgroup_branch(counts: [u32; 3], wave_width: u32) -> SubgroupBranch {
+    // Vulkan Shaders, Full Subgroups: required full subgroups launch "with
+    // all invocations active" and require X to be a multiple of SubgroupSize.
+    // This also implies a divisible invocation count for positive Y and Z.
+    let (id, pass) = if counts[0] % wave_width == 0 {
+        ("compute.subgroup.last_group.full", true)
+    } else {
+        ("compute.subgroup.last_group.incomplete", false)
+    };
+    let threads = group_threads(counts);
+    SubgroupBranch {
+        id,
+        pass,
+        counts,
+        threads,
+        wave_width,
+        waves: threads.div_ceil(u64::from(wave_width)),
+    }
 }
 
 // AMD gc_10_3_0_sh_mask.h COMPUTE_PGM_RSRC2.TG_SIZE_EN (bit 10).
@@ -792,7 +902,10 @@ fn group_waves(local: [u32; 3], wave64: bool) -> u64 {
 /// branches need their own reconvergence proof and stay on the native route.
 pub fn subgroup_wave_structure(code: &[Inst], inputs: ComputeMemoryInputs) -> Result<(), &'static str> {
     let rsrc2 = inputs.rsrc2.ok_or("compute_subgroup_rsrc2_unproved")?;
-    let local = inputs.local.ok_or("compute_subgroup_local_size_unproved")?;
+    if inputs.num_thread.contains(&None) {
+        return Err("compute_subgroup_local_size_unproved");
+    }
+    let (local, _) = inputs.group_bounds(false)?;
     if !inputs.wave64 {
         return Err("compute_subgroup_wave32_unsupported");
     }
@@ -851,32 +964,22 @@ fn stage_inputs(
         visit,
     );
     if let Some(inputs) = compute {
-        let count = inputs.local.map(|local| wave_count(group_waves(local, inputs.wave64)));
         match inputs.rsrc2 {
-            Some(word) if word & TG_SIZE_EN == 0 => {}
+            Some(word) if word & TG_SIZE_EN == 0 => return,
             Some(_) => {
                 // The store's portable compute specialization sets sg_waves=false.
                 visit(subgroup_waves(false).visit(None, None));
-                if let Some(count) = count {
-                    visit(count.visit(None, None));
-                } else {
-                    project_wave_count(visit);
-                }
             }
             None => {
                 project(
                     None, "COMPUTE_PGM_RSRC2.TG_SIZE_EN", 2,
                     |enabled| (enabled != 0).then(|| subgroup_waves(false).decision()), visit,
                 );
-                if let Some(count) = count {
-                    project(
-                        None, "COMPUTE_PGM_RSRC2.TG_SIZE_EN", 2,
-                        |enabled| (enabled != 0).then(|| count.decision()), visit,
-                    );
-                } else {
-                    project_wave_count(visit);
-                }
             }
+        }
+        replay_wave_count(inputs, false, visit);
+        if inputs.partial_tg_en {
+            replay_wave_count(inputs, true, visit);
         }
         return;
     }
@@ -898,6 +1001,46 @@ fn stage_inputs(
         }
         _ => {}
     }
+}
+
+fn replay_wave_count(inputs: ComputeMemoryInputs, partial: bool, visit: Report<'_>) {
+    let (min, max) = match inputs.group_bounds(partial) {
+        Ok(bounds) => bounds,
+        Err(reason) => {
+            visit(MemoryVisit {
+                visit: Visit { site: TG_WAVES, operand: None, verdict: Verdict::Residual(reason) },
+                mark: None,
+                selector: false,
+            });
+            return;
+        }
+    };
+    let low = group_waves(min, inputs.wave64);
+    let high = group_waves(max, inputs.wave64);
+    let enable_missing = inputs.rsrc2.is_none();
+    if min == max && !enable_missing {
+        let mut row = wave_count(low).visit(None, None);
+        if partial {
+            row.visit.operand = Some(low);
+        }
+        visit(row);
+        return;
+    }
+    let fields = match (partial, min == max) {
+        (false, true) => "COMPUTE_PGM_RSRC2.TG_SIZE_EN",
+        (true, true) => "TG_SIZE_EN over captured COMPUTE_NUM_THREAD_X/Y/Z.NUM_THREAD_PARTIAL",
+        (false, false) => "TG_SIZE_EN and NUM_THREAD_FULL: feasible minimum/maximum group waves",
+        (true, false) => "TG_SIZE_EN and NUM_THREAD_PARTIAL: feasible minimum/maximum last-group waves",
+    };
+    // Wave count is monotonic in each positive count. If both extrema take
+    // the same native branch it holds throughout. Otherwise the extrema
+    // witness both classes of the <=32 threshold. An unknown TG_SIZE_EN has
+    // one additional, inactive class.
+    let inactive = u8::from(enable_missing);
+    let classes = inactive + if min == max { 1 } else { 2 };
+    project(None, fields, classes, |class| {
+        class.checked_sub(inactive).map(|i| wave_count(if i == 0 { low } else { high }).decision())
+    }, visit);
 }
 
 fn project_wave_count(visit: Report<'_>) {

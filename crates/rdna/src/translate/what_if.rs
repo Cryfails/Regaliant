@@ -2,7 +2,10 @@
 //! The strict and live entry points do not call these visitors.
 
 pub(super) mod mem_checks;
-pub use mem_checks::{ComputeMemoryInputs, MemoryVisit, compute_memory_lowering, memory_lowering, subgroup_wave_structure};
+pub use mem_checks::{
+    ComputeMemoryInputs, LastGroupSubgroup, MemoryVisit, SubgroupBranch, compute_memory_lowering,
+    memory_lowering, subgroup_wave_structure,
+};
 
 /// Replay uses the same emitter with deterministic wave analysis. Legacy
 /// environment selectors tied to a guest program location are bypassed.

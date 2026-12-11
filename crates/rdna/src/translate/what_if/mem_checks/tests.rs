@@ -510,7 +510,7 @@ fn memory_field_domains_cover_every_encoding_of_the_selected_operand() {
             let decisions = instruction_forms(&inst, false);
             for checked in &projected {
                 let row = checked.visit();
-                assert_eq!(checked.native_check_id(), row.site.id);
+                assert_eq!(checked.native_check_id(), Some(row.site.id));
                 let Verdict::Projected(mask) = row.verdict else {
                     panic!("missing field domain");
                 };
@@ -593,7 +593,7 @@ fn asking_for_memory_visits_leaves_strict_translation_unchanged() {
     assert!(
         visits
             .iter()
-            .all(|row| row.native_check_id() == row.visit().site.id)
+            .all(|row| row.native_check_id() == Some(row.visit().site.id))
     );
     assert!(visits.iter().any(|row| row.visit().site == BUFFER_LOAD));
 }
@@ -601,7 +601,9 @@ fn asking_for_memory_visits_leaves_strict_translation_unchanged() {
 #[test]
 fn captured_tg_size_and_lds_use_native_predicates_instead_of_stand_ins() {
     let code = crate::decode_program(&ds("ds_read_b32", false, 0)).unwrap();
-    let base = ComputeMemoryInputs { rsrc2: None, local: None, wave64: true };
+    let base = ComputeMemoryInputs {
+        rsrc2: None, num_thread: [None; 3], partial_tg_en: false, wave64: true,
+    };
     let rows = |inputs| {
         let mut rows = Vec::new();
         compute_memory_lowering(&code, None, inputs, |row| rows.push(row.visit()));
@@ -631,12 +633,12 @@ fn captured_tg_size_and_lds_use_native_predicates_instead_of_stand_ins() {
     for (wave64, width) in [(false, 32), (true, 64)] {
         for (threads, passes) in [(1, true), (width, true), (width * 32, true), (width * 32 + 1, false)] {
             let on = rows(ComputeMemoryInputs {
-                rsrc2: Some(TG_SIZE_EN), local: Some([threads, 1, 1]), wave64,
+                rsrc2: Some(TG_SIZE_EN), num_thread: [Some(threads), Some(1), Some(1)], wave64, ..base
             });
             assert_eq!(verdict(&on, TG_SUBGROUP), Some(Verdict::Exact(true)));
             assert_eq!(verdict(&on, TG_WAVES), Some(Verdict::Exact(passes)));
         }
-        let off = rows(ComputeMemoryInputs { rsrc2: Some(0), local: None, wave64 });
+        let off = rows(ComputeMemoryInputs { rsrc2: Some(0), wave64, ..base });
         assert_eq!(verdict(&off, TG_SUBGROUP), None);
         assert_eq!(verdict(&off, TG_WAVES), None);
         assert_eq!(verdict(&off, DS_LDS), Some(Verdict::Exact(false)));
@@ -644,9 +646,117 @@ fn captured_tg_size_and_lds_use_native_predicates_instead_of_stand_ins() {
     let local_absent = rows(ComputeMemoryInputs { rsrc2: Some(TG_SIZE_EN), ..base });
     assert_eq!(verdict(&local_absent, TG_SUBGROUP), Some(Verdict::Exact(true)));
     assert!(matches!(verdict(&local_absent, TG_WAVES), Some(Verdict::Projected(_))));
-    let rsrc2_absent = rows(ComputeMemoryInputs { local: Some([64 * 32 + 1, 1, 1]), ..base });
+    let rsrc2_absent = rows(ComputeMemoryInputs { num_thread: [Some(64 * 32 + 1), Some(1), Some(1)], ..base });
     assert!(matches!(
         verdict(&rsrc2_absent, TG_WAVES),
         Some(Verdict::Projected(Projection { applicable_bits: 2, pass_bits: 0, .. }))
     ));
+}
+
+fn partial_launch(wave64: bool, full: [u16; 3], partial: [u16; 3]) -> ComputeMemoryInputs {
+    ComputeMemoryInputs {
+        rsrc2: Some(TG_SIZE_EN),
+        num_thread: std::array::from_fn(|axis| Some(u32::from(full[axis]) | u32::from(partial[axis]) << 16)),
+        partial_tg_en: true,
+        wave64,
+    }
+}
+
+#[test]
+fn last_group_subgroup_witnesses_decide_both_branches_for_every_partial_count() {
+    for (wave64, width) in [(false, 32), (true, 64)] {
+        for axis in 0..3 {
+            let mut full = [1; 3];
+            full[0] = width;
+            full[axis] = u16::MAX;
+            for count in 0..=u16::MAX {
+                let mut tail = [width, 1, 1];
+                tail[axis] = count;
+                let result = partial_launch(wave64, full, tail).last_group_subgroup();
+                if count == 0 {
+                    assert_eq!(result, LastGroupSubgroup::Refused("compute_num_thread_partial_outside_full"));
+                    continue;
+                }
+                let LastGroupSubgroup::Exact(branch) = result else { panic!("{result:?}") };
+                assert_eq!(branch.counts, tail.map(u32::from));
+                let threads = tail.into_iter().map(u64::from).product::<u64>();
+                assert_eq!(branch.threads, threads);
+                assert_eq!(branch.waves, threads.div_ceil(u64::from(width)));
+                let expected = if tail[0] % width == 0 {
+                    ("compute.subgroup.last_group.full", true)
+                } else {
+                    ("compute.subgroup.last_group.incomplete", false)
+                };
+                assert_eq!((branch.id, branch.pass), expected);
+            }
+        }
+
+        let mut missing = partial_launch(wave64, [width, 2, 1], [width, 1, 1]);
+        missing.num_thread[0] = None;
+        let LastGroupSubgroup::Projected { min, max, first, other: Some(other) } = missing.last_group_subgroup()
+        else { panic!("missing X must cover both decisive branches") };
+        assert_eq!(min, [1, 1, 1]);
+        assert_eq!(max, [u32::from(u16::MAX), 1, 1]);
+        for (count, projected) in [(1, first), (width, other)] {
+            assert_eq!(
+                partial_launch(wave64, [width, 2, 1], [count, 1, 1]).last_group_subgroup(),
+                LastGroupSubgroup::Exact(projected),
+            );
+        }
+        assert_eq!((first.id, first.pass), ("compute.subgroup.last_group.incomplete", false));
+        assert_eq!((other.id, other.pass), ("compute.subgroup.last_group.full", true));
+
+        for x in [1, width] {
+            let mut missing_yz = partial_launch(wave64, [width, 2, 2], [x, 1, 1]);
+            missing_yz.num_thread[1..].fill(None);
+            let LastGroupSubgroup::Projected { first, other: None, .. } = missing_yz.last_group_subgroup()
+            else { panic!("fixed X determines the result for all Y/Z counts") };
+            assert_eq!(first.pass, x == width);
+        }
+        let invalid = partial_launch(wave64, [width, 1, 1], [width + 1, 1, 1]);
+        assert_eq!(invalid.last_group_subgroup().refusal(), Some("compute_num_thread_partial_outside_full"));
+        assert_eq!(
+            ComputeMemoryInputs { partial_tg_en: false, ..invalid }.last_group_subgroup(),
+            LastGroupSubgroup::Disabled,
+        );
+    }
+}
+
+#[test]
+fn replay_tg_size_uses_last_group_waves_and_projects_missing_counts_through_the_same_predicate() {
+    let code = crate::decode_program(&[END]).unwrap();
+    let wave_rows = |inputs| {
+        let mut checks = Vec::new();
+        compute_memory_lowering(&code, None, inputs, |row| {
+            if row.visit().site == TG_WAVES {
+                checks.push(row);
+            }
+        });
+        checks
+    };
+    for (wave64, width) in [(false, 32), (true, 64)] {
+        let full = [width * 32 + 1, 1, 1];
+        let aligned = partial_launch(wave64, full, [width * 32, 1, 1]);
+        let unaligned = partial_launch(wave64, full, full);
+        for (inputs, waves, pass) in [(aligned, 32, true), (unaligned, 33, false)] {
+            let rows = wave_rows(inputs);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].visit().verdict, Verdict::Exact(false));
+            assert_eq!(rows[1].visit().operand, Some(waves));
+            assert_eq!(rows[1].visit().verdict, Verdict::Exact(pass));
+            let mark = rows[1].mark.unwrap();
+            assert_eq!((mark.site.id, mark.pass), (TG_WAVES.id, pass));
+        }
+        assert_eq!(wave_rows(ComputeMemoryInputs { partial_tg_en: false, ..aligned }).len(), 1);
+        assert!(wave_rows(ComputeMemoryInputs { rsrc2: Some(0), ..aligned }).is_empty());
+        let mut missing = aligned;
+        missing.num_thread[0] = None;
+        let rows = wave_rows(missing);
+        assert!(matches!(rows[1].visit().verdict, Verdict::Projected(Projection {
+            encodings: 2, applicable_bits: 3, pass_bits: 1, ..
+        })));
+        let invalid = wave_rows(partial_launch(wave64, full, [0, 1, 1]));
+        assert_eq!(invalid[1].visit().verdict, Verdict::Residual("compute_num_thread_partial_outside_full"));
+        assert_eq!(invalid[1].native_check_id(), None);
+    }
 }

@@ -116,15 +116,12 @@ fn envelope(code: &[Inst], users: u32) -> Option<(u32, usize)> {
 
 fn compute_memory_inputs(regs: &Regs, initiator: u32) -> ComputeMemoryInputs {
     let sh = |reg| regs.proven(Space::Sh, reg).then(|| regs.get(Space::Sh, reg));
-    let [x, y, z] = [0, 1, 2].map(|axis| sh(compute::REG_NUM_THREAD_X + axis));
-    let local = match (x, y, z) {
-        // AMD gc_10_3_0_sh_mask.h NUM_THREAD_FULL[15:0] and CS_W32_EN[15].
-        (Some(x), Some(y), Some(z)) => Some([x, y, z].map(|word| word & 0xffff)),
-        _ => None,
-    };
     ComputeMemoryInputs {
         rsrc2: sh(compute::REG_RSRC2),
-        local,
+        // AMD gc_10_3_0_sh_mask.h: FULL[15:0], PARTIAL[31:16],
+        // DISPATCH_INITIATOR.PARTIAL_TG_EN[1] and CS_W32_EN[15].
+        num_thread: [0, 1, 2].map(|axis| sh(compute::REG_NUM_THREAD_X + axis)),
+        partial_tg_en: initiator & compute::INITIATOR_PARTIAL_TG_EN != 0,
         wave64: initiator & compute::INITIATOR_W32 == 0,
     }
 }
@@ -901,14 +898,19 @@ mod tests {
     fn dispatch_memory_capture_preserves_rsrc2_without_a_complete_specialization() {
         let mut regs = Regs::unwritten();
         let missing = compute_memory_inputs(&regs, 0);
-        assert_eq!(missing, ComputeMemoryInputs { rsrc2: None, local: None, wave64: true });
+        assert_eq!(missing, ComputeMemoryInputs {
+            rsrc2: None, num_thread: [None; 3], partial_tg_en: false, wave64: true,
+        });
         regs.set(Space::Sh, compute::REG_RSRC2, (1 << 10) | (511 << 15));
         regs.set(Space::Sh, compute::REG_NUM_THREAD_X, 0x1234_0040);
         let partial = compute_memory_inputs(&regs, compute::INITIATOR_W32);
-        assert_eq!(partial, ComputeMemoryInputs { rsrc2: Some((1 << 10) | (511 << 15)), local: None, wave64: false });
+        assert_eq!(partial, ComputeMemoryInputs {
+            rsrc2: Some((1 << 10) | (511 << 15)), num_thread: [Some(0x1234_0040), None, None],
+            partial_tg_en: false, wave64: false,
+        });
         regs.set(Space::Sh, compute::REG_NUM_THREAD_X + 1, 1);
         regs.set(Space::Sh, compute::REG_NUM_THREAD_X + 2, 1);
-        assert_eq!(compute_memory_inputs(&regs, 0).local, Some([64, 1, 1]));
+        assert_eq!(compute_memory_inputs(&regs, 0).num_thread, [Some(0x1234_0040), Some(1), Some(1)]);
         assert!(!regs.proven(Space::Sh, compute::REG_RSRC1));
 
         // Captured and missing facts come through the same production bridge.
@@ -938,6 +940,57 @@ mod tests {
         let missing = report(missing);
         assert!(missing.contains("domain=\"COMPUTE_PGM_RSRC2.TG_SIZE_EN\""), "{missing}");
         assert!(missing.contains("domain=\"COMPUTE_PGM_RSRC2.LDS_SIZE"), "{missing}");
+    }
+
+    #[test]
+    fn saved_partial_dispatch_reaches_the_subgroup_decision_with_all_three_counts() {
+        let cmp = rdna::tables::VOPC.iter().find(|(_, name)| *name == "v_cmp_lt_f32").unwrap().0;
+        let words = [0x7c00_0000 | u32::from(cmp) << 17 | 1 << 9 | 256, 0x7e00_026a, 0xbf81_0000];
+        let code = rdna::decode_native_program(&words).unwrap();
+        let render = |regs: &Regs, flags| {
+            let at = At { queue: 0, submit: 1, seq: 2, packet: 0x1000 };
+            let mut scope = Scope::default();
+            let inputs = compute_memory_inputs(regs, compute::INITIATOR_COMPUTE_SHADER_EN | flags);
+            super::super::wiftrans_rdna::compute_memory_checks(&mut scope, at, COMPUTE, &words, &code, None, inputs);
+            let mut text = String::new();
+            scope.canonical(&super::super::Frame::new(0));
+            scope.report(0, &mut text, &mut super::super::Summary::default());
+            text
+        };
+        for (width, flag) in [(32, compute::INITIATOR_W32), (64, 0)] {
+            let mut regs = Regs::unwritten();
+            regs.set(Space::Sh, compute::REG_RSRC2, 1 << 10);
+            let missing = render(&regs, flag | compute::INITIATOR_PARTIAL_TG_EN);
+            assert!(missing.contains("mode=OVER-VALUES outcome=DEPENDS domain=COMPUTE_NUM_THREAD_X/Y/Z.NUM_THREAD_PARTIAL"), "{missing}");
+            assert!(missing.contains("outcome=FAIL branch=compute.subgroup.last_group.incomplete counts=[1, 1, 1]"), "{missing}");
+            assert!(missing.contains(&format!("outcome=PASS branch=compute.subgroup.last_group.full counts=[{width}, 1, 1]")), "{missing}");
+
+            // Real edge along Y and Z. The X dimension fills a subgroup per
+            // row even though the edge contains fewer rows than the regular group.
+            let full = [width, 3, 4];
+            let tail = [width, 2, 1];
+            for (axis, (full, partial)) in full.into_iter().zip(tail).enumerate() {
+                regs.set(Space::Sh, compute::REG_NUM_THREAD_X + axis as u32, full | partial << 16);
+            }
+            let regular = render(&regs, flag);
+            assert!(!regular.contains("predicate=compute.subgroup.last_group"), "{regular}");
+            let partial_flags = flag | compute::INITIATOR_PARTIAL_TG_EN;
+            let aligned = render(&regs, partial_flags);
+            assert!(aligned.contains(&format!(
+                "mode=EXACT outcome=PASS branch=compute.subgroup.last_group.full counts={tail:?} threads={} wave_width={width} waves=2",
+                width * 2,
+            )), "{aligned}");
+
+            for (axis, partial) in [width - 1, 1, 1].into_iter().enumerate() {
+                regs.set(Space::Sh, compute::REG_NUM_THREAD_X + axis as u32, full[axis] | partial << 16);
+            }
+            let short = render(&regs, partial_flags);
+            assert!(short.contains(&format!(
+                "mode=EXACT outcome=FAIL branch=compute.subgroup.last_group.incomplete counts=[{}, 1, 1] threads={} wave_width={width} waves=1",
+                width - 1, width - 1,
+            )), "{short}");
+            assert_eq!(regular, render(&regs, flag));
+        }
     }
 
     fn job() -> Job {

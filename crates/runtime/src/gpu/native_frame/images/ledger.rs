@@ -1,3 +1,4 @@
+use super::predicate::ImagePredicate;
 use super::*;
 
 #[path = "alias.rs"]
@@ -1381,24 +1382,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn visit_carried_cover(&self, f: &FrameStart, scope: &mut super::super::issue::allwhy::what_if::Scope) {
         use super::super::issue::allwhy::what_if::wifdraw::CarryCheck;
         for &key in self.contents.ledger.cover.keys() {
-            let e = self.active.surfaces.get(&key.0);
-            let verdict = e.ok_or("carried_cover_active_image_missing")
-                .and_then(|e| attachment::cover_carry(e, key, f))
-                .and_then(|()| {
-                    let pending = self.contents.ledger.color_stores.get(&key).is_some_and(ColorStore::pending);
-                    if pending { Err("carried_cover_store_pending") } else { Ok(()) }
-                });
-            scope.draw_carry.push(CarryCheck::from_image_predicate(key, 0, verdict, super::predicate::ImagePredicate::result("draw.attachment.carried_cover", &verdict)));
+            let _ = carried_cover_cell::<true>(self.active.surfaces.get(&key.0), false, key, f,
+                || self.contents.ledger.color_stores.get(&key).is_some_and(ColorStore::pending),
+                |verdict, marker| scope.draw_carry.push(CarryCheck::from_image_predicate(key, 0, verdict, marker)));
         }
         for list in self.contents.parked.values() {
             for (i, p) in list.iter().enumerate() {
                 for (key, _) in &p.rows.cover {
-                    let verdict = if p.shadowed { Err("carried_cover_parked_incarnation_shadowed") } else { attachment::cover_carry(&p.e, *key, f) }
-                        .and_then(|()| {
-                            let pending = p.rows.color_stores.iter().any(|(k, store)| k == key && store.pending());
-                            if pending { Err("carried_cover_store_pending") } else { Ok(()) }
-                        });
-                    scope.draw_carry.push(CarryCheck::from_image_predicate(*key, i + 1, verdict, super::predicate::ImagePredicate::result("draw.attachment.carried_cover", &verdict)));
+                    let key = *key;
+                    let _ = carried_cover_cell::<true>(Some(&p.e), p.shadowed, key, f,
+                        || p.rows.color_stores.iter().any(|(k, store)| *k == key && store.pending()),
+                        |verdict, marker| scope.draw_carry.push(CarryCheck::from_image_predicate(key, i + 1, verdict, marker)));
                 }
             }
         }
@@ -1449,8 +1443,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 let mut cover = std::mem::take(&mut p.rows.cover);
                 let mut color_stores = std::mem::take(&mut p.rows.color_stores);
-                cover.retain(|(key, _)| !p.shadowed && attachment::keeps_cover(&p.e, *key, f)
-                    && !color_stores.iter().any(|(k, store)| k == key && store.pending()));
+                cover.retain(|(key, _)| carried_cover_cell::<false>(Some(&p.e), p.shadowed, *key, f,
+                    || color_stores.iter().any(|(k, store)| k == key && store.pending()), |_, _| {}).is_ok());
                 color_stores.retain(|(key, store)| !store.pending() && !p.shadowed && attachment::keeps_cover(&p.e, *key, f));
                 let mut rows = Rows { cover, color_stores, ..Rows::default() };
                 if D::ENABLED && !p.shadowed {
@@ -1474,8 +1468,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // retained colour image survives independently of its write stamps and attempted writes.
         let mut cover = std::mem::take(&mut self.contents.ledger.cover);
         let mut color_stores = std::mem::take(&mut self.contents.ledger.color_stores);
-        cover.retain(|key, _| self.active.surfaces.get(&key.0).is_some_and(|e| attachment::keeps_cover(e, *key, f))
-            && !color_stores.get(key).is_some_and(ColorStore::pending));
+        cover.retain(|key, _| carried_cover_cell::<false>(self.active.surfaces.get(&key.0), false, *key, f,
+            || color_stores.get(key).is_some_and(ColorStore::pending), |_, _| {}).is_ok());
         color_stores.retain(|key, store| !store.pending() && cover.contains_key(key));
         let mut next = Ledger { cover, color_stores, log_on: self.contents.ledger.log_on, cmd: Unrun::NO_CMD, ..Ledger::default() };
         if D::ENABLED {
@@ -1572,5 +1566,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn voided_over(&self, arena: &dyn Arena, base: u64, len: u64) -> bool {
         let pieces = arena.gpu_written_pieces(GuestRange { base, len });
         !pieces.is_empty() && pieces.iter().all(|&(a, b)| self.refills.voided.covers(a, b))
+    }
+}
+
+
+#[inline(always)]
+fn carried_cover_cell<const MARK: bool>(entry: Option<&Entry>, shadowed: bool, key: (u64, u32, u32), frame: &FrameStart,
+    pending: impl FnOnce() -> bool, mark: impl FnOnce(Result<(), &'static str>, super::predicate::ImagePredicate)) -> Result<(), &'static str> {
+    let verdict = if shadowed {
+        Err("carried_cover_parked_incarnation_shadowed")
+    } else {
+        entry.ok_or("carried_cover_active_image_missing").and_then(|e| attachment::cover_carry(e, key, frame))
+    }.and_then(|()| {
+        if pending() { Err("carried_cover_store_pending") } else { Ok(()) }
+    });
+    if ImagePredicate::decide::<MARK>("draw.attachment.carried_cover", verdict.is_ok(), "retained", "discarded",
+        |marker| mark(verdict, marker)) {
+        Ok(())
+    } else {
+        verdict
     }
 }

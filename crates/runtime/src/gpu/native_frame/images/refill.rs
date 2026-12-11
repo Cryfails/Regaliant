@@ -35,6 +35,10 @@
 //! and the same copy. A draw whose images have no marked cell pays nothing more.
 
 use super::*;
+use super::super::issue::allwhy::what_if::wifdraw::DrawRule;
+
+const REFILL_PREFLIGHT: DrawRule = DrawRule::new("draw.target.refill_plan", "-", "Vulkan copy and image usage; ordered refill and overwrite ledger");
+
 use super::super::issue::allwhy::{Evidence, ImageCheck, ImageRegion, ImageResult, ImageStage, ImageWork};
 use ash::vk::Handle;
 
@@ -405,7 +409,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// What the use of the view owes (pure: nothing is recorded, nothing is changed). None: no cell of the view is marked. `detile_ok`:
     /// whether the device kernel can run (asked only when a cell needs it).
     pub(super) fn refill_plan(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps, detile_ok: &dyn Fn() -> bool) -> Result<Option<Plan>, &'static str> {
-        self.refill_plan_with::<false>(arena, base, levels, layers, caps, detile_ok, None)
+        self.refill_plan_gate::<false>(arena, base, levels, layers, caps, detile_ok, None, 0)
+    }
+
+    #[inline]
+    fn refill_plan_gate<const MARK: bool>(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps,
+        detile_ok: &dyn Fn() -> bool, shadow: Option<&mut super::super::issue::allwhy::what_if::wifdraw::Visit<'_>>, part: u8)
+        -> Result<Option<Plan>, &'static str> {
+        let result = self.refill_plan_with::<false>(arena, base, levels, layers, caps, detile_ok, None);
+        super::target_spec::target_gate::<MARK, _>(shadow, REFILL_PREFLIGHT, part, result, Some(base))
     }
 
     pub(super) fn observe_refill_view(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), write: bool, evidence: &mut Evidence) {
@@ -414,11 +426,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(super) fn observe_refill_view_with(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), write: bool, evidence: &mut Evidence,
         shadow: Option<(&mut super::super::issue::allwhy::what_if::wifdraw::Visit<'_>, u8)>) {
-        use super::super::issue::allwhy::what_if::{Outcome, wifdraw::DrawRule};
-        const PREFLIGHT: DrawRule = DrawRule::new("draw.target.refill_plan", "-", "Vulkan copy and image usage; ordered refill and overwrite ledger");
+        use super::super::issue::allwhy::what_if::Outcome;
         if !self.refill_will_serve(base) {
             if let Some((visit, part)) = shadow {
-                visit.check(PREFLIGHT, part, Outcome::NotApplicable("no_pending_refill"), Some(base));
+                visit.check(REFILL_PREFLIGHT, part, Outcome::NotApplicable("no_pending_refill"), Some(base));
             }
             return;
         }
@@ -432,7 +443,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let result = self.refill_plan_with::<true>(arena, base, levels, layers, self.transfer_caps(), &|| false, Some(evidence));
         if let Some((visit, part)) = shadow {
-            super::target_spec::visit_target_result(visit, PREFLIGHT, part, &result, Some(base));
+            let _ = self.refill_plan_gate::<true>(arena, base, levels, layers, self.transfer_caps(), &super::gpudetile::available, Some(visit), part);
         }
         match result {
             Err(name) => evidence.failure(name),

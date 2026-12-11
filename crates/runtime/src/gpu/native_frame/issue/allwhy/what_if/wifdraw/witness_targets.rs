@@ -183,6 +183,23 @@ fn color_registers(record: &mut dyn FnMut(&Scope)) {
         assert_verdict(&scope, "draw.color.dcc_base", dcc != 0);
     }
 
+    // AddrLib's baseAlign is the block size. Unknown modes are refused by
+    // the later layout gate. They have only the zero-address test here.
+    for mode in 0..32 {
+        let mut base_regs = color_regs();
+        let a3 = ctx_reg(&base_regs, 0x28ee0);
+        write(&mut base_regs, 0x28ee0, (a3 & !(31 << 14)) | (mode << 14));
+        for offset in [0, 0x100, 0x1000, 0x10000] {
+            write(&mut base_regs, 0x28c60, if offset == 0 { 0 } else { ((COLOR + offset) >> 8) as u32 });
+            let alignment = match mode {
+                4..=7 | 20..=23 => 0x1000,
+                8..=11 | 16..=19 | 24..=27 => 0x10000,
+                _ => 0x100,
+            };
+            assert_verdict(&emit(&base_regs, record), "draw.color.base", offset != 0 && offset % alignment == 0);
+        }
+    }
+
     regs = color_regs();
     write(&mut regs, 0x28c70, (10 << 2) | (1 << 28));
     let planes = [0x28c60, 0x28c7c, 0x28c84, 0x28c94];
@@ -393,7 +410,9 @@ fn attachment_state(record: &mut dyn FnMut(&Scope)) {
     record(&emit(&rig.0, &wrong, (0, 1), FULL));
     wrong = good;
     wrong.extent.width = 0;
+    rig.0.active.surfaces.get_mut(&COLOR).unwrap().width = 0;
     record(&emit(&rig.0, &wrong, (0, 1), FULL));
+    rig.0.active.surfaces.get_mut(&COLOR).unwrap().width = SIDE;
     wrong = good;
     wrong.aspect = vk::ImageAspectFlags::DEPTH;
     record(&emit(&rig.0, &wrong, (0, 1), FULL));
@@ -407,8 +426,19 @@ fn attachment_state(record: &mut dyn FnMut(&Scope)) {
         base: COLOR,
         len: 1,
     });
-    record(&emit(&rig.0, &good, (0, 1), FULL));
-    assert!(!attachment::holes(&rig.0, &good, (0, 1), FULL).is_empty());
+    let owed = emit(&rig.0, &good, (0, 1), FULL);
+    assert_verdict(&owed, "draw.attachment.refill_current", false);
+    assert_eq!(test_checks(&owed, AT, "draw.attachment.cell_contents"),
+        [(0, Outcome::Unresolved("attachment_cell_refill_owed"), Some(0))]);
+    let holes = attachment::holes(&rig.0, &good, (0, 1), FULL);
+    assert!(holes.iter().any(|hole| hole.name == name::IMAGE_MEMORY_WRITE_NOT_APPLIED));
+    record(&owed);
+    // An empty render area reaches no cell, even with a pending write.
+    let empty_area = (1, 1, 1, SIDE);
+    let untouched = emit(&rig.0, &good, (0, 1), empty_area);
+    assert!(attachment::holes(&rig.0, &good, (0, 1), empty_area).is_empty());
+    assert!(test_checks(&untouched, AT, "draw.attachment.cell_contents").is_empty());
+    assert!(test_checks(&untouched, AT, "draw.attachment.refill_current").is_empty());
 
     let mut frame = FrameStart {
         frame: 1,
@@ -505,21 +535,29 @@ fn clear_claims(record: &mut dyn FnMut(&Scope)) {
     }));
 
     depth_clear.meta.base = lo;
-    assert!(rig.0.validate_depth_clear_claim(&depth_clear).is_err());
-    record(&observe(|visit| {
-        rig.0
-            .what_if_target_clear_claims(&[clear], Some(&depth_clear), visit)
-    }));
+    let overlap = observe(|visit| rig.0.what_if_target_clear_claims(&[clear], Some(&depth_clear), visit));
+    assert_verdict(&overlap, "draw.clear.color_depth_claims_disjoint", false);
+    assert!(test_checks(&overlap, AT, "draw.clear.depth_claim").is_empty());
+    record(&overlap);
 
-    rig.0.refill_mark(GuestRange {
-        base: COLOR,
-        len: 1,
-    });
-    rig.0.refills.meta.take(lo, hi);
+    depth_clear.meta.base = meta.base;
+    depth_clear.slices = (0, 2);
+    assert!(rig.0.validate_depth_clear_claim(&depth_clear).is_err());
+    let changed = observe(|visit| rig.0.what_if_target_clear_claims(&[clear], Some(&depth_clear), visit));
+    assert_verdict(&changed, "draw.clear.depth_claim", false);
+    record(&changed);
+
+    rig.0.refill_mark(GuestRange { base: COLOR, len: 1 });
     assert!(rig.0.validate_color_clears(&[clear]).is_err());
-    record(&observe(|visit| {
-        rig.0.what_if_target_clear_claims(&[clear], None, visit)
-    }));
+    let stale = observe(|visit| rig.0.what_if_target_clear_claims(&[clear], None, visit));
+    assert_verdict(&stale, "draw.clear.color_refill", false);
+    record(&stale);
+
+    rig.0.refills.meta.take(lo, hi);
+    let consumed = observe(|visit| rig.0.what_if_target_clear_claims(&[clear], None, visit));
+    assert_verdict(&consumed, "draw.clear.color_fill", false);
+    assert!(test_checks(&consumed, AT, "draw.clear.color_refill").is_empty());
+    record(&consumed);
     rig.0.active.surfaces.remove(&COLOR);
     record(&observe(|visit| {
         rig.0.what_if_target_clear_claims(&[clear], None, visit)
@@ -598,8 +636,17 @@ fn target_preflights(record: &mut dyn FnMut(&Scope)) {
     let bigger = emit(&rig.0, &grow, None, None);
     assert_verdict(&bigger, "draw.depth.resize_preflight", true);
     record(&bigger);
-    rig.0.active.surfaces.get_mut(&DEPTH).unwrap().range = None;
-    record(&emit(&rig.0, &grow, None, None));
+    let zinfo = ctx_reg(&grow, 0x28040);
+    write(&mut grow, 0x28008, 0);
+    write(&mut grow, 0x28040, zinfo | (1 << 2));
+    let t = depth_target_spec(&grow).unwrap();
+    let mut with_locations = depth_entry(t, &grow);
+    with_locations.locations = true;
+    rig.0.surf_insert(DEPTH, with_locations);
+    write(&mut grow, 0x28008, 1 << 13);
+    let no_history = emit(&rig.0, &grow, None, Some(true));
+    assert_verdict(&no_history, "draw.depth.resize_preflight", false);
+    record(&no_history);
 
     // One layer ends exactly at the stencil base. An older colour view holds
     // two depth layers, so the import resize would cross into the stencil.

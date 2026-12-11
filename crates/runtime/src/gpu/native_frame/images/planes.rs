@@ -1,4 +1,8 @@
 use crate::gpu::native_frame::images::*;
+use super::super::issue::allwhy::what_if::wifdraw::DrawRule;
+
+const IMPORT_PREFLIGHT: DrawRule = DrawRule::new("draw.depth.import_plane_preflight", "-", "AMD DB fields, AddrLib and Vulkan Depth/Stencil Aspect Copy");
+
 
 fn grow_copy_regions(aspect: vk::ImageAspectFlags, levels: u32, layers: u32, width: u32, height: u32) -> Vec<vk::ImageCopy> {
     // vkCmdCopyImage (00142, 00143, 12201): each mask "must specify aspects present" and depth/stencil masks
@@ -238,6 +242,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     fn preflight_import(&self, t: &TargetSpec, proof: DepthLayout, base: u64, which: DsPlane) -> Result<(), &'static str> {
+        self.preflight_import_with::<false>(t, proof, base, which, None)
+    }
+
+    #[inline]
+    fn preflight_import_with<const MARK: bool>(&self, t: &TargetSpec, proof: DepthLayout, base: u64, which: DsPlane,
+        shadow: Option<&mut super::super::issue::allwhy::what_if::wifdraw::Visit<'_>>) -> Result<(), &'static str> {
+        let check = self.check_import_source(t, proof, base, which);
+        super::target_spec::target_gate::<MARK, _>(shadow, IMPORT_PREFLIGHT, u8::from(which == DsPlane::Stencil), check, Some(base))
+    }
+
+    fn check_import_source(&self, t: &TargetSpec, proof: DepthLayout, base: u64, which: DsPlane) -> Result<(), &'static str> {
         let Some(f) = self.facts(base) else { return Ok(()); };
         let matches = match which {
             DsPlane::Depth => holds_depth_plane(&f, t),
@@ -269,18 +284,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(in crate::gpu::native_frame::images) fn observe_preflight_imports(&self, t: &TargetSpec, proof: DepthLayout, evidence: &mut crate::gpu::native_frame::issue::allwhy::Evidence,
         mut shadow: Option<&mut crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::Visit<'_>>) {
-        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::DrawRule};
-        const IMPORT: DrawRule = DrawRule::new("draw.depth.import_plane_preflight", "-", "AMD DB fields, AddrLib and Vulkan Depth/Stencil Aspect Copy");
+        use crate::gpu::native_frame::issue::allwhy::what_if::Outcome;
         for (base, which) in [(t.base, DsPlane::Depth), (t.stencil_base, DsPlane::Stencil)] {
             let part = u8::from(which == DsPlane::Stencil);
             if which == DsPlane::Stencil && !t.stencil {
                 if let Some(visit) = &mut shadow {
-                    visit.check(IMPORT, part, Outcome::NotApplicable("stencil_unbound"), None);
+                    visit.check(IMPORT_PREFLIGHT, part, Outcome::NotApplicable("stencil_unbound"), None);
                 }
                 continue;
             }
-            let check = self.preflight_import(t, proof, base, which);
-            if let Some(visit) = &mut shadow { super::target_spec::visit_target_result(visit, IMPORT, part, &check, Some(base)); }
+            let check = self.preflight_import_with::<true>(t, proof, base, which, shadow.as_deref_mut());
             if let Err(why) = check {
                 evidence.failure(why);
                 evidence.detail(why, format!("{which:?} import base={base:#x}"));
@@ -290,6 +303,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(in crate::gpu::native_frame::images) fn import_planes(&mut self, io: &mut Io<'_>, t: &TargetSpec, planes: Vec<(u64, PlaneOf, Entry)>) -> Result<(), &'static str> {
+        self.import_planes_with::<false>(io, t, planes, None, 0)
+    }
+
+    #[inline]
+    pub(in crate::gpu::native_frame::images) fn import_planes_with<const MARK: bool>(&mut self, io: &mut Io<'_>, t: &TargetSpec, planes: Vec<(u64, PlaneOf, Entry)>,
+        shadow: Option<&mut super::super::issue::allwhy::what_if::wifdraw::Visit<'_>>, part: u8) -> Result<(), &'static str> {
+        let result = self.import_planes_inner(io, t, planes);
+        super::target_spec::target_gate::<MARK, _>(shadow, super::target_spec::IMPORT, part, result, Some(t.base))
+    }
+
+    fn import_planes_inner(&mut self, io: &mut Io<'_>, t: &TargetSpec, planes: Vec<(u64, PlaneOf, Entry)>) -> Result<(), &'static str> {
         let mut rest = planes;
         while let Some((base, plane, old)) = rest.pop() {
             let written = self.wrote(base, &old);

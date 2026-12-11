@@ -1,5 +1,26 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
+use super::super::issue::allwhy::what_if::wifdraw::{DrawRule, Visit};
+use super::predicate::ImagePredicate;
+
+pub(super) const TARGET_EXTENT: DrawRule = DrawRule::new(
+    "draw.target.creation_extent_offer", name::IMAGE_OVER_LIMIT,
+    "Vulkan VkPhysicalDeviceLimits image extent and array layer limits",
+);
+
+// VkPhysicalDeviceLimits: maxImageDimension2D is the maximum 2D width or height.
+// The Offer also checks the dimension-specific limit and the array layer limit.
+#[inline(always)]
+pub(super) fn target_extent_fits<const MARK: bool>(req: &Request, offer: &crate::gpu::offer::Offer, cube: bool,
+    shadow: Option<(u8, u64, &mut Visit<'_>)>) -> bool {
+    ImagePredicate::decide::<MARK>(TARGET_EXTENT.id(), req.extent_fits(offer, cube), "within_limits", "exceeds_limits", |marker| {
+        if let Some((part, base, visit)) = shadow {
+            visit.image_predicate(TARGET_EXTENT, part, Some(base), TARGET_EXTENT.reason(), marker);
+        }
+    })
+}
+
+
 
 #[path = "createinfo.rs"]
 pub(super) mod createinfo;
@@ -161,7 +182,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         #[cfg(test)]
         let offer = self.active.create_offer.as_ref().or(offer);
         if let Some(o) = offer {
-            if !req.extent_fits(o, cube_ok) {
+            if !target_extent_fits::<false>(&req, o, cube_ok, None) {
                 crate::warn!("native images: {:?} {}x{}x{} x{} layers is above the device's image limits", p.format, p.width, p.height, p.depth, p.layers);
                 return Err(name::IMAGE_OVER_LIMIT);
             }

@@ -206,17 +206,18 @@ impl RecordSet {
 /// Only a typed result from a production predicate can carry this marker.
 mod native {
     use super::{DrawArgField, DrawArgWitness, DrawRule, RegisterDelivery, Rule, VgtFieldCheck};
-    use crate::gpu::{offer::ImageExtentCheck, native_frame::images::predicate::ImagePredicate};
+    use crate::gpu::native_frame::images::predicate::{ImageBranch, ImagePredicate};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub(in super::super) struct NativePredicate {
         rule: &'static str,
         passed: bool,
+        branch: Option<ImageBranch>,
     }
 
     impl NativePredicate {
         pub(super) fn register(check: RegisterDelivery) -> Self {
-            Self { rule: check.id(), passed: check.passed() }
+            Self { rule: check.id(), passed: check.passed(), branch: None }
         }
 
         pub(super) fn argument(check: DrawArgWitness) -> Self {
@@ -225,7 +226,7 @@ mod native {
                 DrawArgField::Instance => "draw.indirect.record_instance_word",
                 DrawArgField::IndexEnd => "draw.indirect.record_index_end",
             };
-            Self { rule, passed: check.passed() }
+            Self { rule, passed: check.passed(), branch: None }
         }
 
         pub(super) fn vgt(check: VgtFieldCheck) -> Self {
@@ -234,16 +235,15 @@ mod native {
                 Rule::DrawInitiator => "draw.initiator.field",
                 _ => unreachable!("not a VGT field rule"),
             };
-            Self { rule, passed: check.passed() }
-        }
-
-        pub(super) fn target_extent(check: ImageExtentCheck) -> Self {
-            Self { rule: "draw.target.creation_extent_offer", passed: check.passed() }
+            Self { rule, passed: check.passed(), branch: None }
         }
 
         pub(super) fn image(check: ImagePredicate) -> Self {
-            Self { rule: check.id(), passed: check.passed() }
+            Self { rule: check.id(), passed: check.passed(), branch: Some(check.branch()) }
         }
+
+        #[cfg(test)]
+        pub(super) fn branch(self) -> Option<ImageBranch> { self.branch }
 
         pub(super) fn id(self) -> &'static str { self.rule }
         pub(super) fn passed(self) -> bool { self.passed }
@@ -324,10 +324,6 @@ impl Visit<'_> {
     pub(crate) fn vgt_field(&mut self, check: VgtFieldCheck, operand: u64) {
         let native = NativePredicate::vgt(check);
         self.record_marked(check.rule(), check.part(), Some(operand), check.reason(), native, None);
-    }
-
-    pub(crate) fn target_extent(&mut self, rule: DrawRule, part: u8, value: Option<u64>, check: crate::gpu::offer::ImageExtentCheck) {
-        self.marked(rule, part, value, rule.reason, NativePredicate::target_extent(check), None);
     }
 
     pub(crate) fn image_predicate(&mut self, rule: DrawRule, part: u8, value: Option<u64>, reason: &'static str,
@@ -522,14 +518,41 @@ mod tests {
     const CATALOGUE: &str = include_str!("../catalogue/wifdraw.tsv");
 
     #[derive(Clone, Default)]
-    struct Witnesses(std::collections::BTreeMap<(&'static str, u8), u8>);
+    struct Witnesses {
+        legacy: std::collections::BTreeMap<(&'static str, u8), u8>,
+        image: std::collections::BTreeMap<
+            (&'static str, Option<u8>, &'static std::panic::Location<'static>),
+            [std::collections::BTreeSet<&'static str>; 2],
+        >,
+    }
+
+    fn is_production_image_predicate(file: &str) -> bool {
+        let path = file.replace('\\', "/");
+        let Some((_, name)) = path.rsplit_once("/native_frame/images/") else { return false };
+        matches!(name, "attachment.rs" | "colorproof.rs" | "create.rs" | "depthproof.rs" | "ledger.rs"
+            | "planes.rs" | "refill.rs" | "target_spec.rs")
+    }
 
     impl Witnesses {
+        fn insert(&mut self, native: NativePredicate, part: u8) {
+            let pass = native.passed();
+            let id = native.id();
+            if let Some(branch) = native.branch() {
+                if is_production_image_predicate(branch.site.file()) {
+                    for occurrence in [None, Some(part)] {
+                        self.image.entry((id, occurrence, branch.site)).or_default()[usize::from(!pass)].insert(branch.arm);
+                    }
+                }
+            } else {
+                *self.legacy.entry((id, part)).or_default() |= if pass { 1 } else { 2 };
+            }
+        }
+
         fn observe(&mut self, scope: &Scope) {
             for carry in &scope.draw_carry {
                 let passed = carry.verdict.is_ok();
                 assert_eq!((carry.native.id(), carry.native.passed()), (CARRY.id, passed));
-                *self.0.entry((CARRY.id, 0)).or_default() |= if passed { 1 } else { 2 };
+                self.insert(carry.native, 0);
             }
             for check in scope.checks.values().flatten() {
                 let Some(native) = check.native else { continue };
@@ -539,7 +562,7 @@ mod tests {
                     _ => continue, // only concrete inputs establish both sides of a rule
                 };
                 assert_eq!((id, pass), (native.id(), native.passed()));
-                *self.0.entry((id, check.part)).or_default() |= if pass { 1 } else { 2 };
+                self.insert(native, check.part);
             }
         }
 
@@ -566,8 +589,20 @@ mod tests {
                     }
                 }
                 let numeric_part = part.parse::<u8>().ok();
-                let pass = self.0.iter().filter(|((found, p), _)| *found == *id && numeric_part.is_none_or(|want| want == *p))
-                    .fold(0, |bits, (_, supported)| bits | supported);
+                let matches = |found, p| found == *id && numeric_part.is_none_or(|want| want == p);
+                let image = self.image.iter().filter(|((found, p, _), _)| *found == *id && *p == numeric_part)
+                    .map(|(_, [pass, fail])| match (pass.is_empty(), fail.is_empty(), pass.is_disjoint(fail)) {
+                        (false, false, true) => 3,
+                        (false, _, _) => 1,
+                        (_, false, _) => 2,
+                        _ => 0,
+                    }).max().unwrap_or(0);
+                let pass = if images::witness_targets::owns(owner) {
+                    image
+                } else {
+                    self.legacy.iter().filter(|((found, p), _)| matches(*found, *p))
+                        .fold(image, |bits, (_, supported)| bits | supported)
+                };
                 if pass != 3 {
                     let needs = ["pass and fail", "fail", "pass"][pass as usize];
                     errors.push(format!("{row}: {owner} {id} [{part}] missing native {needs} witness"));
@@ -591,12 +626,12 @@ mod tests {
     fn lane(gap: &str) -> &'static str {
         let owner = gap.split_once(": ").and_then(|(_, row)| row.split_whitespace().next()).unwrap_or("");
         if images::witness_targets::owns(owner) {
-            return "targets and attachments";
+            return "wifdraw4b";
         }
         match owner.split_once("::").map(|(file, _)| file) {
-            Some("draw/survey.rs" | "draw/vgt.rs") => "draw survey and VGT",
-            Some("draw.rs" | "draw/color_pass.rs" | "targets.rs" | "targets/reserved_bits.rs") => "draw and target state",
-            _ => "other draw rules",
+            Some("draw/survey.rs" | "draw/vgt.rs") => "wifdraw4a",
+            Some("draw.rs" | "draw/color_pass.rs" | "targets.rs" | "targets/reserved_bits.rs") => "wifdraw4c",
+            _ => "unassigned",
         }
     }
 
@@ -609,15 +644,23 @@ mod tests {
         draw::vgt::what_if_vgt_witnesses(&mut collect);
         draw::tests::what_if_indirect_witnesses(&mut collect);
         let missing = witnesses.missing(CATALOGUE);
-        if !missing.is_empty() {
-            let mut groups: std::collections::BTreeMap<_, Vec<_>> = std::collections::BTreeMap::new();
+        let mut groups: std::collections::BTreeMap<_, Vec<_>> = [
+            ("wifdraw4b", Vec::new()),
+            ("wifdraw4a", Vec::new()),
+            ("wifdraw4c", Vec::new()),
+            ("unassigned", Vec::new()),
+        ].into_iter().collect();
+        {
+
             for gap in &missing {
                 groups.entry(lane(gap)).or_default().push(gap.as_str());
             }
             let report = groups.into_iter().map(|(group, rows)| {
-                format!("{group} ({}):\n{}", rows.len(), rows.join("\n"))
+                format!("{group}: {} catalogue witness gaps\n{}", rows.len(), rows.join("\n"))
             }).collect::<Vec<_>>().join("\n");
-            panic!("{} catalogue witness gaps:\n{report}", missing.len());
+            use std::io::Write;
+            writeln!(std::io::stderr().lock(), "{report}").unwrap();
+            assert!(missing.is_empty(), "{} catalogue witness gaps", missing.len());
         }
     }
 
@@ -628,7 +671,9 @@ mod tests {
         });
         let rows = std::iter::once("header").chain(owned).collect::<Vec<_>>().join("\n");
         let missing = target_witnesses().missing(&rows);
-        assert!(missing.is_empty(), "{} target or attachment witness gaps:\n{}", missing.len(), missing.join("\n"));
+        use std::io::Write;
+        writeln!(std::io::stderr().lock(), "wifdraw4b: {} catalogue witness gaps", missing.len()).unwrap();
+        assert!(missing.is_empty(), "{}", missing.join("\n"));
     }
 
     #[test]
@@ -648,6 +693,28 @@ mod tests {
         assert_eq!(errors.len(), 2);
         assert!(errors[0].contains("missing evaluation mode"));
         assert!(errors[1].contains("missing native pass and fail witness"));
+    }
+
+    #[test]
+    fn target_audit_pairs_opposite_arms_of_one_production_decision() {
+        let mut regs = Regs::new();
+        let mut witnesses = Witnesses::default();
+        let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
+        let catalogue = "header\nimages/target_spec.rs::what_if_target_spec\tdraw.target.bound\tCB/DB selector\tV\tAMD gfx103\tpart\tvisit";
+        let probe = |witnesses: &mut Witnesses, regs: &Regs, slot| {
+            let mut scope = Scope::default();
+            images::what_if_target_spec(regs, slot, &mut Visit { at, scope: &mut scope });
+            witnesses.observe(&scope);
+        };
+        probe(&mut witnesses, &Regs::unwritten(), Some(0));
+        assert_eq!(witnesses.missing(catalogue).len(), 1, "an encoding partition cannot act as a concrete visit");
+        regs.set(Space::Ctx, (0x28c70 - 0x28000) / 4, 10 << 2);
+        probe(&mut witnesses, &regs, Some(0));
+        probe(&mut witnesses, &regs, None);
+        assert_eq!(witnesses.missing(catalogue).len(), 1, "a depth decision cannot supply a color decision's missing arm");
+        regs.set(Space::Ctx, (0x28c70 - 0x28000) / 4, 0);
+        probe(&mut witnesses, &regs, Some(0));
+        assert!(witnesses.missing(catalogue).is_empty());
     }
 
     #[test]

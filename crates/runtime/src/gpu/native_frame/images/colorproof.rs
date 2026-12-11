@@ -60,12 +60,23 @@ pub(super) type Span = Option<(u64, Option<u64>)>;
 
 /// Whether two present planes share a byte (see the module text for the planes without a size).
 pub(super) fn meet(a: (u64, Option<u64>), b: (u64, Option<u64>)) -> bool {
-    match (a.1, b.1) {
+    meet_with::<false>(a, b, None)
+}
+
+#[inline(always)]
+fn meet_with<const MARK: bool>(a: (u64, Option<u64>), b: (u64, Option<u64>), shadow: Option<(DrawRule, u8, &mut Visit<'_>)>) -> bool {
+    let overlap = match (a.1, b.1) {
         (Some(ae), Some(be)) => a.0 < be && b.0 < ae,
         (Some(ae), None) => b.0 >= a.0 && b.0 < ae,
         (None, Some(be)) => a.0 >= b.0 && a.0 < be,
         (None, None) => a.0 == b.0,
-    }
+    };
+    let id = if MARK { shadow.as_ref().expect("color pair visit").0.id() } else { "" };
+    !ImagePredicate::decide::<MARK>(id, !overlap, "disjoint", "overlap", |marker| {
+        if let Some((rule, part, visit)) = shadow {
+            visit.image_predicate(rule, part, None, rule.reason(), marker);
+        }
+    })
 }
 
 /// The first pair of the four planes (in `PLANES` order) that overlaps, by name.
@@ -83,7 +94,7 @@ fn overlaps(spans: &[Span; 4]) -> impl Iterator<Item = &'static str> + '_ {
 pub(super) fn observe_bases<const OBSERVE: bool>(regs: &Regs, slot: u32, checks: &mut TargetChecks<OBSERVE>, base: u64, sw_mode: u32, compressed: bool) -> Result<(), &'static str> {
     checks.require(depthproof::base_ok(base, sw_mode), TARGET_BASE_UNPROVEN_COLOUR, "color base and swizzle block")?;
     if compressed {
-        checks.require(color_dcc_base(regs, slot) != 0, TARGET_BASE_UNPROVEN_DCC, "DCC base")?;
+        checks.require(depthproof::base_ok(color_dcc_base(regs, slot), 0), TARGET_BASE_UNPROVEN_DCC, "DCC base")?;
     }
     Ok(())
 }
@@ -99,6 +110,8 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(regs: &Regs, slot: u32, chec
     });
     let aux = |base| (base != 0).then_some((base, None));
     let spans = [colour, aux(cmask), aux(fmask), dcc];
+    let mut first_overlap = None;
+    let prior_pass = checks.first.is_none();
     if OBSERVE && let Some((_, at, scope)) = &mut checks.shadow {
         let mut visit = Visit { at: *at, scope };
         let [lo, hi, view, attrib3] = color_view_inputs(slot);
@@ -118,25 +131,34 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(regs: &Regs, slot: u32, chec
         for i in 0..spans.len() {
             for j in i + 1..spans.len() {
                 let name = overlap_name(PLANES[i], PLANES[j]);
-                let outcome = if !operands[i] || !operands[j] {
-                    Outcome::Unresolved("color_plane_span_operand_absent")
-                } else {
-                    match (spans[i], spans[j]) {
-                        (Some(a), Some(b)) => Outcome::Exact(!meet(a, b)),
-                        _ if (i == 0 && !base_valid) || (j == 3 && compressed) => Outcome::Unresolved("color_plane_base_unproved"),
-                        _ => Outcome::NotApplicable("color_plane_unbound"),
-                    }
-                };
                 let rule = DrawRule::new(name, name, ADDRLIB);
-                if let Outcome::Exact(passed) = outcome {
-                    visit.image_predicate(rule, slot as u8, None, name, ImagePredicate::evaluated(name, passed));
+                let pair = spans[i].zip(spans[j]);
+                let proved = operands[i] && operands[j];
+                if let Some((a, b)) = pair {
+                    let overlap = if proved && prior_pass && first_overlap.is_none() {
+                        meet_with::<true>(a, b, Some((rule, slot as u8, &mut visit)))
+                    } else {
+                        let why = if proved { "earlier_target_predicate_refused" } else { "color_plane_span_operand_absent" };
+                        visit.check(rule, slot as u8, Outcome::Unresolved(why), None);
+                        meet(a, b)
+                    };
+                    if overlap && first_overlap.is_none() { first_overlap = Some(name); }
                 } else {
+                    let outcome = if !proved {
+                        Outcome::Unresolved("color_plane_span_operand_absent")
+                    } else if (i == 0 && !base_valid) || (j == 3 && compressed) {
+                        Outcome::Unresolved("color_plane_base_unproved")
+                    } else {
+                        Outcome::NotApplicable("color_plane_unbound")
+                    };
                     visit.check(rule, slot as u8, outcome, None);
                 }
             }
         }
+    } else {
+        first_overlap = self::first_overlap(&spans);
     }
-    for name in overlaps(&spans) {
+    if let Some(name) = first_overlap {
         checks.require(false, name, "overlapping color target planes")?;
     }
     if !base_valid || (compressed && dcc.is_none()) {
@@ -182,7 +204,7 @@ fn decide(regs: &Regs, slot: u32, t: &TargetSpec, cmask: u64, fmask: u64) -> Res
         return Err(TARGET_BASE_UNPROVEN_COLOUR);
     }
     let dcc = if t.compressed { Some(dcc_bind(regs, slot, t)) } else { None };
-    if dcc.as_ref().is_some_and(|d| d.base == 0) {
+    if dcc.as_ref().is_some_and(|d| !depthproof::base_ok(d.base, 0)) {
         return Err(TARGET_BASE_UNPROVEN_DCC);
     }
     let end = |b: u64, len: u64| Some(b.saturating_add(len));

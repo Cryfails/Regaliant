@@ -950,6 +950,7 @@ impl Scope {
     fn report(mut self, frame: usize, text: &mut String, totals: &mut Summary) {
         let _ = writeln!(text, "# WHATIF v1 frame={frame} fence={}", if self.fenced { "complete" } else { "unobserved" });
         self.shader_probe.report(text);
+        wifdraw::report_sealed_draw(&self.sealed, text);
         let mut reverse = BTreeMap::<Blocker, Vec<(At, Rule, u8, usize)>>::new();
         let mut per_reason = BTreeMap::<&str, BTreeMap<At, u8>>::new();
         let mut templates = BTreeMap::<(Outcome, &str), usize>::new();
@@ -1003,7 +1004,7 @@ impl Scope {
                     records.write_to(text);
                 }
                 if let Some(native) = check.native {
-                    text.push_str(" native_predicate=yes");
+                    text.push_str(" survey_predicate=yes");
                     native.write_branch(text);
                 }
                 if check.compute_native.is_some() {

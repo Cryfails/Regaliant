@@ -1686,6 +1686,27 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     state_of_faces_with::<false>(regs, t, facts, sel, indexed, faces).value
 }
 
+#[inline]
+fn draw_topology_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, prim: u32,
+) -> Result<vk::PrimitiveTopology, &'static str> {
+    match super::drawstate::primitive(prim) {
+        Ok(super::drawstate::Prim::Topology(topology)) => {
+            rdna::decide!(P, evaluation, "draw.state.topology.native", Ok(topology))
+        }
+        Ok(super::drawstate::Prim::Rect) => rdna::decide!(P, evaluation, "draw.state.topology.rectangle", Err(refusal::RECT_LIST)),
+        Err(name) => rdna::decide!(P, evaluation, "draw.state.topology.unsupported", Err(name)),
+    }
+}
+
+#[inline]
+fn admit_draw_topology<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, prim: u32,
+) -> Result<vk::PrimitiveTopology, &'static str> {
+    let topology = draw_topology_predicate(evaluation, prim);
+    rdna::consume_decision!(P, evaluation, "draw.state.topology.consume", topology)
+}
+
 // State decisions used by the draw recorder. A replay asks for the same
 // decision without having to construct or submit a Vulkan command.
 mod state_predicate {
@@ -1707,11 +1728,7 @@ mod state_predicate {
 
     result_checks! {
         topology(prim: u32) -> vk::PrimitiveTopology => {
-            ds::primitive(prim).and_then(|primitive| match primitive {
-                ds::Prim::Topology(topology) => Ok(topology),
-                // The translator lane owns rectangle expansion.
-                ds::Prim::Rect => Err(refusal::RECT_LIST),
-            })
+            admit_draw_topology(&mut rdna::seal::Evaluation::off(), prim)
         }
         polygon_mode(mode: u32, rect: bool) -> vk::PolygonMode => { ds::polygon_mode(mode, rect) }
         points(topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, vs_out: u32, size: u32, minmax: u32) -> u16 => { ds::points(topology, polygon, vs_out, size, minmax) }
@@ -1805,7 +1822,13 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     // (Every decoded `Targets` has an area: its attachments', or the scissors' for a draw with none. A default value has none.)
     let area = t.area().ok_or(targets::refusal::TARGET_SIZE)?;
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
-    let topology = state_predicate::topology::<false>(prim).value?;
+    let topology = if SEAL && regs.proven_addr(0x30908) && let Some(mut evaluation) = shadow.as_deref_mut()
+        .and_then(|visit| visit.exact_guard_evaluation("draw.state.topology", 0, None))
+    {
+        admit_draw_topology(&mut evaluation, prim)
+    } else {
+        state_predicate::topology::<false>(prim).value
+    }?;
     let console = [0x2843C, 0x28440, 0x28444, 0x28448, 0x2844C, 0x28450].map(|a| ctx(regs, a));
     // PA_CL_VTE_CNTL (0x28818); 0x2840C is the primitive restart index.
     // The depth range outside [0, 1] needs a depth attachment that is not fixed-point (`drawstate::viewport`).
@@ -4205,8 +4228,27 @@ fn stored_tests_match(program: &GraphicsProgram, shader: u32, writes: bool, earl
 }
 
 #[inline]
+fn tests_declaration_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, program: &GraphicsProgram, shader: u32, writes: bool, early_and_late: bool,
+) -> bool {
+    if program.ps_tests_declare == targets::tests_declare_of(shader, writes, early_and_late) {
+        rdna::decide!(P, evaluation, "draw.program.pixel_tests_declaration.matches", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.program.pixel_tests_declaration.differs", false)
+    }
+}
+
+#[inline]
+fn admit_tests_declaration<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, program: &GraphicsProgram, shader: u32, writes: bool, early_and_late: bool,
+) -> bool {
+    let matches = tests_declaration_predicate(evaluation, program, shader, writes, early_and_late);
+    rdna::consume_decision!(P, evaluation, "draw.program.pixel_tests_declaration.consume", matches)
+}
+
+#[inline]
 fn stored_tests_match_check<const OBSERVE: bool>(program: &GraphicsProgram, shader: u32, writes: bool, early_and_late: bool) -> ProductionCheck<bool> {
-    let value = program.ps_tests_declare == targets::tests_declare_of(shader, writes, early_and_late);
+    let value = admit_tests_declaration(&mut rdna::seal::Evaluation::off(), program, shader, writes, early_and_late);
     ProductionCheck::new::<OBSERVE>("draw.rs::stored_tests_match_check", value, |value| {
         if *value { Ok(()) } else { Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS) }
     })
@@ -4322,8 +4364,31 @@ fn depth_plane_load_proved(no_holes: bool, covers: impl FnOnce() -> bool) -> boo
 }
 
 #[inline]
+fn depth_load_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, no_holes: bool, covers: impl FnOnce() -> bool,
+) -> bool {
+    // A proved initial image has no missing writer premise to evaluate.
+    if no_holes {
+        return true;
+    }
+    if covers() {
+        rdna::decide!(P, evaluation, "draw.depth.load_contents.overwritten", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.depth.load_contents.uncovered", false)
+    }
+}
+
+#[inline]
+fn admit_depth_load<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, no_holes: bool, covers: impl FnOnce() -> bool,
+) -> bool {
+    let loaded = depth_load_predicate(evaluation, no_holes, covers);
+    rdna::consume_decision!(P, evaluation, "draw.depth.load_contents.consume", loaded)
+}
+
+#[inline]
 fn depth_plane_load_proved_check<const OBSERVE: bool>(no_holes: bool, covers: impl FnOnce() -> bool) -> ProductionCheck<bool> {
-    let value = no_holes || covers();
+    let value = admit_depth_load(&mut rdna::seal::Evaluation::off(), no_holes, covers);
     ProductionCheck::new::<OBSERVE>("draw.rs::depth_plane_load_proved_check", value, |value| {
         if *value { Ok(()) } else { Err(refusal::TARGET_READ) }
     })
@@ -6533,7 +6598,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 let early_and_late = crate::gpu::offer_modes::current().early_and_late;
                 let ps = targets::ps_draw_of(regs, facts, tgt, p.writes_memory, early_and_late)?;
                 let shader = targets::ctx(regs, 0x2880C);
-                if !stored_tests_match(program, shader, p.writes_memory == Some(true), early_and_late) {
+                let tests_match = if OBSERVE && regs.proven_addr(targets::DB_SHADER_CONTROL) && let Some(writes) = p.writes_memory
+                    && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                        visit.exact_guard_evaluation("draw.program.pixel_tests_declaration", u64::from(early_and_late), None)
+                    })
+                {
+                    admit_tests_declaration(&mut evaluation, program, shader, writes, early_and_late)
+                } else {
+                    stored_tests_match(program, shader, p.writes_memory == Some(true), early_and_late)
+                };
+                if !tests_match {
                     return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
                 let interlock = pops == targets::PopsForm::Interlock;

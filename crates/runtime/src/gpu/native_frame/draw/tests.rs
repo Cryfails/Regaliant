@@ -7924,3 +7924,41 @@ pub(in crate::gpu::native_frame) fn seal_draw_geometry_state_fixture() -> rdna::
     }
     scope.take_sealed()
 }
+
+pub(in crate::gpu::native_frame) fn seal_depth_and_draw_state_inputs_fixture() -> rdna::seal::WitnessBatch {
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+    let mut scope = allwhy::what_if::Scope::seal_fixture();
+    let mut visit = DrawVisit { at, scope: &mut scope };
+    for plane in [reads::Plane::Depth, reads::Plane::Stencil] {
+        survey::depth_writer_partition(&mut visit, DEPTH_BASE, plane, 7, (0, 0, 8, 8));
+    }
+    assert!(depth_plane_load_proved(true, || panic!("already-proved image LOAD never reads overwrite coverage")));
+
+    for prim in 0..64 {
+        for varied in [false, true] {
+            let mut evaluation = if varied {
+                visit.packet_range_evaluation("draw.state.topology", "primitive_encoding")
+            } else {
+                visit.exact_guard_evaluation("draw.state.topology", 0, None)
+            }.unwrap();
+            assert_eq!(admit_draw_topology(&mut evaluation, prim), state_predicate::topology::<false>(prim).value);
+        }
+    }
+
+    use tr::TestsDeclare;
+    let mut program = program(Vec::new(), true);
+    for decl in [TestsDeclare::Nothing, TestsDeclare::EarlyFragmentTests, TestsDeclare::EarlyAndLateFragmentTests] {
+        Arc::get_mut(&mut program).unwrap().ps_tests_declare = decl;
+        for (shader, early) in [(0x10, false), (0x10, true), (0, true), (1 << 12, false)] {
+            let expected = u64::from(decl == TestsDeclare::Nothing)
+                | (u64::from(decl == targets::tests_declare_of(shader, true, early)) << 1);
+            assert_eq!(survey::pixel_test_partition(&mut visit, &program, shader, early), expected);
+            for writes in [false, true] {
+                let mut evaluation = visit.exact_guard_evaluation("draw.program.pixel_tests_declaration", u64::from(early), None).unwrap();
+                assert_eq!(admit_tests_declaration(&mut evaluation, &program, shader, writes, early),
+                           expected & (1 << u32::from(writes)) != 0);
+            }
+        }
+    }
+    scope.take_sealed()
+}

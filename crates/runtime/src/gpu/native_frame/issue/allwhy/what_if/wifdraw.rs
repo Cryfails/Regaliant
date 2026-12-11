@@ -486,6 +486,20 @@ pub(crate) fn test_records(scope: &Scope, at: At, id: &str) -> Vec<(u32, Option<
     }).collect()
 }
 
+pub(super) fn report_sealed_draw(batch: &rdna::seal::WitnessBatch, text: &mut String) {
+    use std::fmt::Write;
+    for (event, evaluation, input) in batch.events().filter(|(_, _, input)| input.row.family == "wifdraw") {
+        let (file, line, column) = event.site();
+        let start = file.find("crates/").or_else(|| file.find("crates\\")).unwrap_or(0);
+        let _ = writeln!(text,
+            "sealed_draw={} owner={:?} part={:?} prerequisite={:?} scenario={} class={} kind={:?} command={} version={} generation={} offer={} specialization={} evaluation={} predicate={} branch={} outcome={:?} consumer={} site={}:{}:{}",
+            input.row.check, input.row.owner, input.row.part, input.row.prerequisite, input.scenario, input.class,
+            input.provenance.kind(), input.occurrence.command, input.occurrence.version, input.occurrence.generation,
+            input.device_offer, input.specialization, evaluation, event.predicate(), event.branch(), event.outcome(),
+            event.consumption(), &file[start..], line, column);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     let mut batches = crate::gpu::native_frame::draw::tests::witness_survey::resolve_seal_fixtures();
@@ -494,6 +508,7 @@ pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     batches.push(crate::gpu::native_frame::draw::tests::seal_draw_recording_guards_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_fixed_draw_state_fixture());
     batches.push(crate::gpu::native_frame::draw::tests::seal_draw_geometry_state_fixture());
+    batches.push(crate::gpu::native_frame::draw::tests::seal_depth_and_draw_state_inputs_fixture());
     batches.push(crate::gpu::native_frame::draw::seal_ordered_writer_states_fixture());
     batches.push(crate::gpu::native_frame::targets::seal_attachment_selection_fixture());
     batches.push(crate::gpu::native_frame::draw::color_pass::seal_color_load_fixtures());
@@ -778,6 +793,10 @@ impl Visit<'_> {
     }
 
     pub(crate) fn packet_range_evaluation(&mut self, check: &str, class: &'static str) -> Option<Evaluation<'_, On>> {
+        self.varied_draw_evaluation(check, class, 0)
+    }
+
+    pub(crate) fn varied_draw_evaluation(&mut self, check: &str, class: &'static str, offer: u64) -> Option<Evaluation<'_, On>> {
         let (row, domain) = match check {
             "draw.geometry.cb_mode" => (
                 RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_prefix => targets.rs::geometry_mode_check", check: "draw.geometry.cb_mode",
@@ -809,11 +828,19 @@ impl Visit<'_> {
                     part: "predicate part", prerequisite: "nonzero indexed count and known width" },
                 "joint aligned index base and u32 offset at widths two and four",
             ),
+            "draw.state.topology" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::topology", check: "draw.state.topology", part: "occurrence", prerequisite: "draw state descendant with proved register and route inputs" },
+                "all 64 PRIM_TYPE encodings with the known geometry route",
+            ),
+            "draw.program.pixel_tests_declaration" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_bound_program => draw.rs::stored_tests_match_check", check: "draw.program.pixel_tests_declaration", part: "predicate part", prerequisite: "bound pixel and memory-write fact" },
+                "both shader memory-write values with known DB_SHADER_CONTROL and device offer",
+            ),
             _ => return None,
         };
         self.evaluation(row, "missing_operand", class, Provenance::Varied {
             domain, representative: class, preserved: "actual packet form, operands known at this command, and alignment",
-        }, 0, "draw_packet_range")
+        }, offer, "draw_packet_range")
     }
 
     pub(crate) fn target_format_evaluation(&mut self, rule: DrawRule, part: u8, class: &'static str) -> Option<Evaluation<'_, On>> {
@@ -984,6 +1011,14 @@ impl Visit<'_> {
                     prerequisite: "draw state descendant with proved register and route inputs" },
                 input_class?, "actual decoded draw registers and selected geometry or attachment facts",
             ),
+            "draw.state.topology" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::topology", check: "draw.state.topology", part: "occurrence", prerequisite: "draw state descendant with proved register and route inputs" },
+                "known_state", "actual native decoded draw state or bound pixel program",
+            ),
+            "draw.program.pixel_tests_declaration" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_bound_program => draw.rs::stored_tests_match_check", check: "draw.program.pixel_tests_declaration", part: "predicate part", prerequisite: "bound pixel and memory-write fact" },
+                "known_state", "actual native decoded draw state or bound pixel program",
+            ),
             _ => return None,
         };
         self.evaluation(row, "native_guard", class, Provenance::Exact { facts }, offer, "native_draw_guard")
@@ -1005,6 +1040,16 @@ impl Visit<'_> {
             domain: "the full restart register word, equal to or different from the fixed sentinel",
             representative: class, preserved: "index width and admitted indexed restart route",
         }, 0, "fixed_restart_index")
+    }
+
+    pub(crate) fn depth_writer_evaluation(&mut self, stencil: bool, class: &'static str) -> Option<Evaluation<'_, On>> {
+        let scenario = if stencil { "stencil_plane" } else { "depth_plane" };
+        let row = RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_depth_load => draw.rs::depth_plane_load_proved_check",
+            check: "draw.depth.load_contents", part: "predicate part", prerequisite: "bound read aspect, rectangle and no covering clear" };
+        self.evaluation(row, scenario, class, Provenance::Premise {
+            missing: "coverage from the refused earlier writer",
+            preserved: "actual image, depth or stencil plane, view slices, and requested render rectangle",
+        }, 0, "depth_stencil_load")
     }
 
     pub(crate) fn texture_view_evaluation(&mut self, reader: u8) -> Option<Evaluation<'_, On>> {

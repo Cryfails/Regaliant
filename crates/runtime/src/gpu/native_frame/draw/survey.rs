@@ -1603,7 +1603,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     evidence.failure(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
             } else {
-                if let Some(visit) = &mut shadow { visit.check(PIXEL_TESTS, 1, Outcome::Unresolved("pixel_memory_writes_unavailable"), None); }
+                if let Some(visit) = &mut shadow {
+                    // Missing stage analysis leaves only the memory-write bit
+                    // unknown. The program, SGPR state and offered mode stay fixed.
+                    let outcome = if c.regs.proven_addr(targets::DB_SHADER_CONTROL) {
+                        let passes = pixel_test_partition(visit, program, shader, modes.early_and_late);
+                        Outcome::Finite { encodings: 2, pass_bits: passes }
+                    } else {
+                        Outcome::Unresolved("pixel_memory_writes_and_shader_control_unavailable")
+                    };
+                    visit.check(PIXEL_TESTS, 1, outcome, None);
+                }
                 evidence.unevaluated("pixel_test_order:shader_memory_writes");
             }
             let same_pops = production(shadow.as_deref_mut(), PIXEL_POPS, 1, None,
@@ -1726,20 +1736,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let names = reads::plane_names(cx.images.depth_start_holes(surface.base, layers, stencil).into_iter().map(|h| h.name), stencil);
             let cover = rect.map(|rect| self.wrote.covers(surface.base, plane, reads::view_word(regs, plane, 0), rect));
             if names.is_empty() || cover.is_some() {
-                production(Some(visit), DEPTH_LOAD, part, Some(surface.base),
-                    depth_plane_load_proved_check::<true>(names.is_empty(), || cover == Some(true)));
+                let readable = depth_plane_load_proved(names.is_empty(), || cover == Some(true));
+                visit.check(DEPTH_LOAD, part, Outcome::Exact(readable), Some(surface.base));
             } else {
-                let branches = [false, true].map(|cover| depth_plane_load_proved_check::<true>(false, || cover).branch.unwrap());
-                visit.production_partition(DEPTH_LOAD, part, Outcome::DrawDomain(Domain::DepthWriterCover),
-                    Some(surface.base), branches);
+                visit.check(DEPTH_LOAD, part, Outcome::Unresolved("depth_load_rectangle_absent"), Some(surface.base));
             }
-            if cover == Some(false) && !names.is_empty() && names.iter().all(|n| n == "read_before_write") {
-                // The writer either covers the requested rectangle in this
-                // plane/layer book or it does not. Both edges of that
-                // consumed boolean reach the same depth load predicate.
-                let branches = [false, true].map(|cover| depth_plane_load_proved_check::<true>(false, || cover).branch.unwrap());
-                visit.production_partition(DEPTH_LOAD, part, Outcome::DrawDomain(Domain::DepthWriterCover),
-                    Some(surface.base), branches);
+            if cover == Some(false) && names.iter().all(|n| n == "read_before_write")
+                && !names.is_empty() && let Some(rect) = rect
+            {
+                depth_writer_partition(
+                    visit, surface.base, plane, reads::view_word(regs, plane, 0), rect,
+                );
+                visit.check(DEPTH_LOAD, part, Outcome::DrawDomain(Domain::DepthWriterCover), Some(surface.base));
             }
         }
     }
@@ -2093,6 +2101,34 @@ pub(in crate::gpu::native_frame) fn seal_argument_fixtures() -> rdna::seal::Witn
     batch
 }
 
+pub(super) fn depth_writer_partition(visit: &mut DrawVisit<'_>, base: u64, plane: reads::Plane, view: u32, rect: reads::Rect) {
+    // Known earlier writes cannot cover this well-defined read. The absent
+    // writer can provide a covering write in this same plane and view, or
+    // leave at least one requested pixel unproved. The native book tests
+    // both hypotheses with all surface, plane, and view operands fixed.
+    let empty = reads::Wrote::default();
+    let mut full = reads::Wrote::default();
+    full.add(base, plane, view, rect);
+    for (book, class) in [(&empty, "uncovered"), (&full, "covered")] {
+        if let Some(mut evaluation) = visit.depth_writer_evaluation(plane == reads::Plane::Stencil, class) {
+            admit_depth_load(&mut evaluation, false, || book.covers(base, plane, view, rect));
+        }
+    }
+}
+
+pub(super) fn pixel_test_partition(visit: &mut DrawVisit<'_>, program: &GraphicsProgram, shader: u32, early_and_late: bool) -> u64 {
+    let mut bits = 0;
+    for (writes, class) in [(false, "no_memory_write"), (true, "memory_write")] {
+        let matches = if let Some(mut evaluation) = visit.varied_draw_evaluation("draw.program.pixel_tests_declaration", class, u64::from(early_and_late)) {
+            admit_tests_declaration(&mut evaluation, program, shader, writes, early_and_late)
+        } else {
+            stored_tests_match(program, shader, writes, early_and_late)
+        };
+        bits |= u64::from(matches) << u32::from(writes);
+    }
+    bits
+}
+
 fn geometry_mode_partition(visit: &mut DrawVisit<'_>) -> u64 {
     let mut passes = 0;
     for mode in (0..8).filter(|&mode| !targets::is_cb_resolve_mode(mode)) {
@@ -2286,9 +2322,16 @@ pub(super) fn observe_draw_state(
     let primitive = production(visit, rule, 0, Some(u64::from(prim)), state_predicate::topology::<true>(prim));
     if !regs.proven_addr(0x30908) && let Some(visit) = &mut shadow {
         // PRIM_TYPE is six bits. The decoder decides each encoding.
-        let checks = std::array::from_fn::<_, 64, _>(|n| state_predicate::topology::<true>(n as u32));
-        let outcome = wifdraw::field(None, 64, |n| checks[n as usize].value.is_ok());
-        visit.production_partition(rule, 0, outcome, None, checks.into_iter().filter_map(|check| check.branch));
+        let mut bits = 0;
+        for encoding in 0..64 {
+            let result = if let Some(mut evaluation) = visit.packet_range_evaluation("draw.state.topology", "primitive_encoding") {
+                admit_draw_topology(&mut evaluation, encoding)
+            } else {
+                state_predicate::topology::<false>(encoding).value
+            };
+            bits |= u64::from(result.is_ok()) << encoding;
+        }
+        visit.check(rule, 0, Outcome::Finite { encodings: 64, pass_bits: bits }, None);
     }
     let topology = match primitive {
         Ok(topology) => Some(topology),

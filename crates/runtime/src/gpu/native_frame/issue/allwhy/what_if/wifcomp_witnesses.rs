@@ -318,6 +318,8 @@ fn catalogue_requires_witnesses_or_named_residuals() {
                 // Native-receipt assertions run in the owning witness audit.
                 witnessed += 1;
             }
+            // Dispatch-side rows have their own stricter audit below.
+            "native" => {}
             "paired" => {
                 if row.detail == COPY_FIXTURE {
                     assert!(copy_lane_owner(row.owner), "{} belongs to another piece", row.id);
@@ -353,6 +355,137 @@ fn catalogue_requires_witnesses_or_named_residuals() {
     assert!(missing.is_empty(), "wifcomp audit missing:\n{}", missing.join("\n"));
     assert_eq!(copy_count, 49, "every copy lane row must have a native predicate fixture");
     println!("wifcomp audit: {} rules, {witnessed} paired, {residual} residual, {live} live-only, {parallel_unproved} parallel rows still unproved", seen.len());
+}
+
+#[derive(Default, Debug)]
+struct NativeSamples {
+    pass: bool,
+    fail: bool,
+    domain: bool,
+    assumed_pass: bool,
+    assumed_fail: bool,
+    tainted_pass: bool,
+    tainted_fail: bool,
+    branches: BTreeSet<(bool, &'static str)>,
+}
+
+impl NativeSamples {
+    fn observe(&mut self, visit: &super::super::Check) {
+        if !visit.native_predicate {
+            return;
+        }
+        if let Outcome::Selector { taken, route } = visit.outcome {
+            self.branches.insert((taken, route));
+        }
+        match visit.outcome {
+            Outcome::Exact(true) | Outcome::Selector { taken: true, .. } => self.pass = true,
+            Outcome::Exact(false) | Outcome::Selector { taken: false, .. } => self.fail = true,
+            Outcome::Assumed { pass: true, .. } => self.assumed_pass = true,
+            Outcome::Assumed { pass: false, .. } => self.assumed_fail = true,
+            Outcome::Tainted { pass: true, .. } => self.tainted_pass = true,
+            Outcome::Tainted { pass: false, .. } => self.tainted_fail = true,
+            Outcome::WifComp(_) | Outcome::Finite { .. } | Outcome::MaskEqual { .. }
+                | Outcome::Interval { .. } | Outcome::MaskedInterval { .. } => self.domain = true,
+            _ => {}
+        }
+    }
+}
+
+fn names_absent_input(detail: &str) -> bool {
+    detail.strip_prefix("absent=").and_then(|detail| detail.split_once(" | from="))
+        .is_some_and(|(input, source)| {
+            let input = input.trim().to_ascii_lowercase();
+            !input.is_empty()
+                && !["witness", "fixture", "result pair", "recording attempt"].into_iter().any(|term| input.contains(term))
+                && source.split_once(": ").is_some_and(|(kind, producer)| {
+                    matches!(kind, "save" | "producer" | "readback") && !producer.trim().is_empty()
+                })
+        })
+}
+
+fn dispatch_row(row: &CatalogueRow<'_>) -> bool {
+    let file = row.owner.split_once("::").map(|(file, _)| file);
+    matches!(file, Some("compute.rs" | "compute/survey.rs" | "compute/overwrite.rs"))
+}
+
+#[test]
+fn dispatch_native_predicate_audit() {
+    use crate::gpu::native_frame::compute_tests::seam_consumer::dispatch_witnesses;
+    let mut evidence = BTreeMap::<_, NativeSamples>::new();
+    dispatch_witnesses::fixtures(|scope| {
+        for visit in scope.checks.values().flatten() {
+            evidence.entry(visit.rule.metadata().0).or_default().observe(visit);
+        }
+    });
+    let mut unresolved = Vec::new();
+    let (mut paired, mut residual) = (0, 0);
+    for row in CATALOGUE.lines().skip(1).filter_map(CatalogueRow::parse).filter(dispatch_row) {
+        match row.status {
+            "native" => {
+                paired += 1;
+                let entry = evidence.get(row.id);
+                let satisfies = entry.is_some_and(|s| {
+                    let pair = s.pass && s.fail;
+                    let tainted_pair = s.tainted_pass && s.tainted_fail;
+                    let reached = |pass, fail| s.branches.contains(&(true, pass)) && s.branches.contains(&(false, fail));
+                    match row.id {
+                        "dispatch.resource.table_address" => return reached("table_address_resolved", "table_address_refused"),
+                        "dispatch.resource.table_words" => return reached("table_words_read", "table_word_read_refused"),
+                        "dispatch.resource.table_selection" => return reached("table_selected_binding", "table_selected_null")
+                            && s.branches.contains(&(false, "table_selected_outside_extent")),
+                        "dispatch.resource.buffer_range" => return s.domain && reached("buffer_range_accepted", "buffer_range_refused"),
+                        "dispatch.resource.buffer_place" => return reached("global_pointer_mapped", "global_pointer_unmapped"),
+                        "dispatch.overwrite.rectangles" => return reached("overwrite_level_has_rectangles", "overwrite_level_has_no_rectangles"),
+                        "dispatch.overwrite.whole" => return reached("overwrite_whole_origin_launch", "overwrite_launch_refused"),
+                        "dispatch.overwrite.arm" | "dispatch.overwrite.done" => return reached("overwrite_notify", "overwrite_skip_notify"),
+                        _ => {}
+                    }
+                    match row.mode {
+                        "T" => tainted_pair,
+                        "T/V" => pair && tainted_pair && s.domain,
+                        // These V predicates have full finite or proved partitions
+                        // exercised in the named fixture. The other V rules also
+                        // emit an interval, mask or finite-domain replay visit.
+                        "V" if row.id == "dispatch.partial_enable" => pair,
+                        "V" => pair && s.domain,
+                        "P" if matches!(row.id, "dispatch.packet_decode" | "dispatch.indirect.placement"
+                            | "dispatch.indirect.writer" | "dispatch.resource.sampler_view") => pair,
+                        "P" => pair && s.assumed_pass && s.assumed_fail,
+                        _ => pair,
+                    }
+                });
+                if !satisfies {
+                    unresolved.push(format!("{}: {} native witnesses {:?}", row.id, row.mode, entry));
+                }
+            }
+            "residual" => {
+                residual += 1;
+                if !names_absent_input(row.detail) {
+                    unresolved.push(format!("{}: residual requires an absent input and its source", row.id));
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(paired + residual, 55, "dispatch residual inventory changed");
+    assert!(unresolved.is_empty(), "dispatch audit open:\n{}", unresolved.join("\n"));
+}
+
+#[test]
+fn dispatch_audit_rejects_unmarked_outcomes_and_unnamed_residuals() {
+    let mut scope = Scope::default();
+    scope.check(AT, Check::PacketDecode.rule(), 0, Outcome::Exact(true), None);
+    scope.check(AT, Check::PacketDecode.rule(), 0, Outcome::Exact(false), None);
+    let mut samples = NativeSamples::default();
+    for visit in &scope.checks[&AT] {
+        samples.observe(visit);
+    }
+    assert!(!samples.pass && !samples.fail);
+    assert!(!names_absent_input("witness missing"));
+    assert!(!names_absent_input("absent=device pointer"));
+    assert!(!names_absent_input("absent=fixture | from=producer: native recorder"));
+    assert!(!names_absent_input("absent= | from=readback: resolver"));
+    assert!(names_absent_input("absent=resolved T# | from=readback: resolver"));
 }
 
 fn fixtures() -> Witnesses {

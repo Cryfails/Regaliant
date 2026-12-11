@@ -1,0 +1,635 @@
+//! Dispatch-side fixtures feed the same producers as replay and validate canonical parity.
+
+use super::*;
+use crate::gpu::native_frame::{
+    bindless, compute, issue::allwhy::what_if::{Outcome, Scope, wifcomp::{Check, Domain, Trace}},
+};
+use rdna::analysis::{BackingReach, Plan, Prov, Ptr, ResKind, Resource, ScalarLoad};
+
+pub(in crate::gpu::native_frame) fn fixtures(mut visit: impl FnMut(&Scope)) {
+    packet_witnesses(&mut visit);
+    recording_witnesses(&mut visit);
+    store_witnesses(&mut visit);
+    resource_witnesses(&mut visit);
+    sgpr_block_witnesses(&mut visit);
+    table_witnesses(&mut visit);
+    sampler_view_witnesses(&mut visit);
+    argument_witnesses(&mut visit);
+    snapshot_witnesses(&mut visit);
+    crate::gpu::native_frame::issue::allwhy::what_if::shader_probe::tests::table_readback_witnesses(&mut visit);
+    compute::overwrite::tests::overwrite_witnesses(visit);
+}
+
+fn packet_witnesses(visit: &mut impl FnMut(&Scope)) {
+    use crate::gpu::native_frame::reader::{CommandCtx, CommandHook};
+    use parking_lot::Mutex;
+    struct Decoded(Arc<Mutex<Scope>>);
+    impl CommandHook for Decoded {
+        fn command(&mut self, _: &CommandCtx<'_>) {}
+        fn replay_dispatch_packet(&mut self, at: At, _: u32, regs: &Regs, packet: &Result<DispatchPacket, &'static str>) {
+            compute::what_if_packet(at, regs, packet, Some([16; 3]), &mut self.0.lock());
+        }
+    }
+    // Run both actual PM4 decoders, including each short-body partition.
+    let scope = Arc::new(Mutex::new(Scope::default()));
+    let host = Arc::new(SparseHost::new());
+    let mut compute_base = pkt(op::SET_BASE, &[2, ARGS as u32, (ARGS >> 32) as u32]);
+    compute_base[0] |= 2;
+    let words = cat(&[
+        pkt(op::DISPATCH_DIRECT, &[1, 1, 1, INITIATOR_COMPUTE_SHADER_EN]),
+        pkt(op::DISPATCH_DIRECT, &[1, 1, 1]),
+        pkt(op::DISPATCH_INDIRECT, &[ARGS as u32, (ARGS >> 32) as u32, INITIATOR_COMPUTE_SHADER_EN]),
+        pkt(op::DISPATCH_INDIRECT, &[0]),
+        // The PM4 length gate owns malformed lengths. The two-dword
+        // graphics form reaches the actual decoder and refuses an unknown
+        // base. A legal compute SET_BASE recovers that same packet form.
+        pkt(op::SET_BASE, &[2, 0, 0]),
+        pkt(op::DISPATCH_INDIRECT, &[0, INITIATOR_COMPUTE_SHADER_EN]),
+        compute_base,
+        pkt(op::DISPATCH_INDIRECT, &[0, INITIATOR_COMPUTE_SHADER_EN]),
+    ]);
+    host.put(MEM, &words);
+    let mut reader = Reader::<allwhy::CollectWithWhatIf>::with_diagnostics("dispatch-witness", 1, true, host, Default::default());
+    reader.enable_compute(Arc::new(AgcRegistry));
+    reader.hook = Some(Box::new(Decoded(scope.clone())));
+    reader.run(MEM, words.len() as u32);
+    visit(&scope.lock());
+
+    let mut scope = Scope::default();
+    let mut regs = regs();
+    let at = at();
+    let mut d = direct_packet([16, 1, 1], INITIATOR_USE_THREAD_DIMENSIONS);
+    // PARTIAL_TG_EN is a single bit. A nonzero partial count is separately
+    // refused by the thread-count rule, whatever this bit holds.
+    for enable in [0, INITIATOR_PARTIAL_TG_EN] {
+        d.initiator = INITIATOR_COMPUTE_SHADER_EN | INITIATOR_USE_THREAD_DIMENSIONS | enable;
+        compute::what_if_packet(at, &regs, &Ok(d.clone()), Some([16; 3]), &mut scope);
+        assert_eq!(partial_tg_en_without_counts(d.initiator, &regs), enable != 0);
+    }
+    regs.unprove_addr(0xb000 + 4 * REG_NUM_THREAD_X);
+    compute::what_if_packet(at, &regs, &Ok(d.clone()), Some([16; 3]), &mut scope);
+
+    d.initiator = INITIATOR_COMPUTE_SHADER_EN | INITIATOR_USE_THREAD_DIMENSIONS;
+    d.groups = Some([16, 1, 1]);
+    for axis in 0..3 {
+        regs.set(Space::Sh, REG_START_X + axis, u32::from(axis == 0) * 2);
+        regs.set(Space::Sh, REG_NUM_THREAD_X + axis, if axis == 0 { 2 } else { 1 });
+    }
+    for (limit, passes) in [(7, false), (8, true)] {
+        let max = [limit, 1, 1];
+        compute::what_if_packet(at, &regs, &Ok(d.clone()), Some(max), &mut scope);
+        assert_eq!(direct_launch([16, 1, 1], [2, 0, 0], d.initiator, [2, 1, 1], max).is_ok(), passes);
+    }
+    // Only X can contribute a nonzero base. Every effective local for an
+    // unknown START is feasible iff it is below DIM. Compare all FULL values.
+    for limit in [1, 7, 8, 16] {
+        let max = [limit, 1, 1];
+        regs.unprove_addr(0xb000 + 4 * REG_START_X);
+        regs.unprove_addr(0xb000 + 4 * REG_NUM_THREAD_X);
+        compute::what_if_packet(at, &regs, &Ok(d.clone()), Some(max), &mut scope);
+        for word in 0..=u32::from(u16::MAX) {
+            let local = word.max(1);
+            if local < 16 {
+                assert_eq!(direct_launch([16, 1, 1], [local, 0, 0], d.initiator, [word, 1, 1], max).is_ok(),
+                    16u32.div_ceil(local) <= limit);
+            }
+        }
+    }
+    visit(&scope);
+}
+
+fn recording_witnesses(visit: &mut impl FnMut(&Scope)) {
+    let regs = regs_for(READER_AT, TABLE);
+    let d = direct_packet([4, 1, 1], 0);
+    for (record, upload, launch) in [
+        (None, None, None),
+        (Some("vk_begin_failed"), None, None),
+        (None, Some("sgpr_ring_full"), None),
+        (None, None, Some("vk_descriptor_bind_failed")),
+    ] {
+        let setup = || {
+            let mut t = rig(vec![]);
+            t.rec.recording_error = record;
+            t.gpu.lock().upload_error = upload;
+            t.gpu.lock().dispatch_error = launch;
+            t
+        };
+        let mut canonical = setup();
+        let expected = canonical.dispatch(&d, hash_of(&READER), &regs);
+        assert_eq!(expected, record.or(upload).or(launch).map_or(Verdict::Done, Verdict::Skip));
+
+        let mut t = setup();
+        let mut scope = Scope::default();
+        let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes },
+            &mut t.images, &t.store, &mut t.unrun);
+        let verdict = t.c.dispatch_what_if(&at(), &d, hash_of(&READER), &regs, &mut cx, &mut Default::default(), &mut scope);
+        assert_eq!(verdict, expected);
+        assert_eq!(*t.gpu.lock(), *canonical.gpu.lock());
+        assert_eq!(t.rec.log, canonical.rec.log);
+        visit(&scope);
+    }
+    // Exercise the actual frame-end readback producer and forward its
+    // native fence receipt just as the replay scheduler does.
+    for error in [None, Some("vk_wait_failed")] {
+        let mut t = rig(vec![]);
+        t.c.watchdog.push(at());
+        t.rec.read_error = error;
+        let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes },
+            &mut t.images, &t.store, &mut t.unrun);
+        let (at, receipt) = t.c.read_watchdog(&mut cx).expect("one watchdog slot");
+        assert_eq!(receipt, error.map_or(Ok(()), Err));
+        let mut scope = Scope::default();
+        scope.cp_readback_fence(at, Check::WatchdogFence, receipt);
+        visit(&scope);
+    }
+}
+
+use crate::gpu::native_pass::direct::store::compute::{self as stored, ComputeCapture, ComputeIndex};
+
+struct Indexed(Arc<ComputeIndex>);
+
+impl ComputeStore for Indexed {
+    fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
+        self.0.compute(id)
+    }
+    fn compute_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<CsProgram, &'static str> {
+        self.0.compute_by_header(id, header)
+    }
+    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
+        self.0.compute_for(id, specs, addresses)
+    }
+}
+
+impl ShaderStore for Indexed {
+    fn graphics(&self, _: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
+        Err(hole::STORE_MISS)
+    }
+    fn observe_compute(&self, id: &ComputeId, lookup: ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
+        match lookup {
+            ComputeLookup::Id => self.compute(id),
+            ComputeLookup::Header(header) => self.compute_by_header(id, header),
+            ComputeLookup::Specs(specs, addresses) => self.compute_for(id, specs, addresses),
+        }
+    }
+}
+
+fn index_program(index: &mut ComputeIndex, code: &[u32], rsrc2: u32, local: [u32; 3], specs: &[ResSpec], recipe: bool) -> u64 {
+    let capture = ComputeCapture::from_dispatch_registers(code, RSRC1_BASELINE, rsrc2, local).unwrap();
+    let native = stored::lower_in(&capture, true, Some(specs), false).unwrap();
+    let record = native.program.id();
+    index.insert(&native.program, &native.resources).unwrap();
+    index.set_object(record, ComputeObject { local_size: local, ..program(vec![]).object });
+    if recipe {
+        index.set_recipe(record, &native.recipe).unwrap();
+    }
+    capture.code_hash
+}
+
+fn observe_store(
+    t: &mut Rig, shaders: &dyn ShaderStore, d: &DispatchPacket, id: u64, regs: &Regs, command: At,
+    visit: &mut impl FnMut(&Scope),
+) {
+    let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes },
+        &mut t.images, shaders, &mut t.unrun);
+    let mut scope = Scope::default();
+    let mut trace = Trace::<true>::new(Some(&mut scope), command);
+    let mut evidence = allwhy::Evidence::default();
+    t.c.observe(&command, d, id, regs, &mut cx, &mut evidence, &mut trace);
+    let mut assumed = Scope::default();
+    let mut trace = Trace::<true>::new(Some(&mut assumed), command);
+    trace.assuming("identified_program_and_command_entry_inputs", |trace| {
+        t.c.observe(&command, d, id, regs, &mut cx, &mut evidence, trace);
+    });
+    assert!(t.rec.log.is_empty());
+    visit(&scope);
+    visit(&assumed);
+}
+
+fn store_witnesses(visit: &mut impl FnMut(&Scope)) {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let d = direct_packet([1, 1, 1], 0);
+    let code = [ENDPGM];
+    // The same shader is compiled into the strict in-memory index under
+    // more than one header. No binary is loaded and no store is written.
+    let mut index = ComputeIndex::new();
+    let id = index_program(&mut index, &code, RSRC2, LOCAL, &[], true);
+    index_program(&mut index, &code, RSRC2, [2, 1, 1], &[], false);
+    let index = Arc::new(index);
+    let mut t = rig(vec![]);
+    put(&mut t.arena.bytes, WRITER_AT, &code);
+    t.c = SeamCompute::with_census(index.clone(), Box::new(FakeGpu(t.gpu.clone())));
+    let shaders = Indexed(index);
+    for word in [LOCAL[0], 2, 3, 0x1_0001] {
+        let mut regs = regs_for(WRITER_AT, TABLE);
+        regs.set(Space::Sh, REG_NUM_THREAD_X, word);
+        observe_store(&mut t, &shaders, &d, id, &regs, at(), visit);
+    }
+    let mut regs = regs_for(WRITER_AT, TABLE);
+    regs.unprove_addr(0xb000 + 4 * REG_NUM_THREAD_X);
+    observe_store(&mut t, &shaders, &d, id, &regs, at(), visit);
+
+    let mut index = ComputeIndex::new();
+    let id = index_program(&mut index, &READER, RSRC2, LOCAL, &[raw_buffer()], true);
+    let other = ResSpec::Buffer { format: 1, dst_sel: 0 };
+    index_program(&mut index, &READER, RSRC2, LOCAL, &[other], true);
+    let index = Arc::new(index);
+    let mut t = rig(vec![]);
+    t.c = SeamCompute::with_census(index.clone(), Box::new(FakeGpu(t.gpu.clone())));
+    let shaders = Indexed(index);
+    let regs = regs_for(READER_AT, TABLE);
+    observe_store(&mut t, &shaders, &d, id, &regs, at(), visit);
+    t.unrun.note(GuestRange { base: TABLE, len: 4 });
+    observe_store(&mut t, &shaders, &d, id, &regs, at(), visit);
+    let mut index = ComputeIndex::new();
+    index_program(&mut index, &READER, RSRC2, LOCAL, &[other], true);
+    index_program(&mut index, &READER, RSRC2, LOCAL, &[ResSpec::Buffer { format: 2, dst_sel: 0 }], true);
+    let mut t = rig(vec![]);
+    let index = Arc::new(index);
+    t.c = SeamCompute::with_census(index.clone(), Box::new(FakeGpu(t.gpu.clone())));
+    observe_store(&mut t, &Indexed(index), &d, id, &regs, at(), visit);
+
+    // Independently vary register proof, stored binding count, source code
+    // range, and the analysed program's ordering instructions.
+    let mut t = rig(vec![]);
+    let mut store = std::mem::take(&mut t.store);
+    let id = hash_of(&READER);
+    let gfx = At { queue: crate::gpu::GFX, ..at() };
+    let d = direct_packet([1, 1, 1], INITIATOR_ORDERED_APPEND);
+    observe_store(&mut t, &store, &d, id, &regs, gfx, visit);
+    let mut mismatch = regs.clone();
+    mismatch.set(Space::Sh, REG_NUM_THREAD_X, LOCAL[0] + 1);
+    mismatch.unprove_addr(0xb000 + 4 * (REG_NUM_THREAD_X + 2));
+    store.0.get_mut(&id).unwrap().bindings.clear();
+    observe_store(&mut t, &store, &d, id, &mismatch, gfx, visit);
+    observe_store(&mut t, &store, &d, id, &regs_for(MEM + 0x8000, TABLE), gfx, visit);
+    let gws = [0xD800_0000 | 0x19 << 18 | 1 << 17, 0, ENDPGM];
+    let (mut t, gws_id) = atomic_rig(&gws);
+    let store = std::mem::take(&mut t.store);
+    observe_store(&mut t, &store, &d, gws_id, &regs_for(WRITER_AT, TABLE + 0x800), gfx, visit);
+    register_witnesses(visit);
+}
+
+fn register_witnesses(visit: &mut impl FnMut(&Scope)) {
+    let mut p = program(vec![]);
+    let mut scope = Scope::default();
+    for f in FIELDS.iter().filter(|f| f.space == Space::Sh) {
+        if !matches!(f.rule, FieldRule::Undefined | FieldRule::Unmodeled(_) | FieldRule::AtMost(_)
+            | FieldRule::NoEffectWithoutTrap | FieldRule::Program) {
+            continue;
+        }
+        let mut regs = regs();
+        let traps = if f.rule == FieldRule::NoEffectWithoutTrap { &[0, rdna::translate::RSRC2_TRAP_PRESENT][..] } else { &[0][..] };
+        for trap in traps {
+            for value in 0..=(f.mask() >> f.lo) {
+                let word = (regs.get(Space::Sh, f.index) & !(f.mask() | trap)) | (value << f.lo) | trap;
+                regs.set(Space::Sh, f.index, word);
+                compute::survey::what_if_register_fields(&mut scope, at(), &regs, Some(&p), INITIATOR_COMPUTE_SHADER_EN);
+            }
+        }
+        regs.unprove_addr(f.address());
+        compute::survey::what_if_register_fields(&mut scope, at(), &regs, Some(&p), INITIATOR_COMPUTE_SHADER_EN);
+        visit(&scope);
+        scope = Scope::default();
+    }
+    // GFX10.3 six-bit allocation field, both wave sizes, including relative access.
+    for relative in [false, true] {
+        p.vgprs = Ok(rdna::vgprs::Extent { fixed: 20, relative });
+        p.rsrc1 = RSRC1_BASELINE | 5;
+        for wave32 in [0, INITIATOR_W32] {
+            let mut regs = regs();
+            for value in 0..=rdna::vgprs::FIELD_MASK {
+                regs.set(Space::Sh, REG_RSRC1, (RSRC1_BASELINE & !rdna::vgprs::FIELD_MASK) | value);
+                compute::survey::what_if_register_fields(&mut scope, at(), &regs, Some(&p), INITIATOR_COMPUTE_SHADER_EN | wave32);
+            }
+            regs.unprove_addr(0xb000 + 4 * REG_RSRC1);
+            compute::survey::what_if_register_fields(&mut scope, at(), &regs, Some(&p), INITIATOR_COMPUTE_SHADER_EN | wave32);
+        }
+    }
+    visit(&scope);
+}
+
+fn resource(kind: ResKind, dwords: Vec<Prov>) -> Resource {
+    Resource { kind, dwords, written: false, read: true, formatted: false, atomic: false, table: None,
+        extent: None, proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false }
+}
+
+fn constants(words: &[u32]) -> Vec<Prov> {
+    words.iter().copied().map(Prov::Const).collect()
+}
+
+fn observe_resources(t: &mut Rig, plan: &Plan, regs: &Regs, slots: Option<&ComputeSlots>, visit: &mut impl FnMut(&Scope)) {
+    let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes },
+        &mut t.images, &t.store, &mut t.unrun);
+    let (mut exact, mut assumed) = (Scope::default(), Scope::default());
+    for (scope, proof) in [(&mut exact, None), (&mut assumed, Some("command_entry_descriptor_sources"))] {
+        let mut trace = Trace::<true>::new(Some(scope), at());
+        let mut observe = |trace: &mut Trace<'_, true>| {
+            let mut evidence = Default::default();
+            t.c.survey_resources::<true, true>(&at(), regs, &mut cx, plan, &[], &[], slots, 2, READER_AT,
+                false, true, &mut Vec::new(), Some(&mut evidence), trace);
+        };
+        if let Some(proof) = proof {
+            trace.assuming(proof, observe);
+        } else {
+            observe(&mut trace);
+        }
+    }
+    visit(&exact);
+    visit(&assumed);
+}
+
+fn resource_witnesses(visit: &mut impl FnMut(&Scope)) {
+    let mut t = rig(vec![]);
+    let regs = regs_for(READER_AT, TABLE);
+    let mut slots = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 };
+    let mut b = resource(ResKind::Buffer, constants(&vsharp(BUFFER, 64)));
+    // Native buffers run both access forms. Buffer spec is constant across
+    // every V# for a given raw/format-converting instruction form.
+    for formatted in [false, true] {
+        b.formatted = formatted;
+        let plan = Plan { resources: vec![b.clone()], ..Default::default() };
+        observe_resources(&mut t, &plan, &regs, Some(&slots), visit);
+    }
+    b.formatted = false;
+    for select in 0..4 {
+        for bad_type in [0, 1 << 30] {
+            let mut words = vsharp(BUFFER, 64);
+            words[3] = (select << 28) | bad_type;
+            b.dwords = constants(&words);
+            let plan = Plan { resources: vec![b.clone()], ..Default::default() };
+            observe_resources(&mut t, &plan, &regs, Some(&slots), visit);
+        }
+    }
+    // With the count absent and the other words held, both the raw/formatted
+    // spec and NUM_RECORDS bound can still be checked by the actual producer.
+    let mut words = constants(&vsharp(BUFFER, 64));
+    words[2] = Prov::User(0);
+    let mut unknown_count = regs.clone();
+    unknown_count.unprove_addr(0xb000 + 4 * REG_USER_DATA);
+    b.dwords = words;
+    let plan = Plan { resources: vec![b.clone()], ..Default::default() };
+    observe_resources(&mut t, &plan, &unknown_count, Some(&slots), visit);
+    let mut unknown = unknown_count.clone();
+    unknown.unprove_addr(0xb000 + 4 * (REG_USER_DATA + 1));
+    for (sources, shape) in [([0, 1, 1], [0, 1, 1, 3]), ([0, 0, 1], [0, 0, 2, 3]), ([0, 1, 2], [0, 1, 2, 3])] {
+        unknown.unprove_addr(0xb000 + 4 * (REG_USER_DATA + 2));
+        let mut range = b.clone();
+        range.dwords = vec![Prov::User(sources[0]), Prov::User(sources[1]), Prov::User(sources[2]), Prov::Const(3 << 28)];
+        let plan = Plan { resources: vec![range], ..Default::default() };
+        observe_resources(&mut t, &plan, &unknown, Some(&slots), &mut |scope| {
+            let got = scope.native_outcomes(Check::BufferRange.rule(), 0).find_map(|outcome| match outcome {
+                Outcome::WifComp(Domain::BufferJointRange { known, sources, pass, fail }) => Some((known, sources, pass, fail)),
+                _ => None,
+            }).unwrap();
+            assert_eq!(got, (8, shape, true, true));
+            visit(scope);
+        });
+    }
+    // GFX10 select 3 under swizzling must pass the Mesa byte limit
+    // and the RDNA2 record limit. This reach ends on its first dword.
+    let mut swizzled = vsharp(BUFFER, 0);
+    swizzled[1] |= (1 << 31) | (4 << 16);
+    let mut bounded = b.clone();
+    bounded.proven_extent = Some(4);
+    bounded.proven_voffset = 4;
+    for wide in [false, true] {
+        let domain = compute::buffer_record_domain(&crate::gpu::desc::Vsharp::decode(&swizzled), &bounded, true, wide);
+        assert_eq!(domain, Domain::BufferRecords { zero: true, first: Some(4) });
+        for (count, pass) in [(0, true), (1, false), (3, false), (4, true), (5, true), (u32::MAX, true)] {
+            swizzled[2] = count;
+            let v = crate::gpu::desc::Vsharp::decode(&swizzled);
+            assert_eq!(compute::buffer_range(&v, &bounded, true, wide).is_ok(), pass);
+        }
+    }
+    for address in [BUFFER, MEM + 0x5000] {
+        b.dwords = constants(&vsharp(address, 64));
+        let plan = Plan { resources: vec![b.clone()], ..Default::default() };
+        observe_resources(&mut t, &plan, &regs, Some(&slots), visit);
+    }
+    for address in [BUFFER, MEM + 0x5000, 1u64 << 48] {
+        let regs = regs_for(READER_AT, address);
+        let mut global = resource(ResKind::Global, vec![Prov::User(0), Prov::User(1)]);
+        global.proven_extent = Some(4);
+        let plan = Plan { resources: vec![global], ..Default::default() };
+        observe_resources(&mut t, &plan, &regs, Some(&slots), &mut |scope| {
+            let reached = scope.native_outcomes(Check::BufferPlace.rule(), 1).next();
+            if address == 1u64 << 48 {
+                assert!(reached.is_none(), "an encoding refusal must not witness memory placement");
+            } else {
+                let mapped = address == BUFFER;
+                let route = if mapped { "global_pointer_mapped" } else { "global_pointer_unmapped" };
+                assert!(matches!(reached,
+                    Some(Outcome::Selector { taken, route: actual }) if taken == mapped && actual == route)
+                    || reached == Some(Outcome::Assumed { pass: mapped, proof: "command_entry_descriptor_sources" }));
+            }
+            visit(scope);
+        });
+    }
+    t.unrun.note(GuestRange { base: BUFFER, len: 4 });
+    b.dwords = constants(&vsharp(BUFFER, 64));
+    let plan = Plan { resources: vec![b], ..Default::default() };
+    slots.res.clear();
+    observe_resources(&mut t, &plan, &regs, Some(&slots), visit);
+
+    let mut t = rig(vec![]);
+    for address in [TABLE, MEM + 0x5000, 1u64 << 48] {
+        let regs = regs_for(READER_AT, address);
+        let descriptor = (0..4).map(|i| Prov::Mem(Ptr::User(0), 4 * i)).collect();
+        let plan = Plan { loads: vec![ScalarLoad { ptr: Ptr::User(0), offset: 0, dwords: 1 }],
+            resources: vec![resource(ResKind::Buffer, descriptor)], ..Default::default() };
+        observe_resources(&mut t, &plan, &regs, Some(&slots), visit);
+    }
+
+    let mut t = rig(vec![]);
+    let mut slots = slots;
+    let mut mip = slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false });
+    mip.mips = true;
+    slots.res = vec![mip];
+    for base in 0..16 {
+        for last in 0..16 {
+            // T# Table 45: BASE_LEVEL and LAST_LEVEL are four-bit ranges.
+            let words = [0, 0, 0, (9 << 28) | (last << 16) | (base << 12), 0, 0, 0, 0];
+            let mut img = resource(ResKind::Image, constants(&words));
+            img.written = true;
+            img.read = base != 0;
+            let plan = Plan { resources: vec![img], ..Default::default() };
+            observe_resources(&mut t, &plan, &regs, Some(&slots), visit);
+        }
+    }
+
+    let mut unknown_levels = regs.clone();
+    unknown_levels.unprove_addr(0xb000 + 4 * REG_USER_DATA);
+    let mut img = resource(ResKind::Image, constants(&[0, 0, 0, 9 << 28, 0, 0, 0, 0]));
+    img.dwords[3] = Prov::User(0);
+    img.written = true;
+    img.read = false;
+    let plan = Plan { resources: vec![img], ..Default::default() };
+    observe_resources(&mut t, &plan, &unknown_levels, Some(&slots), visit);
+
+    let mut slots = slots;
+    t.images.survey_sampler_caps = Some(crate::gpu::native_pass::rres_sampler::SamplerCaps {
+        mirror_once: true, max_lod_bias: 2.0, max_anisotropy: 16.0, anisotropy: true, non_seamless: false,
+    });
+    let sampler = slot(0, 1, ResSpec::Sampler);
+    slots.res = vec![sampler];
+    // All CLAMP_X encodings enter the same sampler decoder, with a fabricated
+    // Vulkan feature report that offers mirror-once.
+    for x in 0..8 {
+        let plan = Plan { resources: vec![resource(ResKind::Sampler, constants(&[x, 0, 0, 0]))], ..Default::default() };
+        observe_resources(&mut t, &plan, &regs, Some(&slots), visit);
+    }
+}
+
+fn sgpr_block_witnesses(visit: &mut impl FnMut(&Scope)) {
+    let mut scope = Scope::default();
+    let mut trace = Trace::<true>::new(Some(&mut scope), at());
+    let program = program(vec![]);
+    let mut plan = Plan::default();
+    while tr::sgpr_data_dwords(&plan) < tr::SGPR_UBO_MAX_DWORDS {
+        plan.loads.push(ScalarLoad { ptr: Ptr::User(0), offset: 4 * plan.loads.len() as u32, dwords: 1 });
+    }
+    assert_eq!(tr::sgpr_data_dwords(&plan), tr::SGPR_UBO_MAX_DWORDS);
+    assert!(compute::sgpr_block_fits(&plan, program.object.bindless, &mut trace));
+    plan.loads.push(ScalarLoad { ptr: Ptr::User(0), offset: 4 * plan.loads.len() as u32, dwords: 1 });
+    assert!(!compute::sgpr_block_fits(&plan, program.object.bindless, &mut trace));
+    visit(&scope);
+}
+
+fn table_witnesses(visit: &mut impl FnMut(&Scope)) {
+    let mut t = rig(vec![]);
+    let regs = regs_for(READER_AT, TABLE);
+    let mut table = resource(ResKind::ImageTable, constants(&[TABLE as u32, (TABLE >> 32) as u32]));
+    table.proven_extent = Some(32);
+    table.table = Some(0);
+    let buffer = resource(ResKind::Buffer, constants(&vsharp(TABLE, 64)));
+    for reach in [BackingReach::End(32), BackingReach::End(128)] {
+        let mut plan = Plan { resources: vec![buffer.clone(), table.clone()], table_backings: vec![(1, 0, 0)],
+            table_siblings: vec![(0, reach)], ..Default::default() };
+        plan.table_grids.insert(0, 0);
+        observe_resources(&mut t, &plan, &regs, None, visit);
+    }
+    t.arena.save_holes.push((GuestRange { base: TABLE, len: 4 }, "cpu_write_during_frame".into()));
+    let mut plan = Plan { resources: vec![table], ..Default::default() };
+    plan.table_grids.insert(0, 0);
+    observe_resources(&mut t, &plan, &regs, None, visit);
+    plan.resources[0].proven_extent = None;
+    observe_resources(&mut t, &plan, &regs, None, visit);
+}
+
+fn sampler_view_witnesses(visit: &mut impl FnMut(&Scope)) {
+    let mut plan = Plan::default();
+    plan.inst_res.insert(0, (0, Some(1)));
+    // S# Table 46, FORCE_DEGAMMA. The paired T# view can offer an sRGB twin,
+    // or not. sampler_row_proof is the binding's native predicate.
+    for srgb in [true, false] {
+        let mut scope = Scope::default();
+        let mut trace = Trace::<true>::new(Some(&mut scope), at());
+        let result = compute::compare::sampler_row_proof_with(&plan, &[], &[srgb], 1,
+            [1 << 20, 0, 0, 0], false, SampleUses::default(), |_| false, false, &mut trace);
+        assert_eq!(result.is_ok(), srgb);
+        visit(&scope);
+    }
+}
+
+struct ArgumentArena {
+    memory: OneRun,
+    device_authored: bool,
+    gpu: Option<BufRef>,
+}
+
+impl Arena for ArgumentArena {
+    fn locate(&self, range: GuestRange) -> Result<BufRef, &'static str> {
+        if range.base.checked_add(range.len).is_none() {
+            return Err(hole::ARENA_GAP);
+        }
+        if range == (GuestRange { base: ARGS, len: 12 }) && let Some(gpu) = self.gpu {
+            return Ok(gpu);
+        }
+        self.memory.locate(range)
+    }
+
+    fn read(&self, range: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.memory.read(range, out)
+    }
+
+    fn save_hole(&self, range: GuestRange) -> Option<&str> {
+        self.memory.save_hole(range)
+    }
+
+    fn what_if_byte(&self, addr: u64) -> Option<u8> {
+        self.memory.bytes.get(usize::try_from(addr.checked_sub(MEM)?).ok()?).copied()
+    }
+
+    fn gpu_written(&self, range: GuestRange) -> bool {
+        self.device_authored && (ARGS..ARGS + 12).contains(&range.base)
+    }
+}
+
+fn argument_witnesses(visit: &mut impl FnMut(&Scope)) {
+    for (address, len, skipped, start, domain) in [
+        (ARGS, 12, false, 0, false),
+        (ARGS, 12, true, 0, false),
+        (ARGS, 12, false, 1, false),
+        (ARGS, 12, false, 0, true),
+        (ARGS, 8, false, 0, false),
+        (MEM + 0x8000, 12, false, 0, false),
+        (u64::MAX - 7, 12, false, 0, false),
+    ] {
+        let mut memory = memory(vec![]);
+        put(&mut memory.bytes, ARGS, &[4, 9, 0]);
+        let arena = ArgumentArena { memory, device_authored: domain, gpu: None };
+        let mut rec = LogRec::default();
+        let mut holes = HoleList::default();
+        let io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        let range = GuestRange { base: address, len };
+        let d = DispatchPacket { groups: None, indirect: Some(range), initiator: INITIATOR_COMPUTE_SHADER_EN, predicated: false };
+        let mut regs = regs_for(READER_AT, TABLE);
+        for axis in 0..3 {
+            regs.set(Space::Sh, REG_START_X + axis, if axis == 0 { start } else { 0 });
+        }
+        if skipped {
+            regs.unprove_addr(0xb000 + 4 * (REG_START_X + 1));
+        }
+        let mut unrun = crate::gpu::native_frame::issue::seam::Unrun::default();
+        if skipped { unrun.note(range); }
+        let mut scope = Scope::default();
+        compute::what_if_arguments(at(), &d, &regs, &io, &Imgs::default(), &unrun, Some([8; 3]), &mut scope);
+        visit(&scope);
+    }
+}
+
+fn snapshot_witnesses(visit: &mut impl FnMut(&Scope)) {
+    use crate::gpu::native_frame::issue::{arena::Written, barrier::VkRecorder, seam::Unrun};
+    let _stream = bindless::one_stream();
+    crate::gpu::vk::init().expect("device for ordered snapshot witness");
+    let mut rec = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
+    let c = crate::gpu::vk::ctx();
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+    let (buffer, memory) = c.device_buffer(12, usage).unwrap();
+    let placed = BufRef { buffer, offset: 0, len: 12 };
+    let arena = ArgumentArena { memory: super::memory(vec![]), device_authored: true, gpu: Some(placed) };
+    let range = GuestRange { base: ARGS, len: 12 };
+    let d = DispatchPacket { groups: None, indirect: Some(range),
+        initiator: INITIATOR_COMPUTE_SHADER_EN | INITIATOR_FORCE_START_AT_000, predicated: false };
+    let mut unrun = Unrun::default();
+    unrun.note(range);
+    let mut holes = HoleList::default();
+    let mut scope = Scope::default();
+    rec.cp_write(placed, &[4, 9, 0]).unwrap();
+    let io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+    compute::what_if_arguments(at(), &d, &regs_for(READER_AT, TABLE), &io, &Imgs::default(), &unrun, Some([8; 3]), &mut scope);
+    rec.cp_fill(placed, u32::MAX).unwrap();
+    rec.submit_wait().unwrap();
+    scope.fence();
+    visit(&scope);
+
+    let mut rec = LogRec::default();
+    let io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+    let mut scope = Scope::default();
+    compute::what_if_arguments(at(), &d, &regs_for(READER_AT, TABLE), &io, &Imgs::default(), &unrun, Some([8; 3]), &mut scope);
+    visit(&scope);
+    unsafe {
+        c.device.destroy_buffer(buffer, None);
+        c.device.free_memory(memory, None);
+    }
+}

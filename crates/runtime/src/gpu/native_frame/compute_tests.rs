@@ -1338,7 +1338,7 @@ fn cs_the_seven_readback_programs_hash_to_their_names_from_a_kept_code_file() {
 // store, slots and device
 // -------------------------------------------------------------------------------------------
 
-mod seam_consumer {
+pub(super) mod seam_consumer {
     use super::super::issue::allwhy;
     use super::super::bindless::{TableExtent, TableLayout};
     use super::super::guest::Guest;
@@ -1356,6 +1356,9 @@ mod seam_consumer {
 
     // The zero page of the address-mode reads: its place in the recorded stream (lane ex1fixedbufte).
     mod fixedbuf_order;
+
+    #[path = "../../issue/allwhy/what_if/wifcomp_dispatch_witnesses.rs"]
+    pub(in crate::gpu::native_frame) mod dispatch_witnesses;
 
     const MEM: u64 = 0x4_0000_0000;
     /// Reader: s_load_dwordx4 s[4:7], s[0:1], 0; s_load_dword s8, s[0:1], 0x10; buffer_load_dword v1, v0, s[4:7].
@@ -1408,10 +1411,15 @@ mod seam_consumer {
         patch: Vec<(usize, u32)>,
         /// (offset, words) of each `cp_write`.
         cp_writes: Vec<(u64, usize)>,
+        recording_error: Option<&'static str>,
+        read_error: Option<&'static str>,
         hazards: super::super::issue::barrier::Hazards,
     }
 
     impl Recorder for LogRec {
+        fn failed(&self) -> Option<&'static str> {
+            self.recording_error
+        }
         fn cmd(&mut self) -> vk::CommandBuffer {
             vk::CommandBuffer::null()
         }
@@ -1436,6 +1444,9 @@ mod seam_consumer {
         }
         fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str> {
             self.log.push(format!("read_back {:#x}+{:#x}", src.offset, src.len));
+            if let Some(why) = self.read_error {
+                return Err(why);
+            }
             for (i, w) in self.back.iter().enumerate() {
                 out[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
             }
@@ -1449,6 +1460,7 @@ mod seam_consumer {
     #[derive(Default)]
     struct Imgs {
         textures: Vec<([u32; 8], bool)>,
+        survey_sampler_caps: Option<crate::gpu::native_pass::rres_sampler::SamplerCaps>,
         samplers: Vec<[u32; 4]>,
         /// The T#s a command that was not recorded would have stored through.
         unrun_stores: Vec<[u32; 8]>,
@@ -1461,6 +1473,13 @@ mod seam_consumer {
     impl ImageStore for Imgs {
         fn note_arena_runs(&mut self, n: u32) {
             self.arena_runs += n;
+        }
+        fn survey_sampler_compare(&self, words: &[u32; 4], compare: bool, uses: SampleUses) -> Option<&'static str> {
+            use crate::gpu::native_pass::rres_sampler::{decode_for, refusal_name};
+            let Some(caps) = self.survey_sampler_caps else {
+                return compare.then_some("compare_sampler_unsupported");
+            };
+            decode_for(*words, compare, caps, uses).err().map(refusal_name)
         }
         fn sampler_compare(&mut self, words: &[u32; 4], compare: bool, uses: SampleUses) -> Result<vk::Sampler, &'static str> {
             if compare && *words != super::super::bindless::EMPTY_TABLE_COMPARE_SAMPLER {
@@ -1545,6 +1564,8 @@ mod seam_consumer {
         resolved: Vec<Vec<crate::gpu::native_frame::resolve::Job>>,
         /// The next free byte of the fake indirect ring.
         args_at: u64,
+        upload_error: Option<&'static str>,
+        dispatch_error: Option<&'static str>,
         /// The LOD feedback's device side as the fake gives it (`CsGpu::lod_feed`: the buffer's address, whether the device offers it), where a
         /// dispatch stands to the LOD_STATS packet (`lod_point`), and the taints of the interval a dispatch was told (`lod_note`).
         lod_feed: (u64, bool),
@@ -1585,14 +1606,16 @@ mod seam_consumer {
         }
         fn upload(&mut self, _cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
             let mut g = self.0.lock();
+            if let Some(why) = g.upload_error { return Err(why); }
             g.blocks.push(words.to_vec());
             Ok((vk::Buffer::from_raw(50), 0x100 * g.blocks.len() as u64))
         }
         fn dispatch(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, descs: &[Desc], launch: Launch) -> Result<(), &'static str> {
-            self.0.lock().runs.push((descs.to_vec(), launch));
+            let mut g = self.0.lock();
+            if let Some(why) = g.dispatch_error { return Err(why); }
+            g.runs.push((descs.to_vec(), launch));
             Ok(())
         }
-        #[cfg(feature = "loop-watchdog")]
         fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
             Ok(vk::Buffer::from_raw(60))
         }

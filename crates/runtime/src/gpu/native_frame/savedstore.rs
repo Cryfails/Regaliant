@@ -428,6 +428,16 @@ fn live_phases_line(total_ms: u64, report: &crate::gpu::native_pass::direct::sto
 }
 
 impl ComputeStore for SavedStore {
+    fn what_if_table_shader(&self, id: &ComputeId, shader: ash::vk::ShaderEXT, code: &[rdna::Inst]) -> Result<ash::vk::ShaderEXT, &'static str> {
+        self.compute.what_if_table_shader(id, shader, code).or_else(|name| {
+            if name == "table_probe_stored_spec_unavailable" && let Some(lax) = &self.lax {
+                lax.compute.what_if_table_shader(id, shader, code)
+            } else {
+                Err(name)
+            }
+        })
+    }
+
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
         self.compute.compute(id).map_err(|n| self.refused(id, n))
     }
@@ -470,6 +480,10 @@ impl ComputeSlotSource for Arc<SavedStore> {
 }
 
 impl ComputeStore for Arc<SavedStore> {
+    fn what_if_table_shader(&self, id: &ComputeId, shader: ash::vk::ShaderEXT, code: &[rdna::Inst]) -> Result<ash::vk::ShaderEXT, &'static str> {
+        (**self).what_if_table_shader(id, shader, code)
+    }
+
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
         (**self).compute(id)
     }

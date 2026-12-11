@@ -5248,7 +5248,75 @@ fn table_entry(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     let empty = e(tr.b.logical_and(bt, None, inr, empty))?;
     let empty = e(tr.b.logical_and(bt, None, empty, act))?;
     tr.guarded(empty, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_TABLE_ENTRY, z, raw))?;
+    if let Some(probe) = tr.table_probe {
+        let zero_addr = tr.u64c(0);
+        let enabled = e(tr.b.i_not_equal(bt, None, probe, zero_addr))?;
+        let enabled = e(tr.b.logical_and(bt, None, enabled, act))?;
+        tr.guarded(enabled, &mut |tr| table_probe_selection(tr, probe, r, raw, inr, set, slot))?;
+    }
     Ok(slot)
+}
+
+/// Mark the branch of the same lane's table lookup that returns the binding.
+/// The record is private to replay. Atomic OR is idempotent across lanes
+/// and keeps both branch bits if execution ever sees inconsistent bindings.
+fn table_probe_selection(tr: &mut T, probe: Word, resource: usize, raw: Word, in_range: Word, set: Word, slot: Word) -> R<()> {
+    use super::{TABLE_PROBE_ENTRY_BYTES, TABLE_PROBE_MAX_JOBS, TABLE_PROBE_NULL, TABLE_PROBE_OUTSIDE, TABLE_PROBE_SUCCESS};
+    let (u, q, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let physical = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    let load = |tr: &mut T, addr| {
+        let p = e(tr.b.convert_u_to_ptr(physical, None, addr))?;
+        e(tr.b.load(u, None, p, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)]))
+    };
+    let count = load(tr, probe)?;
+    let four = tr.u64c(4);
+    let entries = e(tr.b.i_add(q, None, probe, four))?;
+    tr.counted_loop(TABLE_PROBE_MAX_JOBS as u32, &mut |tr, i| {
+        let within = e(tr.b.u_less_than(bt, None, i, count))?;
+        tr.guarded(within, &mut |tr| {
+            let qi = e(tr.b.u_convert(q, None, i))?;
+            let stride = tr.u64c(TABLE_PROBE_ENTRY_BYTES);
+            let offset = e(tr.b.i_mul(q, None, qi, stride))?;
+            let base = e(tr.b.i_add(q, None, entries, offset))?;
+            let row = load(tr, base)?;
+            let resource = tr.u(resource as u32);
+            let same = e(tr.b.i_equal(bt, None, row, resource))?;
+            tr.guarded(same, &mut |tr| {
+                let key_addr = e(tr.b.i_add(q, None, base, four))?;
+                let key = load(tr, key_addr)?;
+                let equal = e(tr.b.i_equal(bt, None, key, raw))?;
+                let hit = e(tr.b.logical_and(bt, None, equal, in_range))?;
+                let outside = e(tr.b.logical_not(bt, None, in_range))?;
+                let zero = tr.u(0);
+                let first = e(tr.b.i_equal(bt, None, key, zero))?;
+                let outside = e(tr.b.logical_and(bt, None, outside, first))?;
+                let mark = e(tr.b.logical_or(bt, None, hit, outside))?;
+                tr.guarded(mark, &mut |tr| {
+                    let success = tr.u(TABLE_PROBE_SUCCESS);
+                    let null = tr.u(TABLE_PROBE_NULL);
+                    let far = tr.u(TABLE_PROBE_OUTSIDE);
+                    let selected = e(tr.b.select(u, None, set, success, null))?;
+                    let selected = e(tr.b.select(u, None, hit, selected, far))?;
+                    let eight = tr.u64c(8);
+                    let addr = e(tr.b.i_add(q, None, base, eight))?;
+                    let dst = e(tr.b.convert_u_to_ptr(physical, None, addr))?;
+                    let device = tr.u(spirv::Scope::Device as u32);
+                    e(tr.b.atomic_or(u, None, dst, device, zero, selected))?;
+                    let bound = e(tr.b.logical_and(bt, None, hit, set))?;
+                    tr.guarded(bound, &mut |tr| {
+                        // Every lane selecting this entry reads the same
+                        // immutable command block. Publish the actual
+                        // selected word independently of the resolver tap.
+                        let slot_offset = tr.u64c(64);
+                        let addr = e(tr.b.i_add(q, None, base, slot_offset))?;
+                        let dst = e(tr.b.convert_u_to_ptr(physical, None, addr))?;
+                        e(tr.b.atomic_or(u, None, dst, device, zero, slot))?;
+                        Ok(())
+                    })
+                })
+            })
+        })
+    })
 }
 
 /// The sampler a sampling instruction of image resource `ri` takes when its pair with sampler resource `smp` has a row of its own

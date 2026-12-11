@@ -459,7 +459,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
                 } else {
                     fits.map_or(ShadowOutcome::WifComp(Domain::DwordOffset), ShadowOutcome::Exact)
                 };
-                shadow.native(span.at, CpCheck::WriteAlignment.rule(), 0, outcome,
+                shadow.native_receipt(span.at, CpCheck::WriteAlignment.rule(), 0, outcome,
                     placement.ok().map(|(offset, _)| offset), Some(super::barrier::CP_UNALIGNED), predicate);
             }
         }
@@ -757,8 +757,8 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
                 // Vulkan vkCmdFillBuffer declares "uint32_t data" and places
                 // no valid-usage restriction on its value.
                 let (word, data) = NativePredicate::evaluate(|| u32::try_from(u64::from(v)).is_ok());
-                shadow.native(at, CpCheck::FillWord.rule(), 0, ShadowOutcome::Exact(word), Some(u64::from(v)), None, data);
-                shadow.native(at, CpCheck::FillWord.rule(), 1, ShadowOutcome::WifComp(Domain::AllFillWords), None, None, data);
+                shadow.native_receipt(at, CpCheck::FillWord.rule(), 0, ShadowOutcome::Exact(word), Some(u64::from(v)), None, data);
+                shadow.native_receipt(at, CpCheck::FillWord.rule(), 1, ShadowOutcome::WifComp(Domain::AllFillWords), None, None, data);
                 let (aligned, alignment) = NativePredicate::evaluate(|| {
                     placed.ok().map(|(offset, _)| super::barrier::cp_fill_aligned(offset, r.len))
                 });
@@ -841,10 +841,10 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
         let (stale, predicate) = NativePredicate::evaluate(|| self.sh.written.overlaps(src, src + bytes));
         if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
             let shadow = D::what_if(&mut w.allwhy);
-            shadow.native(at, CpCheck::CopyCpuStale.rule(), 0,
+            shadow.native_receipt(at, CpCheck::CopyCpuStale.rule(), 0,
                 ShadowOutcome::Selector { taken: stale, route: "copy_marks_cpu_destination_stale" },
                 Some(src), None, predicate);
-            shadow.native(at, CpCheck::CopyCpuStale.rule(), 1,
+            shadow.native_receipt(at, CpCheck::CopyCpuStale.rule(), 1,
                 ShadowOutcome::Assumed { pass: stale, proof: "cp_copy_cpu_mirror_reached" },
                 Some(src), None, predicate);
         }
@@ -909,8 +909,8 @@ fn what_if_cp_proof(
     shadow: &mut Scope, at: At, rule: ShadowRule, pass: bool, proof: &'static str,
     value: Option<u64>, reason: Option<&'static str>, predicate: NativePredicate,
 ) {
-    shadow.native(at, rule, 0, ShadowOutcome::Exact(pass), value, reason, predicate);
-    shadow.native(at, rule, 1, ShadowOutcome::Assumed { pass, proof }, value, reason, predicate);
+    shadow.native_receipt(at, rule, 0, ShadowOutcome::Exact(pass), value, reason, predicate);
+    shadow.native_receipt(at, rule, 1, ShadowOutcome::Assumed { pass, proof }, value, reason, predicate);
 }
 
 #[cfg(test)]
@@ -955,7 +955,7 @@ fn what_if_cp_record_native(
         what_if_cp_proof(shadow, at, CpCheck::CpPlacement.rule(), placement.is_ok(),
             "cp_record_destination_range_provided", None, placement.err(), predicate);
         for (rule, outcome) in [(CpCheck::CpWritten.rule(), publication), (CpCheck::CpNewRun.rule(), new_run), (ShadowRule::CpRecord, recorded)] {
-            shadow.native(at, rule, 0, outcome, None, result.as_ref().err().map(|failure| failure.name), predicate);
+            shadow.native_receipt(at, rule, 0, outcome, None, result.as_ref().err().map(|failure| failure.name), predicate);
         }
     } else {
         shadow.result(at, CpCheck::CpPlacement.rule(), 0, placement);
@@ -996,8 +996,8 @@ fn what_if_copy_checks(
         return;
     }
     let (aligned, predicate) = NativePredicate::evaluate(|| cp_dword_aligned(len));
-    shadow.native(at, ShadowRule::CopyLengthAlignment, 0, ShadowOutcome::Exact(aligned), Some(len), None, predicate);
-    shadow.native(at, ShadowRule::CopyLengthAlignment, 1, ShadowOutcome::MaskEqual { mask: 3, expected: 0 },
+    shadow.native_receipt(at, ShadowRule::CopyLengthAlignment, 0, ShadowOutcome::Exact(aligned), Some(len), None, predicate);
+    shadow.native_receipt(at, ShadowRule::CopyLengthAlignment, 1, ShadowOutcome::MaskEqual { mask: 3, expected: 0 },
         None, Some(super::barrier::CP_UNALIGNED), predicate);
     let src_offset = src.ok().map(|b| b.offset);
     let dst_offset = dst.ok().map(|(offset, _)| offset);
@@ -1180,7 +1180,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
     ) {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let mut w = self.sh.world();
-            D::what_if(&mut w.allwhy).native(at, check.rule(), part, outcome, value, None, predicate);
+            D::what_if(&mut w.allwhy).native_receipt(at, check.rule(), part, outcome, value, None, predicate);
         }
     }
 

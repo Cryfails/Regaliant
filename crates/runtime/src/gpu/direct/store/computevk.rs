@@ -79,11 +79,60 @@ fn required_lanes() -> u32 {
 /// VkPipelineShaderStageRequiredSubgroupSizeCreateInfo; the local size in X, one row of all the threads (`T::identity`), a multiple
 /// of the size). Where no size can be required the group is measured in 32 lanes, as the translation's identity is.
 fn whole_subgroups_for(program: &ComputeProgram, lanes: u32) -> bool {
-    let lanes = u64::from(lanes.max(32));
     program.regs().map_or(false, |regs| {
-        let threads: u64 = regs.num_thread.iter().map(|&x| u64::from((x & 0xFFFF).max(1))).product();
-        threads % lanes == 0 || program.cs.key_spec().is_ok_and(|s| s.lane_pad)
+        full_group(regs.num_thread.map(|x| x & 0xFFFF), lanes) || program.cs.key_spec().is_ok_and(|s| s.lane_pad)
     })
+}
+
+fn full_group(local: [u32; 3], lanes: u32) -> bool {
+    let threads: u64 = local.into_iter().map(|x| u64::from(x.max(1))).product();
+    threads % u64::from(lanes.max(32)) == 0
+}
+
+/// Create an ephemeral form of the same bindless compute shader. It uses
+/// the stored interface and the canonical subgroup creation rules.
+pub(crate) fn replay_table_shader(
+    code: &[rdna::Inst], spec: &rdna::translate::Spec,
+) -> Result<vk::ShaderEXT, &'static str> {
+    let c = runtime_vk::ctx();
+    let direct = c.direct.as_ref().ok_or("table_probe_shader_objects_disabled")?;
+    let words = table_probe_words(code, spec)?;
+    let stage = vk::ShaderStageFlags::COMPUTE;
+    let layouts = [crate::gpu::native_frame::bindless::set_layout().map_err(|_| "table_probe_layout_unavailable")?];
+    let interface = Interface { set_layouts: &layouts, push_ranges: &crate::gpu::native_frame::bindless::PUSH_RANGE, layout_generation: 0 };
+    let required = required_lanes();
+    let full = full_group(spec.cs_local_size, required) || spec.lane_pad;
+    if full && required == 0 {
+        return Err(refusal::LANE_IDENTITY_DEVICE);
+    }
+    let size = if full { Some(required) } else { c.wants_subgroup32(stage).then_some(32) };
+    unsafe { direct.create_stage_full(&interface, stage, vk::ShaderStageFlags::empty(),
+        vk::ShaderCodeTypeEXT::SPIRV, words_as_bytes(&words), size, full) }.map_err(|_| "table_probe_shader_unavailable")
+}
+
+pub(crate) fn table_probe_words(
+    code: &[rdna::Inst], spec: &rdna::translate::Spec,
+) -> Result<Vec<u32>, &'static str> {
+    let modes = crate::gpu::offer_modes::current();
+    let stage = vk::ShaderStageFlags::COMPUTE;
+    let plan = rdna::analysis::analyze_native(code, spec.user_sgprs, spec.user_base, &Default::default());
+    if !plan.errors.is_empty() {
+        return Err("table_probe_analysis_failed");
+    }
+    let out = rdna::translate::translate_table_probe(code, &plan, spec, modes.frame(stage),
+        modes.stage_lanes(stage), modes.pops_memory_model).map_err(|_| "table_probe_translation_failed")?;
+    if !out.warnings.is_empty() {
+        return Err("table_probe_translation_warning");
+    }
+    if let Some(reason) = crate::gpu::offer_modes::reconvergence_refusal(&out.spirv) {
+        return Err(reason);
+    }
+    let words = crate::gpu::spirv_code::module_code_for_objects(&out.spirv);
+    crate::gpu::spirv_code::float_check(&words)?;
+    if let Some(missing) = crate::gpu::offer::shader_current().and_then(|offer| offer.module_missing(&words)) {
+        return Err(missing.name);
+    }
+    Ok(words.into_owned())
 }
 
 #[cfg(test)]

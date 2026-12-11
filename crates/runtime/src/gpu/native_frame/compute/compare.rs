@@ -177,6 +177,18 @@ pub(super) fn sampler_row_proof(plan: &Plan, bound: &[Bound], srgb: &[bool], res
     Ok(base)
 }
 
+/// Observe the native decision after its image operands are available.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(in crate::gpu::native_frame) fn sampler_row_proof_with<const WHAT_IF: bool>(
+    plan: &Plan, bound: &[Bound], srgb: &[bool], res: usize, words: [u32; 4], paired: bool, base: SampleUses,
+    empty_table: impl Fn(usize) -> bool, compare: bool, trace: &mut super::ShadowTrace<'_, WHAT_IF>,
+) -> Result<SampleUses, &'static str> {
+    let result = sampler_row_proof(plan, bound, srgb, res, words, paired, base, empty_table);
+    trace.native_result(super::ShadowCheck::SamplerView, res as u64, u8::from(compare), &result);
+    result
+}
+
 /// The sampler of an S# in its plain or comparing form, under what the dispatch proved of its uses (`SampleUses`: the border mapping its
 /// image's view needs, `images::border_map`; the non-volume proof and the perf_mod of the views, `sampler_uses`). The
 /// plain form with no mapping is `ImageStore::sampler`, as the lane always made it; the comparing form is made with `compareEnable` and the

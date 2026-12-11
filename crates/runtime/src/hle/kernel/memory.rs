@@ -19,6 +19,9 @@ pub(crate) mod depth_test_mapping {
     use super::*;
 
     pub fn alloc(size: u64, align: u64) -> i64 {
+        // The isolated depth tests use the real mapping calls. A slow map
+        // can consult the process clock in their diagnostics.
+        super::super::time::init();
         let mut physical = -1;
         assert_eq!(unsafe { sceKernelAllocateDirectMemory(0, mem::DMEM_SIZE as i64, size, align, 0, &mut physical) }, 0);
         physical

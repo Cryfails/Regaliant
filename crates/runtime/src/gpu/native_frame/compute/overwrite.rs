@@ -26,70 +26,96 @@ pub(super) struct Launch<'a> {
     pub whole_groups: bool,
 }
 
-/// The stores of one storage image resource the proof holds, when it is one the dispatch only stores to.
-pub(super) fn stores_only<'a>(res: &Resource, stores: Option<&'a Result<Vec<StoreShape>, &'static str>>) -> Option<&'a [StoreShape]> {
-    match stores {
-        Some(Ok(shapes)) if write_only_image(res) => Some(shapes),
-        _ => None,
-    }
-}
-
-fn write_only_image(res: &Resource) -> bool {
-    res.kind == ResKind::Image && res.written && !res.read && !res.atomic
-}
-
-/// The (layer, rectangle) pairs the stores overwrite at `rel` levels above the T#'s base level, in texels of that level.
-fn rects_at(shapes: &[StoreShape], l: &Launch<'_>, layers: (u32, u32), rel: u32) -> Vec<(u32, CoverRect)> {
-    storeproof::dispatch_rects(shapes, l.user, l.groups, l.local, l.whole_groups, layers).into_iter().filter(|r| r.1 == rel).map(|(y, _, r)| (y, r)).collect()
+#[inline]
+pub(super) fn whole_groups(start: [u32; 3], indirect: bool, whole_threads: bool) -> bool {
+    start == [0; 3] && !indirect && whole_threads
 }
 
 use super::{ShadowCheck, ShadowOutcome, ShadowTrace};
 
-/// Report the shape decision independently from the view's lazy rectangle request.
-fn observe_gate<const WHAT_IF: bool>(
-    trace: &mut ShadowTrace<'_, WHAT_IF>, res: &Resource, stores: Option<&Result<Vec<StoreShape>, &'static str>>,
-    resource: usize, rel: u32, whole_groups: bool, stage: ShadowCheck,
+fn branch<const WHAT_IF: bool>(
+    trace: &mut Option<&mut ShadowTrace<'_, WHAT_IF>>, check: ShadowCheck,
+    instance: u64, part: u8, taken: bool, pass: &'static str, fail: &'static str,
+) {
+    if WHAT_IF && let Some(trace) = trace {
+        trace.native(check, instance, part, ShadowOutcome::Selector { taken, route: if taken { pass } else { fail } }, None);
+    }
+}
+
+/// Run the real store gate; only the replay specialization observes the operands.
+fn stores_only<'a, const WHAT_IF: bool>(
+    res: &Resource, stores: Option<&'a Result<Vec<StoreShape>, &'static str>>,
+    trace: &mut Option<&mut ShadowTrace<'_, WHAT_IF>>, instance: u64, part: u8,
+) -> Option<&'a [StoreShape]> {
+    let shapes = stores.and_then(|s| s.as_ref().ok())
+        .filter(|_| write_only_image(res)).map(Vec::as_slice);
+    if WHAT_IF && let Some(trace) = trace {
+        for (field, flag) in [res.kind == ResKind::Image, res.written, !res.read, !res.atomic].into_iter().enumerate() {
+            trace.native(ShadowCheck::OverwriteWriteOnly, instance, part * 4 + field as u8,
+                ShadowOutcome::Selector { taken: flag, route: "overwrite_resource_flag" }, None);
+        }
+        let shape = if !write_only_image(res) {
+            ShadowOutcome::NotApplicable("resource_not_storage_write_only")
+        } else if let Some(stores) = stores {
+            ShadowOutcome::Exact(stores.is_ok())
+        } else {
+            ShadowOutcome::Unresolved("overwrite_store_shape_missing")
+        };
+        trace.native(ShadowCheck::OverwriteShape, instance, part, shape, stores.and_then(|s| s.as_ref().err().copied()));
+    }
+    branch(trace, ShadowCheck::OverwriteEligible, instance, part, shapes.is_some(),
+        "overwrite_store_shapes_available", "overwrite_no_usable_store_shape");
+    shapes
+}
+
+#[inline]
+fn write_only_image(res: &Resource) -> bool {
+    res.kind == ResKind::Image && res.written && !res.read && !res.atomic
+}
+
+fn rects_at(
+    shapes: &[StoreShape], l: &Launch<'_>, layers: (u32, u32), rel: u32,
+) -> Vec<(u32, CoverRect)> {
+    storeproof::dispatch_rects(shapes, l.user, l.groups, l.local, l.whole_groups, layers)
+        .into_iter().filter(|r| r.1 == rel).map(|(y, _, r)| (y, r)).collect()
+}
+
+#[inline]
+fn apply<const WHAT_IF: bool>(
+    res: &Resource, stores: Option<&Result<Vec<StoreShape>, &'static str>>,
+    words: &[u32; 8], rel: u32, launch: &Launch<'_>, resource: usize,
+    part: u8, mut trace: Option<&mut ShadowTrace<'_, WHAT_IF>>,
+    notify: impl FnOnce(&dyn Fn() -> Vec<(u32, CoverRect)>),
 ) {
     let instance = (resource as u64) << 32 | u64::from(rel);
-    let part = u8::from(stage == ShadowCheck::OverwriteDone);
-    for (field, taken) in [res.kind == ResKind::Image, res.written, !res.read, !res.atomic].into_iter().enumerate() {
-        trace.indexed(ShadowCheck::OverwriteWriteOnly, instance, part * 4 + field as u8,
-            ShadowOutcome::Selector { taken, route: "overwrite_resource_flag" }, None);
+    let shapes = stores_only(res, stores, &mut trace, instance, part);
+    let accepted = shapes.is_some() && launch.whole_groups;
+    if WHAT_IF && shapes.is_some() {
+        branch(&mut trace, ShadowCheck::OverwriteWhole, instance, part, launch.whole_groups,
+            "overwrite_whole_origin_launch", "overwrite_launch_refused");
     }
-    let eligible = write_only_image(res);
-    let shape = if !eligible {
-        ShadowOutcome::NotApplicable("resource_not_storage_write_only")
-    } else {
-        match stores {
-            Some(Ok(_)) => ShadowOutcome::Exact(true),
-            Some(Err(_)) => ShadowOutcome::Exact(false),
-            None => ShadowOutcome::Unresolved("overwrite_store_shape_missing"),
+    let stage = if part == 0 { ShadowCheck::OverwriteArm } else { ShadowCheck::OverwriteDone };
+    let Some(shapes) = shapes.filter(|_| accepted) else {
+        branch(&mut trace, stage, instance, 0, false, "overwrite_notify", "overwrite_skip_notify");
+        return;
+    };
+    branch(&mut trace, stage, instance, 0, true, "overwrite_notify", "overwrite_skip_notify");
+    let layers = crate::gpu::native_frame::images::texture_layers(words);
+    let count = std::cell::Cell::new(None);
+    notify(&|| {
+        let rectangles = rects_at(shapes, launch, layers, rel);
+        if WHAT_IF { count.set(Some(rectangles.len())); }
+        rectangles
+    });
+    if WHAT_IF {
+        let requested = count.get();
+        branch(&mut trace, ShadowCheck::OverwriteRequest, instance, part, requested.is_some(),
+            "overwrite_rectangles_requested", "overwrite_rectangles_not_requested");
+        if let Some(n) = requested {
+            branch(&mut trace, ShadowCheck::OverwriteRects, instance, part, n != 0,
+                "overwrite_level_has_rectangles", "overwrite_level_has_no_rectangles");
         }
-    };
-    trace.indexed(ShadowCheck::OverwriteShape, instance, part, shape, stores.and_then(|s| s.as_ref().err().copied()));
-    let shapes = stores_only(res, stores);
-    let eligibility = if !eligible {
-        ShadowOutcome::NotApplicable("resource_not_storage_write_only")
-    } else if shapes.is_none() {
-        ShadowOutcome::Unresolved("overwrite_store_shape_unproved")
-    } else {
-        ShadowOutcome::Exact(true)
-    };
-    trace.indexed(ShadowCheck::OverwriteEligible, instance, part, eligibility, None);
-    let whole = if shapes.is_some() {
-        ShadowOutcome::Selector { taken: whole_groups, route: "overwrite_launch_whole_groups" }
-    } else {
-        ShadowOutcome::NotApplicable("store_shape_unavailable")
-    };
-    trace.indexed(ShadowCheck::OverwriteWhole, instance, part, whole, None);
-    let outcome = if shapes.is_none() {
-        eligibility
-    } else if !whole_groups {
-        ShadowOutcome::NotApplicable("launch_not_whole_groups")
-    } else {
-        ShadowOutcome::Selector { taken: true, route: "overwrite_proof_delivered" }
-    };
-    trace.indexed(stage, instance, 0, outcome, None);
+    }
 }
 
 /// Before the storage view `words` of this resource is bound: the cells of its level `rel` above the T#'s base level that the stores overwrite whole are
@@ -102,25 +128,9 @@ pub(super) fn arm(images: &mut dyn ImageStore, res: &Resource, stores: Option<&R
 
 pub(super) fn arm_with<const WHAT_IF: bool>(
     images: &mut dyn ImageStore, res: &Resource, stores: Option<&Result<Vec<StoreShape>, &'static str>>,
-    words: &[u32; 8], rel: u32, l: &Launch<'_>, resource: usize, mut trace: Option<&mut ShadowTrace<'_, WHAT_IF>>,
+    words: &[u32; 8], rel: u32, l: &Launch<'_>, resource: usize, trace: Option<&mut ShadowTrace<'_, WHAT_IF>>,
 ) {
-    if WHAT_IF && let Some(trace) = &mut trace {
-        observe_gate(trace, res, stores, resource, rel, l.whole_groups, ShadowCheck::OverwriteArm);
-    }
-    let Some(shapes) = stores_only(res, stores) else { return };
-    if !l.whole_groups {
-        return;
-    }
-    let layers = crate::gpu::native_frame::images::texture_layers(words);
-    let count = std::cell::Cell::new(None);
-    images.refill_overwrite(words, &|| {
-        let rectangles = rects_at(shapes, l, layers, rel);
-        if WHAT_IF { count.set(Some(rectangles.len())); }
-        rectangles
-    });
-    if WHAT_IF && let Some(trace) = trace {
-        observe_rects(trace, resource, rel, 0, count.get());
-    }
+    apply(res, stores, words, rel, l, resource, 0, trace, |rects| images.refill_overwrite(words, rects));
 }
 
 /// After the dispatch that stored through level `level` (an absolute level of the image at `base`; `rel` above the resource's T#) was recorded: the
@@ -132,47 +142,22 @@ pub(super) fn done(images: &mut dyn ImageStore, res: &Resource, stores: Option<&
 
 pub(super) fn done_with<const WHAT_IF: bool>(
     images: &mut dyn ImageStore, res: &Resource, stores: Option<&Result<Vec<StoreShape>, &'static str>>,
-    base: u64, level: u32, words: &[u32; 8], rel: u32, l: &Launch<'_>, resource: usize, mut trace: Option<&mut ShadowTrace<'_, WHAT_IF>>,
+    base: u64, level: u32, words: &[u32; 8], rel: u32, l: &Launch<'_>, resource: usize, trace: Option<&mut ShadowTrace<'_, WHAT_IF>>,
 ) {
-    if WHAT_IF && let Some(trace) = &mut trace {
-        observe_gate(trace, res, stores, resource, rel, l.whole_groups, ShadowCheck::OverwriteDone);
-    }
-    let Some(shapes) = stores_only(res, stores) else { return };
-    if !l.whole_groups {
-        return;
-    }
-    let layers = crate::gpu::native_frame::images::texture_layers(words);
-    let count = std::cell::Cell::new(None);
-    images.refill_overwritten(base, level, &|| {
-        let rectangles = rects_at(shapes, l, layers, rel);
-        if WHAT_IF { count.set(Some(rectangles.len())); }
-        rectangles
-    });
-    if WHAT_IF && let Some(trace) = trace {
-        observe_rects(trace, resource, rel, 1, count.get());
-    }
-}
-
-fn observe_rects<const WHAT_IF: bool>(trace: &mut ShadowTrace<'_, WHAT_IF>, resource: usize, rel: u32, part: u8, count: Option<usize>) {
-    let outcome = count.map_or(ShadowOutcome::NotApplicable("image_store_did_not_request_rectangles"), |n| {
-        ShadowOutcome::Selector { taken: n != 0, route: "proved_overwrite_rectangles" }
-    });
-    let instance = (resource as u64) << 32 | u64::from(rel);
-    trace.indexed(ShadowCheck::OverwriteRequest, instance, part,
-        ShadowOutcome::Selector { taken: count.is_some(), route: "image_store_requested_rectangles" }, None);
-    trace.indexed(ShadowCheck::OverwriteRects, instance, part, outcome, None);
+    apply(res, stores, words, rel, l, resource, 1, trace, |rects| images.refill_overwritten(base, level, rects));
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::gpu::native_frame) mod tests {
     use super::*;
     use crate::gpu::native_frame::issue::seam::{Io, Surface};
     use crate::gpu::native_frame::regs::Regs;
-    use crate::gpu::native_frame::storeproof::{Grid, Level, Slice};
+    use crate::gpu::native_frame::storeproof::{Bound, Grid, Level, Slice};
 
     /// A store that answers nothing and notes the two calls of this module.
     #[derive(Default)]
     struct Note {
+        skip_rectangles: bool,
         armed: Vec<([u32; 8], Vec<(u32, CoverRect)>)>,
         done: Vec<(u64, u32, Vec<(u32, CoverRect)>)>,
     }
@@ -194,10 +179,10 @@ mod tests {
             None
         }
         fn refill_overwrite(&mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
-            self.armed.push((*tsharp, rects()));
+            self.armed.push((*tsharp, if self.skip_rectangles { Vec::new() } else { rects() }));
         }
         fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
-            self.done.push((base, level, rects()));
+            self.done.push((base, level, if self.skip_rectangles { Vec::new() } else { rects() }));
         }
     }
 
@@ -223,14 +208,14 @@ mod tests {
         // Every combination of the resource's flags: only (image, written, not read, not atomic) gives the stores.
         for kind in [ResKind::Image, ResKind::Buffer, ResKind::Sampler, ResKind::Global, ResKind::ImageTable] {
             for (written, read, atomic) in [(false, false, false), (true, false, false), (true, true, false), (true, false, true), (true, true, true), (false, true, false)] {
-                let got = stores_only(&res(kind, written, read, atomic), Some(&ok)).is_some();
+                let got = stores_only::<false>(&res(kind, written, read, atomic), Some(&ok), &mut None, 0, 0).is_some();
                 assert_eq!(got, kind == ResKind::Image && written && !read && !atomic, "{kind:?} written {written} read {read} atomic {atomic}");
             }
         }
         // A program the proof refused, or none for the resource: nothing is asked.
         let bad: Result<Vec<StoreShape>, &'static str> = Err("store_proof_branch");
-        assert!(stores_only(&res(ResKind::Image, true, false, false), Some(&bad)).is_none());
-        assert!(stores_only(&res(ResKind::Image, true, false, false), None).is_none());
+        assert!(stores_only::<false>(&res(ResKind::Image, true, false, false), Some(&bad), &mut None, 0, 0).is_none());
+        assert!(stores_only::<false>(&res(ResKind::Image, true, false, false), None, &mut None, 0, 0).is_none());
     }
 
     #[test]
@@ -266,39 +251,165 @@ mod tests {
         assert!(n.armed.is_empty() && n.done.is_empty(), "{:?} {:?}", n.armed, n.done);
     }
 
-    #[test]
-    fn overwrite_visits_match_actual_requests_at_proved_and_missing_levels() {
+    pub(in crate::gpu::native_frame) fn overwrite_witnesses(
+        mut witness: impl FnMut(&ShadowScope),
+    ) {
         use crate::gpu::native_frame::issue::allwhy::what_if::Scope;
         let shape = plane(Level::Base, Slice::Plane);
         let valid = Ok(vec![shape]);
         let refusal = Err("store_proof_branch");
-        let res = res(ResKind::Image, true, false, false);
         let at = crate::gpu::native_frame::compute::At { queue: 0, submit: 1, seq: 2, packet: 3 };
-        for (store, whole, rel, can_mark) in [
-            (Some(&valid), true, 0, true),
-            (Some(&valid), true, 1, false),
-            (Some(&valid), false, 0, false),
-            (Some(&refusal), true, 0, false),
-            (None, true, 0, false),
-        ] {
-            let mut observed = Note::default();
-            let mut canonical = Note::default();
-            let launch = launch(&[], whole);
-            let mut scope = Scope::default();
-            let mut trace = ShadowTrace::<true>::new(Some(&mut scope), at);
-            arm_with(&mut observed, &res, store, &W, rel, &launch, 0, Some(&mut trace));
-            arm(&mut canonical, &res, store, &W, rel, &launch);
-            assert_eq!(canonical.armed, observed.armed);
-            done_with(&mut observed, &res, store, 1, rel, &W, rel, &launch, 0, Some(&mut trace));
-            done(&mut canonical, &res, store, 1, rel, &W, rel, &launch);
-            assert_eq!(canonical.done, observed.done);
-            assert_eq!(observed.done.iter().any(|(_, _, cells)| !cells.is_empty()), can_mark);
-            if whole && store.is_some_and(|store| store.is_ok()) {
-                assert!(trace.has_outcome(ShadowCheck::OverwriteRects, ShadowOutcome::Selector {
-                    taken: can_mark, route: "proved_overwrite_rectangles",
-                }));
+        // T# base and last mip are unsigned four-bit fields. Exercise every
+        // relative mip, all eight flag combinations, and both lazy request routes.
+        for rel in 0..16 {
+            for (kind, flags, store, whole, skip_rectangles) in [
+                (ResKind::Image, 1, Some(&valid), true, false),
+                (ResKind::Image, 1, Some(&valid), true, true),
+                (ResKind::Image, 1, Some(&valid), false, false),
+                (ResKind::Image, 1, Some(&refusal), true, false),
+                (ResKind::Image, 1, None, true, false),
+                (ResKind::Buffer, 1, Some(&valid), true, false),
+            ].into_iter().chain((0..8).map(|flags| (ResKind::Image, flags, Some(&valid), true, false))) {
+                let res = res(kind, flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                let mut observed = Note { skip_rectangles, ..Default::default() };
+                let mut canonical = Note { skip_rectangles, ..Default::default() };
+                let launch = launch(&[], whole);
+                let mut scope = Scope::default();
+                let mut trace = ShadowTrace::<true>::new(Some(&mut scope), at);
+                arm_with(&mut observed, &res, store, &W, rel, &launch, 0, Some(&mut trace));
+                arm(&mut canonical, &res, store, &W, rel, &launch);
+                done_with(&mut observed, &res, store, 1, rel, &W, rel, &launch, 0, Some(&mut trace));
+                done(&mut canonical, &res, store, 1, rel, &W, rel, &launch);
+                assert_eq!(canonical.armed, observed.armed);
+                assert_eq!(canonical.done, observed.done);
+                let accepted = kind == ResKind::Image && flags == 1 && whole && store.is_some_and(Result::is_ok);
+                assert_eq!(observed.armed.len(), usize::from(accepted));
+                assert_eq!(observed.done.len(), usize::from(accepted));
+                if accepted && !skip_rectangles {
+                    assert!(trace.has_outcome(ShadowCheck::OverwriteRects, ShadowOutcome::Selector {
+                        taken: rel == 0,
+                        route: if rel == 0 { "overwrite_level_has_rectangles" } else { "overwrite_level_has_no_rectangles" },
+                    }));
+                }
+                witness(&scope);
             }
         }
+        launch_shape_witnesses(at, &mut witness);
+    }
+
+    fn launch_shape_witnesses(at: At, witness: &mut impl FnMut(&ShadowScope)) {
+        // StoreShape::prove supports 1D, 2D, and 2D-array stores. These
+        // are all its constructors: axis permutations, optional Y, plane
+        // or constant/user/group slice, base/constant/user mip, and each
+        // coordinate's absent/constant/user bound. A group's other axes
+        // are independent, so use each mask of axes with count > 1.
+        // Nonempty group counts and matching powers of two are equivalent
+        // for coverage until a bound clamps, a grid misses, or the 24-bit
+        // coordinate limit is crossed (guard witnesses below).
+        let image = res(ResKind::Image, true, false, false);
+        let user = [2, 1, 3];
+        let array = [1, 0, 0, 13 << 28, 3, 0, 0, 0];
+        for multi_axes in 0..8 {
+            let groups: [u32; 3] = std::array::from_fn(|axis| 1 + ((multi_axes >> axis) & 1));
+            let local = [2, 4, 8];
+            let limits = [16; 3];
+            let threads = std::array::from_fn(|axis| groups[axis] * local[axis]);
+            // Direct group counts and aligned thread counts reach the
+            // same branch. Rounded thread dimensions, dispatch base and
+            // indirect arguments each fail the native whole-launch gate.
+            let mut partial = threads;
+            partial[0] -= 1;
+            let launches = [
+                (direct_launch(groups, [0; 3], 0, local, limits).unwrap(), false, true),
+                (direct_launch(threads, [0; 3], INITIATOR_USE_THREAD_DIMENSIONS, local, limits).unwrap(), false, true),
+                (direct_launch(partial, [0; 3], INITIATOR_USE_THREAD_DIMENSIONS, local, limits).unwrap(), false, false),
+                (direct_launch(groups.map(|n| n + 1), [1; 3], 0, local, limits).unwrap(), false, false),
+                // The indirect path holds no host-known group counts.
+                (DirectLaunch { base: [0; 3], end: [0; 3], count: [0; 3], whole_threads: true, past_end: false }, true, false),
+            ];
+            for x in 0..3 {
+                let grid = |axis: u8, bound| Grid { axis, shift: u32::from(axis) + 1, bound };
+                for y in (0..3).filter(|&y| y != x) {
+                    let z = 3 - x - y;
+                    let kinds = [(None, Slice::Plane), (Some(y), Slice::Plane), (Some(y), Slice::Const(1)),
+                        (Some(y), Slice::User(1)), (Some(y), Slice::Group(z))];
+                    for (y, slice) in kinds {
+                        let words = if slice == Slice::Plane { &W } else { &array };
+                        for (level, mip) in [(Level::Base, 0), (Level::Const(4), 4), (Level::User(2), user[2])] {
+                            for x_bound in [None, Some(Bound::Const(1)), Some(Bound::User(0))] {
+                                for y_bound in [None, Some(Bound::Const(1)), Some(Bound::User(0))] {
+                                    if y.is_none() && y_bound.is_some() { continue; }
+                                    let shape = StoreShape { x: grid(x, x_bound), y: y.map(|y| grid(y, y_bound)), slice, level };
+                                    for (geometry, indirect, eligible) in &launches {
+                                        let launch = Launch { user: &user, groups: geometry.end, local,
+                                            whole_groups: whole_groups(geometry.base, *indirect, geometry.whole_threads) };
+                                        audit_shape(at, &image, words, shape, &launch, mip, *eligible, witness);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Numeric branch boundaries independent of shape constructors.
+        for (groups, local, bound, expected) in [
+            (0, 2, None, false), (1, 1, None, false), (1, 3, None, false),
+            (1, 2, Some(Bound::Const(0)), false), (1, 2, Some(Bound::User(3)), false),
+            (1 << 23, 2, None, true), ((1 << 23) + 1, 2, None, false),
+            ((1 << 23) + 1, 2, Some(Bound::Const(4)), true),
+        ] {
+            let shape = StoreShape { x: Grid { axis: 0, shift: 1, bound }, y: None, slice: Slice::Plane, level: Level::Base };
+            let launch = Launch { user: &user, groups: [groups, 1, 1], local: [local, 1, 1], whole_groups: true };
+            audit_rectangles(at, &image, &W, shape, &launch, 0, expected, witness);
+        }
+    }
+
+    fn audit_shape(at: At, image: &Resource, words: &[u32; 8], shape: StoreShape, launch: &Launch<'_>,
+        mip: u32, eligible: bool, witness: &mut impl FnMut(&ShadowScope)) {
+        if eligible {
+            // Both branches must reach the rectangle predicate with the
+            // same shape and launch. Only the requested mip changes.
+            audit_rectangles(at, image, words, shape, launch, mip, true, witness);
+            audit_rectangles(at, image, words, shape, launch, (mip + 1) % 16, false, witness);
+        } else {
+            audit_rectangles(at, image, words, shape, launch, mip, false, witness);
+        }
+    }
+
+    fn audit_rectangles(at: At, image: &Resource, words: &[u32; 8], shape: StoreShape, launch: &Launch<'_>,
+        mip: u32, has_rects: bool, witness: &mut impl FnMut(&ShadowScope)) {
+        let mut observed = Note::default();
+        let mut canonical = Note::default();
+        let store = Ok(vec![shape]);
+        let mut scope = ShadowScope::default();
+        let mut trace = ShadowTrace::<true>::new(Some(&mut scope), at);
+        arm_with(&mut observed, image, Some(&store), words, mip, launch, 0, Some(&mut trace));
+        done_with(&mut observed, image, Some(&store), 1, mip, words, mip, launch, 0, Some(&mut trace));
+        arm(&mut canonical, image, Some(&store), words, mip, launch);
+        done(&mut canonical, image, Some(&store), 1, mip, words, mip, launch);
+        assert_eq!(observed.armed, canonical.armed);
+        assert_eq!(observed.done, canonical.done);
+        for part in 0..2 {
+            let whole = launch.whole_groups;
+            let whole_route = if whole { "overwrite_whole_origin_launch" } else { "overwrite_launch_refused" };
+            assert!(trace.has_native_branch(ShadowCheck::OverwriteWhole, part, whole, whole_route));
+            let stage = if part == 0 { ShadowCheck::OverwriteArm } else { ShadowCheck::OverwriteDone };
+            let notify = if whole { "overwrite_notify" } else { "overwrite_skip_notify" };
+            assert!(trace.has_native_branch(stage, 0, whole, notify));
+            if whole {
+                let branch = if has_rects { "overwrite_level_has_rectangles" } else { "overwrite_level_has_no_rectangles" };
+                assert!(trace.has_native_branch(ShadowCheck::OverwriteRects, part, has_rects, branch));
+            }
+        }
+        assert_eq!(observed.armed.first().is_some_and(|(_, rects)| !rects.is_empty()), has_rects);
+        assert_eq!(observed.done.first().is_some_and(|(_, _, rects)| !rects.is_empty()), has_rects);
+        witness(&scope);
+    }
+
+    #[test]
+    fn overwrite_visits_match_actual_requests_at_proved_and_missing_levels() {
+        overwrite_witnesses(|_| {});
     }
 
     #[test]

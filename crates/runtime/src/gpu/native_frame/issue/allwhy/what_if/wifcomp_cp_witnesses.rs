@@ -175,7 +175,7 @@ fn fill_dispatch(witnesses: &mut Witnesses) {
             local,
             true,
             |rule, outcome, reason, predicate| {
-                scope.native(AT, rule.rule(), 0, outcome, None, Some(reason), predicate)
+                scope.native_receipt(AT, rule.rule(), 0, outcome, None, Some(reason), predicate)
             },
         );
         assert_eq!(strict, observed);
@@ -301,7 +301,7 @@ impl CommandHook for Hook {
         self.0
             .lock()
             .unwrap()
-            .native(at, check.rule(), part, outcome, value, None, predicate);
+            .native_receipt(at, check.rule(), part, outcome, value, None, predicate);
     }
 
     fn what_if_dma_form(&mut self, at: At, control: u32, command: u32) {

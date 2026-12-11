@@ -15,7 +15,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         Reasons::of(&why.hole, found)
     }
 
-    pub(super) fn observe<const WHAT_IF: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence, trace: &mut ShadowTrace<'_, WHAT_IF>) {
+    pub(in crate::gpu::native_frame) fn observe<const WHAT_IF: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence, trace: &mut ShadowTrace<'_, WHAT_IF>) {
         if shader_en_clear_noop(d.initiator) {
             return;
         }
@@ -38,7 +38,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         }
         let cs = NonZeroU64::new(program);
         let Some(cs) = cs else {
-            trace.result(ShadowCheck::StoreId, &Err::<(), _>(refusal::PGM_EMPTY));
+            trace.native_result(ShadowCheck::StoreId, 0, 0, &Err::<(), _>(refusal::PGM_EMPTY));
             trace.note(ShadowCheck::StorePlan, ShadowOutcome::Unresolved("program_unidentified"));
             out.push(Reason::own(refusal::PGM_EMPTY));
             out.push(Reason::unknown("store_program"));
@@ -54,25 +54,34 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         let mut lax_slots: Option<ComputeSlots> = None;
         let mut by_header: Option<DispatchHeader> = None;
         let by_id = lookup::<OBSERVE>(cx, &id, ComputeLookup::Id);
-        trace.result(ShadowCheck::StoreId, &by_id);
+        trace.native_result(ShadowCheck::StoreId, 0, 0, &by_id);
         let prog = match by_id {
             Ok(p) => Some(p),
             // One id under several stored headers: the dispatch's own RSRC2 and thread counts choose, as `run` does.
             Err(refusal::STORE_HEADER_AMBIGUOUS) => {
                 let raw_header = DispatchHeader::read(regs);
-                let header_proved = trace.scope().is_some()
-                    && regs.proven_addr(sh_address(REG_RSRC2))
-                    && (0..3).all(|axis| regs.proven_addr(sh_address(REG_NUM_THREAD_X + axis)));
-                if header_proved {
-                    trace.result(ShadowCheck::StoreHeaderDecode, &raw_header);
-                } else {
-                    trace.note(ShadowCheck::StoreHeaderDecode, ShadowOutcome::Unresolved("header_register_unproved"));
+                let thread_proved = WHAT_IF && (0..3).all(|axis| regs.proven_addr(sh_address(REG_NUM_THREAD_X + axis)));
+                if WHAT_IF {
+                    if thread_proved {
+                        trace.native_result(ShadowCheck::StoreHeaderDecode, 0, 0, &raw_header);
+                    } else {
+                        for axis in 0..3 {
+                            let index = REG_NUM_THREAD_X + axis;
+                            let outcome = if regs.proven_addr(sh_address(index)) {
+                                ShadowOutcome::Exact(partial_count_clear(regs.get(Space::Sh, index)))
+                            } else {
+                                ShadowOutcome::MaskEqual { mask: 0xffff_0000, expected: 0 }
+                            };
+                            trace.native(ShadowCheck::StoreHeaderDecode, 0, axis as u8, outcome, Some(refusal::PARTIAL_GROUP));
+                        }
+                    }
                 }
+                let header_proved = thread_proved && regs.proven_addr(sh_address(REG_RSRC2));
                 match raw_header {
                     Ok(header) => {
                         let result = lookup::<OBSERVE>(cx, &id, ComputeLookup::Header(&header));
                         if header_proved {
-                            trace.result(ShadowCheck::StoreHeader, &result);
+                            trace.native_result(ShadowCheck::StoreHeader, 0, 0, &result);
                         } else {
                             trace.note(ShadowCheck::StoreHeader, ShadowOutcome::Unresolved("header_register_unproved"));
                         }
@@ -107,13 +116,11 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 } else {
                     self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)
                 };
-                if let Some(scope) = trace.scope() {
-                    scope.result(*at, ShadowCheck::StoreSpecs.rule(), 0, result.as_ref().map(|_| ()).map_err(|why| why.verdict));
-                }
+                trace.native_result(ShadowCheck::StoreSpecs, 0, 0, &result.as_ref().map_err(|why| why.verdict));
                 match result {
                     Ok((s, addresses)) => {
                         let r = lookup::<OBSERVE>(cx, &id, ComputeLookup::Specs(&s[..], addresses));
-                        trace.result(ShadowCheck::StoreSpecLookup, &r);
+                        trace.native_result(ShadowCheck::StoreSpecLookup, 0, 0, &r);
                         let lax = if r.is_err() && run_all { cx.shaders.lax_compute(&id, Some(&s[..])) } else { None };
                         specs = Some((s, addresses));
                         match (r, lax) {
@@ -184,7 +191,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         } else {
                             have.map_or(ShadowOutcome::MaskEqual { mask, expected: want }, |value| ShadowOutcome::Exact(value == want))
                         };
-                        scope.named(*at, ShadowCheck::StoreHeaderMatch.rule(), part as u8, outcome, have.map(u64::from), Some(refusal::REGS_DIFFER_HEADER));
+                        scope.native(*at, ShadowCheck::StoreHeaderMatch.rule(), part as u8, outcome, have.map(u64::from), Some(refusal::REGS_DIFFER_HEADER));
                     }
                 }
                 if local != p.object.local_size || regs.get(Space::Sh, REG_RSRC2) != p.rsrc2 {
@@ -249,13 +256,18 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         let rsrc2 = regs.get(Space::Sh, REG_RSRC2);
         let seeds = super::tid_seeds(regs);
         let analysis = if OBSERVE { self.observed_plan(cx.io.arena, program, code_base, rsrc2, seeds) } else { self.plan(cx.io.arena, program, code_base, rsrc2, seeds) };
-        if let Some(scope) = trace.scope() {
-            if regs.proven_addr(sh_address(REG_RSRC2))
-                && ptr_registers_proved(&rdna::analysis::Ptr::Pc(0), regs)
-            {
-                scope.result(*at, ShadowCheck::StorePlan.rule(), 0, analysis.as_ref().map(|_| ()).map_err(|why| why.verdict));
+        if WHAT_IF {
+            if regs.proven_addr(sh_address(REG_RSRC2)) && ptr_registers_proved(&rdna::analysis::Ptr::Pc(0), regs) {
+                let result = analysis.as_ref().map_err(|why| why.verdict);
+                if prog.is_none() {
+                    trace.assuming("store_accepts_same_program", |trace| {
+                        trace.native_result(ShadowCheck::StorePlan, 0, 0, &result);
+                    });
+                } else {
+                    trace.native_result(ShadowCheck::StorePlan, 0, 0, &result);
+                }
             } else {
-                scope.check(*at, ShadowCheck::StorePlan.rule(), 0, ShadowOutcome::Unresolved("program_or_launch_registers_unproved"), None);
+                trace.note(ShadowCheck::StorePlan, ShadowOutcome::Unresolved("program_or_launch_registers_unproved"));
             }
         }
         let proof_operands_known = WHAT_IF && regs.proven_addr(sh_address(REG_RSRC2))
@@ -286,7 +298,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         ] {
             if let Some(scope) = trace.scope() {
                 let outcome = if applies { ShadowOutcome::Exact(analysed.order != WaveOrder::Refused) } else { ShadowOutcome::NotApplicable(na) };
-                scope.named(*at, rule.rule(), 0, outcome, None, Some(name));
+                scope.native(*at, rule.rule(), 0, outcome, None, Some(name));
             }
         }
         if at.queue == crate::gpu::GFX && analysed.order == WaveOrder::Refused {
@@ -299,7 +311,17 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             trace.note(ShadowCheck::StoreSlots, ShadowOutcome::Unresolved("strict_store_program_unavailable"));
             trace.note(ShadowCheck::BindingCount, ShadowOutcome::Unresolved("strict_store_program_unavailable"));
             out.push(Reason::unknown("store_slots"));
-            self.survey_resources::<OBSERVE, WHAT_IF>(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, None, user_sgprs, code_base, false, d.initiator & super::INITIATOR_W32 == 0, out, evidence.as_deref_mut(), trace);
+            let mut visit = |trace: &mut ShadowTrace<'_, WHAT_IF>| {
+                self.survey_resources::<OBSERVE, WHAT_IF>(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches,
+                    None, user_sgprs, code_base, false, d.initiator & super::INITIATOR_W32 == 0, out, evidence.as_deref_mut(), trace);
+            };
+            if WHAT_IF {
+                // The existing survey observes only the non-addressed binding
+                // route without a stored form. Its range decisions are conditional.
+                trace.assuming("store_accepts_same_program_with_descriptor_bindings", visit);
+            } else {
+                visit(trace);
+            }
             return;
         };
         let same = plan.resources.len() == prog.bindings.len()
@@ -313,7 +335,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 b.res as usize == i && b.kind == kind && b.writes == r.written
             });
         if let Some(scope) = trace.scope() {
-            scope.named(*at, ShadowCheck::BindingCount.rule(), 0, ShadowOutcome::Exact(plan.resources.len() == prog.bindings.len()),
+            scope.native(*at, ShadowCheck::BindingCount.rule(), 0, ShadowOutcome::Exact(plan.resources.len() == prog.bindings.len()),
                 Some(plan.resources.len() as u64), Some(refusal::PLAN_DIFFERS_STORE));
         }
         let has_table = plan.resources.iter().any(|r| r.kind == ResKind::ImageTable);
@@ -336,7 +358,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 None => self.slots.slots(&id),
             },
         };
-        trace.result(ShadowCheck::StoreSlots, &slots);
+        trace.native_result(ShadowCheck::StoreSlots, 0, 0, &slots);
         let slots = match slots {
             Ok(s) => Some(s),
             Err(n) => {
@@ -344,12 +366,8 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 None
             }
         };
-        if let Some(scope) = trace.scope() {
-            let dwords = tr::sgpr_data_dwords(plan);
-            let outcome = if prog.object.bindless { ShadowOutcome::NotApplicable("bindless_program") } else { ShadowOutcome::Exact(dwords <= SGPR_BLOCK_MAX) };
-            scope.named(*at, ShadowCheck::SgprBlock.rule(), 0, outcome, Some(dwords as u64), Some(refusal::SGPR_BLOCK_TOO_LARGE));
-        }
-        if (!OBSERVE || !prog.object.bindless) && tr::sgpr_data_dwords(plan) > SGPR_BLOCK_MAX {
+        let sgpr_block_fits = sgpr_block_fits(plan, prog.object.bindless, trace);
+        if (!OBSERVE || !prog.object.bindless) && !sgpr_block_fits {
             out.push(Reason::own(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         if let Some(s) = &slots {
@@ -421,7 +439,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     /// command may have written, or the save does not prove, are the reasons), the V# and T# against the store's spec, the
     /// buffer's place, the image's and sampler's decode, and what the dispatch reads that nothing that ran proved.
     #[allow(clippy::too_many_arguments)]
-    fn survey_resources<const OBSERVE: bool, const WHAT_IF: bool>(
+    pub(in crate::gpu::native_frame) fn survey_resources<const OBSERVE: bool, const WHAT_IF: bool>(
         &mut self, at: &At, regs: &Regs, cx: &mut Ctx<'_>, plan: &Plan, image_uses: &[crate::gpu::native_frame::issue::seam::ImageUses], fetches: &[Vec<crate::gpu::native_frame::images::Fetch>], slots: Option<&ComputeSlots>,
         user_sgprs: u32, code_base: u64, addressed: bool, wave64: bool, out: &mut Vec<Reason>, mut evidence: Option<&mut allwhy::Evidence>, trace: &mut ShadowTrace<'_, WHAT_IF>,
     ) {
@@ -436,7 +454,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             let known = !check_pointer || ptr_registers_proved(&l.ptr, regs);
             if check_pointer {
                 if known {
-                    trace.indexed_result(ShadowCheck::ScalarPointer, index as u64, 0, &pointer.as_ref().map_err(|err| err.verdict));
+                    trace.native_result(ShadowCheck::ScalarPointer, index as u64, 0, &pointer.as_ref().map_err(|err| err.verdict));
                 } else {
                     trace.indexed(ShadowCheck::ScalarPointer, index as u64, 0, ShadowOutcome::Unresolved("scalar_pointer_register_words_unproved"), None);
                 }
@@ -448,7 +466,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         if check_pointer {
                             let instance = (index as u64) << 32 | k;
                             if known {
-                                trace.indexed_result(ShadowCheck::ScalarWord, instance, 0, &word.as_ref().map_err(|err| err.verdict));
+                                trace.native_result(ShadowCheck::ScalarWord, instance, 0, &word.as_ref().map_err(|err| err.verdict));
                             } else {
                                 trace.indexed(ShadowCheck::ScalarWord, instance, 0, ShadowOutcome::Unresolved("scalar_pointer_register_words_unproved"), None);
                             }
@@ -478,14 +496,14 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             let slot = slots.and_then(|s| s.res.iter().find(|s| s.res as usize == i));
             let resource = i as u64;
             let slot_outcome = slots.map_or(ShadowOutcome::Unresolved("store_slots_unavailable"), |_| ShadowOutcome::Exact(slot.is_some()));
-            trace.indexed(ShadowCheck::ResourceSlot, resource, 0, slot_outcome, Some(refusal::SLOT_MISSING));
+            trace.native(ShadowCheck::ResourceSlot, resource, 0, slot_outcome, Some(refusal::SLOT_MISSING));
             if OBSERVE && slots.is_some() && slot.is_none() {
                 out.push(Reason::own(refusal::SLOT_MISSING));
             }
             let mut w = [0u32; 8];
             let mut readable = true;
             let backing = backings.bytes(i);
-            trace.indexed_result(ShadowCheck::ResourceBacking, resource, 0, &backing);
+            trace.native_result(ShadowCheck::ResourceBacking, resource, 0, &backing);
             let table_bytes = match backing {
                 Ok(bytes) => bytes,
                 Err(name) => {
@@ -493,14 +511,16 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     continue;
                 }
             };
-            let mut descriptor_known = true;
+            let mut unseen = 0u8;
             for (k, p) in res.dwords.iter().take(8).enumerate().filter(|_| !matches!(res.kind, ResKind::ImageTable | ResKind::Global)) {
                 let word = guest.prov(p, &user, code_base);
                 if trace.scope().is_some() {
                     let registers_known = prov_registers_proved(p, regs);
-                    descriptor_known &= registers_known && word.is_ok();
+                    if !registers_known || word.is_err() {
+                        unseen |= 1 << k;
+                    }
                     if registers_known {
-                        trace.indexed_result(ShadowCheck::DescriptorWord, resource, k as u8, &word.as_ref().map_err(|err| err.verdict));
+                        trace.native_result(ShadowCheck::DescriptorWord, resource, k as u8, &word.as_ref().map_err(|err| err.verdict));
                     } else {
                         trace.indexed(ShadowCheck::DescriptorWord, resource, k as u8, ShadowOutcome::Unresolved("descriptor_register_words_unproved"), None);
                     }
@@ -514,9 +534,27 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     }
                 }
             }
-            if !matches!(res.kind, ResKind::ImageTable | ResKind::Global) {
-                trace.indexed(ShadowCheck::DescriptorBind, resource, 0,
-                    if descriptor_known { ShadowOutcome::Exact(true) } else { ShadowOutcome::Unresolved("descriptor_operands_unproved") }, None);
+            let mut descriptor_known = unseen == 0;
+            if WHAT_IF && res.kind == ResKind::Buffer && !descriptor_known {
+                if let Some(slot) = slot {
+                    let matches = buffer_spec_of_form(res.formatted) == slot.spec;
+                    trace.native(ShadowCheck::BufferSpec, resource, 0, ShadowOutcome::WifComp(ShadowDomain::BufferSpec(matches)), Some(refusal::SPEC_DIFFERS));
+                }
+                if only_buffer_records_unseen(unseen, res) {
+                    let domain = buffer_record_domain(&Vsharp::decode(&w), res, addressed, wave64);
+                    trace.native(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::WifComp(domain), None);
+                } else {
+                    trace.native(ShadowCheck::BufferRange, resource, 0,
+                        joint_buffer_range(&w, unseen, res, addressed, wave64), None);
+                }
+            }
+            if WHAT_IF && !matches!(res.kind, ResKind::ImageTable | ResKind::Global) {
+                let outcome = if readable && !descriptor_known {
+                    ShadowOutcome::Unresolved("descriptor_register_words_unproved")
+                } else {
+                    ShadowOutcome::Exact(readable)
+                };
+                trace.native(ShadowCheck::DescriptorBind, resource, 0, outcome, None);
             }
             if !readable {
                 any_unread = true;
@@ -531,18 +569,18 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         let v = Vsharp::decode(&w);
                         if let Some(slot) = slot {
                             let same = buffer_spec(res.formatted, &v) == slot.spec;
-                            trace.indexed(ShadowCheck::BufferSpec, resource, 0,
-                                if descriptor_known { ShadowOutcome::Exact(same) } else { ShadowOutcome::Unresolved("descriptor_operands_unproved") }, Some(refusal::SPEC_DIFFERS));
+                            if descriptor_known {
+                                trace.native(ShadowCheck::BufferSpec, resource, 0, ShadowOutcome::Exact(same), Some(refusal::SPEC_DIFFERS));
+                            }
                             if !same {
                                 out.push(Reason::own(refusal::SPEC_DIFFERS));
                             }
                         }
-                        let range = super::buffer_range(&v, res, addressed, wave64);
-                        if descriptor_known {
-                            trace.indexed_result(ShadowCheck::BufferRange, resource, 0, &range);
+                        let range = if WHAT_IF && descriptor_known {
+                            super::buffer_range_with(&v, res, addressed, wave64, resource, trace)
                         } else {
-                            trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Unresolved("descriptor_operands_unproved"), None);
-                        }
+                            super::buffer_range(&v, res, addressed, wave64)
+                        };
                         match range {
                             Ok(size) => (if res.scalar { v.base & !3 } else { v.base }, size),
                             Err(name) => {
@@ -554,7 +592,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         let range = recorded.global_range(&guest, res, &user, code_base, table_bytes);
                         descriptor_known = trace.scope().is_none() || res.dwords.iter().all(|p| prov_registers_proved(p, regs));
                         if descriptor_known {
-                            trace.indexed_result(ShadowCheck::BufferRange, resource, 0, &range.as_ref().map_err(|err| err.verdict));
+                            trace.native_result(ShadowCheck::BufferRange, resource, 0, &range.as_ref().map_err(|err| err.verdict));
                         } else {
                             trace.indexed(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Unresolved("global_range_register_words_unproved"), None);
                         }
@@ -569,7 +607,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     };
                     let length = super::super::ranges::require_bytes(size, res.kind);
                     if descriptor_known {
-                        trace.indexed_result(ShadowCheck::BufferSize, resource, 0, &length);
+                        trace.native_result(ShadowCheck::BufferSize, resource, 0, &length);
                     } else {
                         trace.indexed(ShadowCheck::BufferSize, resource, 0, ShadowOutcome::Unresolved("range_unproved"), None);
                     }
@@ -590,9 +628,10 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         let offset = if len == 0 { None } else { cx.io.arena.locate(resource_range).ok().map(|buf| buf.offset) };
                         offer.observe(trace, resource, len, offset);
                     }
-                    let placement = self.place(cx.io.arena, resource_range, !addressed);
+                    let placement = self.place_with::<WHAT_IF>(cx.io.arena, resource_range, !addressed,
+                        (WHAT_IF && descriptor_known && res.kind == ResKind::Global).then_some((&mut *trace, resource)));
                     if descriptor_known {
-                        trace.indexed_result(ShadowCheck::BufferPlace, resource, 0, &placement.as_ref().map_err(|err| err.verdict));
+                        trace.native_result(ShadowCheck::BufferPlace, resource, 0, &placement.as_ref().map_err(|err| err.verdict));
                     } else {
                         trace.indexed(ShadowCheck::BufferPlace, resource, 0, ShadowOutcome::Unresolved("range_unproved"), None);
                     }
@@ -608,7 +647,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                             } else {
                                 ShadowOutcome::Exact(!unrun_writer)
                             };
-                            trace.indexed(ShadowCheck::BufferWriter, resource, 0, writer_outcome, Some(refusal::UNRUN_WRITER_READ));
+                            trace.native(ShadowCheck::BufferWriter, resource, 0, writer_outcome, Some(refusal::UNRUN_WRITER_READ));
                             if unrun_writer {
                                 out.push(Reason::with(refusal::UNRUN_WRITER_READ, true, if OBSERVE { evidence.as_deref().expect("run-all evidence").overlapping_writers(placed.range, true) } else { cx.unrun.roots_or_unknown(placed.range) }));
                             }
@@ -641,10 +680,12 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     // A mip-selecting storage image: what its stores write must be proven (`mipproof.rs`).
                     if slot.is_some_and(|s| s.mips) {
                         let t = Tsharp::decode(&w);
-                        trace.indexed(ShadowCheck::StorageMipRead, resource, 0, ShadowOutcome::Exact(!res.read), Some("storage_mips_read"));
-                        let span_fits = t.last_level >= t.base_level && t.last_level - t.base_level < tr::MIP_VIEWS;
-                        trace.indexed(ShadowCheck::StorageMipSpan, resource, 0,
-                            if descriptor_known { ShadowOutcome::Exact(span_fits) } else { ShadowOutcome::Unresolved("image_view_levels_unproved") }, Some("storage_mips_views"));
+                        let may_write = storage_mips_write_only(res);
+                        trace.native(ShadowCheck::StorageMipRead, resource, 0, ShadowOutcome::Exact(may_write), Some("storage_mips_read"));
+                        let span_fits = storage_mips_span_fits(&t);
+                        trace.native(ShadowCheck::StorageMipSpan, resource, 0,
+                            if descriptor_known { ShadowOutcome::Exact(span_fits) } else { ShadowOutcome::WifComp(ShadowDomain::StorageMipSpan) }, Some("storage_mips_views"));
+                        // Keep the legacy secondary reasons based on the read flag.
                         if res.read {
                             out.push(Reason::own("storage_mips_read"));
                         }
@@ -660,19 +701,22 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                             out.push(Reason::own(n));
                         }
                     } else if compare::reads_uses(words) {
-                        trace.indexed(ShadowCheck::SamplerView, resource, 0, ShadowOutcome::Unresolved("sampler_view_use_unproved"), None);
                         out.push(Reason::unknown(&format!("sampler:{i}:view_use")));
                     } else if let Some(slots) = slots {
-                        for (row_index, row) in compare::sampler_rows(slots, i).into_iter().enumerate() {
+                        let rows = compare::sampler_rows(slots, i);
+                        if rows.is_empty() && descriptor_known {
+                            trace.native(ShadowCheck::SamplerBinding, resource, 0, ShadowOutcome::Exact(false), Some(refusal::SLOT_MISSING));
+                        }
+                        for (row_index, row) in rows.into_iter().enumerate() {
                             let refusal = cx.images.survey_sampler_compare(&words, row.compare, Default::default());
-                            trace.indexed(ShadowCheck::SamplerBinding, resource << 32 | row_index as u64, 0,
+                            trace.native(ShadowCheck::SamplerBinding, resource << 32 | row_index as u64, 0,
                                 if descriptor_known { ShadowOutcome::Exact(refusal.is_none()) } else { ShadowOutcome::Unresolved("sampler_words_unproved") }, refusal);
                             if let Some(n) = refusal {
                                 out.push(Reason::own(n));
                             }
                         }
                     } else {
-                        trace.indexed(ShadowCheck::SamplerBinding, resource, 0, ShadowOutcome::Unresolved("sampler_store_binding_unproved"), None);
+                        trace.native(ShadowCheck::SamplerBinding, resource, 0, ShadowOutcome::Unresolved("sampler_store_binding_unproved"), None);
                         out.push(Reason::unknown(&format!("sampler:{i}:store_binding")));
                     }
                 }
@@ -731,6 +775,190 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     }
 }
 
+fn only_buffer_records_unseen(unseen: u8, resource: &rdna::analysis::Resource) -> bool {
+    unseen == 1 << 2 && resource.dwords.len() == 4
+        && matches!(resource.dwords[2], rdna::analysis::Prov::Unknown | rdna::analysis::Prov::User(_))
+        && [0, 1, 3].into_iter().all(|i| resource.dwords[i] != resource.dwords[2])
+}
+
+#[derive(Clone, Copy, Default)]
+struct HeldBits {
+    mask: u32,
+    bits: u32,
+}
+
+impl HeldBits {
+    fn hold(&mut self, mask: u32, bits: u32) -> Option<()> {
+        if (self.bits ^ bits) & self.mask & mask != 0 {
+            return None;
+        }
+        self.mask |= mask;
+        self.bits |= bits & mask;
+        Some(())
+    }
+}
+
+/// Partition raw V# words, preserving every held word and shared source.
+/// RDNA2 ISA 8.1.5 and Table 37 give these fields. The range producer does
+/// not read the base (placement has its own predicate). Base bits can still
+/// constrain the stride or count when their source is shared.
+fn joint_buffer_range(
+    words: &[u32; 8], unseen: u8, res: &rdna::analysis::Resource, addressed: bool, wave64: bool,
+) -> ShadowOutcome {
+    use rdna::analysis::{Prov, Ptr};
+    if res.dwords.len() != 4 {
+        return ShadowOutcome::Unresolved("buffer_descriptor_word_count_unproved");
+    }
+    let same_source = |a: &Prov, b: &Prov| {
+        a == b && matches!(a, Prov::Const(_) | Prov::User(_) | Prov::Mem(Ptr::User(_) | Ptr::Pc(_), _))
+    };
+    let sources: [u8; 4] = std::array::from_fn(|i| {
+        (0..i).find(|&j| same_source(&res.dwords[i], &res.dwords[j])).unwrap_or(i) as u8
+    });
+    // Unknown means the analysis has no source, not that two unknowns are
+    // equal. A pointer-expression result has extra arithmetic constraints
+    // that the whole-word equality model cannot recover.
+    if res.dwords.iter().enumerate().any(|(i, p)| unseen & (1 << i) != 0
+        && matches!(p, Prov::PtrLo(..) | Prov::PtrHi(..) | Prov::Table(..) | Prov::Mem(Ptr::Mem(..) | Ptr::Buffer(..), _)))
+    {
+        return ShadowOutcome::Unresolved("buffer_descriptor_source_relation_unproved");
+    }
+    let mut held = [HeldBits::default(); 4];
+    for (i, &source) in sources.iter().enumerate() {
+        if unseen & (1 << i) == 0 && held[source as usize].hold(u32::MAX, words[i]).is_none() {
+            return ShadowOutcome::Unresolved("buffer_descriptor_source_versions_disagree");
+        }
+    }
+    let (pass, fail) = joint_range_outcomes(held, sources, |v| super::buffer_range(v, res, addressed, wave64).is_ok());
+    ShadowOutcome::WifComp(ShadowDomain::BufferJointRange { known: !unseen & 15, sources, pass, fail })
+}
+
+fn joint_range_outcomes(
+    held: [HeldBits; 4], sources: [u8; 4], mut accepts: impl FnMut(&Vsharp) -> bool,
+) -> (bool, bool) {
+    use crate::gpu::desc::V_UNMAPPED_WORD3;
+    const TYPE: u32 = 3 << 30;
+    const SWIZZLE: u32 = 1 << 31;
+    const STRIDE: u32 = 0x3fff << 16;
+    const ADD_TID: u32 = 1 << 23;
+    const SELECT: u32 = 3 << 28;
+    const INDEX_STRIDE: u32 = 3 << 21;
+    let [_, w1, w2, w3] = sources.map(usize::from);
+    let (mut pass, mut fail) = (false, false);
+    let mut probe = |field: [HeldBits; 4], count: u32| {
+        let mut words = sources.map(|i| field[i as usize].bits);
+        for (i, source) in sources.into_iter().enumerate() {
+            if usize::from(source) == w2 {
+                words[i] = count;
+            }
+        }
+        if accepts(&Vsharp::decode(&words)) { pass = true } else { fail = true }
+        pass && fail
+    };
+
+    // First set bit partitions nonzero TYPE and reserved fields. Their
+    // result is independent of every other bit, even if those bits alias.
+    let bad = TYPE | V_UNMAPPED_WORD3;
+    let mut prior = 0;
+    for bit in (0..32).map(|i| 1 << i).filter(|bit| bad & bit != 0) {
+        let mut field = held;
+        if field[w3].hold(prior | bit, bit).is_some() && probe(field, field[w2].bits) {
+            return (true, true);
+        }
+        prior |= bit;
+    }
+
+    // On a valid word 3 the flags exhaust the inputs the range predicate
+    // reads. Hold them first, so a shared word 1/2/3 cannot be varied
+    // independently. With fixed stride the only varying acceptance check
+    // is select 3: zero is special and nonzero records have a monotone
+    // lower bound. Both feasible nonzero extremes suffice even for a sparse
+    // mask left by correlations. Other selects only need stride mod 4.
+    for sw in [0, SWIZZLE] {
+        for tid in [0, ADD_TID] {
+            for select in 0..4 {
+                for index_stride in 0..4 {
+                    let mut flags = held;
+                    if flags[w3].hold(bad | ADD_TID | SELECT | INDEX_STRIDE, tid | select << 28 | index_stride << 21).is_none()
+                        || flags[w1].hold(SWIZZLE, sw).is_none()
+                    {
+                        continue;
+                    }
+                    let stride_classes = if sw == 0 { 1 } else if select == 3 { 1 << 14 } else { 4 };
+                    let mask = match stride_classes { 1 => 0, 4 => 3 << 16, _ => STRIDE };
+                    let stride_classes = if flags[w1].mask & mask == mask {
+                        let stride = (flags[w1].bits & mask) >> 16;
+                        stride..stride + 1
+                    } else {
+                        0..stride_classes
+                    };
+                    for stride in stride_classes {
+                        let mut field = flags;
+                        if field[w1].hold(mask, stride << 16).is_none() {
+                            continue;
+                        }
+                        let HeldBits { mask, bits } = field[w2];
+                        if probe(field, bits) { return (true, true); }
+                        let free = !mask;
+                        if bits == 0 && free != 0 && probe(field, 1 << free.trailing_zeros()) {
+                            return (true, true);
+                        }
+                        if free != 0 && probe(field, bits | free) { return (true, true); }
+                    }
+                }
+            }
+        }
+    }
+    (pass, fail)
+}
+
+#[cfg(test)]
+#[test]
+fn joint_buffer_range_preserves_affecting_bits_and_source_equalities() {
+    use rdna::analysis::{Prov, ResKind, Resource};
+    let res = Resource { kind: ResKind::Buffer, dwords: (0..4).map(Prov::User).collect(),
+        written: false, read: true, formatted: false, atomic: false, table: None, extent: None,
+        proven_extent: Some(4), proven_index: 0, proven_voffset: 4, proven_soffset: 0, scalar: false };
+    let accepts = |v: &Vsharp| super::buffer_range(v, &res, true, false).is_ok();
+    // When a swizzled stride word also supplies NUM_RECORDS, the
+    // SWIZZLE_ENABLE bit is a lower bound on the raw count. An independent
+    // count of one would trigger a refusal, but cannot occur in that case.
+    let sw = HeldBits { mask: 0xBFFF_0000, bits: 0x8004_0000 };
+    let select3 = HeldBits { mask: u32::MAX, bits: 3 << 28 };
+    let held = [HeldBits::default(), sw, HeldBits::default(), select3];
+    assert_eq!(joint_range_outcomes(held, [0, 1, 1, 3], accepts), (true, false));
+    assert_eq!(joint_range_outcomes(held, [0, 1, 2, 3], accepts), (true, true));
+
+    // Compare with brute force on all completions of several sparse
+    // masks. Take every select, index-stride, TYPE and ADD_TID value,
+    // including jointly unproved count/stride and every stride residue.
+    for swizzle in 0..=1 {
+        for tid in 0..=1 {
+            for select in 0..4 {
+                for index_stride in 0..4 {
+                    for typ in 0..4 {
+                        let word3 = typ << 30 | select << 28 | tid << 23 | index_stride << 21;
+                        let base = swizzle << 31 | 0x40000;
+                        let mut expected = (false, false);
+                        for stride_low in 0..4 {
+                            for count in 0..=7 {
+                                let word1 = base | stride_low << 16;
+                                let result = accepts(&Vsharp::decode(&[u32::MAX, word1, count, word3]));
+                                expected.0 |= result;
+                                expected.1 |= !result;
+                            }
+                        }
+                        let fields = [HeldBits { mask: u32::MAX, bits: u32::MAX },
+                            HeldBits { mask: !(3 << 16), bits: base }, HeldBits { mask: !7, bits: 0 },
+                            HeldBits { mask: u32::MAX, bits: word3 }];
+                        assert_eq!(joint_range_outcomes(fields, [0, 1, 2, 3], accepts), expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn observe_table_rows<const OBSERVE: bool, const WHAT_IF: bool>(
     guest: &super::super::guest::GuestReader<'_, OBSERVE>, cx: &Ctx<'_>,
     source: Result<super::TableSource, Why>, index: usize,
@@ -742,13 +970,13 @@ fn observe_table_rows<const OBSERVE: bool, const WHAT_IF: bool>(
         Err(why) => {
             evidence.reason(word_reason::<true>(&why, cx, Some(evidence)));
             evidence.unevaluated(format!("image_table:{index}:extent"));
-            trace.indexed(ShadowCheck::TableExtent, table, 0, ShadowOutcome::Unresolved("table_source_unproved"), Some(why.verdict));
+            trace.native_result(ShadowCheck::TableExtent, table, 0, &Err::<(), _>(why.verdict));
             return;
         }
     };
     let (base, n) = (source.base, source.entries);
     let gate = super::super::bindless::table_gate(n);
-    trace.indexed_result(ShadowCheck::TableExtent, table, 0, &gate);
+    trace.native_result(ShadowCheck::TableExtent, table, 0, &gate);
     if let Err(name) = gate {
         evidence.failure(name);
     }
@@ -778,7 +1006,7 @@ fn observe_table_rows<const OBSERVE: bool, const WHAT_IF: bool>(
         let entry = table << 32 | k;
         for (j, word) in words.iter_mut().enumerate() {
             let result = guest.word(base + 32 * k + 4 * j as u64);
-            trace.indexed_result(ShadowCheck::TableWord, entry, j as u8, &result.as_ref().map_err(|why| why.verdict));
+            trace.native_result(ShadowCheck::TableWord, entry, j as u8, &result.as_ref().map_err(|why| why.verdict));
             match result {
                 Ok(w) => *word = w,
                 Err(why) => {
@@ -857,7 +1085,7 @@ fn observe_register_fields(regs: &Regs, prog: Option<&CsProgram>, initiator: u32
 }
 
 /// Use the same strict field predicate for a concrete register and the source-defined domain.
-fn what_if_register_fields(scope: &mut ShadowScope, at: At, regs: &Regs, prog: Option<&CsProgram>, initiator: u32) {
+pub(in crate::gpu::native_frame) fn what_if_register_fields(scope: &mut ShadowScope, at: At, regs: &Regs, prog: Option<&CsProgram>, initiator: u32) {
     const { assert!(FIELDS.len() <= 256); }
     for (part, f) in FIELDS.iter().enumerate().filter(|(_, f)| f.space == Space::Sh) {
         let known = regs.proven_addr(f.address());
@@ -883,7 +1111,7 @@ fn what_if_register_fields(scope: &mut ShadowScope, at: At, regs: &Regs, prog: O
         } else {
             outcome
         };
-        scope.named(at, ShadowCheck::RegisterField.rule(), part as u8, outcome,
+        scope.native(at, ShadowCheck::RegisterField.rule(), part as u8, outcome,
             word.map(|word| u64::from((word & f.mask()) >> f.lo)), Some(name));
     }
     let wave64 = initiator & INITIATOR_W32 == 0;
@@ -902,7 +1130,7 @@ fn what_if_register_fields(scope: &mut ShadowScope, at: At, regs: &Regs, prog: O
         }
         (_, None) => (ShadowOutcome::Unresolved("stored_program_vgpr_extent_unavailable"), None),
     };
-    scope.named(at, ShadowCheck::RegisterVgpr.rule(), 0, outcome, value.map(u64::from), name);
+    scope.native(at, ShadowCheck::RegisterVgpr.rule(), 0, outcome, value.map(u64::from), name);
 }
 
 /// Whether an entry of an image table (the T# words `w`) is one the dispatch binds as its resource's view, by the rule the run applies

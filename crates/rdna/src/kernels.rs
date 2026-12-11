@@ -3918,14 +3918,20 @@ impl K {
 /// `{kind, word count, block (low, high), out dword, out2 dword, expected, purposes, flags, load offset, ..}` then, from
 /// [`RESOLVE_WORDS_AT`], the word records `{tag (0 known, 1 chain | op count << 8), base (low, high), ops 0..4}`.
 pub fn desc_resolve() -> Vec<u32> {
-    build_desc_resolve::<false>().expect("descriptor resolver kernel")
+    build_desc_resolve::<false, false>().expect("descriptor resolver kernel")
 }
 
 /// Replay-only output. The extra address is in the host-written batch header.
 pub const RESOLVE_PICTURE_HEADER_DWORDS: u32 = 6;
 
 pub fn desc_resolve_pictures() -> Vec<u32> {
-    build_desc_resolve::<true>().expect("descriptor resolver picture kernel")
+    build_desc_resolve::<true, false>().expect("descriptor resolver picture kernel")
+}
+
+/// Replay-only resolver. Job words 14:15 point to that job's private
+/// observation record, or contain zero for an unobserved job.
+pub fn desc_resolve_table_probe<const PICTURES: bool>() -> Vec<u32> {
+    build_desc_resolve::<PICTURES, true>().expect("descriptor resolver table probe kernel")
 }
 
 /// The args job's body (one invocation, the records of one command in a loop): copies each record to the engine ring and refuses,
@@ -4128,7 +4134,7 @@ fn append_resolve_entry(k: &mut K, ring: Word, ps: [Word; 6]) -> Rr<()> {
     Ok(())
 }
 
-fn build_desc_resolve<const PICTURES: bool>() -> Rr<Vec<u32>> {
+fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool>() -> Rr<Vec<u32>> {
     use crate::translate::ring::{CODE_DESC_GPU_DST_SEL_ONE, CODE_DESC_GPU_IMAGE_UNREGISTERED, CODE_DESC_GPU_LAYOUT, CODE_DESC_GPU_REFUSED, CODE_DESC_GPU_SAMPLER_UNREGISTERED, CODE_DESC_GPU_SPEC_DIFFERS, CODE_DESC_GPU_UNMAPPED};
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -4164,6 +4170,12 @@ fn build_desc_resolve<const PICTURES: bool>() -> Rr<Vec<u32>> {
     let g_w = global(&mut b, p_priv_arr, StorageClass::Private);
     let (g_seq, g_queue) = (global(&mut b, p_priv, StorageClass::Private), global(&mut b, p_priv, StorageClass::Private));
     let (f_dev, f_rd32, f_rd64, f_eval, f_put, f_lookup) = (b.id(), b.id(), b.id(), b.id(), b.id(), b.id());
+    let probe_address = if TABLE_PROBE {
+        let ty = b.type_pointer(None, StorageClass::Private, u64t);
+        Some(global(&mut b, ty, StorageClass::Private))
+    } else {
+        None
+    };
     let mut k = K {
         b, void, bool_, u32t, u64t, p_dev, p_pcu, pcv, p_priv: p_priv_arr_elem, g_fail, g_w, g_seq, g_queue,
         c32: Default::default(), c64: Default::default(), f_dev, f_rd32, f_rd64, f_eval, f_put, f_lookup,
@@ -4372,6 +4384,10 @@ fn build_desc_resolve<const PICTURES: bool>() -> Rr<Vec<u32>> {
                                         let floor = k.b.bitwise_and(k.u64t, None, sum, mask)?;
                                         let at = k.b.select(k.u64t, None, align, floor, sum)?;
                                         let r = k.b.function_call(k.u32t, None, k.f_rd32, [at])?;
+                                        if let Some(address) = probe_address {
+                                            let clean = k.clean()?;
+                                            k.if_(clean, |k| k.b.store(address, at, None, []))?;
+                                        }
                                         let r = k.b.u_convert(k.u64t, None, r)?;
                                         k.b.store(acc, r, None, [])
                                     },
@@ -4560,6 +4576,15 @@ fn build_desc_resolve<const PICTURES: bool>() -> Rr<Vec<u32>> {
         let flags = k.ld_at(job, 32)?;
         let ldoff = k.ld_at(job, 36)?;
         let (jseq, jqueue) = (k.ld_at(job, 40)?, k.ld_at(job, 44)?);
+        let probe = if TABLE_PROBE {
+            let (lo, hi) = (k.ld_at(job, 56)?, k.ld_at(job, 60)?);
+            let address = k.join(lo, hi)?;
+            let zero = k.k64(0);
+            let enabled = k.b.i_not_equal(k.bool_, None, address, zero)?;
+            Some((address, enabled))
+        } else {
+            None
+        };
         k.put32(k.g_seq, jseq)?;
         k.put32(k.g_queue, jqueue)?;
         let zero = k.c(0);
@@ -4601,9 +4626,36 @@ fn build_desc_resolve<const PICTURES: bool>() -> Rr<Vec<u32>> {
                         let o = k.b.i_mul(k.u64t, None, i64_, wb)?;
                         let o = k.at(o, wbytes)?;
                         let rec = k.b.i_add(k.u64t, None, job, o)?;
+                        if let Some(address) = probe_address {
+                            let zero = k.k64(0);
+                            k.b.store(address, zero, None, [])?;
+                        }
                         let v = k.b.function_call(k.u64t, None, k.f_eval, [rec])?;
                         let v = k.lo(v)?;
                         k.set_w(i, v)?;
+                        if let Some((record, enabled)) = probe {
+                            let clean = k.clean()?;
+                            let observed = k.and(enabled, clean)?;
+                            k.if_(observed, |k| {
+                                let data = k.at(record, 32)?;
+                                let dst = k.dw(data, i)?;
+                                k.st(dst, v)?;
+                                let one = k.c(1);
+                                let count = k.add(i, one)?;
+                                let count_at = k.at(record, 12)?;
+                                k.st(count_at, count)?;
+                                let zero = k.c(0);
+                                let first = k.eq(i, zero)?;
+                                k.if_(first, |k| {
+                                    let guest = k.get64(probe_address.expect("probe variant"))?;
+                                    let (lo, hi) = (k.lo(guest)?, k.hi(guest)?);
+                                    let lo_at = k.at(record, 24)?;
+                                    let hi_at = k.at(record, 28)?;
+                                    k.st(lo_at, lo)?;
+                                    k.st(hi_at, hi)
+                                })
+                            })?;
+                        }
                         k.bump(kv)
                     },
                 )
@@ -5029,7 +5081,18 @@ fn build_desc_resolve<const PICTURES: bool>() -> Rr<Vec<u32>> {
                     })
                 })
             },
-        )
+        )?;
+        if let Some((record, enabled)) = probe {
+            k.if_(enabled, |k| {
+                let slot_at = k.dw(blk, out)?;
+                let slot = k.ld(slot_at)?;
+                let dst = k.at(record, 16)?;
+                k.st(dst, slot)?;
+                let status = k.at(record, 20)?;
+                k.st(status, fcode)
+            })?;
+        }
+        Ok(())
     })?;
     k.b.ret()?;
     k.b.end_function()?;

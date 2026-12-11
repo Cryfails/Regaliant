@@ -433,6 +433,7 @@ fn vgpr_refusal(vgprs_field: u32, prog: &CsProgram, wave64: bool) -> Option<(&'s
 
 use super::issue::allwhy;
 use allwhy::what_if::{Outcome as ShadowOutcome, Scope as ShadowScope, wifcomp::{self, Check as ShadowCheck, Domain as ShadowDomain, Trace as ShadowTrace}};
+use allwhy::what_if::shader_probe;
 
 const fn sh_address(index: u32) -> u32 {
     0xb000 + 4 * index
@@ -484,7 +485,7 @@ pub(super) fn observe_packet(_at: At, regs: &Regs, packet: &Result<DispatchPacke
 /// Pure packet facts are available before shader registration, store lookup or placement.
 pub(super) fn what_if_packet(at: At, regs: &Regs, packet: &Result<DispatchPacket, &'static str>, max: Option<[u32; 3]>, shadow: &mut allwhy::what_if::Scope) {
     use allwhy::what_if::{Outcome, Rule};
-    shadow.result(at, ShadowCheck::PacketDecode.rule(), 0, packet.as_ref().map(|_| ()).map_err(|&name| name));
+    shadow.native_result(at, ShadowCheck::PacketDecode.rule(), 0, packet);
     let Ok(d) = packet else {
         shadow.check(at, Rule::DispatchInitiator, 0, Outcome::Unresolved("dispatch_packet_not_decoded"), None);
         return;
@@ -515,16 +516,15 @@ fn what_if_packet_launch(at: At, regs: &Regs, d: &DispatchPacket, max: Option<[u
         shadow.check(at, Rule::DispatchPartial, axis as u8,
             word.map_or(Outcome::MaskEqual { mask: 0xffff_0000, expected: 0 }, |w| Outcome::Exact(partial_count_clear(w))), word.map(u64::from));
     }
-    let partial_enable = if d.initiator & INITIATOR_PARTIAL_TG_EN == 0 {
-        Outcome::NotApplicable("partial_tg_en_clear")
-    } else if thread_words.iter().flatten().any(|&word| !partial_count_clear(word)) {
+    let partial_enable = if d.initiator & INITIATOR_PARTIAL_TG_EN != 0
+        && thread_words.iter().flatten().any(|&word| !partial_count_clear(word)) {
         Outcome::NotApplicable("nonzero_partial_count_refused")
-    } else if thread_words.contains(&None) {
+    } else if d.initiator & INITIATOR_PARTIAL_TG_EN != 0 && thread_words.contains(&None) {
         Outcome::Assumed { pass: false, proof: "all_missing_partial_counts_are_zero" }
     } else {
         Outcome::Exact(!partial_tg_en_without_counts(d.initiator, regs))
     };
-    shadow.named(at, ShadowCheck::PartialEnable.rule(), 0, partial_enable, None, Some(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
+    shadow.native(at, ShadowCheck::PartialEnable.rule(), 0, partial_enable, None, Some(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
     let user = regs.proven_addr(sh_address(REG_RSRC2)).then(|| user_sgpr_count(regs.get(Space::Sh, REG_RSRC2)));
     let users = user.map_or_else(
         || Outcome::Finite { encodings: 32, pass_bits: (1u64 << (MAX_USER_SGPRS + 1)) - 1 },
@@ -535,7 +535,7 @@ fn what_if_packet_launch(at: At, regs: &Regs, d: &DispatchPacket, max: Option<[u
     let thread = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
     let Some(dim) = d.groups else {
         if let (Some(range), Some(max_groups)) = (d.indirect, max)
-            && range.len == 12 && range.base.checked_add(range.len).is_some() {
+            && indirect_extent_valid(range) {
             shadow.early_indirect(at, range, allwhy::what_if::Indirect {
                 values: [None; 3], partial: [(0, 0); 3], local, max_groups, start, threads: thread, epoch: 0,
             });
@@ -613,9 +613,19 @@ fn what_if_packet_launch(at: At, regs: &Regs, d: &DispatchPacket, max: Option<[u
     }
 
     let no_base = start == [Some(0); 3];
+    // Under the guard a missing START can always be zero. It can supply
+    // the nonzero base iff the smallest possible aligned positive START
+    // is below DIM. A proved START remains fixed.
+    let can_supply_base: [bool; 3] = std::array::from_fn(|axis| {
+        start[axis].map_or_else(
+            || dim[axis] > if thread { local[axis].unwrap_or(1).max(1) } else { 1 },
+            |start| start != 0,
+        )
+    });
+    let can_have_base = can_supply_base.contains(&true);
     for axis in 0..3 {
         let record = |scope: &mut ShadowScope| {
-            let outcome = if invalid_alignment || empty || no_base {
+            let outcome = if invalid_alignment || empty || no_base || !can_have_base {
                 Outcome::NotApplicable(if invalid_alignment { "direct_start_alignment_refused" } else if empty { "zero_or_past_end" } else { "no_base" })
             } else if let Some(max) = max {
                 // With nonempty work, base < end and count = end - base.
@@ -623,14 +633,15 @@ fn what_if_packet_launch(at: At, regs: &Regs, d: &DispatchPacket, max: Option<[u
                 let end = if thread { local[axis].map(|local| dim[axis].div_ceil(local.max(1))) } else { Some(dim[axis]) };
                 match end {
                     Some(end) => Outcome::Exact(dispatch_base_fits(0, end, max[axis])),
-                    None if start[axis] == Some(0) && start.iter().flatten().any(|&start| start != 0) =>
-                        Outcome::WifComp(ShadowDomain::EndFits { dim: dim[axis], limit: max[axis] }),
-                    None => Outcome::Unresolved("local_size_and_start_coupled"),
+                    None => Outcome::WifComp(ShadowDomain::DirectBaseLocals {
+                        dim: dim[axis], limit: max[axis], start: start[axis],
+                        needs_positive_start: !can_supply_base.iter().enumerate().any(|(other, &can)| other != axis && can),
+                    }),
                 }
             } else {
                 Outcome::Unresolved("device_group_limits_unavailable")
             };
-            scope.check(at, Rule::DirectBase, axis as u8, outcome, start[axis].map(u64::from));
+            scope.native(at, Rule::DirectBase, axis as u8, outcome, start[axis].map(u64::from), None);
         };
         if !invalid_alignment && !empty && !no_base && (!all_aligned || missing != 0) {
             shadow.guarded(at, "aligned_nonempty_direct_with_base", record);
@@ -648,6 +659,22 @@ fn what_if_launch_regs(d: &DispatchPacket, regs: &Regs) -> ([Option<u32>; 3], [O
     (start, local)
 }
 
+#[inline]
+pub(super) fn indirect_axis_at_origin(start: u32) -> bool {
+    start == 0
+}
+
+#[inline]
+fn indirect_start_zero(start: [u32; 3]) -> bool {
+    start.into_iter().all(indirect_axis_at_origin)
+}
+
+fn indirect_extent_valid(range: GuestRange) -> bool {
+    // VkDispatchIndirectCommand is three uint32_t members. Its half-open
+    // range must be representable before any byte or version lookup.
+    range.len == 12 && range.base.checked_add(range.len).is_some()
+}
+
 pub(super) fn what_if_arguments(
     at: At, d: &DispatchPacket, regs: &Regs, io: &super::issue::seam::Io<'_>, images: &dyn ImageStore,
     unrun: &Unrun, max: Option<[u32; 3]>, shadow: &mut allwhy::what_if::Scope,
@@ -658,19 +685,19 @@ pub(super) fn what_if_arguments(
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::NotApplicable("dispatch_suppressed"), None);
         return;
     }
-    let arena = io.arena;
-    let placed = arena.locate(range);
-    shadow.result(at, Rule::ArgumentPlacement, 0, placed.map(|_| ()));
-    let Some(max_groups) = max else {
-        shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("device_group_limits_unavailable"), None);
-        return;
-    };
-    let extent_valid = range.len == 12 && range.base.checked_add(range.len).is_some();
-    wifcomp::note(shadow, at, ShadowCheck::IndirectExtent, 0, Outcome::Exact(extent_valid), Some(range.len));
+    let extent_valid = indirect_extent_valid(range);
+    shadow.native(at, ShadowCheck::IndirectExtent.rule(), 0, Outcome::Exact(extent_valid), Some(range.len), None);
     if !extent_valid {
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("indirect_argument_extent_invalid"), None);
         return;
     }
+    let arena = io.arena;
+    let placed = arena.locate(range);
+    shadow.native_result(at, Rule::ArgumentPlacement, 0, &placed);
+    let Some(max_groups) = max else {
+        shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("device_group_limits_unavailable"), None);
+        return;
+    };
     let (start, local) = what_if_launch_regs(d, regs);
     let image_sync_owed = images.guest_sync_owed(arena, range);
     let partial = std::array::from_fn(|axis| {
@@ -1708,6 +1735,11 @@ pub(crate) enum ComputeLookup<'a> {
 pub trait ComputeStore: Send + Sync {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str>;
 
+    /// Request an ephemeral diagnostic form of the already selected store variant.
+    fn what_if_table_shader(&self, _id: &ComputeId, _shader: vk::ShaderEXT, _code: &[rdna::Inst]) -> Result<vk::ShaderEXT, &'static str> {
+        Err("table_probe_stored_spec_unavailable")
+    }
+
     /// `compute`, choosing among several stored programs of one id by the dispatch's own resource specs. The default
     /// ignores them. A store that holds one id under several resource specs overrides it: exactly one match, else a
     /// named refusal (`STORE_SPEC_UNMATCHED`, `STORE_SPEC_AMBIGUOUS`). `addresses`: a buffer's V# is written by a shader of
@@ -1858,7 +1890,7 @@ impl ComputeConsumer {
             // The reader builds exactly one of them.
             _ => return Err(Verdict::Skip(refusal::PACKET_SHORT)),
         };
-        if d.initiator & INITIATOR_FORCE_START_AT_000 == 0 && start_of(regs) != [0; 3] {
+        if d.initiator & INITIATOR_FORCE_START_AT_000 == 0 && !indirect_start_zero(start_of(regs)) {
             return Err(Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));
         }
         if d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
@@ -2052,6 +2084,54 @@ pub(super) fn buffer_range(v: &Vsharp, res: &rdna::analysis::Resource, addressed
     super::fmtbuf::swizzled_bytes(v, super::fmtbuf::SwzUse::of(res).reach, if wave64 { 64 } else { 32 })
 }
 
+fn buffer_range_with<const WHAT_IF: bool>(
+    v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool,
+    resource: u64, trace: &mut ShadowTrace<'_, WHAT_IF>,
+) -> Result<Option<u64>, &'static str> {
+    let range = buffer_range(v, res, addressed, wave64);
+    if WHAT_IF {
+        let (taken, route, reason) = match range {
+            Ok(_) => (true, "buffer_range_accepted", None),
+            Err(reason) => (false, "buffer_range_refused", Some(reason)),
+        };
+        trace.native(ShadowCheck::BufferRange, resource, 0, ShadowOutcome::Selector { taken, route }, reason);
+    }
+    range
+}
+
+/// V# NUM_RECORDS is free, with its other words and the program held.
+/// For a nonzero count only the swizzled select-3 route can change whether
+/// the range predicate accepts. Its two upper-bound comparisons are
+/// monotone in NUM_RECORDS (RDNA2 ISA 8.1.5, Mesa GFX10 buffer word 3).
+/// Test zero separately and find the first accepted nonzero value through
+/// the real range producer. The largest search performs 35 predicate calls.
+pub(super) fn buffer_record_domain(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool) -> ShadowDomain {
+    let accepts = |count| {
+        let mut words = v.raw;
+        words[2] = count;
+        buffer_range(&Vsharp::decode(&words), res, addressed, wave64).is_ok()
+    };
+    let zero = accepts(0);
+    let first = if accepts(1) {
+        Some(1)
+    } else if accepts(u32::MAX) {
+        let mut lo = 2;
+        let mut hi = u32::MAX;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if accepts(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Some(lo)
+    } else {
+        None
+    };
+    ShadowDomain::BufferRecords { zero, first }
+}
+
 /// The most ranges a consumer asks the walk to read back for one dispatch.
 pub const MAX_ASKS: usize = 16;
 /// The largest range one ask names: the 1 MiB window of the refused word.
@@ -2065,15 +2145,15 @@ use super::sgprring::{SGPR_ALIGN, SGPR_RING_BYTES, SGPR_WINDOW_BYTES};
 /// what a storage-buffer offset may be, at most 256 bytes by the Vulkan limits).
 #[cfg(feature = "loop-watchdog")]
 pub const WATCHDOG_SLOTS: u64 = 1024;
-#[cfg(feature = "loop-watchdog")]
+#[cfg(any(test, feature = "loop-watchdog"))]
 pub const WATCHDOG_SLOT_BYTES: u64 = 256;
 #[cfg(feature = "loop-watchdog")]
 const WATCHDOG_RANGE: u64 = tr::WATCHDOG_DWORDS as u64 * 4;
 /// The hole a stopped loop is named by (its address: the program's, from the record).
-#[cfg(feature = "loop-watchdog")]
+#[cfg(any(test, feature = "loop-watchdog"))]
 pub const LOOP_WATCHDOG_STOPPED: &str = "loop_watchdog_stopped";
 /// The hole when the slots could not be read back.
-#[cfg(feature = "loop-watchdog")]
+#[cfg(any(test, feature = "loop-watchdog"))]
 pub const LOOP_WATCHDOG_UNREAD: &str = "loop_watchdog_unread";
 
 /// Where one resource of a stored program sits in its descriptor set, and what it was lowered with.
@@ -2182,6 +2262,10 @@ pub trait CsGpu {
     /// The loop watchdog's buffer, `WATCHDOG_SLOTS` slots of `WATCHDOG_SLOT_BYTES` (made at the first call).
     #[cfg(feature = "loop-watchdog")]
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str>;
+    #[cfg(all(test, not(feature = "loop-watchdog")))]
+    fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
+        Err("loop_watchdog_disabled")
+    }
     /// A new frame: the ring starts over (the earlier frame is complete).
     fn reset(&mut self);
     /// Records the check of the descriptor words a command stands on that a shader of the frame wrote (`resolve.rs`), after
@@ -2196,6 +2280,11 @@ pub trait CsGpu {
     fn resolve_pictures(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _picture_ring: u64) -> Result<bool, &'static str> {
         unreachable!("picture resolution requires the replay compute device")
     }
+    fn resolve_table_probe(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _uses: bool, _picture_ring: Option<u64>, _outputs: &[(usize, u64)]) -> Result<bool, &'static str> {
+        Err("table_probe_resolver_unavailable")
+    }
+
+    fn push_table_probe(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, _address: u64) {}
     /// Like `upload`, for a block the resolver kernel completes: in host-visible memory, written by the CPU before the submit and
     /// by the kernel when its batch's dispatch executes (possibly before this command's place in the stream: an update recorded
     /// in the stream would overwrite what the kernel wrote).
@@ -2289,11 +2378,45 @@ pub(super) fn image_num_class(format: u16) -> Result<NumClass, &'static str> {
 /// the card's own units (`FORMAT_NATIVE`, `rdna::translate::fmtplan`: a texel buffer view the dispatch gives the V#'s format).
 /// One spec for every V# of a program (no variants), and no shader decodes a format or a swizzle.
 pub fn buffer_spec(formatted: bool, _v: &Vsharp) -> ResSpec {
+    buffer_spec_of_form(formatted)
+}
+
+fn buffer_spec_of_form(formatted: bool) -> ResSpec {
     if formatted {
         ResSpec::Buffer { format: rdna::translate::FORMAT_NATIVE, dst_sel: 0 }
     } else {
         ResSpec::Buffer { format: 0, dst_sel: 0 }
     }
+}
+
+#[inline]
+fn plain_sgpr_block_fits(dwords: u32) -> bool {
+    dwords <= SGPR_BLOCK_MAX
+}
+
+#[inline]
+pub(super) fn sgpr_block_fits<const WHAT_IF: bool>(
+    plan: &Plan, bindless: bool, trace: &mut ShadowTrace<'_, WHAT_IF>,
+) -> bool {
+    let dwords = tr::sgpr_data_dwords(plan);
+    let fits = plain_sgpr_block_fits(dwords);
+    if WHAT_IF {
+        let outcome = if bindless { ShadowOutcome::NotApplicable("bindless_program") } else { ShadowOutcome::Exact(fits) };
+        trace.native(ShadowCheck::SgprBlock, u64::from(dwords), 0, outcome, Some(refusal::SGPR_BLOCK_TOO_LARGE));
+    }
+    fits
+}
+
+#[inline]
+fn storage_mips_write_only(res: &rdna::analysis::Resource) -> bool {
+    res.written && !res.read
+}
+
+#[inline]
+fn storage_mips_span_fits(t: &Tsharp) -> bool {
+    // RDNA2 ISA Table 45 defines BASE_LEVEL and LAST_LEVEL in the T#.
+    // The translation has MIP_VIEWS per-level storage image bindings.
+    t.last_level >= t.base_level && t.last_level - t.base_level < tr::MIP_VIEWS
 }
 
 /// The spec of an image resource, by the same single rule: the dimension of the T#'s TYPE (`ImageDim::from_type`,
@@ -2323,7 +2446,7 @@ pub(super) struct Placed {
     pub(super) bias: u64,
 }
 
-enum Bound {
+pub(super) enum Bound {
     /// `texel`: a formatted buffer read or written through a texel buffer view of the bindless table (its Vulkan format and the
     /// view's range in bytes); it has no descriptor and no address entry.
     Buffer { res: usize, binding: u32, placed: Placed, stride: u32, limit: u32, count: u32, back: u64, written: bool, texel: Option<(Option<(vk::Format, u64)>, u32)> },
@@ -2684,6 +2807,32 @@ fn table_jobs(row: TableRow, binding: u32, spec: ResSpec, entries: Vec<[Src; 8]>
         })
 }
 
+fn table_probe_requests<const WHAT_IF: bool>(
+    trace: &mut ShadowTrace<'_, WHAT_IF>, requests: &mut Vec<shader_probe::Request>, capacity: usize,
+    table: usize, entries: usize, first_job: Option<usize>, known_base: Option<u64>, block_word: impl Fn(usize) -> usize,
+) {
+    // A zero-length row can still be selected out of range. Its fixed
+    // column 0 provides an identity for that refusal, never a read of a T#.
+    let wanted = entries.max(1);
+    let captured = wanted.min(capacity - requests.len());
+    for entry in 0..captured {
+        requests.push(shader_probe::Request {
+            table, entry, block_word: block_word(entry), resolver_job: first_job.map(|first| first + entry), known_base,
+        });
+    }
+    if captured < wanted {
+        let outcome = ShadowOutcome::Unresolved(shader_probe::OVERFLOW);
+        let first_omitted = (table as u64) << 32 | captured as u64;
+        trace.indexed(ShadowCheck::TableSelection, first_omitted, 0, outcome, None);
+        if first_job.is_some() {
+            trace.indexed(ShadowCheck::TableWords, first_omitted, 0, outcome, None);
+            if captured == 0 && known_base.is_none() {
+                trace.indexed(ShadowCheck::TableAddress, table as u64, 0, outcome, None);
+            }
+        }
+    }
+}
+
 /// The mip block row of one storage image bound per level (`rdna::translate::mip_block_offset`): the bindless index of the storage view
 /// of each level from the T#'s base level, `views` in level order (the views past the T#'s last level repeat the last; the
 /// translation clamps the level to the row). Each view's entry is keyed by the T# words of its level (the T#'s base level field set to
@@ -2899,8 +3048,8 @@ pub struct SeamCompute<C: allwhy::Census = super::images::NoDiag, P: PicturePoli
     /// Guest ranges the frame's dispatches wrote so far.
     written: Vec<GuestRange>,
     /// The dispatch that holds each watchdog slot of the frame in use, by slot (the frame's first one filled them all with 0).
-    #[cfg(feature = "loop-watchdog")]
-    watchdog: Vec<At>,
+    #[cfg(any(test, feature = "loop-watchdog"))]
+    pub(super) watchdog: Vec<At>,
     /// The part of `written` the CPU view does not hold (its bytes are the device's: a descriptor read from it is a hint the
     /// device checks, `resolve.rs`).
     stale: RangeSet,
@@ -2948,7 +3097,7 @@ impl SeamCompute {
 
 impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     pub(super) fn with_census(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> Self {
-        Self { picture_policy: std::marker::PhantomData, table_census: Default::default(), slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default(), live: false }
+        Self { picture_policy: std::marker::PhantomData, table_census: Default::default(), slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(any(test, feature = "loop-watchdog"))] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default(), live: false }
     }
 
     /// On the process's Vulkan device.
@@ -3040,6 +3189,13 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     }
 
     pub(super) fn place(&self, arena: &dyn Arena, range: GuestRange, storage: bool) -> Result<Placed, Why> {
+        self.place_with::<false>(arena, range, storage, None)
+    }
+
+    fn place_with<const WHAT_IF: bool>(
+        &self, arena: &dyn Arena, range: GuestRange, storage: bool,
+        pointer: Option<(&mut ShadowTrace<'_, WHAT_IF>, u64)>,
+    ) -> Result<Placed, Why> {
         let base = range.base;
         let len = range.len;
         super::ranges::guest_range(base, len).map_err(|name| Why::at(name, base))?;
@@ -3055,7 +3211,16 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         if u32::try_from(len).is_err() {
             return Err(Why::at("buffer_over_shader_range", base));
         }
-        let buf = arena.locate(range).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?;
+        let located = arena.locate(range);
+        if WHAT_IF && let Some((trace, resource)) = pointer {
+            let (taken, route) = match located {
+                Ok(_) => (true, "global_pointer_mapped"),
+                Err(_) => (false, "global_pointer_unmapped"),
+            };
+            trace.native(ShadowCheck::BufferPlace, resource, 1, ShadowOutcome::Selector { taken, route },
+                located.as_ref().err().copied());
+        }
+        let buf = located.map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, base))?;
         let (offset, vk_range, bias) = if storage {
             let max = self.gpu.max_range();
             super::ranges::storage_window(buf.offset, len, self.gpu.storage_align().max(4), max)
@@ -3323,7 +3488,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     }
                 }
                 // Vulkan has no indirect form of vkCmdDispatchBase: a start offset cannot be launched by the arguments.
-                if start != [0, 0, 0] {
+                if !indirect_start_zero(start) {
                     return Err(Why::at(refusal::INDIRECT_DISPATCH_START_OFFSET, r.base));
                 }
                 // No word of the arguments is read here: the args job copies them to the engine's ring (thread dimensions turned
@@ -3346,7 +3511,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         }
         // The launch is whole groups from the origin (a fill proof needs it): no start offset, no arguments, and a
         // thread count that is not rounded up to a group.
-        let whole_groups = start == [0, 0, 0] && args.is_none() && whole_threads;
+        let whole_groups = overwrite::whole_groups(start, args.is_some(), whole_threads);
 
         // The program's resources, as its own code names them.
         let code_base = program_address(regs);
@@ -3402,7 +3567,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         // block (the index of each entry of each image table): after the block the plain form ends with.
         let block_dwords = if bindless { tr::sgpr_data_dwords_bindless(&plan) } else { tr::sgpr_data_dwords(&plan) };
         // The fixed layout reads the block by its device address: no uniform buffer limit.
-        if !bindless && block_dwords > SGPR_BLOCK_MAX {
+        if !bindless && !plain_sgpr_block_fits(block_dwords) {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
@@ -3500,6 +3665,12 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
         // What the store proof is asked about (`overwrite.rs`): the cells a stored-only storage image owes the arena no bytes of.
         let ovw = overwrite::Launch { user: &user, groups, local, whole_groups };
+        let mut probe_requests = Vec::new();
+        let probe_capacity = if WHAT_IF && run_all && bindless {
+            trace.scope().map(|scope| scope.shader_probe.remaining())
+        } else {
+            None
+        };
         // The image resources whose view is the sRGB twin of the format (`ImageUses::srgb_view`, a force-degamma S# reads them alone): the
         // key purpose of their views (`Purpose::srgb_of`) and the proof a force-degamma sampler needs (`sampler_uses`).
         let mut srgb_res = vec![false; plan.resources.len()];
@@ -3631,7 +3802,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         if buffer_spec(res.formatted, &v) != slot.spec {
                             return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
-                        let size = buffer_range(&v, res, addressed, wave64).map_err(|n| Why::at(n, v.base))?;
+                        let size = buffer_range_with(&v, res, addressed, wave64, i as u64, trace).map_err(|n| Why::at(n, v.base))?;
                         if res.scalar {
                             (v.base & !3, size, 0, u32::MAX)
                         } else {
@@ -3650,7 +3821,8 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         }
                         Err(name) => return Err(Why::at(name, base)),
                     };
-                    let placed = self.place(cx.io.arena, GuestRange { base, len }, !addressed)?;
+                    let placed = self.place_with::<WHAT_IF>(cx.io.arena, GuestRange { base, len }, !addressed,
+                        (WHAT_IF && res.kind == ResKind::Global).then_some((&mut *trace, i as u64)))?;
                     if res.written && placed.range.len > 0 && crate::heapprobe::on() {
                         // (`DS_HEAP_PROBE`, research: the descriptor this written range came from, with where its words came from.)
                         crate::heapprobe::note_desc(probe_desc(&guest, &res.dwords, i as u32, slot.binding, &user, code_base, placed.range, &w));
@@ -3832,10 +4004,10 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         // A read of it, more levels than views, or levels no proof names are refused by name (the dispatch's
                         // writes would not be known).
                         let named = |n: &'static str| Why::named(refusal::STORAGE_MIPS, n, t.base);
-                        if !res.written || res.read {
+                        if !storage_mips_write_only(res) {
                             return Err(named("storage_mips_read"));
                         }
-                        if t.last_level < t.base_level || t.last_level - t.base_level >= tr::MIP_VIEWS {
+                        if !storage_mips_span_fits(&t) {
                             return Err(named("storage_mips_views"));
                         }
                         let levels = analysed.store_levels.get(i).cloned().ok_or_else(|| named("storage_mips_levels_absent"))?.map_err(named)?;
@@ -3899,6 +4071,9 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     // The entries of the table, each a view of the table's one kind (the stored program's spec) or the null
                     // slot with its reason: the shader's own refusal names an entry only when a lane selects it.
                     let source = table_sources.next().expect("one source per image table");
+                    let probe_base = if probe_capacity.is_some() {
+                        source.as_ref().and_then(|s| matches!(s.addr, Addr::Known(_)).then_some(s.base))
+                    } else { None };
                     let read = match source {
                         Some(source) => read_table(&guest, source, false)?,
                         // Run-all exposes a zero-length table. The translated bounds check sends
@@ -3914,6 +4089,11 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                             }
                             super::lodfeed::compute_gpu_resolved(false, &analysed.lod_forms.get(i).copied().unwrap_or_default(), &lod, &mut |why| self.gpu.lod_note(why, lod_at));
                             let extent = layout.reserve(&mut block, entries.len());
+                            if let Some(capacity) = probe_capacity {
+                                let row = layout.entries(extent);
+                                table_probe_requests(trace, &mut probe_requests, capacity, i, entries.len(),
+                                    (!entries.is_empty()).then_some(jobs.len()), probe_base, |k| row.at(k));
+                            }
                             jobs.extend(table_jobs(layout.entries(extent), slot.binding, slot.spec, entries));
                             continue;
                         }
@@ -3965,7 +4145,12 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     // The table of a program with a descriptor set of its own is the set's array of `IMAGE_TABLE_LEN` elements; the fixed layout's
                     // is as long as the table (`TableLayout::reserve`).
                     if bindless {
-                        layout.reserve(&mut block, read.len());
+                        let extent = layout.reserve(&mut block, read.len());
+                        if let Some(capacity) = probe_capacity {
+                            let row = layout.entries(extent);
+                            table_probe_requests(trace, &mut probe_requests, capacity, i, read.len(),
+                                None, probe_base, |k| row.at(k));
+                        }
                     } else if read.len() > tr::IMAGE_TABLE_LEN as usize {
                         return Err(Why::at(refusal::IMAGE_TABLE_OVER, at.packet));
                     }
@@ -4054,7 +4239,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 let paired = pairs.iter().any(|p| p.1 == res);
                 let base = if reads {
                     let uses = compare::sampler_uses(plan, &analysed.mimg, &bound, res, words, empty_table);
-                    compare::sampler_row_proof(plan, &bound, &srgb_res, res, words, paired, uses, empty_table).map_err(named)?
+                    compare::sampler_row_proof_with(plan, &bound, &srgb_res, res, words, paired, uses, empty_table, compare, trace).map_err(named)?
                 } else {
                     SampleUses::default()
                 };
@@ -4432,6 +4617,25 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         for j in jobs.iter_mut().filter(|j| j.kind != super::resolve::Kind::Args) {
             j.block = (ring, ring_at);
         }
+        let (probe_ticket, probe_shader) = if WHAT_IF && !probe_requests.is_empty() && let Some(scope) = trace.scope() {
+            match scope.shader_probe.begin(*at, cb, probe_requests, &block) {
+                Ok(mut ticket) => {
+                    let shader = scope.shader_probe.shader(prog.object.shader, || {
+                        let insts = Self::decode_program(cx.io.arena, program, code_base)?;
+                        cx.shaders.what_if_table_shader(&id, prog.object.shader, &insts)
+                    });
+                    ticket.selection(shader.map(|_| ()));
+                    (Some(ticket), shader.ok())
+                }
+                Err(name) => {
+                    for check in [ShadowCheck::TableAddress, ShadowCheck::TableWords, ShadowCheck::TableSelection] {
+                        scope.check(*at, check.rule(), 0, ShadowOutcome::Unresolved(name), None);
+                    }
+                    (None, None)
+                }
+            }
+        } else { (None, None) };
+        let probe_outputs = probe_ticket.as_ref().map_or_else(Vec::new, shader_probe::Ticket::resolver_outputs);
         if let Some(runs) = &runs {
             let uses = cx.unrun.records_uses();
             let picture_limit = if P::ENABLED && uses && jobs.iter().any(|job| job.kind == super::resolve::Kind::Image) {
@@ -4443,13 +4647,29 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                 let limit = picture_limit.expect("selected picture job budget");
                 cx.images.note_prt_resolver_reads();
                 let ring = cx.ring;
+                let mut first = 0;
                 super::resolve::record_picture_batches(cx.io.rec, limit, &jobs, epoch0, |cb, chunk, stamp, picture_ring| {
+                    if WHAT_IF && !probe_outputs.is_empty() {
+                        let end = first + chunk.len();
+                        let outputs: Vec<_> = probe_outputs.iter().filter(|&&(i, _)| (first..end).contains(&i))
+                            .map(|&(i, addr)| (i - first, addr)).collect();
+                        first = end;
+                        if !outputs.is_empty() && let Ok(recorded) = self.gpu.resolve_table_probe(cb, chunk, stamp, at.seq as u32,
+                            at.queue, ring, runs, uses, Some(picture_ring), &outputs)
+                        {
+                            return Ok(recorded);
+                        }
+                    }
                     self.gpu.resolve_pictures(cb, chunk, stamp, at.seq as u32, at.queue, ring, runs, picture_ring)
                 }).map_err(Why::new)?;
                 cb = cx.io.rec.cmd();
             } else {
                 let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
-                self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
+                let probed = WHAT_IF && !probe_outputs.is_empty()
+                    && self.gpu.resolve_table_probe(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses, None, &probe_outputs).is_ok();
+                if !probed {
+                    self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
+                }
             }
             // Memory no range names was read by address: a later write waits for it.
             cx.io.rec.read_unbounded();
@@ -4517,9 +4737,17 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             let gate = if cx.ring != 0 { cx.gates.take(1) } else { 0 };
             self.gpu.push_fixed(cb, &prog.object, at.seq as u32, at.queue, cx.ring, gate, block_at);
         }
-        let recorded = self.gpu.dispatch(cb, &prog.object, &descs, launch);
+        let recorded = if WHAT_IF && let (Some(shader), Some(ticket)) = (probe_shader, probe_ticket.as_ref()) {
+            self.gpu.push_table_probe(cb, &prog.object, ticket.address());
+            self.gpu.dispatch(cb, &ComputeObject { shader, ..prog.object }, &descs, launch)
+        } else {
+            self.gpu.dispatch(cb, &prog.object, &descs, launch)
+        };
         if WHAT_IF { trace.record(2, &recorded); }
         recorded.map_err(Why::new)?;
+        if WHAT_IF && let (Some(ticket), Some(scope)) = (probe_ticket, trace.scope()) {
+            scope.shader_probe.copy(cb, ticket);
+        }
         if ALL_WHY {
             evidence.as_deref_mut().expect("run-all evidence").evaluated("dispatch_recording:descriptor_and_launch_record");
         }
@@ -4880,9 +5108,9 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
     }
 }
 
-#[cfg(feature = "loop-watchdog")]
+#[cfg(any(test, feature = "loop-watchdog"))]
 impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
-    fn read_watchdog(&mut self, cx: &mut Ctx<'_>) -> Option<(At, Result<(), &'static str>)> {
+    pub(super) fn read_watchdog(&mut self, cx: &mut Ctx<'_>) -> Option<(At, Result<(), &'static str>)> {
         let first = *self.watchdog.first()?;
         let mut bytes = vec![0u8; self.watchdog.len() * WATCHDOG_SLOT_BYTES as usize];
         let read = self.gpu.watchdog().and_then(|buffer| cx.io.rec.read_back(BufRef { buffer, offset: 0, len: bytes.len() as u64 }, &mut bytes));
@@ -5184,6 +5412,14 @@ impl CsGpu for VkGpu {
         Ok(recorded)
     }
 
+    fn resolve_table_probe(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::resolve::Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, outputs: &[(usize, u64)]) -> Result<bool, &'static str> {
+        let recorded = self.resolver.record_table_probe(cb, jobs, stamp, seq, queue, ring, runs, uses, picture_ring, outputs)?;
+        if recorded {
+            self.table_in = None;
+        }
+        Ok(recorded)
+    }
+
     fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
         let c = crate::gpu::vk::ctx();
         if self.host_ring.is_none() {
@@ -5251,6 +5487,13 @@ impl CsGpu for VkGpu {
         bytes[40..48].copy_from_slice(&gate.to_le_bytes());
         // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
         unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
+    }
+
+    fn push_table_probe(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, address: u64) {
+        unsafe {
+            crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout,
+                super::bindless::PUSH_RANGE[0].stage_flags, 32, &address.to_le_bytes());
+        }
     }
 
     fn slot_sampled(&mut self, view: vk::ImageView, layout: vk::ImageLayout, binding: u32, key: Key) -> Result<super::bindless::Slot, &'static str> {
@@ -5382,9 +5625,9 @@ fn dispatch_reach(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word
     })
 }
 
-mod compare;
+pub(super) mod compare;
 #[cfg(test)]
 mod compare_tests;
-mod overwrite;
-mod survey;
+pub(super) mod overwrite;
+pub(super) mod survey;
 mod teardown;

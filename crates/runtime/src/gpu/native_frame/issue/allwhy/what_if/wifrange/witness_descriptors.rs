@@ -1,5 +1,6 @@
 //! Descriptor fixtures for the normal what-if catalogue gate.
 
+use super::super::descriptor_decisions::{self, Branch, Decision};
 use super::{AT, CATALOGUE, Capture, Memory, Outcome, Rule, Scope, Watch, Witness, missing};
 use crate::gpu::{
     desc::Vsharp,
@@ -7,7 +8,7 @@ use crate::gpu::{
         bindless, compute::{GuestRange, Lookup, ProgramRegistry},
         draw::{StageMem, Stages}, fmtbuf, guest::GuestReader,
         images::{self, srgbpair, vkformat}, issue::seam::{Arena, BufRef, ImageUses, Unrun, BookRef, fakes::NoImages},
-        ring, stagedecode::{self, DeviceFacts, NativeStages, StageObject, StageObjects},
+        stagedecode::{self, DeviceFacts, NativeStages, StageObject, StageObjects},
     },
     native_pass::rres_sampler::{self as sampler, SampleUses, SamplerCaps},
 };
@@ -26,12 +27,31 @@ pub(super) fn owns(owner: &str) -> bool {
 }
 
 fn buffer_checks(watch: impl Watch) {
-    for word in [None, Some(0), Some(1 << 30), Some(1 << 25)] {
-        fmtbuf::observe_vsharp_fields(word, watch);
+    // Table 37: every TYPE, each unlisted bit, and the zero bit mask.
+    let reserved = crate::gpu::desc::V_UNMAPPED_WORD3;
+    for ty in 0..4 {
+        for bits in [0, 1 << 19, 1 << 20, 1 << 25, reserved] {
+            let word = ty << 30 | bits;
+            let v = Vsharp::decode(&[0, 0, 0, word]);
+            assert_eq!(fmtbuf::v_sharp_fields(&v).is_ok(), ty == 0 && bits == 0);
+            descriptor_decisions::outside(|| fmtbuf::observe_vsharp_fields(Some(word), watch));
+        }
+    }
+    descriptor_decisions::outside(|| fmtbuf::observe_vsharp_fields(None, watch));
+    for format in 0..128 {
+        let _ = fmtbuf::map_used(format, fmtbuf::IDENTITY, 4);
+    }
+    for records in [0, 41, u32::MAX] {
+        for select in 0..4 {
+            let v = Vsharp::decode(&[0, 0, records, select << 28]);
+            assert_eq!(v.isa_bytes().is_some(), records == 0 || matches!(select, 0 | 3));
+        }
     }
     for (format, select) in [(None, None), (Some(60), Some(0)), (Some(127), Some(1))] {
-        fmtbuf::observe_vsharp_format(format.map(|f| f << 12), watch);
-        fmtbuf::observe_vsharp_oob((select.is_some()).then_some(41), select.map(|s| s << 28), watch);
+        descriptor_decisions::outside(|| {
+            fmtbuf::observe_vsharp_format(format.map(|f| f << 12), watch);
+            fmtbuf::observe_vsharp_oob((select.is_some()).then_some(41), select.map(|s| s << 28), watch);
+        });
     }
 
     let v = Vsharp::decode(&[0, 4 << 16, 32, (60 << 12) | 0xfac]);
@@ -56,14 +76,23 @@ fn texture_words(ty: u32, format: u32, width: u32, height: u32) -> [u32; 8] {
 }
 
 fn image_checks(watch: impl Watch) {
+    let observe = |words, uses, storage| descriptor_decisions::outside(||
+        images::observe_texture_fields(words, uses, storage, watch));
+    for format in 0..512 {
+        let _ = vkformat::preferred(format);
+    }
+    for ty in 0..16 {
+        let _ = images::texture_spec(&texture_words(ty, 56, 16, 16));
+    }
     use vk::FormatFeatureFlags as F;
     let optional_format = vk::Format::A1B5G5R5_UNORM_PACK16_KHR;
     let full = F::SAMPLED_IMAGE | F::TRANSFER_SRC | F::TRANSFER_DST | F::SAMPLED_IMAGE_FILTER_LINEAR;
     for features in [F::empty(), full] {
         vkformat::made_up_device(Some((true, [(optional_format, features)].into())));
-        images::observe_texture_fields(texture_words(9, 134, 64, 16).map(Some), Some(ImageUses::default()), false, watch);
-        images::observe_texture_fields([None; 8], Some(ImageUses::default()), false, watch);
-        images::observe_texture_fields([None; 8], Some(ImageUses { array_form: true, plain_form: true, ..Default::default() }), true, watch);
+        let _ = images::texture_spec(&texture_words(9, 134, 64, 16));
+        observe(texture_words(9, 134, 64, 16).map(Some), Some(ImageUses::default()), false);
+        observe([None; 8], Some(ImageUses::default()), false);
+        observe([None; 8], Some(ImageUses { array_form: true, plain_form: true, ..Default::default() }), true);
     }
     vkformat::made_up_device(None);
 
@@ -72,7 +101,7 @@ fn image_checks(watch: impl Watch) {
     // for 511, so the native format lookup has no candidate to offer.
     let reserved_format = texture_words(9, 511, 64, 16);
     assert!(images::texture_spec(&reserved_format).is_err());
-    images::observe_texture_fields(reserved_format.map(Some), Some(ImageUses::default()), false, watch);
+    observe(reserved_format.map(Some), Some(ImageUses::default()), false);
     let mut no_base = offered;
     no_base[0] = 0;
     let mut bad_bits = offered;
@@ -97,14 +126,14 @@ fn image_checks(watch: impl Watch) {
     let good_use = ImageUses { plain_form: true, ..Default::default() };
     let bad_use = ImageUses { array_form: true, ..good_use };
     for (words, uses, storage) in [
-        (offered, good_use, false), (no_base, good_use, false), (bad_bits, good_use, false),
+        (offered, good_use, false), (offered, ImageUses { plain_form: true, array_form: true, ..good_use }, false), (no_base, good_use, false), (bad_bits, good_use, false),
         (bad_pitch, good_use, false), (bad_component, good_use, false), (bad_mips, good_use, false),
         (good_samples, good_use, false), (bad_samples, good_use, false), (good_samples, good_use, true),
         (good_volume, good_use, false), (bad_volume_mode, good_use, false), (bad_volume_format, good_use, false),
         (offered, bad_use, false),
     ] {
         let expected = images::texture_spec_view(&words, false, uses, storage).map(|s| (s.dim, s.format, s.samples));
-        images::observe_texture_fields(words.map(Some), Some(uses), storage, watch);
+        observe(words.map(Some), Some(uses), storage);
         assert_eq!(images::texture_spec_view(&words, false, uses, storage).map(|s| (s.dim, s.format, s.samples)), expected);
     }
     for ty in [7, 9, 11] {
@@ -114,19 +143,22 @@ fn image_checks(watch: impl Watch) {
             for word3_known in [false, true] {
                 let mut partial = w.map(Some);
                 if !word3_known { partial[3] = None; }
-                images::observe_texture_fields(partial, Some(good_use), false, watch);
+                observe(partial, Some(good_use), false);
             }
         }
     }
     let mut pitch = offered.map(Some);
     pitch[4] = None;
-    images::observe_texture_fields(pitch, Some(good_use), false, watch);
+    observe(pitch, Some(good_use), false);
     let mut samples = good_samples.map(Some);
     samples[5] = None;
-    images::observe_texture_fields(samples, Some(good_use), false, watch);
+    observe(samples, Some(good_use), false);
 }
 
 fn sampler_checks(watch: impl Watch) {
+    sampler::witness_unmapped_flags();
+    let observe = |words, uses, caps| descriptor_decisions::outside(||
+        sampler::observe_native_fields_with_caps(words, Some(uses), Some(caps), watch));
     for offer in [false, true] {
         let caps = SamplerCaps {
             mirror_once: offer, anisotropy: offer, non_seamless: offer,
@@ -138,20 +170,25 @@ fn sampler_checks(watch: impl Watch) {
         // only with the Vulkan non-seamless cube-map feature.
         let disable_cube_wrap = [1 << 28, 0, 0, 0];
         assert_eq!(sampler::decode_for(disable_cube_wrap, false, caps, uses).is_ok(), offer);
-        sampler::observe_native_fields_with_caps(disable_cube_wrap.map(Some), Some(uses), Some(caps), watch);
-        sampler::observe_native_fields_with_caps([None; 4], Some(uses), Some(caps), watch);
-        sampler::observe_native_fields_with_caps([None; 4], Some(SampleUses::default()), Some(caps), watch);
+        observe(disable_cube_wrap.map(Some), uses, caps);
+        observe([None; 4], uses, caps);
+        observe([None; 4], SampleUses::default(), caps);
         for (raw, uses) in [
             ([0, 4095 << 12, (2 << 22) | (1 << 26) | (1 << 14), 0], uses),
             ([0, 0, 1 << 14, 0], SampleUses::default()),
+            ([0, 4095, 1 << 26, 0], SampleUses::default()),
+            ([2 << 9, 0, 2 << 22, 0], SampleUses::default()),
             ([2 << 9, 0, (2 << 22) | (1 << 26), 0], uses),
             ([2 << 9, 0, 1 << 26, 0], uses),
             ([3 | (4 << 3) | (5 << 6) | (7 << 9), 4095, (1 << 28) | (2 << 26), 3 << 30], uses),
+            ([0, 0, 0, 3 << 30], uses),
+            ([7, 0, 0, 0], uses),
+            ([7 << 9, 0, 0, 0], uses),
             ([0, 0, 3 << 26, 0], uses),
             ([0, 0, (1 << 26) | 8191, 0], uses),
         ] {
             let expected = sampler::decode_for(raw, false, caps, uses);
-            sampler::observe_native_fields_with_caps(raw.map(Some), Some(uses), Some(caps), watch);
+            observe(raw.map(Some), uses, caps);
             assert_eq!(sampler::decode_for(raw, false, caps, uses), expected);
         }
     }
@@ -261,89 +298,191 @@ fn stage_checks(watch: &Capture<'_>) {
 }
 
 fn srgb_checks(watch: impl Watch) {
+    use images::HeldSrgbImage;
     use vk::Format as F;
-    for (format, volume, lists, report) in [
-        (F::R8G8B8A8_UNORM, false, true, Some((16, 6, 3))),
-        (F::R8G8B8A8_UNORM, false, true, None),
-        (F::R8G8B8A8_UNORM, false, true, Some((15, 6, 3))),
-        (F::R8G8B8A8_UNORM, false, true, Some((16, 5, 3))),
-        (F::R8G8B8A8_UNORM, false, true, Some((16, 6, 2))),
-        (F::R8G8B8A8_UNORM, false, false, Some((16, 6, 3))),
-        (F::R8G8B8A8_UNORM, true, true, Some((16, 6, 3))),
-        (F::R8G8B8A8_UINT, false, true, Some((16, 6, 3))),
-        (F::R8G8B8A8_SRGB, false, false, None),
-    ] {
-        srgbpair::observe_pair_with(format, volume, lists, (16, 16, 6, 3), |twin| {
-            assert_eq!(twin, F::R8G8B8A8_SRGB);
-            Ok(report)
-        }, watch);
+    let pairs = [
+        (F::R8_UNORM, F::R8_SRGB),
+        (F::R8G8_UNORM, F::R8G8_SRGB),
+        (F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB),
+        (F::B8G8R8A8_UNORM, F::B8G8R8A8_SRGB),
+        (F::A8B8G8R8_UNORM_PACK32, F::A8B8G8R8_SRGB_PACK32),
+        (F::BC1_RGB_UNORM_BLOCK, F::BC1_RGB_SRGB_BLOCK),
+        (F::BC1_RGBA_UNORM_BLOCK, F::BC1_RGBA_SRGB_BLOCK),
+        (F::BC2_UNORM_BLOCK, F::BC2_SRGB_BLOCK),
+        (F::BC3_UNORM_BLOCK, F::BC3_SRGB_BLOCK),
+        (F::BC7_UNORM_BLOCK, F::BC7_SRGB_BLOCK),
+    ];
+    // Table 46 force_degamma depends on the format. Vulkan's own-format and
+    // compatible declared-view classes are the only routes that bypass the
+    // remake. Every engine sRGB pair is represented in both directions.
+    for (linear, srgb) in pairs {
+        let plain = HeldSrgbImage {
+            format: linear, pair: None, color: true, sparse: false, volume: false,
+            samples: 1, cube_ok: false, bound_writer: false, shape: (16, 8, 6, 3),
+        };
+        for sparse in [false, true] {
+            let twin = HeldSrgbImage { format: srgb, sparse, ..plain };
+            let declared = HeldSrgbImage { pair: Some(srgb), sparse, ..plain };
+            let cannot_query = |_, _, _| panic!("a declared or own-format view needs no new image");
+            for (requested, held) in [(linear, twin), (srgb, twin), (linear, declared), (srgb, declared)] {
+                assert_eq!(srgbpair::witness_held_pair(requested, held, None, cannot_query, watch), Ok(srgb));
+            }
+        }
+        for (held, lists, report, accepted) in [
+            (plain, true, Some((16, 6, 3)), true),
+            (plain, true, None, false),
+            (plain, true, Some((15, 6, 3)), false),
+            (plain, true, Some((16, 5, 3)), false),
+            (plain, true, Some((16, 6, 2)), false),
+            (plain, false, Some((16, 6, 3)), false),
+            (HeldSrgbImage { samples: 2, ..plain }, true, Some((16, 6, 3)), false),
+            (HeldSrgbImage { volume: true, ..plain }, true, Some((16, 6, 3)), false),
+            (HeldSrgbImage { color: false, ..plain }, true, Some((16, 6, 3)), false),
+            (HeldSrgbImage { sparse: true, ..plain }, true, Some((16, 6, 3)), false),
+            (HeldSrgbImage { bound_writer: true, ..plain }, true, Some((16, 6, 3)), false),
+            (HeldSrgbImage { cube_ok: true, ..plain }, true, Some((16, 6, 3)), true),
+        ] {
+            let result = srgbpair::witness_held_pair(linear, held, Some(lists), |base, twin, cube| {
+                assert_eq!((base, twin, cube), (linear, srgb, held.cube_ok));
+                Ok(report)
+            }, watch);
+            assert_eq!(result == Ok(srgb), accepted);
+            if held.sparse {
+                assert_eq!(result, Err("srgb_pair_sparse_remake_unavailable"));
+            }
+        }
+        let incompatible = HeldSrgbImage { format: F::D32_SFLOAT, pair: Some(srgb), ..plain };
+        assert_eq!(srgbpair::witness_held_pair(linear, incompatible, None, |_, _, _| unreachable!(), watch),
+            Err("srgb_pair_held_format_incompatible"));
+        assert!(srgbpair::witness_held_pair(F::R32_UINT, plain, None, |_, _, _| unreachable!(), watch).is_err());
     }
 }
 
-fn fenced_checks(scope: &mut Scope) {
-    use crate::hle::libs::agc_cmd::op::DRAW_INDEX_2;
-    let at = super::At { queue: AT.queue + 1, ..AT };
-    scope.packet(at, DRAW_INDEX_2, 0, 8, false);
-    let mut bytes = vec![0u8; ring::HEADER_BYTES + 3 * ring::ENTRY_BYTES];
-    bytes[0..4].copy_from_slice(&3u32.to_le_bytes());
-    bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
-    let entries = [
-        (ring::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 17u64, 0u64, at.queue),
-        (ring::CODE_IMAGE_TABLE_ENTRY_MASK, 0, 1 << 7, at.queue),
-        (ring::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 32, 0, at.queue + 1),
-    ];
-    for (i, (code, addr, extra, queue)) in entries.into_iter().enumerate() {
-        let at_byte = ring::HEADER_BYTES + i * ring::ENTRY_BYTES;
-        let b = &mut bytes[at_byte..][..ring::ENTRY_BYTES];
-        b[0..4].copy_from_slice(&(at.seq as u32).to_le_bytes());
-        b[4..8].copy_from_slice(&code.to_le_bytes());
-        b[8..16].copy_from_slice(&addr.to_le_bytes());
-        b[16..20].copy_from_slice(&queue.to_le_bytes());
-        b[20..24].copy_from_slice(&ring::KIND_HOLE.to_le_bytes());
-        b[24..32].copy_from_slice(&extra.to_le_bytes());
+fn pairs(decisions: &[Decision]) -> BTreeMap<&'static str, usize> {
+    let mut by_predicate = BTreeMap::new();
+    for decision in decisions {
+        let bit = match (decision.branch, decision.passed) {
+            (Branch::Accept, true) => 1,
+            (Branch::Refuse, false) => 2,
+            _ => continue,
+        };
+        let id = decision.rule.metadata().0;
+        *by_predicate.entry((id, decision.predicate)).or_insert(0u8) |= bit;
     }
-    ring::observe_table_ring_bytes(&bytes, |queue, seq, refusal| scope.table_refusal(queue, seq, refusal));
-    scope.fence();
+    let mut paired = BTreeMap::new();
+    for ((id, _), mask) in by_predicate {
+        if mask == 3 {
+            *paired.entry(id).or_insert(0) += 1;
+        }
+    }
+    paired
+}
+
+fn report_modes(scope: &Scope) -> BTreeMap<&'static str, Witness> {
+    let mut registered = BTreeMap::<_, Witness>::new();
+    for check in scope.checks.values().flatten() {
+        registered.entry(check.rule.metadata().0).or_default()
+            .mark(check.outcome, check.assumption.is_some());
+    }
+    // Scope can describe a partition/case, but has no authority over
+    // whether the decisive native predicate was actually reached.
+    for witness in registered.values_mut() {
+        witness.pass = false;
+        witness.fail = false;
+        witness.residual = None;
+    }
+    registered
 }
 
 pub(super) fn coverage() -> BTreeMap<&'static str, Witness> {
     let mut scope = Scope::default();
-    {
-        let capture = Capture::new(AT, &mut scope, 11);
+    let capture = Capture::new(AT, &mut scope, 11);
+    // Only the direct producer drivers belong inside this capture. Replay
+    // fallbacks exercise their output with the same watch, outside capture.
+    let ((), decisions) = descriptor_decisions::capture(|| {
         buffer_checks(&capture);
         image_checks(&capture);
         sampler_checks(&capture);
         table_checks(&capture);
         stage_checks(&capture);
         srgb_checks(&capture);
-        // An observation alone cannot make the audit pass. This deliberately
-        // scripted record has no producer marker and is dropped below.
-        capture.exact(super::R::TableNullSelected, true, None);
-        capture.predicate("rdna::translate::mem::table_entry")
-            .exact(super::R::TableNullSelected, true, None);
+        bindless::witness_texel_registration(&capture);
+    });
+    let (bounds, null) = super::super::table_probe::witness_table_entry(&capture);
+    use super::super::{RangeRule as R, selection::Domain};
+    for (slots, expected) in [(&[0][..], 0), (&[1, u32::MAX][..], 1), (&[0, 1][..], 2)] {
+        let mut domain = Domain::default();
+        for &slot in slots { domain.known(slot); }
+        let outcome = domain.outcome();
+        let encodings = if expected == 2 { 2 } else { 1 };
+        assert_eq!(outcome, Outcome::Finite { encodings, pass_bits: expected });
+        capture.record(R::TableNullSelected, 2, outcome, None, Some("table_slot_domain"));
     }
-    fenced_checks(&mut scope);
-    let mut registered = BTreeMap::<_, Witness>::new();
-    for check in scope.checks.values().flatten().filter(|check| {
-        check.native_predicate.is_some_and(|predicate| {
-            let file = predicate.source.file().rsplit(['/', '\\']).next().unwrap_or("");
-            matches!(file, "what_if.rs" | "fmtbuf.rs" | "bindless.rs" | "stagedecode.rs"
-                | "rres_sampler.rs" | "tsharp.rs" | "viewcheck.rs" | "srgbpair.rs")
-        })
-    }) {
-        registered.entry(check.rule.metadata().0).or_default()
-            .mark(check.outcome, check.assumption.is_some());
+    let mut registered = report_modes(&scope);
+    let paired = pairs(&decisions);
+    for (id, count) in paired {
+        // A complete allocation witness covers the Vulkan call and the
+        // allocator. A cache hit alone cannot pass either of them.
+        if id == "binding.register.allocation" && count < 2 { continue; }
+        let witness = registered.entry(id).or_default();
+        witness.pass = true;
+        witness.fail = true;
+    }
+    for (rule, paired) in [(R::TableIndexRejected, bounds), (R::TableNullSelected, null)] {
+        if paired {
+            let witness = registered.entry(rule.metadata().0).or_default();
+            witness.pass = true;
+            witness.fail = true;
+        }
     }
     registered
 }
 
 #[test]
 fn descriptor_catalogue_rejects_scripted_passes_and_inventory_gaps() {
-    let coverage = coverage();
-    assert!(!coverage["table.select.null_selected"].pass);
+    use super::super::RangeRule as R;
+    let mut scope = Scope::default();
+    let capture = Capture::new(AT, &mut scope, 11);
+    for pass in [false, true] {
+        capture.predicate("rdna::translate::mem::table_entry").exact(R::TableNullSelected, pass, None);
+    }
+    let report = report_modes(&scope);
+    assert!(!report["table.select.null_selected"].pass);
+    assert!(!report["table.select.null_selected"].fail);
+    let (_, decisions) = descriptor_decisions::capture(|| {
+        descriptor_decisions::branch(Rule::Range(R::ImageFormatEncoding), Branch::Accept, true);
+        descriptor_decisions::branch(Rule::Range(R::ImageFormatEncoding), Branch::Refuse, false);
+        descriptor_decisions::branch(Rule::Range(R::ImageFormatEncoding), Branch::Accept, false);
+    });
+    assert!(pairs(&decisions).is_empty());
     assert_eq!(CATALOGUE.lines().skip(1).filter(|line| owns(line.split('\t').next().unwrap())).count(), 47);
     let bad = "owner\tid\tprerequisite\tmode\tsource\nfmtbuf.rs::producer\tmissing\tp\tV\tISA";
-    assert_eq!(missing(bad, &coverage).len(), 1);
+    assert_eq!(missing(bad, &report).len(), 1);
+}
+
+#[test]
+fn descriptor_format_and_sampler_unmapped_domains_use_native_results() {
+    use super::super::RangeRule as R;
+    let mut scope = Scope::default();
+    let capture = Capture::new(AT, &mut scope, 11);
+    // AMD RDNA2 ISA Tables 45/47: FORMAT is nine bits, including the
+    // reserved encodings. Compare each entry to the native format map.
+    images::observe_texture_fields([None; 8], None, false, &capture);
+    let rows = scope.checks[&AT].iter().filter(|row| row.rule == Rule::Range(R::ImageFormatEncoding));
+    let mut checked = 0;
+    for row in rows {
+        let Outcome::Finite { encodings, pass_bits } = row.outcome else { panic!("format block") };
+        let start = row.value.unwrap() as u16;
+        for i in 0..encodings {
+            let format = start + u16::from(i);
+            assert_eq!(pass_bits & (1 << i) != 0, vkformat::preferred(format).is_ok(), "T# format {format}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 512);
+    assert!(vkformat::preferred(56).is_ok());
+    assert!(vkformat::preferred(511).is_err());
+    sampler::witness_unmapped_flags();
 }
 
 #[test]

@@ -66,6 +66,7 @@ pub use refill_overwrite::covered_layers as covered_layers_of;
 use stagingretire::upload;
 use tsharp::envelope;
 pub(in crate::gpu::native_frame) use tsharp::srgbpair;
+pub use srgbpair::HeldSrgbImage;
 
 use super::prtpics::policy::Policy as PicturePolicy;
 use super::dccextent;
@@ -2099,6 +2100,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         let r = self.unproven_view(image, base, lo, hi, layers);
         self.contents.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.alias_holes.len(), e.incomplete, r);
         r
+    }
+
+    fn held_srgb_image(&self, base: u64) -> Option<HeldSrgbImage> {
+        self.held_srgb_image_at(base)
     }
 
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {

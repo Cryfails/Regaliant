@@ -5,6 +5,7 @@ use crate::gpu::native_frame::issue::seam::BookRef;
 use std::cell::{Cell, RefCell};
 
 pub(in crate::gpu::native_frame) mod selection;
+pub(in crate::gpu::native_frame) mod table_probe;
 
 #[cfg(test)]
 pub(in crate::gpu::native_frame) mod witnesses;
@@ -548,6 +549,99 @@ pub(crate) trait Watch: Copy {
         self.record(rule, 0, Outcome::Selector { taken, route }, None, None);
     }
 }
+
+// The catalogue gate takes its branch evidence from production decisions.
+// Replay reports are useful for checking evaluation modes, but their labels
+// cannot attest that a producer took a branch.
+#[cfg(test)]
+pub(crate) mod descriptor_decisions {
+    use super::Rule;
+    use std::{cell::RefCell, panic::Location};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Branch {
+        Accept,
+        Refuse,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Decision {
+        pub(crate) rule: Rule,
+        pub(crate) predicate: &'static Location<'static>,
+        pub(crate) branch: Branch,
+        pub(crate) passed: bool,
+    }
+
+    thread_local! {
+        static DECISIONS: RefCell<Option<Vec<Decision>>> = const { RefCell::new(None) };
+    }
+
+    #[track_caller]
+    pub(crate) fn branch(rule: Rule, branch: Branch, passed: bool) {
+        record(rule, branch, passed, Location::caller());
+    }
+
+    fn record(rule: Rule, branch: Branch, passed: bool, predicate: &'static Location<'static>) {
+        DECISIONS.with_borrow_mut(|slot| {
+            if let Some(decisions) = slot {
+                decisions.push(Decision { rule, predicate, passed, branch });
+            }
+        });
+    }
+
+    pub(crate) fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<Decision>) {
+        use crate::gpu::desc::witness::{self, Check};
+        use super::RangeRule as R;
+        let _restore = Restore(DECISIONS.with_borrow_mut(|slot| slot.replace(Vec::new())));
+        let value = witness::with_listener(|check, passed, predicate| {
+            let branch = if passed { Branch::Accept } else { Branch::Refuse };
+            let rule = match check {
+                Check::Type => R::BufferType,
+                Check::Bits => R::BufferBits,
+                Check::Extent => R::BufferOob,
+            };
+            record(Rule::Range(rule), branch, passed, predicate);
+        }, run);
+        (value, DECISIONS.with_borrow_mut(|slot| slot.take().unwrap()))
+    }
+
+    pub(crate) fn outside<T>(run: impl FnOnce() -> T) -> T {
+        let _restore = Restore(DECISIONS.with_borrow_mut(Option::take));
+        run()
+    }
+
+    struct Restore(Option<Vec<Decision>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DECISIONS.with_borrow_mut(|slot| *slot = self.0.take());
+        }
+    }
+}
+
+// This expression returns the native predicate unchanged. Outside unit tests
+// it expands to the original expression, with no instrumentation in the binary.
+macro_rules! descriptor_branch {
+    (root $rule:ident, $accept:expr) => {
+        $crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch!(@decision
+            $crate::gpu::native_frame::issue::allwhy::what_if::Rule::$rule, $accept)
+    };
+    ($rule:ident, $accept:expr) => {
+        $crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch!(@decision
+            $crate::gpu::native_frame::issue::allwhy::what_if::Rule::Range(
+                $crate::gpu::native_frame::issue::allwhy::what_if::wifrange::RangeRule::$rule), $accept)
+    };
+    (@decision $rule:expr, $accept:expr) => {{
+        let accept = $accept;
+        #[cfg(test)]
+        {
+            use $crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_decisions::{self, Branch};
+            let branch = if accept { Branch::Accept } else { Branch::Refuse };
+            descriptor_decisions::branch($rule, branch, accept);
+        }
+        accept
+    }};
+}
+pub(crate) use descriptor_branch;
 
 /// A producer opts in at the point that it evaluates the native predicate.
 /// Ordinary Watch records have no predicate marker.

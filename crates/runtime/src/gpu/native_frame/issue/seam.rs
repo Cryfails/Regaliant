@@ -1948,6 +1948,9 @@ pub trait ImageStore {
 
     fn observe_image_reads(&self, _base: u64, _lo: u32, _hi: u32, _layers: (u32, u32), _evidence: &mut super::allwhy::Evidence) {}
 
+    /// Replay-only view of the current image incarnation at this base.
+    fn held_srgb_image(&self, _base: u64) -> Option<super::super::images::HeldSrgbImage> { None }
+
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
         let _ = (tsharp, write, uses);
         Vec::new()

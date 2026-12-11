@@ -22,6 +22,7 @@
 
 #![allow(dead_code)]
 
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch;
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -588,20 +589,26 @@ pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, 
     census_note(s, &rule_notes(s, caps, uses));
     for (word, table) in s.iter().zip(UNMAPPED.iter()) {
         for &(mask, name) in *table {
-            if permits_flag(name, caps.non_seamless, uses.degamma_view) {
-                continue;
-            }
-            if word & mask != 0 {
+            if !sampler_flag_allowed(word & mask != 0, name, caps.non_seamless, uses.degamma_view) {
                 return refuse(BITS_UNMAPPED, name);
             }
         }
     }
     let addr = |lo: u32, axis: &'static str| -> Result<Addr, SamplerRefusal> {
-        address_mode(field(s[0], lo, 3), caps.mirror_once).ok_or(SamplerRefusal { name: ADDR_MODE, field: axis })
+        let mode = address_mode(field(s[0], lo, 3), caps.mirror_once);
+        #[cfg(test)]
+        descriptor_branch!(SamplerAddress, mode.is_some());
+        mode.ok_or(SamplerRefusal { name: ADDR_MODE, field: axis })
     };
     let addr = [addr(0, "clamp_x")?, addr(3, "clamp_y")?, addr(6, "clamp_z")?];
-    let Some(border) = border_mode(border_type(s)) else { return refuse(BORDER_TABLE, "border_color_type") };
-    let Some(mip) = mip_mode(field(s[2], 26, 2)) else { return refuse(BITS_UNMAPPED, "mip_filter") };
+    let border = border_mode(border_type(s));
+    #[cfg(test)]
+    descriptor_branch!(SamplerBorder, border.is_some());
+    let Some(border) = border else { return refuse(BORDER_TABLE, "border_color_type") };
+    let mip = mip_mode(field(s[2], 26, 2));
+    #[cfg(test)]
+    descriptor_branch!(SamplerMip, mip.is_some());
+    let Some(mip) = mip else { return refuse(BITS_UNMAPPED, "mip_filter") };
     let (mag, min) = (field(s[2], 20, 2), field(s[2], 22, 2));
     let ratio = field(s[0], 9, 3);
     if !ratio_valid(ratio) {
@@ -609,17 +616,22 @@ pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, 
     }
     // Ratio 0 is 1:1 (anisotropy off). A ratio 1..4 is `aniso_rule`: it never refuses (a named, counted rule).
     let aniso = aniso_rule(s, caps).0;
+    #[cfg(test)]
+    if ratio > 0 { descriptor_branch!(SamplerAnisoOffer, aniso != 0); }
     // The secondary bias: scaled by the perf_mod of the T#s the sampler is used with, which must be known (`SampleUses::perf_mod`).
     let sec = lod_bias_sec_raw(s);
-    let Some(sec_bias) = secondary_bias(sec, uses.perf_mod) else {
+    let sec_bias = secondary_bias(sec, uses.perf_mod);
+    #[cfg(test)]
+    descriptor_branch!(SamplerPair, sec_bias.is_some());
+    let Some(sec_bias) = sec_bias else {
         return refuse(BITS_UNMAPPED, "lod_bias_sec");
     };
     let lod_bias = primary_bias(s[2]) + sec_bias;
-    if bias_exceeds_offer(lod_bias, caps.max_lod_bias) {
+    if !descriptor_branch!(SamplerBias, !bias_exceeds_offer(lod_bias, caps.max_lod_bias)) {
         return refuse(BITS_UNMAPPED, "lod_bias");
     }
     let (min_lod, max_lod) = (field(s[1], 0, 12), field(s[1], 12, 12));
-    if !lod_order_valid(mip, min_lod, max_lod) {
+    if !descriptor_branch!(SamplerLod, lod_order_valid(mip, min_lod, max_lod)) {
         return refuse(BITS_UNMAPPED, "max_lod_below_min");
     }
     Ok(SamplerSpec {
@@ -628,8 +640,54 @@ pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, 
     })
 }
 
+#[inline]
+fn sampler_flag_allowed(set: bool, name: &str, non_seamless: bool, degamma_view: bool) -> bool {
+    descriptor_branch!(SamplerBits, permits_flag(name, non_seamless, degamma_view) || !set)
+}
+
 fn permits_flag(name: &str, non_seamless: bool, degamma_view: bool) -> bool {
     (name == "disable_cube_wrap" && non_seamless) || (name == "force_degamma" && degamma_view)
+}
+
+#[cfg(test)]
+pub(in crate::gpu) fn witness_unmapped_flags() {
+    for cube in [false, true] {
+        for degamma in [false, true] {
+            let caps = SamplerCaps { non_seamless: cube, mirror_once: true,
+                anisotropy: true, max_lod_bias: 16.0, max_anisotropy: 16.0 };
+            let uses = SampleUses { degamma_view: degamma, ..Default::default() };
+            for (index, fields) in UNMAPPED.into_iter().enumerate() {
+                for &(mask, name) in fields {
+                    // Table 46 fields have contiguous masks. The reserved
+                    // word-3 range is a zero/nonzero test because no value
+                    // of any reserved bit is accepted. Exercise its zero
+                    // case, each set bit and the maximum encoding.
+                    let values: Vec<u32> = if name == "s3_reserved" {
+                        std::iter::once(0)
+                            .chain((0..32).map(|shift| 1 << shift).filter(|bit| mask & bit != 0))
+                            .chain(std::iter::once(mask)).collect()
+                    } else {
+                        let shift = mask.trailing_zeros();
+                        (0..=mask >> shift).map(|value| value << shift).collect()
+                    };
+                    for value in values {
+                        let mut raw = [0; 4];
+                        raw[index] = value;
+                        let allowed = value == 0 || match name {
+                            "force_degamma" => degamma,
+                            "disable_cube_wrap" => cube,
+                            _ => false,
+                        };
+                        let result = decode_for(raw, false, caps, uses);
+                        assert_eq!(result.is_ok(), allowed, "{name} {value:#x}");
+                        if let Err(error) = result {
+                            assert_eq!((error.name, error.field), (BITS_UNMAPPED, name));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn address_mode(value: u32, mirror_once: bool) -> Option<Addr> {
@@ -661,7 +719,7 @@ fn mip_mode(value: u32) -> Option<Mip> {
     }
 }
 
-fn ratio_valid(ratio: u32) -> bool { ratio <= 4 }
+fn ratio_valid(ratio: u32) -> bool { descriptor_branch!(SamplerRatio, ratio <= 4) }
 
 fn secondary_bias(sec: i32, perf_mod: Option<u8>) -> Option<i32> {
     if sec == 0 { Some(0) } else { perf_mod.map(|k| lod_bias_sec_scaled(sec, k)) }
@@ -726,12 +784,12 @@ pub(in crate::gpu) fn observe_native_fields_with_caps(
                 O::Exact(true)
             } else if (name == "disable_cube_wrap" && non_seamless.is_none()) || (name == "force_degamma" && degamma.is_none()) {
                 O::Unresolved("sampler_flag_applicability_unproved")
-            } else if permits_flag(name, non_seamless.unwrap_or(false), degamma.unwrap_or(false)) {
+            } else if sampler_flag_allowed(true, name, non_seamless.unwrap_or(false), degamma.unwrap_or(false)) {
                 O::NotApplicable("sampler_flag_has_native_equivalent")
             } else {
                 word.map_or(O::MaskEqual { mask, expected: 0 }, |_| O::Exact(false))
             };
-            watch.predicate("rres_sampler::permits_flag").record(R::SamplerBits, 0, outcome, word.map(|w| u64::from(w & mask)), Some(BITS_UNMAPPED));
+            watch.predicate("rres_sampler::sampler_flag_allowed").record(R::SamplerBits, 0, outcome, word.map(|w| u64::from(w & mask)), Some(BITS_UNMAPPED));
         }
     }
     // VUID-VkSamplerCreateInfo-mipLodBias-01069: the absolute value of

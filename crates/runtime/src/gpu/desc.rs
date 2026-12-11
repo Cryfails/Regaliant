@@ -3,6 +3,45 @@
 //! Field layouts from Mesa `src/amd/registers/gfx10-rsrc.json` (MIT; see
 //! docs/PROVENANCE.md and docs/RENDERER.md).
 
+// This module is also compiled by standalone descriptor tests. Keep its
+// test-only observer independent of the frame renderer.
+#[cfg(test)]
+pub(crate) mod witness {
+    use std::{cell::Cell, panic::Location};
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Check {
+        Type,
+        Bits,
+        Extent,
+    }
+
+    type Listener = fn(Check, bool, &'static Location<'static>);
+    thread_local! {
+        static LISTENER: Cell<Option<Listener>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn with_listener<T>(listener: Listener, run: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Listener>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LISTENER.with(|slot| slot.set(self.0));
+            }
+        }
+        let _restore = Restore(LISTENER.with(|slot| slot.replace(Some(listener))));
+        run()
+    }
+
+    #[track_caller]
+    pub(super) fn decided(check: Check, passed: bool) {
+        LISTENER.with(|slot| {
+            if let Some(listener) = slot.get() {
+                listener(check, passed, Location::caller());
+            }
+        });
+    }
+}
+
 fn bits(v: u32, lo: u32, n: u32) -> u32 {
     (v >> lo) & ((1u32 << n) - 1)
 }
@@ -122,13 +161,14 @@ impl Vsharp {
     /// there has no meaning to read. Cost: two mask tests per V# a stage reads, once at its preparation (`stagedecode` `resolve`, through
     /// `fmtbuf::v_sharp_fields`), and the same two in the resolver kernel for a V# a shader wrote.
     pub fn unmapped_field(&self) -> Option<&'static str> {
-        if !Self::buffer_type_valid(self.raw[3]) {
-            Some(V_TYPE_NOT_BUFFER)
-        } else if !Self::buffer_bits_valid(self.raw[3]) {
-            Some(V_WORDS_UNMAPPED)
-        } else {
-            None
-        }
+        let buffer = Self::buffer_type_valid(self.raw[3]);
+        #[cfg(test)]
+        witness::decided(witness::Check::Type, buffer);
+        if !buffer { return Some(V_TYPE_NOT_BUFFER); }
+        let valid = Self::buffer_bits_valid(self.raw[3]);
+        #[cfg(test)]
+        witness::decided(witness::Check::Bits, valid);
+        (!valid).then_some(V_WORDS_UNMAPPED)
     }
 
     /// Whether NUM_RECORDS counts records of `stride` bytes. RDNA2 ISA 8.1.5 (tables 33 and 35): the structured checks
@@ -159,7 +199,10 @@ impl Vsharp {
     /// out of range for every access under every select (0 and 1: index >= 0; 2: the check itself; 3: offset + payload > 0).
     /// The resolver kernel (`rdna::kernels::desc_resolve`) and `resolve::buffer_record` are the same rule.
     pub fn isa_bytes(&self) -> Option<u64> {
-        Self::isa_byte_extent_bounded(self.num_records, self.oob_select).then(|| self.extent())
+        let bounded = Self::isa_byte_extent_bounded(self.num_records, self.oob_select);
+        #[cfg(test)]
+        witness::decided(witness::Check::Extent, bounded);
+        bounded.then(|| self.extent())
     }
 
     pub(crate) fn isa_byte_extent_bounded(records: u32, select: u8) -> bool {

@@ -38,6 +38,8 @@
 //! Cost: none per frame; a table lookup per T# use for the nine formats here and none for any other (one device query per format,
 //! kept). The 10_10_10_2 repack is one rotate per texel in the CPU detile of an upload, for those textures only.
 
+#[cfg(test)]
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch;
 use super::*;
 
 /// The channel order of a Vulkan format that holds the stored channels as they are (stored channel i is component i).
@@ -287,11 +289,15 @@ pub fn kind_format(id: u16) -> Option<vk::Format> {
     preferred(id).ok().map(|format| format.format)
 }
 
-pub(super) fn preferred(id: u16) -> Result<NativeFormat, &'static str> {
-    if let Some(format) = base_format(id) {
+pub(in crate::gpu::native_frame) fn preferred(id: u16) -> Result<NativeFormat, &'static str> {
+    let base = base_format(id);
+    let formats = if base.is_none() { candidates(id) } else { None };
+    #[cfg(test)]
+    descriptor_branch!(ImageFormatEncoding, base.is_some() || formats.is_some());
+    if let Some(format) = base {
         return Ok(NativeFormat { format, chan: IDENTITY_CHAN });
     }
-    let (_, formats) = candidates(id).ok_or(name::TEXTURE_FORMAT)?;
+    let (_, formats) = formats.ok_or(name::TEXTURE_FORMAT)?;
     let first = &formats[0];
     Ok(NativeFormat { format: first.format, chan: first.chan })
 }

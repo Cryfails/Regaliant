@@ -8,6 +8,7 @@
 //! headers, AMD's RDNA 2 instruction set manual, AMD-authored Mesa code). A field with no citation is refused by
 //! name (`stage_prepare_failed`, detail `ps_input_offset`), never read as a guess.
 
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch;
 use super::issue::allwhy::what_if::{Outcome as RangeOutcome, wifrange::{RangeRule as R, Watch}};
 use super::compute::{self, AgcRegistry, GuestRange, Lookup, ProgramRegistry, content_hash, program_extent, refusal as cs_refusal};
 use super::draw::{CodeStore, Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
@@ -1975,16 +1976,16 @@ pub(super) fn store_form_bindless(spec: &Spec) -> bool {
 /// prove is 0 takes Vulkan's layer clamp (`translate::mem::slice_clamp`), and the draw views the T# as a 2D array of layerCount 1
 /// (`ImageUses::array_form`). Any other pair is `image_type_not_dim`.
 fn dim_agrees(dim: &mut ImageDim, f: &translate::MimgFacts) -> bool {
-    if f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+    let exact = f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim));
+    let promoted = !exact && translate::array_view_of_2d(*dim, f);
+    if !descriptor_branch!(ResourceSpec, exact || promoted) { return false; }
+    if exact {
         // A 2D T# the code also reads with the 2D-array DIM: the translation reads the one layer it is for the 2D-array instruction (its
         // slice is dropped, the clamp to the one layer).
         return true;
     }
-    if translate::array_view_of_2d(*dim, f) {
-        *dim = ImageDim::D2Array;
-        return true;
-    }
-    false
+    *dim = ImageDim::D2Array;
+    true
 }
 
 /// Sample an existing run-all word through the same lax reader. A zero
@@ -2250,7 +2251,7 @@ impl<C: Census> NativeStages<C> {
         // A registered program has the size its `sceAgcCreateShader` call gave (the compute lane's `hash_program`
         // takes it the same way). An address no registration names is read to its first s_endpgm, which is proven to
         // be the program's end only where no branch leaves that prefix (`closed_prefix`).
-        Ok(match lookup {
+        let result = (|| Ok(match lookup {
             Lookup::Registered { size, .. } => {
                 if size < 4 {
                     return Err(cs_refusal::PGM_UNREADABLE);
@@ -2266,7 +2267,10 @@ impl<C: Census> NativeStages<C> {
             Lookup::Moving => return Err(cs_refusal::PGM_REGISTRATION_MOVED),
             Lookup::Refused(name) => return Err(name),
             Lookup::Absent => Self::unregistered_words(arena, addr)?,
-        })
+        }))();
+        #[cfg(test)]
+        descriptor_branch!(ResourcePlan, result.is_ok());
+        result
     }
 
     fn decode_words(words: Vec<u32>, hash: u64) -> Result<Arc<Code>, &'static str> {
@@ -2607,7 +2611,7 @@ impl<C: Census> NativeStages<C> {
         let out = (|| -> Result<Arc<Facts>, Refuse> {
             let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(super::issue::seam::BookRef::Plain(&self.none)), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch), watch: () };
             let mut stood = Vec::new();
-            let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, &mut table_extents, &mut stood, None)?;
+            let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, &mut table_extents, &mut stood, None, None)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr, None);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
             // `--run-all`: what the reads took in place of a refusal (words in an arena gap read as zero, an unbounded pointer
@@ -2643,7 +2647,7 @@ impl<C: Census> NativeStages<C> {
 
     /// The descriptors of the plan's resources, read through the arena, and their specs.
     fn resolve<const OBSERVE: bool, S: TableCounter>(&self, guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, planned: &Planned, user: &[u32], addr: u64,
-        table_extents: &mut S, stood: &mut Vec<StandIn>, mut observation: Option<(&str, &mut Evidence)>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
+        table_extents: &mut S, stood: &mut Vec<StandIn>, mut observation: Option<(&str, &mut Evidence)>, image_observation: Option<(&dyn super::issue::seam::ImageStore, &[Vec<super::images::Fetch>])>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
         let plan = &planned.plan;
         let watch = guest.watch;
         let mut resources = Vec::with_capacity(plan.resources.len());
@@ -2727,7 +2731,12 @@ impl<C: Census> NativeStages<C> {
                 let mut any_gpu = false;
                 let mut missing_word = false;
                 for (k, p) in res.dwords.iter().take(8).enumerate() {
-                    let v = match guest.chain_prov(p, user, addr) {
+                    let resolved = guest.chain_prov(p, user, addr);
+                    #[cfg(test)]
+                    if !matches!(resolved, Ok(Val::Gpu(_))) {
+                        descriptor_branch!(ResourceWord, resolved.is_ok());
+                    }
+                    let v = match resolved {
                         Ok(value) => value,
                         Err(error) if OBSERVE => {
                             let words = watch.predicate("GuestReader::chain_prov");
@@ -2813,16 +2822,24 @@ impl<C: Census> NativeStages<C> {
                             if let Some(facts) = facts {
                                 observe_resource_dim(known[3], known[4], facts, watch);
                             }
+                            let (store, fetches) = image_observation.unzip();
+                            let (degamma, no_degamma) = super::compute::dispatch_degamma(fetches.and_then(|fetches| fetches.get(i)), plan, |p| {
+                                match guest.chain_prov(p, user, addr) {
+                                    Ok(Val::Known(word)) => Some(word),
+                                    _ => None,
+                                }
+                            });
                             let uses = facts.map(|facts| super::issue::seam::ImageUses {
+                                degamma, no_degamma,
                                 plain_form: facts.dims.contains(&1),
                                 array_form: facts.dims.contains(&5),
                                 ..Default::default()
                             });
-                            super::images::observe_texture_fields(known, uses, res.written, watch);
+                            super::images::observe_texture_fields_in(known, uses, res.written, store, watch);
                             if samples.iter().any(Option::is_some) {
                                 let words = std::array::from_fn(|k| known[k].or(samples[k]));
                                 watch.under_taint("run_all_saved_descriptor_word_sample", || {
-                                    super::images::observe_texture_fields(words, uses, res.written, watch);
+                                    super::images::observe_texture_fields_in(words, uses, res.written, store, watch);
                                 });
                             }
                         },
@@ -2988,6 +3005,13 @@ impl<C: Census> NativeStages<C> {
             watch.resource(index);
             let result = (|| -> Result<(), Refuse> {
                 let source = guest.chain_ptr(&load.ptr, user, addr);
+                #[cfg(test)]
+                {
+                    descriptor_branch!(SgprSource, source.is_ok());
+                    if !matches!(source, Ok(Addr::Gpu(_))) {
+                        descriptor_branch!(SgprAddress, source.is_ok());
+                    }
+                }
                 if watch.enabled() {
                     let proof = watch.predicate("GuestReader::chain_ptr");
                     proof.assumed(R::SgprSource, 0, source.is_ok(), "the_stage_uses_this_scalar_load",
@@ -3036,6 +3060,8 @@ impl<C: Census> NativeStages<C> {
                     let start = at;
                     let dword = out + ((start - base) / 4) as u32;
                     let word = guest.word(at);
+                    #[cfg(test)]
+                    descriptor_branch!(SgprWord, word.is_ok());
                     if watch.enabled() {
                         let words = watch.predicate("GuestReader::word");
                         let part = (dword - out) as u8;
@@ -3065,6 +3091,8 @@ impl<C: Census> NativeStages<C> {
                             let range = GuestRange { base: start, len: at - start };
                             // The draw checks this range's device address and skipped writers before issuing the copy.
                             let placement = guest.arena.locate(range);
+                            #[cfg(test)]
+                            descriptor_branch!(SgprPlacement, placement.is_ok());
                             watch.predicate("Arena::locate").assumed(R::SgprPlacement, 0, placement.is_ok(),
                                 "ordered_device_source_selected", Some(range.base), placement.as_ref().err().copied());
                             if watch.enabled() {
@@ -3074,6 +3102,8 @@ impl<C: Census> NativeStages<C> {
                                         .unknown_payload(R::SgprWord, word as u8, Some(base + 4 * word));
                                 }
                                 let hole = guest.arena.save_hole(range);
+                                #[cfg(test)]
+                                if placement.is_ok() { descriptor_branch!(SgprContents, hole.is_none()); }
                                 watch.predicate("Arena::save_hole").assumed(R::SgprContents, 0, hole.is_none(), "ordered_device_source_selected", Some(range.base), hole.map(not_proven_detail));
                                 if placement.is_err() || hole.is_some() { continue; }
                             }
@@ -3337,7 +3367,7 @@ impl<C: Census> NativeStages<C> {
             }
             let user = stage_user(regs, data, count);
             let guest = super::guest::GuestReader::<true, _> { arena: mem.arena, stale: &Default::default(), unrun, blanket: false, log: None, sub: mem.sub, lax: None, watch };
-            let _ = self.resolve(&guest, &planned, user, addr, &mut (), &mut Vec::new(), Some((stage, evidence)));
+            let _ = self.resolve(&guest, &planned, user, addr, &mut (), &mut Vec::new(), Some((stage, evidence)), Some((mem.images, &super::images::fetches(&code.insts, &planned.plan))));
             let _ = Self::sgpr_block(&guest, &planned.plan, user, addr, Some((stage, evidence)));
             evidence.unevaluated(format!("{stage}_translation_key:prepared_stage_spec"));
         }

@@ -11,6 +11,39 @@ pub(in crate::gpu::native_frame) enum Slot {
     Unknown,
 }
 
+#[derive(Default)]
+pub(in crate::gpu::native_frame) struct Domain {
+    null: bool,
+    bound: bool,
+}
+
+impl Domain {
+    pub(in crate::gpu::native_frame) fn known(&mut self, entry: u32) {
+        if rdna::translate::table_slot_is_bound(entry) {
+            self.bound = true;
+        } else {
+            self.null = true;
+        }
+    }
+
+    pub(in crate::gpu::native_frame) fn unproved(&mut self) {
+        // table_entry compares the packed entry with slot 0. Every
+        // allocated packed slot has a positive index, irrespective of
+        // numeric class. These representatives exhaust that distinction.
+        self.known(0);
+        self.known(1);
+    }
+
+    pub(in crate::gpu::native_frame) fn outcome(self) -> Outcome {
+        match (self.null, self.bound) {
+            (false, false) => Outcome::NotApplicable("table_has_no_in_range_slot"),
+            (true, false) => Outcome::Finite { encodings: 1, pass_bits: 0 },
+            (false, true) => Outcome::Finite { encodings: 1, pass_bits: 1 },
+            (true, true) => Outcome::Finite { encodings: 2, pass_bits: 2 },
+        }
+    }
+}
+
 /// rdna::translate::mem::table_entry takes u32(byte_offset) >> 5.
 /// Its two guards are raw < len and the selected entry != 0.
 /// Partition by index first, then by exactly the two classes of bound

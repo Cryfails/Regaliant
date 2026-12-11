@@ -1074,6 +1074,10 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
                 );
                 let capture = super::allwhy::what_if::wifrange::Capture::new(*at, D::what_if(collected), cx.io.rec.write_epoch());
                 dispatch.what_if_binding_ranges(at, d, program, regs, cx, &capture);
+                if let Some(evidence) = evidence.as_mut() {
+                    evidence.observe_table_slots = true;
+                    evidence.want_table_probe = D::what_if(collected).table_probe_wanted();
+                }
             }
             if D::ENABLED {
                 // A hole from closing the previous draw belongs to that draw.
@@ -1105,6 +1109,15 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
             let holes = &w.holes.0[start..];
             let first = super::allwhy::first_hole(holes, *at, v);
             let mut evidence = evidence.expect("run-all evidence");
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                let scope = D::what_if(&mut w.allwhy);
+                for (resource, outcome) in std::mem::take(&mut evidence.table_slot_domains) {
+                    scope.table_slot_domain(*at, resource, outcome);
+                }
+                if let Some(job) = evidence.table_probe.take() {
+                    scope.enqueue_table_probe(*at, job);
+                }
+            }
             w.images.observe_image_writes(at.cmd(), v == Verdict::Done, &mut evidence, Some(super::allwhy::CommandHoles { at: *at, start, holes }));
             let observed = D::collecting(&mut w.allwhy);
             observed.own_command_holes(start, &w.holes.0[start..]);

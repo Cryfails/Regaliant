@@ -95,10 +95,11 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             bindless::what_if_texel_support(format, feature).expect("device offer loaded")
         }, v, &mine, class, storage, v.stride, placed.range.len, offset, watch);
         match result {
-            Ok((fmtbuf::TexelBind::View { range, .. }, class, info)) => {
+            Ok((fmtbuf::TexelBind::View { format, range }, class, info)) => {
                 let binding = slots.and_then(|slots| slots.res.iter().filter(|slot| slot.res as usize == index)
                     .map(|slot| slot.binding).find(|&binding| bindless::array_dim_class(binding).is_some_and(|(_, k)| k == class.code())));
-                bindless::observe_texel_registration(binding, storage, range, info.back, placed.buf, watch);
+                let table = bindless::existing();
+                bindless::observe_texel_registration_in(binding, storage, range, info.back, placed.buf, format, table.as_deref(), watch);
             }
             Ok((fmtbuf::TexelBind::Raw { view_refusal, .. }, _, _)) => match addressed {
                 Some(addressed) => watch.record(R::TexelRoute, 1, RangeOutcome::Exact(addressed), None, Some(view_refusal)),
@@ -466,8 +467,9 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         if res.formatted { super::super::fmtbuf::observe_vsharp_format(known[3], watch); }
                     }
                     ResKind::Image => {
-                        let uses = image_uses.get(i).copied();
-                        super::super::images::observe_texture_fields(known, uses, res.written, watch);
+                        let (degamma, no_degamma) = super::dispatch_degamma(fetches.get(i), plan, |p| guest.prov(p, &user, code_base).ok());
+                        let uses = image_uses.get(i).map(|uses| super::super::issue::seam::ImageUses { degamma, no_degamma, ..*uses });
+                        super::super::images::observe_texture_fields_in(known, uses, res.written, Some(&*cx.images), watch);
                     }
                     ResKind::Sampler => crate::gpu::native_pass::rres_sampler::observe_native_fields([known[0], known[1], known[2], known[3]], None, watch),
                     _ => {}

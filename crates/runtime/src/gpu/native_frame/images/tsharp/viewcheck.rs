@@ -243,6 +243,7 @@ pub(super) fn observe(
     uses: Option<ImageUses>,
     storage: bool,
     native: Option<Result<Option<vkformat::NativeFormat>, &'static str>>,
+    store: Option<&dyn ImageStore>,
     watch: impl Watch,
 ) {
     if words.iter().any(Option::is_none) {
@@ -275,11 +276,8 @@ pub(super) fn observe(
             watch.predicate("tsharp::degamma_uses_allowed")
                 .result(R::ImageSrgbPair, &Err::<vk::Format, _>(name::TEXTURE_DEGAMMA_MIXED));
         } else {
-            srgbpair::observe_pair(&spec, watch);
+            srgbpair::observe_pair(&spec, store, watch);
         }
-        // The preview evaluates a fresh dense source against the offer. A held
-        // image contributes its declared format list through the native store.
-        watch.unknown(R::ImageSpec, "image_view_srgb_pair_requires_source_incarnation");
         return;
     }
     let (Some(device), Some(offer)) = (crate::gpu::vk::try_ctx(), crate::gpu::offer::current())

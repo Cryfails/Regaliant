@@ -24,6 +24,8 @@
 //! The device's own limits (`maxTexelBufferElements`, the texel buffer offset alignment, `maxVertexInputAttributeOffset`,
 //! `maxVertexInputBindingStride`) and the format's feature flags are checked against the same function's output by the callers.
 
+#[cfg(test)]
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch;
 use ash::vk;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch;
 use rdna::format::{self, Num};
@@ -237,7 +239,10 @@ pub fn map(format: u16, dst_sel: u16) -> Result<Mapped, &'static str> {
 
 
 fn native_format(format: u16) -> Option<(vk::Format, rdna::format::Format)> {
-    Some((vulkan(format)?, super::images::format_table::guest(format)?))
+    let mapped = vulkan(format).and_then(|vk| super::images::format_table::guest(format).map(|guest| (vk, guest)));
+    #[cfg(test)]
+    descriptor_branch!(BufferFormat, mapped.is_some());
+    mapped
 }
 
 /// `map` for a program that takes the first `used` components of the V#'s value (1 to 4): the swizzle of the others is not seen.
@@ -731,6 +736,12 @@ pub(super) fn texel_view_with_watch(
         view_len_elements.checked_add(lead).is_none_or(|n| n > u64::from(l.max_texel_elements))
     });
     let unaligned = lead.is_none();
+    #[cfg(test)]
+    {
+        descriptor_branch!(TexelOffer, !unsupported);
+        descriptor_branch!(TexelAlign, !unaligned);
+        if !unaligned { descriptor_branch!(TexelLimit, !over_limit); }
+    }
     if watch.enabled() {
         let watch = watch.predicate("fmtbuf::texel_view_with_watch");
         watch.record(R::TexelOffer, 0, Outcome::Selector { taken: !unsupported, route: "device_offers_texel_view_format" }, Some(u64::from(unified)), None);

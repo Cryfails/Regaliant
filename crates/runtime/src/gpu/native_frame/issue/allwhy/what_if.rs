@@ -49,6 +49,8 @@ impl Policy for On {
 
     fn collecting(state: &mut Scope) -> &mut Scope { state }
     fn finish(mut state: Scope, frame: &Frame, totals: &mut Summary, text: &mut String) {
+        let probes = std::mem::take(&mut state.table_probes);
+        probes.finish(state.fenced, &mut state);
         state.canonical(frame);
         state.report(frame.frame, text, totals);
     }
@@ -163,6 +165,7 @@ pub(crate) enum Outcome {
     NotApplicable(&'static str),
     /// An external result that needs the actual operation.
     Residual(&'static str),
+    RuntimeCall(&'static str),
     Unresolved(&'static str),
 }
 
@@ -325,6 +328,8 @@ pub(crate) struct Scope {
     snapshots: Vec<Snapshot>,
     early_indirect: BTreeMap<At, (GuestRange, Indirect)>,
     table_refusals: BTreeMap<(u32, u64), Vec<crate::gpu::native_frame::ring::TableRefusal>>,
+    table_probes: wifrange::table_probe::Queue,
+    table_slots_observed: BTreeSet<(At, usize)>,
 }
 
 struct Snapshot {
@@ -358,10 +363,72 @@ impl Scope {
         self.table_refusals.entry((queue, u64::from(seq))).or_default().push(refusal);
     }
 
+    pub(in crate::gpu::native_frame) fn table_probe_wanted(&self) -> bool {
+        self.table_probes.can_enqueue()
+    }
+
+    pub(in crate::gpu::native_frame) fn enqueue_table_probe(&mut self, at: At, result: Result<wifrange::table_probe::Job, &'static str>) {
+        if let Err(why) = result {
+            self.table_probe_unavailable(at, why);
+        }
+        self.table_probes.enqueue(at, result);
+    }
+
+    pub(in crate::gpu::native_frame) fn table_slot_domain(&mut self, at: At, resource: usize, outcome: Outcome) {
+        self.table_slots_observed.insert((at, resource));
+        self.checks.entry(at).or_default().push(Check {
+            rule: Rule::Range(wifrange::RangeRule::TableNullSelected), part: 2, outcome,
+            value: None, reason: Some("table_slot_domain"), guard: None, assumption: None,
+            site: Some(wifrange::Site { stage: "compute", resource: Some(resource), row: None }),
+            native_predicate: None, blockers: Vec::new(),
+        });
+    }
+
+    fn table_probe_unavailable(&mut self, at: At, why: &'static str) {
+        self.events.insert(format!("table_slot_probe q{} #{} {why}", at.queue, at.seq));
+    }
+
+    fn table_probe_complete(&mut self, at: At, resource: usize) {
+        if let Some(checks) = self.checks.get_mut(&at) {
+            checks.retain(|check| !(check.rule == Rule::Range(wifrange::RangeRule::TableNullSelected)
+                && check.part == 2 && check.site.is_some_and(|site| site.stage == "compute" && site.resource == Some(resource))));
+        }
+    }
+
+    fn table_slot_fallbacks(&mut self) {
+        use wifrange::{RangeRule, selection::Domain};
+        for (&at, checks) in &mut self.checks {
+            let mut unresolved = BTreeMap::new();
+            for check in checks.iter() {
+                let Some(site) = check.site else { continue };
+                if check.rule != Rule::Range(RangeRule::TableSelection) || check.part != 0 {
+                    continue;
+                }
+                let Some(resource) = site.resource else { continue };
+                if site.stage == "compute" && self.table_slots_observed.contains(&(at, resource)) {
+                    continue;
+                }
+                let domain = unresolved.entry((site.stage, resource)).or_insert_with(Domain::default);
+                match check.outcome {
+                    Outcome::Finite { pass_bits: 0, .. } => domain.known(0),
+                    _ => domain.unproved(),
+                }
+            }
+            for ((stage, resource), domain) in unresolved {
+                checks.push(Check {
+                    rule: Rule::Range(RangeRule::TableNullSelected), part: 2, outcome: domain.outcome(),
+                    value: None, reason: Some("table_slot_domain"), guard: None, assumption: None,
+                    site: Some(wifrange::Site { stage, resource: Some(resource), row: None }),
+                    native_predicate: None, blockers: Vec::new(),
+                });
+            }
+        }
+    }
+
     pub(crate) fn fence(&mut self) {
         use crate::gpu::native_frame::ring::TableRefusal;
-        const TABLE_SELECTOR: &str = "rdna::translate::mem::table_entry";
         self.fenced = true;
+        self.table_slot_fallbacks();
         if !self.table_refusals.is_empty() {
             // The shader ring carries the queue and sequence but no producer
             // PC or table binding. Record a command-level fact only.
@@ -373,7 +440,7 @@ impl Scope {
                     let mut visit = |rule, part, outcome, value| checks.push(Check {
                         rule: Rule::Range(rule), part, outcome, value, reason: None,
                         guard: None, assumption: None, site: None,
-                        native_predicate: Some(NativePredicate::here(TABLE_SELECTOR)), blockers: Vec::new(),
+                        native_predicate: None, blockers: Vec::new(),
                     });
                     for entry in entries {
                         match entry {
@@ -387,9 +454,7 @@ impl Scope {
                             }
                         }
                     }
-                    visit(TableNullSelected, 1, Outcome::Residual(
-                        "successful_invocation_table_slot_from_translated_shader_is_not_read_back",
-                    ), None);
+
                 }
             }
             for ((queue, seq), _) in refusals {
@@ -824,6 +889,7 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::ZeroDepends =>
             "mode=OVER-VALUES outcome=DEPENDS guard=any_count_zero pass=any_missing_word_zero fail=all_missing_words_nonzero coverage=encoded_domain".to_owned(),
         Outcome::NotApplicable(selector) => format!("mode=EXACT outcome=N/A selector={selector}"),
+        Outcome::RuntimeCall(call) => format!("mode=RUNTIME outcome=AWAITING-CALL call={call} reason={reason}"),
         Outcome::Residual(cause) => format!("mode=RESIDUAL outcome=UNOBSERVED coverage={cause} reason={reason}"),
         Outcome::Unresolved(cause) => format!("mode=OVER-VALUES outcome=UNRESOLVED coverage={cause} reason={reason}"),
     }
@@ -855,7 +921,7 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
             Some(if pass_bits == 0 { if conditional { 2 } else { 1 } } else { 4 }),
         Outcome::MaskEqual { .. } => Some(4),
         Outcome::Tainted { pass: false } | Outcome::TaintedPredicate { pass: false, .. } => Some(8),
-        Outcome::Residual(_) | Outcome::Unresolved(_) => Some(8),
+        Outcome::RuntimeCall(_) | Outcome::Residual(_) | Outcome::Unresolved(_) => Some(8),
         _ => None,
     }
 }

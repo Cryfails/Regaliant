@@ -2577,6 +2577,8 @@ pub(crate) struct T<'a> {
     pub loop_ctr: Option<Word>,
     /// Debug binding (see `Spec::dump`) and WorkgroupId (compute).
     pub dump_buf: Option<Word>,
+    table_probe: Option<(u32, u32)>,
+    table_probe_output: Option<Word>,
     /// The LOD-statistics binding (`Spec::lod_stats`).
     pub lod_stats_var: Option<Word>,
     /// gl_HelperInvocation (fragment LOD statistics skip helper lanes).
@@ -4427,23 +4429,23 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
     s
 }
 
-fn emit_body(tr: &mut T, code: &[Inst]) -> R<()> {
+fn emit_body<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst]) -> R<()> {
     pops_begin(tr)?;
     let starts = block_starts(code);
     if starts.len() == 1 {
         for ins in code {
             pops::boundary(tr, ins.pc)?;
             if ins.is_endpgm() { break; }
-            translate_inst(tr, ins)?;
+            translate_inst::<TABLE_PROBE>(tr, ins)?;
         }
         pops_end(tr)?;
         return ok(tr.b.ret());
     }
     match loop_ranges(code, &starts) {
         Some(loops) if !tr.spec.force_dispatcher && (loops.is_empty() || !tr.spec.dispatcher_for_loops) =>
-            emit_structured(tr, code, &starts, &loops),
+            emit_structured::<TABLE_PROBE>(tr, code, &starts, &loops),
         _ if tr.pops_region.is_some() => Err(pops::WAIT_SEQUENCE.into()),
-        _ => emit_dispatch_loop(tr, code, &starts),
+        _ => emit_dispatch_loop::<TABLE_PROBE>(tr, code, &starts),
     }
 }
 
@@ -4481,6 +4483,91 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
 pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
+    translate_inner::<false>(code, plan, spec, frame, subgroup_lanes, strict_pops, pops_memory_model, None)
+}
+
+pub const TABLE_PROBE_SLOTS: u32 = 64;
+pub const TABLE_PROBE_WORDS: u32 = 4;
+
+/// The branch IDs are emitted by table_entry in the private translation.
+pub const TABLE_PROBE_OUTSIDE: u32 = 1;
+pub const TABLE_PROBE_NULL: u32 = 2;
+pub const TABLE_PROBE_BOUND: u32 = 3;
+
+pub const TABLE_NULL_SLOT: u32 = 0;
+
+/// The slot branch of table_entry, over the table's packed entry words.
+pub fn table_slot_is_bound(entry: u32) -> bool {
+    entry != TABLE_NULL_SLOT
+}
+
+/// Run a closed, original compute program up through its table selection. The
+/// normal scalar lowering and table-entry predicate run on the device. The
+/// terminal image instruction has no output to the replay's image or memory.
+pub fn translate_private_table_probe(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_lanes: u32) -> R<Output> {
+    let refuse = || "probe_table_shader_envelope_unproved".to_string();
+    if spec.stage != Stage::Compute || !spec.bindless || !spec.addresses || spec.batched
+        || spec.gpu_loads != 0 || spec.gpu_res != 0 || spec.dump.is_some()
+        || spec.probe.is_some() || spec.lod_stats || spec.pops_interlock || spec.outlier.is_some()
+        || !plan.errors.is_empty() || !plan.loads.is_empty()
+        || !(3..=64).contains(&code.len()) || !code.last().is_some_and(Inst::is_endpgm)
+        || plan.resources.iter().any(|resource| resource.written || resource.atomic
+            || !matches!(resource.kind, ResKind::ImageTable | ResKind::Global | ResKind::Buffer))
+    {
+        return Err(refuse());
+    }
+    let mut tables = plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::ImageTable);
+    let (res, table) = tables.next().ok_or_else(refuse)?;
+    if tables.next().is_some() {
+        return Err(refuse());
+    }
+    let table_pc = table.table.ok_or_else(refuse)?;
+    let mut mimg = None;
+    let mut reached_load = false;
+    let user_end = spec.user_base.checked_add(spec.user_sgprs).ok_or_else(refuse)?;
+    let mut known: BTreeSet<u16> = (spec.user_base..user_end).collect();
+    let source = |ins: &Inst, operand: u16, known: &BTreeSet<u16>| {
+        known.contains(&operand) || (128..=192).contains(&operand) || operand == crate::OP_LITERAL && ins.lit.is_some()
+    };
+    // RDNA2 ISA SOP1/SOP2 use full scalar words. Each operand must be a
+    // proved user word, a prior definition, or an inline/literal constant.
+    // After the table load, only the terminal table operation may consume
+    // its T#. The load's normal offset calculation dominates the selector.
+    for ins in &code[..code.len() - 1] {
+        match (ins.enc, ins.name()) {
+            (Enc::Sop1, Some("s_mov_b32")) if !reached_load && source(ins, ins.ssrc0(), &known) => {
+                if ins.sdst() >= 102 { return Err(refuse()); }
+                known.insert(u16::from(ins.sdst()));
+            }
+            (Enc::Sop2, Some("s_and_b32" | "s_or_b32" | "s_add_u32" | "s_lshl_b32" | "s_lshr_b32"))
+                if !reached_load && source(ins, ins.ssrc0(), &known) && source(ins, ins.ssrc1(), &known) =>
+            {
+                if ins.sdst() >= 102 { return Err(refuse()); }
+                known.insert(u16::from(ins.sdst()));
+            }
+            (Enc::Smem, Some("s_load_dwordx8" | "s_buffer_load_dwordx8"))
+                if ins.pc == table_pc && (ins.smem_soffset() == crate::OP_NULL || source(ins, ins.smem_soffset(), &known)) =>
+            {
+                reached_load = true;
+            }
+            (Enc::Sopp, Some("s_waitcnt" | "s_nop")) => {}
+            (Enc::Mimg, Some("image_load"))
+                if reached_load && mimg.is_none() && plan.inst_res.get(&ins.pc).is_some_and(|&(index, _)| index == res) =>
+            {
+                mimg = Some(ins.pc);
+            }
+            _ => return Err(refuse()),
+        }
+    }
+    let image_pc = mimg.ok_or_else(refuse)?;
+    let frame = if subgroup_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(subgroup_lanes) };
+    translate_inner::<true>(code, plan, spec, frame, subgroup_lanes, true, false, Some((table_pc, image_pc)))
+}
+
+fn translate_inner<const TABLE_PROBE: bool>(
+    code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32,
+    strict_pops: bool, pops_memory_model: bool, table_probe: Option<(u32, u32)>,
+) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
     }
@@ -4518,7 +4605,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     // HOLE to the ring (`ring::CODE_GLOBAL_OUT_OF_EXTENT`) instead of reading 0 unseen (fixed layout with addresses only).
     // A buffer read or written by address names a lane that leaves the bytes of a V# that does not check the byte offset too
     // (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): which V# that is is known only when the command runs.
-    let ring_writes = spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x)))) || buffer_ring(plan, spec);
+    let ring_writes = !TABLE_PROBE && (spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x)))) || buffer_ring(plan, spec));
     // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
     if ring_writes && spec.batched {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
@@ -4760,6 +4847,8 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         watchdog: None,
         loop_ctr: None,
         dump_buf: None,
+        table_probe,
+        table_probe_output: None,
         lod_stats_var: None,
         helper_var: None,
         wg_id: None,
@@ -4857,6 +4946,12 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         let bnd = tr.alloc_binding(BindingKind::Debug);
         tr.decorate_binding(v, bnd);
         tr.dump_buf = Some(v);
+    }
+    if TABLE_PROBE {
+        let v = tr.sb_var();
+        let binding = tr.alloc_binding(BindingKind::Debug);
+        tr.decorate_binding(v, binding);
+        tr.table_probe_output = Some(v);
     }
     if !spec.bindless && spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
         let v = tr.sb_var();
@@ -5529,7 +5624,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     }
 
     // Body.
-    emit_body(&mut tr, code)?;
+    emit_body::<TABLE_PROBE>(&mut tr, code)?;
     ok(tr.b.end_function())?;
     tr.place_sgpr_hoist()?;
     // An output the position layout enables that no export wrote is a named refusal (`posexport`).
@@ -5651,7 +5746,12 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     if spec.bindless {
         // The fixed layout has set 0 and the push constants only: a binding of the old per-program set (a storage buffer or a
         // storage image's per-mip array) is refused by name.
-        if let Some(b) = tr.bindings.iter().find(|b| matches!(b.kind, BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks)) {
+        if let Some(b) = tr.bindings.iter().find(|b| match b.kind {
+            BindingKind::Debug => !TABLE_PROBE,
+            BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Gds
+            | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks => true,
+            _ => false,
+        }) {
             return Err(format!("layout_fixed_unsupported:{:?}", b.kind));
         }
     }
@@ -6050,7 +6150,7 @@ pub(crate) fn masked_skip(code: &[Inst], k: usize) -> Option<bool> {
     code[k + 1..].iter().take_while(|i| i.pc < target).all(exec_masked).then_some(taken)
 }
 
-fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
+fn emit_block_body<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
     // LDS accesses of other blocks are unknown here.
     tr.lds_state = 3;
     let mut next_pc = PC_EXIT;
@@ -6080,7 +6180,7 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
                 let mut body = |tr: &mut T| {
                     tr.reset_vcache();
                     tr.lane_guard = true;
-                    let r = run.iter().try_for_each(|i| translate_inst(tr, i));
+                    let r = run.iter().try_for_each(|i| translate_inst::<TABLE_PROBE>(tr, i));
                     tr.lane_guard = false;
                     tr.reset_vcache();
                     r
@@ -6128,7 +6228,7 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
             terminated = true;
             break;
         }
-        translate_inst(tr, ins)?;
+        translate_inst::<TABLE_PROBE>(tr, ins)?;
     }
     if !terminated {
         let x = tr.u(if end == u32::MAX { PC_EXIT } else { next_pc });
@@ -6181,12 +6281,12 @@ fn loop_ranges(code: &[Inst], starts: &BTreeSet<u32>) -> Option<Vec<(u32, u32)>>
 
 /// Structured control flow (see the module documentation): the blocks of
 /// [lo, hi) in address order, loops as structured loops.
-fn emit_structured(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)]) -> R<()> {
+fn emit_structured<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)]) -> R<()> {
     let first = code[0].pc;
     let s0 = tr.u(first);
     ok(tr.b.store(tr.pc_var, s0, None, []))?;
     let starts_vec: Vec<u32> = starts.iter().copied().collect();
-    emit_range(tr, code, &starts_vec, loops, 0, starts_vec.len(), None)?;
+    emit_range::<TABLE_PROBE>(tr, code, &starts_vec, loops, 0, starts_vec.len(), None)?;
     emit_watchdog_record(tr)?;
     pops_end(tr)?;
     ok(tr.b.ret())?;
@@ -6195,16 +6295,16 @@ fn emit_structured(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(
 
 /// Blocks `lo..hi` of `starts`; `inside`: the header of the loop being
 /// emitted (its own range is not a nested loop).
-fn emit_range(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
+fn emit_range<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
     if tr.spec.dom_nest {
-        return emit_nested(tr, code, starts, loops, lo, hi, inside);
+        return emit_nested::<TABLE_PROBE>(tr, code, starts, loops, lo, hi, inside);
     }
     let mut i = lo;
     while i < hi {
         let s = starts[i];
         if let Some(&(h, end)) = loops.iter().find(|&&(h, _)| h == s && Some(h) != inside) {
             let j = starts.iter().position(|&x| x >= end).unwrap_or(starts.len()).min(hi);
-            emit_loop(tr, code, starts, loops, i, j, h)?;
+            emit_loop::<TABLE_PROBE>(tr, code, starts, loops, i, j, h)?;
             i = j;
             continue;
         }
@@ -6216,7 +6316,7 @@ fn emit_range(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], l
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(here, body, merge, []))?;
         e(tr.b.begin_block(Some(body)))?;
-        emit_block_body(tr, code, s, end)?;
+        emit_block_body::<TABLE_PROBE>(tr, code, s, end)?;
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;
         i += 1;
@@ -6290,7 +6390,7 @@ const MAX_NEST: u32 = 24;
 /// path from its dominator's region reaches (an if's join) needs no guard
 /// (`emit_tree`). Blocks no forward edge reaches hang off a virtual root and
 /// stay at the range's level.
-fn emit_nested(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
+fn emit_nested<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, inside: Option<u32>) -> R<()> {
     let mut nodes: Vec<Node> = Vec::new();
     let mut i = lo;
     while i < hi {
@@ -6380,7 +6480,7 @@ fn emit_nested(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], 
     }
     let g = Graph { nodes, kids, succ, exits, pre, size, order };
     let top = g.kids[root].clone();
-    emit_tree(tr, code, starts, loops, &g, top, None, 0)
+    emit_tree::<TABLE_PROBE>(tr, code, starts, loops, &g, top, None, 0)
 }
 
 /// Nodes `list` (siblings in address order) of `emit_nested`, each with
@@ -6390,7 +6490,7 @@ fn emit_nested(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], 
 /// (no exits, no loops, every edge of the parent and of the earlier
 /// siblings' subtrees into those or to it) runs without a guard: the next
 /// address is certainly its own there.
-fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32) -> R<()> {
+fn emit_tree<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32) -> R<()> {
     // The parent's region so far: its members, their edges leaving it, and
     // whether one may exit.
     let mut members: crate::HashSet<usize> = crate::HashSet::default();
@@ -6417,7 +6517,7 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
             out.retain(|t| !members.contains(t));
         }
         if let Some(h) = node.header {
-            emit_loop(tr, code, starts, loops, node.lo, node.hi, h)?;
+            emit_loop::<TABLE_PROBE>(tr, code, starts, loops, node.lo, node.hi, h)?;
             for &c in g.kids[k].iter().rev() {
                 queue.push_front(c);
             }
@@ -6427,9 +6527,9 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
         let end = starts.get(node.lo + 1).copied().unwrap_or(u32::MAX);
         let nested = depth < MAX_NEST;
         if certain {
-            emit_block_body(tr, code, s, end)?;
+            emit_block_body::<TABLE_PROBE>(tr, code, s, end)?;
             if nested && !g.kids[k].is_empty() {
-                emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+                emit_tree::<TABLE_PROBE>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
             } else {
                 for &c in g.kids[k].iter().rev() {
                     queue.push_front(c);
@@ -6444,9 +6544,9 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(here, body, merge, []))?;
         e(tr.b.begin_block(Some(body)))?;
-        emit_block_body(tr, code, s, end)?;
+        emit_block_body::<TABLE_PROBE>(tr, code, s, end)?;
         if nested && !g.kids[k].is_empty() {
-            emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+            emit_tree::<TABLE_PROBE>(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
         }
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;
@@ -6461,14 +6561,14 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
 
 /// The loop with header `h` over blocks `lo..hi`: repeats while the next
 /// address is `h` (counted by the loop watchdog).
-fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, h: u32) -> R<()> {
+fn emit_loop<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, h: u32) -> R<()> {
     let (head, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
     ok(tr.b.branch(head))?;
     e(tr.b.begin_block(Some(head)))?;
     ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
     ok(tr.b.branch(body))?;
     e(tr.b.begin_block(Some(body)))?;
-    emit_range(tr, code, starts, loops, lo, hi, Some(h))?;
+    emit_range::<TABLE_PROBE>(tr, code, starts, loops, lo, hi, Some(h))?;
     ok(tr.b.branch(cont))?;
     e(tr.b.begin_block(Some(cont)))?;
     let bt = tr.t.bool_;
@@ -6536,7 +6636,7 @@ fn emit_watchdog_record(tr: &mut T) -> R<()> {
 /// sync block after other blocks of the round leaves the inner loop, whose
 /// merge reconverges each subgroup, and the next round starts at that block
 /// for every invocation, so its barriers are the same dynamic instances.
-fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()> {
+fn emit_dispatch_loop<const TABLE_PROBE: bool>(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()> {
     let first = code[0].pc;
     let s0 = tr.u(first);
     ok(tr.b.store(tr.pc_var, s0, None, []))?;
@@ -6595,7 +6695,7 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     for (bi, &(start, id)) in block_ids.iter().enumerate() {
         e(tr.b.begin_block(Some(id)))?;
         let end = starts_vec.get(bi + 1).copied().unwrap_or(u32::MAX);
-        emit_block_body(tr, code, start, end)?;
+        emit_block_body::<TABLE_PROBE>(tr, code, start, end)?;
         ok(tr.b.branch(sw_merge))?;
     }
     e(tr.b.begin_block(Some(sw_merge)))?;
@@ -6636,9 +6736,14 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     Ok(())
 }
 
-fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
+fn translate_inst<const TABLE_PROBE: bool>(tr: &mut T, ins: &Inst) -> R<()> {
     tr.cur_pc = ins.pc;
-    translate_one(tr, ins)?;
+    if TABLE_PROBE && let Some((table_pc, image_pc)) = tr.table_probe && ins.pc == image_pc {
+        let &(res, _) = tr.plan.inst_res.get(&ins.pc).ok_or("private table probe resource unavailable")?;
+        mem::private_table_entry(tr, ins, table_pc, res)?;
+        return Ok(());
+    }
+    translate_one::<TABLE_PROBE>(tr, ins)?;
     if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, tr.probe_var) {
         if ins.pc == pc {
             let n = reg & 0xFFF;
@@ -6768,11 +6873,11 @@ fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
     })
 }
 
-fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
+fn translate_one<const TABLE_PROBE: bool>(tr: &mut T, ins: &Inst) -> R<()> {
     match ins.enc {
         Enc::Sop2 | Enc::Sop1 | Enc::Sopc | Enc::Sopk | Enc::Sopp => alu::scalar(tr, ins),
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => alu::vector(tr, ins),
-        Enc::Smem => mem::smem(tr, ins),
+        Enc::Smem => mem::smem::<TABLE_PROBE>(tr, ins),
         Enc::Vintrp => mem::interp(tr, ins),
         Enc::Mubuf | Enc::Mtbuf => mem::buffer(tr, ins),
         Enc::Mimg => mem::image(tr, ins),

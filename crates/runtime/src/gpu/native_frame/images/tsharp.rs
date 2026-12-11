@@ -1,4 +1,5 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch;
 use super::*;
 
@@ -413,15 +414,18 @@ pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool) 
 }
 
 fn component(sel: u16) -> Option<vk::ComponentSwizzle> {
-    Some(match sel {
-        0 => vk::ComponentSwizzle::ZERO,
-        1 => vk::ComponentSwizzle::ONE,
-        4 => vk::ComponentSwizzle::R,
-        5 => vk::ComponentSwizzle::G,
-        6 => vk::ComponentSwizzle::B,
-        7 => vk::ComponentSwizzle::A,
-        _ => return None,
-    })
+    let result = match sel {
+        0 => Some(vk::ComponentSwizzle::ZERO),
+        1 => Some(vk::ComponentSwizzle::ONE),
+        4 => Some(vk::ComponentSwizzle::R),
+        5 => Some(vk::ComponentSwizzle::G),
+        6 => Some(vk::ComponentSwizzle::B),
+        7 => Some(vk::ComponentSwizzle::A),
+        _ => None,
+    };
+    #[cfg(test)]
+    descriptor_branch!(root TextureSelect, result.is_some());
+    result
 }
 
 /// Whether the T#'s format makes a Vulkan view of an sRGB encoded format.
@@ -569,7 +573,10 @@ pub fn texture_spec_view(words: &[u32; 8], lax: bool, uses: ImageUses, storage: 
 /// [`texture_spec_with`]. `all_levels`: the mip range is not read; the resource is taken to hold every level its size
 /// allows (an upper bound of its memory, for the extent of a write whose T# names a range the decode does not map).
 pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, storage: bool, uses: ImageUses) -> Result<TextureSpec, &'static str> {
-    texture_spec_mapped(words, lax, all_levels, storage, uses, vkformat::resolve)
+    let result = texture_spec_mapped(words, lax, all_levels, storage, uses, vkformat::resolve);
+    #[cfg(test)]
+    if !lax && !all_levels { descriptor_branch!(ImageSpec, result.is_ok()); }
+    result
 }
 
 fn texture_dim(t: &Tsharp) -> Result<Dim, &'static str> {
@@ -577,16 +584,19 @@ fn texture_dim(t: &Tsharp) -> Result<Dim, &'static str> {
 }
 
 pub(in crate::gpu::native_frame) fn texture_dim_of(ty: u32, depth: u32, base_array: u32) -> Result<Dim, &'static str> {
-    Ok(match ty {
-        9 => Dim::D2,
-        13 => Dim::D2Array,
-        11 if depth.saturating_sub(base_array) == 6 => Dim::Cube,
-        11 if depth.saturating_sub(base_array) % 6 == 0 && depth > base_array => Dim::CubeArray,
-        10 => Dim::D3,
-        14 => Dim::D2Msaa,
-        15 => Dim::D2MsaaArray,
-        _ => return Err(name::TEXTURE_TYPE),
-    })
+    let dim = match ty {
+        9 => Some(Dim::D2),
+        13 => Some(Dim::D2Array),
+        11 if depth.saturating_sub(base_array) == 6 => Some(Dim::Cube),
+        11 if depth.saturating_sub(base_array) % 6 == 0 && depth > base_array => Some(Dim::CubeArray),
+        10 => Some(Dim::D3),
+        14 => Some(Dim::D2Msaa),
+        15 => Some(Dim::D2MsaaArray),
+        _ => None,
+    };
+    #[cfg(test)]
+    descriptor_branch!(ImageType, dim.is_some());
+    dim.ok_or(name::TEXTURE_TYPE)
 }
 
 #[path = "tsharp/viewcheck.rs"]
@@ -605,8 +615,16 @@ fn texture_view_type(dim: Dim, write: bool) -> vk::ImageViewType {
     }
 }
 
+#[cfg(test)]
 pub(in crate::gpu::native_frame) fn observe_texture_fields(
     words: [Option<u32>; 8], uses: Option<ImageUses>, storage: bool,
+    watch: impl super::super::issue::allwhy::what_if::wifrange::Watch,
+) {
+    observe_texture_fields_in(words, uses, storage, None, watch);
+}
+
+pub(in crate::gpu::native_frame) fn observe_texture_fields_in(
+    words: [Option<u32>; 8], uses: Option<ImageUses>, storage: bool, store: Option<&dyn ImageStore>,
     watch: impl super::super::issue::allwhy::what_if::wifrange::Watch,
 ) {
     use super::super::issue::allwhy::what_if::{Outcome as O, wifrange::RangeRule as R};
@@ -674,7 +692,7 @@ pub(in crate::gpu::native_frame) fn observe_texture_fields(
     }
 
     observe_unread_fields(words, watch);
-    viewcheck::observe(words, uses, storage, native, watch);
+    viewcheck::observe(words, uses, storage, native, store, watch);
     let width_low = words[1].map(|word| word >> 30);
     let width_high = words[2].map(|word| (word & 0xfff) << 2);
     let width = width_low.zip(width_high).map(|(lo, hi)| (lo | hi) + 1);
@@ -743,14 +761,14 @@ pub(super) fn degamma_uses_allowed(uses: ImageUses, storage: bool) -> bool {
     !uses.no_degamma && !storage
 }
 
-fn texture_forms_allowed(uses: ImageUses) -> bool { !(uses.array_form && uses.plain_form) }
+fn texture_forms_allowed(uses: ImageUses) -> bool { descriptor_branch!(ImageForms, !(uses.array_form && uses.plain_form)) }
 
-fn texture_storage_allowed(msaa: bool, storage: bool) -> bool { !(msaa && storage) }
+fn texture_storage_allowed(msaa: bool, storage: bool) -> bool { descriptor_branch!(ImageMsaaStorage, !(msaa && storage)) }
 
-fn texture_base_valid(base: u64) -> bool { base != 0 }
+fn texture_base_valid(base: u64) -> bool { descriptor_branch!(ImageBase, base != 0) }
 
 fn volume_format_allowed(format: u16) -> bool {
-    !super::detile::format_elem(format).is_ok_and(|(_, block)| block)
+    descriptor_branch!(ImageVolumeFormat, !super::detile::format_elem(format).is_ok_and(|(_, block)| block))
 }
 
 fn image_forms(uses: Option<ImageUses>, assume_2d: bool, watch: impl super::super::issue::allwhy::what_if::wifrange::Watch) {
@@ -847,7 +865,7 @@ fn mip_range_invalid(t: &Tsharp, levels: u32, longest: u32, storage: bool) -> bo
 }
 
 pub(in crate::gpu::native_frame) fn mip_shape_invalid(base: u32, last: u32, levels: u32, longest: u32) -> bool {
-    last < base || last >= levels || mip_geometry_invalid(levels, longest)
+    !descriptor_branch!(ImageMips, !(last < base || last >= levels || mip_geometry_invalid(levels, longest)))
 }
 
 fn mip_geometry_invalid(levels: u32, longest: u32) -> bool {
@@ -928,7 +946,7 @@ pub(super) fn observe_spec(words: &[u32; 8], uses: ImageUses, storage: bool, evi
 }
 
 fn texture_spec_mapped(words: &[u32; 8], lax: bool, all_levels: bool, storage: bool, uses: ImageUses, resolve: impl FnOnce(u16) -> Result<vkformat::NativeFormat, &'static str>) -> Result<TextureSpec, &'static str> {
-    if !lax && unread_field(words).is_some() {
+    if !lax && !descriptor_branch!(ImageBits, unread_field(words).is_none()) {
         return Err(name::TEXTURE_WORDS);
     }
     let t = Tsharp::decode(words);
@@ -959,13 +977,16 @@ fn texture_spec_mapped(words: &[u32; 8], lax: bool, all_levels: bool, storage: b
     if dim == Dim::D3 {
         // The same refusals as `texture_3d_bytes`: a mode `detile::volume_mode` lays out. (The T#'s SRV or UAV bit, w5 bit 0,
         // is an unread bit here, so only a shader resource view reaches this point, where the ISA says "base_array ignored".)
-        if !super::detile::volume_mode(t.sw_mode) {
+        if !descriptor_branch!(ImageVolumeMode, super::detile::volume_mode(t.sw_mode)) {
             return Err(name::TEXTURE_3D_MODE);
         }
         // (Every level of the volume is laid out: `detile::NativeLayout::for_game_3d` takes the mip chain of AMD's `ComputeSurfaceInfoMacroTiled`;
         // the level range is checked below as for any other T#, against the chain the volume's own size allows.)
     }
-    let native = resolve(t.format)?;
+    let native = resolve(t.format);
+    #[cfg(test)]
+    descriptor_branch!(ImageFormat, native.is_ok());
+    let native = native?;
     let format = native.format;
     if dim == Dim::D3 && !volume_format_allowed(t.format) {
         return Err(name::TEXTURE_3D_MIPS);
@@ -995,7 +1016,10 @@ fn texture_spec_mapped(words: &[u32; 8], lax: bool, all_levels: bool, storage: b
     };
     let dim = if array_view { Dim::D2Array } else { dim };
     let depth = if dim == Dim::D3 { t.depth } else { 1 };
-    let linear_pitch = linearpitch::linear_pitch(&t)?;
+    let linear_pitch = linearpitch::linear_pitch(&t);
+    #[cfg(test)]
+    if t.sw_mode == 0 && t.ty == 9 { descriptor_branch!(ImagePitch, linear_pitch.is_ok()); }
+    let linear_pitch = linear_pitch?;
     let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: if dim == Dim::D3 { depth } else { layers }, linear_pitch };
     let layout = if dim == Dim::D3 {
         NativeLayout::for_game_3d(&desc)
@@ -1320,7 +1344,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // Only the declared sRGB twin and MSAA storage view are offered.
             let storage = e.msaa_storage && key.purpose == Purpose::Storage
                 && msaaimg::storage_key(e.format, e.layers).is_ok_and(|k| k.format == key.format);
-            if !format_table::view_compatible(e.format, format) || (e.srgb_pair != Some(format) && !storage) {
+            let declared = if storage {
+                format_table::view_compatible(e.format, format)
+            } else {
+                srgbpair::sampled_view_declared(e.format, e.srgb_pair, format)
+            };
+            if !declared {
                 if OBSERVE { failure(ImageStage::ViewFormat, name::IMAGE_FORMAT_USAGE, e.image); }
                 return Err(if cube_invalid { name::IMAGE_CUBE_UNSUPPORTED } else { name::IMAGE_FORMAT_USAGE });
             }

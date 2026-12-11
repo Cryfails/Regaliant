@@ -14,6 +14,8 @@ pub mod output;
 pub mod pbin;
 pub mod present;
 pub mod sharpen;
+#[cfg(test)]
+pub(crate) mod test_failure;
 pub mod window;
 
 use crate::gpu::native_frame::hostlife::{lost_code, vk_lost};

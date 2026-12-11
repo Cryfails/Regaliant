@@ -23,6 +23,8 @@
 
 use crate::gpu::native_frame::{hostlife::vk_lost, images::*};
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::{RangeRule, Watch};
+#[cfg(test)]
+use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch;
 
 type PairLimits = (u32, u32, u32);
 type PairShape = (u32, u32, u32, u32);
@@ -58,55 +60,131 @@ fn pair_limits(c: &crate::gpu::vk::Ctx, format: vk::Format, twin: vk::Format,
     Ok((p.max_extent.width.min(p.max_extent.height), p.max_array_layers, p.max_mip_levels))
 }
 
-pub(in crate::gpu::native_frame) fn observe_pair_with(
-    format: vk::Format, volume: bool, lists: bool, shape: PairShape,
-    query: impl FnOnce(vk::Format) -> Result<Option<PairLimits>, vk::Result>,
-    watch: impl Watch,
-) {
-    let watch = watch.predicate("srgbpair::pair_candidate_and_pair_fits");
-    let pair = match pair_candidate(format, volume, lists).filter(|&twin| twin != format) {
-        Some(twin) => match query(twin) {
-            Ok(limits) => limits.filter(|&limits| pair_fits(shape, limits)).map(|_| twin),
-            Err(_) => {
-                watch.unknown(RangeRule::ImageSrgbPair, "srgb_pair_format_properties_query_failed");
-                return;
-            }
-        },
-        None => None,
-    };
-    let result = degamma_view_format(format, format, pair);
-    watch.result(RangeRule::ImageSrgbPair, &result);
+/// The state that matters to a force-degamma view of the current image.
+#[derive(Clone, Copy)]
+pub struct HeldSrgbImage {
+    pub(crate) format: vk::Format,
+    pub(crate) pair: Option<vk::Format>,
+    pub(crate) sparse: bool,
+    pub(crate) volume: bool,
+    pub(crate) samples: u32,
+    pub(crate) color: bool,
+    pub(crate) cube_ok: bool,
+    pub(crate) bound_writer: bool,
+    pub(crate) shape: PairShape,
 }
 
-pub(super) fn observe_pair(spec: &TextureSpec, watch: impl Watch) {
+impl HeldSrgbImage {
+    fn of(entry: &Entry, bound_writer: bool) -> Self {
+        Self {
+            format: entry.format, pair: entry.srgb_pair, sparse: entry.sparse.is_some(),
+            volume: entry.volume, samples: entry.samples, cube_ok: entry.cube_ok,
+            color: entry.aspect == vk::ImageAspectFlags::COLOR && entry.made != Made::Depth && entry.stencil.is_none(),
+            bound_writer, shape: (entry.width, entry.height, entry.layers, entry.levels),
+        }
+    }
+
+    fn remake_refusal(self) -> Option<&'static str> {
+        if self.sparse {
+            Some("srgb_pair_sparse_remake_unavailable")
+        } else if self.volume || self.samples != 1 || !self.color {
+            Some("srgb_pair_remake_requires_dense_single_sample_2d_color")
+        } else {
+            None
+        }
+    }
+}
+
+/// VkImageViewCreateInfo-image-01762 and VkImageCreateInfo-pNext-06722
+/// require view-format compatibility and the declared image format list.
+/// A view already supported by the held image needs no new offer.
+fn pair_of_held(
+    requested: vk::Format, mut held: HeldSrgbImage, lists: Option<bool>,
+    query: impl FnOnce(vk::Format, vk::Format, bool) -> Result<Option<PairLimits>, &'static str>,
+) -> Result<vk::Format, &'static str> {
+    let result = (|| {
+        if needs_srgb_pair(requested, held.format, held.pair) {
+            if let Some(why) = held.remake_refusal() {
+                return Err(why);
+            }
+            let lists = lists.ok_or("physical_device_image_format_list_offer_unavailable")?;
+            let twin = pair_candidate(held.format, false, lists).ok_or(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT)?;
+            if srgb_twin(requested) != Some(twin) {
+                return Err("srgb_pair_held_format_incompatible");
+            }
+            let limits = query(held.format, twin, held.cube_ok)?;
+            if !limits.is_some_and(|limits| pair_fits(held.shape, limits)) {
+                return Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT);
+            }
+            if held.bound_writer {
+                return Err(name::SURFACE_ALIAS);
+            }
+            held.pair = Some(twin);
+        }
+        let view = degamma_view_format(requested, held.format, held.pair)?;
+        if !sampled_view_declared(held.format, held.pair, view) {
+            return Err("srgb_pair_held_format_incompatible");
+        }
+        Ok(view)
+    })();
+    #[cfg(test)]
+    descriptor_branch!(ImageSrgbPair, result.is_ok());
+    result
+}
+
+#[inline]
+pub(super) fn sampled_view_declared(image: vk::Format, pair: Option<vk::Format>, view: vk::Format) -> bool {
+    image == view || (format_table::view_compatible(image, view) && pair == Some(view))
+}
+
+pub(super) fn observe_pair(spec: &TextureSpec, store: Option<&dyn ImageStore>, watch: impl Watch) {
     use std::sync::{Mutex, OnceLock};
 
-    let Some(c) = crate::gpu::vk::try_ctx() else {
-        watch.unknown(RangeRule::ImageSrgbPair, "physical_device_image_format_list_offer_unavailable");
+    let Some(held) = store.and_then(|store| store.held_srgb_image(spec.t.base)) else {
+        watch.unknown(RangeRule::ImageSrgbPair, "srgb_pair_image_incarnation_unavailable");
         return;
     };
-    let shape = (spec.t.width, spec.t.height, spec.layers, spec.levels);
-    let unsupported_shape = spec.dim == Dim::D3 || spec.samples != 1 || vkformat::is_depth_stencil(spec.format);
-    let usage = NativeImages::<NoDiag>::usage_of(spec.format, false);
-    let cube = matches!(spec.dim, Dim::Cube | Dim::CubeArray);
-    type Offers = HashMap<(vk::Format, vk::ImageUsageFlags, bool), Option<PairLimits>>;
-    static OFFERS: OnceLock<Mutex<Offers>> = OnceLock::new();
-    watch.under_proof("source_is_new_dense_texture_with_own_format", || {
-        observe_pair_with(spec.format, unsupported_shape, crate::gpu::vk::image_format_list(), shape, |twin| {
-            let key = (spec.format, usage, cube);
-            let mut offers = OFFERS.get_or_init(Default::default).lock().unwrap();
-            if let Some(&limits) = offers.get(&key) {
-                return Ok(limits);
+    // Replay asks about the held image. A later create/reshape has its own
+    // sparse/dense decision and may produce a different incarnation.
+    let context = crate::gpu::vk::try_ctx();
+    let mut runtime_failure = None;
+    let result = pair_of_held(spec.format, held, context.map(|_| crate::gpu::vk::image_format_list()), |format, twin, cube| {
+        let Some(c) = context else { return Err("physical_device_image_format_list_offer_unavailable") };
+        let usage = NativeImages::<NoDiag>::usage_of(format, false);
+        type Offers = HashMap<(vk::Format, vk::ImageUsageFlags, bool), Option<PairLimits>>;
+        static OFFERS: OnceLock<Mutex<Offers>> = OnceLock::new();
+        let key = (format, usage, cube);
+        let mut offers = OFFERS.get_or_init(Default::default).lock().unwrap();
+        if let Some(&limits) = offers.get(&key) {
+            return Ok(limits);
+        }
+        let limits = match pair_limits(c, format, twin, usage, cube) {
+            Ok(limits) => Some(limits),
+            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => None,
+            Err(result) => {
+                runtime_failure = Some(result);
+                return Err("srgb_pair_format_properties_query_failed");
             }
-            let limits = match pair_limits(c, spec.format, twin, usage, cube) {
-                Ok(limits) => Some(limits),
-                Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => None,
-                Err(other) => return Err(other),
-            };
-            offers.insert(key, limits);
-            Ok(limits)
-        }, watch);
+        };
+        offers.insert(key, limits);
+        Ok(limits)
     });
+    if runtime_failure.is_some() || result == Err("physical_device_image_format_list_offer_unavailable") {
+        watch.unknown(RangeRule::ImageSrgbPair, result.unwrap_err());
+    } else {
+        watch.result(RangeRule::ImageSrgbPair, &result);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) fn witness_held_pair(
+    requested: vk::Format, held: HeldSrgbImage, lists: Option<bool>,
+    query: impl FnOnce(vk::Format, vk::Format, bool) -> Result<Option<PairLimits>, &'static str>,
+    watch: impl Watch,
+) -> Result<vk::Format, &'static str> {
+    let result = pair_of_held(requested, held, lists, query);
+    watch.result(RangeRule::ImageSrgbPair, &result);
+    result
 }
 
 #[derive(Default)]
@@ -123,6 +201,12 @@ pub(in crate::gpu::native_frame::images) struct ViewFamily {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    pub(in crate::gpu::native_frame::images) fn held_srgb_image_at(&self, base: u64) -> Option<HeldSrgbImage> {
+        let entry = self.active.surfaces.get(&self.canon(base))?;
+        let writer = Some((self.contents.frame_no, self.contents.ledger.cmd));
+        Some(HeldSrgbImage::of(entry, entry.bound_writer == writer))
+    }
+
     /// Decide a mutable-format pair from the exact Vulkan offer. Properties
     /// are queried once per format, usage and cube-compatible flag.
     pub(in crate::gpu::native_frame::images) fn srgb_pair_for(&mut self, format: vk::Format, usage: vk::ImageUsageFlags,
@@ -141,7 +225,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let Some(old) = self.active.surfaces.get(&base) else { return Ok(()) };
         // Only a one-sample dense 2D colour image of a format with a twin: a volume, a depth or stencil image has none (`srgb_pair_for` answers a
         // volume), a multisampled image is made with no twin (`build`), and a sparse one is not copied to a dense one here.
-        let (Some(twin), true) = (srgb_twin(old.format), old.aspect == vk::ImageAspectFlags::COLOR && old.made != Made::Depth && old.stencil.is_none() && !old.volume && old.samples == 1 && old.sparse.is_none()) else { return Ok(()) };
+        let Some(twin) = srgb_twin(old.format) else { return Ok(()) };
+        if HeldSrgbImage::of(old, false).remake_refusal().is_some() {
+            return Ok(());
+        }
         let usage = Self::usage_of(old.format, false);
         let (old_image, aspect, levels, layers, format, width, height, cube_ok, depth, frame) = (old.image, old.aspect, old.levels, old.layers, old.format, old.width, old.height, old.cube_ok, old.depth, self.contents.frame_no);
         // An image this command renders into stays as it is (the copy is outside a rendering instance, as `grow`'s).

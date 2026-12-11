@@ -2724,7 +2724,7 @@ fn read_table_with_spec<const OBSERVE: bool, P>(
                 }
             }
             if watch.enabled() {
-                super::images::observe_texture_fields(known, None, false, watch);
+                super::images::observe_texture_fields_in(known, None, false, None, watch);
                 observe_table_row_shape(&known, None, spec, watch);
                 observe_device_table_format(known[1], watch);
                 watch.assumed(R::TableRow, 0, words.len() == 8, "device_resolver_reads_dwords", Some(k), None);
@@ -2778,7 +2778,7 @@ fn read_table_with_spec<const OBSERVE: bool, P>(
         let t = Tsharp::decode(&d);
         let dim = ImageDim::from_type(t.ty, t.depth);
         if watch.enabled() {
-            super::images::observe_texture_fields(known, None, false, watch);
+            super::images::observe_texture_fields_in(known, None, false, None, watch);
             watch.exact(R::TableRow, why.is_none(), Some(k));
             observe_table_row_shape(&known, first, spec, watch);
         }
@@ -4804,6 +4804,33 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         // Recorded: only now do the images it writes count as written, level by level (the storage view's level). Every
         // image it read had its contents proven above, so what it wrote rests on proven contents all the way down.
         let clean = !cx.unrun.tainted_now() && !device_ranged;
+        if ALL_WHY {
+            let evidence = evidence.as_deref_mut().expect("run-all evidence");
+            if evidence.observe_table_slots && bindless && clean && jobs.is_empty() {
+                use super::issue::allwhy::what_if::wifrange::{selection, table_probe};
+                for b in &bound {
+                    let Bound::Table { res, .. } = b else { continue };
+                    let layout = TableLayout::of(plan, &pairs, *res);
+                    let extent = TableExtent::read(&block, layout.bind);
+                    let row = layout.entries(extent);
+                    let mut domain = selection::Domain::default();
+                    for index in 0..extent.len {
+                        domain.known(block[row.at(index)]);
+                    }
+                    evidence.table_slot_domains.push((*res, domain.outcome()));
+                    if evidence.table_probe.is_some() { continue; }
+                    let Some(table_spec) = slots.res.iter().find(|slot| slot.res as usize == *res).map(|slot| slot.spec) else { continue };
+                    evidence.table_probe = Some(if !evidence.want_table_probe {
+                        Err("probe_table_frame_budget")
+                    } else if !whole_groups || !direct || (0..user_sgprs).any(|i| !regs.proven(Space::Sh, REG_USER_DATA + i)) {
+                        Err("probe_table_launch_or_sgprs_unproved")
+                    } else {
+                        table_probe::Job::capture(cx.io.arena, code_base, program, plan, [prog.rsrc1, prog.rsrc2],
+                            wave64, local, groups, &block, table_spec)
+                    });
+                }
+            }
+        }
         for b in &bound {
             if let Bound::Image { res, written: true, words, surface, .. } = b {
                 let (level, layers) = (Tsharp::decode(words).base_level, super::images::texture_layers(words));
@@ -5599,7 +5626,7 @@ fn take_image(
 /// read, which leaves the sampler unresolved and the whole view).
 /// The `force_degamma` flags of `ImageUses` (`degamma`, `no_degamma`) of an image resource of the program, from its fetches and the S# words
 /// the dispatch reads (`images::degamma_of_fetches`; the words are known when every dword of the sampler resource is a proven value).
-fn dispatch_degamma(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word: impl Fn(&rdna::analysis::Prov) -> Option<u32>) -> (bool, bool) {
+pub(super) fn dispatch_degamma(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word: impl Fn(&rdna::analysis::Prov) -> Option<u32>) -> (bool, bool) {
     let Some(fetches) = fetches else { return (false, false) };
     super::images::degamma_of_fetches(fetches, |j| {
         let r = plan.resources.get(j).filter(|r| r.kind == ResKind::Sampler)?;

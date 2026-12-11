@@ -1073,7 +1073,7 @@ fn smem_dwords(name: &str) -> u32 {
     1
 }
 
-pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
+pub(super) fn smem<const TABLE_PROBE: bool>(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let u = tr.t.u32;
     let d = ins.sdst() as u32;
@@ -1142,6 +1142,11 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
                 x
             };
             ok(tr.b.store(v, x, None, []))?;
+            if TABLE_PROBE && tr.table_probe.is_some_and(|(pc, _)| pc == ins.pc) {
+                // Admission proves this T# is used only by the terminal
+                // selection. Keep its exact offset, without any guest read.
+                return Ok(());
+            }
         }
         let km = tr.u(!3);
         let off = e(tr.b.bitwise_and(u, None, off, km))?;
@@ -5207,14 +5212,14 @@ fn table_index(tr: &mut T, ins: &Inst, pc: u32) -> R<Word> {
 /// nullDescriptor only covers a null descriptor, not an out of range index, so no lane indexes past slot 0 or a
 /// CPU-written index.
 fn table_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
-    let entry = table_entry(tr, ins, pc, r)?;
+    let entry = table_entry::<false>(tr, ins, pc, r)?;
     tr.b.decorate(entry, Decoration::NonUniform, []);
     Ok(entry)
 }
 
 /// The entry the lane selects, as the table block holds it, or 0 (the null slot) when the index is out of range or the entry is
 /// empty (each appends its HOLE to the ring, as `table_slot` says).
-fn table_entry(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
+fn table_entry<const TABLE_PROBE: bool>(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
@@ -5226,7 +5231,7 @@ fn table_entry(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     let len = tr.sgpr_data(row + super::TABLE_ROW_LEN)?;
     let over = tr.sgpr_data(row + super::TABLE_ROW_OVERFLOW)?;
     let inr = e(tr.b.u_less_than(bt, None, raw, len))?;
-    let z = tr.u(0);
+    let z = tr.u(super::TABLE_NULL_SLOT);
     let safe = e(tr.b.select(u, None, inr, raw, z))?;
     let fixed = tr.u(super::IMAGE_TABLE_LEN);
     let in_fixed = e(tr.b.u_less_than(bt, None, safe, fixed))?;
@@ -5241,14 +5246,59 @@ fn table_entry(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     let ok = e(tr.b.logical_and(bt, None, inr, set))?;
     let slot = e(tr.b.select(u, None, ok, entry, z))?;
     let act = tr.active()?;
-    let far = e(tr.b.logical_not(bt, None, inr))?;
-    let far = e(tr.b.logical_and(bt, None, far, act))?;
-    tr.guarded(far, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, raw, z))?;
-    let empty = e(tr.b.logical_not(bt, None, set))?;
-    let empty = e(tr.b.logical_and(bt, None, inr, empty))?;
-    let empty = e(tr.b.logical_and(bt, None, empty, act))?;
-    tr.guarded(empty, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_TABLE_ENTRY, z, raw))?;
+    if TABLE_PROBE {
+        let output = tr.table_probe_output.ok_or("private table probe result unavailable")?;
+        let outside = tr.u(super::TABLE_PROBE_OUTSIDE);
+        let null = tr.u(super::TABLE_PROBE_NULL);
+        let bound = tr.u(super::TABLE_PROBE_BOUND);
+        let in_range = e(tr.b.select(u, None, set, bound, null))?;
+        let branch = e(tr.b.select(u, None, inr, in_range, outside))?;
+        let index = if matches!(tr.spec.resources.get(r), Some(ResSpec::Image { class: NumClass::Any, .. })) {
+            let mask = tr.u((1 << super::TABLE_CLASS_SHIFT) - 1);
+            e(tr.b.bitwise_and(u, None, slot, mask))?
+        } else {
+            slot
+        };
+        tr.guarded(act, &mut |tr| write_private_table_result(tr, output, branch, raw, index, ok))?;
+    } else {
+        let far = e(tr.b.logical_not(bt, None, inr))?;
+        let far = e(tr.b.logical_and(bt, None, far, act))?;
+        tr.guarded(far, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, raw, z))?;
+        let empty = e(tr.b.logical_not(bt, None, set))?;
+        let empty = e(tr.b.logical_and(bt, None, inr, empty))?;
+        let empty = e(tr.b.logical_and(bt, None, empty, act))?;
+        tr.guarded(empty, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_TABLE_ENTRY, z, raw))?;
+    }
     Ok(slot)
+}
+
+pub(super) fn private_table_entry(tr: &mut T, ins: &Inst, load_pc: u32, res: usize) -> R<()> {
+    table_entry::<true>(tr, ins, load_pc, res).map(|_| ())
+}
+
+fn write_private_table_result(tr: &mut T, output: Word, branch: Word, raw: Word, slot: Word, pass: Word) -> R<()> {
+    let u = tr.t.u32;
+    let z = tr.u(0);
+    let one = tr.u(1);
+    let device = tr.u(spirv::Scope::Device as u32);
+    // Vulkan/SPIR-V: relaxed atomic reservation guarantees a unique index;
+    // the batch's shader-write to host-read barrier and fence publish data.
+    let head = e(tr.b.access_chain(tr.t.sb_u32, None, output, [z, z]))?;
+    let index = e(tr.b.atomic_i_add(u, None, head, device, z, one))?;
+    let cap = tr.u(super::TABLE_PROBE_SLOTS);
+    let fits = e(tr.b.u_less_than(tr.t.bool_, None, index, cap))?;
+    tr.guarded(fits, &mut |tr| {
+        let stride = tr.u(super::TABLE_PROBE_WORDS);
+        let first = e(tr.b.i_mul(u, None, index, stride))?;
+        let pass = tr.bool_to_u(pass)?;
+        for (i, word) in [branch, raw, slot, pass].into_iter().enumerate() {
+            let field = tr.u(i as u32 + 1);
+            let at = e(tr.b.i_add(u, None, first, field))?;
+            let ptr = e(tr.b.access_chain(tr.t.sb_u32, None, output, [z, at]))?;
+            super::ok(tr.b.store(ptr, word, None, []))?;
+        }
+        Ok(())
+    })
 }
 
 /// The sampler a sampling instruction of image resource `ri` takes when its pair with sampler resource `smp` has a row of its own
@@ -5322,7 +5372,7 @@ fn table_pair_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize, k: usize, compare:
 /// subgroup select their own entries): the index is non-uniform, and the class switch (`image`) runs each lane's own variant.
 fn table_slot_class(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<(Word, Word)> {
     let u = tr.t.u32;
-    let entry = table_entry(tr, ins, pc, r)?;
+    let entry = table_entry::<false>(tr, ins, pc, r)?;
     let shift = tr.u(super::TABLE_CLASS_SHIFT);
     let class = e(tr.b.shift_right_logical(u, None, entry, shift))?;
     let mask = tr.u((1 << super::TABLE_CLASS_SHIFT) - 1);

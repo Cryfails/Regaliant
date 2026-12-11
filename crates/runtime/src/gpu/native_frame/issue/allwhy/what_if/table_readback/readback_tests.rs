@@ -291,14 +291,14 @@ fn a_missing_fenced_copy_reaches_the_audit_for_every_readback_kind() {
             let dispatch = Arguments::Dispatch([1; 3]);
             let seal = TableProbeSeal::default();
             // A sampled request without shader lookups.
-            let ticket = probe.begin(at(40), cb, vec![request(None)], &[0], 0, &[], Vec::new(), dispatch, NO_SHADER).unwrap();
+            let ticket = probe.begin(at(40), cb, vec![request(None)], &[0], 0, &[], Vec::new(), None, dispatch, NO_SHADER).unwrap();
             probe.queue_compute(ticket, 3);
             // A full-table device request without shader lookups.
             let device = vec![DeviceRequest { resource: 3, table_entry: None, job: 0 }];
-            let ticket = probe.begin(at(41), cb, Vec::new(), &[0], 0, &[], device, dispatch, NO_SHADER).unwrap();
+            let ticket = probe.begin(at(41), cb, Vec::new(), &[0], 0, &[], device, None, dispatch, NO_SHADER).unwrap();
             probe.queue_compute(ticket, 4);
             // A compute shader lookup.
-            let ticket = probe.begin(at(42), cb, Vec::new(), &[0], 0, &lookup, Vec::new(), dispatch, Ok((&site, seal))).unwrap();
+            let ticket = probe.begin(at(42), cb, Vec::new(), &[0], 0, &lookup, Vec::new(), None, dispatch, Ok((&site, seal))).unwrap();
             probe.queue_compute(ticket, 5);
             // A graphics lookup of one draw.
             let draw = Arguments::Draw { vertices: 1, instances: 1 };
@@ -345,7 +345,7 @@ fn a_missing_job_output_reaches_the_audit_with_the_resolver_launch() {
             let mut probe = Probe::default();
             let cb = rec.cmd();
             let device = vec![DeviceRequest { resource: 3, table_entry: None, job: 1 }];
-            let mut ticket = probe.begin(at(50), cb, vec![request(Some(0))], &[0], 0, &[], device, Arguments::Dispatch([1; 3]), NO_SHADER).unwrap();
+            let mut ticket = probe.begin(at(50), cb, vec![request(Some(0))], &[0], 0, &[], device, None, Arguments::Dispatch([1; 3]), NO_SHADER).unwrap();
             let outputs = ticket.resolver_outputs();
             assert_eq!(outputs.len(), 2);
             // The sampled request and the full-table request come from two resolver launches.
@@ -387,7 +387,7 @@ fn a_record_identity_mismatch_reaches_the_audit_with_its_launch() {
             let mut scope = Scope::default();
             let mut probe = Probe::default();
             let cb = rec.cmd();
-            let mut ticket = probe.begin(at(60), cb, vec![request(resolver.map(|_| 0))], &[0], 0, &[], Vec::new(), Arguments::Dispatch([1; 3]), NO_SHADER).unwrap();
+            let mut ticket = probe.begin(at(60), cb, vec![request(resolver.map(|_| 0))], &[0], 0, &[], Vec::new(), None, Arguments::Dispatch([1; 3]), NO_SHADER).unwrap();
             let outputs = ticket.resolver_outputs();
             if let Some(launch) = resolver {
                 ticket.resolver_recorded(launch, &outputs, publication());

@@ -1464,7 +1464,9 @@ mod tests {
 
     #[test]
     fn writer_log_frame_budget_and_query_budget_keep_old_prefixes() {
-        let mut first = index(4500);
+        // A third of the budget is the query headroom. A query reserves its edges and
+        // two result slots there, and a producer carries its fence epoch.
+        let mut first = index(6600);
         let a = owner(19, 0);
         write(&mut first, 0..4, a);
         first.writer_fence(true);

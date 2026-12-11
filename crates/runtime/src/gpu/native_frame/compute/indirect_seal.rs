@@ -86,7 +86,7 @@ fn compute_table_probe_preserves_picture_layout_and_writer() {
     resolve::record_picture_batches::<On>(&mut rec, 1, &[job, later], 0, &mut images,
         |cb, jobs, stamp, pictures, evidence| {
             let (recorded, publication) = gpu.resolve_table_probe(cb, jobs, stamp, 9, 2, ring,
-                &runs, true, Some(pictures), &[(0, base + output)], evidence)?;
+                &runs, true, Some(pictures), &[(0, base + output)], 0, evidence)?;
             assert!(recorded && publication.is_some());
             final_writer = Some((pictures, stamp.recording));
             output += 128;

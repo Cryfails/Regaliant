@@ -74,7 +74,7 @@ fn adopt(scope: &mut Scope, input: Input, selection: &FencedSelection, predicate
         scope.range_expected.push(input.clone());
     }
     let mut evaluation = Evaluation::<On>::begin(&mut scope.sealed, || input);
-    crate::gpu::native_frame::compute::adopt_table_probe(selection, predicate, &mut evaluation);
+    crate::gpu::native_frame::issue::adopt_table_probe(selection, predicate, &mut evaluation);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1363,10 +1363,12 @@ pub(crate) mod tests {
             let mut ticket = scope.shader_probe.begin(at(seq), cb, Vec::new(), &[], stamp.now,
                 &[], Vec::new(), Some(request), Arguments::Dispatch([1; 3]), Err("table_probe_no_shader_lookup")).unwrap();
             let outputs = ticket.resolver_outputs();
+            let batch_marker = scope.shader_probe.resolver_marker(cb).unwrap();
             let (recorded, publication) = gpu.resolve_table_probe(cb, &[job], stamp, seq as u32, 0, ring,
-                runs, true, None, &outputs, 0, None).unwrap();
+                runs, true, None, &outputs, batch_marker.address, None).unwrap();
             assert!(recorded);
-            ticket.publish_texture_views(&outputs, publication.expect("indirect resolver ran with its observation slot"));
+            scope.shader_probe.queue_resolver(at(seq), 0, Emitter::ComputeResolver, Ok(batch_marker));
+            ticket.resolver_recorded(0, &outputs, publication.expect("indirect resolver ran with its observation slot"));
             let request = ticket.args.as_ref().unwrap();
             for axis in 0..3 {
                 expected.push(args_input(at(seq), stamp.now, Run::Fixture, 1, request, axis,
@@ -1374,7 +1376,7 @@ pub(crate) mod tests {
                 expected_groups.push((seq, stamp.now, request.range, request.limits, request.local,
                     request.writers.clone(), axis, raw[axis], groups[axis], refused[axis]));
             }
-            scope.shader_probe.queue(ticket);
+            scope.shader_probe.queue_compute(ticket, 1);
             rec.read_unbounded();
         }
         // Model a conditional device writer over the previous definite argument write.
@@ -1512,9 +1514,9 @@ pub(crate) mod tests {
             && line.contains("lookup_marker_unexpected") && line.contains("seq=111")));
         assert!(audit.missing().iter().any(|line| line.contains("lookup_probe_unavailable reason=zero_draw_count") && line.contains("seq=110 ")));
         assert!(audit.missing().iter().any(|line| line.contains("lookup_probe_unavailable reason=group_count") && line.contains("seq=21 ")));
-        // Eight table cases and four resolver emitters of two launches each,
-        // one launch of every emitter silent.
-        assert_eq!((probe.resolver_expected, probe.resolver_matched), (16, 12));
+        // Eight table cases, four resolver emitters of two launches each (one
+        // launch of every emitter silent) and the four indirect argument cases.
+        assert_eq!((probe.resolver_expected, probe.resolver_matched), (20, 16));
         for (seq, emitter, _) in RESOLVER_EMITTERS {
             assert!(probe.launch_gaps.iter().any(|gap| gap.at.seq == seq && gap.launch == 1 && gap.emitter == emitter
                 && gap.kind == "lookup_marker_missing"));
@@ -2011,8 +2013,8 @@ pub(crate) mod tests {
                         let address = if silent { 0 } else { marker };
                         let jobs = std::slice::from_ref(&job);
                         match emitter {
-                            Emitter::ComputeResolver => gpu.resolve_table_probe(cb, jobs, stamp, seq as u32, 0, ring, &runs, true, picture_ring, &[], address),
-                            Emitter::DrawResolver => draw_resolver.record_table_probe(cb, jobs, stamp, seq as u32, 0, ring, &runs, true, picture_ring, &[], address),
+                            Emitter::ComputeResolver => gpu.resolve_table_probe(cb, jobs, stamp, seq as u32, 0, ring, &runs, true, picture_ring, &[], address, None),
+                            Emitter::DrawResolver => draw_resolver.record_table_probe(cb, jobs, stamp, seq as u32, 0, ring, &runs, true, picture_ring, &[], address, None),
                             _ => unreachable!(),
                         }
                     }).unwrap();

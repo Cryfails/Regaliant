@@ -8736,7 +8736,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             } else if probe_resolver && !joins_resolver && let Some(visit) = &mut shadow {
                 visit.scope.shader_probe.record_resolver(cb, *at, &mut resolver_launches, table_readback::Emitter::DrawResolver, |marker| {
                     if let Some(marker) = marker {
-                        self.dev.resolve_table_probe(cb, &jobs, stamp, at, cx.ring, &runs, uses, None, marker)
+                        self.dev.resolve_table_probe(cb, &jobs, stamp, at, cx.ring, &runs, uses, None, marker, None)
                     } else {
                         self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses).map(|recorded| (recorded, None))
                     }

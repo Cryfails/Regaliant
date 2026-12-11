@@ -620,6 +620,14 @@ pub(crate) fn verify_with_recording_gaps<'a>(
     for batch in batches {
         for (witness, sequence, input) in batch.events() {
             if !by_row.contains_key(&input.row) {
+                // A replay frame's batches carry every family's evidence. An audit of one family
+                // leaves another registered family's rows to that family's own audit.
+                if matches!(mode, AuditMode::Replay { .. })
+                    && catalogues::FAMILIES.contains(&input.row.family)
+                    && by_row.values().all(|(row, _)| row.key.family != input.row.family)
+                {
+                    continue;
+                }
                 return Err(format!(
                     "unregistered evidence row: {}",
                     display_key(input.row)

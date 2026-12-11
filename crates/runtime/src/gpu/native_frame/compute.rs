@@ -6766,7 +6766,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             let gate = if cx.ring != 0 { cx.gates.take(1) } else { 0 };
             self.gpu.push_fixed(cb, &prog.object, at.seq as u32, at.queue, cx.ring, gate, block_at);
         }
-        let object = if WHAT_IF && let (Some(shader), Some(ticket)) = (probe_shader, probe_ticket.as_ref()) {
+        let object = if WHAT_IF && let (Some(shader), Some(ticket)) = (probe_shader.as_ref(), probe_ticket.as_ref()) {
             self.gpu.push_table_probe(cb, &prog.object, ticket.address());
             ComputeObject { shader: shader.shader, ..prog.object }
         } else {
@@ -6781,8 +6781,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         if WHAT_IF {
             trace.record(2, &recorded);
             if let Some(scope) = trace.scope() && let Some(selected) = scope.translation_compute.as_mut() {
-                if let (Some(shader), Some(_)) = (probe_shader, probe_ticket.as_ref()) {
-                    selected.shader = shader;
+                if let (Some(shader), Some(_)) = (probe_shader.as_ref(), probe_ticket.as_ref()) {
+                    selected.shader = shader.shader;
                     selected.substitute = Some("table_probe_shader");
                 } else if empty_table_substitute {
                     selected.substitute = Some("image_table_empty");

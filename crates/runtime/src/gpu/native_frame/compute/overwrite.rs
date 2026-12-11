@@ -39,27 +39,100 @@ fn rects_at(shapes: &[StoreShape], l: &Launch<'_>, layers: (u32, u32), rel: u32)
     storeproof::dispatch_rects(shapes, l.user, l.groups, l.local, l.whole_groups, layers).into_iter().filter(|r| r.1 == rel).map(|(y, _, r)| (y, r)).collect()
 }
 
+use super::{ShadowCheck, ShadowOutcome, ShadowTrace};
+
+/// Report the shape decision independently from the view's lazy rectangle request.
+fn observe_gate<const WHAT_IF: bool>(
+    trace: &mut ShadowTrace<'_, WHAT_IF>, res: &Resource, stores: Option<&Result<Vec<StoreShape>, &'static str>>,
+    resource: usize, rel: u32, whole_groups: bool, stage: ShadowCheck,
+) {
+    let instance = (resource as u64) << 32 | u64::from(rel);
+    let part = u8::from(stage == ShadowCheck::OverwriteDone);
+    let shapes = stores_only(res, stores);
+    let eligibility = if res.kind != ResKind::Image || !res.written || res.read || res.atomic {
+        ShadowOutcome::NotApplicable("resource_not_storage_write_only")
+    } else if shapes.is_none() {
+        ShadowOutcome::Unresolved("overwrite_store_shape_unproved")
+    } else {
+        ShadowOutcome::Exact(true)
+    };
+    trace.indexed(ShadowCheck::OverwriteEligible, instance, part, eligibility, None);
+    let outcome = if shapes.is_none() {
+        eligibility
+    } else if !whole_groups {
+        ShadowOutcome::NotApplicable("launch_not_whole_groups")
+    } else {
+        ShadowOutcome::Selector { taken: true, route: "overwrite_proof_delivered" }
+    };
+    trace.indexed(stage, instance, 0, outcome, None);
+}
+
 /// Before the storage view `words` of this resource is bound: the cells of its level `rel` above the T#'s base level that the stores overwrite whole are
 /// not served or refused by the bind. (A view that is the T#'s own base level is `rel` 0; the per-level view of a mip-selecting resource has the
 /// level as its base level, and `rel` is that level's number counted from the resource's T#.)
+#[cfg(test)]
 pub(super) fn arm(images: &mut dyn ImageStore, res: &Resource, stores: Option<&Result<Vec<StoreShape>, &'static str>>, words: &[u32; 8], rel: u32, l: &Launch<'_>) {
+    arm_with::<false>(images, res, stores, words, rel, l, 0, None);
+}
+
+pub(super) fn arm_with<const WHAT_IF: bool>(
+    images: &mut dyn ImageStore, res: &Resource, stores: Option<&Result<Vec<StoreShape>, &'static str>>,
+    words: &[u32; 8], rel: u32, l: &Launch<'_>, resource: usize, mut trace: Option<&mut ShadowTrace<'_, WHAT_IF>>,
+) {
+    if WHAT_IF && let Some(trace) = &mut trace {
+        observe_gate(trace, res, stores, resource, rel, l.whole_groups, ShadowCheck::OverwriteArm);
+    }
     let Some(shapes) = stores_only(res, stores) else { return };
     if !l.whole_groups {
         return;
     }
     let layers = crate::gpu::native_frame::images::texture_layers(words);
-    images.refill_overwrite(words, &|| rects_at(shapes, l, layers, rel));
+    let count = std::cell::Cell::new(None);
+    images.refill_overwrite(words, &|| {
+        let rectangles = rects_at(shapes, l, layers, rel);
+        if WHAT_IF { count.set(Some(rectangles.len())); }
+        rectangles
+    });
+    if WHAT_IF && let Some(trace) = trace {
+        observe_rects(trace, resource, rel, 0, count.get());
+    }
 }
 
 /// After the dispatch that stored through level `level` (an absolute level of the image at `base`; `rel` above the resource's T#) was recorded: the
 /// cells its stores overwrite whole are the image's own bytes, the arena's older ones are not owed them.
+#[cfg(test)]
 pub(super) fn done(images: &mut dyn ImageStore, res: &Resource, stores: Option<&Result<Vec<StoreShape>, &'static str>>, base: u64, level: u32, words: &[u32; 8], rel: u32, l: &Launch<'_>) {
+    done_with::<false>(images, res, stores, base, level, words, rel, l, 0, None);
+}
+
+pub(super) fn done_with<const WHAT_IF: bool>(
+    images: &mut dyn ImageStore, res: &Resource, stores: Option<&Result<Vec<StoreShape>, &'static str>>,
+    base: u64, level: u32, words: &[u32; 8], rel: u32, l: &Launch<'_>, resource: usize, mut trace: Option<&mut ShadowTrace<'_, WHAT_IF>>,
+) {
+    if WHAT_IF && let Some(trace) = &mut trace {
+        observe_gate(trace, res, stores, resource, rel, l.whole_groups, ShadowCheck::OverwriteDone);
+    }
     let Some(shapes) = stores_only(res, stores) else { return };
     if !l.whole_groups {
         return;
     }
     let layers = crate::gpu::native_frame::images::texture_layers(words);
-    images.refill_overwritten(base, level, &|| rects_at(shapes, l, layers, rel));
+    let count = std::cell::Cell::new(None);
+    images.refill_overwritten(base, level, &|| {
+        let rectangles = rects_at(shapes, l, layers, rel);
+        if WHAT_IF { count.set(Some(rectangles.len())); }
+        rectangles
+    });
+    if WHAT_IF && let Some(trace) = trace {
+        observe_rects(trace, resource, rel, 1, count.get());
+    }
+}
+
+fn observe_rects<const WHAT_IF: bool>(trace: &mut ShadowTrace<'_, WHAT_IF>, resource: usize, rel: u32, part: u8, count: Option<usize>) {
+    let outcome = count.map_or(ShadowOutcome::NotApplicable("image_store_did_not_request_rectangles"), |n| {
+        ShadowOutcome::Selector { taken: n != 0, route: "proved_overwrite_rectangles" }
+    });
+    trace.indexed(ShadowCheck::OverwriteRects, (resource as u64) << 32 | u64::from(rel), part, outcome, None);
 }
 
 #[cfg(test)]

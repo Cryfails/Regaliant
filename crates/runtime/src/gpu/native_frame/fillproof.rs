@@ -168,56 +168,73 @@ pub mod why {
 /// COMPUTE_PGM_RSRC2; `groups` and `local`: the launch; `whole_groups`: the thread count the launch asked for is a
 /// whole number of groups (no partial group) and no start offset was set.
 pub fn dispatch_fill(shape: &FillShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool) -> Result<Filled, &'static str> {
+    dispatch_fill_with::<false>(shape, user, rsrc2, groups, local, whole_groups, |_, _, _| {})
+}
+
+use super::issue::allwhy::what_if::{Outcome, wifcomp::Check};
+
+pub(super) fn dispatch_fill_observed(
+    shape: &FillShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
+    emit: impl FnMut(Check, Outcome, &'static str),
+) -> Result<Filled, &'static str> {
+    dispatch_fill_with::<true>(shape, user, rsrc2, groups, local, whole_groups, emit)
+}
+
+fn dispatch_fill_with<const OBSERVE: bool>(
+    shape: &FillShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
+    mut emit: impl FnMut(Check, Outcome, &'static str),
+) -> Result<Filled, &'static str> {
+    let mut first = Ok(());
+    let mut check = |rule, pass: Option<bool>, name| {
+        if OBSERVE {
+            emit(rule, pass.map_or(Outcome::Unresolved("fill_check_operands_unproved"), Outcome::Exact), name);
+        }
+        if pass == Some(false) && first.is_ok() {
+            first = Err(name);
+        }
+        if OBSERVE { Ok(()) } else { first }
+    };
+
     let at = shape.vsharp as usize;
-    if user.len() < at + 4 || shape.data[..shape.comps as usize].iter().any(|&k| k as usize >= user.len()) {
-        return Err(why::USER_SHORT);
-    }
-    let d = Vsharp::decode(&user[at..at + 4]);
-    // The format's components must all be 32 bits wide: the stored dwords are the stored words (RDNA2 ISA, typed buffer
-    // stores convert per the descriptor's format; a 32-bit integer or float component converts to itself).
-    let f = rdna::format::gfx10(d.format as u16).ok_or(why::FORMAT)?;
-    let n = f.components() as u32;
-    if n == 0 || f.bits.iter().take(n as usize).any(|&b| b != 32) {
-        return Err(why::FORMAT);
-    }
-    // Identity destination selects (x, y, z, w = 4, 5, 6, 7).
-    if d.dst_sel != 0xFAC {
-        return Err(why::SWIZZLE);
-    }
-    if d.add_tid || d.raw[1] >> 30 != 0 {
-        return Err(why::ADDRESSING);
-    }
-    if d.oob_select > 1 {
-        return Err(why::UNCHECKED);
-    }
-    if d.stride != 4 * n || (shape.comps as u32) < n {
-        return Err(why::STRIDE);
-    }
+    let desc_words = user.get(at..at + 4);
+    check(Check::FillUserDesc, Some(desc_words.is_some()), why::USER_SHORT)?;
+    let data_known = shape.data[..shape.comps as usize].iter().all(|&k| usize::from(k) < user.len());
+    check(Check::FillUserData, Some(data_known), why::USER_SHORT)?;
+    let d = desc_words.map(Vsharp::decode);
+    // AMD RDNA2 ISA 8.1.8: typed stores convert according to the descriptor format.
+    let format = d.as_ref().and_then(|d| rdna::format::gfx10(d.format as u16)).filter(|f| {
+        let n = f.components();
+        n != 0 && f.bits.iter().take(n as usize).all(|&bits| bits == 32)
+    });
+    check(Check::FillFormat, d.as_ref().map(|_| format.is_some()), why::FORMAT)?;
+    check(Check::FillSwizzle, d.as_ref().map(|d| d.dst_sel == 0xFAC), why::SWIZZLE)?;
+    check(Check::FillAddressing, d.as_ref().map(|d| !d.add_tid && d.raw[1] >> 30 == 0), why::ADDRESSING)?;
+    check(Check::FillOob, d.as_ref().map(|d| d.oob_select <= 1), why::UNCHECKED)?;
+    let n = format.as_ref().map(|f| f.components() as u32);
+    check(Check::FillStride, d.as_ref().zip(n).map(|(d, n)| d.stride == 4 * n && u32::from(shape.comps) >= n), why::STRIDE)?;
     let lx = local[0].max(1);
-    if !whole_groups || groups[1] > 1 || groups[2] > 1 || local[1] > 1 || local[2] > 1 || !lx.is_power_of_two() {
-        return Err(why::LAUNCH);
-    }
-    if lx.trailing_zeros() != shape.shift {
-        return Err(why::GROUP_SIZE);
-    }
-    // The workgroup id X follows the user SGPRs (COMPUTE_PGM_RSRC2.tgid_x_en, bit 7).
-    if rsrc2 & (1 << 7) == 0 || ((rsrc2 >> 1) & 0x1F) as u16 != shape.sys {
-        return Err(why::WORKGROUP_ID);
-    }
-    let word = user[shape.data[0] as usize];
-    if shape.data[..n as usize].iter().any(|&k| user[k as usize] != word) {
-        return Err(why::COMPONENTS);
-    }
-    // A float component passes through as its bits only for zero (+0.0 under any conversion); another word is not proven.
-    if matches!(f.num, rdna::format::Num::Float) && word != 0 {
-        return Err(why::FLOAT_WORD);
-    }
-    let threads = groups[0] as u64 * lx as u64;
-    let elements = threads.min(d.num_records as u64);
-    if elements == 0 {
-        return Err(why::EMPTY);
-    }
-    Ok(Filled { range: GuestRange { base: d.base, len: elements * d.stride as u64 }, word })
+    let launch = whole_groups && groups[1] <= 1 && groups[2] <= 1 && local[1] <= 1 && local[2] <= 1 && lx.is_power_of_two();
+    check(Check::FillTopology, Some(launch), why::LAUNCH)?;
+    check(Check::FillGroupSize, Some(lx.trailing_zeros() == shape.shift), why::GROUP_SIZE)?;
+    // Mesa gfx103 COMPUTE_PGM_RSRC2: TGID_X_EN bit 7 and USER_SGPR bits 5:1.
+    let group_id = rsrc2 & (1 << 7) != 0 && ((rsrc2 >> 1) & 0x1F) as u16 == shape.sys;
+    check(Check::FillGroupId, Some(group_id), why::WORKGROUP_ID)?;
+
+    let word = data_known.then(|| user[shape.data[0] as usize]);
+    let components = n.filter(|&n| n <= u32::from(shape.comps)).zip(word).map(|(n, word)| {
+        shape.data[..n as usize].iter().all(|&k| user[k as usize] == word)
+    });
+    check(Check::FillComponents, components, why::COMPONENTS)?;
+    // A float component is proved to preserve its bits for the word +0.0.
+    let float = format.zip(word).map(|(f, word)| !matches!(f.num, rdna::format::Num::Float) || word == 0);
+    check(Check::FillFloat, float, why::FLOAT_WORD)?;
+    let threads = u64::from(groups[0]) * u64::from(lx);
+    let elements = d.as_ref().map(|d| threads.min(u64::from(d.num_records)));
+    check(Check::FillEmpty, elements.map(|n| n != 0), why::EMPTY)?;
+    first?;
+    let d = d.expect("descriptor supplied");
+    let elements = elements.expect("descriptor extent supplied");
+    Ok(Filled { range: GuestRange { base: d.base, len: elements * u64::from(d.stride) }, word: word.expect("user value supplied") })
 }
 
 /// The byte every byte of `word` is, if they are all one value.
@@ -291,6 +308,36 @@ mod tests {
         let f = dispatch_fill(&s, &u, RSRC2, [4, 1, 1], [64, 1, 1], true).unwrap();
         assert_eq!((f.range.len, f.word, uniform_byte(f.word)), (256 * 16, u32::MAX, Some(0xFF)));
         assert_eq!(uniform_byte(0x0101_0100), None);
+    }
+
+    #[test]
+    fn what_if_fill_keeps_independent_checks_after_data_and_format_failures() {
+        let shape = prove(&insts(&kernel(6)), 8).unwrap();
+        let words = user(vsharp(0x10_0000_0000), [0; 4]);
+        let verify = |words: &[u32], groups, expect| {
+            let mut checks = std::collections::BTreeMap::new();
+            let same = dispatch_fill_observed(&shape, words, RSRC2, groups, [64, 1, 1], true, |rule, outcome, reason| {
+                assert!(checks.insert(rule, (outcome, reason)).is_none());
+            });
+            assert_eq!(same.as_ref().err().copied(), expect);
+            assert_eq!(same, dispatch_fill(&shape, words, RSRC2, groups, [64, 1, 1], true));
+            assert_eq!(checks.len(), 13);
+            checks
+        };
+        for groups_y in [1, 2] {
+            let groups = [16, groups_y, 1];
+            let blocked = verify(&words[..4], groups, Some(why::USER_SHORT));
+            let actual = verify(&words, groups, (groups_y == 2).then_some(why::LAUNCH));
+            assert_eq!(blocked[&Check::FillTopology], actual[&Check::FillTopology]);
+            assert_eq!(blocked[&Check::FillComponents].0, Outcome::Unresolved("fill_check_operands_unproved"));
+        }
+        // Every encoded format runs through the same dispatch proof.
+        for format in 0..128 {
+            let mut words = words.clone();
+            words[3] = (words[3] & !(127 << 12)) | (format << 12);
+            let real = dispatch_fill(&shape, &words, RSRC2, [16, 1, 1], [64, 1, 1], true);
+            verify(&words, [16, 1, 1], real.err());
+        }
     }
 
     #[test]

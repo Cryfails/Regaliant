@@ -421,6 +421,22 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> World<D, P> {
         let Some((addr, words)) = self.pending.take() else { return };
         self.close_draw();
         let r = GuestRange { base: addr, len: 4 * words.len() as u64 };
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let placement = self.arena.what_if_cp_target(r);
+            let shadow = D::what_if(&mut self.allwhy);
+            for span in D::cp_writes(&mut self.pending_cp_writes).iter() {
+                let outcome = if words.is_empty() {
+                    ShadowOutcome::NotApplicable("empty_queued_write")
+                } else {
+                    placement.map_or_else(
+                        |_| ShadowOutcome::WifComp(super::allwhy::what_if::wifcomp::Domain::DwordOffset),
+                        |(offset, _)| ShadowOutcome::Exact(super::barrier::cp_write_fits(offset, r.len, words.len())),
+                    )
+                };
+                shadow.named(span.at, super::allwhy::what_if::wifcomp::Check::WriteAlignment.rule(), 0,
+                    outcome, placement.ok().map(|(offset, _)| offset), Some(super::barrier::CP_UNALIGNED));
+            }
+        }
         let result = self.cp_op(r, |rec, b| rec.cp_write(b, &words));
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let shadow = D::what_if(&mut self.allwhy);
@@ -636,7 +652,13 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
     }
 
     fn check_read(&self, a: u64, len: u64, name: &'static str) -> bool {
-        if self.sh.written.overlaps(a, a.saturating_add(len)) {
+        let stale = self.sh.written.overlaps(a, a.saturating_add(len));
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
+            let mut w = self.sh.world();
+            D::what_if(&mut w.allwhy).named(at, super::allwhy::what_if::wifcomp::Check::CpuRead.rule(), 0,
+                ShadowOutcome::Exact(!stale), Some(a), Some(name));
+        }
+        if stale {
             let mut w = self.sh.world();
             if D::ENABLED {
                 self.cp_failure(&mut w, GuestRange { base: a, len }, name, "CPU source range", Some("cp_cpu_read:current_bytes"), true);
@@ -678,11 +700,13 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
             let placed = w.arena.what_if_cp_target(r);
             let shadow = D::what_if(&mut w.allwhy);
             shadow.result(at, ShadowRule::FillTarget, 0, placed.map(|_| ()));
+            super::allwhy::what_if::wifcomp::note(shadow, at, super::allwhy::what_if::wifcomp::Check::FillWord, 0,
+                if r.len == 0 { ShadowOutcome::NotApplicable("empty_fill") } else { ShadowOutcome::Exact(true) }, Some(u64::from(v)));
             shadow.check(at, ShadowRule::FillZero, 0, ShadowOutcome::Selector { taken: r.len == 0, route: "empty_fill" }, Some(r.len));
             let outcome = if r.len == 0 {
                 ShadowOutcome::NotApplicable("empty_fill")
             } else {
-                placed.map_or(ShadowOutcome::Unresolved("fill_offset_unplaced"), |(offset, _)|
+                placed.map_or(ShadowOutcome::WifComp(super::allwhy::what_if::wifcomp::Domain::DwordOffsetAndLength(r.len)), |(offset, _)|
                     ShadowOutcome::Exact(super::barrier::cp_dword_aligned(offset) && super::barrier::cp_dword_aligned(r.len)))
             };
             shadow.check(at, ShadowRule::FillAlignment, 0, outcome, placed.ok().map(|(offset, _)| offset));
@@ -750,7 +774,13 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
             w.images.memory_written(r);
         }
         // What was copied from a range a shader wrote is that range's device copy, which the CPU view has not seen.
-        if self.sh.written.overlaps(src, src + bytes) {
+        let stale = self.sh.written.overlaps(src, src + bytes);
+        if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {
+            super::allwhy::what_if::wifcomp::note(D::what_if(&mut w.allwhy), at,
+                super::allwhy::what_if::wifcomp::Check::CopyCpuStale, 0,
+                ShadowOutcome::Selector { taken: stale, route: "copy_marks_cpu_destination_stale" }, Some(src));
+        }
+        if stale {
             self.sh.written.add(dst, dst + bytes);
         }
     }
@@ -810,6 +840,11 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
 fn what_if_cp_record(
     shadow: &mut super::allwhy::what_if::Scope, at: At, result: &Result<(), CpFailure>,
 ) {
+    let placement = match result {
+        Err(failure) if !failure.placed => Err(failure.name),
+        _ => Ok(()),
+    };
+    shadow.result(at, super::allwhy::what_if::wifcomp::Check::CpPlacement.rule(), 0, placement);
     match result {
         Err(failure) if !failure.placed =>
             shadow.check(at, ShadowRule::CpRecord, 0, ShadowOutcome::Unresolved(failure.name), None),
@@ -824,7 +859,12 @@ fn what_if_copy(
     use super::barrier::{cp_copy_length, cp_copy_overlaps, cp_dword_aligned};
     shadow.result(at, ShadowRule::CopySource, 0, src.map(|_| ()));
     shadow.result(at, ShadowRule::CopyTarget, 0, dst.map(|_| ()));
-    let length_valid = cp_copy_length(len, len);
+    if src.is_err() {
+        super::allwhy::what_if::wifcomp::note(shadow, at, super::allwhy::what_if::wifcomp::Check::CpPlacement, 0,
+            ShadowOutcome::Unresolved("source_range_unplaced"), None);
+        shadow.check(at, ShadowRule::CpRecord, 0, ShadowOutcome::Unresolved("source_range_unplaced"), None);
+    }
+    let length_valid = cp_copy_length(src.map_or(len, |source| source.len), len);
     shadow.check(at, ShadowRule::CopyLength, 0, ShadowOutcome::Exact(length_valid), Some(len));
     if !length_valid {
         for rule in [ShadowRule::CopySourceAlignment, ShadowRule::CopyTargetAlignment, ShadowRule::CopyLengthAlignment, ShadowRule::CopyOverlap] {
@@ -840,7 +880,7 @@ fn what_if_copy(
         (ShadowRule::CopyTargetAlignment, dst_offset, src_offset, "source_placed_with_same_extent"),
     ] {
         let outcome = match (offset, other) {
-            (None, _) => ShadowOutcome::Unresolved("device_offset_unplaced"),
+            (None, _) => ShadowOutcome::WifComp(super::allwhy::what_if::wifcomp::Domain::DwordOffset),
             (Some(offset), None) => ShadowOutcome::Assumed { pass: cp_dword_aligned(offset), proof },
             (Some(offset), Some(_)) => ShadowOutcome::Exact(cp_dword_aligned(offset)),
         };
@@ -854,9 +894,6 @@ fn what_if_copy(
         _ => ShadowOutcome::Unresolved("physical_placements_unproved"),
     };
     shadow.check(at, ShadowRule::CopyOverlap, 0, overlap, None);
-    if src.is_err() {
-        shadow.check(at, ShadowRule::CpRecord, 0, ShadowOutcome::Unresolved("source_range_unplaced"), None);
-    }
 }
 
 #[cfg(test)]
@@ -880,6 +917,61 @@ fn what_if_copy_keeps_destination_alignment_after_a_missing_source() {
         assert!(blocked.contains("fixture_source_missing"));
         assert!(!real.contains("fixture_source_missing"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn what_if_cp_copy_and_fill_preserve_recording_and_bytes_in_all_four_cells() {
+    use super::allwhy::{Collect, CollectWithWhatIf, Collector};
+    use super::allwhy::what_if::{Off, On};
+    use super::super::{images::ImageAllWhyOnly, prtpics::policy::{Off as PicturesOff, Record}};
+    use ash::vk;
+
+    fn run<D: ReplayDiagnostics, P: PicturePolicy>() -> (Vec<Result<(), &'static str>>, [u8; 16], u64) {
+        let mut totals = D::Totals::default();
+        let mut frame = D::start(&totals, 0);
+        let ctx = crate::gpu::vk::ctx();
+        let (buffer, memory) = ctx.device_buffer(16, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+        let mut rec = VkRecorder::<P>::with_pictures(Vec::new(), Arc::new(Default::default())).unwrap();
+        let at = At { queue: 1, submit: 0, packet: 16, seq: 2 };
+        let source = BufRef { buffer, offset: 0, len: 4 };
+        let dst = |offset| BufRef { buffer, offset, len: 4 };
+        let mut results = vec![rec.cp_fill(BufRef { len: 16, ..source }, 0x4242_4242)];
+        results.push(rec.cp_fill(source, 0x1234_5678));
+        for offset in [0, 5, 8, 12] {
+            if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                what_if_copy(D::what_if(&mut frame), At { seq: offset + 3, ..at }, 4, Ok(source), Ok((offset, Some(buffer))));
+            }
+            results.push(rec.cp_copy(source, dst(offset)));
+        }
+        let mut bytes = [0u8; 16];
+        rec.read_back(BufRef { len: 16, ..source }, &mut bytes).unwrap();
+        let submits = rec.submits;
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let text = D::finish(frame, &mut totals).unwrap();
+            assert!(text.contains("check=cp.copy.overlap "));
+        }
+        drop(rec);
+        unsafe {
+            ctx.device.destroy_buffer(buffer, None);
+            ctx.device.free_memory(memory, None);
+        }
+        (results, bytes, submits as u64)
+    }
+
+    let _lock = super::super::bindless::one_stream();
+    if crate::gpu::vk::init().is_err() {
+        return;
+    }
+    type AllWhyOnly<W> = Collector<NoDiag, ImageAllWhyOnly, W>;
+    let expected = run::<Collect, PicturesOff>();
+    assert_eq!(expected.0, [Ok(()), Ok(()), Err("cp_copy_overlap"), Err(super::barrier::CP_UNALIGNED), Ok(()), Ok(())]);
+    assert_eq!(&expected.1[4..8], &[0x42; 4]);
+    assert_eq!(&expected.1[8..12], &0x1234_5678u32.to_le_bytes());
+    assert_eq!(expected, run::<CollectWithWhatIf, PicturesOff>());
+    assert_eq!(run::<Collect, Record>(), run::<CollectWithWhatIf, Record>());
+    assert_eq!(run::<AllWhyOnly<Off>, PicturesOff>(), run::<AllWhyOnly<On>, PicturesOff>());
+    assert_eq!(run::<AllWhyOnly<Off>, Record>(), run::<AllWhyOnly<On>, Record>());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -912,6 +1004,30 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> CommandHook for Hook<D, P> {
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             let mut w = self.sh.world();
             D::what_if(&mut w.allwhy).packet(at, opcode, header, words, predicated);
+        }
+    }
+
+    fn what_if_dma_range(&mut self, at: At, base: u64, len: u64, state: super::super::effects::DmaInsert) {
+        use super::allwhy::what_if::wifcomp::Check;
+        use super::super::effects::DmaInsert;
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let outcome = match state {
+                DmaInsert::Empty => ShadowOutcome::NotApplicable("empty_dma_range"),
+                DmaInsert::Wrapped => ShadowOutcome::Unresolved("wrapping_dma_range_ledger_overflow"),
+                DmaInsert::AlreadyOverflowed | DmaInsert::CapacityOverflow => ShadowOutcome::Unresolved("dma_range_ledger_overflow"),
+                DmaInsert::Merged | DmaInsert::Disjoint => ShadowOutcome::Exact(true),
+            };
+            let mut w = self.sh.world();
+            let shadow = D::what_if(&mut w.allwhy);
+            shadow.check(at, Check::DmaRangeInsert.rule(), 0, outcome, Some(base));
+            shadow.check(at, Check::DmaRangeInsert.rule(), 1, outcome, Some(len));
+        }
+    }
+
+    fn what_if_dma_form(&mut self, at: At, control: u32, command: u32) {
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            let mut w = self.sh.world();
+            super::super::effects::what_if_dma_form(D::what_if(&mut w.allwhy), at, control, command);
         }
     }
 
@@ -1066,7 +1182,11 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
                 // A hole from closing the previous draw belongs to that draw.
                 start = cx.io.holes.emitted();
                 cx.images.observe_image_command(*at);
-                return dispatch.dispatch_observed(at, d, program, regs, cx, evidence.as_mut().expect("run-all evidence"));
+                let evidence = evidence.as_mut().expect("run-all evidence");
+                if <D::WhatIf as WhatIfPolicy>::ENABLED {
+                    return dispatch.dispatch_what_if(at, d, program, regs, cx, evidence, D::what_if(collected));
+                }
+                return dispatch.dispatch_observed(at, d, program, regs, cx, evidence);
             }
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
             #[cfg(feature = "live5-timing")]

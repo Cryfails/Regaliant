@@ -220,6 +220,8 @@ pub struct CommandCtx<'a> {
 pub trait CommandHook: Send {
     fn command(&mut self, c: &CommandCtx);
     fn what_if_packet(&mut self, _at: At, _opcode: u32, _header: u32, _words: u64, _predicated: bool) {}
+    fn what_if_dma_range(&mut self, _at: At, _base: u64, _len: u64, _state: super::effects::DmaInsert) {}
+    fn what_if_dma_form(&mut self, _at: At, _control: u32, _command: u32) {}
     fn what_if_packet_end(&mut self, _at: At, _flow: Flow, _private_opcode: Option<u32>) {}
     fn what_if_tail(&mut self, _at: At, _name: &'static str) {}
     fn replay_dispatch_packet(&mut self, _at: At, _opcode: u32, _regs: &Regs, _packet: &Result<DispatchPacket, &'static str>) {}
@@ -508,6 +510,16 @@ impl<D: ReplayDiagnostics> Reader<D> {
         self.walk(addr, size, 0);
         let wall = t.elapsed().as_nanos() as u64;
         self.counts.busy_ns += wall.saturating_sub(self.in_wait_ns);
+    }
+
+    pub(super) fn note_dma_range(&mut self, base: u64, len: u64) {
+        let state = self.book.note_block_write(base, len);
+        if <D::WhatIf as super::issue::allwhy::what_if::Policy>::ENABLED
+            && let Some((at, _, _)) = *D::packet(&mut self.diagnostic_packet)
+            && let Some(hook) = &mut self.hook
+        {
+            hook.what_if_dma_range(at, base, len, state);
+        }
     }
 
     #[inline(always)]
@@ -1003,6 +1015,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
             }
             op::DMA_DATA => {
                 self.probe_cmd("cp dma_data", opcode, self.counts.dma_data + 1);
+                if <D::WhatIf as super::issue::allwhy::what_if::Policy>::ENABLED && let Some(hook) = &mut self.hook {
+                    let command = At { queue: self.queue, submit: self.counts.submits, packet: at, seq: self.counts.packets };
+                    hook.what_if_dma_form(command, p(0), p(5));
+                }
                 if self.dma_data_source_defined(p(0), p(5)) {
                     self.dma_data(p, h & 2 != 0)
                 }

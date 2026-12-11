@@ -3981,14 +3981,23 @@ mod seam_consumer {
                 t.unrun.cmd = at.cmd();
                 let start = t.holes.0.len();
                 let verdict = if D::ENABLED {
-                    let frame = D::collecting(&mut frame);
-                    frame.update_writes(&t.unrun.log);
-                    let evidence = frame.start(at, opcode);
+                    let observed = D::collecting(&mut frame);
+                    observed.update_writes(&t.unrun.log);
+                    let mut evidence = std::mem::take(observed.start(at, opcode));
                     let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
-                    let v = t.c.dispatch_observed(&at, &packet, program, &regs_for(code, table), &mut cx, evidence);
+                    let regs = regs_for(code, table);
+                    let v = if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+                        let shadow = D::what_if(&mut frame);
+                        super::what_if_packet(at, &regs, &Ok(packet), t.c.what_if_group_limits(), shadow);
+                        t.c.dispatch_what_if(&at, &packet, program, &regs, &mut cx, &mut evidence, shadow)
+                    } else {
+                        t.c.dispatch_observed(&at, &packet, program, &regs, &mut cx, &mut evidence)
+                    };
                     let newly_named = &t.holes.0[start..];
                     evidence.actual_holes(at, newly_named);
-                    frame.finish(at, opcode, v, first_hole(newly_named, at, v), t.unrun.taint.is_tainted(at.cmd()), false);
+                    let observed = D::collecting(&mut frame);
+                    *observed.start(at, opcode) = evidence;
+                    observed.finish(at, opcode, v, first_hole(newly_named, at, v), t.unrun.taint.is_tainted(at.cmd()), false);
                     v
                 } else {
                     t.dispatch_at(&at, &packet, program, &regs_for(code, table))
@@ -4001,6 +4010,11 @@ mod seam_consumer {
             }
             let report = D::finish(frame, &mut totals);
             assert_eq!(report.is_some(), D::ENABLED);
+            if <D::WhatIf as allwhy::what_if::Policy>::ENABLED {
+                let text = report.as_ref().expect("WhatIf report");
+                assert!(text.contains("check=dispatch.store.id "), "{text}");
+                assert!(text.contains("check=dispatch.record.launch "), "{text}");
+            }
             if let Some(report) = report.filter(|_| self.cascade) {
                 assert!(report.contains(&format!("strict:{:?}", refusal::STORE_MISS)), "{report}");
                 assert!(report.contains(&format!("root:{:?}", refusal::PREDICATION_UNPROVEN)), "{report}");

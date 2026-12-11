@@ -12,6 +12,16 @@
 /// The most disjoint intervals kept.
 pub const MAX_RANGES: usize = 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Insert {
+    Empty,
+    Wrapped,
+    AlreadyOverflowed,
+    CapacityOverflow,
+    Merged,
+    Disjoint,
+}
+
 #[derive(Default)]
 pub struct DmaRanges {
     /// Sorted by start; disjoint and not touching (touching and overlapping intervals are merged on insert).
@@ -21,13 +31,16 @@ pub struct DmaRanges {
 
 impl DmaRanges {
     /// A copy or fill wrote `[at, at + len)`. A zero length or a range past the address space writes nothing to record.
-    pub fn insert(&mut self, at: u64, len: u64) {
+    pub fn insert(&mut self, at: u64, len: u64) -> Insert {
         let Some(end) = at.checked_add(len) else {
             self.overflowed = true; // A range that wraps cannot be held as an interval: answer as before.
-            return;
+            return Insert::Wrapped;
         };
-        if len == 0 || self.overflowed {
-            return;
+        if len == 0 {
+            return Insert::Empty;
+        }
+        if self.overflowed {
+            return Insert::AlreadyOverflowed;
         }
         // The first interval that ends at or after `at` (it touches or overlaps, or lies wholly after).
         let lo = self.ranges.partition_point(|r| r.1 < at);
@@ -38,10 +51,13 @@ impl DmaRanges {
             let stop = end.max(self.ranges[hi - 1].1);
             self.ranges[lo] = (start, stop);
             self.ranges.drain(lo + 1..hi);
+            Insert::Merged
         } else if self.ranges.len() >= MAX_RANGES {
             self.overflowed = true;
+            Insert::CapacityOverflow
         } else {
             self.ranges.insert(lo, (at, end));
+            Insert::Disjoint
         }
     }
 
@@ -75,6 +91,20 @@ impl DmaRanges {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insert_witness_matches_the_range_state() {
+        let mut set = DmaRanges::default();
+        assert_eq!(set.insert(4, 0), Insert::Empty);
+        assert!(!set.covers(4, 1));
+        assert_eq!(set.insert(4, 4), Insert::Disjoint);
+        assert_eq!(set.insert(8, 4), Insert::Merged);
+        assert!(set.covers(8, 1));
+        assert!(!set.covers(12, 1));
+        assert_eq!(set.insert(u64::MAX, 1), Insert::Wrapped);
+        assert_eq!(set.insert(32, 4), Insert::AlreadyOverflowed);
+        assert!(set.covers(12, 1));
+    }
 
     #[test]
     fn inserts_merge_overlapping_and_touching_ranges() {

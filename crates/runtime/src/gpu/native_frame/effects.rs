@@ -11,7 +11,8 @@
 
 #[path = "effects_dma.rs"]
 mod dma_stream;
-pub(super) use dma_stream::DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2;
+pub use dma_ranges::Insert as DmaInsert;
+pub(super) use dma_stream::{DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2, what_if_dma_form};
 #[cfg(test)]
 #[path = "effects_dma_tests.rs"]
 mod dma_stream_tests;
@@ -295,8 +296,8 @@ impl LabelBook {
     }
 
     /// A DMA_DATA or COPY_DATA writes `[dst, dst + len)` at walk time (one interval insert).
-    pub fn note_block_write(&self, dst: u64, len: u64) {
-        self.block_written.lock().insert(dst, len);
+    pub fn note_block_write(&self, dst: u64, len: u64) -> DmaInsert {
+        self.block_written.lock().insert(dst, len)
     }
 
     /// Whether a DMA_DATA or COPY_DATA may have written a byte of `[a, a + len)`: a word no entry names may be one of theirs.
@@ -1086,7 +1087,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                     self.note_skip(name::COPY_DATA_DST_OUTSIDE_MEMORY);
                     return;
                 }
-                self.book.note_block_write(dst_a, bytes);
+                self.note_dma_range(dst_a, bytes);
                 if let Err(n) = l.copy(dst_a, src_v, bytes) {
                     self.note_skip(n);
                 }
@@ -1119,7 +1120,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                     self.note_skip(name::COPY_DATA_DST_OUTSIDE_MEMORY);
                     return;
                 }
-                self.book.note_block_write(dst_a, bytes);
+                self.note_dma_range(dst_a, bytes);
                 // The words go behind the queue's pending effects (a label of an earlier RELEASE_MEM, an earlier WRITE_DATA word) whenever the
                 // reader has a spine, not only behind recorded GPU work: written at once when none is pending (`Spine::write_words`).
                 if live.is_some() || self.spine.is_some() {
@@ -1242,7 +1243,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             return;
         }
         // (A register source filling fewer than four bytes writes one dword: the range is at least that, never less than what is written.)
-        self.book.note_block_write(dst, dst_len.max(4));
+        self.note_dma_range(dst, dst_len.max(4));
         let live = self.live_recording();
         match src_sel {
             2 => {

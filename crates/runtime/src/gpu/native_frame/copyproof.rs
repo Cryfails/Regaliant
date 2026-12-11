@@ -1296,9 +1296,24 @@ fn affine(nodes: &[Fnd], id: u32) -> Option<([i128; 6], i128)> {
 /// COMPUTE_PGM_RSRC2; `groups` and `local`: the launch; `whole_groups`: the thread count the launch asked for is a whole number
 /// of groups and no start offset was set. `word`: a dword of memory the walk holds (a constant buffer's), or why it does not.
 pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool, word: &dyn Fn(u64) -> Result<u32, &'static str>) -> Result<Copied, &'static str> {
-    if !whole_groups {
-        return Err(why::LAUNCH);
+    dispatch_copy_with(shape, user, rsrc2, groups, local, whole_groups, word, &mut Trace::<false>::new(None, At { queue: 0, submit: 0, seq: 0, packet: 0 }))
+}
+
+use super::compute::At;
+use super::issue::allwhy::what_if::wifcomp::{Check, Trace};
+
+pub(super) fn dispatch_copy_with<const WHAT_IF: bool>(
+    shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool,
+    word: &dyn Fn(u64) -> Result<u32, &'static str>, trace: &mut Trace<'_, WHAT_IF>,
+) -> Result<Copied, &'static str> {
+    let whole = if whole_groups { Ok(()) } else { Err(why::LAUNCH) };
+    if WHAT_IF {
+        trace.result(Check::CopyWhole, &whole);
+        // Local dimensions are clamped to at least 1 below, so these are the
+        // only axes that can make ext empty.
+        trace.result(Check::CopyLanes, &if groups.contains(&0) { Err(why::EMPTY) } else { Ok(()) });
     }
+    whole?;
     let l = [local[0].max(1), local[1].max(1), local[2].max(1)];
     // The system SGPRs follow the user data, one per enabled axis (RDNA2 ISA 3.12.2); VGPR0 to 2 hold the thread ids of the first
     // `TIDIG_COMP_CNT + 1` axes.
@@ -1326,21 +1341,24 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
         data: Vec<Id>,
     }
     let mut shaped: Vec<Shaped> = Vec::new();
-    for s in &shape.stores {
-        let a = env.lower(s.addr)?;
+    for (index, s) in shape.stores.iter().enumerate() {
+        let lowered = env.lower(s.addr);
+        trace.indexed_result(Check::CopyStoreAddress, index as u64, 0, &lowered);
+        let a = lowered?;
         let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
-        sp.iv(a)?;
-        let (terms, konst) = affine(&env.low, a).ok_or(why::STORE_LAYOUT)?;
-        if konst < 0 {
-            return Err(why::STORE_LAYOUT);
-        }
+        let span = sp.iv(a);
+        trace.indexed_result(Check::CopyStoreSpan, index as u64, 0, &span);
+        span?;
+        let address = affine(&env.low, a).filter(|&(_, constant)| constant >= 0).ok_or(why::STORE_LAYOUT);
+        trace.indexed_result(Check::CopyStoreAffine, index as u64, 0, &address);
+        let (terms, konst) = address?;
         shaped.push(Shaped { base: konst as u64, terms, addr: a, req: s.req, data: s.data.clone() });
     }
     // The layout: the steps of the leaves that count more than one value form a dense mixed-radix address, the smallest step first.
     let first = shaped.first().ok_or(why::STORE_LAYOUT)?;
-    if shaped.iter().any(|s| s.terms != first.terms) {
-        return Err(why::STORES_DIFFER);
-    }
+    let agreement = if shaped.iter().any(|s| s.terms != first.terms) { Err(why::STORES_DIFFER) } else { Ok(()) };
+    trace.result(Check::CopyStoreAgree, &agreement);
+    agreement?;
     let mut digits: Vec<Digit> = Vec::new();
     for leaf in 0..6usize {
         if ext[leaf] > 1 {
@@ -1360,10 +1378,12 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
     };
     let mut step = elem;
     for d in &digits {
-        if d.coeff != step {
-            return Err(why::STORE_LAYOUT);
-        }
-        step = step.checked_mul(d.extent).ok_or(why::WRAP)?;
+        let dense = if d.coeff == step { Ok(()) } else { Err(why::STORE_LAYOUT) };
+        trace.indexed_result(Check::CopyStoreStep, u64::from(d.leaf), 0, &dense);
+        dense?;
+        let next = step.checked_mul(d.extent).ok_or(why::WRAP);
+        trace.indexed_result(Check::CopyStoreStep, u64::from(d.leaf), 1, &next);
+        step = next?;
     }
     // The dwords of one element are tiled exactly by the stores' dwords.
     let dmin = shaped.iter().map(|s| s.base).min().unwrap_or(0);
@@ -1371,11 +1391,11 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
     for (si, s) in shaped.iter().enumerate() {
         for k in 0..s.data.len() {
             let pos = s.base + 4 * k as u64 - dmin;
-            let slot = owner.get_mut((pos / 4) as usize).ok_or(why::STORES_GAP)?;
-            if pos % 4 != 0 || slot.is_some() {
-                return Err(why::STORES_GAP);
-            }
-            *slot = Some((si, k));
+            let vacant = owner.get_mut((pos / 4) as usize)
+                .filter(|slot| pos % 4 == 0 && slot.is_none())
+                .ok_or(why::STORES_GAP);
+            trace.indexed_result(Check::CopyStoreTile, (si as u64) << 32 | k as u64, 0, &vacant);
+            *vacant? = Some((si, k));
         }
     }
     if owner.iter().any(|o| o.is_none()) {
@@ -1434,19 +1454,19 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
             }
         }
     }
-    if elements == 0 {
-        return Err(why::EMPTY);
-    }
+    let populated = if elements == 0 { Err(why::EMPTY) } else { Ok(()) };
+    trace.result(Check::CopyElements, &populated);
+    populated?;
     let dst = GuestRange { base: dmin, len: elements * elem };
-    if dst.len > FORWARD_BYTES_MAX {
-        return Err(why::TOO_LARGE);
-    }
+    let within_budget = if dst.len > FORWARD_BYTES_MAX { Err(why::TOO_LARGE) } else { Ok(()) };
+    trace.result(Check::CopyLimit, &within_budget);
+    within_budget?;
     // The lanes that run, as clips on every expression equal to the rank.
     let mut clips: Vec<(u32, u128)> = Vec::new();
     // The sources: for each dword of the element, the address of the dword it holds, and the range every lane reads it in.
     let mut words: Vec<u32> = Vec::new();
     let (mut lo, mut hi) = (u64::MAX, 0u64);
-    for slot in &owner {
+    for (index, slot) in owner.iter().enumerate() {
         let (si, k) = slot.ok_or(why::STORES_GAP)?;
         let ld = shaped[si].data[k];
         let Nd::Ld(addr, r) = shape.nodes[ld as usize] else { return Err(why::EXPANSION) };
@@ -1462,7 +1482,9 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
             }
         }
         let mut sp = Spans { nodes: &env.low, ext, clip: clips.clone(), memo: HashMap::new() };
-        let (alo, ahi) = sp.iv(a)?;
+        let range = sp.iv(a);
+        trace.indexed_result(Check::CopySourceSpan, index as u64, 0, &range);
+        let (alo, ahi) = range?;
         match shape.reqs[r as usize] {
             Req::None => {}
             Req::SBuf { vs, off, dwords } => {
@@ -1500,9 +1522,10 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
         return Err(why::EMPTY);
     }
     let src = GuestRange { base: lo, len: hi - lo };
-    if dst.base < src.base + src.len && src.base < dst.base + dst.len {
-        return Err(why::OVERLAP);
-    }
+    let disjoint = dst.base >= src.base + src.len || src.base >= dst.base + dst.len;
+    let overlap = if disjoint { Ok(()) } else { Err(why::OVERLAP) };
+    trace.result(Check::CopyOverlap, &overlap);
+    overlap?;
     let _ = shaped.iter().map(|s| s.addr).count();
     Ok(Copied { dst, src, elem, digits, words, nodes: env.low })
 }

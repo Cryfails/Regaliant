@@ -432,6 +432,7 @@ fn vgpr_refusal(vgprs_field: u32, prog: &CsProgram, wave64: bool) -> Option<(&'s
 }
 
 use super::issue::allwhy;
+use allwhy::what_if::{Outcome as ShadowOutcome, Scope as ShadowScope, wifcomp::{self, Check as ShadowCheck, Domain as ShadowDomain, Trace as ShadowTrace}};
 
 const fn sh_address(index: u32) -> u32 {
     0xb000 + 4 * index
@@ -470,7 +471,7 @@ pub(super) fn observe_packet(_at: At, regs: &Regs, packet: &Result<DispatchPacke
         }
     }
     if let Some((name, addr)) = (regs.proven_addr(sh_address(REG_RSRC2))
-        && (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1f > MAX_USER_SGPRS).then_some((refusal::USER_SGPR_OVER_16, sh_address(REG_RSRC2)))
+        && user_sgpr_count(regs.get(Space::Sh, REG_RSRC2)) > MAX_USER_SGPRS).then_some((refusal::USER_SGPR_OVER_16, sh_address(REG_RSRC2)))
     {
         evidence.failure(name);
         evidence.detail(name, format!("{addr:#x}"));
@@ -483,15 +484,21 @@ pub(super) fn observe_packet(_at: At, regs: &Regs, packet: &Result<DispatchPacke
 /// Pure packet facts are available before shader registration, store lookup or placement.
 pub(super) fn what_if_packet(at: At, regs: &Regs, packet: &Result<DispatchPacket, &'static str>, max: Option<[u32; 3]>, shadow: &mut allwhy::what_if::Scope) {
     use allwhy::what_if::{Outcome, Rule};
+    shadow.result(at, ShadowCheck::PacketDecode.rule(), 0, packet.as_ref().map(|_| ()).map_err(|&name| name));
     let Ok(d) = packet else {
         shadow.check(at, Rule::DispatchInitiator, 0, Outcome::Unresolved("dispatch_packet_not_decoded"), None);
         return;
     };
     shadow.check(at, Rule::Predication, 0, Outcome::Exact(!d.predicated), None);
     if d.predicated {
-        shadow.check(at, Rule::DispatchEnable, 0, Outcome::Unresolved("dispatch_predicate_unproved"), None);
-        return;
+        shadow.guarded(at, "predication_proved_and_passes", |scope| what_if_packet_launch(at, regs, d, max, scope));
+    } else {
+        what_if_packet_launch(at, regs, d, max, shadow);
     }
+}
+
+fn what_if_packet_launch(at: At, regs: &Regs, d: &DispatchPacket, max: Option<[u32; 3]>, shadow: &mut ShadowScope) {
+    use allwhy::what_if::{Outcome, Rule};
     let executes = !shader_en_clear_noop(d.initiator);
     shadow.check(at, Rule::DispatchEnable, 0, Outcome::Selector { taken: executes, route: "dispatch_evaluated" }, Some(u64::from(d.initiator)));
     if !executes {
@@ -500,12 +507,30 @@ pub(super) fn what_if_packet(at: At, regs: &Regs, packet: &Result<DispatchPacket
     }
     let initiator = initiator_refusal(d.initiator);
     shadow.check(at, Rule::DispatchInitiator, 0, Outcome::Exact(initiator.is_none()), initiator.and_then(|(_, bits)| bits).map(u64::from));
-    for axis in 0..3 {
-        let index = REG_NUM_THREAD_X + axis;
-        let word = regs.proven_addr(sh_address(index)).then(|| regs.get(Space::Sh, index));
+    let thread_words: [Option<u32>; 3] = std::array::from_fn(|axis| {
+        let index = REG_NUM_THREAD_X + axis as u32;
+        regs.proven_addr(sh_address(index)).then(|| regs.get(Space::Sh, index))
+    });
+    for (axis, word) in thread_words.into_iter().enumerate() {
         shadow.check(at, Rule::DispatchPartial, axis as u8,
-            word.map_or(Outcome::Interval { pass_through: 0xffff }, |w| Outcome::Exact(w >> 16 == 0)), word.map(u64::from));
+            word.map_or(Outcome::MaskEqual { mask: 0xffff_0000, expected: 0 }, |w| Outcome::Exact(partial_count_clear(w))), word.map(u64::from));
     }
+    let partial_enable = if d.initiator & INITIATOR_PARTIAL_TG_EN == 0 {
+        Outcome::NotApplicable("partial_tg_en_clear")
+    } else if thread_words.iter().flatten().any(|&word| !partial_count_clear(word)) {
+        Outcome::NotApplicable("nonzero_partial_count_refused")
+    } else if thread_words.contains(&None) {
+        Outcome::Assumed { pass: false, proof: "all_missing_partial_counts_are_zero" }
+    } else {
+        Outcome::Exact(!partial_tg_en_without_counts(d.initiator, regs))
+    };
+    shadow.named(at, ShadowCheck::PartialEnable.rule(), 0, partial_enable, None, Some(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
+    let user = regs.proven_addr(sh_address(REG_RSRC2)).then(|| user_sgpr_count(regs.get(Space::Sh, REG_RSRC2)));
+    let users = user.map_or_else(
+        || Outcome::Finite { encodings: 32, pass_bits: (1u64 << (MAX_USER_SGPRS + 1)) - 1 },
+        |count| Outcome::Exact(count <= MAX_USER_SGPRS),
+    );
+    shadow.named(at, ShadowCheck::UserSgprs.rule(), 0, users, user.map(u64::from), Some(refusal::USER_SGPR_OVER_16));
     let (start, local) = what_if_launch_regs(d, regs);
     let thread = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
     let Some(dim) = d.groups else {
@@ -517,57 +542,101 @@ pub(super) fn what_if_packet(at: At, regs: &Regs, packet: &Result<DispatchPacket
         }
         return;
     };
-    let mut base = [None; 3];
-    let mut count = [None; 3];
-    let mut past_end = false;
-    let mut aligned = true;
+    let mut all_aligned = true;
+    let mut invalid_alignment = false;
     for axis in 0..3 {
-        match (thread, start[axis], local[axis]) {
-            (false, Some(start), _) => {
-                base[axis] = Some(start);
-                count[axis] = Some(dim[axis].saturating_sub(start));
-                past_end |= dim[axis] < start;
-                shadow.check(at, Rule::DirectAlignment, axis as u8, Outcome::NotApplicable("group_dimensions"), None);
+        let origin = start[axis];
+        let past_end = origin.map_or(Outcome::WifComp(ShadowDomain::StartAtMost(dim[axis])), |start| {
+            Outcome::Selector { taken: dispatch_past_end(dim[axis], start), route: "start_past_end" }
+        });
+        wifcomp::note(shadow, at, ShadowCheck::DirectPastEnd, axis as u8, past_end, origin.map(u64::from));
+
+        let alignment = if !thread {
+            Outcome::NotApplicable("group_dimensions")
+        } else {
+            match (origin, local[axis]) {
+                (Some(start), Some(local)) => {
+                    let aligned = dispatch_start_aligned(start, local.max(1));
+                    invalid_alignment |= !aligned;
+                    all_aligned &= aligned;
+                    Outcome::Exact(aligned)
+                }
+                (None, Some(local)) => {
+                    let local = local.max(1);
+                    all_aligned &= local == 1;
+                    Outcome::WifComp(ShadowDomain::StartMultiple(local))
+                }
+                (Some(start), None) => {
+                    all_aligned &= start == 0;
+                    Outcome::WifComp(ShadowDomain::LocalDivides(start))
+                }
+                (None, None) => {
+                    all_aligned = false;
+                    Outcome::WifComp(ShadowDomain::StartAndLocal)
+                }
             }
-            (true, Some(start), Some(local)) => {
-                let local = local.max(1);
-                let axis_aligned = dispatch_start_aligned(start, local);
-                shadow.check(at, Rule::DirectAlignment, axis as u8, Outcome::Exact(axis_aligned), Some(u64::from(start)));
-                aligned &= axis_aligned;
-                base[axis] = Some(start / local);
-                count[axis] = Some(dim[axis].div_ceil(local).saturating_sub(start / local));
-                past_end |= dim[axis] < start;
-            }
-            _ => {
-                aligned = false;
-                shadow.check(at, Rule::DirectAlignment, axis as u8, Outcome::Unresolved("direct_launch_register_unproved"), None);
-            }
-        }
-    }
-    let empty = past_end || count.contains(&Some(0));
-    let guard = if !aligned {
-        Outcome::Unresolved("direct_launch_alignment_unproved_or_refused")
-    } else if empty {
-        Outcome::Exact(true)
-    } else if count.iter().all(Option::is_some) {
-        Outcome::Exact(false)
-    } else {
-        Outcome::Unresolved("direct_launch_count_unproved")
-    };
-    let zero = match guard {
-        Outcome::Exact(taken) => Outcome::Selector { taken, route: "zero_or_past_end" },
-        other => other,
-    };
-    shadow.check(at, Rule::DispatchZero, 0, zero, None);
-    let any_base = base.iter().any(|value| value.is_some_and(|n| n != 0));
-    for axis in 0..3 {
-        let outcome = match (guard, any_base, base[axis], count[axis], max) {
-            (Outcome::Exact(true), _, _, _, _) => Outcome::NotApplicable("zero_or_past_end"),
-            (Outcome::Exact(false), false, _, _, _) => Outcome::NotApplicable("no_base"),
-            (Outcome::Exact(false), true, Some(base), Some(count), Some(max)) => Outcome::Exact(dispatch_base_fits(base, count, max[axis])),
-            _ => Outcome::Unresolved("direct_launch_or_device_offer_unproved"),
         };
-        shadow.check(at, Rule::DirectBase, axis as u8, outcome, base[axis].map(u64::from));
+        shadow.check(at, Rule::DirectAlignment, axis as u8, alignment, origin.map(u64::from));
+
+        let whole = if !thread {
+            Outcome::NotApplicable("group_dimensions")
+        } else {
+            local[axis].map_or(Outcome::WifComp(ShadowDomain::LocalDivides(dim[axis])), |local| {
+                Outcome::Selector { taken: dispatch_start_aligned(dim[axis], local.max(1)), route: "whole_threads" }
+            })
+        };
+        wifcomp::note(shadow, at, ShadowCheck::DirectWhole, axis as u8, whole, local[axis].map(u64::from));
+    }
+
+    // With aligned START, ceil(DIM/local) > START/local iff DIM > START.
+    // This also holds for group dimensions when the divisor is 1.
+    let empty = (0..3).any(|axis| dim[axis] == 0 || start[axis].is_some_and(|start| dim[axis] <= start));
+    let missing = start.iter().enumerate().fold(0, |mask, (axis, start)| mask | (u8::from(start.is_none()) << axis));
+    let can_be_empty = (0..3).any(|axis| {
+        if start[axis].is_some() {
+            return false;
+        }
+        let divisor = if thread { local[axis].unwrap_or(1).max(1) } else { 1 };
+        u32::MAX - u32::MAX % divisor >= dim[axis]
+    });
+    let zero = if invalid_alignment {
+        Outcome::NotApplicable("direct_start_alignment_refused")
+    } else if empty || missing == 0 {
+        Outcome::Selector { taken: empty, route: "zero_or_past_end" }
+    } else {
+        Outcome::WifComp(ShadowDomain::DirectEmpty { missing, dim, can_be_empty })
+    };
+    if all_aligned || invalid_alignment {
+        shadow.check(at, Rule::DispatchZero, 0, zero, None);
+    } else {
+        shadow.guarded(at, "direct_start_aligned", |scope| scope.check(at, Rule::DispatchZero, 0, zero, None));
+    }
+
+    let no_base = start == [Some(0); 3];
+    for axis in 0..3 {
+        let record = |scope: &mut ShadowScope| {
+            let outcome = if invalid_alignment || empty || no_base {
+                Outcome::NotApplicable(if invalid_alignment { "direct_start_alignment_refused" } else if empty { "zero_or_past_end" } else { "no_base" })
+            } else if let Some(max) = max {
+                // With nonempty work, base < end and count = end - base.
+                // Both of Vulkan's base/count comparisons reduce to end <= max.
+                let end = if thread { local[axis].map(|local| dim[axis].div_ceil(local.max(1))) } else { Some(dim[axis]) };
+                match end {
+                    Some(end) => Outcome::Exact(dispatch_base_fits(0, end, max[axis])),
+                    None if start[axis] == Some(0) && start.iter().flatten().any(|&start| start != 0) =>
+                        Outcome::WifComp(ShadowDomain::EndFits { dim: dim[axis], limit: max[axis] }),
+                    None => Outcome::Unresolved("local_size_and_start_coupled"),
+                }
+            } else {
+                Outcome::Unresolved("device_group_limits_unavailable")
+            };
+            scope.check(at, Rule::DirectBase, axis as u8, outcome, start[axis].map(u64::from));
+        };
+        if !invalid_alignment && !empty && !no_base && (!all_aligned || missing != 0) {
+            shadow.guarded(at, "aligned_nonempty_direct_with_base", record);
+        } else {
+            record(shadow);
+        }
     }
 }
 
@@ -596,7 +665,9 @@ pub(super) fn what_if_arguments(
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("device_group_limits_unavailable"), None);
         return;
     };
-    if range.len != 12 || range.base.checked_add(range.len).is_none() {
+    let extent_valid = range.len == 12 && range.base.checked_add(range.len).is_some();
+    wifcomp::note(shadow, at, ShadowCheck::IndirectExtent, 0, Outcome::Exact(extent_valid), Some(range.len));
+    if !extent_valid {
         shadow.check(at, Rule::IndirectGroups, 0, Outcome::Unresolved("indirect_argument_extent_invalid"), None);
         return;
     }
@@ -649,7 +720,7 @@ fn observe_local(regs: &Regs, initiator: u32, evidence: &mut allwhy::Evidence) -
             return 0;
         }
         let word = regs.get(Space::Sh, index);
-        if word >> 16 != 0 {
+        if !partial_count_clear(word) {
             evidence.failure(refusal::PARTIAL_GROUP);
             evidence.detail(refusal::PARTIAL_GROUP, format!("axis_{axis}"));
             any_partial = true;
@@ -693,7 +764,22 @@ pub fn shader_en_clear_noop(initiator: u32) -> bool {
 /// PARTIAL_TG_EN is set and the COMPUTE_NUM_THREAD_PARTIAL fields (the high halves of COMPUTE_NUM_THREAD_X/Y/Z) are all zero. The dispatch path
 /// refuses a nonzero partial field (`PARTIAL_GROUP`) before this is asked.
 pub fn partial_tg_en_without_counts(initiator: u32, regs: &Regs) -> bool {
-    initiator & INITIATOR_PARTIAL_TG_EN != 0 && (0..3).all(|k| regs.get(Space::Sh, REG_NUM_THREAD_X + k) >> 16 == 0)
+    initiator & INITIATOR_PARTIAL_TG_EN != 0 && (0..3).all(|k| partial_count_clear(regs.get(Space::Sh, REG_NUM_THREAD_X + k)))
+}
+
+#[inline(always)]
+fn partial_count_clear(word: u32) -> bool {
+    word >> 16 == 0
+}
+
+#[inline(always)]
+fn user_sgpr_count(rsrc2: u32) -> u32 {
+    (rsrc2 >> 1) & 0x1f
+}
+
+#[inline(always)]
+fn dispatch_past_end(dim: u32, start: u32) -> bool {
+    dim < start
 }
 
 /// A direct dispatch's launch: where it starts and how many groups it runs (`direct_launch`).
@@ -737,7 +823,7 @@ pub fn direct_launch(dim: [u32; 3], start: [u32; 3], initiator: u32, local: [u32
             if !dispatch_start_aligned(start[k], l) {
                 return Err(refusal::DISPATCH_START_NOT_GROUP_ALIGNED);
             }
-            whole_threads &= dim[k] % l == 0;
+            whole_threads &= dispatch_start_aligned(dim[k], l);
             base[k] = start[k] / l;
             end[k] = dim[k].div_ceil(l);
         } else {
@@ -745,7 +831,7 @@ pub fn direct_launch(dim: [u32; 3], start: [u32; 3], initiator: u32, local: [u32
             end[k] = dim[k];
         }
     }
-    let past_end = (0..3).any(|k| dim[k] < start[k]);
+    let past_end = (0..3).any(|k| dispatch_past_end(dim[k], start[k]));
     let count = [end[0].saturating_sub(base[0]), end[1].saturating_sub(base[1]), end[2].saturating_sub(base[2])];
     if base != [0; 3] && !past_end && !count.contains(&0) && (0..3).any(|k| !dispatch_base_fits(base[k], count[k], max[k])) {
         return Err(refusal::DISPATCH_BASE_OVER_LIMIT);
@@ -1843,7 +1929,7 @@ impl ComputeConsumer {
         if let Some((n, a)) = registers_refusal(regs, &prog, wave64) {
             return Err(Verdict::SkipDetail(n, a));
         }
-        let user_sgprs = (prog.rsrc2 >> 1) & 0x1F;
+        let user_sgprs = user_sgpr_count(prog.rsrc2);
         if user_sgprs > MAX_USER_SGPRS {
             return Err(Verdict::Skip(refusal::USER_SGPR_OVER_16));
         }
@@ -3050,7 +3136,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         Ok((specs, addresses))
     }
 
-    fn run_observation<const ALL_WHY: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>, mut evidence: Option<&mut allwhy::Evidence>) -> Result<(), Why> {
+    fn run_observation<const ALL_WHY: bool, const WHAT_IF: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>, mut evidence: Option<&mut allwhy::Evidence>, trace: &mut ShadowTrace<'_, WHAT_IF>) -> Result<(), Why> {
         // (`DS_HEAP_PROBE`: names the program of the command whose writes follow; one relaxed flag read when off.)
         crate::heapprobe::set_program(program);
         // The recorder's write epoch before this command declares anything (`resolve::Stamp`).
@@ -3168,7 +3254,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         let mut local = [0u32; 3];
         for (k, l) in local.iter_mut().enumerate() {
             let w = regs.get(Space::Sh, REG_NUM_THREAD_X + k as u32);
-            if w >> 16 != 0 {
+            if !partial_count_clear(w) {
                 return Err(Why::new(refusal::PARTIAL_GROUP));
             }
             *l = w & 0xFFFF;
@@ -3182,7 +3268,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         if let Some((n, a)) = registers_refusal(regs, &prog, wave64) {
             return Err(Why { detail: Some(a), ..Why::new(n) });
         }
-        let user_sgprs = (prog.rsrc2 >> 1) & 0x1F;
+        let user_sgprs = user_sgpr_count(prog.rsrc2);
         if user_sgprs > MAX_USER_SGPRS {
             return Err(Why::new(refusal::USER_SGPR_OVER_16));
         }
@@ -3742,7 +3828,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                             let mut wk = w;
                             wk[3] = (wk[3] & !(0xf << 12)) | (level << 12);
                             if levels.contains(&(level - t.base_level)) {
-                                overwrite::arm(&mut *cx.images, res, analysed.stores.get(i), &wk, level - t.base_level, &ovw);
+                                overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &wk, level - t.base_level, &ovw, i, Some(&mut *trace));
                             }
                             surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &wk, true, false, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?);
                         }
@@ -3769,7 +3855,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                                 super::images::describe_read(&t, uses, uses.reach.levels(t.base_level, t.last_level, t.min_lod), &smps)
                             });
                         }
-                        overwrite::arm(&mut *cx.images, res, analysed.stores.get(i), &w, 0, &ovw);
+                        overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &w, 0, &ovw, i, Some(&mut *trace));
                         let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?;
                         bound.push(Bound::Image { res: i, binding: slot.binding, surface, written: res.written, words: w });
                     }
@@ -4317,10 +4403,12 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         if ALL_WHY {
             evidence.as_deref_mut().expect("run-all evidence").evaluated("dispatch_recording:command_buffer");
         }
-        if let Some(n) = cx.io.rec.failed() {
-            return Err(Why::new(n));
-        }
-        let (ring, ring_at) = if jobs.is_empty() { self.gpu.upload(cb, &block) } else { self.gpu.upload_resolved(cb, &block) }.map_err(Why::new)?;
+        let recording = cx.io.rec.failed().map_or(Ok(()), Err);
+        if WHAT_IF { trace.record(0, &recording); }
+        recording.map_err(Why::new)?;
+        let upload = if jobs.is_empty() { self.gpu.upload(cb, &block) } else { self.gpu.upload_resolved(cb, &block) };
+        if WHAT_IF { trace.record(1, &upload); }
+        let (ring, ring_at) = upload.map_err(Why::new)?;
         if ALL_WHY {
             evidence.as_deref_mut().expect("run-all evidence").evaluated("dispatch_recording:sgpr_upload");
         }
@@ -4412,7 +4500,9 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
             let gate = if cx.ring != 0 { cx.gates.take(1) } else { 0 };
             self.gpu.push_fixed(cb, &prog.object, at.seq as u32, at.queue, cx.ring, gate, block_at);
         }
-        self.gpu.dispatch(cb, &prog.object, &descs, launch).map_err(Why::new)?;
+        let recorded = self.gpu.dispatch(cb, &prog.object, &descs, launch);
+        if WHAT_IF { trace.record(2, &recorded); }
+        recorded.map_err(Why::new)?;
         if ALL_WHY {
             evidence.as_deref_mut().expect("run-all evidence").evaluated("dispatch_recording:descriptor_and_launch_record");
         }
@@ -4439,7 +4529,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                             cx.images.mark_written_cover(surface.base, level, level, (layer, 1), super::images::Must::Rect { rect, extent: (0, 0) });
                         }
                     }
-                    overwrite::done(&mut *cx.images, &plan.resources[*res], analysed.stores.get(*res), surface.base, level, words, 0, &ovw);
+                    overwrite::done_with(&mut *cx.images, &plan.resources[*res], analysed.stores.get(*res), surface.base, level, words, 0, &ovw, *res, Some(&mut *trace));
                 }
             }
             if let Bound::Mips { res, words, surfaces, levels, .. } = b {
@@ -4460,7 +4550,7 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                         }
                     }
                     for &level in levels.iter().filter(|&&l| t.base_level + l <= t.last_level) {
-                        overwrite::done(&mut *cx.images, &plan.resources[*res], analysed.stores.get(*res), surfaces[0].base, t.base_level + level, words, level, &ovw);
+                        overwrite::done_with(&mut *cx.images, &plan.resources[*res], analysed.stores.get(*res), surfaces[0].base, t.base_level + level, words, level, &ovw, *res, Some(&mut *trace));
                     }
                 }
             }
@@ -4468,11 +4558,31 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
         // A dispatch the dataflow proves fills memory with one word of its user data (`fillproof`: a straight-line program whose
         // only memory effect is one formatted store at the linear thread index): its bytes are exactly `filled.range`, which is
         // as far as the launch reaches into the descriptor's range. (The proof is run once; the fill below uses its answer.)
+        if WHAT_IF {
+            trace.result(ShadowCheck::FillShape, &analysed.fill);
+            trace.result(ShadowCheck::CopyShape, &analysed.copy);
+        }
         let filled = match &analysed.fill {
-            Ok(shape) if whole_groups && clean => Some(super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)),
+            Ok(shape) if whole_groups && clean => {
+                let proof = if WHAT_IF {
+                    super::fillproof::dispatch_fill_observed(shape, &user, prog.rsrc2, groups, local, whole_groups,
+                        |rule, outcome, name| trace.indexed(rule, 0, 0, outcome, Some(name)))
+                } else {
+                    super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)
+                };
+                Some(proof)
+            }
             Ok(_) => None,
             Err(_) => None,
         };
+        if WHAT_IF {
+            match &filled {
+                Some(proof) => trace.result(ShadowCheck::FillLaunch, proof),
+                None if analysed.fill.is_err() => trace.note(ShadowCheck::FillLaunch, ShadowOutcome::Unresolved("fill_shape_unproved")),
+                None if !whole_groups => trace.note(ShadowCheck::FillLaunch, ShadowOutcome::NotApplicable("launch_not_whole_groups")),
+                None => trace.note(ShadowCheck::FillLaunch, ShadowOutcome::Unresolved("clean_inputs_unproved")),
+            }
+        }
         for b in &bound {
             if let Bound::Buffer { placed, written: true, .. } = b {
                 if placed.range.len > 0 {
@@ -4501,13 +4611,22 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     e.verdict
                 })
             };
-            match super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word) {
+            let proof = if WHAT_IF {
+                super::copyproof::dispatch_copy_with(shape, &user, prog.rsrc2, groups, local, whole_groups, &word, trace)
+            } else {
+                super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word)
+            };
+            if WHAT_IF { trace.result(ShadowCheck::CopyLaunch, &proof); }
+            match proof {
                 Ok(c) => {
                     cx.io.arena.set_forward(&c);
                     cx.images.note_fill(format!("copy {:#x}+{:#x} from {:#x}+{:#x}: forwarded", c.dst.base, c.dst.len, c.src.base, c.src.len));
                 }
                 Err(why) => cx.images.note_fill(format!("copy proof refused for cs {code_base:#x} #{}: {why}{}", at.seq, unread.borrow().as_ref().map_or(String::new(), |(a, v)| format!(" (word {a:#x}: {v})")))),
             }
+        }
+        if WHAT_IF && analysed.copy.is_err() {
+            trace.note(ShadowCheck::CopyLaunch, ShadowOutcome::Unresolved("copy_shape_unproved"));
         }
         // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are
         // that value (a clear), when the word is one repeated byte.
@@ -4520,7 +4639,11 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
                     // A target that binds this memory as its DCC or HTILE may be cleared by the word (`metaclear.rs`); the
                     // word need not be one repeated byte for that (an HTILE clear word is not).
                     cx.images.meta_filled(f.range, f.word);
-                    match super::fillproof::uniform_byte(f.word) {
+                    let uniform = super::fillproof::uniform_byte(f.word);
+                    if WHAT_IF {
+                        trace.result(ShadowCheck::FillByte, &uniform.ok_or(super::images::name::FILL_VALUE_UNPROVEN));
+                    }
+                    match uniform {
                         Some(byte) => cx.images.memory_filled(&mut cx.io, f.range, byte),
                         None => cx.images.note_fill(format!("fill {:#x}+{:#x} word {:#010x}: {}", f.range.base, f.range.len, f.word, super::images::name::FILL_VALUE_UNPROVEN)),
                     }
@@ -4650,13 +4773,24 @@ impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
 }
 
 impl<C: allwhy::Census, P: PicturePolicy> SeamCompute<C, P> {
-    fn dispatch_with<const ALL_WHY: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>) -> Verdict {
+    fn dispatch_with<const ALL_WHY: bool, const WHAT_IF: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>, shadow: Option<&mut ShadowScope>) -> Verdict {
+        let mut trace = ShadowTrace::<WHAT_IF>::new(shadow, *at);
         if ALL_WHY {
-            self.observe(at, d, program, regs, cx, evidence.as_deref_mut().expect("run-all evidence"));
+            self.observe(at, d, program, regs, cx, evidence.as_deref_mut().expect("run-all evidence"), &mut trace);
         }
         let mut notes = Vec::new();
         cx.unrun.taint_begin();
-        let result = self.run_observation::<ALL_WHY>(at, d, program, regs, cx, &mut notes, evidence.as_deref_mut());
+        let result = self.run_observation::<ALL_WHY, WHAT_IF>(at, d, program, regs, cx, &mut notes, evidence.as_deref_mut(), &mut trace);
+        if WHAT_IF {
+            let route = if shader_en_clear_noop(d.initiator) && !d.predicated {
+                Some("shader_enable_clear")
+            } else if result.is_ok() {
+                Some("zero_work")
+            } else {
+                None
+            };
+            trace.close_recording(route);
+        }
         if ALL_WHY {
             let evidence = evidence.as_mut().expect("run-all evidence");
             if let Some(taint) = cx.unrun.taint() {
@@ -4712,11 +4846,15 @@ impl<C: allwhy::Census, P: PicturePolicy> DispatchConsumer for SeamCompute<C, P>
     }
 
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
-        self.dispatch_with::<false>(at, d, program, regs, cx, None)
+        self.dispatch_with::<false, false>(at, d, program, regs, cx, None, None)
     }
 
     fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence) -> Verdict {
-        self.dispatch_with::<true>(at, d, program, regs, cx, Some(evidence))
+        self.dispatch_with::<true, false>(at, d, program, regs, cx, Some(evidence), None)
+    }
+
+    fn dispatch_what_if(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence, shadow: &mut ShadowScope) -> Verdict {
+        self.dispatch_with::<true, true>(at, d, program, regs, cx, Some(evidence), Some(shadow))
     }
 
     fn skipped_before(&mut self, at: &At, addr: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {

@@ -84,36 +84,111 @@ pub(super) const SRC_SEL_SRC_ADDR_USING_L2: u32 = 3;
 ///   3 (`src_addr_using_l2`): a memory copy whatever `sas` is (`sas` is not read for this source: the form is checked as `sas` 0; the walk counts
 ///   `dma_data_sas_ignored:3`).
 pub(super) fn refuse_form(src_sel: u32, sas: bool, bytes: u64, saic: bool, daic: bool) -> Option<&'static str> {
-    let whole_dwords = bytes % 4 == 0;
-    let sas = sas && src_sel != SRC_SEL_SRC_ADDR_USING_L2;
-    match src_sel {
-        SRC_SEL_GDS if sas => Some(DMA_DATA_SAS_WITH_SRC_SEL_GDS),
-        SRC_SEL_GDS => Some(crate::gpu::native_frame::name::DMA_DATA_SRC_REGISTER_OR_GDS),
-        SRC_SEL_DATA => {
-            if sas {
-                Some(DMA_DATA_SAS_WITH_SRC_SEL_DATA)
-            } else if !whole_dwords {
-                Some(DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE)
-            } else {
-                None
-            }
+    let form = SourceForm { src_sel, sas, bytes, saic, daic };
+    if !form.known_selector() {
+        Some(DMA_DATA_SRC_SEL_UNDEFINED)
+    } else if let Some(name) = form.source_space_refusal() {
+        Some(name)
+    } else if form.src_sel == SRC_SEL_GDS {
+        Some(crate::gpu::native_frame::name::DMA_DATA_SRC_REGISTER_OR_GDS)
+    } else if form.needs_whole_dwords() && !form.whole_dwords() {
+        Some(DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE)
+    } else if form.register_increment() {
+        Some(DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SourceForm {
+    src_sel: u32,
+    sas: bool,
+    bytes: u64,
+    saic: bool,
+    daic: bool,
+}
+
+impl SourceForm {
+    fn known_selector(self) -> bool {
+        self.src_sel <= SRC_SEL_SRC_ADDR_USING_L2
+    }
+
+    fn source_space_refusal(self) -> Option<&'static str> {
+        match (self.src_sel, self.sas) {
+            (SRC_SEL_GDS, true) => Some(DMA_DATA_SAS_WITH_SRC_SEL_GDS),
+            (SRC_SEL_DATA, true) => Some(DMA_DATA_SAS_WITH_SRC_SEL_DATA),
+            _ => None,
         }
-        SRC_SEL_SRC_ADDR_USING_SAS | SRC_SEL_SRC_ADDR_USING_L2 => {
-            if sas {
-                if !whole_dwords {
-                    Some(DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE)
-                } else if !saic && bytes > 4 {
-                    Some(DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED)
-                } else {
-                    None
-                }
-            } else if (saic || daic) && !whole_dwords {
-                Some(DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE)
-            } else {
-                None
-            }
-        }
-        _ => Some(DMA_DATA_SRC_SEL_UNDEFINED),
+    }
+
+    fn register(self) -> bool {
+        self.src_sel == SRC_SEL_SRC_ADDR_USING_SAS && self.sas
+    }
+
+    fn needs_whole_dwords(self) -> bool {
+        self.src_sel == SRC_SEL_DATA || self.register()
+            || (matches!(self.src_sel, SRC_SEL_SRC_ADDR_USING_SAS | SRC_SEL_SRC_ADDR_USING_L2) && (self.saic || self.daic))
+    }
+
+    fn whole_dwords(self) -> bool {
+        self.bytes % 4 == 0
+    }
+
+    fn register_increment(self) -> bool {
+        self.register() && !self.saic && self.bytes > 4
+    }
+}
+
+/// PAL PM4_ME_DMA_DATA ordinal2 and ordinal7. Each sibling reads the original
+/// packet fields, including an invalid combination that stops normal decoding.
+pub(in crate::gpu::native_frame) fn what_if_dma_form(
+    scope: &mut crate::gpu::native_frame::issue::allwhy::what_if::Scope,
+    at: crate::gpu::native_frame::compute::At,
+    control: u32,
+    command: u32,
+) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifcomp::Check};
+    let form = SourceForm {
+        src_sel: (control >> 29) & 3,
+        sas: command & (1 << 26) != 0,
+        bytes: u64::from(command & 0x03ff_ffff),
+        saic: command & (1 << 28) != 0,
+        daic: command & (1 << 29) != 0,
+    };
+    let dst_sel = (control >> 20) & 3;
+    let das = command & (1 << 27) != 0;
+    let inapplicable = if form.bytes == 0 {
+        Some("empty_dma")
+    } else if dst_sel == 1 || das {
+        Some("dma_destination_register_or_gds")
+    } else if dst_sel == 2 {
+        Some("dma_destination_nowhere")
+    } else {
+        None
+    };
+    let space = form.source_space_refusal();
+    let space_outcome = match (form.src_sel, inapplicable) {
+        (SRC_SEL_GDS, _) => Outcome::Exact(space.is_none()), // Reader's early SAS check.
+        (_, Some(guard)) => Outcome::NotApplicable(guard),
+        (SRC_SEL_DATA, None) => Outcome::Exact(space.is_none()),
+        _ => Outcome::NotApplicable("source_space_has_no_refusal"),
+    };
+    scope.named(at, Check::DmaSpace.rule(), 0, space_outcome, Some(u64::from(form.sas)), space);
+    for (rule, applies, pass, value, reason) in [
+        (Check::DmaEncoding, true, form.known_selector(), u64::from(form.src_sel), DMA_DATA_SRC_SEL_UNDEFINED),
+        (Check::DmaGds, true, form.src_sel != SRC_SEL_GDS, u64::from(form.src_sel), crate::gpu::native_frame::name::DMA_DATA_SRC_REGISTER_OR_GDS),
+        (Check::DmaDwords, form.needs_whole_dwords(), form.whole_dwords(), form.bytes, DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE),
+        (Check::DmaRegIncrement, form.register(), !form.register_increment(), form.bytes, DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED),
+    ] {
+        let outcome = if let Some(guard) = inapplicable {
+            Outcome::NotApplicable(guard)
+        } else if !applies {
+            Outcome::NotApplicable("dma_source_form")
+        } else {
+            Outcome::Exact(pass)
+        };
+        scope.named(at, rule.rule(), 0, outcome, Some(value), Some(reason));
     }
 }
 

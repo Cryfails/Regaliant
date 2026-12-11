@@ -423,6 +423,7 @@ pub(crate) struct Scope {
     guards: wifdraw::GuardTable,
     sealed: rdna::seal::WitnessBatch,
     image_sealed: Vec<rdna::seal::WitnessBatch>,
+    fenced_resolver_uses: Option<crate::gpu::native_frame::ring::FencedResolverUses>,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,

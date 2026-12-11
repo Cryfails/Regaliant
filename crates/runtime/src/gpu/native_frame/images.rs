@@ -46,6 +46,10 @@ mod ledger;
 mod refill;
 mod samplercap;
 pub mod sparse;
+#[cfg(test)]
+pub(crate) use ledger::alias::fiximgc_witnesses as fiximgc_alias_witnesses;
+#[cfg(test)]
+pub(crate) use ledger::fiximgc_witnesses as fiximgc_ledger_witnesses;
 pub mod stagingretire;
 mod target_spec;
 #[cfg(test)]

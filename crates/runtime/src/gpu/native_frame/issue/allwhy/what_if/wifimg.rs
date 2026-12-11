@@ -218,13 +218,13 @@ pub(crate) struct Visits {
     owner: Option<At>,
     items: Vec<Visit>,
     sealed: rdna::seal::WitnessBatch,
+    additional_seals: Vec<rdna::seal::WitnessBatch>,
     seal_capture: Option<u64>,
     #[cfg(test)]
     staging_fixture: bool,
     offers: wifimg_create::ImageOffers,
     pub(in crate::gpu::native_frame) sparse_host_offer: crate::gpu::native_frame::images::sparse::make::ProbeMemo,
     pub(in crate::gpu::native_frame) replay_planes: crate::gpu::native_frame::images::sparse::feed::ReplayPlanes,
-    pub(in crate::gpu::native_frame) stencil_modes: BTreeMap<(u32, u32, u32, u32), u64>,
 }
 
 impl Visits {
@@ -233,27 +233,84 @@ impl Visits {
     pub(crate) fn image_evaluation(&mut self, row: rdna::seal::RowKey<'static>, premise: &'static str)
         -> Option<rdna::seal::Evaluation<'_, rdna::seal::On>>
     {
-        use rdna::seal::{Evaluation, Input, Occurrence, Provenance, Run};
+        let input = self.image_input(row, premise)?;
+        Some(rdna::seal::Evaluation::begin(&mut self.sealed, || input))
+    }
+
+    pub(crate) fn image_input(&mut self, row: rdna::seal::RowKey<'static>, premise: &'static str)
+        -> Option<rdna::seal::Input>
+    {
+        use rdna::seal::{Input, Occurrence, Provenance, Run};
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_IMAGE_CAPTURE: AtomicU64 = AtomicU64::new(1);
         #[cfg(test)]
         if self.staging_fixture {
-            return Some(Evaluation::begin(&mut self.sealed, || Input {
+            return Some(Input {
                 row, scenario: "image_fixture", class: "native_input",
                 occurrence: Occurrence { command: 0, version: 0, generation: 0 }, run: Run::Fixture,
                 provenance: Provenance::Premise { missing: premise, preserved: "other operands of the native image decision" },
                 device_offer: 0, specialization: "native image decision",
-            }));
+            });
         }
         let _ = premise;
         let at = self.owner?;
         let capture = *self.seal_capture.get_or_insert_with(|| NEXT_IMAGE_CAPTURE.fetch_add(1, Ordering::Relaxed));
-        Some(Evaluation::begin(&mut self.sealed, || Input {
+        Some(Input {
             row, scenario: "image_replay", class: "native_input",
             occurrence: Occurrence { command: at.cmd(), version: at.submit, generation: 0 },
             run: Run::Replay { capture }, provenance: Provenance::Exact { facts: "operands of the native image decision" },
             device_offer: 0, specialization: "native image decision",
-        }))
+        })
+    }
+
+    pub(in crate::gpu::native_frame) fn frame_image_evaluation(
+        &mut self, row: rdna::seal::RowKey<'static>, frame: usize, ordinal: usize,
+    ) -> rdna::seal::Evaluation<'_, rdna::seal::On> {
+        use rdna::seal::{Evaluation, Input, Occurrence, Provenance, Run};
+        #[cfg(test)]
+        let fixture = self.staging_fixture;
+        #[cfg(not(test))]
+        let fixture = false;
+        let frame = frame as u64;
+        let capture = self.seal_capture.unwrap_or(frame);
+        Evaluation::begin(&mut self.sealed, || Input {
+            row, scenario: if fixture { "image_fixture" } else { "image_frame" }, class: "native_input",
+            occurrence: Occurrence { command: u64::MAX, version: ordinal as u64, generation: frame },
+            run: if fixture { Run::Fixture } else { Run::Replay { capture } },
+            provenance: if fixture {
+                Provenance::Premise { missing: row.prerequisite, preserved: "actual writer row and image handle at frame transition" }
+            } else {
+                Provenance::Exact { facts: "native writer row and the retained replay image at the frame boundary" }
+            },
+            device_offer: 0, specialization: "image ledger",
+        })
+    }
+
+    pub(crate) fn picture_drain_evaluation(
+        &mut self, row: rdna::seal::RowKey<'static>, fence: u64, varied: bool,
+    ) -> rdna::seal::Evaluation<'_, rdna::seal::On> {
+        use rdna::seal::{Evaluation, Input, Occurrence, Provenance, Run};
+        let mut input = self.image_input(row, "completed Vulkan picture fence").unwrap_or_else(|| Input {
+            row, scenario: "image_frame", class: "native_input",
+            occurrence: Occurrence { command: u64::MAX, version: 0, generation: fence },
+            run: Run::Replay { capture: self.seal_capture.unwrap_or(fence) },
+            provenance: Provenance::Exact { facts: "native picture descriptor-ring header after fence" },
+            device_offer: 0, specialization: "picture descriptor ring",
+        });
+        input.occurrence.version = fence;
+        if varied && input.run == Run::Fixture {
+            input.provenance = Provenance::Varied {
+                domain: "actual picture ring count, configured capacity and ABI overflow word",
+                representative: "header at the Vulkan fence", preserved: "canonical picture mapping and drain order",
+            };
+        }
+        Evaluation::begin(&mut self.sealed, || input)
+    }
+
+    pub(crate) fn push_image_batch(&mut self, batch: rdna::seal::WitnessBatch) {
+        if batch.events().next().is_some() {
+            self.additional_seals.push(batch);
+        }
     }
 
     #[cfg(test)]
@@ -261,6 +318,11 @@ impl Visits {
 
     #[cfg(test)]
     pub(crate) fn take_sealed(&mut self) -> rdna::seal::WitnessBatch { std::mem::take(&mut self.sealed) }
+
+    #[cfg(test)]
+    pub(crate) fn take_image_batches(&mut self) -> Vec<rdna::seal::WitnessBatch> {
+        std::mem::take(&mut self.additional_seals)
+    }
 
     pub(crate) fn check(&mut self, rule: Rule, part: u8, outcome: Outcome, value: Option<u64>, reason: Option<&'static str>) {
         self.items.push(Visit {
@@ -292,6 +354,7 @@ impl Visits {
 
     pub(crate) fn drain_to(&mut self, scope: &mut Scope) {
         scope.image_visits.append(&mut self.items);
+        scope.image_sealed.append(&mut self.additional_seals);
         if self.sealed.events().next().is_some() {
             scope.image_sealed.push(std::mem::take(&mut self.sealed));
         }
@@ -300,6 +363,24 @@ impl Visits {
 }
 
 impl Scope {
+    pub(in crate::gpu::native_frame) fn remember_fenced_resolver_uses(
+        &mut self, captured: crate::gpu::native_frame::ring::FencedResolverUses,
+    ) {
+        self.fenced_resolver_uses = Some(captured);
+    }
+
+    pub(in crate::gpu::native_frame) fn take_fenced_resolver_uses(
+        &mut self,
+    ) -> Option<crate::gpu::native_frame::ring::FencedResolverUses> {
+        self.fenced_resolver_uses.take()
+    }
+
+    pub(crate) fn push_image_witness_batch(&mut self, batch: rdna::seal::WitnessBatch) {
+        if batch.events().next().is_some() {
+            self.image_sealed.push(batch);
+        }
+    }
+
     pub(crate) fn image_witness_batches(&self) -> impl Iterator<Item = &rdna::seal::WitnessBatch> {
         std::iter::once(&self.sealed).chain(&self.image_sealed)
     }

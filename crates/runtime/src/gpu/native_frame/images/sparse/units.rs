@@ -160,19 +160,40 @@ fn tail_ranges(layout: &NativeLayout, from: u32, levels: u32) -> Option<Vec<(u64
 /// The state of a set of byte ranges (relative to `at`) against `spans`: Resident when no byte is non-resident, NonResident when every byte is,
 /// else the cut (None).
 pub(in crate::gpu::native_frame) fn state_of(spans: &[(u64, u64)], at: u64, ranges: &[(u64, u64)]) -> Option<Residency> {
+    evaluate_state_of(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), spans, at, ranges)
+}
+
+#[inline]
+fn decide_state_of<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    spans: &[(u64, u64)],
+    at: u64,
+    ranges: &[(u64, u64)],
+) -> Option<Residency> {
     let (mut any_res, mut any_non) = (false, false);
     for r in ranges {
         match cover(spans, at + r.0, at + r.1) {
             Span::None => any_res = true,
             Span::All => any_non = true,
-            Span::Part => return None,
+            Span::Part => return rdna::decide!(P, evaluation, "image.map.unit.cut", None),
         }
     }
     match (any_res, any_non) {
-        (true, true) => None,
-        (false, true) => Some(Residency::NonResident),
-        _ => Some(Residency::Resident),
+        (true, true) => rdna::decide!(P, evaluation, "image.map.unit.split", None),
+        (false, true) => rdna::decide!(P, evaluation, "image.map.unit.nonresident", Some(Residency::NonResident)),
+        _ => rdna::decide!(P, evaluation, "image.map.unit.resident", Some(Residency::Resident)),
     }
+}
+
+#[inline]
+pub(in crate::gpu::native_frame) fn evaluate_state_of<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    spans: &[(u64, u64)],
+    at: u64,
+    ranges: &[(u64, u64)],
+) -> Option<Residency> {
+    let result = decide_state_of(evaluation, spans, at, ranges);
+    rdna::consume_decision!(P, evaluation, "image.map.unit.consume", result)
 }
 
 /// The units of an image of `layers` layers and `levels` levels at guest `base`, and whether each holds memory, from `spans`, the guest byte

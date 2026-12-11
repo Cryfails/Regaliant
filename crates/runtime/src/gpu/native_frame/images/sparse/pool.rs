@@ -18,6 +18,7 @@
 //! Per-frame cost: none (the pool is touched only when a pool of the game changes: an allocation walks the free list of one memory type once).
 
 use ash::vk;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off};
 use std::collections::{BTreeMap, VecDeque};
 
 use super::PageRef;
@@ -118,7 +119,29 @@ impl PagePool {
 
 /// The lowest memory type allowed by `type_bits` (the image's `memoryTypeBits`) that is device-local. None: the image allows no device-local type.
 pub fn pick_memory_type(type_bits: u32, types: &[vk::MemoryPropertyFlags]) -> Option<u32> {
-    (0..types.len() as u32).find(|&i| type_bits & (1 << i) != 0 && types[i as usize].contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+    take_memory_type(&mut Evaluation::<Off>::off(), type_bits, types)
+}
+
+// VkMemoryRequirements: "memoryTypeBits is a bitmask and contains one bit set for
+// every supported memory type for the resource." Only such a type may be used.
+#[inline(always)]
+fn decide_memory_type<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, type_bits: u32, types: &[vk::MemoryPropertyFlags],
+) -> Option<u32> {
+    for (i, flags) in types.iter().enumerate() {
+        if type_bits & (1 << i) != 0 && flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            return rdna::decide!(P, evaluation, "image.sparse.memory_type.found", Some(i as u32));
+        }
+    }
+    rdna::decide!(P, evaluation, "image.sparse.memory_type.unavailable", None)
+}
+
+#[inline(always)]
+pub(super) fn take_memory_type<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, type_bits: u32, types: &[vk::MemoryPropertyFlags],
+) -> Option<u32> {
+    let memory_type = decide_memory_type(evaluation, type_bits, types);
+    rdna::consume_decision!(P, evaluation, "image.sparse.memory_type.consume", memory_type)
 }
 
 /// The pools of every memory type, with one chunk numbering across them.

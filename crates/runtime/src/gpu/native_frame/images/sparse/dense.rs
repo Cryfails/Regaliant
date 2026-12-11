@@ -208,8 +208,35 @@ pub fn cut(spans: &[(u64, u64)], lo: u64, hi: u64) -> Vec<(u64, u64)> {
 
 /// The residency decision common to dense remaps and the saved-map audit.
 pub(in crate::gpu::native_frame) fn layer_action(was: &[(u64, u64)], now: &[(u64, u64)], range: (u64, u64)) -> Option<Action> {
-    if was == now { return None; }
-    Some(if now == [range] { Action::Zero } else { Action::Refill })
+    evaluate_layer_action(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), was, now, range)
+}
+
+#[inline]
+fn decide_layer_action<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    was: &[(u64, u64)],
+    now: &[(u64, u64)],
+    range: (u64, u64),
+) -> Option<Action> {
+    if was == now {
+        return rdna::decide!(P, evaluation, "image.map.layer.keep", None);
+    }
+    if now == [range] {
+        rdna::decide!(P, evaluation, "image.map.layer.zero", Some(Action::Zero))
+    } else {
+        rdna::decide!(P, evaluation, "image.map.layer.refill", Some(Action::Refill))
+    }
+}
+
+#[inline]
+pub(in crate::gpu::native_frame) fn evaluate_layer_action<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    was: &[(u64, u64)],
+    now: &[(u64, u64)],
+    range: (u64, u64),
+) -> Option<Action> {
+    let result = decide_layer_action(evaluation, was, now, range);
+    rdna::consume_decision!(P, evaluation, "image.map.layer.consume", result)
 }
 
 /// The layers of `d` whose bytes the move from `d.spans` to `now` (the image's non-resident spans now) changed, with what each needs, in

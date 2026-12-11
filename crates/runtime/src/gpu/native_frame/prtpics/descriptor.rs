@@ -3,12 +3,62 @@
 use super::super::ring;
 use crate::gpu::vk::ctx;
 use ash::vk;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, RowKey};
+use super::super::issue::allwhy::what_if::wifimg::Visits;
 
 // desc_resolve evaluates up to eight word chains, with at most one USE_POINTER_CANONICAL
 // per op. A key miss adds five USE_KEYMISS_WORDS records and one HOLE. Every other
 // outcome adds at most one USE or HOLE after the chains.
 const RECORDS_PER_JOB: usize = 8 * rdna::kernels::RESOLVE_MAX_OPS + 6;
 const CAPACITY: usize = 4096;
+
+const DRAIN_PENDING_ROW: RowKey<'static> = RowKey {
+    family: "wifimg", owner: "prtpics/descriptor.rs::drain_after_fence", check: "image.fence.picture_drain",
+    part: "0", prerequisite: "successful picture fence and pending batch",
+};
+const DRAIN_CAPACITY_ROW: RowKey<'static> = RowKey {
+    part: "1", prerequisite: "mapped descriptor ring count and overflow", ..DRAIN_PENDING_ROW
+};
+
+#[cfg(test)]
+#[path = "descriptor/fiximgc_witnesses.rs"]
+pub(crate) mod fiximgc_witnesses;
+
+#[inline(always)]
+fn decide_picture_pending<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, pending: &mut bool,
+) -> bool {
+    if std::mem::take(pending) {
+        rdna::decide!(P, evaluation, "image.picture.drain.pending", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.picture.drain.idle", false)
+    }
+}
+
+#[inline(always)]
+fn take_picture_pending<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, pending: &mut bool) -> bool {
+    let drain = decide_picture_pending(evaluation, pending);
+    rdna::consume_decision!(P, evaluation, "image.picture.drain.consume", drain)
+}
+
+#[inline(always)]
+fn decide_picture_capacity<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, count: u32, capacity: u32, header: &[u8],
+) -> bool {
+    if count > capacity || u32::from_le_bytes(header[8..12].try_into().unwrap()) != 0 {
+        rdna::decide!(P, evaluation, "image.picture.capacity.overflow", true)
+    } else {
+        rdna::decide!(P, evaluation, "image.picture.capacity.complete", false)
+    }
+}
+
+#[inline(always)]
+fn take_picture_capacity<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, count: u32, capacity: u32, header: &[u8],
+) -> bool {
+    let overflow = decide_picture_capacity(evaluation, count, capacity, header);
+    rdna::consume_decision!(P, evaluation, "image.picture.capacity.consume", overflow)
+}
 
 pub(crate) struct Ring {
     buffer: vk::Buffer,
@@ -73,7 +123,20 @@ impl Ring {
     }
 
     pub fn drain_after_fence(&mut self) {
-        if !std::mem::take(&mut self.pending) {
+        self.drain_fenced::<false>(None, 0)
+    }
+
+    pub(in crate::gpu::native_frame) fn drain_after_fence_observed(&mut self, visits: &mut Visits, fence: u64) {
+        self.drain_fenced::<true>(Some(visits), fence)
+    }
+
+    #[inline]
+    fn drain_fenced<const OBSERVE: bool>(&mut self, mut visits: Option<&mut Visits>, fence: u64) {
+        let drain = match if OBSERVE { visits.as_deref_mut() } else { None } {
+            Some(visits) => take_picture_pending(&mut visits.picture_drain_evaluation(DRAIN_PENDING_ROW, fence, false), &mut self.pending),
+            None => take_picture_pending(&mut Evaluation::<SealOff>::off(), &mut self.pending),
+        };
+        if !drain {
             return;
         }
         // VkRecorder's ring barrier covers all shader writes, including this
@@ -83,7 +146,11 @@ impl Ring {
         let len = ring::HEADER_BYTES + count.min(self.capacity) as usize * ring::ENTRY_BYTES;
         let bytes = unsafe { std::slice::from_raw_parts(self.mapped, len) };
         self.uses.extend(ring::uses_from_bytes(bytes));
-        self.overflow |= count > self.capacity || u32::from_le_bytes(header[8..12].try_into().unwrap()) != 0;
+        let overflow = match if OBSERVE { visits } else { None } {
+            Some(visits) => take_picture_capacity(&mut visits.picture_drain_evaluation(DRAIN_CAPACITY_ROW, fence, true), count, self.capacity, header),
+            None => take_picture_capacity(&mut Evaluation::<SealOff>::off(), count, self.capacity, header),
+        };
+        self.overflow |= overflow;
     }
 
     pub fn uses_after_fence(&self, cursor: &mut usize) -> (&[ring::UseEntry], bool) {
@@ -140,18 +207,13 @@ pub(in crate::gpu::native_frame) fn observe_fence_result<P: super::policy::Polic
     use super::super::issue::allwhy::what_if::{Outcome, wifimg as wi};
     scope.image_picture(at, wi::PICTURE_FENCE, 0, Outcome::Exact(waited.is_ok()), None, waited.err());
     if waited.is_err() {
-        scope.image_picture(at, wi::PICTURE_DRAIN, 0, Outcome::Unresolved("successful_picture_fence"), None, None);
         scope.native_image_picture(at, wi::fence::PICTURE_ENTRIES, 0, wi::fence::Predicate::Missing("successful_picture_fence"), None, None);
         return;
     }
     let Some(ring) = rec.picture_descriptors() else {
-        scope.image_picture(at, wi::PICTURE_DRAIN, 0, Outcome::Unresolved("picture_descriptor_ring"), None, None);
         return;
     };
-    let (pending, overflow, count) = ring.drain_status();
-    scope.image_picture(at, wi::PICTURE_DRAIN, 0, Outcome::Exact(!pending), Some(count as u64), None);
-    scope.image_picture(at, wi::PICTURE_DRAIN, 1, Outcome::Exact(!overflow), Some(count as u64),
-        overflow.then_some("prt_picture_descriptor_ring_overflow"));
+    let (pending, _, _) = ring.drain_status();
     if pending {
         scope.native_image_picture(at, wi::fence::PICTURE_ENTRIES, 0, wi::fence::Predicate::Missing("completed_picture_drain"), None, None);
     } else {
@@ -343,10 +405,6 @@ pub(in crate::gpu::native_frame) mod tests {
         assert!(record_picture_batches::<what_if::On>(&mut rec, 1, &jobs, 0, &mut images, |_, _, _, _| Ok(false)).is_ok());
         rec.submit_wait().unwrap();
         let visits = images.picture_what_if_visits().unwrap();
-        assert_eq!(visits.fence_outcomes(wf::PICTURE_JOBS), [
-            wf::assumed(false, "resolver_selected_picture_route"), wf::assumed(true, "resolver_selected_picture_route"),
-            wf::assumed(true, "resolver_selected_picture_route"), wf::assumed(true, "resolver_selected_picture_route"),
-        ]);
         assert_eq!(visits.fence_outcomes(wf::PICTURE_BEGIN), [
             Outcome::Exact(false), wf::assumed(true, "prior_picture_batch_has_fenced"), Outcome::Exact(true), Outcome::Exact(true),
         ]);
@@ -452,7 +510,7 @@ pub(in crate::gpu::native_frame) mod tests {
             rec.set_test_picture_descriptors(Ring::with_capacity(RECORDS_PER_JOB).unwrap());
         }
         let visits = images.picture_what_if_visits().unwrap();
-        for rule in [wf::PICTURE_JOBS, wf::PICTURE_BEGIN, wf::PICTURE_RECORD, wf::PICTURE_WAIT] {
+        for rule in [wf::PICTURE_BEGIN, wf::PICTURE_RECORD, wf::PICTURE_WAIT] {
             witnesses.record(rule, visits);
         }
         assert!(visits.fence_outcomes(wf::PICTURE_ENTRIES).contains(&Outcome::Unresolved("successful_intermediate_picture_fence")));

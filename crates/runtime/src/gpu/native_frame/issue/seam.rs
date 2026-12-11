@@ -536,6 +536,11 @@ pub trait Recorder {
     fn wait_picture_resolve(&mut self) -> Result<(), &'static str> {
         unreachable!("only the picture recorder supplies a job budget")
     }
+    fn wait_picture_resolve_sealed(
+        &mut self, _: &mut super::allwhy::what_if::wifimg::Visits,
+    ) -> Result<(), &'static str> {
+        self.wait_picture_resolve()
+    }
     /// Declares the next command's use of a range: a barrier is recorded if an earlier command wrote it (or now
     /// writes what an earlier one read). Not inside a rendering instance.
     fn buffer_use(&mut self, b: BufRef, u: Use);

@@ -1,3 +1,6 @@
+#[path = "fiximgc_live_only.rs"]
+mod fiximgc_live_only;
+
 use super::*;
 use crate::seal_example::other_entry;
 use rdna::seal::{Evaluation, Off, On};
@@ -368,7 +371,23 @@ fn all_five_catalogues_use_one_audit() {
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
-    let audit = verify(rows, &entries, [], AuditMode::UNIT, &Proofs::default()).unwrap();
+    let image_maps = crate::gpu::native_frame::images::sparse::feed::fiximgc_witnesses::map_batches();
+    let image_ring = crate::gpu::native_frame::ring::fiximgc_witnesses::ring_batch();
+    let image_attempt = crate::gpu::native_frame::images::sparse::fiximgc_attempt_witnesses::attempt_batch();
+    use crate::gpu::native_frame::images::fiximgc_alias_witnesses;
+    let image_alias = fiximgc_alias_witnesses::alias_batch();
+    use crate::gpu::native_frame::images::fiximgc_ledger_witnesses;
+    let image_ledger = fiximgc_ledger_witnesses::ledger_batches();
+    use crate::gpu::native_frame::resolve::fiximgc_witnesses as resolve_witnesses;
+    let image_pictures = resolve_witnesses::picture_batches();
+    let image_picture_drain = crate::gpu::native_frame::fiximgc_descriptor_witnesses::drain_batch();
+    let (image_resolver, image_expected) = resolve_witnesses::resolver_batches();
+    let domains: Vec<_> = fiximgc_alias_witnesses::PROOFS.iter().chain(fiximgc_ledger_witnesses::PROOFS)
+        .map(|proof| DomainProof { ..*proof }).collect();
+    let proofs = Proofs { domains: &domains, live_only: fiximgc_live_only::PROOFS, ..Proofs::default() };
+    let image_batches = [&image_maps, &image_ring, &image_attempt, &image_alias, &image_picture_drain];
+    let audit = verify(rows, &entries, image_batches.into_iter().chain(&image_resolver).chain(&image_pictures).chain(&image_ledger),
+        AuditMode::Unit { expected: &image_expected }, &proofs).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()
         .lock()

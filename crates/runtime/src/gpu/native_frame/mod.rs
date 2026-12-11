@@ -34,6 +34,8 @@ pub mod vtxin;
 pub mod drawstate;
 pub mod dump;
 mod prtpics;
+#[cfg(test)]
+pub(crate) use prtpics::fiximgc_descriptor_witnesses;
 pub mod gimgcmp;
 pub mod compute;
 pub mod effects;

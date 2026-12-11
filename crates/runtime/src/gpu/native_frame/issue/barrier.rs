@@ -882,6 +882,18 @@ impl<P: PicturePolicy> VkRecorder<P> {
 
     /// Submits everything recorded and waits for it.
     pub fn submit_wait(&mut self) -> Result<(), &'static str> {
+        self.submit_wait_inner::<false>(None)
+    }
+
+    pub(in crate::gpu::native_frame) fn submit_wait_with_image_seal(
+        &mut self, visits: &mut super::allwhy::what_if::wifimg::Visits,
+    ) -> Result<(), &'static str> {
+        self.submit_wait_inner::<true>(Some(visits))
+    }
+
+    fn submit_wait_inner<const IMAGE_SEAL: bool>(
+        &mut self, visits: Option<&mut super::allwhy::what_if::wifimg::Visits>,
+    ) -> Result<(), &'static str> {
         self.begin();
         let c = ctx();
         // The ring's shader writes are visible to the host once this submit's fence is waited for.
@@ -924,7 +936,13 @@ impl<P: PicturePolicy> VkRecorder<P> {
                 // A loop that never ends is the driver's device loss, named as the live path names it.
                 return Err(wait_stop(e, super::super::hostlife::device_lost));
             }
-            P::drain(&mut self.picture_descriptors);
+            if IMAGE_SEAL {
+                if let Some(ring) = P::ring_mut(&mut self.picture_descriptors) {
+                    ring.drain_after_fence_observed(visits.expect("enabled picture fence seal"), self.recording_epoch);
+                }
+            } else {
+                P::drain(&mut self.picture_descriptors);
+            }
             if let Some(g) = self.gpu.as_mut() {
                 g.after_wait();
             }
@@ -1216,6 +1234,12 @@ impl<P: PicturePolicy> Recorder for VkRecorder<P> {
 
     fn wait_picture_resolve(&mut self) -> Result<(), &'static str> {
         self.submit_wait()
+    }
+
+    fn wait_picture_resolve_sealed(
+        &mut self, visits: &mut super::allwhy::what_if::wifimg::Visits,
+    ) -> Result<(), &'static str> {
+        self.submit_wait_with_image_seal(visits)
     }
 
     fn write_epoch(&self) -> u64 {

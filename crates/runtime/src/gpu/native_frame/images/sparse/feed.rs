@@ -47,6 +47,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 mod replay;
 pub(in crate::gpu::native_frame) use replay::{ReplayPlanes, observe_saved_map_changes};
 
+#[cfg(test)]
+pub(crate) use replay::fiximgc_witnesses;
+
 /// The kernel's map change log as the feed reads it: the generation now (one atomic load) and the changes since a generation.
 pub trait MapLog {
     /// `mem::MAP_GEN` now.

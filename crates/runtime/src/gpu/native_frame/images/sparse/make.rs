@@ -41,6 +41,7 @@ use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::images::name;
 use crate::gpu::native_frame::images::tsharp::ViewFill;
 use ash::vk;
+use rdna::seal::{Evaluation, EvaluationPolicy, Off};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -112,16 +113,33 @@ pub fn verdict(has_spans: bool, attached: bool, unitless: bool, offer: &SparseOf
     if !has_spans {
         return Verdict::Plain;
     }
+    take_verdict(&mut Evaluation::<Off>::off(), attached, unitless, offer, ask, probe)
+}
+
+#[inline(always)]
+fn decide_verdict<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, attached: bool, unitless: bool,
+    offer: &SparseOffer, ask: &Ask, probe: &mut dyn Probe,
+) -> Verdict {
     if !attached {
-        return Verdict::Dense(name::PRT_SPARSE_UNSUPPORTED);
+        return rdna::decide!(P, evaluation, "image.sparse.verdict.host_missing", Verdict::Dense(name::PRT_SPARSE_UNSUPPORTED));
     }
     if let Err(n) = check_offer(offer, ask, probe) {
-        return Verdict::Dense(n);
+        return rdna::decide!(P, evaluation, "image.sparse.verdict.offer_refused", Verdict::Dense(n));
     }
     if unitless {
-        return Verdict::Dense(name::PRT_BIND_GRANULARITY);
+        return rdna::decide!(P, evaluation, "image.sparse.verdict.unitless", Verdict::Dense(name::PRT_BIND_GRANULARITY));
     }
-    Verdict::Sparse
+    rdna::decide!(P, evaluation, "image.sparse.verdict.sparse", Verdict::Sparse)
+}
+
+#[inline(always)]
+pub(super) fn take_verdict<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, attached: bool, unitless: bool,
+    offer: &SparseOffer, ask: &Ask, probe: &mut dyn Probe,
+) -> Verdict {
+    let result = decide_verdict(evaluation, attached, unitless, offer, ask, probe);
+    rdna::consume_decision!(P, evaluation, "image.sparse.verdict.consume", result)
 }
 
 /// The format's sparse facts of an image whose aspects are `aspect`, from the device's own entries (`offer::format_sparse`, prtb1dev: the entries of

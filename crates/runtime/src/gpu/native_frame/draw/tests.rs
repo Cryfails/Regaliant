@@ -45,7 +45,7 @@ struct FakeDev {
     /// Whether a resolve would join the open batch (record no dispatch, so it may be inside a rendering instance).
     joins: Rc<Cell<bool>>,
     /// The device's maxFramebufferWidth and maxFramebufferHeight.
-    max_fb: Rc<Cell<u32>>,
+    max_fb: Rc<Cell<(u32, u32)>>,
     /// `DrawDevice::rendering_open`: whether the instance the device began is still open (a live engine ends one from outside the lane).
     open: Rc<Cell<bool>>,
     pixel_interlock: Rc<Cell<bool>>,
@@ -109,7 +109,7 @@ impl DrawDevice for FakeDev {
         self.log.borrow_mut().push(format!("draw_indirect_count cb{} {} {offset:#x} {} {count_offset:#x} {max} {stride}", cb.as_raw(), buffer.as_raw(), count_buffer.as_raw()));
     }
     fn max_framebuffer(&self) -> (u32, u32) {
-        (self.max_fb.get(), self.max_fb.get())
+        self.max_fb.get()
     }
     fn caps(&self) -> Capabilities {
         let [list_restart, depth_bias_float, large_points] = self.features.get();
@@ -755,7 +755,7 @@ struct Rig<C: allwhy::Census = super::super::images::NoDiag, P: PicturePolicy = 
     /// What `DrawDevice::resolve_joins` answers.
     joins: Rc<Cell<bool>>,
     /// What `DrawDevice::max_framebuffer` answers (both limits).
-    max_fb: Rc<Cell<u32>>,
+    max_fb: Rc<Cell<(u32, u32)>>,
     /// `DrawDevice::rendering_open`, `DrawDevice::draw_start`, and the recorder's batch splits (`Rec::splits`).
     open: Rc<Cell<bool>>,
     start: Rc<Cell<Option<&'static str>>>,
@@ -796,7 +796,7 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
     let pixel_interlock = Rc::new(Cell::new(false));
     let msaa = Rc::new(Cell::new(None));
     let joins = Rc::new(Cell::new(false));
-    let max_fb = Rc::new(Cell::new(16384u32));
+    let max_fb = Rc::new(Cell::new((16384, 16384)));
     let (open, start, splits) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(None)), Rc::new(Cell::new(0u32)));
     let passes = Rc::new(RefCell::new(Vec::new()));
     Rig {
@@ -6877,15 +6877,15 @@ fn an_attachless_draw_with_an_empty_scissor_records_nothing() {
 fn an_attachless_area_over_the_device_limit_refuses_by_name() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = storing_rig(false);
-    r.max_fb.set(2048);
+    r.max_fb.set((2048, 2048));
     assert_eq!(r.auto(&attachless_regs()), Verdict::Skip(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE));
     // At the limit it is drawn (a fresh frame: the refused draw's image is unrun in the first); an area with an attachment is not asked
     // about the limit.
     let mut r = storing_rig(false);
-    r.max_fb.set(3840);
+    r.max_fb.set((3840, 3840));
     assert_eq!(r.auto(&attachless_regs()), Verdict::Done);
     let mut r = storing_rig(true);
-    r.max_fb.set(16);
+    r.max_fb.set((16, 16));
     let mut regs = regs_with(0x10d0980000);
     set(&mut regs, 0x2880C, (1 << 12) | (1 << 10));
     assert_eq!(r.auto(&regs), Verdict::Done);

@@ -497,17 +497,18 @@ impl Visit<'_> {
 
     pub(in crate::gpu::native_frame) fn survey(
         &mut self, check: SurveyPredicate, part: u8, value: Option<u64>, reason: Option<&'static str>,
-        outcome: Option<Outcome>,
+        selector_route: Option<&'static str>,
     ) {
         let rule = check.rule();
         let native = NativePredicate::survey(check);
-        if let Some(outcome) = outcome {
+        if let Some(route) = selector_route {
             let rule = Rule::DrawCoverage(self.scope.draw_rules.intern(rule));
             self.scope.checks.entry(self.at).or_default().push(Check {
             range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: None, image_native: None, native_copy_predicate: false,
             #[cfg(test)]
             native_predicate: false,
-                rule, part, records: None, native: Some(native), outcome, value, reason,
+                rule, part, records: None, native: Some(native), value, reason,
+                outcome: Outcome::Selector { taken: native.passed(), route },
                 guard: Default::default(), blockers: Vec::new(),
             });
         } else {
@@ -873,7 +874,7 @@ mod tests {
             return Err("marker is tied to a different rule");
         }
         if let Some(classes) = native.classes() {
-            if DrawBranch::Accepted(classes.gate).predicate() != predicate {
+            if !DrawBranch::Accepted(classes.gate).identifies(predicate) {
                 return Err("partition uses the wrong production predicate");
             }
             let outcomes = match check.outcome {
@@ -893,7 +894,7 @@ mod tests {
             return Ok(None);
         }
         let branch = native.branch().ok_or("encoding visit lacks a deciding branch")?;
-        if branch.predicate() != predicate {
+        if !branch.identifies(predicate) {
             return Err("marker is tied to the wrong production predicate");
         }
         let (pass, concrete) = match check.outcome {
@@ -1276,6 +1277,27 @@ mod tests {
         let errors = witnesses.missing(row, |_| true);
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("missing opposite branches of the same production predicate"));
+    }
+
+    #[test]
+    fn survey_audit_rejects_stamped_indirect_selection() {
+        let rule = DrawRule::new("draw.indirect.versioned_records", "-", PACKET);
+        let at = At { queue: 0, submit: 1, seq: 2, packet: 3 };
+        let mut scope = Scope::default();
+        let mut witnesses = Witnesses::for_survey();
+        let predicate = witnesses.predicates[rule.id];
+        let stamp = DrawGate::Production(predicate);
+        let mut visit = Visit { at, scope: &mut scope };
+        for taken in [true, false] {
+            visit.check(rule, 0, Outcome::Selector { taken, route: "selected_indirect_records" }, None);
+        }
+        let checks = scope.checks.get_mut(&at).unwrap();
+        checks[0].native = Some(NativePredicate::from_branch(rule.id, DrawBranch::Accepted(stamp)));
+        checks[1].native = Some(NativePredicate::from_branch(rule.id, DrawBranch::Refused(stamp, "indirect_no_selected_record")));
+
+        witnesses.observe(&scope, false);
+        assert_eq!(witnesses.witnesses(rule.id, "0"), [None, None]);
+        assert!(witnesses.invalid.contains_key(&(rule.id, "marker is tied to the wrong production predicate")));
     }
 
     #[test]

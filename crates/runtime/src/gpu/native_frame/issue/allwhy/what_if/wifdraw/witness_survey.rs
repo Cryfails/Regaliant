@@ -533,7 +533,7 @@ fn stages(record: Record<'_>) {
     };
     let ordinary = pair(vertex.clone(), pixel.clone(), Instance::NoSlot);
     for limit in [3839, 3840] {
-        r.max_fb.set(limit);
+        r.max_fb.set((limit, limit));
         observe(&mut r, &base, &ordinary, record);
     }
     let mut no_consumer = base.clone();
@@ -939,29 +939,46 @@ fn attachments(record: Record<'_>) {
         );
     }
 
-    // VUID-VkRenderingInfo-pNext-07815 and 07816: both dimensions are capped.
-    let ordinary = regs_with(COLOR);
-    let source = targets::decode(&ordinary, ColorSelect::of(&ordinary, 1))
-        .unwrap()
-        .0
-        .colors[0]
-        .unwrap();
-    let pair = super::super::super::msaa::ResolvePair {
-        source,
-        dest: targets::ColorTarget {
-            slot: 1,
-            base: COLOR + 0x1000000,
-            ..source
-        },
-        samples: 4,
-        mode: vk::ResolveModeFlags::AVERAGE,
-    };
-    visit_scope(record, |visit| {
-        survey::what_if_resolve_render_area(&pair, None, visit);
-        assert_eq!(test_checks(visit.scope, AT, "draw.resolve.recording_extent"),
-            [(0, Outcome::Unresolved("resolve_framebuffer_extent_production_check_absent"),
-              Some((u64::from(source.width) << 32) | u64::from(source.height)))]);
-    });
+    resolve_framebuffer_limits(record);
+}
+
+fn resolve_framebuffer_limits(record: Record<'_>) {
+    // VkRenderingInfo VUIDs 07815 and 07816 bound width and height independently.
+    let regs = resolve_regs();
+    let source = targets::decode_resolve(&regs).unwrap().source;
+    let (width, height) = (source.width, source.height);
+    let extent = (u64::from(width) << 32) | u64::from(height);
+    let mut baseline = rig();
+    assert_eq!(baseline.auto(&regs), Verdict::Done);
+    let baseline = baseline.take();
+
+    for (limits, fits) in [
+        ((width + 1, height + 1), true),
+        ((width, height), true),
+        ((width - 1, height), false),
+        ((width, height - 1), false),
+    ] {
+        let want = if fits { Verdict::Done } else { Verdict::Skip(refusal::RESOLVE_EXTENT_OVER_DEVICE_LIMIT) };
+        let mut strict = rig();
+        strict.max_fb.set(limits);
+        assert_eq!(strict.auto(&regs), want, "offer {limits:?}");
+        let events = strict.take();
+        if fits {
+            assert_eq!(events, baseline);
+        } else {
+            assert_eq!(count(&events, "color_target"), 0);
+            assert_eq!(count(&events, "begin"), 0);
+        }
+
+        let mut replay = rig();
+        replay.max_fb.set(limits);
+        let (verdict, at, scope) = replay.shadow_draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2]);
+        assert_eq!(verdict, want, "offer {limits:?}");
+        assert_eq!(replay.take(), events);
+        assert_eq!(test_checks(&scope, at, "draw.resolve.recording_extent"),
+            [(0, Outcome::Exact(fits), Some(extent))]);
+        record(&scope);
+    }
 }
 
 pub(in crate::gpu::native_frame) fn collect(record: Record<'_>) {

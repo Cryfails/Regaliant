@@ -6,16 +6,8 @@ use crate::gpu::native_frame::{compute::At, issue::allwhy::what_if::{On, Policy,
 use rdna::seal::{Evaluation, EvaluationPolicy, Input, Occurrence, Provenance, RowKey, Run, WitnessBatch};
 
 #[inline(always)]
-fn check_interface<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u32, u32)]) -> Option<&'static str> {
-    match super::iface_refusal_free(regs, pins, choices, free) {
-        Some(reason) => rdna::decide!(P, evaluation, "translation.stage.interface.refused", Some(reason)),
-        None => rdna::decide!(P, evaluation, "translation.stage.interface.accepted", None),
-    }
-}
-
-#[inline(always)]
 pub(super) fn adopt_interface<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u32, u32)]) -> Option<&'static str> {
-    let result = check_interface(evaluation, regs, pins, choices, free);
+    let result = super::decide_interface(evaluation, regs, pins, choices, free);
     rdna::consume_decision!(P, evaluation, "translation.stage.interface.consume", result)
 }
 
@@ -34,7 +26,14 @@ pub(super) fn adopt_registration<P: EvaluationPolicy>(evaluation: &mut Evaluatio
 }
 
 #[inline(always)]
-fn check_object<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, object: Option<(StageObject, Lookup)>) -> Option<(StageObject, Lookup)> {
+fn check_object<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, objects: &dyn super::StageObjects, addr: u64,
+    extra: Option<&dyn super::Arena>,
+) -> Option<(StageObject, Lookup)> {
+    let object = match extra {
+        Some(extra) => objects.inspect_replay(addr, extra),
+        None => objects.inspect(addr),
+    };
     match object {
         Some(object) => rdna::decide!(P, evaluation, "translation.stage.object.available", Some(object)),
         None => rdna::decide!(P, evaluation, "translation.stage.object.unavailable", None),
@@ -42,8 +41,11 @@ fn check_object<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, object:
 }
 
 #[inline(always)]
-pub(super) fn adopt_object<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, object: Option<(StageObject, Lookup)>) -> Option<(StageObject, Lookup)> {
-    let result = check_object(evaluation, object);
+pub(super) fn adopt_object<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, objects: &dyn super::StageObjects, addr: u64,
+    extra: Option<&dyn super::Arena>,
+) -> Option<(StageObject, Lookup)> {
+    let result = check_object(evaluation, objects, addr, extra);
     rdna::consume_decision!(P, evaluation, "translation.stage.object.consume", result)
 }
 
@@ -62,16 +64,8 @@ pub(super) fn adopt_program<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_,
 }
 
 #[inline(always)]
-fn check_pops_form<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, word: u32, interlock: bool) -> Result<PopsForm, &'static str> {
-    match super::targets::pops_form(word, interlock) {
-        Ok(form) => rdna::decide!(P, evaluation, "translation.stage.pops_form.accepted", Ok(form)),
-        Err(reason) => rdna::decide!(P, evaluation, "translation.stage.pops_form.refused", Err(reason)),
-    }
-}
-
-#[inline(always)]
 pub(super) fn adopt_pops_form<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, word: u32, interlock: bool) -> Result<PopsForm, &'static str> {
-    let result = check_pops_form(evaluation, word, interlock);
+    let result = super::targets::decide_pops_form(evaluation, word, interlock);
     rdna::consume_decision!(P, evaluation, "translation.stage.pops_form.consume", result)
 }
 
@@ -105,6 +99,24 @@ pub(super) fn adopt_format<'a, P: EvaluationPolicy>(evaluation: &mut Evaluation<
 }
 
 #[inline(always)]
+fn check_format_plan<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, insts: &[rdna::Inst], plan: &super::Plan, vertex: bool,
+) -> Result<FormatPlan, &'static str> {
+    match rdna::translate::fmtplan::format_plan(insts, plan, vertex) {
+        Ok(format) => rdna::decide!(P, evaluation, "translation.stage.make_format.accepted", Ok(format)),
+        Err(reason) => rdna::decide!(P, evaluation, "translation.stage.make_format.refused", Err(reason)),
+    }
+}
+
+#[inline(always)]
+pub(super) fn adopt_format_plan<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, insts: &[rdna::Inst], plan: &super::Plan, vertex: bool,
+) -> Result<FormatPlan, &'static str> {
+    let result = check_format_plan(evaluation, insts, plan, vertex);
+    rdna::consume_decision!(P, evaluation, "translation.stage.make_format.consume", result)
+}
+
+#[inline(always)]
 fn check_payload<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, resolved: Result<SgprBlock, Refuse>) -> Result<SgprBlock, Refuse> {
     match resolved {
         Ok(value) => rdna::decide!(P, evaluation, "translation.stage.payload.accepted", Ok(value)),
@@ -113,8 +125,25 @@ fn check_payload<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, resolv
 }
 
 #[inline(always)]
-pub(super) fn adopt_payload<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, resolved: Result<SgprBlock, Refuse>) -> Result<SgprBlock, Refuse> {
+pub(super) fn adopt_payload<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, resolved: Result<SgprBlock, Refuse>,
+    select: impl FnOnce(&Result<SgprBlock, Refuse>) -> (Option<Result<SgprBlock, Refuse>>, bool),
+) -> (Result<SgprBlock, Refuse>, bool) {
     let result = check_payload(evaluation, resolved);
+    let (replacement, exact) = select(&result);
+    if let Some(replacement) = replacement {
+        return (replacement, true);
+    }
+    if P::SEALED_EVALUATION && !exact {
+        return (result, false);
+    }
+    (consume_payload(evaluation, result), false)
+}
+
+#[inline(always)]
+fn consume_payload<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, result: Result<SgprBlock, Refuse>,
+) -> Result<SgprBlock, Refuse> {
     rdna::consume_decision!(P, evaluation, "translation.stage.payload.consume", result)
 }
 
@@ -278,6 +307,27 @@ pub(super) const POPS_FORM_V: &[RowKey<'static>] = &[
 pub(super) const MRT_CLASS_E: &[RowKey<'static>] = &[
     RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::pixel_spec_with", check: "site.7f9e0e3a691a.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },
 ];
+
+const MRT_SLOTS: [&str; 8] = ["slot_0", "slot_1", "slot_2", "slot_3", "slot_4", "slot_5", "slot_6", "slot_7"];
+
+pub(super) fn mrt_class_trial(
+    batch: &mut WitnessBatch, run: Run, at: At, slot: u8, info: u32,
+) -> u8 {
+    let mut evaluation = Evaluation::<On>::begin(batch, || Input {
+        row: MRT_CLASS_E[0], scenario: "stage_native_result", class: MRT_SLOTS[usize::from(slot)], run,
+        occurrence: Occurrence { command: at.cmd(), version: at.submit, generation: at.packet },
+        provenance: Provenance::Exact { facts: "CB_COLOR_INFO for the selected MRT slot" },
+        device_offer: 0, specialization: "pixel_mrt_class",
+    });
+    adopt_mrt_class(&mut evaluation, info)
+}
+
+pub(super) fn replay_mrt_class(scope: &mut Scope, at: At, slot: u8, info: u32) -> u8 {
+    match scope.shader_checks.seal_run() {
+        Some(run) => mrt_class_trial(On::seal_batch(scope), run, at, slot, info),
+        None => super::native_mrt_class(info),
+    }
+}
 
 pub(super) const FORMAT_E: &[RowKey<'static>] = &[
     RowKey { family: "wiftrans", owner: "crates/runtime/src/gpu/native_frame/stagedecode.rs::observe_unprepared", check: "site.8fb6a63f63b4.1", part: "0", prerequisite: "reached reader or stage decision under the named prerequisites" },

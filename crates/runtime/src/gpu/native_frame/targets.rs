@@ -551,7 +551,17 @@ impl PopsRequest {
 }
 
 pub(in crate::gpu) fn pops_form(shader: u32, pixel_interlock: bool) -> Result<PopsForm, &'static str> {
-    pops_request(shader)?.resolve(|| pixel_interlock)
+    decide_pops_form(&mut rdna::seal::Evaluation::off(), shader, pixel_interlock)
+}
+
+#[inline]
+pub(super) fn decide_pops_form<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, shader: u32, pixel_interlock: bool,
+) -> Result<PopsForm, &'static str> {
+    match pops_request(shader).and_then(|request| request.resolve(|| pixel_interlock)) {
+        Ok(form) => rdna::decide!(P, evaluation, "translation.stage.pops_form.accepted", Ok(form)),
+        Err(reason) => rdna::decide!(P, evaluation, "translation.stage.pops_form.refused", Err(reason)),
+    }
 }
 
 /// PA_SC_SHADER_CONTROL at context register index 0x310.

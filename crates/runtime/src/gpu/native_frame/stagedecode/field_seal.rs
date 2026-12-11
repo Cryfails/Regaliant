@@ -419,6 +419,7 @@ pub(super) const FIRST_FRAME_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowK
 
 pub(super) const FIRST_FRAME_PREMISE: &str = "the stored program was first seen in this frame";
 
+#[cfg(test)]
 pub(super) fn first_frame_trial(
     batch: &mut rdna::seal::WitnessBatch, run: rdna::seal::Run, at: At,
     previous: u64, hash: u64, frame: u64,
@@ -434,5 +435,8 @@ pub(super) fn first_frame_trial(
         },
         device_offer: 0, specialization: "stage_program_version",
     });
-    adopt_field(&mut evaluation, Field::ProgramStable { seen: Some((previous, frame)), hash, frame })
+    let mut book = super::Book { frame, ..super::Book::default() };
+    let addr = 0x100;
+    book.note_code(addr, previous).unwrap();
+    book.note_code_with(addr, hash, &mut evaluation).is_ok()
 }

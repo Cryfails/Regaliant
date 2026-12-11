@@ -100,7 +100,6 @@ pub(super) fn optional<T>(value: Option<T>, rule: site::Site) -> (Option<T>, Sta
 
 #[inline]
 pub(super) fn object_lookup(value: Option<(StageObject, super::Lookup)>) -> (Option<(StageObject, super::Lookup)>, StagePredicateVisit, StagePredicateVisit) {
-    let value = outcome_seal::adopt_object(&mut Evaluation::off(), value);
     let (value, lookup) = optional(value, site::PROGRAM_OBJECT);
     let skip = visit!(!lookup.passes(); Check::Site(site::PROGRAM_OBJECT_EXIT));
     (value, lookup, skip)

@@ -51,13 +51,14 @@ impl RegisterAdoption<'_> {
             specialization: class,
         });
         if vertex {
-            stages.adopt_vertex_registers(regs, instance, &mut evaluation)
+            stages.adopt_vertex_registers(regs, instance, &mut evaluation, super::native_pixel_interface)
         } else {
             let mut state = ();
             let mut exports = Evaluation::<Off>::begin(&mut state, || unreachable!());
             stages.adopt_pixel_registers::<false, false, _, _>(
                 regs, crate::gpu::offer_modes::current(), &mut exports, &mut evaluation,
-                super::native_pixel_interface, |_, _, _| {}, || super::close_seal::adopt_census::<false, C, _>(&mut Evaluation::off()),
+                super::native_pixel_interface, |_, info| super::native_mrt_class(info), super::pixel_pops,
+                |_, _, _| {}, || super::close_seal::adopt_census::<false, C, _>(&mut Evaluation::off()),
             )
         }
     }
@@ -160,7 +161,7 @@ pub(crate) fn stage_register_seal_fixtures() -> WitnessBatch {
                     preserved: "remaining register fields and device offer",
                 },
                 |evaluation| super::outcome_seal::adopt_interface(evaluation, regs, pins, choices, free),
-            ), |_, _, _| {}, || false,
+            ), |_, info| native_mrt_class(info), pixel_pops, |_, _, _| {}, || false,
         );
         assert_eq!(result, native);
         assert_eq!(batch.events().last().unwrap().0.outcome(), if interface_pass {

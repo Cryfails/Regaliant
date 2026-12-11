@@ -18,14 +18,17 @@
 //! nothing more.
 
 use crate::gpu::native_frame::issue::allwhy::what_if::wifimg::{Visits, fence::{self as wf, CheckResult, Predicate}};
-use super::dense::{check_copy_depth_range, check_map_copy_queue, copy_aspect, copy_of};
+use super::make;
+use super::dense::{check_copy_depth_range, check_map_copy_queue, copy_aspect, copy_of, take_map_copy_queue};
+use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
 use super::feed::ImageChange;
-use super::host::StencilGuest;
+use super::host::{MapWork, PendingMaps, StencilGuest};
 use super::units::{self, LevelMask};
 use super::{FormatSparse, Part, Residency};
 use crate::gpu::native_frame::images::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+#[cfg(test)]
 fn observe_remap_layout(
     v: &mut Visits, base: u64, (levels, layers): (u32, u32), result: Result<(), &'static str>,
     which: Option<DsPlane>, held_plane: impl FnOnce(DsPlane) -> Result<depth_layout::PlaneLayout, &'static str>,
@@ -48,75 +51,206 @@ fn observe_remap_layout(
     }
 }
 
-/// The only aspects a staged remap can write are colour, depth or stencil.
-fn copy_aspect_domain(graphics_queue: bool) -> wf::Domain {
-    let pass_bits = (0..8).filter(|&mask| check_map_copy_queue(vk::ImageAspectFlags::from_raw(mask), graphics_queue).is_ok())
-        .fold(0, |bits, mask| bits | (1 << mask));
-    wf::Domain::CopyAspects { graphics_queue, pass_bits }
+pub(super) const REMAP_QUEUE_ROW: RowKey<'static> = RowKey {
+    family: "wifimg", owner: "images/sparse/remap.rs::sparse_remap", check: "image.sparse.remap_copies", part: "0",
+    prerequisite: "resolved layouts and aspects of mapped regions",
+};
+
+const MAP_WORK_ROW: RowKey<'static> = RowKey {
+    owner: "images/sparse/remap.rs::apply_map_work", check: "image.sparse.map_work",
+    prerequisite: "attached feed and pending work", ..REMAP_QUEUE_ROW
+};
+const REMAP_INCARNATION_ROW: RowKey<'static> = RowKey {
+    check: "image.sparse.map_apply", part: "2",
+    prerequisite: "change matches active sparse image and current incarnation", ..REMAP_QUEUE_ROW
+};
+
+const REMAP_LAYOUT_ROW: RowKey<'static> = RowKey {
+    check: "image.sparse.remap_layout", prerequisite: "active image and remapped sparse units", ..REMAP_QUEUE_ROW
+};
+
+#[inline(always)]
+fn remap_stencil_layout(e: &Entry, rec: &make::SparseRecord, ch: &ImageChange) -> Result<(), &'static str> {
+    e.checked_plane(DsPlane::Stencil, ch.image, (0, rec.levels), (0, rec.layers))?;
+    let stencil = rec.stencil.as_deref().ok_or(DsPlane::Stencil.layout_error())?;
+    if ch.mapped.iter().any(|&p| stencil_part(p, stencil.split.is_some()).is_some()) {
+        e.check_map_plane(ch.image, stencil.base, &stencil.layout, vk::ImageAspectFlags::STENCIL, rec.levels, rec.layers)?;
+    }
+    Ok(())
 }
 
-/// A saved map generation does not identify the queue of the consuming
-/// submission. Test both branches of the real Vulkan copy predicate.
-pub(super) fn replay_copy_queues(aspects: vk::ImageAspectFlags) -> wf::Domain {
-    let pass_bits = [false, true].into_iter().enumerate()
-        .filter(|&(_, graphics)| check_map_copy_queue(aspects, graphics).is_ok())
-        .fold(0, |bits, (index, _)| bits | (1 << index));
-    wf::Domain::CopyQueues { aspects: aspects.as_raw(), pass_bits }
+#[inline(always)]
+fn remap_primary_layout(
+    e: &Entry, rec: &make::SparseRecord, ch: &ImageChange, base: u64, layout: &NativeLayout,
+    aspect: vk::ImageAspectFlags, stencil_only: bool,
+) -> Result<(), &'static str> {
+    if stencil_only {
+        // The remap doesn't read depth storage but must use the registered geometry.
+        e.checked_plane(DsPlane::Depth, ch.image, (0, rec.levels), (0, rec.layers))
+            .and_then(|p| p.check_map_layout(DsPlane::Depth, base, layout, rec.levels, rec.layers))
+    } else {
+        e.check_map_plane(ch.image, base, layout, aspect, rec.levels, rec.layers)
+    }
 }
 
-fn observe_remap_copies(v: &mut Visits, aspects: vk::ImageAspectFlags, graphics_queue: bool, result: Result<(), &'static str>) {
-    let mask = Some(u64::from(aspects.as_raw()));
-    v.native_check(wf::REMAP_COPIES, 0, Predicate::Result(CheckResult::RemapCopies, result), mask, result.err());
-    v.native_check(wf::REMAP_COPIES, 0, Predicate::Domain(copy_aspect_domain(graphics_queue)), mask, None);
+#[inline(always)]
+fn decide_remap_layout<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, primary: Result<(), &'static str>, combined: bool,
+    e: &Entry, rec: &make::SparseRecord, ch: &ImageChange,
+) -> Result<(), &'static str> {
+    if let Err(why) = primary {
+        return rdna::decide!(P, evaluation, "image.map.remap_layout.primary", Err(why));
+    }
+    if combined && let Err(why) = remap_stencil_layout(e, rec, ch) {
+        return rdna::decide!(P, evaluation, "image.map.remap_layout.stencil", Err(why));
+    }
+    rdna::decide!(P, evaluation, "image.map.remap_layout.checked", Ok(()))
+}
+
+#[inline(always)]
+fn take_remap_layout<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, primary: Result<(), &'static str>, combined: bool,
+    e: &Entry, rec: &make::SparseRecord, ch: &ImageChange,
+) -> Result<(), &'static str> {
+    let result = decide_remap_layout(evaluation, primary, combined, e, rec, ch);
+    rdna::consume_decision!(P, evaluation, "image.map.remap_layout.consume", result)
+}
+
+const DENSE_PHASE_ROW: RowKey<'static> = RowKey {
+    owner: "images/sparse/remap.rs::apply_map_work", part: "0", prerequisite: "pending dense events",
+    check: "image.sparse.map_apply", ..MAP_WORK_ROW
+};
+const SPARSE_PHASE_ROW: RowKey<'static> = RowKey {
+    part: "1", prerequisite: "dense work completes before sparse work", ..DENSE_PHASE_ROW
+};
+const DEPTH_PHASE_ROW: RowKey<'static> = RowKey {
+    owner: "images/sparse/remap.rs::sparse_remap", part: "3", prerequisite: "tracked depth aspect", ..DENSE_PHASE_ROW
+};
+
+enum MapPhase<'a> {
+    Dense(&'a [super::MapEvent]),
+    Sparse(&'a [ImageChange]),
+    Depth(u64, &'a ImageChange),
+}
+
+#[inline(always)]
+fn decide_pending_map_work<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, pending: Option<&PendingMaps>,
+) -> Option<MapWork> {
+    let Some(pending) = pending else {
+        return rdna::decide!(P, evaluation, "image.map.pending.detached", None);
+    };
+    if !pending.waiting() {
+        return rdna::decide!(P, evaluation, "image.map.pending.idle", None);
+    }
+    rdna::decide!(P, evaluation, "image.map.pending.taken", Some(pending.take()))
+}
+
+#[inline(always)]
+fn take_pending_map_work<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, pending: Option<&PendingMaps>,
+) -> Option<MapWork> {
+    let work = decide_pending_map_work(evaluation, pending);
+    rdna::consume_decision!(P, evaluation, "image.map.pending.consume", work)
+}
+
+#[inline]
+fn decide_sparse_incarnation<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, change: &ImageChange,
+    find: impl FnOnce() -> Option<(u64, &'a Entry)>, live_records: &'a make::State,
+) -> Option<(u64, &'a Entry, &'a make::SparseRecord)> {
+    let Some((base, entry)) = find() else {
+        return rdna::decide!(P, evaluation, "image.map.incarnation.retired", None);
+    };
+    let Some(record) = live_records.records.get(&change.id) else {
+        return rdna::decide!(P, evaluation, "image.map.incarnation.record_missing", None);
+    };
+    if entry.aspect == vk::ImageAspectFlags::COLOR && entry.image != change.image {
+        return rdna::decide!(P, evaluation, "image.map.incarnation.stale_color", None);
+    }
+    rdna::decide!(P, evaluation, "image.map.incarnation.current", Some((base, entry, record)))
+}
+
+#[inline]
+fn take_sparse_incarnation<'a, P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, change: &ImageChange, find: impl FnOnce() -> Option<(u64, &'a Entry)>,
+    sparse: &'a make::State,
+) -> Option<(u64, &'a Entry, &'a make::SparseRecord)> {
+    let matched = decide_sparse_incarnation(evaluation, change, find, sparse);
+    rdna::consume_decision!(P, evaluation, "image.map.incarnation.consume", matched)
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    #[inline(always)]
+    fn apply_map_phase(
+        &mut self, io: &mut Io<'_>, row: RowKey<'static>, phase: MapPhase<'_>,
+    ) -> Result<(), &'static str> {
+        if D::WHAT_IF {
+            let mut input = None;
+            self.contents.ledger.diagnostics.what_if(|v| {
+                input = v.image_input(row, row.prerequisite);
+            });
+            if let Some(mut input) = input {
+                input.class = "map_phase";
+                let mut batch = rdna::seal::WitnessBatch::default();
+                let applied = self.take_map_phase(
+                    &mut Evaluation::<rdna::seal::On>::begin(&mut batch, || input), io, phase,
+                );
+                self.contents.ledger.diagnostics.what_if(|v| v.push_image_batch(batch));
+                return applied;
+            }
+        }
+        self.take_map_phase(&mut Evaluation::<Off>::off(), io, phase)
+    }
+
+    #[inline(always)]
+    fn decide_map_phase<P: EvaluationPolicy>(
+        &mut self, evaluation: &mut Evaluation<'_, P>, io: &mut Io<'_>, phase: MapPhase<'_>,
+    ) -> Result<(), &'static str> {
+        let applied = match phase {
+            MapPhase::Dense(events) => self.dense_apply(io, events).map(|_| ()),
+            MapPhase::Sparse(changes) => self.sparse_remap(io, changes),
+            MapPhase::Depth(base, change) => self.remap_depth(io, base, change),
+        };
+        match applied {
+            Ok(()) => rdna::decide!(P, evaluation, "image.map.phase.applied", Ok(())),
+            Err(why) => rdna::decide!(P, evaluation, "image.map.phase.refused", Err(why)),
+        }
+    }
+
+    #[inline(always)]
+    fn take_map_phase<P: EvaluationPolicy>(
+        &mut self, evaluation: &mut Evaluation<'_, P>, io: &mut Io<'_>, phase: MapPhase<'_>,
+    ) -> Result<(), &'static str> {
+        let applied = self.decide_map_phase(evaluation, io, phase);
+        rdna::consume_decision!(P, evaluation, "image.map.phase.consume", applied)
+    }
+
     /// Takes the work the change feed left and applies it (`dense_apply`, `sparse_remap`). Nothing waits: one relaxed atomic load. Called with the
     /// recorder of the fetch that follows the game's map change.
     pub(in crate::gpu::native_frame::images) fn apply_map_work(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
-        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
-        let Some(pending) = self.sparse.pending.clone() else {
-            self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_WORK, 0, Outcome::NotApplicable("map_work_feed_unattached"), None, None));
-            return Ok(());
-        };
-        if !pending.waiting() {
-            self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_WORK, 0, Outcome::NotApplicable("no_pending_map_changes"), None, None));
-            return Ok(());
-        }
-        let work = pending.take();
-        let dense = self.dense_apply(io, &work.events);
-        self.contents.ledger.diagnostics.what_if(|v| {
-            v.result(w::MAP_APPLY, 0, &dense, Some(work.events.len() as u64));
-            if dense.is_err() {
-                v.check(w::MAP_APPLY, 1, Outcome::Unresolved("dense_map_application"), Some(work.changes.len() as u64), None);
-            }
-        });
-        dense?;
-        let sparse = self.sparse_remap(io, &work.changes);
-        self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 1, &sparse, Some(work.changes.len() as u64)));
-        sparse
+        use crate::gpu::native_frame::issue::allwhy::what_if::wifimg as w;
+        let pending = self.sparse.pending.clone();
+        let work = w::with_image_evaluation(&self.contents.ledger.diagnostics, MAP_WORK_ROW,
+            MAP_WORK_ROW.prerequisite, |evaluation| take_pending_map_work(evaluation, pending.as_deref()),
+            || take_pending_map_work(&mut Evaluation::<Off>::off(), pending.as_deref()));
+        let Some(work) = work else { return Ok(()) };
+        self.apply_map_phase(io, DENSE_PHASE_ROW, MapPhase::Dense(&work.events))?;
+        self.apply_map_phase(io, SPARSE_PHASE_ROW, MapPhase::Sparse(&work.changes))
     }
 
     /// The units of `changes` that became resident are read again from the arena and copied into their image; every change updates the image's record.
     pub(in crate::gpu::native_frame::images) fn sparse_remap(&mut self, io: &mut Io<'_>, changes: &[ImageChange]) -> Result<(), &'static str> {
-        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
+        use crate::gpu::native_frame::issue::allwhy::what_if::wifimg as w;
         self.depth_bindings.depth_moves.finish(changes);
         for ch in changes {
             let generations = || (ch.generation, ch.generation);
-            let Some(base) = self.active.surfaces.iter().find(|(_, e)| e.sparse == Some(ch.id)).map(|(b, _)| *b) else {
-                self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_APPLY, 2, Outcome::NotApplicable("sparse_remap_image_retired"), Some(ch.generation), None));
-                continue;
-            };
-            let Some(rec) = self.sparse.records.get(&ch.id) else {
-                self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_APPLY, 2, Outcome::Unresolved("sparse_residency_record"), Some(ch.generation), None));
-                continue;
-            };
-            let e = &self.active.surfaces[&base];
+            let find = || self.active.surfaces.iter().find(|(_, e)| e.sparse == Some(ch.id)).map(|(base, e)| (*base, e));
+            let matched = w::with_image_evaluation(&self.contents.ledger.diagnostics, REMAP_INCARNATION_ROW,
+                REMAP_INCARNATION_ROW.prerequisite, |evaluation| take_sparse_incarnation(evaluation, ch, find, &self.sparse),
+                || take_sparse_incarnation(&mut Evaluation::<Off>::off(), ch, find, &self.sparse));
+            let Some((base, e, rec)) = matched else { continue };
             let color = e.aspect == vk::ImageAspectFlags::COLOR;
-            if color && e.image != ch.image {
-                self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_APPLY, 2, Outcome::NotApplicable("stale_colour_incarnation"), Some(ch.generation), None));
-                continue;
-            }
             let mapped = mapped_layers(&rec.fs, rec.levels, rec.layers, ch.mapped.iter().copied());
             // Rebinding backing does not transfer texels into newly resident
             // units. Revoke the affected cells before a fallible upload.
@@ -129,8 +263,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             let aspect = copy_aspect(e.format, e.aspect);
             if DsPlane::of_aspect(aspect).is_some() && ch.depth_tracked {
-                let restored = self.remap_depth(io, base, ch);
-                self.contents.ledger.diagnostics.what_if(|v| v.result(w::MAP_APPLY, 3, &restored, Some(base)));
+                let restored = self.apply_map_phase(io, DEPTH_PHASE_ROW, MapPhase::Depth(base, ch));
                 if let Err(why) = restored {
                     self.refuse_map_copy(io, base, why, generations);
                 }
@@ -145,8 +278,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         // Rebuilds assign a new ID and carry moves the whole
                         // entry. No remap input can repair this invariant.
                         v.native_check(wf::REMAP_LAYOUT, 0, Predicate::Missing("registered_sparse_entry_missing_creation_layout"), Some(base), Some(why.name()));
-                        let domain = copy_aspect_domain(io.rec.graphics_queue());
-                        v.native_check(wf::REMAP_COPIES, 0, Predicate::Domain(domain), Some(base), None);
                         wf::residual(v, wf::REMAP_COPIES, "actual_regions_of_missing_native_layout", Some(base));
                     });
                     if DsPlane::of_aspect(aspect).is_some() {
@@ -156,43 +287,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             };
             let combined = aspect == vk::ImageAspectFlags::DEPTH && e.aspect.contains(vk::ImageAspectFlags::STENCIL);
-            let stencil_check = || {
-                e.checked_plane(DsPlane::Stencil, ch.image, (0, rec.levels), (0, rec.layers))?;
-                let s = rec.stencil.as_deref().ok_or(DsPlane::Stencil.layout_error())?;
-                if ch.mapped.iter().any(|&p| stencil_part(p, s.split.is_some()).is_some()) {
-                    e.check_map_plane(ch.image, s.base, &s.layout, vk::ImageAspectFlags::STENCIL, rec.levels, rec.layers)?;
-                }
-                Ok(())
-            };
+            let stencil_check = || remap_stencil_layout(e, rec, ch);
             let mut changed = ch.mapped.iter().chain(&ch.unmapped).peekable();
             let stencil_only = combined && rec.extra.stencil.is_some() && changed.peek().is_some()
                 && changed.all(|p| matches!(p, Part::Stencil(_) | Part::StencilTail(_)));
-            let primary_check = if stencil_only {
-                // The depth backing may use HTILE. The stencil remap doesn't
-                // read its texels, but still checks the registered layout.
-                e.checked_plane(DsPlane::Depth, ch.image, (0, rec.levels), (0, rec.layers))
-                    .and_then(|p| p.check_map_layout(DsPlane::Depth, base, &layout, rec.levels, rec.layers))
-            } else {
-                e.check_map_plane(ch.image, base, &layout, aspect, rec.levels, rec.layers)
-            };
+            let primary_check = remap_primary_layout(e, rec, ch, base, &layout, aspect, stencil_only);
             let independent_stencil = (D::ENABLED && combined && primary_check.is_err()).then(&stencil_check);
-            let layout_check = primary_check.and_then(|()| if combined { stencil_check() } else { Ok(()) });
-            self.contents.ledger.diagnostics.what_if(|v| {
-                let which = DsPlane::of_aspect(aspect);
-                observe_remap_layout(v, base, (rec.levels, rec.layers), layout_check, which, |which| {
-                    e.checked_plane(which, ch.image, (0, rec.levels), (0, rec.layers)).and_then(|plane| {
-                        if (!stencil_only && !plane.is_plain()) || (combined && stencil_check().is_err()) {
-                            return Err(which.layout_error());
-                        }
-                        Ok(plane)
-                    })
-                });
-                if layout_check.is_err() {
-                    let domain = copy_aspect_domain(io.rec.graphics_queue());
-                    v.native_check(wf::REMAP_COPIES, 0, Predicate::Domain(domain), Some(base), None);
-                    wf::residual(v, wf::REMAP_COPIES, "mapped_regions_and_copy_aspects", Some(base));
-                }
-            });
+            let layout_check = w::with_image_evaluation(&self.contents.ledger.diagnostics, REMAP_LAYOUT_ROW,
+                REMAP_LAYOUT_ROW.prerequisite,
+                |evaluation| take_remap_layout(evaluation, primary_check, combined, e, rec, ch),
+                || take_remap_layout(&mut Evaluation::<Off>::off(), primary_check, combined, e, rec, ch));
             if let Err(why) = layout_check {
                 if let Some(Err(stencil)) = independent_stencil {
                     self.observe_map_failure(base, Some(vk::ImageAspectFlags::STENCIL), stencil, generations);
@@ -253,8 +357,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
             if upload.primary.is_empty() && upload.stencil.is_empty() {
-                self.contents.ledger.diagnostics.what_if(|v| v.native_check(wf::REMAP_COPIES, 0,
-                    Predicate::Outside("no_native_remap_copies"), Some(base), None));
                 continue;
             }
             if layout.msaa.is_some() {
@@ -268,11 +370,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 continue;
             }
-            let copies = upload.copies(aspect, io.rec.graphics_queue());
-            self.contents.ledger.diagnostics.what_if(|v| {
-                observe_remap_copies(v, upload.copy_aspects(aspect), io.rec.graphics_queue(),
-                    copies.as_ref().map(|_| ()).map_err(|&why| why));
-            });
+            let graphics = io.rec.graphics_queue();
+            let copies = w::with_image_evaluation(&self.contents.ledger.diagnostics, REMAP_QUEUE_ROW,
+                REMAP_QUEUE_ROW.prerequisite, |evaluation| upload.copies_with(evaluation, aspect, graphics),
+                || upload.copies(aspect, graphics));
             let copies = match copies {
                 Ok(copies) => copies,
                 Err(why) => {
@@ -394,7 +495,13 @@ impl RemapUpload {
     }
 
     fn copies(&self, primary: vk::ImageAspectFlags, graphics_queue: bool) -> Result<Vec<vk::BufferImageCopy>, &'static str> {
-        check_map_copy_queue(self.copy_aspects(primary), graphics_queue)?;
+        self.copies_with(&mut Evaluation::<Off>::off(), primary, graphics_queue)
+    }
+
+    fn copies_with<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
+        primary: vk::ImageAspectFlags, graphics_queue: bool,
+    ) -> Result<Vec<vk::BufferImageCopy>, &'static str> {
+        take_map_copy_queue(evaluation, self.copy_aspects(primary), graphics_queue)?;
         // Vulkan VUID-VkBufferImageCopy-aspectMask-09103: "The aspectMask member
         // of imageSubresource must only have a single bit set".
         Ok(self.primary.iter().map(|r| copy_of(r, primary))
@@ -405,7 +512,7 @@ impl RemapUpload {
 
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gpu::native_frame::images::sparse::{Tail, Unit};
     use crate::gpu::native_frame::issue::seam::fakes::OneRun;
@@ -433,32 +540,302 @@ pub(super) mod tests {
         assert!(proof.check_map_layout(DsPlane::Depth, base, &layout, 1, 3).is_ok());
     }
 
-    pub(in crate::gpu::native_frame) fn wifimg_fence_queue_domain_covers_every_plane_combination(witnesses: &mut wf::Witnesses) {
-        let mut visits = Visits::default();
-        for graphics in [false, true] {
-            // COLOR, DEPTH and STENCIL bits are 1, 2 and 4.
-            for mask in 0..8 {
-                let expected = graphics || mask & 6 == 0;
-                let aspects = vk::ImageAspectFlags::from_raw(mask);
-                let result = check_map_copy_queue(aspects, graphics);
-                assert_eq!(result.is_ok(), expected);
-                observe_remap_copies(&mut visits, aspects, graphics, result);
-                if mask != 0 {
-                    super::super::dense::observe_dense_copy_queue(&mut visits, aspects, graphics, false);
-                }
+    pub(crate) fn map_work_batch() -> rdna::seal::WitnessBatch {
+        use ash::vk::Handle;
+        use rdna::seal::{Input, Occurrence, On, Provenance, Run, WitnessBatch};
+        let mut batch = WitnessBatch::default();
+        let input = |row: RowKey<'static>, class, version| Input {
+            row, class, scenario: "map_work_domain", run: Run::Fixture,
+            occurrence: Occurrence { command: 0, version, generation: 7 },
+            provenance: Provenance::Premise { missing: row.prerequisite,
+                preserved: "the real pending feed or the active store and its sparse incarnation records" },
+            device_offer: 0, specialization: "native map feed work",
+        };
+        let feed = PendingMaps::default();
+        let event = super::super::MapEvent { map_gen: 7, start: 0x10000, end: 0x20000 };
+        for (version, has_feed, has_work) in [(0, false, false), (1, true, false), (2, true, true), (3, true, false)] {
+            if has_work {
+                feed.push(vec![event], vec![]);
             }
+            let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(MAP_WORK_ROW, "pending_feed", version));
+            let work = take_pending_map_work(&mut evaluation, has_feed.then_some(&feed));
+            assert_eq!(work.map(|work| work.events), has_work.then_some(vec![event]));
+            assert!(!feed.waiting());
         }
-        witnesses.record(wf::REMAP_COPIES, &visits);
-        witnesses.record(wf::DENSE_QUEUE, &visits);
+
+        let base = 0x30_0000;
+        let layout = NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 24, format: 56, width: 128, height: 128, levels: 1, slices: 1, linear_pitch: None,
+        }).unwrap();
+        let id = super::super::SparseId(7);
+        let image = vk::Image::from_raw(1234);
+        let mut e = super::super::super::alias::tests::entry(base, layout.clone(), 1, 1, Made::Texture);
+        e.sparse = Some(id);
+        e.image = image;
+        let mut change = ImageChange {
+            id, image, mapped: vec![], unmapped: vec![], bind_value: 0, depth: vec![], generation: 7,
+            depth_tracked: false, refusal: None,
+        };
+        let fs = FormatSparse { granularity: [128, 128, 1], flags: vk::SparseImageFormatFlags::empty(),
+            first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0 };
+        let mut state = make::State::default();
+        let record = make::SparseRecord {
+            image, fs, block_bytes: 65536, memory_type_bits: 1, levels: 1, layers: 1, compressed: false,
+            block_mode: false, geom: units::LevelGeom::of(&layout), extra: Default::default(), stencil: None, units: vec![],
+            mask: units::LevelMask::of(&[], 1, 1, &fs), view: None,
+        };
+        let mut surfaces = BTreeMap::new();
+        let mut entry = Some(e);
+        let mut record = Some(record);
+        for (version, found) in [(0, false), (1, false), (2, false), (3, true)] {
+            match version {
+                1 => { surfaces.insert(base, entry.take().unwrap()); }
+                2 => { state.insert(id, record.take().unwrap()); change.image = vk::Image::from_raw(1235); }
+                3 => { change.image = image; }
+                _ => {}
+            }
+            let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(REMAP_INCARNATION_ROW, "image_incarnation", version));
+            let find = || surfaces.iter().find(|(_, e)| e.sparse == Some(change.id)).map(|(base, e)| (*base, e));
+            let chosen = take_sparse_incarnation(&mut evaluation, &change, find, &state);
+            assert_eq!(chosen.map(|(base, e, record)| (base, e.image, record.image)), found.then_some((base, image, image)));
+        }
+        batch
+    }
+
+    pub(crate) fn remap_layout_batch() -> rdna::seal::WitnessBatch {
+        use ash::vk::Handle;
+        use rdna::seal::{Input, Occurrence, On, Provenance, Run, WitnessBatch};
+        let mut batch = WitnessBatch::default();
+        let base = 0x20_0000;
+        let stencil_base = 0x40_0000;
+        let desc = SurfaceDesc { sw_mode: 24, format: 22, width: 128, height: 128, levels: 1, slices: 1, linear_pitch: None };
+        let sten = SurfaceDesc { format: 1, ..desc };
+        let layout = NativeLayout::for_game(&desc).unwrap();
+        let stencil = NativeLayout::for_game(&sten).unwrap();
+        let image = vk::Image::from_raw(5);
+        let id = super::super::SparseId(3);
+        let depth = vk::ImageAspectFlags::DEPTH;
+        let color = vk::ImageAspectFlags::COLOR;
+        let st = vk::ImageAspectFlags::STENCIL;
+        let mut e = super::super::super::alias::tests::entry(base, layout.clone(), 1, 1, Made::Depth);
+        e.image = image;
+        e.aspect = depth | st;
+        e.format = vk::Format::D32_SFLOAT_S8_UINT;
+        e.sparse = Some(id);
+        e.depth_layout = Some(DepthLayout {
+            depth: depth_layout::PlaneLayout::from_native(base, desc, &layout, 1),
+            stencil: Some(depth_layout::PlaneLayout::from_native(stencil_base, sten, &stencil, 1)),
+        });
+        e.stencil = Some((stencil_base, stencil.slice_size));
+        let fs = FormatSparse { granularity: [128, 128, 1], flags: vk::SparseImageFormatFlags::empty(),
+            first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0 };
+        let mut rec = make::SparseRecord {
+            image, fs, block_bytes: 65536, memory_type_bits: 1, levels: 1, layers: 1, compressed: false,
+            block_mode: false, geom: units::LevelGeom::of(&layout), extra: Default::default(), stencil: None,
+            units: vec![], mask: units::LevelMask::of(&[], 1, 1, &fs), view: None,
+        };
+        let change = |image| ImageChange {
+            id, image, mapped: vec![Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 })],
+            unmapped: vec![], bind_value: 1, depth: vec![], generation: 7, depth_tracked: false, refusal: None,
+        };
+        for (version, aspect, combined, held_image, present, expected) in [
+            (0, color, false, image, false, Ok(())),
+            (1, depth, true, vk::Image::from_raw(6), true, Err(DsPlane::Depth.layout_error())),
+            (2, depth, true, image, false, Err(DsPlane::Stencil.layout_error())),
+            (3, depth, true, image, true, Ok(())),
+        ] {
+            rec.stencil = present.then(|| Box::new(StencilGuest { layout: stencil.clone(), base: stencil_base, split: None }));
+            let ch = change(held_image);
+            let primary = remap_primary_layout(&e, &rec, &ch, base, &layout, aspect, false);
+            let mut evaluation = Evaluation::<On>::begin(&mut batch, || Input {
+                row: REMAP_LAYOUT_ROW, scenario: "remap_layout_domain", class: "native_planes", run: Run::Fixture,
+                occurrence: Occurrence { command: base, version, generation: ch.generation },
+                provenance: Provenance::Varied {
+                    domain: "registered image/plane identity and optional shared or split stencil backing",
+                    representative: "matching geometry, changed image incarnation, absent required plane",
+                    preserved: "unchanged layout, levels and layer interval of the native remap",
+                }, device_offer: 0, specialization: "sparse remap layout",
+            });
+            assert_eq!(take_remap_layout(&mut evaluation, primary, combined, &e, &rec, &ch), expected);
+        }
+        batch
+    }
+
+    pub(crate) fn map_phase_batches() -> Vec<rdna::seal::WitnessBatch> {
+        use ash::vk::Handle;
+        use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder};
+        use crate::gpu::vk::test_failure::{Call, with_failures};
+        use std::sync::Arc;
+
+        let _device = crate::mem::test_state::DEVICE.lock();
+        crate::gpu::vk::init().expect("Vulkan for the real map transfer allocation path");
+        let mut store = NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
+        store.contents.ledger.diagnostics.what_if(|visits| visits.staging_fixture());
+        let pending = Arc::new(PendingMaps::default());
+        store.sparse.pending = Some(pending.clone());
+        const BASE: u64 = 0x30_0000;
+        let desc = SurfaceDesc { sw_mode: 24, format: 56, width: 128, height: 128, levels: 1, slices: 1, linear_pitch: None };
+        let layout = NativeLayout::for_game(&desc).unwrap();
+        let end = BASE + layout.slice_size;
+        let arena = OneRun { base: BASE, bytes: vec![0x7f; layout.slice_size as usize], save_holes: vec![] };
+        let mut rec = NoteRecorder::default();
+        let mut holes = HoleList::default();
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        let event = super::super::MapEvent { map_gen: 7, start: BASE, end };
+        let mut e = super::super::super::alias::tests::entry(BASE, layout.clone(), 1, 1, Made::Texture);
+        e.width = desc.width;
+        e.height = desc.height;
+        e.dense = Some(super::super::dense::Dense {
+            fallback: name::PRT_SPARSE_UNSUPPORTED, base: BASE, slice: layout.slice_size, layers: 1, lo: 0,
+            hi: layout.slice_size, view: None, mips: 0..1, spans: vec![(BASE, end)], depth_runs: None,
+        });
+        store.active.surfaces.insert(BASE, e);
+        let fault = Call::HostBuffer(vk::BufferUsageFlags::TRANSFER_SRC);
+        pending.push(vec![event], vec![]);
+        assert_eq!(with_failures(&[fault], || store.apply_map_work(&mut io)), Err(name::IMAGE_UPLOAD));
+        let mut e = store.active.surfaces.remove(&BASE).unwrap();
+        assert_eq!(e.dense.take().unwrap().spans, [(BASE, end)]);
+        assert!(!pending.waiting());
+
+        let id = super::super::SparseId(3);
+        let image = vk::Image::from_raw(5);
+        let part = Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 });
+        let fs = FormatSparse { granularity: [128, 128, 1], flags: vk::SparseImageFormatFlags::empty(),
+            first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0 };
+        e.sparse = Some(id);
+        e.image = image;
+        store.active.surfaces.insert(BASE, e);
+        store.sparse.insert(id, make::SparseRecord {
+            image, fs, block_bytes: 65536, memory_type_bits: 1, levels: 1, layers: 1, compressed: false,
+            block_mode: false, geom: units::LevelGeom::of(&layout), extra: Default::default(), stencil: None,
+            units: vec![(part, Residency::NonResident)], mask: units::LevelMask::of(&[], 1, 1, &fs), view: None,
+        });
+        let mut change = ImageChange {
+            id, image, mapped: vec![part], unmapped: vec![], bind_value: 7, depth: vec![], generation: 7,
+            depth_tracked: false, refusal: None,
+        };
+        pending.push(vec![event], vec![change.clone()]);
+        assert_eq!(with_failures(&[fault], || store.apply_map_work(&mut io)), Err(name::IMAGE_UPLOAD));
+        change.mapped.clear();
+        change.unmapped.push(part);
+        pending.push(vec![event], vec![change.clone()]);
+        assert_eq!(store.apply_map_work(&mut io), Ok(()));
+        assert!(!pending.waiting());
+
+        let depth = store.active.surfaces.get_mut(&BASE).unwrap();
+        depth.aspect = vk::ImageAspectFlags::DEPTH;
+        depth.format = vk::Format::D32_SFLOAT;
+        change.depth_tracked = true;
+        // Keep the real generation stable, as a successful live feed would.
+        change.generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(store.apply_map_phase(&mut io, DEPTH_PHASE_ROW, MapPhase::Depth(BASE, &change)), Ok(()));
+        // Supply a refusal made available by the feed. The real depth-remap
+        // consumer takes it before any Vulkan transfer can run.
+        change.refusal = Some(name::PRT_BIND_GRANULARITY);
+        assert_eq!(store.apply_map_phase(&mut io, DEPTH_PHASE_ROW, MapPhase::Depth(BASE, &change)),
+            Err(name::PRT_BIND_GRANULARITY));
+
+        store.active.surfaces.clear();
+        store.sparse.take(id);
+        let visits = store.contents.ledger.diagnostics.what_if_visits().unwrap();
+        let mut batches = visits.take_image_batches();
+        batches.push(visits.take_sealed());
+        batches
+    }
+
+    #[test]
+    fn wifimg_fiximgk_map_work_domains() {
+        use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
+        let catalogue = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifimg").unwrap();
+        let keys = [MAP_WORK_ROW, REMAP_INCARNATION_ROW];
+        let rows: Vec<_> = catalogue.catalogue_rows().unwrap().into_iter()
+            .filter(|row| keys.contains(&row.key)).collect();
+        let entries: Vec<_> = catalogue.entries().unwrap().into_iter()
+            .filter(|entry| keys.contains(&entry.row)).collect();
+        assert_eq!(rows.len(), keys.len());
+        assert_eq!(entries.len(), 7);
+        let batch = map_work_batch();
+        let audit = verify(rows, &entries, [&batch], AuditMode::UNIT, &Proofs::default()).unwrap();
+        assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
+    }
+
+    pub(crate) fn map_queue_batch() -> rdna::seal::WitnessBatch {
+        use rdna::seal::{Input, Occurrence, On, Provenance, Run, WitnessBatch};
+        let mut batch = WitnessBatch::default();
+        let color = vk::ImageAspectFlags::COLOR;
         let depth = vk::ImageAspectFlags::DEPTH;
         let stencil = vk::ImageAspectFlags::STENCIL;
         let region = Region { buffer_offset: 0, mip: 0, layer: 0, width: 8, height: 8, depth: 1 };
-        let mut upload = RemapUpload { stencil: vec![region], ..Default::default() };
-        assert_eq!(upload.copy_aspects(depth), stencil);
-        assert_eq!(upload.copies(depth, false).err(), Some(name::IMAGE_MAP_DEPTH_STENCIL_COPY_QUEUE));
-        assert_eq!(upload.copies(depth, true).unwrap()[0].image_subresource.aspect_mask, stencil);
-        upload.stencil.clear();
-        assert!(upload.copies(depth, false).unwrap().is_empty());
+        let queue_domain = "copy aspects plus both possible graphics-capability values of the consuming transfer queue";
+        for graphics in [false, true] {
+            for (aspects, class) in [(color, "color"), (depth, "depth"), (stencil, "stencil"), (depth | stencil, "depth_stencil")] {
+                // vkCmdCopyBufferToImage's legal per-region aspects are
+                // single-plane; sparse may aggregate depth plus stencil.
+                let expected = if graphics || aspects == color { Ok(()) } else { Err(name::IMAGE_MAP_DEPTH_STENCIL_COPY_QUEUE) };
+                let input = |row, provenance| Input {
+                    row, class, scenario: "map_queue_domain", run: Run::Fixture, provenance,
+                    occurrence: Occurrence { command: u64::from(aspects.as_raw()), version: graphics as u64, generation: 1 },
+                    device_offer: graphics as u64, specialization: "native map copy queue",
+                };
+                if aspects == color {
+                    let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(super::super::dense::DENSE_QUEUE_ROW,
+                        Provenance::Premise { missing: "a nonempty queue-bound dense transfer", preserved: queue_domain }));
+                    assert_eq!(take_map_copy_queue(&mut evaluation, aspects, graphics), expected);
+                }
+                let primary = if aspects.intersects(color) { color } else { depth };
+                let upload = RemapUpload {
+                    primary: if aspects.intersects(color | depth) { vec![region] } else { vec![] },
+                    stencil: if aspects.intersects(stencil) { vec![region] } else { vec![] },
+                    ..Default::default()
+                };
+                assert_eq!(upload.copy_aspects(primary), aspects);
+                let mut evaluation = Evaluation::<On>::begin(&mut batch, || input(REMAP_QUEUE_ROW,
+                    Provenance::Varied { domain: queue_domain, representative: class, preserved: "actual staged region aspects and ordering" }));
+                let got = upload.copies_with(&mut evaluation, primary, graphics);
+                assert_eq!(got.as_ref().map(|_| ()).map_err(|&why| why), expected);
+                if let Ok(copies) = got {
+                    assert_eq!(copies.iter().fold(vk::ImageAspectFlags::empty(), |mask, c| mask | c.image_subresource.aspect_mask), aspects);
+                    assert!(copies.iter().all(|copy| copy.image_subresource.aspect_mask.as_raw().count_ones() == 1));
+                }
+                assert_eq!(upload.copies(primary, graphics).as_ref().map(|_| ()).map_err(|&why| why), expected);
+            }
+        }
+        assert!(RemapUpload::default().copies(depth, false).unwrap().is_empty());
+        batch
+    }
+
+    const QUEUE_PREMISE: &str = "A changed layer reached a dense buffer-to-image copy after native plane validation.";
+    const QUEUE_CLASSES: &[(&str, &str)] = &[("map_queue_domain", "color")];
+
+    fn prove_dense_color_queue(classes: &[(&str, &str)], premise: &str) -> bool {
+        classes == QUEUE_CLASSES && premise == QUEUE_PREMISE
+            && [false, true].into_iter().all(|graphics|
+                    check_map_copy_queue(vk::ImageAspectFlags::COLOR, graphics).is_ok())
+    }
+
+    pub(crate) const QUEUE_PROOFS: &[crate::seal_audit::DomainProof<'static>] = &[crate::seal_audit::DomainProof {
+        row: super::super::dense::DENSE_QUEUE_ROW, direction: crate::seal_audit::Direction::PassesForAll,
+        predicate: "image.map.copy_queue", branch: "image.map.copy_queue.allowed",
+        source: "Vulkan VUID-vkCmdCopyBufferToImage-commandBuffer-07739, VkBufferImageCopy-aspectMask-09103 and native recorder queue offer",
+        premises: QUEUE_PREMISE, classes: QUEUE_CLASSES,
+        exclusion: "The nonempty copy list implies changed layers. Tracked depth leaves by the depth-specific route. A changed untracked depth/stencil plane fails Entry::checked_plane before forming any copies. Color is the only remaining native aspect, which this queue predicate never refuses.",
+        test: "wifimg_fiximgk_map_queue_domains", executable: prove_dense_color_queue, earlier_stop: None, stop_inputs: &[],
+    }];
+
+    #[test]
+    fn wifimg_fiximgk_map_queue_domains() {
+        use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
+        let catalogue = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifimg").unwrap();
+        let keys = [REMAP_QUEUE_ROW, super::super::dense::DENSE_QUEUE_ROW];
+        let rows: Vec<_> = catalogue.catalogue_rows().unwrap().into_iter()
+            .filter(|row| keys.contains(&row.key)).collect();
+        let entries: Vec<_> = catalogue.entries().unwrap().into_iter()
+            .filter(|entry| keys.contains(&entry.row)).collect();
+        assert_eq!(rows.len(), keys.len());
+        assert_eq!(entries.len(), 8);
+        let batch = map_queue_batch();
+        let audit = verify(rows, &entries, [&batch], AuditMode::UNIT, &Proofs { domains: QUEUE_PROOFS, ..Proofs::default() }).unwrap();
+        assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
     }
 
     #[test]

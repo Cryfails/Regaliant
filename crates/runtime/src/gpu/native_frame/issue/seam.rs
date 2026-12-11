@@ -533,6 +533,11 @@ pub trait Recorder {
     fn begin_picture_resolve(&mut self) -> Result<u64, &'static str> {
         unreachable!("only the picture recorder supplies a job budget")
     }
+    fn begin_picture_resolve_sealed(
+        &mut self, _visits: &mut super::allwhy::what_if::wifimg::Visits,
+    ) -> Result<u64, &'static str> {
+        self.begin_picture_resolve()
+    }
     fn wait_picture_resolve(&mut self) -> Result<(), &'static str> {
         unreachable!("only the picture recorder supplies a job budget")
     }

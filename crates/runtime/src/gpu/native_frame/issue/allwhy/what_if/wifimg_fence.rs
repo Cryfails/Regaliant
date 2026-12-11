@@ -15,7 +15,6 @@ rules! {
     REFILL_NEWER: "image.refill.gpu_written_newer", "Arena::gpu_written_newer and image ledger layer stamp";
     REFILL_ROUTE: "image.refill.cpu_or_gpu_route", "Arena::gpu_written and refill::Route";
     REFILL_SYNC: "image.refill.sync_requirement", "guestsync::guest_sync_refusal_of and guest_sync_owed_of";
-    ALIAS_PENDING: "image.alias.nontexture_pending", "Entry::pending and alias::apply_marks";
     STENCIL_SPAN: "image.sparse.stencil_span", "AMD AddrLib Gfx10Lib::ComputeSurfaceInfoMacroTiled and StencilPlane";
     SPARSE_HOST: "image.sparse.host", "sparse::make::State::host and verdict";
     STENCIL_GEOMETRY: "image.sparse.stencil_geometry", "Vulkan VkSparseImageMemoryRequirements.formatProperties and native StencilPlane";
@@ -289,13 +288,10 @@ pub(crate) enum Predicate {
     PictureLayout { result: Result<(), &'static str>, after_wait: bool },
     PictureRecordLayout(Result<(), &'static str>),
     PictureDispatched(bool),
-    PictureEntry { code: u32, tainted: bool },
-    PictureCapacity { overflow: bool },
     ArenaCoverage { newer: bool },
     ArenaRoute { device: bool },
     SyncRefusal { refusal: Option<&'static str>, proof: &'static str },
     SyncOwed { owed: bool, proof: &'static str },
-    AliasPending { texture: bool },
     SparseHost(Result<(), &'static str>),
     CarryOverlap(usize),
     DepthRegistration(Result<(), &'static str>),
@@ -331,11 +327,9 @@ impl Predicate {
             Self::PictureLayout { after_wait: false, .. } => PICTURE_BEGIN,
             Self::PictureLayout { after_wait: true, .. } => PICTURE_WAIT,
             Self::PictureRecordLayout(_) | Self::PictureDispatched(_) => PICTURE_RECORD,
-            Self::PictureEntry { .. } | Self::PictureCapacity { .. } => PICTURE_ENTRIES,
             Self::ArenaCoverage { .. } => REFILL_NEWER,
             Self::ArenaRoute { .. } => REFILL_ROUTE,
             Self::SyncRefusal { .. } | Self::SyncOwed { .. } => REFILL_SYNC,
-            Self::AliasPending { .. } => ALIAS_PENDING,
             Self::SparseHost(_) => SPARSE_HOST,
             Self::CarryOverlap(_) => CARRY_UNITS,
             Self::DepthRegistration(_) => DEPTH_FEED,
@@ -353,8 +347,6 @@ impl Predicate {
     pub(super) fn visit(self, origin: super::Origin, rule: Rule, part: u8,
         value: Option<u64>, reason: Option<&'static str>,
     ) -> super::Visit {
-        use crate::gpu::native_frame::ring::{USE_KEYMISS_WORDS, table_index_fits};
-        use rdna::translate::ring::{USE_BUFFER, USE_IMAGE, USE_LOAD};
         // Residuals and inapplicable branches cannot satisfy pass/fail coverage.
         // All other predicate results must belong to their declared rule.
         let native_kind = match self {
@@ -378,18 +370,10 @@ impl Predicate {
                 if after_wait { "intermediate_picture_fence_completed" } else { "prior_picture_batch_has_fenced" }),
             Self::PictureRecordLayout(result) => assumed(result.is_ok(), "picture_batch_available_for_encoding"),
             Self::PictureDispatched(dispatched) => Outcome::Exact(dispatched),
-            Self::PictureEntry { code, tainted: observed } => {
-                let known = matches!(code, USE_BUFFER | USE_IMAGE | USE_LOAD | USE_KEYMISS_WORDS)
-                    || code == rdna::kernels::USE_POINTER_CANONICAL;
-                if !known { reason = Some("picture_resolver_use_code_unknown"); }
-                if observed { tainted(known, "picture_entry_equals_fenced_resolver_output") } else { Outcome::Exact(known) }
-            }
-            Self::PictureCapacity { overflow } => tainted(!overflow, "fenced_picture_ring_with_unrecorded_entries"),
             Self::ArenaCoverage { newer } => tainted(newer, "arena_write_coverage_at_image_layer_stamp"),
             Self::ArenaRoute { device } => tainted(device, "arena_source_equals_command_time_writer"),
             Self::SyncRefusal { refusal, proof } => tainted(refusal.is_none(), proof),
             Self::SyncOwed { owed, proof } => tainted(owed, proof),
-            Self::AliasPending { texture } => assumed(!texture, "alias_cells_invalidated"),
             Self::SparseHost(route) => assumed(route.is_ok(), "sparse_binder_attached"),
             Self::CarryOverlap(matches) => assumed(matches != 0, "prior_sparse_image_identity"),
             Self::DepthRegistration(result) => assumed(result.is_ok(), "scoped_sparse_feed_attached"),
@@ -555,15 +539,14 @@ fn shadow_memory_partitions_count_as_domain_evaluations_only() {
 #[cfg(test)]
 #[test]
 fn wifimg_fence_witness_audit() {
-    use crate::gpu::native_frame::{images, prtpics};
+    use crate::gpu::native_frame::images;
     let mut witnesses = Witnesses::default();
-    prtpics::descriptor::tests::wifimg_fence_wait_and_overflow_witnesses(&mut witnesses);
     images::wifimg_fence_witnesses(&mut witnesses);
 
     let owned: std::collections::BTreeSet<_> = OWNED.iter().copied()
-        .filter(|rule| !matches!(*rule, REPLAY_BACKING | REPLAY_ALIAS | REPLAY_RESIDENCY | REPLAY_DENSE | TABLE_NOTE | TABLE_FORM | FOLD_DUPLICATE | PICTURE_JOBS | WRITER_PREFIX | OBSERVED_SLOT | STENCIL_SPAN | GLOBAL_TAINT))
+        .filter(|rule| !matches!(*rule, REPLAY_BACKING | REPLAY_ALIAS | REPLAY_RESIDENCY | REPLAY_DENSE | TABLE_NOTE | TABLE_FORM | FOLD_DUPLICATE | PICTURE_JOBS | WRITER_PREFIX | OBSERVED_SLOT | STENCIL_SPAN | GLOBAL_TAINT | SPARSE_HOST | STENCIL_GEOMETRY | CARRY_UNITS | DEPTH_FEED | REMAP_COPIES | DENSE_QUEUE | PICTURE_BEGIN | PICTURE_RECORD | PICTURE_WAIT | PICTURE_ENTRIES | DENSE_DEPTH | DENSE_MSAA | REMAP_LAYOUT))
         .map(|rule| rule.id).collect();
-    assert_eq!(owned.len(), 20);
+    assert_eq!(owned.len(), 6);
     let mut missing = Vec::new();
     let mut found = std::collections::BTreeSet::new();
     for line in super::CATALOGUE.lines().skip(1) {

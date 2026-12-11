@@ -1454,15 +1454,13 @@ fn observe_map_changes(
                 // Only report the upload branch conditional on remapping.
                 // The saved map's generation supplies no consuming queue.
                 let aspect = vk::ImageAspectFlags::from_raw(plane.aspect);
-                let domain = super::super::remap::replay_copy_queues(aspect);
-                scope.native_image_ring(
-                    None,
-                    wf::REMAP_COPIES,
-                    0,
-                    Predicate::Domain(domain),
-                    Some(plane.image),
-                    Some("saved_native_map_remap_consuming_queue"),
-                );
+                for (graphics, class) in [(false, "transfer_without_graphics"), (true, "graphics")] {
+                    let result = super::super::dense::check_map_copy_queue(aspect, graphics);
+                    scope.image_shadows.partition(rdna::seal::PartitionVisit {
+                        row: super::super::remap::REMAP_QUEUE_ROW, class,
+                        kind: if result.is_ok() { "allowed" } else { "depth_stencil_requires_graphics" },
+                    });
+                }
             }
             let ambiguous_geometry = !distinct_geometry(plane)
                 && apertures.iter().any(|&a| intersect(a, range).is_some());

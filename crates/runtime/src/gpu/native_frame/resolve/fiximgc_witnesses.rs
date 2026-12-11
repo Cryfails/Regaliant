@@ -23,7 +23,7 @@ pub(crate) fn picture_batches() -> Vec<WitnessBatch> {
 
     // The empty command reaches the scheduler with no first chunk. No record or fence may run.
     let start = rec.recording();
-    record_picture_batches::<On>(&mut rec, limit, &[], 0, &mut images, |_, _, _, _| panic!("empty picture command recorded jobs")).unwrap();
+    record_picture_batches::<On>(&mut rec, limit, &[], 0, &mut images, |_, _, _, _, _| panic!("empty picture command recorded jobs")).unwrap();
     assert_eq!(rec.recording(), start);
 
     let device = ctx();
@@ -41,9 +41,9 @@ pub(crate) fn picture_batches() -> Vec<WitnessBatch> {
             rec.fail_next_picture_wait();
         }
         let mut calls = 0;
-        let result = record_picture_batches::<On>(&mut rec, limit, &jobs, 0, &mut images, |cb, chunk, stamp, ring| {
+        let result = record_picture_batches::<On>(&mut rec, limit, &jobs, 0, &mut images, |cb, chunk, stamp, ring, evidence| {
             calls += 1;
-            resolver.record_pictures(cb, chunk, stamp, 9, 2, canonical, &runs, ring)
+            resolver.record_pictures_with(cb, chunk, stamp, 9, 2, canonical, &runs, ring, evidence)
         });
         if fail_wait {
             assert_eq!(result, Err("vk_wait_failed"));
@@ -54,6 +54,48 @@ pub(crate) fn picture_batches() -> Vec<WitnessBatch> {
         }
         // The injected wait failure completes the Vulkan fence and skips the
         // drain. The fixture recorder then recovers the fenced picture ring.
+        rec.submit_wait().unwrap();
+    }
+    rec.begin_picture_resolve().unwrap();
+    assert_eq!(
+        record_picture_batches::<On>(&mut rec, limit, &jobs, 0, &mut images, |_, _, _, _, _| panic!("pending ring allowed job encoding")),
+        Err("prt_picture_descriptor_ring_fence_pending"),
+    );
+    rec.submit_wait().unwrap();
+
+    // The same native encoder can refuse the word count, the chain length or
+    // the 30-bit operand. Each must fail both on the first chunk and after a
+    // completed intermediate wait, before any later chunk can be encoded.
+    let good = jobs[0].clone();
+    let mut words = good.clone();
+    words.words.push(Src::Known(0));
+    let mut chain = good.clone();
+    chain.words[0] = Src::Chain(Chain { base: 0x10_0000, ops: vec![Op::Deref64(0); rdna::kernels::RESOLVE_MAX_OPS + 1] });
+    for op in [Op::Deref64 as fn(u32) -> Op, Op::Deref32, Op::AlignedDeref32, Op::Lo, Op::Hi] {
+        let mut width = good.clone();
+        width.words[0] = Src::Chain(Chain { base: 0x10_0000, ops: vec![op(1 << 30)] });
+        for invalid in [&words, &chain, &width] {
+            for after_fence in [false, true] {
+                let sequence = if after_fence { vec![good.clone(), invalid.clone()] } else { vec![invalid.clone()] };
+                let returned = record_picture_batches::<On>(&mut rec, limit, &sequence, 0, &mut images,
+                    |cb, chunk, stamp, ring, evidence| resolver.record_pictures_with(cb, chunk, stamp, 9, 2,
+                        canonical, &runs, ring, evidence));
+                assert_eq!(returned, Err(refusal::REFUSED));
+                rec.submit_wait().unwrap();
+            }
+        }
+    }
+    // Use a valid zero-record indirect job. It records a real dispatch with
+    // an empty argument copy and cannot dereference the unused source.
+    let args = Job::args(ArgsJob {
+        src: device.buffer_address(buffer), guest: 0x10_0000, form: rdna::kernels::ARGS_FORM_DISPATCH,
+        count: 0, flags: 0, src_stride: 12, dst_stride: 12, index_elems: 0, count_src: 0, count_dst: 0,
+        limits: [1; 3], local: [1; 3],
+    }, (buffer, 16));
+    for sequence in [vec![args.clone()], vec![good, args]] {
+        record_picture_batches::<On>(&mut rec, limit, &sequence, 0, &mut images,
+            |cb, chunk, stamp, ring, evidence| resolver.record_pictures_with(cb, chunk, stamp, 9, 2,
+                canonical, &runs, ring, evidence)).unwrap();
         rec.submit_wait().unwrap();
     }
     unsafe {

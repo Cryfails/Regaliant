@@ -636,6 +636,29 @@ struct Snaps {
 /// The most device memory the snapshots may hold (the rest of the saved images are compared without a frame-start split and say so).
 const SNAP_BUDGET: u64 = 6 << 30;
 
+#[inline(always)]
+fn decide_picture_fence<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, waited: Result<(), vk::Result>,
+) -> Result<(), &'static str> {
+    match waited {
+        Ok(()) => rdna::decide!(P, evaluation, "image.picture.intermediate_fence.completed", Ok(())),
+        Err(error) => {
+            crate::error!("native issue: the frame's work did not finish in 120 s: {error}");
+            // A loop that never ends is the driver's device loss.
+            rdna::decide!(P, evaluation, "image.picture.intermediate_fence.failed",
+                Err(wait_stop(error, super::super::hostlife::device_lost)))
+        }
+    }
+}
+
+#[inline(always)]
+fn take_picture_fence<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, waited: Result<(), vk::Result>,
+) -> Result<(), &'static str> {
+    let waited = decide_picture_fence(evaluation, waited);
+    rdna::consume_decision!(P, evaluation, "image.picture.intermediate_fence.consume", waited)
+}
+
 // SAFETY: the mapped pointer is the recorder's own staging memory; the walk is the only user.
 unsafe impl<P: PicturePolicy> Send for VkRecorder<P> {}
 
@@ -931,16 +954,27 @@ impl<P: PicturePolicy> VkRecorder<P> {
             let result = parity_fence::maybe_timeout(&c.device, result);
             #[cfg(test)]
             let result = result.and_then(|()| self.picture_wait_error.take().map_or(Ok(()), Err));
-            if let Err(e) = result {
-                crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
-                // A loop that never ends is the driver's device loss, named as the live path names it.
-                return Err(wait_stop(e, super::super::hostlife::device_lost));
-            }
             if IMAGE_SEAL {
+                let visits = visits.expect("enabled picture fence seal");
+                use super::super::resolve::PICTURE_INTERMEDIATE_ROW;
+                // submit_wait_with_image_seal also handles the final fence.
+                // Only a wait requested by the batch loop has a next job.
+                if let Some(mut input) = visits.intermediate_picture_wait_input(PICTURE_INTERMEDIATE_ROW) {
+                    input.class = "intermediate_fence";
+                    let mut batch = rdna::seal::WitnessBatch::default();
+                    let waited = take_picture_fence(
+                        &mut rdna::seal::Evaluation::<rdna::seal::On>::begin(&mut batch, || input), result,
+                    );
+                    visits.push_image_batch(batch);
+                    waited?;
+                } else {
+                    take_picture_fence(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), result)?;
+                }
                 if let Some(ring) = P::ring_mut(&mut self.picture_descriptors) {
-                    ring.drain_after_fence_observed(visits.expect("enabled picture fence seal"), self.recording_epoch);
+                    ring.drain_after_fence_observed(visits, self.recording_epoch);
                 }
             } else {
+                take_picture_fence(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), result)?;
                 P::drain(&mut self.picture_descriptors);
             }
             if let Some(g) = self.gpu.as_mut() {
@@ -1230,6 +1264,12 @@ impl<P: PicturePolicy> Recorder for VkRecorder<P> {
 
     fn begin_picture_resolve(&mut self) -> Result<u64, &'static str> {
         P::ring_mut(&mut self.picture_descriptors).expect("enabled picture resolver").begin_batch()
+    }
+
+    fn begin_picture_resolve_sealed(
+        &mut self, visits: &mut super::allwhy::what_if::wifimg::Visits,
+    ) -> Result<u64, &'static str> {
+        P::ring_mut(&mut self.picture_descriptors).expect("enabled picture resolver").begin_batch_observed(visits)
     }
 
     fn wait_picture_resolve(&mut self) -> Result<(), &'static str> {

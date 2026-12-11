@@ -371,22 +371,37 @@ fn all_five_catalogues_use_one_audit() {
         rows.extend(family_rows);
         entries.extend(catalogue.entries().unwrap());
     }
+    let image_feed = crate::gpu::native_frame::images::sparse::feed::tests::feed_census_batch();
+    use crate::gpu::native_frame::images::sparse::dense::fiximgk_witnesses as dense_witnesses;
+    let image_dense = dense_witnesses::dense_batch();
+    let image_pending_maps = crate::gpu::native_frame::images::sparse::remap::tests::map_work_batch();
+    let image_map_phases = crate::gpu::native_frame::images::sparse::remap::tests::map_phase_batches();
+    let image_remap_layout = crate::gpu::native_frame::images::sparse::remap::tests::remap_layout_batch();
+    let image_map_queues = crate::gpu::native_frame::images::sparse::remap::tests::map_queue_batch();
     let image_maps = crate::gpu::native_frame::images::sparse::feed::fiximgc_witnesses::map_batches();
-    let image_ring = crate::gpu::native_frame::ring::fiximgc_witnesses::ring_batch();
-    let image_attempt = crate::gpu::native_frame::images::sparse::fiximgc_attempt_witnesses::attempt_batch();
+    use crate::gpu::native_frame::ring::fiximgc_witnesses as ring_witnesses;
+    let image_ring = ring_witnesses::ring_batch();
+    let (image_ring_forwarded, image_ring_parsed) = ring_witnesses::forwarding_batch();
+    use crate::gpu::native_frame::images::sparse::fiximgc_attempt_witnesses as attempt_witnesses;
+    let image_attempt = attempt_witnesses::attempt_batch();
+    let image_sparse_device = attempt_witnesses::sparse_device_batch();
     use crate::gpu::native_frame::images::fiximgc_alias_witnesses;
-    let image_alias = fiximgc_alias_witnesses::alias_batch();
+    let (image_alias, image_alias_pending) = fiximgc_alias_witnesses::alias_batch();
     use crate::gpu::native_frame::images::fiximgc_ledger_witnesses;
     let image_ledger = fiximgc_ledger_witnesses::ledger_batches();
     use crate::gpu::native_frame::resolve::fiximgc_witnesses as resolve_witnesses;
     let image_pictures = resolve_witnesses::picture_batches();
-    let image_picture_drain = crate::gpu::native_frame::fiximgc_descriptor_witnesses::drain_batch();
-    let (image_resolver, image_expected) = resolve_witnesses::resolver_batches();
-    let domains: Vec<_> = fiximgc_alias_witnesses::PROOFS.iter().chain(fiximgc_ledger_witnesses::PROOFS)
+    use crate::gpu::native_frame::fiximgc_descriptor_witnesses as descriptor_witnesses;
+    let image_picture_drain = descriptor_witnesses::drain_batch();
+    let (image_picture_entries, picture_expected) = descriptor_witnesses::fenced_writer_batches();
+    let (image_resolver, mut image_expected) = resolve_witnesses::resolver_batches();
+    image_expected.extend(picture_expected);
+    image_expected.extend_from_slice(dense_witnesses::STAGED_DEPTH_INPUTS);
+    let domains: Vec<_> = fiximgc_alias_witnesses::PROOFS.iter().chain(fiximgc_ledger_witnesses::PROOFS).chain(ring_witnesses::PROOFS).chain(attempt_witnesses::HOST_PROOFS).chain(attempt_witnesses::CACHE_PROOFS).chain(dense_witnesses::PROOFS).chain(crate::gpu::native_frame::images::sparse::remap::tests::QUEUE_PROOFS)
         .map(|proof| DomainProof { ..*proof }).collect();
     let proofs = Proofs { domains: &domains, live_only: fiximgc_live_only::PROOFS, ..Proofs::default() };
-    let image_batches = [&image_maps, &image_ring, &image_attempt, &image_alias, &image_picture_drain];
-    let audit = verify(rows, &entries, image_batches.into_iter().chain(&image_resolver).chain(&image_pictures).chain(&image_ledger),
+    let image_batches = [&image_maps, &image_remap_layout, &image_pending_maps, &image_dense, &image_map_queues, &image_feed, &image_ring, &image_ring_forwarded, &image_ring_parsed, &image_attempt, &image_sparse_device, &image_alias, &image_alias_pending, &image_picture_drain];
+    let audit = verify(rows, &entries, image_batches.into_iter().chain(&image_map_phases).chain(&image_resolver).chain(&image_pictures).chain(&image_picture_entries).chain(&image_ledger),
         AuditMode::Unit { expected: &image_expected }, &proofs).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()

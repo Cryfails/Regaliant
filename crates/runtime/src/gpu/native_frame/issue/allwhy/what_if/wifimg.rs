@@ -220,6 +220,8 @@ pub(crate) struct Visits {
     sealed: rdna::seal::WitnessBatch,
     additional_seals: Vec<rdna::seal::WitnessBatch>,
     seal_capture: Option<u64>,
+    intermediate_picture_wait: bool,
+    picture_writer: Option<crate::gpu::native_frame::prtpics::descriptor::PictureWriter>,
     #[cfg(test)]
     staging_fixture: bool,
     offers: wifimg_create::ImageOffers,
@@ -229,6 +231,28 @@ pub(crate) struct Visits {
 
 impl Visits {
     pub(crate) fn set_owner(&mut self, at: Option<At>) { self.owner = at; }
+
+    pub(in crate::gpu::native_frame) fn set_picture_writer(
+        &mut self, writer: crate::gpu::native_frame::prtpics::descriptor::PictureWriter,
+    ) {
+        self.picture_writer = Some(writer);
+    }
+
+    pub(in crate::gpu::native_frame) fn take_picture_writer(
+        &mut self,
+    ) -> Option<crate::gpu::native_frame::prtpics::descriptor::PictureWriter> {
+        self.picture_writer.take()
+    }
+
+    pub(in crate::gpu::native_frame) fn set_intermediate_picture_wait(&mut self, active: bool) {
+        self.intermediate_picture_wait = active;
+    }
+
+    pub(in crate::gpu::native_frame) fn intermediate_picture_wait_input(
+        &mut self, row: rdna::seal::RowKey<'static>,
+    ) -> Option<rdna::seal::Input> {
+        self.intermediate_picture_wait.then(|| self.image_input(row, row.prerequisite)).flatten()
+    }
 
     pub(crate) fn image_evaluation(&mut self, row: rdna::seal::RowKey<'static>, premise: &'static str)
         -> Option<rdna::seal::Evaluation<'_, rdna::seal::On>>

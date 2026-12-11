@@ -80,6 +80,19 @@ const PICTURE_JOBS_ROW: RowKey<'static> = RowKey {
     check: "image.fence.picture_jobs", prerequisite: "resolver selected picture route", ..PICTURE_WAIT_ROW
 };
 
+pub(super) const PICTURE_BEGIN_ROW: RowKey<'static> = RowKey {
+    check: "image.fence.picture_batch_begin", part: "0|1",
+    prerequisite: "picture ring and next job layout after previous batch fence", ..PICTURE_WAIT_ROW
+};
+const PICTURE_RECORD_ROW: RowKey<'static> = RowKey {
+    check: "image.fence.picture_batch_record", part: "0|1",
+    prerequisite: "actual job record", ..PICTURE_WAIT_ROW
+};
+pub(super) const PICTURE_INTERMEDIATE_ROW: RowKey<'static> = RowKey {
+    check: "image.fence.picture_intermediate_wait", part: "0|1",
+    prerequisite: "nonfinal batch and next job layout", ..PICTURE_WAIT_ROW
+};
+
 #[cfg(test)]
 #[path = "resolve/fiximgc_witnesses.rs"]
 pub(crate) mod fiximgc_witnesses;
@@ -108,7 +121,12 @@ fn decide_picture_wait<P: EvaluationPolicy>(
     visits: Option<&mut super::issue::allwhy::what_if::wifimg::Visits>,
 ) -> Result<(), &'static str> {
     let waited = match visits {
-        Some(visits) => rec.wait_picture_resolve_sealed(visits),
+        Some(visits) => {
+            visits.set_intermediate_picture_wait(true);
+            let waited = rec.wait_picture_resolve_sealed(visits);
+            visits.set_intermediate_picture_wait(false);
+            waited
+        }
         None => rec.wait_picture_resolve(),
     };
     match waited {
@@ -126,6 +144,31 @@ fn take_picture_wait<P: EvaluationPolicy>(
     rdna::consume_decision!(P, evaluation, "image.resolver.wait.consume", waited)
 }
 
+pub(super) struct PictureJobEvidence<'a> {
+    visits: &'a mut super::issue::allwhy::what_if::wifimg::Visits,
+    after_wait: bool,
+}
+
+impl PictureJobEvidence<'_> {
+    fn encode(&mut self, job: &Job, address: u64, seq: u32, queue: u32) -> Result<Vec<u32>, &'static str> {
+        let (row, class) = if self.after_wait {
+            (PICTURE_INTERMEDIATE_ROW, "next_job_layout")
+        } else {
+            (PICTURE_BEGIN_ROW, "first_job_layout")
+        };
+        let Some(mut input) = self.visits.image_input(row, row.prerequisite) else {
+            return encode(job, address, seq, queue);
+        };
+        input.class = class;
+        let mut batch = rdna::seal::WitnessBatch::default();
+        let encoded = take_job_encoding(
+            &mut Evaluation::<rdna::seal::On>::begin(&mut batch, || input), job, address, seq, queue,
+        );
+        self.visits.push_image_batch(batch);
+        encoded
+    }
+}
+
 /// Flagged replay runs the same jobs in order, with exclusive space for all
 /// their records. Only an intermediate chunk needs an extra submit. The last
 /// one is drained by the command's existing picture fence (or the frame fence).
@@ -135,45 +178,29 @@ pub(super) fn record_picture_batches<W: super::issue::allwhy::what_if::Policy>(
     jobs: &[Job],
     epoch: u64,
     images: &mut dyn super::issue::seam::ImageStore,
-    mut record: impl FnMut(vk::CommandBuffer, &[Job], Stamp, u64) -> Result<bool, &'static str>,
+    mut record: impl FnMut(vk::CommandBuffer, &[Job], Stamp, u64, Option<PictureJobEvidence<'_>>) -> Result<bool, &'static str>,
 ) -> Result<(), &'static str> {
-    use super::issue::allwhy::what_if::wifimg::fence::{self as wf, CheckResult, Predicate};
+    use super::issue::allwhy::what_if::wifimg::fence as wf;
     let mut visits = if W::ENABLED { images.picture_what_if_visits() } else { None };
     let mut chunks = jobs.chunks(limit).peekable();
     let mut next = match visits.as_deref_mut().and_then(|v| v.image_evaluation(PICTURE_JOBS_ROW, PICTURE_JOBS_ROW.prerequisite)) {
         Some(mut evaluation) => take_first_picture_job_batch(&mut evaluation, &mut chunks),
         None => take_first_picture_job_batch(&mut Evaluation::<SealOff>::off(), &mut chunks),
     };
-    let mut batch = 0;
+    let mut after_wait = false;
     while let Some(chunk) = next {
-        let opened = rec.begin_picture_resolve();
-        if W::ENABLED && let Some(v) = &mut visits {
-            v.native_check(wf::PICTURE_BEGIN, 0, Predicate::Result(CheckResult::PictureBegin, opened.map(|_| ())), Some(batch), opened.err());
-            if opened.is_err() {
-                let result = check_picture_job_layout(chunk);
-                v.native_check(wf::PICTURE_BEGIN, 1, Predicate::PictureLayout { result, after_wait: false }, Some(batch), result.err());
-                v.native_check(wf::PICTURE_RECORD, 0, Predicate::PictureRecordLayout(result), Some(batch), result.err());
-                wf::residual(v, wf::PICTURE_RECORD, "picture_vulkan_recording_unattempted", Some(batch));
-                if let Some(next) = chunks.peek() {
-                    observe_next_picture_layout(v, next, batch + 1);
-                    wf::residual(v, wf::PICTURE_WAIT, "picture_submission_unattempted", Some(batch));
-                }
-            }
-        }
-        let ring = opened?;
+        let ring = match visits.as_deref_mut() {
+            Some(v) => rec.begin_picture_resolve_sealed(v),
+            None => rec.begin_picture_resolve(),
+        }?;
         let cb = rec.cmd();
         let stamp = Stamp { recording: rec.recording(), start: epoch, now: rec.write_epoch() };
-        let recorded = record(cb, chunk, stamp, ring);
-        if W::ENABLED && let Some(v) = &mut visits {
-            v.native_check(wf::PICTURE_RECORD, 0, Predicate::Result(CheckResult::PictureRecord, recorded.map(|_| ())), Some(batch), recorded.err());
-            if let Ok(dispatched) = recorded {
-                v.native_check(wf::PICTURE_RECORD, 1, Predicate::PictureDispatched(dispatched), Some(batch), None);
-            } else if let Some(next) = chunks.peek() {
-                observe_next_picture_layout(v, next, batch + 1);
-                wf::residual(v, wf::PICTURE_WAIT, "picture_submission_unattempted", Some(batch));
-            }
-        }
-        recorded?;
+        let evidence = if W::ENABLED {
+            visits.as_deref_mut().map(|visits| PictureJobEvidence { visits, after_wait })
+        } else {
+            None
+        };
+        record(cb, chunk, stamp, ring, evidence)?;
         if chunks.peek().is_some() {
             // Vulkan vkWaitForFences: "If the condition is satisfied when
             // vkWaitForFences is called, then it returns immediately."
@@ -191,45 +218,15 @@ pub(super) fn record_picture_batches<W: super::issue::allwhy::what_if::Policy>(
                 },
                 None => take_picture_wait(&mut Evaluation::<SealOff>::off(), rec, None),
             };
-            if W::ENABLED && let Some(v) = &mut visits {
-                v.native_check(wf::PICTURE_WAIT, 0, Predicate::Result(CheckResult::PictureWait, waited), Some(batch), waited.err());
-                if waited.is_err() {
-                    wf::residual(v, wf::PICTURE_ENTRIES, "successful_intermediate_picture_fence", Some(batch));
-                    for (offset, skipped) in chunks.enumerate() {
-                        let skipped_batch = batch + 1 + offset as u64;
-                        observe_next_picture_layout(v, skipped, skipped_batch);
-                        // Only the job shape is independent of the failed fence.
-                        // Never use that batch's outputs or open/submit a skipped batch.
-                        for (rule, part) in [(wf::PICTURE_BEGIN, 0), (wf::PICTURE_BEGIN, 1),
-                            (wf::PICTURE_RECORD, 0), (wf::PICTURE_RECORD, 1), (wf::PICTURE_WAIT, 0),
-                            (wf::PICTURE_ENTRIES, 0), (wf::PICTURE_ENTRIES, 1)]
-                        {
-                            v.native_check(rule, part, Predicate::Missing("prior_picture_batch_fence_failed"),
-                                Some(skipped_batch), None);
-                        }
-                    }
-                    return waited;
-                }
-                if let Some(next) = chunks.peek() {
-                    observe_next_picture_layout(v, next, batch + 1);
-                }
+            if W::ENABLED && waited.is_err() && let Some(v) = visits.as_deref_mut() {
+                wf::residual(v, wf::PICTURE_ENTRIES, "successful_intermediate_picture_fence", None);
             }
             waited?;
-        } else if W::ENABLED && let Some(v) = &mut visits {
-            v.native_check(wf::PICTURE_WAIT, 0, Predicate::Outside("last_batch_uses_canonical_picture_fence"), Some(batch), None);
+            if W::ENABLED { after_wait = true; }
         }
-        if W::ENABLED { batch += 1; }
         next = chunks.next();
     }
     Ok(())
-}
-
-fn observe_next_picture_layout(
-    v: &mut super::issue::allwhy::what_if::wifimg::Visits, jobs: &[Job], batch: u64,
-) {
-    use super::issue::allwhy::what_if::wifimg::fence::{self as wf, Predicate};
-    let result = check_picture_job_layout(jobs);
-    v.native_check(wf::PICTURE_WAIT, 1, Predicate::PictureLayout { result, after_wait: true }, Some(batch), result.err());
 }
 
 /// What the frame's resolves cost on the device and in the command stream (`take_stats`, printed by the replay): commands that
@@ -500,9 +497,23 @@ pub fn sampler_view(mut imgs: Vec<usize>, t_of: impl Fn(usize) -> Option<[u32; 8
 /// The words of `job` as the kernel reads them, for the command `seq` of `queue` (the ring entries name it). Err: a chain the
 /// record cannot hold.
 pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u32>, &'static str> {
+    take_job_encoding(&mut Evaluation::<SealOff>::off(), job, block_addr, seq, queue)
+}
+
+#[inline]
+fn take_job_encoding<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, job: &Job, block_addr: u64, seq: u32, queue: u32,
+) -> Result<Vec<u32>, &'static str> {
+    let encoded = decide_job_encoding(evaluation, job, block_addr, seq, queue);
+    rdna::consume_decision!(P, evaluation, "image.picture.encoding.consume", encoded)
+}
+
+fn decide_job_encoding<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, job: &Job, block_addr: u64, seq: u32, queue: u32,
+) -> Result<Vec<u32>, &'static str> {
     let mut r = vec![0u32; rdna::kernels::RESOLVE_JOB_DWORDS as usize];
     if !word_count_fits(job) {
-        return Err(refusal::REFUSED);
+        return rdna::decide!(P, evaluation, "image.picture.encoding.word_count", Err(refusal::REFUSED));
     }
     let p = job.purposes;
     r[0] = job.kind.code();
@@ -547,7 +558,7 @@ pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u3
         }
         r[k(rdna::kernels::ARGS_COUNT_DST)] = a.count_dst as u32;
         r[k(rdna::kernels::ARGS_COUNT_DST) + 1] = (a.count_dst >> 32) as u32;
-        return Ok(r);
+        return rdna::decide!(P, evaluation, "image.picture.encoding.indirect", Ok(r));
     }
     for (k, w) in job.words.iter().enumerate() {
         let at = rdna::kernels::RESOLVE_WORDS_AT as usize + k * rdna::kernels::RESOLVE_WORD_DWORDS as usize;
@@ -558,7 +569,7 @@ pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u3
             }
             Src::Chain(c) => {
                 if !op_count_fits(c) {
-                    return Err(refusal::REFUSED);
+                    return rdna::decide!(P, evaluation, "image.picture.encoding.chain_length", Err(refusal::REFUSED));
                 }
                 r[at] = 1 | (c.ops.len() as u32) << 8;
                 r[at + 1] = c.base as u32;
@@ -575,43 +586,19 @@ pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u3
                         Op::Hi(v) => (rdna::kernels::OP_HI, v),
                     };
                     if !op_value_fits(v) {
-                        return Err(refusal::REFUSED);
+                        return rdna::decide!(P, evaluation, "image.picture.encoding.op_width", Err(refusal::REFUSED));
                     }
                     r[at + 3 + i] = code << 30 | v;
                 }
             }
         }
     }
-    Ok(r)
+    rdna::decide!(P, evaluation, "image.picture.encoding.words", Ok(r))
 }
 
 fn word_count_fits(job: &Job) -> bool { job.words.len() <= 8 }
 fn op_count_fits(chain: &Chain) -> bool { chain.ops.len() <= rdna::kernels::RESOLVE_MAX_OPS }
 fn op_value_fits(value: u32) -> bool { value < 1 << 30 }
-
-/// The resolver ABI checks still have all their operands before a batch can
-/// begin or after its preceding wait fails. API and record outcomes still
-/// require a real recording. No encoded job is made during this evaluation.
-fn check_picture_job_layout(jobs: &[Job]) -> Result<(), &'static str> {
-    for job in jobs {
-        if !word_count_fits(job) {
-            return Err(refusal::REFUSED);
-        }
-        if job.args.is_some() {
-            continue;
-        }
-        for src in &job.words {
-            let Src::Chain(chain) = src else { continue };
-            if !op_count_fits(chain) || chain.ops.iter().any(|op| {
-                let (Op::Deref64(value) | Op::Deref32(value) | Op::AlignedDeref32(value) | Op::Lo(value) | Op::Hi(value)) = *op;
-                !op_value_fits(value)
-            }) {
-                return Err(refusal::REFUSED);
-            }
-        }
-    }
-    Ok(())
-}
 
 /// The kernel's run table records: `{start, end, device address}` of each run, 8 dwords each.
 pub fn run_records(runs: &[DevRun]) -> Vec<u32> {
@@ -974,11 +961,61 @@ impl Resolver {
     /// `ring` is the refusal ring's device address; `uses`: the kernel appends USE entries (replay and test builds).
     #[allow(clippy::too_many_arguments)]
     pub fn record(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<bool, &'static str> {
-        self.record_variant::<false, false>(cb, jobs, stamp, seq, queue, ring, runs, uses, 0, &[])
+        self.record_variant::<false, false, false>(cb, jobs, stamp, seq, queue, ring, runs, uses, 0, &[], None)
     }
 
     pub(super) fn record_pictures(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, picture_ring: u64) -> Result<bool, &'static str> {
-        self.record_variant::<true, false>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring, &[])
+        self.record_variant::<true, false, false>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring, &[], None)
+    }
+
+    #[inline(always)]
+    pub(super) fn record_pictures_with(
+        &mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32,
+        ring: u64, runs: &DeviceRuns, picture_ring: u64, evidence: Option<PictureJobEvidence<'_>>,
+    ) -> Result<bool, &'static str> {
+        let Some(mut evidence) = evidence else {
+            return self.record_pictures(cb, jobs, stamp, seq, queue, ring, runs, picture_ring);
+        };
+        let Some(mut input) = evidence.visits.image_input(PICTURE_RECORD_ROW, PICTURE_RECORD_ROW.prerequisite) else {
+            return self.record_pictures(cb, jobs, stamp, seq, queue, ring, runs, picture_ring);
+        };
+        input.class = "native_record";
+        let run = input.run;
+        let mut batch = rdna::seal::WitnessBatch::default();
+        let recorded = self.take_picture_record(
+            &mut Evaluation::<rdna::seal::On>::begin(&mut batch, || input),
+            cb, jobs, stamp, seq, queue, ring, runs, picture_ring, &mut evidence,
+        );
+        evidence.visits.push_image_batch(batch);
+        if recorded == Ok(true) {
+            evidence.visits.set_picture_writer(super::prtpics::descriptor::PictureWriter {
+                run, queue, seq, address: picture_ring, recording: stamp.recording,
+            });
+        }
+        recorded
+    }
+
+    fn decide_picture_record<P: EvaluationPolicy>(
+        &mut self, evaluation: &mut Evaluation<'_, P>, cb: vk::CommandBuffer,
+        jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, picture_ring: u64,
+        evidence: &mut PictureJobEvidence<'_>,
+    ) -> Result<bool, &'static str> {
+        match self.record_variant::<true, false, true>(cb, jobs, stamp, seq, queue, ring, runs, true, picture_ring, &[], Some(evidence)) {
+            // The picture loop never passes an empty chunk and picture
+            // dispatches never take Resolver::joins.
+            Ok(true) => rdna::decide!(P, evaluation, "image.picture.record.dispatched", Ok(true)),
+            Ok(false) => Ok(false),
+            Err(why) => rdna::decide!(P, evaluation, "image.picture.record.refused", Err(why)),
+        }
+    }
+
+    fn take_picture_record<P: EvaluationPolicy>(
+        &mut self, evaluation: &mut Evaluation<'_, P>, cb: vk::CommandBuffer,
+        jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, picture_ring: u64,
+        evidence: &mut PictureJobEvidence<'_>,
+    ) -> Result<bool, &'static str> {
+        let result = self.decide_picture_record(evaluation, cb, jobs, stamp, seq, queue, ring, runs, picture_ring, evidence);
+        rdna::consume_decision!(P, evaluation, "image.picture.record.consume", result)
     }
 
     pub(super) fn record_table_probe(
@@ -986,13 +1023,13 @@ impl Resolver {
         ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: Option<u64>, probe: &[(usize, u64)],
     ) -> Result<bool, &'static str> {
         if let Some(pictures) = picture_ring {
-            self.record_variant::<true, true>(cb, jobs, stamp, seq, queue, ring, runs, true, pictures, probe)
+            self.record_variant::<true, true, false>(cb, jobs, stamp, seq, queue, ring, runs, true, pictures, probe, None)
         } else {
-            self.record_variant::<false, true>(cb, jobs, stamp, seq, queue, ring, runs, uses, 0, probe)
+            self.record_variant::<false, true, false>(cb, jobs, stamp, seq, queue, ring, runs, uses, 0, probe, None)
         }
     }
 
-    fn record_variant<const PICTURES: bool, const TABLE_PROBE: bool>(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: u64, probe: &[(usize, u64)]) -> Result<bool, &'static str> {
+    fn record_variant<const PICTURES: bool, const TABLE_PROBE: bool, const OBSERVE: bool>(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool, picture_ring: u64, probe: &[(usize, u64)], mut evidence: Option<&mut PictureJobEvidence<'_>>) -> Result<bool, &'static str> {
         if jobs.is_empty() {
             return Ok(false);
         }
@@ -1004,7 +1041,12 @@ impl Resolver {
         let mut words: Vec<u32> = Vec::with_capacity(jobs.len() * rdna::kernels::RESOLVE_JOB_DWORDS as usize);
         for j in jobs {
             let block_addr = c.buffer_address(j.block.0) + j.block.1;
-            words.extend(encode(j, block_addr, seq, queue)?);
+            let encoded = if OBSERVE {
+                evidence.as_deref_mut().expect("picture job evidence").encode(j, block_addr, seq, queue)
+            } else {
+                encode(j, block_addr, seq, queue)
+            };
+            words.extend(encoded?);
         }
         if TABLE_PROBE {
             for &(index, address) in probe {

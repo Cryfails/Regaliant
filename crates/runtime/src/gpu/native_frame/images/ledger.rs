@@ -1717,10 +1717,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut pushed = false;
         if let Some(e) = self.active.surfaces.get_mut(&base) {
             e.created_holes = true;
-            if e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
-                e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
-                pushed = true;
-            }
+            pushed = super::alias::mark_alias_pending(&self.contents.ledger.diagnostics, e);
         }
         if self.contents.ledger.log_on {
             let m = self.active.surfaces.get(&base).map(|e| e.made);

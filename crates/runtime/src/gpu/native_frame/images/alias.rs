@@ -247,7 +247,7 @@ impl Entry {
 }
 
 pub(super) fn alias_needs_pending(e: &Entry) -> bool {
-    e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN)
+    decide_alias_pending(&mut Evaluation::<Off>::off(), e)
 }
 
 const ALIAS_RESIDENT_ROW: RowKey<'static> = RowKey {
@@ -261,6 +261,46 @@ const ALIAS_CELLS_ROW: RowKey<'static> = RowKey {
     owner: "images/alias.rs::apply_marks", part: "2",
     prerequisite: "nonempty alias-cell mark and held surface", ..ALIAS_WHOLE_ROW
 };
+const ALIAS_PENDING_ROW: RowKey<'static> = RowKey {
+    owner: "images/alias.rs::apply_marks", check: "image.alias.nontexture_pending",
+    prerequisite: "held non-texture alias and no existing reason", ..ALIAS_RESIDENT_ROW
+};
+
+#[inline(always)]
+fn decide_alias_pending<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, e: &Entry) -> bool {
+    if e.made == Made::Texture {
+        return rdna::decide!(P, evaluation, "image.alias.pending.texture", false);
+    }
+    if e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
+        return rdna::decide!(P, evaluation, "image.alias.pending.already_present", false);
+    }
+    rdna::decide!(P, evaluation, "image.alias.pending.add", true)
+}
+
+#[inline(always)]
+fn apply_alias_pending<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, e: &mut Entry) -> bool {
+    let add = decide_alias_pending(evaluation, e);
+    if add {
+        e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
+    }
+    rdna::consume_decision!(P, evaluation, "image.alias.pending.consume", add)
+}
+
+#[inline(always)]
+pub(super) fn mark_alias_pending<D: ImageDiagnostics>(diagnostics: &D, e: &mut Entry) -> bool {
+    if D::WHAT_IF {
+        let mut added = None;
+        diagnostics.what_if(|v| {
+            if let Some(mut evaluation) = v.image_evaluation(ALIAS_PENDING_ROW, ALIAS_PENDING_ROW.prerequisite) {
+                added = Some(apply_alias_pending(&mut evaluation, e));
+            }
+        });
+        if let Some(added) = added {
+            return added;
+        }
+    }
+    apply_alias_pending(&mut Evaluation::<Off>::off(), e)
+}
 
 #[cfg(test)]
 #[path = "alias/fiximgc_witnesses.rs"]
@@ -520,25 +560,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// same-base shape change, so its own base's reshape rule still sees the image as it was.
     pub(in crate::gpu::native_frame::images) fn apply_marks(&mut self, base: u64, marks: Marks) {
         match marks {
-            Marks::Whole => {
-                self.contents.ledger.diagnostics.what_if(|v| {
-                    if let Some(e) = self.active.surfaces.get(&base) {
-                        v.native_check(wf::ALIAS_PENDING, 0, Predicate::AliasPending { texture: !alias_needs_pending(e) }, Some(base), None);
-                    } else {
-                        v.native_check(wf::ALIAS_PENDING, 0, Predicate::Outside("alias_incarnation_retired"), Some(base), None);
-                    }
-                });
-                self.unprove_shared(base);
-            }
+            Marks::Whole => self.unprove_shared(base),
             Marks::Cells(cells) => {
                 if cells.is_empty() {
-                    self.contents.ledger.diagnostics.what_if(|v| {
-                        if let Some(e) = self.active.surfaces.get(&base) {
-                            v.native_check(wf::ALIAS_PENDING, 0,
-                                Predicate::AliasPending { texture: !alias_needs_pending(e) },
-                                Some(base), None);
-                        }
-                    });
                     return;
                 }
                 let mut operands = Some((cells, &mut self.active.surfaces));
@@ -557,13 +581,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 });
                 if let Some((e, cells)) = marked {
                     e.alias_holes.cells.extend(cells);
-                    let needs_pending = alias_needs_pending(e);
-                    self.contents.ledger.diagnostics.what_if(|v| {
-                        v.native_check(wf::ALIAS_PENDING, 0, Predicate::AliasPending { texture: !needs_pending }, Some(base), None);
-                    });
-                    if needs_pending {
-                        e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
-                    }
+                    mark_alias_pending(&self.contents.ledger.diagnostics, e);
                 }
             }
         }
@@ -638,7 +656,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gpu::native_frame::detile::{GAME_PIPES, SurfaceDesc};
 

@@ -1,5 +1,60 @@
 use super::*;
 use rdna::seal::WitnessBatch;
+use crate::seal_audit::{Direction, DomainProof};
+
+const FORWARD_CLASSES: &[(&str, &str)] = &[("ring_forwarding", "canonical_bytes")];
+const LEGACY_PREMISE: &str = "The legacy report forwards the original canonical ring byte slice and notes.";
+const DIAGNOSTIC_PREMISE: &str = "The final fence supplies the canonical ring byte slice and notes.";
+const FORWARD_TEST: &str = "wifimg_fiximgc_ring_domains";
+
+fn prove_forwarding(classes: &[(&str, &str)], premise: &str) -> bool {
+    if classes != FORWARD_CLASSES || !matches!(premise, LEGACY_PREMISE | DIAGNOSTIC_PREMISE) {
+        return false;
+    }
+    let (forwarded, _) = forwarding_batch();
+    // Each call returns exactly one Vec<Hole>, including a short or empty input.
+    forwarded.events().filter(|(_, _, input)| input.row.prerequisite ==
+        if premise == LEGACY_PREMISE { LEGACY_PARSE_ROW.prerequisite } else { DIAGNOSTIC_PARSE_ROW.prerequisite }
+    ).count() == 4
+}
+
+pub(crate) const PROOFS: &[DomainProof<'static>] = &[
+    DomainProof {
+        row: LEGACY_PARSE_ROW, direction: Direction::PassesForAll, predicate: "image.ring.legacy_parse",
+        branch: "image.ring.legacy_parse.forwarded", source: "ring::read_holes_with",
+        premises: LEGACY_PREMISE, classes: FORWARD_CLASSES,
+        exclusion: "With any byte slice and notes the canonical parser returns a Vec, including an empty result or refusal entries. The forwarding return has no bypass and returns that exact Vec.",
+        test: FORWARD_TEST, executable: prove_forwarding, earlier_stop: None, stop_inputs: &[],
+    },
+    DomainProof {
+        row: DIAGNOSTIC_PARSE_ROW, direction: Direction::PassesForAll, predicate: "image.ring.diagnostic_parse",
+        branch: "image.ring.diagnostic_parse.forwarded", source: "ring::read_observed_holes",
+        premises: DIAGNOSTIC_PREMISE, classes: FORWARD_CLASSES,
+        exclusion: "On the already-selected observed path after the fence the canonical parser returns a Vec for every input, including an empty result or refusal entries. The caller adopts it as its diagnostic holes.",
+        test: FORWARD_TEST, executable: prove_forwarding, earlier_stop: None, stop_inputs: &[],
+    },
+];
+
+pub(crate) fn forwarding_batch() -> (WitnessBatch, WitnessBatch) {
+    let mut forwarding = WitnessBatch::default();
+    let mut parsed = WitnessBatch::default();
+    let empty = packet(0, 0, 0, &[]);
+    let refusal = packet(1, 1, 0, &[(KIND_HOLE, CODE_DESC_GPU_UNMAPPED)]);
+    let overflow = packet(2, 1, 1, &[(KIND_HOLE, CODE_DESC_GPU_UNMAPPED)]);
+    for bytes in [&[][..], &empty, &refusal, &overflow] {
+        let notes = [];
+        let mut evidence = RingEvidence::<On> { batch: &mut forwarding, run: Run::Fixture, fence: 1 };
+        let legacy = take_legacy_ring_parse(&mut evidence.begin(LEGACY_PARSE_ROW, u64::MAX, 0), bytes, &notes);
+        assert_eq!(legacy, holes_from_bytes_with(bytes, &notes));
+        let observed = take_diagnostic_ring_parse(
+            &mut evidence.begin(DIAGNOSTIC_PARSE_ROW, u64::MAX, 0),
+            &mut RingEvidence::<On> { batch: &mut parsed, run: Run::Fixture, fence: 1 },
+            bytes, &notes, |_, _, _| {},
+        );
+        assert_eq!(observed, read_holes::<DiagnosticTableKey>(bytes, &notes));
+    }
+    (forwarding, parsed)
+}
 
 fn packet(count: u32, capacity: u32, overflow: u32, entries: &[(u32, u32)]) -> Vec<u8> {
     let mut bytes = vec![0; HEADER_BYTES + entries.len() * ENTRY_BYTES];
@@ -110,14 +165,16 @@ fn set_slot(bytes: &mut [u8], slot: usize, seq: u32, queue: u32, addr: u64, extr
 fn wifimg_fiximgc_ring_domains() {
     use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
     let catalogue = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifimg").unwrap();
-    let keys = [HEADER_ROW, FITS_ROW, KIND_ROW, TABLE_NOTE_ROW, TABLE_FORM_ROW, FOLD_ROW];
+    let keys = [HEADER_ROW, FITS_ROW, KIND_ROW, TABLE_NOTE_ROW, TABLE_FORM_ROW, FOLD_ROW, LEGACY_PARSE_ROW, DIAGNOSTIC_PARSE_ROW];
     let rows: Vec<_> = catalogue.catalogue_rows().unwrap().into_iter()
         .filter(|row| keys.contains(&row.key)).collect();
     let entries: Vec<_> = catalogue.entries().unwrap().into_iter()
         .filter(|entry| keys.contains(&entry.row)).collect();
     assert_eq!(rows.len(), keys.len());
-    assert_eq!(entries.len(), 17);
+    assert_eq!(entries.len(), 19);
     let batch = ring_batch();
-    let audit = verify(rows, &entries, [&batch], AuditMode::UNIT, &Proofs::default()).unwrap();
+    let (forwarded, parsed) = forwarding_batch();
+    let proofs = Proofs { domains: PROOFS, ..Proofs::default() };
+    let audit = verify(rows, &entries, [&batch, &forwarded, &parsed], AuditMode::UNIT, &proofs).unwrap();
     assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
 }

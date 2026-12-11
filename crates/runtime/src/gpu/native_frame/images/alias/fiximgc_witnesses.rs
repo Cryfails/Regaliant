@@ -49,7 +49,7 @@ pub(crate) const PROOFS: &[DomainProof<'static>] = &[
     },
 ];
 
-pub(crate) fn alias_batch() -> WitnessBatch {
+pub(crate) fn alias_batch() -> (WitnessBatch, WitnessBatch) {
     let mut batch = WitnessBatch::default();
     let mut ordinal = 0;
     let mut input = |row, class, provenance| {
@@ -106,19 +106,55 @@ pub(crate) fn alias_batch() -> WitnessBatch {
         assert!(take_alias_cells(&mut evaluation, BTreeSet::from([(0, 0)]), || None).is_none());
     }
     assert_eq!(batch.events().count(), prior);
-    batch
+    let mut images = NativeImages::<WithImageWhatIf<ImageDiagnosticsOn>>::with_diagnostics();
+    images.contents.ledger.diagnostics.what_if(|v| v.staging_fixture());
+    let base = 0x10000;
+    // Made is Texture, Color or Depth. Only a non-texture without the exact
+    // pending reason appends it. Exercise both ways of invalidating an alias.
+    for whole in [false, true] {
+        for made in [Made::Texture, Made::Color, Made::Depth] {
+            for existing in [false, true] {
+                let mut entry = held_entry();
+                entry.made = made;
+                entry.pending.push("different_reason".into());
+                if existing {
+                    entry.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.into());
+                }
+                images.surf_insert(base, entry);
+                let marks = if whole { Marks::Whole } else { Marks::Cells([(0, 0)].into()) };
+                images.apply_marks(base, marks);
+                let held = &images.active.surfaces[&base];
+                assert_eq!(held.pending[0], "different_reason");
+                assert_eq!(
+                    held.pending.iter().filter(|n| *n == hole::IMAGE_CONTENTS_UNPROVEN).count(),
+                    usize::from(existing || made != Made::Texture),
+                );
+                images.active.surfaces.remove(&base);
+            }
+        }
+    }
+    let mut entry = held_entry();
+    entry.made = Made::Color;
+    images.surf_insert(base, entry);
+    images.apply_marks(base, Marks::Cells(BTreeSet::new()));
+    images.apply_marks(base + 1, Marks::Whole);
+    assert!(images.active.surfaces[&base].pending.is_empty());
+    images.active.surfaces.clear();
+    let aliases = images.contents.ledger.diagnostics.what_if_visits().unwrap().take_sealed();
+    assert_eq!(aliases.events().filter(|(_, _, input)| input.row == ALIAS_PENDING_ROW).count(), 12);
+    (batch, aliases)
 }
 
 #[test]
 fn wifimg_fiximgc_alias_domains() {
     let catalogue = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifimg").unwrap();
-    let keys = [ALIAS_RESIDENT_ROW, ALIAS_WHOLE_ROW, ALIAS_CELLS_ROW];
+    let keys = [ALIAS_RESIDENT_ROW, ALIAS_WHOLE_ROW, ALIAS_CELLS_ROW, ALIAS_PENDING_ROW];
     let rows: Vec<_> = catalogue.catalogue_rows().unwrap().into_iter().filter(|row| keys.contains(&row.key)).collect();
     let entries: Vec<_> = catalogue.entries().unwrap().into_iter().filter(|entry| keys.contains(&entry.row)).collect();
     assert_eq!(rows.len(), keys.len());
-    assert_eq!(entries.len(), 4);
-    let batch = alias_batch();
+    assert_eq!(entries.len(), 7);
+    let (batch, pending) = alias_batch();
     let proofs = Proofs { domains: PROOFS, ..Proofs::default() };
-    let audit = verify(rows, &entries, [&batch], AuditMode::UNIT, &proofs).unwrap();
+    let audit = verify(rows, &entries, [&batch, &pending], AuditMode::UNIT, &proofs).unwrap();
     assert_eq!(audit.gap_rows(), 0, "{}", audit.report());
 }

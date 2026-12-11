@@ -166,7 +166,23 @@ pub fn holes_from_bytes(b: &[u8]) -> Vec<Hole> {
 /// As [`holes_from_bytes`], with the CPU's notes on the frame's image tables. Legacy hole files fold table entries
 /// by sequence and entry or index.
 pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
-    read_holes::<LegacyTableKey>(b, notes)
+    take_legacy_ring_parse(&mut Evaluation::<Off>::off(), b, notes)
+}
+
+#[inline(always)]
+fn forward_legacy_ring_parse<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, bytes: &[u8], notes: &[TableNote],
+) -> Vec<Hole> {
+    rdna::decide!(P, evaluation, "image.ring.legacy_parse.forwarded",
+        read_holes::<LegacyTableKey>(bytes, notes))
+}
+
+#[inline(always)]
+fn take_legacy_ring_parse<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, bytes: &[u8], notes: &[TableNote],
+) -> Vec<Hole> {
+    let holes = forward_legacy_ring_parse(evaluation, bytes, notes);
+    rdna::consume_decision!(P, evaluation, "image.ring.legacy_parse.consume", holes)
 }
 
 trait TableKey {
@@ -218,6 +234,13 @@ const TABLE_FORM_ROW: RowKey<'static> = RowKey {
 const FOLD_ROW: RowKey<'static> = RowKey {
     check: "image.fence.fold_duplicate", prerequisite: "matching diagnostic code, key and command", ..TABLE_NOTE_ROW
 };
+const LEGACY_PARSE_ROW: RowKey<'static> = RowKey {
+    check: "forward:legacy_ring_parse", part: "-", prerequisite: "same fenced bytes and notes", ..TABLE_NOTE_ROW
+};
+const DIAGNOSTIC_PARSE_ROW: RowKey<'static> = RowKey {
+    owner: "ring.rs::after_fence_with_diagnostics", check: "forward:diagnostic_ring_parse",
+    prerequisite: "successful frame fence", ..LEGACY_PARSE_ROW
+};
 
 struct RingEvidence<'a, P: EvaluationPolicy> {
     batch: &'a mut P::Batch,
@@ -233,6 +256,11 @@ impl<P: EvaluationPolicy> RingEvidence<'_, P> {
                 Run::Replay { .. } => ("ring_replay", "fenced_bytes", Provenance::Exact {
                     facts: "mapped canonical refusal ring bytes after the final fence",
                 }),
+                Run::Fixture if row == LEGACY_PARSE_ROW || row == DIAGNOSTIC_PARSE_ROW => {
+                    ("ring_forwarding", "canonical_bytes", Provenance::Premise {
+                        missing: row.prerequisite, preserved: "the original parser byte slice and table notes",
+                    })
+                }
                 Run::Fixture if row == HEADER_ROW || row == TABLE_NOTE_ROW => {
                     let (class, premise, preserved) = if row == HEADER_ROW {
                         ("readable_length", "completed native frame fence", "readable byte length of the canonical ring slice")
@@ -427,14 +455,34 @@ fn read_holes<K: TableKey>(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
 }
 
 fn read_observed_holes(b: &[u8], notes: &[TableNote], scope: &mut super::issue::allwhy::what_if::Scope) -> Vec<Hole> {
-    let mut batch = rdna::seal::WitnessBatch::default();
     let fence = if b.len() >= HEADER_BYTES { u64::from(u32_at(b, 12)) } else { 0 };
-    let holes = read_holes_with::<DiagnosticTableKey, On, true>(b, notes,
-        &mut RingEvidence { batch: &mut batch, run: Run::Replay { capture: fence }, fence },
-        |queue, seq, refusal| scope.table_refusal(queue, seq, refusal),
+    let run = Run::Replay { capture: fence };
+    let mut batch = rdna::seal::WitnessBatch::default();
+    let mut forwarding = rdna::seal::WitnessBatch::default();
+    let holes = take_diagnostic_ring_parse(
+        &mut RingEvidence::<On> { batch: &mut forwarding, run, fence }.begin(DIAGNOSTIC_PARSE_ROW, u64::MAX, 0),
+        &mut RingEvidence::<On> { batch: &mut batch, run, fence },
+        b, notes, |queue, seq, refusal| scope.table_refusal(queue, seq, refusal),
     );
     scope.push_image_witness_batch(batch);
+    scope.push_image_witness_batch(forwarding);
     holes
+}
+
+fn forward_diagnostic_ring_parse<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, seal: &mut RingEvidence<'_, P>, bytes: &[u8], notes: &[TableNote],
+    observe: impl FnMut(u32, u32, TableRefusal),
+) -> Vec<Hole> {
+    rdna::decide!(P, evaluation, "image.ring.diagnostic_parse.forwarded",
+        read_holes_with::<DiagnosticTableKey, P, true>(bytes, notes, seal, observe))
+}
+
+fn take_diagnostic_ring_parse<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, seal: &mut RingEvidence<'_, P>, bytes: &[u8], notes: &[TableNote],
+    observe: impl FnMut(u32, u32, TableRefusal),
+) -> Vec<Hole> {
+    let result = forward_diagnostic_ring_parse(evaluation, seal, bytes, notes, observe);
+    rdna::consume_decision!(P, evaluation, "image.ring.diagnostic_parse.consume", result)
 }
 
 pub(super) fn table_index_fits(index: u32, count: u32) -> bool { index < count }
@@ -615,8 +663,43 @@ fn uses_since(b: &[u8], cursor: &mut usize) -> (Vec<UseEntry>, bool) {
     uses_since_with::<false>(b, cursor, |_, _| {})
 }
 
+#[inline(always)]
+fn decide_fenced_use<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, bytes: &[u8], offset: usize,
+) -> Option<UseEntry> {
+    if u32_at(bytes, offset + 20) != KIND_USE {
+        return None;
+    }
+    rdna::decide!(P, evaluation, "image.picture.fenced_use.accepted", Some(UseEntry {
+        seq: u32_at(bytes, offset), queue: u32_at(bytes, offset + 16), code: u32_at(bytes, offset + 4),
+        addr: u64_at(bytes, offset + 8), extra: u64_at(bytes, offset + 24),
+    }))
+}
+
+#[inline(always)]
+pub(super) fn take_fenced_use<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>, bytes: &[u8], offset: usize,
+) -> Option<UseEntry> {
+    let entry = decide_fenced_use(evaluation, bytes, offset);
+    rdna::consume_decision!(P, evaluation, "image.picture.fenced_use.consume", entry)
+}
+
+#[inline(always)]
+pub(super) fn use_writer_identity(bytes: &[u8], offset: usize) -> (u32, u32) {
+    (u32_at(bytes, offset + 16), u32_at(bytes, offset))
+}
+
 fn uses_since_with<const RECORD: bool>(
+    b: &[u8], cursor: &mut usize, visit: impl FnMut(UseEntry, usize),
+) -> (Vec<UseEntry>, bool) {
+    read_uses_with::<RECORD>(b, cursor, visit, |bytes, offset|
+        take_fenced_use(&mut Evaluation::<Off>::off(), bytes, offset))
+}
+
+#[inline]
+pub(super) fn read_uses_with<const RECORD: bool>(
     b: &[u8], cursor: &mut usize, mut visit: impl FnMut(UseEntry, usize),
+    mut decode: impl FnMut(&[u8], usize) -> Option<UseEntry>,
 ) -> (Vec<UseEntry>, bool) {
     let mut out = Vec::new();
     if b.len() < HEADER_BYTES {
@@ -627,8 +710,7 @@ fn uses_since_with<const RECORD: bool>(
     let end = count.min(cap.min(fits)) as usize;
     for i in *cursor..end {
         let o = HEADER_BYTES + i * ENTRY_BYTES;
-        if u32_at(b, o + 20) == KIND_USE {
-            let entry = UseEntry { seq: u32_at(b, o), queue: u32_at(b, o + 16), code: u32_at(b, o + 4), addr: u64_at(b, o + 8), extra: u64_at(b, o + 24) };
+        if let Some(entry) = decode(b, o) {
             if RECORD { visit(entry, o); }
             out.push(entry);
         }
@@ -849,7 +931,7 @@ impl Ring {
     ) -> (Vec<Hole>, Vec<UseEntry>, Vec<Hole>) {
         let b = self.bytes();
         let notes = self.notes.take();
-        let (exact, uses) = if W::ENABLED {
+        let (legacy, exact, uses) = if W::ENABLED {
             let scope = scope();
             let exact = read_observed_holes(&b, &notes, scope);
             let mut entries = Vec::new();
@@ -862,11 +944,20 @@ impl Ring {
             scope.remember_fenced_resolver_uses(FencedResolverUses {
                 capture: u64::from(self.frame), fence_epoch, entries,
             });
-            (exact, uses)
+            let mut batch = rdna::seal::WitnessBatch::default();
+            let legacy = take_legacy_ring_parse(
+                &mut RingEvidence::<On> { batch: &mut batch, run: Run::Replay { capture: u64::from(self.frame) }, fence: fence_epoch }
+                    .begin(LEGACY_PARSE_ROW, u64::MAX, 0),
+                &b, &notes,
+            );
+            scope.push_image_witness_batch(batch);
+            (legacy, exact, uses)
         } else {
-            (read_holes::<DiagnosticTableKey>(&b, &notes), uses_from_bytes(&b))
+            let exact = read_holes::<DiagnosticTableKey>(&b, &notes);
+            let uses = uses_from_bytes(&b);
+            (holes_from_bytes_with(&b, &notes), exact, uses)
         };
-        (holes_from_bytes_with(&b, &notes), uses, exact)
+        (legacy, uses, exact)
     }
 
     /// Test seed: bytes written into the mapped ring as a shader would have left them.

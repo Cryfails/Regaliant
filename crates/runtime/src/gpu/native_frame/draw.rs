@@ -1039,7 +1039,7 @@ pub trait DrawDevice {
         Err(resolve::refusal::RESOLVER_UNAVAILABLE)
     }
 
-    fn resolve_picture_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _picture_ring: u64) -> Result<bool, &'static str> {
+    fn resolve_picture_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _picture_ring: u64, _evidence: Option<resolve::PictureJobEvidence<'_>>) -> Result<bool, &'static str> {
         unreachable!("picture resolution requires the replay draw device")
     }
     /// The device address of `buffer` (a stage that reads its buffers by address, `Addressing`).
@@ -1368,8 +1368,8 @@ impl DrawDevice for VkDraw {
         self.resolver.record(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, uses)
     }
 
-    fn resolve_picture_loads(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: resolve::Stamp, at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, picture_ring: u64) -> Result<bool, &'static str> {
-        self.resolver.record_pictures(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, picture_ring)
+    fn resolve_picture_loads(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: resolve::Stamp, at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, picture_ring: u64, evidence: Option<resolve::PictureJobEvidence<'_>>) -> Result<bool, &'static str> {
+        self.resolver.record_pictures_with(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, picture_ring, evidence)
     }
 
     fn reserve(&mut self, dwords: usize, align: u64) -> Result<BufRef, &'static str> {
@@ -6506,8 +6506,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 let limit = picture_limit.expect("selected picture job budget");
                 cx.images.note_prt_resolver_reads();
                 let ring = cx.ring;
-                resolve::record_picture_batches::<W>(cx.io.rec, limit, &jobs, epoch0, cx.images, |cb, chunk, stamp, picture_ring| {
-                    self.dev.resolve_picture_loads(cb, chunk, stamp, at, ring, &runs, picture_ring)
+                resolve::record_picture_batches::<W>(cx.io.rec, limit, &jobs, epoch0, cx.images, |cb, chunk, stamp, picture_ring, evidence| {
+                    self.dev.resolve_picture_loads(cb, chunk, stamp, at, ring, &runs, picture_ring, evidence)
                 })?;
                 cb = cx.io.rec.cmd();
                 let recording = cx.io.rec.recording();

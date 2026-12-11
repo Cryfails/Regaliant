@@ -300,7 +300,7 @@ pub(super) fn coverage(visits: &BTreeSet<(&'static str, &'static str)>, text: &m
     let mut residuals = 0;
     for line in CATALOGUE.lines().skip(1) {
         let fields = line.split('\t').collect::<Vec<_>>();
-        if fields[5] == "visitor" {
+        if fields[5] == "visitor" || fields[5].starts_with("decision:") {
             registered.insert(fields[1]);
         } else if let Some(reason) = fields[5].strip_prefix("residual:") {
             registered.insert(fields[1]);

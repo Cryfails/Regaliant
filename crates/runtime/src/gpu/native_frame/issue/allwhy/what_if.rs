@@ -145,6 +145,9 @@ pub(crate) enum Outcome {
     Selector { taken: bool, route: &'static str },
     Assumed { pass: bool, proof: &'static str },
     Tainted { pass: bool },
+    StageTainted { pass: bool, source: &'static str },
+    StaticPolicy { taken: bool, proof: &'static str },
+    Disposition { route: &'static str, encodings: Option<u8> },
     /// For an unsigned field, the exact pass interval is 0 through this value.
     Interval { pass_through: u32 },
     MaskedInterval { pass_through: u32, known_mask: u32, known_value: u32 },
@@ -662,6 +665,10 @@ fn template_for(result: Outcome, reason: &str) -> String {
         Outcome::Selector { taken, route } => format!("mode=EXACT selector={route} taken={taken}"),
         Outcome::Assumed { pass, proof } => format!("mode=ASSUMED({proof}) outcome={} reason={reason}", label(pass)),
         Outcome::Tainted { pass } => format!("mode=ASSUMED(argument_equals_versioned_buffer_word) outcome={} sample_only=true reason={reason}", label(pass)),
+        Outcome::StageTainted { pass, source } => format!("mode=ASSUMED({source}) outcome={} sample_only=true reason={reason}", label(pass)),
+        Outcome::StaticPolicy { taken, proof } => format!("mode=OVER-VALUES outcome={} proof={proof}", if taken { "PASSES-FOR-ALL" } else { "FAILS-FOR-ALL" }),
+        Outcome::Disposition { route, encodings: Some(bits) } => format!("mode=OVER-VALUES disposition={route} encodings={bits:#04x}"),
+        Outcome::Disposition { route, encodings: None } => format!("mode=EXACT disposition={route}"),
         Outcome::Interval { pass_through: u32::MAX } =>
             format!("mode=OVER-VALUES outcome=PASSES-FOR-ALL domain=u32 pass=0..=4294967295 coverage=encoded_domain reason={reason}"),
         Outcome::Interval { pass_through } =>
@@ -755,7 +762,7 @@ fn category(outcome: Outcome, conditional: bool) -> Option<u8> {
         Outcome::MaskEqual { .. } | Outcome::WordEquality | Outcome::PairOffsets { .. } => Some(4),
         Outcome::MaskedBranch { can_take: true, can_skip: true, .. } => Some(4),
         Outcome::BranchTargets { feasible, pass, .. } if pass != feasible => Some(if pass == 0 { 2 } else { 4 }),
-        Outcome::Tainted { pass: false } => Some(8),
+        Outcome::Tainted { pass: false } | Outcome::StageTainted { pass: false, .. } => Some(8),
         Outcome::ProbeObserved { .. } | Outcome::ProbeOverflow { .. } => Some(8),
         Outcome::Unresolved(_) => Some(8),
         _ => None,

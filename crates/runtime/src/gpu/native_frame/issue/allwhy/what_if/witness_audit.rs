@@ -29,6 +29,7 @@ pub(crate) fn collect(scope: &Scope) {
             match row.outcome {
                 Outcome::Assumed { .. } => witnesses.proof = true,
                 Outcome::Tainted { .. } => witnesses.tainted = true,
+                Outcome::StageTainted { .. } => witnesses.tainted = true,
                 Outcome::Finite { .. }
                 | Outcome::MaskEqual { .. }
                 | Outcome::WordEquality
@@ -104,6 +105,11 @@ fn reader_and_stage_catalogue_requires_native_witness_pairs_or_named_residuals()
                 "{reason}"
             );
             residuals += 1;
+            continue;
+        }
+        if let Some(decision) = status.strip_prefix("decision:") {
+            assert!(crate::gpu::native_frame::stagedecode::translation_checks::owns_catalogue_rule(id, mode, decision),
+                "unknown translation decision {id} {decision}");
             continue;
         }
         let witness = witnesses.get(id);

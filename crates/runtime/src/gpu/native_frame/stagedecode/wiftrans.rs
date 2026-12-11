@@ -1,6 +1,9 @@
 //! Replay-only stage checks. Read at command entry, before any canonical writes.
 
 use super::*;
+use std::cell::Cell;
+
+mod spec_domain;
 use crate::gpu::native_frame::{
     compute::At,
     issue::{
@@ -614,6 +617,129 @@ pub(super) mod tests {
         packet: 0x2000,
     };
     const ADDR: u64 = 0x1000;
+
+    #[test]
+    fn stage_register_domain_retains_fixed_words_and_witnesses_conditional_lowering() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let words = [0xbf81_0000u32]; // RDNA2 SOPP S_ENDPGM.
+        let arena = OneRun { base: ADDR, bytes: words[0].to_le_bytes().to_vec(), save_holes: Vec::new() };
+        let mem = StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None };
+        let objects = Arc::new(Objects(4, false));
+        let stages: NativeStages = NativeStages::with_objects(false, DeviceFacts::default(), objects.clone(), objects);
+        let mut regs = iface_baseline();
+        regs.set(Space::Sh, ES_PGM_LO, (ADDR >> 8) as u32);
+        regs.set(Space::Sh, PS_PGM_LO, (ADDR >> 8) as u32);
+
+        let mut exact = Scope::default();
+        stages.what_if_stages(AT, &regs, &mem, None, &mut exact);
+        assert!(exact.shader_test_rows(AT, Check::Translation).any(|(part, result, _)| {
+            part == 1 && result == Outcome::Exact(true)
+        }));
+
+        // Missing colour-format nibbles include the admitted set and the
+        // reserved set. The low-numbered unknown field must not hide an
+        // exact refusal in a different, higher-numbered interpolant slot.
+        regs.unprove_addr(SPI_SHADER_COL_FORMAT);
+        let mut conditional = Scope::default();
+        stages.what_if_stages(AT, &regs, &mem, None, &mut conditional);
+        assert!(conditional.shader_test_rows(AT, Check::StageSpec).any(|(part, result, _)| {
+            part == 1 && result == (Outcome::InterfaceDomain { success_possible: true, failure_possible: true })
+        }));
+        assert!(conditional.shader_test_rows(AT, Check::Translation).any(|(part, result, _)| {
+            part == 1 && result == (Outcome::Assumed { pass: true, proof: TYPED_SPEC_PROOF })
+        }));
+        assert!(!regs.proven_addr(SPI_SHADER_COL_FORMAT));
+        regs.write_by_addr(SPI_PS_IN_CONTROL, 32);
+        regs.write_by_addr(SPI_PS_INPUT_CNTL_0 + 31 * 4, 0x21);
+        let (domain, candidate) = spec_domain::domain(&stages, &regs, false, None);
+        assert_eq!(domain, Outcome::InterfaceDomain { success_possible: false, failure_possible: true });
+        assert!(candidate.is_none());
+    }
+
+    #[test]
+    fn program_byte_sample_uses_command_version_or_actual_run_all_view() {
+        struct Versions { raw: OneRun, version: Option<u32> }
+        impl Arena for Versions {
+            fn locate(&self, range: GuestRange) -> Result<BufRef, &'static str> { self.raw.locate(range) }
+            fn read(&self, range: GuestRange, out: &mut [u8]) -> Result<(), &'static str> { self.raw.read(range, out) }
+            fn save_hole(&self, range: GuestRange) -> Option<&str> { (range.base == ADDR).then_some("cpu_rewrote_between_reads") }
+            fn save_hole_besides(&self, _: GuestRange, _: &str) -> Option<&str> { None }
+            fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> { (sub == 2 && addr == ADDR).then_some(self.version).flatten() }
+        }
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let end = 0xbf81_0000u32;
+        let mut arena = Versions {
+            raw: OneRun { base: ADDR, bytes: end.to_le_bytes().to_vec(), save_holes: Vec::new() },
+            version: Some(end),
+        };
+        let objects = Arc::new(Objects(4, false));
+        let stages: NativeStages = NativeStages::with_objects(false, DeviceFacts::default(), objects.clone(), objects);
+        let mut regs = iface_baseline();
+        regs.set(Space::Sh, ES_PGM_LO, (ADDR >> 8) as u32);
+        let book = Unrun { run_all: true, ..Default::default() };
+        let read = |arena: &Versions, ordinal| {
+            let mut scope = Scope::default();
+            let mem = StageMem { arena, images: &NoImages, sub: Some(ordinal), shaders: None };
+            stages.what_if_stages(AT, &regs, &mem, Some(BookRef::Plain(&book)), &mut scope);
+            scope.shader_test_rows(AT, Check::ProgramBytes).map(|(_, outcome, _)| outcome).collect::<Vec<_>>()
+        };
+        assert!(read(&arena, 2).contains(&Outcome::Exact(true)));
+        assert!(read(&arena, 3).contains(&Outcome::StageTainted { pass: true, source: "run_all_program_words" }));
+        arena.raw.bytes.copy_from_slice(&0xd400_0000u32.to_le_bytes()); // Truncated two-word instruction.
+        assert!(read(&arena, 2).contains(&Outcome::Exact(true)));
+        assert!(read(&arena, 3).contains(&Outcome::StageTainted { pass: false, source: "run_all_program_words" }));
+        arena.raw.bytes.clear();
+        assert!(read(&arena, 3).contains(&Outcome::Unresolved("command_version_program_words_unavailable")));
+    }
+
+    #[test]
+    fn resource_and_scalar_samples_use_retained_words_and_refuse_a_real_gap() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        // s_load_dwordx4 s[4:7], s[0:1], 0; s_load_dword s8, s[0:1], 16;
+        // s_waitcnt; buffer_load_dword v1, v0, s[4:7]; v_mov_b32 v2, s8; s_endpgm.
+        let words = [0xf408_0100u32, 0xfa00_0000, 0xf400_0200, 0xfa00_0010,
+            0xbf8c_c07f, 0xe030_1000, 0x8001_0100, 0x7e04_0208, 0xbf81_0000];
+        const DATA: u64 = ADDR + 0x100;
+        let mut arena = OneRun { base: ADDR, bytes: vec![0; 0x220], save_holes: Vec::new() };
+        let write = |arena: &mut OneRun, base: u64, words: &[u32]| {
+            for (i, word) in words.iter().enumerate() {
+                let start = (base - ADDR) as usize + i * 4;
+                arena.bytes[start..start + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        };
+        write(&mut arena, ADDR, &words);
+        write(&mut arena, DATA, &[ADDR as u32 + 0x200, 0, 16, 3 << 28, 47]);
+        let objects = Arc::new(Objects(words.len() * 4, false));
+        let stages: NativeStages = NativeStages::with_objects(false, DeviceFacts::default(), objects.clone(), objects);
+        let mut regs = iface_baseline();
+        regs.set(Space::Sh, PS_PGM_LO, (ADDR >> 8) as u32);
+        regs.set(Space::Sh, PS_RSRC2, 2 << 1);
+        regs.set(Space::Sh, PS_USER_DATA, DATA as u32);
+        let book = Unrun { run_all: true, ..Default::default() };
+        let read = |arena: &OneRun| {
+            let mut scope = Scope::default();
+            let mem = StageMem { arena, images: &NoImages, sub: None, shaders: None };
+            stages.what_if_stages(AT, &regs, &mem, Some(BookRef::Plain(&book)), &mut scope);
+            scope
+        };
+        let has = |scope: &Scope, check, outcome| scope.shader_test_rows(AT, check)
+            .any(|(part, seen, _)| part == 1 && seen == outcome);
+        let exact = read(&arena);
+        assert!(has(&exact, Check::Resources, Outcome::Exact(true)));
+        assert!(has(&exact, Check::StagePayload, Outcome::Exact(true)));
+
+        arena.save_holes.push((GuestRange { base: DATA, len: 20 }, "cpu_rewrote_between_reads".into()));
+        let tainted = read(&arena);
+        assert!(has(&tainted, Check::Resources, Outcome::StageTainted { pass: true, source: "run_all_descriptor_words" }));
+        assert!(has(&tainted, Check::StagePayload, Outcome::StageTainted { pass: true, source: "run_all_scalar_words" }));
+        write(&mut arena, DATA + 12, &[3 << 30]);
+        assert!(has(&read(&arena), Check::Resources, Outcome::StageTainted { pass: false, source: "run_all_descriptor_words" }));
+
+        arena.bytes.truncate((DATA - ADDR) as usize);
+        let absent = read(&arena);
+        assert!(has(&absent, Check::Resources, Outcome::Unresolved("no_command_version_descriptor_words")));
+        assert!(has(&absent, Check::StagePayload, Outcome::Unresolved("no_command_version_scalar_words")));
+    }
 
     #[test]
     fn stage_source_sites_share_pixel_register_domains_and_last_slot_witness() {
@@ -1300,6 +1426,110 @@ pub(super) fn stages<C: Census>(
     }
 }
 
+/// The command-time program reader, used only when the quick arena range
+/// read crosses a save hole or an uncertain writer. It uses the same CPU
+/// page versions and copy-forwarding rules as the draw's scalar loads.
+struct ProgramView<'a, 'm> {
+    mem: &'a StageMem<'m>,
+    unrun: Option<BookRef<'a>>,
+    tainted: Cell<bool>,
+    missing: Cell<Option<&'static str>>,
+}
+
+impl Arena for ProgramView<'_, '_> {
+    fn locate(&self, range: GuestRange) -> Result<BufRef, &'static str> {
+        self.mem.arena.locate(range)
+    }
+
+    fn save_hole(&self, range: GuestRange) -> Option<&str> {
+        self.mem.arena.save_hole(range)
+    }
+
+    fn read(&self, range: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        if self.mem.arena.gpu_image_dirty(range)
+            || self.mem.images.guest_sync_owed(self.mem.arena, range)
+        {
+            // The CPU image is older than the command's image write.
+            self.missing.set(Some("program_image_version_not_in_cpu_view"));
+            return Err("program_image_version_not_in_cpu_view");
+        }
+        let lax = RefCell::new(Vec::new());
+        let guest = super::super::guest::GuestReader::<true> {
+            arena: self.mem.arena,
+            stale: &Default::default(),
+            unrun: self.unrun,
+            blanket: true,
+            log: None,
+            sub: self.mem.sub,
+            lax: self.unrun.is_some_and(|book| book.run_all()).then_some(&lax),
+        };
+        let mut tainted = false;
+        for (index, dest) in out.chunks_mut(4).enumerate() {
+            let address = range.base + 4 * index as u64;
+            let word = guest.word(address).map_err(|error| {
+                self.missing.set(Some(error.verdict));
+                error.verdict
+            })?;
+            let notes = lax.borrow();
+            // The run-all arena-gap substitute names missing bytes. Never
+            // treat those synthesized zeros as a captured version.
+            if notes.iter().any(|&(_, reason)| reason == super::super::issue::seam::hole::ARENA_GAP) {
+                self.missing.set(Some(super::super::issue::seam::hole::ARENA_GAP));
+                return Err(super::super::issue::seam::hole::ARENA_GAP);
+            }
+            tainted |= !notes.is_empty();
+            drop(notes);
+            lax.borrow_mut().clear();
+            dest.copy_from_slice(&word.to_le_bytes()[..dest.len()]);
+        }
+        self.tainted.set(self.tainted.get() || tainted);
+        Ok(())
+    }
+}
+
+fn sample(pass: bool, source: Option<&'static str>) -> Outcome {
+    source.map_or(Outcome::Exact(pass), |source| Outcome::StageTainted { pass, source })
+}
+
+fn reported_spec_result(pass: bool, origin: Option<&'static str>, assumed: bool) -> Outcome {
+    if assumed && origin.is_none() {
+        Outcome::Assumed { pass, proof: TYPED_SPEC_PROOF }
+    } else {
+        sample(pass, origin)
+    }
+}
+
+fn captured_inputs(lax: &RefCell<Vec<(u64, &'static str)>>) -> bool {
+    let reads = lax.borrow();
+    !reads.is_empty() && reads.iter().all(|&(_, reason)| reason != super::super::issue::seam::hole::ARENA_GAP)
+}
+
+fn stage_data_unproved(error: Option<&Refuse>) -> bool {
+    error.is_some_and(|error| {
+        error.detail == cs_refusal::UNRUN_WRITER_READ
+            || error.detail == cs_refusal::DESC_GPU_WRITTEN_LOAD
+            || error.detail == super::super::issue::seam::hole::ARENA_GAP
+            || error.detail.starts_with("desc_not_proven:")
+    })
+}
+
+#[derive(Clone)]
+struct StageVariant {
+    spec: Spec,
+    // A feasible encoding produced by the V partition, for CPU-only P
+    // checks. Exact specializations borrow the command's register file.
+    stand_in: Option<Regs>,
+}
+
+const TYPED_SPEC_PROOF: &str = "stage_registers_equal_the_reported_native_spec_witness";
+
+struct ProgramSample {
+    address: u64,
+    code: Arc<Code>,
+    instance: Option<u16>,
+    tainted: bool,
+}
+
 struct Visit<'a, 'm> {
     at: At,
     regs: &'a Regs,
@@ -1403,12 +1633,13 @@ impl Visit<'_, '_> {
                 );
             }
         }
+        let format_refusal = observed_format_refusal(planned);
         self.source(
             stage,
             sites::PROGRAM_FORMAT,
-            Outcome::Exact(planned.fmt.is_ok()),
+            Outcome::Exact(format_refusal.is_none()),
             None,
-            planned.fmt.as_ref().err().copied().unwrap_or("-"),
+            format_refusal.unwrap_or("-"),
         );
     }
 
@@ -1431,14 +1662,8 @@ impl Visit<'_, '_> {
             None,
             "-",
         );
-        let (addr, code, slot) = self.program(stages, stage);
-        let program = if code.is_some() {
-            Outcome::Exact(true)
-        } else {
-            Outcome::Unresolved("stage_program_subtree_unavailable")
-        };
-        self.source(stage, sites::PRE_PROGRAM, program, addr, "-");
-        let (Some(addr), Some(code), slot) = (addr, code, slot) else {
+        let Some(program) = self.program(stages, stage) else {
+            self.stage_spec(stages, stage, None);
             self.residual(stage, Check::Plan, "program_subtree_unavailable");
             self.residual(
                 stage,
@@ -1447,6 +1672,26 @@ impl Visit<'_, '_> {
             );
             return;
         };
+        if program.tainted {
+            self.scope.guarded(self.at, "stage_uses_run_all_program_words", |scope| {
+                Visit { at: self.at, regs: self.regs, mem: self.mem, unrun: self.unrun, scope }
+                    .decoded_stage(stages, stage, kind, program);
+            });
+        } else {
+            self.decoded_stage(stages, stage, kind, program);
+        }
+    }
+
+    fn decoded_stage<C: Census>(
+        &mut self,
+        stages: &NativeStages<C>,
+        stage: Stage,
+        kind: StageKind,
+        program: ProgramSample,
+    ) {
+        let ProgramSample { address: addr, code, instance: slot, tainted } = program;
+        let vertex = kind == StageKind::Vertex;
+        let src = tainted.then_some("run_all_program_words");
         record_stage(
             self.scope,
             self.at,
@@ -1651,7 +1896,7 @@ impl Visit<'_, '_> {
                     Check::Instruction,
                     guard.pass.map_or(
                         Outcome::Unresolved("instruction_resource_plan_unproved"),
-                        Outcome::Exact,
+                        |pass| sample(pass, src),
                     ),
                     guard.operand.map(u64::from),
                     guard.name,
@@ -1661,17 +1906,19 @@ impl Visit<'_, '_> {
 
         let spec = self.stage_spec(stages, stage, slot);
         if !vertex {
-            if let Some(mut pop_spec) = spec.clone() {
-                stages.declare_stage(self.regs, &code, &mut pop_spec);
-                let proposed = translate::pops::delivery_mask(&code.insts, &pop_spec);
-                let why = proposed
-                    .as_ref()
-                    .err()
-                    .and_then(|e| pops_translation_refusal(e));
+            if let Some(variant) = &spec {
+                let mut pop_spec = variant.spec.clone();
+                stages.declare_stage(variant.stand_in.as_ref().unwrap_or(self.regs), &code, &mut pop_spec);
+                // stage_pre invokes this precedence guard after a plan or
+                // descriptor refusal. The shadow retains that prerequisite.
+                let why = pops_precedence(&code.insts, &pop_spec);
                 self.source(
                     stage,
                     sites::PRE_POPS,
-                    Outcome::Exact(why.is_none()),
+                    Outcome::Assumed {
+                        pass: why.is_none(),
+                        proof: "earlier_plan_or_resource_error_triggers_pops_precedence",
+                    },
                     None,
                     why.map_or("-", |r| r.detail),
                 );
@@ -1685,7 +1932,17 @@ impl Visit<'_, '_> {
                 );
             }
         }
-        let full = match (spec, planned.as_deref(), count) {
+        let assumed_plan = if planned.is_none() && count.is_none() {
+            spec.as_ref().and_then(|variant| NativeStages::<C>::make_plan(
+                &code, variant.spec.user_sgprs, stage.base
+            ).ok())
+        } else {
+            None
+        };
+        let resource_plan = planned.as_ref().or(assumed_plan.as_ref());
+        let sample_count = count.or_else(|| spec.as_ref().map(|variant| variant.spec.user_sgprs));
+        let typed_assumption = spec.as_ref().is_some_and(|variant| variant.stand_in.is_some());
+        let full = match (spec, resource_plan, sample_count) {
             (spec, Some(planned), Some(count)) => {
                 self.resources(stages, stage, addr, &code, planned, count, spec)
             }
@@ -1694,7 +1951,9 @@ impl Visit<'_, '_> {
                 None
             }
         };
-        let plain = full.as_ref().map(plain_spec);
+        let plain = full.as_ref().map(|(spec, _)| plain_spec(spec));
+        let src = full.as_ref().and_then(|(_, origin)| *origin).or(src);
+        let plan = resource_plan.map(|planned| planned.plan.as_ref());
         translate::preflight::program(
             &code.insts,
             plan,
@@ -1706,7 +1965,7 @@ impl Visit<'_, '_> {
                     Check::TranslationInputs,
                     guard.pass.map_or(
                         Outcome::Unresolved("translation_inputs_unproved"),
-                        Outcome::Exact,
+                        |pass| reported_spec_result(pass, src, typed_assumption),
                     ),
                     guard.operand.map(u64::from),
                     guard.name,
@@ -1714,9 +1973,9 @@ impl Visit<'_, '_> {
             },
         );
         if let (Some(spec), Some(plan)) = (plain, plan) {
-            self.translation(stage, &code, plan, spec);
+            self.translation(stage, &code, plan, spec, src, typed_assumption);
         } else {
-            self.residual(stage, Check::Translation, "SPIRV_lowering_inputs_unproved");
+            self.residual(stage, Check::Translation, "no_typed_stage_spec_witness_for_native_lowering");
         }
         if plan.is_none_or(|plan| !plan.resources.is_empty()) {
             self.residual(
@@ -1731,14 +1990,14 @@ impl Visit<'_, '_> {
         &mut self,
         stages: &NativeStages<C>,
         stage: Stage,
-    ) -> (Option<u64>, Option<Arc<Code>>, Option<u16>) {
+    ) -> Option<ProgramSample> {
         let address = stage.address(self.regs);
         self.program_address(stage, address);
         let Some(addr) = address else {
             self.residual(stage, Check::ProgramAddress, "program_registers_unproved");
-            return (None, None, None);
+            return None;
         };
-        let registration = stages.objects.inspect(addr);
+        let registration = stages.inspect_object(addr);
         self.source(
             stage,
             sites::PROGRAM_OBJECT,
@@ -1759,7 +2018,7 @@ impl Visit<'_, '_> {
                 Check::Registration,
                 "shader_registration_unavailable",
             );
-            return (Some(addr), None, None);
+            return None;
         };
         let slot = match object {
             StageObject::Found {
@@ -1778,12 +2037,12 @@ impl Visit<'_, '_> {
             hole.unwrap_or("-"),
         );
         let observed = Tried::new(self.mem.arena);
-        let raw = if let Lookup::Registered { size, .. } = lookup {
+        let mut raw = if let Lookup::Registered { size, .. } = lookup {
             Some(NativeStages::<C>::registered_words(&observed, addr, size))
         } else {
             None
         };
-        let (words, extent_evidence) = match raw.as_ref() {
+        let (mut words, mut extent_evidence) = match raw.as_ref() {
             Some(Ok(words)) => {
                 let (extent, decision) = predicate::program_extent(words);
                 (extent.map(|len| words[..len].to_vec()), Some(decision))
@@ -1806,27 +2065,33 @@ impl Visit<'_, '_> {
                     || self.mem.images.guest_sync_owed(self.mem.arena, range)
             })
             .collect();
-        if !missing_ranges.is_empty() {
-            self.scope.shader_checks.detail(self.at, stage.part, &missing_ranges.iter().map(|&(base, len)| {
-                format!("program_bytes_unavailable bytes=[{base:#x},{:#x}) reason=program_bytes_missing_writer_or_save_proof", u128::from(base) + u128::from(len)).into()
-            }).collect::<Vec<_>>());
-            self.source(
-                stage,
-                sites::PROGRAM_DECODE,
-                Outcome::Unresolved("program_bytes_missing_writer_or_save_proof"),
-                Some(addr),
-                "-",
-            );
-            self.residual(
-                stage,
-                Check::ProgramBytes,
-                "program_bytes_missing_writer_or_save_proof",
-            );
-            return (Some(addr), None, slot);
+        let mut tainted = false;
+        if !missing_ranges.is_empty() || words.is_err() && self.mem.sub.is_some() {
+            let view = ProgramView { mem: self.mem, unrun: self.unrun, tainted: Cell::new(false), missing: Cell::new(None) };
+            if let Lookup::Registered { size, .. } = lookup {
+                raw = Some(NativeStages::<C>::registered_words(&view, addr, size));
+                words = raw.as_ref().expect("registered read").as_ref().map_err(|&name| name)
+                    .and_then(|raw| predicate::program_extent(raw).0.map(|len| raw[..len].to_vec()));
+            } else {
+                words = NativeStages::<C>::program_words(&view, addr, lookup);
+            }
+            extent_evidence = None;
+            tainted = view.tainted.get();
+            if let Some(missing) = view.missing.get().filter(|_| words.is_err()) {
+                self.scope.shader_checks.detail(self.at, stage.part, &missing_ranges.iter().map(|&(base, len)| {
+                    format!("program_bytes_unavailable bytes=[{base:#x},{:#x}) reason={missing}", u128::from(base) + u128::from(len)).into()
+                }).collect::<Vec<_>>());
+                self.residual(stage, Check::ProgramBytes, "command_version_program_words_unavailable");
+                self.source(stage, sites::PROGRAM_DECODE,
+                    Outcome::Unresolved("command_version_program_words_unavailable"), Some(addr), "-");
+                self.source(stage, sites::PRE_PROGRAM, Outcome::Exact(false), Some(addr), missing);
+                return None;
+            }
         }
+        let origin = tainted.then_some("run_all_program_words");
         let code = words.and_then(|words| {
             let hash = content_hash(&words);
-            let cached = stages.decoded.get(&hash).filter(|code| code.words == words);
+            let cached = stages.cached_observed_code(hash, &words);
             self.route(
                 stage,
                 sites::PROGRAM_DECODE_REUSE,
@@ -1841,6 +2106,7 @@ impl Visit<'_, '_> {
             }
         });
         let reason = code.as_ref().err().copied().unwrap_or("-");
+        self.source(stage, sites::PRE_PROGRAM, sample(code.is_ok(), origin), Some(addr), reason);
         if let Some(decision) = extent_evidence.filter(|evidence| evidence.passes() == code.is_ok())
         {
             record_stage(
@@ -1855,7 +2121,7 @@ impl Visit<'_, '_> {
             self.source(
                 stage,
                 sites::PROGRAM_DECODE,
-                Outcome::Exact(code.is_ok()),
+                sample(code.is_ok(), origin),
                 Some(addr),
                 reason,
             );
@@ -1872,7 +2138,7 @@ impl Visit<'_, '_> {
                 self.check(
                     stage,
                     Check::ProgramBytes,
-                    Outcome::Exact(true),
+                    sample(true, origin),
                     Some(addr),
                     "-",
                 );
@@ -1903,13 +2169,13 @@ impl Visit<'_, '_> {
                         refusal::STAGE_CODE_CHANGED,
                     );
                 }
-                (Some(addr), Some(code), slot)
+                Some(ProgramSample { address: addr, code, instance: slot, tainted })
             }
             Err(why) => {
                 self.check(
                     stage,
                     Check::ProgramBytes,
-                    Outcome::Exact(false),
+                    sample(false, origin),
                     Some(addr),
                     why,
                 );
@@ -1959,7 +2225,7 @@ impl Visit<'_, '_> {
                         &[format!("program_suffix bytes=[{addr:#x},unknown) reason={why}").into()],
                     );
                 }
-                (Some(addr), None, slot)
+                None
             }
         }
     }
@@ -1969,7 +2235,7 @@ impl Visit<'_, '_> {
         stages: &NativeStages<C>,
         stage: Stage,
         slot: Option<u16>,
-    ) -> Option<Spec> {
+    ) -> Option<StageVariant> {
         let f = folded();
         let vertex = stage.part == VERTEX.part;
         let site = if vertex {
@@ -1978,34 +2244,50 @@ impl Visit<'_, '_> {
             sites::PRE_PIXEL_SPEC
         };
         if !vertex {
+            // The replay shadow always instantiates COUNT=false. Both
+            // native census policies therefore take the disabled class.
             self.source(
                 stage,
                 sites::PS_CENSUS,
-                Outcome::NotApplicable("shadow_stage_census_disabled"),
+                Outcome::StaticPolicy {
+                    taken: NativeStages::<C>::pixel_census_enabled::<false>(),
+                    proof: "pixel_shadow_uses_COUNT_false_for_both_census_classes",
+                },
                 None,
-                "-",
+                "pixel_shadow_never_records_census",
             );
             for slot in 0..8 {
                 let info = context(self.regs, CB_COLOR0_INFO + CB_COLOR_STRIDE * slot);
-                let known = info.map(|info| u64::from(pixel_mrt_class(info)));
-                record(
-                    self.scope,
-                    self.at,
-                    Check::Site(sites::PS_MRT_CLASS),
-                    slot as u8,
-                    if known.is_some() {
-                        Outcome::Exact(true)
-                    } else {
-                        Outcome::Unresolved("cb_color_number_type_unproved")
-                    },
-                    known,
-                    "-",
-                );
+                // Mesa gfx103 CB_COLOR0_INFO.NUMBER_TYPE bits 10:8.
+                // The native match has three dispositions over all eight
+                // encodings. Unknown words retain the set for each route.
+                for (class, route) in [(0, "float"), (1, "sint"), (2, "uint")] {
+                    if info.is_some_and(|word| pixel_mrt_class(word) != class) {
+                        continue;
+                    }
+                    let encodings = info.is_none().then(|| (0..8).filter(|&n| pixel_mrt_class(n << 8) == class)
+                        .fold(0u8, |mask, n| mask | 1 << n));
+                    let outcome = Outcome::Disposition { route, encodings };
+                    record(
+                        self.scope,
+                        self.at,
+                        Check::Site(sites::PS_MRT_CLASS),
+                        slot as u8,
+                        outcome,
+                        info.map(|word| u64::from((word >> 8) & 7)),
+                        route,
+                    );
+                }
             }
             let word = context(self.regs, DB_SHADER_CONTROL);
-            let result = word.map(|word| targets::pops_form(word, stages.device.pixel_interlock));
-            let outcome = result.as_ref().map_or(
-                Outcome::Unresolved("DB_SHADER_CONTROL_unproved"),
+            let result = word.map(|word| pixel_pops(word, stages.device.pixel_interlock));
+            // gfx103 DB_SHADER_CONTROL: the request reads ordered/overlap
+            // enable at 16:17 and overlap-sample count at 22:20. Enumerating
+            // the five bits leaves every other register field unconstrained.
+            let outcome = result.as_ref().map_or_else(
+                || finite(None, 32, |value| {
+                    pixel_pops(((value & 3) << 16) | ((value >> 2) << 20), stages.device.pixel_interlock).is_ok()
+                }),
                 |result| Outcome::Exact(result.is_ok()),
             );
             self.source(
@@ -2058,22 +2340,29 @@ impl Visit<'_, '_> {
                 (0..count).all(|slot| regs.proven_addr(SPI_PS_INPUT_CNTL_0 + 4 * slot))
             }) && (0..8).all(|slot| regs.proven_addr(CB_COLOR0_INFO + CB_COLOR_STRIDE * slot))
         };
-        if !proved || (!vertex && !pixel_slots_proved()) {
-            self.source(
-                stage,
-                site,
-                Outcome::Unresolved("stage_spec_registers_unproved"),
-                None,
-                "-",
-            );
-            self.residual(stage, Check::StageSpec, "stage_spec_registers_unproved");
-            return None;
-        }
-        let result = if vertex {
-            stages.vertex_spec(regs, slot)
+        let exact = proved && (vertex || pixel_slots_proved());
+        let stand_in = if exact {
+            None
         } else {
-            stages.pixel_spec_impl::<false>(regs, crate::gpu::offer_modes::current())
+            let (domain, candidate) = spec_domain::domain(stages, regs, vertex, slot);
+            self.source(stage, site, domain, None, "stage_register_predicates");
+            self.check(stage, Check::StageSpec, domain, None, "stage_register_predicates");
+            Some(candidate?)
         };
+        let inputs = stand_in.as_ref().unwrap_or(regs);
+        let result = if vertex {
+            stages.vertex_spec(inputs, slot)
+        } else {
+            stages.pixel_spec_impl::<false>(inputs, crate::gpu::offer_modes::current())
+        };
+        if stand_in.is_some() {
+            if let Ok(spec) = &result {
+                self.scope.shader_checks.detail(self.at, stage.part, &[
+                    format!("conditional_stage_register_spec={spec:?}").into(),
+                ]);
+            }
+            return result.ok().map(|spec| StageVariant { spec, stand_in });
+        }
         self.source(
             stage,
             site,
@@ -2088,7 +2377,7 @@ impl Visit<'_, '_> {
             None,
             result.as_ref().err().map_or("-", |error| error.detail),
         );
-        result.ok()
+        result.ok().map(|spec| StageVariant { spec, stand_in: None })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2100,8 +2389,8 @@ impl Visit<'_, '_> {
         code: &Code,
         planned: &Planned,
         count: u16,
-        spec: Option<Spec>,
-    ) -> Option<Spec> {
+        spec: Option<StageVariant>,
+    ) -> Option<(Spec, Option<&'static str>)> {
         let proven_words = predicate::user_words(self.regs, stage.user, count);
         let all_proved = proven_words.passes();
         let mut stand_in = [0; translate::SGPR_DATA_USER as usize];
@@ -2159,7 +2448,9 @@ impl Visit<'_, '_> {
             );
             self.residual(stage, Check::Resources, "user_sgpr_words_unproved");
             self.residual(stage, Check::StagePayload, "scalar_load_inputs_unproved");
-            if let Some(mut probe_spec) = spec {
+            let variant = spec?;
+            if variant.stand_in.is_none() {
+                let mut probe_spec = variant.spec.clone();
                 stages.declare_stage(self.regs, code, &mut probe_spec);
                 if usize::from(count) <= stand_in.len()
                     && stages
@@ -2182,6 +2473,15 @@ impl Visit<'_, '_> {
             } else {
                 self.residual(stage, Check::Probe, "probe_graphics_spec_unproved");
             }
+            // With no resource operands the translator consumes the typed
+            // register spec and plan, never the missing user SGPR values.
+            if planned.plan.resources.is_empty() && planned.plan.loads.is_empty() {
+                let StageVariant { mut spec, stand_in } = variant;
+                let inputs = stand_in.as_ref().unwrap_or(self.regs);
+                stages.declare_stage(inputs, code, &mut spec);
+                stages.finish_stage_spec(inputs, code, planned, &mut spec).ok()?;
+                return Some((spec, None));
+            }
             return None;
         }
         let user = stage_user(self.regs, stage.user, count);
@@ -2194,65 +2494,98 @@ impl Visit<'_, '_> {
             sub: self.mem.sub,
             lax: None,
         };
-        let sgpr = NativeStages::<C>::sgpr_block(&guest, &planned.plan, user, addr, None);
-        let block = match &sgpr {
-            Ok(block) if block.loads.is_empty() => Outcome::Exact(true),
-            Ok(_) => Outcome::Unresolved("scalar_load_deferred_to_device"),
-            Err(_) => Outcome::Exact(false),
+        let use_run_all = self.unrun.is_some_and(|book| book.run_all());
+        let lax = RefCell::new(Vec::new());
+        let run_all = Guest { lax: Some(&lax), ..guest };
+        let sgpr = stage_payload(NativeStages::<C>::sgpr_block(&guest, &planned.plan, user, addr, None));
+        let (sgpr, payload_origin) = if use_run_all && stage_data_unproved(sgpr.as_ref().err()) {
+            let sampled = stage_payload(NativeStages::<C>::sgpr_block(&run_all, &planned.plan, user, addr, None));
+            if captured_inputs(&lax) { (sampled, Some("run_all_scalar_words")) } else { (sgpr, None) }
+        } else {
+            (sgpr, None)
+        };
+        // The post-stage gate accepts both immediate and deferred blocks.
+        // Deferred bytes are not consumed by this gate.
+        let block = sample(sgpr.is_ok(), payload_origin);
+        let block_reason = match &sgpr {
+            Ok(block) if block.loads.is_empty() => "host_scalar_payload",
+            Ok(_) => "deferred_device_scalar_payload",
+            Err(error) => error.detail,
         };
         self.source(
             stage,
             sites::POST_PAYLOAD,
             block,
             None,
-            sgpr.as_ref().err().map_or("-", |error| error.detail),
+            block_reason,
         );
         self.check(
             stage,
             Check::StagePayload,
             block,
             None,
-            sgpr.as_ref().err().map_or("-", |error| error.detail),
+            block_reason,
         );
-        // The strict resolver does not use run-all's empty-table substitute.
-        // A shadow call into a run-all decoder can still offer it, so retain
-        // that fact explicitly and stop exact specialization at that point.
+        if payload_origin.is_none() && stage_data_unproved(sgpr.as_ref().err()) {
+            self.residual(stage, Check::StagePayload, "no_command_version_scalar_words");
+        }
+        // Reuse the run-all CPU view only when its bytes actually exist. The
+        // empty-table route is separately labelled as a proof assumption.
+        lax.borrow_mut().clear();
         let mut stood = Vec::new();
-        let resolved = stages.resolve(&guest, planned, user, addr, &mut (), &mut stood, None);
+        let resolved = translation_decision!(Resources,
+            stages.resolve(&guest, planned, user, addr, &mut (), &mut stood, None), Result::is_ok);
+        let (resolved, origin, stood) = if use_run_all && stage_data_unproved(resolved.as_ref().err()) {
+            let mut substitutions = Vec::new();
+            let sampled = translation_decision!(Resources,
+                stages.resolve(&run_all, planned, user, addr, &mut (), &mut substitutions, None), Result::is_ok);
+            if captured_inputs(&lax) {
+                (sampled, Some("run_all_descriptor_words"), substitutions)
+            } else {
+                (resolved, None, stood)
+            }
+        } else {
+            (resolved, None, stood)
+        };
+        let empty_table = uses_empty_table(&stood);
+        let outcome = if empty_table {
+            Outcome::Assumed { pass: resolved.is_ok(), proof: "run_all_empty_image_table" }
+        } else {
+            sample(resolved.is_ok(), origin)
+        };
         self.source(
             stage,
             sites::PRE_FACTS,
-            Outcome::Exact(resolved.is_ok()),
+            outcome,
             None,
             resolved.as_ref().err().map_or("-", |error| error.detail),
         );
         self.route(
             stage,
             sites::PRE_TABLE_EXTENT,
-            stood
-                .iter()
-                .any(|entry| entry.hole == cs_refusal::IMAGE_TABLE_EXTENT),
+            empty_table,
             None,
             "stood_in_table_extent",
         );
         self.check(
             stage,
             Check::Resources,
-            if stood.is_empty() {
-                Outcome::Exact(resolved.is_ok())
-            } else {
-                Outcome::Unresolved("run_all_resource_substitution")
-            },
+            outcome,
             None,
             resolved.as_ref().err().map_or("-", |error| error.detail),
         );
-        let (spec_resources, resources, gpu) = resolved.ok()?;
-        if !stood.is_empty() {
-            return None;
+        if origin.is_none() && stage_data_unproved(resolved.as_ref().err()) {
+            self.residual(stage, Check::Resources, "no_command_version_descriptor_words");
         }
-        let mut spec = spec?;
-        stages.declare_stage(self.regs, code, &mut spec);
+        let (spec_resources, resources, gpu) = resolved.ok()?;
+        let StageVariant { mut spec, stand_in } = spec?;
+        let inputs = stand_in.as_ref().unwrap_or(self.regs);
+        stages.declare_stage(inputs, code, &mut spec);
         spec.resources = spec_resources;
+        if empty_table {
+            // Same layout the native run-all substitution selected.
+            spec.bindless = true;
+        }
         NativeStages::<C>::depth_views(self.mem, planned, &resources, &mut spec);
         let facts = Facts {
             spec_resources: Vec::new(),
@@ -2262,11 +2595,11 @@ impl Visit<'_, '_> {
             reads: Vec::new(),
             stood,
         };
-        let specialized = native_specs(planned, &facts, &mut spec).map_err(failed);
+        let specialized = stage_resource_spec(planned, &facts, &mut spec);
         self.source(
             stage,
             sites::PRE_NATIVE_SPECS,
-            Outcome::Exact(specialized.is_ok()),
+            sample(specialized.is_ok(), origin),
             None,
             specialized.as_ref().err().map_or("-", |error| error.detail),
         );
@@ -2280,35 +2613,41 @@ impl Visit<'_, '_> {
                 None,
                 "-",
             );
-            stages.finish_stage_spec(self.regs, code, planned, &mut spec)
+            stages.finish_stage_spec(inputs, code, planned, &mut spec)
         });
         self.source(
             stage,
             sites::PRE_ONE_FORM_IMAGES,
             result
                 .as_ref()
-                .map_or(Outcome::Unresolved("stage_finish_prerequisites"), |()| {
-                    Outcome::Exact(true)
-                }),
+                .map_or_else(
+                    |error| if error.detail == "image_type_not_dim" {
+                        Outcome::Exact(false)
+                    } else {
+                        Outcome::NotApplicable("stage_finish_refused_before_image_form")
+                    },
+                    |()| Outcome::Exact(true),
+                ),
             None,
             result.as_ref().err().map_or("-", |error| error.detail),
         );
         self.check(
             stage,
             Check::StageSpec,
-            Outcome::Exact(result.is_ok()),
+            sample(result.is_ok(), origin),
             None,
             result.as_ref().err().map_or("-", |error| error.detail),
         );
-        result.ok().map(|()| spec)
+        result.ok().map(|()| (spec, origin.or(empty_table.then_some("run_all_empty_image_table"))))
     }
 
-    fn translation(&mut self, stage: Stage, code: &Code, plan: &Plan, spec: Spec) {
+    fn translation(&mut self, stage: Stage, code: &Code, plan: &Plan, spec: Spec, origin: Option<&'static str>, assumed: bool) {
+        let observed = |pass| reported_spec_result(pass, origin, assumed);
         let result = self
             .scope
             .shader_checks
             .translation(code.hash, &code.words, spec, |spec| {
-                match crate::gpu::offer_modes::translate_stage(&code.insts, plan, spec) {
+                match lower_stage(&code.insts, plan, spec) {
                     Err(error) => Translation {
                         translated: false,
                         offer: None,
@@ -2316,22 +2655,10 @@ impl Visit<'_, '_> {
                     },
                     Ok(out) => {
                         let offer = crate::gpu::offer::shader_current()
-                            .map(|offer| {
-                                offer_refusal(offer, &out.spirv)
-                                    .map_or(Ok(()), |refusal| Err(refusal.detail))
-                            })
-                            .map(|module_result| {
-                                module_result.and_then(|()| {
-                                    crate::gpu::offer::current()
-                                        .and_then(|offer| {
-                                            offer.stage_stores_refusal(
-                                                spec.stage == StageKind::Vertex,
-                                                spec.stage == StageKind::Fragment,
-                                                plan.resources.iter().any(|r| r.written),
-                                            )
-                                        })
-                                        .map_or(Ok(()), Err)
-                                })
+                            .zip(crate::gpu::offer::current())
+                            .map(|(shader, physical)| {
+                                stage_translation_offer(&out.spirv, spec.stage, plan, Some(shader), Some(physical))
+                                    .map_err(|refusal| refusal.detail)
                             });
                         Translation {
                             translated: true,
@@ -2345,12 +2672,12 @@ impl Visit<'_, '_> {
             .shader_checks
             .detail(self.at, stage.part, &result.detail);
         let stage_post = if !result.translated {
-            Outcome::Exact(false)
+            observed(false)
         } else {
             result
                 .offer
                 .map_or(Outcome::Unresolved("device_offer_unavailable"), |offer| {
-                    Outcome::Exact(offer.is_ok())
+                    observed(offer.is_ok())
                 })
         };
         self.source(
@@ -2363,14 +2690,14 @@ impl Visit<'_, '_> {
         self.check(
             stage,
             Check::Translation,
-            Outcome::Exact(result.translated),
+            observed(result.translated),
             None,
             "translate_failed",
         );
         if result.translated {
             let (outcome, reason) = result.offer.map_or(
                 (Outcome::Unresolved("device_offer_unavailable"), "-"),
-                |offer| (Outcome::Exact(offer.is_ok()), offer.err().unwrap_or("-")),
+                |offer| (observed(offer.is_ok()), offer.err().unwrap_or("-")),
             );
             self.check(stage, Check::Offer, outcome, None, reason);
         } else {

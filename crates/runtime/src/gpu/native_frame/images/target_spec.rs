@@ -2528,29 +2528,66 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.view(base, key)
     }
 
-    /// The held target image's bound cells (layers `slice..slice + slice_count` of level 0), each with the resident
-    /// subresource of the image's own aspect the executed-write log publishes writes under. Empty when no image is held at
-    /// the base or a cell has no guest span: the target's first contents are then the save's or a new image's, which no
-    /// executed command produced.
-    pub(super) fn target_contents_cells(&self, t: &TargetSpec)
-        -> Vec<(std::ops::Range<u64>, super::super::issue::allwhy::writer_log::ReadVersion)>
+    /// The held target image's bound cells, one list per plane the target binds (fixm4gapb): layers
+    /// `slice..slice + slice_count` of level 0, each with the resident subresource of that plane's aspect the
+    /// executed-write log publishes writes under (`writer_spans::resident` publishes the depth and the stencil plane as
+    /// two aspects, never as their union). The planes are the target format's aspects: a colour target has one plane
+    /// ("color", the held image's own aspect); a depth target has "depth" (cells by the span rule of an attachment LOAD,
+    /// `attachment::carried_cover_read`) and, when its format has stencil, "stencil" (the plane's own layer range as
+    /// `resident` publishes it: the layout's stencil layer range, else the image's stencil range); a stencil-only
+    /// format has the stencil plane alone. A bound plane the held image has no aspect for, or one with a cell that has no
+    /// guest span, has an empty list: its first contents are the save's or a new image's, which no executed command
+    /// produced. No image held at the base: no plane.
+    pub(super) fn target_contents_planes(&self, t: &TargetSpec)
+        -> Vec<(&'static str, Vec<(std::ops::Range<u64>, super::super::issue::allwhy::writer_log::ReadVersion)>)>
     {
         use super::super::issue::allwhy::writer_log::{Home, ReadVersion};
         let Some(e) = self.active.surfaces.get(&t.base) else { return Vec::new() };
         let first = t.slice;
         let end = first.saturating_add(t.slice_count).min(e.layers);
-        let mut cells = Vec::with_capacity(end.saturating_sub(first) as usize);
-        for layer in first..end {
-            // The same span rule as an attachment LOAD's cells (`attachment::carried_cover_read`).
-            let span = e.cell_span(0, layer).or_else(|| e.range.and_then(|(base, len)| Some((base, base.checked_add(len)?))));
-            let Some((start, stop)) = span else { return Vec::new() };
-            if start >= stop {
-                return Vec::new();
+        // The planes the target binds are its format's aspects (DB_Z_INFO.FORMAT and DB_STENCIL_INFO.FORMAT make
+        // `t.format`, `depth_target_spec`); a colour target binds the held image's one colour aspect.
+        let bound = super::vkformat::image_aspects(t.format);
+        let mut planes: Vec<(&'static str, vk::ImageAspectFlags)> = Vec::with_capacity(2);
+        if bound.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+            if bound.contains(vk::ImageAspectFlags::DEPTH) {
+                planes.push(("depth", vk::ImageAspectFlags::DEPTH));
             }
-            let version = super::writer_spans::resource(e.image, e.aspect, 0, layer, Home::Resident);
-            cells.push((start..stop, ReadVersion::Ordered(version)));
+            if bound.contains(vk::ImageAspectFlags::STENCIL) {
+                planes.push(("stencil", vk::ImageAspectFlags::STENCIL));
+            }
+        } else {
+            planes.push(("color", e.aspect));
         }
-        cells
+        planes.into_iter().map(|(name, aspect)| {
+            let mut cells = Vec::with_capacity(end.saturating_sub(first) as usize);
+            for layer in first..end {
+                let span = if aspect == vk::ImageAspectFlags::STENCIL {
+                    e.depth_layout.and_then(|d| d.stencil).and_then(|p| p.layer_range(layer))
+                        .or_else(|| e.stencil.map(|(base, len)| GuestRange { base, len }))
+                        .and_then(|r| Some((r.base, r.base.checked_add(r.len)?)))
+                } else {
+                    e.cell_span(0, layer).or_else(|| e.range.and_then(|(base, len)| Some((base, base.checked_add(len)?))))
+                };
+                let held = e.aspect.contains(aspect);
+                let Some((start, stop)) = span.filter(|(start, stop)| held && start < stop) else {
+                    cells.clear();
+                    break;
+                };
+                let version = super::writer_spans::resource(e.image, aspect, 0, layer, Home::Resident);
+                cells.push((start..stop, ReadVersion::Ordered(version)));
+            }
+            (name, cells)
+        }).collect()
+    }
+
+    /// Every bound plane's cells in one list (the one plane of a colour target; the depth plane's, then the stencil
+    /// plane's of a depth target). Empty when no plane has a cell.
+    #[cfg(test)]
+    pub(super) fn target_contents_cells(&self, t: &TargetSpec)
+        -> Vec<(std::ops::Range<u64>, super::super::issue::allwhy::writer_log::ReadVersion)>
+    {
+        self.target_contents_planes(t).into_iter().flat_map(|(_, cells)| cells).collect()
     }
 
     /// fixm4gap, `draw.target.initial_contents` T: where the engine picks a target's first contents. A pending
@@ -2561,20 +2598,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Its named refusal (`writer_ambiguous`, `writer_unrecorded`, `writer_multiple_versions`) or no held cell makes no T
     /// witness, and the decision is made on its exact input as before. WhatIf replay only: one attribution query over the
     /// bound cells per target bind; live and strict never reach it.
-    fn target_contents_writer(&self, t: &TargetSpec, meta: Option<&MetaBind>,
+    pub(super) fn target_contents_writer(&self, t: &TargetSpec, meta: Option<&MetaBind>,
         view: &super::super::issue::allwhy::WriterView,
-    ) -> Result<super::super::issue::allwhy::what_if::wifdraw::attach_t::AttachmentWriter, &'static str> {
+    ) -> Result<super::super::issue::allwhy::what_if::wifdraw::attach_t::AttachmentWriter,
+        super::super::issue::allwhy::what_if::wifdraw::attach_t::PlaneRefusal>
+    {
+        use super::super::issue::allwhy::what_if::wifdraw::attach_t::{PlaneRefusal, planes_writer};
         if meta.is_some_and(|m| {
             let (lo, hi) = m.void_range();
             self.refills.meta.find(lo, hi) != metaclear::Found::None
         }) {
-            return Err(CONTENTS_CLEAR_PENDING);
+            return Err(PlaneRefusal { plane: "-", reason: CONTENTS_CLEAR_PENDING });
         }
-        let cells = self.target_contents_cells(t);
-        if cells.is_empty() {
-            return Err("writer_unrecorded");
-        }
-        super::super::issue::allwhy::what_if::wifdraw::attach_t::attachment_writer(view, &cells)
+        planes_writer(view, &self.target_contents_planes(t))
     }
 
     fn target_with_clear<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>, defer_clear: bool, mut shadow: Option<&mut Visit<'_>>, part: u8, colour_clear: Option<MetaBind>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {

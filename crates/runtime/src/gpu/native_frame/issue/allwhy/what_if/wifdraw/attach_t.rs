@@ -194,3 +194,48 @@ pub(in crate::gpu::native_frame) fn attachment_writer(
         generation: version.frame,
     })
 }
+
+/// The plane a producer question was asked for and the named refusal that plane gave (fixm4gapb). `plane` is "color",
+/// "depth" or "stencil", or "-" for a refusal that belongs to no plane (a pending metadata clear).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame) struct PlaneRefusal {
+    pub plane: &'static str,
+    pub reason: &'static str,
+}
+
+/// One producer question per bound plane (each plane's own cells, `attachment_writer`), answered as one operand when
+/// every plane's known producer is the same command at the same read position (its operand version is the last of the
+/// planes' write positions). A plane whose question is refused (or is given no
+/// cell) refuses the operand under that plane's name; planes with different producers refuse it as
+/// `writer_multiple_versions` under the later plane's name. The operand's bytes are the smallest range that covers
+/// every asked plane (one plane: that plane's own bytes, exactly `attachment_writer`'s answer). Cost: one attribution
+/// query per bound cell of every plane, in the what-if replay only.
+pub(in crate::gpu::native_frame) fn planes_writer(
+    view: &WriterView, planes: &[(&'static str, Vec<(Range<u64>, ReadVersion)>)],
+) -> Result<AttachmentWriter, PlaneRefusal> {
+    let mut held: Option<AttachmentWriter> = None;
+    for &(plane, ref cells) in planes {
+        let writer = attachment_writer(view, cells).map_err(|reason| PlaneRefusal { plane, reason })?;
+        let Provenance::OrderedImageWriter { writer: producer, bytes, read_position } = &writer.provenance else {
+            return Err(PlaneRefusal { plane, reason: "writer_unrecorded" });
+        };
+        match &mut held {
+            None => held = Some(writer),
+            Some(prior) => {
+                let Provenance::OrderedImageWriter { writer: known, bytes: span, read_position: at } = &mut prior.provenance else {
+                    unreachable!("planes_writer holds only image writers");
+                };
+                // One command publishes each plane's write separately (`writer_spans::resident`), so its planes' writes
+                // are distinct log positions: the producer is the command, and the operand's version is the last of them.
+                if known.command != producer.command || known.generation != producer.generation || at != read_position
+                    || prior.generation != writer.generation {
+                    return Err(PlaneRefusal { plane, reason: "writer_multiple_versions" });
+                }
+                known.version = known.version.max(producer.version);
+                span.start = span.start.min(bytes.start);
+                span.end = span.end.max(bytes.end);
+            }
+        }
+    }
+    held.ok_or(PlaneRefusal { plane: "-", reason: "writer_unrecorded" })
+}

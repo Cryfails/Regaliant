@@ -67,10 +67,22 @@ pub(crate) fn with_image_evaluation<D: crate::gpu::native_frame::images::ImageDi
     on: impl FnOnce(&mut rdna::seal::Evaluation<'_, rdna::seal::On>) -> T,
     off: impl FnOnce() -> T,
 ) -> T {
+    with_image_evaluation_in(diagnostics, row, premise, "native image decision", on, off)
+}
+
+#[inline(always)]
+pub(crate) fn with_image_evaluation_in<D: crate::gpu::native_frame::images::ImageDiagnostics, T>(
+    diagnostics: &D,
+    row: rdna::seal::RowKey<'static>,
+    premise: &'static str,
+    specialization: &'static str,
+    on: impl FnOnce(&mut rdna::seal::Evaluation<'_, rdna::seal::On>) -> T,
+    off: impl FnOnce() -> T,
+) -> T {
     let mut observed = None;
     if D::WHAT_IF {
         diagnostics.what_if(|visits| {
-            if let Some(mut evaluation) = visits.image_evaluation(row, premise) {
+            if let Some(mut evaluation) = visits.image_evaluation_in(row, premise, specialization) {
                 observed = Some(on(&mut evaluation));
             }
         });
@@ -254,6 +266,12 @@ impl Visits {
     pub(crate) fn image_evaluation(&mut self, row: rdna::seal::RowKey<'static>, premise: &'static str)
         -> Option<rdna::seal::Evaluation<'_, rdna::seal::On>>
     {
+        self.image_evaluation_in(row, premise, "native image decision")
+    }
+
+    fn image_evaluation_in(&mut self, row: rdna::seal::RowKey<'static>, premise: &'static str,
+        specialization: &'static str,
+    ) -> Option<rdna::seal::Evaluation<'_, rdna::seal::On>> {
         use rdna::seal::{Evaluation, Input, Occurrence, Provenance, Run};
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_IMAGE_CAPTURE: AtomicU64 = AtomicU64::new(1);
@@ -270,7 +288,7 @@ impl Visits {
                 row, scenario: "image_fixture", class: "native_input",
                 occurrence: Occurrence { command: 0, version: 0, generation: 0 }, run: Run::Fixture,
                 provenance: Provenance::Premise { missing: premise, preserved: "other operands of the native image decision" },
-                device_offer: 0, specialization: "native image decision",
+                device_offer: 0, specialization,
             }));
         }
         let _ = premise;
@@ -280,7 +298,7 @@ impl Visits {
             row, scenario: "image_replay", class: "native_input",
             occurrence: Occurrence { command: at.cmd(), version: at.submit, generation: 0 },
             run: Run::Replay { capture }, provenance: Provenance::Exact { facts: "operands of the native image decision" },
-            device_offer: 0, specialization: "native image decision",
+            device_offer: 0, specialization,
         }))
     }
 
@@ -462,9 +480,9 @@ impl Scope {
             .filter(|(_, _, input)| input.row.family == "wifimg")
         {
             let occurrence = input.occurrence;
-            let _ = writeln!(text, "image_seal check={} branch={} command={:#x} version={} generation={} outcome={:?} kind={:?}",
+            let _ = writeln!(text, "image_seal check={} branch={} command={:#x} version={} generation={} outcome={:?} kind={:?} part={} specialization={:?}",
                 input.row.check, witness.branch(), occurrence.command, occurrence.version, occurrence.generation,
-                witness.outcome(), input.provenance.kind());
+                witness.outcome(), input.provenance.kind(), input.row.part, input.specialization);
         }
         for shadows in &self.image_shadows {
             for survey in shadows.surveys() {

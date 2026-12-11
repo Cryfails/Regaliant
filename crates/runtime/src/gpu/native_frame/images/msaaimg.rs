@@ -402,14 +402,47 @@ pub(in crate::gpu::native_frame::images) fn store_refusal_of(samples: u32, forma
     sync_refusal(samples, vkformat::is_depth_stencil(format), storage)
 }
 
+type HostStage = (vk::Buffer, vk::DeviceMemory, *mut u8);
+
+#[inline(always)]
+fn decide_msaa_host_stage<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    device: &crate::gpu::vk::Ctx, size: u64,
+) -> Result<HostStage, &'static str> {
+    match device.host_buffer(size, vk::BufferUsageFlags::STORAGE_BUFFER) {
+        Ok(buffer) => rdna::decide!(P, evaluation, "image.depth.restore.host_stage.allocated", Ok(buffer)),
+        Err(error) => {
+            crate::warn!("native images: multisampled staging {} bytes: {error}", size);
+            rdna::decide!(P, evaluation, "image.depth.restore.host_stage.failed", Err(name::IMAGE_UPLOAD))
+        }
+    }
+}
+
+#[inline(always)]
+fn take_msaa_host_stage<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    device: &crate::gpu::vk::Ctx, size: u64,
+) -> Result<HostStage, &'static str> {
+    let allocation = decide_msaa_host_stage(evaluation, device, size);
+    rdna::consume_decision!(P, evaluation, "image.depth.restore.host_stage.consume", allocation)
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// A host buffer the kernel reads (`STORAGE_BUFFER`, device address) holding `bytes`, held to the frame's fence: its address.
     pub(in crate::gpu::native_frame::images) fn msaa_stage(&mut self, bytes: &[u8]) -> Result<u64, &'static str> {
+        self.msaa_stage_with(bytes, None)
+    }
+
+    pub(in crate::gpu::native_frame::images) fn msaa_stage_with(&mut self, bytes: &[u8],
+        row: Option<rdna::seal::RowKey<'static>>,
+    ) -> Result<u64, &'static str> {
         let c = ctx();
-        let (buffer, memory, ptr) = c.host_buffer(bytes.len() as u64, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|e| {
-            crate::warn!("native images: multisampled staging {} bytes: {e}", bytes.len());
-            name::IMAGE_UPLOAD
-        })?;
+        let size = bytes.len() as u64;
+        let (buffer, memory, ptr) = if D::WHAT_IF && let Some(row) = row {
+            crate::gpu::native_frame::issue::allwhy::what_if::wifimg::with_image_evaluation(&self.contents.ledger.diagnostics, row, row.prerequisite,
+                |eval| take_msaa_host_stage(eval, c, size),
+                || take_msaa_host_stage(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), c, size))
+        } else {
+            take_msaa_host_stage(&mut rdna::seal::Evaluation::<rdna::seal::Off>::off(), c, size)
+        }?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
         self.hold(crate::gpu::native_frame::images::memstat::Kind::Upload, buffer, memory, bytes.len() as u64);
         Ok(c.buffer_address(buffer))

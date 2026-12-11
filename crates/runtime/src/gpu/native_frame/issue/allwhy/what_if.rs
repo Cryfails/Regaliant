@@ -493,8 +493,9 @@ impl Scope {
                 if let Some(records) = check.records {
                     records.write_to(text);
                 }
-                if check.native.is_some() {
+                if let Some(native) = check.native {
                     text.push_str(" native_predicate=yes");
+                    native.write_branch(text);
                 }
                 if let Some(value) = check.value {
                     let _ = write!(text, " operand={value}");

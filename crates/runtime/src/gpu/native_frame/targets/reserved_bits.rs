@@ -17,7 +17,7 @@
 //! Cost: per draw, one word read and one mask compare per row for the registers of the targets the draw has: 9 rows for a depth target
 //! with every plane and HTILE, 8 for a written colour slot (9 with DCC). No allocation; the rows are a constant table.
 
-use super::{ctx, ColorTarget, DepthTarget, Regs, MAX_COLOR, NativeTargetCheck};
+use super::{ctx, ColorTarget, DepthTarget, Regs, MAX_COLOR};
 
 /// One register of the table: the refusal's name, its address (`stride` bytes apart per colour slot), the bits its fields list.
 struct Row {
@@ -29,8 +29,10 @@ struct Row {
 
 impl Row {
     #[inline]
-    fn check(&self, word: u32) -> NativeTargetCheck {
-        NativeTargetCheck(self.refusal, word & !self.listed == 0)
+    fn permits<const REPORT: bool>(&self, word: u32, slot: u32, visit: Option<&mut Visit<'_>>) -> bool {
+        let rule = DrawRule::new(self.refusal, self.refusal, REGISTERS);
+        decide::<REPORT>(visit, rule, slot as u8, word & !self.listed == 0,
+            Some(u64::from(word)), None, DecisionForm::Exact)
     }
 }
 
@@ -84,7 +86,7 @@ const HTILE: &[Row] = &[
 
 /// The first row of `rows` (slot `n`) whose register has a bit set outside its listed fields.
 fn first(regs: &Regs, rows: &[Row], n: u32) -> Option<&'static str> {
-    rows.iter().find(|r| !r.check(ctx(regs, r.addr + r.stride * n)).1).map(|r| r.refusal)
+    rows.iter().find(|r| !r.permits::<false>(ctx(regs, r.addr + r.stride * n), n, None)).map(|r| r.refusal)
 }
 
 /// Refuses the draw by the name of the first register of its targets that has a reserved bit set: `Ok` when every register the
@@ -115,14 +117,14 @@ fn observe_rows(regs: &Regs, rows: &[Row], slot: u32, evidence: &mut super::Evid
         let addr = row.addr + row.stride * slot;
         if !regs.proven_addr(addr) {
             evidence.unevaluated(row.refusal);
-        } else if !row.check(ctx(regs, addr)).1 {
+        } else if !row.permits::<false>(ctx(regs, addr), slot, None) {
             evidence.failure(row.refusal);
             evidence.detail(row.refusal, format!("{addr:#x}"));
         }
     }
 }
 
-use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::{DecisionForm, DrawRule, REGISTERS, Visit}};
+use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::{DecisionForm, DrawRule, REGISTERS, Visit, decide}};
 
 fn what_if_rows(regs: &Regs, rows: &[Row], slot: u32, selected: Option<bool>, guard: &'static str, visit: &mut Visit<'_>) {
     let evaluate = |visit: &mut Visit<'_>| {
@@ -132,8 +134,16 @@ fn what_if_rows(regs: &Regs, rows: &[Row], slot: u32, selected: Option<bool>, gu
             let word = regs.proven_addr(addr).then(|| ctx(regs, addr));
             match (selected, word) {
                 (Some(false), _) => visit.check(id, slot as u8, Outcome::NotApplicable(guard), word.map(u64::from)),
-                (_, Some(word)) => visit.target_decision(id, slot as u8, Some(u64::from(word)), None, DecisionForm::Exact, row.check(word)),
-                (_, None) => visit.check(id, slot as u8, Outcome::MaskEqual { mask: !row.listed, expected: 0 }, None),
+                (_, Some(word)) => {
+                    row.permits::<true>(word, slot, Some(visit));
+                }
+                (_, None) => {
+                    // The listed bits never affect this decision. The unlisted
+                    // projection is either zero or has at least one bit set.
+                    debug_assert_ne!(!row.listed, 0);
+                    visit.check(id, slot as u8, super::wifdraw::partition_mask(!row.listed, 0,
+                        |word| row.permits::<false>(word, slot, None)), None);
+                }
             }
         }
     };

@@ -425,6 +425,41 @@ pub(in crate::gpu) struct StoredBinding {
 }
 
 impl NativeStore {
+    #[cfg(test)]
+    pub(in crate::gpu) fn draw_lookup_fixture(code: &[u32]) -> (Self, u64) {
+        let mut record = super::tests::sample();
+        record.vs.code = code.to_vec();
+        record.vs.code_hash = crate::gpu::shaders::hash_words(code);
+        let spec = record.vs.key_spec().unwrap();
+        let translated = crate::gpu::shaders::translate_native_code_unkept(code, record.vs.code_hash, spec.clone()).unwrap();
+        (record.flags, record.sgpr_pc, record.bindings) = super::layout::layout(&translated, None, record.push);
+        record.vs.spirv_hash = words_hash(&crate::gpu::spirv_code::module_code_for_objects(&translated.out.spirv));
+        record.vs.write_bits = Some(translated.plan.resources.iter().map(|resource| ResourceWriteBits {
+            written: resource.written,
+            global: match resource.kind {
+                rdna::analysis::ResKind::Buffer => Some(false),
+                rdna::analysis::ResKind::Global => Some(true),
+                _ => None,
+            },
+        }).collect());
+        let checked = vulkan::Sources::check(&record).unwrap();
+        assert!(checked.hashes_match && checked.input_hashes_match);
+        let sources = checked.sources.unwrap();
+        let c = crate::gpu::vk::ctx();
+        let headers = Headers::new(c, &record, sources.modules());
+        let (objects, _) = sources.create(c, c.direct.as_ref().unwrap(), &record, headers).unwrap();
+        let id = record.id();
+        let entry = Staged {
+            objects, headers, vs_spec: spec, ps_spec: None, recipes: sources.recipes,
+            mrt_classes: [None; 8], ps_shader_control: None, pops_delivery_mask: 0,
+        };
+        let mut store = Self::default();
+        let mut missing = 0;
+        assert_eq!(store.admit(id, &record, entry, &mut missing).unwrap(), Ok(id));
+        assert_eq!(missing, 0);
+        (store, record.vs.code_hash)
+    }
+
     pub(in crate::gpu) fn load(c: &runtime_vk::Ctx) -> Option<Self> {
         let paths = PATHS.get()?;
         let start = Instant::now();

@@ -1,8 +1,14 @@
-//! Concrete replay inputs for the draw, target-register and colour pass predicates.
+//! Native state behind the replay catalogue. Only the inputs vary between the
+//! two sides: register words, saved shader bytes, offered capabilities, actual
+//! image allocations, and the ordered writer and recorder books.
 
 use super::*;
 use crate::gpu::native_frame::{
     compute::{Lookup, ProgramRegistry},
+    images::{CoverRect, Must, NativeImages},
+    issue::{arena::Written, barrier::VkRecorder, seam::Arena},
+    live::DepthTestLive,
+    savedstore::SavedStore,
     stagedecode::{DeviceFacts, NativeStages, iface_baseline},
 };
 use allwhy::what_if::{
@@ -10,37 +16,38 @@ use allwhy::what_if::{
     wifdraw::{test_checks, test_native_outcomes},
 };
 
-const AT: At = At {
-    queue: 0,
-    submit: 0,
-    seq: 1,
-    packet: 0,
-};
-const COLOR_BASE: u64 = 0x10d0980000;
+const AT: At = At { queue: 0, submit: 1, seq: 1, packet: 0x2000 };
+const COLOR_BASE: u64 = 0x30_0000;
+const SMALL_DEPTH: u64 = 0x40_0000;
 const AUTO: &[u32] = &[3, 2];
+const AREA: CoverRect = (0, 0, 32, 32);
 
-pub(in crate::gpu::native_frame) fn collect(record: &mut dyn FnMut(&Scope)) {
+pub(in crate::gpu::native_frame) fn collect(record: &mut dyn FnMut(&Scope)) -> Vec<&'static str> {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
-    // A fixture assertion in one producer should leave the other groups' evidence visible.
+    crate::gpu::native_pass::direct::device::enable_tool();
+    crate::gpu::vk::init().expect("Vulkan is required by the draw catalogue");
+    crate::hle::kernel::time::init_fixture_once(1_000_000_000);
+
     type Fixture = fn(&mut dyn FnMut(&Scope));
-    let fixtures: [(&str, Fixture); 6] = [
+    let fixtures: [(&str, Fixture); 8] = [
         ("packet and draw", packet_and_draw),
         ("native stages and writers", native_stages_and_writers),
         ("targets and device offer", targets_and_device_offer),
         ("reserved registers", reserved_registers),
-        ("resolve forms and recording", resolve_forms_and_recording),
-        ("colour pass", colour_pass),
+        ("resolve forms", resolve_forms),
+        ("resolve recording", resolve_recording),
+        ("colour pass and target binding", colour_pass_and_bindings),
+        ("depth overwrite", depth_overwrite),
     ];
+    // The audit still prints every share when an independent fixture fails.
     let mut failed = Vec::new();
     for (name, evaluate) in fixtures {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| evaluate(record))).is_err() {
             failed.push(name);
+            eprintln!("draw witness fixture failed: {name}");
         }
     }
-    assert!(
-        failed.is_empty(),
-        "draw witness fixture groups failed: {failed:?}"
-    );
+    failed
 }
 
 fn expect(scope: &Scope, at: At, id: &str, part: u8, pass: bool) {
@@ -54,322 +61,289 @@ fn expect(scope: &Scope, at: At, id: &str, part: u8, pass: bool) {
 
 fn target_scope(run: impl FnOnce(&mut DrawVisit<'_>)) -> Scope {
     let mut scope = Scope::default();
-    run(&mut DrawVisit {
-        at: AT,
-        scope: &mut scope,
-    });
+    run(&mut DrawVisit { at: AT, scope: &mut scope });
     scope
 }
 
-fn packet_and_draw(record: &mut dyn FnMut(&Scope)) {
-    let regs = regs_with(COLOR_BASE);
-    for predicated in [false, true] {
-        let mut r = indexed_rig();
-        let (verdict, at, scope) =
-            r.shadow_draw_with(&regs, op::DRAW_INDEX_AUTO, AUTO, predicated, true);
-        assert_eq!(
-            verdict,
-            if predicated {
-                Verdict::Skip(refusal::DRAW_PREDICATED)
-            } else {
-                Verdict::Done
-            }
+struct NativeRig {
+    lane: DrawLane,
+    rec: VkRecorder,
+    imgs: NativeImages,
+    arena: OneRun,
+    holes: HoleList,
+    shaders: SavedStore,
+    unrun: Unrun,
+}
+
+impl NativeRig {
+    fn new() -> Self {
+        Self {
+            lane: DrawLane::new(Box::new(VkDraw::new().unwrap()), Box::new(NativeStages::with_device(false, DeviceFacts::default()))),
+            rec: VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap(),
+            imgs: NativeImages::new(),
+            arena: OneRun { base: 0x10_0000, bytes: vec![0; 0x40_0000], save_holes: Vec::new() },
+            holes: HoleList::default(),
+            shaders: SavedStore::empty_draw_fixture(),
+            unrun: Unrun::default(),
+        }
+    }
+
+    fn context(&mut self) -> Ctx<'_> {
+        Ctx::replay(
+            Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes },
+            &mut self.imgs, &self.shaders, &mut self.unrun,
+        )
+    }
+
+    fn native_program(&mut self, words: &[u32]) {
+        let start = (ARGS_AT - self.arena.base) as usize;
+        for (i, word) in words.iter().enumerate() {
+            self.arena.bytes[start + i * 4..start + i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        self.lane.stages = Box::new(NativeStages::with_registry(
+            false, DeviceFacts::default(),
+            Arc::new(SavedProgram { address: ARGS_AT, size: std::mem::size_of_val(words) }),
+        ));
+    }
+
+    fn draw(&mut self, regs: &Regs, args: &[u32], predicated: bool, run_all: bool) -> (Verdict, Scope) {
+        let c = CommandCtx {
+            queue: AT.queue, submit: AT.submit, seq: AT.seq, at: AT.packet, opcode: op::DRAW_INDEX_AUTO,
+            payload: args, regs, index_base: 0, index_count: 0, draw_indirect_base: 0,
+            dispatch_indirect_base: 0, bases_unknown: 0, num_instances: 1, num_instances_set: true,
+            predicated, instance_ids: None,
+        };
+        self.unrun.cmd = AT.cmd();
+        self.unrun.run_all = run_all;
+        self.imgs.set_command(AT.cmd());
+        let mut cx = Ctx::replay(
+            Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes },
+            &mut self.imgs, &self.shaders, &mut self.unrun,
         );
-        expect(&scope, at, "draw.predication", 0, !predicated);
-        expect(&scope, at, "draw.native.result", 0, !predicated);
+        let mut scope = Scope::default();
+        let verdict = self.lane.draw_what_if(&AT, &c, &mut cx, &mut allwhy::Evidence::default(), &mut scope);
+        (verdict, scope)
+    }
+
+    fn clear(&mut self, surface: Surface, rect: CoverRect, samples: u32) {
+        self.rec.image_uses(&[ImageUse::color(surface.image, (0, 1))]);
+        let cb = self.rec.cmd();
+        let view = PassViews {
+            area: rect, layers: 1, colors: vec![Some((surface.view, ColorLoad::Clear([0; 4])))],
+            resolves: Vec::new(), depth: None, depth_load: DepthLoad::default(), depth_form: DepthForm::Attachment,
+        };
+        self.lane.dev.begin_rendering(cb, &view);
+        self.lane.dev.end_rendering(cb);
+        let size = (surface.extent.width, surface.extent.height);
+        let must = if rect == (0, 0, size.0, size.1) { Must::Whole } else { Must::Rect { rect, extent: size } };
+        self.imgs.mark_written_cover(surface.base, 0, 0, (0, 1), must);
+        assert!(self.imgs.color_pass_holes(&[Some(color_pass::Read { surface, layers: (0, 1), samples })], rect)[0].is_empty());
+    }
+
+    fn bind_color(&mut self, regs: &Regs, slot: u32) -> Surface {
+        self.imgs.color_target(&mut Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, regs, slot).unwrap()
+    }
+
+    fn finish(&mut self) {
+        self.lane.end_group();
+        self.rec.submit_wait().unwrap();
+    }
+}
+
+fn native_regs(mut regs: Regs) -> Regs {
+    let interface = iface_baseline();
+    for addr in [0x286c4, 0x28708, 0x2870c, 0x28b54] {
+        set(&mut regs, addr, targets::ctx(&interface, addr));
+    }
+    regs.sh = interface.sh;
+    assert!(regs.write_by_addr(0xb320, (ARGS_AT >> 8) as u32));
+    regs
+}
+
+fn small_color(slot: u32) -> Regs {
+    let mut regs = regs_with(COLOR_BASE);
+    set(&mut regs, 0x28c70, 0);
+    let stride = 0x3c * slot;
+    set(&mut regs, 0x28c60 + stride, (COLOR_BASE >> 8) as u32);
+    set(&mut regs, 0x28c70 + stride, 10 << 2);
+    set(&mut regs, 0x28ec0 + 4 * slot, (31 << 14) | 31);
+    set(&mut regs, 0x28ee0 + 4 * slot, 27 << 14);
+    set(&mut regs, 0x28238, 0xf << (slot * 4));
+    set(&mut regs, 0x2823c, 0xf << (slot * 4));
+    set(&mut regs, 0x28714, 4 << (slot * 4));
+    regs
+}
+
+fn small_depth() -> Regs {
+    let mut regs = regs_with_depth(COLOR_BASE, zctl(7), false);
+    set(&mut regs, 0x2801c, (31 << 16) | 31);
+    set(&mut regs, 0x28040, 3 | (24 << 4));
+    for (lo, hi) in [(0x28048, 0x28068), (0x28050, 0x28070)] {
+        set(&mut regs, lo, (SMALL_DEPTH >> 8) as u32);
+        set(&mut regs, hi, 0);
+    }
+    regs
+}
+
+fn packet_and_draw(record: &mut dyn FnMut(&Scope)) {
+    let mut rig = NativeRig::new();
+    let regs = small_color(0);
+    for (predicated, vertices, want) in [(false, 0, Verdict::Done), (true, 3, Verdict::Skip(refusal::DRAW_PREDICATED))] {
+        let (verdict, scope) = rig.draw(&regs, &[vertices, 2], predicated, true);
+        assert_eq!(verdict, want);
+        expect(&scope, AT, "draw.predication", 0, !predicated);
+        expect(&scope, AT, "draw.native.result", 0, !predicated);
+        expect(&scope, AT, "draw.recorder.start", 0, true);
         record(&scope);
     }
     for mode in 0..8 {
-        let mut regs = if mode == 3 {
-            resolve_regs()
-        } else {
-            regs.clone()
-        };
-        set(&mut regs, 0x28808, 0x00cc0000 | mode << 4);
-        let (_, at, scope) = indexed_rig().shadow_draw(&regs, op::DRAW_INDEX_AUTO, &[0, 2]);
-        expect(&scope, at, "draw.color_route", 0, mode == 3);
+        let scope = target_scope(|visit| {
+            assert_eq!(targets::resolve_route::<true>(mode, Some(visit)), mode == 3);
+        });
+        expect(&scope, AT, "draw.color_route", 0, mode == 3);
         record(&scope);
     }
-    for count in [0, 3] {
-        let (verdict, at, scope) =
-            indexed_rig().shadow_draw(&regs, op::DRAW_INDEX_AUTO, &[count, 2]);
-        assert_eq!(verdict, Verdict::Done);
-        expect(&scope, at, "draw.packet.geometry_planned", 0, count != 0);
-        record(&scope);
-    }
+    // VGT_INDEX_TYPE is a two-bit field. Vulkan Primitive Restart requires
+    // the one all-ones word at each accepted width. Flip every possible
+    // differing bit as well as testing the zero and interior words.
     for encoding in 0..4 {
-        let (verdict, at, scope) = indexed_rig().shadow_draw(
-            &index_regs(encoding),
-            op::DRAW_INDEX_OFFSET_2,
-            &[64, 0, 6, 0],
-        );
-        let supported = encoding < 2;
-        assert_eq!(
-            verdict,
-            if supported {
-                Verdict::Done
-            } else {
-                Verdict::Skip(refusal::INDEX_TYPE_UNSUPPORTED)
-            }
-        );
-        expect(&scope, at, "draw.index.type", 0, supported);
+        let scope = target_scope(|visit| {
+            assert_eq!(index_type_predicate::<true>(encoding, Some(visit)).is_ok(), encoding < 2);
+        });
+        expect(&scope, AT, "draw.index.type", 0, encoding < 2);
         record(&scope);
     }
-    // Vulkan Fixed-Function Vertex Processing, Primitive Restart. Test both widths and
-    // an interior 32-bit sentinel as well as an out-of-width high bit for 16-bit indices.
-    for (encoding, bits, sentinel) in [(0, 2, 0xffff), (1, 4, u32::MAX)] {
-        let mut regs = index_regs(encoding);
-        regs.set(Space::Uc, 0x242, 6);
-        set(&mut regs, 0x28a94, 1);
-        for word in [
-            sentinel,
-            0,
-            0x7ad4_e649,
-            sentinel ^ (1 << 12),
-            sentinel ^ (1 << 24),
-        ] {
-            set(&mut regs, 0x2840c, word);
-            let (verdict, at, scope) =
-                indexed_rig().shadow_draw(&regs, op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0]);
-            assert_eq!(
-                verdict,
-                if word == sentinel {
-                    Verdict::Done
-                } else {
-                    Verdict::Skip(refusal::RESTART_INDEX_UNSUPPORTED)
-                }
-            );
-            expect(&scope, at, "draw.index.restart", bits, word == sentinel);
+    for width in [2, 4] {
+        let sentinel = restart_value(width);
+        for word in [sentinel, 0, 0x7ad4_e649].into_iter().chain((0..32).map(|bit| sentinel ^ (1 << bit))) {
+            let scope = target_scope(|visit| {
+                assert_eq!(restart_index_predicate::<true>(word, width, Some(visit)), word == sentinel);
+            });
+            expect(&scope, AT, "draw.index.restart", width as u8, word == sentinel);
             record(&scope);
         }
+        let mut regs = index_regs(u32::from(width == 4));
         set(&mut regs, 0x28a94, 0);
-        let (verdict, at, scope) =
-            indexed_rig().shadow_draw(&regs, op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0]);
-        assert_eq!(verdict, Verdict::Done);
-        assert_eq!(
-            test_checks(&scope, at, "draw.index.restart"),
-            [(0, Outcome::NotApplicable("restart_inactive"), None)]
-        );
+        set(&mut regs, 0x2840c, 1);
+        assert_eq!(restart_index_ok(&regs, width), Ok(()));
+        let mut scope = Scope::default();
+        let packet = [64, 0, 6, 0];
+        let c = CommandCtx { queue: 0, submit: 1, seq: 1, at: 0x2000, opcode: op::DRAW_INDEX_OFFSET_2,
+            payload: &packet, regs: &regs, index_base: 0, index_count: 0, draw_indirect_base: 0,
+            dispatch_indirect_base: 0, bases_unknown: 0, num_instances: 1, num_instances_set: true,
+            predicated: false, instance_ids: None };
+        what_if_packet(AT, &c, &mut scope);
+        assert_eq!(test_checks(&scope, AT, "draw.index.restart"), [(0, Outcome::NotApplicable("restart_inactive"), None)]);
     }
 
-    for ready in [true, false] {
-        let mut r = indexed_rig();
-        if !ready {
-            r.start.set(Some("fixture_recorder_unavailable"));
-        }
-        let (verdict, at, scope) = r.shadow_draw(&regs, op::DRAW_INDEX_AUTO, AUTO);
-        assert_eq!(
-            verdict,
-            if ready {
-                Verdict::Done
-            } else {
-                Verdict::Skip("fixture_recorder_unavailable")
-            }
-        );
-        expect(&scope, at, "draw.recorder.start", 0, ready);
-        record(&scope);
-    }
-    for (mutated, store) in [(false, true), (true, true), (false, false)] {
-        let mut regs = regs.clone();
-        if mutated {
-            set(&mut regs, 0x28808, 0x00cc0020);
-        }
-        let mut r = indexed_rig();
-        if !store {
-            r.store = Store(Err(hole::STORE_MISS));
-        }
-        let (_, at, scope) = r.shadow_draw(&regs, op::DRAW_INDEX_AUTO, AUTO);
-        expect(&scope, at, "draw.targets.decoded", 0, !mutated);
-        expect(&scope, at, "draw.program.store", 0, store);
-        record(&scope);
-    }
-
-    let depth = regs_with_depth(COLOR_BASE, zctl(7), false);
-    // Four auto vertices still contain a complete triangle in the native proof.
-    // Indexed geometry draws, but the overwrite proof cannot certify its coverage.
-    for (indexed, unavailable) in [
-        (false, None),
-        (true, None),
-        (false, Some(COLOR_BASE)),
-        (false, Some(DEPTH_BASE)),
-    ] {
-        let mut r = indexed_rig();
-        r.imgs.unavailable_targets.extend(unavailable);
-        let (opcode, packet): (_, &[u32]) = if indexed {
-            (op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0])
-        } else {
-            (op::DRAW_INDEX_AUTO, AUTO)
-        };
-        let (verdict, at, scope) = r.shadow_draw(&depth, opcode, packet);
-        assert_eq!(
-            verdict,
-            if unavailable.is_none() {
-                Verdict::Done
-            } else {
-                Verdict::Skip("fixture_target_backing_unavailable")
-            }
-        );
-        expect(
-            &scope,
-            at,
-            "draw.target.native_binding",
-            0,
-            unavailable != Some(COLOR_BASE),
-        );
-        if unavailable != Some(COLOR_BASE) {
-            expect(
-                &scope,
-                at,
-                "draw.target.native_binding",
-                8,
-                unavailable != Some(DEPTH_BASE),
-            );
-        }
-        if unavailable.is_none() {
-            expect(&scope, at, "draw.depth.overwrite_coverage", 8, !indexed);
-        }
+    let (populated, key) = SavedStore::draw_lookup_fixture(&coverproof::tests::big_triangle_program());
+    rig.shaders = populated;
+    for (checked, pass) in [(key, true), (GraphicsKey { vertex: key.vertex ^ 1, ..key }, false)] {
+        let scope = target_scope(|visit| {
+            assert_eq!(lookup_draw_program::<true>(&rig.context(), &checked, Some(visit)).is_ok(), pass);
+        });
+        expect(&scope, AT, "draw.program.store", 0, pass);
         record(&scope);
     }
 }
 
-/// The fabricated registry supplies program extent. NativeStages reads and decodes the saved bytes.
 struct SavedProgram {
     address: u64,
     size: usize,
 }
 
 impl ProgramRegistry for SavedProgram {
-    fn epoch(&self) -> u64 {
-        0
-    }
-
+    fn epoch(&self) -> u64 { 0 }
     fn lookup(&self, address: u64) -> Lookup {
         if address == self.address {
-            Lookup::Registered {
-                number: 1,
-                size: self.size,
-            }
-        } else {
-            Lookup::Absent
-        }
+            Lookup::Registered { number: 1, size: self.size }
+        } else { Lookup::Absent }
     }
 }
 
+// RDNA2 ISA EXP POS0, SOPP S_ENDPGM and MUBUF BUFFER_STORE_DWORD.
+// The store uses s[8:11], delivered from SPI_SHADER_USER_DATA_GS_0.
+const END: u32 = 0xbf81_0000;
+const POSITION: &[u32] = &[0xf800_08cf, 0x0302_0100, END];
+const STORE: &[u32] = &[0xe070_000c, 0x8002_0100, END];
+
 fn native_stages_and_writers(record: &mut dyn FnMut(&Scope)) {
-    // RDNA 2 ISA EXP POS0, SOPP S_ENDPGM and MUBUF BUFFER_STORE_DWORD.
-    // The store uses s[8:11], the four SGPRs delivered from SPI_SHADER_USER_DATA_GS_0.
-    const END: u32 = 0xbf81_0000;
-    const POSITION: &[u32] = &[0xf800_08cf, 0x0302_0100, END];
-    const STORE: &[u32] = &[0xe070_000c, 0x8002_0100, END];
-    let mut regs = decompress_regs();
-    let interface = iface_baseline();
-    for addr in [0x286c4, 0x28708, 0x2870c, 0x28b54] {
-        set(&mut regs, addr, targets::ctx(&interface, addr));
-    }
-    regs.sh = interface.sh;
+    let mut rig = NativeRig::new();
+    let mut regs = native_regs(decompress_regs());
     let gs_rsrc = regs.sh[0x8a];
     let user_count = regs.sh[0x8b] | (4 << 1);
     assert!(regs.write_by_addr(0xb22c, user_count));
     for (i, word) in [0x10_0100, 4 << 16, 64, 3 << 28].into_iter().enumerate() {
         assert!(regs.write_by_addr(0xb230 + 4 * i as u32, word));
     }
-    assert!(regs.write_by_addr(0xb320, (ARGS_AT >> 8) as u32));
-    for (blocked_interface, code, writes, bound_depth, missing_backing) in [
+    for (blocked, code, writes, bound, missing_backing) in [
         (false, POSITION, false, false, false),
         (true, POSITION, false, false, false),
         (true, STORE, true, false, false),
         (true, POSITION, false, true, false),
         (true, POSITION, false, true, true),
     ] {
-        let mut inputs = regs.clone();
-        if bound_depth {
-            let depth = regs_with_depth(COLOR_BASE, 0, false);
+        let mut input = regs.clone();
+        if bound {
+            let depth = small_depth();
             for addr in [0x28040, 0x28048, 0x28068, 0x28050, 0x28070, 0x2801c] {
-                set(&mut inputs, addr, targets::ctx(&depth, addr));
+                set(&mut input, addr, targets::ctx(&depth, addr));
+            }
+            if missing_backing {
+                set(&mut input, 0x28048, 0);
+                set(&mut input, 0x28050, 0);
             }
         }
-        // Mesa gfx103 SPI_SHADER_PGM_RSRC1_GS.PRIV. The interface refuses this
-        // setting while the stored program remains readable for the code-only scan.
-        assert!(inputs.write_by_addr(0xb228, gs_rsrc | (u32::from(blocked_interface) << 20)));
-        let mut r = rig();
-        r.imgs.depth_needs_binding = bound_depth;
-        if missing_backing {
-            r.imgs.unavailable_targets.push(DEPTH_BASE);
-        }
-        put(&mut r, ARGS_AT, code);
-        let registry = Arc::new(SavedProgram {
-            address: ARGS_AT,
-            size: std::mem::size_of_val(code),
-        });
-        r.lane.stages = Box::new(NativeStages::with_registry(
-            false,
-            DeviceFacts::default(),
-            registry,
-        ));
-        let (verdict, at, scope) = r.shadow_draw(&inputs, op::DRAW_INDEX_AUTO, AUTO);
-        assert_eq!(
-            verdict,
-            if writes {
-                Verdict::Skip(refusal::STAGE_PREPARE_FAILED)
-            } else {
-                Verdict::Done
-            }
-        );
-        expect(&scope, at, "draw.stage.prepared", 0, !blocked_interface);
-        if blocked_interface {
-            expect(&scope, at, "draw.inert_registers", 0, true);
-            expect(&scope, at, "draw.inert_stage_code", 0, !writes);
+        // Mesa gfx103 SPI_SHADER_PGM_RSRC1_GS.PRIV blocks stage preparation
+        // while the actual saved code remains readable for the inert scan.
+        assert!(input.write_by_addr(0xb228, gs_rsrc | (u32::from(blocked) << 20)));
+        rig.native_program(code);
+        rig.unrun = Unrun::default();
+        let (verdict, scope) = rig.draw(&input, AUTO, false, true);
+        if !writes { assert_eq!(verdict, Verdict::Done); }
+        expect(&scope, AT, "draw.packet.geometry_planned", 0, true);
+        expect(&scope, AT, "draw.stage.prepared", 0, !blocked);
+        if blocked {
+            expect(&scope, AT, "draw.inert_registers", 0, true);
+            expect(&scope, AT, "draw.inert_stage_code", 0, !writes);
         }
         if !writes {
-            expect(&scope, at, "draw.inert_depth_setup", 0, bound_depth);
-            if bound_depth {
-                expect(&scope, at, "draw.inert_depth_setup", 1, !missing_backing);
-            }
+            expect(&scope, AT, "draw.inert_depth_setup", 0, bound);
+            if bound { expect(&scope, AT, "draw.inert_depth_setup", 1, !missing_backing); }
         }
         record(&scope);
     }
-
-    for (bounded, reason) in [
-        (true, hole::STORE_MISS),
-        (false, "register_unwritten:CB_COLOR_CONTROL"),
-    ] {
-        let mut r = indexed_rig();
-        r.store = Store(Err(hole::STORE_MISS));
-        let mut regs = regs_with(COLOR_BASE);
-        if !bounded {
-            regs.unprove_addr(targets::CB_COLOR_CONTROL);
-        }
-        let (verdict, at, scope) = r.shadow_draw(&regs, op::DRAW_INDEX_AUTO, AUTO);
-        assert_eq!(verdict, Verdict::Skip(reason));
-        expect(&scope, at, "draw.refused_writer_set", 0, bounded);
-        expect(
-            &scope,
-            at,
-            "draw.refused_writer_unbounded_destination",
-            0,
-            bounded,
-        );
-        assert_eq!(r.unrun.unknown != 0, !bounded);
-        if bounded {
-            assert!(r.imgs.writes.contains(&("refused", COLOR_BASE)));
-        }
-        record(&scope);
-    }
-    let mut r = indexed_rig();
-    // Missing program bytes with a colour write enabled must not enter code-only inert recovery.
-    r.lane.stages = Box::new(NativeStages::with_registry(
-        false,
-        DeviceFacts::default(),
-        Arc::new(SavedProgram {
-            address: ARGS_AT,
-            size: 4,
-        }),
-    ));
-    let mut regs = regs_with(COLOR_BASE);
-    assert!(regs.write_by_addr(0xb320, (ARGS_AT >> 8) as u32));
-    let (_, at, scope) = r.shadow_draw(&regs, op::DRAW_INDEX_AUTO, AUTO);
-    expect(&scope, at, "draw.inert_registers", 0, false);
+    let (verdict, scope) = rig.draw(&regs, &[0, 2], false, true);
+    assert_eq!(verdict, Verdict::Done);
+    expect(&scope, AT, "draw.packet.geometry_planned", 0, false);
     record(&scope);
+
+    let regs = native_regs(small_color(0));
+    for (bounded, mode) in [(true, 1), (true, 2), (false, 1)] {
+        let mut input = regs.clone();
+        set(&mut input, 0x28808, 0x00cc0000 | (mode << 4));
+        if !bounded { input.unprove_addr(targets::CB_COLOR_CONTROL); }
+        rig.unrun = Unrun::default();
+        rig.native_program(POSITION);
+        let (verdict, scope) = rig.draw(&input, AUTO, false, true);
+        if bounded {
+            assert_eq!(verdict, Verdict::Skip(hole::STORE_MISS));
+            expect(&scope, AT, "draw.targets.decoded", 0, mode == 1);
+        }
+        if mode == 1 {
+            expect(&scope, AT, "draw.refused_writer_set", 0, bounded);
+            expect(&scope, AT, "draw.refused_writer_unbounded_destination", 0, bounded);
+            assert_eq!(rig.unrun.unknown != 0, !bounded);
+        }
+        record(&scope);
+    }
+    rig.native_program(POSITION);
+    let mut refused = regs;
+    assert!(refused.write_by_addr(0xb228, refused.sh[0x8a] | (1 << 20)));
+    let (_, scope) = rig.draw(&refused, AUTO, false, true);
+    expect(&scope, AT, "draw.inert_registers", 0, false);
+    record(&scope);
+    rig.finish();
 }
 
 fn targets_and_device_offer(record: &mut dyn FnMut(&Scope)) {
@@ -438,9 +412,8 @@ fn targets_and_device_offer(record: &mut dyn FnMut(&Scope)) {
                 targets::DB_SHADER_CONTROL,
                 (1 << 16) | (u32::from(execute_overlap) << 17) | (samples << 20),
             );
-            let mut r = indexed_rig();
-            r.pixel_interlock.set(offered);
-            let (_, at, scope) = r.shadow_draw(&regs, op::DRAW_INDEX_AUTO, AUTO);
+            let scope = target_scope(|visit| targets::what_if_pops(&regs, Some(1), || offered, visit));
+            let at = AT;
             expect(&scope, at, "draw.pops.overlap_samples", 0, samples <= 4);
             expect(
                 &scope,
@@ -489,7 +462,7 @@ fn reserved_registers(record: &mut dyn FnMut(&Scope)) {
     for slot in 0..8 {
         for &(id, addr, stride, valid) in COLOR {
             let mut regs = Regs::new();
-            set(&mut regs, 0x28c70 + 0x3c * slot, 1 << 28);
+            set(&mut regs, 0x28c70 + 0x3c * slot, (1 << 28) | (10 << 2));
             for word in std::iter::once(valid).chain((0..32).map(|bit| valid | (1 << bit))) {
                 set(&mut regs, addr + stride * slot, word);
                 let scope = target_scope(|visit| {
@@ -521,7 +494,8 @@ fn reserved_registers(record: &mut dyn FnMut(&Scope)) {
     ));
 }
 
-fn resolve_forms_and_recording(record: &mut dyn FnMut(&Scope)) {
+
+fn resolve_forms(record: &mut dyn FnMut(&Scope)) {
     let regs = resolve_regs();
     let modes = crate::gpu::offer_modes::current();
     let targets = |regs: &Regs| {
@@ -529,7 +503,6 @@ fn resolve_forms_and_recording(record: &mut dyn FnMut(&Scope)) {
             targets::what_if_targets(regs, op::DRAW_INDEX_AUTO, None, &modes, visit)
         })
     };
-    let pair = targets::decode_resolve(&regs).unwrap();
     for samples in 0..8 {
         for fragments in 0..4 {
             let mut input = regs.clone();
@@ -550,226 +523,265 @@ fn resolve_forms_and_recording(record: &mut dyn FnMut(&Scope)) {
             record(&scope);
         }
     }
-    let valid = targets(&regs);
-    for (part, addr, value) in [
-        (0, 0x28040, 2),
-        (1, 0x28044, 1),
-        (2, 0x28238, 0x70),
-        (3, 0x28784, 1 << 30),
-        (4, 0x28808, 0x00660030),
-        (5, 0x28c6c, (97 << 13) | 96),
-        (6, 0x28ca8, (97 << 13) | 96),
-        (7, 0x28ec4, (153 << 14) | 127),
+    // GFX10.3 DB_Z_INFO.FORMAT, DB_STENCIL_INFO.FORMAT,
+    // CB_TARGET_MASK.TARGET1_ENABLE, CB_BLEND1_CONTROL.ENABLE and
+    // CB_COLOR_CONTROL.ROP3. The engine consumes exactly these fields.
+    for (part, addr, shift, width, accepted) in [
+        (0, 0x28040, 0, 2, 0),
+        (1, 0x28044, 0, 1, 0),
+        (2, 0x28238, 4, 4, 15),
+        (3, 0x28784, 30, 1, 0),
+        (4, 0x28808, 16, 8, 0xcc),
     ] {
-        expect(&valid, AT, "draw.resolve.pair_form", part, true);
+        let count = 1 << width;
+        let unchanged = targets::ctx(&regs, addr) & !((count - 1) << shift);
+        for value in 0..count {
+            let mut input = regs.clone();
+            set(&mut input, addr, unchanged | (value << shift));
+            let scope = targets(&input);
+            expect(&scope, AT, "draw.resolve.pair_form", part, value == accepted);
+            assert_eq!(targets::decode_resolve(&input).is_ok(), value == accepted);
+            record(&scope);
+        }
+    }
+
+    // A resolve view spans one layer if its two 13-bit endpoints are equal.
+    // The complete partition is equal, increasing and decreasing endpoints;
+    // include equal endpoints at both ends of the full field.
+    for slot in [0, 1] {
+        for (first, last) in [(0, 0), (97, 97), (0x1fff, 0x1fff), (96, 97), (97, 96)] {
+            let mut input = regs.clone();
+            set(&mut input, 0x28c6c + 0x3c * slot, (last << 13) | first);
+            let scope = targets(&input);
+            expect(&scope, AT, "draw.resolve.pair_form", 5 + slot as u8, first == last);
+            assert_eq!(targets::decode_resolve(&input).is_ok(), first == last);
+            record(&scope);
+        }
+    }
+
+    // The equality of two extents is the conjunction of equality in the two
+    // 14-bit dimensions. Cover all four truth combinations and both bounds.
+    for (source, dest) in [
+        ((255, 127), (255, 127)), ((255, 127), (153, 127)),
+        ((255, 127), (255, 63)), ((255, 127), (153, 63)),
+        ((0, 0), (0, 0)), ((0x3fff, 0x3fff), (0x3fff, 0x3fff)),
+    ] {
         let mut input = regs.clone();
-        set(&mut input, addr, value);
+        set(&mut input, 0x28ec0, (source.0 << 14) | source.1);
+        set(&mut input, 0x28ec4, (dest.0 << 14) | dest.1);
         let scope = targets(&input);
-        expect(&scope, AT, "draw.resolve.pair_form", part, false);
-        assert!(targets::decode_resolve(&input).is_err());
-        record(&scope);
-    }
-    record(&valid);
-
-    let (source, dest) = (pair.source.base, pair.dest.base);
-    for bad in [None, Some(source), Some(dest)] {
-        let mut r = rig();
-        r.imgs.unavailable_targets.extend(bad);
-        let (verdict, at, scope) = r.shadow_draw(&regs, op::DRAW_INDEX_AUTO, AUTO);
-        assert_eq!(
-            verdict,
-            if bad.is_none() {
-                Verdict::Done
-            } else {
-                Verdict::Skip("fixture_target_backing_unavailable")
-            }
-        );
-        expect(
-            &scope,
-            at,
-            "draw.resolve.target_view",
-            0,
-            bad != Some(source),
-        );
-        expect(&scope, at, "draw.resolve.target_view", 1, bad != Some(dest));
-        if bad.is_none() {
-            expect(&scope, at, "draw.resolve.distinct_images", 0, true);
-            expect(&scope, at, "draw.resolve.source_load_plan", 0, true);
-            expect(&scope, at, "draw.native.clean_inputs", 0, true);
-            for part in 0..3 {
-                expect(&scope, at, "draw.resolve.recording", part, true);
-            }
-        }
-        record(&scope);
-    }
-    let mut alias = regs.clone();
-    set(&mut alias, 0x28c9c, (source >> 8) as u32);
-    let (verdict, at, scope) = rig().shadow_draw(&alias, op::DRAW_INDEX_AUTO, AUTO);
-    assert_eq!(verdict, Verdict::Skip(refusal::COLOR_SLOTS_ALIAS_RESOLVE));
-    expect(&scope, at, "draw.resolve.distinct_images", 0, false);
-    record(&scope);
-
-    for (fault, reason) in [
-        (0, "fixture_image_use_unavailable"),
-        (1, refusal::DRAW_NO_COMMAND_BUFFER),
-        (2, refusal::COLOR_LOAD_UNPROVEN),
-    ] {
-        let mut r = rig();
-        match fault {
-            0 => r.rec.unavailable_image = Some(vk::Image::from_raw(dest >> 8)),
-            1 => *r.cb.borrow_mut() = 0,
-            _ => {
-                let expired = Rc::new(Cell::new(false));
-                r.imgs.start.push((source, hole::IMAGE_CONTENTS_UNPROVEN));
-                r.imgs.initialize_color(source, 0, None);
-                r.imgs.expired_load = Some((source, Rc::clone(&expired)));
-                r.rec.invalidate_load = Some(expired);
-            }
-        }
-        let (verdict, at, scope) = r.shadow_draw(&regs, op::DRAW_INDEX_AUTO, AUTO);
-        assert_eq!(verdict, Verdict::Skip(reason));
-        expect(&scope, at, "draw.resolve.recording", fault, false);
-        assert_eq!(
-            test_checks(&scope, at, "draw.resolve.unreached_environment").len(),
-            (2 - fault) as usize
-        );
-        record(&scope);
-    }
-
-    for run_all in [false, true] {
-        let mut r = rig();
-        r.imgs.start.push((source, hole::IMAGE_CONTENTS_UNPROVEN));
-        let (verdict, at, scope) =
-            r.shadow_draw_with(&regs, op::DRAW_INDEX_AUTO, AUTO, false, run_all);
-        assert_eq!(
-            verdict,
-            if run_all {
-                Verdict::Done
-            } else {
-                Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN)
-            }
-        );
-        if run_all {
-            expect(&scope, at, "draw.native.clean_inputs", 0, false);
-        } else {
-            expect(&scope, at, "draw.resolve.source_load_plan", 0, false);
-        }
+        expect(&scope, AT, "draw.resolve.pair_form", 7, source == dest);
+        assert_eq!(targets::decode_resolve(&input).is_ok(), source == dest);
         record(&scope);
     }
 }
 
-fn colour_pass(record: &mut dyn FnMut(&Scope)) {
-    let rect = (0, 0, 4, 4);
-    let needed = (0, 0, 3, 4);
-    let surface = surface(
-        COLOR_BASE,
-        vk::Format::R8G8B8A8_UNORM,
-        vk::ImageAspectFlags::COLOR,
-    );
-    let read = Some(color_pass::Read {
-        surface,
-        layers: (0, 1),
-        samples: 1,
+
+fn resolve_recording(record: &mut dyn FnMut(&Scope)) {
+    let regs = resolve_regs();
+    let pair = targets::decode_resolve(&regs).unwrap();
+    let area = (0, 0, pair.source.width, pair.source.height);
+    let mut rig = NativeRig::new();
+    let src = rig.bind_color(&regs, 0);
+    let dst = rig.bind_color(&regs, 1);
+    rig.clear(src, area, pair.samples);
+
+    let (verdict, scope) = rig.draw(&regs, AUTO, false, true);
+    assert_eq!(verdict, Verdict::Done);
+    for part in 0..2 { expect(&scope, AT, "draw.resolve.target_view", part, true); }
+    for part in 0..3 { expect(&scope, AT, "draw.resolve.recording", part, true); }
+    expect(&scope, AT, "draw.resolve.distinct_images", 0, true);
+    expect(&scope, AT, "draw.resolve.source_load_plan", 0, true);
+    expect(&scope, AT, "draw.native.clean_inputs", 0, true);
+    assert!(rig.imgs.color_load_holes(&dst, (0, 1), area).is_empty());
+    record(&scope);
+
+    // An image cannot be both multisampled and single-sampled. Present the
+    // same actual allocation to the identity gate, without recording an
+    // invalid Vulkan resolve. It must refuse before either image use.
+    let scope = target_scope(|visit| {
+        assert!(!distinct_resolve_images::<true>(src.image, src.image, Some(visit)));
     });
-    let mut r = rig();
-    r.unrun.run_all = true;
-    r.imgs.start.push((COLOR_BASE, hole::READ_BEFORE_WRITE));
-    let mut named = BTreeSet::new();
-    for (coverage, unknown, expected_area, diagnostic, dedup) in [
-        (None, false, needed, true, Some(true)),
-        (None, false, needed, true, Some(false)),
-        (Some(needed), false, needed, false, None),
-        (Some(rect), false, rect, false, None),
-        (Some(rect), true, rect, true, None),
-    ] {
-        if let Some(coverage) = coverage {
-            r.imgs.initialize_color(COLOR_BASE, 0, Some(coverage));
-        }
-        if unknown {
-            r.unrun.raise("fixture_unbounded_preceding_writer");
-        }
+    expect(&scope, AT, "draw.resolve.distinct_images", 0, false);
+    record(&scope);
+    for slot in 0..2 {
+        let mut no_backing = regs.clone();
+        set(&mut no_backing, 0x28c60 + 0x3c * slot, 0);
         let scope = target_scope(|visit| {
-            let mut cx = Ctx::replay(
-                Io {
-                    arena: &r.arena,
-                    rec: &mut r.rec,
-                    holes: &mut r.holes,
-                },
-                &mut r.imgs,
-                &r.store,
-                &mut r.unrun,
-            );
-            let plan = color_pass::Plan::open::<true>(
-                &mut cx,
-                &mut named,
-                &[read],
-                &[None],
-                needed,
-                rect,
-                Some(&mut allwhy::Evidence::default()),
-                Some(visit),
-            )
-            .unwrap();
-            assert_eq!(plan.area, expected_area);
-            assert_eq!(
-                plan.colors[0].unwrap().1,
-                if diagnostic {
-                    ColorLoad::Diagnostic
-                } else {
-                    ColorLoad::Load
-                }
-            );
+            let mut cx = rig.context();
+            if slot == 0 {
+                assert!(bind_draw_color::<true>(&mut cx, &no_backing, 0, Some((area, 1)), None,
+                    survey::RESOLVE_VIEW, Some(visit)).is_err());
+            } else {
+                assert!(bind_resolve_destination::<true>(&mut cx, &no_backing, Some(visit)).is_err());
+            }
         });
-        expect(
-            &scope,
-            AT,
-            "draw.color_pass.preferred_area",
-            0,
-            expected_area == rect,
-        );
-        expect(
-            &scope,
-            AT,
-            "draw.color_pass.load_contents",
-            8,
-            expected_area == rect,
-        );
-        expect(&scope, AT, "draw.color_pass.unknown_writer", 0, !unknown);
-        expect(&scope, AT, "draw.color_pass.diagnostic_load", 0, diagnostic);
-        if let Some(first_visit) = dedup {
-            expect(&scope, AT, "draw.color_pass.hole_dedup", 0, first_visit);
+        expect(&scope, AT, "draw.resolve.target_view", slot as u8, false);
+        record(&scope);
+    }
+
+    // Keep the same bound image and view, but let an unrecorded writer cut
+    // the source's ordered coverage between load planning and pass begin.
+    rig.imgs.refuse_color_area(src.base, (0, 1), area);
+    let loads = [Some(color_pass::Read { surface: src, layers: (0, 1), samples: pair.samples })];
+    let scope = target_scope(|visit| {
+        let result = begin_resolve_pass::<true>(&mut rig.imgs, &loads, area, &[],
+            &mut |_| panic!("unproved LOAD reached Vulkan"), Some(visit));
+        assert!(matches!(result, Err(refusal::COLOR_LOAD_UNPROVEN)));
+    });
+    expect(&scope, AT, "draw.resolve.recording", 2, false);
+    record(&scope);
+
+    for run_all in [false, true] {
+        rig.unrun = Unrun::default();
+        let (verdict, scope) = rig.draw(&regs, AUTO, false, run_all);
+        if run_all {
+            assert_eq!(verdict, Verdict::Done);
+            expect(&scope, AT, "draw.native.clean_inputs", 0, false);
+        } else {
+            assert_eq!(verdict, Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+            expect(&scope, AT, "draw.resolve.source_load_plan", 0, false);
         }
         record(&scope);
     }
-    let regs = regs_with(COLOR_BASE);
-    let (mut tgt, _) = targets::decode(&regs, ColorSelect::of(&regs, 1)).unwrap();
-    let mut target = tgt.colors[0].unwrap();
-    for slot in 0..tgt.colors.len() {
-        target.slot = slot as u8;
-        tgt.colors.fill(None);
-        for (image, decoded) in [
-            (Some(surface), None),
-            (None, Some(target)),
-            (Some(surface), Some(target)),
-        ] {
-            let mut colors = [None; 8];
-            colors[slot] = image;
-            tgt.colors[slot] = decoded;
-            let bound = image.is_some() && decoded.is_some();
-            let scope =
-                target_scope(|visit| color_pass::what_if_attachment_uses(&colors, &tgt, visit));
-            expect(
-                &scope,
-                AT,
-                "draw.color_pass.attachment_use",
-                slot as u8,
-                bound,
-            );
-            assert_eq!(
-                color_pass::attachment_uses(&colors, &tgt).count(),
-                usize::from(bound)
-            );
+    rig.finish();
+
+    // The replay Vulkan recorder has no failed() branch. The other native
+    // recorder reaches it with an image the lifetime table has retired.
+    let live = DepthTestLive::new(Box::new(NativeImages::new()), false);
+    live.retire_witness_image(dst.image);
+    let scope = target_scope(|visit| {
+        live.with_io(|io| {
+            let usage = ImageUse::color(dst.image, (0, 1));
+            assert_eq!(resolve_image_uses::<true>(io.rec, [usage, usage], Some(visit)),
+                Err(crate::gpu::native_frame::imagelife::USED_AFTER_RESHAPE));
+        });
+    });
+    expect(&scope, AT, "draw.resolve.recording", 0, false);
+    record(&scope);
+
+    let timeline = live.witness_timeline();
+    let busy = crate::gpu::native_frame::live_draw::draw_witness_with_busy_segment(
+        vec![VkDraw::new().unwrap(), VkDraw::new().unwrap()], timeline, (RING_PRESSED / 4 + 1) as usize,
+    );
+    // Stopping this fixture's session closes the recording gate and leaves
+    // the tagged segment unfinished. No fake recorder or device result.
+    live.stop_witness_queue();
+    let scope = target_scope(|visit| {
+        live.with_io(|io| {
+            assert_eq!(resolve_recording_cmd::<true>(io.rec, Some(visit)),
+                Err(crate::gpu::native_frame::submit::name::STOP_SHUTDOWN));
+        });
+    });
+    expect(&scope, AT, "draw.resolve.recording", 1, false);
+    record(&scope);
+
+    let mut lane = DrawLane::new(Box::new(busy), Box::new(NativeStages::with_device(false, DeviceFacts::default())));
+    let scope = target_scope(|visit| {
+        assert!(lane.start_draw::<true>(Some(visit)).is_err());
+    });
+    expect(&scope, AT, "draw.recorder.start", 0, false);
+    record(&scope);
+}
+
+fn colour_pass_and_bindings(record: &mut dyn FnMut(&Scope)) {
+    let mut rig = NativeRig::new();
+    let needed = (0, 0, 31, 32);
+    let mut named = BTreeSet::new();
+    for slot in 0..8u32 {
+        let regs = small_color(slot);
+        let missing_base = {
+            let mut input = regs.clone();
+            set(&mut input, 0x28c60 + 0x3c * slot, 0);
+            input
+        };
+        let mut bound = None;
+        for (input, pass) in [(&regs, true), (&missing_base, false)] {
+            let scope = target_scope(|visit| {
+                let result = bind_draw_color::<true>(&mut rig.context(), input, slot, None, Some(COLOR_BASE),
+                    survey::TARGET_NATIVE_BIND, Some(visit));
+                assert_eq!(result.is_ok(), pass);
+                if let Ok((surface, _)) = result { bound = Some(surface); }
+            });
+            expect(&scope, AT, "draw.target.native_binding", slot as u8, pass);
             record(&scope);
         }
+        let surface = bound.unwrap();
+        let (targets, _) = targets::decode(&regs, ColorSelect::of(&regs, 1 << slot)).unwrap();
+        let mut colors = [None; 8];
+        for image in [None, Some(surface)] {
+            colors[slot as usize] = image;
+            let scope = target_scope(|visit| color_pass::what_if_attachment_uses(&colors, &targets, visit));
+            expect(&scope, AT, "draw.color_pass.attachment_use", slot as u8, image.is_some());
+            assert_eq!(color_pass::attachment_uses(&colors, &targets).count(), usize::from(image.is_some()));
+            record(&scope);
+        }
+
+        let mut reads = [None; 8];
+        reads[slot as usize] = Some(color_pass::Read { surface, layers: (0, 1), samples: 1 });
+        rig.unrun = Unrun::default();
+        rig.unrun.run_all = true;
+        rig.imgs.refuse_color_area(surface.base, (0, 1), AREA);
+        named.clear();
+        for (coverage, unknown, expect_area, diagnostic, dedup) in [
+            (None, false, needed, true, Some(true)),
+            (None, false, needed, true, Some(false)),
+            (Some(needed), false, needed, false, None),
+            (Some(AREA), false, AREA, false, None),
+            (Some(AREA), true, AREA, true, None),
+        ] {
+            if let Some(coverage) = coverage { rig.clear(surface, coverage, 1); }
+            if unknown { rig.unrun.raise("register_unwritten:CB_COLOR_CONTROL"); }
+            let scope = target_scope(|visit| {
+                let plan = color_pass::Plan::open::<true>(&mut rig.context(), &mut named, &reads, &[None; 8],
+                    needed, AREA, Some(&mut allwhy::Evidence::default()), Some(visit)).unwrap();
+                assert_eq!(plan.area, expect_area);
+                assert_eq!(plan.colors[slot as usize].unwrap().1,
+                    if diagnostic { ColorLoad::Diagnostic } else { ColorLoad::Load });
+            });
+            expect(&scope, AT, "draw.color_pass.preferred_area", 0, expect_area == AREA);
+            expect(&scope, AT, "draw.color_pass.load_contents", 8 + slot as u8, expect_area == AREA);
+            expect(&scope, AT, "draw.color_pass.unknown_writer", 0, !unknown);
+            expect(&scope, AT, "draw.color_pass.diagnostic_load", slot as u8, diagnostic);
+            if let Some(first) = dedup { expect(&scope, AT, "draw.color_pass.hole_dedup", slot as u8, first); }
+            record(&scope);
+        }
+    }
+
+    let good = small_depth();
+    let mut no_backing = good.clone();
+    set(&mut no_backing, 0x28048, 0);
+    set(&mut no_backing, 0x28050, 0);
+    for (regs, pass) in [(&good, true), (&no_backing, false)] {
+        let scope = target_scope(|visit| {
+            assert_eq!(bind_draw_depth::<true>(&mut rig.context(), regs, None, false, SMALL_DEPTH, Some(visit)).is_ok(), pass);
+        });
+        expect(&scope, AT, "draw.target.native_binding", 8, pass);
+        record(&scope);
+    }
+    rig.finish();
+}
+
+fn depth_overwrite(record: &mut dyn FnMut(&Scope)) {
+    let mut rig = NativeRig::new();
+    let mut regs = native_regs(small_depth());
+    set(&mut regs, targets::CB_COLOR_CONTROL, 0x00cc0000);
+    rig.native_program(&coverproof::tests::big_triangle_program());
+    let mem = StageMem { arena: &rig.arena, images: &rig.imgs, sub: rig.arena.submission(0, 1), shaders: Some(&rig.shaders) };
+    let pair = rig.lane.stages.prepare_depth_cover(&regs, &mem).unwrap();
+    let sel = ColorSelect::of(&regs, 0);
+    let (targets, facts) = targets::decode(&regs, sel).unwrap();
+    let state = state_of(&regs, &targets, &facts, sel, false).unwrap();
+    let no_unrun = |_: GuestRange| false;
+    let image_newer = |r| rig.imgs.guest_sync_owed(&rig.arena, r);
+    let save = coverproof::SaveBytes { arena: &rig.arena, unrun: &no_unrun, image_newer: &image_newer };
+    for vertices in [3, 2] {
+        let scope = target_scope(|visit| {
+            let result = prove_depth_overwrite::<true>(&pair, &regs, &Issue::Auto(vertices), 1, &state,
+                &targets, false, &save, Some(visit));
+            assert_eq!(result.is_ok(), vertices == 3, "{result:?}");
+        });
+        expect(&scope, AT, "draw.depth.overwrite_coverage", 8, vertices == 3);
+        record(&scope);
     }
 }

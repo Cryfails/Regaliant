@@ -978,7 +978,6 @@ fn row_domains(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
     // ISA Table 45 gives all nine FORMAT bits. The descriptor does not
     // encode an offer. For each encoding the row must follow the native
     // format resolver under the very same immutable device facts.
-    let mut shadow = [0; 8];
     let format_cases = [false, true].into_iter().flat_map(|extensions| {
         [false, true].into_iter().flat_map(move |strict| {
             (0..1u32 << TS_FORMAT_BITS).map(move |format| (extensions, strict, format))
@@ -991,11 +990,8 @@ fn row_domains(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
         // explicit empty feature map drives the extension refusals.
         if format == 0 {
             vkformat::made_up_device((!extensions).then(|| (true, Default::default())));
-            shadow = vkformat::what_if_format_blocks().expect("test device offers are present");
         }
         let available = vkformat::resolve(format as u16).is_ok();
-        let shadow_pass = shadow[(format / 64) as usize] & (1 << (format % 64)) != 0;
-        assert_eq!(shadow_pass, available, "missing-writer FORMAT class {format}");
         let candidate = row(format, 9, 1);
         let accepted = if strict {
             // OBSERVE=false still has to reach the very same marker.
@@ -1197,8 +1193,9 @@ fn row_domains(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
             compute::read_table_with_offer(&guest, source, false, Some(d2), || Some(test_offer(1)))
         });
         assert_eq!(
-            marked, 0,
-            "missing dword {omitted} cannot decide row format"
+            marked,
+            if omitted == 1 { 0b11 } else { 0 },
+            "only an absent FORMAT dword runs the shadow admission checks"
         );
         assert!(
             matches!(result, Ok(TableRead::Cpu(rows, gaps)) if rows[0].is_none() && gaps.len() == 1)
@@ -1245,6 +1242,132 @@ fn row_domains(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
     );
 }
 
+#[test]
+fn missing_table_format_writer_uses_both_shared_admission_edges() {
+    use super::super::super::{Rule, template_for};
+
+    let _audit = DecisionAudit::begin();
+    let _device = FormatOffer::empty_extension_features();
+    let mut plan = Plan {
+        resources: vec![table(vsharp(WORDS, 64))],
+        ..Default::default()
+    };
+    plan.table_grids.insert(4, 0);
+    let bindings = RecordedBindings::new(&plan);
+    let format_addr = WORDS + 4;
+    let mut writers = Unrun { run_all: true, cmd: 1, ..Unrun::default() };
+    writers.note(GuestRange { base: format_addr, len: 4 });
+    for extensions in [false, true] {
+        vkformat::made_up_device((!extensions).then(|| (true, Default::default())));
+        for on_device in [false, true] {
+            let mut stale = RangeSet::default();
+            if on_device {
+                stale.add(WORDS + 28, WORDS + 32);
+            }
+            for (missing_writer, sample) in [
+                (true, None), (true, Some(56u16)), (true, Some(511)), (false, Some(56)),
+            ] {
+                let format = sample.unwrap_or(56);
+                let mut memory = Memory::new();
+                memory.put(WORDS, &[1, u32::from(format) << 20, 0, 9 << 28, 0, 0, 0, 0]);
+                // A later D3 row is usable only when the D2 row did not
+                // establish the dimension. Its own FORMAT word is known.
+                memory.put(WORDS + 32, &[2, 56 << 20, 0, 10 << 28, 0, 0, 0, 0]);
+                let mut scope = Scope::default();
+                let capture = Capture::new(AT, &mut scope, 11);
+                let lax = RefCell::default();
+                let guest = GuestReader::<true, _> {
+                    arena: &memory,
+                    stale: &stale,
+                    unrun: missing_writer.then_some(BookRef::Plain(&writers)),
+                    blanket: true,
+                    log: None,
+                    sub: None,
+                    lax: sample.is_some().then_some(&lax),
+                    watch: &capture,
+                };
+                let source = compute::table_source(&guest, &plan, 0, &bindings, &[], 0, &mut ()).unwrap();
+                let result = compute::read_table_with_offer(&guest, source, true, None, || Some(test_offer(2)));
+                let offered = vkformat::resolve(format).is_ok();
+                if sample.is_none() {
+                    assert!(matches!(result, Err(why) if why.verdict == compute::refusal::UNRUN_WRITER_READ));
+                } else if on_device {
+                    assert!(matches!(result, Ok(TableRead::Device(rows)) if rows.len() == 2));
+                } else {
+                    assert!(matches!(result, Ok(TableRead::Cpu(rows, gaps)) if gaps.is_empty()
+                        && rows[0].is_some() == offered && rows[1].is_none() == offered));
+                }
+
+                let checks = &scope.checks[&AT];
+                let row_checks = |row, rule| checks.iter().filter(move |check| {
+                    check.rule == Rule::Range(rule) && check.site.is_some_and(|site| site.row == Some(row))
+                });
+                if !on_device && missing_writer {
+                    for row in [0, 1] {
+                        let usable = row_checks(row, R::TableRowUsable).map(|check| check.outcome).collect::<Vec<_>>();
+                        assert_eq!(usable, [Outcome::Unresolved("table_row_inputs_unproved")]);
+                        assert!(row_checks(row, R::TableSelection).any(|check| {
+                            check.reason == Some("table_slot_requires_usable_descriptor_and_nonzero_registered_view")
+                        }));
+                    }
+                    assert!(row_checks(1, R::TableRowDim).any(|check| {
+                        check.outcome == Outcome::Unresolved("earlier_table_row_format_unproved")
+                    }));
+                } else if !on_device {
+                    assert!(row_checks(1, R::TableRowDim).any(|check| check.outcome == Outcome::Exact(false)));
+                }
+
+                let mut masks = BTreeMap::new();
+                let mut hits = [0u8; 1 << TS_FORMAT_BITS];
+                let mut exact = 0;
+                for check in row_checks(0, R::TableRowFormat) {
+                    assert_eq!(check.site.unwrap().predicate, Some(ROW_FORMAT.owner));
+                    match check.outcome {
+                        Outcome::Selector { taken, route } => {
+                            assert_eq!(route, ROW_FORMAT.branch);
+                            assert_eq!(check.reason, Some("decisive_table_visit"));
+                            let encoding = check.value.unwrap() as u16;
+                            assert_eq!(taken, vkformat::resolve(encoding).is_ok(), "FORMAT {encoding}");
+                            hits[usize::from(encoding)] += 1;
+                        }
+                        Outcome::Finite { encodings: 64, pass_bits } => {
+                            assert!(check.assumption.is_none());
+                            let base = u16::from(check.part) * 64;
+                            assert_eq!(check.value, Some(u64::from(base)));
+                            assert!(masks.insert(base, pass_bits).is_none());
+                            let label = match pass_bits {
+                                0 => "FAILS-FOR-ALL",
+                                u64::MAX => "PASSES-FOR-ALL",
+                                _ => "DEPENDS",
+                            };
+                            assert!(template_for(check.outcome, "-").contains(&format!("outcome={label} ")));
+                        }
+                        Outcome::Exact(pass) => {
+                            assert_eq!(check.value, sample.map(u64::from));
+                            assert_eq!(pass, offered);
+                            assert_eq!(check.assumption, missing_writer.then_some("skipped_writers_leave_this_dword_unchanged"));
+                            exact += 1;
+                        }
+                        other => panic!("unexpected FORMAT outcome: {other:?}"),
+                    }
+                }
+
+                assert_eq!(exact, usize::from(sample.is_some()));
+                assert_eq!(masks.len(), if missing_writer { 8 } else { 0 });
+                for (encoding, hits) in hits.into_iter().enumerate() {
+                    let encoding = encoding as u16;
+                    let sampled_cpu_row = !on_device && sample == Some(encoding);
+                    assert_eq!(hits, u8::from(missing_writer) + u8::from(sampled_cpu_row), "FORMAT {encoding}");
+                    if missing_writer {
+                        let mask = masks[&(encoding / 64 * 64)];
+                        assert_eq!(mask & (1 << (encoding % 64)) != 0, vkformat::resolve(encoding).is_ok(), "FORMAT {encoding}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Swizzle {
     swizzled: bool,
@@ -1261,10 +1384,21 @@ const STRIDE_BITS: u32 = 14;
 const INDEX_STRIDE_BITS: u32 = 2;
 const ELEMENT_BYTES: u64 = 4;
 const SWIZZLE_GROUPS: [u64; 1 << INDEX_STRIDE_BITS] = [8, 16, 32, 64];
+const INDEX_MODES: [(bool, bool); 3] = [(false, false), (true, false), (true, true)];
+const OOB_MODES: u32 = 4;
 const STRIDE_VALUES: u64 = 1 << STRIDE_BITS;
-const SWIZZLE_COVER: &str = "Every legal 14-bit stride, all four INDEX_STRIDE encodings and every effective index residue at the only element size (4 bytes). For a fixed residue, advancing one group adds exactly INDEX_STRIDE * STRIDE. ADD_TID translates the effective index; it does not change the quotient/residue equation.";
+const SWIZZLE_COVER: &str = "Each OOB_SELECT, every legal STRIDE, every INDEX_STRIDE and each effective index residue in consecutive groups, with ADD_TID off or on at either wave width. A group step adds INDEX_STRIDE * STRIDE; an offset stripe step adds INDEX_STRIDE * 4. For linear ADD_TID the byte end is affine in the effective index and INDEX_STRIDE is unused.";
 
 impl Swizzle {
+    fn descriptor(self, group_code: u32, count: u64) -> Vsharp {
+        Vsharp::decode(&[
+            WORDS as u32,
+            (u32::from(self.swizzled) << 31) | ((self.stride as u32) << 16),
+            count as u32,
+            (self.select << 28) | (1 << 24) | (group_code << 21) | (u32::from(self.add_tid) << 23),
+        ])
+    }
+
     fn index(self, index: u32) -> u64 {
         u64::from(index)
             + match (self.add_tid, self.wave64) {
@@ -1343,30 +1477,52 @@ impl Swizzle {
 }
 
 fn swizzled_extent(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
-    // Select 2 (nonzero count) admits every proved index without clamping.
-    // It exposes the same physical extent calculation as selects 0, 1
-    // and 3 once those modes have chosen their effective operands.
-    let geometry = (0..STRIDE_VALUES)
-        .step_by(ELEMENT_BYTES as usize)
-        .flat_map(|stride| {
-            SWIZZLE_GROUPS
-                .into_iter()
-                .enumerate()
-                .flat_map(move |(code, group)| {
-                    let layout = Swizzle {
-                        swizzled: true,
-                        add_tid: false,
-                        wave64: false,
-                        group,
-                        stride,
-                        select: 2,
+    let modes = (0..OOB_MODES).flat_map(|select| {
+        SWIZZLE_GROUPS.into_iter().enumerate().map(move |(code, group)| (select, code as u32, group))
+    });
+    // Table 35 selects the effective operands. Force the index clamp in
+    // modes 0 and 1, bound only the vector reach in mode 0, and supply the
+    // smallest passing count in mode 3. The separate bounds cases below
+    // cross each comparison with a changed input, including absent reach.
+    let geometry = modes.clone().flat_map(|(select, code, group)| {
+        INDEX_MODES.into_iter().enumerate().flat_map(move |(mode, (add_tid, wave64))| {
+            (0..STRIDE_VALUES).step_by(ELEMENT_BYTES as usize).flat_map(move |stride| {
+                let layout = Swizzle { swizzled: true, add_tid, wave64, group, stride, select };
+                let tid = layout.index(0);
+                let start = tid.div_ceil(group) * group;
+                (start..start + 2 * group).map(move |index| {
+                    let scalar = 4;
+                    let vector = match select {
+                        0 => stride + 16,
+                        3 => stride,
+                        _ => stride + ELEMENT_BYTES,
                     };
-                    (0..2 * group).map(move |index| {
-                        let reach = (index as u32, stride.max(ELEMENT_BYTES) as u32, 4);
-                        (layout, code as u32, 1, Some(reach), true)
-                    })
+                    let count = match select {
+                        0 | 1 => index + 1,
+                        2 => 1,
+                        _ => layout.end(index, vector, scalar).max(index + 1).max(vector + scalar),
+                    };
+                    let shader_index = index - tid + u64::from(select <= 1);
+                    let reach = (shader_index as u32, vector as u32, scalar as u32);
+                    (layout, code, count, Some(reach), Some((mode, start)))
                 })
-        });
+            })
+        })
+    });
+    // With SWIZZLE_ENABLE clear and ADD_TID set, Table 37 gives the
+    // linear expression stride * index + offset. The adjacent indices
+    // check its slope for every stride; INDEX_STRIDE has no effect on
+    // it. Test both wave widths, every encoding, and mode 3's refusal.
+    let linear = modes.flat_map(|(select, code, group)| {
+        [false, true].into_iter().flat_map(move |wave64| {
+            (0..STRIDE_VALUES).flat_map(move |stride| {
+                let layout = Swizzle { swizzled: false, add_tid: true, wave64, group, stride, select };
+                [0, 1].map(|index| {
+                    (layout, code, layout.index(1) + 1, Some((index, stride as u32 + 1, 4)), None)
+                })
+            })
+        })
+    });
 
     // The mode comparisons read: zero/nonzero count and stride, swizzle
     // and ADD_TID flags, optional finite reach, index below/at/above the
@@ -1379,7 +1535,7 @@ fn swizzled_extent(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
     // within-group/stripe terms. ADD_TID adds 0, 31 or 63 before this.
     let mut layouts = Vec::new();
     for (code, group) in SWIZZLE_GROUPS.into_iter().enumerate() {
-        for select in 0..4 {
+        for select in 0..OOB_MODES {
             for wave64 in [false, true] {
                 // For guard coverage, 0 is distinct. Nonzero stride
                 // only affects legality modulo 4 and the translated cuts.
@@ -1454,60 +1610,55 @@ fn swizzled_extent(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
                 cuts.extend([i, i + 1, i + 2, end, end + 1, b + s, b + s + 1]);
             }
             for count in windows(DWORD_MAX, &cuts) {
-                case_list.push((layout, index_stride, count, reach, false));
+                case_list.push((layout, index_stride, count, reach, None));
             }
         }
         case_list
     });
 
     let mut res = resource(ResKind::Buffer, vec![]);
-    let mut geometry_visits =
-        vec![[[0u64; 2]; SWIZZLE_GROUPS.len()]; (STRIDE_VALUES / ELEMENT_BYTES) as usize];
+    let mut geometry_visits = std::array::from_fn::<_, { OOB_MODES as usize }, _>(|_| {
+        INDEX_MODES.map(|_| vec![[[0u64; 2]; SWIZZLE_GROUPS.len()]; (STRIDE_VALUES / ELEMENT_BYTES) as usize])
+    });
     partitions.prove(
         watch,
         BYTE_EXTENT,
         SWIZZLE_COVER,
-        geometry.chain(bounds),
+        geometry.chain(linear).chain(bounds),
         |(layout, index_stride, count, reach, geometry)| {
-            let raw = [
-                WORDS as u32,
-                (u32::from(layout.swizzled) << 31) | ((layout.stride as u32) << 16),
-                count as u32,
-                (layout.select << 28)
-                    | (1 << 24)
-                    | (index_stride << 21)
-                    | (u32::from(layout.add_tid) << 23),
-            ];
-            let v = Vsharp::decode(&raw);
+            let v = layout.descriptor(index_stride, count);
             res.proven_extent = reach.map(|_| 32);
             (res.proven_index, res.proven_voffset, res.proven_soffset) = reach.unwrap_or_default();
             let actual = compute::buffer_range_with(&v, &res, true, layout.wave64, watch);
             let expected = layout.expected(count, reach);
-            assert_eq!(actual, expected, "{raw:?} {layout:?} reach {reach:?}");
-            if geometry {
+            assert_eq!(actual, expected, "{:?} {layout:?} reach {reach:?}", v.raw);
+            if let Some((mode, start)) = geometry {
                 let proof = reach.expect("geometry case has a finite reach");
-                let index = layout.index(proof.0);
-                geometry_visits[(layout.stride / ELEMENT_BYTES) as usize][index_stride as usize]
-                    [(index / layout.group) as usize] |= 1 << (index % layout.group);
+                let index = if layout.select <= 1 { count - 1 } else { layout.index(proof.0) };
+                geometry_visits[layout.select as usize][mode][(layout.stride / ELEMENT_BYTES) as usize]
+                    [index_stride as usize][((index - start) / layout.group) as usize] |= 1 << (index % layout.group);
             }
             Some(expected.is_ok())
         },
     );
     // Independently require a bit for every residue in every legal
-    // stride/group pair, in the initial group and after one group advance.
+    // layout/stride pair, in two consecutive full groups for that ADD_TID.
     // A shortened fixture iterator must fail even if both edges still fire.
-    for (stride_slot, stride) in geometry_visits.into_iter().enumerate() {
-        for (index_stride, quotients) in stride.into_iter().enumerate() {
-            let group = SWIZZLE_GROUPS[index_stride];
-            let required = u64::MAX >> (64 - group);
-            for (quotient, covered) in quotients.into_iter().enumerate() {
-                let missing = required & !covered;
-                assert_eq!(
-                    missing,
-                    0,
-                    "stride {}, index stride {group}, quotient {quotient}, element {ELEMENT_BYTES}, missing residue mask {missing:#018x}\nCovering argument: {SWIZZLE_COVER}",
-                    stride_slot as u64 * ELEMENT_BYTES
-                );
+    for (select, modes) in geometry_visits.into_iter().enumerate() {
+        for (mode, strides) in modes.into_iter().enumerate() {
+            for (stride, groups) in strides.into_iter().enumerate() {
+                for (index_stride, quotients) in groups.into_iter().enumerate() {
+                    let group = SWIZZLE_GROUPS[index_stride];
+                    let required = u64::MAX >> (64 - group);
+                    for (quotient, covered) in quotients.into_iter().enumerate() {
+                        let missing = required & !covered;
+                        assert_eq!(
+                            missing, 0,
+                            "select {select}, index mode {mode}, stride {}, index stride {group}, group step {quotient}, missing residues {missing:#018x}\nCovering argument: {SWIZZLE_COVER}",
+                            stride as u64 * ELEMENT_BYTES
+                        );
+                    }
+                }
             }
         }
     }
@@ -1531,6 +1682,30 @@ fn swizzled_extent(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
         compute::buffer_range_with(&v, &res, false, true, watch),
         Err(crate::gpu::native_frame::fmtbuf::refusal::SWIZZLED_ADDRESSING)
     );
+
+    // Table 37 CACHE_SWIZZLE changes the L0 cache bank, so it must not
+    // change the byte extent or send a plain linear V# to this predicate.
+    for select in 0..OOB_MODES {
+        for code in 0..(1 << INDEX_STRIDE_BITS) {
+            for (swizzled, add_tid) in [(false, false), (false, true), (true, false), (true, true)] {
+                let layout = Swizzle { swizzled, add_tid, select, ..layout };
+                let v = layout.descriptor(code, 128);
+                let mut raw = v.raw;
+                raw[1] |= 1 << 30;
+                let cached = Vsharp::decode(&raw);
+                assert!(cached.cache_swizzle());
+                let original = compute::buffer_range(&v, &res, true, false);
+                let (observed, edges) = watch.sample(BYTE_EXTENT, || {
+                    compute::buffer_range_with(&cached, &res, true, false, watch)
+                });
+                assert_eq!(observed, original);
+                if !swizzled && !add_tid {
+                    assert_eq!(edges, 0);
+                    assert_eq!(observed, Ok(compute::buffer_bytes(&v, &res)));
+                }
+            }
+        }
+    }
 }
 
 fn survey_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {

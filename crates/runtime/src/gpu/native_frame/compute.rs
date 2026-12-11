@@ -2680,7 +2680,10 @@ fn observe_table_source_domain(entry_count: Option<u64>, watch: impl Watch) {
     watch.record(R::TableCapacity, 1, RangeOutcome::UnsignedWindow { lo: 0, hi: 32 * (max + 1) - 1, max: u64::MAX }, None, Some("remaining_bytes"));
 }
 
-fn observe_table_row_shape(words: &[Option<u32>; 8], first: Option<ImageDim>, desired: Option<ResSpec>, watch: impl Watch) {
+fn observe_table_row_shape(
+    words: &[Option<u32>; 8], first: Option<ImageDim>, first_format_unproved: bool,
+    desired: Option<ResSpec>, watch: impl Watch,
+) {
     let ty = words[3].map(|word| word >> 28);
     let layers = words[4].map(|word| (word & 0x1fff) + 1);
     let format = words[1].map(|word| ((word >> 20) & 0x1ff) as u16);
@@ -2690,7 +2693,9 @@ fn observe_table_row_shape(words: &[Option<u32>; 8], first: Option<ImageDim>, de
     let shape = |ty, array| ImageDim::from_type(ty, if array { 7 } else { 6 });
     let dim_pass = |ty, array| shape(ty, array).is_some_and(|dim| first.is_none_or(|first| dim == first));
     let known_shape = ty.zip(layers.map(|layers| layers > 6).or_else(|| ty.filter(|ty| *ty != 11).map(|_| false)));
-    if let Some((ty, array)) = known_shape {
+    if first_format_unproved {
+        watch.unknown(R::TableRowDim, "earlier_table_row_format_unproved");
+    } else if let Some((ty, array)) = known_shape {
         watch.exact(R::TableRowDim, dim_pass(ty, array), Some(u64::from(ty)));
     } else {
         for (part, array) in [(0, false), (1, true)] {
@@ -2762,36 +2767,83 @@ fn observe_table_row_shape(words: &[Option<u32>; 8], first: Option<ImageDim>, de
     }
 }
 
+// AMD RDNA 2 ISA Table 45: FORMAT is the unsigned field at bits 60:52.
+// The admission predicate takes one FORMAT and the fixed device offer.
+// Every encoding is its own class, including reserved encodings the native
+// resolver refuses. No other bits of a T# can change this decision.
+const TABLE_FORMAT_BLOCKS: usize = (1 << 9) / u64::BITS as usize;
+
+fn table_format_domain(watch: impl Watch) -> Option<[u64; TABLE_FORMAT_BLOCKS]> {
+    let mut blocks = [0; TABLE_FORMAT_BLOCKS];
+    for (block, pass_bits) in blocks.iter_mut().enumerate() {
+        for bit in 0..u64::BITS {
+            let format = block as u16 * u64::BITS as u16 + bit as u16;
+            let result = super::images::vkformat::what_if_resolve(format).transpose()?;
+            if table_row_format_usable(result, format, watch) {
+                *pass_bits |= 1 << bit;
+            }
+        }
+    }
+    Some(blocks)
+}
+
 fn observe_table_format_domain(watch: impl Watch) {
-    if let Some(blocks) = super::images::vkformat::what_if_format_blocks() {
+    #[cfg(test)]
+    let blocks = table_format_domain(watch);
+    #[cfg(not(test))]
+    let blocks = super::super::vk::try_ctx().and_then(|_| {
+        // Replay uses one logical device. Reuse the partition once its offer
+        // has been observed, and retry if there is no context yet.
+        static BLOCKS: std::sync::OnceLock<Option<[u64; TABLE_FORMAT_BLOCKS]>> = std::sync::OnceLock::new();
+        *BLOCKS.get_or_init(|| table_format_domain(()))
+    });
+    if let Some(blocks) = blocks {
         for (block, pass_bits) in blocks.into_iter().enumerate() {
-            watch.record(R::TableRowFormat, block as u8, RangeOutcome::Finite { encodings: 64, pass_bits },
-                Some((64 * block) as u64), None);
+            watch.record(R::TableRowFormat, block as u8, RangeOutcome::Finite { encodings: u64::BITS as u8, pass_bits },
+                Some(u64::BITS as u64 * block as u64), None);
         }
     } else {
         watch.unknown(R::TableRowFormat, "table_format_device_offer_unobserved");
     }
 }
 
-fn observe_device_table_format(word: Option<u32>, watch: impl Watch) -> Option<bool> {
-    let Some(format) = word.map(|w| ((w >> 20) & 0x1ff) as u16) else {
+fn observe_table_format(
+    format: Option<u16>, missing_writer: bool, watch: impl Watch,
+) -> Option<Result<Option<super::images::vkformat::NativeFormat>, &'static str>> {
+    if missing_writer || format.is_none() {
         observe_table_format_domain(watch);
-        return None;
-    };
-    match super::images::vkformat::what_if_resolve(format) {
-        Ok(Some(_)) => {
-            watch.exact(R::TableRowFormat, true, Some(u64::from(format)));
-            Some(true)
-        }
-        Ok(None) => {
-            watch.unknown(R::TableRowFormat, "table_format_device_offer_unobserved");
-            None
-        }
-        Err(name) => {
-            watch.record(R::TableRowFormat, 0, RangeOutcome::Exact(false), Some(u64::from(format)), Some(name));
-            Some(false)
-        }
     }
+    let format = format?;
+    let record = || {
+        let result = super::images::vkformat::what_if_resolve(format);
+        match result {
+            Ok(Some(_)) => watch.exact(R::TableRowFormat, true, Some(u64::from(format))),
+            Ok(None) => watch.unknown(R::TableRowFormat, "table_format_device_offer_unobserved"),
+            Err(name) => watch.record(R::TableRowFormat, 0, RangeOutcome::Exact(false), Some(u64::from(format)), Some(name)),
+        }
+        result
+    };
+    Some(if missing_writer {
+        watch.under_proof("skipped_writers_leave_this_dword_unchanged", record)
+    } else {
+        record()
+    })
+}
+
+#[inline(always)]
+fn read_table_word<const OBSERVE: bool, T>(
+    guest: &super::guest::GuestReader<'_, OBSERVE, impl Watch>, dword: usize,
+    missing_format_writer: &mut bool, read: impl FnOnce() -> T,
+) -> T {
+    // Run-all may supply the saved word after an unrun writer. Keep using
+    // that sample for replay, and partition the missing writer's FORMAT.
+    if guest.watch.enabled() && dword == 1 && let Some(taint) = guest.lax {
+        let before = taint.borrow().len();
+        let result = read();
+        *missing_format_writer = taint.borrow()[before..].iter().any(|&(_, reason)| reason == refusal::UNRUN_WRITER_READ);
+        return result;
+    }
+    read()
 }
 
 fn observe_device_table_candidate(
@@ -2897,12 +2949,13 @@ fn check_table_rows<const OBSERVE: bool, P>(
             watch.row(k);
             let mut words: Vec<Src> = Vec::with_capacity(8);
             let mut known = [None; 8];
+            let mut missing_format_writer = false;
             for j in 0..8u64 {
                 let off = bias + 32 * k + 4 * j;
-                let result = match &addr {
+                let result = read_table_word(guest, j as usize, &mut missing_format_writer, || match &addr {
                     Addr::Known(_) => guest.word_src(base + 32 * k + 4 * j),
                     Addr::Gpu(chain) => table_chain_word(chain, off, watch),
-                };
+                });
                 if watch.enabled() {
                     let (outcome, value, reason) = match &result {
                         Ok(Src::Known(word)) => {
@@ -2926,9 +2979,16 @@ fn check_table_rows<const OBSERVE: bool, P>(
                 }
             }
             if watch.enabled() {
+                let format_word = known[1];
                 super::images::observe_texture_fields(known, None, false, watch);
-                observe_table_row_shape(&known, None, spec, watch);
-                let format = observe_device_table_format(known[1], watch);
+                if missing_format_writer { known[1] = None; }
+                observe_table_row_shape(&known, None, false, spec, watch);
+                let observed = observe_table_format(format_word.map(|word| ((word >> 20) & 0x1ff) as u16), missing_format_writer, watch);
+                let format = match (missing_format_writer, observed) {
+                    (false, Some(Ok(Some(_)))) => Some(true),
+                    (false, Some(Err(_))) => Some(false),
+                    _ => None,
+                };
                 watch.assumed(R::TableRow, 0, words.len() == 8, "device_resolver_reads_dwords", Some(k), None);
                 let candidate = observe_device_table_candidate(k, &known, format, watch);
                 selection::slot(k, if candidate { selection::Slot::Unknown } else { selection::Slot::Null }, watch);
@@ -2945,6 +3005,7 @@ fn check_table_rows<const OBSERVE: bool, P>(
     let mut entries = Vec::with_capacity(n as usize);
     let mut unread = Vec::new();
     let mut first: Option<ImageDim> = None;
+    let mut first_format_unproved = false;
     let mut first_error = observed_gate.map(|name| Why::at(name, base));
     for k in 0..n {
         watch.row(k);
@@ -2952,8 +3013,11 @@ fn check_table_rows<const OBSERVE: bool, P>(
         let mut d = [0u32; 8];
         let mut known = [None; 8];
         let mut why: Option<&'static str> = None;
+        let mut missing_format_writer = false;
         for (j, dw) in d.iter_mut().enumerate() {
-            let result = guest.word_with_evidence(R::TableWord, j as u8, || guest.word(a + 4 * j as u64));
+            let result = read_table_word(guest, j, &mut missing_format_writer, || {
+                guest.word_with_evidence(R::TableWord, j as u8, || guest.word(a + 4 * j as u64))
+            });
             match result {
                 Ok(v) => {
                     *dw = v;
@@ -2973,29 +3037,23 @@ fn check_table_rows<const OBSERVE: bool, P>(
         let t = Tsharp::decode(&d);
         let dim = ImageDim::from_type(t.ty, t.depth);
         let complete = why.is_none();
+        let format_word = known[1];
+        let format_unproved = watch.enabled() && (missing_format_writer || format_word.is_none());
         if watch.enabled() {
             super::images::observe_texture_fields(known, None, false, watch);
             watch.exact(R::TableRow, complete, Some(k));
             decisive_table_visit(watch, R::TableRow, 0, "cpu_table_row_has_all_words", complete, Some(k));
-            observe_table_row_shape(&known, first, spec, watch);
+            if missing_format_writer { known[1] = None; }
+            observe_table_row_shape(&known, first, first_format_unproved, spec, watch);
         }
         // (A T# format the old table maps, or one the native map offers on this device: `vkformat::resolve`, the map the view is made by,
         // so the entry's view carries the format's channel order. Nothing is asked of the device for a format the old table maps.)
-        let observed_format = watch.enabled().then(|| known[1].map(|_| super::images::vkformat::what_if_resolve(t.format))).flatten();
-        if let Some(result) = &observed_format {
-            match result {
-                Ok(Some(_)) => watch.exact(R::TableRowFormat, true, Some(u64::from(t.format))),
-                Ok(None) => watch.unknown(R::TableRowFormat, "table_format_device_offer_unobserved"),
-                Err(name) => {
-                    watch.record(R::TableRowFormat, 0, RangeOutcome::Exact(false), Some(u64::from(t.format)), Some(name));
-                }
-            }
-        } else if watch.enabled() {
-            observe_table_format_domain(watch);
-        }
+        let observed_format = watch.enabled().then(|| observe_table_format(format_word.map(|_| t.format), missing_format_writer, watch)).flatten();
         let compatible_dim = || {
             let matches = dim.is_some() && first.is_none_or(|f| Some(f) == dim);
-            decisive_table_visit(watch, R::TableRowDim, 0, "table_row_dimension_matches_first_usable_row", matches, Some(u64::from(t.ty)));
+            if !first_format_unproved {
+                decisive_table_visit(watch, R::TableRowDim, 0, "table_row_dimension_matches_first_usable_row", matches, Some(u64::from(t.ty)));
+            }
             matches
         };
         let usable = if complete && t.base != 0 {
@@ -3016,14 +3074,14 @@ fn check_table_rows<const OBSERVE: bool, P>(
             false
         };
         if watch.enabled() {
-            let incomplete = !complete || matches!(observed_format, Some(Ok(None)));
+            let incomplete = !complete || format_unproved || first_format_unproved || matches!(observed_format, Some(Ok(None)));
             if incomplete {
                 watch.unknown(R::TableRowUsable, "table_row_inputs_unproved");
             } else {
                 watch.exact(R::TableRowUsable, usable, Some(k));
                 decisive_table_visit(watch, R::TableRowUsable, 0, "table_row_is_usable_candidate", usable, Some(k));
             }
-            let wrong_spec = complete && spec.is_some_and(|want| {
+            let wrong_spec = complete && !format_unproved && spec.is_some_and(|want| {
                 // Dispatch only checks the stored spec for candidate rows.
                 let verdict = if usable {
                     table_entry_spec(&t, want, watch)
@@ -3042,6 +3100,11 @@ fn check_table_rows<const OBSERVE: bool, P>(
                 selection::Slot::Null
             };
             selection::slot(k, slot, watch);
+            // An earlier row with unresolved admission can determine the
+            // first view's dimension even when the saved sample rejects it.
+            if first.is_none() && format_unproved && dim.is_some() {
+                first_format_unproved = true;
+            }
         }
         if usable && first.is_none() {
             first = dim;

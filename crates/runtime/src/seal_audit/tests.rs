@@ -373,7 +373,12 @@ fn all_five_catalogues_use_one_audit() {
     let (lane_batches, lane_inputs) = wifcomp::fixcompa_seal_fixtures();
     batches.extend(lane_batches);
     expected.extend(lane_inputs);
-    let domains = wifcomp::fixcompa_domain_proofs();
+    use crate::gpu::native_frame::copyproof::fixcompa2_witnesses;
+    let (copy_batch, copy_inputs) = fixcompa2_witnesses::fixtures();
+    batches.push(copy_batch);
+    expected.extend(copy_inputs);
+    let mut domains = wifcomp::fixcompa_domain_proofs();
+    domains.extend(fixcompa2_witnesses::domain_proofs());
     let live_only = wifcomp::live_only_proofs(&rows);
     let audit = verify(rows, &entries, &batches, AuditMode::Unit { expected: &expected },
         &Proofs { domains: &domains, live_only: &live_only, ..Proofs::default() }).unwrap();

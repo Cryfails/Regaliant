@@ -403,7 +403,7 @@ impl NativePredicate {
 /// these immutable visits across occurrences of the same program and SGPR layout.
 #[derive(Clone, Copy)]
 pub(crate) struct ProofVisit {
-    native: NativePredicate,
+    native: Option<NativePredicate>,
     rule: Check,
     pc: u64,
     part: u8,
@@ -429,9 +429,9 @@ impl<const ENABLED: bool> ProofTrace<'_, ENABLED> {
 
     #[inline(always)]
     pub(crate) fn check_origin<const COPY: bool>(&mut self, rule: Check, pc: u32, part: u8, pass: bool, reason: &'static str) -> bool {
-        let (pass, native) = NativePredicate::evaluate(|| pass);
         if ENABLED && let Some(visits) = &mut self.0 {
-            visits.push(ProofVisit { native, rule, pc: u64::from(pc), part, outcome: Outcome::Exact(pass), reason: (!pass).then_some(reason), native_copy_predicate: COPY });
+            let native = (!COPY).then(|| NativePredicate::evaluate(|| ()).1);
+            visits.push(ProofVisit { native, rule, pc: u64::from(pc), part, outcome: Outcome::Exact(pass), reason: (!pass).then_some(reason), native_copy_predicate: cfg!(test) && COPY });
         }
         pass
     }
@@ -443,9 +443,9 @@ impl<const ENABLED: bool> ProofTrace<'_, ENABLED> {
 
     #[inline(always)]
     pub(crate) fn capture_origin<const COPY: bool, T>(&mut self, rule: Check, pc: u32, part: u8, result: Result<T, &'static str>) -> Result<T, &'static str> {
-        let (result, native) = NativePredicate::evaluate(|| result);
         if ENABLED && let Some(visits) = &mut self.0 {
-            visits.push(ProofVisit { native, rule, pc: u64::from(pc), part, outcome: Outcome::Exact(result.is_ok()), reason: result.as_ref().err().copied(), native_copy_predicate: COPY });
+            let native = (!COPY).then(|| NativePredicate::evaluate(|| ()).1);
+            visits.push(ProofVisit { native, rule, pc: u64::from(pc), part, outcome: Outcome::Exact(result.is_ok()), reason: result.as_ref().err().copied(), native_copy_predicate: cfg!(test) && COPY });
         }
         result
     }
@@ -453,10 +453,26 @@ impl<const ENABLED: bool> ProofTrace<'_, ENABLED> {
     #[inline(always)]
     pub(crate) fn selector(&mut self, rule: Check, pc: u32, taken: bool, route: &'static str) {
         let (taken, native) = NativePredicate::evaluate(|| taken);
+        self.proof_selector(rule, pc, taken, route, Some(native));
+    }
+
+    #[inline(always)]
+    pub(in crate::gpu::native_frame) fn copy_selector(&mut self, rule: Check, pc: u32, taken: bool, route: &'static str) {
+        self.proof_selector(rule, pc, taken, route, None);
+    }
+
+    #[inline(always)]
+    fn proof_selector(&mut self, rule: Check, pc: u32, taken: bool, route: &'static str, native: Option<NativePredicate>) {
         if ENABLED && let Some(visits) = &mut self.0 {
             visits.push(ProofVisit { native, rule, pc: u64::from(pc), part: 0, outcome: Outcome::Selector { taken, route }, reason: None, native_copy_predicate: false });
         }
     }
+}
+
+#[cfg(test)]
+struct CopyFixture<'a> {
+    batch: &'a mut rdna::seal::WitnessBatch,
+    input: &'a mut dyn FnMut(rdna::seal::RowKey<'static>, &'static str, u64) -> Option<rdna::seal::Input>,
 }
 
 /// A replay-only observer. Callers select the path before running a command.
@@ -466,11 +482,26 @@ pub(crate) struct Trace<'a, const ENABLED: bool, const COPY_SEAL: bool = false> 
     reached: u8,
     taint_source: Option<&'static str>,
     assumption: Option<&'static str>,
+    #[cfg(test)]
+    copy_fixture: Option<CopyFixture<'a>>,
 }
 
 impl<'a, const ENABLED: bool, const COPY_SEAL: bool> Trace<'a, ENABLED, COPY_SEAL> {
     pub(crate) fn new(scope: Option<&'a mut Scope>, at: At) -> Self {
-        Self { scope, at, reached: 0, taint_source: None, assumption: None }
+        Self { scope, at, reached: 0, taint_source: None, assumption: None,
+            #[cfg(test)]
+            copy_fixture: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn with_copy_fixture(
+        batch: &'a mut rdna::seal::WitnessBatch,
+        input: &'a mut dyn FnMut(rdna::seal::RowKey<'static>, &'static str, u64) -> Option<rdna::seal::Input>,
+    ) -> Self {
+        let mut trace = Self::new(None, At { queue: 0, submit: 0, seq: 0, packet: 0 });
+        trace.copy_fixture = Some(CopyFixture { batch, input });
+        trace
     }
 
     pub(crate) fn program_shapes(
@@ -505,7 +536,7 @@ impl<'a, const ENABLED: bool, const COPY_SEAL: bool> Trace<'a, ENABLED, COPY_SEA
         };
         let checks = scope.checks.entry(self.at).or_default();
         checks.extend(visits.iter().map(|v| super::Check {
-            image_native: None, range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: Some(v.native), rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
+            image_native: None, range_guard: None, assumption: None, site: None, range_native: None, predicate: None, translation_native: None, compute_native: v.native, rule: v.rule.rule(), part: v.part, outcome: v.outcome, value: Some(v.pc), reason: v.reason,
             guard: Default::default(), blockers: Vec::new(), records: None, native: None, native_copy_predicate: cfg!(test) && v.native_copy_predicate,
             #[cfg(test)]
             native_predicate: false,
@@ -548,8 +579,13 @@ impl<'a, const ENABLED: bool, const COPY_SEAL: bool> Trace<'a, ENABLED, COPY_SEA
         if !COPY_SEAL || self.taint_source.is_some() || self.assumption.is_some() {
             return None;
         }
-        let at = self.at;
-        let scope = self.scope.as_deref_mut()?;
+        Self::open_copy_evaluation(self.scope.as_deref_mut()?, self.at, row, specialization)
+    }
+
+    #[inline(always)]
+    fn open_copy_evaluation<'s>(
+        scope: &'s mut Scope, at: At, row: rdna::seal::RowKey<'static>, specialization: &'static str,
+    ) -> Option<rdna::seal::Evaluation<'s, rdna::seal::On>> {
         let capture = scope.native_seal_capture?;
         let provenance = rdna::seal::Provenance::Exact { facts: row.prerequisite };
         Some(rdna::seal::Evaluation::begin(&mut scope.sealed, || rdna::seal::Input {
@@ -563,6 +599,23 @@ impl<'a, const ENABLED: bool, const COPY_SEAL: bool> Trace<'a, ENABLED, COPY_SEA
             device_offer: 0,
             specialization,
         }))
+    }
+
+    /// Each copy predicate gets its own evaluation, even when several
+    /// instructions in a program use the same admitted form.
+    #[inline(always)]
+    pub(in crate::gpu::native_frame) fn copy_evaluation(
+        &mut self, row: rdna::seal::RowKey<'static>, predicate: &'static str, _operand: u64,
+    ) -> Option<rdna::seal::Evaluation<'_, rdna::seal::On>> {
+        if !COPY_SEAL || self.taint_source.is_some() || self.assumption.is_some() {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(fixture) = &mut self.copy_fixture {
+            let input = (fixture.input)(row, predicate, _operand)?;
+            return Some(rdna::seal::Evaluation::begin(fixture.batch, || input));
+        }
+        Self::open_copy_evaluation(self.scope.as_deref_mut()?, self.at, row, predicate)
     }
 
     /// Mark exactly the private checks that read a tainted specimen.
@@ -1307,8 +1360,13 @@ fn wifcomp_seal_audit() {
     let rows = catalogue.catalogue_rows().unwrap();
     let entries = catalogue.entries().unwrap();
     let live_only = live_only_proofs(&rows);
-    let domains = fixcompa_domain_proofs();
+    use crate::gpu::native_frame::copyproof::fixcompa2_witnesses;
+    let mut domains = fixcompa_domain_proofs();
+    domains.extend(fixcompa2_witnesses::domain_proofs());
     let (mut batches, mut expected) = seal_fixture_batches();
+    let (copy_batch, copy_inputs) = fixcompa2_witnesses::fixtures();
+    batches.push(copy_batch);
+    expected.extend(copy_inputs);
     let (lane_batches, lane_inputs) = fixcompa_seal_fixtures();
     batches.extend(lane_batches);
     expected.extend(lane_inputs);

@@ -239,7 +239,52 @@ fn state_name(regs: &Regs, unsupported_restart: bool) -> &'static str {
 /// The `ANY_COUNTED` registers of the draw's registers that hold a nonzero value the draw takes without reading it, by name (the replay
 /// census's rows `reg_field_no_effect:<name>`). Census only: a draw never calls it, so it costs the frame nothing.
 pub(in crate::gpu::native_frame) fn no_effect_nonzero(regs: &Regs) -> Vec<&'static str> {
-    ANY_COUNTED.iter().filter(|&&(a, m, _)| ctx(regs, a) & m != 0).map(|e| e.2).collect()
+    ANY_COUNTED.iter().filter_map(|&(addr, mask, name)| {
+        count_no_effect(&mut rdna::seal::Evaluation::off(), ctx(regs, addr), mask, name)
+    }).collect()
+}
+
+fn no_effect_field<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, mask: u32, name: &'static str,
+) -> Option<&'static str> {
+    if word & mask != 0 {
+        rdna::decide!(P, evaluation, "draw.vgt.census.nonzero", Some(name))
+    } else {
+        rdna::decide!(P, evaluation, "draw.vgt.census.zero", None)
+    }
+}
+
+#[inline]
+fn count_no_effect<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, mask: u32, name: &'static str,
+) -> Option<&'static str> {
+    let counted = no_effect_field(evaluation, word, mask, name);
+    rdna::consume_decision!(P, evaluation, "draw.vgt.census.consume", counted)
+}
+
+pub(super) fn replay_census(regs: &Regs, visit: &mut super::DrawVisit<'_>) {
+    use rdna::seal::{Provenance, RowKey};
+    use super::allwhy::what_if::{Outcome, wifdraw::{DrawRule, REGISTERS}};
+
+    for &(addr, mask, name) in ANY_COUNTED {
+        if !regs.proven_addr(addr) {
+            continue;
+        }
+        let row = RowKey { family: "wifdraw", owner: "draw/vgt.rs::no_effect_nonzero",
+            check: name, part: "-", prerequisite: "replay census only" };
+        let word = ctx(regs, addr);
+        let counted = if let Some(mut evaluation) = visit.evaluation(row, "observed", "masked_register_word",
+            Provenance::Exact { facts: "proved draw register and gfx103 field mask" }, 0, name)
+        {
+            count_no_effect(&mut evaluation, word, mask, name)
+        } else {
+            count_no_effect(&mut rdna::seal::Evaluation::off(), word, mask, name)
+        };
+        if let Some(name) = counted {
+            visit.check(DrawRule::new(name, "-", REGISTERS), 0,
+                Outcome::NotApplicable("nonzero_register_counted_as_no_draw_effect"), Some(u64::from(word)));
+        }
+    }
 }
 
 /// VGT_DRAW_INITIATOR as a draw packet carries it (Mesa `gfx103.json`: SOURCE_SELECT bits 1:0 {0 DI_SRC_SEL_DMA, 1
@@ -485,7 +530,7 @@ const ZERO_CTX: &[(u32, u32, &str)] = &[
 /// processor itself writes while it runs a draw packet (`VGT_DRAW_INITIATOR`, `VGT_DMA_*`, `VGT_EVENT_*`, `VGT_DMA_EVENT_INITIATOR`,
 /// `VGT_IMMED_DATA`: the packet carries the same values, `initiator` checks the packet's own dword and `draw.rs` reads every count and index
 /// from the packet), so a value in the register file is not an input of the draw. (byte address, the field bits, census name.)
-const ANY_COUNTED: &[(u32, u32, &str)] = &[
+pub(super) const ANY_COUNTED: &[(u32, u32, &str)] = &[
     (0x287E4, 0x0000FFFF, "VGT_DMA_BASE_HI"),
     (0x287E8, 0xFFFFFFFF, "VGT_DMA_BASE"),
     (0x287F0, 0xE000007F, "VGT_DRAW_INITIATOR"),

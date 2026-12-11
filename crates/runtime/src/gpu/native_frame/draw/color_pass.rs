@@ -24,25 +24,59 @@ pub(in crate::gpu::native_frame) struct Read {
 pub(super) fn attachment_uses<'a>(colors: &'a [Option<Surface>], targets: &'a Targets) -> impl Iterator<Item = ImageUse> + 'a {
     let layers = targets.layered.unwrap_or(1);
     colors.iter().zip(&targets.colors).filter_map(move |(surface, target)| {
-        attachment_use::<false>(surface.as_ref(), target.as_ref(), layers, 0, None)
+        use_attachment(&mut rdna::seal::Evaluation::off(), surface.as_ref(), target.as_ref(), layers)
     })
 }
 
-fn attachment_use<const REPORT: bool>(surface: Option<&Surface>, target: Option<&super::targets::ColorTarget>, layers: u32,
-    slot: u8, visit: Option<&mut DrawVisit<'_>>,
+#[inline]
+fn attachment_use<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, surface: Option<&Surface>,
+    target: Option<&super::targets::ColorTarget>, layers: u32,
 ) -> Option<ImageUse> {
-    let bound = surface.zip(target);
-    if !decide::<REPORT>(visit, USE, slot, bound.is_some(), None, None, DecisionForm::Selector("declare_color_attachment_use")) {
-        return None;
+    let (surface, target) = surface.zip(target)?;
+    rdna::decide!(P, evaluation, "draw.color_pass.attachment_use.declared",
+        Some(ImageUse::color(surface.image, (target.slices.0, layers))))
+}
+
+#[inline]
+fn use_attachment<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, surface: Option<&Surface>,
+    target: Option<&super::targets::ColorTarget>, layers: u32,
+) -> Option<ImageUse> {
+    let used = attachment_use(evaluation, surface, target, layers);
+    rdna::consume_decision!(P, evaluation, "draw.color_pass.attachment_use.consume", used)
+}
+
+pub(super) fn declare_attachment_uses(colors: &[Option<Surface>], targets: &Targets,
+    uses: &mut Vec<ImageUse>, visit: &mut DrawVisit<'_>,
+) {
+    use rdna::seal::{Provenance, RowKey};
+    const SLOTS: [&str; 8] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7"];
+    const ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: "draw/color_pass.rs::attachment_uses",
+        check: "draw.color_pass.attachment_use", part: "predicate part", prerequisite: "bound surface and target" };
+
+    let layers = targets.layered.unwrap_or(1);
+    for (slot, (surface, target)) in colors.iter().zip(&targets.colors).enumerate() {
+        let (Some(surface), Some(target)) = (surface.as_ref(), target.as_ref()) else { continue };
+        let used = if let Some(mut evaluation) = visit.evaluation(ROW, "bound_color_attachment", SLOTS[slot],
+            Provenance::Premise { missing: "rendering will open with this prepared color attachment",
+                preserved: "native bound image, target slice and prepared layer count" }, 0, "color_attachment_use")
+        {
+            use_attachment(&mut evaluation, Some(surface), Some(target), layers)
+        } else {
+            use_attachment(&mut rdna::seal::Evaluation::off(), Some(surface), Some(target), layers)
+        };
+        uses.extend(used);
     }
-    let (surface, target) = bound?;
-    Some(ImageUse::color(surface.image, (target.slices.0, layers)))
 }
 
 pub(super) fn what_if_attachment_uses(colors: &[Option<Surface>], targets: &Targets, visit: &mut DrawVisit<'_>) {
     let layers = targets.layered.unwrap_or(1);
     for (slot, (surface, target)) in colors.iter().zip(&targets.colors).enumerate() {
-        attachment_use::<true>(surface.as_ref(), target.as_ref(), layers, slot as u8, Some(visit));
+        let used = use_attachment(&mut rdna::seal::Evaluation::off(), surface.as_ref(), target.as_ref(), layers);
+        visit.check(USE, slot as u8, Outcome::Selector {
+            taken: used.is_some(), route: "declare_color_attachment_use",
+        }, None);
     }
 }
 
@@ -107,8 +141,14 @@ impl Plan {
         let mut refused = false;
         let unknown = if loads.iter().any(Option::is_some) {
             let writers = cx.unrun.unknown();
-            !decide::<OBSERVE>(shadow.as_deref_mut(), UNKNOWN_WRITER, 0, writers == 0,
-                Some(writers), None, DecisionForm::Exact)
+            let known_destinations = color_writer_admission(&mut rdna::seal::Evaluation::off(), writers);
+            if OBSERVE && let Some(visit) = &mut shadow {
+                visit.check(UNKNOWN_WRITER, 0, Outcome::Exact(known_destinations), Some(writers));
+                if !known_destinations {
+                    what_if_color_writer(writers, visit);
+                }
+            }
+            !known_destinations
         } else {
             if OBSERVE && let Some(visit) = &mut shadow {
                 visit.check(UNKNOWN_WRITER, 0, Outcome::NotApplicable("no_color_load"), Some(cx.unrun.unknown()));
@@ -208,6 +248,51 @@ fn prefer_area<const REPORT: bool>(needed: CoverRect, preferred: CoverRect, hole
         return preserve;
     }
     choose_preferred_area(&mut rdna::seal::Evaluation::off(), needed, preferred, holes)
+}
+
+#[inline]
+fn color_writer_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, unknown_writers: u64,
+) -> bool {
+    if unknown_writers == 0 {
+        rdna::decide!(P, evaluation, "draw.color_pass.unknown_writer.bounded", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.color_pass.unknown_writer.unbounded", false)
+    }
+}
+
+#[inline]
+fn color_writer_admission<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, unknown_writers: u64,
+) -> bool {
+    let known = color_writer_predicate(evaluation, unknown_writers);
+    rdna::consume_decision!(P, evaluation, "draw.color_pass.unknown_writer.consume", known)
+}
+
+fn what_if_color_writer(unknown_writers: u64, visit: &mut DrawVisit<'_>) {
+    use rdna::seal::{Provenance, RowKey};
+    let row = RowKey { family: "wifdraw", owner: "draw/color_pass.rs::Plan::open",
+        check: "draw.color_pass.unknown_writer", part: "predicate part", prerequisite: "at least one LOAD slot" };
+    // Only emptiness of the unresolved-writer set can change this guard.
+    // Keep every LOAD slot fixed and vary whether a destination stays unknown.
+    let mut probe = |class, count| {
+        if let Some(mut evaluation) = visit.evaluation(row, "assume_writer_extents", class,
+            Provenance::Premise { missing: "destination extents of command-entry unknown writers",
+                preserved: "the current LOAD slots, their ranges and the command-entry writer prefix" },
+            0, "color_load_writer")
+        {
+            color_writer_admission(&mut evaluation, count)
+        } else {
+            color_writer_admission(&mut rdna::seal::Evaluation::off(), count)
+        }
+    };
+    let no_unknown_writers = probe("all_destinations_known", 0);
+    let unknown_writer = probe("destination_still_unknown", unknown_writers);
+    visit.guarded("preceding_writer_destination_extents", |visit| {
+        visit.check(UNKNOWN_WRITER, 0, Outcome::Finite {
+            encodings: 2, pass_bits: u64::from(no_unknown_writers) | (u64::from(unknown_writer) << 1),
+        }, None);
+    });
 }
 
 fn diagnostic_load<const REPORT: bool>(clear: bool, unknown: bool, holes: &[Hole], slot: u8, base: u64, visit: Option<&mut DrawVisit<'_>>) -> bool {

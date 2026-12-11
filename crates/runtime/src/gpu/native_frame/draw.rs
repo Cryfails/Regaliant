@@ -3519,13 +3519,48 @@ fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state:
 }
 
 #[inline]
-fn prove_depth_overwrite<const REPORT: bool>(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32,
-    state: &EmitState, tgt: &Targets, split: bool, mem: &dyn coverproof::FetchMem, visit: Option<&mut DrawVisit<'_>>,
+fn depth_coverage<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    prove: impl FnOnce() -> Result<reads::Rect, &'static str>,
 ) -> Result<reads::Rect, &'static str> {
-    let proof = cover_of(pair, regs, issue, instances, state, tgt, split, Some(mem));
+    // The caller may publish a depth/stencil overwrite only from the
+    // rectangle returned by the native raster proof.
+    match prove() {
+        covered @ Ok(_) => rdna::decide!(P, evaluation, "draw.depth.overwrite_coverage.proved", covered),
+        unproved @ Err(_) => rdna::decide!(P, evaluation, "draw.depth.overwrite_coverage.unproved", unproved),
+    }
+}
+
+#[inline]
+fn adopt_depth_coverage<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    prove: impl FnOnce() -> Result<reads::Rect, &'static str>,
+) -> Result<reads::Rect, &'static str> {
+    let coverage = depth_coverage(evaluation, prove);
+    rdna::consume_decision!(P, evaluation, "draw.depth.overwrite_coverage.consume", coverage)
+}
+
+#[inline]
+fn prove_depth_overwrite<const REPORT: bool>(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32,
+    state: &EmitState, tgt: &Targets, split: bool, mem: &dyn coverproof::FetchMem, mut visit: Option<&mut DrawVisit<'_>>,
+) -> Result<reads::Rect, &'static str> {
+    use rdna::seal::{Provenance, RowKey};
+    let prove = || cover_of(pair, regs, issue, instances, state, tgt, split, Some(mem));
+    let proof = if REPORT && let Some(mut evaluation) = visit.as_deref_mut().and_then(|visit| {
+        let row = RowKey { family: "wifdraw", owner: "draw.rs::draw_checked",
+            check: "draw.depth.overwrite_coverage", part: "8",
+            prerequisite: "untainted replay draw and unconditional bound plane write" };
+        visit.evaluation(row, "pre_raster_coverage", "must_cover_rectangle",
+            Provenance::Premise { missing: "rasterized contents of the forthcoming depth or stencil draw",
+                preserved: "actual untainted command, writable plane, vertex program and raster state" },
+            0, "native_depth_coverage")
+    }) {
+        adopt_depth_coverage(&mut evaluation, prove)
+    } else {
+        adopt_depth_coverage(&mut rdna::seal::Evaluation::off(), prove)
+    };
     if REPORT && let Some(visit) = visit {
-        let (edge, reason) = match proof { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(name)) };
-        visit.branch(survey::DEPTH_OVERWRITE, 8, edge, None, reason, DecisionForm::Exact);
+        visit.result(survey::DEPTH_OVERWRITE, 8, &proof, None);
     }
     proof
 }
@@ -3930,11 +3965,40 @@ fn what_if_packet(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Scop
 
 #[inline]
 fn draw_predication<const REPORT: bool>(predicated: bool, visit: Option<&mut DrawVisit<'_>>) -> bool {
+    let admitted = admit_draw_predication(&mut rdna::seal::Evaluation::off(), predicated);
     if REPORT && let Some(visit) = visit {
-        visit.branch_for(allwhy::what_if::Rule::DrawPredication, 0, if predicated { Edge::Fail } else { Edge::Pass },
-            None, None, DecisionForm::Exact);
+        visit.scope.named(visit.at, allwhy::what_if::Rule::DrawPredication, 0,
+            allwhy::what_if::Outcome::Exact(admitted), None, Some(refusal::DRAW_PREDICATED));
     }
-    !predicated
+    admitted
+}
+
+#[inline]
+fn predication_guard<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, predicated: bool,
+) -> bool {
+    if predicated {
+        rdna::decide!(P, evaluation, "draw.predication.refused", false)
+    } else {
+        true
+    }
+}
+
+#[inline]
+fn admit_draw_predication<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, predicated: bool,
+) -> bool {
+    let admitted = predication_guard(evaluation, predicated);
+    rdna::consume_decision!(P, evaluation, "draw.predication.consume", admitted)
+}
+
+fn predication_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    let row = rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::what_if_packet",
+        check: "draw.predication", part: "0", prerequisite: "identified draw" };
+    visit.evaluation(row, "unresolved_predicate", "predicated_packet", rdna::seal::Provenance::Premise {
+        missing: "evaluated GPU predicate shared with the packet stream",
+        preserved: "identified draw packet and decoded predication bit",
+    }, 0, "packet_predication")
 }
 
 #[inline]
@@ -6021,11 +6085,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 
     fn check_indirect<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, pair: &StagePair, issue: &Issue, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Vec<&'static str>, Skip> {
         let Issue::Indirect { args, index, start_loc, count_word, .. } = issue else { return Ok(Vec::new()) };
-        self.slotted(cx, pair, *start_loc, args.range.base).map_err(Skip::of)?;
+        let slotted = self.slotted(cx, pair, *start_loc, args.range.base).map_err(Skip::of)?;
         if !cx.unrun.is_replay() {
             return Ok(Vec::new());
         }
         let run_all = cx.unrun.run_all();
+        if OBSERVE && let Some(visit) = &mut shadow && cx.io.arena.gpu_written(args.range) {
+            report_indirect_writer_gap(visit, args.range, slotted, index.is_some());
+        }
         let detail = cx.unrun.unknown().min(u64::from(u32::MAX)) as u32;
         // The arguments, count word and indices a command that did not run may have written: refused, or (`--run-all`) read by
         // the device as the arena holds them, and the draw is tainted.
@@ -6045,8 +6112,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     }
 
     fn start_draw<const OBSERVE: bool>(&mut self, mut visit: Option<&mut DrawVisit<'_>>) -> Result<(), &'static str> {
-        let result = self.dev.draw_start();
-        if OBSERVE && let Some(visit) = &mut visit {
+        let result = if OBSERVE && let Some(mut evaluation) = visit.as_deref_mut().and_then(draw_start_evaluation) {
+            admit_draw_start(&mut evaluation, || self.dev.draw_start())
+        } else {
+            admit_draw_start(&mut rdna::seal::Evaluation::off(), || self.dev.draw_start())
+        };
+        if OBSERVE && let Some(visit) = visit {
             visit.result(survey::DRAW_START, 0, &result, None);
         }
         result
@@ -6062,7 +6133,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if !opcode_supported {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
-        if !draw_predication::<false>(c.predicated, None) {
+        let unpredicated = if OBSERVE && c.predicated
+            && let Some(mut evaluation) = shadow.as_deref_mut().and_then(predication_evaluation)
+        {
+            admit_draw_predication(&mut evaluation, c.predicated)
+        } else {
+            draw_predication::<false>(c.predicated, None)
+        };
+        if !unpredicated {
             return Err(Skip::of(refusal::DRAW_PREDICATED));
         }
         // Every register the draw applies must have been written (`regvalid`): else the draw is refused by the register's name, and no
@@ -6111,9 +6189,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         } else {
             self.stages.prepare(regs, &mem)
         };
+        let stages = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(draw_stage_evaluation) {
+            admit_draw_stage(&mut evaluation, stages)
+        } else {
+            admit_draw_stage(&mut rdna::seal::Evaluation::off(), stages)
+        };
         if OBSERVE && let Some(visit) = &mut shadow {
-            let (edge, reason) = match &stages { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(*name)) };
-            visit.branch(survey::STAGE_PREPARE, 0, edge, None, reason, DecisionForm::Exact);
+            visit.result(survey::STAGE_PREPARE, 0, &stages, None);
         }
         let made = match stages {
             Ok(p) => Ok(p),
@@ -6121,11 +6203,27 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 // A draw whose registers write nothing and whose stages' code stores nothing is a metadata draw whatever the
                 // descriptors its stages read are (a block the GPU wrote this frame cannot be read, and no pixel of this
                 // draw depends on it): the same inert draw as below, decided from the code alone.
-                let code = decide::<OBSERVE>(shadow.as_deref_mut(), survey::INERT_REGISTERS, 0, inert_regs(regs),
-                    None, None, DecisionForm::Exact).then(|| self.stages.code_only(regs, &mem));
+                let inert_registers = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(inert_registers_evaluation) {
+                    admit_inert_registers(&mut evaluation, regs)
+                } else {
+                    admit_inert_registers(&mut rdna::seal::Evaluation::off(), regs)
+                };
+                if OBSERVE && let Some(visit) = &mut shadow {
+                    visit.check(survey::INERT_REGISTERS, 0, allwhy::what_if::Outcome::Exact(inert_registers), None);
+                }
+                let code = inert_registers.then(|| self.stages.code_only(regs, &mem));
                 let code_inert = match code {
-                    Some(Ok(stores)) => decide::<OBSERVE>(shadow.as_deref_mut(), survey::INERT_STAGE_CODE, 0,
-                        stores.is_empty(), None, None, DecisionForm::Exact),
+                    Some(Ok(stores)) => {
+                        let inert = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(inert_code_evaluation) {
+                            use_inert_code(&mut evaluation, &stores)
+                        } else {
+                            use_inert_code(&mut rdna::seal::Evaluation::off(), &stores)
+                        };
+                        if OBSERVE && let Some(visit) = &mut shadow {
+                            visit.check(survey::INERT_STAGE_CODE, 0, allwhy::what_if::Outcome::Exact(inert), None);
+                        }
+                        inert
+                    }
                     absent => {
                         if OBSERVE && let Some(visit) = &mut shadow {
                             use allwhy::what_if::Outcome;
@@ -6240,7 +6338,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if OBSERVE && let Some(visit) = &mut shadow {
             if src.is_err() || dst.is_err() {
                 visit.guarded("source_and_destination_views_bind", |visit| {
-                    visit.check(survey::RESOLVE_ALIAS, 0, unresolved_resolve_identity(), None);
+                    let identities = unresolved_resolve_identity(visit);
+                    visit.check(survey::RESOLVE_ALIAS, 0, identities, None);
                 });
             }
         }
@@ -6384,9 +6483,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     fn plan_inert_depth<const OBSERVE: bool>(&mut self, regs: &Regs, cx: &mut Ctx<'_>, mut shadow: Option<&mut DrawVisit<'_>>) {
         let (zinfo, sinfo) = (targets::ctx(regs, 0x28040), targets::ctx(regs, 0x28044));
         let bound = zinfo & 3 != 0 || sinfo & 1 != 0;
-        if decide::<OBSERVE>(shadow.as_deref_mut(), survey::INERT_DEPTH_SETUP, 0,
-            bound && !cx.images.depth_planned(regs), None, None, DecisionForm::Selector("inert_depth_needs_binding"))
-        {
+        let needs_binding = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(inert_depth_evaluation) {
+            select_inert_depth(&mut evaluation, bound, || cx.images.depth_planned(regs))
+        } else {
+            select_inert_depth(&mut rdna::seal::Evaluation::off(), bound, || cx.images.depth_planned(regs))
+        };
+        if OBSERVE && let Some(visit) = &mut shadow {
+            visit.check(survey::INERT_DEPTH_SETUP, 0, allwhy::what_if::Outcome::Exact(needs_binding), None);
+        }
+        if needs_binding {
             self.end_group();
             // A refusal here is the later draw's to name: nothing was asked of the surface yet.
             if OBSERVE && let Some(visit) = &mut shadow {
@@ -6443,11 +6548,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // decoded once, as before; only their order against the program moved.
         let decoded = draw_target_state::<false>(regs, sel, crate::gpu::offer_modes::current()).value;
         if OBSERVE && let Some(visit) = &mut shadow {
-            let (edge, reason) = match &decoded { Ok(_) => (Edge::Pass, None), Err(name) => (Edge::Fail, Some(*name)) };
-            let form = if cx.unrun.tainted_now() {
-                DecisionForm::Tainted("target_inputs_equal_actual_run_all_stage_and_register_inputs")
-            } else { DecisionForm::Exact };
-            visit.branch(survey::TARGET_DECODE, 0, edge, None, reason, form);
+            // Decoding can be followed by a shader store miss before the
+            // draw adopts the targets. Report it without a receipt here.
+            visit.result(survey::TARGET_DECODE, 0, &decoded, None);
         }
         if let Ok((t, _)) = &decoded {
             let caps = self.dev.caps();
@@ -6460,6 +6563,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
         }
         let program = lookup_draw_program::<OBSERVE>(cx, &key, shadow.as_deref_mut())?;
+        let decoded = if OBSERVE && !cx.unrun.tainted_now()
+            && let Some(mut evaluation) = shadow.as_deref_mut().and_then(draw_targets_evaluation)
+        {
+            admit_draw_targets(&mut evaluation, decoded)
+        } else {
+            admit_draw_targets(&mut rdna::seal::Evaluation::off(), decoded)
+        };
         let (tgt, facts) = decoded?;
         // A draw with EXEC_ON_NOOP clear and no consumer of its pixel program is built with no fragment stage (`targets::ps_no_consumer`, the
         // hardware turns the stage off with its memory writes; Vulkan defines a pipeline with no fragment shader): the pair and the program
@@ -8267,7 +8377,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 cx.io.rec.buffer_use(*b, *u);
                 g.declared.push(*k);
             }
-            image_uses.extend(color_pass::attachment_uses(&g.colors, tgt));
+            if OBSERVE && let Some(visit) = &mut shadow {
+                color_pass::declare_attachment_uses(&g.colors, tgt, &mut image_uses, visit);
+            } else {
+                image_uses.extend(color_pass::attachment_uses(&g.colors, tgt));
+            }
             cx.io.rec.image_uses(&image_uses);
             g.form = DepthForm::of(g.depth_sampled, ds_writes(facts));
             if let Some(d) = &g.depth {
@@ -8562,21 +8676,73 @@ fn note_writer_coverage<const REPORT: bool>(
     }
 }
 
-fn distinct_resolve_images<const REPORT: bool>(source: vk::Image, dest: vk::Image, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    decide::<REPORT>(visit, survey::RESOLVE_ALIAS, 0, source != dest, None, None, DecisionForm::Exact)
+fn report_indirect_writer_gap(visit: &mut DrawVisit<'_>, range: GuestRange, slotted: bool, indexed: bool) {
+    use allwhy::what_if::{Outcome, wifdraw::DrawRule};
+    // WriterIndex's input is the refused-writer log. An overlap in it
+    // cannot attribute the GPU-resident version to a recorded writer.
+    let unavailable = Outcome::Unresolved("indirect_argument_gpu_writer_unrecorded");
+    const SOURCE: &str = "AMD PAL palCmdBuffer.h DrawIndirectArgs and DrawIndexedIndirectArgs; rdna args_body";
+    for (needed, id, refusal) in [
+        (true, "draw.indirect.record_vertex_word", refusal::INDIRECT_BASE_VERTEX),
+        (!slotted, "draw.indirect.record_instance_word", refusal::INDIRECT_START_INSTANCE),
+        (indexed, "draw.indirect.record_index_end", refusal::INDIRECT_ARGS_PAST_INDEX_BUFFER),
+    ] {
+        if needed {
+            visit.check(DrawRule::new(id, refusal, SOURCE), 0, unavailable, Some(range.base));
+        }
+    }
 }
 
-fn unresolved_resolve_identity() -> allwhy::what_if::Outcome {
+fn distinct_resolve_images<const REPORT: bool>(source: vk::Image, dest: vk::Image, visit: Option<&mut DrawVisit<'_>>) -> bool {
+    let distinct = use_distinct_resolve_images(&mut rdna::seal::Evaluation::off(), source, dest);
+    if REPORT && let Some(visit) = visit {
+        visit.check(survey::RESOLVE_ALIAS, 0, allwhy::what_if::Outcome::Exact(distinct), None);
+    }
+    distinct
+}
+
+#[inline]
+fn resolve_image_identity<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, source: vk::Image, destination: vk::Image,
+) -> bool {
+    if source == destination {
+        rdna::decide!(P, evaluation, "draw.resolve.distinct_images.alias", false)
+    } else {
+        rdna::decide!(P, evaluation, "draw.resolve.distinct_images.distinct", true)
+    }
+}
+
+#[inline]
+fn use_distinct_resolve_images<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, source: vk::Image, destination: vk::Image,
+) -> bool {
+    let distinct = resolve_image_identity(evaluation, source, destination);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.distinct_images.consume", distinct)
+}
+
+fn unresolved_resolve_identity(visit: &mut DrawVisit<'_>) -> allwhy::what_if::Outcome {
     use allwhy::what_if::{Outcome, wifdraw::Domain};
     use ash::vk::Handle as _;
-    // The native predicate only observes identity equality. Equal and unequal
-    // identifiers exhaust that input, without assuming a bound view or using a
-    // generated handle as a Vulkan resource.
-    let first = vk::Image::from_raw(1);
-    let second = vk::Image::from_raw(2);
-    if !distinct_resolve_images::<false>(first, first, None)
-        && distinct_resolve_images::<false>(first, second, None)
-    {
+    use rdna::seal::{Provenance, RowKey};
+
+    let row = RowKey { family: "wifdraw", owner: "draw.rs::resolve_cb",
+        check: "draw.resolve.distinct_images", part: "predicate part",
+        prerequisite: "source and destination identities" };
+    // Only equality of the identities matters. These two pairs cover the
+    // equality relation without passing a placeholder to a Vulkan command.
+    let source = vk::Image::from_raw(1);
+    let mut probe = |class, destination| {
+        if let Some(mut evaluation) = visit.evaluation(row, "assume_bound_views", class,
+            Provenance::Premise { missing: "identities of the two resolved native views",
+                preserved: "decoded fixed resolve source and destination slots and their geometry" },
+            0, "fixed_color_resolve")
+        {
+            use_distinct_resolve_images(&mut evaluation, source, destination)
+        } else {
+            distinct_resolve_images::<false>(source, destination, None)
+        }
+    };
+    if !probe("aliased", source) && probe("distinct", vk::Image::from_raw(2)) {
         Outcome::DrawDomain(Domain::ResolveImages)
     } else {
         Outcome::Unresolved("resolve_identity_partition_does_not_match_predicate")
@@ -8646,11 +8812,47 @@ fn admit_resolve_views<const REPORT: bool>(
     if REPORT && let Some(visit) = &mut visit {
         visit.result(survey::RESOLVE_VIEW, 0, &source, None);
     }
-    let source = source?;
-    if REPORT && let Some(visit) = visit {
+    if REPORT && source.is_ok() && let Some(visit) = &mut visit {
         visit.result(survey::RESOLVE_VIEW, 1, &destination, None);
     }
-    Ok((source, destination?))
+    if REPORT && let Some(mut evaluation) = visit.and_then(resolve_view_evaluation) {
+        adopt_resolve_views(&mut evaluation, source, destination)
+    } else {
+        adopt_resolve_views(&mut rdna::seal::Evaluation::off(), source, destination)
+    }
+}
+
+#[inline]
+fn resolve_view_pair<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    source: Result<ColorBinding, &'static str>, destination: Result<Surface, &'static str>,
+) -> Result<(ColorBinding, Surface), &'static str> {
+    let source = match source {
+        Ok(source) => source,
+        Err(why) => return rdna::decide!(P, evaluation, "draw.resolve.target_view.source_refused", Err(why)),
+    };
+    match destination {
+        Ok(destination) => rdna::decide!(P, evaluation, "draw.resolve.target_view.bound", Ok((source, destination))),
+        Err(why) => rdna::decide!(P, evaluation, "draw.resolve.target_view.destination_refused", Err(why)),
+    }
+}
+
+#[inline]
+fn adopt_resolve_views<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    source: Result<ColorBinding, &'static str>, destination: Result<Surface, &'static str>,
+) -> Result<(ColorBinding, Surface), &'static str> {
+    let pair = resolve_view_pair(evaluation, source, destination);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.target_view.consume", pair)
+}
+
+fn resolve_view_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    let row = rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::resolve_cb",
+        check: "draw.resolve.target_view", part: "predicate part",
+        prerequisite: "CB resolve and actual view-bind attempt" };
+    visit.evaluation(row, "observed", "resolve_view_pair", rdna::seal::Provenance::Exact {
+        facts: "ordered native resolve source and destination attachment binding results",
+    }, 0, "fixed_color_resolve")
 }
 
 fn resolve_source_load<const REPORT: bool>(
@@ -8671,37 +8873,346 @@ fn resolve_source_load<const REPORT: bool>(
 }
 
 fn resolve_image_uses<const REPORT: bool>(recorder: &mut dyn Recorder, uses: [ImageUse; 2], visit: Option<&mut DrawVisit<'_>>) -> Result<(), &'static str> {
-    recorder.image_uses(&uses);
-    let result = recorder.failed().map_or(Ok(()), Err);
+    let mut visit = visit;
+    let result = if REPORT && let Some(mut evaluation) = visit.as_deref_mut()
+        .and_then(|visit| resolve_recording_evaluation(visit, "image_uses"))
+    {
+        adopt_resolve_image_uses(&mut evaluation, recorder, uses)
+    } else {
+        adopt_resolve_image_uses(&mut rdna::seal::Evaluation::off(), recorder, uses)
+    };
     if REPORT && let Some(visit) = visit {
         visit.result(survey::RESOLVE_RECORDING, 0, &result, None);
     }
     result
 }
 
+#[inline]
+fn record_resolve_image_uses<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, recorder: &mut dyn Recorder, uses: [ImageUse; 2],
+) -> Result<(), &'static str> {
+    recorder.image_uses(&uses);
+    match recorder.failed() {
+        Some(why) => Err(why),
+        None => rdna::decide!(P, evaluation, "draw.resolve.image_uses.recorded", Ok(())),
+    }
+}
+
+#[inline]
+fn adopt_resolve_image_uses<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, recorder: &mut dyn Recorder, uses: [ImageUse; 2],
+) -> Result<(), &'static str> {
+    let result = record_resolve_image_uses(evaluation, recorder, uses);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.image_uses.consume", result)
+}
+
 fn resolve_recording_cmd<const REPORT: bool>(recorder: &mut dyn Recorder, visit: Option<&mut DrawVisit<'_>>) -> Result<vk::CommandBuffer, &'static str> {
-    let cb = recorder.cmd();
-    let refusal = recorder.failed().or_else(|| (cb == vk::CommandBuffer::null()).then_some(refusal::DRAW_NO_COMMAND_BUFFER));
-    let result = refusal.map_or(Ok(cb), Err);
+    let mut visit = visit;
+    let result = if REPORT && let Some(mut evaluation) = visit.as_deref_mut()
+        .and_then(|visit| resolve_recording_evaluation(visit, "command_buffer"))
+    {
+        adopt_resolve_cmd(&mut evaluation, recorder)
+    } else {
+        adopt_resolve_cmd(&mut rdna::seal::Evaluation::off(), recorder)
+    };
     if REPORT && let Some(visit) = visit {
         visit.result(survey::RESOLVE_RECORDING, 1, &result, None);
     }
     result
 }
 
+#[inline]
+fn resolve_cmd<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, recorder: &mut dyn Recorder,
+) -> Result<vk::CommandBuffer, &'static str> {
+    let cb = recorder.cmd();
+    if let Some(why) = recorder.failed() {
+        return Err(why);
+    }
+    if cb == vk::CommandBuffer::null() {
+        return Err(refusal::DRAW_NO_COMMAND_BUFFER);
+    }
+    rdna::decide!(P, evaluation, "draw.resolve.command_buffer.available", Ok(cb))
+}
+
+#[inline]
+fn adopt_resolve_cmd<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, recorder: &mut dyn Recorder,
+) -> Result<vk::CommandBuffer, &'static str> {
+    let result = resolve_cmd(evaluation, recorder);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.command_buffer.consume", result)
+}
+
 fn begin_resolve_pass<const REPORT: bool>(
     images: &mut dyn ImageStore, loads: &[Option<color_pass::Read>], area: super::images::CoverRect,
     clears: &[super::images::ColorClearJob], begin: &mut dyn FnMut(DepthLoad), visit: Option<&mut DrawVisit<'_>>,
 ) -> Result<DepthLoad, &'static str> {
-    let result = images.begin_color_pass(loads, area, clears, None, begin);
+    let mut visit = visit;
+    let start = || images.begin_color_pass(loads, area, clears, None, begin);
+    let result = if REPORT && let Some(mut evaluation) = visit.as_deref_mut()
+        .and_then(|visit| resolve_recording_evaluation(visit, "begin_pass"))
+    {
+        adopt_resolve_begin(&mut evaluation, start)
+    } else {
+        adopt_resolve_begin(&mut rdna::seal::Evaluation::off(), start)
+    };
     if REPORT && let Some(visit) = visit {
         visit.result(survey::RESOLVE_RECORDING, 2, &result, None);
     }
     result
 }
 
-fn lookup_draw_program<const REPORT: bool>(cx: &Ctx<'_>, key: &GraphicsKey, visit: Option<&mut DrawVisit<'_>>) -> Result<Arc<GraphicsProgram>, &'static str> {
-    let program = cx.shaders.graphics(key);
+#[inline]
+fn resolve_begin<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, start: impl FnOnce() -> Result<DepthLoad, &'static str>,
+) -> Result<DepthLoad, &'static str> {
+    match start() {
+        result @ Ok(_) => rdna::decide!(P, evaluation, "draw.resolve.begin_pass.begun", result),
+        result @ Err(_) => rdna::decide!(P, evaluation, "draw.resolve.begin_pass.refused", result),
+    }
+}
+
+#[inline]
+fn adopt_resolve_begin<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, start: impl FnOnce() -> Result<DepthLoad, &'static str>,
+) -> Result<DepthLoad, &'static str> {
+    let result = resolve_begin(evaluation, start);
+    rdna::consume_decision!(P, evaluation, "draw.resolve.begin_pass.consume", result)
+}
+
+fn resolve_recording_evaluation<'a>(
+    visit: &'a mut DrawVisit<'_>, class: &'static str,
+) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    let row = rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::resolve_cb",
+        check: "draw.resolve.recording", part: "route/occurrence",
+        prerequisite: "resolve source load and distinct bound images; image uses, command buffer, rendering begin" };
+    visit.evaluation(row, "observed", class, rdna::seal::Provenance::Exact {
+        facts: "native fixed color resolve recorder result at this step",
+    }, 0, class)
+}
+
+
+fn draw_start_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    let row = rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::run",
+        check: "draw.recorder.start", part: "predicate part", prerequisite: "actual recorder draw start" };
+    visit.evaluation(row, "observed", "draw_start", rdna::seal::Provenance::Exact {
+        facts: "actual recorder draw start",
+    }, 0, "draw_start")
+}
+
+#[inline]
+fn draw_start_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, start: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    match start() {
+        value @ Ok(()) => rdna::decide!(P, evaluation, "draw.recorder.start.yes", value),
+        Err(why) => Err(why),
+    }
+}
+
+#[inline]
+fn admit_draw_start<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, start: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let decision = draw_start_predicate(evaluation, start);
+    rdna::consume_decision!(P, evaluation, "draw.recorder.start.consume", decision)
+}
+
+fn draw_stage_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    let row = rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::run",
+        check: "draw.stage.prepared", part: "predicate part", prerequisite: "nonzero work reaching stage preparation" };
+    visit.evaluation(row, "observed", "draw_stage", rdna::seal::Provenance::Exact {
+        facts: "nonzero work reaching stage preparation",
+    }, 0, "draw_stage")
+}
+
+#[inline]
+fn draw_stage_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, stages: Result<StagePair, &'static str>,
+) -> Result<StagePair, &'static str> {
+    match stages {
+        value @ Ok(_) => rdna::decide!(P, evaluation, "draw.stage.prepared.yes", value),
+        value @ Err(_) => rdna::decide!(P, evaluation, "draw.stage.prepared.no", value),
+    }
+}
+
+#[inline]
+fn admit_draw_stage<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, stages: Result<StagePair, &'static str>,
+) -> Result<StagePair, &'static str> {
+    let decision = draw_stage_predicate(evaluation, stages);
+    rdna::consume_decision!(P, evaluation, "draw.stage.prepared.consume", decision)
+}
+
+fn inert_registers_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    let row = rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::run",
+        check: "draw.inert_registers", part: "occurrence", prerequisite: "stage preparation refused" };
+    visit.evaluation(row, "observed", "inert_registers", rdna::seal::Provenance::Exact {
+        facts: "stage preparation refused",
+    }, 0, "inert_registers")
+}
+
+#[inline]
+fn inert_registers_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs,
+) -> bool {
+    if inert_regs(regs) {
+        rdna::decide!(P, evaluation, "draw.inert_registers.yes", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.inert_registers.no", false)
+    }
+}
+
+#[inline]
+fn admit_inert_registers<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, regs: &Regs,
+) -> bool {
+    let decision = inert_registers_predicate(evaluation, regs);
+    rdna::consume_decision!(P, evaluation, "draw.inert_registers.consume", decision)
+}
+
+fn inert_depth_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    let row = rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::plan_inert_depth",
+        check: "draw.inert_depth_setup", part: "0", prerequisite: "inert draw selects setup for bound depth with no held plan" };
+    visit.evaluation(row, "observed", "inert_depth", rdna::seal::Provenance::Exact {
+        facts: "inert draw selects setup for bound depth with no held plan",
+    }, 0, "inert_depth")
+}
+
+#[inline]
+fn inert_depth_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, bound: bool, planned: impl FnOnce() -> bool,
+) -> bool {
+    if bound && !planned() {
+        rdna::decide!(P, evaluation, "draw.inert_depth_setup.yes", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.inert_depth_setup.no", false)
+    }
+}
+
+#[inline]
+fn select_inert_depth<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, bound: bool, planned: impl FnOnce() -> bool,
+) -> bool {
+    let decision = inert_depth_predicate(evaluation, bound, planned);
+    rdna::consume_decision!(P, evaluation, "draw.inert_depth_setup.consume", decision)
+}
+
+fn inert_code_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    let row = rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::run",
+        check: "draw.inert_stage_code", part: "route/occurrence",
+        prerequisite: "stage preparation refused; inert registers; actual code store scan" };
+    visit.evaluation(row, "code_without_stage_resources", "native_code_store_scan", rdna::seal::Provenance::Premise {
+        missing: "prepared stage descriptor and resource contract",
+        preserved: "actual complete decoded code and inert register proof",
+    }, 0, "inert_stage_code")
+}
+
+#[inline]
+fn inert_code_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, stores: &[CodeStore],
+) -> bool {
+    if stores.is_empty() {
+        rdna::decide!(P, evaluation, "draw.inert_stage_code.no_stores", true)
+    } else {
+        rdna::decide!(P, evaluation, "draw.inert_stage_code.stores", false)
+    }
+}
+
+#[inline]
+fn use_inert_code<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, stores: &[CodeStore],
+) -> bool {
+    let inert = inert_code_predicate(evaluation, stores);
+    rdna::consume_decision!(P, evaluation, "draw.inert_stage_code.consume", inert)
+}
+
+fn draw_targets_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    let row = rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::issue",
+        check: "draw.targets.decoded", part: "predicate part", prerequisite: "prepared stages and target selectors" };
+    visit.evaluation(row, "observed", "draw_targets", rdna::seal::Provenance::Exact {
+        facts: "prepared stages and target selectors",
+    }, 0, "draw_targets")
+}
+
+#[inline]
+fn draw_targets_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, decoded: Result<(Targets, DsFacts), &'static str>,
+) -> Result<(Targets, DsFacts), &'static str> {
+    match decoded {
+        value @ Ok(_) => rdna::decide!(P, evaluation, "draw.targets.decoded.yes", value),
+        value @ Err(_) => rdna::decide!(P, evaluation, "draw.targets.decoded.no", value),
+    }
+}
+
+#[inline]
+fn admit_draw_targets<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, decoded: Result<(Targets, DsFacts), &'static str>,
+) -> Result<(Targets, DsFacts), &'static str> {
+    let decision = draw_targets_predicate(evaluation, decoded);
+    rdna::consume_decision!(P, evaluation, "draw.targets.decoded.consume", decision)
+}
+
+fn draw_program_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    let row = rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::issue",
+        check: "draw.program.store", part: "predicate part", prerequisite: "actual graphics key" };
+    visit.evaluation(row, "observed", "draw_program", rdna::seal::Provenance::Exact {
+        facts: "actual graphics key",
+    }, 0, "draw_program")
+}
+
+#[inline]
+fn draw_program_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, lookup: impl FnOnce() -> Result<Arc<GraphicsProgram>, &'static str>,
+) -> Result<Arc<GraphicsProgram>, &'static str> {
+    match lookup() {
+        value @ Ok(_) => rdna::decide!(P, evaluation, "draw.program.store.yes", value),
+        value @ Err(_) => rdna::decide!(P, evaluation, "draw.program.store.no", value),
+    }
+}
+
+#[inline]
+fn admit_draw_program<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, lookup: impl FnOnce() -> Result<Arc<GraphicsProgram>, &'static str>,
+) -> Result<Arc<GraphicsProgram>, &'static str> {
+    let decision = draw_program_predicate(evaluation, lookup);
+    rdna::consume_decision!(P, evaluation, "draw.program.store.consume", decision)
+}
+
+fn draw_result_evaluation<'a>(visit: &'a mut DrawVisit<'_>) -> Option<rdna::seal::Evaluation<'a, rdna::seal::On>> {
+    let row = rdna::seal::RowKey { family: "wifdraw", owner: "draw.rs::draw_with",
+        check: "draw.native.result", part: "predicate part", prerequisite: "canonical result" };
+    visit.evaluation(row, "observed", "draw_result", rdna::seal::Provenance::Exact {
+        facts: "canonical result",
+    }, 0, "draw_result")
+}
+
+#[inline]
+fn draw_result_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, drawn: Result<Drawn, Skip>,
+) -> Result<Drawn, Skip> {
+    match drawn {
+        value @ Ok(_) => rdna::decide!(P, evaluation, "draw.native.result.yes", value),
+        value @ Err(_) => rdna::decide!(P, evaluation, "draw.native.result.no", value),
+    }
+}
+
+#[inline]
+fn adopt_draw_result<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, drawn: Result<Drawn, Skip>,
+) -> Result<Drawn, Skip> {
+    let decision = draw_result_predicate(evaluation, drawn);
+    rdna::consume_decision!(P, evaluation, "draw.native.result.consume", decision)
+}
+
+fn lookup_draw_program<const REPORT: bool>(cx: &Ctx<'_>, key: &GraphicsKey, mut visit: Option<&mut DrawVisit<'_>>) -> Result<Arc<GraphicsProgram>, &'static str> {
+    let program = if REPORT && !cx.unrun.tainted_now()
+        && let Some(mut evaluation) = visit.as_deref_mut().and_then(draw_program_evaluation)
+    {
+        admit_draw_program(&mut evaluation, || cx.shaders.graphics(key))
+    } else {
+        admit_draw_program(&mut rdna::seal::Evaluation::off(), || cx.shaders.graphics(key))
+    };
     if REPORT && let Some(visit) = visit {
         if cx.unrun.tainted_now() {
             visit.named(survey::PROGRAM_STORE, 0, allwhy::what_if::Outcome::DrawTainted {
@@ -8718,6 +9229,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     fn draw_with<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch) -> Verdict {
         let applicable = OBSERVE && self.observe_prefix(at, c, cx, evidence.as_deref_mut().expect("run-all evidence"), shadow.as_deref_mut());
         if applicable {
+            if let Some(visit) = shadow.as_deref_mut() {
+                vgt::replay_census(c.regs, visit);
+            }
             self.stages.observe_registers(c.regs, evidence.as_deref_mut().expect("run-all evidence"));
         }
         self.stood.clear();
@@ -8747,6 +9261,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
             }
         }
+        let result = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(draw_result_evaluation) {
+            adopt_draw_result(&mut evaluation, result)
+        } else {
+            adopt_draw_result(&mut rdna::seal::Evaluation::off(), result)
+        };
         match result {
             Ok(d) => {
                 // (`--run-all`: it ran; with a reason found it is tainted.)

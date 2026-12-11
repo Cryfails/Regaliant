@@ -3,6 +3,9 @@
 //! image allocations, and the ordered writer and recorder books.
 
 use super::*;
+
+#[path = "fixdrawsc.rs"]
+pub(crate) mod fixdrawsc;
 use crate::gpu::native_frame::{
     compute::{Lookup, ProgramRegistry},
     images::{CoverRect, Must, NativeImages},
@@ -13,8 +16,9 @@ use crate::gpu::native_frame::{
 };
 use allwhy::what_if::{
     Outcome, Scope,
-    wifdraw::{test_checks, test_native_outcomes},
+    wifdraw::test_checks,
 };
+use fixdrawsc::legacy_draw_outcomes as test_native_outcomes;
 
 const AT: At = At { queue: 0, submit: 1, seq: 1, packet: 0x2000 };
 const COLOR_BASE: u64 = 0x30_0000;

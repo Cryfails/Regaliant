@@ -506,6 +506,11 @@ pub(super) fn report_sealed_draw(batch: &rdna::seal::WitnessBatch, text: &mut St
 }
 
 #[cfg(test)]
+pub(crate) use crate::gpu::native_frame::draw::tests::witness_draw::fixdrawsc::{
+    batches as fixdrawsc_batches, domains as fixdrawsc_domains,
+};
+
+#[cfg(test)]
 pub(crate) fn seal_unit_batches() -> Vec<rdna::seal::WitnessBatch> {
     let mut batches = crate::gpu::native_frame::draw::tests::witness_survey::resolve_seal_fixtures();
     batches.extend(writer_seal_fixtures());

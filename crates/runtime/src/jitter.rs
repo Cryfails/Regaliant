@@ -87,20 +87,25 @@ static QUEUE: Mutex<VecDeque<Jitter>> = Mutex::new(VecDeque::new());
 static CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The camera's jitter while an upscaler of native's runs (NATIVE-UPSCALERS.md): its phase
-/// count in the low byte, the factor on the title's scale pair (f32 bits) above; 0 the title's
-/// own (eight phases, the scale `0.5 / render size`).
+/// count in the low 16 bits, the factor on the title's scale pair (f32 bits) above; 0 the
+/// title's own (eight phases, the scale `0.5 / render size`).
 static WANT: AtomicU64 = AtomicU64::new(0);
+
+/// The most phases an upscaler's jitter is given (`set_upscaler_jitter`); past the title's
+/// table's `ENTRIES`, `long_point` makes them.
+const MAX_PHASES: u32 = 1024;
 
 /// The last camera view's constants and frame (its camera read at the next frame's view).
 static LAST_VIEW: Mutex<(u64, u64)> = Mutex::new((0, u64::MAX));
 
-/// The camera's jitter from the next view on: `phases` points of the title's Halton table (at
-/// most its 47) and its scale times `factor`; None: the title's own.
+/// The camera's jitter from the next view on: `phases` points of the title's Halton sequence
+/// (its table's 47 or, past them, `long_point`'s; at most `MAX_PHASES`) and its scale times
+/// `factor`; None: the title's own.
 pub fn set_upscaler_jitter(want: Option<(u32, f32)>) {
-    let v = want.map_or(0, |(p, f)| p.clamp(1, ENTRIES as u32) as u64 | (f.to_bits() as u64) << 32);
+    let v = want.map_or(0, |(p, f)| p.clamp(1, MAX_PHASES) as u64 | (f.to_bits() as u64) << 32);
     if WANT.swap(v, Ordering::Relaxed) != v {
         match want {
-            Some((p, f)) => crate::info!("jitter: the camera's from now on {} phases, its scale times {f}", p.clamp(1, ENTRIES as u32)),
+            Some((p, f)) => crate::info!("jitter: the camera's from now on {} phases, its scale times {f}", p.clamp(1, MAX_PHASES)),
             None => crate::info!("jitter: the camera's from now on the title's own"),
         }
     }
@@ -190,16 +195,21 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     // caller's scale pair, made on its stack for this call, set before it runs.)
     let want = WANT.load(Ordering::Relaxed);
     let j = if want != 0 {
-        let phases = (want & 0xff) as u32;
+        let phases = (want & 0xffff) as u32;
         let k = f32::from_bits((want >> 32) as u32);
+        let scale = (j.scale.0 * k, j.scale.1 * k);
         // SAFETY: `regs` is the trampoline's save area, which it restores rdx from; rsi points
         // at the caller's scale pair (read above).
         unsafe {
-            *(regs as *mut u64).add(2) = phases as u64;
-            let sp = rsi as *mut u32;
-            sp.write_volatile((j.scale.0 * k).to_bits());
-            sp.add(1).write_volatile((j.scale.1 * k).to_bits());
-            compute(base, rdi, rsi, phases)
+            if phases as u64 <= ENTRIES {
+                *(regs as *mut u64).add(2) = phases as u64;
+                let sp = rsi as *mut u32;
+                sp.write_volatile(scale.0.to_bits());
+                sp.add(1).write_volatile(scale.1.to_bits());
+                compute(base, rdi, rsi, phases)
+            } else {
+                long_point(base, rdi, rsi, regs, phases, scale)
+            }
         }
         .unwrap_or(j)
     } else {
@@ -243,6 +253,35 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
         LOG_LEFT.store(left - 1, Ordering::Relaxed);
         let caller = unsafe { *(r(4) as *const u64) };
         crate::info!("jitter: call {n} from eboot+{:#x}: index {} of {} -> {:+.4}, {:+.4} px (scale {:.6}, {:.6})", caller.wrapping_sub(base), j.index, j.phases, j.x, j.y, j.scale.0, j.scale.1);
+    }
+}
+
+/// More phases than the title's table holds (`ENTRIES`): the frame's point of an `n`-point
+/// Halton(2, 3) sequence at `scale`, made by the title's function itself, which returns
+/// `(2 * point - 1) * scale` for the point at its index modulo the phase count it is given: a
+/// phase count that lands on a slot of its table away from the pixel's centre on both axes
+/// (rdx), and the scale pair that turns that slot's offset into the wanted one (the caller's
+/// pair, made for this call). Nothing shared is written (the table serves other callers).
+/// None (the title's own jitter left as it was) where no slot fits.
+unsafe fn long_point(base: u64, rdi: u64, rsi: u64, regs: *const u64, n: u32, scale: (f32, f32)) -> Option<Jitter> {
+    unsafe {
+        // (The view's checks and frame as the function's own: `compute` at the table's size.)
+        let j = compute(base, rdi, rsi, ENTRIES as u32)?;
+        let settings = ((rdi + 0x68) as *const u64).read_volatile();
+        let forced = ((settings + 0xaac) as *const i32).read_volatile();
+        let index = if forced >= 0 { forced as u64 } else { j.frame };
+        let i = index % n as u64;
+        let (px, py) = (halton(i + 1, 2), halton(i + 1, 3));
+        let (pg, fx, fy) = (2..=ENTRIES).rev().find_map(|pg| {
+            let (tx, ty) = point(base, index % pg);
+            let (fx, fy) = (2.0 * tx - 1.0, 2.0 * ty - 1.0);
+            (fx.abs() >= 0.25 && fy.abs() >= 0.25).then_some((pg, fx, fy))
+        })?;
+        *(regs as *mut u64).add(2) = pg;
+        let sp = rsi as *mut u32;
+        sp.write_volatile(((2.0 * px - 1.0) * scale.0 / fx).to_bits());
+        sp.add(1).write_volatile(((2.0 * py - 1.0) * scale.1 / fy).to_bits());
+        Some(Jitter { x: px - 0.5, y: py - 0.5, index: i as u32, phases: n, scale, frame: j.frame, cam: None })
     }
 }
 

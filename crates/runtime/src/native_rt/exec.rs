@@ -2046,6 +2046,7 @@ pub fn set_switch(name: &str, value: u8) -> Result<(), String> {
         "fsrjit" => &super::upscale::AB_FSR_JIT,
         "fsrphase" => &super::upscale::AB_FSR_PHASE,
         "jitsign" => &super::upscale::AB_JIT_SIGN,
+        "xessexpo" => &super::upscale::AB_XESS_EXPO,
         "fsrexpo" => &super::upscale::AB_FSR_EXPO,
         "fsrmask" => &super::upscale::AB_FSR_MASK,
         "maskdump" => &super::upscale::AB_MASK_DUMP,

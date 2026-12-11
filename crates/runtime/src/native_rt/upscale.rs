@@ -169,6 +169,12 @@ pub static AB_FSR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::ne
 /// estimate.
 pub static AB_FSR_EXPO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
+/// The exposure XeSS is given (`native set xessexpo 0|1`): 0 its own (XeSS's auto-exposure), 1
+/// the title's as DLSS and FSR take it. Its own at Quality on a still camera: the same detail
+/// against the title's TAA at 200%, a third of the flicker (0.10 against 0.27-0.34), the turn's
+/// detail 5% higher, the brightness the TAA's (runs 20261211-220201 and -221438).
+pub static AB_XESS_EXPO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 /// The motion vectors the upscalers are given (`native set mvclean 0|1`): 1 native's motion
 /// kernel's copy of the title's with each component that is not finite made 0, 0 the title's as
 /// they are (a test). The title's vectors hold a few NaN texels in many frames, which its own TAA
@@ -210,9 +216,11 @@ pub static AB_UP_DUMP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8
 /// raw to the run's folder (`taamask-<flip>-<w>x<h>.rgba8`), once.
 pub static AB_MASK_DUMP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// The camera's jitter while FSR runs (`native set fsrphase <n>`): 0 the title's own (eight
-/// phases, its scale `0.5 / render size`), 1 FSR's phase count (8 x the ratio squared) at twice
-/// the title's scale, 2 FSR's phase count at the title's scale.
+/// The camera's jitter while an upscaler runs (`native set fsrphase <n>`): 0 the title's own
+/// (eight phases, its scale `0.5 / render size`), 1 the upscalers' phase count (8 x the ratio
+/// squared) at twice the title's scale (the whole pixel), 2 that count at the title's scale,
+/// 3 and 4 twice and four times the count at twice the scale, 5 the count cut to the title's
+/// table's 47 at twice the scale (as before 2026-12-11 night; tests).
 pub static AB_FSR_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
 /// At each flip: the camera's jitter for the upscaler that runs (`crate::jitter`), the title's
@@ -222,10 +230,18 @@ pub fn jitter_follow() {
     let want = if active() && mode != 0 {
         let r = crate::dispmode::render_size();
         let o = crate::dispmode::upscale_output().filter(|&(w, h)| w >= r.0 && h >= r.1).unwrap_or(r);
-        // (FSR's own count: 8 x (output / render) squared, its width's ratio, cut to an integer.)
+        // (FSR's own count: 8 x (output / render) squared, its width's ratio, cut to an integer;
+        // XeSS's guide asks the same, at least 72 at its Ultra Performance, and DLSS's at
+        // least 8 x the ratio squared too.)
         let ratio = o.0 as f32 / r.0.max(1) as f32;
         let phases = ((8.0 * ratio * ratio) as u32).max(8);
-        Some((phases, if mode == 1 { 2.0 } else { 1.0 }))
+        let phases = match mode {
+            3 => phases * 2,
+            4 => phases * 4,
+            5 => phases.min(47),
+            _ => phases,
+        };
+        Some((phases, if mode == 2 { 1.0 } else { 2.0 }))
     } else {
         None
     };
@@ -368,11 +384,11 @@ fn xess_factors(g: &::native::gpu::Gpu, lib: &Arc<XessLib>) -> bool {
     x.drop_context();
     xess_messages();
     crate::info!("native upscaler: XeSS's render sizes at 3840x2160: {} (asked in {:.1} ms)", said.join(", "), t.elapsed().as_secs_f64() * 1000.0);
-    // (Chosen at the start: its pipelines built while the game starts, for the title's exposure
-    // and the responsive mask, as it runs.)
+    // (Chosen at the start: its pipelines built while the game starts, for the exposure it runs
+    // with (`AB_XESS_EXPO`: its own) and the responsive mask.)
     if any && choice() == Choice::Xess {
         let t = Instant::now();
-        match x.prebuild(false, true, vk::PipelineCache::null()) {
+        match x.prebuild(AB_XESS_EXPO.load(Relaxed) == 0, true, vk::PipelineCache::null()) {
             Ok(()) => {
                 crate::info!("native upscaler: XeSS's pipelines being built ahead (started in {:.1} ms)", t.elapsed().as_secs_f64() * 1000.0);
                 *XESS_WARM.lock().unwrap_or_else(|e| e.into_inner()) = Some(x);
@@ -654,20 +670,29 @@ pub fn note_present() {
 
 /// DLSS's mode for an evaluation from `render` to `out`: the one whose per-side ratio is nearest.
 /// DLSS's render-size ranges by mode and output size, asked at the first evaluation at each
-/// output size (`dlss_fit`).
+/// output size (`upscaler_fit`).
 static DLSS_RANGES: parking_lot::Mutex<Vec<(Mode, (u32, u32), (u32, u32), (u32, u32))>> = parking_lot::Mutex::new(Vec::new());
 
-/// While DLSS is the choice: `render`, the display mode's render size for the output `out`, held
-/// inside DLSS's range for its mode there once that range is known. DLSS takes only its range
-/// (NGX refuses others) and Ultra Performance's is one size: 853x480 at 2560x1440, where the
-/// display mode's rounding to 4 pixels gave 852x480 and DLSS never ran (the title's TAA at 480p
-/// stretched to the screen, run 20261211-195711).
-pub fn dlss_fit(render: (u32, u32), out: (u32, u32)) -> (u32, u32) {
-    if choice() != Choice::Dlss || !active() {
+/// XeSS's render-size ranges by mode and output size, asked at its first evaluation at each
+/// output size (`upscaler_fit`).
+static XESS_RANGES: parking_lot::Mutex<Vec<(Mode, (u32, u32), (u32, u32), (u32, u32))>> = parking_lot::Mutex::new(Vec::new());
+
+/// While DLSS or XeSS is the choice: `render`, the display mode's render size for the output
+/// `out`, held inside that upscaler's range for its mode there once that range is known. Each
+/// takes only its range (the size outside it left to the title's TAA): DLSS's Ultra Performance
+/// is one size, 853x480 at 2560x1440, and XeSS's starts at 854x480 there, where the display
+/// mode's rounding to 4 pixels gave 852x480 and neither ran (the title's TAA at 480p stretched
+/// to the screen, runs 20261211-195711 and -220201).
+pub fn upscaler_fit(render: (u32, u32), out: (u32, u32)) -> (u32, u32) {
+    if !active() {
         return render;
     }
-    let mode = mode_for(render, out);
-    match DLSS_RANGES.lock().iter().find(|r| r.0 == mode && r.1 == out) {
+    let (ranges, mode) = match choice() {
+        Choice::Dlss => (&DLSS_RANGES, mode_for(render, out)),
+        Choice::Xess => (&XESS_RANGES, chosen_mode()),
+        Choice::Fsr | Choice::Off => return render,
+    };
+    match ranges.lock().iter().find(|r| r.0 == mode && r.1 == out) {
         Some(&(_, _, lo, hi)) if lo.0 > 0 && lo.1 > 0 && hi.0 >= lo.0 && hi.1 >= lo.1 => (render.0.clamp(lo.0, hi.0), render.1.clamp(lo.1, hi.1)),
         _ => render,
     }
@@ -1696,7 +1721,8 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     up.last_size = (render, size);
     // (The title's exposure for the upscaler: copied from its TAA's constants in the mirror into
     // a 1x1 image before the evaluation; without them, the upscaler's own estimate.)
-    let expo = if t.exposure != 0 && AB_FSR_EXPO.load(Relaxed) == 1 {
+    let xess_own = ch == Choice::Xess && AB_XESS_EXPO.load(Relaxed) == 0;
+    let expo = if t.exposure != 0 && AB_FSR_EXPO.load(Relaxed) == 1 && !xess_own {
         match up.expo_img(ex) {
             Ok(x) => Some((x, t.exposure - ex.mirror.address, ex.mirror.buffer)),
             Err(e) => {
@@ -1934,7 +1960,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
             if up.dlss_range.is_none_or(|r| (r.0, r.1, r.2) != (mode, render, size)) {
                 let sizes = d.lock().map_err(|_| "DLSS's lock was poisoned".to_string()).and_then(|d| d.render_sizes(mode, size));
                 // (Every mode's range at this output size kept for the display mode's render
-                // size, `dlss_fit`.)
+                // size, `upscaler_fit`.)
                 if !DLSS_RANGES.lock().iter().any(|r| r.1 == size) {
                     if let Ok(d) = d.lock() {
                         for m in MODES {
@@ -1993,6 +2019,17 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
         (Choice::Xess, Some(x)) => {
             let want = chosen_mode();
             if up.xess_range.is_none_or(|r| (r.0, r.1, r.2) != (want, render, size)) {
+                // (Every mode's range at this output size kept for the display mode's render
+                // size, `upscaler_fit`.)
+                if !XESS_RANGES.lock().iter().any(|r| r.1 == size) {
+                    if let Ok(mut xl) = x.lock() {
+                        for m in MODES {
+                            if let Ok((_, lo, hi)) = xl.render_sizes(size, m) {
+                                XESS_RANGES.lock().push((m, size, lo, hi));
+                            }
+                        }
+                    }
+                }
                 let mut tried = Vec::new();
                 let (mut own, mut other) = (false, None);
                 let order = [want, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance];

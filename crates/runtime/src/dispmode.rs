@@ -144,9 +144,10 @@ fn upscaling_sizes(area: Option<(u32, u32)>) -> ((u32, u32), (u32, u32)) {
     let lines = (uh as u64 * 100).div_ceil(f).div_ceil(4) * 4;
     let rh = lines.clamp(360, uh.max(360) as u64) as u32;
     let rw = ((rh as u64 * ow as u64 / oh as u64 + 2) / 4 * 4).min(7680) as u32;
-    // (Inside DLSS's range for the mode, which may be one size of an odd width: Ultra
-    // Performance's 853x480 at 2560x1440, `native_rt::upscale::dlss_fit`.)
-    let (rw, rh) = if crate::native_rt::own() { crate::native_rt::upscale::dlss_fit((rw, rh), (uw.min(ow), uh.min(oh))) } else { (rw, rh) };
+    // (Inside DLSS's or XeSS's range for the mode, which may be one size of an odd width or
+    // start past the rounding: Ultra Performance's 853x480 for DLSS and 854x480 for XeSS at
+    // 2560x1440, `native_rt::upscale::upscaler_fit`.)
+    let (rw, rh) = if crate::native_rt::own() { crate::native_rt::upscale::upscaler_fit((rw, rh), (uw.min(ow), uh.min(oh))) } else { (rw, rh) };
     ((rw, rh), (uw, uh))
 }
 

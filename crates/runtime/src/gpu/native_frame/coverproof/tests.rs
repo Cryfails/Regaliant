@@ -164,6 +164,10 @@ pub(in crate::gpu::native_frame) fn big_triangle() -> VsPos {
     vertex(&triangle_program(SCALE_4, ONE, ONE)).expect("the triangle's position")
 }
 
+pub(in crate::gpu::native_frame) fn big_triangle_program() -> Vec<u32> {
+    triangle_program(SCALE_4, ONE, ONE).into_iter().flatten().collect()
+}
+
 #[test]
 fn the_title_quad_as_a_strip_covers_the_whole_level_and_a_scissor_narrows_it() {
     let vs = quad();

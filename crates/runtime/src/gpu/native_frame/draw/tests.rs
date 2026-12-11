@@ -17,6 +17,8 @@ use std::sync::Arc;
 mod parity;
 #[path = "../issue/allwhy/what_if/wifdraw/witness_survey.rs"]
 pub(in crate::gpu::native_frame) mod witness_survey;
+#[path = "../issue/allwhy/what_if/wifdraw/witness_draw.rs"]
+pub(in crate::gpu::native_frame) mod witness_draw;
 
 type Log = Rc<RefCell<Vec<String>>>;
 
@@ -250,9 +252,16 @@ struct Rec {
     /// What a read back returns (the bytes from its start; the rest 0); None: the read back fails.
     readback: Option<Vec<u8>>,
     depth: super::super::issue::barrier::DepthLocations,
+    unavailable_image: Option<vk::Image>,
+    refused_image_use: bool,
+    invalidate_load: Option<Rc<Cell<bool>>>,
 }
 
 impl Recorder for Rec {
+    fn failed(&self) -> Option<&'static str> {
+        self.refused_image_use.then_some("fixture_image_use_unavailable")
+    }
+
     fn cmd(&mut self) -> vk::CommandBuffer {
         self.pending.clear();
         vk::CommandBuffer::from_raw(*self.cb.borrow())
@@ -269,6 +278,8 @@ impl Recorder for Rec {
         self.recording.get()
     }
     fn image_use(&mut self, image: vk::Image, _aspect: vk::ImageAspectFlags, u: Use) {
+        self.refused_image_use |= self.unavailable_image == Some(image);
+        if let Some(invalidate) = &self.invalidate_load { invalidate.set(true); }
         if self.splits.get() > 0 {
             self.splits.set(self.splits.get() - 1);
             *self.cb.borrow_mut() += 10;
@@ -411,6 +422,9 @@ struct Imgs {
     /// The lowest base at or above the draw's buffer bases of memory that holds a GPU image (`ImageStore::guest_cut`).
     cut: Option<u64>,
     sampler_caps: Option<crate::gpu::native_pass::rres_sampler::SamplerCaps>,
+    unavailable_targets: Vec<u64>,
+    expired_load: Option<(u64, Rc<Cell<bool>>)>,
+    depth_needs_binding: bool,
 }
 
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
@@ -504,6 +518,9 @@ impl seam::ImageStore for Imgs {
             self.log.borrow_mut().push(format!("refill target {base:#x}"));
         }
         let spec = super::super::images::color_target_spec(regs, slot)?;
+        if self.unavailable_targets.contains(&base) {
+            return Err("fixture_target_backing_unavailable");
+        }
         let mut target = surface(base, spec.format, vk::ImageAspectFlags::COLOR);
         target.extent.width = spec.width;
         target.extent.height = spec.height;
@@ -516,11 +533,18 @@ impl seam::ImageStore for Imgs {
     }
     fn depth_target(&mut self, _io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
         let base = ((targets::ctx(regs, 0x28048) as u64) << 8) | ((targets::ctx(regs, 0x28068) as u64 & 0xFF) << 40);
+        if self.unavailable_targets.contains(&base) {
+            return Err("fixture_target_backing_unavailable");
+        }
+        self.depth_needs_binding = false;
         let (first, last) = crate::gpu::native_frame::images::depth_view_slices(targets::ctx(regs, 0x28008));
         self.log.borrow_mut().push(format!("depth_target {base:#x} slices {first}..={last}"));
         let mut depth = surface(base, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH);
         depth.view = vk::ImageView::from_raw(depth.view.as_raw() + ((first as u64) << 32) + ((last as u64) << 45));
         Ok(depth)
+    }
+    fn depth_planned(&self, _: &Regs) -> bool {
+        !self.depth_needs_binding
     }
     fn sampler(&mut self, s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
         Ok(vk::Sampler::from_raw(7000 + s[0] as u64))
@@ -558,7 +582,8 @@ impl seam::ImageStore for Imgs {
     }
     fn color_load_holes(&self, s: &Surface, (first, count): (u32, u32), rect: super::super::images::CoverRect) -> Vec<Hole> {
         let extent = (s.extent.width, s.extent.height);
-        let full = (first..first + count).all(|layer| self.color_cover(s.base, layer, extent).is_some_and(|c| c.covers(rect, extent)));
+        let expired = self.expired_load.as_ref().is_some_and(|(base, expired)| *base == s.base && expired.get());
+        let full = !expired && (first..first + count).all(|layer| self.color_cover(s.base, layer, extent).is_some_and(|c| c.covers(rect, extent)));
         if full {
             return Vec::new();
         }
@@ -804,9 +829,9 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
         script,
         cb: cb.clone(),
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
-        rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default() },
+        rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default(), unavailable_image: None, refused_image_use: false, invalidate_load: None },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None },
+        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -837,15 +862,19 @@ fn rig_with<C: allwhy::Census, P: PicturePolicy>() -> Rig<C, P> {
 
 impl<C: allwhy::Census, P: PicturePolicy> Rig<C, P> {
     fn shadow_draw(&mut self, regs: &Regs, opcode: u32, payload: &[u32]) -> (Verdict, At, allwhy::what_if::Scope) {
+        self.shadow_draw_with(regs, opcode, payload, false, true)
+    }
+
+    fn shadow_draw_with(&mut self, regs: &Regs, opcode: u32, payload: &[u32], predicated: bool, run_all: bool) -> (Verdict, At, allwhy::what_if::Scope) {
         let at = At { queue: 0, submit: 1, packet: 0x2000, seq: self.seq };
         let c = CommandCtx {
             queue: at.queue, submit: at.submit, seq: at.seq, opcode, at: at.packet, payload, regs,
             index_base: self.index_base, index_count: self.index_count, draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: 0, bases_unknown: self.bases_unknown,
-            num_instances: 1, num_instances_set: true, predicated: false, instance_ids: None,
+            num_instances: 1, num_instances_set: true, predicated, instance_ids: None,
         };
         self.unrun.cmd = at.cmd();
-        self.unrun.run_all = true;
+        self.unrun.run_all = run_all;
         let mut cx = Ctx::replay(Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes }, &mut self.imgs, &self.store, &mut self.unrun);
         cx.ring = self.ring;
         let mut scope = allwhy::what_if::Scope::default();
@@ -3603,7 +3632,7 @@ fn what_if_indirect_rare_late_record_and_fabricated_device_limits() {
 }
 
 pub(in crate::gpu::native_frame) fn what_if_indirect_witnesses(record_scope: &mut dyn FnMut(&allwhy::what_if::Scope)) {
-    use allwhy::what_if::{Outcome, wifdraw::{test_checks, test_records}};
+    use allwhy::what_if::{Outcome, wifdraw::{RecordExecution, test_checks, test_record_execution, test_records}};
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = regs_with(0x10d0980000);
     let mut bytes = vec![0; 0x4000];
@@ -3621,14 +3650,14 @@ pub(in crate::gpu::native_frame) fn what_if_indirect_witnesses(record_scope: &mu
     bytes[late + 12..late + 16].copy_from_slice(&0x8000_0000u32.to_le_bytes());
     bytes[late + 16..late + 20].copy_from_slice(&0x74d0_2e37u32.to_le_bytes());
     let payload = [0, 0, 0, 1 << 30, COUNT, 0x102000, 0, 20, 0];
-    bytes[0x2000..0x2004].copy_from_slice(&COUNT.to_le_bytes());
-    for (limit, offered) in [(COUNT, true), (COUNT - 1, false)] {
+    for (limit, offered, selected) in [(COUNT, true, COUNT), (COUNT - 1, false, COUNT), (COUNT, true, 11), (COUNT, true, 0)] {
         let mut r = rig();
         script_textured(&mut r, 0x1000, 0x10_0100);
         r.index_base = r.arena.inner.base + 0x1000;
         r.index_count = 4096;
         r.draw_indirect_base = r.arena.inner.base;
         r.arena.inner.bytes.copy_from_slice(&bytes);
+        put(&mut r, 0x102000, &[selected]);
         r.ring = 1;
         r.indirect.set((limit, offered));
         r.count_feature.set(offered);
@@ -3638,9 +3667,13 @@ pub(in crate::gpu::native_frame) fn what_if_indirect_witnesses(record_scope: &mu
         assert_eq!(test_checks(&scope, at, "draw.indirect.first_instance_offer"), [(0, Outcome::Exact(offered), None)]);
         let checks = test_records(&scope, at, "draw.indirect.record_index_end");
         assert_eq!(checks.len(), COUNT as usize);
+        let execution = test_record_execution(&scope, at, "draw.indirect.record_index_end");
+        assert_eq!(execution.len(), COUNT as usize);
         for (ordinal, (first, end, outcome, value)) in checks.into_iter().enumerate() {
             let i = ordinal as u32;
             assert_eq!((first, end), (i, Some(i + 1)));
+            assert_eq!(execution[ordinal], (i, Some(i + 1),
+                if i < selected { RecordExecution::Selected } else { RecordExecution::NotSelected }));
             assert_eq!(outcome, Outcome::Exact(i != LATE));
             assert_eq!(value, Some(if i == LATE { (1 << 32) | 4096 } else { 4096 }));
         }
@@ -3652,6 +3685,19 @@ pub(in crate::gpu::native_frame) fn what_if_indirect_witnesses(record_scope: &mu
         }
         record_scope(&scope);
     }
+}
+
+#[test]
+fn what_if_known_indirect_prefix_splits_a_wholly_missing_record_span() {
+    use allwhy::what_if::wifdraw::{RecordExecution, test_record_execution};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut r = indexed_rig();
+    r.draw_indirect_base = r.arena.inner.base + r.arena.inner.bytes.len() as u64;
+    put(&mut r, ARGS_AT, &[123]);
+    let payload = [0, 0, 0, 1 << 30, 300, ARGS_AT as u32, 0, 20, 0];
+    let (_, at, scope) = r.shadow_draw(&index_regs(0), op::DRAW_INDEX_INDIRECT_MULTI, &payload);
+    assert_eq!(test_record_execution(&scope, at, "draw.indirect.record_index_end"),
+        [(0, Some(123), RecordExecution::Selected), (123, Some(300), RecordExecution::NotSelected)]);
 }
 
 #[test]
@@ -4133,9 +4179,7 @@ fn cp3resid_index_restart_and_zero_only_values_have_named_dispositions() {
     }
 }
 
-#[test]
-fn cp3resid_cb_resolve_proves_surfaces_with_geometry_and_shaders_unavailable() {
-    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+fn resolve_regs() -> Regs {
     let mut regs = Regs::new();
     for (slot, samples_log2) in [(0, 2), (1, 0)] {
         let base = 0x28c60 + 0x3c * slot;
@@ -4151,6 +4195,13 @@ fn cp3resid_cb_resolve_proves_surfaces_with_geometry_and_shaders_unavailable() {
     regs.unprove(Space::Uc);
     regs.unprove_addr(0x28408);
     regs.unprove_addr(0x28a94);
+    regs
+}
+
+#[test]
+fn cp3resid_cb_resolve_proves_surfaces_with_geometry_and_shaders_unavailable() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut regs = resolve_regs();
     for (addr, why) in [(0x28c74, "register_unwritten:CB_COLOR0_ATTRIB"), (0x28784, "register_unwritten:CB_BLEND1_CONTROL")] {
         let mut missing = regs.clone();
         missing.unprove_addr(addr);

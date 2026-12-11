@@ -265,6 +265,27 @@ pub fn note_live_root(root: &Path) -> Result<bool, String> {
 }
 
 impl SavedStore {
+    #[cfg(test)]
+    pub(super) fn draw_lookup_fixture(code: &[u32]) -> (Self, GraphicsKey) {
+        let (store, vertex) = NativeStore::draw_lookup_fixture(code);
+        let key = GraphicsKey { vertex, pixel: None, instance_slot: None, key: None, rt: None };
+        (Self::for_draw_test(store), key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn empty_draw_fixture() -> Self {
+        Self::for_draw_test(NativeStore::default())
+    }
+
+    #[cfg(test)]
+    fn for_draw_test(store: NativeStore) -> Self {
+        Self {
+            store, compute: ComputeIndex::new(), shared: false, refusals: BTreeMap::new(),
+            compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None,
+            misses: None, forms: super::forms::FormService::vulkan(true),
+        }
+    }
+
     /// Loads the store at `store` made from the capture folder `input`. Vulkan is up (`enable_tool` before it).
     pub fn open(store: &Path, input: &Path) -> Result<SavedStore, String> {
         startup::configure_saved(store, input)?;

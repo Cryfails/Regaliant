@@ -570,11 +570,11 @@ const RANGE_VERSION: DrawRule = DrawRule::new("draw.range.saved_version", "-", "
 const INDEX_BINDING: DrawRule = DrawRule::new("draw.index.exact_device_binding", "index_buffer_exact_binding_unavailable", "VkPhysicalDeviceMaintenance5Features.maintenance5 and backing buffer extent");
 const CB_GEOMETRY_MODE: DrawRule = DrawRule::new("draw.geometry.cb_mode", targets::refusal::CB_MODE_UNSUPPORTED, REGISTERS);
 const DEPTH_LOAD: DrawRule = DrawRule::new("draw.depth.load_contents", refusal::TARGET_READ, "Vulkan VkAttachmentLoadOp; depth/stencil overwrite ledger and initial content holes");
-const RESOLVE_VIEW: DrawRule = DrawRule::new("draw.resolve.target_view", "-", "Vulkan VkRenderingAttachmentInfo; native attachment bind result");
-const RESOLVE_ALIAS: DrawRule = DrawRule::new("draw.resolve.distinct_images", refusal::COLOR_SLOTS_ALIAS_RESOLVE, "Vulkan multisample resolve attachment; native image identity");
-const TARGET_DECODE: DrawRule = DrawRule::new("draw.targets.decoded", "-", "AMD CB/DB and raster registers; native target decoder");
-const NATIVE_DRAW: DrawRule = DrawRule::new("draw.native.result", "-", "actual draw recorder and canonical draw verdict");
-const NATIVE_TAINT: DrawRule = DrawRule::new("draw.native.clean_inputs", "-", "command-local Unrun taint book");
+pub(super) const RESOLVE_VIEW: DrawRule = DrawRule::new("draw.resolve.target_view", "-", "Vulkan VkRenderingAttachmentInfo; native attachment bind result");
+pub(super) const RESOLVE_ALIAS: DrawRule = DrawRule::new("draw.resolve.distinct_images", refusal::COLOR_SLOTS_ALIAS_RESOLVE, "Vulkan multisample resolve attachment; native image identity");
+pub(super) const TARGET_DECODE: DrawRule = DrawRule::new("draw.targets.decoded", "-", "AMD CB/DB and raster registers; native target decoder");
+pub(super) const NATIVE_DRAW: DrawRule = DrawRule::new("draw.native.result", "-", "actual draw recorder and canonical draw verdict");
+pub(super) const NATIVE_TAINT: DrawRule = DrawRule::new("draw.native.clean_inputs", "-", "command-local Unrun taint book");
 const STAGE_SOURCE: &str = "saved game shader, AMD RDNA2 ISA operands and translated stage binding contract";
 pub(super) const DRAW_START: DrawRule = DrawRule::new("draw.recorder.start", "-", "actual device recorder draw-start result");
 pub(super) const ISSUE_PLANNED: DrawRule = DrawRule::new("draw.packet.geometry_planned", "-", PACKET);
@@ -837,9 +837,11 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             production(Some(visit), INDEX_EMPTY, 0, Some(u64::from(c.index_count)), indirect_index_backing::<true>(c.index_count));
             self.what_if_index_range(c, cx, Some(c.index_base), Some(0), Some(c.index_count), visit);
         }
-        // The packet count bounds the array even when the execution-time count word is missing.
-        // AMD PAL palCmdBuffer.h: DrawIndirectArgs and DrawIndexedIndirectArgs. An unsaved span
-        // has the same word domains at every ordinal; evaluate it once and retain its exact extent.
+        // AMD PAL PFP DRAW_*_INDIRECT_MULTI names count, countAddr, and stride separately.
+        // Vulkan vkCmdDrawIndexedIndirectCount: "the minimum of the count specified
+        // in countBuffer and maxDrawCount" selects the executed prefix.
+        // Inspect up to the packet count. An unsaved span shares word domains over
+        // its whole ordinal interval.
         let sub = cx.io.arena.submission(c.queue, c.submit);
         let count_enabled = if multi { word(3).map(|flags| flags & (1 << 30) != 0) } else { Some(false) };
         let selected = match count_enabled {
@@ -852,6 +854,7 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
             None => None,
         };
         visit.guarded("argument_resolver_reached", |visit| {
+            use wifdraw::RecordExecution;
             if let Some(selection) = selected {
                 let check = selected_arguments_check(selection);
                 production_selector(visit, INDIRECT_RECORDS, 0, Some(u64::from(selection.count())), "selected_indirect_records", check);
@@ -867,8 +870,8 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                 visit.production_partition(INDIRECT_RECORDS, 0, Outcome::DrawDomain(Domain::IndirectSelection { max: count }), None, selections);
             }
             let evaluate_records = |visit: &mut DrawVisit<'_>| {
-                let inspect = |visit: &mut DrawVisit<'_>, first, end, address: Option<u64>| {
-                    visit.indirect_records(first, end, |visit| {
+                let inspect = |visit: &mut DrawVisit<'_>, first, end, execution, address: Option<u64>| {
+                    visit.indirect_records(first, end, execution, |visit| {
                         let args: [ArgumentWord; 5] = std::array::from_fn(|i| {
                             if i == 4 && !indexed {
                                 return ArgumentWord::default();
@@ -893,20 +896,27 @@ impl<C: allwhy::Census, P: PicturePolicy> DrawLane<C, P> {
                         visit_indirect_record(visit, indexed, word(2), c.index_count, args);
                     });
                 };
-                let n = selected.map(|selection| selection.count()).or(count);
-                if n == Some(0) {
-                    return;
-                }
-                match (n, base, stride) {
+                let mut inspect_span = |first, end: Option<u32>, address| match selected.map(|selection| selection.count()) {
+                    Some(prefix) if first >= prefix => inspect(visit, first, end, RecordExecution::NotSelected, address),
+                    Some(prefix) if end.is_some_and(|end| end > prefix) => {
+                        // Only a missing-byte span can cross the prefix. Saved records arrive singly.
+                        debug_assert!(address.is_none());
+                        inspect(visit, first, Some(prefix), RecordExecution::Selected, None);
+                        inspect(visit, prefix, end, RecordExecution::NotSelected, None);
+                    }
+                    Some(_) => inspect(visit, first, end, RecordExecution::Selected, address),
+                    None => inspect(visit, first, end, RecordExecution::Unknown, address),
+                };
+                match (count, base, stride) {
                     (Some(n), Some(base), Some(stride)) if indirect_stride_ok(stride, record) => {
                         walk_argument_array(cx.io.arena, base, u64::from(stride), record, n, |first, end, address| {
-                            inspect(visit, first, Some(end), address);
+                            inspect_span(first, Some(end), address);
                         });
                     }
                     (_, _, Some(stride)) if count.is_some_and(|n| n > 1) && !indirect_stride_ok(stride, record) => {
                         visit.check(INDIRECT_RECORD_VERSION, 0, Outcome::NotApplicable("invalid_indirect_stride"), None);
                     }
-                    _ => inspect(visit, 0, n, None),
+                    _ => inspect_span(0, count, None),
                 }
             };
             if selected.is_some() {
@@ -1767,34 +1777,6 @@ pub(super) fn what_if_unreached_resolve_operations(visit: &mut DrawVisit<'_>, fr
             visit.guarded(cause, |visit| visit.check(RESOLVE_UNREACHED, part, Outcome::Unresolved(operation), None));
         }
     }
-}
-
-pub(super) fn what_if_resolve_views(src: &Result<(Surface, Option<super::super::images::ColorClearJob>), &'static str>, dst: &Result<Surface, &'static str>, visit: &mut DrawVisit<'_>) {
-    for (part, failure) in [(0, src.as_ref().err()), (1, dst.as_ref().err())] {
-        visit.named(RESOLVE_VIEW, part, Outcome::Exact(failure.is_none()), None, failure.copied().unwrap_or("-"));
-    }
-    let alias = match (src, dst) {
-        (Ok((src, _)), Ok(dst)) => Outcome::Exact(src.image != dst.image),
-        _ => Outcome::DrawDomain(Domain::ResolveImages),
-    };
-    if src.is_ok() && dst.is_ok() {
-        visit.check(RESOLVE_ALIAS, 0, alias, None);
-    } else {
-        visit.guarded("source_and_destination_views_bind", |visit| visit.check(RESOLVE_ALIAS, 0, alias, None));
-    }
-}
-
-pub(super) fn what_if_target_decode(result: &Result<(Targets, DsFacts), &'static str>, tainted: bool, visit: &mut DrawVisit<'_>) {
-    let pass = result.is_ok();
-    let outcome = if tainted { Outcome::DrawTainted { pass, evidence: "target_inputs_equal_actual_run_all_stage_and_register_inputs" } } else { Outcome::Exact(pass) };
-    visit.named(TARGET_DECODE, 0, outcome, None, result.as_ref().err().copied().unwrap_or("-"));
-}
-
-pub(super) fn what_if_draw_result(result: &Result<Drawn, Skip>, tainted: bool, visit: &mut DrawVisit<'_>) {
-    let reason = result.as_ref().err().map_or("-", |skip| skip.name);
-    let detail = result.as_ref().err().and_then(|skip| skip.detail).map(u64::from);
-    visit.named(NATIVE_DRAW, 0, Outcome::Exact(result.is_ok()), detail, reason);
-    visit.check(NATIVE_TAINT, 0, Outcome::Exact(!tainted), None);
 }
 
 fn observe_result<T>(result: Result<T, &'static str>, evidence: &mut allwhy::Evidence) {

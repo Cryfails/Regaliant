@@ -524,7 +524,7 @@ regvalid.rs::visit_resolve_entries	register_unwritten:CB_COLOR1_ATTRIB2	CB resol
 draw.rs::what_if_packet	draw.predication	identified draw	P	AGC command predicate proof	0	visit
 draw.rs::what_if_route	draw.color_route	draw route selection	V	AMD Mesa gfx103.json and AGC register provenance; CB_COLOR_CONTROL.MODE	0	visit
 draw.rs::what_if_geometry	draw.index.type	indexed geometry	V	AMD Mesa gfx103.json and AGC register provenance; VGT_INDEX_TYPE.INDEX_TYPE	0	visit
-draw.rs::restart_index_ok	draw.index.restart	indexed nonzero draw with restart and admitted primitive	V	Vulkan fixed-function primitive restart	0	visit
+draw.rs::restart_index_ok	draw.index.restart	indexed nonzero draw with restart and admitted primitive	V	Vulkan fixed-function primitive restart	index width (2 or 4)	visit
 draw/vgt.rs::no_effect_nonzero	VGT_DMA_BASE_HI	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
 draw/vgt.rs::no_effect_nonzero	VGT_DMA_BASE	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only
 draw/vgt.rs::no_effect_nonzero	VGT_DRAW_INITIATOR	replay census only	E	AMD Mesa gfx103.json and AGC register provenance	-	census only

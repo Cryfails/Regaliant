@@ -620,7 +620,7 @@ impl DrawProof {
 pub fn draw(regs: &Regs, opcode: u32) -> Result<DrawProof, &'static str> {
     use super::super::targets;
     // A CB resolve has its own surface inputs and never consumes geometry or shader state.
-    if regs.proven_addr(targets::CB_COLOR_CONTROL) && targets::cb_mode(regs) == targets::CB_MODE_RESOLVE {
+    if regs.proven_addr(targets::CB_COLOR_CONTROL) && targets::is_cb_resolve_mode(targets::cb_mode(regs)) {
         return resolve_proof(regs).map(|r| DrawProof(DrawInputs::Resolve(r)));
     }
     geometry_proof(draw_table(), regs, opcode).map(|g| DrawProof(DrawInputs::Geometry(g)))
@@ -731,25 +731,40 @@ fn after_reset_name(name: &'static str) -> &'static str {
 /// A per-register decision shared with the strict proof gate's first-missing search.
 mod delivery {
     use super::{Ent, Proof, Space, index_of};
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{
+        DecisionForm, DrawRule, REGISTERS, Visit, decide,
+    };
 
     #[derive(Clone, Copy, Debug)]
     pub(in crate::gpu::native_frame) struct Checked {
-        id: &'static str,
         pass: bool,
     }
 
     impl Checked {
-        pub(in crate::gpu::native_frame) fn id(self) -> &'static str { self.id }
         pub(in crate::gpu::native_frame) fn passed(self) -> bool { self.pass }
     }
 
     #[inline]
     pub(super) fn required(bits: &Proof, space: Space, e: &Ent) -> Checked {
-        Checked { id: e.name, pass: bits.test(space, index_of(space, e.addr)) }
+        checked::<false>(bits, space, e, 0, None)
+    }
+
+    #[inline]
+    pub(super) fn checked<const REPORT: bool>(
+        bits: &Proof, space: Space, e: &Ent, part: u8, replay: Option<(&super::Regs, &mut Visit<'_>)>,
+    ) -> Checked {
+        let written = bits.test(space, index_of(space, e.addr));
+        if REPORT && let Some((regs, visit)) = replay {
+            let rule = DrawRule::new(e.name, e.name, REGISTERS);
+            let value = written.then(|| u64::from(regs.by_addr(e.addr)));
+            let reason = if written { e.name } else { super::missing_name(space, e, bits) };
+            let pass = decide::<true>(Some(visit), rule, part, written, value, Some(reason), DecisionForm::Exact);
+            return Checked { pass };
+        }
+        Checked { pass: written }
     }
 }
 
-pub(in crate::gpu::native_frame) use delivery::Checked as RegisterDelivery;
 
 /// The first applied register of `list` under `g` whose bit in `bits` is clear.
 fn first_missing(space: Space, list: &'static [Ent], bits: &Proof, g: &Gates, always_only: bool) -> Option<&'static str> {
@@ -918,14 +933,14 @@ pub(crate) fn what_if_draw(regs: &Regs, opcode: u32, resolve: bool, visit: &mut 
     use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifdraw::{DrawRule, REGISTERS}};
     let mut entry = |space, e: &Ent, applies| {
         let rule = DrawRule::new(e.name, e.name, REGISTERS);
-        let delivered = delivery::required(&regs.proof, space, e);
-        let proved = delivered.passed();
-        let value = proved.then(|| u64::from(regs.by_addr(e.addr)));
-        let reason = if proved { e.name } else { missing_name(space, e, &regs.proof) };
+        let part = u8::from(resolve);
+        let evaluate = |visit: &mut crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::Visit<'_>| {
+            delivery::checked::<true>(&regs.proof, space, e, part, Some((regs, visit)));
+        };
         match applies {
-            Some(false) => visit.check(rule, u8::from(resolve), Outcome::NotApplicable("register_consumer_inactive"), None),
-            Some(true) => visit.register_delivery(delivered, u8::from(resolve), value, reason),
-            None => visit.guarded("register_consumer_active", |visit| visit.register_delivery(delivered, u8::from(resolve), value, reason)),
+            Some(false) => visit.check(rule, part, Outcome::NotApplicable("register_consumer_inactive"), None),
+            Some(true) => evaluate(visit),
+            None => visit.guarded("register_consumer_active", evaluate),
         }
     };
     if resolve {

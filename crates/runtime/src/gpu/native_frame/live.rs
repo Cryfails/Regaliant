@@ -4420,6 +4420,18 @@ mod tests {
 
         pub fn new_submission(&self) { LiveCp::before_submission(&*self.queue); }
 
+        pub(in crate::gpu::native_frame) fn witness_timeline(&self) -> super::super::live_draw::SpineTimeline {
+            super::super::live_draw::SpineTimeline { spine: self.spine.clone(), slot: self.slot }
+        }
+
+        pub(in crate::gpu::native_frame) fn retire_witness_image(&self, image: vk::Image) {
+            self.queue.shared.arena.life().bury(image);
+        }
+
+        pub(in crate::gpu::native_frame) fn stop_witness_queue(&self) {
+            self.spine.stop_session(super::super::submit::name::STOP_SHUTDOWN);
+        }
+
         pub fn finish(&self) -> u64 {
             let pending = self.spine.flush(self.slot).unwrap();
             assert!(self.spine.wait_done(self.slot, pending, Duration::from_secs(10)));

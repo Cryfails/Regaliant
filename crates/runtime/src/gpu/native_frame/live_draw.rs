@@ -225,6 +225,20 @@ impl<S: Segment> LiveDrawDev<S> {
     }
 }
 
+#[cfg(test)]
+pub(super) fn draw_witness_with_busy_segment(segs: Vec<VkDraw>, timeline: SpineTimeline, words: usize) -> LiveDrawDev<VkDraw> {
+    let mut dev = LiveDrawDev::new(segs, Arc::new(RenderLeaf::vk()), Box::new(timeline));
+    // The open graphics batch still owns segment 0. Segment 1 is already
+    // pressed when the next draw tries to rotate back into segment 0.
+    dev.touch();
+    dev.flipped();
+    // Rotation resets its selected segment. Fill the ring in that segment.
+    dev.seg().reserve(words, 16).unwrap();
+    assert!(dev.segr().pressed());
+    assert_eq!(dev.current(), 1);
+    dev
+}
+
 impl<S: Segment> DrawDevice for LiveDrawDev<S> {
     fn caps(&self) -> Capabilities {
         self.segr().caps()

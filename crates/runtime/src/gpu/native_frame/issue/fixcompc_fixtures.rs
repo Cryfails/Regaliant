@@ -6,7 +6,7 @@ use crate::gpu::{
         issue::{allwhy::CollectWithWhatIf, arena::arena_usage, barrier::fill_word_with},
         prtpics::picture_fence_sealed,
     },
-    vk::test_failure::{Call, with_failures},
+    vk::test_failure::{Call, CpHeapReport, with_cp_heap_report, with_failures},
 };
 use crate::seal_audit::{Direction, DomainProof};
 use rdna::seal::{On, Run, WitnessBatch};
@@ -55,16 +55,21 @@ fn device_reports() -> WitnessBatch {
         assert_eq!(device::decide_cp_queue_family(&reports, &mut Evaluation::off()), expected);
     }
     let mut memory = vk::PhysicalDeviceMemoryProperties {
-        memory_type_count: 3, memory_heap_count: 2, ..Default::default()
+        memory_type_count: 3, memory_heap_count: 3, ..Default::default()
     };
     memory.memory_heaps[0].size = 128;
+    memory.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
     memory.memory_heaps[1].size = 256;
-    memory.memory_types[0] = vk::MemoryType { property_flags: Memory::HOST_VISIBLE, heap_index: 1 };
+    memory.memory_heaps[1].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+    memory.memory_heaps[2].size = 256;
+    memory.memory_types[0] = vk::MemoryType { property_flags: Memory::HOST_VISIBLE | Memory::HOST_COHERENT, heap_index: 2 };
     memory.memory_types[1] = vk::MemoryType { property_flags: Memory::DEVICE_LOCAL, heap_index: 0 };
-    memory.memory_types[2] = vk::MemoryType { property_flags: Memory::DEVICE_LOCAL, heap_index: 1 };
+    memory.memory_types[2] = vk::MemoryType {
+        property_flags: Memory::DEVICE_LOCAL | Memory::HOST_VISIBLE | Memory::HOST_COHERENT, heap_index: 1,
+    };
     let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-    budget.heap_budget[..2].copy_from_slice(&[100, 200]);
-    budget.heap_usage[..2].copy_from_slice(&[40, 10]);
+    budget.heap_budget[..3].copy_from_slice(&[100, 200, 256]);
+    budget.heap_usage[..3].copy_from_slice(&[40, 10, 0]);
     for (reported, bits, size, expected) in [
         (false, 0b111, 128, Ok(1)), (false, 0b111, 129, Ok(2)),
         (false, 0b111, 257, Err(CP_HEAP_NO_FIT)), (false, 0b001, 1, Err(CP_HEAP_NO_FIT)),
@@ -79,6 +84,59 @@ fn device_reports() -> WitnessBatch {
         assert_eq!(device::cp_heap_type(&memory, offer, requirement, &mut Evaluation::off()), expected);
     }
     batch
+}
+
+#[test]
+fn cp_heap_recording_policies_adopt_the_same_memory_type_and_refusal() {
+    use ash::vk::{self, MemoryPropertyFlags as Memory};
+    use crate::gpu::{native_frame::issue::allwhy::{Collect, StrictCensus}, vk::CP_HEAP_NO_FIT};
+    use super::super::arena::ARENA_FRAME_SPACE_ALLOC;
+
+    fn check<D: ReplayDiagnostics>(
+        fixture: &SyntheticMemory, report: CpHeapReport,
+        expected: (&'static str, Option<u32>),
+    ) {
+        let shared = fixture.world_for::<D>();
+        let mut world = shared.world();
+        let fill = |world: &mut World<D>, base| {
+            world.cp_op(GuestRange { base, len: 4 }, CpTransfer::Fill(0), Some(AT)).map_err(|failure| failure.name)
+        };
+        let (result, memory_type) = with_cp_heap_report(report, || fill(&mut world, BASE + 2 * BLOCK));
+        assert_eq!((result, memory_type), (Err(expected.0), expected.1));
+
+        // The same attempt over an existing saved block needs no allocation.
+        let (result, memory_type) = with_cp_heap_report(report, || fill(&mut world, BASE));
+        assert_eq!((result, memory_type), (Ok(false), None));
+    }
+
+    let _device = crate::gpu::native_frame::bindless::one_stream();
+    crate::gpu::vk::init().expect("the native recorder needs a Vulkan device");
+    let fixture = SyntheticMemory::new();
+    let mut memory = vk::PhysicalDeviceMemoryProperties {
+        memory_type_count: 2, memory_heap_count: 2, ..Default::default()
+    };
+    for i in 0..2 {
+        memory.memory_heaps[i] = vk::MemoryHeap { size: 4 * BLOCK, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        memory.memory_types[i] = vk::MemoryType { property_flags: Memory::DEVICE_LOCAL, heap_index: i as u32 };
+    }
+    memory.memory_types[1].property_flags |= Memory::HOST_VISIBLE | Memory::HOST_COHERENT;
+    let requirements = vk::MemoryRequirements { size: BLOCK, alignment: BLOCK, memory_type_bits: 0b11 };
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    budget.heap_budget[..2].copy_from_slice(&[2 * BLOCK, 2 * BLOCK]);
+    budget.heap_usage[..2].copy_from_slice(&[BLOCK + 1, BLOCK]);
+    let mut no_fit = budget;
+    no_fit.heap_usage[1] += 1;
+    for (budget, expected) in [
+        (None, (ARENA_FRAME_SPACE_ALLOC, Some(0))),
+        (Some(budget), (ARENA_FRAME_SPACE_ALLOC, Some(1))),
+        (Some(no_fit), (CP_HEAP_NO_FIT, None)),
+    ] {
+        let report = CpHeapReport { memory, budget, requirements };
+        check::<NoDiag>(&fixture, report, expected);
+        check::<StrictCensus>(&fixture, report, expected);
+        check::<Collect>(&fixture, report, expected);
+        check::<CollectWithWhatIf>(&fixture, report, expected);
+    }
 }
 
 fn fill() -> WitnessBatch {
@@ -242,12 +300,18 @@ impl SyntheticMemory {
     }
 
     fn world(&self) -> Arc<Shared<Diagnostics>> {
+        self.world_for()
+    }
+
+    fn world_for<D: ReplayDiagnostics>(&self) -> Arc<Shared<D>> {
         let host = Arc::new(FileHost::new(Arc::new(Save::open(&self.0).unwrap()), 0).unwrap());
         let arena = GpuArena::build(&host, 0).unwrap();
         let rec = VkRecorder::new(arena.buffers(), arena.written.clone()).unwrap();
         let registry = Arc::new(SavedRegistry::unframed(host.clone(), Vec::new()));
-        let mut state = Diagnostics::start(&Default::default(), 0);
-        Diagnostics::what_if(&mut state).prepare_fixcompc_fixture_offer();
+        let mut state = D::start(&Default::default(), 0);
+        if <D::WhatIf as WhatIfPolicy>::ENABLED {
+            D::what_if(&mut state).prepare_fixcompc_fixture_offer();
+        }
         Shared::new(World::with_diagnostics(arena, rec, Consumers::not_drawn_yet(), state, ()),
             host, 1, registry)
     }

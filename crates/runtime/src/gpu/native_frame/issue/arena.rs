@@ -1368,18 +1368,12 @@ impl GpuArena {
         };
         let allocated = match &place {
             Ok(Place::Space { block, new: true, .. }) if !self.space_bufs.contains_key(block) => {
-                let device = ctx();
-                let result = if P::SEALED_EVALUATION {
-                    device.device_buffer_cp(BLOCK_BYTES, arena_usage(), &mut trace.entry(&seal::CP_HEAP, || self.devver))
-                        .map_err(|error| if error == crate::gpu::vk::CP_HEAP_NO_FIT {
-                            crate::gpu::vk::CP_HEAP_NO_FIT
-                        } else {
-                            ARENA_FRAME_SPACE_ALLOC
-                        })
-                } else {
-                    device.device_buffer(BLOCK_BYTES, arena_usage()).map_err(|_| ARENA_FRAME_SPACE_ALLOC)
-                };
-                Some(result)
+                Some(ctx().device_buffer_cp(BLOCK_BYTES, arena_usage(), &mut trace.entry(&seal::CP_HEAP, || self.devver))
+                    .map_err(|error| if error == crate::gpu::vk::CP_HEAP_NO_FIT {
+                        crate::gpu::vk::CP_HEAP_NO_FIT
+                    } else {
+                        ARENA_FRAME_SPACE_ALLOC
+                    }))
             }
             _ => None,
         };

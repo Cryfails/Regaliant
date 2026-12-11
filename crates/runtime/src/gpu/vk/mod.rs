@@ -2511,9 +2511,10 @@ fn decide_cp_heap_type<P: rdna::seal::EvaluationPolicy>(
     requirements: vk::MemoryRequirements,
     evaluation: &mut rdna::seal::Evaluation<'_, P>,
 ) -> Result<u32, &'static str> {
-    // VkMemoryAllocateInfo: "allocationSize is the size of the allocation in bytes".
-    // VK_EXT_memory_budget: "A heap's budget provides a guideline". This
-    // diagnostic allocator uses that guideline as its admission limit.
+    // VkMemoryRequirements: "Bit `i` is set if and only if the memory type `i` ... is supported for the resource."
+    // VkPhysicalDeviceMemoryBudgetPropertiesEXT: "A heap's budget provides a guideline".
+    // Admit the first compatible device-local type that fits in the reported headroom.
+    // Without the extension, VkMemoryHeap::size is "the total memory size in bytes in the heap".
     // Vulkan allocation can still refuse the selected type.
     for i in 0..memory.memory_type_count {
         let ty = memory.memory_types[i as usize];
@@ -2775,6 +2776,7 @@ impl Ctx {
         self.device_buffer_with(size, usage, |req| self.alloc_buffer_mem(req, vk::MemoryPropertyFlags::DEVICE_LOCAL))
     }
 
+    /// A new private CP block uses this allocation rule under every diagnostic policy.
     pub(in crate::gpu) fn device_buffer_cp<P: rdna::seal::EvaluationPolicy>(
         &self, size: u64, usage: vk::BufferUsageFlags, evaluation: &mut rdna::seal::Evaluation<'_, P>,
     ) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
@@ -2784,7 +2786,19 @@ impl Ctx {
                 let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
                 unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut props) };
             }
-            let memory_type = cp_heap_type(&self.mem_props, self.memory_budget.then_some(&budget), req, evaluation)?;
+            let report = (&self.mem_props, self.memory_budget.then_some(&budget), req);
+            #[cfg(test)]
+            let fixture = test_failure::cp_heap_report();
+            #[cfg(test)]
+            let report = fixture.as_ref().map_or(report, |fixture| {
+                (&fixture.memory, fixture.budget.as_ref(), fixture.requirements)
+            });
+            let (memory, budget, req) = report;
+            let memory_type = cp_heap_type(memory, budget, req, evaluation)?;
+            #[cfg(test)]
+            if let Some(error) = test_failure::cp_heap_allocate(memory_type) {
+                return Err(format!("vkAllocateMemory({}): {error}", req.size));
+            }
             self.alloc_buffer_for_type(req, memory_type)
         })
     }

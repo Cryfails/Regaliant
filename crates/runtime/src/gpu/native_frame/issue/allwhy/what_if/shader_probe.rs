@@ -8,14 +8,10 @@ use super::{
 };
 use crate::gpu::{
     native_frame::{
-<<<<<<< HEAD
         compute::{
-            self, At, ComputeId, ComputeSpec, DispatchHeader, DispatchPacket, GuestRange, Lookup, ProgramRegistry, ReplayResourceSpec,
+            self, At, CapturedImageWords, ComputeId, ComputeSpec, DispatchHeader, DispatchPacket, GuestRange, Lookup, ProgramRegistry, ReplayResourceSpec,
             WhatIfComputeInputError as StoredSpecError, WhatIfComputeResources,
         },
-=======
-        compute::{self, At, CapturedImageWords, DispatchPacket, GuestRange, Lookup, ProgramRegistry, ReplayResourceSpec},
->>>>>>> rperf-wiftrans7a1
         hostlife::{self, vk_lost},
         issue::seam::{Ctx, DispatchConsumer, ShaderStore, WhatIfImageSpecError},
         regs::{Regs, Space},
@@ -34,13 +30,8 @@ use ash::vk;
 use crate::gpu::desc::Tsharp;
 use rdna::{
     Enc, Inst,
-<<<<<<< HEAD
     analysis::{self, Plan, ResKind, Seeds},
-    translate::{self, BindingKind, ImageDim, NumClass, PrivateProbe, ResSpec, Spec, Stage, what_if::{ComputeMemoryInputs, EmissionInputs}},
-=======
-    analysis::{self, Plan, ResKind},
-    translate::{self, BindingKind, ResSpec, Spec, Stage, what_if::EmissionInputs},
->>>>>>> rperf-wiftrans7a1
+    translate::{self, BindingKind, PrivateProbe, ResSpec, Spec, Stage, what_if::{ComputeMemoryInputs, EmissionInputs}},
 };
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -2246,7 +2237,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn stored_compute_lod_uses_both_header_and_resources() {
         use compute::refusal::*;
         use crate::gpu::native_frame::issue::seam::{GraphicsKey, GraphicsProgram};
@@ -2466,8 +2456,6 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_readback_selects_the_first_usable_table_entry_and_never_skips_a_missing_row() {
-=======
     fn descriptor_partition_varies_each_missing_word_without_replacing_the_other_seven() {
         let words = [0x1000, (57 << 20) | 0x800, 0x1234, (11 << 28) | 0xfac, 6, 10, 20, 30];
         let exact = compute::image_spec(&Tsharp::decode(&words)).unwrap();
@@ -2506,7 +2494,6 @@ mod tests {
 
     #[test]
     fn descriptor_partition_keeps_later_captured_table_entries_and_excludes_empty() {
->>>>>>> rperf-wiftrans7a1
         let _device = offer_modes::test_scope::without_device();
         let image = [0x1000, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
         let following = [0x1000, 56 << 20, 0, 10 << 28, 0, 0, 0, 0];

@@ -372,11 +372,12 @@ fn all_five_catalogues_use_one_audit() {
     let (pops_batch, pops_domains) =
         crate::gpu::native_frame::issue::allwhy::what_if::pops_checks::fixtures();
     let (emission_batch, mut domains) = crate::gpu::native_frame::issue::allwhy::what_if::emission_checks::fixtures();
+    let receipt_batch = crate::gpu::native_frame::issue::allwhy::what_if::translation_seal::receipt_lookup_fixtures();
     domains.extend(pops_domains);
     let audit = verify(
         rows,
         &entries,
-        [&pops_batch, &emission_batch],
+        [&pops_batch, &emission_batch, &receipt_batch],
         AuditMode::UNIT,
         &Proofs { domains: &domains, ..Proofs::default() },
     )

@@ -3666,7 +3666,11 @@ impl<C: Census> Stages for NativeStages<C> {
 
         let (mut pair, vs, ps) = self.prepare_stages_with(regs, mem, |code, plan, spec, proved| {
             if !proved {
-                return lower_checked_stage(code, plan, spec, proved);
+                let result = lower_checked_stage(code, plan, spec, proved);
+                if !matches!(&result, Ok(Ok(_))) {
+                    *translation_stop = Some(translation_seal::Refused::unproved(code.hash, spec.stage));
+                }
+                return result;
             }
             let candidate = translation_seal::lower(visit.scope.sealed_capture, visit.at,
                 code.hash, &code.insts, plan, spec, "draw stage preparation");

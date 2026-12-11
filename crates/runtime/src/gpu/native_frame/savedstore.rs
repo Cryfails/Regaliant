@@ -13,7 +13,7 @@
 //! loaded with no compile); a program not in it is `store_miss`, one the build refused is not in it.
 
 use super::issue::allwhy::what_if::translation_seal::{Adopted, stored};
-use crate::gpu::native_pass::direct::store::receipts::ReceiptFiles;
+use crate::gpu::native_pass::direct::store::receipts::{FlatStops, ReceiptFiles};
 use super::compute::{BindKind, ComputeId, ComputeLookup, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, LaxProgram, WhatIfComputeResources};
 use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
 use crate::gpu::native_pass::direct::store::compute::ComputeIndex;
@@ -71,6 +71,7 @@ pub struct SavedStore {
 
 struct TranslationReceipts {
     files: ReceiptFiles,
+    flat_stops: FlatStops,
     forms: super::forms::FormOrigins,
 }
 
@@ -296,9 +297,20 @@ impl SavedStore {
 
     /// Loads the store at `store` made from the capture folder `input`. Vulkan is up (`enable_tool` before it).
     pub fn open(store: &Path, input: &Path) -> Result<SavedStore, String> {
+        Self::open_flat(store, input, None)
+    }
+
+    pub(super) fn open_flat_with_receipts(store: &Path, input: &Path) -> Result<SavedStore, String> {
+        let mut flat_stops = FlatStops::default();
+        let mut opened = Self::open_flat(store, input, Some(&mut flat_stops))?;
+        opened.install_translation_receipts(store, None, flat_stops)?;
+        Ok(opened)
+    }
+
+    fn open_flat(store: &Path, input: &Path, flat_stops: Option<&mut FlatStops>) -> Result<SavedStore, String> {
         startup::configure_saved(store, input)?;
         let c = crate::gpu::vk::ctx();
-        let store = NativeStore::load(c).ok_or("the native store did not load (the shader-object device is not up)")?;
+        let store = NativeStore::load_flat(c, flat_stops).ok_or("the native store did not load (the shader-object device is not up)")?;
         let (compute, report) = startup::load_saved_compute(c)?;
         println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
         let refusals = read_refusals(input);
@@ -528,21 +540,23 @@ impl ComputeStore for Arc<SavedStore> {
 
 impl ShaderStore for Arc<SavedStore> {
     fn what_if_stopped_compute(
-        &self, id: &ComputeId, name: &'static str, selector: &mut dyn FnMut() -> Option<u64>,
-    ) -> Option<Result<Arc<Adopted>, &'static str>> {
-        (**self).what_if_stopped_compute(id, name, selector)
+        &self, id: &ComputeId, name: &'static str, lookup_name: &'static str, selector: Option<u64>,
+    ) -> Result<Arc<Adopted>, &'static str> {
+        (**self).what_if_stopped_compute(id, name, lookup_name, selector)
     }
 
-    fn what_if_stopped_graphics(&self, key: &GraphicsKey, name: &'static str) -> Option<[Result<Arc<Adopted>, &'static str>; 2]> {
-        (**self).what_if_stopped_graphics(key, name)
+    fn what_if_stopped_graphics(
+        &self, key: &GraphicsKey, stage: GfxStage, name: &'static str,
+    ) -> Result<Arc<Adopted>, &'static str> {
+        (**self).what_if_stopped_graphics(key, stage, name)
     }
 
     fn what_if_form_origin(&self, program: &GraphicsProgram) -> Option<Arc<Adopted>> {
         (**self).what_if_form_origin(program)
     }
 
-    fn what_if_form_refusal(&self, key: &super::forms::FormKey) -> Option<Arc<Adopted>> {
-        (**self).what_if_form_refusal(key)
+    fn what_if_form_refusal(&self, key: &super::forms::FormKey, name: &'static str) -> Option<Arc<Adopted>> {
+        (**self).what_if_form_refusal(key, name)
     }
 
     fn what_if_bound_graphics(
@@ -590,38 +604,40 @@ impl ShaderStore for Arc<SavedStore> {
 
 impl ShaderStore for SavedStore {
     fn what_if_stopped_compute(
-        &self, id: &ComputeId, name: &'static str, selector: &mut dyn FnMut() -> Option<u64>,
-    ) -> Option<Result<Arc<Adopted>, &'static str>> {
+        &self, id: &ComputeId, name: &'static str, lookup_name: &'static str, selector: Option<u64>,
+    ) -> Result<Arc<Adopted>, &'static str> {
+        let files = &self.translation_receipts.as_ref().ok_or(stored::ABSENT)?.files;
         let named = self.compute_refused.get(&(id.cs.get(), id.spec.wave64)) == Some(&name);
-        (named || name == super::compute::refusal::STORE_MISS).then(|| {
-            let files = &self.translation_receipts.as_ref().ok_or(stored::ABSENT)?.files;
-            let selector = selector().ok_or(stored::SPECIALIZATION_UNPROVED)?;
-            files.read_compute_stop(id, selector, named.then_some(name))
-        })
+        files.read_compute_selection_stop(id, lookup_name, selector, named.then_some(name))
     }
 
-    fn what_if_stopped_graphics(&self, key: &GraphicsKey, name: &'static str) -> Option<[Result<Arc<Adopted>, &'static str>; 2]> {
+    fn what_if_stopped_graphics(
+        &self, key: &GraphicsKey, stage: GfxStage, name: &'static str,
+    ) -> Result<Arc<Adopted>, &'static str> {
         use rdna::translate::Stage;
-        let files = &self.translation_receipts.as_ref()?.files;
-        let selected = self.select_graphics(key, |shared| match shared {
-            Some(shared) => self.store.what_if_stopped_key(shared, key, name),
-            None => files.flat_graphics_id(key),
-        }).ok()?;
-        let read = |stage, program| {
-            files.read_graphics_stop(selected, stage, program, self.shared.then_some(name))
+        let origins = self.translation_receipts.as_ref().ok_or(stored::ABSENT)?;
+        let selected = if self.shared {
+            let (selected, outcome) = self.select_graphics_route(key, |shared| {
+                self.store.what_if_graphics_ready(shared.expect("shared graphics key"), key)
+            });
+            selected.filter(|&id| outcome == Err(name) && self.store.what_if_graphics_refusal(id) == Some(name))
+                .ok_or(stored::ABSENT)?
+        } else {
+            origins.flat_stops.selected(key, name)?
         };
-        Some([
-            read(Stage::Vertex, key.vertex),
-            key.pixel.map_or(Err(stored::ABSENT), |program| read(Stage::Fragment, program)),
-        ])
+        let (stage, program) = match stage {
+            GfxStage::Vertex => (Stage::Vertex, key.vertex),
+            GfxStage::Pixel => (Stage::Fragment, key.pixel.ok_or(stored::ABSENT)?),
+        };
+        origins.files.read_graphics_stop(selected, stage, program, self.shared.then_some(name))
     }
 
     fn what_if_form_origin(&self, program: &GraphicsProgram) -> Option<Arc<Adopted>> {
         self.translation_receipts.as_ref()?.forms.ready(program)
     }
 
-    fn what_if_form_refusal(&self, key: &super::forms::FormKey) -> Option<Arc<Adopted>> {
-        self.translation_receipts.as_ref()?.forms.refused(key)
+    fn what_if_form_refusal(&self, key: &super::forms::FormKey, name: &'static str) -> Option<Arc<Adopted>> {
+        self.translation_receipts.as_ref()?.forms.refused(key, name)
     }
 
     fn what_if_bound_graphics(
@@ -690,9 +706,14 @@ impl ShaderStore for SavedStore {
 }
 
 impl SavedStore {
-    pub(super) fn enable_translation_receipts(&mut self, root: &Path, shared_name: Option<&str>) -> Result<(), String> {
+    pub(super) fn enable_translation_receipts(&mut self, root: &Path, shared_name: &str) -> Result<(), String> {
+        self.install_translation_receipts(root, Some(shared_name), FlatStops::default())
+    }
+
+    fn install_translation_receipts(&mut self, root: &Path, shared_name: Option<&str>, flat_stops: FlatStops) -> Result<(), String> {
         let origins = Arc::new(TranslationReceipts {
             files: ReceiptFiles::open(crate::gpu::vk::ctx(), root, shared_name)?,
+            flat_stops,
             forms: super::forms::FormOrigins::default(),
         });
         self.translation_receipts = Some(Arc::clone(&origins));
@@ -721,19 +742,25 @@ impl SavedStore {
     }
 
     fn select_graphics<T>(&self, key: &GraphicsKey, lookup: impl Fn(Option<u64>) -> Result<T, &'static str>) -> Result<T, &'static str> {
+        self.select_graphics_route(key, lookup).1
+    }
+
+    fn select_graphics_route<T>(
+        &self, key: &GraphicsKey, lookup: impl Fn(Option<u64>) -> Result<T, &'static str>,
+    ) -> (Option<u64>, Result<T, &'static str>) {
         match (self.shared, key.key) {
             (true, Some(shared)) => {
                 let plain = lookup(Some(shared));
                 // The whole-game set holds formatted buffers converted by the card's own units (`FORMAT_NATIVE`): its key is asked when the plain one has no entry.
                 match (&plain, key.rt) {
-                    (Err(miss), Some(Ok(rt))) if *miss == "store_miss" => lookup(Some(rt)),
-                    (Err(miss), Some(Err(name))) if *miss == "store_miss" => Err(name),
-                    _ => plain,
+                    (Err(miss), Some(Ok(rt))) if *miss == "store_miss" => (Some(rt), lookup(Some(rt))),
+                    (Err(miss), Some(Err(name))) if *miss == "store_miss" => (None, Err(name)),
+                    _ => (Some(shared), plain),
                 }
             }
             // The shared store is only asked by key: a draw without one has none to give.
-            (true, None) => Err("store_miss"),
-            (false, _) => lookup(None),
+            (true, None) => (None, Err("store_miss")),
+            (false, _) => (None, lookup(None)),
         }
     }
 }
@@ -742,6 +769,29 @@ impl SavedStore {
 mod tests {
     use super::*;
     use crate::gpu::native_frame::compute::{ComputeSpec, refusal};
+
+    #[test]
+    fn translation_seal_whole_graphics_reports_the_key_the_native_lookup_took() {
+        let mut store = SavedStore::empty_draw_fixture();
+        store.shared = true;
+        let key = GraphicsKey { vertex: 4, pixel: Some(7), instance_slot: None, key: Some(1), rt: Some(Ok(2)) };
+        let ready = |id| match id {
+            Some(1) => Err("store_miss"),
+            Some(2) => Err("native_upper_stop"),
+            _ => panic!("unexpected key"),
+        };
+        assert_eq!(store.select_graphics_route(&key, ready), (Some(2), Err::<(), _>("native_upper_stop")));
+        assert_eq!(store.select_graphics_route(&GraphicsKey { rt: Some(Err("no_rt_key")), ..key }, ready),
+            (None, Err::<(), _>("no_rt_key")));
+        assert_eq!(store.select_graphics_route(&key, |id| {
+            assert_eq!(id, Some(1));
+            Err::<(), _>("store_key_conflict")
+        }), (Some(1), Err("store_key_conflict")));
+        assert_eq!(store.select_graphics_route(&key, |id| {
+            assert_eq!(id, Some(1));
+            Ok(4)
+        }), (Some(1), Ok(4)));
+    }
 
     /// The live engine's key spec and the store capture's agree for every field, whatever the process's old switches say: with the
     /// write-back switch ON (as a live process has it) `store_key_facts` is what the capture makes keys with (the switch off, then

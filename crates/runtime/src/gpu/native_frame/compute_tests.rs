@@ -4142,8 +4142,13 @@ pub(super) mod seam_consumer {
             let stop = format!("stage=Compute refusal={expected}");
             assert!(report.lines().any(|line| line.starts_with("shader_seal_stop") && line.contains(&stop)),
                 "{report}");
-            assert!(!report.contains("sealed_check="));
+            let sealed: Vec<_> = report.lines().filter(|line| line.starts_with("sealed_check=")).collect();
+            assert_eq!(sealed.len(), 1, "{report}");
+            assert!(sealed[0].contains("sealed_check=shader.receipt.lookup")
+                && sealed[0].contains("branch=shader.receipt.lookup.absent")
+                && sealed[0].contains("outcome=Fail"), "{report}");
             assert!(!strict_report.contains("shader_seal_stop"));
+            assert!(!strict_report.contains("sealed_check=shader.receipt.lookup"));
         }
     }
 

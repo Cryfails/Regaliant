@@ -435,6 +435,8 @@ pub(crate) struct Scope {
     pub(crate) sealed_translations: Vec<translation_seal::Adopted>,
     translation_shadows: translation_seal::ShadowReports,
     translation_selections: translation_seal::Selections,
+    pub(crate) translation_draw: crate::gpu::native_frame::draw::DrawReceiptProgress,
+    pub(crate) translation_compute: Option<crate::gpu::native_frame::compute::SelectedComputeReceipt>,
     packets: BTreeMap<At, Packet>,
     checks: BTreeMap<At, Vec<Check>>,
     tails: BTreeSet<(At, Option<u128>, &'static str)>,

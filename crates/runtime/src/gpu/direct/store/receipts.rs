@@ -1,22 +1,41 @@
 //! Receipt files are siblings of the objects they attest. Shared builds write
 //! them in the unpublished entry directory before renaming the whole entry.
 
-use super::{Manifest, Program, StageRecord, atomic_write, checksum, child, read_limited, shared::SharedRoot, tool::Folder, vulkan::Identity};
+use super::{StageRecord, atomic_write, checksum, child, read_limited, shared::SharedRoot, tool::Folder, vulkan::Identity};
 use super::compute::{ComputeCapture, ComputeRegs, receipt_selector};
-use crate::gpu::native_frame::compute::ComputeId;
+use crate::gpu::native_frame::compute::{self, ComputeId};
 use crate::gpu::native_frame::issue::seam::GraphicsKey;
 use crate::gpu::native_frame::issue::allwhy::what_if::translation_seal::{Adopted, stored};
 use rdna::translate::{ResSpec, Stage};
-use std::{collections::{BTreeMap, HashMap}, io::ErrorKind, path::{Path, PathBuf}, sync::{Arc, OnceLock}};
-
-type FlatGraphicsIds = BTreeMap<(u64, Option<u64>, Option<u16>), Option<u64>>;
+use std::{collections::{BTreeMap, HashMap}, io::ErrorKind, path::{Path, PathBuf}, sync::Arc};
 
 enum Location {
     Shared(SharedRoot),
-    Saved {
-        folder: Folder,
-        graphics: OnceLock<Result<FlatGraphicsIds, &'static str>>,
-    },
+    Saved(Folder),
+}
+
+type FlatKey = (u64, Option<u64>, Option<u16>);
+
+/// The exact canonical IDs chosen by the flat loader's refusal table.
+#[derive(Default)]
+pub(in crate::gpu) struct FlatStops(BTreeMap<FlatKey, (&'static str, u64)>);
+
+impl FlatStops {
+    pub(super) fn record(&mut self, key: FlatKey, name: &'static str, id: Option<u64>) {
+        if let Some(id) = id {
+            self.0.insert(key, (name, id));
+        } else {
+            self.0.remove(&key);
+        }
+    }
+
+    pub(in crate::gpu) fn selected(&self, key: &GraphicsKey, name: &'static str) -> Result<u64, &'static str> {
+        let form = key.instance_slot.map(super::fromsave::instance_sgpr);
+        match self.0.get(&(key.vertex, key.pixel, form)) {
+            Some(&(actual, id)) if actual == name => Ok(id),
+            _ => Err(stored::ABSENT),
+        }
+    }
 }
 
 pub(in crate::gpu) struct ReceiptFiles {
@@ -32,7 +51,7 @@ impl ReceiptFiles {
         let location = if shared_name.is_some() {
             Location::Shared(SharedRoot::open(root, &identity, false)?)
         } else {
-            Location::Saved { folder: Folder::new(root, &identity)?, graphics: OnceLock::new() }
+            Location::Saved(Folder::new(root, &identity)?)
         };
         let compute_namespace = shared_name.map_or(0, |name| checksum(name.as_bytes()));
         Ok(Self { location, compute_namespace, stops: Default::default(), found: Default::default() })
@@ -49,7 +68,7 @@ impl ReceiptFiles {
                     shared = root.entry_folder(id.id).map_err(|_| stored::INVALID)?;
                     &shared
                 }
-                Location::Saved { folder, .. } => folder,
+                Location::Saved(folder) => folder,
             };
             let path = folder.lowering_receipt_path(id).map_err(|_| stored::INVALID)?;
             let receipt = read_receipt(&path, id);
@@ -66,36 +85,28 @@ impl ReceiptFiles {
         self.stops.lock().entry((key, program, name)).or_insert_with(|| {
             let path = match &self.location {
                 Location::Shared(root) => key.shared_path(root),
-                Location::Saved { folder, .. } => key.flat_path(folder),
+                Location::Saved(folder) => key.flat_path(folder),
             }.map_err(|_| stored::INVALID)?;
             let bytes = receipt_bytes(&path)?;
             stored::decode_stop(&bytes, key.id(), program, key.stage(), name).map(Arc::new)
         }).clone()
     }
 
-    pub(in crate::gpu) fn read_compute_stop(
+    pub(in crate::gpu) fn read_compute_selection_stop(
+        &self, id: &ComputeId, lookup_name: &'static str, selector: Option<u64>, name: Option<&'static str>,
+    ) -> Result<Arc<Adopted>, &'static str> {
+        use compute::refusal;
+        if name.is_none() && !matches!(lookup_name, refusal::STORE_MISS | refusal::STORE_HEADER_UNMATCHED | refusal::STORE_SPEC_UNMATCHED) {
+            return Err("compute_stop_selection_unavailable");
+        }
+        self.read_compute_stop(id, selector.ok_or(stored::SPECIALIZATION_UNPROVED)?, name)
+    }
+
+    fn read_compute_stop(
         &self, id: &ComputeId, selector: u64, name: Option<&'static str>,
     ) -> Result<Arc<Adopted>, &'static str> {
         let code = id.cs.get();
         self.read_stop(StopKey::Compute(code, id.spec.wave64, self.compute_namespace, selector), code, name)
-    }
-
-    pub(in crate::gpu) fn flat_graphics_id(&self, key: &GraphicsKey) -> Result<u64, &'static str> {
-        let Location::Saved { folder, graphics } = &self.location else { return Err(stored::ABSENT) };
-        let ids = graphics.get_or_init(|| {
-            let (_, input) = super::startup::paths().ok_or(stored::ABSENT)?;
-            flat_graphics_ids(input).map_err(|_| stored::INVALID)
-        }).as_ref().map_err(|&reason| reason)?;
-        let form = key.instance_slot.map(super::fromsave::instance_sgpr);
-        let id = ids.get(&(key.vertex, key.pixel, form)).copied().flatten().ok_or(stored::ABSENT)?;
-        // A published module index owns the selected artifact. Any older
-        // translation stop for that input cannot attest its load failure.
-        let index = folder.index_path(id).map_err(|_| stored::INVALID)?;
-        match index.try_exists() {
-            Ok(false) => Ok(id),
-            Ok(true) => Err(stored::ABSENT),
-            Err(_) => Err(stored::INVALID),
-        }
     }
 
     pub(in crate::gpu) fn read_graphics_stop(
@@ -104,21 +115,6 @@ impl ReceiptFiles {
         self.read_stop(StopKey::Graphics(key, stage), program, name)
     }
 
-}
-
-fn flat_graphics_ids(input: &Path) -> Result<FlatGraphicsIds, String> {
-    let initial = if child(input, "manifest.txt")?.exists() { Manifest::read(input)? } else { Manifest::default() };
-    let misses = Manifest::read_misses(input)?;
-    let mut ids = FlatGraphicsIds::new();
-    for row in initial.pairs.values().chain(misses.pairs.values()).flatten() {
-        let Ok(program) = super::tool::read_program(input, row) else { continue };
-        let form = program.vs.key_spec()?.base_instance_sgpr;
-        let key = (program.vs.code_hash, program.ps.as_ref().map(|ps| ps.code_hash), form);
-        let id = Some(program.id());
-        let found = ids.entry(key).or_insert(id);
-        if *found != id { *found = None; }
-    }
-    Ok(ids)
 }
 
 fn receipt_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
@@ -299,6 +295,7 @@ impl Folder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::Program;
     use super::super::compute::{ComputeShape, refusal};
     use crate::gpu::native_frame::{compute::{ComputeSpec, content_hash}, stagedecode::{DeviceFacts, common_spec_of}};
     use std::num::NonZeroU64;
@@ -311,7 +308,7 @@ mod tests {
 
     fn flat(folder: Folder) -> ReceiptFiles {
         ReceiptFiles {
-            location: Location::Saved { folder, graphics: OnceLock::new() },
+            location: Location::Saved(folder),
             compute_namespace: 0, found: Default::default(), stops: Default::default(),
         }
     }
@@ -435,11 +432,24 @@ mod tests {
         let module = created[0];
         let strict = clean.lower().unwrap();
         let files = flat(folder);
-        assert!(files.read_compute_stop(&compute_id(&stopped), selector(&stopped), None).is_ok());
+        let id = compute_id(&stopped);
+        let exact = Some(selector(&stopped));
+        let name = Some(refusal::TRANSLATOR_WARNING);
+        for reason in [compute::refusal::STORE_MISS, compute::refusal::STORE_HEADER_UNMATCHED, compute::refusal::STORE_SPEC_UNMATCHED] {
+            assert!(files.read_compute_selection_stop(&id, reason, exact, None).is_ok(), "{reason}");
+        }
+        assert!(files.read_compute_selection_stop(&id, refusal::TRANSLATOR_WARNING, exact, name).is_ok());
+        assert_eq!(files.read_compute_selection_stop(&id, compute::refusal::STORE_SPEC_AMBIGUOUS, exact, None).err(),
+            Some("compute_stop_selection_unavailable"));
+        assert_eq!(files.read_compute_selection_stop(&id, compute::refusal::STORE_SPEC_UNMATCHED, None, None).err(),
+            Some(stored::SPECIALIZATION_UNPROVED));
+        let other = compute_shape(true, true, [16, 4, 1]);
+        assert_eq!(files.read_compute_selection_stop(&id, compute::refusal::STORE_HEADER_UNMATCHED, Some(selector(&other)), None).err(),
+            Some(stored::ABSENT));
         assert_eq!(files.read_compute_stop(&compute_id(&clean), selector(&clean), None).err(), Some(stored::ABSENT));
         assert_eq!(files.read(module.id, module.program, module.stage, module.module, "another spec").err(), Some(stored::ABSENT));
         assert!(files.read(module.id, module.program, module.stage, module.module, &strict.program.cs.spec).is_ok());
-        let Location::Saved { folder, .. } = files.location else { unreachable!() };
+        let Location::Saved(folder) = files.location else { unreachable!() };
         let legacy = folder.legacy_receipt_path(module.id, module.stage).unwrap();
         let current = folder.lowering_receipt_path(module).unwrap();
         std::fs::rename(&current, &legacy).unwrap();
@@ -452,6 +462,54 @@ mod tests {
     }
 
     #[test]
+    fn translation_seal_shared_graphics_keeps_each_stage_and_only_the_selected_key() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let root = root("shared-graphics");
+        std::fs::create_dir(&root).unwrap();
+        let identity = Identity { uuid: [0; 16], binary_version: 0, pipeline_cache_uuid: [0; 16], modes: 0 };
+        let shared = SharedRoot::open(&root, &identity, true).unwrap();
+        let (ready_key, stopped_key) = (10, 20);
+        let folder = shared.entry_folder(ready_key).unwrap();
+        std::fs::create_dir_all(&folder.dir).unwrap();
+        let mut written = Vec::new();
+        let mut stop_receipts = [None, None];
+        for (slot, (stage, words)) in [
+            (Stage::Vertex, vec![0xf800_08cf, 0x0302_0100, 0xbf81_0000]),
+            (Stage::Fragment, vec![0xbf81_0000]),
+        ].into_iter().enumerate() {
+            let spec = common_spec_of(&DeviceFacts::default(), stage);
+            let code_hash = content_hash(&words);
+            let mut origin = None;
+            let output = stored::translate(&words, code_hash, spec.clone(), &mut origin).unwrap();
+            let module = crate::gpu::native_frame::issue::allwhy::what_if::translation_seal::module_identity(&output.out.spirv);
+            let spec = spec.to_words();
+            let record = StageRecord {
+                header: Vec::new(), code: words, code_hash, spec, spirv_hash: module,
+                original_modules: Vec::new(), write_bits: None,
+            };
+            let origin = origin.unwrap();
+            folder.write_lowering_receipt(ready_key, stage, &record, module, &origin).unwrap();
+            let id = stored::Identity::new(ready_key, code_hash, stage, &record.spec, module);
+            written.push((id, record.spec));
+            stop_receipts[slot] = Some(origin);
+        }
+        let name = "build_stopped_after_lowering";
+        publish_graphics_stop(&shared, stopped_key, name, &stop_receipts).unwrap();
+        let files = ReceiptFiles { location: Location::Shared(shared), compute_namespace: 0,
+            found: Default::default(), stops: Default::default() };
+        let Location::Shared(shared) = &files.location else { unreachable!() };
+        for (id, spec) in written {
+            assert!(files.read(ready_key, id.program, id.stage, id.module, &spec).is_ok());
+            assert!(files.read(stopped_key, id.program, id.stage, id.module, &spec).is_err());
+            assert!(files.read_graphics_stop(stopped_key, id.stage, id.program, Some(name)).is_ok());
+            assert_eq!(files.read_graphics_stop(ready_key, id.stage, id.program, Some(name)).err(), Some(stored::ABSENT));
+            assert_eq!(files.read_graphics_stop(stopped_key, id.stage, id.program, Some("unrelated_stop")).err(), Some(stored::DIFFERENT));
+            std::fs::remove_file(folder.lowering_receipt_path(id).unwrap()).unwrap();
+            std::fs::remove_file(StopKey::Graphics(stopped_key, id.stage).shared_path(shared).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
     fn translation_seal_flat_graphics_build_writes_only_stages_that_lowered() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let folder = Folder { dir: root("flat-graphics"), identity: "fixture device".into() };
@@ -461,8 +519,10 @@ mod tests {
         let spec = common_spec_of(&DeviceFacts::default(), Stage::Vertex);
         let invalid = |spec: rdna::translate::Spec| rdna::translate::Spec { bindless: true, batched: true, ..spec };
         let files = flat(folder);
-        let Location::Saved { folder, graphics } = &files.location else { unreachable!() };
+        let Location::Saved(folder) = &files.location else { unreachable!() };
         let mut paths = Vec::new();
+        let mut selected = FlatStops::default();
+        let mut last = 0;
         for failing in [Stage::Vertex, Stage::Fragment] {
             let mut program = program.clone();
             let ps_code = vec![0xbf81_0000];
@@ -492,15 +552,30 @@ mod tests {
             }
             let index = folder.index_path(id).unwrap();
             assert!(!index.exists());
+            let key = GraphicsKey { vertex: vs_hash, pixel: Some(ps_hash), instance_slot: None, key: None, rt: None };
+            let name = "recipe_unavailable";
+            let selector = (vs_hash, Some(ps_hash), None);
+            // Both canonical records share one native code/form lookup. The
+            // flat loader's latest refusal decides which ID that lookup took.
+            assert_ne!(id, last);
+            selected.record(selector, name, Some(id));
+            let actual = selected.selected(&key, name).unwrap();
+            assert_eq!(actual, id);
+            assert!(files.read_graphics_stop(actual, Stage::Vertex, vs_hash, None).is_ok());
+            if last != 0 {
+                assert!(files.read_graphics_stop(actual, Stage::Fragment, ps_hash, None).is_ok());
+                assert_eq!(files.read_graphics_stop(last, Stage::Fragment, ps_hash, None).err(), Some(stored::ABSENT));
+            }
+            assert_eq!(selected.selected(&GraphicsKey { instance_slot: Some(0), ..key }, name), Err(stored::ABSENT));
+            assert_eq!(selected.selected(&key, "different_stop"), Err(stored::ABSENT));
+            if last != 0 {
+                selected.record(selector, name, None);
+                assert_eq!(selected.selected(&key, name), Err(stored::ABSENT));
+            }
+            last = id;
             if failing == Stage::Fragment {
-                let key = GraphicsKey { vertex: vs_hash, pixel: Some(ps_hash), instance_slot: None, key: None, rt: None };
-                assert!(graphics.set(Ok([((vs_hash, Some(ps_hash), None), Some(id))].into())).is_ok());
-                assert_eq!(files.flat_graphics_id(&key), Ok(id));
                 let other_driver = flat(Folder { dir: folder.dir.clone(), identity: "other translator or device".into() });
                 assert_eq!(other_driver.read_graphics_stop(id, Stage::Vertex, vs_hash, None).err(), Some(stored::ABSENT));
-                std::fs::write(&index, b"published").unwrap();
-                assert_eq!(files.flat_graphics_id(&key), Err(stored::ABSENT));
-                paths.push(index);
             }
         }
         for path in paths { std::fs::remove_file(path).unwrap(); }

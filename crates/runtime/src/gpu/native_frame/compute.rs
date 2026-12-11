@@ -1769,6 +1769,24 @@ pub(crate) enum ComputeLookup<'a> {
     Specs(&'a DispatchSpecs, bool),
 }
 
+pub(crate) struct SelectedComputeReceipt {
+    id: ComputeId,
+    shader: vk::ShaderEXT,
+    header: Option<DispatchHeader>,
+    specs: Option<(Vec<Option<ResSpec>>, bool)>,
+    substitute: Option<&'static str>,
+}
+
+impl SelectedComputeReceipt {
+    fn form(&self) -> ComputeLookup<'_> {
+        match (&self.specs, &self.header) {
+            (Some((specs, addresses)), _) => ComputeLookup::Specs(specs, *addresses),
+            (None, Some(header)) => ComputeLookup::Header(header),
+            _ => ComputeLookup::Id,
+        }
+    }
+}
+
 pub trait ComputeStore: Send + Sync {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str>;
 
@@ -4328,11 +4346,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // refusal it covers); the dispatch is tainted `stand_in:lax_<form>` below. Never outside `--run-all`.
         let mut stand_in: Option<(LaxProgram, &'static str)> = None;
         macro_rules! stop_lookup {
-            ($name:expr) => {
+            ($name:expr, $lookup:expr) => {
                 if WHAT_IF && let Some(scope) = trace.scope() {
                     allwhy::what_if::translation_seal::stopped_compute(
-                        scope, *at, cx.shaders, &id, $name, None,
-                        || self.stopped_receipt_selector(at, &id, regs, cx),
+                        scope, *at, cx.shaders, &id, $name, $lookup,
+                        self.stopped_receipt_selector(at, &id, regs, cx),
                     );
                 }
             };
@@ -4349,7 +4367,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     let header = match DispatchHeader::read(regs) {
                         Ok(header) => header,
                         Err(name) => {
-                            stop_lookup!(name);
+                            stop_lookup!(name, name);
                             return Err(Why::new(name));
                         }
                     };
@@ -4366,7 +4384,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             }
                             None => {
                                 let why = missed(cx, n);
-                                stop_lookup!(why.verdict);
+                                stop_lookup!(why.verdict, n);
                                 return Err(why);
                             },
                         },
@@ -4380,7 +4398,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             if C::ENABLED {
                                 self.table_census.note(Err(why.verdict));
                             }
-                            stop_lookup!(why.verdict);
+                            stop_lookup!(why.verdict, why.verdict);
                             return Err(why);
                         }
                     };
@@ -4394,7 +4412,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             }
                             None => {
                                 let why = missed(cx, n);
-                                stop_lookup!(why.verdict);
+                                stop_lookup!(why.verdict, n);
                                 return Err(why);
                             }
                         },
@@ -4408,12 +4426,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                     None => {
                         let why = missed(cx, n);
-                        stop_lookup!(why.verdict);
+                        stop_lookup!(why.verdict, n);
                         return Err(why);
                     },
                 },
             }
         };
+        if WHAT_IF && let Some(scope) = trace.scope() {
+            scope.translation_compute = Some(SelectedComputeReceipt {
+                id, shader: prog.object.shader, header: by_header, specs: specs.clone(),
+                substitute: stand_in.as_ref().map(|(_, name)| *name),
+            });
+        }
         if ALL_WHY {
             if let Some((lax, refusal)) = &stand_in {
                 let evidence = evidence.as_mut().expect("run-all evidence");
@@ -4566,19 +4590,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 None => self.slots.slots(&id),
             },
         };
-        let slots = slots.map_err(|name| {
-            if WHAT_IF && let Some(scope) = trace.scope() {
-                let lookup = match (&specs, &by_header) {
-                    (Some((specs, addresses)), _) => ComputeLookup::Specs(specs, *addresses),
-                    (None, Some(header)) => ComputeLookup::Header(header),
-                    _ => ComputeLookup::Id,
-                };
-                allwhy::what_if::translation_seal::stopped_compute(
-                    scope, *at, cx.shaders, &id, name, Some((lookup, prog.object.shader)), || None,
-                );
-            }
-            Why::new(name)
-        })?;
+        let slots = slots.map_err(Why::new)?;
         let addressed = prog.object.addresses;
         // A bindless program's block also has the bind block (the bindless index of each image and sampler) and the table
         // block (the index of each entry of each image table): after the block the plain form ends with.
@@ -5788,24 +5800,22 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         } else {
             self.gpu.dispatch(cb, &prog.object, &descs, launch)
         };
-        if WHAT_IF { trace.record(2, &recorded); }
+        if WHAT_IF {
+            trace.record(2, &recorded);
+            if let Some(scope) = trace.scope() && let Some(selected) = scope.translation_compute.as_mut() {
+                if let (Some(shader), Some(_)) = (probe_shader, probe_ticket.as_ref()) {
+                    selected.shader = shader;
+                    selected.substitute = Some("table_probe_shader");
+                } else if empty_table_substitute {
+                    selected.substitute = Some("image_table_empty");
+                }
+            }
+        }
         recorded.map_err(Why::new)?;
-        if WHAT_IF && let Some(scope) = trace.scope() {
-            let lookup = match (&specs, &by_header) {
-                (Some((specs, addresses)), _) => ComputeLookup::Specs(specs, *addresses),
-                (None, Some(header)) => ComputeLookup::Header(header),
-                _ => ComputeLookup::Id,
-            };
-            let substitute = if probe_shader.is_some() && probe_ticket.is_some() {
-                Some("table_probe_shader")
-            } else if empty_table_substitute {
-                Some("image_table_empty")
-            } else {
-                stand_in.as_ref().map(|(_, refusal)| *refusal)
-                    .or_else(|| cx.unrun.tainted_now().then_some("compute_resource_substitute"))
-            };
-            allwhy::what_if::translation_seal::admitted_compute(scope, *at, cx.shaders, &id,
-                lookup, substitute, prog.object.shader);
+        if WHAT_IF && let Some(scope) = trace.scope() && let Some(selected) = scope.translation_compute.take() {
+            let substitute = selected.substitute.or_else(|| cx.unrun.tainted_now().then_some("compute_resource_substitute"));
+            allwhy::what_if::translation_seal::admitted_compute(scope, *at, cx.shaders, &selected.id,
+                selected.form(), substitute, selected.shader);
         }
         if WHAT_IF && let (Some(ticket), Some(scope)) = (probe_ticket, trace.scope()) {
             scope.shader_probe.copy(cb, ticket);
@@ -6085,6 +6095,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         cx.unrun.taint_begin();
         let result = self.run_observation::<ALL_WHY, WHAT_IF>(at, d, program, regs, cx, &mut notes, evidence.as_deref_mut(), &mut trace, watch);
         if WHAT_IF {
+            if let Some(scope) = trace.scope() {
+                let receipt = scope.translation_compute.take();
+                if let (Err(why), Some(selected)) = (&result, receipt) {
+                    let substitute = selected.substitute.or_else(|| cx.unrun.tainted_now().then_some("compute_resource_substitute"));
+                    allwhy::what_if::translation_seal::stopped_selected_compute(scope, *at, cx.shaders, &selected.id,
+                        why.verdict, selected.form(), selected.shader, substitute);
+                }
+            }
             let route = if shader_en_clear_noop(d.initiator) && !d.predicated {
                 Some("shader_enable_clear")
             } else if result.is_ok() {

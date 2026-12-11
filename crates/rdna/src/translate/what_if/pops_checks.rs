@@ -79,7 +79,12 @@ pub const LOD_OFFSET: &Site = &site(
 const VALID_USE_DOMAIN: &str = "no_special_protocol:only_ordinary_instructions|matched_protocol:ordinary_instructions_or_unique_release; reads_and_packer_are_in_removed_poll_and_no_external_edge_enters_it";
 const START_PHASE_DOMAIN: &str = "body_has_only_removed_poll_entry_edge; before_body_release_is_excluded_and_entry_phase_is_zero";
 const COMPLETED_DOMAIN: &str = "entry_exists; all_reachable_nonterminal_paths_have_forward_successors_in_finite_program; each_reachable_terminal_is_after_release";
-const LOD_OFFSET_DOMAIN: &str = "every_table_resource_maps_to_a_proved_load_pc; allocation_creates_one_offset_variable_per_distinct_pc_before_image_emission; map_is_never_removed_from";
+pub const LOD_TABLE_WRITES: &Site = &site(
+    "site.73ffe8423270.1",
+    "image_table_storage_unsupported",
+    "AMD RDNA2 ISA §§7.1 and 8.2.6; native translator image table admission",
+    "V",
+);
 
 pub(crate) fn pops_predicate(site: &Site, pass: bool) -> Option<NativePredicate> {
     const REACHED: &str = "decoded_program_and_prior_native_pops_checks";
@@ -105,16 +110,10 @@ pub(crate) fn pops_predicate(site: &Site, pass: bool) -> Option<NativePredicate>
                 COMPLETED_DOMAIN,
             ));
         }
-        "site.f8a4d4d749ce.2" => "guard_or_packer_write_and_poll",
-        "site.2e72e34d19f5.1" => "overlap_guard_recognized_for_delivered_wave_slot",
         "site.52485a408e39.1" => "live_collision_and_poll_scratch_disjoint_from_read_registers",
         "site.e1196cd6ae2c.1" => "known_successors_or_no_live_inputs_and_no_ordered_region",
-        "site.45d5046d41f6.1" => "terminal_fallthrough_or_decoded_direct_branch_target",
         "site.785eb2f9315a.5" => "release_phase_open_and_combined_end_or_drained_counters",
         "site.785eb2f9315a.6" => "interlocked_instruction_has_no_cross_lane_read",
-        "site.785eb2f9315a.7" => "terminal_reached_with_interlock_closed",
-        "site.785eb2f9315a.8" => "reachable_nonterminal_has_required_edges",
-        "site.785eb2f9315a.9" => "all_incoming_edges_agree_on_interlock_phase",
         _ => return None,
     };
     Some(NativePredicate::structure(pass, REACHED, structure))
@@ -128,13 +127,7 @@ impl<const REPLAY: bool, F: FnMut(Visit)> Observer<REPLAY, F> {
     #[inline]
     pub(crate) fn check(&mut self, site: &'static Site, operand: u64, pass: bool) {
         if REPLAY {
-            let native = if site == LOD_OFFSET {
-                NativePredicate::all_structure(
-                    pass,
-                    "reached_native_table_image_lowering",
-                    LOD_OFFSET_DOMAIN,
-                )
-            } else if site == FETCH_FLOW {
+            let native = if site == FETCH_FLOW {
                 NativePredicate::with_proof(
                     pass,
                     "the_program_is_queried_for_bits_used_from_an_image_fetch",
@@ -149,6 +142,17 @@ impl<const REPLAY: bool, F: FnMut(Visit)> Observer<REPLAY, F> {
             });
         }
     }
+    #[inline]
+    pub(crate) fn decided(&mut self, site: &'static Site, operand: u64, pass: bool) {
+        if REPLAY {
+            (self.0)(Visit {
+                site,
+                operand: Some(operand),
+                verdict: Verdict::Native(NativePredicate::decided(site, pass)),
+            });
+        }
+    }
+
 }
 
 /// Run the native plan analysis, including its early refusals, with replay visits.
@@ -185,6 +189,32 @@ pub fn translate(
         pops_memory_model,
         &mut Observer::<true, _>(visit),
     )
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct DecisionAudit(std::collections::BTreeMap<&'static str, (bool, bool)>);
+
+#[cfg(test)]
+impl DecisionAudit {
+    pub(crate) fn visit(&mut self, row: Visit) {
+        if let Verdict::Native(result) = row.verdict
+            && result.branch_id() == Some(row.site.id)
+        {
+            let (pass, fail) = self.0.entry(row.site.id).or_default();
+            if result.passed() {
+                *pass = true;
+            } else {
+                *fail = true;
+            }
+        }
+    }
+
+    pub(crate) fn require_both(&self, sites: &[&Site]) {
+        for site in sites {
+            assert_eq!(self.0.get(site.id), Some(&(true, true)), "{}", site.id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +264,21 @@ mod tests {
             panic!("{row:?}")
         };
         native.passed()
+    }
+
+    #[test]
+    fn decision_audit_ignores_projected_outcomes_and_other_branch_ids() {
+        let mut audit = DecisionAudit::default();
+        for verdict in [
+            Verdict::Native(NativePredicate::evaluated(true)),
+            Verdict::Native(NativePredicate::decided(LOD_TABLE_WRITES, false)),
+            Verdict::Projected(super::super::Projection {
+                fields: "offset membership", encodings: 2, applicable_bits: 3, pass_bits: 1,
+            }),
+        ] {
+            audit.visit(Visit { site: LOD_OFFSET, operand: None, verdict });
+        }
+        assert!(audit.0.is_empty());
     }
 
     #[test]

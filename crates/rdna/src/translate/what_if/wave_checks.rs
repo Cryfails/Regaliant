@@ -12,6 +12,7 @@ pub struct NativePredicate {
     assumption: Option<&'static str>,
     structure: Option<&'static str>,
     uniform_domain: bool,
+    branch_id: Option<&'static str>,
 }
 
 impl NativePredicate {
@@ -22,6 +23,7 @@ impl NativePredicate {
             assumption: None,
             structure: None,
             uniform_domain: false,
+            branch_id: None,
         }
     }
 
@@ -32,6 +34,7 @@ impl NativePredicate {
             assumption: Some(assumption),
             structure: None,
             uniform_domain: false,
+            branch_id: None,
         }
     }
 
@@ -41,12 +44,25 @@ impl NativePredicate {
             assumption: Some(assumption),
             structure: Some(structure),
             uniform_domain: false,
+            branch_id: None,
         }
     }
 
     pub(crate) fn all_structure(pass: bool, assumption: &'static str, structure: &'static str) -> Self {
         // Report an unexpected result as a failure even on a proved domain.
         Self { uniform_domain: pass, ..Self::structure(pass, assumption, structure) }
+    }
+
+    pub(crate) fn decided(site: &Site, pass: bool) -> Self {
+        Self::evaluated(pass).at_branch(site)
+    }
+
+    pub(crate) fn at_branch(self, site: &Site) -> Self {
+        Self { branch_id: Some(site.id), ..self }
+    }
+
+    pub fn branch_id(self) -> Option<&'static str> {
+        self.branch_id
     }
 
     pub fn uniform_domain(self) -> bool {

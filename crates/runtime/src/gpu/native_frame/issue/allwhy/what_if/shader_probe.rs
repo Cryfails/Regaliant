@@ -5,13 +5,13 @@
 use super::{
     Indirect, Outcome, Scope,
     transfer::Buffer,
-    wiftrans::{Check, record},
+    wiftrans::{Check, Translation, record},
 };
 use crate::gpu::{
     native_frame::{
-        compute::{self, At, DispatchPacket, GuestRange, Lookup, ProgramRegistry},
+        compute::{self, At, ComputeId, ComputeLookup, ComputeSpec, DispatchHeader, DispatchPacket, GuestRange, Lookup, ProgramRegistry},
         hostlife::{self, vk_lost},
-        issue::seam::Ctx,
+        issue::seam::{Ctx, DispatchConsumer, ShaderStore},
         regs::{Regs, Space},
     },
     native_pass::direct::{
@@ -23,7 +23,7 @@ use crate::gpu::{
 use ash::vk;
 use rdna::{
     Enc, Inst,
-    analysis::{Plan, ResKind},
+    analysis::Plan,
     translate::{self, BindingKind, Spec},
 };
 use std::{
@@ -123,6 +123,7 @@ pub(in crate::gpu::native_frame) fn dispatch(
     regs: &Regs,
     cx: &Ctx<'_>,
     registry: &dyn ProgramRegistry,
+    dispatch: &dyn DispatchConsumer,
 ) {
     if compute::shader_en_clear_noop(packet.initiator) {
         record(
@@ -234,37 +235,23 @@ pub(in crate::gpu::native_frame) fn dispatch(
     super::wiftrans_rdna::formatted_accesses(scope, at, COMPUTE, &code, usable);
     if let Some(plan) = usable {
         super::wiftrans_rdna::resource_layout(scope, at, COMPUTE, &code, plan, None);
-        let stage = translate::Stage::Compute;
-        if offer_modes::current().lod_offer().of(stage)
-            && code.iter().any(|ins| {
-                plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| plan.resources[r].kind == ResKind::ImageTable)
-                    && ins.name().is_some_and(|name| translate::lodfeed::lod_form(name, stage, false).handled())
-            })
-        {
-            // The replay probe has the launch and the plan, but the compute
-            // store does not expose a proven translation spec on this route.
-            use translate::what_if::{Verdict, Visit, pops_checks::LOD_OFFSET};
-            super::wiftrans_rdna::record(scope, at, COMPUTE, Visit {
-                site: LOD_OFFSET,
-                operand: None,
-                verdict: Verdict::Residual("compute_store_lod_specialization_unobserved"),
-            });
-        }
     }
     for inst in &code {
         visit_inst(scope, at, inst, usable);
     }
-    // A dispatch has no graphics specialization. Read-only probe evidence
-    // cannot close store lookup, device-produced descriptor or record checks.
-    record(
-        scope,
-        at,
-        Check::Translation,
-        COMPUTE,
-        Outcome::Unresolved("compute_store_specialization_unobserved"),
-        None,
-        "-",
-    );
+    if translate::lodfeed::has_handled_form(&code, translate::Stage::Compute) {
+        let id = ComputeId {
+            cs: std::num::NonZeroU64::new(program).expect("current_words requires a program hash"),
+            spec: ComputeSpec { wave64: packet.initiator & compute::INITIATOR_W32 == 0 },
+        };
+        let specialized = stored_compute_spec(cx.shaders, &id, regs, || {
+            dispatch.what_if_compute_specs(&at, program, regs, cx)
+        });
+        observe_stored_lod(scope, at, program, &words, specialized);
+    } else {
+        record(scope, at, Check::Translation, COMPUTE,
+            Outcome::Unresolved("compute_store_specialization_unobserved"), None, "-");
+    }
     let Some(args) = args.filter(|args| args.values.contains(&None)) else {
         return;
     };
@@ -281,6 +268,104 @@ pub(in crate::gpu::native_frame) fn dispatch(
             }
         }
         Err(reason) => residual(scope, at, reason),
+    }
+}
+
+enum StoredSpecError {
+    Absent(&'static str),
+    Refused(&'static str),
+}
+
+/// Use the same header and resource-key lookup as the compute consumer. In
+/// particular, a device-written descriptor only chooses a program when the
+/// other proven facts select a single specialization.
+fn stored_compute_spec(
+    store: &dyn ShaderStore, id: &ComputeId, regs: &Regs,
+    descriptors: impl FnOnce() -> Result<(Vec<Option<translate::ResSpec>>, bool), &'static str>,
+) -> Result<Spec, StoredSpecError> {
+    use compute::refusal::*;
+    use StoredSpecError::{Absent, Refused};
+    let header = || {
+        if [compute::REG_RSRC2, compute::REG_NUM_THREAD_X, compute::REG_NUM_THREAD_X + 1, compute::REG_NUM_THREAD_X + 2]
+            .into_iter().any(|reg| !regs.proven(Space::Sh, reg))
+        {
+            return Err(Absent("compute_store_header_registers_unproved"));
+        }
+        DispatchHeader::read(regs).map_err(Refused)
+    };
+    let text = match store.what_if_compute_spec(id, ComputeLookup::Id) {
+        Err(STORE_HEADER_AMBIGUOUS) => store.what_if_compute_spec(id, ComputeLookup::Header(&header()?)),
+        Err(STORE_SPEC_AMBIGUOUS) => {
+            header()?;
+            let (specs, addresses) = descriptors().map_err(Absent)?;
+            store.what_if_compute_spec(id, ComputeLookup::Specs(&specs, addresses))
+        }
+        result => result,
+    }.map_err(|name| match name {
+        STORE_MISS => Absent("compute_store_specialization_record_absent"),
+        STORE_SPEC_AMBIGUOUS | STORE_HEADER_AMBIGUOUS => Absent(name),
+        _ => Refused(name),
+    })?;
+    Spec::from_words(text)
+        .filter(|spec| spec.stage == translate::Stage::Compute && spec.wave64 == id.spec.wave64)
+        .ok_or(Refused("compute_store_specialization_record_invalid"))
+}
+
+fn observe_stored_lod(
+    scope: &mut Scope, at: At, program: u64, words: &[u32],
+    specialized: Result<Spec, StoredSpecError>,
+) {
+    use translate::what_if::{Verdict, Visit, pops_checks::{LOD_OFFSET, LOD_TABLE_WRITES}};
+    let mut offset = |verdict| super::wiftrans_rdna::record(scope, at, COMPUTE, Visit {
+        site: LOD_OFFSET, operand: None, verdict,
+    });
+    let spec = match specialized {
+        Ok(spec) => spec,
+        Err(StoredSpecError::Absent(input)) => {
+            offset(Verdict::Residual(input));
+            record(scope, at, Check::Translation, COMPUTE, Outcome::Unresolved(input), None, "-");
+            return;
+        }
+        Err(StoredSpecError::Refused(reason)) => {
+            offset(Verdict::NotApplicable(reason));
+            record(scope, at, Check::Translation, COMPUTE, Outcome::Exact(false), None, reason);
+            return;
+        }
+    };
+    if !spec.lod_stats {
+        offset(Verdict::NotApplicable("stored_compute_lod_disabled"));
+        record(scope, at, Check::Translation, COMPUTE,
+            Outcome::NotApplicable("stored_compute_lod_disabled"), None, "-");
+        return;
+    }
+    // One native lowering per distinct captured program and stored spec. No
+    // shader object creation, submission or access to GPU-produced payloads.
+    let result = scope.shader_checks.translation(program, words, spec, |spec| {
+        let mut visits = Vec::new();
+        let lowered = crate::gpu::shaders::observe_native_code_unkept(words, program, spec.clone(), |row| {
+            if [LOD_OFFSET, LOD_TABLE_WRITES].contains(&row.site) {
+                visits.push(row);
+            }
+        });
+        if visits.iter().all(|row| row.site != LOD_OFFSET) {
+            visits.push(Visit {
+                site: LOD_OFFSET, operand: None,
+                verdict: Verdict::NotApplicable(if lowered.is_ok() {
+                    "no_table_operand_reaches_lod_feedback"
+                } else {
+                    "stored_compute_lod_predecessor_refused"
+                }),
+            });
+        }
+        Translation {
+            translated: lowered.is_ok(), offer: None, visits,
+            detail: lowered.err().into_iter().map(Into::into).collect(),
+        }
+    });
+    scope.shader_checks.detail(at, COMPUTE, &result.detail);
+    record(scope, at, Check::Translation, COMPUTE, Outcome::Exact(result.translated), None, "-");
+    for &row in &result.visits {
+        super::wiftrans_rdna::record(scope, at, COMPUTE, row);
     }
 }
 
@@ -824,6 +909,110 @@ impl Drop for Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_compute_lod_uses_the_store_specialization_and_native_offset_branch() {
+        use crate::gpu::native_frame::issue::seam::{GraphicsKey, GraphicsProgram};
+        use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeIndex, lower_offered};
+        use translate::{ImageDim, NumClass, ResSpec, lodfeed::LodOffer};
+        use translate::what_if::{Verdict, pops_checks::LOD_OFFSET};
+
+        struct Store(ComputeIndex);
+        impl compute::ComputeStore for Store {
+            fn compute(&self, _: &ComputeId) -> Result<compute::CsProgram, &'static str> {
+                panic!("the replay check does not need a shader object");
+            }
+        }
+        impl ShaderStore for Store {
+            fn graphics(&self, _: &GraphicsKey) -> Result<std::sync::Arc<GraphicsProgram>, &'static str> {
+                panic!("compute has no graphics key");
+            }
+            fn what_if_compute_spec(&self, id: &ComputeId, lookup: ComputeLookup<'_>) -> Result<&str, &'static str> {
+                let facts = match lookup {
+                    ComputeLookup::Id => self.0.facts(id),
+                    ComputeLookup::Header(header) => self.0.facts_by_header(id, header),
+                    ComputeLookup::Specs(specs, addresses) => self.0.facts_for(id, specs, addresses),
+                }?;
+                Ok(&facts.spec)
+            }
+        }
+
+        let _modes = offer_modes::test_scope::without_device();
+        let op = |table: rdna::tables::Table, name| {
+            let entry = table.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap();
+            u32::from(entry.0)
+        };
+        let words = [
+            0xf40c_0200, 2 << 25, 0xbf8c_c07f, // s_load_dwordx8 s[8:15], s[0:1], s2
+            0xf000_0f08 | op(rdna::tables::MIMG, "image_load") << 18, 4 << 8 | 2 << 16,
+            0xe000_2000 | op(rdna::tables::MUBUF, "buffer_store_dwordx4") << 18, 4 << 8 | 1 << 16 | 0x80 << 24,
+            0xbf81_0000,
+        ];
+        let rsrc2 = 8 << 1;
+        let capture = ComputeCapture::from_dispatch_registers(&words, 0, rsrc2, [64, 1, 1]).unwrap();
+        let hash = compute::content_hash(&words);
+        let resources = [
+            ResSpec::Global,
+            ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+            ResSpec::Buffer { format: 0, dst_sel: 0 },
+        ];
+        let regs = Regs::default();
+        let at = At { queue: 0, submit: 0, packet: 0, seq: 0 };
+        let offset = Check::Rdna(LOD_OFFSET);
+        const ABSENT: &str = "compute_store_specialization_record_absent";
+        for wave64 in [false, true] {
+            let id = ComputeId { cs: std::num::NonZeroU64::new(hash).unwrap(), spec: ComputeSpec { wave64 } };
+            let mut store = Store(ComputeIndex::new());
+            assert!(matches!(
+                stored_compute_spec(&store, &id, &regs, || unreachable!()),
+                Err(StoredSpecError::Absent(ABSENT))
+            ));
+            let mut missing = Scope::default();
+            observe_stored_lod(&mut missing, at, hash, &words, stored_compute_spec(&store, &id, &regs, || unreachable!()));
+            assert!(matches!(missing.shader_test_rows(at, offset).next(), Some((COMPUTE, Outcome::Unresolved(ABSENT), _))));
+            for enabled in [true, false] {
+                let offer = LodOffer {
+                    subgroup_ops: enabled, subgroup_stages: [enabled; 3],
+                    stores: [enabled; 3], addresses: enabled,
+                };
+                let lowered = lower_offered(&capture, wave64, Some(&resources), true, false, true, &offer).unwrap();
+                store.0 = ComputeIndex::new();
+                store.0.insert(&lowered.program, &lowered.resources).unwrap();
+                let spec = stored_compute_spec(&store, &id, &regs, || unreachable!())
+                    .unwrap_or_else(|_| panic!("the index has a compute record"));
+                assert_eq!(spec.lod_stats, enabled);
+                assert!(spec.bindless && spec.addresses);
+                let normal = crate::gpu::shaders::translate_native_code_unkept(&words, hash, spec.clone()).unwrap();
+                let mut visits = Vec::new();
+                let replay = crate::gpu::shaders::observe_native_code_unkept(&words, hash, spec.clone(), |row| {
+                    if row.site == LOD_OFFSET {
+                        visits.push(row);
+                    }
+                }).unwrap();
+                assert_eq!(normal.out.spirv, replay.out.spirv);
+                assert_eq!(visits.len(), usize::from(enabled));
+                if let Some(row) = visits.first() {
+                    assert_eq!(row.operand, Some(12u64 << 32));
+                    let Verdict::Native(native) = row.verdict else { panic!("{row:?}") };
+                    assert_eq!(native.branch_id(), Some(LOD_OFFSET.id));
+                    assert!(native.passed());
+                }
+                let mut scope = Scope::default();
+                observe_stored_lod(&mut scope, at, hash, &words, Ok(spec));
+                let rows: Vec<_> = scope.shader_test_rows(at, offset).collect();
+                assert_eq!(rows.len(), 1);
+                if enabled {
+                    assert!(matches!(rows[0], (COMPUTE, Outcome::RdnaNative(check), _)
+                        if check.branch_id() == Some(LOD_OFFSET.id) && check.passed()));
+                    assert!(matches!(scope.shader_test_rows(at, Check::Translation).next(),
+                        Some((COMPUTE, Outcome::Exact(true), _))));
+                } else {
+                    assert!(matches!(rows[0], (COMPUTE, Outcome::NotApplicable("stored_compute_lod_disabled"), _)));
+                }
+
+            }
+        }
+    }
 
     fn indirect() -> Indirect {
         Indirect {

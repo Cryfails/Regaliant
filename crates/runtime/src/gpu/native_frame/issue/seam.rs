@@ -2304,6 +2304,14 @@ pub trait ShaderStore: ComputeStore {
     fn observe_compute(&self, _id: &ComputeId, _lookup: super::super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
         Err("unknown:compute_store_lookup")
     }
+    /// The serialized specialization the compute store actually lowered.
+    /// The replay observer can use it even when there is no driver object.
+    fn what_if_compute_spec(
+        &self, _id: &ComputeId, _lookup: super::super::compute::ComputeLookup<'_>,
+    ) -> Result<&str, &'static str> {
+        Err(super::super::compute::refusal::STORE_MISS)
+    }
+
     /// The second form of a pixel program a draw needs (`forms`): the same program with its colour outputs typed by the draw's
     /// targets, or as the dual-source form. It is translated and created on first use, in the background, and kept for the
     /// session only. A store with no service refuses by the name the draw had before forms existed.
@@ -2401,6 +2409,12 @@ pub trait DispatchConsumer {
     fn take_table_census(&mut self) -> Option<super::super::compute::TableExtentCounts> { None }
     /// Used only by the setup-selected diagnostic replay.
     fn what_if_group_limits(&self) -> Option<[u32; 3]> { None }
+    #[allow(clippy::type_complexity)]
+    fn what_if_compute_specs(
+        &self, _at: &At, _program: u64, _regs: &Regs, _cx: &Ctx<'_>,
+    ) -> Result<(Vec<Option<rdna::translate::ResSpec>>, bool), &'static str> {
+        Err("compute_store_resource_inputs_unavailable")
+    }
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict;
     fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
         self.dispatch(at, d, program, regs, cx)

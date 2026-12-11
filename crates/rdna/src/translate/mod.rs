@@ -5035,7 +5035,7 @@ pub(crate) fn translate_with_checks<const REPLAY: bool>(
                 tr.sampler_res.insert(i);
             }
             (ResKind::ImageTable, Some(ResSpec::Image { dim, class, .. })) => {
-                if preflight::table_written(r) {
+                if !lodfeed::table_admitted(r, i, tr.spec.lod_stats, observer) {
                     return Err(format!("image table {i} is written (storage tables unsupported)"));
                 }
                 let (dim, class) = (*dim, *class);

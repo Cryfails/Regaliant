@@ -342,18 +342,22 @@ pub(super) fn describe_bounded(domain: Bounded, reason: &str) -> String {
 
 pub(super) fn describe_native(check: NativePredicate, reason: &str) -> String {
     use std::fmt::Write;
-    if check.uniform_domain() {
-        return format!(
+    let label = if check.passed() { "PASS" } else { "FAIL" };
+    let mut text = if check.uniform_domain() {
+        format!(
             "mode=OVER-VALUES outcome=PASSES-FOR-ALL native_predicate=true coverage=proved_program_structure assumption={:?} domain={:?} reason={reason}",
             check.assumption().unwrap_or("-"), check.program_structure().unwrap_or("-"),
-        );
-    }
-    let label = if check.passed() { "PASS" } else { "FAIL" };
-    let mut text = match check.assumption() {
-        Some(proof) => format!("mode=ASSUMED({proof}) outcome={label} native_predicate=true reason={reason}"),
-        None => format!("mode=EXACT outcome={label} native_predicate=true reason={reason}"),
+        )
+    } else {
+        match check.assumption() {
+            Some(proof) => format!("mode=ASSUMED({proof}) outcome={label} native_predicate=true reason={reason}"),
+            None => format!("mode=EXACT outcome={label} native_predicate=true reason={reason}"),
+        }
     };
-    if let Some(structure) = check.program_structure() {
+    if let Some(id) = check.branch_id() {
+        let _ = write!(text, " branch_id={id} branch_outcome={label}");
+    }
+    if !check.uniform_domain() && let Some(structure) = check.program_structure() {
         let _ = write!(text, " structure={structure}");
     }
     text

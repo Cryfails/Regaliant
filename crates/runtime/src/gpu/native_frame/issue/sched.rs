@@ -1076,7 +1076,7 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> DispatchSink for DispatchAdapter<D,
                     *at, d, regs, &cx.io, &*cx.images, cx.unrun.what_if_replay_book(),
                     dispatch.what_if_group_limits(), D::what_if(collected),
                 );
-                super::allwhy::what_if::shader_probe::dispatch(D::what_if(collected), *at, d, arguments, program, regs, cx, &*self.sh.registry);
+                super::allwhy::what_if::shader_probe::dispatch(D::what_if(collected), *at, d, arguments, program, regs, cx, &*self.sh.registry, &*dispatch);
             }
             if D::ENABLED {
                 // A hole from closing the previous draw belongs to that draw.

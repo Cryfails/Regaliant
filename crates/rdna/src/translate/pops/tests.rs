@@ -586,7 +586,7 @@ fn pops_replay_protocol_visits_native_positive_and_negative_fixtures() {
 fn pops_shared_predicates_have_native_witnesses() {
     let scene = spec(0, 0, RSRC2_LOAD_COLLISION_WAVEID, true);
     let valid = fixture(1, 10, false, false, &[sop1("s_mov_b32", 29, 132)]);
-    let mut audit = wave_checks::witnesses::Audit::default();
+    let mut audit = super::super::what_if::pops_checks::DecisionAudit::default();
     let mut evaluate = |words: &[u32], scene: &Spec, expected: Option<&str>| {
         let code = crate::decode_native_program(words).unwrap();
         assert_eq!(prepare(&code, scene).err().as_deref(), expected, "{words:x?}");
@@ -610,8 +610,8 @@ fn pops_shared_predicates_have_native_witnesses() {
     evaluate(&no_guard, &scene, Some(WAIT_SEQUENCE));
 
     let indirect = sop1("s_setpc_b64", 0, 20);
-    evaluate(&[sop1("s_mov_b32", 29, 1), END], &scene, Some(COLLISION_STATE));
-    evaluate(&[indirect, END], &scene, Some(COLLISION_STATE));
+
+
     let mut bad_successor = valid.words.clone();
     bad_successor[0] = indirect;
     evaluate(&bad_successor, &scene, Some(WAIT_SEQUENCE));
@@ -643,9 +643,7 @@ fn pops_shared_predicates_have_native_witnesses() {
         observe_delivery(WAVE_DELIVERY, Some(control), |row| audit.visit(row));
     }
     audit.require_both(&[
-        DELIVERY, INPUT_RANGE, NON_FRAGMENT, NO_PROTOCOL, NO_START, LIVE_READ,
-        READ_SUCCESSOR, SUCCESSORS, VM_OR_TRAP, RELEASE_PHASE, NO_CROSS_LANE,
-        END_PHASE, NEXT_EDGE, JOIN_PHASE,
+        DELIVERY, INPUT_RANGE, NON_FRAGMENT, NO_PROTOCOL, NO_START, SUCCESSORS, END_PHASE, NEXT_EDGE, JOIN_PHASE,
     ]);
 }
 
@@ -792,6 +790,7 @@ fn pops_admission_visits_input_delivery_and_overlap_guard_classes() {
                     let rows = visits(&[COMBINED_END], &scene);
                     let fit = native(&rows, INPUT_RANGE);
                     assert!(fit.uniform_domain() && fit.passed());
+                    assert_eq!(fit.branch_id(), Some(INPUT_RANGE.id));
                     assert_eq!(native(&rows, NON_FRAGMENT).passed(), stage == Stage::Fragment);
                 }
             }

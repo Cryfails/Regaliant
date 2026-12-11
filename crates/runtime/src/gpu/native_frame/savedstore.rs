@@ -488,6 +488,10 @@ impl ShaderStore for Arc<SavedStore> {
         (**self).observe_compute(id, lookup)
     }
 
+    fn what_if_compute_spec(&self, id: &ComputeId, lookup: super::compute::ComputeLookup<'_>) -> Result<&str, &'static str> {
+        (**self).what_if_compute_spec(id, lookup)
+    }
+
     fn second_form(&self, req: &super::forms::FormRequest<'_>) -> super::forms::Form {
         (**self).second_form(req)
     }
@@ -517,6 +521,16 @@ impl ShaderStore for SavedStore {
             ComputeLookup::Header(header) => self.compute.compute_by_header(id, header),
             ComputeLookup::Specs(specs, addresses) => self.compute.compute_for(id, specs, addresses),
         }.map_err(|name| self.named_miss(id, name))
+    }
+
+    fn what_if_compute_spec(&self, id: &ComputeId, lookup: super::compute::ComputeLookup<'_>) -> Result<&str, &'static str> {
+        use super::compute::ComputeLookup;
+        let facts = match lookup {
+            ComputeLookup::Id => self.compute.facts(id),
+            ComputeLookup::Header(header) => self.compute.facts_by_header(id, header),
+            ComputeLookup::Specs(specs, addresses) => self.compute.facts_for(id, specs, addresses),
+        }.map_err(|name| self.named_miss(id, name))?;
+        Ok(&facts.spec)
     }
 
     fn second_form(&self, req: &super::forms::FormRequest<'_>) -> super::forms::Form {

@@ -37,7 +37,7 @@
 //!
 //! What no source defines stays a named refusal, never a zero ([`name::FLAGS`] for the packet's reserved bits, [`name::LEVEL_15`], ...).
 
-use super::what_if::{Visit, pops_checks::{LOD_OFFSET, Observer}};
+use super::what_if::{Visit, pops_checks::{LOD_OFFSET, LOD_TABLE_WRITES, Observer}};
 use super::mem::{lod_coord, lod_count_slot};
 use super::{e, ImageDim, Stage, R, T};
 use crate::Inst;
@@ -401,17 +401,60 @@ pub(super) struct SampleIn<'a> {
     pub grad: Option<(&'a [Word], &'a [Word])>,
 }
 
+/// Image tables are sampled descriptors. A write or atomic to a T# from
+/// either SMEM origin fails here before any offset variable is allocated.
+#[inline]
+pub(super) fn table_admitted<const REPLAY: bool>(
+    resource: &crate::analysis::Resource, index: usize, lod_stats: bool,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+) -> bool {
+    if super::preflight::table_written(resource) {
+        if REPLAY && lod_stats {
+            observer.decided(LOD_TABLE_WRITES, index as u64, false);
+        }
+        false
+    } else {
+        if REPLAY && lod_stats {
+            observer.decided(LOD_TABLE_WRITES, index as u64, true);
+        }
+        true
+    }
+}
+
+/// A declared table load PC has precisely one offset variable. The translator
+/// assigns it for every distinct PC in image_tables before emitting the first
+/// instruction and never removes an entry. The two outcomes below distinguish
+/// map membership only. MIMG opcode, SMEM origin, and Buffer/Global resources
+/// do not change the lookup. A V# operand of MUBUF/MTBUF cannot select a T# table.
+#[inline]
+fn table_offset<const REPLAY: bool>(
+    offsets: &crate::HashMap<u32, Word>, ins: &Inst, pc: u32,
+    observer: &mut Observer<REPLAY, impl FnMut(Visit)>,
+) -> R<Word> {
+    let operand = || (u64::from(ins.pc) << 32) | u64::from(pc);
+    match offsets.get(&pc) {
+        Some(&offset) => {
+            if REPLAY {
+                observer.decided(LOD_OFFSET, operand(), true);
+            }
+            Ok(offset)
+        }
+        None => {
+            if REPLAY {
+                observer.decided(LOD_OFFSET, operand(), false);
+            }
+            Err(format!("{:#x}: image table load {pc:#x} not translated", ins.pc))
+        }
+    }
+}
+
 /// The info word of the image resource `r` of `ins` (its own block, or the entry of its table the lane selects) and, for a table, whether the
 /// entry is inside it.
 fn image_info<const REPLAY: bool>(tr: &mut T, ins: &Inst, r: usize, observer: &mut Observer<REPLAY, impl FnMut(Visit)>) -> R<(Word, Option<Word>)> {
     let (u, bt) = (tr.t.u32, tr.t.bool_);
     Ok(match tr.image_tables.get(&r).copied() {
         Some(pc) => {
-            let offset = tr.table_offsets.get(&pc);
-            if REPLAY {
-                observer.check(LOD_OFFSET, (u64::from(ins.pc) << 32) | u64::from(pc), offset.is_some());
-            }
-            let ov = *offset.ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+            let ov = table_offset(&tr.table_offsets, ins, pc, observer)?;
             let off = e(tr.b.load(u, None, ov, None, []))?;
             let k5 = tr.u(5);
             let raw = e(tr.b.shift_right_logical(u, None, off, k5))?;
@@ -1130,13 +1173,121 @@ mod tests {
                     assert_eq!(rows.iter().filter_map(|row| row.operand).collect::<Vec<_>>(), expected, "{stage:?} {form}");
                     for row in rows {
                         let Verdict::Native(check) = row.verdict else { panic!("{row:?}") };
-                        assert!(check.passed() && check.uniform_domain() && check.program_structure().is_some());
+                        assert!(check.passed());
+                        assert_eq!(check.branch_id(), Some(LOD_OFFSET.id));
                     }
                     spec.lod_stats = false;
                     let plain = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
                         assert_ne!(row.site, LOD_OFFSET);
                     }).unwrap();
                     assert_eq!(plain.spirv, translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap().spirv);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn table_offset_and_admission_witnesses_cover_stores_and_atomics() {
+        use super::super::what_if::{Verdict, pops_checks::{self, DecisionAudit}};
+        use crate::tables::MUBUF;
+
+        let buffer_op = |name| {
+            let op = MUBUF.iter().find(|(_, n)| *n == name).unwrap().0;
+            [0xe000_2000 | u32::from(op) << 18, 0x8005_0400] // v4, v0, s[20:23], 0, idxen
+        };
+        // The LOD offset is keyed by the descriptor-producing SMEM load,
+        // independent of writes to a separate V# or plain T#. Written tables
+        // reach the preceding admission check but cannot reach image_info.
+        for scalar_buffer in [false, true] {
+            for name in ["buffer_store_dword", "buffer_atomic_add", "image_store",
+                "image_store_mip", "image_atomic_add"]
+            {
+                let buffer = name.starts_with("buffer");
+                let class = if name.starts_with("image_atomic") { NumClass::Uint } else { NumClass::Float };
+                let mut table_audit = DecisionAudit::default();
+                let mut offset_audit = DecisionAudit::default();
+                for aliases_table in [false, true] {
+                    if buffer && aliases_table {
+                        continue; // MUBUF has no T# operand.
+                    }
+                    // 0 <= s28 <= 96 and 32-byte aligned: SMEM SOFFSET
+                    // is an entry selector for s[8:15], from s0 or s[0:3].
+                    let alu = |name, imm: u32| {
+                        let op = crate::tables::SOP2.iter().find(|(_, n)| *n == name).unwrap().0;
+                        0x8000_0000 | u32::from(op) << 23 | 28 << 16 | (128 + imm) << 8 | 28
+                    };
+                    let smem = if scalar_buffer { 11 } else { 3 };
+                    let mut words = vec![alu("s_and_b32", 3), alu("s_lshl_b32", 5),
+                        0xf400_0200 | smem << 18, 28 << 25];
+                    let read = program("image_load");
+                    let get = [read[0], read[1] | 2 << 16];
+                    words.extend(get);
+                    if buffer {
+                        words.extend(buffer_op(name));
+                    } else {
+                        let op = program(name);
+                        let mask = if class == NumClass::Uint { 1 } else { 15 };
+                        let base = if aliases_table { 2 } else { 4 };
+                        words.extend([(op[0] & !(15 << 8)) | mask << 8, op[1] | base << 16]);
+                    }
+                    words.push(0xbf81_0000);
+                    let code = crate::decode_native_program(&words).unwrap();
+                    let plan = crate::analysis::analyze_native(&code, 32, 0, &Default::default());
+                    assert!(plan.errors.is_empty(), "{name}: {:?}", plan.errors);
+                    let mut spec = cs_spec([64, 1, 1]);
+                    spec.user_sgprs = 32;
+                    spec.bindless = true;
+                    spec.addresses = true;
+                    spec.lod_stats = true;
+                    spec.resources = plan.resources.iter().map(|r| match r.kind {
+                        ResKind::Image | ResKind::ImageTable => ResSpec::Image {
+                            dim: ImageDim::D2, class: if r.kind == ResKind::Image { class } else { NumClass::Float }, depth: false,
+                        },
+                        ResKind::Buffer => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                        ResKind::Global => ResSpec::Global,
+                        ResKind::Sampler => ResSpec::Sampler,
+                    }).collect();
+                    let out = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+                        if row.site == LOD_OFFSET {
+                            assert!(!aliases_table, "{name}: refused before offset allocation");
+                            assert_eq!(row.operand, Some((16u64 << 32) | 8));
+                            offset_audit.visit(row);
+                        }
+                        table_audit.visit(row);
+                    });
+                    let native = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false);
+                    if aliases_table {
+                        let error = out.err().expect("written table refused");
+                        assert!(error.contains("storage tables unsupported"), "{name}: {error}");
+                        assert_eq!(native.err(), Some(error));
+                    } else {
+                        let out = out.unwrap_or_else(|error| panic!("{name}: {error}"));
+                        assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
+                        assert_eq!(out.spirv, native.unwrap().spirv);
+                        let module = ops_of(&out);
+                        if !buffer && class == NumClass::Float {
+                            assert_eq!(count(&module, Op::ImageWrite), 1);
+                        }
+                        // A different PC being present cannot satisfy the
+                        // actual lookup. This tests the defensive branch on a
+                        // broken map, which translation cannot construct.
+                        let offsets = [(0, 1)].into_iter().collect();
+                        let read = code.iter().find(|ins| ins.pc == 16).unwrap();
+                        let mut observer = Observer::<true, _>(|row: Visit| {
+                            assert_eq!(row.verdict.exact_result(), Some(false));
+                            offset_audit.visit(row);
+                        });
+                        assert!(table_offset(&offsets, read, 8, &mut observer).unwrap_err().ends_with("not translated"));
+                    }
+                    spec.lod_stats = false;
+                    let plain = pops_checks::translate(&code, &plan, &spec, SgFrame::Exact32, 32, false, |row| {
+                        assert!(![LOD_OFFSET, LOD_TABLE_WRITES].contains(&row.site));
+                    });
+                    assert_eq!(plain.is_err(), aliases_table);
+                }
+                offset_audit.require_both(&[LOD_OFFSET]);
+                if !buffer {
+                    table_audit.require_both(&[LOD_TABLE_WRITES]);
                 }
             }
         }

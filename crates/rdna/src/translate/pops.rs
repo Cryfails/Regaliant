@@ -35,16 +35,24 @@ pub fn refusal(error: &str) -> Option<&'static str> {
 }
 
 pub fn check_delivery(required: u32, pa_sc_shader_control: u32) -> Result<(), &'static str> {
-    if delivery_check(required, pa_sc_shader_control).passed() {
-        Ok(())
-    } else {
-        Err(INPUT_UNAVAILABLE)
-    }
+    check_delivery_with::<false>(required, pa_sc_shader_control, &mut |_| {})
 }
 
 #[inline]
-fn delivery_check(required: u32, pa_sc_shader_control: u32) -> NativePredicate {
-    NativePredicate::evaluated(required & !pa_sc_shader_control == 0)
+fn check_delivery_with<const REPLAY: bool>(
+    required: u32, control: u32, visit: &mut impl FnMut(Visit),
+) -> Result<(), &'static str> {
+    if required & !control == 0 {
+        if REPLAY {
+            visit(Visit { site: DELIVERY, operand: Some(u64::from(control)), verdict: Verdict::Native(NativePredicate::decided(DELIVERY, true)) });
+        }
+        Ok(())
+    } else {
+        if REPLAY {
+            visit(Visit { site: DELIVERY, operand: Some(u64::from(control)), verdict: Verdict::Native(NativePredicate::decided(DELIVERY, false)) });
+        }
+        Err(INPUT_UNAVAILABLE)
+    }
 }
 
 pub(crate) fn observe_delivery(required: u32, control: Option<u32>, mut visit: impl FnMut(Visit)) {
@@ -52,20 +60,25 @@ pub(crate) fn observe_delivery(required: u32, control: Option<u32>, mut visit: i
         return;
     }
     if let Some(word) = control {
-        visit(Visit { site: DELIVERY, operand: Some(u64::from(word)), verdict: Verdict::Native(delivery_check(required, word)) });
+        let _ = check_delivery_with::<true>(required, word, &mut visit);
     }
     if required != WAVE_DELIVERY {
+        // Native POPS preparation can only require WAVE_DELIVERY. For an
+        // independent multi-bit caller, check_delivery's exact mask rule covers
+        // all words: the required bits must all be set, other bits are free.
         visit(Visit { site: DELIVERY, operand: None, verdict: Verdict::Masked(Masked {
             fields: "PA_SC_SHADER_CONTROL with the requested producer bits held",
             variable: u32::MAX, mask: required, expected: required,
         }) });
         return;
     }
-    // prepare/delivery_mask only return zero or WAVE_DELIVERY. Only bit 2
-    // affects this rule. Quad delivery and the other bits remain independent.
+    // prepare/delivery_mask only return zero or WAVE_DELIVERY. Holding all
+    // other bits at zero represents both equivalence classes of this test.
     let mut domain = Projection { fields: "PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID", encodings: 2, applicable_bits: 0, pass_bits: 0 };
     for bit in 0..2 {
-        domain.observe(bit, Some(delivery_check(required, u32::from(bit) << 2).passed()));
+        let _ = check_delivery_with::<true>(required, u32::from(bit) << 2, &mut |row| {
+            domain.observe(bit, row.verdict.exact_result());
+        });
     }
     visit(Visit { site: DELIVERY, operand: None, verdict: Verdict::Projected(domain) });
 }
@@ -362,7 +375,7 @@ impl<const REPLAY: bool, F: FnMut(Visit)> Proofs<REPLAY, F> {
         if REPLAY {
             let verdict = if let Some(check) = pops_predicate(site, pass) {
                 Verdict::Native(check)
-            } else if [INPUT_RANGE, NON_FRAGMENT, VM_OR_TRAP].contains(&site) {
+            } else if site == VM_OR_TRAP {
                 Verdict::Native(NativePredicate::evaluated(pass))
             } else {
                 Verdict::Exact(pass)
@@ -379,15 +392,47 @@ impl<const REPLAY: bool, F: FnMut(Visit)> Proofs<REPLAY, F> {
     }
 
     #[inline]
+    fn decided(&mut self, site: &'static Site, pc: Option<u32>, pass: bool) {
+        if REPLAY {
+            let check = NativePredicate::decided(site, pass);
+            (self.0)(Visit { site, operand: pc.map(u64::from), verdict: Verdict::Native(check) });
+        }
+    }
+
+    #[inline]
     fn require(&mut self, site: &'static Site, pc: Option<u32>, pass: bool) -> R<()> {
-        self.observe(site, pc, pass);
-        if pass { Ok(()) } else { Err(site.refusal.into()) }
+        if pass {
+            self.observe_decision(site, pc, true);
+            Ok(())
+        } else {
+            self.observe_decision(site, pc, false);
+            Err(site.refusal.into())
+        }
     }
 
     #[inline]
     fn present<T>(&mut self, site: &'static Site, pc: Option<u32>, value: Option<T>) -> R<T> {
-        self.observe(site, pc, value.is_some());
-        value.ok_or_else(|| site.refusal.into())
+        match value {
+            Some(value) => {
+                self.observe_decision(site, pc, true);
+                Ok(value)
+            }
+            None => {
+                self.observe_decision(site, pc, false);
+                Err(site.refusal.into())
+            }
+        }
+    }
+
+    #[inline]
+    fn observe_decision(&mut self, site: &'static Site, pc: Option<u32>, pass: bool) {
+        if REPLAY {
+            if [NON_FRAGMENT, NO_PROTOCOL, NO_START, SUCCESSORS, END_PHASE, NEXT_EDGE, JOIN_PHASE].contains(&site) {
+                self.decided(site, pc, pass);
+            } else {
+                self.observe(site, pc, pass);
+            }
+        }
     }
 }
 
@@ -448,24 +493,14 @@ fn prepare_with<const REPLAY: bool>(
         for raw_count in 0..64 {
             // ps_collision_sgprs places each enabled input after the user data.
             let shift = |slot: Option<u32>| slot.map(|r| r - u32::from(spec.user_sgprs) + u32::from(raw_count.min(32)));
-            domain.observe(raw_count, Some(collision_inputs_fit(shift(wave), shift(quad))));
+            collision_input_check(shift(wave), shift(quad), false, &mut Proofs::<true, _>(|row: Visit| {
+                domain.observe(raw_count, row.verdict.exact_result());
+            }));
         }
         proofs.project(INPUT_RANGE, None, domain);
     }
-    let fits = collision_inputs_fit(wave, quad);
-    if REPLAY && spec.user_base == 0 && spec.user_sgprs <= 32 {
-        (proofs.0)(Visit {
-            site: INPUT_RANGE,
-            operand: None,
-            verdict: Verdict::Native(NativePredicate::all_structure(
-                fits, "native_pixel_user_base_zero_and_user_count_clamped_to_32",
-                "USER_SGPR_and_USER_SGPR_MSB_cover_0..63; collision_slots_after_user_data_and_one_system_word_are_at_most_s34; nonfragment_has_no_collision_slots",
-            )),
-        });
-    } else {
-        proofs.observe(INPUT_RANGE, None, fits);
-    }
-    if !fits {
+    let native_range = REPLAY && spec.user_base == 0 && spec.user_sgprs <= 32;
+    if !collision_input_check(wave, quad, native_range, proofs) {
         return Err(INPUT_UNAVAILABLE.into());
     }
     if !uses_special {
@@ -476,11 +511,13 @@ fn prepare_with<const REPLAY: bool>(
     if REPLAY {
         let mut domain = Projection { fields: "native stage index=0:vertex,1:fragment,2:compute, with POPS special use", encodings: 3, applicable_bits: 0, pass_bits: 0 };
         for (index, stage) in [Stage::Vertex, Stage::Fragment, Stage::Compute].into_iter().enumerate() {
-            domain.observe(index as u8, Some(special_stage(stage)));
+            let _ = Proofs::<true, _>(|row: Visit| {
+                domain.observe(index as u8, row.verdict.exact_result());
+            }).require(NON_FRAGMENT, None, stage == Stage::Fragment);
         }
         proofs.project(NON_FRAGMENT, None, domain);
     }
-    proofs.require(NON_FRAGMENT, None, special_stage(spec.stage))?;
+    proofs.require(NON_FRAGMENT, None, spec.stage == Stage::Fragment)?;
     let wave_slot = u32::from(spec.user_base) + u32::from(spec.user_sgprs) + 1;
     let is_guard = |i: &Inst| overlap_guard(i, wave_slot).is_some();
     proofs.require(NO_PROTOCOL, None, (has_packer_write && has_poll) || code.iter().any(is_guard))?;
@@ -524,13 +561,29 @@ fn collision_input(reg: Option<u32>) -> u128 {
 }
 
 #[inline]
-fn collision_inputs_fit(wave: Option<u32>, quad: Option<u32>) -> bool {
-    wave.is_none_or(|r| r < u32::from(OP_VCC_LO)) && quad.is_none_or(|r| r < u32::from(OP_VCC_LO))
-}
-
-#[inline]
-fn special_stage(stage: Stage) -> bool {
-    stage == Stage::Fragment
+fn collision_input_check<const REPLAY: bool>(
+    wave: Option<u32>, quad: Option<u32>, native_range: bool,
+    proofs: &mut Proofs<REPLAY, impl FnMut(Visit)>,
+) -> bool {
+    if wave.is_none_or(|r| r < u32::from(OP_VCC_LO)) && quad.is_none_or(|r| r < u32::from(OP_VCC_LO)) {
+        if REPLAY && native_range {
+            // All 64 raw count values clamp to at most 32 in the native
+            // PS spec. After user data and the packed input word, the
+            // highest optional collision slot is s34.
+            let check = NativePredicate::all_structure(
+                true,
+                "native_pixel_user_base_zero_and_user_count_clamped_to_32",
+                "USER_SGPR_and_USER_SGPR_MSB_cover_0..63; collision_slots_after_user_data_and_one_system_word_are_at_most_s34; nonfragment_has_no_collision_slots",
+            ).at_branch(INPUT_RANGE);
+            (proofs.0)(Visit { site: INPUT_RANGE, operand: None, verdict: Verdict::Native(check) });
+        } else {
+            proofs.decided(INPUT_RANGE, None, true);
+        }
+        true
+    } else {
+        proofs.decided(INPUT_RANGE, None, false);
+        false
+    }
 }
 
 fn span(first: u16, width: u16) -> u128 {

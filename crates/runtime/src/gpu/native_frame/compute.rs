@@ -4708,6 +4708,20 @@ impl<C: allwhy::Census, P: PicturePolicy> DispatchConsumer for SeamCompute<C, P>
 
     fn what_if_group_limits(&self) -> Option<[u32; 3]> { Some(self.gpu.max_group_count()) }
 
+    fn what_if_compute_specs(
+        &self, at: &At, program: u64, regs: &Regs, cx: &Ctx<'_>,
+    ) -> Result<(Vec<Option<ResSpec>>, bool), &'static str> {
+        let rsrc2 = regs.get(Space::Sh, REG_RSRC2);
+        if (0..((rsrc2 >> 1) & 0x1f)).any(|i| !regs.proven(Space::Sh, REG_USER_DATA + i)) {
+            return Err("compute_store_user_sgprs_unproved");
+        }
+        let arena = cx.io.arena;
+        let analysed = self.observed_plan(arena, program, program_address(regs), rsrc2, tid_seeds(regs))
+            .map_err(|why| intern_name(&why.hole))?;
+        self.dispatch_specs_of::<true>(arena, cx.unrun.book(), at, regs, &analysed, false)
+            .map_err(|why| intern_name(&why.hole))
+    }
+
     fn begin_frame(&mut self) {
         self.new_frame();
     }

@@ -258,6 +258,13 @@ pub(super) const STORAGE_STAGE: RowKey<'static> = row(
     "applicable resource item",
 );
 
+pub(super) const TABLE_EXTENT: RowKey<'static> = row(
+    "draw/survey.rs::observe_stage_items => draw.rs::StageIo::table_extent_admission",
+    "draw.stage.image_table_extent",
+    "vertex or pixel/resource occurrence",
+    "applicable resource item",
+);
+
 pub(super) const SAMPLER_USE: RowKey<'static> = row(
     "draw/survey.rs::observe_samplers => draw.rs::StageIo::sampler_use",
     "draw.program.sampler_view_use",

@@ -2484,12 +2484,18 @@ impl StageIo {
         }
     }
 
+    /// Which decision the table's extent takes, as the class of its executed-run evaluation.
+    fn table_extent_class(&self, res: usize) -> &'static str {
+        match self.table_extent_len(res) {
+            Err(_) => "length_refused",
+            Ok(len) if super::bindless::table_gate(len as u64).is_err() => "gate_refused",
+            Ok(_) => "admitted",
+        }
+    }
+
     #[inline]
     fn table_extent_admission<const OBSERVE: bool>(&self, res: usize) -> ProductionCheck<Result<usize, &'static str>> {
-        let result = self.table_extent_len(res).and_then(|len| {
-            super::bindless::table_gate(len as u64)?;
-            Ok(len)
-        });
+        let result = admit_table_extent(&mut rdna::seal::Evaluation::off(), self.table_extent_len(res), super::bindless::table_gate);
         ProductionCheck::new::<OBSERVE>("draw.rs::StageIo::table_extent_admission", result,
             |result| result.as_ref().map(|_| ()).map_err(|&name| name))
     }
@@ -4048,6 +4054,30 @@ impl DrawBranch {
 enum EmptyBuffer {
     Address,
     Descriptor,
+}
+
+/// The entry count of an image table, admitted by the device's table gate.
+#[inline]
+fn table_extent_predicate<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, extent: Result<usize, &'static str>,
+    gate: impl FnOnce(u64) -> Result<(), &'static str>,
+) -> Result<usize, &'static str> {
+    match extent {
+        Err(name) => rdna::decide!(P, evaluation, "draw.stage.image_table_extent.length_refused", Err(name)),
+        Ok(len) => match gate(len as u64) {
+            Err(name) => rdna::decide!(P, evaluation, "draw.stage.image_table_extent.gate_refused", Err(name)),
+            Ok(()) => rdna::decide!(P, evaluation, "draw.stage.image_table_extent.admitted", Ok(len)),
+        },
+    }
+}
+
+#[inline]
+fn admit_table_extent<P: rdna::seal::EvaluationPolicy>(
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, extent: Result<usize, &'static str>,
+    gate: impl FnOnce(u64) -> Result<(), &'static str>,
+) -> Result<usize, &'static str> {
+    let result = table_extent_predicate(evaluation, extent, gate);
+    rdna::consume_decision!(P, evaluation, "draw.stage.image_table_extent.consume", result)
 }
 
 #[inline]
@@ -7968,7 +7998,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let fixed_dwords = data.len();
             if program.bindless {
                 for (res, layout) in io.table_layouts.iter().enumerate().filter_map(|(res, layout)| layout.map(|layout| (res, layout))) {
-                    let len = io.table_extent_admission::<false>(res).value?;
+                    let len = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
+                        visit.exact_guard_evaluation("draw.stage.image_table_extent", res as u64, Some(io.table_extent_class(res)))
+                    }) {
+                        admit_table_extent(&mut evaluation, io.table_extent_len(res), super::bindless::table_gate)
+                    } else {
+                        io.table_extent_admission::<false>(res).value
+                    };
+                    // The table's descriptor words, asked of the ordered writer log when an executed command wrote them.
+                    if OBSERVE && let Some(visit) = shadow.as_deref_mut()
+                        && let Some(mut ordered) = wifdraw::stage_t::ordered_resource(visit, survey_seal::TABLE_EXTENT, survey::STAGE_TABLE_SHAPE, if si == 0 { "vertex" } else { "pixel" }, &io.reads)
+                    {
+                        let _ = admit_table_extent(&mut ordered, io.table_extent_len(res), super::bindless::table_gate);
+                    }
+                    let len = len?;
                     layout.reserve(&mut data, len);
                 }
             }

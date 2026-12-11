@@ -960,6 +960,11 @@ impl Visit<'_> {
                     part: "vertex or pixel/resource occurrence", prerequisite: "applicable resource item" },
                 input_class?, "vertex stage with a storage image binding",
             ),
+            "draw.stage.image_table_extent" => (
+                RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_stage_items => draw.rs::StageIo::table_extent_admission", check: "draw.stage.image_table_extent",
+                    part: "vertex or pixel/resource occurrence", prerequisite: "applicable resource item" },
+                input_class?, "bindless table with an entry count",
+            ),
             "draw.packet.required_words" => (
                 RowKey { family: "wifdraw", owner: "draw/survey.rs::what_if_prefix => draw.rs::draw_packet_body", check: "draw.packet.required_words", part: "predicate part",
                     prerequisite: "selected geometry opcode and original payload span" },

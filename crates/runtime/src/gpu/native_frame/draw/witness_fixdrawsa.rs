@@ -856,6 +856,34 @@ fn storage_stages(visit: &mut DrawVisit<'_>) {
     crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::push_unit_expected(expected);
 }
 
+fn table_extents(visit: &mut DrawVisit<'_>) {
+    use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
+    let cases: [(&str, Result<usize, &'static str>, Result<(), &'static str>); 3] = [
+        ("length_refused", Err(refusal::BINDING_MISMATCH), Ok(())),
+        ("gate_refused", Ok(4), Err(crate::gpu::native_frame::bindless::TABLE_OVER_LIMIT)),
+        ("admitted", Ok(4), Ok(())),
+    ];
+    for (class, extent, gate) in cases {
+        let mut evaluation = visit.exact_guard_evaluation("draw.stage.image_table_extent", 0, Some(class)).unwrap();
+        let admitted = admit_table_extent(&mut evaluation, extent, |_| gate);
+        assert_eq!(admitted.is_ok(), class == "admitted", "{class}");
+    }
+    let reads = [(crate::mem::GUEST_BASE, 16)];
+    let mut expected = Vec::new();
+    indirect::with_fixture_view(|view, _| {
+        for stage_name in ["vertex", "pixel"] {
+            expected.push(stage_t::expected_input(view, visit.at, TABLE_EXTENT, stage_name, &reads));
+            for (class, extent, gate) in cases {
+                let mut evaluation = stage_t::ordered_resource_from(
+                    visit, view, TABLE_EXTENT, survey::STAGE_TABLE_SHAPE, stage_name, &reads,
+                ).expect("an executed writer of the stage's descriptor bytes");
+                assert_eq!(admit_table_extent(&mut evaluation, extent, |_| gate).is_ok(), class == "admitted");
+            }
+        }
+    });
+    crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::push_unit_expected(expected);
+}
+
 fn ordered_items(visit: &mut DrawVisit<'_>) {
     use crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::{indirect, stage_t};
     let mut io = stage();
@@ -1046,6 +1074,7 @@ pub(crate) fn fixdrawsa_batch() -> WitnessBatch {
     ordered_items(&mut visit);
     empty_buffers(&mut visit);
     storage_stages(&mut visit);
+    table_extents(&mut visit);
     samplers(&mut visit);
     scope.take_sealed()
 }

@@ -27,6 +27,8 @@ pub(crate) enum Direction {
     PassesForAll,
     FailsForAll,
     UpstreamInaccessible,
+    /// The command has no device status. The referenced batch predicate does.
+    DeviceReportsAtBatch { batch: RowKey<'static> },
 }
 
 /// The registered domain supplies the denominator. A proof must name the executable
@@ -479,6 +481,12 @@ pub(crate) fn verify<'a>(
         }
     }
 
+    let batch_rows: BTreeSet<_> = proofs.domains.iter().filter_map(|proof| match proof.direction {
+        Direction::DeviceReportsAtBatch { batch } => Some(batch),
+        _ => None,
+    }).collect();
+    let mut batch_witnesses = BTreeSet::new();
+    let mut batch_scoped = Vec::new();
     let mut audit = Audit {
         families: BTreeMap::new(),
         gaps: Vec::new(),
@@ -507,6 +515,25 @@ pub(crate) fn verify<'a>(
                 count.gaps += 1;
                 audit.gaps.push(format!("{} | invalid retirement proof or remaining witness credit", display_key(key)));
             }
+            continue;
+        }
+        let mut domain_proofs = proofs.domains.iter().filter(|proof| proof.row == key);
+        let domain = domain_proofs.next();
+        if let Some(proof) = domain
+            && let Direction::DeviceReportsAtBatch { batch } = proof.direction
+            && domain_proofs.next().is_none()
+            && row.kinds == "G"
+            && requirements.is_empty()
+            && row_events.is_empty()
+            && mode.expected().iter().all(|input| input.row != key)
+            && proof.classes.is_empty()
+            && proof.source == row.source
+            && nonempty(proof.premises)
+            && nonempty(proof.exclusion)
+            && nonempty(proof.test)
+            && (proof.executable)(proof.classes, proof.premises)
+        {
+            batch_scoped.push((key, batch, proof.predicate, proof.branch, proof.test));
             continue;
         }
         let row_kinds: BTreeSet<_> = row
@@ -585,7 +612,6 @@ pub(crate) fn verify<'a>(
             (1, Some(ExpectedOutcome::Fail)) => Some(Direction::FailsForAll),
             _ => None,
         };
-        let domain = proofs.domains.iter().find(|proof| proof.row == key);
         let inaccessible = domain.is_some_and(|proof| {
             requirements.is_empty()
                 && proof.direction == Direction::UpstreamInaccessible
@@ -636,6 +662,22 @@ pub(crate) fn verify<'a>(
                 }
             } else {
                 count.witnessed += 1;
+                if batch_rows.contains(&key)
+                    && row.kinds == "G"
+                    && row_events.iter().all(|event| {
+                        event.input.occurrence.command == crate::gpu::native_frame::issue::seam::Unrun::NO_CMD
+                            && event.input.provenance.kind() == InputKind::Device
+                    })
+                {
+                    for failure in requirements.iter().filter(|entry| entry.binding.outcome == ExpectedOutcome::Fail) {
+                        let predicate = failure.binding.predicate;
+                        if requirements.iter().any(|entry| {
+                            entry.binding.predicate == predicate && entry.binding.outcome == ExpectedOutcome::Pass
+                        }) {
+                            batch_witnesses.insert((key, predicate, failure.binding.branch));
+                        }
+                    }
+                }
             }
         } else if unregistered.is_empty()
             && !missing.is_empty()
@@ -660,6 +702,18 @@ pub(crate) fn verify<'a>(
         } else {
             count.gaps += 1;
             audit.gaps.extend(row_gaps);
+        }
+    }
+    for (key, batch, predicate, branch, test) in batch_scoped {
+        let count = audit.families.get_mut(key.family).expect("counted command row");
+        if batch_witnesses.contains(&(batch, predicate, branch)) {
+            count.one_sided += 1;
+        } else {
+            count.gaps += 1;
+            audit.gaps.push(format!(
+                "{} | prescribed=G | missing paired batch evidence: {} | predicate={predicate} | proof={test}",
+                display_key(key), display_key(batch),
+            ));
         }
     }
     Ok(audit)

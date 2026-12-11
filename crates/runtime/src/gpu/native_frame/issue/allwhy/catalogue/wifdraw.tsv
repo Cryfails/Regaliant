@@ -566,7 +566,7 @@ targets/reserved_bits.rs::observe_rows	reserved_bits:DB_STENCIL_WRITE_BASE_HI	st
 targets/reserved_bits.rs::observe_rows	reserved_bits:DB_HTILE_DATA_BASE_HI	depth attachment and HTILE	V	AMD Mesa gfx103.json and AGC register provenance; 0x28078 + 0*slot; listed bits 0xFF	0	visit
 targets/reserved_bits.rs::observe_rows	reserved_bits:DB_STENCIL_CLEAR	depth attachment and HTILE	V	AMD Mesa gfx103.json and AGC register provenance; 0x28028 + 0*slot; listed bits 0xFF	0	visit
 draw.rs::resolve_cb	draw.resolve.target_view	CB resolve and actual view-bind attempt	E	Vulkan VkRenderingAttachmentInfo; native attachment bind result	predicate part	visit
-draw.rs::resolve_cb	draw.resolve.distinct_images	source and destination identities	E	Vulkan multisample resolve attachment; native image identity	predicate part	visit
+draw.rs::resolve_cb	draw.resolve.distinct_images	source and destination identities	E	Vulkan VkImageCreateInfo and native resolve decode and target binding	predicate part	one-sided
 draw.rs::issue	draw.targets.decoded	prepared stages and target selectors	E	AMD CB/DB and raster registers; native target decoder	predicate part	visit
 draw.rs::draw_with	draw.native.result	canonical result	E	actual draw recorder and canonical draw verdict	predicate part	visit
 draw.rs::draw_with	draw.native.clean_inputs	canonical command-local taint	T	command-local Unrun taint book	predicate part	visit
@@ -666,9 +666,9 @@ images/target_spec.rs::target_with_clear	draw.target.create_or_restore	applicabl
 images/target_spec.rs::target_with_clear	draw.target.import_planes	applicable target bind descendant	E	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	color slot or depth plane	visit
 images/target_spec.rs::target_with_clear	draw.target.view_creation	applicable target bind descendant	E	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	color slot or depth plane	visit
 draw.rs::run	draw.inert_stage_code_missing_program	game program bytes or program address absent; no closed instruction set to analyze	T	saved game shader and AMD RDNA2 ISA	missing input	residual
-draw.rs::run	draw.inert_stage_code_missing_program	vkQueueSubmit2 reports failure for the replay submission	G	Vulkan vkEndCommandBuffer and vkQueueSubmit2	device submission result	one-sided
+draw.rs::run	draw.inert_stage_code_missing_program	vkQueueSubmit2 reports failure for the replay submission	G	Vulkan vkCmdBeginRendering, vkCmdDraw, vkEndCommandBuffer and vkQueueSubmit2	device submission result	one-sided
 draw.rs::resolve_cb	draw.resolve.unreached_environment	actual image-use, command-buffer or begin-pass result absent; known geometry and device extent are evaluated independently	T	Vulkan VkRenderingInfo and native recording	missing input	residual
-draw.rs::resolve_cb	draw.resolve.unreached_environment	vkEndCommandBuffer reports failure for the replay recording	G	Vulkan vkCmdBeginRendering and vkEndCommandBuffer	device recording result	one-sided
+draw.rs::resolve_cb	draw.resolve.unreached_environment	vkEndCommandBuffer reports failure for the replay recording	G	Vulkan vkCmdBeginRendering, vkEndCommandBuffer and vkQueueSubmit2	device recording result	one-sided
 draw.rs::draw_with	draw.refused_writer_unbounded_destination	refused-writer delta without a declared extent; every legal nonempty destination in the guest memory map	V	FileHost::valid and mem::GUEST_BASE/GUEST_END; Unrun range ledger	writer and affected reads	visit
 draw/survey.rs::observe_stage_items	draw.stage.unobserved_device_selection	descriptor chain or scalar-load words were not saved at this command version; slot index bounds evaluated independently	T/G	AMD RDNA2 ISA and native resolver USE	missing input	residual
 images/target_spec.rs::observe_target_bind	draw.target.unattempted_device_result	runtime allocation, memory bind, view, import or refill result unavailable; eligibility checked against the device report	T/G	Vulkan VkImageCreateInfo, VkImageViewCreateInfo and VkAttachmentLoadOp; native image ledger	missing input	residual
@@ -831,3 +831,4 @@ draw.rs::writer_range_decision	draw.writer.texture_memory	sampled texture memory
 draw.rs::texture_writer_contents	draw.writer.texture_view	sampled, storage and table-entry view contents	E	native image-store view ledger	reader	visit
 draw.rs::texture_writer_taint	draw.writer.texture_taint	sampled and storage image-base taint roots	E	native ordered image taint book	reader	visit
 draw.rs::unrun_findings	draw.writer.unknown_read	draw-wide taint from a writer with an unknown destination	E	Unrun::unknown	0	visit
+issue/barrier.rs::VkRecorder::submit_wait_with_draw_seal	draw.recording.batch_result	result of ending or submitting a replay recorder batch	G	Vulkan vkEndCommandBuffer and vkQueueSubmit2	batch	paired

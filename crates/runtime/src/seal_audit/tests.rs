@@ -406,8 +406,33 @@ fn all_five_catalogues_use_one_audit() {
     let mut draw_batches = crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::seal_unit_batches();
     draw_batches.extend(crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::fixdrawsc_batches());
     let domains = crate::gpu::native_frame::issue::allwhy::what_if::wifdraw::fixdrawsc_domains();
-    let audit = verify(rows, &entries, &draw_batches, AuditMode::UNIT,
-        &Proofs { domains: &domains, retired: &retired, ..Proofs::default() }).unwrap();
+    let proofs = Proofs { domains: &domains, retired: &retired, ..Proofs::default() };
+
+    let batch = "draw.recording.batch_result";
+    let command_checks = ["draw.resolve.unreached_environment", "draw.inert_stage_code_missing_program"];
+    let batch_rows: Vec<_> = rows.iter().copied().filter(|row| {
+        row.kinds == "G" && (row.key.check == batch || command_checks.contains(&row.key.check))
+    }).collect();
+    assert_eq!(batch_rows.len(), 1 + command_checks.len());
+    let draw = catalogues.iter().find(|catalogue| catalogue.family == "wifdraw").unwrap();
+    let batch_entries: Vec<_> = draw.entries().unwrap().into_iter().filter(|entry| entry.row.check == batch).collect();
+    let registered: BTreeSet<_> = batch_entries.iter().map(|entry| {
+        (entry.scenario, entry.class, entry.binding.branch)
+    }).collect();
+    let observed: BTreeSet<_> = draw_batches.iter().flat_map(|batch| batch.events())
+        .filter(|(_, _, input)| input.row.check == batch)
+        .map(|(event, _, input)| (input.scenario, input.class, event.branch()))
+        .collect();
+    assert_eq!(registered, observed, "every recorder result belongs to a registered batch class");
+    let without_batch = verify(
+        batch_rows.iter().copied(), &batch_entries,
+        std::iter::empty(), AuditMode::UNIT, &proofs,
+    ).unwrap();
+    assert_eq!(without_batch.gap_rows(), batch_rows.len());
+    assert_eq!(without_batch.missing().iter().filter(|gap| gap.contains("missing paired batch evidence")).count(),
+        command_checks.len());
+
+    let audit = verify(rows, &entries, &draw_batches, AuditMode::UNIT, &proofs).unwrap();
     // Keep the table in the lane log even when libtest captures normal test output.
     std::io::stdout()
         .lock()
@@ -415,6 +440,7 @@ fn all_five_catalogues_use_one_audit() {
         .unwrap();
     assert!(audit.missing().iter().all(|gap| !gap.contains(" | draw.color_pass.unknown_writer | ")));
     assert!(audit.missing().iter().all(|gap| !gap.contains(" | draw.resolve.distinct_images | ")));
+    assert!(audit.missing().iter().all(|gap| !gap.contains(" | draw.recording.batch_result | ")));
     let resolve_and_recording_gaps: Vec<_> = audit.missing().iter()
         .filter(|gap| [
             " | draw.resolve.source_load_plan | ",
@@ -424,6 +450,8 @@ fn all_five_catalogues_use_one_audit() {
         .collect();
     assert!(resolve_and_recording_gaps.iter().all(|gap| gap.contains(" | prescribed=T ")),
         "uncovered non-writer resolve or recorder inputs: {resolve_and_recording_gaps:?}");
+    writeln!(std::io::stdout().lock(), "fixdrawsc5 | E/P/G gaps=0 | open T obligations={}",
+        resolve_and_recording_gaps.len()).unwrap();
     if REQUIRE_ZERO_GAPS {
         assert_eq!(audit.gap_rows(), 0, "uncovered catalogue rows");
     }

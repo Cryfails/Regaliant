@@ -18,7 +18,7 @@ use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 #[path = "feed_replay/saved_planes.rs"]
 mod saved_planes;
-use saved_planes::{PlaneSource, Residual, SavedPlaneIndex, SavedPlaneKey};
+use saved_planes::{CommandJoin, PlaneSource, Residual, SavedPlaneIndex, SavedPlaneKey};
 
 type Span = (u64, u64);
 
@@ -447,8 +447,26 @@ struct MapCounts {
     unindexed_events: usize,
     extent_matches: usize,
     command_extents: usize,
+    command_joins: CommandJoinCounts,
     residuals: BTreeMap<Residual, usize>,
     input_gaps: BTreeMap<Residual, usize>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct CommandJoinCounts {
+    exact: BTreeMap<SavedPlaneKey, usize>,
+    depends: BTreeMap<Residual, usize>,
+    residual: BTreeMap<Residual, usize>,
+}
+
+impl CommandJoinCounts {
+    fn note(&mut self, join: CommandJoin) {
+        match join {
+            CommandJoin::Exact(lifetime) => *self.exact.entry(lifetime).or_default() += 1,
+            CommandJoin::Depends(reason) => *self.depends.entry(reason).or_default() += 1,
+            CommandJoin::Residual(reason) => *self.residual.entry(reason).or_default() += 1,
+        }
+    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -1181,38 +1199,45 @@ fn observe_map_changes(
     saved: &SavedPlaneIndex,
     scope: &mut Scope,
 ) -> MapCounts {
-    let mut table = MappingTable::from_hold(hold);
-    let mut history = ResidencyDomain::new(hold);
-    if changes.is_empty() {
-        return MapCounts::default();
+    let mut counts = MapCounts { input_gaps: saved.gaps.clone(), ..MapCounts::default() };
+    let mut holds_at_address = BTreeMap::new();
+    for hold in registrations.iter().filter(|row| row.change == PlaneChange::Hold) {
+        *holds_at_address.entry((hold.image, hold.aspect, hold.start)).or_insert(0usize) += 1;
     }
-    let mut counts = MapCounts {
-        command_extents: saved.planes.iter().filter(|p| p.key.end.is_some() && matches!(p.key.source, PlaneSource::Command { .. })).count(),
-        ..Default::default()
-    };
     let chronology = saved_planes::lifetimes(registrations, |observation| {
-        // The hold is a shared clock. A later command extent has a different
-        // clock until the capture attaches it to the actual registration.
+        // At the hold the maps and guest layout evidence share a clock.
         if observation.change == PlaneChange::Hold
-            && registrations.iter().filter(|other| other.change == PlaneChange::Hold
-                && (other.image, other.aspect, other.start) == (observation.image, observation.aspect, observation.start))
-                .take(2).count() == 1
+            && holds_at_address.get(&(observation.image, observation.aspect, observation.start)) == Some(&1)
         {
             saved.hold_plane(observation)
         } else {
             None
         }
     });
-    let declared: BTreeSet<_> = chronology.iter().map(|lifetime| {
-        let key = lifetime.key;
-        (key.image, key.aspect, key.start)
-    }).collect();
+    let mut by_address = BTreeMap::<_, Vec<_>>::new();
+    for &lifetime in &chronology {
+        by_address.entry(lifetime.key.address()).or_default().push(lifetime);
+    }
+    for &evidence in &saved.planes {
+        if matches!(evidence.key.source, PlaneSource::Command { .. }) {
+            counts.command_extents += usize::from(evidence.key.end.is_some());
+            let at_address = by_address.get(&evidence.key.address()).map_or(&[][..], Vec::as_slice);
+            counts.command_joins.note(saved_planes::join_command(evidence, saved.clock, at_address));
+        }
+    }
+    if changes.is_empty() {
+        return counts;
+    }
+    let mut table = MappingTable::from_hold(hold);
+    let mut history = ResidencyDomain::new(hold);
     let candidates: Vec<_> = planes.by_start.values().flatten()
-        .filter(|(plane, _)| !declared.contains(&(plane.image, plane.aspect, plane.start)))
+        .filter(|(plane, _)| !by_address.contains_key(&(plane.image, plane.aspect, plane.start)))
         .map(|(&plane, &carried)| (plane, carried))
         .collect();
+    // A joined command uses the chronology's existing plane checks. For an
+    // undeclared plane, keep the conditional map-event overlap diagnostics.
     let saved_candidates: Vec<_> = saved.planes.iter()
-        .filter(|p| !declared.contains(&(p.key.image, p.key.aspect, p.key.start)))
+        .filter(|p| !by_address.contains_key(&p.key.address()))
         .collect();
     for &change in changes {
         let event = (change.start, change.end);
@@ -1401,9 +1426,6 @@ fn observe_map_changes(
             *counts.input_gaps.entry(Residual::Allocation).or_default() += 1;
         }
     }
-    for (&reason, &count) in &saved.gaps {
-        *counts.input_gaps.entry(reason).or_default() += count;
-    }
     counts
 }
 
@@ -1439,7 +1461,42 @@ pub(in crate::gpu::native_frame) fn observe_saved_map_changes(
     planes: &ReplayPlanes,
     scope: &mut Scope,
 ) {
-    observe_saved_frame(save, frame, planes, scope);
+    let counts = observe_saved_frame(save, frame, planes, scope);
+    if counts.exact + counts.domain == 0 && counts.command_joins == CommandJoinCounts::default()
+        && counts.input_gaps.is_empty()
+    {
+        return;
+    }
+    let joins = &counts.command_joins;
+    let all = counts.planes.values().fold(SavedPlaneCounts::default(), |mut all, plane| {
+        all.exact += plane.exact;
+        all.depends += plane.depends;
+        all.residual += plane.residual;
+        all
+    });
+    crate::info!(
+        "wifimg saved planes frame={frame} events={} exact={} DEPENDS={} residual={} command_extents={} command_exact={} command_DEPENDS={} command_residual={} joined_lifetimes={}",
+        counts.exact + counts.domain, all.exact, all.depends, all.residual, counts.command_extents,
+        joins.exact.values().sum::<usize>(), joins.depends.values().sum::<usize>(),
+        joins.residual.values().sum::<usize>(), joins.exact.len(),
+    );
+    for (outcome, classes) in [
+        ("command_DEPENDS", &joins.depends),
+        ("command_residual", &joins.residual),
+        ("plane_residual", &counts.residuals),
+        ("input_gap", &counts.input_gaps),
+    ] {
+        // Report every missing-byte class, with a saved address/word example
+        // when provided, without a separate log line for each command.
+        let mut by_name = BTreeMap::new();
+        for (&reason, &count) in classes {
+            let (total, _) = by_name.entry(reason.name()).or_insert((0usize, reason));
+            *total += count;
+        }
+        for (name, (count, example)) in by_name {
+            crate::info!("wifimg saved planes frame={frame} {outcome} class={name} count={count} missing={}", example.evidence());
+        }
+    }
 }
 
 fn observe_saved_frame(
@@ -1448,14 +1505,7 @@ fn observe_saved_frame(
     planes: &ReplayPlanes,
     scope: &mut Scope,
 ) -> MapCounts {
-    let Some(changes) = save
-        .meta
-        .map_changes
-        .get(frame)
-        .filter(|changes| !changes.is_empty())
-    else {
-        return MapCounts::default();
-    };
+    let changes = &save.meta.map_changes[frame];
     let needed: BTreeSet<_> = changes.iter().map(|e| e.generation).collect();
     let mut exact = BTreeMap::new();
     for (i, meta) in save.meta.maps.iter().enumerate() {
@@ -1467,7 +1517,7 @@ fn observe_saved_frame(
             exact.insert(meta.gen0, rows);
         }
     }
-    let hold = save.maps(frame).ok().flatten();
+    let hold = (!changes.is_empty()).then(|| save.maps(frame).ok().flatten()).flatten();
     let ranges: Vec<_> = save.meta.prt[frame]
         .iter()
         .map(|&(_, base, size)| (base, base + size))
@@ -2002,6 +2052,77 @@ pub(super) mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn command_layout_join_counts_the_proven_lifetime_and_names_each_shortfall() {
+        use saved_planes::PlaneEvidence;
+
+        let occurrence = |seq, start, end, missing| PlaneEvidence {
+            key: SavedPlaneKey { generation: 2, source: PlaneSource::Command { queue: 5, seq, ordinal: 0 },
+                image: start, aspect: vk::ImageAspectFlags::COLOR.as_raw(), start, end },
+            missing,
+        };
+        let fixed = BASE;
+        let late = fixed + 2 * PAGE;
+        let unbounded = late + 2 * PAGE;
+        let unbounded_late = unbounded + 2 * PAGE;
+        let reused = unbounded_late + 2 * PAGE;
+        let absent = reused + 2 * PAGE;
+        let unknown = Residual::ContextWord(0x28ec0);
+        let mut saved = SavedPlaneIndex::default();
+        saved.clock = Some((2, 5));
+        saved.planes = vec![
+            occurrence(1, fixed, Some(fixed + PAGE), None),
+            occurrence(2, late, Some(late + PAGE), None),
+            occurrence(3, unbounded, Some(unbounded + PAGE), None),
+            occurrence(4, unbounded_late, Some(unbounded_late + PAGE), None),
+            occurrence(5, reused, Some(reused + PAGE), None),
+            occurrence(6, fixed, Some(fixed + 3 * PAGE), None),
+            occurrence(7, absent, Some(absent + PAGE), None),
+            occurrence(8, fixed, None, Some(unknown)),
+        ];
+        let mut open = plane(unbounded, PAGE, 2, PlaneChange::Hold);
+        open.end = None;
+        let mut open_late = plane(unbounded_late, PAGE, 2, PlaneChange::Register);
+        open_late.end = None;
+        let registered = [
+            plane(fixed, PAGE, 2, PlaneChange::Hold),
+            plane(fixed, 2 * PAGE, 2, PlaneChange::Hold), // same base, unequal extent
+            open,
+            plane(reused, PAGE, 2, PlaneChange::Hold),
+            open_late,
+            plane(reused, PAGE, 3, PlaneChange::Retire),
+            plane(reused, PAGE, 3, PlaneChange::Register), // equal extent, new lifetime
+            plane(late, PAGE, 5, PlaneChange::Register),
+        ];
+        let compare = |saved: &SavedPlaneIndex| {
+            observe_map_changes(&[], None, &BTreeMap::new(), &[], &registered,
+                &ReplayPlanes::default(), saved, &mut Scope::default()).command_joins
+        };
+        let result = compare(&saved);
+        let key = SavedPlaneKey { generation: 2, source: PlaneSource::Chronology(0),
+            image: fixed, aspect: vk::ImageAspectFlags::COLOR.as_raw(), start: fixed, end: Some(fixed + PAGE) };
+        assert_eq!(result.exact, [(key, 1)].into());
+        assert_eq!(result.depends, [(Residual::ClockJoin, 1), (Residual::RegistrationExtent, 1),
+            (Residual::RegistrationExtentAndClock, 1), (Residual::RegistrationVariant, 1)].into());
+        assert_eq!(result.residual, [(Residual::RegistrationMismatch, 1), (Residual::RegistrationAbsent, 1), (unknown, 1)].into());
+        assert!(result.depends.keys().chain(result.residual.keys()).all(|reason| !reason.evidence().is_empty()));
+
+        // A change outside the command's identity does not alter the join.
+        let change = [change(4, absent + PAGE, absent + 2 * PAGE, None)];
+        let with_event = observe_map_changes(&change, None, &BTreeMap::new(), &[], &registered,
+            &ReplayPlanes::default(), &saved, &mut Scope::default());
+        assert_eq!(with_event.command_joins, result);
+
+        // Legacy trace with no clock window and a post-retirement window.
+        saved.clock = None;
+        let legacy = compare(&saved);
+        assert!(legacy.exact.is_empty());
+        assert_eq!(legacy.depends[&Residual::ClockJoin], 2);
+        saved.clock = Some((4, 5));
+        let newer = compare(&saved);
+        assert!(newer.exact.keys().any(|key| key.start == reused && key.generation == 3));
     }
 
     #[test]

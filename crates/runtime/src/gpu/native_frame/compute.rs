@@ -2368,7 +2368,21 @@ pub(super) fn table_source<'a, const OBSERVE: bool, S: TableCounter>(
     result
 }
 
+/// The same guest extent proof, without the native stage's descriptor limit.
+pub(super) fn saved_table_source<'a>(
+    guest: &super::guest::Guest<'_>, plan: &'a rdna::analysis::Plan, index: usize,
+    bindings: &super::ranges::RecordedBindings<'a>, user: &[u32], code_base: u64, backing_sources_known: bool,
+) -> Result<TableSource, Why> {
+    prove_table_source_with_limit::<false, (), false>(guest, plan, index, bindings, user, code_base, backing_sources_known)
+}
+
 impl<P> TableSource<P> {
+    /// The guest byte range of a table whose pointer is known on the CPU.
+    /// A device chain's base is the first pointer read, not the table base.
+    pub(super) fn saved_base(&self) -> Option<u64> {
+        matches!(self.addr, Addr::Known(_)).then_some(self.base)
+    }
+
     pub(super) fn include_backing(&self, fold: &mut super::ranges::TableBackings, plan: &rdna::analysis::Plan, index: usize) {
         for &(_, backing, bias) in plan.table_backings.iter().filter(|row| row.0 == index) {
             if let Some(delta) = bias.checked_add(self.residue) {
@@ -2383,9 +2397,17 @@ impl<P> TableSource<P> {
     }
 }
 
+#[inline]
 fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
     guest: &super::guest::GuestReader<'_, OBSERVE>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
     user: &[u32], code_base: u64,
+) -> Result<TableSource<S::Proof>, Why> {
+    prove_table_source_with_limit::<OBSERVE, S, true>(guest, plan, index, bindings, user, code_base, true)
+}
+
+fn prove_table_source_with_limit<'a, const OBSERVE: bool, S: TableCounter, const STAGE_LIMIT: bool>(
+    guest: &super::guest::GuestReader<'_, OBSERVE>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
+    user: &[u32], code_base: u64, backing_sources_known: bool,
 ) -> Result<TableSource<S::Proof>, Why> {
     let res = &plan.resources[index];
     let ptr_form = res.dwords.len() == 2;
@@ -2395,7 +2417,7 @@ fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
         (addr, u64::from(bias), None)
     } else if let Ok(prov) = <&[rdna::analysis::Prov; 4]>::try_from(res.dwords.as_slice()) {
         let range = guest.scalar_binding(prov, user, code_base).map_err(|e| {
-            if e.verdict == refusal::IMAGE_TABLE_EXTENT && res.written {
+            if STAGE_LIMIT && e.verdict == refusal::IMAGE_TABLE_EXTENT && res.written {
                 Why::at(refusal::DESC_GPU_WRITTEN_TABLE_STORE, e.addr.unwrap_or(0))
             } else {
                 e
@@ -2410,14 +2432,16 @@ fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
             .ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, *a))?,
         Addr::Gpu(c) => c.base,
     };
-    if res.written {
+    // A shader store through the resolved entries forbids the stage's table
+    // binding. Saved evidence can still read the descriptor words themselves.
+    if STAGE_LIMIT && res.written {
         let name = if matches!(addr, Addr::Gpu(_)) { refusal::DESC_GPU_WRITTEN_TABLE_STORE } else { refusal::IMAGE_TABLE_WRITTEN };
         return Err(Why::at(name, base));
     }
     if lax_before != guest.lax.map(|l| l.borrow().len()) {
         return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base));
     }
-    let resource = (ptr_form && matches!(addr, Addr::Known(_)))
+    let resource = ((STAGE_LIMIT || backing_sources_known) && ptr_form && matches!(addr, Addr::Known(_)))
         .then(|| bindings.target(guest, &res.dwords, user, code_base, base)).flatten();
     let declared = descriptor.map(|r| r.len).or_else(|| resource.and_then(|r| r.remaining(base)));
     let shader = res.proven_extent.map(u64::from);
@@ -2448,7 +2472,15 @@ fn prove_table_source<'a, const OBSERVE: bool, S: TableCounter>(
     if matches!(addr, Addr::Known(_)) {
         super::ranges::guest_range(base, bytes).map_err(|_| Why::at(refusal::IMAGE_TABLE_EXTENT, base))?;
     }
-    let entries = table_entries(ptr_form, false, Some(bytes)).map_err(|name| Why::at(name, base))?;
+    let entries = if STAGE_LIMIT {
+        table_entries(ptr_form, false, Some(bytes)).map_err(|name| Why::at(name, base))?
+    } else {
+        let entries = bytes / 32;
+        if entries == 0 {
+            return Err(Why::at(refusal::IMAGE_TABLE_EMPTY, base));
+        }
+        entries
+    };
     let proof = S::proof(|| match (declared, ptr_form) {
         (Some(_), false) => TableProof::Descriptor,
         (Some(_), true) => TableProof::Resource,

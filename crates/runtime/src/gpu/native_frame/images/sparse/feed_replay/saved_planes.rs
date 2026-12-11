@@ -3,33 +3,35 @@
 use super::{Plane, Span};
 use crate::gpu::{
     GFX,
-    desc::{Resolved, Tsharp},
+    desc::Tsharp,
     native_frame::{
         census::NoSurfaces,
         compute::{At, GuestRange},
-        detile::SurfaceDesc,
+        detile::{MsaaLayout, NativeLayout, SurfaceDesc},
         draw::StageMem,
         effects::LabelBook,
         file_host::{FileHost, Save},
-        images::{self, depth_layout::SavedDbTarget, target_spec, vkformat},
+        images::{self, depth_layout::SavedDbTarget, target_spec, tsharp},
         issue::{
             arena::{
                 LiveTable, PageVersions, RangeSet, cpu_word_of, plan_runs, save_hole_besides_of,
                 save_hole_of, submission_map,
             },
             sched::SavedRegistry,
-            seam::{Arena, BufRef, ImageUses},
+            seam::{Arena, BufRef},
         },
+        metaclear,
         reader::{CommandCtx, CommandHook, CpuPages, Reader},
         regs::Regs,
-        savefmt::{CpuVer, MapPlane, PlaneChange, RegSeed},
-        stagedecode::{self, DeviceFacts, NativeStages, Refuse},
+        savefmt::{CPUV_PAGE, CpuVer, MapPlane, PlaneChange, RegSeed},
+        stagedecode::{SavedImageGap, SavedImages},
         trace::{KIND_INDIRECT_BUFFER, KIND_SUBMISSION_BUFFER, KIND_SUBMISSION_START},
     },
 };
 use crate::hle::libs::agc_cmd::op;
 use ash::vk::ImageAspectFlags as Aspect;
 use parking_lot::Mutex;
+use rdna::translate::Stage;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -103,9 +105,14 @@ pub(super) enum Residual {
     MetadataLayout,
     CommandLayout(&'static str),
     ContextWord(u32),
-    StageInput(&'static str, Option<u64>),
+    ShaderInput(SavedImageGap),
     Stream(&'static str),
     ClockJoin,
+    RegistrationExtent,
+    RegistrationExtentAndClock,
+    RegistrationAbsent,
+    RegistrationMismatch,
+    RegistrationVariant,
     PlaneIdentity,
     RetiredVariant,
     SparseUnits,
@@ -120,8 +127,24 @@ impl Residual {
             Self::MetadataLayout => "saved_metadata_guest_layout",
             Self::CommandLayout(name) => name,
             Self::ContextWord(_) => "saved_target_context_word",
-            Self::StageInput(name, _) | Self::Stream(name) => name,
+            Self::ShaderInput(gap) => match gap {
+                SavedImageGap::ShWord(_) => "saved_image_sh_word",
+                SavedImageGap::StageSelect => "saved_image_stage_select_word",
+                SavedImageGap::LegacyStages(_) => "saved_image_legacy_stage_registers",
+                SavedImageGap::Program(_, name)
+                | SavedImageGap::Table(_, name)
+                | SavedImageGap::Word(_, _, name) => name,
+                SavedImageGap::Plan(_) => "saved_image_descriptor_plan",
+                SavedImageGap::ShortDescriptor(_) => "saved_tsharp_short_allocation_layout",
+                SavedImageGap::TableBytes(..) => "saved_tsharp_table_bytes",
+            },
+            Self::Stream(name) => name,
             Self::ClockJoin => "saved_plane_registration_clock",
+            Self::RegistrationExtent => "saved_mapplane_guest_end",
+            Self::RegistrationExtentAndClock => "saved_mapplane_guest_end_and_command_clock",
+            Self::RegistrationAbsent => "saved_mapplane_registration",
+            Self::RegistrationMismatch => "saved_mapplane_matching_variant",
+            Self::RegistrationVariant => "saved_mapplane_variant_identity",
             Self::PlaneIdentity => "saved_native_plane_registration_generation",
             Self::RetiredVariant => "saved_native_plane_retired_variant",
             Self::SparseUnits => "saved_native_sparse_unit_geometry",
@@ -134,12 +157,38 @@ impl Residual {
         match self {
             Self::PackedLayout => "guest swizzle, pitch, slice stride, sample count and allocation length absent from gimg records; no matching producer layout in gimg, hold CB/DB registers or command-time T#/CB/DB evidence".into(),
             Self::MetadataLayout => "DCC/HTILE layout and allocation byte count absent from metab base pairs; checked the T#, CB auxiliary and DB HTILE registers and explicit gimg provenance".into(),
-            Self::CommandLayout(name) => format!("layout refused ({name}); checked the saved T# or CB/DB words with the native guest layout decoder"),
+            Self::CommandLayout(name) => match name {
+                "saved_tsharp_volume_mip0_depth" => "T# word 4 DEPTH is a view endpoint for the saved 3D UAV (word 5 bit 0); missing mip-0 allocation depth".into(),
+                "saved_tsharp_array_pitch_layout" => "T# word 5 ARRAY_PITCH is nonzero; missing the quilt's guest slice spans".into(),
+                "saved_tsharp_1d_layout" => "T# word 3 TYPE selects a 1D resource; missing its proved row pitch and allocation extent".into(),
+                "saved_cb_resource_type_layout" => "CB_COLORn_ATTRIB3.RESOURCE_TYPE has no proved guest surface extent here".into(),
+                "saved_cb_format_element_size" => "CB_COLORn_INFO.FORMAT has no proved stored element width".into(),
+                "saved_cb_eqaa_plane_layout" => "CB_COLORn_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS; missing the EQAA colour and FMASK plane spans".into(),
+                "saved_db_z24_layout" => "DB_Z_INFO.FORMAT selects Z_24; missing a proved guest depth-element layout".into(),
+                metaclear::name::EXTENT_UNPROVEN => "DCC/HTILE byte length unproven from the T# or CB/DB extent, swizzle, mip and pipe-alignment fields".into(),
+                "saved_surface_base_zero" | images::name::TEXTURE_BASE => "saved plane base is zero; missing a nonzero guest start address".into(),
+                images::name::TARGET_VIEW => "saved CB/DB view lacks a proved allocation extent for its mip, resource dimension or slice interval".into(),
+                _ => format!("guest allocation byte extent unproven ({name}); checked the saved T# or CB/DB layout fields"),
+            },
             Self::ContextWord(addr) => format!("4-byte context register {addr:#x} unproven after regs seed and executed command-stream register writes"),
-            Self::StageInput(name, Some(addr)) => format!("stage input {name} at {addr:#x}; checked command-time SH registers, shader object/code and descriptor reads in saved blocks and submission page versions"),
-            Self::StageInput(name, None) => format!("{name}; no descriptor address from the saved SH register and program decode; checked NFTRACE1, shader object/code, frame blocks and cpuv"),
+            Self::ShaderInput(gap) => match gap {
+                SavedImageGap::ShWord(index) => format!("4-byte SH register {index:#x} missing from the register seed and packet writes"),
+                SavedImageGap::StageSelect => "4-byte VGT_SHADER_STAGES_EN context register missing; cannot select the guest shader bank".into(),
+                SavedImageGap::LegacyStages(stages) => format!("guest legacy-stage PGM/RSRC2/user SGPR layout not proved for VGT_SHADER_STAGES_EN={stages:#x}"),
+                SavedImageGap::Program(addr, name) => format!("guest shader instruction range at {addr:#x} unproven ({name}); checked shader registration and saved code blocks"),
+                SavedImageGap::Plan(addr) => format!("T# source words or scalar load addresses unproven in shader at {addr:#x}"),
+                SavedImageGap::ShortDescriptor(addr) => format!("MIMG at {addr:#x} reads only T# bytes 0..16; extended allocation fields (pitch or slices, resource mips and DCC) in bytes 16..32 are unavailable"),
+                SavedImageGap::Table(addr, name) => format!("T# table pointer, byte extent or 32-byte entry grid unproven ({name}, address evidence {addr:?})"),
+                SavedImageGap::TableBytes(start, end) => format!("no complete saved T# slots in guest bytes {start:#x}..{end:#x}; checked frame blocks, submission pages and executed packet writes"),
+                SavedImageGap::Word(word, addr, name) => format!("T# dword {word} (descriptor bytes {}..{}) unproven ({name}, address evidence {addr:?}); checked saved blocks and submission page versions", word * 4, (word + 1) * 4),
+            },
             Self::Stream(name) => format!("{name}; checked regs seed, NFTRACE1 buffers and frame block index"),
-            Self::ClockJoin => "queue/packet position at the map event or kernel generation at the plane registration absent; checked NFTRACE1 headers, regs seeds, mapchg and mapplane entries".into(),
+            Self::ClockJoin => "8-byte kernel map generation at the NFTRACE1 command and queue/packet position at same-generation register/retire boundaries absent".into(),
+            Self::RegistrationExtent => "8-byte guest end and layout variant of a base-only mapplane registration absent; command geometry alone does not identify that variant".into(),
+            Self::RegistrationExtentAndClock => "base-only mapplane guest end and layout variant absent; NFTRACE1 also lacks the command's kernel generation and order within that generation".into(),
+            Self::RegistrationAbsent => "mapplane image, aspect, guest start/end and registration generation for the command absent".into(),
+            Self::RegistrationMismatch => "saved command span differs from the mapplane spans at that image, aspect and start; missing a matching registration entry or an explicit layout-variant association".into(),
+            Self::RegistrationVariant => "mapplane variant identity joining the command's guest layout to one of several equal-address lifetimes absent; NFTRACE1 has no command generation or same-generation order to separate them".into(),
             Self::RetiredVariant => "variant identity absent from a mapplane retire with several live records at the same base, aspect and extent; checked record order and durations".into(),
             Self::PlaneIdentity => "plane identity, guest span or registration/retirement entry absent for the event; checked gimg, metab, regs, NFTRACE1 and mapplane entries".into(),
             Self::SparseUnits => "registered unit-to-guest byte spans absent; checked replay-registered units, mapplane, PRT ranges and saved target/T# extents".into(),
@@ -240,13 +289,19 @@ pub(super) struct PlaneEvidence {
 pub(super) struct SavedPlaneIndex {
     pub planes: Vec<PlaneEvidence>,
     pub gaps: BTreeMap<Residual, usize>,
+    pub clock: Option<Span>,
     // Geometry known at the hold can resolve a base-only hold declaration.
     hold: Vec<Geometry>,
 }
 
 impl SavedPlaneIndex {
     pub(super) fn read(save: &Arc<Save>, frame: usize, generation: u64) -> Self {
-        let mut index = Self::default();
+        let mut index = Self {
+            // replay.rs takes both bounds around the recording. NFTRACE1
+            // records queue and packet order, but no intermediate map clock.
+            clock: save.meta.maps[frame].as_ref().map(|maps| (maps.gen0, maps.gen1)),
+            ..Self::default()
+        };
         let seeds = match save.regs(frame) {
             Ok(seeds) => seeds,
             Err(_) => {
@@ -445,6 +500,7 @@ impl SavedPlaneIndex {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Lifetime {
     pub key: SavedPlaneKey,
+    held: bool,
     last: Option<u64>,
     uncertain_after: Option<u64>,
 }
@@ -459,6 +515,69 @@ impl Lifetime {
     pub(super) fn contains(self, generation: u64) -> bool {
         self.possibly_contains(generation)
             && self.uncertain_after.is_none_or(|last| generation <= last)
+    }
+
+    fn possibly_during(self, (first, last): Span) -> bool {
+        self.key.generation <= last && self.last.is_none_or(|retire| first <= retire)
+    }
+
+    fn throughout(self, (first, last): Span) -> bool {
+        // The start hold precedes all saved commands (gpu/replay.rs).
+        // Other register/retire events with a boundary generation can occur
+        // on either side of a command in that generation (NFTRACE1).
+        (self.key.generation < first || (self.held && self.key.generation == first))
+            && self.last.is_none_or(|retire| last < retire)
+            && self.uncertain_after.is_none_or(|retire| last < retire)
+    }
+}
+
+pub(super) type Address = (u64, u32, u64);
+
+impl SavedPlaneKey {
+    pub(super) fn address(self) -> Address {
+        (self.image, self.aspect, self.start)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CommandJoin {
+    Exact(SavedPlaneKey),
+    Depends(Residual),
+    Residual(Residual),
+}
+
+pub(super) fn join_command(
+    evidence: PlaneEvidence,
+    clock: Option<Span>,
+    lifetimes: &[Lifetime],
+) -> CommandJoin {
+    let key = evidence.key;
+    let Some(end) = key.end else {
+        return CommandJoin::Residual(evidence.missing.unwrap_or(Residual::PlaneIdentity));
+    };
+    let mut at_address = lifetimes.iter()
+        .filter(|lifetime| lifetime.key.address() == key.address())
+        .filter(|lifetime| clock.is_none_or(|window| lifetime.possibly_during(window)))
+        .peekable();
+    if at_address.peek().is_none() {
+        return CommandJoin::Residual(Residual::RegistrationAbsent);
+    }
+    let mut compatible = at_address.filter(|lifetime| lifetime.key.end.is_none_or(|other| other == end));
+    let Some(first) = compatible.next() else {
+        return CommandJoin::Residual(Residual::RegistrationMismatch);
+    };
+    if compatible.next().is_some() {
+        return CommandJoin::Depends(Residual::RegistrationVariant);
+    }
+    let fixed = clock.is_some_and(|window| first.throughout(window));
+    // MapPlane supplies the lifetime. The command supplies a layout, not a
+    // registration event. The tuple is an exact join only when the complete
+    // logged range agrees and one matching lifetime covers the command window.
+    match (first.key.end, fixed) {
+        (Some(_), true) => CommandJoin::Exact(first.key),
+        (Some(_), false) => CommandJoin::Depends(Residual::ClockJoin),
+        (None, true) => CommandJoin::Depends(Residual::RegistrationExtent),
+        (None, false) => CommandJoin::Depends(Residual::RegistrationExtentAndClock),
     }
 }
 
@@ -534,6 +653,7 @@ pub(super) fn lifetimes(
                 start: observation.start,
                 end,
             },
+            held: observation.change == PlaneChange::Hold,
             last: None,
             uncertain_after: None,
         });
@@ -577,95 +697,133 @@ fn surface_layout(
     })
 }
 
-fn target_geometry(t: &target_spec::TargetSpec, depth: bool) -> Geometry {
-    let aspect = if depth { Aspect::DEPTH } else { Aspect::COLOR };
-    Geometry::range(
-        t.base,
-        aspect,
-        t.base,
-        images::target_bytes(t, depth).map(|r| r.len),
-        surface_layout(target_spec::target_desc(t, depth), t.samples, false),
-    )
-    .shape((t.format.as_raw(), t.width, t.height, t.layers, 1, 1))
+fn surface(image: u64, aspect: Aspect, start: u64, desc: SurfaceDesc, samples: u32) -> Geometry {
+    let bytes = if start == 0 {
+        Err("saved_surface_base_zero")
+    } else {
+        target_spec::extent_bytes_with_samples(&desc, samples)
+    };
+    Geometry::range(image, aspect, start, bytes, surface_layout(Ok(desc), samples, false))
 }
 
 fn base(regs: &Regs, low: u32, high: u32) -> u64 {
     (u64::from(regs.by_addr(low)) << 8) | (u64::from(regs.by_addr(high) & 0xff) << 40)
 }
 
-fn colour(regs: &Regs, slot: u32) -> Result<Vec<Geometry>, Residual> {
-    // Mesa gfx103.json CB_COLORn_INFO.FORMAT, BASE and BASE_EXT. The
-    // production spec shares the layer count across slots on the same base.
+fn cb_element_bytes(format: u32) -> Option<u32> {
+    // AMD PAL gfx9_plus_merged_enum.h ColorFormat. The packed fields name
+    // their widths; number type, endian and component swap do not add bytes.
+    Some(match format {
+        1 => 1,
+        2 | 3 | 16..=19 => 2,
+        4..=10 | 20 | 21 | 24 | 30 | 31 => 4,
+        11 | 12 | 22 => 8,
+        14 => 16,
+        _ => return None,
+    })
+}
+
+fn colour(regs: &Regs, slot: u32, gaps: &mut Gaps) -> Result<Vec<Geometry>, Residual> {
+    // AMD gfx103.json CB_COLORn_INFO.FORMAT, BASE and BASE_EXT. The target
+    // shape also includes the slices named by peers on the same base.
     let info_addr = target_spec::color_info_addr(slot);
     if let Some(gap) = missing(regs, [info_addr]) {
         return Err(gap);
     }
     let info = regs.by_addr(info_addr);
-    if (info >> 2) & 0x1f == 0 {
+    let format = (info >> 2) & 0x1f;
+    if format == 0 {
         return Ok(Vec::new());
     }
     let offset = 0x3c * slot;
     let [low, high, view, attr3] = target_spec::color_view_inputs(slot);
     let cmask = (0x28c7c + offset, 0x28e60 + 4 * slot);
     let fmask = (0x28c84 + offset, 0x28e80 + 4 * slot);
-    let regs_needed = [
-        low,
-        high,
-        view,
-        attr3,
-        0x28ec0 + 4 * slot,
-        0x28c74 + offset,
-        cmask.0,
-        cmask.1,
-        fmask.0,
-        fmask.1,
-    ];
-    let peers = (0..8)
-        .flat_map(|other| {
-            let info = target_spec::color_info_addr(other);
-            let enabled = regs.proven_addr(info) && (regs.by_addr(info) >> 2) & 0x1f != 0;
-            [Some(info)]
-                .into_iter()
-                .chain(target_spec::color_view_inputs(other).map(|addr| enabled.then_some(addr)))
-        })
-        .flatten();
-    let dcc = (info & (1 << 28) != 0)
-        .then(|| target_spec::color_dcc_inputs(slot))
-        .into_iter()
-        .flatten();
-    if let Some(gap) = missing(regs, regs_needed.into_iter().chain(peers).chain(dcc)) {
+    let attr2 = 0x28ec0 + 4 * slot;
+    let attrib = 0x28c74 + offset;
+    if let Some(gap) = missing(regs, [low, high, view, attr2, attr3, attrib]) {
         return Err(gap);
     }
-    let t = images::color_target_spec(regs, slot).map_err(Residual::CommandLayout)?;
-    let mut planes = vec![target_geometry(&t, false)];
+    let image = base(regs, low, high);
+    let (view, a2, a3, attrib) = (regs.by_addr(view), regs.by_addr(attr2), regs.by_addr(attr3), regs.by_addr(attrib));
+    let layout = (|| {
+        // AMD register fields MIP_LEVEL, MAX_MIP and RESOURCE_TYPE, with
+        // AddrLib AddrResourceType's ADDR_RSRC_TEX_2D = 1. This extent
+        // covers mip 0 of a single-mip 2D allocation.
+        let (_, last) = target_spec::color_target_view(view, a2, a3).map_err(Residual::CommandLayout)?;
+        if (a3 >> 24) & 3 != 1 {
+            return Err(Residual::CommandLayout("saved_cb_resource_type_layout"));
+        }
+        let mut layers = (last + 1).max((a3 & 0x1fff) + 1);
+        for peer in (0..8).filter(|&peer| peer != slot) {
+            let peer_info = target_spec::color_info_addr(peer);
+            if let Some(gap) = missing(regs, [peer_info]) {
+                return Err(gap);
+            }
+            if (regs.by_addr(peer_info) >> 2) & 0x1f == 0 {
+                continue;
+            }
+            let [lo, hi, peer_view, peer_attr3] = target_spec::color_view_inputs(peer);
+            if let Some(gap) = missing(regs, [lo, hi]) {
+                return Err(gap);
+            }
+            if base(regs, lo, hi) == image {
+                if let Some(gap) = missing(regs, [peer_view, peer_attr3]) {
+                    return Err(gap);
+                }
+                layers = layers.max(target_spec::color_view_slices(regs.by_addr(peer_view)).1 + 1)
+                    .max((regs.by_addr(peer_attr3) & 0x1fff) + 1);
+            }
+        }
+        let bytes = cb_element_bytes(format).ok_or(Residual::CommandLayout("saved_cb_format_element_size"))?;
+        let format = target_spec::layout_format(bytes).ok_or(Residual::CommandLayout("saved_cb_format_element_size"))?;
+        let fragments = (attrib >> 15) & 3;
+        if (attrib >> 12) & 7 != fragments {
+            return Err(Residual::CommandLayout("saved_cb_eqaa_plane_layout"));
+        }
+        Ok((SurfaceDesc { sw_mode: (a3 >> 14) & 0x1f, format, width: ((a2 >> 14) & 0x3fff) + 1,
+            height: (a2 & 0x3fff) + 1, levels: 1, slices: layers, linear_pitch: None }, 1 << fragments, bytes))
+    })();
+    let mut planes = vec![match layout {
+        Ok((desc, samples, _)) => surface(image, Aspect::COLOR, image, desc, samples),
+        Err(reason) => Geometry::unknown(image, Aspect::COLOR, image, reason),
+    }];
     for (lo, hi) in [cmask, fmask] {
+        if let Some(gap) = missing(regs, [lo, hi]) {
+            note(gaps, gap);
+            continue;
+        }
         let addr = base(regs, lo, hi);
         if addr != 0 {
             planes.push(Geometry::unknown(
-                t.base,
+                image,
                 Aspect::METADATA,
                 addr,
                 Residual::MetadataLayout,
             ));
         }
     }
-    if t.compressed {
-        let bind = target_spec::dcc_bind(regs, slot, &t);
-        planes.push(Geometry::range(
-            t.base,
-            Aspect::METADATA,
-            bind.base,
-            bind.size,
-            Some(Layout::Dcc {
-                swizzle: t.sw_mode,
-                pipe_aligned: bind.pipe_aligned,
-            }),
-        ));
+    if info & (1 << 28) != 0 {
+        let [lo, hi] = target_spec::color_dcc_inputs(slot);
+        if let Some(gap) = missing(regs, [lo, hi]) {
+            note(gaps, gap);
+        } else {
+            let start = base(regs, lo, hi);
+            let pipe_aligned = a3 & (1 << 30) != 0;
+            let shortfall = metaclear::name::EXTENT_UNPROVEN;
+            let bytes = layout.map_err(|_| shortfall).and_then(|(desc, samples, bytes)| {
+                if start == 0 || samples != 1 { return Err(shortfall); }
+                metaclear::dcc_size(desc.width, desc.height, desc.slices, bytes, desc.sw_mode,
+                    pipe_aligned, (a3 >> 24) & 3, a3 & (1 << 13) != 0)
+            });
+            planes.push(Geometry::range(image, Aspect::METADATA, start, bytes,
+                Some(Layout::Dcc { swizzle: (a3 >> 14) & 0x1f, pipe_aligned })));
+        }
     }
     Ok(planes)
 }
 
-fn depth(regs: &Regs) -> Result<Vec<Geometry>, Residual> {
+fn depth(regs: &Regs, gaps: &mut Gaps) -> Result<Vec<Geometry>, Residual> {
     // DB_Z_INFO.FORMAT, DB_STENCIL_INFO.FORMAT and their separate
     // SW_MODE, BASE and BASE_HI fields (Mesa gfx103.json).
     if let Some(gap) = missing(regs, [0x28040, 0x28044]) {
@@ -676,129 +834,116 @@ fn depth(regs: &Regs) -> Result<Vec<Geometry>, Residual> {
     if zinfo & 3 == 0 && sinfo & 1 == 0 {
         return Ok(Vec::new());
     }
-    let depth = (zinfo & 3 != 0)
-        .then_some([0x28048, 0x28068])
-        .into_iter()
-        .flatten();
-    let stencil = (sinfo & 1 != 0)
-        .then_some([0x2804c, 0x2806c])
-        .into_iter()
-        .flatten();
-    let htile = images::target_spec::depth_htile_enabled(zinfo)
-        .then_some([0x28014, 0x28078, 0x28abc])
-        .into_iter()
-        .flatten();
-    if let Some(gap) = missing(
-        regs,
-        [0x28008, 0x2801c]
-            .into_iter()
-            .chain(depth)
-            .chain(stencil)
-            .chain(htile),
-    ) {
+    let zfmt = zinfo & 3;
+    let depth_base = [0x28048, 0x28068];
+    let stencil_base = [0x2804c, 0x2806c];
+    let [lo, hi] = if zfmt != 0 { depth_base } else { stencil_base };
+    if let Some(gap) = missing(regs, [lo, hi, 0x28008, 0x2801c]) {
         return Err(gap);
     }
-    let t = images::depth_target_spec(regs).map_err(Residual::CommandLayout)?;
+    let image = base(regs, lo, hi);
+    let size = regs.by_addr(0x2801c);
+    let samples = 1 << ((zinfo >> 2) & 3);
+    let desc = |format, sw_mode, slices| SurfaceDesc { sw_mode, format, width: (size & 0x3fff) + 1,
+        height: ((size >> 16) & 0x3fff) + 1, levels: 1, slices, linear_pitch: None };
+    let slices = target_spec::depth_target_view(regs.by_addr(0x28008), zinfo)
+        .map(|(_, last)| last + 1).map_err(Residual::CommandLayout);
     let mut planes = Vec::new();
-    if zinfo & 3 != 0 {
-        planes.push(target_geometry(&t, true));
+    if zfmt != 0 {
+        // AMD gfx103.json ZFormat, and AddrLib AddrDepthFormat. The 24-bit
+        // DB format needs a proved guest storage layout of its own.
+        let format = match zfmt {
+            1 => Ok(14), // 2-byte layout element
+            3 => Ok(56), // 4-byte layout element
+            _ => Err(Residual::CommandLayout("saved_db_z24_layout")),
+        };
+        let plane = match format.and_then(|fmt| slices.map(|n| desc(fmt, (zinfo >> 4) & 0x1f, n))) {
+            Ok(desc) => surface(image, Aspect::DEPTH, image, desc, samples),
+            Err(reason) => Geometry::unknown(image, Aspect::DEPTH, image, reason),
+        };
+        planes.push(plane);
     }
-    if t.stencil {
-        planes.push(Geometry::range(
-            t.base,
-            Aspect::STENCIL,
-            t.stencil_base,
-            images::stencil_bytes(&t, sinfo, t.stencil_base).map(|r| r.len),
-            surface_layout(Ok(target_spec::stencil_desc(&t)), t.samples, false),
-        ));
+    if sinfo & 1 != 0 {
+        if let Some(gap) = missing(regs, stencil_base) {
+            note(gaps, gap);
+        } else {
+            let start = base(regs, stencil_base[0], stencil_base[1]);
+            planes.push(match slices {
+                Ok(n) => surface(image, Aspect::STENCIL, start, desc(1, (sinfo >> 4) & 0x1f, n), samples),
+                Err(reason) => Geometry::unknown(image, Aspect::STENCIL, start, reason),
+            });
+        }
     }
-    if t.compressed {
-        let bind = target_spec::htile_bind(regs, &t);
-        let htile = target_spec::htile_layout(regs, sinfo);
-        planes.push(Geometry::range(
-            t.base,
-            Aspect::METADATA,
-            bind.base,
-            bind.size,
-            Some(Layout::Htile {
-                swizzle: t.sw_mode,
-                pipe_aligned: htile.pipe_aligned,
-                stencil_disabled: htile.stencil_disabled,
-            }),
-        ));
+    if target_spec::depth_htile_enabled(zinfo) {
+        if let Some(gap) = missing(regs, [0x28014, 0x28078, 0x28abc]) {
+            note(gaps, gap);
+        } else {
+            let htile = target_spec::htile_layout(regs, sinfo);
+            let swizzle = (zinfo >> 4) & 0x1f;
+            let shortfall = metaclear::name::EXTENT_UNPROVEN;
+            let bytes = slices.map_err(|_| shortfall).and_then(|n| {
+                // Same extent as AddrLib HwlComputeHtileInfo, including its
+                // fixed sample argument. VRS metadata has a separate encoding.
+                if htile.base == 0 || htile.vrs_encoding != 0 { return Err(shortfall); }
+                let desc = desc(1, swizzle, n);
+                metaclear::htile_size(desc.width, desc.height, n, swizzle, htile.pipe_aligned)
+            });
+            planes.push(Geometry::range(image, Aspect::METADATA, htile.base, bytes, Some(Layout::Htile {
+                swizzle, pipe_aligned: htile.pipe_aligned, stencil_disabled: htile.stencil_disabled,
+            })));
+        }
     }
     Ok(planes)
 }
 
 fn targets(regs: &Regs, gaps: &mut BTreeMap<Residual, usize>) -> TargetGeometries {
-    (0..8)
-        .map(|slot| (Role::Colour(slot), colour(regs, slot)))
-        .chain(std::iter::once_with(|| (Role::Depth, depth(regs))))
-        .map(|(role, result)| {
-            (
-                role,
-                result.unwrap_or_else(|gap| {
-                    note(gaps, gap);
-                    Vec::new()
-                }),
-            )
-        })
-        .collect()
+    let mut targets = Vec::with_capacity(9);
+    let mut record = |role, result: Result<Vec<Geometry>, Residual>, gaps: &mut Gaps| match result {
+        Ok(planes) => targets.push((role, planes)),
+        Err(gap) => note(gaps, gap),
+    };
+    for slot in 0..8 {
+        let result = colour(regs, slot, gaps);
+        record(Role::Colour(slot), result, gaps);
+    }
+    let result = depth(regs, gaps);
+    record(Role::Depth, result, gaps);
+    targets
 }
 
 fn texture(t: &Tsharp) -> Vec<Geometry> {
-    if t.base == 0 {
+    if t.raw == [0; 8] {
         return Vec::new();
     }
-    let s = match images::texture_spec_with(&t.raw, true, ImageUses::default()) {
-        Ok(s) => s,
-        Err(name) => {
-            return vec![Geometry::unknown(
-                t.base,
-                Aspect::empty(),
-                t.base,
-                Residual::CommandLayout(name),
-            )];
+    // T# FORMAT names the stored element, not its attachment producer.
+    // The guest texture uses COLOR unless an attachment supplies its own
+    // depth/stencil aspect separately (DB or recorded producer evidence).
+    let layout = tsharp::saved_texture_layout(t);
+    let data = match layout {
+        Ok((desc, samples)) => {
+            let volume = t.ty == 10;
+            let bytes = if volume {
+                NativeLayout::for_game_3d(&desc)
+                    .map(|layout| layout.slice_size).map_err(|reason| reason.name())
+            } else if samples != 1 {
+                MsaaLayout::for_game(&desc, samples)
+                    .map(|layout| layout.slice_size * u64::from(desc.slices)).map_err(|reason| reason.name())
+            } else {
+                target_spec::extent_bytes_with_samples(&desc, samples)
+            };
+            Geometry::range(t.base, Aspect::COLOR, t.base, bytes, surface_layout(Ok(desc), samples, volume))
         }
+        Err(name) => Geometry::unknown(t.base, Aspect::COLOR, t.base, Residual::CommandLayout(name)),
     };
-    let aspect = if vkformat::is_depth_stencil(s.format) {
-        Aspect::DEPTH
-    } else {
-        Aspect::COLOR
-    };
-    let mut planes = vec![
-        Geometry::range(
-            t.base,
-            aspect,
-            t.base,
-            images::texture_bytes(&t.raw).map(|r| r.len),
-            surface_layout(Ok(s.desc), s.samples, s.dim == images::Dim::D3),
-        )
-        .shape((
-            s.format.as_raw(),
-            t.width,
-            t.height,
-            s.layers,
-            s.depth,
-            s.levels,
-        )),
-    ];
-    if images::tsharp::guest_compression_enabled(&t.raw) {
-        // AMD T# Meta Data Address, decoded by texture_dcc_write_void even
-        // when the native DCC decoder cannot prove the length.
-        if let Some((start, _)) = images::texture_dcc_write_void(&t.raw, Some(&s)) {
-            let bytes = images::texture_dcc_meta(&s).map(|(_, bytes)| bytes);
-            planes.push(Geometry::range(
-                t.base,
-                Aspect::METADATA,
-                start,
-                bytes,
-                Some(Layout::Dcc {
-                    swizzle: t.sw_mode,
-                    pipe_aligned: t.raw[6] & images::DCC_PIPE_ALIGNED != 0,
-                }),
-            ));
-        }
+    let mut planes = vec![data];
+    // RDNA2 ISA Table 45: Compression Enable and Meta Data Address are
+    // recorded even when the texel layout or the DCC size is unproven.
+    if let Some((start, _)) = images::texture_dcc_write_void(&t.raw, None) {
+        let bytes = layout.and_then(|(desc, samples)| tsharp::saved_texture_dcc(t, desc, samples));
+        planes.push(Geometry::range(t.base, Aspect::METADATA, start, bytes, Some(Layout::Dcc {
+            swizzle: t.sw_mode,
+            pipe_aligned: t.raw[6] & images::DCC_PIPE_ALIGNED != 0,
+        })));
     }
     planes
 }
@@ -810,6 +955,7 @@ struct SavedArena {
     versions: Arc<Vec<CpuVer>>,
     subs: HashMap<(u32, u64), u32>,
     written: RangeSet,
+    covered: RangeSet,
 }
 
 impl Arena for SavedArena {
@@ -818,6 +964,12 @@ impl Arena for SavedArena {
     }
 
     fn read(&self, range: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        if self.gpu_written(range) {
+            return Err("saved_guest_gpu_writer_bytes");
+        }
+        if self.save_hole(range).is_some() {
+            return Err("saved_guest_range_unproven");
+        }
         self.host.read_saved_exact(range.base, out)
     }
 
@@ -854,7 +1006,7 @@ type Gaps = BTreeMap<Residual, usize>;
 
 struct Scan {
     arena: SavedArena,
-    stages: NativeStages,
+    images: SavedImages,
     planes: CommandPlanes,
     gaps: Gaps,
     last: BTreeMap<(u32, Role), Vec<Geometry>>,
@@ -870,6 +1022,7 @@ impl Scan {
         let host = Arc::new(
             FileHost::new(save.clone(), frame).map_err(|_| "saved_frame_block_index_unreadable")?,
         );
+        host.set_mirror(true);
         let records = save
             .records(frame)
             .map_err(|_| "saved_command_trace_unreadable")?;
@@ -888,7 +1041,7 @@ impl Scan {
             live.add(start, start + len);
         }
         let (runs, _) = plan_runs(&blocks, u64::MAX);
-        let table = Arc::new(LiveTable::new(Arc::new(runs), live));
+        let table = Arc::new(LiveTable::new(Arc::new(runs), live.clone()));
         let registry = Arc::new(SavedRegistry::new(host.clone(), table));
         let mut written = RangeSet::default();
         for (lo, hi) in save
@@ -898,23 +1051,28 @@ impl Scan {
         {
             written.add(lo, hi);
         }
+        let versions = Arc::new(
+            save.cpu_versions(frame)
+                .map_err(|_| "saved_cpu_versions_unreadable")?
+                .unwrap_or_default(),
+        );
+        for version in versions.iter() {
+            live.add(version.page, version.page + CPUV_PAGE as u64);
+        }
         let arena = SavedArena {
             host: host.clone(),
             changes: host.versions(),
             holes: save.meta.holes[frame].clone(),
             written,
-            versions: Arc::new(
-                save.cpu_versions(frame)
-                    .map_err(|_| "saved_cpu_versions_unreadable")?
-                    .unwrap_or_default(),
-            ),
+            versions,
+            covered: live,
             subs: submission_map(&records),
         };
         let pages =
             CpuPages::new(arena.versions.clone(), &arena.holes, arena.subs.clone()).map(Arc::new);
         let scan = Arc::new(Mutex::new(Self {
             arena,
-            stages: NativeStages::on_saved(false, DeviceFacts::default(), registry),
+            images: SavedImages::new(registry),
             planes: BTreeMap::new(),
             gaps: BTreeMap::new(),
             last: BTreeMap::new(),
@@ -940,9 +1098,16 @@ impl Scan {
                 reader
             });
             match r.kind {
-                KIND_SUBMISSION_START => reader.counts.submits += 1,
+                // NFTRACE1 puts the captured per-queue submission number
+                // in base. CPUV indexes this value through submission_map.
+                KIND_SUBMISSION_START => reader.counts.submits = r.base,
                 KIND_INDIRECT_BUFFER | KIND_SUBMISSION_BUFFER => {
+                    let Some(end) = r.base.checked_add(4 * r.words.len() as u64) else {
+                        note(&mut scan.lock().gaps, Residual::Stream("saved_trace_buffer_range"));
+                        continue;
+                    };
                     host.put(r.base, &r.words);
+                    scan.lock().arena.covered.add(r.base, end);
                     if r.kind == KIND_SUBMISSION_BUFFER {
                         reader.run(r.base, r.words.len() as u32);
                     }
@@ -982,46 +1147,8 @@ impl Scan {
         }
     }
 
-    fn resources(&mut self, at: At, stage: u8, resources: &[Resolved]) {
-        for (binding, resource) in resources.iter().enumerate() {
-            let mut add = |slot, t: &Tsharp| {
-                let geometries = self
-                    .textures
-                    .entry(t.raw)
-                    .or_insert_with(|| texture(t))
-                    .clone();
-                self.observe(
-                    at,
-                    Role::Texture {
-                        stage,
-                        binding,
-                        slot,
-                    },
-                    geometries,
-                );
-            };
-            match resource {
-                Resolved::Image(t) => add(0, t),
-                Resolved::ImageTable(entries) => {
-                    for (slot, t) in entries.iter().enumerate() {
-                        if let Some(t) = t {
-                            add(slot, t);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn stage_failure(&mut self, refusal: Refuse) {
-        note(
-            &mut self.gaps,
-            Residual::StageInput(refusal.name, refusal.addr),
-        );
-    }
-
     fn command(&mut self, c: &CommandCtx) {
+        self.arena.covered.union_with(&self.arena.host.take_mirrored());
         let at = At {
             queue: c.queue,
             submit: c.submit,
@@ -1034,27 +1161,38 @@ impl Scan {
                 self.observe(at, role, geometries);
             }
         }
+        let stages: &[Stage] = if dispatch {
+            &[Stage::Compute]
+        } else {
+            &[Stage::Vertex, Stage::Fragment]
+        };
+        for &stage in stages {
+            self.stage(at, stage, c.regs);
+        }
+    }
+
+    fn stage(&mut self, at: At, stage: Stage, regs: &Regs) {
         let mem = StageMem {
             arena: &self.arena,
             images: &NoSurfaces,
-            sub: self.arena.subs.get(&(c.queue, c.submit)).copied(),
+            sub: self.arena.subs.get(&(at.queue, at.submit)).copied(),
             shaders: None,
         };
-        if dispatch {
-            match self.stages.dispatch_stage(c.regs, &mem) {
-                Ok(stage) => self.resources(at, 0, &stage.resources),
-                Err(gap) => self.stage_failure(gap),
-            }
-        } else {
-            let vs = (stagedecode::vertex_addr(c.regs) != 0)
-                .then(|| self.stages.vertex_stage(c.regs, &mem, None));
-            let ps = self.stages.pixel_stage(c.regs, &mem).transpose();
-            for (stage, result) in vs.into_iter().map(|v| (1, v)).chain(ps.map(|p| (2, p))) {
-                match result {
-                    Ok(stage_data) => self.resources(at, stage, &stage_data.resources),
-                    Err(gap) => self.stage_failure(gap),
+        let mut inputs = Vec::new();
+        let result = self.images.read(stage, regs, &mem, &self.arena.covered, |binding, slot, input| {
+            inputs.push((binding, slot, input));
+        });
+        for (binding, slot, input) in inputs {
+            match input {
+                Ok(t) => {
+                    let geometries = self.textures.entry(t.raw).or_insert_with(|| texture(&t)).clone();
+                    self.observe(at, Role::Texture { stage: stage as u8, binding, slot }, geometries);
                 }
+                Err(gap) => note(&mut self.gaps, Residual::ShaderInput(gap)),
             }
+        }
+        if let Err(gap) = result {
+            note(&mut self.gaps, Residual::ShaderInput(gap));
         }
     }
 }
@@ -1152,7 +1290,8 @@ mod tests {
         set(&mut regs, 0x28c70, (12 << 2) | (7 << 8));
         set(&mut regs, 0x28ec0, (15 << 14) | 15);
         set(&mut regs, 0x28ee0, (27 << 14) | (1 << 24));
-        let cb = colour(&regs, 0).unwrap()[0];
+        let mut gaps = Gaps::new();
+        let cb = colour(&regs, 0, &mut gaps).unwrap()[0];
         assert_eq!(cb.start, BASE);
         assert!(cb.end.is_some_and(|end| end > BASE + 16 * 16 * 8));
         assert!(matches!(
@@ -1170,7 +1309,7 @@ mod tests {
         set(&mut regs, 0x28014, ((BASE + 0x200000) >> 8) as u32);
         set(&mut regs, 0x28abc, 1 << 18);
         set(&mut regs, 0x28044, 1 << 29);
-        let db = depth(&regs).unwrap();
+        let db = depth(&regs, &mut gaps).unwrap();
         assert_eq!(
             db.iter().map(|geom| geom.aspect).collect::<Vec<_>>(),
             [Aspect::DEPTH, Aspect::METADATA]
@@ -1222,7 +1361,8 @@ mod tests {
         );
         assert!(evidence.depth.is_none() && evidence.producer_refusal.is_some());
         regs.unprove_addr(0x28078);
-        assert_eq!(depth(&regs), Err(Residual::ContextWord(0x28078)));
+        assert_eq!(depth(&regs, &mut gaps).unwrap(), db[..1]);
+        assert_eq!(gaps, [(Residual::ContextWord(0x28078), 1)].into());
 
         // RDNA2 Table 45 T# size, type, swizzle and metadata fields, same
         // geometry as the production texture DCC extent fixture.
@@ -1242,5 +1382,85 @@ mod tests {
         assert_eq!(planes[1].start, 0x10ea7f8000);
         assert_eq!(planes[1].end, Some(0x10ea840000));
         assert!(texture(&Tsharp::decode(&[0; 8])).is_empty());
+    }
+
+    #[test]
+    fn saved_plane_layout_survives_refused_view_and_binding_states() {
+        let cb_widths = [0, 1, 2, 2, 4, 4, 4, 4, 4, 4, 4, 8, 8, 0, 16, 0,
+            2, 2, 2, 2, 4, 4, 8, 0, 4, 0, 0, 0, 0, 0, 4, 4];
+        for (format, bytes) in cb_widths.into_iter().enumerate() {
+            assert_eq!(cb_element_bytes(format as u32), (bytes != 0).then_some(bytes));
+        }
+        let mut regs = Regs::new();
+        set(&mut regs, 0x28c60, (BASE >> 8) as u32);
+        set(&mut regs, 0x28ec0, (15 << 14) | 15);
+        set(&mut regs, 0x28ee0, (27 << 14) | (1 << 24));
+        set(&mut regs, 0x28c70, (10 << 2) | 1); // CB endian swap is a bind refusal.
+        assert!(images::color_target_spec(&regs, 0).is_err());
+        let mut gaps = Gaps::new();
+        let cb = colour(&regs, 0, &mut gaps).unwrap();
+        assert!(cb[0].end.is_some());
+        // CB storage size is unchanged by each endian, number type and swap.
+        for bits in 0..4 {
+            for kind in 0..8 {
+                for swap in 0..4 {
+                    set(&mut regs, 0x28c70, (10 << 2) | bits | (kind << 8) | (swap << 11));
+                    assert_eq!(colour(&regs, 0, &mut gaps).unwrap(), cb);
+                }
+            }
+        }
+
+        set(&mut regs, 0x2804c, ((BASE + 0x40000) >> 8) as u32);
+        set(&mut regs, 0x28048, (BASE >> 8) as u32);
+        set(&mut regs, 0x2801c, 127 | (127 << 16));
+        set(&mut regs, 0x28044, (1 << 29) | (24 << 4) | 1);
+        for fmt in 0..4 {
+            set(&mut regs, 0x28040, (24 << 4) | fmt);
+            let db = depth(&regs, &mut gaps).unwrap();
+            let stencil = db.last().unwrap();
+            assert_eq!(stencil.aspect, Aspect::STENCIL);
+            assert!(stencil.end.is_some());
+            match fmt {
+                0 => assert_eq!(db.len(), 1),
+                2 => assert_eq!(db[0].missing, Some(Residual::CommandLayout("saved_db_z24_layout"))),
+                _ => assert!(db[0].end.is_some()),
+            }
+            if fmt <= 1 {
+                assert!(images::depth_target_spec(&regs).is_err());
+            }
+        }
+
+        let raw = [(BASE >> 8) as u32, (BASE >> 40) as u32 | (56 << 20), (15 >> 2) | (15 << 14),
+            (9 << 28) | (27 << 20), 0, 0, 0, 0];
+        let tex = texture(&Tsharp::decode(&raw));
+        assert!(tex[0].end.is_some());
+        for selector in 0..8 {
+            let mut view = raw;
+            view[3] |= selector << 6;
+            assert_eq!(texture(&Tsharp::decode(&view)), tex);
+        }
+        let mut unbindable = raw;
+        unbindable[3] |= 2; // RDNA2 Table 45 DST_SEL reserves selector 2.
+        assert!(images::texture_spec(&unbindable).is_err());
+        assert_eq!(texture(&Tsharp::decode(&unbindable)), tex);
+        for ty in 0..16 {
+            let mut descriptor = raw;
+            descriptor[3] = (descriptor[3] & 0x0fff_ffff) | (ty << 28);
+            let decoded = Tsharp::decode(&descriptor);
+            let layout = tsharp::saved_texture_layout(&decoded);
+            match ty {
+                0..=7 => assert_eq!(layout, Err(images::name::TEXTURE_TYPE)),
+                8 | 12 => assert_eq!(layout, Err("saved_tsharp_1d_layout")),
+                14 | 15 => {
+                    assert_eq!(layout, Err(images::name::TEXTURE_MSAA_RANGE));
+                    for log_samples in 1..=3 {
+                        descriptor[3] = (descriptor[3] & !(0xf << 16)) | (log_samples << 16);
+                        descriptor[5] = log_samples << 4;
+                        assert_eq!(tsharp::saved_texture_layout(&Tsharp::decode(&descriptor)).unwrap().1, 1 << log_samples);
+                    }
+                }
+                _ => assert!(layout.is_ok(), "{ty}: {layout:?}"),
+            }
+        }
     }
 }

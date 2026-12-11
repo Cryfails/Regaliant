@@ -30,6 +30,9 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+mod saved_images;
+pub(super) use saved_images::{SavedImageGap, SavedImages};
+
 // ---------------------------------------------------------------------------------------------
 // Registers (every offset cited)
 // ---------------------------------------------------------------------------------------------

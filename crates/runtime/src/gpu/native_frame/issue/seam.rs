@@ -850,8 +850,7 @@ impl Unrun {
     /// Whether the range may hold something a skipped command wrote (a buffer-like read: vertex, index, indirect
     /// arguments, a shader's buffer).
     pub fn covers(&self, r: GuestRange) -> bool {
-        let end = r.base.saturating_add(r.len);
-        self.unknown > 0 || self.ranges.overlaps(r.base, end) || self.images.overlaps(r.base, end)
+        self.unknown > 0 || self.covers_known(r)
     }
 
     /// [`Unrun::covers`] without the unknown writers: the ranges and images noted so far.
@@ -863,7 +862,13 @@ impl Unrun {
     /// The same for a texture read: an image a skipped command would have written is the image store's to name
     /// (`read_before_write`, by the surface's base), so only the buffer-like writes and the unknown count here.
     pub fn covers_memory(&self, r: GuestRange) -> bool {
-        self.unknown > 0 || self.ranged > 0 || self.ranges.overlaps(r.base, r.base.saturating_add(r.len))
+        self.unknown > 0 || self.covers_memory_known(r)
+    }
+
+    /// Texture-memory coverage from the run-all book before considering a skipped writer with no destination.
+    #[inline]
+    pub(crate) fn covers_memory_known(&self, r: GuestRange) -> bool {
+        self.ranged > 0 || self.ranges.overlaps(r.base, r.base.saturating_add(r.len))
     }
 }
 

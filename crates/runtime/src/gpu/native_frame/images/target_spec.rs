@@ -1113,14 +1113,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn bind_depth(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
-        self.bind_depth_with::<false>(io, regs, defer, None)
+        self.bind_depth_with::<false, false>(io, regs, defer, None)
     }
 
     pub(super) fn bind_depth_draw_with<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(super::super::issue::barrier::Held, bool)>, defer: bool,
         shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
         self.depth_bindings.depth_pattern = pattern;
-        let surface = self.bind_depth_with::<WHAT_IF>(io, regs, defer, shadow);
+        let surface = self.bind_depth_with::<WHAT_IF, false>(io, regs, defer, shadow);
         self.depth_bindings.depth_pattern = None;
         if D::ENABLED {
             self.note_bind(stand_before, || surface.is_ok(), || super::super::issue::allwhy::ImageWork::Target(None));
@@ -1128,7 +1128,35 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         surface
     }
 
-    pub(super) fn bind_depth_with<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+    #[inline]
+    pub(super) fn bind_depth_with<const WHAT_IF: bool, const INERT: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+        let prepared = self.prepare_depth_binding::<WHAT_IF>(io, regs, defer, shadow.as_deref_mut());
+        // The store only admits a prepared view to compression tracking and
+        // refill here. The inert draw itself does not consume the bind result.
+        let mut record = |edge, value, reason| {
+            if WHAT_IF && INERT && let Some(visit) = &mut shadow {
+                visit.branch(wifdraw::INERT_DEPTH_SETUP, 1, edge, value, reason, wifdraw::DecisionForm::Exact);
+            }
+        };
+        let (t, surface, clear) = match prepared {
+            Ok(binding) => {
+                record(wifdraw::Edge::Pass, Some(binding.1.base), None);
+                binding
+            }
+            Err(why) => {
+                record(wifdraw::Edge::Fail, None, Some(why));
+                return Err(why);
+            }
+        };
+        self.note_compression(surface.base, t.compressed);
+        let refill = self.refill_for_target(io, surface.base, (t.slice, t.slice_count.max(1)));
+        if WHAT_IF { bind_check(&mut shadow, REFILL, 8, &refill, surface.base); }
+        refill?;
+        Ok((surface, clear))
+    }
+
+    #[inline]
+    fn prepare_depth_binding<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool, mut shadow: Option<&mut Visit<'_>>) -> Result<(TargetSpec, Surface, Option<DepthClearJob>), &'static str> {
         let t = depth_target_spec(regs);
         if WHAT_IF && let Some(visit) = &mut shadow { visit.result(DEPTH_BIND, 8, &t, None); }
         let t = t?;
@@ -1146,12 +1174,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let meta = meta.filter(|_| t.compressed);
         let bound = self.target_with_clear::<WHAT_IF>(io, t, Made::Depth, meta, stencil, defer, shadow.as_deref_mut(), 8);
         if WHAT_IF { bind_check(&mut shadow, INITIAL_CONTENTS, 8, &bound, t.base); }
-        let (surface, clear) = bound?;
-        self.note_compression(surface.base, t.compressed);
-        let refill = self.refill_for_target(io, surface.base, (t.slice, t.slice_count.max(1)));
-        if WHAT_IF { bind_check(&mut shadow, REFILL, 8, &refill, surface.base); }
-        refill?;
-        Ok((surface, clear))
+        bound.map(|(surface, clear)| (t, surface, clear))
     }
 }
 

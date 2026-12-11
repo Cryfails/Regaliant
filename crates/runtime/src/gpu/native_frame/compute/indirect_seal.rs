@@ -29,6 +29,7 @@ pub(in crate::gpu::native_frame) fn snapshot(
 ) -> Result<([u32; 3], Vec<rdna::seal::WriterInput>), &'static str> {
     let run = scope.native_seal_capture.map_or(Run::Fixture, |capture| Run::Replay { capture });
     let attribution = ReadWriters::query(view, &[range], run);
+    scope.game_memory.add(Some(at), &attribution.game);
     let writer = if attribution.refusal.is_none() {
         attribution.known.first()
     } else {

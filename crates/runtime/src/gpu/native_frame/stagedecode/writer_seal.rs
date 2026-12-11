@@ -83,6 +83,7 @@ pub(crate) fn finish(scope: &mut Scope, run: Option<Run>) {
         }
         let query_run = run.unwrap_or(Run::Fixture);
         let evidence = ReadWriters::query(&pending.view, &pending.ranges, query_run);
+        scope.game_memory.add(Some(pending.at), &evidence.game);
         let detail = if let Some(run) = run {
             let class = evidence.refusal.unwrap_or("known");
             let at_read = |writer| pending.view.prefix().map(|read| Provenance::OrderedWriter { writer, read: read.into() });

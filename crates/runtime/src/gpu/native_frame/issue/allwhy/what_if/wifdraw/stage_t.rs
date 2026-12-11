@@ -5,6 +5,7 @@
 //! Bytes that no command wrote in the frame are the game's own memory and are
 //! witnessed by the exact (E) evaluations instead.
 use super::super::super::WriterView;
+use super::super::game_memory::Tally;
 use super::indirect::read_operands;
 use super::{DrawRule, Visit};
 use rdna::seal::{Evaluation, On, RowKey};
@@ -39,10 +40,12 @@ pub(in crate::gpu::native_frame) fn ordered_resource_from<'a>(
     }
     let provenance = match read_operands(view, run, spans.iter().cloned()) {
         Ok(provenance) => provenance,
-        // Nothing wrote these bytes in the frame: they are the game's memory.
-        Err(stop) if stop.name == "writer_unrecorded" => return None,
         Err(stop) => {
-            stop.report(visit, rule, spans[0].start);
+            // Nothing wrote these bytes in the frame: they are the game's memory, one counted line of the command.
+            visit.scope.game_memory.add(Some(visit.at), &stop.game);
+            if stop.name != "writer_unrecorded" {
+                stop.report(visit, rule, spans[0].start);
+            }
             return None;
         }
     };
@@ -69,9 +72,11 @@ pub(in crate::gpu::native_frame) fn ordered_provenance_from(
     }
     match read_operands(view, run, spans.iter().cloned()) {
         Ok(provenance) => Some(provenance),
-        Err(stop) if stop.name == "writer_unrecorded" => None,
         Err(stop) => {
-            stop.report(visit, rule, spans[0].start);
+            visit.scope.game_memory.add(Some(visit.at), &stop.game);
+            if stop.name != "writer_unrecorded" {
+                stop.report(visit, rule, spans[0].start);
+            }
             None
         }
     }
@@ -79,15 +84,19 @@ pub(in crate::gpu::native_frame) fn ordered_provenance_from(
 
 /// The reads' operands at the held prefix, for a consumer that decides after the fence: the exact writers, or the refusal name. A
 /// range no executed command wrote is the game's own memory (`writer_unrecorded`): the exact evaluations witness it, not this.
+/// The unrecorded bytes the reads found are added to `game`, for the caller's command counter.
 pub(in crate::gpu::native_frame) fn ordered_operands(
-    view: &WriterView, run: rdna::seal::Run, reads: &[(u64, u64)],
+    view: &WriterView, run: rdna::seal::Run, reads: &[(u64, u64)], game: &mut Tally,
 ) -> Result<rdna::seal::Provenance, &'static str> {
     let spans = reads.iter().filter(|&&(_, len)| len != 0)
         .map(|&(base, len)| base..base.saturating_add(len)).collect::<Vec<_>>();
     if spans.is_empty() {
         return Err("writer_unrecorded");
     }
-    read_operands(view, run, spans).map_err(|stop| stop.name)
+    read_operands(view, run, spans).map_err(|stop| {
+        game.absorb(stop.game);
+        stop.name
+    })
 }
 
 /// One decision of the stage made under the provenance `ordered_provenance` returned.

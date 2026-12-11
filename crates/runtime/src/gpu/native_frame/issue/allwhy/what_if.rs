@@ -18,6 +18,7 @@ pub(crate) mod translator_inputs;
 #[cfg(test)]
 pub(crate) mod witness_audit;
 mod transfer;
+pub(crate) mod game_memory;
 #[cfg(not(test))]
 pub(in crate::gpu::native_frame) mod table_readback;
 #[cfg(test)]
@@ -528,6 +529,8 @@ pub(crate) struct Scope {
     range_call_batches: Vec<rdna::seal::WitnessBatch>,
     range_expected: Vec<rdna::seal::Input>,
     replay_findings: Vec<ReplayFinding>,
+    /// The reads of the game's own memory, one counter per command (fixm4unrec).
+    pub(crate) game_memory: game_memory::GameMemory,
     fill_program_sealed: WitnessBatch,
     overwrite_requests: WitnessBatch,
     device_seal: WitnessBatch,
@@ -1572,6 +1575,7 @@ impl Scope {
             let _ = writeln!(text, "subtree=UNRESOLVED families={family} coverage=inventory_open");
             open += 1;
         }
+        self.game_memory.report(text);
         let range_rules = wifrange::RangeRule::ALL.iter().copied().map(Rule::Range).chain([Rule::TextureSelect]);
         let unvisited = range_rules.filter(|rule| !used.contains(rule)).map(|rule| rule.metadata().0).collect::<Vec<_>>();
         let count = wifrange::RangeRule::ALL.len() + 1;

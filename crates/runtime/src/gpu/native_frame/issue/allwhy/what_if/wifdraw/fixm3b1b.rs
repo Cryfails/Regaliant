@@ -58,7 +58,7 @@ pub(crate) fn clean_inputs_writers() -> (WitnessBatch, Vec<Input>) {
     rig.bind_color(&regs, 1);
     rig.clear(src, area, pair.samples);
     let (recorder, view) = crate::gpu::native_frame::images::fixm3b1b_attachment_view(&rig.imgs, &src);
-    let writer = attach_t::attachment_writer(&view, &rig.imgs.attachment_cells(&src, (0, 1))).expect("one known producer");
+    let writer = attach_t::attachment_writer(&view, &rig.imgs.attachment_cells(&src, (0, 1)), &mut Default::default()).expect("one known producer");
     let Provenance::OrderedImageWriter { writer: occurrence, .. } = &writer.provenance else { panic!("image producer") };
     assert_eq!(occurrence.command, WRITER.cmd(), "the fixture's own definite write");
     let expected = Input {

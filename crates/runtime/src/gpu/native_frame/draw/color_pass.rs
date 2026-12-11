@@ -190,9 +190,14 @@ impl Plan {
                 }
             }
             // A LOAD reads the attachment's cells: ask the log for their producer. A CLEAR reads nothing.
+            let mut game = super::allwhy::what_if::game_memory::Tally::default();
             let writer = writers.as_ref().filter(|_| OBSERVE && clear.is_none()).map(|view| {
-                super::allwhy::what_if::wifdraw::attach_t::attachment_writer(view, &cx.images.attachment_cells(&read.surface, read.layers))
+                super::allwhy::what_if::wifdraw::attach_t::attachment_writer(view, &cx.images.attachment_cells(&read.surface, read.layers), &mut game)
             });
+            // The LOAD's cells no executed command wrote are the game's own memory: one counted line of the command.
+            if let Some(visit) = shadow.as_deref_mut() {
+                visit.scope.game_memory.add(Some(visit.at), &game);
+            }
             // fixm3b1b: the same answer is the T input of the command's clean-inputs decision.
             if let (Some(writer), Some(visit)) = (writer.as_ref(), shadow.as_deref_mut()) {
                 visit.scope.command_load_writers.push(writer.clone());

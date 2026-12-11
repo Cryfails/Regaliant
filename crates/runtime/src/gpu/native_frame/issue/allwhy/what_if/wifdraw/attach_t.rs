@@ -227,10 +227,10 @@ pub(in crate::gpu::native_frame) fn attachment_writer(
 /// positions: the producer is the command (the same owner in the same frame), and the operand's version is the last of
 /// its positions. A layer last written by another command is `writer_multiple_versions`. A plane with one cell gives
 /// exactly `attachment_writer`'s answer. Cost: one attribution query per cell, as `attachment_writer`.
-fn layers_writer(view: &WriterView, cells: &[(Range<u64>, ReadVersion)]) -> Result<AttachmentWriter, &'static str> {
+fn layers_writer(view: &WriterView, cells: &[(Range<u64>, ReadVersion)], game: &mut Tally) -> Result<AttachmentWriter, &'static str> {
     let mut held: Option<(WriterOwner, WriteVersion, u64, Range<u64>)> = None;
     for (bytes, read) in cells {
-        let (owner, version, read_position) = image_writer(view, bytes.clone(), *read)?;
+        let (owner, version, read_position) = image_writer(view, bytes.clone(), *read, game)?;
         match &mut held {
             None => held = Some((owner, version, read_position, bytes.clone())),
             Some((known, at, _, span)) => {
@@ -269,11 +269,11 @@ pub(in crate::gpu::native_frame) struct PlaneRefusal {
 /// every asked plane (one plane: that plane's own bytes, exactly `attachment_writer`'s answer). Cost: one attribution
 /// query per bound cell of every plane, in the what-if replay only.
 pub(in crate::gpu::native_frame) fn planes_writer(
-    view: &WriterView, planes: &[(&'static str, Vec<(Range<u64>, ReadVersion)>)],
+    view: &WriterView, planes: &[(&'static str, Vec<(Range<u64>, ReadVersion)>)], game: &mut Tally,
 ) -> Result<AttachmentWriter, PlaneRefusal> {
     let mut held: Option<AttachmentWriter> = None;
     for &(plane, ref cells) in planes {
-        let writer = layers_writer(view, cells).map_err(|reason| PlaneRefusal { plane, reason })?;
+        let writer = layers_writer(view, cells, game).map_err(|reason| PlaneRefusal { plane, reason })?;
         let Provenance::OrderedImageWriter { writer: producer, bytes, read_position } = &writer.provenance else {
             return Err(PlaneRefusal { plane, reason: "writer_unrecorded" });
         };

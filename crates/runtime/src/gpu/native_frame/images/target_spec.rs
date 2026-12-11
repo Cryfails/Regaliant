@@ -2609,7 +2609,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// witness, and the decision is made on its exact input as before. WhatIf replay only: one attribution query over the
     /// bound cells per target bind; live and strict never reach it.
     pub(super) fn target_contents_writer(&self, t: &TargetSpec, meta: Option<&MetaBind>,
-        view: &super::super::issue::allwhy::WriterView,
+        view: &super::super::issue::allwhy::WriterView, game: &mut super::super::issue::allwhy::what_if::game_memory::Tally,
     ) -> Result<super::super::issue::allwhy::what_if::wifdraw::attach_t::AttachmentWriter,
         super::super::issue::allwhy::what_if::wifdraw::attach_t::PlaneRefusal>
     {
@@ -2620,14 +2620,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }) {
             return Err(PlaneRefusal { plane: "-", reason: CONTENTS_CLEAR_PENDING });
         }
-        planes_writer(view, &self.target_contents_planes(t))
+        planes_writer(view, &self.target_contents_planes(t), game)
     }
 
     fn target_with_clear<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>, defer_clear: bool, mut shadow: Option<&mut Visit<'_>>, part: u8, colour_clear: Option<MetaBind>) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         if WHAT_IF && let Some(visit) = shadow.as_deref_mut() {
             let generation = self.active.surfaces.get(&t.base).map_or(0, |entry| entry.image.as_raw());
             let clear = meta.as_ref().or(colour_clear.as_ref());
-            let writer = visit.scope.attachment_writers.as_ref().map(|view| self.target_contents_writer(&t, clear, view));
+            let mut game = super::super::issue::allwhy::what_if::game_memory::Tally::default();
+            let writer = visit.scope.attachment_writers.as_ref().map(|view| self.target_contents_writer(&t, clear, view, &mut game));
+            // The bound cells no executed command wrote are the game's own memory: one counted line of the command.
+            visit.scope.game_memory.add(Some(visit.at), &game);
             if let Some(Err(refusal)) = writer {
                 // A refused plane is a named line of the draw's report (never dropped); the decision runs on its exact input.
                 visit.report_plane_refusal(part, t.base, refusal);

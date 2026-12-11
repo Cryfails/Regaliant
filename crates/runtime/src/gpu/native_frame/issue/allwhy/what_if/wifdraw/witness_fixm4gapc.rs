@@ -46,22 +46,22 @@ fn fixm4gapc_layered_stencil_asks_one_question_per_layer_span() {
     assert!(stencil.windows(2).all(|w| w[0].end == w[1].start), "the layer spans are contiguous");
     let all: Vec<_> = planes.iter().flat_map(|(_, cells)| cells.iter().map(|c| write_of(c, Strength::Definite))).collect();
     let rec = recorder(&[&all]);
-    let writer = attach_t::planes_writer(&view(&rec), &planes).expect("one command wrote every layer of both planes");
+    let writer = attach_t::planes_writer(&view(&rec), &planes, &mut Default::default()).expect("one command wrote every layer of both planes");
     let Provenance::OrderedImageWriter { bytes, .. } = &writer.provenance else { panic!("image writer") };
     assert!(bytes.start <= stencil[0].start && bytes.end >= stencil[2].end);
     // Layers written by different commands are no single operand: refused for what they are, not for a repeated span.
     let stencil_cells = &planes.iter().find(|(name, _)| *name == "stencil").unwrap().1;
     let split = recorder(&[&[write_of(&stencil_cells[0], Strength::Definite), write_of(&stencil_cells[1], Strength::Definite)],
         &[write_of(&stencil_cells[2], Strength::Definite)]]);
-    assert_eq!(attach_t::planes_writer(&view(&split), &[("stencil", stencil_cells.clone())]).err(),
+    assert_eq!(attach_t::planes_writer(&view(&split), &[("stencil", stencil_cells.clone())], &mut Default::default()).err(),
         Some(PlaneRefusal { plane: "stencil", reason: "writer_multiple_versions" }));
     // The same layers written by one command in the order that command published them are one producer, not three.
     let one = recorder(&[&[write_of(&stencil_cells[0], Strength::Definite), write_of(&stencil_cells[1], Strength::Definite),
         write_of(&stencil_cells[2], Strength::Definite)]]);
-    let operand = attach_t::planes_writer(&view(&one), &[("stencil", stencil_cells.clone())]).unwrap();
+    let operand = attach_t::planes_writer(&view(&one), &[("stencil", stencil_cells.clone())], &mut Default::default()).unwrap();
     let Provenance::OrderedImageWriter { writer, bytes, .. } = &operand.provenance else { panic!("image writer") };
     assert_eq!(*bytes, stencil[0].start..stencil[2].end);
-    let firsts: Vec<_> = stencil_cells.iter().map(|c| match attach_t::attachment_writer(&view(&one), std::slice::from_ref(c)).unwrap().provenance {
+    let firsts: Vec<_> = stencil_cells.iter().map(|c| match attach_t::attachment_writer(&view(&one), std::slice::from_ref(c), &mut Default::default()).unwrap().provenance {
         Provenance::OrderedImageWriter { writer, .. } => writer.version, _ => unreachable!() }).collect();
     assert!(firsts.windows(2).all(|w| w[0] < w[1]) && writer.version == firsts[2], "the operand's version is the last layer write");
     // Must change nothing: one layer, one cell per plane, the fixm4gapb cells.
@@ -90,16 +90,16 @@ fn fixm4gapc_a_stencil_span_shared_by_every_layer_is_asked_once() {
     let write = |layer| (range_of(&whole), resource(image, vk::ImageAspectFlags::STENCIL, 0, layer, Home::Resident), Strength::Definite);
     // A command that wrote every layer (each under its own resource, the whole plane each time): known.
     let all = recorder(&[&[write(0), write(1), write(2)]]);
-    assert!(attach_t::attachment_writer(&view(&all), &repeated).is_err(), "the repetition is refused (ambiguous: the other layers wrote later)");
+    assert!(attach_t::attachment_writer(&view(&all), &repeated, &mut Default::default()).is_err(), "the repetition is refused (ambiguous: the other layers wrote later)");
     let stencil_only = [planes.iter().find(|(n, _)| *n == "stencil").unwrap().clone()];
-    assert!(attach_t::planes_writer(&view(&all), &stencil_only).is_ok(), "asked once, the producer is known");
+    assert!(attach_t::planes_writer(&view(&all), &stencil_only, &mut Default::default()).is_ok(), "asked once, the producer is known");
     // Another command wrote layer 0 after it: a later write the question cannot rule out, the named ambiguity.
     let later = recorder(&[&[write(0), write(1), write(2)], &[write(0)]]);
-    assert_eq!(attach_t::planes_writer(&view(&later), &stencil_only).err(),
+    assert_eq!(attach_t::planes_writer(&view(&later), &stencil_only, &mut Default::default()).err(),
         Some(PlaneRefusal { plane: "stencil", reason: "writer_ambiguous" }));
     // No write at all: named, as before.
     let none = recorder(&[&[(GuestRange { base: 0x7000_0000, len: 0x100 }, Resource::Buffer, Strength::Definite)]]);
-    assert_eq!(attach_t::planes_writer(&view(&none), &stencil_only).err(),
+    assert_eq!(attach_t::planes_writer(&view(&none), &stencil_only, &mut Default::default()).err(),
         Some(PlaneRefusal { plane: "stencil", reason: "writer_unrecorded" }));
     // Must change nothing: one bound layer is one cell, whatever the layout gives.
     let single = TargetSpec { slice: 1, slice_count: 1, ..t };

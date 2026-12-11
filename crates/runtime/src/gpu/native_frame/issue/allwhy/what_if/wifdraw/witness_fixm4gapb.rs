@@ -82,12 +82,12 @@ fn fixm4gapb_depth_only_target_asks_the_depth_plane() {
     // The held image's own aspect is the depth plane's: the write published under it answers the one question.
     let rec = recorder(&[&[write_of(&want, Strength::Definite)]]);
     let view = view(&rec);
-    let writer = attach_t::planes_writer(&view, &planes).expect("one known producer");
+    let writer = attach_t::planes_writer(&view, &planes, &mut Default::default()).expect("one known producer");
     assert_eq!(producer(&writer).1, want.0);
-    assert_eq!(writer.provenance, attach_t::attachment_writer(&view, &planes[0].1).unwrap().provenance);
+    assert_eq!(writer.provenance, attach_t::attachment_writer(&view, &planes[0].1, &mut Default::default()).unwrap().provenance);
     // No write of the depth plane: the named refusal is the depth plane's.
     let none = recorder(&[&[(GuestRange { base: 0x7000_0000, len: 0x100 }, Resource::Buffer, Strength::Definite)]]);
-    assert_eq!(attach_t::planes_writer(&view_of(&none), &planes).err(), Some(PlaneRefusal { plane: DEPTH_ONLY, reason: "writer_unrecorded" }));
+    assert_eq!(attach_t::planes_writer(&view_of(&none), &planes, &mut Default::default()).err(), Some(PlaneRefusal { plane: DEPTH_ONLY, reason: "writer_unrecorded" }));
 }
 
 fn view_of(rec: &WriterRecorder) -> WriterView {
@@ -105,13 +105,13 @@ fn fixm4gapb_stencil_only_target_asks_the_stencil_plane() {
     assert_eq!(planes.len(), 1);
     assert_eq!((planes[0].0, &planes[0].1[..]), (STENCIL_ONLY, std::slice::from_ref(&want)));
     let rec = recorder(&[&[write_of(&want, Strength::Definite)]]);
-    let writer = attach_t::planes_writer(&view(&rec), &planes).expect("one known producer");
+    let writer = attach_t::planes_writer(&view(&rec), &planes, &mut Default::default()).expect("one known producer");
     assert_eq!(producer(&writer).1, want.0);
     // A write under the depth aspect over the same bytes is no write of the stencil plane: it is a candidate the log
     // cannot rule out, the named ambiguity (never the stencil plane's producer).
     let e = rig.0.active.surfaces.get(&t.base).unwrap();
     let wrong = recorder(&[&[(range_of(&want.0), resource(e.image, vk::ImageAspectFlags::DEPTH, 0, 0, Home::Resident), Strength::Definite)]]);
-    assert_eq!(attach_t::planes_writer(&view(&wrong), &planes).err(), Some(PlaneRefusal { plane: STENCIL_ONLY, reason: "writer_ambiguous" }));
+    assert_eq!(attach_t::planes_writer(&view(&wrong), &planes, &mut Default::default()).err(), Some(PlaneRefusal { plane: STENCIL_ONLY, reason: "writer_ambiguous" }));
 }
 
 #[test]
@@ -126,10 +126,10 @@ fn fixm4gapb_depth_and_stencil_target_asks_each_plane() {
 
     // One command wrote both planes: one operand, covering both planes' bytes.
     let both = recorder(&[&[write_of(&depth, Strength::Definite), write_of(&stencil, Strength::Definite)]]);
-    let writer = attach_t::planes_writer(&view(&both), &planes).expect("one known producer for both planes");
+    let writer = attach_t::planes_writer(&view(&both), &planes, &mut Default::default()).expect("one known producer for both planes");
     let (occurrence, bytes, _) = producer(&writer);
     assert_eq!(bytes, depth.0.start.min(stencil.0.start)..depth.0.end.max(stencil.0.end));
-    let each: Vec<_> = planes.iter().map(|(_, cells)| producer(&attach_t::attachment_writer(&view(&both), cells).unwrap())).collect();
+    let each: Vec<_> = planes.iter().map(|(_, cells)| producer(&attach_t::attachment_writer(&view(&both), cells, &mut Default::default()).unwrap())).collect();
     assert!(each.iter().all(|(w, ..)| (w.command, w.generation) == (occurrence.command, occurrence.generation)),
         "each plane's own question has the operand's producing command");
     assert_eq!(each.iter().map(|(w, ..)| w.version).max(), Some(occurrence.version), "the operand's version is the last plane write");
@@ -137,20 +137,20 @@ fn fixm4gapb_depth_and_stencil_target_asks_each_plane() {
 
     // Only one plane written: the other plane's own question is refused and named.
     let depth_only = recorder(&[&[write_of(&depth, Strength::Definite)]]);
-    assert_eq!(attach_t::planes_writer(&view(&depth_only), &planes).err(), Some(PlaneRefusal { plane: STENCIL_ONLY, reason: "writer_unrecorded" }));
+    assert_eq!(attach_t::planes_writer(&view(&depth_only), &planes, &mut Default::default()).err(), Some(PlaneRefusal { plane: STENCIL_ONLY, reason: "writer_unrecorded" }));
     let stencil_only = recorder(&[&[write_of(&stencil, Strength::Definite)]]);
-    assert_eq!(attach_t::planes_writer(&view(&stencil_only), &planes).err(), Some(PlaneRefusal { plane: DEPTH_ONLY, reason: "writer_unrecorded" }));
+    assert_eq!(attach_t::planes_writer(&view(&stencil_only), &planes, &mut Default::default()).err(), Some(PlaneRefusal { plane: DEPTH_ONLY, reason: "writer_unrecorded" }));
 
     // A later MAY write over the stencil plane alone is that plane's ambiguity.
     let may = recorder(&[
         &[write_of(&depth, Strength::Definite), write_of(&stencil, Strength::Definite)],
         &[write_of(&stencil, Strength::May)],
     ]);
-    assert_eq!(attach_t::planes_writer(&view(&may), &planes).err(), Some(PlaneRefusal { plane: STENCIL_ONLY, reason: "writer_ambiguous" }));
+    assert_eq!(attach_t::planes_writer(&view(&may), &planes, &mut Default::default()).err(), Some(PlaneRefusal { plane: STENCIL_ONLY, reason: "writer_ambiguous" }));
 
     // Two different commands wrote the planes: no single operand, refused under the later plane's name.
     let two = recorder(&[&[write_of(&depth, Strength::Definite)], &[write_of(&stencil, Strength::Definite)]]);
-    assert_eq!(attach_t::planes_writer(&view(&two), &planes).err(), Some(PlaneRefusal { plane: STENCIL_ONLY, reason: "writer_multiple_versions" }));
+    assert_eq!(attach_t::planes_writer(&view(&two), &planes, &mut Default::default()).err(), Some(PlaneRefusal { plane: STENCIL_ONLY, reason: "writer_multiple_versions" }));
 
     // The union aspect the old question named is no subresource a write is published under: the plane writes over those
     // bytes are only candidates to it, never its known producer.
@@ -158,7 +158,7 @@ fn fixm4gapb_depth_and_stencil_target_asks_each_plane() {
     assert_eq!(e.aspect, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
     let union = ReadVersion::Ordered(resource(e.image, e.aspect, 0, 0, Home::Resident));
     let old = vec![(depth.0.clone(), union)];
-    assert_eq!(attach_t::attachment_writer(&view(&both), &old).err(), Some("writer_ambiguous"));
+    assert_eq!(attach_t::attachment_writer(&view(&both), &old, &mut Default::default()).err(), Some("writer_ambiguous"));
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn fixm4gapb_stencil_target_over_a_depth_only_image_has_no_stencil_cell() {
     let planes = rig.0.target_contents_planes(&t);
     assert_eq!(planes.iter().map(|(name, cells)| (*name, cells.len())).collect::<Vec<_>>(), vec![(DEPTH_ONLY, 1), (STENCIL_ONLY, 0)]);
     let rec = recorder(&[&[write_of(&depth, Strength::Definite)]]);
-    assert_eq!(attach_t::planes_writer(&view(&rec), &planes).err(), Some(PlaneRefusal { plane: STENCIL_ONLY, reason: "writer_unrecorded" }));
+    assert_eq!(attach_t::planes_writer(&view(&rec), &planes, &mut Default::default()).err(), Some(PlaneRefusal { plane: STENCIL_ONLY, reason: "writer_unrecorded" }));
 }
 
 #[test]
@@ -187,16 +187,16 @@ fn fixm4gapb_colour_target_asks_what_it_asked_before() {
     assert_eq!(rig.0.target_contents_cells(&t), before);
     let rec = recorder(&[&[write_of(&before[0], Strength::Definite)]]);
     let view = view(&rec);
-    let one = attach_t::planes_writer(&view, &planes).unwrap();
-    let old = attach_t::attachment_writer(&view, &before).unwrap();
+    let one = attach_t::planes_writer(&view, &planes, &mut Default::default()).unwrap();
+    let old = attach_t::attachment_writer(&view, &before, &mut Default::default()).unwrap();
     assert_eq!((one.provenance, one.generation), (old.provenance, old.generation));
     // The same writer recorder the colour test of fixm4gap uses gives the same answer.
     let theirs = writer_recorder_for(range_of(&before[0].0), match before[0].1 { ReadVersion::Ordered(r) => r, _ => unreachable!() }, Some(Strength::May));
-    assert_eq!(attach_t::planes_writer(&view_of(&theirs), &planes).err(), Some(PlaneRefusal { plane: "color", reason: "writer_ambiguous" }));
+    assert_eq!(attach_t::planes_writer(&view_of(&theirs), &planes, &mut Default::default()).err(), Some(PlaneRefusal { plane: "color", reason: "writer_ambiguous" }));
     // No image held at the base: no plane, the old refusal.
     let empty = Rig::new();
     assert!(empty.0.target_contents_planes(&t).is_empty() && empty.0.target_contents_cells(&t).is_empty());
-    assert_eq!(attach_t::planes_writer(&view, &[]).err(), Some(PlaneRefusal { plane: "-", reason: "writer_unrecorded" }));
+    assert_eq!(attach_t::planes_writer(&view, &[], &mut Default::default()).err(), Some(PlaneRefusal { plane: "-", reason: "writer_unrecorded" }));
 }
 
 #[test]
@@ -208,9 +208,9 @@ fn fixm4gapb_pending_htile_clear_asks_no_writer() {
     let stencil = expected(&rig, &t, vk::ImageAspectFlags::STENCIL, 0);
     let rec = recorder(&[&[write_of(&depth, Strength::Definite), write_of(&stencil, Strength::Definite)]]);
     let view = view(&rec);
-    assert!(rig.0.target_contents_writer(&t, Some(&meta), &view).is_ok(), "no clear pending: both planes asked");
+    assert!(rig.0.target_contents_writer(&t, Some(&meta), &view, &mut Default::default()).is_ok(), "no clear pending: both planes asked");
     rig.0.refills.meta.add(lo, hi, 0);
-    assert_eq!(rig.0.target_contents_writer(&t, Some(&meta), &view).err(),
+    assert_eq!(rig.0.target_contents_writer(&t, Some(&meta), &view, &mut Default::default()).err(),
         Some(PlaneRefusal { plane: "-", reason: super::super::super::target_spec::CONTENTS_CLEAR_PENDING }));
     rig.0.refills.meta.take(lo, hi);
 }

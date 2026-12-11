@@ -1097,8 +1097,8 @@ pub(crate) fn target_contents_writers() -> (Vec<WitnessBatch>, Vec<Input>) {
     let view = recorder.0.read_view(&Unrun::default()).expect("active WhatIf index");
     let later = writer_recorder_for(range, *resource, Some(Strength::May));
     let ambiguous = later.0.read_view(&Unrun::default()).expect("active WhatIf index");
-    let writer = attach_t::attachment_writer(&view, &cells).expect("one known producer");
-    assert_eq!(attach_t::attachment_writer(&ambiguous, &cells).err(), Some("writer_ambiguous"));
+    let writer = attach_t::attachment_writer(&view, &cells, &mut Default::default()).expect("one known producer");
+    assert_eq!(attach_t::attachment_writer(&ambiguous, &cells, &mut Default::default()).err(), Some("writer_ambiguous"));
     let expected = Input {
         row: CONTENTS_ROW, scenario: CONTENTS_T_SCENARIO, class: CONTENTS_T_CLASS,
         occurrence: Occurrence { command: AT.cmd(), version: AT.seq, generation: writer.generation },
